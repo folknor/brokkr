@@ -273,9 +273,9 @@ still emits its trailer, with verdict `"failed"`. `brokkr test` and
 ### Run log
 
 Each run tries to write `.brokkr/check-logs/check-MS.log` under the config
-dir, keeping the newest ten `check-` logs. `brokkr test`, measured runs and
-`brokkr crit` write `test-`, `measure-` and `crit-` logs beside them, and
-brokkr prunes each kind against its own ten only.
+dir. `brokkr test`, measured runs and `brokkr crit` write `test-`,
+`measure-` and `crit-` logs beside them. brokkr keeps the newest logs of
+each kind up to its retention limit and counts only regular files.
 
 brokkr reserves the log before taking the lock and opens it under the lock,
 before the compile-lease drain and toolchain narration. Waiting commands
@@ -284,7 +284,7 @@ advance past the newest visible same-kind stamp even after a clock rollback.
 If the next name exceeds the filesystem's length limit, the open fails and
 the command continues without a log. If brokkr can't list the whole
 directory, it warns and prunes using the entries it could read. Unseen logs
-can leave more than ten of a kind. brokkr also warns when it can't
+can leave a kind above its retention limit. brokkr also warns when it can't
 remove a log it selected for pruning.
 
 The log keeps every line printed after it opened, plus the narration a green
@@ -301,9 +301,8 @@ run doesn't print:
 
 brokkr writes and flushes each event as it happens, so a watchdog-killed or
 panicked run keeps everything up to the point it stopped. The watchdog's own
-kill lines go in too, and ten logs are kept so that run survives the retries
-after it. A cross-host comparison or a slow-build investigation reads from
-here.
+kill lines go in too, so you can inspect them after retrying. Use the logs
+to compare runs across hosts or investigate a slow build.
 
 ### Status line
 

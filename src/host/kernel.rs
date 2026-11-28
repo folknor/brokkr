@@ -1,4 +1,4 @@
-//! Kernel version and io_uring capability facts.
+//! Kernel version and io_uring settings for the host report.
 
 use std::fmt;
 
@@ -22,8 +22,7 @@ impl fmt::Display for MemlockLimit {
     }
 }
 
-/// Kernel settings and resource limit that determine whether io_uring is
-/// available to the current process.
+/// Observed io_uring sysctl blockers and the current soft memlock limit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct IoUringInfo {
     pub kernel_blockers: Vec<&'static str>,
@@ -35,6 +34,9 @@ impl IoUringInfo {
         self.failures().is_empty()
     }
 
+    /// `supported` means no readable sysctl tripped the check and the
+    /// 16 MiB memlock policy passed. Ring creation would need a separate
+    /// probe because restrictions such as seccomp can still block setup.
     pub(crate) fn status(&self) -> String {
         if self.is_supported() {
             return format!("supported ({})", self.memlock);

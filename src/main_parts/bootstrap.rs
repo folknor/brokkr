@@ -4,7 +4,6 @@ use super::dispatch::run;
 use crate::cli::{Cli, Command};
 use crate::command_args::parse_env_overrides;
 use crate::error::DevError;
-use crate::fmt_cmd::cmd_fmt;
 use crate::passthrough_cmd::duration_ms;
 use crate::project::Project;
 use crate::{
@@ -112,14 +111,13 @@ fn parse_cli(
     (cli, command_id, invocation)
 }
 
-/// Drop the variables brokkr hands the children it attaches a marker FIFO or
-/// a harness artefact directory to, when this brokkr inherited them: a FIFO
-/// is a contract between one brokkr and the children it attached it to, so
-/// one handed to this brokkr reaches no child of it, on any spawn path. A
-/// child that should have them gets them set explicitly. Not done for the
-/// harness shim, which forwards its environment to the program cargo meant
-/// to run unchanged.
+/// Clear invocation-specific environment at command startup.
+/// The harness shim instead forwards its environment to the program Cargo
+/// meant to run.
 fn shed_inherited_run_env() {
+    // MARKER_FIFO_ENV defines BROKKR_MARKER_FIFO for all producers. Brokkr
+    // strips the inherited value and sets a fresh FIFO per measured launch.
+    // Each producer owns its lookup and error policy.
     for name in [
         crate::sidecar::MARKER_FIFO_ENV,
         "BROKKR_HARNESS_ARTEFACT_DIR",
@@ -272,27 +270,6 @@ pub(super) fn require_detection(
                 output::path(&cwd)
             )))
         }
-    }
-}
-
-/// `cargo fmt` runs rustfmt from the pinned toolchain, so honour
-/// disable_toolchain. When it's set we must move the pin aside; do it by
-/// riding the global lock's activation of the configured build root - the same
-/// mechanism every build path uses - rather than a bare guard. A bare guard
-/// would race a concurrent locked build that had already moved the same file
-/// aside: fmt would adopt that build's sidecar and restore it mid-command.
-/// Under the lock, fmt and the build can't overlap. When disable_toolchain is
-/// off there is nothing to move, so fmt stays lock-free as before.
-pub(super) fn run_fmt(
-    args: &[String],
-    detection: Option<&project::Detection>,
-) -> Result<(), DevError> {
-    match detection {
-        Some(d) if d.config.disable_toolchain => {
-            let lock = context::reenter_command_lock()?;
-            cmd_fmt(args, Some(&lock))
-        }
-        _ => cmd_fmt(args, None),
     }
 }
 
@@ -975,7 +952,7 @@ mod tests {
     use clap::Parser;
 
     #[test]
-    fn sidecar_and_deps_json_reserve_stdout() {
+    fn data_commands_reserve_stdout() {
         for (args, reserved) in [
             (&["sidecar", "abc"][..], true),
             (&["sidecar", "abc", "--human"][..], true),
@@ -984,6 +961,8 @@ mod tests {
             (&["deps", "pkg", "--json"][..], true),
             (&["deps"][..], false),
             (&["deps", "pkg"][..], false),
+            (&["install", "--names"][..], true),
+            (&["install"][..], false),
         ] {
             let parsed = Cli::try_parse_from(["brokkr"].into_iter().chain(args.iter().copied()));
             assert!(matches!(parsed, Ok(cli) if reserves_stdout(&cli.command) == reserved));

@@ -103,6 +103,10 @@ pub(super) fn clone_hung(
         .map_err(|_| DevError::Build("hung-test state poisoned".into()))
 }
 
+// Stderr supplies diagnostic text. The runner's primary observation stream
+// already records stdout's end, so using that stream for stderr would
+// overwrite stdout's evidence. Reporting stderr loss needs its own capture
+// status wired through the runner and the accounting consumer.
 pub(super) fn drain_stderr<F, G>(
     mut pipe: ChildStderr,
     buf: &Mutex<Vec<u8>>,

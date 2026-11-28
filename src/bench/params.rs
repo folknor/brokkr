@@ -1180,7 +1180,8 @@ pub(crate) enum Depth {
     /// Every file hashed, its digest recorded: a run.
     Every,
     /// Every file's shape checked, only a pinned one hashed against its pin:
-    /// a dry run, which records nothing.
+    /// a dry run. Inputs can change during the checks because taking a read
+    /// hold would write a lease and could refuse the preview.
     PinsOnly,
 }
 

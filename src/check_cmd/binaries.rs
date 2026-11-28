@@ -281,32 +281,49 @@ struct ArtifactStream {
     malformed: bool,
 }
 
-impl ArtifactStream {
-    /// Return the build status, or a malformed-record error, at the terminator.
-    fn line(&mut self, line: &str) -> Option<Result<bool, ()>> {
+/// One cargo `--message-format=json` record on stdout, classified by its
+/// `reason`. The single decoder of cargo's `build-finished` terminator, shared
+/// by the artifact stream and `brokkr test`'s doc-run classifier.
+pub(crate) enum CargoRecord {
+    /// The terminator: its `success`, or `Err` when the record is malformed.
+    BuildFinished(Result<bool, ()>),
+    /// Any other cargo record, by reason.
+    Other(String),
+}
+
+impl CargoRecord {
+    /// `None` for a line that is not a reason-tagged JSON record (cargo also
+    /// permits plain text on stdout).
+    pub(crate) fn parse(line: &str) -> Option<Self> {
         #[derive(serde::Deserialize)]
         struct Record {
             reason: String,
         }
-        let Ok(record) = serde_json::from_str::<Record>(line) else {
-            // Cargo also permits plain text on stdout.
-            return None;
-        };
-        match record.reason.as_str() {
-            "build-finished" => {
-                #[derive(serde::Deserialize)]
-                struct Finished {
-                    success: bool,
-                }
-                Some(serde_json::from_str::<Finished>(line).map(|r| r.success).map_err(|_| ()))
-            }
-            "compiler-artifact" | "build-script-executed" => {
-                if self.artifact(&record.reason, line).is_none() {
+        let record = serde_json::from_str::<Record>(line).ok()?;
+        if record.reason != "build-finished" {
+            return Some(Self::Other(record.reason));
+        }
+        #[derive(serde::Deserialize)]
+        struct Finished {
+            success: bool,
+        }
+        Some(Self::BuildFinished(serde_json::from_str::<Finished>(line).map(|r| r.success).map_err(|_| ())))
+    }
+}
+
+impl ArtifactStream {
+    /// Return the build status, or a malformed-record error, at the terminator.
+    fn line(&mut self, line: &str) -> Option<Result<bool, ()>> {
+        match CargoRecord::parse(line)? {
+            CargoRecord::BuildFinished(status) => Some(status),
+            CargoRecord::Other(reason) => {
+                if matches!(reason.as_str(), "compiler-artifact" | "build-script-executed")
+                    && self.artifact(&reason, line).is_none()
+                {
                     self.malformed = true;
                 }
                 None
             }
-            _ => None,
         }
     }
 

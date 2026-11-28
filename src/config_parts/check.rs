@@ -329,25 +329,71 @@ impl LaneBudget {
         }
     }
 
-    /// The plan line's suffix: empty for an explicit count, otherwise the
-    /// policy, the fallback when topology was unusable, and the
-    /// quota cap when it bound.
+    /// The plan line's suffix describes the count's source and any quota cap.
+    /// An explicit count has no suffix.
     pub fn provenance(&self) -> String {
-        let policy = match self.source {
-            BudgetSource::Explicit => return String::new(),
-            BudgetSource::CacheDomain => "cache domain",
-            BudgetSource::Cores => "cores",
+        let source = match (self.source, self.probe) {
+            (BudgetSource::Explicit, _) => return String::new(),
+            (BudgetSource::CacheDomain, Some(p)) if p.topology_fallback => {
+                "parallelism fallback; no usable topology"
+            }
+            (BudgetSource::CacheDomain, Some(p)) if !p.cache_domain_detected => {
+                "physical cores; no usable L3 domain"
+            }
+            (BudgetSource::CacheDomain, _) => "cache domain",
+            (BudgetSource::Cores, Some(p)) if p.topology_fallback => "cores; no usable topology",
+            (BudgetSource::Cores, _) => "cores",
         };
-        let mut out = format!(" ({policy}");
-        if let Some(p) = self.probe {
-            if p.topology_fallback {
-                out.push_str("; no usable topology");
-            }
-            if p.budget < p.counted {
-                out.push_str(&format!("; quota capped from {}", p.counted));
-            }
+        let mut out = format!(" ({source}");
+        if let Some(p) = self.probe
+            && p.budget < p.counted
+        {
+            out.push_str(&format!("; quota capped from {}", p.counted));
         }
         out.push(')');
         out
+    }
+}
+
+#[cfg(test)]
+mod lane_budget_tests {
+    use super::*;
+    use crate::cpu_topology::CoreProbe;
+
+    #[test]
+    fn default_budget_names_the_count_it_used() {
+        let budget = LaneBudget {
+            count: 0,
+            source: BudgetSource::CacheDomain,
+            probe: None,
+        };
+        let l3 = CoreProbe {
+            budget: 4,
+            counted: 4,
+            cache_domain_detected: true,
+            quota: None,
+            topology_fallback: false,
+        };
+        assert_eq!(budget.probed(l3).provenance(), " (cache domain)");
+        let physical = CoreProbe {
+            budget: 4,
+            counted: 8,
+            cache_domain_detected: false,
+            quota: Some(4),
+            topology_fallback: false,
+        };
+        assert_eq!(
+            budget.probed(physical).provenance(),
+            " (physical cores; no usable L3 domain; quota capped from 8)"
+        );
+        let fallback = CoreProbe {
+            cache_domain_detected: false,
+            topology_fallback: true,
+            ..l3
+        };
+        assert_eq!(
+            budget.probed(fallback).provenance(),
+            " (parallelism fallback; no usable topology)"
+        );
     }
 }

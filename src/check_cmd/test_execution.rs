@@ -198,10 +198,14 @@ pub(crate) struct SupportArtifact {
     pub(crate) executable: String,
 }
 
-/// The executables in a pre-build's artifact stream (non-test artifacts that
-/// carry an `executable`), attributed to the package id in each record.
-/// The request label is retained for the shared `brokkr test` caller.
+/// Extract the support executables and their Cargo package ids.
+/// The focused test caller consumes a plain vector. Propagating malformed
+/// records there requires a result at its pre-build call site.
 pub(crate) fn support_artifacts(stdout: &str, _requested_package: &str) -> Vec<SupportArtifact> {
+    collect_support_artifacts(stdout.lines())
+}
+
+fn collect_support_artifacts<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<SupportArtifact> {
     #[derive(serde::Deserialize)]
     struct Artifact {
         reason: String,
@@ -218,7 +222,7 @@ pub(crate) fn support_artifacts(stdout: &str, _requested_package: &str) -> Vec<S
         kind: Vec<String>,
     }
     let mut out: Vec<SupportArtifact> = Vec::new();
-    for line in stdout.lines() {
+    for line in lines {
         let Ok(a) = serde_json::from_str::<Artifact>(line) else { continue };
         if a.reason != "compiler-artifact" {
             continue;
@@ -235,6 +239,24 @@ pub(crate) fn support_artifacts(stdout: &str, _requested_package: &str) -> Vec<S
         }
     }
     out
+}
+
+/// Require an authoritative build stream before using any support artifacts.
+fn checked_support_artifacts(stdout: &str, package: &str) -> Result<Vec<SupportArtifact>, DevError> {
+    let mut stream = ArtifactStream::default();
+    let finished = stdout
+        .lines()
+        .enumerate()
+        .find_map(|(index, line)| stream.line(line).map(|status| (index, status)));
+    if let Some((index, Ok(true))) = finished
+        && !stream.malformed
+    {
+        return Ok(collect_support_artifacts(stdout.lines().take(index)));
+    }
+    Err(DevError::Build(format!(
+        "incomplete support artifact stream for package '{package}': \
+         expected valid artifact records and a successful build-finished record"
+    )))
 }
 
 /// A shared uplift path can hold only one support executable at launch.
@@ -271,6 +293,9 @@ pub(crate) fn support_fingerprint_with(
     artifacts: &[SupportArtifact],
     digest: &mut dyn FnMut(&str) -> Result<String, DevError>,
 ) -> Result<Vec<String>, DevError> {
+    // Cargo reports link-search directories separately from executable paths.
+    // Hashing their contents would include unrelated files and still miss
+    // libraries resolved through inherited loader paths.
     verify_support_paths(artifacts)?;
     let mut out = Vec::with_capacity(artifacts.len());
     for a in artifacts {
@@ -321,7 +346,7 @@ fn run_sweep_pre_build(
         if let Some(warnings) = render_build_diagnostics("cargo build", &diagnostics, true) {
             note_warning(&warnings, &sweep.label);
         }
-        return Ok(support_artifacts(&stdout, package));
+        return checked_support_artifacts(&stdout, package);
     }
 
     // Printed even under `--commands`: the streamed line is neither adjacent

@@ -198,7 +198,7 @@ per worktree.
 
 brokkr doesn't announce the isolation on every run, since it is the same
 each time. Its narration goes to `crit`'s run log,
-`.brokkr/check-logs/crit-MS.log`, where brokkr keeps the newest ten.
+`.brokkr/check-logs/crit-MS.log`, pruned on its own to the newest few.
 
 Worktrees persist and are reused, so the cost is one cold build per commit
 rather than per run. They are also expensive to keep, since the isolated

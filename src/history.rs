@@ -3,7 +3,7 @@
 //! Global SQLite database at `$XDG_DATA_HOME/brokkr/history.db` that records
 //! every brokkr invocation with timing, exit status, and sanitized system context.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -127,11 +127,13 @@ impl std::fmt::Display for StoreError {
 }
 
 impl HistoryDb {
-    /// Open the history database for queries. An older store is migrated
-    /// before the read-only connection is returned; an absent store is an
-    /// empty in-memory view and does not create a file.
+    /// Open command history for queries. Older schemas upgrade in memory,
+    /// and an absent store is an empty in-memory view.
     pub fn open() -> Result<Self, DevError> {
-        let path = db_path()?;
+        Self::open_query_path(&db_path()?)
+    }
+
+    fn open_query_path(path: &Path) -> Result<Self, DevError> {
         if !path.exists() {
             let conn = Connection::open_in_memory()?;
             conn.execute_batch(CREATE_TABLE)?;
@@ -140,19 +142,16 @@ impl HistoryDb {
             return Ok(Self { conn });
         }
 
-        let conn = crate::db::store::open_read_only_migrating(
-            &path,
+        let conn = crate::db::store::open_read_only_with_snapshot(
+            path,
             "command history",
             SCHEMA_VERSION,
-            || {
-                drop(Self::open_typed()?);
-                Ok(())
-            },
+            |snapshot| run_migrations(snapshot).map_err(DevError::from),
         )?;
         Ok(Self { conn })
     }
 
-    /// [`Self::open`] with the failure kept typed (see [`StoreError`]).
+    /// Open for recording, with the failure kept typed (see [`StoreError`]).
     pub fn open_typed() -> Result<Self, StoreError> {
         let path = db_path().map_err(StoreError::Other)?;
         if let Some(parent) = path.parent() {
@@ -1141,8 +1140,37 @@ mod tests {
     }
 
     #[test]
-    fn a_version_2_store_gains_the_wait_column_null_on_old_rows() {
-        let conn = Connection::open_in_memory().unwrap();
+    fn version_1_queries_still_redact_legacy_project_dirs() {
+        let path = crate::test_scratch::scratch_path("history", "v1_query");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE history (
+                 id INTEGER PRIMARY KEY, timestamp TEXT NOT NULL, project TEXT,
+                 cwd TEXT NOT NULL, command TEXT NOT NULL, elapsed_ms INTEGER,
+                 exit_status INTEGER NOT NULL, hostname TEXT NOT NULL,
+                 commit_hash TEXT, dirty INTEGER, kernel TEXT, avail_memory_mb INTEGER
+             );
+             INSERT INTO history (id, timestamp, cwd, command, exit_status, hostname)
+                 VALUES (1, '2026-01-01', '/private/work',
+                         'check --project-dir /private/work', 0, 'oldhost');
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        drop(conn);
+        let before = std::fs::read(&path).unwrap();
+
+        let db = HistoryDb::open_query_path(&path).unwrap();
+        let entry = db.get_by_id(1).unwrap().unwrap();
+        assert_eq!(entry.command, "history --project-dir=<redacted>");
+        assert_eq!(entry.lock_wait_ms, None);
+        drop(db);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn version_2_queries_upgrade_a_copy_and_writes_upgrade_the_source() {
+        let path = crate::test_scratch::scratch_path("history", "v2_query");
+        let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
             "CREATE TABLE history (
                 id INTEGER PRIMARY KEY,
@@ -1155,11 +1183,22 @@ mod tests {
              PRAGMA user_version = 2;",
         )
         .unwrap();
-        run_migrations(&conn).unwrap();
-        let db = HistoryDb { conn };
+        drop(conn);
+
+        let db = HistoryDb::open_query_path(&path).unwrap();
         let entry = db.get_by_id(1).unwrap().unwrap();
         assert_eq!(entry.lock_wait_ms, None);
         assert_eq!(entry.run_ms(), Some(5000));
+        assert!(db.insert(&make_row("read-only", 0)).is_err());
+
+        let conn = Connection::open(&path).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 2);
+        assert!(!crate::db::store::column_exists(&conn, "history", "lock_wait_ms").unwrap());
+        run_migrations(&conn).unwrap();
+        let db = HistoryDb { conn };
         db.insert(&make_row("new", 0)).unwrap();
         assert_eq!(db.get_by_id(2).unwrap().unwrap().lock_wait_ms, Some(0));
     }

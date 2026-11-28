@@ -16,7 +16,7 @@
 //! diagnostic whose wording no longer carries the path fails visibly as
 //! unexpected rather than matching loosely.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use serde::Deserialize;
 
@@ -123,10 +123,44 @@ fn matches(e: &Expectation, o: &Observed) -> bool {
         && backticked(&o.message).any(|t| t == e.path)
 }
 
+/// Claim a distinct warning, moving earlier expectations to alternative
+/// warnings along an augmenting path if needed.
+fn claim_warning(
+    expectation: usize,
+    candidates: &[Vec<usize>],
+    assigned: &mut [Option<usize>],
+) -> bool {
+    let mut pending = VecDeque::from([(expectation, None)]);
+    let mut reached_from = vec![None; assigned.len()];
+    while let Some((expectation, previous_warning)) = pending.pop_front() {
+        for &warning in &candidates[expectation] {
+            if reached_from[warning].is_some() {
+                continue;
+            }
+            reached_from[warning] = Some((expectation, previous_warning));
+            if let Some(owner) = assigned[warning] {
+                pending.push_back((owner, Some(warning)));
+                continue;
+            }
+            let mut warning = warning;
+            while let Some((owner, previous_warning)) = reached_from[warning] {
+                assigned[warning] = Some(owner);
+                let Some(previous_warning) = previous_warning else {
+                    break;
+                };
+                warning = previous_warning;
+            }
+            return true;
+        }
+    }
+    false
+}
+
 /// Judge one variant's fixture warnings against the manifest. Returns one
 /// line per failure; empty is a pass.
 pub(super) fn verdict(manifest: &Manifest, observed: &[Observed]) -> Vec<String> {
     let mut failures = Vec::new();
+    let mut warnings_by_file: BTreeMap<&str, Vec<&Observed>> = BTreeMap::new();
     for o in observed {
         let Some(file) = &o.file else {
             failures.push(format!(
@@ -140,7 +174,9 @@ pub(super) fn verdict(manifest: &Manifest, observed: &[Observed]) -> Vec<String>
             .get(file)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        if !expected.iter().any(|e| matches(e, o)) {
+        if expected.iter().any(|e| matches(e, o)) {
+            warnings_by_file.entry(file).or_default().push(o);
+        } else {
             let lint = o.lint.as_deref().unwrap_or("uncoded");
             failures.push(format!(
                 "{file}: unexpected {lint}: {} ({})",
@@ -149,19 +185,23 @@ pub(super) fn verdict(manifest: &Manifest, observed: &[Observed]) -> Vec<String>
         }
     }
     for (file, expected) in &manifest.files {
+        let warnings = warnings_by_file
+            .get(file.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let candidates: Vec<Vec<usize>> = expected
+            .iter()
+            .map(|e| {
+                warnings
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(warning, o)| matches(e, o).then_some(warning))
+                    .collect()
+            })
+            .collect();
+        let mut assigned = vec![None; warnings.len()];
         for (index, e) in expected.iter().enumerate() {
-            // Repeated entries specify a count for the same lint and path.
-            // Distinct paths can both be named by one warning.
-            let previous = expected[..index]
-                .iter()
-                .filter(|prior| prior.path == e.path && prior.lint.matches_fixture_code(&e.lint))
-                .count();
-            let seen = observed
-                .iter()
-                .filter(|o| o.file.as_deref() == Some(file.as_str()) && matches(e, o))
-                .nth(previous)
-                .is_some();
-            if !seen {
+            if !claim_warning(index, &candidates, &mut assigned) {
                 failures.push(format!(
                     "{file}: missing {} naming `{}`",
                     e.lint.as_str(),
@@ -284,6 +324,31 @@ expect = [
         let warning = seen("a.rs", "clippy::disallowed_methods", "x");
         assert_eq!(verdict(&m, std::slice::from_ref(&warning)).len(), 1);
         assert!(verdict(&m, &[warning.clone(), warning]).is_empty());
+    }
+
+    #[test]
+    fn a_warning_naming_two_paths_can_credit_only_one_expectation() {
+        let m = Manifest::parse(
+            r#"
+[files."a.rs"]
+expect = [
+    { lint = "clippy::disallowed_methods", path = "x" },
+    { lint = "clippy::disallowed_methods", path = "y" },
+]
+"#,
+        )
+        .unwrap();
+        let x = seen("a.rs", "clippy::disallowed_methods", "x");
+        let both = Observed {
+            message: "use of `x` through `y`".into(),
+            ..x.clone()
+        };
+        assert_eq!(
+            verdict(&m, std::slice::from_ref(&both)),
+            ["a.rs: missing clippy::disallowed_methods naming `y`"]
+        );
+        assert!(verdict(&m, &[both.clone(), x.clone()]).is_empty());
+        assert!(verdict(&m, &[x.clone(), both, x]).is_empty());
     }
 
     #[test]

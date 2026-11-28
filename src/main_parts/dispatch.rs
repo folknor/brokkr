@@ -2,7 +2,7 @@
 
 use super::bootstrap::{
     ServeRequest, WithTarget, require_detection, run_build, run_check, run_clippy, run_deps,
-    run_fmt, run_install, run_man, run_program, run_serve, run_wc,
+    run_install, run_man, run_program, run_serve, run_wc,
 };
 use crate::clean::CleanOpts;
 use crate::clean::{cargo_clean_package, cmd_clean};
@@ -11,6 +11,7 @@ use crate::command_args::{profile_choice, resolve_features};
 use crate::config::project_config::ProjectConfig;
 use crate::env::cmd_env;
 use crate::error::DevError;
+use crate::fmt_cmd::cmd_fmt;
 use crate::lock_cmd::{cmd_kill, cmd_lock};
 use crate::passthrough_cmd::{RunOptions, cmd_run};
 use crate::project::Project;
@@ -111,17 +112,21 @@ pub(super) fn run(
     {
         crate::maintenance::run(phase, state_root.map(project::ProjectRoot::as_path));
     }
-    // Every detected tree is carried, active policy or not: activation also
-    // recovers a cargo config a crashed run left filtered, which must happen
-    // even after the policy that filtered it is gone.
-    // A read-only invocation carries no tree, so nothing it reaches can
-    // activate a policy on it.
-    context::set_configured_tree(detection.filter(|_| !reads_only).map(|d| {
+    // Carry the detected tree even with an inactive policy so activation can
+    // recover interrupted edits. Read-only modes only carry it when a Cargo
+    // query needs a conditional hold.
+    let conditional = cli::CommandSpec::uses_conditional_tree_lock(&cli.command);
+    let tree = detection.filter(|_| !reads_only || conditional).map(|d| {
         (
             d.build_root.as_path().to_path_buf(),
             crate::tree_policy::TreePolicy::of(&d.config),
         )
-    }));
+    });
+    let needs_tree_lock = conditional
+        && tree
+            .as_ref()
+            .is_some_and(|(dir, policy)| cargo_tree_needs_lock(dir, policy));
+    context::set_configured_tree(tree.filter(|_| !reads_only || needs_tree_lock));
     let historical = spec.uses_worktree(&cli.command)?;
     // Registered before activation, so the watchdog sees every applied edit;
     // declared first, so it is dropped after the edits are undone.
@@ -136,8 +141,13 @@ pub(super) fn run(
         )?),
         _ => None,
     };
+    // This hold owns tree activation and restoration for the whole request.
+    let cargo_tree_lock = detection
+        .filter(|_| needs_tree_lock)
+        .map(|d| context::acquire_cmd_lock(&d.project, &d.project_root, &d.build_root))
+        .transpose()?;
     match &cli.command {
-        Command::Fmt(cli::FmtCmd { args }) => run_fmt(args, detection),
+        Command::Fmt(cli::FmtCmd { args }) => cmd_fmt(args, cargo_tree_lock.as_ref()),
         Command::Man(cli::ManCmd {
             topic,
             sections,
@@ -398,6 +408,19 @@ pub(super) fn run(
         ),
         _ => run_project(cli.command, require_detection(detection)?),
     }
+}
+
+/// Inspect the build root before a normally unlocked Cargo invocation. Only
+/// the lock's tree activation may apply policy or recover an interrupted edit.
+fn cargo_tree_needs_lock(dir: &std::path::Path, policy: &crate::tree_policy::TreePolicy) -> bool {
+    policy.is_active()
+        || crate::cargo_config_strip::has_leftovers(dir)
+        || crate::toolchain::moved_paths().any(|(_, aside)| {
+            !matches!(
+                std::fs::symlink_metadata(dir.join(aside)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            )
+        })
 }
 
 /// Refuse retired flags before creating state, opening a log or taking a hold.
@@ -853,6 +876,86 @@ fn run_project(command: Command, detection: &project::Detection) -> Result<(), D
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn cargo_readers_skip_the_standard_command_hold() -> Result<(), clap::Error> {
+        for (id, args, reads_only) in [
+            (cli::CommandId::Fmt, &["fmt"][..], false),
+            (cli::CommandId::Env, &["env"][..], false),
+            (cli::CommandId::Install, &["install", "--names"][..], true),
+        ] {
+            let command =
+                Cli::try_parse_from(["brokkr"].into_iter().chain(args.iter().copied()))?.command;
+            let spec = id.spec();
+            let actual_reads_only = cli::CommandSpec::reads_only(&command, None);
+            assert_eq!(actual_reads_only, reads_only, "{args:?}");
+            assert!(
+                cli::CommandSpec::uses_conditional_tree_lock(&command),
+                "{args:?}"
+            );
+            assert!(
+                spec.lock_for(actual_reads_only) == cli::LockPolicy::None,
+                "{args:?}"
+            );
+            assert_eq!(
+                spec.run_log_for(actual_reads_only).is_none(),
+                reads_only,
+                "{args:?}"
+            );
+        }
+
+        let install = Cli::try_parse_from(["brokkr", "install"])?.command;
+        let spec = cli::CommandId::Install.spec();
+        let reads_only = cli::CommandSpec::reads_only(&install, None);
+        assert!(!cli::CommandSpec::uses_conditional_tree_lock(&install));
+        assert!(spec.lock_for(reads_only) == cli::LockPolicy::Blocking);
+        Ok(())
+    }
+
+    #[test]
+    fn a_cargo_reader_needs_the_hold_for_policy_or_recovery() -> Result<(), DevError> {
+        use crate::cargo_config_strip::{StripSpec, transaction::ORIGINAL};
+        use crate::tree_policy::TreePolicy;
+        use std::fs;
+
+        let dir = crate::test_scratch::scratch("dispatch", "cargo_tree_lock");
+        let cargo_dir = dir.join(".cargo");
+        let config = cargo_dir.join("config.toml");
+        fs::create_dir(&cargo_dir)?;
+        fs::write(&config, "[build]\nrustflags = ['-Dwarnings']\n")?;
+        fs::write(
+            dir.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = 'stable'\n",
+        )?;
+        let inactive = TreePolicy::default();
+        let strip_only = TreePolicy {
+            strip_rustflags: vec![StripSpec::parse(&toml::Value::String("-Dwarnings".into()))?],
+            ..TreePolicy::default()
+        };
+        let toolchain_only = TreePolicy {
+            disable_toolchain: true,
+            ..TreePolicy::default()
+        };
+        assert!(!cargo_tree_needs_lock(&dir, &inactive));
+        assert!(cargo_tree_needs_lock(&dir, &strip_only));
+        assert!(cargo_tree_needs_lock(&dir, &toolchain_only));
+
+        let original = cargo_dir.join(format!("config.toml{ORIGINAL}"));
+        fs::rename(&config, &original)?;
+        assert!(cargo_tree_needs_lock(&dir, &inactive));
+        fs::rename(original, config)?;
+        assert!(!cargo_tree_needs_lock(&dir, &inactive));
+
+        for (pin, aside) in crate::toolchain::moved_paths() {
+            let aside = dir.join(aside);
+            std::os::unix::fs::symlink(dir.join("missing-toolchain"), &aside)?;
+            assert!(cargo_tree_needs_lock(&dir, &inactive), "{pin}");
+            fs::remove_file(aside)?;
+            assert!(!cargo_tree_needs_lock(&dir, &inactive), "{pin}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn clean_preview_skips_the_lock_and_log_and_retired_flags_are_refused() {

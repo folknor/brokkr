@@ -43,7 +43,9 @@ impl Outcome {
 pub(crate) enum Detail {
     Assertion,
     Signal,
+    EngineSignal(i32),
     SpawnError,
+    BuildFailed,
     PerTestDeadline,
     /// A run-level clock with no test to charge.
     RunDeadline,
@@ -64,8 +66,9 @@ impl Detail {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Assertion => "assertion",
-            Self::Signal => "signal",
+            Self::Signal | Self::EngineSignal(_) => "signal",
             Self::SpawnError => "spawn_error",
+            Self::BuildFailed => "build_failed",
             Self::PerTestDeadline => "per_test_deadline",
             Self::RunDeadline => "run_deadline",
             Self::PhaseDeadline => "phase_deadline",
@@ -315,8 +318,8 @@ pub(crate) struct Reconciliation {
     pub(crate) journal_closed: bool,
     pub(crate) journal_errors: Vec<String>,
     pub(crate) first_termination: Option<Termination>,
-    /// The shared observation reduction for each lane. The phase verdict and
-    /// the accounting gate read the same stream-derived outcome.
+    /// The observation reduction for each lane, with recorded build failures.
+    /// The phase verdict and the accounting gate use the same stream reducer.
     pub(crate) lane_verdicts: BTreeMap<usize, LaneVerdict>,
     /// Lanes whose plan stopped describing what they ran, by index, with the
     /// reason ([`JournalRecord::LaneSuperseded`]). Their executions are not
@@ -411,6 +414,10 @@ fn source_for(origin: &StreamOrigin) -> StreamSource {
 #[derive(Default)]
 struct ExecState {
     started_on: Option<u64>,
+    /// Keep the signal with the first terminal from the owning stream,
+    /// which is the same terminal the reducer uses.
+    finished: bool,
+    signal: Option<i32>,
     /// The stream that first reported this execution - its harness
     /// invocation. Every later record must come from it.
     owner: Option<u64>,
@@ -562,6 +569,7 @@ pub(crate) fn reconcile(
     let mut run_terms: Vec<Termination> = Vec::new();
     let mut first_termination: Option<Termination> = None;
     let mut spawn_failures: Vec<(usize, StreamOrigin)> = Vec::new();
+    let mut build_failed = BTreeSet::new();
     // Per lane, whether it finished with nothing yet recorded that stopped
     // it - decided when its `LaneFinished` arrives, so a termination a later
     // lane caused does not reach back and unsettle a carrier that had ended.
@@ -586,8 +594,11 @@ pub(crate) fn reconcile(
 
     for rec in records {
         match rec {
-            JournalRecord::Observed { lane, .. } if superseded.contains_key(lane) => {}
-            JournalRecord::Observed { lane, stream, origin, event } => {
+            JournalRecord::Observed { lane, stream, origin, event }
+            | JournalRecord::ObservedWithSignal { lane, stream, origin, event, .. } => {
+                if superseded.contains_key(lane) {
+                    continue;
+                }
                 lane_outcomes
                     .entry(*lane)
                     .or_default()
@@ -678,6 +689,16 @@ pub(crate) fn reconcile(
                             if let Some(d) = duplicate(&mut execs, &key, *stream) {
                                 anomaly(AnomalyKind::DuplicateExecution, Some(*lane), d);
                             }
+                            let e = execs.entry(key).or_default();
+                            if !e.finished && e.owner == Some(*stream) {
+                                e.finished = true;
+                                if *result == TestResult::Failed
+                                    && matches!(origin, StreamOrigin::Engine { .. })
+                                    && let JournalRecord::ObservedWithSignal { signal, .. } = rec
+                                {
+                                    e.signal = Some(*signal);
+                                }
+                            }
                         } else if !(*result == TestResult::Ignored && ignored_selected.contains(&key))
                             && !outside_claim.contains(&key)
                         {
@@ -752,10 +773,16 @@ pub(crate) fn reconcile(
                 }
             }
             JournalRecord::LaneFinished { lane, .. } => {
+                // An unsuccessful lane finish alone cannot locate the failure
+                // in the build or the test execution.
                 let stopped = lane_terms.contains_key(lane)
                     || !run_terms.is_empty()
                     || streams.values().any(|s| s.lane == *lane && !s.kills.is_empty());
                 lane_finished_clean.insert(*lane, !stopped);
+            }
+            JournalRecord::LaneBuildFailed { lane } => {
+                build_failed.insert(*lane);
+                lane_finished_clean.insert(*lane, false);
             }
             JournalRecord::Opened { .. }
             | JournalRecord::LaneStarted { .. }
@@ -991,12 +1018,11 @@ pub(crate) fn reconcile(
             match result {
                 TestResult::Ok => (Outcome::Passed, None),
                 TestResult::Failed => {
-                    // Nextest journals a generic failure on the binary's
-                    // shared event stream. The per-test cause is lost before
-                    // replay, so only libtest keeps the assertion label.
-                    let detail = owner
-                        .is_some_and(|s| matches!(&s.origin, Some(StreamOrigin::Binary { .. })))
-                        .then_some(Detail::Assertion);
+                    let detail = state.and_then(|e| e.signal).map(Detail::EngineSignal).or_else(|| {
+                        owner
+                            .is_some_and(|s| matches!(&s.origin, Some(StreamOrigin::Binary { .. })))
+                            .then_some(Detail::Assertion)
+                    });
                     (Outcome::Failed, detail)
                 }
                 TestResult::Ignored => (Outcome::Ignored, None),
@@ -1056,6 +1082,7 @@ pub(crate) fn reconcile(
                     let detail = my_streams
                         .iter()
                         .find_map(|s| stream_kill(s))
+                        .or_else(|| build_failed.contains(&lane).then_some(Detail::BuildFailed))
                         .or_else(wider)
                         .or_else(|| {
                             my_streams.iter().find_map(|s| match reduced(s, &lane_outcomes)
@@ -1077,10 +1104,11 @@ pub(crate) fn reconcile(
         });
     }
 
-    let lane_verdicts = lane_outcomes
+    let mut lane_verdicts: BTreeMap<_, _> = lane_outcomes
         .iter()
         .map(|(lane, outcome)| (*lane, lane_verdict(outcome)))
         .collect();
+    lane_verdicts.extend(build_failed.into_iter().map(|lane| (lane, LaneVerdict::Fail)));
 
     Reconciliation {
         accounted,
@@ -1119,44 +1147,110 @@ mod tests {
         assert!(report.truncated_streams.is_empty());
     }
 
-    #[test]
-    fn terminal_engine_failure_has_no_assertion_detail() {
-        let unit = BinaryUnit {
-            package_id: "path+file:///example#0.1.0".into(),
-            package: "example".into(),
-            kind: "lib".into(),
-            target: "example".into(),
-        };
-        let pair = PairId {
+    fn example_pair(test: &str) -> PairId {
+        PairId {
             shape: "default".into(),
             resolution: Resolution::Combined,
-            unit: unit.clone(),
-            test: "fails".into(),
+            unit: BinaryUnit {
+                package_id: "path+file:///example#0.1.0".into(),
+                package: "example".into(),
+                kind: "lib".into(),
+                target: "example".into(),
+            },
+            test: test.into(),
+        }
+    }
+
+    fn prepared_lane(index: usize, kind: LaneKind, executions: Vec<PairId>) -> LaneRecord {
+        let mut lane = LaneRecord::empty(LaneIdx::new(index), "default".into(), kind, "default".into());
+        lane.inventory = Inventory::Prepared {
+            executions,
+            ignored_selected: Vec::new(),
+            outside_claim: Vec::new(),
+            artifacts: Vec::new(),
+            unlisted: Vec::new(),
         };
+        lane
+    }
+
+    #[test]
+    fn a_recorded_build_failure_explains_only_its_own_unobserved_executions() -> serde_json::Result<()> {
+        let pair = example_pair("never_started");
+        let plan = AccountingPlan {
+            complete: true,
+            lanes: vec![
+                prepared_lane(0, LaneKind::Serial, vec![pair.clone()]),
+                prepared_lane(1, LaneKind::Serial, vec![pair]),
+            ],
+            ..AccountingPlan::default()
+        };
+        let build = JournalRecord::LaneBuildFailed { lane: 0 };
+        let mut records = vec![
+            serde_json::from_str(&serde_json::to_string(&build)?)?,
+            serde_json::from_str(r#"{"record":"lane_finished","lane":1,"passed":false}"#)?,
+            JournalRecord::Closed,
+        ];
+        let report = reconcile(&plan, &records, true, Vec::new());
+        assert_eq!(report.status(), AccountingStatus::Incomplete);
+        assert_eq!(report.lane_verdicts.get(&0), Some(&LaneVerdict::Fail));
+        assert_eq!(report.lane_verdicts.get(&1), None);
+        assert_eq!(report.accounted.len(), 2);
+        assert_eq!(
+            (report.accounted[0].outcome, report.accounted[0].detail),
+            (Outcome::Unobserved, Some(Detail::BuildFailed)),
+        );
+        assert_eq!(
+            (report.accounted[1].outcome, report.accounted[1].detail),
+            (Outcome::Unobserved, None),
+        );
+
+        records.insert(2, JournalRecord::Terminated(Termination {
+            scope: TerminationScope::Run,
+            lane: None,
+            stream: None,
+            cause: TerminationCause::Interrupt,
+            test: None,
+            charged: None,
+        }));
+        let report = reconcile(&plan, &records, true, Vec::new());
+        assert_eq!(report.accounted[0].detail, Some(Detail::BuildFailed));
+        assert_eq!(report.accounted[1].detail, Some(Detail::Interrupt));
+        Ok(())
+    }
+
+    #[test]
+    fn a_signal_marks_only_its_engine_failure_on_the_shared_stream() -> serde_json::Result<()> {
+        let pair = example_pair("aborts");
+        let sibling = example_pair("fails");
+        let unit = pair.unit.clone();
         let binary = StreamOrigin::Binary { resolution: None, unit: unit.clone(), one_test: None };
         let engine = StreamOrigin::Engine { resolution: None, unit };
-        for (kind, origin, detail) in [
-            (LaneKind::Parallel, binary, Some(Detail::Assertion)),
-            (LaneKind::Nextest, engine, None),
+        for (kind, origin, signal, detail, other_detail) in [
+            (LaneKind::Parallel, binary, None, Some(Detail::Assertion), Some(Detail::Assertion)),
+            (LaneKind::Nextest, engine.clone(), None, None, None),
+            (LaneKind::Nextest, engine, Some(libc::SIGABRT), Some(Detail::EngineSignal(libc::SIGABRT)), None),
         ] {
-            let mut lane = LaneRecord::empty(LaneIdx::new(0), "default".into(), kind, pair.shape.clone());
-            lane.inventory = Inventory::Prepared {
-                executions: vec![pair.clone()],
-                ignored_selected: Vec::new(),
-                outside_claim: Vec::new(),
-                artifacts: Vec::new(),
-                unlisted: Vec::new(),
-            };
+            let lane = prepared_lane(0, kind, vec![pair.clone(), sibling.clone()]);
             let plan = AccountingPlan { complete: true, lanes: vec![lane], ..AccountingPlan::default() };
             let observed = |event| JournalRecord::Observed { lane: 0, stream: 1, origin: origin.clone(), event };
             let mut records = Vec::new();
             if kind == LaneKind::Parallel {
-                records.push(observed(ObsEvent::SuiteStarted { test_count: 1 }));
+                records.push(observed(ObsEvent::SuiteStarted { test_count: 2 }));
+            }
+            records.push(observed(ObsEvent::Started { name: "aborts".into() }));
+            let event = ObsEvent::Finished { name: "aborts".into(), result: TestResult::Failed };
+            if let Some(signal) = signal {
+                let record = JournalRecord::ObservedWithSignal {
+                    lane: 0, stream: 1, origin: origin.clone(), event, signal,
+                };
+                records.push(serde_json::from_str(&serde_json::to_string(&record)?)?);
+            } else {
+                records.push(observed(event));
             }
             records.push(observed(ObsEvent::Started { name: "fails".into() }));
             records.push(observed(ObsEvent::Finished { name: "fails".into(), result: TestResult::Failed }));
             if kind == LaneKind::Parallel {
-                records.push(observed(ObsEvent::SuiteFinished { passed: 0, failed: 1, ignored: 0 }));
+                records.push(observed(ObsEvent::SuiteFinished { passed: 0, failed: 2, ignored: 0 }));
             }
             records.push(observed(ObsEvent::StreamEnded { end: StreamEnd::Eof }));
             records.push(JournalRecord::Closed);
@@ -1165,9 +1259,26 @@ mod tests {
             assert_eq!(report.status(), AccountingStatus::Complete, "{kind:?}");
             assert_eq!(report.lane_verdicts.get(&0), Some(&LaneVerdict::Fail));
             assert!(!report.green());
-            assert_eq!(report.accounted.len(), 1);
+            assert_eq!(report.accounted.len(), 2);
             let execution = &report.accounted[0];
             assert_eq!((execution.outcome, execution.detail), (Outcome::Failed, detail));
+            let sibling = &report.accounted[1];
+            assert_eq!((sibling.outcome, sibling.detail), (Outcome::Failed, other_detail));
+
+            if kind == LaneKind::Nextest {
+                records.insert(records.len() - 2, JournalRecord::ObservedWithSignal {
+                    lane: 0,
+                    stream: 1,
+                    origin: origin.clone(),
+                    event: ObsEvent::Finished { name: "fails".into(), result: TestResult::Failed },
+                    signal: libc::SIGSEGV,
+                });
+                let report = reconcile(&plan, &records, true, Vec::new());
+                assert_eq!(report.status(), AccountingStatus::Violated);
+                assert!(report.anomalies.iter().any(|a| a.kind == AnomalyKind::RepeatedTerminal));
+                assert_eq!(report.accounted[1].detail, None);
+            }
         }
+        Ok(())
     }
 }

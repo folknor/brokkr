@@ -40,6 +40,11 @@ type ServiceStart =
 /// define the protocol order; this value only supplies host behavior at those
 /// boundaries. Tests can replace one transition's effect while retaining the
 /// others.
+///
+/// Clocks and sleeps, UID and cwd resolution, argv, environment, procfs and
+/// kernel entropy still come from the running process. Scratch lock paths,
+/// replaceable effects and short drain budgets let tests exercise the
+/// transitions with the real flock and without host-wide side effects.
 pub(super) struct HoldEffects {
     /// Start the control socket while the acquisition is draining.
     pub(super) service: ServiceStart,
@@ -921,9 +926,8 @@ fn drain_compile_leases_at(
 }
 
 /// Build the initial `LockState` for a freshly-acquired lock. Captures the
-/// current brokkr invocation args (argv minus `argv[0]`) so `brokkr lock`
-/// can show exactly what the user typed, plus the identity tokens readers
-/// verify before trusting the PID.
+/// current brokkr invocation args (argv minus `argv[0]`) for display and
+/// the identity tokens readers verify before trusting the PID.
 fn build_state(ctx: &LockContext<'_>, acq_id: Option<&AcqId>) -> LockState {
     let identity = identity_of(ctx);
     let scope = HostScope::current();
@@ -972,17 +976,72 @@ fn identity_of(ctx: &LockContext<'_>) -> crate::lock_service::Identity {
 
 /// This invocation's arguments (argv minus `argv[0]`), shell-quoted for display.
 fn current_invocation_args() -> String {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    args.iter()
-        .map(|a| shell_quote(a))
+    std::env::args_os()
+        .skip(1)
+        .map(|arg| shell_quote(&arg))
         .collect::<Vec<_>>()
         .join(" ")
 }
 
-fn shell_quote(s: &str) -> String {
-    if s.is_empty() || s.chars().any(|c| c.is_whitespace() || c == '"') {
-        format!("\"{}\"", s.replace('"', "\\\""))
-    } else {
-        s.to_owned()
+fn shell_quote(arg: &std::ffi::OsStr) -> String {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    if let Some(word) = arg.to_str().filter(|s| !s.chars().any(char::is_control)) {
+        if !word.is_empty()
+            && word
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_./:,+@%".contains(&b))
+        {
+            return word.to_owned();
+        }
+        return format!("'{}'", word.replace('\'', "'\\''"));
+    }
+
+    // Bash and zsh octal escapes preserve raw bytes on a single display line.
+    let mut quoted = String::from("$'");
+    for chunk in arg.as_bytes().utf8_chunks() {
+        for ch in chunk.valid().chars() {
+            if ch.is_control() {
+                for byte in ch.encode_utf8(&mut [0; 4]).bytes() {
+                    quoted.push_str(&format!("\\{byte:03o}"));
+                }
+            } else {
+                if matches!(ch, '\'' | '\\') {
+                    quoted.push('\\');
+                }
+                quoted.push(ch);
+            }
+        }
+        for byte in chunk.invalid() {
+            quoted.push_str(&format!("\\{byte:03o}"));
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shell_quote;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    #[test]
+    fn invocation_arguments_are_literal_shell_words() {
+        for (arg, expected) in [
+            ("--release", "--release"),
+            ("", "''"),
+            ("a b", "'a b'"),
+            ("a'b", "'a'\\''b'"),
+            (
+                r#"$HOME;$(echo x)|&<>`*\[]?!#~""#,
+                r#"'$HOME;$(echo x)|&<>`*\[]?!#~"'"#,
+            ),
+            ("a\nb", "$'a\\012b'"),
+            ("a\\'\x1bf", "$'a\\\\\\'\\033f'"),
+        ] {
+            assert_eq!(shell_quote(OsStr::new(arg)), expected);
+        }
+        assert_eq!(shell_quote(OsStr::from_bytes(b"a\xff")), "$'a\\377'");
     }
 }

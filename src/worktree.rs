@@ -631,8 +631,9 @@ fn list_at(git_root: &Path, [current, legacy]: &[PathBuf; 2]) -> Result<Vec<Path
                 continue;
             }
         }
-        // An unfinished or unregistered slot has only its original key as
-        // evidence of ownership. Keep it visible to the explicit purge.
+        // The old 32-bit key can collide for same-named checkouts, and Git's
+        // common dir only identifies the repository. Keep slots visible to
+        // explicit purge even when an abandoned cut has only its key left.
         found.push(slot);
     }
     Ok(found)

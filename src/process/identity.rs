@@ -90,6 +90,8 @@ impl ProcIdentity {
 }
 
 /// The host and namespace scope in which a process identity is meaningful.
+/// Serve checks this scope before using recorded identities and scanning for
+/// token carriers, since PID and start ticks can recur in another scope.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostScope {
     boot: BootId,

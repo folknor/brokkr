@@ -496,9 +496,9 @@ impl TraceStart {
     /// the trace, when it validates, and whether the release completed.
     fn finish(self, host: &mut IterationHost, index: usize) -> (Option<store::HostTrace>, bool) {
         let (readings, capped) = self.sampler.finish();
-        // This boot-clock boundary follows Lua's record extraction and
-        // sampler shutdown. Results use it as the upper bound of the block
-        // evidence window, including the work before this observation.
+        // The boot-clock end records the observation after Lua record
+        // extraction and sampler shutdown. An exact Lua return timestamp
+        // would need its own field in the versioned run document.
         let end = host_trace::read(self.device.as_ref());
         host.budget.host_readings = host.budget.host_readings.saturating_sub(readings.len());
         // Read on the boot clock when the block began, never converted from

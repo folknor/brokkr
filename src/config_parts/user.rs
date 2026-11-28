@@ -190,17 +190,8 @@ fn load_user_table() -> Result<Option<(PathBuf, toml::Table)>, DevError> {
 fn parse_user_table(text: &str, path: &Path) -> Result<toml::Table, DevError> {
     let at = |msg: String| DevError::Config(format!("{}: {msg}", crate::output::path(path)));
 
-    let root: toml::Value = toml::from_str(text).map_err(|e| {
-        // Both the source excerpt and the decoder's message can contain input.
-        let location = e
-            .span()
-            .and_then(|span| text.as_bytes().get(..span.start))
-            .map_or_else(String::new, |before| {
-                let line = before.iter().filter(|&&byte| byte == b'\n').count() + 1;
-                format!(" at line {line}")
-            });
-        at(format!("invalid TOML{location}"))
-    })?;
+    // Both the source excerpt and the decoder's message can contain input.
+    let root: toml::Value = toml::from_str(text).map_err(|e| at(toml_syntax_error(text, &e)))?;
     let table = root
         .as_table()
         .ok_or_else(|| at("root is not a table".into()))?;

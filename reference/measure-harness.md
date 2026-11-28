@@ -28,10 +28,12 @@ The plumbing is spread over these modules:
 Typed reads open the source with SQLite's read-only flag. For an older
 schema, `open_typed_read_only` uses SQLite's backup API to copy the
 database into memory and runs the existing migrations there. Results v9
-drops embedded sidecar tables on that copy. For forced deletion,
-`ResultsDb::open_for_delete` refuses that step if it would drop rows
-from the source. For rows from before UUIDs, both paths derive the same IDs
-from the stored run identity so a preview can select them for deletion.
+drops embedded sidecar tables on that copy. `ResultsDb::open_for_delete`
+refuses pre-v9 files with embedded sidecar rows, including partial table
+sets. The split store has no columns for the embedded summary metrics,
+and the embedded writer kept the best-run index only in its console output.
+For rows from before UUIDs, both paths derive the same IDs from the stored
+run identity so a preview can select them for deletion.
 
 `ResultsDb::insert`, `SidecarDb::store_session` and `SidecarDb::set_latest`
 compile under `cfg(test)` to seed reader fixtures. A field only a fixture
@@ -41,6 +43,14 @@ write through the bench store (`reference/bench-store.md`).
 The results v25-to-v26 migration creates `library_documents`. Current
 readers use the digests on the runs and leave any stored documents intact.
 `brokkr env` still reports the space occupied by retained sidecar backups.
+
+## Command history and visual schemas
+
+Command-history and visual queries also apply schema upgrades on private
+copies. On an older visual store, a pending import from `results.db` runs on
+that copy with the schema upgrade. A writable visual open persists the
+upgrade and any pending import. A query can still persist the initial import
+into a new visual store or finish a pending import on a current schema.
 
 ## Child supervisor
 

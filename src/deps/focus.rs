@@ -206,6 +206,8 @@ fn tildify_with_home(path: &str, home: Option<&Path>) -> String {
 }
 
 /// Render and deduplicate each route as soon as the graph visits it.
+/// Sorting buffers one package's distinct rendered chains, which can grow
+/// exponentially. A cap would omit chains the focus report promises.
 fn chains_to_workspace(
     metadata: &CargoMetadata,
     target_id: &PackageId,

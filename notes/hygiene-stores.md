@@ -198,13 +198,6 @@ Reported by: results-server-and-stores.
 
 ## Sidecar capture
 
-## STORE-029 - BROKKR_MARKER_FIFO is a cross-project resolution rule
-
-Sites: `src/main_parts/bootstrap.rs`, `../pbfhogg/crates/cli/src/host.rs`, `../pbfhogg/crates/bench/src/host.rs`, `../pbfhogg/crates/harness/src/runner.rs`, `../nidhogg/crates/server/src/host.rs`, `../elivagar/crates/lib/src/telemetry/fifo.rs`, `../ratatoskr/crates/app/src/harness/mod.rs`.
-Brokkr exports one constant and strips inherited values at bootstrap. Pbfhogg's CLI and bench read it with `var_os` and warn on open failure, while its harness requires it. Nidhogg caches the first result, failure included, silently. Elivagar re-reads it per emission, keys its cache by path, resets its clock on open and discards write errors. Ratatoskr uses UTF-8 `var`, treats empty as absent and propagates a blocking error. Empty values, an unavailable reader or a late path change give different outcomes.
-Enforcement: one producer API with explicit required or optional policy, shared where the dependency graph allows, and a cross-project contract suite. Producer sides filed as pbfhogg#85, nidhogg#10, elivagar#14 and ratatoskr#5.
-Reported by: results-server-and-stores.
-
 ## STORE-030 - The FIFO grammar and clock origin are ported by hand
 
 Sites: `src/sidecar.rs`, `../pbfhogg/crates/library/src/sidecar.rs`, `../pbfhogg/crates/lib/src/debug.rs`, `../elivagar/crates/lib/src/telemetry/fifo.rs`, `../ratatoskr/crates/app/src/harness/mod.rs`, `docs/commands/measure.md`, `src/db/sidecar.rs`.
@@ -238,13 +231,6 @@ Reported by: results-server-and-stores.
 Sites: `src/sidecar_fmt.rs`, `src/preflight/digest.rs`.
 Provenance opens and hashes the stored binary path with no type, byte or time limit, so a relative path resolves against today's cwd and a FIFO or device can block even `--markers`. Every failure becomes "not found (deleted or moved)".
 Enforcement: an explicit verification step through a bounded regular-file reader that reports its reason.
-Reported by: results-server-and-stores.
-
-## STORE-035 - Hotpath parsing accepts malformed entries
-
-Sites: `src/db/hotpath.rs`, `src/hotpath_fmt.rs`.
-Function and thread entries are built without requiring a name or a recognised metric, so malformed data renders a blank table. Diff maps by name with last-wins but keeps repeated names in output order, so duplicates show the same value and use up `--top`. Thread rows, names and widths are unbounded.
-Enforcement: typed entries with partial-loss information, a stable comparison identity, and bounded display cells.
 Reported by: results-server-and-stores.
 
 ## Visual projects
@@ -282,13 +268,6 @@ Reported by: visual-projects.
 Sites: `src/visual/compare.rs`, `docs/commands/visual.md`.
 It holds decoded images, two padded RGBA copies and a full diff, and a wide-short image against a narrow-tall one makes a canvas much larger than either. There's no ceiling on size arithmetic or allocation, and indexed or non-8-bit PNGs fail after decoding.
 Enforcement: checked dimensions with pixel and byte budgets, one decoder contract, and a bounded diff writer.
-Reported by: visual-projects.
-
-## STORE-041 - Renderer and font selection depend on checkout and host
-
-Sites: `src/litehtml/cmd.rs`, `../litehtml-rs/src/text.rs`, `src/sluggrs/cmd.rs`, `../sluggrs/examples/snapshot.rs`.
-`prepare` reads `fixtures/Ahem.ttf` under the config root. Litehtml-rs reads it under compile-time `CARGO_MANIFEST_DIR`, skips a missing font silently and initialises fonts from the host, and the two roots diverge in the parent-config layout. The renderer is a default release build for litehtml and a hardcoded `snapshot` example for sluggrs. Optional font failures go to stderr, which is discarded on success.
-Enforcement: pass a resolved renderer and font bundle with identities, and a parent-config integration fixture. Sibling sides filed as litehtml-rs#2 and sluggrs#4.
 Reported by: visual-projects.
 
 ## STORE-042 - The Node runtime has spread install and launch policy

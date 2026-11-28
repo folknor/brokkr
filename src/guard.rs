@@ -162,7 +162,9 @@ fn save_doc(
     let edited = doc.to_string();
     writable_destination(path)?;
     // Compare the original bytes, including comments, and distinguish a missing
-    // file from an empty one. An external writer can still race the replacement.
+    // file from an empty one. An editor can still write before the rename.
+    // This is the user's hand-edited Cargo config, and an advisory lock only
+    // coordinates writers that honour it.
     if read_config(path)?.as_deref() != original {
         return Err(DevError::Refused(format!(
             "{} changed while editing the rustc wrapper - retry the guard command",

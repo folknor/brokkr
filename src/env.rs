@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::config::ResolvedPaths;
-use crate::context::{acquire_cmd_lock, bootstrap, bootstrap_config};
+use crate::context::{bootstrap, bootstrap_config};
 use crate::datasets::status::DatasetStatus;
 use crate::error::DevError;
 use crate::host::storage::StorageInfo;
@@ -88,24 +88,6 @@ pub(crate) fn cmd_env(
     build_root: &crate::project::BuildRoot,
     sources: &crate::config::ConfigSources,
 ) -> Result<(), DevError> {
-    // `bootstrap` shells out to `cargo metadata`, which rustup mediates - so in
-    // a tree pinning a toolchain we don't have installed, `env` fails outright
-    // unless the pin is moved aside. That window is the *locked* window (see
-    // `crate::toolchain`), so reporting the environment has to take the lock
-    // for the same reason `fmt` does. Dataset status reads the hash cache
-    // without updating it. The same locking rule holds
-    // for a stripped cargo config, which `cargo metadata` reads, and for one a
-    // killed run left filtered, which the lock's activation recovers whatever
-    // the policy says now. Only then: otherwise `env` stays lock-free (its
-    // command spec takes no dispatcher hold) and can still be run alongside a
-    // long build.
-    let _lock = if crate::tree_policy::TreePolicy::of(dev_config).is_active()
-        || crate::cargo_config_strip::has_leftovers(build_root.as_path())
-    {
-        Some(acquire_cmd_lock(project, project_root, build_root)?)
-    } else {
-        None
-    };
     let pi = bootstrap(build_root)?;
     let paths = bootstrap_config(dev_config, project_root)?;
     let target_dir = crate::config::host_target_dir(

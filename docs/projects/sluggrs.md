@@ -54,8 +54,10 @@ the result predates image identity tracking.
 New approvals store the rendered pixels and their approval record in
 `approved.png`. Commit that image to share the baseline. Existing approved
 images can still use their stored approval records. `visual` and
-`visual-status` report an error for an invalid or unmatched baseline. A
-snapshot with neither an image nor a known approval starts at `NO_BASELINE`.
+`visual-status` report an error for an invalid or unmatched baseline.
+When `visual` reads a valid embedded approval, it remembers publication in
+the local store. See `brokkr man visual statuses` for how a missing image
+affects the result.
 
 Brokkr exempts the approved PNG and its staging file from the visual
 cleanliness check, so a pending commit or interrupted approval doesn't make

@@ -408,10 +408,10 @@ fn parse_sink_end<'a>(ts: i64, call: &'a str, body: &'a str) -> Option<FifoRecor
 
 /// Parse one FIFO line. `<ts> <name>` and `<ts> @<name>=<i64>` are
 /// process-wide; `<ts> %<call_id> <name>` and `<ts> %<call_id> @<name>=<i64>`
-/// belong to that call. A payload starting with `%` is only ever a tagged
-/// record: a malformed one is rejected, never read as an untagged marker. In
-/// a tagged record a body starting `@@` is a sealing emission and one
-/// starting `!` a terminal record; untagged lines parse as they always did.
+/// belong to that call. The FIFO grammar reserves a leading `%` for call
+/// tags, so producers must keep it out of process-wide marker names and
+/// malformed tags are rejected. In a tagged record a body starting `@@`
+/// is a sealing emission and one starting `!` a terminal record.
 fn parse_fifo_record(line: &str) -> FifoRecord<'_> {
     let trimmed = line.trim();
     if trimmed.is_empty() {

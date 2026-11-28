@@ -140,12 +140,9 @@ pub(crate) fn cmd_run(
     let runs = opts.runs.get();
 
     let package = project.cli_package();
-    let feature_refs: Vec<&str> = features.iter().map(String::as_str).collect();
-    let build_config = if feature_refs.is_empty() {
-        build::BuildConfig::release(package)
-    } else {
-        build::BuildConfig::release_with_features(package, &feature_refs)
-    };
+    // Passthrough uses the project's primary package and a fixed release
+    // profile for both builds and --no-build lookups. Dispatch supplies features.
+    let build_config = build::BuildConfig::release_with_features(package, features);
     let build_start = Instant::now();
     let binary = if opts.no_build {
         build::resolve_existing_binary(package, &build_config.profile, build_root.as_path())?

@@ -157,13 +157,6 @@ The captured build and the quiet run each evaluate `[cargo_env]`, so a changing 
 Enforcement: freeze each leg's inputs before preflight, and require a successful preflight value at spawn.
 Reported by: launch-and-install.
 
-## CARGO-021 - Profile precedence has two implementations
-
-Sites: `src/runnables.rs`, `src/build_purpose.rs`, `src/passthrough_cmd.rs`.
-Plain run and install use `build_purpose::profile`. Build, `run --with`, serve and bench use `runnables::resolve_profile`, then build admits that answer again. A conflicting `profile` and `debug` can warn twice in one paired run. Passthrough hardcodes release and picks up feature defaults and package names separately.
-Enforcement: one resolved profile per program recipe, with a table-driven test per entry point.
-Reported by: launch-and-install.
-
 ## CARGO-022 - Artifact selection reinterprets Cargo after it builds
 
 Sites: `src/executable_artifact.rs`, `src/build.rs`, `src/check_cmd/binaries.rs`.
@@ -380,13 +373,6 @@ Sites: `src/crit_cmd/mod.rs`, `src/crit_cmd/discover.rs`, `src/crit_cmd/stamp.rs
 `crit` resolves the ref, or live HEAD and dirt, before locking, and the worktree path resolves it again. A ref moving in between labels one commit and measures another. Criterion writes each benchmark separately while brokkr replaces one global stamp per label, so a stamp can vouch for mixed data. Empty-run detection scans the whole store twice and treats a changed mtime as the only evidence of a rewrite. `stamps` and `.txt` are spelled in two places. The stamp captures ambient `RUSTFLAGS` and the rustc on PATH after the run, resolves a relative `CARGO_HOME` against brokkr's cwd, pairs ancestor configs by depth, and parses an empty or malformed stamp as valid. Crit echoes forwarded arguments and prints raw flags. Duplicate target names are pushed back to the operator, though the owning package is known. `artefacts::validate_test_id` is referenced with no implementation.
 Enforcement: resolve a full commit once, a package/target-keyed store of immutable completed measurements, and versioned typed provenance captured from the effective launch.
 Reported by: worktree-clean-git-deps, cargo-integration.
-
-## CARGO-053 - Shell gates and computed env inherit host behaviour
-
-Sites: `src/script_check.rs`, `src/output/child.rs`, `src/cargo_env.rs`.
-`sh` comes from PATH, with the code tree as cwd and the ordinary environment. A script's `cargo` inherits the hold capability but enters as a plain child, bypassing brokkr's Cargo env evaluation, so the same Cargo command can see different inputs in a script gate and in native rustdoc or fixture lint. `[cargo_env]` commands inherit the host shell and can write anywhere the account can. Relative paths with `..` or symlinks can consult locations outside the tree.
-Enforcement: an explicit execution context, structured argv or Cargo gate kinds, and fake-tool tests for cwd and env precedence. Arbitrary shell effects need an OS boundary.
-Reported by: convention-gates, cargo-integration.
 
 ## CARGO-054 - Rustdoc capability probe and launch resolution disagree
 

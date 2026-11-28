@@ -5,6 +5,8 @@
 //! kill` cancels its [`KillScope`]'s queued commands, then stops the holder
 //! when it is in scope, and lists the scope's serves as left running.
 
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 use crate::error::{DevError, LockError};
 use crate::lockfile;
 use crate::output;
@@ -43,27 +45,38 @@ fn waiter_label(record: &lockfile::queue::WaiterRecord) -> String {
         &record.command,
         &record.args,
     );
-    let waited = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-        .saturating_sub(record.joined);
+    let waited = wait_duration(record.joined, SystemTime::now())
+        .map_or_else(|| "n/a".into(), output::format_duration);
     let pid = if crate::process::shares_namespace_tokens(&record.pid_ns, &record.time_ns) {
         format!("PID {}, ", record.pid)
     } else {
         String::new()
     };
-    label.push_str(&format!(
-        " ({pid}waiting {}, root {})",
-        output::format_duration(std::time::Duration::from_secs(waited)),
-        record.root
-    ));
+    label.push_str(&format!(" ({pid}waiting {waited}, root {})", record.root));
     label
+}
+
+fn wait_duration(joined: u64, now: SystemTime) -> Option<Duration> {
+    // Zero is used by the queue publisher when its wall clock is unavailable.
+    if joined == 0 {
+        return None;
+    }
+    let now = now.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    now.checked_sub(joined).map(Duration::from_secs)
+}
+
+fn unreadable_waiter(token: &lockfile::RunToken, why: &str) -> String {
+    format!(
+        "waiter {} whose record cannot be read ({why})",
+        token.as_str()
+    )
 }
 
 /// `brokkr lock`'s queue lines, oldest first. Reads only: a dead waiter's
 /// leftover is not listed. The next waiter sweeps it.
 fn queue_status() {
     let Some(dir) = lockfile::queue_dir() else {
+        output::warn("cannot locate the lock queue because $HOME is not set or is empty");
         return;
     };
     match lockfile::queue::list(&dir) {
@@ -75,13 +88,17 @@ fn queue_status() {
                 };
                 match &entry.record {
                     Ok(record) => output::lock_msg(&format!("{state}: {}", waiter_label(record))),
-                    Err(why) => output::lock_msg(&format!(
-                        "{state}: a waiter whose record cannot be read ({why})"
+                    Err(why) => output::warn(&format!(
+                        "{state}: {}",
+                        unreadable_waiter(&entry.token, why)
                     )),
                 }
             }
         }
-        Err(e) => output::lock_msg(&format!("the lock queue cannot be read: {e}")),
+        Err(e) => output::warn(&format!(
+            "cannot read the lock queue {}: {e}",
+            output::path(&dir)
+        )),
     }
 }
 
@@ -206,14 +223,12 @@ fn print_observed_processes(info: &lockfile::LockInfo, holder: crate::process::P
     let acq = (!info.acq_id.is_empty()).then_some(info.acq_id.as_str());
     // The holder's start: nothing carrying its token is older, so an
     // uninspectable process from before it is not counted as possibly its.
-    let began_ms = crate::process::clock_ticks_per_second()
-        .map(|clk| holder.start().get().saturating_mul(1000) / clk);
     let sample = lockfile::collector::sample(&lockfile::collector::SampleSpec {
         acq,
         root: holder.pid().get(),
         pids_meaningful: true,
         observed: None,
-        began_ms,
+        began_ticks: Some(holder.start().get()),
     });
     // The sample took a quarter second: the hold it describes must still be
     // the one that holds the lock, or the rows are another's.
@@ -276,7 +291,7 @@ fn print_holder_status(info: &lockfile::LockInfo, s: &crate::lock_service::Holde
         (Some(cpu), _) | (None, Some(cpu)) => {
             facts.push(format!("own CPU {}", output::format_duration(cpu)));
         }
-        (None, None) => {}
+        (None, None) => facts.push("own CPU n/a".into()),
     }
     if let Some(kb) = s.rss_kb {
         facts.push(format!("own RSS {} MB", kb / 1024));
@@ -455,7 +470,7 @@ pub(crate) fn cmd_kill(scope: &KillScope, hard: bool) -> Result<(), DevError> {
     if failures.is_empty() {
         Ok(())
     } else {
-        Err(DevError::Lock(LockError::from(failures.join("; "))))
+        Err(DevError::Lock(LockError::from(failures.join("\n"))))
     }
 }
 
@@ -501,7 +516,7 @@ fn cancel_queued(scope: &KillScope, report: &mut KillReport) -> Result<(), DevEr
                 scope.covers(record.configured, &record.project, &record.root),
             ),
             Err(why) => (
-                format!("a queued command whose record cannot be read ({why})"),
+                unreadable_waiter(&entry.token, why),
                 *scope == KillScope::All,
             ),
         };
@@ -546,7 +561,7 @@ fn cancel_queued(scope: &KillScope, report: &mut KillReport) -> Result<(), DevEr
             Ok(false) => output::lock_msg(&format!(
                 "cancelled, will not run, but it has not let go yet (it may be stopped): {label}"
             )),
-            Err(e) => output::lock_msg(&format!(
+            Err(e) => output::warn(&format!(
                 "cancelled, will not run; whether it has let go could not be checked ({e}): \
                  {label}"
             )),
@@ -578,6 +593,9 @@ fn stop_scoped_holder(
             report.acted = true;
             if let Err(e) = stop_holder(&info, hard) {
                 report.record_failure(e);
+                report
+                    .failures
+                    .push(format!("stop target: {}", holder_stop_label(&info)));
             }
         }
         Some(info) => output::lock_msg(&format!(
@@ -588,6 +606,16 @@ fn stop_scoped_holder(
         )),
     }
     Ok(())
+}
+
+fn holder_stop_label(info: &lockfile::LockInfo) -> String {
+    let invocation = invocation_label(info.configured, &info.project, &info.command, &info.args);
+    let acq = if info.acq_id.is_empty() {
+        "n/a"
+    } else {
+        &info.acq_id
+    };
+    format!("{invocation} (acquisition {acq})")
 }
 
 /// The holder, re-read a few times while its record does not parse (it is
@@ -642,28 +670,28 @@ fn stop_holder(info: &lockfile::LockInfo, hard: bool) -> Result<(), DevError> {
 /// across PID namespaces and cannot reach a later holder.
 fn kill_graceful(info: &lockfile::LockInfo) -> Result<(), DevError> {
     use crate::lock_service::Reply;
+    let label = holder_stop_label(info);
     let unanswered = if info.acq_id.is_empty() {
         "the holder records no control socket".to_owned()
     } else {
         match crate::lock_service::request(&info.acq_id, "stop") {
             Reply::Accepted { signal_error: None } => {
-                output::lock_msg("stop accepted by the holder - cleanup in progress");
+                output::lock_msg(&format!("stop accepted, cleanup in progress: {label}"));
                 return Ok(());
             }
             Reply::Accepted {
                 signal_error: Some(e),
             } => {
-                output::lock_msg(&format!(
-                    "stop committed by the holder, but its SIGTERM to itself failed ({e}); it \
-                     stops at its next check"
+                output::warn(&format!(
+                    "stop committed, but the holder's SIGTERM to itself failed ({e}): {label}"
                 ));
                 return Ok(());
             }
             Reply::Gone => {
-                output::lock_msg("the holder had already released the lock; nothing to kill");
+                output::lock_msg(&format!("the holder already released the lock: {label}"));
                 return Ok(());
             }
-            Reply::Unconfirmed(why) => return stop_unconfirmed(info, &why),
+            Reply::Unconfirmed(why) => return stop_unconfirmed(info, &label, &why),
             Reply::Busy | Reply::Status(_) => "the holder gave an unexpected answer".to_owned(),
             Reply::InvalidStatus(why) => why,
             Reply::NoAnswer(why) => why,
@@ -680,11 +708,11 @@ fn kill_graceful(info: &lockfile::LockInfo) -> Result<(), DevError> {
     let holder = preflight_holder(info).map_err(|why| refuse_kill(&why))?;
     match signal_target(&holder, libc::SIGTERM) {
         Ok(true) => output::lock_msg(&format!(
-            "SIGTERM sent to brokkr PID {} - cleanup in progress",
+            "SIGTERM sent to brokkr PID {}, cleanup in progress: {label}",
             info.pid,
         )),
         Ok(false) => output::lock_msg(&format!(
-            "brokkr PID {} exited before the signal landed; nothing to kill",
+            "brokkr PID {} exited before the signal arrived: {label}",
             info.pid,
         )),
         Err(e) => {
@@ -705,7 +733,7 @@ const RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 /// answer looks exactly like this. No numeric `SIGTERM` follows: against a
 /// holder already handling the first one, a second escalates to the default
 /// action. Watch the lock instead and report what it shows.
-fn stop_unconfirmed(info: &lockfile::LockInfo, why: &str) -> Result<(), DevError> {
+fn stop_unconfirmed(info: &lockfile::LockInfo, label: &str, why: &str) -> Result<(), DevError> {
     let previous = lockfile::AcqId::parse(&info.acq_id);
     let deadline = std::time::Instant::now() + RELEASE_WAIT;
     loop {
@@ -713,7 +741,7 @@ fn stop_unconfirmed(info: &lockfile::LockInfo, why: &str) -> Result<(), DevError
             .is_ok_and(|now| lockfile::confirms_release(now.as_ref(), previous.as_ref()));
         if released {
             output::lock_msg(&format!(
-                "stop delivered; the holder released the lock without confirming ({why})"
+                "stop delivered, and the holder released the lock without confirming ({why}): {label}"
             ));
             return Ok(());
         }
@@ -789,6 +817,7 @@ fn hard_kill_signal(
     targets: &[KillTarget],
     mut leaderless: Vec<Leaderless>,
 ) -> Result<(), DevError> {
+    output::lock_msg(&format!("hard stop target: {}", holder_stop_label(info)));
     // Freeze brokkr first, so it cannot start anything new (the next sweep,
     // a respawned mock) while its tree is being taken down.
     // A failed delivery is reported as it happens and fails the command once
@@ -797,7 +826,7 @@ fn hard_kill_signal(
     match signal_target(holder, libc::SIGSTOP) {
         Err(e) => {
             failed.push(format!("SIGSTOP brokkr PID {}: {e}", info.pid));
-            output::lock_msg(&format!("SIGSTOP brokkr PID {}: failed ({e})", info.pid));
+            output::warn(&format!("SIGSTOP brokkr PID {} failed ({e})", info.pid));
         }
         Ok(true) if !await_stopped(holder) => {
             let failure = format!(
@@ -805,7 +834,7 @@ fn hard_kill_signal(
                 info.pid,
                 output::format_duration(TASK_STOP_WAIT)
             );
-            output::lock_msg(&format!("{failure}. Continuing with SIGKILL"));
+            output::warn(&format!("{failure}. Continuing with SIGKILL"));
             failed.push(failure);
         }
         Ok(_) => {}
@@ -837,12 +866,17 @@ fn hard_kill_signal(
         if matches!(delivery, Ok(false)) || (matches!(delivery, Ok(true)) && !target.pg_leader) {
             leaderless.push((target.role, target.pid, target.process.identity().start()));
         }
-        output::lock_msg(&format!(
+        let line = format!(
             "SIGKILL {} {kind} {}: {}",
             target.role,
             target.pid,
             describe_delivery(&delivery),
-        ));
+        );
+        if delivery.is_err() {
+            output::warn(&line);
+        } else {
+            output::lock_msg(&line);
+        }
     }
     for &(role, pgid, leader_start) in &leaderless {
         kill_leaderless_group(info, role, pgid, leader_start, &mut failed);
@@ -875,18 +909,23 @@ fn hard_kill_signal(
     if let Err(e) = &delivery {
         failed.push(format!("SIGKILL brokkr PID {}: {e}", info.pid));
     }
-    output::lock_msg(&format!(
+    let line = format!(
         "SIGKILL brokkr PID {}: {}",
         info.pid,
         describe_delivery(&delivery),
-    ));
+    );
+    if delivery.is_err() {
+        output::warn(&line);
+    } else {
+        output::lock_msg(&line);
+    }
     output::lock_msg("follow up with `brokkr clean` to wipe scratch");
     if failed.is_empty() {
         Ok(())
     } else {
         Err(DevError::Lock(LockError::from(format!(
-            "the hard kill encountered errors: {}",
-            failed.join("; ")
+            "the hard kill encountered errors:\n{}",
+            failed.join("\n")
         ))))
     }
 }
@@ -1109,8 +1148,8 @@ fn kill_leaderless_group(
                         "SIGKILL {role} PG {pgid} member PID {}: {e}",
                         pid.get()
                     ));
-                    output::lock_msg(&format!(
-                        "SIGKILL {role} PG {pgid} member PID {}: FAILED ({e})",
+                    output::warn(&format!(
+                        "SIGKILL {role} PG {pgid} member PID {} failed ({e})",
                         pid.get()
                     ));
                 }
@@ -1215,7 +1254,17 @@ fn describe_delivery(result: &std::io::Result<bool>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::KillScope;
+    use super::{Duration, KillScope, UNIX_EPOCH, wait_duration};
+
+    #[test]
+    fn wait_duration_distinguishes_zero_from_an_unusable_clock() {
+        let now = UNIX_EPOCH + Duration::from_secs(10);
+        assert_eq!(wait_duration(9, now), Some(Duration::from_secs(1)));
+        assert_eq!(wait_duration(10, now), Some(Duration::ZERO));
+        assert_eq!(wait_duration(11, now), None);
+        assert_eq!(wait_duration(0, now), None);
+        assert_eq!(wait_duration(1, UNIX_EPOCH - Duration::from_secs(1)), None);
+    }
 
     #[test]
     fn signal_and_trace_stops_both_count_as_stopped() {

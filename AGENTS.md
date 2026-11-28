@@ -64,7 +64,7 @@ Single crate: the `brokkr` binary, plus the `brokkr-rustc-guard` and `brokkr-res
 - `lock`, `strays [--kill]`, `guard [--install|--remove]`, `kill [--hard] [--project NAME | --all]` - lock status and queue, process hygiene, and stopping this project's commands (another project's only when named).
 - `fstrim [PATH...]` - sync and trim filesystems under the lock, through the installed helper.
 - `sidecar <uuid>` - sidecar profiler data.
-- `fmt` - locked `cargo fmt` wrapper.
+- `fmt` - `cargo fmt` wrapper, locked only when the tree has a policy or interrupted edit to apply or recover.
 - Project-specific: the visual commands - see `docs/commands/visual.md`.
 
 ## Conventions

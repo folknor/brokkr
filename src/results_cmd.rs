@@ -359,8 +359,8 @@ fn show_table(
         let results_db = store
             .results_db()
             .ok_or_else(|| DevError::Config("results database is not available".into()))?;
-        // The listing query loads parent rows only. Hydrating env here by
-        // UUID would miss older rows without a UUID and load unrelated children.
+        // The listing query joins each listed row's captured env by row id,
+        // so rows without a UUID keep theirs and no other child data loads.
         results_db.query(filter)?
     } else {
         Vec::new()

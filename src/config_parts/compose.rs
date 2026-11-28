@@ -248,16 +248,14 @@ fn selected_user_table() -> Result<Option<(PathBuf, toml::Table)>, DevError> {
     Ok(None)
 }
 
-/// Remove `[textlint_preset.*]` blocks that only the user layer (file 0)
-/// defines and that no composed `[[textlint]]` rule references any more.
+/// Silently remove `[textlint_preset.*]` tables that only the user layer
+/// (file 0) defines and that no composed `[[textlint]]` rule references.
 ///
-/// The parser rejects an unreferenced preset as dead config. That is right for
-/// a file's own presets, but a user preset can be orphaned by the project
-/// itself: shadowing a user rule by `name` is the documented opt-out, and the
-/// shadowed rule may have been the preset's only reference. Refusing the load
-/// would turn the opt-out into an error the project cannot fix from its own
-/// tree, so such a preset is dropped instead. A preset any project file
-/// defines still goes through the dead-config check.
+/// The user file is shared by every project, and most reference only some of
+/// its presets; a project can also orphan one by shadowing its last user rule,
+/// the documented opt-out. Neither is fixable from the project tree, so the
+/// parser's dead-config check (and any warning) would fire on every command.
+/// A preset any project file defines still goes through that check.
 fn drop_orphaned_user_presets(merged: &mut toml::Table, sources: &ConfigSources) {
     let mut referenced: HashSet<String> = HashSet::new();
     if let Some(toml::Value::Array(rules)) = merged.get("textlint") {
@@ -286,6 +284,18 @@ fn drop_orphaned_user_presets(merged: &mut toml::Table, sources: &ConfigSources)
     if presets.is_empty() {
         merged.remove("textlint_preset");
     }
+}
+
+/// Locate a decoder error without quoting its message or the TOML source.
+fn toml_syntax_error(text: &str, error: &toml::de::Error) -> String {
+    let location = error
+        .span()
+        .and_then(|span| text.as_bytes().get(..span.start))
+        .map_or_else(String::new, |before| {
+            let line = before.iter().filter(|&&byte| byte == b'\n').count() + 1;
+            format!(" at line {line}")
+        });
+    format!("invalid TOML{location}")
 }
 
 /// Depth-first walk of the include graph, collecting files in post-order.
@@ -329,13 +339,10 @@ impl Walk<'_> {
             ));
         }
 
-        let mut table: toml::Table = if from.is_none() {
-            toml::from_str(&text)?
-        } else {
-            toml::from_str(&text).map_err(|e| DevError::Config(format!("{}: {e}", crate::output::path(&canonical))))?
-        };
         let shown = if from.is_none() { path.to_path_buf() } else { canonical.clone() };
         let at = |msg: &str| DevError::Config(format!("{}: {msg}", crate::output::path(&shown)));
+        let mut table: toml::Table =
+            toml::from_str(&text).map_err(|e| at(&toml_syntax_error(&text, &e)))?;
 
         if from.is_some() && table.contains_key("project") {
             return Err(at(
@@ -699,6 +706,82 @@ mod compose_tests {
 
         let shape = tree("shape", &[("brokkr.toml", "project = \"p\"\ninclude = \"a.toml\"\n")]);
         assert!(err_of(&shape).contains("must be an array"));
+    }
+
+    #[test]
+    fn bad_toml_names_the_source_and_line_without_echoing_its_contents() {
+        let broken = "# Syntax error fixture\nsecret = \"do-not-echo-this\" trailing\n";
+        let root = tree("bad_root_toml", &[("brokkr.toml", broken)]);
+        let included = tree(
+            "bad_include_toml",
+            &[
+                (
+                    "brokkr.toml",
+                    "project = \"p\"\ninclude = [\"included.toml\"]\n",
+                ),
+                ("included.toml", broken),
+            ],
+        );
+        for (dir, file) in [(root, "brokkr.toml"), (included, "included.toml")] {
+            let error = err_of(&dir);
+            assert!(
+                error.contains(&format!("{file}: invalid TOML at line 2")),
+                "{error}",
+            );
+            assert!(!error.contains("do-not-echo-this"), "{error}");
+            assert!(!error.contains("trailing"), "{error}");
+        }
+    }
+
+    #[test]
+    fn composition_keeps_loading_with_unused_or_shadowed_user_presets() {
+        let user = r#"
+[[textlint]]
+name = "shadowed"
+pattern = "bad"
+message = "from user"
+preset = "shadowed-scope"
+
+[textlint_preset.shadowed-scope]
+paths = ["*.txt"]
+
+[textlint_preset.unused]
+unknown_field = true
+
+[textlint_preset.used]
+paths = ["*.md"]
+"#;
+        let project = r#"
+project = "p"
+
+[[textlint]]
+name = "shadowed"
+pattern = "bad"
+message = "from project"
+preset = ["used"]
+"#;
+        let dir = tree(
+            "dropped_user_presets",
+            &[("user.toml", user), ("brokkr.toml", project)],
+        );
+        let user_path = dir.join("user.toml");
+        let user_layer = parse_user_table(user, &user_path).unwrap();
+        let (table, sources) = compose_layers_with(
+            Some((user_path, user_layer)),
+            Some(&dir.join("brokkr.toml")),
+        )
+        .unwrap();
+
+        let kept: Vec<&String> = table
+            .get("textlint_preset")
+            .and_then(toml::Value::as_table)
+            .map(|presets| presets.keys().collect())
+            .unwrap_or_default();
+        assert_eq!(kept, ["used"]);
+        let config = parse_dev_config(&table, &sources).unwrap();
+        assert_eq!(config.textlint.len(), 1);
+        assert_eq!(config.textlint[0].message, "from project");
+        assert_eq!(config.textlint[0].paths, ["*.md"]);
     }
 
     #[test]

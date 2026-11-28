@@ -698,11 +698,13 @@ no spelling for unlimited, because an unbounded lane is the mistake the key
 exists to make unspellable.
 
 The plan line in the run log names how brokkr reached a host-relative
-budget: `budget 12 (cores) in flight` or `budget 6 (cache domain) in
-flight`. brokkr appends `; no usable topology` when sysfs gave no usable
-count, and the number is then `available_parallelism()`, or 4 when that fails
-too. It appends `; quota capped from N` when a cgroup quota bound. An
-explicit count prints bare.
+budget. For an unset budget it prints `cache domain` when brokkr finds L3
+and `physical cores; no usable L3 domain` when it counts across the
+affinity set. With no usable topology the unset budget prints
+`parallelism fallback; no usable topology`, and `budget = "cores"` prints
+`cores; no usable topology`. Both then use `available_parallelism()`, or 4
+when that fails too. brokkr appends `; quota capped from N` when a cgroup
+quota limits the count. An explicit count prints bare.
 
 ### allocation
 
@@ -789,12 +791,13 @@ cores available in one last-level cache domain: a full CCX or CCD on AMD, or
 the die on Intel when the process can use that whole domain. Hybrid Intel
 parts count P-cores and E-cores alike.
 
-brokkr intersects the detected cache CPUs with the calling thread's affinity
-(`Cpus_allowed_list` in procfs), so a cpuset or affinity restriction doesn't
-count CPUs the process can't run on. `brokkr env` prints a detected domain's
-core count on its `l3 domain:` line. When the domain is unavailable, the
-line reads `not detected` and brokkr counts physical cores across the
-affinity set for the default budget.
+brokkr identifies the L3 cache by its level in sysfs. It intersects the
+cache's CPUs with the calling thread's affinity (`Cpus_allowed_list` in
+procfs), so a cpuset or affinity restriction doesn't count CPUs the process
+can't run on. `brokkr env` prints a detected domain's core count on its
+`l3 domain:` line. When the domain is unavailable, the line reads
+`not detected` and brokkr counts physical cores across the affinity set
+for the default budget.
 
 brokkr also caps the default budget by the cgroup v2 `cpu.max` quotas in the
 calling thread's group and its visible ancestors: quota divided by period,

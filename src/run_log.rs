@@ -130,10 +130,7 @@ fn open_run_log_with(
         ));
         return;
     }
-    let (before, list_error) = match std::fs::read_dir(&dir) {
-        Ok(entries) => collect_log_paths(entries.map(|entry| entry.map(|entry| entry.path()))),
-        Err(error) => (Vec::new(), Some(error)),
-    };
+    let (before, list_error) = list_log_paths(&dir);
     if let Some(error) = list_error {
         crate::output::warn(&format!(
             "could not list all existing run logs in {}: {error}. \
@@ -169,6 +166,19 @@ fn open_run_log_with(
     crate::output::detail(&format!("argv: {}", argv.join(" ")));
     if let Ok(cwd) = std::env::current_dir() {
         crate::output::detail(&format!("cwd: {}", cwd.display()));
+    }
+}
+
+/// Only regular files can be run logs. Other entries can still occupy a name,
+/// which exclusive creation handles without counting them toward retention.
+fn list_log_paths(dir: &Path) -> (Vec<PathBuf>, Option<std::io::Error>) {
+    match std::fs::read_dir(dir) {
+        Ok(entries) => collect_log_paths(entries.filter_map(|entry| {
+            entry
+                .and_then(|entry| Ok(entry.file_type()?.is_file().then(|| entry.path())))
+                .transpose()
+        })),
+        Err(error) => (Vec::new(), Some(error)),
     }
 }
 
@@ -332,6 +342,33 @@ mod tests {
         assert_eq!(next_log_stamp(&seen, kind, UNIX_EPOCH), "10");
         assert_eq!(logs_to_prune_with(&seen, kind, current, 2), vec![older]);
         assert!(logs_to_prune_with(&seen, kind, current, 3).is_empty());
+    }
+
+    #[test]
+    fn non_files_leave_the_retention_slots_to_regular_logs() {
+        let dir = crate::test_scratch::scratch("run_log", "non_file_entries");
+        let old = dir.join("check-1.log");
+        let latest = dir.join("check-2.log");
+        std::fs::write(&old, b"older").unwrap();
+        std::fs::write(&latest, b"newer").unwrap();
+        let occupied = dir.join("check-000000000000003.log");
+        std::fs::create_dir(&occupied).unwrap();
+        let link = dir.join("check-9.log");
+        std::os::unix::fs::symlink(&latest, &link).unwrap();
+
+        let (seen, error) = list_log_paths(&dir);
+        assert!(error.is_none());
+        let kind = run_log_kind::CHECK;
+        let stamp = next_log_stamp(&seen, kind, UNIX_EPOCH);
+        assert_eq!(stamp, "3");
+        let (current, _) = create_unique_log(&dir, kind, stamp, 2).unwrap();
+        assert_eq!(current, dir.join("check-000000000000004.log"));
+        let pruned = logs_to_prune_with(&seen, kind, &current, 2);
+        assert_eq!(pruned, vec![old]);
+        assert!(remove_logs(pruned).is_empty());
+        assert!(latest.is_file());
+        assert!(occupied.is_dir());
+        assert!(link.is_symlink());
     }
 
     #[test]

@@ -38,7 +38,9 @@
 //! read with it. The file is removed only once a rescan finds no carrier left,
 //! so a process forked between the scan and the signal is caught next time
 //! rather than forgotten.
-//! If listing `/proc` fails, claimed files stay for the next reap.
+//! If the process scan fails, reports incomplete stat data or leaves a hole
+//! in a relevant parent chain, the reap sends no further signals and keeps
+//! claimed files for the next hold.
 //!
 //! An environment that cannot be read reads as unmarked, so a token whose only
 //! carriers are unreadable reads as carrier-free and its file goes. That is a
@@ -279,13 +281,36 @@ fn marker_in_environ(environ: &[u8]) -> Option<String> {
 }
 
 fn read_table() -> std::io::Result<HashMap<u32, ProcRow>> {
+    if !crate::process::procfs_is_own_namespace() {
+        return Err(std::io::Error::other(
+            "/proc does not expose this process's PID namespace",
+        ));
+    }
+    read_table_at(Path::new("/proc"))
+}
+
+fn read_table_at(procfs: &Path) -> std::io::Result<HashMap<u32, ProcRow>> {
     let mut table = HashMap::new();
-    let snapshot = crate::process::ProcTable::snapshot()?;
+    let snapshot = crate::process::ProcTable::snapshot_at(procfs)?;
+    // A missing stat row can break a chain protecting our own ancestry or
+    // descendants, and can hide a carrier when deciding whether to unlink.
+    if let Some(error) = snapshot.incomplete() {
+        return Err(std::io::Error::other(error));
+    }
     for (pid, stat) in snapshot.iter() {
         let pid_num = pid.get();
-        let token = std::fs::read(format!("/proc/{pid_num}/environ"))
+        let token = std::fs::read(procfs.join(format!("{pid_num}/environ")))
             .ok()
             .and_then(|env| marker_in_environ(&env));
+        // A token read by numeric PID belongs to the stat generation only if
+        // the generation still matches. Delivery independently pins a pidfd.
+        if token.is_some()
+            && crate::process::ProcStat::read_at(procfs, *pid)?.identity() != stat.identity()
+        {
+            return Err(std::io::Error::other(format!(
+                "PID {pid_num} changed identity while reading its orphan marker"
+            )));
+        }
         table.insert(
             pid_num,
             ProcRow {
@@ -338,6 +363,29 @@ fn select(table: &HashMap<u32, ProcRow>, dead: &HashSet<RunToken>, me: u32) -> V
     out
 }
 
+/// A process exit can remove an intermediate parent even from a snapshot
+/// with no read errors. Treat a broken chain as unknown rather than proof
+/// that a carrier is outside our ancestry or descendants.
+fn require_ancestry(
+    table: &HashMap<u32, ProcRow>,
+    roots: impl IntoIterator<Item = u32>,
+) -> std::io::Result<()> {
+    let mut checked = HashSet::from([0]);
+    let mut trail = HashSet::new();
+    for mut pid in roots {
+        while !checked.contains(&pid) {
+            let Some(row) = table.get(&pid).filter(|_| trail.insert(pid)) else {
+                return Err(std::io::Error::other(format!(
+                    "incomplete parent chain at PID {pid}"
+                )));
+            };
+            pid = row.ppid;
+        }
+        checked.extend(trail.drain());
+    }
+    Ok(())
+}
+
 /// SIGKILL `pid` if it still has the starttime it was selected with.
 fn sigkill_verified(identity: crate::process::ProcIdentity) -> bool {
     matches!(
@@ -357,24 +405,19 @@ struct ReapReport {
     scan_error: Option<std::io::Error>,
 }
 
-/// Whether `pid` is still running: present in `/proc` and neither a zombie nor
+/// Whether the signalled process is still present and neither a zombie nor
 /// dead. A zombie's environment reads empty, so it no longer counts as a
 /// carrier anyway; this only decides how long [`settle`] waits.
-fn is_running(pid: u32) -> bool {
-    let Some(pid) = crate::process::Pid::new(pid) else {
-        return false;
-    };
-    let Ok(stat) = crate::process::ProcStat::read(pid) else {
-        return false;
-    };
-    !matches!(stat.state(), 'Z' | 'X')
+fn is_running(identity: crate::process::ProcIdentity) -> bool {
+    crate::process::ProcStat::read(identity.pid())
+        .is_ok_and(|stat| stat.identity() == identity && !matches!(stat.state(), 'Z' | 'X'))
 }
 
 /// Wait, briefly, for signalled processes to finish dying, so the rescan that
 /// decides whether a file may be removed does not see a process mid-exit.
-fn settle(pids: &[u32]) {
+fn settle(processes: &[crate::process::ProcIdentity]) {
     let deadline = std::time::Instant::now() + SETTLE_BUDGET;
-    while pids.iter().any(|&pid| is_running(pid)) && std::time::Instant::now() < deadline {
+    while processes.iter().copied().any(is_running) && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
 }
@@ -395,7 +438,7 @@ fn reap_in(
     }
     let tokens: HashSet<RunToken> = dead.iter().map(|d| d.token.clone()).collect();
 
-    let mut signalled: HashSet<u32> = HashSet::new();
+    let mut signalled = HashSet::new();
     let mut pass = 0;
     let (table, remaining) = loop {
         let table = match scan() {
@@ -409,12 +452,19 @@ fn reap_in(
         if remaining.is_empty() || pass == REAP_PASSES {
             break (table, remaining);
         }
+        let roots = remaining
+            .iter()
+            .map(|orphan| orphan.pid)
+            .chain((me != u32::MAX).then_some(me));
+        if let Err(error) = require_ancestry(&table, roots) {
+            report.scan_error = Some(error);
+            return report;
+        }
         let mut this_pass = Vec::new();
         for orphan in &remaining {
-            let pid = orphan.pid;
             if sigkill_verified(orphan.identity) {
-                this_pass.push(pid);
-                if signalled.insert(pid) {
+                this_pass.push(orphan.identity);
+                if signalled.insert(orphan.identity) {
                     report.killed.push(orphan.comm.clone());
                 }
             }
@@ -490,7 +540,8 @@ pub fn reap_after_lock() {
     let report = reap_in(&dir, std::process::id(), read_table);
     if let Some(error) = &report.scan_error {
         output::warn(&format!(
-            "could not list /proc for orphan cleanup ({error}); registrations kept for the next hold"
+            "could not complete the process scan for orphan cleanup ({error}); \
+             registrations kept for the next hold"
         ));
     }
     if report.killed.is_empty() && report.survivors == 0 {
@@ -631,6 +682,52 @@ mod tests {
         let report = reap_in(&dir, u32::MAX, || Ok(HashMap::new()));
         assert!(report.scan_error.is_none());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_partial_stat_snapshot_keeps_all_claimed_registrations() {
+        let dir = crate::test_scratch::scratch("test_orphans", "partial_scan");
+        let procfs = dir.join("proc");
+        let known = procfs.join("101");
+        let broken = procfs.join("102");
+        std::fs::create_dir_all(&known).unwrap();
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(
+            known.join("stat"),
+            "101 (worker) S 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 1 0 5 0 0",
+        )
+        .unwrap();
+        std::fs::write(broken.join("stat"), "malformed").unwrap();
+        let paths = [DEAD, LIVE].map(|token| dir.join(format!("{token}.{LIVE_EXT}")));
+        for path in &paths {
+            std::fs::write(path, "").unwrap();
+        }
+
+        let report = reap_in(&dir, u32::MAX, || read_table_at(&procfs));
+        assert!(
+            report
+                .scan_error
+                .is_some_and(|error| error.to_string().contains("/proc/102/stat"))
+        );
+        assert!(report.killed.is_empty());
+        assert!(paths.iter().all(|path| path.exists()));
+    }
+
+    #[test]
+    fn an_exited_intermediate_parent_leaves_the_exemptions_unproven() {
+        let facts = HashMap::from([
+            (1, row(0, "init", 1, None)),
+            (30, row(1, "reaper", 3, None)),
+            (50, row(40, "marked", 5, Some(DEAD))),
+        ]);
+        assert!(require_ancestry(&facts, [30]).is_ok());
+        let error = require_ancestry(&facts, [30, 50]).unwrap_err();
+        assert_eq!(error.to_string(), "incomplete parent chain at PID 40");
+        assert!(require_ancestry(&facts, [40, 50]).is_err());
+        let mut complete = facts;
+        complete.insert(40, row(30, "parent", 4, None));
+        assert!(require_ancestry(&complete, [30, 50]).is_ok());
+        assert!(select(&complete, &dead_set(), 30).is_empty());
     }
 
     #[test]

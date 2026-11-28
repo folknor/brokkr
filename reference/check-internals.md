@@ -458,8 +458,9 @@ editor starter (a hand-typed `cargo`) is never signalled. A failure to read
 never a gate on it.
 
 Formatters are exempt: `cargo-fmt`, and a `cargo` whose first positional
-argument is `fmt`. `brokkr fmt` holds no lock unless `disable_toolchain` is
-set, so its cargo has no verified owner; without the exemption, every locked
+argument is `fmt`. `brokkr fmt` holds the lock only when the configured tree
+has an active policy or an interrupted edit to recover, so its cargo usually
+has no verified owner; without the exemption, every locked
 command elsewhere on the host would SIGKILL it. `cargo fmt` takes no
 build-directory lock and compiles nothing, so it is outside what the reap
 exists to stop.
@@ -2288,14 +2289,18 @@ ends with one outcome:
 | `unobserved` | expected, never started, never finished |
 
 Possible details include `assertion`, `signal`, `spawn_error`,
-`per_test_deadline`, `run_deadline`, `phase_deadline`, `sibling_timeout`,
-`fail_fast`, `stream_truncated`, `read_error`, `interrupt`,
-`missing_terminal` or `engine_error`.
+`build_failed`, `per_test_deadline`, `run_deadline`, `phase_deadline`,
+`sibling_timeout`, `fail_fast`, `stream_truncated`, `read_error`,
+`interrupt`, `missing_terminal` or `engine_error`.
 
-Accounting uses `assertion` for a libtest terminal `failed`. A nextest
-terminal `failed` has no detail because the journal retains only the generic
-failure result. The engine supplies a nextest abort's signal in its live
-finish event.
+Accounting uses `assertion` for a libtest terminal `failed`. For a nextest
+Unix abort classified as failed, brokkr journals the signal number with that
+test's terminal result. Replay keeps the signal on that execution. A generic
+nextest failure has no detail.
+
+Nextest sends SIGKILL for brokkr's zero-grace shutdown. Its finish event
+reports the wait status without the sender, so an independent SIGKILL
+reported during shutdown also reads as `interrupted`.
 
 ### Termination rules
 
@@ -2600,7 +2605,12 @@ prints the same report as a `check` run.
 
 The stderr forwarder uses cargo's launch banners to end compile filtering.
 `Running` starts the test phase for binary harnesses. `Doc-tests` starts it
-for rustdoc and stays visible.
+for rustdoc and stays visible. To classify a doc-only failure, brokkr
+requests a JSON `build-finished` record from cargo. It suppresses cargo's
+machine records on stdout through that record and keeps rendered compiler
+diagnostics on stderr. If cargo exits unsuccessfully without a build status,
+a launch banner or test activity, brokkr falls back to stderr error
+diagnostics.
 
 Preparing every sweep up front must not let one sweep's build stand in for
 another's. Two feature sweeps sharing a `build_packages` executable would
@@ -2609,7 +2619,9 @@ sweep is built **again** immediately before it runs: its support builds, then
 its test build, a no-op that re-uplifts its support binaries. The rebuild is
 held to the sweep's prepared record: harness content, runtime index and
 support executables. If the rebuild fails, the journal records each planned
-iteration as unsuccessful before any tests start.
+iteration's build failure. Replay gives the executions it blocked the
+`unobserved` outcome with `build_failed` detail. A doc-only build failure
+gets the same lane record, with no individual doctests to account for.
 
 If it differs, the plan is superseded, as a partial `check` lane's is:
 

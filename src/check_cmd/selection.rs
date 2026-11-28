@@ -237,7 +237,7 @@ impl ForwardedArgs {
     }
 
     /// A package or exclusion selector narrows a bare workspace request;
-    /// `--workspace` alone does not narrow it.
+    /// `--workspace` and its alias `--all` leave it wide.
     pub(crate) fn narrows_package_selection(&self) -> bool {
         self.classified
             .iter()
@@ -346,7 +346,7 @@ fn classify_cargo_args(args: &[String]) -> Vec<ForwardedCargoArg> {
             classified.push(ForwardedCargoArg::Package(tokens));
         } else if arg.starts_with("-p") && !arg.starts_with("--") && arg.len() > 2 {
             classified.push(ForwardedCargoArg::Package(vec![arg.clone()]));
-        } else if arg == "--workspace" {
+        } else if matches!(arg.as_str(), "--workspace" | "--all") {
             classified.push(ForwardedCargoArg::Workspace(vec![arg.clone()]));
         } else {
             let is_unsupported = [
@@ -2451,6 +2451,29 @@ mod tests {
             own.attempt(LaneIdx::new(0)).unwrap().selection(),
             &Selection::Explicit(s(&["a", "b"]))
         );
+    }
+
+    #[test]
+    fn forwarded_all_is_a_workspace_selector_under_package_mode() {
+        let sweep = package_mode(listed("pkg", &["a"]));
+        for flag in ["--workspace", "--all"] {
+            let forwarded = ForwardedArgs::parse(&s(&[flag, "--lib"]));
+            assert!(!forwarded.narrows_package_selection());
+            assert_eq!(forwarded.cargo_without_targets(), s(&[flag]));
+            let error = reject_forwarded_package_selectors(&sweep, &forwarded).unwrap_err();
+            assert!(error.to_string().contains(&format!("({flag})")), "{error}");
+        }
+        for args in [
+            &["--", "--all"][..],
+            &["--features", "--all"][..],
+            &["--all-targets"][..],
+        ] {
+            let forwarded = ForwardedArgs::parse(&s(args));
+            assert!(
+                reject_forwarded_package_selectors(&sweep, &forwarded).is_ok(),
+                "{args:?}"
+            );
+        }
     }
 
     #[test]

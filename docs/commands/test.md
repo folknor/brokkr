@@ -216,6 +216,11 @@ Then it prints a `[test]` footer per harness that ran the name, `PASS` or
 `FAIL`, tagged with the harness (`[test:cli_sort]`, `[lib:pkg]`), and
 `BUILD FAILED` for a sweep whose build failed.
 
+For doc-only sweeps, brokkr uses cargo's build status to identify
+`BUILD FAILED` even when the launch banner is absent. If cargo exits
+unsuccessfully without a build status, launch banner or test activity,
+brokkr can still infer a build failure from stderr error diagnostics.
+
 There are no `sweep:` header lines. Every line that belongs to one sweep
 names it (`SWEEP: 44 harnesses built in 3.9s`, `SWEEP: 1 of 85 harnesses
 holds a match: test:cli_sort`, the `PASS` and `FAIL` tags), and a
@@ -238,7 +243,7 @@ plan line, so its out-of-scope `SKIP` still prints. A deduped sweep doesn't
 count toward "multi-sweep".
 
 Like `check`, `test` opens a run log under `.brokkr/check-logs/`, named
-`test-MS.log`. brokkr keeps the newest ten of these on their own, so a burst
+`test-MS.log`. brokkr prunes these on their own, keeping only the newest, so a burst
 of `test` runs never prunes the `check` log you are investigating. brokkr
 reserves the log before the lock, opens it once the lock is held, and
 closes it after the watchdog's join, so a run ending 124 or 130 keeps
@@ -262,6 +267,9 @@ it fails or finds drift. A failure prints its command beside the
 diagnostics, or names the sweep for an error before cargo reports. Drift
 re-prepares the sweep with full narration. Neither build prints cargo's
 warnings on success.
+
+If a rebuild fails, the execution report names the planned tests it blocked
+as `unobserved` with the reason `build failed`.
 
 ## Failures and exit codes
 

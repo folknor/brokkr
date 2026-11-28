@@ -145,8 +145,8 @@ impl<'de> serde::Deserialize<'de> for RustProfile {
 /// keys. `profile` wins when both are present - composition can leave both
 /// set from different layers, and `profile` is the only key that can name
 /// every profile, so it is the one a higher layer can always override with.
-/// The warning describes the config's resolution, not the build: a CLI flag
-/// may still override the result.
+/// Warn once per config conflict in the invocation, even when a CLI flag
+/// overrides the result or two program recipes use the same config.
 pub fn configured_profile(
     table: &str,
     profile: Option<&RustProfile>,
@@ -154,10 +154,21 @@ pub fn configured_profile(
 ) -> Option<RustProfile> {
     match (profile, debug) {
         (Some(profile), Some(debug)) => {
-            output::warn(&format!(
+            use std::collections::HashSet;
+            use std::sync::{LazyLock, Mutex, PoisonError};
+
+            static WARNED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+            let message = format!(
                 "{table}: config profile = \"{profile}\" overrides config debug = {debug}; \
                  debug is ignored"
-            ));
+            );
+            let first = WARNED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(message.clone());
+            if first {
+                output::warn(&message);
+            }
             Some(profile.clone())
         }
         (Some(profile), None) => Some(profile.clone()),
@@ -281,15 +292,10 @@ impl BuildConfig {
         }
     }
 
-    pub fn release_with_features(package: Option<&str>, features: &[&str]) -> Self {
+    pub fn release_with_features(package: Option<&str>, features: &[String]) -> Self {
         Self {
-            package: package.map(std::borrow::ToOwned::to_owned),
-            bin: None,
-            example: None,
-            features: features.iter().map(|s| (*s).to_owned()).collect(),
-            default_features: true,
-            all_features: false,
-            profile: RustProfile::Release,
+            features: features.to_vec(),
+            ..Self::release(package)
         }
     }
 }
@@ -527,7 +533,7 @@ pub(crate) fn cargo_build_probed(
     injection: Option<&RustflagsInjection>,
 ) -> Result<BuiltArtifact, DevError> {
     with_published_cargo(None, |publish| {
-        let recipe = BuildRecipe::new(config, project_root, injection)?.prepare_probe()?;
+        let recipe = BuildRecipe::new(config, project_root, injection).prepare_probe()?;
         let args = recipe.build.args("build");
         let (captured, elapsed) = recipe.build.capture(
             &args,
@@ -591,12 +597,8 @@ struct ProbedRecipe {
 }
 
 impl BuildRecipe {
-    fn new(
-        config: &BuildConfig,
-        root: &Path,
-        injection: Option<&RustflagsInjection>,
-    ) -> Result<Self, DevError> {
-        let mut selection = build_selection(config)?;
+    fn new(config: &BuildConfig, root: &Path, injection: Option<&RustflagsInjection>) -> Self {
+        let mut selection = build_selection(config);
         let mut overrides = crate::process::spawn::FullEnv::new();
         let mut inline_rustflags = false;
         if let Some(injection) = injection {
@@ -625,12 +627,12 @@ impl BuildRecipe {
             ));
             overrides.insert("CARGO_TARGET_DIR".into(), dir.into_os_string());
         }
-        Ok(Self {
+        Self {
             root: root.to_owned(),
             selection,
             overrides,
             inline_rustflags,
-        })
+        }
     }
 
     fn args(&self, verb: &str) -> Vec<String> {
@@ -727,7 +729,7 @@ fn cargo_build_locked(
     on_spawn: &dyn Fn(u32),
     isolation: crate::shutdown::ChildIsolation<'_>,
 ) -> Result<BuiltArtifact, DevError> {
-    let recipe = BuildRecipe::new(config, project_root, None)?;
+    let recipe = BuildRecipe::new(config, project_root, None);
     let (captured, elapsed) = recipe.capture(&recipe.args("build"), None, on_spawn, isolation)?;
     finish_build(&captured, elapsed, config, None)
 }
@@ -981,18 +983,10 @@ pub fn resolve_existing_binary(
 }
 
 /// The build selection shared by `cargo build` and its launch probe.
-fn build_selection(config: &BuildConfig) -> Result<Vec<String>, DevError> {
-    let purpose = crate::build_purpose::Purpose::Build;
-    let profile = crate::build_purpose::profile(
-        purpose,
-        crate::build_purpose::Profiles {
-            invocation: Some(config.profile.clone()),
-            ..Default::default()
-        },
-    )?;
+fn build_selection(config: &BuildConfig) -> Vec<String> {
     let shape = crate::build_purpose::resolve(crate::build_purpose::Request {
-        purpose,
-        profile,
+        purpose: crate::build_purpose::Purpose::Build,
+        profile: config.profile.clone().into(),
         packages: config
             .package
             .as_ref()
@@ -1017,7 +1011,7 @@ fn build_selection(config: &BuildConfig) -> Result<Vec<String>, DevError> {
         env: Vec::new(),
         build_root: None,
     });
-    Ok(shape.args)
+    shape.args
 }
 
 /// The bin `--no-build` means, by the selection the build would make: with
@@ -1294,6 +1288,49 @@ mod profile_tests {
     }
 
     #[test]
+    fn profile_conflicts_warn_once_per_distinct_pair() {
+        const CHILD: &str = "BROKKR_PROFILE_CONFLICTS_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            use crate::build_purpose::profile;
+            let mut cfg = crate::config::BinConfig {
+                profile: Some(RustProfile::parse("corpus").unwrap()),
+                ..Default::default()
+            };
+            for debug in [true, false, true, false] {
+                cfg.debug = Some(debug);
+                assert_eq!(
+                    profile(Some(&cfg), Some(RustProfile::Dev)),
+                    RustProfile::Dev
+                );
+            }
+            return;
+        }
+
+        use crate::process::spawn::ChildPolicy;
+        let output = crate::output::child::command_output(
+            ChildPolicy::plain_command(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "build::profile_tests::profile_conflicts_warn_once_per_distinct_pair",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1"),
+        )
+        .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = format!(
+            "{}{}",
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap()
+        );
+        for debug in [true, false] {
+            let message =
+                format!("[bin]: config profile = \"corpus\" overrides config debug = {debug}");
+            assert_eq!(text.matches(&message).count(), 1, "{text}");
+        }
+    }
+
+    #[test]
     fn stored_kinds_round_trip_without_colliding() {
         let java_named = BuildKind::Cargo(RustProfile::parse("java").unwrap());
         for kind in [
@@ -1334,6 +1371,53 @@ mod probe_recipe_tests {
     use super::*;
 
     #[test]
+    fn a_resolved_profile_reaches_both_legs_of_the_recipe() {
+        let root = Path::new("/build");
+        for (profile, flags) in [
+            (RustProfile::Dev, &[][..]),
+            (RustProfile::Release, &["--release"][..]),
+            (
+                RustProfile::parse("corpus").unwrap(),
+                &["--profile", "corpus"][..],
+            ),
+        ] {
+            let config = BuildConfig {
+                profile,
+                ..BuildConfig::release(Some("app"))
+            };
+            let recipe = BuildRecipe::new(&config, root, None);
+            let selection: Vec<&str> = flags.iter().copied().chain(["-p", "app"]).collect();
+            assert_eq!(&recipe.args("build")[2..], selection.as_slice());
+            assert_eq!(&recipe.args("run")[3..], selection.as_slice());
+        }
+    }
+
+    #[test]
+    fn fixed_release_build_keeps_the_supplied_package_and_features() {
+        let features = ["host-a".to_owned(), "pkg/cli-b,c".to_owned()];
+        for (package, features, args) in [
+            (None, &[][..], &["--release"][..]),
+            (
+                Some("app"),
+                &features[..],
+                &[
+                    "--release",
+                    "-p",
+                    "app",
+                    "--features",
+                    "host-a",
+                    "--features",
+                    "pkg/cli-b,c",
+                ][..],
+            ),
+        ] {
+            let config = BuildConfig::release_with_features(package, features);
+            assert_eq!(config.profile.target_dir(), "release");
+            assert_eq!(build_selection(&config), args);
+        }
+    }
+
+    #[test]
     fn build_and_probe_share_selection_and_rustflags_inputs() {
         let root = Path::new("/build");
         let config = BuildConfig {
@@ -1354,7 +1438,7 @@ mod probe_recipe_tests {
             },
             target_dir: "/target/rustflags-recipe".into(),
         };
-        let recipe = BuildRecipe::new(&config, root, Some(&injected)).unwrap();
+        let recipe = BuildRecipe::new(&config, root, Some(&injected));
         let build = recipe.args("build");
         let run = recipe.args("run");
         assert_eq!(&build[..2], &["build", "--message-format=json"]);
@@ -1386,7 +1470,7 @@ mod probe_recipe_tests {
             },
             ..injected
         };
-        let recipe = BuildRecipe::new(&config, root, Some(&injected)).unwrap();
+        let recipe = BuildRecipe::new(&config, root, Some(&injected));
         assert!(!recipe.inline_rustflags);
         assert!(
             recipe

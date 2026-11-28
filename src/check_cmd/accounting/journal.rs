@@ -124,6 +124,15 @@ pub(crate) enum JournalRecord {
         origin: StreamOrigin,
         event: ObsEvent,
     },
+    /// A nextest terminal failure with its per-test wait status. The stream
+    /// belongs to a binary, so a process exit on it could affect other tests.
+    ObservedWithSignal {
+        lane: usize,
+        stream: u64,
+        origin: StreamOrigin,
+        event: ObsEvent,
+        signal: i32,
+    },
     /// A directly executed process's exit.
     ProcessExited {
         lane: usize,
@@ -141,6 +150,10 @@ pub(crate) enum JournalRecord {
     LaneFinished {
         lane: usize,
         passed: bool,
+    },
+    /// The lane's build failed before it could run its tests.
+    LaneBuildFailed {
+        lane: usize,
     },
     /// The lane's plan stopped describing what it ran: an earlier lane's build
     /// replaced its artifacts between the plan and the lane (only a run that

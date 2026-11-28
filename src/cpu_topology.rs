@@ -15,8 +15,9 @@
 //!
 //! - `Cpus_allowed_list` in `/proc/thread-self/status` gives the CPUs this
 //!   thread may run on, including cpuset and affinity restrictions.
-//! - The first allowed CPU with an `index3/shared_cpu_list` identifies an L3
-//!   domain; its logical CPU list is intersected with the allowed set.
+//! - The first allowed CPU with a usable cache entry whose `level` is 3
+//!   identifies an L3 domain. Its `shared_cpu_list` is intersected with the
+//!   allowed set.
 //! - `topology/core_id`, paired with `topology/physical_package_id` since a
 //!   core id is unique only within a package, collapses SMT siblings onto
 //!   their physical core.
@@ -48,10 +49,8 @@
 //!
 //! # Fallbacks
 //!
-//! Every step degrades rather than fails, because this feeds a default and a
-//! report, never a correctness decision: no `index3` (no L3, or a container
-//! with a trimmed sysfs) falls back to physical cores in the allowed set, and
-//! no usable topology or affinity list falls back to `available_parallelism()`.
+//! With no usable L3, the probe counts physical cores in the allowed set.
+//! With no usable topology or affinity list, it uses `available_parallelism()`.
 
 mod quota;
 
@@ -180,19 +179,38 @@ enum CoreCount {
 fn default_parallel_cores_at(status_path: &Path, cpu_root: &Path) -> Option<CoreCount> {
     let allowed = allowed_cpus_at(status_path, cpu_root)?;
     for cpu in &allowed {
-        let l3 = cpu_root.join(format!("cpu{cpu}/cache/index3/shared_cpu_list"));
-        if let Some(list) = read_trimmed(&l3) {
-            let domain = allowed_domain(&allowed, &parse_cpu_list(&list));
-            let n = physical_cores_at(cpu_root, &domain);
-            if n > 0 {
-                return Some(CoreCount::CacheDomain(n));
-            }
+        if let Some(count) = l3_cores_at(cpu_root, *cpu, &allowed) {
+            return Some(CoreCount::CacheDomain(count));
         }
     }
     // No L3 (or no sysfs cache tree): erase the cache boundary while retaining
     // the calling thread's affinity restriction.
     let n = physical_cores_at(cpu_root, &allowed);
     (n > 0).then_some(CoreCount::Physical(n))
+}
+
+fn l3_cores_at(cpu_root: &Path, cpu: u32, allowed: &BTreeSet<u32>) -> Option<usize> {
+    let cache = cpu_root.join(format!("cpu{cpu}/cache"));
+    let mut entries: Vec<_> = std::fs::read_dir(cache)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let index: u32 = name.to_str()?.strip_prefix("index")?.parse().ok()?;
+            Some((index != 3, index, entry.path()))
+        })
+        .collect();
+    // Preserve the conventional index's precedence when it really is L3.
+    entries.sort_unstable();
+    entries.into_iter().find_map(|(_, _, path)| {
+        if read_trimmed(&path.join("level")).as_deref() != Some("3") {
+            return None;
+        }
+        let list = read_trimmed(&path.join("shared_cpu_list"))?;
+        let domain = allowed_domain(allowed, &parse_cpu_list(&list));
+        let count = physical_cores_at(cpu_root, &domain);
+        (count > 0).then_some(count)
+    })
 }
 
 /// How a host-relative budget was counted, for the lane's plan line.
@@ -416,7 +434,28 @@ mod cpu_topology_tests {
         std::fs::write(cache.join("shared_cpu_list"), "0-1\n").unwrap();
         assert_eq!(
             default_parallel_cores_at(&status, &root),
+            Some(CoreCount::Physical(2))
+        );
+        std::fs::write(cache.join("level"), "2\n").unwrap();
+        assert_eq!(
+            default_parallel_cores_at(&status, &root),
+            Some(CoreCount::Physical(2))
+        );
+
+        let l3 = root.join("cpu0/cache/index5");
+        std::fs::create_dir_all(&l3).unwrap();
+        std::fs::write(l3.join("level"), "3\n").unwrap();
+        std::fs::write(l3.join("shared_cpu_list"), "0-1\n").unwrap();
+        assert_eq!(
+            default_parallel_cores_at(&status, &root),
             Some(CoreCount::CacheDomain(1))
+        );
+
+        std::fs::write(cache.join("level"), "3\n").unwrap();
+        std::fs::write(cache.join("shared_cpu_list"), "0-2\n").unwrap();
+        assert_eq!(
+            default_parallel_cores_at(&status, &root),
+            Some(CoreCount::CacheDomain(2))
         );
     }
 

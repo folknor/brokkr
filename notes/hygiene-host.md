@@ -88,16 +88,9 @@ Reported by: host-fs-output.
 ## HOST-011 - Memory absence becomes a factual zero
 
 Sites: `src/host/memory.rs`, `src/bench/runner/mod.rs`, `src/bench/host_trace.rs`, `src/history_cmd.rs`.
-`host::memory` returns zero when procfs or a field is missing, and bench provenance stores it as `Some(0)`. History records zero available memory when `/proc/meminfo` can't be read. Host trace reads the same file and treats missing dirty/writeback as `None`. Host-wide `MemAvailable` ignores a tighter container ceiling.
-Enforcement: one decoder that keeps presence, units and source.
+One meminfo decoder now keeps presence, and bench, history and host trace record absence. The four `env` memory fields still fall back to a number, and the stored metric is host-wide `MemAvailable`, which ignores a tighter container ceiling (cgroup headroom would need its own field).
+Enforcement: give `env` the same absent rendering.
 Reported by: host-fs-output, results-server-and-stores.
-
-## HOST-012 - io_uring "supported" is a prediction
-
-Sites: `src/host/kernel.rs`.
-The report folds three sysctls to booleans, treats unreadable controls as clear, uses a fixed 16 MiB memlock policy and never tries ring setup. Seccomp can still make creation fail, and blocker names double as lookup keys for remedies, with a wildcard picking the user-namespace remedy.
-Enforcement: an enum for observations, separated from any capability probe.
-Reported by: host-fs-output.
 
 ## HOST-013 - Procfs facts are re-derived by every consumer
 

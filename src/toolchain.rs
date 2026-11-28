@@ -49,8 +49,9 @@
 //! construct a [`DisabledToolchain`] guard directly, but a bare guard races a
 //! concurrent locked build that already moved the same file aside - it would
 //! adopt that build's sidecar and restore it mid-command - so it now rides the
-//! lock's activation like the rest. `fmt` only takes the lock when
-//! `disable_toolchain` is set; with nothing to move it stays lock-free.
+//! lock's activation like the rest. `fmt`, `env` and `install --names` take
+//! the lock only when the tree has an active policy or an interrupted edit to
+//! recover; with nothing to apply or restore they stay lock-free.
 
 use std::path::{Path, PathBuf};
 

@@ -247,9 +247,9 @@ change there takes two runs. The budget forms:
   (`brokkr env`'s `parallel:` line)
 - **`budget = "cores"`**: every physical core the process may use
 
-Both are capped by cgroup v2 `cpu.max` quotas, and the plan line names which
-policy produced the number. The allocation rules and their rationale are
-under `parallel` in `brokkr man sweeps`.
+Both are capped by cgroup v2 `cpu.max` quotas, and the plan line names the
+count or fallback that brokkr used. The allocation rules and their rationale
+are under `parallel` in `brokkr man sweeps`.
 
 The lane writes its plan and result to the run log:
 
@@ -462,7 +462,8 @@ nothing compiling alongside. It writes the plan to
 `.brokkr/accounting/RUN-ID/plan.json`: the selected executions per lane, each
 test executable's content hash, and the support executables. A journal beside
 it records every observation as it happens, so it survives a watchdog kill.
-brokkr keeps only the newest few run records.
+brokkr keeps only the newest few run records. A support build inventory
+requires valid artifact records and a successful build-finished record.
 
 A lane that runs its binaries directly (parallel, isolated, nextest) re-hashes
 them before it runs. If they still match, it runs them with no cargo call. If
@@ -831,9 +832,10 @@ are different questions, and only the first could be derived.
   `curated = true`: package scoping narrows the universe and the selection
   together, so an unfiltered lane selects its whole universe and leaves no
   orphans.
-- **Forwarded package selectors are refused.** `brokkr check -- -p other`
-  under package mode is an error, because cargo unions selection flags and
-  would widen a resolution promised to hold exactly one package.
+- **Forwarded package selectors are refused.** Under package mode, brokkr
+  refuses forwarded selectors such as `-p other`, `--workspace` and its
+  alias `--all`. Cargo unions selection flags, which would widen a
+  resolution that must hold exactly one package.
 - **Each resolution gets only its package's features.** brokkr projects an
   entry's package-qualified tokens onto each resolution's one package, so
   `strategy/hotpath` doesn't reach the `vm` resolution (see

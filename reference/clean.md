@@ -43,6 +43,10 @@ next time dispatch takes a fresh hold for a command whose spec locks. It
 runs only there because only lock holders create those files, so a fresh
 hold proves their writers are gone.
 
+The preview uses the same name scan to count maintenance candidates. The
+scan alone cannot establish that a matching entry's writer has stopped.
+Only `maintenance::run` consumes the fresh hold's phase and removes entries.
+
 Atomic-replace temporaries (`.NAME.tmp-PID-N`) are outside maintenance on
 purpose. Their writers don't all share one exclusion, and a lockless
 `brokkr env` writes the hash cache, so no sweep can prove one dead.
@@ -50,6 +54,18 @@ purpose. Their writers don't all share one exclusion, and a lockless
 Clean doesn't run after an interrupt either: the interrupted command has
 released the lock by then, and another brokkr may already be using the same
 paths.
+
+## Preview boundaries
+
+The clean handler inventories filesystem candidates without invoking Cargo.
+Cargo resolves the effective target directory using workspace and config
+rules. Invoking its launcher can install the pinned toolchain, and only a
+real clean has the hold that can move the pin aside.
+
+The reservation gate reclaims free leases even when the caller's mutation
+is a no-op. The preview defers that gate, including its backup checks.
+It also defers the sidecar FIFO scan because the sweep must exclude FIFO
+creators and can create the namespace lock file.
 
 ## Worktree purge
 

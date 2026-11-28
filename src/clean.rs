@@ -214,7 +214,14 @@ pub(crate) fn cmd_clean(
     // holds the real one. Two roots that must agree should be threaded, not
     // independently recomputed and hoped to match.
     let worktree_root = build_root.as_path();
-    let pi = bootstrap(build_root)?;
+    // Cargo's launcher can install a pinned toolchain or update its state.
+    // Resolving the effective target also depends on Cargo's workspace and
+    // config rules. Leave that part of the inventory to a real clean.
+    let target_dir = if dry_run {
+        None
+    } else {
+        Some(bootstrap(build_root)?.target_dir)
+    };
     let paths = bootstrap_config(dev_config, project_root)?;
     let project_root = project_root.as_path();
     let state = layout::ProjectState::new(project_root);
@@ -223,32 +230,30 @@ pub(crate) fn cmd_clean(
     // owner lease in the store, and a crashed one is reclaimed here once
     // nothing holds a borrow of it.
     if dry_run {
-        // The reservation gate reclaims free leases while it checks for
-        // overlaps. Calling it with a no-op deletion would still mutate the
-        // store, so a preview reports candidates from filesystem inspection.
+        // Even a no-op through the reservation gate reclaims free leases.
+        // Its overlap and backup checks share the mutation path, so the
+        // preview can only give unguarded filesystem observations here.
         output::dry_run_msg(
             "listing cleanup candidates (launch leases and removal guards are checked during removal)",
         );
+        output::dry_run_msg(
+            "Cargo target directories and sidecar FIFOs are checked during removal",
+        );
+        crate::maintenance::preview(project_root);
     } else {
         reclaim_launch_leases();
     }
-    // The retired verify harness wrote only under cargo's resolved target dir
-    // (`pi.target_dir`). Keep sweeping that fixed name: a verify run could
-    // leave a full output tree there. If the target root has since moved,
-    // the host `target` key gives no evidence of where the harness wrote it.
-    if *project == Project::Pbfhogg {
-        let verify_dir = layout::PbfhoggLayout::verify_output(&pi.target_dir);
-        if c.guarded_dir(&verify_dir)? {
-            output::run_msg(&format!("{} verify output", c.verb()));
+    if let Some(target_dir) = target_dir.as_deref() {
+        // The retired verify harness wrote only under Cargo's resolved
+        // target. The host `target` key gives no evidence of that location.
+        if *project == Project::Pbfhogg {
+            let verify_dir = layout::PbfhoggLayout::verify_output(target_dir);
+            if c.guarded_dir(&verify_dir)? {
+                output::run_msg(&format!("{} verify output", c.verb()));
+            }
         }
+        clean_rustflags_target_dirs(target_dir, &c)?;
     }
-
-    // Reclaim the per-sweep isolated target dirs a `rustflags` `[[check]]`
-    // entry mints (`<target>/rustflags-<hash>`). Under `pi.target_dir` -
-    // cargo's real resolved target dir, where the check/test phase actually
-    // built them - not a host `target` (which only `brokkr env` reads).
-    // Routine scratch: reproducible, and nothing else reaches them.
-    clean_rustflags_target_dirs(&pi.target_dir, &c)?;
 
     clean_scratch(project, &paths, &c)?;
     clean_sidecar_fifos(&state, &c)?;
@@ -256,7 +261,10 @@ pub(crate) fn cmd_clean(
     if c.dir(&state.test_hung_dir())? {
         output::run_msg(&format!("{} test-hung snapshots", c.verb()));
     }
-    clean_isolated_targets_and_snapshots(project, &state, &pi.target_dir, &c)?;
+    if let Some(target_dir) = target_dir.as_deref() {
+        clean_isolated_targets(target_dir, &c)?;
+    }
+    clean_snapshots(project, &state, &c)?;
 
     if *project == Project::Litehtml {
         clean_litehtml(&state, &c)?;
@@ -390,14 +398,8 @@ fn clean_scratch(
     Ok(())
 }
 
-/// The isolated unification and fixture-lint targets, the build snapshots and
-/// the verify reference cache the retired pbfhogg verify left.
-fn clean_isolated_targets_and_snapshots(
-    project: &Project,
-    state: &layout::ProjectState,
-    target_dir: &Path,
-    c: &Cleaner,
-) -> Result<(), DevError> {
+/// The isolated unification and fixture-lint targets.
+fn clean_isolated_targets(target_dir: &Path, c: &Cleaner) -> Result<(), DevError> {
     // The isolated unification and fixture-lint targets under cargo's real
     // target root, names reserved in `crate::target_namespace`.
     let mut isolated = 0usize;
@@ -418,6 +420,15 @@ fn clean_isolated_targets_and_snapshots(
             output::count(isolated, "isolated unification or fixture target dir")
         ));
     }
+    Ok(())
+}
+
+/// Build snapshots, ended serve generations and the retired verify cache.
+fn clean_snapshots(
+    project: &Project,
+    state: &layout::ProjectState,
+    c: &Cleaner,
+) -> Result<(), DevError> {
     // A script may still be running a snapshot `brokkr build` handed it.
     if c.dir(&state.artifacts_dir())? {
         output::run_msg(&format!("{} build artifact snapshots", c.verb()));
@@ -448,9 +459,9 @@ fn clean_isolated_targets_and_snapshots(
 /// for, so no creation is mid-way.
 fn clean_sidecar_fifos(state: &layout::ProjectState, c: &Cleaner) -> Result<(), DevError> {
     use crate::sidecar::namespace;
-    // The state root is scanned only under its lock: one absent now may be
-    // made, with a FIFO in it, before the scan.
-    if !state.root().is_dir() {
+    // Acquiring the namespace lock may create it and may wait for a live
+    // creator. Without it, a FIFO could be between creation and reader open.
+    if c.dry_run || !state.root().is_dir() {
         return Ok(());
     }
     let Some(_lock) =
@@ -524,7 +535,41 @@ fn clean_rustflags_target_dirs(target_dir: &Path, c: &Cleaner) -> Result<(), Dev
 
 #[cfg(test)]
 mod tests {
-    use super::cargo_clean_summary;
+    #![allow(clippy::unwrap_used)]
+    use super::{CleanOpts, cargo_clean_summary, cmd_clean, layout};
+
+    #[test]
+    fn preview_works_without_cargo_and_leaves_project_state_alone() {
+        let root = crate::test_scratch::scratch("clean", "lockless_preview");
+        std::fs::write(root.join("brokkr.toml"), "project = \"preview\"\n").unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[invalid toml\n").unwrap();
+        let detected = crate::project::Detection::load(root.clone(), root.clone()).unwrap();
+        let state = layout::ProjectState::new(&root);
+        let candidate = state.test_hung_dir().join("snapshot");
+        std::fs::create_dir_all(state.test_hung_dir()).unwrap();
+        std::fs::write(&candidate, b"snapshot").unwrap();
+
+        cmd_clean(
+            &detected.config,
+            &detected.project,
+            &detected.project_root,
+            &detected.build_root,
+            CleanOpts {
+                cargo_swept: false,
+                worktrees: false,
+                dry_run: true,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(std::fs::read(candidate).unwrap(), b"snapshot");
+        assert!(
+            !state
+                .root()
+                .join(crate::sidecar::namespace::LOCK_FILE)
+                .exists()
+        );
+    }
 
     #[test]
     fn finds_the_removal_status_among_diagnostics() {

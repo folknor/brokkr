@@ -637,8 +637,9 @@ impl CargoMetadata {
     }
 
     /// Visit all simple Normal paths, tail first, ending at the first member.
-    /// Converging routes can produce exponentially many paths. Keep one
-    /// active route and its parent iterators instead of copying pending paths.
+    /// Converging routes can produce exponentially many paths. Keep ancestry
+    /// per route because focus promises every chain through a shared node.
+    /// Only the active route and its parent iterators are held by the walk.
     pub(crate) fn visit_normal_paths_to_members<'a>(
         &'a self,
         target: &'a PackageId,

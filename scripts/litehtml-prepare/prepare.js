@@ -7,6 +7,7 @@ const crypto = require("crypto");
 const https = require("https");
 const http = require("http");
 const { Buffer } = require("buffer");
+const { inflateSync } = require("zlib");
 
 const cheerio = require("cheerio");
 // image-size 2.x exports a namespace, not a callable; `imageSize` is the
@@ -123,10 +124,11 @@ function warn(msg) {
 // HTTP fetching
 // ---------------------------------------------------------------------------
 
-const MAX_IMAGE_RESPONSE_BYTES = 20 * 1024 * 1024;
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const MAX_IMAGE_CACHE_BYTES = 128 * 1024 * 1024;
 const MAX_IMAGE_CACHE_ENTRIES = 512;
 const IMAGE_CACHE_KEY = /^[a-f0-9]{64}$/;
+const IMAGE_CACHE_PART = /^[a-f0-9]{64}\.[a-f0-9]{16}\.part$/;
 
 async function fetchUrl(location, redirectCount = 0, base) {
 	const url = new URL(location, base);
@@ -164,13 +166,13 @@ async function fetchUrl(location, redirectCount = 0, base) {
 			const contentLength = Number(res.headers["content-length"]);
 			if (
 				Number.isFinite(contentLength) &&
-				contentLength > MAX_IMAGE_RESPONSE_BYTES
+				contentLength > MAX_IMAGE_BYTES
 			) {
 				res.resume();
 				reject(
 					new Error(
 						"image response exceeds " +
-							MAX_IMAGE_RESPONSE_BYTES +
+							MAX_IMAGE_BYTES +
 							" byte limit for " +
 							url,
 					),
@@ -183,13 +185,13 @@ async function fetchUrl(location, redirectCount = 0, base) {
 			res.on("data", (chunk) => {
 				if (tooLarge) return;
 				receivedBytes += chunk.length;
-				if (receivedBytes > MAX_IMAGE_RESPONSE_BYTES) {
+				if (receivedBytes > MAX_IMAGE_BYTES) {
 					tooLarge = true;
 					res.destroy();
 					reject(
 						new Error(
 							"image response exceeds " +
-								MAX_IMAGE_RESPONSE_BYTES +
+								MAX_IMAGE_BYTES +
 								" byte limit for " +
 								url,
 						),
@@ -217,6 +219,16 @@ async function fetchUrl(location, redirectCount = 0, base) {
 
 function cacheKey(url) {
 	return crypto.createHash("sha256").update(url).digest("hex");
+}
+
+function clearInterruptedCacheWrites(cacheDir) {
+	// brokkr holds its command lock throughout prepare. Under that lock,
+	// these names can only belong to an interrupted invocation.
+	for (const entry of fs.readdirSync(cacheDir, { withFileTypes: true })) {
+		if (entry.isFile() && IMAGE_CACHE_PART.test(entry.name)) {
+			fs.rmSync(path.join(cacheDir, entry.name), { force: true });
+		}
+	}
 }
 
 function pruneImageCache(
@@ -266,7 +278,7 @@ async function cachedImageDimensions(url, cacheDir) {
 
 	pruneImageCache(cacheDir, 0, cachePath);
 	if (fs.existsSync(cachePath)) {
-		if (fs.statSync(cachePath).size <= MAX_IMAGE_RESPONSE_BYTES) {
+		if (fs.statSync(cachePath).size <= MAX_IMAGE_BYTES) {
 			try {
 				const dims = imageDimensions(fs.readFileSync(cachePath));
 				const now = new Date();
@@ -297,6 +309,28 @@ async function cachedImageDimensions(url, cacheDir) {
 // Gray PNG generation
 // ---------------------------------------------------------------------------
 
+const MAX_PLACEHOLDER_PIXELS = 4 * 1024 * 1024;
+// pngjs keeps a buffer object per decoded row. A pixel cap alone permits
+// millions of rows in a narrow PNG.
+const MAX_PLACEHOLDER_EDGE = 16 * 1024;
+
+function fitsPlaceholder({ width, height }) {
+	return (
+		Number.isSafeInteger(width) &&
+		Number.isSafeInteger(height) &&
+		width > 0 && height > 0 &&
+		width <= MAX_PLACEHOLDER_EDGE && height <= MAX_PLACEHOLDER_EDGE &&
+		width <= MAX_PLACEHOLDER_PIXELS / height
+	);
+}
+
+function boundedPlaceholderDimensions(dims, label, fallback) {
+	if (dims && fitsPlaceholder(dims)) return dims;
+	const reason = dims ? "invalid or oversized dimensions" : "no dimensions";
+	warn(`${label} has ${reason}, using ${fallback.width}x${fallback.height}`);
+	return fallback;
+}
+
 function grayPngDataUri(width, height) {
 	const png = new PNG({ width, height });
 	const gray = 0xd0;
@@ -322,25 +356,77 @@ function grayPngDataUri(width, height) {
 function decodeImageDataUri(src) {
 	const m = src.match(/^data:image\/[^;,]+;base64,([\s\S]*)$/);
 	if (!m) return null;
-	try {
-		return Buffer.from(m[1], "base64");
-	} catch {
-		return null;
+	if (m[1].length > Math.ceil(MAX_IMAGE_BYTES / 3) * 4) {
+		throw new Error("image data URI exceeds the 20 MiB limit");
 	}
+	return Buffer.from(m[1], "base64");
 }
 
 // ---------------------------------------------------------------------------
 // Dimension resolution helpers
 // ---------------------------------------------------------------------------
 
-function imageDimensions(buf) {
-	// Placeholders need dimensions only. image-size reads format headers
-	// without decoding the pixels.
-	const { width, height } = sizeOf(buf);
-	if (!Number.isSafeInteger(width) || width <= 0 || !Number.isSafeInteger(height) || height <= 0) {
-		throw new Error("image has no usable dimensions");
+function validatePng(buf, { width, height }) {
+	// Check the whole zlib stream before handing it to pngjs. Its sync reader
+	// can stop at the expected pixel count, and uses an unbounded inflate for
+	// interlaced input. Each pixel can use up to 8 bytes plus a row filter byte.
+	const compressed = Buffer.allocUnsafe(buf.length);
+	let compressedLength = 0;
+	let offset = 8; // PNG signature
+	let chunkCount = 0;
+	let hasPalette = false;
+	while (offset + 12 <= buf.length) {
+		const length = buf.readUInt32BE(offset);
+		const type = buf.toString("latin1", offset + 4, offset + 8);
+		const end = offset + 12 + length;
+		if (end > buf.length) break;
+		// pngjs keeps a slice per IDAT and a JS array per palette entry.
+		if (++chunkCount > 65_536) throw new Error("PNG has too many chunks");
+		const isHeader = type === "IHDR";
+		if (isHeader !== (offset === 8) || (isHeader && length !== 13)) {
+			throw new Error("PNG must have one 13-byte IHDR as its first chunk");
+		}
+		if (type === "PLTE") {
+			if (hasPalette || length === 0 || length > 256 * 3 || length % 3 !== 0) {
+				throw new Error("PNG has an invalid palette");
+			}
+			hasPalette = true;
+		}
+		if (type === "IDAT") {
+			compressedLength += buf.copy(
+				compressed, compressedLength, offset + 8, end - 4,
+			);
+		}
+		if (type === "IEND") {
+			if (length !== 0 || end !== buf.length) break;
+			const inflatedLength = inflateSync(compressed.subarray(0, compressedLength), {
+				maxOutputLength: width * height * 9,
+			}).length;
+			const { depth, bpp, interlace } = PNG.sync.read(buf);
+			const rowBytes = Math.ceil(width * depth * bpp / 8) + 1;
+			if (!interlace && inflatedLength !== height * rowBytes) {
+				throw new Error("PNG data does not match its scanline dimensions");
+			}
+			return;
+		}
+		offset = end;
 	}
-	return { width, height };
+	throw new Error("PNG is missing its complete IEND chunk");
+}
+
+function imageDimensions(buf) {
+	if (buf.length > MAX_IMAGE_BYTES) {
+		throw new Error("image exceeds the 20 MiB limit");
+	}
+	const { width, height, type } = sizeOf(buf);
+	const dims = { width, height };
+	if (!fitsPlaceholder(dims)) {
+		throw new Error("image dimensions are invalid or exceed the placeholder limits");
+	}
+	// Keep image-size's format coverage. The bundled pixel decoder handles PNG;
+	// the remaining formats still supply dimensions through their headers.
+	if (type === "png") validatePng(buf, dims);
+	return dims;
 }
 
 function parsePxValue(val) {
@@ -876,21 +962,7 @@ function serializeNode(node, depth, lines, $) {
 	}
 
 	if (RAW_CONTENT_ELEMENTS.has(tagName)) {
-		const content = node.html();
-		if (!content || !content.trim()) {
-			lines.push(`${indent}<${tagName}${attrStr}></${tagName}>`);
-			return;
-		}
-		lines.push(`${indent}<${tagName}${attrStr}>`);
-		// Indent raw content lines.
-		const contentLines = content.split("\n");
-		for (const line of contentLines) {
-			const trimmedLine = line.trimEnd();
-			if (trimmedLine) {
-				lines.push(`${indent}  ${trimmedLine.trimStart()}`);
-			}
-		}
-		lines.push(`${indent}</${tagName}>`);
+		lines.push(`${indent}<${tagName}${attrStr}>${node.html() ?? ""}</${tagName}>`);
 		return;
 	}
 
@@ -960,7 +1032,10 @@ async function cmdPrepare(input, output, opts) {
 		throw new Error("--fallback-aspect-ratio must be a finite number greater than zero");
 	}
 
-	if (cacheDir) fs.mkdirSync(cacheDir, { recursive: true });
+	if (cacheDir) {
+		fs.mkdirSync(cacheDir, { recursive: true });
+		clearInterruptedCacheWrites(cacheDir);
+	}
 
 	// 1. Unwrap <picture>/<source> elements.
 	unwrapPictureElements($);
@@ -981,9 +1056,9 @@ async function cmdPrepare(input, output, opts) {
 			// PNG headers) - a guaranteed divergence no renderer work can
 			// fix. Re-encode all image content to the gray placeholder.
 			// (Idempotent on already-prepared fixtures: gray in, gray out.)
-			const decoded = decodeImageDataUri(src);
-			if (!decoded) continue; // non-image or non-base64 data URI
 			try {
+				const decoded = decodeImageDataUri(src);
+				if (!decoded) continue; // non-image or non-base64 data URI
 				dims = imageDimensions(decoded);
 			} catch (e) {
 				warn(`could not read dimensions from data URI: ${e.message}`);
@@ -1005,11 +1080,11 @@ async function cmdPrepare(input, output, opts) {
 
 		// Fallback dimension chain.
 		if (!dims) {
-			dims = fallbackDimensions(el, fallbackRatio);
-			if (!dims) {
-				warn(`no dimensions for ${src.slice(0, 60)}, using 200x100`);
-				dims = { width: 200, height: 100 };
-			}
+			dims = boundedPlaceholderDimensions(
+				fallbackDimensions(el, fallbackRatio),
+				src.slice(0, 60),
+				{ width: 200, height: 100 },
+			);
 		}
 
 		// Tracking pixel detection.
@@ -1039,12 +1114,11 @@ async function cmdPrepare(input, output, opts) {
 	// 3. Replace inline <svg> elements.
 	$("svg").each(function () {
 		const el = $(this);
-		const dims =
-			svgDimensions(el) ||
-			(() => {
-				warn("inline SVG has no dimensions, using 100x100");
-				return { width: 100, height: 100 };
-			})();
+		const dims = boundedPlaceholderDimensions(
+			svgDimensions(el),
+			"inline SVG",
+			{ width: 100, height: 100 },
+		);
 		const dataUri = grayPngDataUri(dims.width, dims.height);
 		const img = $(
 			`<img src="${dataUri}" width="${dims.width}" height="${dims.height}">`,

@@ -10,7 +10,8 @@
 //! hid it, and every run under the name its rename chain resolves to, a
 //! differing stored name disclosed. A remote selection must honor a requested
 //! uuid prefix. A remote run answer must match the requested identity and child
-//! loading, with an in-bounds result index.
+//! loading, with an in-bounds result index. An elsewhere answer must name
+//! matching runs of other projects.
 //! [`BenchReader::resolve`] is `brokkr sidecar`'s lookup, one run read whole.
 
 mod annotations;
@@ -162,6 +163,30 @@ fn check_run_answer(
         return Err(format!(
             "came back with best iteration {best} for {count} iterations"
         ));
+    }
+    Ok(())
+}
+
+fn check_elsewhere_answer(
+    runs: &[(String, String)],
+    prefix: &str,
+    project: &str,
+) -> Result<(), &'static str> {
+    let prefix = prefix.to_ascii_lowercase();
+    for (uuid, owner) in runs {
+        if uuid.len() != 32
+            || !uuid
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err("returned an invalid run UUID");
+        }
+        if !uuid.starts_with(prefix.as_str()) {
+            return Err("returned a run outside the requested UUID prefix");
+        }
+        if owner.is_empty() || owner.as_str() == project {
+            return Err("returned a run without a different project name");
+        }
     }
     Ok(())
 }
@@ -325,7 +350,15 @@ impl BenchReader {
                     project: self.project.clone(),
                     prefix: prefix.to_owned(),
                 })? {
-                    wire::Answer::Elsewhere(runs) => Ok(runs),
+                    wire::Answer::Elsewhere(runs) => {
+                        check_elsewhere_answer(&runs, prefix, &self.project).map_err(|why| {
+                            DevError::Database(format!(
+                                "results server {}: elsewhere {why}",
+                                client.shown()
+                            ))
+                        })?;
+                        Ok(runs)
+                    }
                     other => Err(mismatched(client, "elsewhere", &other)),
                 }
             }
@@ -686,3 +719,29 @@ fn hotpath_report(
 // sidecar`'s read runs built by its fixtures.
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+#[test]
+fn elsewhere_answer_checks_run_identity_and_project() {
+    let uuid = "ab".repeat(16);
+    let check = |uuid: &str, project: &str| {
+        check_elsewhere_answer(&[(uuid.to_owned(), project.to_owned())], "AB", "local")
+    };
+
+    assert!(check(&uuid, "other project").is_ok());
+    assert!(check_elsewhere_answer(&[], "AB", "local").is_ok());
+    assert_eq!(
+        check("ab-invalid", "other"),
+        Err("returned an invalid run UUID"),
+    );
+    assert_eq!(
+        check(&"cd".repeat(16), "other"),
+        Err("returned a run outside the requested UUID prefix"),
+    );
+    for project in ["local", ""] {
+        assert_eq!(
+            check(&uuid, project),
+            Err("returned a run without a different project name"),
+        );
+    }
+}

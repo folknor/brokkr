@@ -6,124 +6,231 @@
 //! `HOTPATH_METRICS_SERVER_OFF=true`, `HOTPATH_OUTPUT_FORMAT=json`, and
 //! `HOTPATH_OUTPUT_PATH`.
 //!
-use std::collections::BTreeMap;
+use serde_json::{Map, Value};
 
+use super::types::QuantityKind;
 use super::{HotpathData, HotpathFunction, HotpathThread, KvKey, KvPair, Percentile, Quantity};
+use crate::hotpath_fmt::{HotpathLoss, HotpathView};
 
-/// Convert a hotpath JSON report (from the hotpath crate) into a `HotpathData` struct.
-///
-/// Used by the v2→v3 migration and the readers of stored reports.
-pub fn hotpath_data_from_json(extra: &serde_json::Value) -> Option<HotpathData> {
+/// A decoded bench report. Loss is derived from the report at read time.
+pub struct ParsedHotpath {
+    data: HotpathData,
+    loss: HotpathLoss,
+}
+
+impl<'a> From<&'a ParsedHotpath> for HotpathView<'a> {
+    fn from(report: &'a ParsedHotpath) -> Self {
+        Self {
+            data: &report.data,
+            loss: report.loss,
+        }
+    }
+}
+
+/// Read the hotpath sections of a bench capture or script record.
+pub fn hotpath_data_from_json(extra: &Value) -> Option<ParsedHotpath> {
     let obj = extra.as_object()?;
+    let mut report = ParsedHotpath {
+        data: HotpathData {
+            functions: Vec::new(),
+            threads: Vec::new(),
+            thread_summary: Vec::new(),
+        },
+        loss: HotpathLoss::default(),
+    };
 
-    let has_timing = obj.contains_key("functions_timing");
-    let has_alloc = obj.contains_key("functions_alloc");
-    let has_threads = obj.contains_key("threads");
-
-    if !has_timing && !has_alloc && !has_threads {
-        return None;
-    }
-
-    let mut functions = Vec::new();
-
-    if let Some(timing) = obj.get("functions_timing") {
-        parse_functions_section(timing, "timing", &mut functions);
-    }
-    if let Some(alloc) = obj.get("functions_alloc") {
-        parse_functions_section(alloc, "alloc", &mut functions);
-    }
-
-    let mut threads = Vec::new();
-    let mut thread_summary = Vec::new();
-
-    if let Some(threads_val) = obj.get("threads")
-        && let Some(threads_obj) = threads_val.as_object()
-    {
-        for key in &[
-            "rss_bytes",
-            "total_alloc_bytes",
-            "total_dealloc_bytes",
-            "alloc_dealloc_diff",
-        ] {
-            if let Some(v) = threads_obj.get(*key).and_then(|v| v.as_str()) {
-                thread_summary.push(KvPair::text(KvKey::thread_summary(*key), v));
-            }
-        }
-        if let Some(data) = threads_obj.get("data").and_then(|v| v.as_array()) {
-            for entry in data {
-                let s = |k: &str| entry.get(k).and_then(|v| v.as_str()).map(String::from);
-                // The locked hotpath 0.21.5/0.22.0 formatters emit ns/µs/ms/s,
-                // B/KB/MB/GB/TB, and percentages; they do not emit KiB or
-                // compound durations. Keep unit normalization in Quantity.
-                let quantity = |k: &str| s(k).and_then(|value| Quantity::parse(&value));
-                threads.push(HotpathThread {
-                    name: s("name").unwrap_or_default(),
-                    status: s("status"),
-                    cpu_percent: quantity("cpu_percent"),
-                    cpu_percent_max: quantity("cpu_percent_max"),
-                    cpu_percent_avg: quantity("cpu_percent_avg"),
-                    alloc_bytes: quantity("alloc_bytes"),
-                    dealloc_bytes: quantity("dealloc_bytes"),
-                    mem_diff: quantity("mem_diff"),
-                });
-            }
+    for (key, section, kind) in [
+        ("functions_timing", "timing", QuantityKind::Duration),
+        ("functions_alloc", "alloc", QuantityKind::Bytes),
+    ] {
+        if let Some(value) = obj.get(key) {
+            parse_functions_section(value, section, kind, &mut report);
         }
     }
-
-    if functions.is_empty() && threads.is_empty() {
-        return None;
+    if let Some(value) = obj.get("threads") {
+        parse_threads_section(value, &mut report);
     }
 
-    Some(HotpathData {
-        functions,
-        threads,
-        thread_summary,
-    })
+    // With no usable data, let callers use their existing unreadable-report
+    // output. Keep the loss counts when there is a partial report to show.
+    (!report.data.functions.is_empty()
+        || !report.data.threads.is_empty()
+        || !report.data.thread_summary.is_empty())
+    .then_some(report)
 }
 
 fn parse_functions_section(
-    value: &serde_json::Value,
+    value: &Value,
     section: &str,
-    out: &mut Vec<HotpathFunction>,
+    kind: QuantityKind,
+    report: &mut ParsedHotpath,
 ) {
-    let Some(obj) = value.as_object() else { return };
-    let description = obj
-        .get("description")
-        .and_then(|v| v.as_str())
-        .map(String::from);
-    let Some(data) = obj.get("data").and_then(|v| v.as_array()) else {
+    let Some(obj) = value.as_object() else {
+        report.loss.sections += 1;
         return;
     };
-
-    for (ordinal, entry) in data.iter().enumerate() {
-        let s = |k: &str| entry.get(k).and_then(|v| v.as_str()).map(String::from);
-        // Function durations and allocation sizes use the same formatter
-        // spellings as thread metrics.
-        let quantity = |k: &str| s(k).and_then(|value| Quantity::parse(&value));
-        let percentiles = entry
-            .as_object()
-            .into_iter()
-            .flat_map(|fields| fields.iter())
-            .filter_map(|(key, value)| {
-                let percentile = Percentile::parse_key(key)?;
-                let metric = Quantity::parse(value.as_str()?)?;
-                Some((percentile, metric))
-            })
-            .collect::<BTreeMap<_, _>>();
-        #[allow(clippy::cast_possible_wrap)]
-        let ord = ordinal as i64;
-        out.push(HotpathFunction {
-            section: section.to_owned(),
-            description: description.clone(),
-            ordinal: ord,
-            name: s("name").unwrap_or_default(),
-            calls: entry.get("calls").and_then(serde_json::Value::as_i64),
-            avg: quantity("avg"),
-            total: quantity("total"),
-            percent_total: quantity("percent_total"),
-            percentiles,
-        });
+    let Some(entries) = obj.get("data").and_then(Value::as_array) else {
+        report.loss.sections += 1;
+        return;
+    };
+    let description = obj.get("description").and_then(Value::as_str);
+    for (ordinal, entry) in entries.iter().enumerate() {
+        if let Some(function) = parse_function(entry, ordinal, section, description, kind) {
+            report.data.functions.push(function);
+        } else {
+            report.loss.entries += 1;
+        }
     }
+}
+
+fn parse_function(
+    entry: &Value,
+    ordinal: usize,
+    section: &str,
+    description: Option<&str>,
+    kind: QuantityKind,
+) -> Option<HotpathFunction> {
+    let name = string_field(entry, "name")?;
+    let function = HotpathFunction {
+        section: section.to_owned(),
+        description: description.map(str::to_owned),
+        ordinal: i64::try_from(ordinal).ok()?,
+        name: name.to_owned(),
+        calls: entry
+            .get("calls")
+            .and_then(Value::as_i64)
+            .filter(|n| *n >= 0),
+        avg: metric(entry, "avg", kind),
+        total: metric(entry, "total", kind),
+        percent_total: metric(entry, "percent_total", QuantityKind::Percent),
+        percentiles: entry
+            .as_object()?
+            .iter()
+            .filter_map(|(key, value)| {
+                Some((Percentile::parse_key(key)?, parse_metric(value, kind)?))
+            })
+            .collect(),
+    };
+    let scalar_metrics = [&function.avg, &function.total, &function.percent_total];
+    (function.calls.is_some()
+        || scalar_metrics
+            .iter()
+            .filter_map(|q| q.as_ref())
+            .any(is_numeric)
+        || function.percentiles.values().any(is_numeric))
+    .then_some(function)
+}
+
+fn parse_threads_section(value: &Value, report: &mut ParsedHotpath) {
+    let Some(obj) = value.as_object() else {
+        report.loss.sections += 1;
+        return;
+    };
+    report.data.thread_summary = thread_summary(obj);
+    let Some(data) = obj.get("data") else {
+        return;
+    };
+    let Some(entries) = data.as_array() else {
+        report.loss.sections += 1;
+        return;
+    };
+    for entry in entries {
+        if let Some(thread) = parse_thread(entry) {
+            report.data.threads.push(thread);
+        } else {
+            report.loss.entries += 1;
+        }
+    }
+}
+
+fn thread_summary(obj: &Map<String, Value>) -> Vec<KvPair> {
+    [
+        "rss_bytes",
+        "total_alloc_bytes",
+        "total_dealloc_bytes",
+        "alloc_dealloc_diff",
+    ]
+    .into_iter()
+    .filter_map(|key| {
+        let text = obj.get(key)?.as_str()?;
+        (!text.trim().is_empty()).then(|| KvPair::text(KvKey::thread_summary(key), text))
+    })
+    .collect()
+}
+
+fn parse_thread(entry: &Value) -> Option<HotpathThread> {
+    let name = string_field(entry, "name")?;
+    let thread = HotpathThread {
+        name: name.to_owned(),
+        status: string_field(entry, "status").map(str::to_owned),
+        cpu_percent: metric(entry, "cpu_percent", QuantityKind::Percent),
+        cpu_percent_max: metric(entry, "cpu_percent_max", QuantityKind::Percent),
+        cpu_percent_avg: metric(entry, "cpu_percent_avg", QuantityKind::Percent),
+        alloc_bytes: metric(entry, "alloc_bytes", QuantityKind::Bytes),
+        dealloc_bytes: metric(entry, "dealloc_bytes", QuantityKind::Bytes),
+        mem_diff: metric(entry, "mem_diff", QuantityKind::Bytes),
+    };
+    // Hotpath can report a thread's state before it has CPU measurements.
+    let has_state = thread.status.is_some()
+        && entry
+            .get("os_tid")
+            .and_then(Value::as_u64)
+            .is_some_and(|id| id > 0);
+    (has_state || thread.metrics().into_iter().flatten().any(is_numeric)).then_some(thread)
+}
+
+impl HotpathFunction {
+    pub(crate) fn has_display_data(&self) -> bool {
+        !self.name.trim().is_empty()
+            && (self.calls.is_some_and(|n| n >= 0)
+                || self.avg.is_some()
+                || self.total.is_some()
+                || self.percent_total.is_some()
+                || !self.percentiles.is_empty())
+    }
+}
+
+impl HotpathThread {
+    fn metrics(&self) -> [Option<&Quantity>; 6] {
+        [
+            self.cpu_percent.as_ref(),
+            self.cpu_percent_max.as_ref(),
+            self.cpu_percent_avg.as_ref(),
+            self.alloc_bytes.as_ref(),
+            self.dealloc_bytes.as_ref(),
+            self.mem_diff.as_ref(),
+        ]
+    }
+
+    pub(crate) fn has_display_data(&self) -> bool {
+        !self.name.trim().is_empty()
+            && (self.status.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || self.metrics().into_iter().any(|metric| metric.is_some()))
+    }
+}
+
+fn string_field<'a>(entry: &'a Value, key: &str) -> Option<&'a str> {
+    entry.get(key)?.as_str().filter(|s| !s.trim().is_empty())
+}
+
+fn metric(entry: &Value, key: &str, kind: QuantityKind) -> Option<Quantity> {
+    parse_metric(entry.get(key)?, kind)
+}
+
+fn parse_metric(value: &Value, kind: QuantityKind) -> Option<Quantity> {
+    let text = value.as_str()?;
+    let quantity = Quantity::parse(text)?;
+    // Keep the reported spelling for older render-only values, including
+    // allocation counts and sampling placeholders. They supply no numeric
+    // evidence by themselves and must never be used for a delta.
+    if quantity.kind().is_some_and(|actual| actual != kind) {
+        return Some(Quantity::DisplayText(text.trim().to_owned()));
+    }
+    Some(quantity)
+}
+
+fn is_numeric(quantity: &Quantity) -> bool {
+    quantity.kind().is_some()
 }
 
 #[cfg(test)]
@@ -146,6 +253,7 @@ mod tests {
         clippy::useless_vec
     )]
     use super::hotpath_data_from_json;
+    use crate::db::Quantity;
 
     #[test]
     fn returns_none_when_no_hotpath_sections_exist() {
@@ -206,7 +314,7 @@ mod tests {
             }
         });
 
-        let parsed = hotpath_data_from_json(&json).expect("hotpath");
+        let parsed = hotpath_data_from_json(&json).expect("hotpath").data;
         assert_eq!(parsed.functions.len(), 2);
         assert_eq!(parsed.functions[0].section, "timing");
         assert_eq!(parsed.functions[1].section, "alloc");
@@ -233,5 +341,64 @@ mod tests {
             "threads": { "data": [] }
         });
         assert!(hotpath_data_from_json(&json).is_none());
+    }
+
+    #[test]
+    fn drops_malformed_rows_and_counts_them_in_a_partial_report() {
+        let json = serde_json::json!({
+            "functions_timing": { "data": [
+                null,
+                {"total": "3 ms"},
+                {"name": " \t", "calls": 1},
+                {"name": "no_metrics", "calls": -1},
+                {"name": "wrong_dimension", "total": "4 B"},
+                {"name": "invalid_spelling", "total": "many ms"},
+                {"name": "calls_only", "calls": 0, "total": "N/A"},
+                {"name": "percentile_only", "p99.9": "5 ns"}
+            ] },
+            "functions_alloc": { "data": false },
+            "threads": { "data": [
+                {"name": "name_only"},
+                {"cpu_percent": "30%"},
+                {"name": "wrong_cpu_dimension", "cpu_percent": "7 ms"},
+                {"name": "first_sample", "status": "Sleeping", "os_tid": 4},
+                {"name": "worker", "mem_diff": "-8 B"}
+            ] }
+        });
+        let parsed = hotpath_data_from_json(&json).expect("partial report");
+        assert_eq!(parsed.loss.sections, 1);
+        assert_eq!(parsed.loss.entries, 9);
+        let [calls, percentile] = parsed.data.functions.as_slice() else {
+            panic!("expected two functions");
+        };
+        assert_eq!(calls.name, "calls_only");
+        assert_eq!(calls.calls, Some(0));
+        assert_eq!(calls.total, Some(Quantity::DisplayText("N/A".to_owned())));
+        assert_eq!(percentile.ordinal, 7);
+        assert_eq!(
+            percentile.percentiles.values().next(),
+            Some(&Quantity::DurationNs(5))
+        );
+        assert_eq!(parsed.data.threads.len(), 2);
+        assert_eq!(parsed.data.threads[0].name, "first_sample");
+        assert_eq!(parsed.data.threads[1].mem_diff, Some(Quantity::Bytes(-8)));
+
+        let shown = crate::hotpath_fmt::format_hotpath_report(&parsed, 0).expect("report");
+        assert!(shown.contains("skipped malformed data (sections: 1, rows: 9)"));
+        assert!(!shown.contains("name_only"));
+        let diff = crate::hotpath_fmt::format_hotpath_diff(&parsed, &parsed, 0).expect("diff");
+        assert!(diff.contains("hotpath A: skipped malformed data (sections: 1, rows: 9)"));
+        assert!(diff.contains("hotpath B: skipped malformed data (sections: 1, rows: 9)"));
+    }
+
+    #[test]
+    fn keeps_the_unreadable_fallback_and_recognizes_a_thread_summary_on_its_own() {
+        let malformed = serde_json::json!({"functions_timing": {"data": [null, {}]}});
+        assert!(hotpath_data_from_json(&malformed).is_none());
+
+        let summary = serde_json::json!({"threads": {"rss_bytes": "20 MB", "data": []}});
+        let parsed = hotpath_data_from_json(&summary).expect("summary");
+        let shown = crate::hotpath_fmt::format_hotpath_report(&parsed, 0).expect("report");
+        assert_eq!(shown, "threads (RSS: 20 MB)\n");
     }
 }

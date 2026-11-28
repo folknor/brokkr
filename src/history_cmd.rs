@@ -83,8 +83,7 @@ pub(crate) fn record_history(
         };
 
         let kernel = host::kernel::kernel_version();
-        let memory = host::memory::collect();
-        let avail_memory_mb = i64::try_from(memory.available_mb).ok();
+        let avail_memory_mb = host::memory::host_available_mib();
 
         #[allow(clippy::cast_possible_wrap)]
         let elapsed = elapsed_ms as i64;

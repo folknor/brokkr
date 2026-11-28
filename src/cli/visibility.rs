@@ -4,9 +4,9 @@
 //! policy, worktree selection, disk gate, default mode, run log and tool
 //! probes; `COMMANDS` lists every `CommandId` so registry checks can prove
 //! the catalogue complete. Dispatch decides `reads_only` once per invocation
-//! and feeds it to `lock_for`, `run_log_for` and tree selection, so a command
-//! that only reads (a `brokkr bench --dry-run`, or one that only lists,
-//! describes or refuses) takes no lock, writes no log and gets no tree.
+//! and feeds it to `lock_for`, `run_log_for` and tree selection. A read-only
+//! invocation skips the standard command hold and run log. An invocation
+//! that queries Cargo may still need a hold to apply or recover tree edits.
 //!
 //! Applicability hides a command from `--help` but never from the parser: a
 //! hidden subcommand still parses, and dispatch refuses it from the same
@@ -142,9 +142,8 @@ pub(crate) fn visible_to(vis: &Visibility, project: &Project) -> bool {
     }
 }
 impl CommandSpec {
-    /// The lock this invocation takes: the command's, except where the
-    /// invocation only reads config and inputs, which no lock protects
-    /// ([`Self::reads_only`] decides, once per invocation). A
+    /// Whether dispatch takes the standard command hold. Modes that only
+    /// read config and inputs skip it ([`Self::reads_only`] decides). A
     /// `brokkr bench --dry-run` builds and stores nothing, so a queue of them
     /// can be checked while a bench holds the lock, and listing or describing
     /// the benches never waits behind a running check.
@@ -192,10 +191,21 @@ impl CommandSpec {
             super::Command::Serve(super::ServeCmd { target, stop, .. }) => {
                 target.is_none() || stop.is_some()
             }
-            // Listing what install would install reads metadata only.
+            // Listing install names has no build, post-install steps or run log.
             super::Command::Install(super::InstallCmd { names: true, .. }) => true,
             _ => false,
         }
+    }
+
+    /// Cargo invocations outside the standard command hold that need a
+    /// conditional hold for tree policy or recovery.
+    pub(crate) fn uses_conditional_tree_lock(command: &super::Command) -> bool {
+        matches!(
+            command,
+            super::Command::Fmt(_)
+                | super::Command::Env
+                | super::Command::Install(super::InstallCmd { names: true, .. })
+        )
     }
 
     pub(crate) fn uses_worktree(

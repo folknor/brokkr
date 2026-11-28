@@ -798,7 +798,8 @@ fn unreferenced_preset_err(name: &str) -> DevError {
 /// more `[textlint_preset.<name>]` blocks via `preset`; those are combined in
 /// declaration order (see [`merge_preset_into_combined`]) and layered under the
 /// rule (see [`apply_textlint_preset`]), so `paths` may come from the preset.
-/// A preset that no rule references is rejected.
+/// A remaining preset that no rule references is rejected. Composition drops
+/// unreferenced user-only preset tables before parsing to preserve load behavior.
 fn parse_textlint(
     table: &toml::map::Map<String, toml::Value>,
 ) -> Result<Vec<TextlintRule>, DevError> {

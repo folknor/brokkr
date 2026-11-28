@@ -2,9 +2,9 @@
 //! `.brokkr/litehtml-visual.db` and `.brokkr/sluggrs-visual.db`.
 //!
 //! `visual` and `approve` open a store read-write ([`VisualDb::open`]); the
-//! query commands open it read-only. The first open imports the subject's
-//! legacy tables from `results.db` once, recorded in `brokkr_imports`, and
-//! leaves the legacy tables in place.
+//! query commands upgrade older schemas in memory. When a query opens a
+//! new or current store, it can perform the one-time import from `results.db`
+//! and record it in `brokkr_imports`. The legacy tables stay in place.
 
 use std::path::{Path, PathBuf};
 
@@ -189,7 +189,7 @@ impl VisualDb {
         Ok(Self { conn, layout })
     }
 
-    /// Open a query-only connection, upgrading an older visual file first.
+    /// Open a query-only connection, upgrading an older visual file in memory.
     /// When neither a visual file nor legacy tables exist, query an empty
     /// in-memory schema without creating a project file.
     pub(crate) fn open_read_only(
@@ -201,14 +201,18 @@ impl VisualDb {
         let legacy_results_path = state.results_db();
         let legacy_results_path = legacy_results_path.as_path();
         let conn = if path.exists() {
-            crate::db::store::open_read_only_migrating(
+            crate::db::store::open_read_only_with_snapshot(
                 &path,
                 layout.store_name,
                 SCHEMA_VERSION,
-                || {
-                    let conn = open_writable(&path, &layout)?;
-                    import_legacy(&conn, legacy_results_path, &layout)?;
-                    Ok(())
+                |snapshot| {
+                    crate::db::store::migrate(
+                        snapshot,
+                        layout.store_name,
+                        SCHEMA_VERSION,
+                        |conn, _current| initialize(conn, &layout),
+                    )?;
+                    import_legacy(snapshot, legacy_results_path, &layout)
                 },
             )?
         } else if let Some(data) = read_legacy(legacy_results_path, &layout)? {
@@ -225,7 +229,10 @@ impl VisualDb {
 
         // A current-version destination may predate the import marker if an
         // earlier process stopped between schema setup and row transfer.
-        if !legacy_imported(&conn)? && has_legacy_tables(legacy_results_path, &layout)? {
+        if conn.is_readonly(rusqlite::MAIN_DB)?
+            && !legacy_imported(&conn)?
+            && has_legacy_tables(legacy_results_path, &layout)?
+        {
             drop(conn);
             let writable = open_writable(&path, &layout)?;
             import_legacy(&writable, legacy_results_path, &layout)?;
@@ -1149,6 +1156,79 @@ fn map_result_row(row: &Row<'_>) -> rusqlite::Result<ResultRow> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn seed_litehtml_run(path: &Path, run_id: &str) -> Result<Connection, DevError> {
+        let conn = Connection::open(path)?;
+        conn.execute_batch(
+            "CREATE TABLE mechanical_runs (
+                run_id TEXT PRIMARY KEY,
+                timestamp TEXT NOT NULL DEFAULT (datetime('now')),
+                [commit] TEXT NOT NULL,
+                dirty INTEGER NOT NULL DEFAULT 0
+            );",
+        )?;
+        conn.execute(
+            "INSERT INTO mechanical_runs (run_id, timestamp, [commit])
+             VALUES (?1, '2026-01-01', 'abc')",
+            [run_id],
+        )?;
+        Ok(conn)
+    }
+
+    #[test]
+    fn old_visual_store_upgrades_and_imports_on_a_query_only_copy() -> Result<(), DevError> {
+        let dir = crate::test_scratch::scratch("visual-db", "old_store_query");
+        let state = ProjectState::new(&dir);
+        std::fs::create_dir_all(state.root())?;
+        let legacy_path = state.results_db();
+        drop(seed_litehtml_run(&legacy_path, "legacy")?);
+        let path = state.litehtml_visual_db();
+        let old = seed_litehtml_run(&path, "old")?;
+        old.pragma_update(None, "user_version", 1)?;
+        drop(old);
+        let before = std::fs::read(&path)?;
+        let legacy_before = std::fs::read(&legacy_path)?;
+
+        let db = VisualDb::open_read_only(&state, DbSubject::Litehtml)?;
+        assert_eq!(db.run_report("old")?.completion, RunCompletion::Unknown);
+        assert!(db.run_report("legacy")?.summary.is_some());
+        assert!(db.mark_run_complete("old").is_err());
+        drop(db);
+        assert_eq!(std::fs::read(&path)?, before);
+        assert_eq!(std::fs::read(&legacy_path)?, legacy_before);
+
+        let db = VisualDb::open(&state, DbSubject::Litehtml)?;
+        assert!(legacy_imported(&db.conn)?);
+        assert!(db.run_report("legacy")?.summary.is_some());
+        db.mark_run_complete("old")?;
+        assert_eq!(db.run_completion("old")?, RunCompletion::Complete);
+        Ok(())
+    }
+
+    #[test]
+    fn visual_queries_persist_imports_for_new_and_current_stores() -> Result<(), DevError> {
+        let subject = DbSubject::Litehtml;
+        for (name, current) in [("first_query_import", false), ("resume_query_import", true)] {
+            let dir = crate::test_scratch::scratch("visual-db", name);
+            let state = ProjectState::new(&dir);
+            std::fs::create_dir_all(state.root())?;
+            drop(seed_litehtml_run(&state.results_db(), "legacy")?);
+            let path = state.litehtml_visual_db();
+            if current {
+                drop(open_writable(&path, &Layout::for_subject(subject))?);
+            }
+            assert_eq!(path.exists(), current);
+
+            let db = VisualDb::open_read_only(&state, subject)?;
+            assert!(db.run_report("legacy")?.summary.is_some());
+            assert!(db.mark_run_complete("legacy").is_err());
+            drop(db);
+
+            let source = crate::db::store::open_read_only(&path)?;
+            assert!(legacy_imported(&source)?);
+        }
+        Ok(())
+    }
 
     #[test]
     fn report_resolves_literal_prefixes_and_keeps_empty_runs() -> Result<(), DevError> {

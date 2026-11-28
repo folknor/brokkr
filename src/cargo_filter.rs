@@ -304,9 +304,9 @@ fn parse_header(line: &str) -> (String, String) {
         return (line.to_string(), String::new());
     };
 
-    // Short diagnostics can suffix a lint name after a space. Brackets
-    // elsewhere in the message are ordinary diagnostic text. A final bare
-    // identifier in brackets is ambiguous in text output.
+    // Short diagnostics suffix lint names after a space. Text alone gives
+    // the same spelling to a message ending in ` [identifier]`, so take
+    // that suffix as a code to retain lint names from short diagnostics.
     if let Some((message, rule)) = rest
         .trim_end()
         .strip_suffix(']')

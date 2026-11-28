@@ -162,9 +162,12 @@ under `cargo run`.
 The helper is a small static executable with no ELF interpreter, so an
 `LD_PRELOAD` or library path in the program's launch environment can't run
 inside it. brokkr carries it built in and writes it to
-`~/.brokkr/launch/helper/DIGEST/brokkr-launch` on first use. Each launch
-writes a plan file and a receipt under `~/.brokkr/launch/plans/`, outside
-every source and target tree, and removes both when it ends. The helper
+`~/.brokkr/launch/helper/DIGEST/brokkr-launch` on first use. When brokkr
+looks up the helper in a writable cache, it removes partial copies left by
+interrupted writes.
+
+Each launch writes a plan file and a receipt under `~/.brokkr/launch/plans/`,
+outside every source and target tree, and removes both when it ends. The helper
 writes its receipt before anything else. A cargo that ends without one and
 exits 101 is taken as cargo's own failure, a rebuild it couldn't finish,
 and passed through. Something cargo ran in place of the helper and that
@@ -624,11 +627,16 @@ The stamp doesn't see:
 ### --names
 
 `brokkr install --names` prints the bin names `install` would install, one
-per line on stdout, for the same packages, and stops. It builds nothing and
-takes no lock. brokkr lists a bin when the package's default features
-enable each of its `required-features`, following only the package's own
-feature table, since `install` passes no feature flags. Two cases make the
-command fail naming the bin rather than guess:
+per line on stdout, for the same packages, and stops. It builds nothing.
+In a configured tree, brokkr takes the global lock for the listing when
+`disable_toolchain` or `strip_rustflags` is active, or when it needs to recover
+an interrupted edit to the toolchain pin or Cargo config. The lock's
+free-space check applies in those cases.
+
+brokkr lists a bin when the package's default features enable each of its
+`required-features`, following only the package's own feature table, since
+`install` passes no feature flags. Two cases make the command fail naming the
+bin rather than guess:
 
 - a bin that requires a dependency's feature (`dep/feat`)
 - a bin whose answer depends on whether a `dep/feat` entry also enables an
@@ -826,6 +834,9 @@ build-purpose resolver, in this order, first match wins:
 3. `[bin] debug`
 4. release
 
+If you set both `[bin]` keys, brokkr warns once about the conflict, even
+when a command-line flag chooses the profile.
+
 Release by default matches `brokkr test`. `run` expresses the choice as
 `cargo run --release` and `install` as `cargo install --debug`, since cargo's
 two commands disagree about which profile needs naming; `[bin] debug =
@@ -836,11 +847,10 @@ custom profile exists.
 
 ## Lock and toolchain
 
-The commands take the global per-user lock blocking, like every other
-brokkr command that runs cargo, so a concurrent bench run means `[lock]
-waiting for the brokkr lock ...` rather than an error. They run inside the
-`disable_toolchain` window, so brokkr moves a foreign checkout's pinned
-`rust-toolchain.toml` aside for the build exactly as under `check`.
+`run`, `build` and a full `install` wait for the global per-user lock. A
+concurrent bench run means `[lock] waiting for the brokkr lock ...`. When
+`disable_toolchain` is set, brokkr moves a foreign checkout's pinned
+`rust-toolchain.toml` aside for the build, as under `check`.
 
 `run` holds the lock for the program's whole run, not only its build: brokkr
 serializes the program against benchmarks, and `brokkr lock` and `brokkr

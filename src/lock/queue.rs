@@ -41,20 +41,21 @@
 //! empty `<seq>-<token>.ticket` file per waiter that holds a place, created,
 //! deleted and (for any decision) scanned only under the `admit.lock` flock,
 //! which is never unlinked. A waiter's seq is one past the largest ticket
-//! present when it was created, so arrival is ticket creation.
+//! still holding a place when it was created, so arrival is ticket creation.
 //!
 //! A waiter tries the exclusive flock on `brokkr.lock` only under
 //! `admit.lock`, and only when every older ticket belongs to a waiter that is
 //! gone (record absent, cancelled, or unflocked) or stale: its record's mtime,
 //! which a live waiter refreshes every poll round ([`Ticket::heartbeat`]), is
-//! older than [`HEARTBEAT_GRACE`] as observed under the mutex. Stale tickets
-//! are forfeited (deleted) only when that try succeeds, together with the
-//! winner's own. Failed deletions are reported and leave those tickets in
-//! place. A failed flock try costs nobody a place. A waiter that finds its
-//! ticket gone has forfeited and rejoins at the tail; its record, and so its
-//! cancellability, never changed. The invariant: at a successful exclusive
-//! try, every older ticket was already gone or was observed stale under the
-//! mutex.
+//! older than [`HEARTBEAT_GRACE`] as observed under the mutex. A successful
+//! try retires passed stale tickets, the winner's own, and any gone tickets
+//! found in the scan. A failed deletion is reported. A live waiter whose
+//! ticket could not be removed keeps its place. Gone waiters hold no place
+//! even if their tickets remain on disk. A failed flock try costs nobody a
+//! place. A waiter that finds its ticket gone has forfeited and rejoins at
+//! the tail; its record, and so its cancellability, never changed. The
+//! invariant: at a successful exclusive try, every older ticket was already
+//! gone or was observed stale under the mutex.
 //!
 //! A waiter reads the index without the mutex first and takes it (never
 //! blocking on it) only when that read says it may be next, so younger
@@ -324,14 +325,16 @@ impl Ticket {
         let Some(admit) = Admit::try_take(&self.dir)? else {
             return Ok(false);
         };
-        let mut index = settled_index(&self.dir)?;
+        let mut gone = Vec::new();
+        let mut index = settled_index(&self.dir, &mut gone)?;
         let mine = match index.iter().position(|(_, token)| token == &self.token) {
             Some(mine) => mine,
             None => {
                 // First round under the mutex, or a forfeit: take the tail.
                 // Arrival is this creation, so the turn is evaluated at once.
-                // A wrapped sequence would place this waiter ahead of older
-                // ones. Keep the existing order if the tail cannot advance.
+                // Wrapping would place this waiter ahead of older ones.
+                // Renumbering live tickets in place would expose a partial
+                // order if interrupted. Refuse while the live tail is at MAX.
                 let seq = match index.last() {
                     None => 0,
                     Some((seq, _)) => seq.checked_add(1).ok_or_else(|| {
@@ -352,7 +355,7 @@ impl Ticket {
         if !try_lock()? {
             return Ok(false);
         }
-        retire_tickets(&self.dir, &index[..=mine], admit);
+        retire_tickets(&self.dir, gone.iter().chain(&index[..=mine]), admit);
         Ok(true)
     }
 }
@@ -374,7 +377,8 @@ pub(super) fn admit_nonblocking(
     let Some(admit) = Admit::try_take(dir)? else {
         return Ok(None);
     };
-    let index = settled_index(dir)?;
+    let mut gone = Vec::new();
+    let index = settled_index(dir, &mut gone)?;
     for (_, token) in &index {
         if place(dir, token)? == Place::Fresh {
             return Ok(None);
@@ -383,7 +387,7 @@ pub(super) fn admit_nonblocking(
     if !try_lock()? {
         return Ok(Some(false));
     }
-    retire_tickets(dir, &index, admit);
+    retire_tickets(dir, gone.iter().chain(&index), admit);
     Ok(Some(true))
 }
 
@@ -428,7 +432,11 @@ fn remove_ticket(dir: &Path, seq: u64, token: &RunToken) -> io::Result<()> {
 
 /// The exclusive try already succeeded. Keep it even if only some of the
 /// ticket deletions succeed, and release the admission mutex before printing.
-fn retire_tickets(dir: &Path, tickets: &[(u64, RunToken)], admit: Admit) {
+fn retire_tickets<'a>(
+    dir: &Path,
+    tickets: impl IntoIterator<Item = &'a (u64, RunToken)>,
+    admit: Admit,
+) {
     let mut failures = Vec::new();
     for (seq, token) in tickets {
         if let Err(error) = remove_ticket(dir, *seq, token) {
@@ -472,12 +480,14 @@ fn index(dir: &Path) -> io::Result<Vec<(u64, RunToken)>> {
     Ok(out)
 }
 
-/// The index with every gone waiter's ticket removed. Called under the mutex.
-fn settled_index(dir: &Path) -> io::Result<Vec<(u64, RunToken)>> {
+/// The admission index, with gone tickets saved for cleanup after a taken
+/// lock. Liveness decides whether a ticket holds a place. Deferring unlink
+/// failures keeps them out of admission and avoids warning every poll round.
+fn settled_index(dir: &Path, gone: &mut Vec<(u64, RunToken)>) -> io::Result<Vec<(u64, RunToken)>> {
     let mut out = Vec::new();
     for (seq, token) in index(dir)? {
         if place(dir, &token)? == Place::Gone {
-            remove_ticket(dir, seq, &token)?;
+            gone.push((seq, token));
         } else {
             out.push((seq, token));
         }
@@ -658,8 +668,10 @@ pub fn list(dir: &Path) -> io::Result<Vec<Entry>> {
         .map(|(seq, token)| (token.as_str().to_owned(), seq))
         .collect();
     out.sort_by_key(|e| {
+        let seq = seqs.get(e.token.as_str()).copied();
         (
-            seqs.get(e.token.as_str()).copied().unwrap_or(u64::MAX),
+            seq.is_none(),
+            seq,
             e.record.as_ref().map_or(u64::MAX, |r| r.joined),
             e.token.as_str().to_owned(),
         )
@@ -857,6 +869,43 @@ mod tests {
         assert!(error.to_string().contains("sequence is exhausted"));
         assert_eq!(calls.get(), 0);
         assert_eq!(tokens(&dir), std::slice::from_ref(&older.token));
+    }
+
+    #[test]
+    fn a_max_sequence_ticket_is_listed_before_an_unplaced_waiter() {
+        let dir = scratch("sequence_list_order");
+        let unplaced = Ticket::join(&dir, &record("unplaced")).unwrap();
+        let mut later = record("placed");
+        later.joined += 1;
+        let placed = Ticket::join(&dir, &later).unwrap();
+        create_ticket(&dir, u64::MAX, &placed.token).unwrap();
+
+        let listed: Vec<_> = list(&dir).unwrap().into_iter().map(|e| e.token).collect();
+        assert_eq!(listed, [placed.token.clone(), unplaced.token.clone()]);
+    }
+
+    #[test]
+    fn a_gone_ticket_that_cannot_be_unlinked_does_not_use_a_sequence() {
+        let dir = scratch("gone_cleanup_failure");
+        let dead = Ticket::join(&dir, &record("gone")).unwrap();
+        let stuck = ticket_path(&dir, u64::MAX, &dead.token);
+        std::fs::create_dir(&stuck).unwrap();
+        drop(dead);
+
+        let calls = std::cell::Cell::new(0);
+        let waiter = Ticket::join(&dir, &record("waiting")).unwrap();
+        assert!(!waiter.admit(&mut try_lock(&calls, false)).unwrap());
+        assert_eq!(calls.get(), 1);
+        assert!(ticket_path(&dir, 0, &waiter.token).is_file());
+        assert!(waiter.admit(&mut try_lock(&calls, true)).unwrap());
+        assert!(waiter.claim().unwrap());
+        assert_eq!(
+            admit_nonblocking(&dir, &mut try_lock(&calls, true)).unwrap(),
+            Some(true)
+        );
+        assert_eq!(calls.get(), 3);
+        assert!(stuck.is_dir());
+        assert!(!ticket_path(&dir, 0, &waiter.token).exists());
     }
 
     #[test]

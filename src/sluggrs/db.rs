@@ -91,11 +91,22 @@ impl SnapshotDb {
         self.inner.confirm_snapshot_approval(snapshot_id)
     }
 
+    /// An observed embedded approval is evidence of publication, including
+    /// after a failed confirmation or when a PNG arrives through Git.
+    pub fn remember_publication(&self, snapshot_id: &str) -> Result<(), DevError> {
+        if self.baseline(snapshot_id, None)? == SnapshotBaseline::Missing {
+            self.stage_approval(snapshot_id, None)?;
+            self.confirm_approval(snapshot_id)?;
+        }
+        Ok(())
+    }
+
     pub fn mark_run_complete(&self, run_id: &str) -> Result<(), DevError> {
         self.inner.mark_run_complete(run_id)
     }
 
     pub fn report(&self, id: &str) -> Result<db::RunReport, DevError> {
+        // Legacy rows have no end marker. Their completion stays unknown.
         self.inner.run_report(id)
     }
 

@@ -312,7 +312,7 @@ pub(super) fn run_one(
         },
         shape.ceilings.clone(),
         &shape.observe,
-        make_stdout_forwarder(sink.clone()),
+        test_stdout_forwarder(sink.clone(), direct),
         // A direct run has no cargo compile phase: everything on its stderr
         // is the test talking.
         make_stderr_forwarder(sink.clone(), direct),
@@ -361,7 +361,7 @@ pub(super) fn run_one(
     if !direct
         && !run.captured.ending.success()
         && !run.outcome.has_test_activity()
-        && has_pre_launch_compile_error(&stderr_lines)
+        && cargo_build_failed(&stdout_lines, &stderr_lines)
     {
         // One call: `first_sighting` records the signature, so asking twice
         // would answer `true` then `false` and suppress the block it just
@@ -495,19 +495,48 @@ pub(super) fn run_one(
     Ok(RunReport::bare(Outcome::Pass))
 }
 
-/// Cargo's build and launch markers precede test stderr on the same pipe.
-/// Rustdoc can write diagnostics before it emits any typed suite activity.
-/// With no marker, stderr alone cannot distinguish those from build errors.
-fn has_pre_launch_compile_error(stderr_lines: &[&str]) -> bool {
-    stderr_lines
+/// Hide Cargo's machine records from the live display. The runner keeps
+/// them in the capture for classification. After the first build status,
+/// Cargo shares stdout with rustdoc and JSON can be ordinary test output.
+fn test_stdout_forwarder(
+    sink: Option<LineSink>,
+    direct: bool,
+) -> impl FnMut(&str) + Send + 'static {
+    let mut forward = make_stdout_forwarder(sink);
+    let mut reading_build = !direct;
+    move |line| {
+        if reading_build && let Some(record) = check_cmd::CargoRecord::parse(line) {
+            reading_build = !matches!(record, check_cmd::CargoRecord::BuildFinished(_));
+        } else {
+            forward(line);
+        }
+    }
+}
+
+/// Cargo puts the build status before rustdoc output on the same pipe.
+/// Early Cargo errors can precede that record. Without it, or a launch
+/// banner, the remaining stderr heuristic cannot identify who wrote an
+/// error before rustdoc reported any test activity.
+fn cargo_build_failed(stdout_lines: &[&str], stderr_lines: &[&str]) -> bool {
+    let status = stdout_lines
         .iter()
-        .take_while(|line| {
-            let trimmed = line.trim_start();
-            !trimmed.starts_with("Finished ")
-                && !trimmed.starts_with("Doc-tests ")
-                && !is_cargo_running_line(line)
-        })
-        .any(|line| stderr_indicates_compile_error(line))
+        .find_map(|line| match check_cmd::CargoRecord::parse(line) {
+            Some(check_cmd::CargoRecord::BuildFinished(Ok(success))) => Some(success),
+            _ => None,
+        });
+    if let Some(succeeded) = status {
+        return !succeeded;
+    }
+    let reached_launch = stderr_lines.iter().any(|line| {
+        let trimmed = line.trim_start();
+        trimmed.starts_with("Finished ")
+            || trimmed.starts_with("Doc-tests ")
+            || is_cargo_running_line(line)
+    });
+    !reached_launch
+        && stderr_lines
+            .iter()
+            .any(|line| stderr_indicates_compile_error(line))
 }
 
 /// Every completed test's wall, then the test a blown budget killed: its
@@ -859,23 +888,54 @@ mod tests {
     use test_runner::{ExecutionOutcome, ObsEvent, StreamEnd, StreamSource, TestResult};
 
     #[test]
-    fn only_pre_launch_cargo_diagnostics_indicate_a_build_failure() {
+    fn cargo_build_status_wins_when_banners_are_missing() {
+        let passed = r#"{"reason":"build-finished","success":true}"#;
+        let failed = r#"{"reason":"build-finished","success":false}"#;
+        let error = "error[E0425]: cannot find value";
+        assert!(cargo_build_failed(&[failed], &[]));
+        assert!(!cargo_build_failed(&[passed], &[error]));
+        assert!(!cargo_build_failed(&[passed, failed], &[error]));
+    }
+
+    #[test]
+    fn stderr_fallback_requires_an_error_and_no_launch_marker() {
         let error = "error[E0425]: cannot find value";
         for marker in [
             "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.10s",
             "   Doc-tests my_crate",
             "     Running unittests src/lib.rs (/target/debug/deps/my_crate)",
         ] {
-            assert!(!has_pre_launch_compile_error(&[marker, error]));
-            assert!(has_pre_launch_compile_error(&[error, marker]));
+            assert!(!cargo_build_failed(&[], &[marker, error]));
+            assert!(!cargo_build_failed(&[], &[error, marker]));
         }
-        assert!(has_pre_launch_compile_error(&[
-            "   Compiling my_crate v0.1.0",
-            error,
-        ]));
-        assert!(!has_pre_launch_compile_error(&[
-            "error: test failed, to rerun pass `--doc`",
-        ]));
+        assert!(cargo_build_failed(
+            &[],
+            &["   Compiling my_crate v0.1.0", error]
+        ));
+        assert!(!cargo_build_failed(
+            &[],
+            &["error: test failed, to rerun pass `--doc`"]
+        ));
+    }
+
+    #[test]
+    fn cargo_machine_records_are_hidden_only_during_the_build() {
+        let artifact = r#"{"reason":"compiler-artifact","package_id":"example"}"#;
+        let finished = r#"{"reason":"build-finished","success":true}"#;
+        for (direct, expected) in [
+            (false, vec!["build note", artifact]),
+            (true, vec![artifact, "build note", finished, artifact]),
+        ] {
+            let sink = LineSink::default();
+            let mut forward = test_stdout_forwarder(Some(LineSink::clone(&sink)), direct);
+            for line in [artifact, "build note", finished, artifact] {
+                forward(line);
+            }
+            assert!(
+                sink.lock()
+                    .is_ok_and(|lines| { lines.iter().map(String::as_str).eq(expected) })
+            );
+        }
     }
 
     #[test]

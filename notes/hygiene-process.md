@@ -232,15 +232,8 @@ Reported by: lock.
 ## PROC-029 - Lock observation has several definitions of unknown
 
 Sites: `src/lock/collector.rs`, `src/lock/report.rs`, `src/lock/service.rs`, `src/lock_cmd.rs`.
-Missing tick rate becomes 100 in the collector and unavailable in the holder CPU figure. Unknown age and cgroup CPU become zero in some rows. The service reads `self_cpu` twice. The collector holds two full process scans and caches all rows, clipping only for the socket, while the local fallback renders all rows. Activity depth clips silently, and zombie counts depend on rows that survived the wire budget. Queue failures and SIGTERM delivery failures can show as `[lock]` progress. Stop lines omit acquisition and project, unreadable waiter rows omit their token, and a kill refusal joins targets into one long line.
+Guessed tick rates, the double CPU read, unbounded fallback rows and the anonymous stop and waiter diagnostics are fixed. Procfs membership stays best-effort, and older readers still show legacy zero placeholders for unavailable numeric fields, since the wire keys are shared with sibling decoders.
 Enforcement: typed known, unknown and truncated observations in one bounded report model, with one renderer.
-Reported by: lock.
-
-## PROC-030 - Lock test seams take ambient inputs
-
-Sites: `src/lock/hold_protocol.rs`, `src/lock_tokens.rs`, `src/lock/service.rs`.
-`HoldEffects`, path-explicit acquisition, `DrainPolicy`, `decide_with` and injected stop callbacks are useful seams. The lifecycle still takes clocks, sleeps, UID, cwd, argv, env, procfs and entropy internally. A socket test uses the real user socket directory and can create and chmod it.
-Enforcement: a startup context with injected clock, entropy, procfs and sockets, and a disallowed-methods check verified with fixtures.
 Reported by: lock.
 
 ## Reservations
@@ -465,12 +458,6 @@ Listing calls `outstanding`, which sweeps abandoned processes and retires entrie
 Enforcement: one typed registry state machine with an atomic intent commit, an explicit corruption state, a separate ownership handle, and paths derived from verified roots.
 Reported by: worktree-clean-git-deps.
 
-## PROC-062 - Serve process ownership depends on cooperating children
-
-Sites: `src/serve/registry.rs`, `src/process/identity.rs`, `src/serve/carriers.rs`, `src/serve.rs`.
-A child that leaves the process group and namespace, or drops the token across exec, outlives the supervisor. A different boot id is treated as historical even on shared home storage. Missing or denied pidfds can leave stop waiting its full budget while open and signal errors vanish. See also `hygiene-host.md` (procfs facts).
-Enforcement: a host-scoped identity provider with typed uncertainty, and a delegated cgroup or equivalent container per generation where the guarantee must hold.
-Reported by: worktree-clean-git-deps.
 
 ## PROC-063 - Serve lifecycle budgets and its log
 

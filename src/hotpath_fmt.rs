@@ -1,62 +1,125 @@
-//! Pretty-print hotpath profiling data from the results database.
-//!
-//! Reads the structured `HotpathData` produced by parsing the hotpath crate's
-//! JSON output, and formats it as column-aligned ASCII tables for the typed
-//! results views, the bench results views and row recording.
+//! Pretty-print hotpath profiling data as column-aligned tables for the
+//! typed results and the script-bench results views.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
-use crate::db::{HotpathData, HotpathFunction, HotpathThread, KvPair, Percentile, Quantity};
+use crate::db::{
+    HotpathData, HotpathFunction, HotpathThread, KvPair, KvValue, Percentile, Quantity,
+};
 
-/// Functions shown per section when the caller does not choose: `results
-/// --top`'s default, and the report an unstored measured run prints.
+/// Functions shown per section when the caller does not choose.
 pub const DEFAULT_TOP: usize = 10;
 
-/// Format a hotpath report for display.
-///
-/// Returns `None` if `data` contains no functions and no threads.
-pub fn format_hotpath_report(data: &HotpathData, top: usize) -> Option<String> {
-    let timing: Vec<&HotpathFunction> = data
-        .functions
-        .iter()
-        .filter(|f| f.section == "timing")
-        .collect();
-    let alloc: Vec<&HotpathFunction> = data
-        .functions
-        .iter()
-        .filter(|f| f.section == "alloc")
-        .collect();
+const MAX_CELL_BYTES: usize = 80;
+const MAX_THREADS: usize = 50;
+const MAX_PERCENTILES: usize = 16;
 
-    if timing.is_empty() && alloc.is_empty() && data.threads.is_empty() {
-        return None;
-    }
-
-    let mut out = String::new();
-
-    if !timing.is_empty() {
-        format_functions_table(&mut out, &timing, "timing", top);
-    }
-
-    if !alloc.is_empty() {
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        format_functions_table(&mut out, &alloc, "alloc", top);
-    }
-
-    if !data.threads.is_empty() {
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        format_threads_table(&mut out, &data.threads, &data.thread_summary);
-    }
-
-    if out.is_empty() { None } else { Some(out) }
+#[derive(Clone, Copy, Default)]
+pub(crate) struct HotpathLoss {
+    pub(crate) sections: usize,
+    pub(crate) entries: usize,
 }
 
-// ---------------------------------------------------------------------------
-// Functions table (timing or alloc)
-// ---------------------------------------------------------------------------
+impl HotpathLoss {
+    fn is_empty(self) -> bool {
+        self.sections == 0 && self.entries == 0
+    }
+}
+
+/// The common display input for stored typed rows and decoded bench reports.
+pub(crate) struct HotpathView<'a> {
+    pub(crate) data: &'a HotpathData,
+    pub(crate) loss: HotpathLoss,
+}
+
+impl<'a> From<&'a HotpathData> for HotpathView<'a> {
+    fn from(data: &'a HotpathData) -> Self {
+        Self {
+            data,
+            loss: HotpathLoss::default(),
+        }
+    }
+}
+
+impl<'a> HotpathView<'a> {
+    fn function_sections(&mut self) -> [Vec<&'a HotpathFunction>; 2] {
+        let mut timing = Vec::new();
+        let mut alloc = Vec::new();
+        // Historical typed rows are hydrated separately. Filter them here
+        // while keeping their display-only quantities readable.
+        let data = self.data;
+        for function in &data.functions {
+            if !function.has_display_data() {
+                self.loss.entries += 1;
+                continue;
+            }
+            match function.section.as_str() {
+                "timing" => timing.push(function),
+                "alloc" => alloc.push(function),
+                _ => self.loss.entries += 1,
+            }
+        }
+        [timing, alloc]
+    }
+}
+
+/// Format a hotpath report for display, with counts for unusable evidence.
+pub(crate) fn format_hotpath_report<'a>(
+    data: impl Into<HotpathView<'a>>,
+    top: usize,
+) -> Option<String> {
+    let mut view = data.into();
+    let mut out = String::new();
+    for (label, functions) in ["timing", "alloc"]
+        .into_iter()
+        .zip(view.function_sections())
+    {
+        if !functions.is_empty() {
+            separate(&mut out);
+            format_functions_table(&mut out, &functions, label, top);
+        }
+    }
+
+    let threads = view
+        .data
+        .threads
+        .iter()
+        .filter(|thread| thread.has_display_data());
+    let valid_threads = threads.clone().count();
+    view.loss.entries += view.data.threads.len() - valid_threads;
+    let rows: Vec<_> = threads.take(MAX_THREADS).collect();
+    let summary = thread_annotation(&view.data.thread_summary);
+    if !rows.is_empty() || !summary.is_empty() {
+        separate(&mut out);
+        out.push_str(&format!("threads{summary}\n"));
+        if !rows.is_empty() {
+            format_threads_table(&mut out, &rows);
+        }
+        if valid_threads > rows.len() {
+            let omitted = valid_threads - rows.len();
+            out.push_str(&format!("{omitted} more thread rows omitted\n"));
+        }
+    }
+
+    format_loss(&mut out, "hotpath", view.loss);
+    (!out.is_empty()).then_some(out)
+}
+
+fn separate(out: &mut String) {
+    if !out.is_empty() {
+        out.push('\n');
+    }
+}
+
+fn format_loss(out: &mut String, label: &str, loss: HotpathLoss) {
+    if !loss.is_empty() {
+        separate(out);
+        let HotpathLoss { sections, entries } = loss;
+        out.push_str(&format!(
+            "{label}: skipped malformed data (sections: {sections}, rows: {entries})\n"
+        ));
+    }
+}
 
 fn format_functions_table(
     out: &mut String,
@@ -64,92 +127,54 @@ fn format_functions_table(
     label: &str,
     top: usize,
 ) {
-    if functions.is_empty() {
-        return;
-    }
-
     let description = functions
         .first()
-        .and_then(|f| f.description.as_deref())
-        .unwrap_or("");
-
-    let data: &[&HotpathFunction] = if top > 0 && top < functions.len() {
-        &functions[..top]
-    } else {
-        functions
-    };
-
-    // Determine which percentile columns exist.
-    let percentile_keys = detect_percentile_keys(functions);
-
-    // Compute column widths.
-    let mut w_name = "Function".len();
-    let mut w_calls = "Calls".len();
-    let mut w_avg = "Avg".len();
-    let mut w_pcts: Vec<usize> = percentile_keys
-        .iter()
-        .map(|key| key.to_string().len())
-        .collect();
-    let mut w_total = "Total".len();
-    let mut w_pct_total = "% Total".len();
-
-    for f in data {
-        w_name = w_name.max(f.name.len());
-        w_calls = w_calls.max(f.calls.map(|c| c.to_string()).unwrap_or_default().len());
-        w_avg = w_avg.max(metric_text(f.avg.as_ref()).len());
-        for (i, key) in percentile_keys.iter().enumerate() {
-            let val = percentile_value(f, *key);
-            w_pcts[i] = w_pcts[i].max(val.len());
-        }
-        w_total = w_total.max(metric_text(f.total.as_ref()).len());
-        w_pct_total = w_pct_total.max(metric_text(f.percent_total.as_ref()).len());
-    }
-
-    // Header line.
+        .and_then(|function| function.description.as_deref())
+        .unwrap_or_default();
+    let description = display_cell(description);
     out.push_str(&format!("{label} - {description}\n"));
 
-    // Column headers.
-    out.push_str(&format!(
-        "{:<w_name$}  {:>w_calls$}  {:>w_avg$}",
-        "Function", "Calls", "Avg",
-    ));
-    for (i, key) in percentile_keys.iter().enumerate() {
-        out.push_str(&format!(
-            "  {:>width$}",
-            key.to_string().to_uppercase(),
-            width = w_pcts[i]
-        ));
-    }
-    out.push_str(&format!(
-        "  {:>w_total$}  {:>w_pct_total$}\n",
-        "Total", "% Total",
-    ));
+    let percentile_keys = detect_percentile_keys(functions);
+    let visible = &percentile_keys[..percentile_keys.len().min(MAX_PERCENTILES)];
+    let mut headers = ["Function", "Calls", "Avg"].map(str::to_owned).to_vec();
+    headers.extend(
+        visible
+            .iter()
+            .map(|key| display_cell(&key.to_string().to_uppercase())),
+    );
+    headers.extend(["Total", "% Total"].map(str::to_owned));
 
-    // Data rows.
-    for f in data {
-        out.push_str(&format!(
-            "{:<w_name$}  {:>w_calls$}  {:>w_avg$}",
-            f.name,
-            f.calls.map(|c| c.to_string()).unwrap_or_default(),
-            metric_text(f.avg.as_ref()),
-        ));
-        for (i, key) in percentile_keys.iter().enumerate() {
-            out.push_str(&format!(
-                "  {:>width$}",
-                percentile_value(f, *key),
-                width = w_pcts[i]
-            ));
-        }
-        out.push_str(&format!(
-            "  {:>w_total$}  {:>w_pct_total$}\n",
-            metric_text(f.total.as_ref()),
-            metric_text(f.percent_total.as_ref()),
-        ));
+    let rows: Vec<_> = functions
+        .iter()
+        .take(if top == 0 { usize::MAX } else { top })
+        .map(|function| {
+            let mut row = vec![
+                display_cell(&function.name),
+                function
+                    .calls
+                    .filter(|n| *n >= 0)
+                    .map(|n| n.to_string())
+                    .unwrap_or_default(),
+                metric_text(function.avg.as_ref()),
+            ];
+            row.extend(
+                visible
+                    .iter()
+                    .map(|key| metric_text(function.percentiles.get(key))),
+            );
+            row.push(metric_text(function.total.as_ref()));
+            row.push(metric_text(function.percent_total.as_ref()));
+            row
+        })
+        .collect();
+    format_table(out, &headers, &rows, 1);
+
+    let omitted = percentile_keys.len() - visible.len();
+    if omitted > 0 {
+        out.push_str(&format!("{omitted} more percentile columns omitted\n"));
     }
 }
 
-/// Detect which percentile columns are present across the function entries.
-///
 /// Collect all percentile keys present in the section, in numeric order.
 fn detect_percentile_keys(functions: &[&HotpathFunction]) -> Vec<Percentile> {
     functions
@@ -160,181 +185,164 @@ fn detect_percentile_keys(functions: &[&HotpathFunction]) -> Vec<Percentile> {
         .collect()
 }
 
-/// Get a display spelling for a function metric.
-fn metric_text(metric: Option<&Quantity>) -> String {
-    metric.map(ToString::to_string).unwrap_or_default()
+fn format_threads_table(out: &mut String, threads: &[&HotpathThread]) {
+    let has_alloc = threads.iter().any(|thread| {
+        thread.alloc_bytes.is_some() || thread.dealloc_bytes.is_some() || thread.mem_diff.is_some()
+    });
+    let mut headers = ["Thread", "Status", "CPU%", "Max%", "Avg%"]
+        .map(str::to_owned)
+        .to_vec();
+    if has_alloc {
+        headers.extend(["Alloc", "Dealloc", "Diff"].map(str::to_owned));
+    }
+    let rows: Vec<_> = threads
+        .iter()
+        .map(|thread| {
+            let mut row = vec![
+                display_cell(&thread.name),
+                display_cell(thread.status.as_deref().unwrap_or_default()),
+                quantity_or(thread.cpu_percent.as_ref(), "-"),
+                quantity_or(thread.cpu_percent_max.as_ref(), "-"),
+                quantity_or(thread.cpu_percent_avg.as_ref(), "-"),
+            ];
+            if has_alloc {
+                row.extend([
+                    quantity_or(thread.alloc_bytes.as_ref(), "-"),
+                    quantity_or(thread.dealloc_bytes.as_ref(), "-"),
+                    quantity_or(thread.mem_diff.as_ref(), "-"),
+                ]);
+            }
+            row
+        })
+        .collect();
+    format_table(out, &headers, &rows, 2);
 }
 
-/// Get the display spelling of a percentile from a function entry.
-fn percentile_value(f: &HotpathFunction, key: Percentile) -> String {
-    metric_text(f.percentiles.get(&key))
-}
-
-// ---------------------------------------------------------------------------
-// Threads table
-// ---------------------------------------------------------------------------
-
-fn format_threads_table(out: &mut String, threads: &[HotpathThread], summary: &[KvPair]) {
-    if threads.is_empty() {
-        return;
-    }
-
-    // Build header annotation from summary KvPairs.
-    let mut header_parts: Vec<String> = Vec::new();
-    if let Some(rss) = summary.iter().find(|kv| kv.key == "threads.rss_bytes") {
-        header_parts.push(format!("RSS: {}", kv_value_str(rss)));
-    }
-    let alloc_kv = summary
-        .iter()
-        .find(|kv| kv.key == "threads.total_alloc_bytes");
-    let dealloc_kv = summary
-        .iter()
-        .find(|kv| kv.key == "threads.total_dealloc_bytes");
-    if let (Some(alloc), Some(dealloc)) = (alloc_kv, dealloc_kv) {
-        header_parts.push(format!("Alloc: {}", kv_value_str(alloc)));
-        header_parts.push(format!("Dealloc: {}", kv_value_str(dealloc)));
-        if let Some(diff) = summary
-            .iter()
-            .find(|kv| kv.key == "threads.alloc_dealloc_diff")
-        {
-            header_parts.push(format!("Diff: {}", kv_value_str(diff)));
+fn thread_annotation(summary: &[KvPair]) -> String {
+    let mut parts = Vec::new();
+    for (key, label) in [
+        ("threads.rss_bytes", "RSS"),
+        ("threads.total_alloc_bytes", "Alloc"),
+        ("threads.total_dealloc_bytes", "Dealloc"),
+        ("threads.alloc_dealloc_diff", "Diff"),
+    ] {
+        if let Some(kv) = summary.iter().find(|kv| kv.key == key) {
+            let value = match &kv.value {
+                KvValue::Text(text) => display_cell(text),
+                other => display_cell(&other.to_string()),
+            };
+            if !value.trim().is_empty() {
+                parts.push(format!("{label}: {value}"));
+            }
         }
     }
-
-    let has_alloc = threads.iter().any(|t| t.alloc_bytes.is_some());
-
-    // Compute column widths.
-    let mut w_name = "Thread".len();
-    let mut w_status = "Status".len();
-    let mut w_cpu_pct = "CPU%".len();
-    let mut w_cpu_max = "Max%".len();
-    let mut w_cpu_avg = "Avg%".len();
-    let mut w_alloc = "Alloc".len();
-    let mut w_dealloc = "Dealloc".len();
-    let mut w_diff = "Diff".len();
-
-    for t in threads {
-        w_name = w_name.max(t.name.len());
-        w_status = w_status.max(t.status.as_deref().unwrap_or("").len());
-        w_cpu_pct = w_cpu_pct.max(quantity_or_dash(t.cpu_percent.as_ref()).len());
-        w_cpu_max = w_cpu_max.max(quantity_or_dash(t.cpu_percent_max.as_ref()).len());
-        w_cpu_avg = w_cpu_avg.max(quantity_or_dash(t.cpu_percent_avg.as_ref()).len());
-        if has_alloc {
-            w_alloc = w_alloc.max(quantity_or_dash(t.alloc_bytes.as_ref()).len());
-            w_dealloc = w_dealloc.max(quantity_or_dash(t.dealloc_bytes.as_ref()).len());
-            w_diff = w_diff.max(quantity_or_dash(t.mem_diff.as_ref()).len());
-        }
-    }
-
-    // Header.
-    let annotation = if header_parts.is_empty() {
+    if parts.is_empty() {
         String::new()
     } else {
-        format!(" ({})", header_parts.join(", "))
-    };
-    out.push_str(&format!("threads{annotation}\n"));
-
-    // Column headers.
-    out.push_str(&format!(
-        "{:<w_name$}  {:<w_status$}  {:>w_cpu_pct$}  {:>w_cpu_max$}  {:>w_cpu_avg$}",
-        "Thread", "Status", "CPU%", "Max%", "Avg%",
-    ));
-    if has_alloc {
-        out.push_str(&format!(
-            "  {:>w_alloc$}  {:>w_dealloc$}  {:>w_diff$}",
-            "Alloc", "Dealloc", "Diff",
-        ));
+        format!(" ({})", parts.join(", "))
     }
-    out.push('\n');
+}
 
-    // Data rows.
-    for t in threads {
-        out.push_str(&format!(
-            "{:<w_name$}  {:<w_status$}  {:>w_cpu_pct$}  {:>w_cpu_max$}  {:>w_cpu_avg$}",
-            t.name,
-            t.status.as_deref().unwrap_or(""),
-            quantity_or_dash(t.cpu_percent.as_ref()),
-            quantity_or_dash(t.cpu_percent_max.as_ref()),
-            quantity_or_dash(t.cpu_percent_avg.as_ref()),
-        ));
-        if has_alloc {
-            out.push_str(&format!(
-                "  {:>w_alloc$}  {:>w_dealloc$}  {:>w_diff$}",
-                quantity_or_dash(t.alloc_bytes.as_ref()),
-                quantity_or_dash(t.dealloc_bytes.as_ref()),
-                quantity_or_dash(t.mem_diff.as_ref()),
-            ));
+fn metric_text(metric: Option<&Quantity>) -> String {
+    quantity_or(metric, "")
+}
+
+fn quantity_or(metric: Option<&Quantity>, missing: &str) -> String {
+    match metric {
+        Some(Quantity::DisplayText(text)) => display_cell(text),
+        Some(metric) => display_cell(&metric.to_string()),
+        None => missing.to_owned(),
+    }
+}
+
+/// Bound the displayed spelling without changing the identity used for joins.
+fn display_cell(text: &str) -> String {
+    let (prefix, suffix) = if text.len() > MAX_CELL_BYTES {
+        let boundary = text.floor_char_boundary(MAX_CELL_BYTES - 3);
+        (&text[..boundary], "...")
+    } else {
+        (text, "")
+    };
+    let mut cell: String = prefix
+        .chars()
+        .map(|ch| match ch {
+            '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => '?',
+            ch if ch.is_control() => '?',
+            ch => ch,
+        })
+        .collect();
+    cell.push_str(suffix);
+    cell
+}
+
+/// Align cells using the same character count as Rust's format widths.
+fn format_table(out: &mut String, headers: &[String], rows: &[Vec<String>], left_columns: usize) {
+    let mut widths: Vec<_> = headers
+        .iter()
+        .map(|header| header.chars().count())
+        .collect();
+    for row in rows {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(cell.chars().count());
+        }
+    }
+    for row in std::iter::once(headers).chain(rows.iter().map(Vec::as_slice)) {
+        for (index, (cell, &width)) in row.iter().zip(&widths).enumerate() {
+            if index > 0 {
+                out.push_str("  ");
+            }
+            if index < left_columns {
+                out.push_str(&format!("{cell:<width$}"));
+            } else {
+                out.push_str(&format!("{cell:>width$}"));
+            }
         }
         out.push('\n');
     }
 }
 
-/// Return the string value of a `KvPair` for display.
-fn kv_value_str(kv: &KvPair) -> String {
-    kv.value.to_string()
-}
-
-/// Return a typed metric's display value, or "-" when absent.
-fn quantity_or_dash(value: Option<&Quantity>) -> String {
-    value.map_or_else(|| "-".to_owned(), ToString::to_string)
-}
-
-// ---------------------------------------------------------------------------
-// Diff formatting
-// ---------------------------------------------------------------------------
-
 /// Format a side-by-side diff of two hotpath reports.
-///
-/// Returns `None` if neither side contains timing or alloc function data.
-pub fn format_hotpath_diff(
-    data_a: &HotpathData,
-    data_b: &HotpathData,
+pub(crate) fn format_hotpath_diff<'a>(
+    data_a: impl Into<HotpathView<'a>>,
+    data_b: impl Into<HotpathView<'a>>,
     top: usize,
 ) -> Option<String> {
-    let timing_a: Vec<&HotpathFunction> = data_a
-        .functions
-        .iter()
-        .filter(|f| f.section == "timing")
-        .collect();
-    let timing_b: Vec<&HotpathFunction> = data_b
-        .functions
-        .iter()
-        .filter(|f| f.section == "timing")
-        .collect();
-    let alloc_a: Vec<&HotpathFunction> = data_a
-        .functions
-        .iter()
-        .filter(|f| f.section == "alloc")
-        .collect();
-    let alloc_b: Vec<&HotpathFunction> = data_b
-        .functions
-        .iter()
-        .filter(|f| f.section == "alloc")
-        .collect();
-
-    let has_timing = !timing_a.is_empty() || !timing_b.is_empty();
-    let has_alloc = !alloc_a.is_empty() || !alloc_b.is_empty();
-
-    if !has_timing && !has_alloc {
-        return None;
-    }
+    let mut a = data_a.into();
+    let mut b = data_b.into();
+    let [timing_a, alloc_a] = a.function_sections();
+    let [timing_b, alloc_b] = b.function_sections();
 
     let mut out = String::new();
-
-    if has_timing {
-        let section = format_section_diff("timing", &timing_a, &timing_b, top);
-        out.push_str(&section);
-    }
-
-    if has_alloc {
-        if !out.is_empty() {
-            out.push('\n');
+    for (label, side_a, side_b) in [("timing", timing_a, timing_b), ("alloc", alloc_a, alloc_b)] {
+        let section = format_section_diff(label, &side_a, &side_b, top);
+        if !section.is_empty() {
+            separate(&mut out);
+            out.push_str(&section);
         }
-        let section = format_section_diff("alloc", &alloc_a, &alloc_b, top);
-        out.push_str(&section);
     }
+    format_loss(&mut out, "hotpath A", a.loss);
+    format_loss(&mut out, "hotpath B", b.loss);
+    (!out.is_empty()).then_some(out)
+}
 
-    if out.is_empty() { None } else { Some(out) }
+#[derive(Default)]
+struct FunctionTotal<'a> {
+    entries: usize,
+    first_total: Option<&'a Quantity>,
+}
+
+impl FunctionTotal<'_> {
+    fn display(&self) -> String {
+        if self.entries > 1 {
+            format!("{} entries", self.entries)
+        } else {
+            quantity_or(self.first_total, "--")
+        }
+    }
 }
 
 fn format_section_diff(
@@ -343,100 +351,60 @@ fn format_section_diff(
     data_b: &[&HotpathFunction],
     top: usize,
 ) -> String {
-    use std::collections::HashMap;
-
-    // Build name -> entry maps for each side.
-    let mut map_a: HashMap<&str, &HotpathFunction> = HashMap::new();
-    for f in data_a {
-        if !f.name.is_empty() {
-            map_a.insert(&f.name, f);
+    let mut totals: HashMap<&str, [FunctionTotal<'_>; 2]> = HashMap::new();
+    let mut names = Vec::new();
+    for (side, functions) in [data_a, data_b].into_iter().enumerate() {
+        for function in functions
+            .iter()
+            .filter(|function| function.has_display_data())
+        {
+            let name = function.name.as_str();
+            let pair = totals.entry(name).or_insert_with(|| {
+                names.push(name);
+                Default::default()
+            });
+            let total = &mut pair[side];
+            total.entries += 1;
+            if total.entries == 1 {
+                total.first_total = function.total.as_ref();
+            }
         }
     }
 
-    let mut map_b: HashMap<&str, &HotpathFunction> = HashMap::new();
-    for f in data_b {
-        if !f.name.is_empty() {
-            map_b.insert(&f.name, f);
-        }
-    }
-
-    // Union of function names: A's order first, then new-in-B functions.
-    let mut names: Vec<&str> = Vec::new();
-    for f in data_a {
-        if !f.name.is_empty() {
-            names.push(&f.name);
-        }
-    }
-    for f in data_b {
-        if !f.name.is_empty() && !map_a.contains_key(f.name.as_str()) {
-            names.push(&f.name);
-        }
-    }
-
-    if top > 0 && names.len() > top {
-        names.truncate(top);
-    }
-
-    if names.is_empty() {
+    let rows: Vec<_> = names
+        .into_iter()
+        .filter_map(|name| diff_row(name, totals.get(name)?))
+        .take(if top == 0 { usize::MAX } else { top })
+        .collect();
+    if rows.is_empty() {
         return String::new();
     }
 
-    // Precompute display values for each row.
-    let placeholder = "--";
-    let mut row_total_a: Vec<String> = Vec::new();
-    let mut row_total_b: Vec<String> = Vec::new();
-    let mut row_change: Vec<String> = Vec::new();
-
-    for &name in &names {
-        let ta = map_a.get(name).and_then(|f| f.total.as_ref());
-        let tb = map_b.get(name).and_then(|f| f.total.as_ref());
-        row_total_a.push(
-            ta.map(ToString::to_string)
-                .unwrap_or_else(|| placeholder.to_owned()),
-        );
-        row_total_b.push(
-            tb.map(ToString::to_string)
-                .unwrap_or_else(|| placeholder.to_owned()),
-        );
-        row_change.push(format_change_str(ta, tb));
-    }
-
-    // Compute column widths.
-    let mut w_name = "Function".len();
-    let mut w_total_a = "Total A".len();
-    let mut w_total_b = "Total B".len();
-    let mut w_change = "Change".len();
-
-    for (i, &name) in names.iter().enumerate() {
-        w_name = w_name.max(name.len());
-        w_total_a = w_total_a.max(row_total_a[i].len());
-        w_total_b = w_total_b.max(row_total_b[i].len());
-        w_change = w_change.max(row_change[i].len());
-    }
-
-    let mut out = String::new();
-
-    // Header line - prefer A's description, fall back to B's.
     let desc_a = data_a.first().and_then(|f| f.description.as_deref());
     let desc_b = data_b.first().and_then(|f| f.description.as_deref());
-    let description = desc_a.or(desc_b).unwrap_or("");
-    out.push_str(&format!("{label} - {description}\n"));
-
-    // Column headers.
-    out.push_str(&format!(
-        "{:<w_name$}  {:>w_total_a$}  {:>w_total_b$}  {:>w_change$}\n",
-        "Function", "Total A", "Total B", "Change",
-    ));
-
-    // Data rows.
-    for (i, &name) in names.iter().enumerate() {
-        out.push_str(&format!(
-            "{:<w_name$}  {:>w_total_a$}  {:>w_total_b$}  {:>w_change$}\n",
-            name, row_total_a[i], row_total_b[i], row_change[i],
-        ));
-    }
-
+    let description = display_cell(desc_a.or(desc_b).unwrap_or_default());
+    let mut out = format!("{label} - {description}\n");
+    let headers = ["Function", "Total A", "Total B", "Change"].map(str::to_owned);
+    format_table(&mut out, &headers, &rows, 1);
     out
+}
+
+fn diff_row(name: &str, [a, b]: &[FunctionTotal<'_>; 2]) -> Option<Vec<String>> {
+    // IDs in JSON are assigned within the profiled process. Report order
+    // also changes with the measurements. A repeated name cannot be paired
+    // reliably, so give each name one row and disclose its multiplicity.
+    let change = if a.entries > 1 || b.entries > 1 {
+        "ambiguous".to_owned()
+    } else if a.first_total.is_none() && b.first_total.is_none() {
+        return None;
+    } else if (a.entries, b.entries) == (1, 1)
+        && (a.first_total.is_none() || b.first_total.is_none())
+    {
+        "--".to_owned()
+    } else {
+        format_change_str(a.first_total, b.first_total)
+    };
+    Some(vec![display_cell(name), a.display(), b.display(), change])
 }
 
 /// Format a change string comparing two metric values.
@@ -447,7 +415,11 @@ fn format_change_str(a: Option<&Quantity>, b: Option<&Quantity>) -> String {
     match (a, b) {
         (Some(old), Some(new)) => new
             .relative_change_from(old)
-            .map_or_else(|| "--".to_owned(), |percent| format!("{percent:+.1}%")),
+            .filter(|percent| percent.is_finite())
+            .map_or_else(
+                || "--".to_owned(),
+                |percent| display_cell(&format!("{percent:+.1}%")),
+            ),
         (Some(_), None) => "(gone)".to_string(),
         (None, Some(_)) => "(new)".to_string(),
         (None, None) => "--".to_string(),
@@ -964,5 +936,124 @@ mod tests {
             data_lines[0].starts_with("real"),
             "only 'real' should appear"
         );
+    }
+
+    #[test]
+    fn duplicate_names_use_one_diff_row_and_keep_the_next_function_under_top() {
+        let data_a = [
+            make_diff_fn("decode", "1 ms"),
+            make_diff_fn("decode", "9 ms"),
+            make_diff_fn("encode", "10 ms"),
+        ];
+        let data_b = [
+            make_diff_fn("decode", "2 ms"),
+            make_diff_fn("encode", "12 ms"),
+            make_diff_fn("write", "6 ms"),
+            make_diff_fn("write", "5 ms"),
+        ];
+        let a: Vec<_> = data_a.iter().collect();
+        let b: Vec<_> = data_b.iter().collect();
+        let output = format_section_diff("timing", &a, &b, 2);
+        let rows: Vec<_> = output.lines().skip(2).collect();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].starts_with("decode"));
+        assert!(rows[0].contains("2 entries"));
+        assert!(rows[0].contains("2 ms"));
+        assert!(rows[0].ends_with("ambiguous"));
+        assert!(rows[1].starts_with("encode"));
+        assert!(rows[1].ends_with("+20.0%"));
+
+        let all = format_section_diff("timing", &a, &b, 0);
+        let rows: Vec<_> = all.lines().skip(2).collect();
+        assert_eq!(rows.len(), 3);
+        assert!(rows[2].starts_with("write"));
+        assert!(rows[2].ends_with("ambiguous"));
+    }
+
+    #[test]
+    fn uses_the_full_name_even_when_display_labels_are_truncated_identically() {
+        let prefix = "a".repeat(MAX_CELL_BYTES);
+        let a = make_diff_fn(&format!("{prefix}one"), "1 ms");
+        let b = make_diff_fn(&format!("{prefix}two"), "2 ms");
+        assert_eq!(display_cell(&a.name), display_cell(&b.name));
+        let output = format_section_diff("timing", &[&a], &[&b], 0);
+        let rows: Vec<_> = output.lines().skip(2).collect();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].ends_with("(gone)"));
+        assert!(rows[1].ends_with("(new)"));
+    }
+
+    #[test]
+    fn a_function_with_missing_total_is_present_and_has_no_delta() {
+        let mut a = make_diff_fn("decode", "1 ms");
+        a.total = None;
+        a.calls = Some(7);
+        let b = make_diff_fn("decode", "2 ms");
+        let output = format_section_diff("timing", &[&a], &[&b], 0);
+        let row = output.lines().nth(2).expect("comparison row");
+        assert!(row.ends_with("--"));
+        assert!(!output.contains("(new)"));
+        assert!(format_section_diff("timing", &[&a], &[&a], 0).is_empty());
+    }
+
+    #[test]
+    fn bounds_threads_and_rendered_cells_and_keeps_legacy_display_values() {
+        // 76 bytes before the multibyte character exercise the UTF-8 cut.
+        let long_name = format!("bad\n\x1b{}\u{754c}tail", "a".repeat(71));
+        let long_value = "v".repeat(MAX_CELL_BYTES * 2);
+        let mut data = make_timing_data(1);
+        data.functions[0].description = Some(long_value.clone());
+        data.functions[0].calls = None;
+        data.functions[0].avg = None;
+        data.functions[0].total = Some(Quantity::DisplayText("1.2ms".to_owned()));
+        data.functions[0].percent_total = None;
+        data.threads = (0..=MAX_THREADS)
+            .map(|i| HotpathThread {
+                name: if i == 0 {
+                    long_name.clone()
+                } else {
+                    format!("worker_{i}")
+                },
+                status: Some(long_value.clone()),
+                cpu_percent: None,
+                cpu_percent_max: None,
+                cpu_percent_avg: None,
+                alloc_bytes: None,
+                dealloc_bytes: Some(q("8 B")),
+                mem_diff: None,
+            })
+            .collect();
+        data.thread_summary
+            .push(KvPair::text("threads.rss_bytes", long_value.clone()));
+
+        let shown = format_hotpath_report(&data, 0).expect("legacy report");
+        assert!(shown.contains("1.2ms"));
+        assert!(shown.contains("Dealloc"));
+        assert!(shown.contains("8 B"));
+        assert!(shown.contains("bad??"));
+        assert!(!shown.contains('\x1b'));
+        assert!(!shown.contains(&long_value));
+        assert!(!shown.contains(&format!("worker_{MAX_THREADS}")));
+        assert!(shown.contains("1 more thread rows omitted"));
+        assert_eq!(shown.lines().count(), MAX_THREADS + 7);
+        assert_eq!(
+            display_cell(&long_name),
+            format!("bad??{}...", "a".repeat(71))
+        );
+    }
+
+    #[test]
+    fn bounds_percentile_columns_at_the_first_keys_in_numeric_order() {
+        let mut data = make_timing_data(1);
+        for key in (1..=MAX_PERCENTILES + 1).rev() {
+            data.functions[0]
+                .percentiles
+                .insert(p(&format!("p{key}")), q("1 ms"));
+        }
+        let shown = format_hotpath_report(&data, 0).expect("report");
+        let header = shown.lines().nth(1).expect("table header");
+        assert!(header.split_ascii_whitespace().any(|column| column == "P1"));
+        assert!(!header.contains(&format!("P{}", MAX_PERCENTILES + 1)));
+        assert!(shown.contains("1 more percentile columns omitted"));
     }
 }

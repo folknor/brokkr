@@ -17,8 +17,9 @@ The sibling command `brokkr sidecar` queries the profiler store
 databases. The mark flags of `results` (see Marks) are its one write, to an
 existing bench store.
 
-brokkr migrates a store on an older schema first, with the store's
-transactional migrations, then runs the query read-only. An upgrade never makes existing history unreadable. A store
+A read of a store on an older schema runs the store's migrations on a
+private in-memory copy and queries that, leaving the file untouched, so an
+upgrade never makes existing history unreadable. A store
 stamped with a newer schema version than this brokkr knows is refused, by
 queries and writes alike; brokkr never lowers a stamp.
 
@@ -35,6 +36,9 @@ Typed rows appear first in reverse insertion order. Script-bench runs
 follow in reverse start-time order. With no results database and no
 script-bench run of the project, it prints `no results yet (run a benchmark
 first)`.
+
+The typed table shows an env column when any listed row has captured
+environment variables.
 
 Two flags cap the output:
 
@@ -341,13 +345,6 @@ unqualified. A read, write or merge row stored under `--hotpath` or
 `--alloc` before those modes profiled these cells has no profile, and
 qualifying it doesn't give it one.
 
-When a library row is left without a pair, a line beneath it names the other
-side's latest row of the same command, mode, input, captured env and build.
-The line names the first place their identities differ, down to the plan or
-context field (the canonical documents are stored beside the rows), or says
-the identities are equal and the invocations differ. It explains, and never
-claims that difference is the only one.
-
 ### What the key covers
 
 Rows pair when brokkr asked for the same thing, config-derived arguments
@@ -493,7 +490,8 @@ sidecar-only runs and the `--limit` cap, still print.
 ### Store
 
 brokkr opens the bench store read-only and never creates it. A store on an
-older schema is migrated first, as results.db is. A store stamped newer than
+older schema is migrated in place first, unlike results.db, which a read
+upgrades only in memory. A store stamped newer than
 this brokkr, or a file at that path that isn't a bench store, fails a query
 that reads it. brokkr names the file in the error. With no data home to name
 the store in (neither `XDG_DATA_HOME` nor `HOME`) there is no store.
@@ -508,8 +506,12 @@ brokkr retries a request that may succeed on a repeat, with a short growing
 pause. A retry starts only within 20s of the first attempt, and there are
 six attempts at most. Each attempt may wait as long as the server's own
 deadline (five minutes plus a proxy's allowance), so a server that accepts
-connections and then stalls holds the command that long. Each run listed is
-one request to the server.
+connections and then stalls holds the command that long.
+
+For a table, brokkr selects the runs, then requests a summary for each row.
+When a summary has a result and its pairing key cannot establish that the
+result times the whole iteration block, brokkr requests the run again with
+its children to read the result's wall time.
 
 ### Filters
 

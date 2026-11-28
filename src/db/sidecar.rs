@@ -681,25 +681,23 @@ impl SidecarDb {
         id: &RunId,
         run_idx: Option<usize>,
     ) -> Result<bool, DevError> {
-        let truncated = match run_idx {
-            Some(idx) => self.conn.query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM sidecar_summary
-                    WHERE result_uuid = ?1 AND run_idx = ?2 AND capture_truncated != 0
-                 )",
-                rusqlite::params![id.as_str(), sql_run_index(idx)?],
-                |row| row.get::<_, bool>(0),
-            )?,
-            None => self.conn.query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM sidecar_summary
-                    WHERE result_uuid = ?1 AND capture_truncated != 0
-                 )",
-                rusqlite::params![id.as_str()],
-                |row| row.get::<_, bool>(0),
-            )?,
-        };
-        Ok(truncated)
+        // All-run warnings reuse the indexed point query for each declared run.
+        Ok(match run_idx {
+            Some(idx) => self
+                .conn
+                .prepare_cached(
+                    "SELECT 1 FROM sidecar_summary
+                     WHERE result_uuid = ?1 AND run_idx = ?2 AND capture_truncated != 0",
+                )?
+                .exists(rusqlite::params![id.as_str(), sql_run_index(idx)?])?,
+            None => self
+                .conn
+                .prepare_cached(
+                    "SELECT 1 FROM sidecar_summary
+                     WHERE result_uuid = ?1 AND capture_truncated != 0",
+                )?
+                .exists([id.as_str()])?,
+        })
     }
 
     /// Each selected run with a clock finding, as `(run_idx, outliers)`, in

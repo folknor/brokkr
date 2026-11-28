@@ -3,7 +3,7 @@
 //! Discovery chooses targets; activation chooses sweeps; selection admits
 //! packages and projects configured features. This owner turns those inputs
 //! into the Cargo shape. Command differences are policy data, not launcher
-//! decisions. Purpose policy owns profile defaults, feature admission and
+//! decisions. This module owns profile defaults, feature admission and
 //! Cargo profile flags, and a sweep's profile precedence and eligibility: a
 //! `profile_required` pin a `brokkr test` flag contradicts leaves the sweep
 //! out (`eligible_sweep_profile`). Host `features` never enter here: measured builds receive them
@@ -19,7 +19,8 @@ pub(crate) mod requests;
 
 use std::path::Path;
 
-use crate::config::SweepProfile;
+use crate::build::RustProfile;
+use crate::config::{BinConfig, SweepProfile};
 use crate::profile::PlannedSweep;
 
 #[derive(Clone, Copy)]
@@ -29,7 +30,6 @@ pub(crate) enum Purpose {
     Install,
     MemberCheck,
     Check,
-    Test,
     /// `brokkr crit`'s `cargo bench`.
     Crit,
 }
@@ -39,14 +39,11 @@ pub(crate) enum Profile {
     Dev,
     Release,
     Bench,
-    /// A custom `[profile.<name>]`. Constructible only by [`profile`], which
-    /// refuses it for a purpose whose policy lacks `named_profile` - so no
-    /// sweep, member-check or crit request can carry one.
+    /// A custom `[profile.<name>]` for a program build, run or install.
     Named(NamedProfile),
 }
 
-/// A custom profile [`profile`] admitted for a named-profile purpose. The
-/// private field keeps every other module from minting one.
+/// A custom profile from a program recipe's resolved [`RustProfile`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NamedProfile(crate::build::ProfileName);
 
@@ -56,20 +53,17 @@ impl NamedProfile {
     }
 }
 
-fn admitted(p: crate::build::RustProfile) -> Profile {
-    match p {
-        crate::build::RustProfile::Dev => Profile::Dev,
-        crate::build::RustProfile::Release => Profile::Release,
-        crate::build::RustProfile::Named(name) => Profile::Named(NamedProfile(name)),
+impl From<RustProfile> for Profile {
+    fn from(profile: RustProfile) -> Self {
+        match profile {
+            RustProfile::Dev => Self::Dev,
+            RustProfile::Release => Self::Release,
+            RustProfile::Named(name) => Self::Named(NamedProfile(name)),
+        }
     }
 }
 
 struct Policy {
-    default_profile: Profile,
-    configurable_profile: bool,
-    /// Whether a custom profile is selectable: cargo build, run and install
-    /// take `--profile <name>`; the sweep purposes stay dev/release.
-    named_profile: bool,
     features: bool,
     worktree_target: bool,
     dev_flag: Option<&'static str>,
@@ -82,9 +76,6 @@ impl Purpose {
         // cargo run/test/clippy. The flags belong to the purpose, not its caller.
         match self {
             Self::Run | Self::Build => Policy {
-                default_profile: Profile::Release,
-                configurable_profile: true,
-                named_profile: true,
                 features: true,
                 // `build::cargo_build` isolates a worktree's target dir itself,
                 // because the same override must reach its metadata query and
@@ -93,46 +84,25 @@ impl Purpose {
                 dev_flag: None,
                 release_flag: Some("--release"),
             },
-            Self::Test => Policy {
-                default_profile: Profile::Release,
-                configurable_profile: true,
-                named_profile: false,
-                features: true,
-                worktree_target: false,
-                dev_flag: None,
-                release_flag: Some("--release"),
-            },
             Self::Install => Policy {
-                default_profile: Profile::Release,
-                configurable_profile: true,
-                named_profile: true,
                 features: false,
                 worktree_target: false,
                 dev_flag: Some("--debug"),
                 release_flag: None,
             },
             Self::MemberCheck => Policy {
-                default_profile: Profile::Dev,
-                configurable_profile: true,
-                named_profile: false,
                 features: false,
                 worktree_target: false,
                 dev_flag: None,
                 release_flag: Some("--release"),
             },
             Self::Check => Policy {
-                default_profile: Profile::Dev,
-                configurable_profile: true,
-                named_profile: false,
                 features: true,
                 worktree_target: false,
                 dev_flag: None,
                 release_flag: Some("--release"),
             },
             Self::Crit => Policy {
-                default_profile: Profile::Bench,
-                configurable_profile: false,
-                named_profile: false,
                 features: false,
                 worktree_target: true,
                 dev_flag: None,
@@ -142,38 +112,12 @@ impl Purpose {
     }
 }
 
-/// The profile inputs of a build, run or install: the CLI choice and the
-/// command's config default. Precedence is invocation > config > purpose
-/// default; no launcher implements precedence.
-#[derive(Default, Clone)]
-pub(crate) struct Profiles {
-    pub(crate) invocation: Option<crate::build::RustProfile>,
-    pub(crate) configured: Option<crate::build::RustProfile>,
-}
-
-/// Resolve a build/run/install profile. A custom profile reaching a purpose
-/// that cannot take one is refused, never mapped to another profile.
-pub(crate) fn profile(
-    purpose: Purpose,
-    inputs: Profiles,
-) -> Result<Profile, crate::error::DevError> {
-    let policy = purpose.policy();
-    let requested = inputs.invocation.or(inputs.configured);
-    // Checked before the fixed-profile return, so a purpose that ignores
-    // profile inputs (crit) still refuses a custom one rather than
-    // dropping it.
-    if let Some(crate::build::RustProfile::Named(name)) = &requested
-        && !policy.named_profile
-    {
-        return Err(crate::error::DevError::Config(format!(
-            "cargo profile `{}` cannot be used here: this command builds under dev or release only",
-            name.as_str()
-        )));
-    }
-    if !policy.configurable_profile {
-        return Ok(policy.default_profile);
-    }
-    Ok(requested.map_or(policy.default_profile, admitted))
+/// Resolve a program recipe's profile from the invocation, `[bin] profile`,
+/// `[bin] debug` or release. Read the config even when the invocation wins
+/// so a conflict between the two config keys still gets reported.
+pub(crate) fn profile(bin: Option<&BinConfig>, invocation: Option<RustProfile>) -> RustProfile {
+    let configured = bin.and_then(BinConfig::configured_profile);
+    invocation.or(configured).unwrap_or_default()
 }
 
 /// Sweep profile inputs: the CLI `--debug`/`--release`, the `[[check]]`
@@ -206,11 +150,9 @@ pub(crate) enum SweepPurpose {
 
 pub(crate) fn profile_for_sweep(purpose: SweepPurpose, inputs: SweepProfiles) -> SweepProfile {
     let default = match purpose {
-        SweepPurpose::Check => Purpose::Check,
-        SweepPurpose::Test => Purpose::Test,
-    }
-    .policy()
-    .default_profile;
+        SweepPurpose::Check => SweepProfile::Dev,
+        SweepPurpose::Test => SweepProfile::Release,
+    };
     let from_debug = |debug| {
         if debug {
             SweepProfile::Dev
@@ -223,7 +165,7 @@ pub(crate) fn profile_for_sweep(purpose: SweepPurpose, inputs: SweepProfiles) ->
         .map(from_debug)
         .or(inputs.sweep)
         .or_else(|| inputs.configured.map(from_debug))
-        .unwrap_or_else(|| from_debug(default == Profile::Dev))
+        .unwrap_or(default)
 }
 
 /// An invocation's `--debug`/`--release` against a sweep that requires the
@@ -404,61 +346,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn profile_defaults_and_override_precedence_follow_each_contract() {
-        use crate::build::RustProfile;
-        for (purpose, expected) in [
-            (Purpose::Run, Profile::Release),
-            (Purpose::Install, Profile::Release),
-            (Purpose::Test, Profile::Release),
-            (Purpose::Check, Profile::Dev),
-            (Purpose::Crit, Profile::Bench),
+    fn program_profile_precedence_and_cargo_flags() {
+        assert_eq!(profile(None, None), RustProfile::Release);
+        // Config profile, config debug, invocation, chosen name.
+        for (named, debug, invocation, expected) in [
+            (None, None, None, "release"),
+            (None, Some(false), None, "release"),
+            (None, Some(true), None, "dev"),
+            (Some("corpus"), None, None, "corpus"),
+            (Some("corpus"), Some(true), None, "corpus"),
+            (Some("dev"), Some(false), None, "dev"),
+            (Some("release"), Some(true), Some("dev"), "dev"),
+            (None, Some(true), Some("release"), "release"),
+            (Some("dev"), None, Some("corpus"), "corpus"),
         ] {
-            assert_eq!(profile(purpose, Profiles::default()).unwrap(), expected);
+            let bin = BinConfig {
+                profile: named.map(|name| RustProfile::parse(name).unwrap()),
+                debug,
+                ..BinConfig::default()
+            };
+            let invocation = invocation.map(|name| RustProfile::parse(name).unwrap());
+            let resolved = profile(Some(&bin), invocation);
+            assert_eq!(resolved.label(), expected, "{named:?} / {debug:?}");
+            let named_flags = ["--profile", expected];
+            let (build_flags, install_flags): (&[&str], &[&str]) = match expected {
+                "dev" => (&[], &["--debug"]),
+                "release" => (&["--release"], &[]),
+                _ => (&named_flags, &named_flags),
+            };
+            let resolved = Profile::from(resolved);
+            assert_eq!(profile_args(Purpose::Build, &resolved), build_flags);
+            assert_eq!(profile_args(Purpose::Run, &resolved), build_flags);
+            assert_eq!(profile_args(Purpose::Install, &resolved), install_flags);
         }
-        let corpus = RustProfile::parse("corpus").unwrap();
+    }
+
+    #[test]
+    fn sweep_defaults_and_override_precedence() {
         assert_eq!(
-            profile(
-                Purpose::Run,
-                Profiles {
-                    invocation: Some(RustProfile::Release),
-                    configured: Some(corpus.clone()),
-                }
-            )
-            .unwrap(),
-            Profile::Release
+            profile_for_sweep(SweepPurpose::Test, SweepProfiles::default()),
+            SweepProfile::Release
         );
         assert_eq!(
-            profile(
-                Purpose::Build,
-                Profiles {
-                    configured: Some(corpus.clone()),
-                    ..Default::default()
-                }
-            )
-            .unwrap(),
-            admitted(corpus.clone())
-        );
-        assert!(
-            profile(
-                Purpose::Crit,
-                Profiles {
-                    configured: Some(corpus.clone()),
-                    ..Default::default()
-                }
-            )
-            .is_err(),
-            "a fixed-profile purpose refuses a custom profile rather than dropping it"
-        );
-        assert!(
-            profile(
-                Purpose::Check,
-                Profiles {
-                    invocation: Some(corpus),
-                    ..Default::default()
-                }
-            )
-            .is_err(),
-            "a custom profile must never reach a sweep purpose"
+            profile_for_sweep(SweepPurpose::Check, SweepProfiles::default()),
+            SweepProfile::Dev
         );
         assert_eq!(
             profile_for_sweep(
@@ -514,26 +445,17 @@ mod tests {
     }
 
     #[test]
-    fn a_named_profile_renders_as_cargo_profile_flag() {
-        let named = admitted(crate::build::RustProfile::parse("corpus").unwrap());
-        for purpose in [Purpose::Build, Purpose::Run, Purpose::Install] {
-            assert_eq!(profile_args(purpose, &named), ["--profile", "corpus"]);
-        }
-    }
-
-    #[test]
     fn run_preserves_feature_occurrences_and_featureless_purposes_drop_them() {
         let values = vec!["a,b c".into(), "pkg/feature".into()];
-        for purpose in [
-            Purpose::Run,
-            Purpose::Install,
-            Purpose::Check,
-            Purpose::Test,
-            Purpose::Crit,
+        for (purpose, profile) in [
+            (Purpose::Run, Profile::Release),
+            (Purpose::Install, Profile::Release),
+            (Purpose::Check, Profile::Dev),
+            (Purpose::Crit, Profile::Bench),
         ] {
             let shape = resolve(Request {
                 purpose,
-                profile: profile(purpose, Profiles::default()).unwrap(),
+                profile,
                 packages: vec!["-p".into(), "pkg".into()],
                 features: Features::values(&values, false, true),
                 unification: Vec::new(),
@@ -560,35 +482,6 @@ mod tests {
                     ]
                 );
             }
-        }
-    }
-
-    #[test]
-    fn install_names_dev_while_run_names_release() {
-        for (purpose, debug, expected) in [
-            (Purpose::Run, true, Vec::<String>::new()),
-            (Purpose::Run, false, vec!["--release".into()]),
-            (Purpose::Install, true, vec!["--debug".into()]),
-            (Purpose::Install, false, Vec::new()),
-        ] {
-            let shape = resolve(Request {
-                purpose,
-                profile: profile(
-                    purpose,
-                    Profiles {
-                        invocation: Some(crate::build::RustProfile::for_debug(debug)),
-                        ..Default::default()
-                    },
-                )
-                .unwrap(),
-                packages: Vec::new(),
-                features: Features::default(),
-                unification: Vec::new(),
-                targets: Vec::new(),
-                env: Vec::new(),
-                build_root: None,
-            });
-            assert_eq!(shape.args, expected);
         }
     }
 }

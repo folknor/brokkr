@@ -246,9 +246,10 @@ impl ResultsDb {
             "results.db",
             migrate::SCHEMA_VERSION,
             |conn, version| {
-                // Deleting a selected UUID must not discard other runs' embedded
-                // trajectories. The historical migration only knows how to drop them.
-                if version < 9 && super::store::table_exists(conn, "sidecar_samples")? {
+                // The split store has no home for the embedded summary's
+                // payload. Keep the source recoverable, including partial
+                // stores whose remaining tables v9 would leave unrecognized.
+                if version < 9 {
                     for table in ["sidecar_samples", "sidecar_markers", "sidecar_summary"] {
                         if super::store::table_exists(conn, table)?
                             && conn.query_row(
@@ -342,8 +343,8 @@ mod tests {
                                    variant, elapsed_ms, uuid)
                  VALUES ('2026-01-01', 'host', 'abcdef0', '', 'bench inspect',
                          NULL, 1, 'old111');
-                 CREATE TABLE sidecar_samples (run_id INTEGER);
-                 INSERT INTO sidecar_samples VALUES (1);
+                 CREATE TABLE sidecar_samples (result_uuid TEXT, sample_idx INTEGER);
+                 INSERT INTO sidecar_samples VALUES ('old111', 0);
                  PRAGMA user_version = 8;",
             )
             .unwrap();
@@ -368,6 +369,36 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM sidecar_samples", [], |row| row.get(0))
             .unwrap();
         assert_eq!((version, samples), (8, 1));
+    }
+
+    #[test]
+    fn force_keeps_embedded_summary_when_the_samples_table_is_missing() {
+        let path = crate::test_scratch::scratch_path("db-results", "embedded_summary_only");
+        let db = ResultsDb::open(&path).unwrap();
+        db.conn
+            .execute_batch(
+                "CREATE TABLE sidecar_summary (
+                     result_uuid TEXT NOT NULL, run_idx INTEGER NOT NULL DEFAULT 0,
+                     vm_hwm_kb INTEGER, sample_count INTEGER, marker_count INTEGER,
+                     wall_time_ms INTEGER, PRIMARY KEY (result_uuid, run_idx));
+                 INSERT INTO sidecar_summary VALUES ('old111', 0, 200, 0, 0, 50);
+                 PRAGMA user_version = 8;",
+            )
+            .unwrap();
+        drop(db);
+
+        let error = ResultsDb::open_for_delete(&path).err().unwrap();
+        assert!(error.to_string().contains("legacy embedded sidecar data"));
+        let source = super::super::store::open_read_only(&path).unwrap();
+        let version: i64 = source
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        let wall: i64 = source
+            .query_row("SELECT wall_time_ms FROM sidecar_summary", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!((version, wall), (8, 50));
     }
 
     #[test]

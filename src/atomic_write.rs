@@ -59,6 +59,34 @@ pub(crate) fn replace(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     staged.finish(Some(file))
 }
 
+/// Atomically replace the final entry at `path`, using `mode` when supplied.
+/// A symlink at that entry is replaced without reading or writing its target.
+pub(crate) fn replace_no_follow(
+    path: &Path,
+    contents: &[u8],
+    mode: Option<u32>,
+) -> std::io::Result<()> {
+    let mut staged = Staged::with_suffix(path, &per_process_suffix(), false)?;
+    staged.mode = TargetMode::Explicit(mode);
+    let file = staged.write_new(contents)?;
+    staged.finish(Some(file))
+}
+
+/// Atomically restore a symlink entry with its original link text.
+pub(crate) fn replace_symlink(path: &Path, link: &Path) -> std::io::Result<()> {
+    let mut staged = Staged::with_suffix(path, &per_process_suffix(), false)?;
+    staged.leave_tmp = true;
+    let dir = open_dir(&staged.dir)?;
+    let tmp_name = file_name(&staged.tmp)?;
+    let target_name = file_name(&staged.target)?;
+    symlink_at(link, &dir, &tmp_name)?;
+    staged.leave_tmp = false;
+    rename_at(&dir, &tmp_name, &target_name)?;
+    staged.committed = true;
+    DirSync::sync(&dir).warn_if_failed(&staged.target, &staged.dir);
+    Ok(())
+}
+
 /// Why a [`replace_durable`] failed: before the target changed, or after.
 #[derive(Debug)]
 pub(crate) enum DurableError {
@@ -183,10 +211,16 @@ pub(crate) struct Staged {
     target: PathBuf,
     dir: PathBuf,
     tmp: PathBuf,
+    mode: TargetMode,
     committed: bool,
     /// The drop must leave the name at `tmp` alone: it holds another
     /// writer's file.
     leave_tmp: bool,
+}
+
+enum TargetMode {
+    Inherit,
+    Explicit(Option<u32>),
 }
 
 /// What the directory fsync after a publication came to.
@@ -195,6 +229,30 @@ enum DirSync {
     /// The filesystem offers no directory fsync.
     Unsupported(std::io::Error),
     Failed(std::io::Error),
+}
+
+impl DirSync {
+    fn sync(dir: &File) -> Self {
+        match dir.sync_all() {
+            Ok(()) => Self::Synced,
+            // ENOTSUP is EOPNOTSUPP on Linux.
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP)) => {
+                Self::Unsupported(e)
+            }
+            Err(e) => Self::Failed(e),
+        }
+    }
+
+    fn warn_if_failed(self, target: &Path, dir: &Path) {
+        if let Self::Failed(e) = self {
+            crate::output::warn(&format!(
+                "{} was replaced, but syncing {} failed: {e}; whether the new contents \
+                 survive a crash is unconfirmed",
+                crate::output::path(target),
+                crate::output::path(dir)
+            ));
+        }
+    }
 }
 
 impl Staged {
@@ -247,6 +305,7 @@ impl Staged {
             target,
             dir,
             tmp,
+            mode: TargetMode::Inherit,
             committed: false,
             leave_tmp: false,
         })
@@ -270,15 +329,7 @@ impl Staged {
     /// filled it, else of the one at the temp name.
     fn finish(self, file: Option<File>) -> std::io::Result<()> {
         let (target, dir) = (self.target.clone(), self.dir.clone());
-        match self.publish(file)? {
-            DirSync::Synced | DirSync::Unsupported(_) => {}
-            DirSync::Failed(e) => crate::output::warn(&format!(
-                "{} was replaced, but syncing {} failed: {e}; whether the new contents \
-                 survive a crash is unconfirmed",
-                crate::output::path(&target),
-                crate::output::path(&dir)
-            )),
-        }
+        self.publish(file)?.warn_if_failed(&target, &dir);
         Ok(())
     }
 
@@ -347,7 +398,11 @@ impl Staged {
                     crate::output::path(&tmp_shown)
                 )));
             }
-            if let Some(mode) = mode_at(&dir, &target_name) {
+            let mode = match self.mode {
+                TargetMode::Inherit => mode_at(&dir, &target_name),
+                TargetMode::Explicit(mode) => mode,
+            };
+            if let Some(mode) = mode {
                 f.set_permissions(std::fs::Permissions::from_mode(mode))?;
             }
             f.sync_all()?;
@@ -360,14 +415,7 @@ impl Staged {
         }
         published?;
         self.committed = true;
-        Ok(match dir.sync_all() {
-            Ok(()) => DirSync::Synced,
-            // ENOTSUP is EOPNOTSUPP on Linux.
-            Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP)) => {
-                DirSync::Unsupported(e)
-            }
-            Err(e) => DirSync::Failed(e),
-        })
+        Ok(DirSync::sync(&dir))
     }
 }
 
@@ -491,6 +539,15 @@ fn unlink_at(dir: &File, name: &OsStr) -> std::io::Result<()> {
     let name = c_name(name)?;
     // SAFETY: an open descriptor and a NUL-terminated name.
     if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn symlink_at(link: &Path, dir: &File, name: &OsStr) -> std::io::Result<()> {
+    let (link, name) = (c_name(link.as_os_str())?, c_name(name)?);
+    // SAFETY: one open descriptor and two NUL-terminated names.
+    if unsafe { libc::symlinkat(link.as_ptr(), dir.as_raw_fd(), name.as_ptr()) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())

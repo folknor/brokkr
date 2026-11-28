@@ -103,12 +103,15 @@ complete profile doesn't refuse a user `[[script_check]]` with
 `when = "gate"`, as it would its own. That check runs under a complete claim
 and is logged as not run on every other run.
 
-Presets resolve after all config layers are composed, so a user rule can use
-a project preset and a project rule can use a user preset. A preset no
-composed rule references is an error. The exception is a user-only preset
-whose last referencing rule a project shadowed: brokkr drops it, so the
-shadowing opt-out below never fails the load. A project rule that uses a user
-preset loads only on machines that have the user config.
+brokkr resolves presets after composing all config layers. A user rule can
+use a project preset. A project rule that uses a user preset loads only on
+machines that have the user config.
+
+brokkr silently drops an unreferenced preset table defined only in the user
+file, before validating its fields. The user file is shared by every project,
+and most use only some of its presets; a project can also orphan one by
+shadowing its last user rule (the opt-out below). An unreferenced preset
+defined in any project layer is a load error.
 
 **Merging.** The user file is the lowest-precedence config layer. Its entries
 run first, followed by included project files and the project's own file.

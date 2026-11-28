@@ -255,10 +255,7 @@ pub(crate) fn apply_unsetting(
     // evaluator must not read a stale value of any of them.
     let names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
     let effective_env = EffectiveEnv::unsetting(env, unset);
-    FAILED.check_config(
-        config_conflict(&names, &dir, args, &prefix, effective_env),
-        phase,
-    )?;
+    FAILED.check_config(config_conflict(&names, &dir, &prefix, effective_env), phase)?;
     for (name, entry) in &entries {
         if crate::shutdown::is_shutdown_requested() {
             return Err(DevError::Interrupted);
@@ -445,27 +442,36 @@ struct CargoPrefix<'a> {
     directory: Option<&'a str>,
     install_path: Option<&'a str>,
     informational: bool,
+    cargo_args: &'a [&'a str],
 }
 
 impl<'a> CargoPrefix<'a> {
-    fn parse(args: &[&'a str]) -> Self {
-        let mut prefix = Self::default();
-        let mut args = args.iter().copied().take_while(|&arg| arg != "--");
-        while let Some(arg) = args.next() {
+    fn parse(args: &'a [&'a str]) -> Self {
+        let end = args
+            .iter()
+            .position(|&arg| arg == "--")
+            .unwrap_or(args.len());
+        let args = &args[..end];
+        let mut prefix = Self {
+            cargo_args: args,
+            ..Self::default()
+        };
+        let mut rest = args.iter();
+        while let Some(&arg) = rest.next() {
             match arg {
                 "--version" | "--help" | "--list" => prefix.informational = true,
                 "--config" | "--color" | "--explain" => {
-                    args.next();
+                    rest.next();
                 }
                 arg if arg.starts_with('-') => {
                     match short_options(arg).find(|&(flag, _)| !matches!(flag, 'v' | 'q')) {
                         Some(('h' | 'V', _)) => prefix.informational = true,
-                        Some(('C', "")) => prefix.directory = args.next(),
+                        Some(('C', "")) => prefix.directory = rest.next().copied(),
                         Some(('C', tail)) => {
                             prefix.directory = Some(tail.strip_prefix('=').unwrap_or(tail));
                         }
                         Some(('Z', "")) => {
-                            args.next();
+                            rest.next();
                         }
                         _ => {}
                     }
@@ -474,21 +480,25 @@ impl<'a> CargoPrefix<'a> {
                 subcommand => {
                     prefix.subcommand = Some(subcommand);
                     if BUILTIN_WITH_HELP.contains(&subcommand) {
-                        prefix.informational |= builtin_help(subcommand, args.clone());
+                        let tail = rest.as_slice();
+                        let (count, help) = builtin_arg_boundary(subcommand, tail);
+                        let subcommand_end = args.len() - tail.len();
+                        prefix.cargo_args = &args[..subcommand_end + count];
+                        prefix.informational |= help;
                     }
                     break;
                 }
             }
         }
         if prefix.subcommand == Some("install") {
-            while let Some(arg) = args.next() {
+            while let Some(&arg) = rest.next() {
                 match arg {
                     "--path" => {
-                        prefix.install_path = args.next();
+                        prefix.install_path = rest.next().copied();
                         break;
                     }
                     "--config" | "-Z" | "--color" => {
-                        args.next();
+                        rest.next();
                     }
                     arg => {
                         if let Some(path) = arg.strip_prefix("--path=") {
@@ -509,48 +519,48 @@ impl<'a> CargoPrefix<'a> {
     }
 }
 
-/// Scan the subcommand arguments preceding `--`. Run, rustc and rustdoc can
-/// also start forwarding arguments at their first positional word.
-fn builtin_help<'a>(subcommand: &str, args: impl Iterator<Item = &'a str>) -> bool {
+/// Find Cargo's help flag or the end of its own arguments. Run, rustc and
+/// rustdoc can start forwarding at the first positional word.
+fn builtin_arg_boundary(subcommand: &str, args: &[&str]) -> (usize, bool) {
     let forwards_positionals = matches!(subcommand, "run" | "rustc" | "rustdoc");
-    let is_value = |arg: &&str| *arg == "-" || !arg.starts_with('-');
-    let mut args = args.peekable();
-    while let Some(arg) = args.next() {
+    let is_value = |&(_, arg): &(usize, &str)| arg == "-" || !arg.starts_with('-');
+    let mut words = args.iter().copied().enumerate().peekable();
+    while let Some((index, arg)) = words.next() {
         match arg {
-            "--help" => return true,
+            "--help" => return (args.len(), true),
             // Cargo lets --jobs and -j take a value beginning with a hyphen.
             "--jobs" => {
-                args.next();
+                words.next();
             }
             "--color" | "--config" => {
-                args.next_if(is_value);
+                words.next_if(is_value);
             }
             "--package" | "--bin" | "--example" | "--test" | "--bench" | "--features"
             | "--profile" | "--target" | "--target-dir" | "--manifest-path" | "--lockfile-path"
             | "--message-format" | "--print" | "--crate-type" | "--output-format"
                 if forwards_positionals =>
             {
-                args.next_if(is_value);
+                words.next_if(is_value);
             }
             arg if arg != "-" && arg.starts_with('-') => {
                 let flag =
                     short_options(arg).find(|&(flag, _)| !matches!(flag, 'v' | 'q' | 'r' | 'f'));
                 match flag {
-                    Some(('h', _)) => return true,
+                    Some(('h', _)) => return (args.len(), true),
                     Some(('j', "")) => {
-                        args.next();
+                        words.next();
                     }
                     Some(('F' | 'p' | 'Z', "")) => {
-                        args.next_if(is_value);
+                        words.next_if(is_value);
                     }
                     _ => {}
                 }
             }
-            _ if forwards_positionals => return false,
+            _ if forwards_positionals => return (index, false),
             _ => {}
         }
     }
-    false
+    (args.len(), false)
 }
 
 /// A cargo config `[env]` entry naming a configured variable, in the chain
@@ -558,7 +568,6 @@ fn builtin_help<'a>(subcommand: &str, args: impl Iterator<Item = &'a str>) -> bo
 fn config_conflict(
     names: &[&str],
     cwd: &Path,
-    args: &[&str],
     prefix: &CargoPrefix<'_>,
     env: EffectiveEnv<'_>,
 ) -> Result<Option<String>, DevError> {
@@ -591,14 +600,10 @@ fn config_conflict(
     // File-valued arguments and their includes share one include set, as in
     // cargo; each inline argument walks its includes with a fresh one.
     let mut file_seen = std::collections::HashSet::new();
-    let mut i = 0;
-    while let Some(&a) = args.get(i) {
-        if a == "--" {
-            break;
-        }
+    let mut args = prefix.cargo_args.iter().copied();
+    while let Some(a) = args.next() {
         let value = if a == "--config" {
-            i += 1;
-            args.get(i).copied()
+            args.next()
         } else {
             a.strip_prefix("--config=")
         };
@@ -632,7 +637,6 @@ fn config_conflict(
                 }
             }
         }
-        i += 1;
     }
     Ok(None)
 }
@@ -980,7 +984,6 @@ mod tests {
             config_conflict(
                 &["FX_ID"],
                 &dir,
-                args,
                 &CargoPrefix::parse(args),
                 EffectiveEnv::new(&[]),
             )
@@ -994,6 +997,47 @@ mod tests {
     }
 
     #[test]
+    fn forwarded_run_arguments_cannot_supply_cargo_config() {
+        let dir = crate::test_scratch::scratch("cargo_env", "run_forwarded_config");
+        let name = "BROKKR_TEST_RUN_FORWARD_ONLY";
+        let inline = "env.BROKKR_TEST_RUN_FORWARD_ONLY=\"x\"";
+        let joined = "--config=env.BROKKR_TEST_RUN_FORWARD_ONLY=\"x\"";
+        std::fs::write(
+            dir.join("extra.toml"),
+            "[env]\nBROKKR_TEST_RUN_FORWARD_ONLY = 'x'\n",
+        )
+        .unwrap();
+        let check = |args: &[&str]| {
+            config_conflict(
+                &[name],
+                &dir,
+                &CargoPrefix::parse(args),
+                EffectiveEnv::new(&[("CARGO_HOME", "cargo-home")]),
+            )
+            .unwrap()
+        };
+
+        for args in [
+            &["run", "--bin", "app", "argument", "--config", inline][..],
+            &["run", "-vqj", "-1", "argument", joined][..],
+            &["run", "--example=app", "-", "--config", "extra.toml"][..],
+            &["run", "--", "--config", "extra.toml"][..],
+            &["rustc", "argument", joined][..],
+            &["rustdoc", "argument", joined][..],
+        ] {
+            assert!(check(args).is_none(), "{args:?}");
+        }
+        for args in [
+            &["--config", inline, "run", "argument"][..],
+            &["run", "--bin", "app", joined, "argument"][..],
+            &["run", "-vqj", "-1", "--config", "extra.toml", "argument"][..],
+            &["test", "filter", joined][..],
+        ] {
+            assert!(check(args).is_some(), "{args:?}");
+        }
+    }
+
+    #[test]
     fn a_changed_cargo_directory_controls_the_config_walk_and_relative_paths() {
         let dir = crate::test_scratch::scratch("cargo_env", "changed_directory");
         let project = dir.join("project");
@@ -1003,7 +1047,6 @@ mod tests {
             config_conflict(
                 &["FX_ID"],
                 &dir,
-                args,
                 &CargoPrefix::parse(args),
                 EffectiveEnv::new(&[("CARGO_HOME", "cargo-home")]),
             )
@@ -1032,7 +1075,6 @@ mod tests {
         let result = config_conflict(
             &["FX_ID"],
             &dir,
-            &args,
             &CargoPrefix::parse(&args),
             EffectiveEnv::new(&[("CARGO_HOME", "cargo-home")]),
         );
@@ -1076,7 +1118,6 @@ mod tests {
             config_conflict(
                 &["FX_ID"],
                 &dir,
-                args,
                 &CargoPrefix::parse(args),
                 EffectiveEnv::new(&[("CARGO_HOME", "cargo-home")]),
             )

@@ -19,90 +19,35 @@ Defects turned up by the hygiene hunt. Each entry says what the hunter traced; n
 
 ## BUG-103 - Process scans can miss churning or out-of-view carriers
 
-Sites: `src/process/table.rs`, `src/serve/carriers.rs`.
-The snapshot now records failures and serve returns `Unknown` rather than retiring on that evidence. Other snapshot consumers stay best-effort, and process churn or carriers outside serve's visibility contract can still escape a scan.
+Sites: `src/process/table.rs`, `src/serve/carriers.rs`, `src/stray.rs`.
+The snapshot now records failures and serve and the orphan reaper refuse on partial evidence. Other snapshot consumers stay best-effort (the stray reaper skips the completeness check), and process churn or carriers outside serve's visibility contract can still escape a scan.
 Reported by: wave 1 fixer (lateral).
 
-## BUG-104 - Focus output for one package can grow exponentially
+## BUG-007 - Build-error scan falls back to stderr text before Cargo's status record
 
-Sites: `src/cargo/metadata.rs`, `src/deps/focus.rs`.
-The walk now keeps one active path and emits chains one package at a time, preserving every converging route and the output format. The complete sorted output for one package can still grow exponentially; a cap or shortest-path policy would omit routes the docs promise.
-Reported by: wave 1 reviewer (lateral).
-
-## BUG-006 - Journal replay cannot name a build failure
-
-Sites: `src/test_cmd/run.rs`, `src/check_cmd/accounting/reconcile.rs`.
-`BuildFailed` lanes now record `passed: false`, but replay ignores the `passed` field and has no build-specific record, so it cannot say a build failure is why those tests never ran.
+Sites: `src/test_cmd/verdict.rs`, `src/test_cmd/display.rs`.
+Doc-only runs now use Cargo's `build-finished` status. An unsuccessful exit with no build status, launch banner or test activity still classifies from stderr text, since Cargo can fail before emitting the record. The live stderr forwarder for doc-only runs still depends on launch banners and can suppress rustdoc diagnostics when no banner appears.
 Reported by: test-runner.
 
+## BUG-123 - Support-build inventory check and stderr-only loss
 
-## BUG-007 - Build-error scan relies on stderr text when launch markers are absent
+Sites: `src/test_cmd/plan.rs`, `src/test_runner/procgroup.rs`, `src/test_runner/run.rs`, `src/check_cmd/test_execution.rs`.
+`check` now rejects malformed support-build artifact records, but the focused `brokkr test` caller still takes a plain vector. Losing stderr alone escapes typed completeness accounting, because the observation tap represents stdout and a separate capture status needs runner and accounting wiring (a comment at the drain says so). The serial `check` path detects a typed build failure but still writes a generic lane finish.
+Reported by: wave 4 and 5 fixers (lateral).
 
-Sites: `src/test_cmd/verdict.rs`.
-The scan now stops at Cargo's `Finished`, `Doc-tests` or harness launch line and needs an unsuccessful Cargo exit. With neither launch markers nor typed activity, classification still rests on stderr text.
-Reported by: test-runner.
+## BUG-132 - Wave 5 review loose ends
 
-## BUG-010 - Support fingerprint omits linked-library directory contents
-
-Sites: `src/check_cmd/test_execution.rs`.
-Support artifacts are now attributed by Cargo's package id and colliding paths are refused. Link-search directory contents remain outside the fingerprint: Cargo reports directory names, and hashing them recursively would take in unrelated files while still missing libraries found through inherited search paths.
-Reported by: check-orchestration.
-
-## BUG-119 - Nextest journal drops the signal cause of a failure
-
-Sites: `src/check_cmd/nextest_lane.rs`, `src/check_cmd/accounting/reconcile.rs`.
-The misleading `Assertion` detail is gone, but nextest's live finish event carries the signal while the producer journals a generic `Failed`, so replay cannot name it. Keeping it needs a per-test cause in the producer and journal format.
-Reported by: wave 3 fixer (lateral).
-
-## BUG-012 - An independent SIGKILL after shutdown still reads as Interrupted
-
-Sites: `src/check_cmd/nextest_lane.rs`.
-Only the signal nextest sends for this lane's zero-grace shutdown (SIGKILL) now maps to `Interrupted`. An independent SIGKILL reported after a shutdown request is indistinguishable, because nextest exposes the wait status without the sender.
-Reported by: check-orchestration.
+Sites: `src/check_cmd/accounting/reconcile.rs`, `src/lock/collector.rs`, `src/atomic_write.rs`, `src/sidecar_fmt.rs`, `scripts/litehtml-prepare/smoke.js`.
+`Detail::EngineSignal` would serialize as `{"engine_signal": N}` while `as_str` says `signal` (nothing emits it yet). With no tick rate, the collector's unreadable-process count loses its time cut where it used to assume 100 Hz. `replace_symlink` does not clear a leftover temp name before `symlinkat` and never cleans up after a failure. No test now covers `Timeline::segments()` for a lone `i64::MAX` sample. The prepare smoke test uses port 65536 in cache-hit URLs, which WHATWG `URL` rejects.
+Reported by: wave 5 reviewer (lateral).
 
 ## Convention gates
 
-## BUG-016 - Adapter groups stay scoped to scanned workspace roots
+## BUG-125 - Fixture lock stability is checked per batch, not per variant
 
-Sites: `src/manifest.rs`.
-Inheritance now reads omitted nested roots and version alignment compares all declarations, but adapter groups are still resolved only from scanned roots and single-key groups stay dormant, to keep existing configs behaving as before.
-Reported by: convention-gates.
-
-## BUG-122 - Several config and reply paths still trust or echo raw input
-
-Sites: `src/config_parts/compose.rs`, `src/bench/results/mod.rs`, `src/sidecar_cmd/mod.rs`, `docs/commands/results.md`.
-Project and include TOML loaders still render raw decoder errors, which can quote source lines. Remote `Elsewhere` replies trust the returned UUID and project. The sidecar no-store shortcut can return before validating a blank UUID, so the documented empty-prefix refusal depends on store availability. The results guide still says each row takes one request, and promises a canonical plan/context comparison that no reader of `library_documents` provides.
-Reported by: wave 4 fixers (lateral).
-
-## BUG-123 - Smaller recognisers and classifiers miss shapes
-
-Sites: `src/run_log.rs`, `src/check_cmd/test_execution.rs`, `src/config_parts/check.rs`, `src/cpu_topology.rs`, `src/test_runner/procgroup.rs`, `src/check_cmd/selection.rs`, `src/cargo_env.rs`.
-A directory with a valid log name takes a run-log retention slot, since recognition checks only the filename. The support-build parser skips malformed artifact records, so a drained stream can yield an incomplete inventory. The test plan prints `cache domain` as the default policy name during fallback, and the topology probe assumes `cache/index3` is L3 without reading `level`. The stderr drain emits no typed stream-end record, so losing stderr alone escapes the completeness check. The forwarded-argument classifier misses Cargo's `--all` alias for `--workspace`. The config-conflict scan can mistake a forwarded `--config` after a `cargo run` positional for a Cargo option.
-Reported by: wave 4 fixers (lateral).
-
-## BUG-124 - Orphan reaper and lock argv renderer
-
-Sites: `src/test_orphans.rs`, `src/lock/hold_protocol.rs`.
-The orphan reaper still consumes partial process snapshots, with identity verified only at signal delivery. The lock's argv renderer leaves shell metacharacters active in text it labels shell-quoted.
-Reported by: wave 4 fixer (lateral).
-
-## BUG-017 - Script check still passes two crash shapes
-
-Sites: `src/script_check.rs`, `src/config_parts/parser.rs`.
-Signal death and incomplete capture now fail the entry. A whitespace-only `expect` still matches empty output in `exact` mode, and a child crash that `sh` reports as an ordinary numeric exit still passes on the sentinel. Rejecting either changes the existing matching or exit-code contract, which needs approval.
-Reported by: convention-gates.
-
-## BUG-020 - One fixture warning naming two paths can satisfy both
-
-Sites: `src/check_cmd/fixture_lint/manifest.rs`.
-Repeated identical expectations now need distinct warnings, but a single warning whose message names two distinct paths can still satisfy an expectation for each path.
-Reported by: wave 2 fixer (lateral).
-
-## BUG-021 - Fixture lock rollback restores bytes only
-
-Sites: `src/check_cmd/fixture_lint/lock.rs`.
-Lock reads are now required before and after, and a failed seed restores the previous bytes or removes a new lock. The snapshot cannot reconstruct a symlink entry if Cargo replaces it, and a successful seed stays on disk if a later validation step fails.
-Reported by: convention-gates.
+Sites: `src/check_cmd/fixture_lint/mod.rs`.
+The lock bytes are compared before and after the whole variant batch, so a change that one variant makes and a later variant reverts escapes detection. The docs now describe the batch-level check.
+Reported by: wave 5 fixers (lateral).
 
 ## Cargo integration and launch
 
@@ -112,151 +57,84 @@ Sites: `src/rustflags.rs`.
 Test lint allows now go to the final matching cfg key when every target provably shares it. Unknown selectors, differing final keys and string-valued final keys keep the `cfg(all())` fallback, where a later `-D` can still win. Bench placement keeps its existing keys because the result-store validator accepts only those. Separately, Cargo skips cfg-table `rustdocflags` while brokkr models them as active.
 Reported by: cargo-integration.
 
-## BUG-024 - A message ending in a bare bracketed identifier is still ambiguous
-
-Sites: `src/cargo_filter.rs`.
-The text parser now recognises only a trailing, space-delimited lint-shaped suffix, but a message that genuinely ends in `[identifier]` is indistinguishable from a lint code.
-Reported by: cargo-integration.
-
-
-## BUG-030 - Guard config edit can race between compare and rename
-
-Sites: `src/guard.rs`.
-Install and remove now compare the original file contents before replacing and refuse a detected change, but a writer can still land between that comparison and the rename.
-Reported by: lock.
-
-## BUG-032 - Cache publication assumes no concurrent path swap
-
-Sites: `src/runnables.rs`, `src/launch/helper.rs`.
-Snapshots and the launch helper now verify digest and mode before reuse, replace symlink entries and stage exclusively. The checks assume nobody swaps cache paths during publication or launch. Interrupted helper writes can leave staging files in the launch cache that store maintenance does not recognise.
-Reported by: launch-and-install.
-
-## BUG-034 - Git's quiet exit on an unresolvable HEAD yields an unstamped install
-
-Sites: `build.rs`, `src/build_info.rs`.
-A failed build-time status now warns and marks the commit `-unknown`, and install stamping reports probe failures. Git's quiet exit when HEAD cannot resolve to a commit still yields an unstamped install, including for an invalid HEAD.
-Reported by: launch-and-install.
-
 ## BUG-037 - Some data and notice writes stay best-effort
 
 Sites: `src/output/console.rs`, `src/main_parts/bootstrap.rs`.
 Build, passthrough, history and results output now propagate write errors, and a failed run log closes and warns once. `--version` and `install --names` still use the best-effort writer and warn without changing exit status, and operator notices such as empty-result messages stay best-effort.
 Reported by: launch-and-install, results-server-and-stores, config-cli-startup, host-fs-output.
 
-## BUG-112 - results --invocation ignores filters it is documented to reject
+## BUG-126 - Clean reference says env writes the hash cache, and kill doubles a failure line
 
-Sites: `src/cli/schema.rs`, `src/results_cmd.rs`.
-`results --invocation` accepts and ignores explicit `--top`, `--limit` and `--hidden`, though the docs say filters conflict with that view.
-Reported by: wave 2 fixer (lateral).
+Sites: `reference/clean.md`, `src/lock_cmd.rs`.
+`reference/clean.md` still says a lockless `brokkr env` writes the hash cache, though `env` stopped writing it. In `stop_scoped_holder`, a failed stop adds both the error and a separate "stop target" line, so the target reads as a second failure.
+Reported by: wave 5 reconciler (lateral).
 
 ## Lock, process and reservations
 
-## BUG-041 - Queue ticket sequence overflow and cleanup failures
+## BUG-041 - Sequence exhaustion refuses a new queue ticket
 
 Sites: `src/lock/queue.rs`.
-Exhaustion is now refused and cleanup after acquisition is best-effort. A ticket that could not be removed keeps its place, and a later scan can still fail when it cannot remove a gone waiter's ticket.
+Gone waiters no longer hold a place or consume a sequence number, and removal retries after acquisition. Sequence exhaustion still refuses a new ticket, because wrapping would break FIFO order and interrupted renumbering could leave a partial order; this needs a comment at the site before the entry closes.
 Reported by: lock.
 
-## BUG-114 - An existing legacy checkout-key collision stays ambiguous
+## BUG-127 - Lock activity and stray reaping edges
 
-Sites: `src/worktree.rs`.
-New slots use a 128-bit checkout key and reuse, retention, preview and purge check both keys. An existing collision between two same-named checkouts under the old 32-bit key stays ambiguous where Git metadata cannot tell the originating checkouts apart.
-Reported by: wave 2 fixer (lateral).
-
-## Config and CLI
-
-## BUG-052 - User presets are dropped more broadly than documented
-
-Sites: `src/config_parts/compose.rs`, `src/config_parts/parser.rs`, `docs/brokkr.toml.md`.
-`drop_orphaned_user_presets` drops any unreferenced user-only preset, including ones never referenced, and so bypasses the dead-preset and unknown-field checks. The docs describe an exception only for presets orphaned by shadowing. Making this fatal needs config-contract approval.
-Reported by: config-cli-startup.
-
-## BUG-055 - fmt and env take the lock under different conditions
-
-Sites: `src/cli/visibility.rs`, `src/main_parts/bootstrap.rs`, `src/env.rs`, `src/main_parts/dispatch.rs`.
-Both are `LockPolicy::None`. `env` acquires when a tree policy is active or strip recovery is needed, while `fmt` acquires only for `disable_toolchain`. A strip-only tree is filtered for `env` but not `fmt`, and `fmt` misses strip recovery. `install --names` queries Cargo but suppresses the configured tree policy, so it can fail on a missing pinned toolchain where `install` works.
-Reported by: config-cli-startup, worktree-clean-git-deps.
-
-## BUG-056 - clean --dry-run omits reservation and leftover predictions
-
-Sites: `src/clean.rs`, `src/maintenance.rs`.
-The preview no longer takes the hold or touches tree state, but it leaves reservation and backup checks to the real clean (the gate can reclaim leases even on a no-op), omits maintenance leftovers (identifying them safely needs a fresh hold), and still invokes Cargo metadata to resolve the target directory. Since the preview now takes no lock, that metadata read lacks the toolchain-pin window, so it can fail in a tree pinning an uninstalled toolchain where a real clean succeeds.
-Reported by: config-cli-startup, worktree-clean-git-deps.
+Sites: `src/lock/observe.rs`, `src/stray.rs`.
+The activity table silently drops opens above 512. A concurrent stray reap can select a lock-free reader's Cargo metadata call outside its protected process tree.
+Reported by: wave 5 fixers (lateral).
 
 ## Host and output
 
-## BUG-065 - Bench dry run can race an input writer
+## BUG-128 - Physical-core count can undercount on multi-die packages
 
-Sites: `src/bench/params.rs`.
-Dry run and `env` no longer write the hash cache. Dry run still takes no input hold, by documented design (a hold would write a lease and could refuse a preview), so it can race an input writer.
-Reported by: bench, host-fs-output.
+Sites: `src/cpu_topology.rs`.
+The default physical-core counter keys on package and core id, so it undercounts when dies in one package reuse core ids.
+Reported by: wave 5 fixer (lateral).
 
 ## Bench, stores and results
 
-
-## BUG-070 - Host trace window end includes record extraction
-
-Sites: `src/bench/runner/host.rs`, `src/bench/results/host.rs`.
-The window now uses boot-clock readings at both ends, but the upper bound includes record extraction and sampler shutdown. The exact Lua return time would need a new field in the versioned run document.
-Reported by: bench.
-
-## BUG-071 - Preflight cannot attribute a drain cut to one stream
-
-Sites: `src/bench/runner/preflight.rs`, `src/output/child.rs`.
-Report caps and the trim-reap diagnostic are fixed, but on a supervisor drain cut preflight marks both previews possibly incomplete, because the per-stream drain status is private to the supervisor.
-Reported by: bench.
-
-
-## BUG-074 - Forced invalidation refuses an old results file with embedded sidecar rows
-
-Sites: `src/invalidate_cmd.rs`, `src/db/migrate.rs`.
-Typed reads and previews now upgrade older schemas in memory and no longer migrate or recreate files. Forced invalidation of a results file old enough to hold embedded sidecar tables refuses before migrating, since the v8-to-v9 step would drop those rows; there is no transfer. The visual stores and command history still use the shared on-disk migrating opener (`src/visual/db.rs`, `src/history.rs`).
-Reported by: results-server-and-stores, worktree-clean-git-deps.
-
-## BUG-076 - A sample at i64::MAX falls outside the final phase
-
-Sites: `src/sidecar_fmt.rs`.
-Summary and comparison now share clamped deltas and bounded arithmetic, but a sample stamped at `i64::MAX` is excluded from the final half-open phase because its exclusive end cannot be represented. The typed summary also still exposes its sample span under the legacy `wall_ms` key, and the results reader drops iteration indices, so a malformed iteration list of the expected length is not detected (`src/db/query.rs`).
-Reported by: results-server-and-stores.
-
-## BUG-077 - Sidecar --run all reports capture loss session-wide
+## BUG-077 - Sidecar --run all can miss flagged runs on an understated count
 
 Sites: `src/sidecar_cmd/mod.rs`, `src/db/sidecar.rs`.
-Sidecar now reserves stdout and names the UUID and run in capture warnings, but with `--run all` the database API reports capture loss as one session flag, so the warning cannot name the affected runs.
+`--run all` now names each flagged run within the declared session count. If no declared index accounts for the loss flag, brokkr warns for the session, and an understated count can omit flagged indices when another flagged run falls within it. A single query over stored indices would need a change to the run-store facade.
 Reported by: results-server-and-stores.
 
-## BUG-078 - Typed result rows show an empty env
+## BUG-129 - Typed iteration reader drops indices, and old migrations build rows permissively
 
-Sites: `src/db/query.rs`.
-Typed rows still load without children, so `captured_env` is empty although the SQL filter matches env. `--limit` stays per store by choice, since typed insertion order and bench start time measure different events.
-Reported by: results-server-and-stores.
-
-## BUG-081 - Marker producers disagree on the tag channel
-
-Sites: `../ratatoskr/crates/app/src/harness/mod.rs`, `src/sidecar.rs`.
-Ratatoskr reserves `@` but allows `%` at the start of a marker name, which brokkr reads as the tag channel. Cross-repo, filed as ratatoskr#5.
-Reported by: results-server-and-stores.
+Sites: `src/db/query.rs`, `src/db/migrate.rs`, `src/bench/results/mod.rs`, `src/env.rs`.
+The typed results reader sorts by `run_idx` and discards the indices, so a list with a gap of the expected length looks complete. The historical SQL migration has two permissive row builders of its own. The fallback for an entirely unreadable `record.hotpath` can print the whole JSON payload. The four `env` memory fields still fall back to a number when meminfo lacks them.
+Reported by: wave 5 fixers (lateral).
 
 ## Worktree, deps and crit
-
 
 ## BUG-085 - Publication analysis skips registry-only edges to workspace members
 
 Sites: `src/deps/publish_cycle.rs`.
-Publication checks now need a declared local path to identify a member. A registry-only declaration naming a member (a future workspace release) cannot be proved to be that member from the declaration alone, so such edges stay outside the publication check.
+Publication checks now need a declared local path to identify a member. A registry-only declaration naming a member (a future workspace release) cannot be proved to be that member from the declaration alone, so such edges stay outside the publication check; this needs a comment at the site before the entry closes.
 Reported by: worktree-clean-git-deps.
+
+## BUG-130 - Focus merges routes through same-named packages from different sources
+
+Sites: `src/cargo/metadata.rs`, `src/deps/focus.rs`.
+Focus deduplicates by rendered name and version, so distinct package-id routes collapse into one displayed chain when packages from different sources share a name and version.
+Reported by: wave 5 fixer (lateral).
+
+## BUG-131 - Maintenance follows symlinked snapshot entries, and the clean guide overstates gating
+
+Sites: `src/maintenance.rs`, `src/clean.rs`, `docs/commands/clean.md`.
+The snapshot maintenance loop opens each artifact child as a directory before checking its type, so it can traverse a symlink. The clean guide describes isolated targets and artifact snapshots as reservation-gated, while their handlers remove directly. `clean --dry-run` still writes a command-history row at startup.
+Reported by: wave 5 fixers (lateral).
 
 ## Visual projects and datasets
 
-## BUG-088 - Sluggrs legacy approvals lack a digest
+## BUG-088 - Sluggrs first approval can read as absent before confirmation
 
-Sites: `src/sluggrs/cmd.rs`, `src/visual/db.rs`.
-New approvals embed the record in the PNG and publish with one rename. Legacy approval pairs have no digest until brokkr replaces the image, older runs keep unknown completion, and a first approved image that disappears before brokkr confirms publication locally reads as absent.
+Sites: `src/sluggrs/cmd.rs`, `src/sluggrs/db.rs`.
+Publication is now recorded when `visual` reads a valid embedded approval, and later deletion reports `ERROR`. A first approved PNG that disappears before confirmation or observation still reads as absent (confirming before the rename would misclassify interrupted approvals), and old run completion stays unknown because those records lack the evidence.
 Reported by: visual-projects.
 
-
-## BUG-095 - Image validation reads only the header
+## BUG-095 - Non-PNG images are validated by header only
 
 Sites: `scripts/litehtml-prepare/prepare.js`.
-Capture URLs, redirects, browser close and the shared 20 MiB limit are fixed, but a truncated image still passes if `image-size` reads usable dimensions from its header. Placeholder allocation follows pixel dimensions rather than the byte cap, a killed cache write can leave a `.part` file until cleanup, and the pretty-printer reindents raw script and style text.
+PNG payloads are now decoded and placeholders capped, but other formats still use header dimensions, and animated PNG validation covers the default image only.
 Reported by: visual-projects.

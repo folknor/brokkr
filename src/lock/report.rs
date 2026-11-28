@@ -33,7 +33,7 @@
 //!   indented beneath it; a row whose parent is not among the rows is a root;
 //! - the cgroup line is everything charged to the hold's cgroup since entry.
 
-use super::observe::sanitize;
+use super::observe::{clip, sanitize};
 
 /// `write!` into a `String`, which cannot fail.
 macro_rules! put {
@@ -54,12 +54,16 @@ macro_rules! putln {
 const VERSION_KEY: &str = "x1";
 /// Most bytes the extension may add to a reply.
 const EXT_BUDGET: usize = 24 * 1024;
+/// The same process rows fit with or without the holder's activity lines.
+const PROCESS_BUDGET: usize = 16 * 1024;
+const ACTIVITY_BUDGET: usize = EXT_BUDGET - PROCESS_BUDGET - RESERVE;
 /// Most activity rows sent.
 const MAX_ACTIVITY_ROWS: usize = 64;
 /// Bytes kept free for the fixed sample header, cgroup line and omission
 /// counts. Every text field is clipped to 200 chars (at most 800 bytes), so
 /// these lines stay well inside it.
 const RESERVE: usize = 2048;
+const MAX_ACTIVITY_DEPTH: usize = 12;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Extension {
@@ -98,8 +102,16 @@ pub(crate) struct SampleView {
     /// observed process (omitted rows included).
     pub(crate) cpu_milli_total: u64,
     pub(crate) rss_kb_total: u64,
+    /// Counts made before clipping. Absent from legacy samples.
+    pub(crate) counts: Option<SampleCounts>,
     pub(crate) rows: Vec<ProcRow>,
     pub(crate) cgroup: Option<CgroupRow>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SampleCounts {
+    pub(crate) zombies: usize,
+    pub(crate) cpu_rated: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -109,9 +121,9 @@ pub(crate) struct ProcRow {
     /// How it was found: `T` token, `D` descendant, `C` cgroup member.
     pub(crate) via: String,
     pub(crate) cpu_milli: Option<u64>,
-    pub(crate) cpu_ms: u64,
+    pub(crate) cpu_ms: Option<u64>,
     pub(crate) rss_kb: u64,
-    pub(crate) age_ms: u64,
+    pub(crate) age_ms: Option<u64>,
     pub(crate) state: char,
     pub(crate) read_bytes: Option<u64>,
     pub(crate) write_bytes: Option<u64>,
@@ -123,7 +135,7 @@ pub(crate) struct ProcRow {
 pub(crate) struct CgroupRow {
     pub(crate) name: String,
     pub(crate) since_entry_ms: u64,
-    pub(crate) cpu_usec: u64,
+    pub(crate) cpu_usec: Option<u64>,
     pub(crate) cpu_milli: Option<u64>,
     pub(crate) memory_bytes: Option<u64>,
     pub(crate) members: usize,
@@ -137,6 +149,47 @@ fn text(value: &str) -> String {
     sanitize(value)
 }
 
+impl SampleView {
+    /// Keep only the rows that fit in either the local or the socket report.
+    pub(crate) fn bound_rows(&mut self) {
+        let kept = self.wire_rows().count();
+        if kept < self.rows.len() {
+            self.omitted += self.rows.len() - kept;
+            self.rows.truncate(kept);
+            self.rows.shrink_to_fit();
+        }
+    }
+
+    fn wire_rows(&self) -> impl Iterator<Item = String> + '_ {
+        let mut remaining = PROCESS_BUDGET;
+        self.rows.iter().map(proc_line).take_while(move |line| {
+            if line.len() > remaining {
+                return false;
+            }
+            remaining -= line.len();
+            true
+        })
+    }
+}
+
+fn proc_line(r: &ProcRow) -> String {
+    format!(
+        "x1.proc={}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+        r.pid,
+        r.ppid,
+        text(&r.via),
+        opt(r.cpu_milli),
+        r.cpu_ms.unwrap_or_default(),
+        r.rss_kb,
+        r.age_ms.unwrap_or_default(),
+        if r.state.is_control() { '?' } else { r.state },
+        opt(r.read_bytes),
+        opt(r.write_bytes),
+        text(r.launched.as_deref().unwrap_or("")),
+        text(&r.argv),
+    )
+}
+
 impl Extension {
     /// Encode as `x1.*` lines, bounded by [`EXT_BUDGET`].
     pub(crate) fn encode(&self) -> String {
@@ -144,9 +197,7 @@ impl Extension {
         if self.collecting {
             out.push_str("x1.collecting=1\n");
         }
-        // Every variable line is admitted against the budget, keeping
-        // [`RESERVE`] free for the sample header and cgroup line.
-        let fits = |out: &str, line: &str| out.len() + line.len() + RESERVE <= EXT_BUDGET;
+        let fits = |out: &str, line: &str| out.len() + line.len() <= ACTIVITY_BUDGET;
         if let Some((n, age)) = &self.narration {
             let line = format!("x1.narration={age}\t{}\n", text(n));
             if fits(&out, &line) {
@@ -162,7 +213,8 @@ impl Extension {
         match &self.activities {
             None => out.push_str("x1.acts=busy\n"),
             Some(rows) => {
-                let mut omitted = rows.len().saturating_sub(MAX_ACTIVITY_ROWS);
+                let mut omitted =
+                    self.activities_omitted + rows.len().saturating_sub(MAX_ACTIVITY_ROWS);
                 for a in rows.iter().take(MAX_ACTIVITY_ROWS) {
                     let (done, total) =
                         a.progress.map_or((None, None), |(d, t)| (Some(d), Some(t)));
@@ -193,40 +245,10 @@ impl Extension {
         out
     }
 
-    /// Append the sample header, as many process rows as the budget admits,
-    /// and the cgroup line. Rows are selected against the output so far plus
-    /// the rows already accepted, with [`RESERVE`] held for the header and
-    /// cgroup.
+    /// Append the sample header, rows within their byte budget and the cgroup.
     fn encode_sample(out: &mut String, s: &SampleView) {
-        let mut rows = String::new();
-        let mut sent = 0usize;
-        for r in &s.rows {
-            let line = format!(
-                "x1.proc={}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-                r.pid,
-                r.ppid,
-                text(&r.via),
-                opt(r.cpu_milli),
-                r.cpu_ms,
-                r.rss_kb,
-                r.age_ms,
-                if r.state.is_control() || r.state == '\t' {
-                    '?'
-                } else {
-                    r.state
-                },
-                opt(r.read_bytes),
-                opt(r.write_bytes),
-                text(r.launched.as_deref().unwrap_or("")),
-                text(&r.argv),
-            );
-            if out.len() + rows.len() + line.len() + RESERVE > EXT_BUDGET {
-                break;
-            }
-            rows.push_str(&line);
-            sent += 1;
-        }
-        let omitted = s.omitted + (s.rows.len() - sent);
+        let rows: Vec<_> = s.wire_rows().collect();
+        let omitted = s.omitted + (s.rows.len() - rows.len());
         putln!(
             out,
             "x1.sample={}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
@@ -239,14 +261,29 @@ impl Extension {
             s.cpu_milli_total,
             s.rss_kb_total,
         );
-        out.push_str(&rows);
+        if let Some(counts) = s.counts {
+            // Keep the existing numeric columns readable by x1 clients.
+            // CPU time and age availability each apply to the entire sample.
+            putln!(
+                out,
+                "x1.sample_facts={}\t{}\t{}\t{}\t{}",
+                counts.zombies,
+                counts.cpu_rated,
+                u8::from(s.rows.first().is_some_and(|r| r.cpu_ms.is_some())),
+                u8::from(s.rows.first().is_some_and(|r| r.age_ms.is_some())),
+                u8::from(s.cgroup.as_ref().is_some_and(|c| c.cpu_usec.is_some())),
+            );
+        }
+        for row in rows {
+            out.push_str(&row);
+        }
         if let Some(c) = &s.cgroup {
             putln!(
                 out,
                 "x1.cgroup={}\t{}\t{}\t{}\t{}\t{}",
-                text(&c.name),
+                clip(&c.name),
                 c.since_entry_ms,
-                c.cpu_usec,
+                c.cpu_usec.unwrap_or_default(),
                 opt(c.cpu_milli),
                 opt(c.memory_bytes),
                 c.members,
@@ -264,6 +301,7 @@ impl Extension {
         let mut activities_busy = false;
         let mut rows = Vec::new();
         let mut cgroup = None;
+        let mut sample_facts = None;
         for line in lines {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
@@ -284,6 +322,7 @@ impl Extension {
                 "marker" => ext.marker = Some(decode_aged(&parts)?),
                 "collecting" => ext.collecting = value == "1",
                 "sample" => ext.sample = Some(decode_sample(&parts)?),
+                "sample_facts" => sample_facts = Some(decode_sample_facts(&parts)?),
                 "proc" => rows.push(decode_proc(&parts)?),
                 "cgroup" => cgroup = Some(decode_cgroup(&parts)?),
                 _ => {}
@@ -294,9 +333,19 @@ impl Extension {
         }
         ext.activities = (!activities_busy).then_some(activities);
         if let Some(sample) = ext.sample.as_mut() {
+            if let Some((counts, cpu_known, age_known, cgroup_cpu_known)) = sample_facts {
+                sample.counts = Some(counts);
+                for row in &mut rows {
+                    row.cpu_ms = row.cpu_ms.filter(|_| cpu_known);
+                    row.age_ms = row.age_ms.filter(|_| age_known);
+                }
+                if let Some(cgroup) = cgroup.as_mut() {
+                    cgroup.cpu_usec = cgroup.cpu_usec.filter(|_| cgroup_cpu_known);
+                }
+            }
             sample.rows = rows;
             sample.cgroup = cgroup;
-        } else if !rows.is_empty() || cgroup.is_some() {
+        } else if !rows.is_empty() || cgroup.is_some() || sample_facts.is_some() {
             return None;
         }
         Some(ext)
@@ -355,9 +404,30 @@ fn decode_sample(p: &[&str]) -> Option<SampleView> {
         unreadable: num(p[5])?,
         cpu_milli_total: num(p[6])?,
         rss_kb_total: num(p[7])?,
+        counts: None,
         rows: Vec::new(),
         cgroup: None,
     })
+}
+
+fn decode_sample_facts(p: &[&str]) -> Option<(SampleCounts, bool, bool, bool)> {
+    let &[zombies, cpu_rated, cpu_known, age_known, cgroup_cpu_known] = p else {
+        return None;
+    };
+    let flag = |value| match value {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    };
+    Some((
+        SampleCounts {
+            zombies: num(zombies)?,
+            cpu_rated: num(cpu_rated)?,
+        },
+        flag(cpu_known)?,
+        flag(age_known)?,
+        flag(cgroup_cpu_known)?,
+    ))
 }
 
 fn decode_proc(p: &[&str]) -> Option<ProcRow> {
@@ -369,9 +439,9 @@ fn decode_proc(p: &[&str]) -> Option<ProcRow> {
         ppid: num(p[1])?,
         via: p[2].to_owned(),
         cpu_milli: opt_num(p[3])?,
-        cpu_ms: num(p[4])?,
+        cpu_ms: Some(num(p[4])?),
         rss_kb: num(p[5])?,
-        age_ms: num(p[6])?,
+        age_ms: Some(num(p[6])?),
         state: p[7].chars().next().unwrap_or('?'),
         read_bytes: opt_num(p[8])?,
         write_bytes: opt_num(p[9])?,
@@ -387,7 +457,7 @@ fn decode_cgroup(p: &[&str]) -> Option<CgroupRow> {
     Some(CgroupRow {
         name: p[0].to_owned(),
         since_entry_ms: num(p[1])?,
-        cpu_usec: num(p[2])?,
+        cpu_usec: Some(num(p[2])?),
         cpu_milli: opt_num(p[3])?,
         memory_bytes: opt_num(p[4])?,
         members: num(p[5])?,
@@ -400,6 +470,10 @@ fn decode_cgroup(p: &[&str]) -> Option<CgroupRow> {
 
 fn dur_ms(ms: u64) -> String {
     crate::output::format_duration(std::time::Duration::from_millis(ms))
+}
+
+fn observed_duration(ms: Option<u64>) -> String {
+    ms.map_or_else(|| "n/a".into(), dur_ms)
 }
 
 /// Thousandths of a core as `"1.25 cores"` / `"35% of a core"`.
@@ -427,15 +501,17 @@ pub(crate) fn bytes(n: u64) -> String {
 /// the socket path and the reader-side fallback.
 pub(crate) fn render(ext: &Extension, show_pids: bool) -> Vec<String> {
     let mut out = Vec::new();
-    match &ext.activities {
-        None => out.push("activities: the holder was busy updating them; ask again".into()),
-        Some(rows) if rows.is_empty() => {}
+    let hidden = match &ext.activities {
+        None => {
+            out.push("activities: the holder was busy updating them; ask again".into());
+            0
+        }
         Some(rows) => render_activities(rows, &mut out),
-    }
-    if ext.activities_omitted > 0 {
+    };
+    let omitted = ext.activities_omitted.saturating_add(hidden);
+    if omitted > 0 {
         out.push(format!(
-            "       ... and {} more activities not shown",
-            ext.activities_omitted
+            "       ... and {omitted} more activities not shown"
         ));
     }
     if let Some((text, age)) = &ext.narration
@@ -459,7 +535,7 @@ pub(crate) fn render(ext: &Extension, show_pids: bool) -> Vec<String> {
     out
 }
 
-fn render_activities(rows: &[ActivityRow], out: &mut Vec<String>) {
+fn render_activities(rows: &[ActivityRow], out: &mut Vec<String>) -> usize {
     // Depth-first from the roots, in id order (opening order).
     let mut sorted: Vec<&ActivityRow> = rows.iter().collect();
     sorted.sort_by_key(|a| a.id);
@@ -471,12 +547,12 @@ fn render_activities(rows: &[ActivityRow], out: &mut Vec<String>) {
         ids: &std::collections::HashSet<u64>,
         out: &mut Vec<String>,
     ) {
+        if depth > MAX_ACTIVITY_DEPTH {
+            return;
+        }
         for a in rows.iter().filter(|a| {
             a.parent == parent || (parent.is_none() && a.parent.is_some_and(|p| !ids.contains(&p)))
         }) {
-            if depth > 12 {
-                return;
-            }
             let mut line = format!(
                 "{}{} ({})",
                 "  ".repeat(depth),
@@ -497,7 +573,9 @@ fn render_activities(rows: &[ActivityRow], out: &mut Vec<String>) {
             walk(Some(a.id), depth + 1, rows, ids, out);
         }
     }
+    let before = out.len();
     walk(None, 0, &sorted, &ids, out);
+    rows.len().saturating_sub(out.len() - before)
 }
 
 /// Rows as a forest, a process before the processes it started. Rows come in
@@ -540,17 +618,27 @@ fn tree_order<'a>(rows: &[&'a ProcRow]) -> Vec<(&'a ProcRow, usize)> {
 }
 
 fn render_sample(s: &SampleView, show_pids: bool, out: &mut Vec<String>) {
+    let rate = match s.counts {
+        Some(counts) if counts.cpu_rated == 0 && s.observed > 0 => "CPU rate n/a".into(),
+        Some(counts) if counts.cpu_rated < s.observed => format!(
+            "{} ({}/{} CPU rates available)",
+            cores(s.cpu_milli_total),
+            counts.cpu_rated,
+            s.observed,
+        ),
+        _ => cores(s.cpu_milli_total),
+    };
     let mut head = format!(
-        "processes: {} observed (sampled {} ago over {}): {}, summed RSS {}",
+        "processes: {} observed (sampled {} ago over {}): {rate}, summed RSS {}",
         s.observed,
         dur_ms(s.age_ms),
         dur_ms(s.interval_ms),
-        cores(s.cpu_milli_total),
-        bytes(s.rss_kb_total * 1024),
+        bytes(s.rss_kb_total.saturating_mul(1024)),
     );
     // An exited child its parent has not reaped yet has no memory, no CPU
     // rate and no command line: a row for it is noise, a count is enough.
-    let zombies = s.rows.iter().filter(|r| r.state == 'Z').count();
+    let kept_zombies = s.rows.iter().filter(|r| r.state == 'Z').count();
+    let zombies = s.counts.map_or(kept_zombies, |counts| counts.zombies);
     if zombies > 0 {
         put!(head, ", {zombies} exited awaiting reap");
     }
@@ -571,9 +659,9 @@ fn render_sample(s: &SampleView, show_pids: bool, out: &mut Vec<String>) {
             Some(m) => cores(m),
             None => "CPU rate n/a".into(),
         });
-        facts.push(format!("CPU {}", dur_ms(r.cpu_ms)));
-        facts.push(format!("RSS {}", bytes(r.rss_kb * 1024)));
-        facts.push(format!("up {}", dur_ms(r.age_ms)));
+        facts.push(format!("CPU {}", observed_duration(r.cpu_ms)));
+        facts.push(format!("RSS {}", bytes(r.rss_kb.saturating_mul(1024))));
+        facts.push(format!("up {}", observed_duration(r.age_ms)));
         if r.state != 'R' && r.state != 'S' {
             facts.push(format!("state {}", r.state));
         }
@@ -588,14 +676,17 @@ fn render_sample(s: &SampleView, show_pids: bool, out: &mut Vec<String>) {
         }
         out.push(line);
     }
-    if s.omitted > 0 {
-        out.push(format!("  ... and {} more not shown", s.omitted));
+    let omitted = s
+        .omitted
+        .saturating_sub(zombies.saturating_sub(kept_zombies));
+    if omitted > 0 {
+        out.push(format!("  ... and {omitted} more not shown"));
     }
     if let Some(c) = &s.cgroup {
         let mut line = format!(
             "cgroup {}: CPU {} since entry {} ago",
             c.name,
-            dur_ms(c.cpu_usec / 1000),
+            observed_duration(c.cpu_usec.map(|us| us / 1000)),
             dur_ms(c.since_entry_ms)
         );
         if let Some(m) = c.cpu_milli {
@@ -646,14 +737,18 @@ mod tests {
                 unreadable: 2,
                 cpu_milli_total: 980,
                 rss_kb_total: 4096,
+                counts: Some(SampleCounts {
+                    zombies: 0,
+                    cpu_rated: 1,
+                }),
                 rows: vec![ProcRow {
                     pid: 42,
                     ppid: 41,
                     via: "TD".into(),
                     cpu_milli: Some(980),
-                    cpu_ms: 12_000,
+                    cpu_ms: Some(12_000),
                     rss_kb: 4096,
-                    age_ms: 5_000,
+                    age_ms: Some(5_000),
                     state: 'R',
                     read_bytes: Some(10),
                     write_bytes: None,
@@ -663,7 +758,7 @@ mod tests {
                 cgroup: Some(CgroupRow {
                     name: "brokkr-x".into(),
                     since_entry_ms: 9,
-                    cpu_usec: 7,
+                    cpu_usec: Some(7),
                     cpu_milli: None,
                     memory_bytes: Some(1),
                     members: 3,
@@ -682,6 +777,114 @@ mod tests {
         let mut want = ext;
         want.activities.as_mut().unwrap()[1].narration = Some("step with tab".into());
         assert_eq!(back, want);
+    }
+
+    #[test]
+    fn unknowns_and_measured_zeroes_round_trip_with_legacy_numeric_columns() {
+        let mut ext = sample_ext();
+        let sample = ext.sample.as_mut().unwrap();
+        sample.rows[0].cpu_milli = None;
+        sample.rows[0].cpu_ms = None;
+        sample.rows[0].age_ms = None;
+        sample.cgroup.as_mut().unwrap().cpu_usec = None;
+        sample.counts.as_mut().unwrap().cpu_rated = 0;
+        sample.cpu_milli_total = 0;
+
+        let encoded = ext.encode();
+        let lines: Vec<_> = encoded.lines().collect();
+        let decoded = Extension::decode(&lines).unwrap();
+        let report = render(&decoded, true).join("\n");
+        assert!(report.contains("CPU rate n/a"));
+        assert!(report.contains("CPU n/a"));
+        assert!(report.contains("up n/a"));
+        assert!(report.contains("cgroup brokkr-x: CPU n/a"));
+
+        let legacy: Vec<_> = lines
+            .into_iter()
+            .filter(|line| !line.starts_with("x1.sample_facts="))
+            .collect();
+        let old = Extension::decode(&legacy).unwrap().sample.unwrap();
+        assert!(old.counts.is_none());
+        assert_eq!(old.rows[0].cpu_ms, Some(0));
+        assert_eq!(old.rows[0].age_ms, Some(0));
+        assert_eq!(old.cgroup.unwrap().cpu_usec, Some(0));
+
+        let sample = ext.sample.as_mut().unwrap();
+        sample.rows[0].cpu_milli = Some(0);
+        sample.rows[0].cpu_ms = Some(0);
+        sample.rows[0].age_ms = Some(0);
+        sample.cgroup.as_mut().unwrap().cpu_usec = Some(0);
+        sample.counts.as_mut().unwrap().cpu_rated = 1;
+        let encoded = ext.encode();
+        let decoded = Extension::decode(&encoded.lines().collect::<Vec<_>>()).unwrap();
+        let report = render(&decoded, true).join("\n");
+        assert!(!report.contains("n/a"));
+        assert!(report.contains("0% of a core, CPU 0ms"));
+        assert!(report.contains("up 0ms"));
+        assert!(report.contains("cgroup brokkr-x: CPU 0ms"));
+    }
+
+    #[test]
+    fn local_and_socket_samples_keep_the_same_rows_and_count_all_zombies() {
+        let mut ext = sample_ext();
+        let mut activity = ext.activities.as_ref().unwrap()[0].clone();
+        activity.label = "\u{1f600}".repeat(200);
+        activity.narration = Some(activity.label.clone());
+        ext.activities = Some(vec![activity; 64]);
+        let sample = ext.sample.as_mut().unwrap();
+        let mut row = sample.rows[0].clone();
+        row.argv = "x".repeat(250);
+        sample.rows = (100..300)
+            .map(|pid| ProcRow { pid, ..row.clone() })
+            .collect();
+        sample.rows.extend((300..307).map(|pid| ProcRow {
+            pid,
+            state: 'Z',
+            cpu_milli: None,
+            ..row.clone()
+        }));
+        sample.observed = 207;
+        sample.counts = Some(SampleCounts {
+            zombies: 7,
+            cpu_rated: 200,
+        });
+        sample.bound_rows();
+        assert!(sample.rows.len() < 200);
+        assert_eq!(sample.rows.len() + sample.omitted, sample.observed);
+
+        let encoded = ext.encode();
+        let decoded = Extension::decode(&encoded.lines().collect::<Vec<_>>()).unwrap();
+        assert!(decoded.activities_omitted > 0);
+        assert_eq!(decoded.sample, ext.sample);
+        let report = render(&decoded, true).join("\n");
+        assert!(report.contains("7 exited awaiting reap"));
+        assert!(report.contains("200/207 CPU rates available"));
+        let sample = decoded.sample.unwrap();
+        assert!(report.contains(&format!("{} more not shown", sample.omitted - 7)));
+    }
+
+    #[test]
+    fn activities_hidden_by_depth_are_added_to_omissions() {
+        let ext = Extension {
+            activities: Some(
+                (1..=15)
+                    .map(|id| ActivityRow {
+                        id,
+                        parent: (id > 1).then_some(id - 1),
+                        elapsed_ms: 0,
+                        progress: None,
+                        label: format!("step {id}"),
+                        narration: None,
+                    })
+                    .collect(),
+            ),
+            activities_omitted: 3,
+            ..Extension::default()
+        };
+        let report = render(&ext, true).join("\n");
+        assert!(report.contains("step 13 ("));
+        assert!(!report.contains("step 14 ("));
+        assert!(report.contains("5 more activities not shown"));
     }
 
     #[test]

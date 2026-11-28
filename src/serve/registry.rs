@@ -18,6 +18,11 @@
 //! An entry is retired - its files removed - only once its flock is free and
 //! a carrier scan finds none of its processes left (`super::carriers`); a held
 //! entry is never unlinked.
+//!
+//! Serve is a local, single-user helper. It cleans up the server's process
+//! group and sweeps token carriers in its recorded scope. This relies on
+//! children staying visible and keeping the token if they leave the group.
+//! Strict containment would require a delegated cgroup for each generation.
 
 use std::io::{Read as _, Write as _};
 use std::os::fd::AsRawFd as _;
@@ -512,7 +517,7 @@ pub(super) enum Scope {
     /// Same boot and same PID and time namespaces: a scan here sees the
     /// generation's processes.
     Here,
-    /// Positively an earlier boot: none of its processes can be running.
+    /// A different boot id counts as historical because the registry is local.
     EarlierBoot,
     /// Another namespace, or a scope that cannot be established; nothing can
     /// be judged from here.

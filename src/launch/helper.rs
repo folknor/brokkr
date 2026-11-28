@@ -6,7 +6,7 @@
 //! always the one it was built with, and no install step can leave a stale
 //! one behind.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::error::DevError;
 use crate::runnables::{Staging, ensure_cache_dir};
@@ -40,21 +40,48 @@ pub(crate) fn path() -> Result<PathBuf, DevError> {
 /// Write `bytes` to `base/helper/DIGEST/brokkr-launch`, executable, unless an
 /// regular file with matching bytes and permissions is already there.
 #[cfg_attr(not(launch_helper), allow(dead_code))]
-fn install_at(base: &std::path::Path, bytes: &[u8]) -> Result<PathBuf, DevError> {
+fn install_at(base: &Path, bytes: &[u8]) -> Result<PathBuf, DevError> {
     use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
     let digest = format!("{:032x}", xxhash_rust::xxh3::xxh3_128(bytes));
     std::fs::create_dir_all(base)?;
     let helpers = base.join("helper");
     ensure_cache_dir(&helpers)?;
     let dir = helpers.join(digest);
+    // The publication lock serializes helper writers. Reuse and launch by
+    // path assume other processes leave this per-user cache alone.
     ensure_cache_dir(&dir)?;
     let file = dir.join(NAME);
-    if std::fs::symlink_metadata(&file)
-        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o7777 == 0o755)
-        && std::fs::read(&file).is_ok_and(|on_disk| on_disk == bytes)
-    {
+    let matches = || {
+        std::fs::symlink_metadata(&file)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o7777 == 0o755)
+            && std::fs::read(&file).is_ok_and(|on_disk| on_disk == bytes)
+    };
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(helpers.join(".publish.lock"))
+        .and_then(|file| {
+            file.lock()?;
+            Ok(file)
+        });
+    let _publication = match lock {
+        Ok(lock) => lock,
+        // A valid copy can still be reused when the cache is read-only.
+        Err(_) if matches() => return Ok(file),
+        Err(e) => return Err(e.into()),
+    };
+    if let Err(e) = remove_staging(&helpers) {
+        crate::output::warn(&format!(
+            "could not scan for interrupted launch helper copies in {}: {e}",
+            crate::output::path(&helpers)
+        ));
+    }
+    if matches() {
         return Ok(file);
     }
     let (staging, mut copy) = Staging::create(&dir)?;
@@ -63,6 +90,48 @@ fn install_at(base: &std::path::Path, bytes: &[u8]) -> Result<PathBuf, DevError>
     drop(copy);
     staging.publish(&file)?;
     Ok(file)
+}
+
+/// Sweep only helper staging files, while the publication lock is held.
+#[cfg_attr(not(launch_helper), allow(dead_code))]
+fn remove_staging(helpers: &Path) -> std::io::Result<()> {
+    for dir in std::fs::read_dir(helpers)?.flatten() {
+        let is_digest = dir.file_name().to_str().is_some_and(|name| {
+            name.len() == 32 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        });
+        if !is_digest || !dir.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let path = dir.path();
+        let entries = match std::fs::read_dir(&path) {
+            Ok(entries) => entries,
+            Err(e) => {
+                crate::output::warn(&format!(
+                    "could not scan for interrupted launch helper copies in {}: {e}",
+                    crate::output::path(&path)
+                ));
+                continue;
+            }
+        };
+        for entry in entries.flatten() {
+            let is_staging = entry.file_name().to_str().is_some_and(|name| {
+                name.strip_prefix(".staging-")
+                    .is_some_and(crate::maintenance::is_number_pair)
+            });
+            if is_staging && entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                let path = entry.path();
+                if let Err(e) = std::fs::remove_file(&path)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    crate::output::warn(&format!(
+                        "could not remove launch helper staging copy {}: {e}",
+                        crate::output::path(&path)
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -97,6 +166,61 @@ mod tests {
         assert_eq!(std::fs::read(&other).unwrap(), b"helper bytes");
         // Other bytes get their own directory.
         assert_ne!(install_at(&base, b"other").unwrap(), first);
+    }
+
+    #[test]
+    fn helper_reuse_sweeps_only_staging_files_in_real_digest_directories() {
+        use std::os::unix::fs::symlink;
+
+        let base = crate::test_scratch::scratch("launch", "helper-staging");
+        let old = install_at(&base, b"old helper").unwrap();
+        let current = install_at(&base, b"current helper").unwrap();
+        let old_dir = old.parent().unwrap();
+        let current_dir = current.parent().unwrap();
+        let interrupted = [
+            old_dir.join(".staging-42-0"),
+            current_dir.join(".staging-42-1"),
+        ];
+        for path in &interrupted {
+            std::fs::write(path, b"partial").unwrap();
+        }
+
+        let unrelated = current_dir.join(".staging-42-not-a-sequence");
+        std::fs::write(&unrelated, b"keep").unwrap();
+        let directory = current_dir.join(".staging-42-2");
+        std::fs::create_dir(&directory).unwrap();
+        let outside = base.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let outside_file = outside.join(".staging-42-3");
+        std::fs::write(&outside_file, b"outside").unwrap();
+        symlink(&outside, base.join("helper").join("0".repeat(32))).unwrap();
+
+        assert_eq!(install_at(&base, b"current helper").unwrap(), current);
+        for path in interrupted {
+            assert_eq!(
+                std::fs::symlink_metadata(path).unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            );
+        }
+        assert_eq!(std::fs::read(old).unwrap(), b"old helper");
+        assert_eq!(std::fs::read(current).unwrap(), b"current helper");
+        assert_eq!(std::fs::read(unrelated).unwrap(), b"keep");
+        assert!(directory.is_dir());
+        assert_eq!(std::fs::read(outside_file).unwrap(), b"outside");
+    }
+
+    #[test]
+    fn an_unavailable_publication_lock_allows_reuse_but_requires_it_for_repair() {
+        let base = crate::test_scratch::scratch("launch", "helper-lock-unavailable");
+        let first = install_at(&base, b"helper bytes").unwrap();
+        let lock = base.join("helper/.publish.lock");
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+
+        assert_eq!(install_at(&base, b"helper bytes").unwrap(), first);
+        std::fs::write(&first, b"partial").unwrap();
+        assert!(install_at(&base, b"helper bytes").is_err());
+        assert_eq!(std::fs::read(first).unwrap(), b"partial");
     }
 
     /// The embedded helper has no ELF interpreter and no dynamic section: a

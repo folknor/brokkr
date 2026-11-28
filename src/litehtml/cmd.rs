@@ -1330,7 +1330,9 @@ pub(crate) fn prepare(
     std::fs::create_dir_all(&cache_dir)?;
     let cache_str = cache_dir.display().to_string();
 
-    // Resolve Ahem font path: look for fixtures/Ahem.ttf in project root.
+    // Prepare embeds fixtures/Ahem.ttf from the directory with brokkr.toml.
+    // The sibling litehtml-rs owns renderer font lookup. Its fixture mode uses
+    // the renderer's compile-time CARGO_MANIFEST_DIR, which can differ here.
     let ahem_path = project_root.join("fixtures").join("Ahem.ttf");
     let ahem_str = ahem_path.display().to_string();
     if !ahem_path.exists() {

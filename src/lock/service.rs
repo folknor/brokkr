@@ -344,14 +344,15 @@ fn status_reply(shared: &Shared) -> String {
     let Ok(snapshot) = shared.snapshot.try_lock().map(|s| *s) else {
         return "busy\n".into();
     };
+    let own_cpu = self_cpu();
     HolderStatus {
         identity: shared.identity.clone(),
         snapshot,
         held: shared.started.elapsed(),
-        cpu: self_cpu().map(|cpu| Duration::from_secs(cpu.as_secs())),
+        cpu: own_cpu.map(|cpu| Duration::from_secs(cpu.as_secs())),
         rss_kb: self_rss_kb(),
         threads: None,
-        own_cpu: self_cpu(),
+        own_cpu,
         ext: Some(extension(shared)),
     }
     .encode()

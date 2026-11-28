@@ -21,6 +21,7 @@ use std::time::Duration;
 use crate::bench::store::{
     Cell, Cursor, Device, DeviceCounters, DeviceLayer, PreviousCommand, Reading,
 };
+use crate::host::memory::ProcMeminfo;
 
 /// How often the sampler reads, as the sidecar samples a child.
 const INTERVAL: Duration = crate::sidecar::DEFAULT_MEASUREMENT_TUNABLES.sample_interval;
@@ -83,24 +84,6 @@ fn dev_numbers(node: &Path) -> Option<(u32, u32)> {
     Some((major.parse().ok()?, minor.parse().ok()?))
 }
 
-/// `/proc/meminfo`'s `Dirty` and `Writeback`, each absent when unread.
-fn writeback() -> (Option<i64>, Option<i64>) {
-    let Ok(text) = std::fs::read_to_string("/proc/meminfo") else {
-        return (None, None);
-    };
-    parse_meminfo(&text)
-}
-
-pub(crate) fn parse_meminfo(text: &str) -> (Option<i64>, Option<i64>) {
-    let field = |prefix: &str| {
-        text.lines()
-            .find_map(|l| l.strip_prefix(prefix))
-            .and_then(|rest| rest.split_whitespace().next())
-            .and_then(|v| v.parse::<i64>().ok())
-    };
-    (field("Dirty:"), field("Writeback:"))
-}
-
 /// The counters of a `/sys/class/block/NAME/stat` line: fields 5 to 9 and,
 /// where the kernel has them, 14 (`Documentation/block/stat.rst`).
 pub(crate) fn parse_stat(text: &str) -> Option<DeviceCounters> {
@@ -127,7 +110,7 @@ pub(crate) fn parse_stat(text: &str) -> Option<DeviceCounters> {
 /// one, its `diskseq` unchanged. `None` when the clock can't be read, so no
 /// reading carries a made-up stamp.
 pub(crate) fn read(device: Option<&Device>) -> Option<Reading> {
-    let (dirty_kb, writeback_kb) = writeback();
+    let memory = ProcMeminfo::read();
     let device = device.and_then(|d| {
         let node = PathBuf::from(format!("/sys/class/block/{}", d.name));
         let stat = std::fs::read_to_string(node.join("stat")).ok()?;
@@ -143,8 +126,8 @@ pub(crate) fn read(device: Option<&Device>) -> Option<Reading> {
     let at = crate::boot_clock::BootInstant::now().ok()?;
     Some(Reading {
         at_us: at.as_us(),
-        dirty_kb,
-        writeback_kb,
+        dirty_kb: memory.dirty_kib.and_then(|kib| i64::try_from(kib).ok()),
+        writeback_kb: memory.writeback_kib.and_then(|kib| i64::try_from(kib).ok()),
         device,
     })
 }
@@ -467,13 +450,6 @@ mod tests {
         let old = "100 2 300 4 50 6 7000 80 3 90 100";
         assert_eq!(parse_stat(old).unwrap().sectors_discarded, None);
         assert!(parse_stat("1 2 3").is_none());
-    }
-
-    #[test]
-    fn meminfo_reads_dirty_and_writeback() {
-        let text = "MemTotal: 100 kB\nDirty:  12 kB\nWriteback:   0 kB\nWritebackTmp: 5 kB\n";
-        assert_eq!(parse_meminfo(text), (Some(12), Some(0)));
-        assert_eq!(parse_meminfo("MemTotal: 1 kB\n"), (None, None));
     }
 
     #[test]

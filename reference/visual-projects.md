@@ -50,6 +50,12 @@ An emitted pipeline box with no Chrome path still counts as a mismatch.
 The dumps lack the computed display styles needed to identify exactly which
 Chrome-only boxes can fold.
 
+The `prepare` command lock serializes image cache writes. The script clears
+interrupted staging files by their cache filename pattern on startup.
+`validatePng` bounds the chunk count, palette and zlib output before the
+`pngjs` decoder allocates per-row buffers. The decode covers the default
+image of an animated PNG.
+
 ## litehtml visual store
 
 The litehtml visual tables live in `.brokkr/litehtml-visual.db`. On first
@@ -108,6 +114,7 @@ checkout independently of the local store.
 
 Legacy PNGs still use their stored scores. Brokkr pins a legacy record to
 the previous image's bytes before replacing that image. After a successful
-rename, brokkr confirms the publication in SQLite so readers can distinguish
-a deleted baseline from a first approval that never reached the rename.
-An unconfirmed first publication with no remaining PNG reads as absent.
+rename, brokkr confirms the publication in SQLite. A visual run also
+confirms publication when it reads a PNG with a valid embedded approval.
+The local store reports an absent baseline if the first published PNG
+disappears before either confirmation.

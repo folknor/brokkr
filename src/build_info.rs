@@ -33,8 +33,7 @@ pub(crate) struct Stamp {
 }
 
 /// Sample the checkout holding `package_dir`: its HEAD and whether it is
-/// clean. `None` outside a git checkout or before its first commit, where
-/// there is no commit to name.
+/// clean. `None` outside a git checkout or when Git has no commit to name.
 pub(crate) fn sample(package_dir: &Path) -> Result<Option<Stamp>, DevError> {
     let Some(toplevel) = git_line(package_dir, &["rev-parse", "--show-toplevel"], |out| {
         out.status.code() == Some(128) && out.stderr.starts_with(b"fatal: not a git repository (")
@@ -46,7 +45,8 @@ pub(crate) fn sample(package_dir: &Path) -> Result<Option<Stamp>, DevError> {
     let Some(sha) = git_line(
         &toplevel,
         &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
-        // Git uses a quiet exit 1 when HEAD cannot resolve to a commit.
+        // Git's quiet exit 1 covers both unborn and other unresolvable HEADs.
+        // Leave the install unstamped because Git supplies no commit to name.
         |out| out.status.code() == Some(1) && out.stderr.is_empty(),
     )?
     else {

@@ -852,7 +852,8 @@ pub(crate) struct InstallCmd {
     pub(crate) unlocked: bool,
 
     /// Print the bin names install would install, one per line, and stop:
-    /// no build, no lock
+    /// no build, and the lock only when the tree has a policy or interrupted
+    /// edit to apply or recover
     #[arg(long, conflicts_with_all = ["debug", "release", "profile", "unlocked"])]
     pub(crate) names: bool,
 }

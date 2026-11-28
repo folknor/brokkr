@@ -118,16 +118,24 @@ fn warn_about_stored_capture(
     run_idx: Option<usize>,
 ) -> Result<(), DevError> {
     if store.query_sidecar_capture_truncated(id, run_idx)? {
-        // The all-runs query reports whether any capture is incomplete. It
-        // has no per-run indices to attribute the loss to.
-        let selection = run_idx.map_or_else(|| "all".to_owned(), |idx| idx.to_string());
-        output::sidecar_warn(&format!(
-            "sidecar {} --run {selection}: stored sidecar trajectory is incomplete: \
-             a capture limit was reached, FIFO \
-             lines were rejected or left unread, child output was cut, or (for a run stored \
-             before sidecar.db v10) sink-end records had no place to be stored",
-            id.as_str(),
-        ));
+        if let Some(idx) = run_idx {
+            warn_capture_loss(id, &idx.to_string());
+        } else {
+            // RunStore exposes point lookups and a session flag. Use the
+            // declared indices and keep the session warning if none accounts
+            // for that flag, as may happen with missing historical metadata.
+            let (_, total) = store.query_sidecar_meta(id)?;
+            let mut attributed = false;
+            for idx in 0..total {
+                if store.query_sidecar_capture_truncated(id, Some(idx))? {
+                    warn_capture_loss(id, &idx.to_string());
+                    attributed = true;
+                }
+            }
+            if !attributed {
+                warn_capture_loss(id, "all");
+            }
+        }
     }
     // A separate fact from truncation: every record may have arrived intact
     // and still sit off the sample clock. One line per run, so `--run all`
@@ -138,6 +146,36 @@ fn warn_about_stored_capture(
         }
     }
     Ok(())
+}
+
+fn warn_capture_loss(id: &db::RunId, selection: &str) {
+    output::sidecar_warn(&format!(
+        "sidecar {} --run {selection}: stored sidecar trajectory is incomplete: \
+         a capture limit was reached, FIFO lines were rejected or left unread, \
+         child output was cut, or (for a run stored before sidecar.db v10) \
+         sink-end records had no place to be stored",
+        id.as_str(),
+    ));
+}
+
+fn validate_uuid_args(view: &SidecarView) -> Result<(), DevError> {
+    use db::like::require_prefix;
+
+    match view {
+        SidecarView::Compare { uuids: (a, b) } => {
+            for value in [a, b] {
+                require_prefix(value.split('/').next().unwrap_or_default(), "uuid")?;
+            }
+            Ok(())
+        }
+        SidecarView::Summary { uuid }
+        | SidecarView::Samples { uuid }
+        | SidecarView::Markers { uuid }
+        | SidecarView::Durations { uuid }
+        | SidecarView::Counters { uuid }
+        | SidecarView::Stalls { uuid }
+        | SidecarView::Stat { uuid } => require_prefix(uuid, "uuid"),
+    }
 }
 
 /// The stores a query resolves against: the typed ones, and the bench store
@@ -158,6 +196,7 @@ pub(crate) fn cmd_sidecar(
     // used to fail open (a bad condition printed every sample, an unknown
     // field silently vanished), which reads as a real answer.
     validate_timeline_args(q)?;
+    validate_uuid_args(&q.view)?;
     // litehtml's `.brokkr/results.db` is its mechanical database, another
     // schema: it has no typed runs, only script-bench runs.
     let typed = if project == crate::project::Project::Litehtml.name() {
@@ -502,9 +541,10 @@ mod tests {
 
     #[test]
     #[allow(clippy::unwrap_used)]
-    fn typed_capture_warnings_name_the_session_and_selection() {
+    fn typed_capture_warnings_name_each_affected_run_on_stderr() {
         const CHILD: &str = "BROKKR_SIDECAR_CAPTURE_TEST_CHILD";
         const UUID: &str = "0123456789abcdef";
+        const MISSING_META: &str = "fedcba9876543210";
         if std::env::var_os(CHILD).is_some() {
             let root = crate::test_scratch::scratch("sidecar-cmd", "stored-capture");
             let path = root.join("sidecar.db");
@@ -515,13 +555,21 @@ mod tests {
             sidecar
                 .store_session(
                     UUID,
-                    &[&clean, &lossy],
+                    &[&clean, &lossy, &clean, &lossy],
                     &db::sidecar::SessionMeta {
                         best_run_idx: 1,
-                        total_runs: 2,
+                        total_runs: 4,
                         run_info: None,
                         sidecar_only: true,
                     },
+                )
+                .unwrap();
+            sidecar
+                .conn()
+                .execute(
+                    "INSERT INTO sidecar_summary (result_uuid, run_idx, capture_truncated)
+                     VALUES (?1, 1, 1)",
+                    [MISSING_META],
                 )
                 .unwrap();
             drop(sidecar);
@@ -530,12 +578,14 @@ mod tests {
             for selected in [Some(0), Some(1), None] {
                 warn_about_stored_capture(&store, &id, selected).unwrap();
             }
+            let id = db::RunId::new(MISSING_META.to_owned());
+            warn_about_stored_capture(&store, &id, None).unwrap();
             return;
         }
         let capture = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "sidecar_cmd::tests::typed_capture_warnings_name_the_session_and_selection",
+                "sidecar_cmd::tests::typed_capture_warnings_name_each_affected_run_on_stderr",
                 "--nocapture",
             ])
             .env(CHILD, "1")
@@ -544,13 +594,58 @@ mod tests {
         assert!(capture.status.success());
         let stdout = String::from_utf8(capture.stdout).unwrap();
         let stderr = String::from_utf8(capture.stderr).unwrap();
-        let warning = |selection: &str| {
-            format!("sidecar {UUID} --run {selection}: stored sidecar trajectory is incomplete")
-        };
-        assert!(stderr.contains(&warning("1")));
-        assert!(stderr.contains(&warning("all")));
-        assert!(!stderr.contains(&warning("0")));
+        let run_prefix = format!("sidecar {UUID} --run ");
+        let affected: Vec<_> = stderr
+            .lines()
+            .filter_map(|line| line.split_once(run_prefix.as_str()))
+            .filter_map(|(_, selection)| {
+                selection.split_once(": stored sidecar trajectory is incomplete")
+            })
+            .map(|(run, _)| run)
+            .collect();
+        assert_eq!(affected, ["1", "1", "3"]);
+        assert!(stderr.contains(&format!(
+            "sidecar {MISSING_META} --run all: stored sidecar trajectory is incomplete",
+        )));
         assert!(!stdout.contains("stored sidecar trajectory"));
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn blank_uuid_operands_are_refused_before_opening_stores() {
+        let root = crate::test_scratch::scratch("sidecar-cmd", "invalid-prefix");
+        let results = results_db_path(&root);
+        std::fs::create_dir_all(results.parent().unwrap()).unwrap();
+        std::fs::write(results, "invalid database contents").unwrap();
+        let config = crate::config::load_user_only().unwrap();
+        for view in [
+            SidecarView::Summary { uuid: "  ".into() },
+            SidecarView::Compare {
+                uuids: ("/0".into(), "abc".into()),
+            },
+            SidecarView::Compare {
+                uuids: ("abc".into(), " /0/1".into()),
+            },
+        ] {
+            let query = SidecarQuery {
+                view,
+                stat: None,
+                human: false,
+                run: None,
+                child: None,
+                phase: None,
+                grep: None,
+                call: None,
+                range: None,
+                where_cond: None,
+                fields: Vec::new(),
+                every: None,
+                head: None,
+                tail: None,
+            };
+            let error = cmd_sidecar(&config, &root, "pbfhogg", &query).unwrap_err();
+            assert!(error.to_string().contains("empty uuid prefix"), "{error}");
+        }
     }
 
     #[test]

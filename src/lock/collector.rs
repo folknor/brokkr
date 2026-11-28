@@ -15,9 +15,10 @@
 //! - **cgroup** (`C`): members of the hold's cgroup, where one exists and its
 //!   PIDs mean the same thing to `/proc` as to the holder.
 //!
-//! A sample is two scans about [`SAMPLE_GAP`] apart. A row's CPU rate is the
-//! change in its CPU ticks between them over the time between its two reads,
-//! given only when the same process carried the same token value in both.
+//! With a known tick rate, a sample uses two scans about [`SAMPLE_GAP`] apart.
+//! A row's CPU rate is the change in its CPU ticks over the time between its
+//! two reads, given only when the same process carried the same token value
+//! in both.
 //!
 //! The holder runs [`Collector`] on its own thread, one collection at a time
 //! and no more often than [`MIN_REFRESH`]; the control socket serves the
@@ -33,7 +34,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::observe::{EXEC_ENV, Observed, parse_exec, sanitize};
-use super::report::{CgroupRow, ProcRow, SampleView};
+use super::report::{CgroupRow, ProcRow, SampleCounts, SampleView};
 
 /// Time between a sample's two scans.
 pub(crate) const SAMPLE_GAP: Duration = Duration::from_millis(250);
@@ -54,17 +55,39 @@ pub(crate) struct SampleSpec<'a> {
     pub(crate) pids_meaningful: bool,
     /// The holder's observation table, for launch labels.
     pub(crate) observed: Option<&'a Observed>,
-    /// Milliseconds since boot no later than the hold began, for a sampler
-    /// without the observation table: the reader-side fallback passes the
+    /// Start ticks no later than the hold began, for a sampler without
+    /// the observation table. The reader-side fallback passes the
     /// holder process's own start, which no process carrying its token can
     /// predate.
-    pub(crate) began_ms: Option<u64>,
+    pub(crate) began_ticks: Option<u64>,
 }
 
 struct Seen {
     stat: crate::process::ProcStat,
     token: Option<String>,
     at: Instant,
+}
+
+struct CpuReading {
+    ticks: u64,
+    token: Option<String>,
+    at: Instant,
+}
+
+impl CpuReading {
+    fn rate_for(&self, after: &Seen, clk: u64) -> Option<u64> {
+        if self.token != after.token {
+            return None;
+        }
+        let ticks = cpu_ticks(&after.stat).checked_sub(self.ticks)?;
+        let dt = after.at.saturating_duration_since(self.at).as_secs_f64();
+        #[allow(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss
+        )]
+        (dt > 0.0).then(|| (ticks as f64 / clk as f64 / dt * 1000.0).round() as u64)
+    }
 }
 
 struct Scan {
@@ -76,50 +99,70 @@ struct Scan {
 pub(crate) fn sample(spec: &SampleSpec<'_>) -> SampleView {
     let started = Instant::now();
     let cgroup = spec.observed.and_then(Observed::cgroup);
+    let clk = crate::process::clock_ticks_per_second();
     let cg_first = cgroup.and_then(|c| c.cpu_usec().map(|u| (u, Instant::now())));
-    let first = scan(spec, cgroup);
+    // Only the counter, token and timestamp from the first pass contribute
+    // to the delta. Drop its stat and membership data before scanning again.
+    let first: HashMap<_, _> = if clk.is_some() {
+        scan(spec, cgroup, None)
+            .members
+            .into_iter()
+            .map(|(id, (seen, _))| {
+                (
+                    id,
+                    CpuReading {
+                        ticks: cpu_ticks(&seen.stat),
+                        token: seen.token,
+                        at: seen.at,
+                    },
+                )
+            })
+            .collect()
+    } else {
+        HashMap::new()
+    };
     std::thread::sleep(SAMPLE_GAP);
-    let second = scan(spec, cgroup);
+    let cutoff = spec
+        .observed
+        .and_then(|o| {
+            let began_ms = uptime_ms()?.saturating_sub(millis(o.began().elapsed()));
+            Some(
+                began_ms
+                    .saturating_sub(1000)
+                    .saturating_mul(clk?)
+                    .div_ceil(1000),
+            )
+        })
+        .or(spec.began_ticks);
+    let second = scan(spec, cgroup, cutoff);
     let cg_second = cgroup.and_then(|c| c.cpu_usec().map(|u| (u, Instant::now())));
 
-    let clk = crate::process::clock_ticks_per_second().unwrap_or(100);
     let page_kb = page_size() / 1024;
     let uptime_ms = uptime_ms();
 
     let mut rows = Vec::new();
+    let mut counts = SampleCounts::default();
     let mut cpu_total = 0u64;
     let mut rss_total = 0u64;
-    for ((pid, start), (seen, via)) in &second.members {
-        let ticks = seen.stat.user_ticks() + seen.stat.system_ticks();
-        let rate = first.members.get(&(*pid, *start)).and_then(|(before, _)| {
-            if before.token != seen.token {
-                return None;
-            }
-            let earlier = before.stat.user_ticks() + before.stat.system_ticks();
-            let dt = seen.at.saturating_duration_since(before.at).as_secs_f64();
-            if dt <= 0.0 || ticks < earlier {
-                return None;
-            }
-            #[allow(
-                clippy::cast_precision_loss,
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss
-            )]
-            let milli = ((ticks - earlier) as f64 / clk as f64 / dt * 1000.0).round() as u64;
-            Some(milli)
-        });
-        let Some(row) = describe(*pid, seen, via, rate, clk, page_kb, uptime_ms, spec) else {
+    for ((pid, start), (seen, via)) in second.members {
+        let rate = clk.and_then(|clk| first.get(&(pid, start))?.rate_for(&seen, clk));
+        let Some(row) = describe(pid, &seen, via, rate, clk, page_kb, uptime_ms, spec) else {
             continue;
         };
-        cpu_total += rate.unwrap_or(0);
-        rss_total += row.rss_kb;
+        if let Some(rate) = rate {
+            counts.cpu_rated += 1;
+            cpu_total = cpu_total.saturating_add(rate);
+        }
+        counts.zombies += usize::from(row.state == 'Z');
+        rss_total = rss_total.saturating_add(row.rss_kb);
         rows.push(row);
     }
     rows.sort_by(|a, b| {
-        b.cpu_milli
-            .unwrap_or(0)
-            .cmp(&a.cpu_milli.unwrap_or(0))
+        (a.state == 'Z')
+            .cmp(&(b.state == 'Z'))
+            .then(b.cpu_milli.cmp(&a.cpu_milli))
             .then(b.age_ms.cmp(&a.age_ms))
+            .then(a.pid.cmp(&b.pid))
     });
     let cgroup_row = cgroup.map(|c| {
         let cpu_milli = match (cg_first, cg_second) {
@@ -137,13 +180,13 @@ pub(crate) fn sample(spec: &SampleSpec<'_>) -> SampleView {
         CgroupRow {
             name: c.name.clone(),
             since_entry_ms: millis(c.entered.elapsed()),
-            cpu_usec: cg_second.map_or(0, |(u, _)| u),
+            cpu_usec: cg_second.map(|(u, _)| u),
             cpu_milli,
             memory_bytes: c.memory_bytes(),
             members: c.pids().len(),
         }
     });
-    SampleView {
+    let mut sample = SampleView {
         age_ms: 0,
         interval_ms: millis(started.elapsed()),
         pids_meaningful: spec.pids_meaningful,
@@ -152,9 +195,16 @@ pub(crate) fn sample(spec: &SampleSpec<'_>) -> SampleView {
         unreadable: second.unreadable,
         cpu_milli_total: cpu_total,
         rss_kb_total: rss_total,
+        counts: Some(counts),
         rows,
         cgroup: cgroup_row,
-    }
+    };
+    sample.bound_rows();
+    sample
+}
+
+fn cpu_ticks(stat: &crate::process::ProcStat) -> u64 {
+    stat.user_ticks().saturating_add(stat.system_ticks())
 }
 
 fn stat_start(stat: &crate::process::ProcStat) -> u64 {
@@ -166,13 +216,19 @@ fn millis(d: Duration) -> u64 {
 }
 
 /// One pass over `/proc`.
-fn scan(spec: &SampleSpec<'_>, cgroup: Option<&super::cgroup::CgroupView>) -> Scan {
+fn scan(
+    spec: &SampleSpec<'_>,
+    cgroup: Option<&super::cgroup::CgroupView>,
+    cutoff: Option<u64>,
+) -> Scan {
     let my_uid = unsafe { libc::geteuid() };
     let mut stats: HashMap<u32, Seen> = HashMap::new();
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
     // Same-user processes whose environment could not be checked, with start
     // times in clock ticks since boot.
     let mut unreadable: Vec<(u32, u64)> = Vec::new();
+    // Membership totals describe observations. Failed procfs reads can hide
+    // processes, so this scan is unsuitable as proof for a reaper.
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Scan {
             members: HashMap::new(),
@@ -245,7 +301,7 @@ fn scan(spec: &SampleSpec<'_>, cgroup: Option<&super::cgroup::CgroupView>) -> Sc
         }
     }
     via.remove(&spec.root);
-    let unreadable = count_unreadable(spec, &unreadable, &via);
+    let unreadable = count_unreadable(spec.root, cutoff, &unreadable, &via);
     let members = via
         .into_iter()
         .filter_map(|(pid, how)| {
@@ -266,27 +322,15 @@ fn scan(spec: &SampleSpec<'_>, cgroup: Option<&super::cgroup::CgroupView>) -> Sc
 /// token minted by it. The reader-side fallback has no table and cuts at the
 /// holder's own start.
 fn count_unreadable(
-    spec: &SampleSpec<'_>,
+    root: u32,
+    cutoff: Option<u64>,
     unreadable: &[(u32, u64)],
     members: &HashMap<u32, String>,
 ) -> usize {
-    let cutoff_ms = spec
-        .observed
-        .and_then(|o| {
-            let boot_to_now = uptime_ms()?;
-            let began = boot_to_now.saturating_sub(millis(o.began().elapsed()));
-            Some(began.saturating_sub(1000))
-        })
-        .or(spec.began_ms);
-    let clk = crate::process::clock_ticks_per_second()
-        .unwrap_or(100)
-        .max(1);
     unreadable
         .iter()
         .filter(|(pid, start)| {
-            *pid != spec.root
-                && !members.contains_key(pid)
-                && cutoff_ms.is_none_or(|c| start.saturating_mul(1000) / clk >= c)
+            *pid != root && !members.contains_key(pid) && cutoff.is_none_or(|c| *start >= c)
         })
         .count()
 }
@@ -297,9 +341,9 @@ fn count_unreadable(
 fn describe(
     pid: u32,
     seen: &Seen,
-    via: &str,
+    via: String,
     rate: Option<u64>,
-    clk: u64,
+    clk: Option<u64>,
     page_kb: u64,
     uptime_ms: Option<u64>,
     spec: &SampleSpec<'_>,
@@ -321,8 +365,10 @@ fn describe(
     if again.start() != seen.stat.start() {
         return None;
     }
-    let ticks = seen.stat.user_ticks() + seen.stat.system_ticks();
-    let start_ms = seen.stat.start().get().saturating_mul(1000) / clk.max(1);
+    let to_ms = |ticks: u64| clk.map(|hz| ticks.saturating_mul(1000) / hz);
+    let age_ms = uptime_ms
+        .zip(to_ms(stat_start(&seen.stat)))
+        .map(|(up, start)| up.saturating_sub(start));
     let launched = seen
         .token
         .as_deref()
@@ -347,11 +393,11 @@ fn describe(
     Some(ProcRow {
         pid,
         ppid: seen.stat.parent().map_or(0, crate::process::Pid::get),
-        via: via.to_owned(),
+        via,
         cpu_milli: rate,
-        cpu_ms: ticks.saturating_mul(1000) / clk.max(1),
-        rss_kb: seen.stat.rss_pages() * page_kb,
-        age_ms: uptime_ms.map_or(0, |u| u.saturating_sub(start_ms)),
+        cpu_ms: to_ms(cpu_ticks(&seen.stat)),
+        rss_kb: seen.stat.rss_pages().saturating_mul(page_kb),
+        age_ms,
         state: seen.stat.state(),
         read_bytes,
         write_bytes,
@@ -437,8 +483,7 @@ fn page_size() -> u64 {
 fn uptime_ms() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/uptime").ok()?;
     let secs: f64 = text.split_whitespace().next()?.parse().ok()?;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    Some((secs * 1000.0) as u64)
+    Duration::try_from_secs_f64(secs).ok().map(millis)
 }
 
 /// The holder's PID as its own `/proc` numbers it, and whether that agrees
@@ -501,7 +546,7 @@ impl Collector {
                     root,
                     pids_meaningful: meaningful,
                     observed: Some(&me.observed),
-                    began_ms: None,
+                    began_ticks: None,
                 });
                 *me.cache
                     .lock()
@@ -532,6 +577,31 @@ impl Collector {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn rates_use_the_supplied_tick_rate_and_require_a_comparable_reading() {
+        let at = Instant::now();
+        let before = CpuReading {
+            ticks: 12,
+            token: Some("hold.1".into()),
+            at,
+        };
+        let mut after = Seen {
+            stat: crate::process::ProcStat::parse(
+                "101 (worker) S 1 1 1 0 0 0 0 0 0 0 22 10 0 0 0 0 1 0 5 0 0",
+            )
+            .unwrap(),
+            token: before.token.clone(),
+            at: at + Duration::from_secs(2),
+        };
+        assert_eq!(before.rate_for(&after, 50), Some(200));
+        assert_eq!(before.rate_for(&after, 100), Some(100));
+        after.at = at;
+        assert_eq!(before.rate_for(&after, 50), None);
+        after.at = at + Duration::from_secs(2);
+        after.token = Some("hold.2".into());
+        assert_eq!(before.rate_for(&after, 50), None);
+    }
 
     /// The launched process matches its own label (program shortened to its
     /// file name, first arguments); a child it started does not.
@@ -572,7 +642,7 @@ mod tests {
             root: u32::MAX,
             pids_meaningful: true,
             observed: None,
-            began_ms: None,
+            began_ticks: None,
         });
         child.kill().ok();
         child.wait().ok();
@@ -597,7 +667,7 @@ mod tests {
             root: std::process::id(),
             pids_meaningful: true,
             observed: None,
-            began_ms: None,
+            began_ticks: None,
         });
         child.kill().ok();
         child.wait().ok();

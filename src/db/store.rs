@@ -106,6 +106,19 @@ pub(crate) fn open_typed_read_only(
     schema_version: i64,
     apply: impl FnOnce(&Connection, i64) -> Result<(), DevError>,
 ) -> Result<Connection, DevError> {
+    open_read_only_with_snapshot(path, store_name, schema_version, |snapshot| {
+        migrate(snapshot, store_name, schema_version, apply)
+    })
+}
+
+/// Open the current schema read-only, or prepare an older schema on a
+/// private copy before making that connection query-only.
+pub(crate) fn open_read_only_with_snapshot(
+    path: &Path,
+    store_name: &str,
+    schema_version: i64,
+    prepare: impl FnOnce(&Connection) -> Result<(), DevError>,
+) -> Result<Connection, DevError> {
     let source = open_read_only(path)?;
     let current: i64 = source.pragma_query_value(None, "user_version", |row| row.get(0))?;
     ensure_supported_version(store_name, current, schema_version)?;
@@ -129,7 +142,7 @@ pub(crate) fn open_typed_read_only(
     }
     drop(source);
     configure_connection(&snapshot)?;
-    migrate(&snapshot, store_name, schema_version, apply)?;
+    prepare(&snapshot)?;
     snapshot.pragma_update(None, "query_only", true)?;
     Ok(snapshot)
 }
@@ -139,29 +152,6 @@ pub(crate) fn open_existing_for_write(path: &Path) -> Result<Connection, DevErro
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     configure_connection(&conn)?;
     Ok(conn)
-}
-
-/// Open an existing database for reading at the current schema. A store on an
-/// OLDER schema is first migrated by `migrate_store` (the store's own
-/// read-write open, which runs the versioned migrations), then reopened
-/// read-only, so an upgrade never makes a read-mostly project's history
-/// unreadable. A store stamped NEWER than this brokkr knows is refused, and no
-/// path here ever lowers a stamp.
-pub(crate) fn open_read_only_migrating(
-    path: &Path,
-    store_name: &str,
-    schema_version: i64,
-    migrate_store: impl FnOnce() -> Result<(), DevError>,
-) -> Result<Connection, DevError> {
-    let conn = open_read_only(path)?;
-    let current: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    ensure_supported_version(store_name, current, schema_version)?;
-    if current == schema_version {
-        return Ok(conn);
-    }
-    drop(conn);
-    migrate_store()?;
-    open_read_only(path)
 }
 
 fn configure_connection(conn: &Connection) -> Result<(), DevError> {

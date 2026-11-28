@@ -1721,21 +1721,49 @@ warning: `b` (manifest) generated 1 warning
         std::fs::write(&exe, b"v1").unwrap();
         let stdout = format!(
             "{}\n{}\n{}\n{}\n",
-            r#"{"reason":"compiler-artifact","package_id":"dep","target":{"name":"dep","kind":["lib"]},"executable":null}"#,
-            r#"{"reason":"compiler-artifact","package_id":"dep","target":{"name":"build-script-build","kind":["custom-build"]},"executable":"/t/build/x/build-script-build"}"#,
+            r#"{"reason":"compiler-artifact","package_id":"dep","target":{"name":"dep","kind":["lib"]},"profile":{"test":false},"executable":null}"#,
+            r#"{"reason":"compiler-artifact","package_id":"dep","target":{"name":"build-script-build","kind":["custom-build"]},"profile":{"test":false},"executable":"/t/build/x/build-script-build"}"#,
             format_args!(
-                r#"{{"reason":"compiler-artifact","package_id":"path+file:///x/server#server@1.0.0","target":{{"name":"server","kind":["bin"]}},"executable":"{}"}}"#,
+                r#"{{"reason":"compiler-artifact","package_id":"path+file:///x/server#server@1.0.0","target":{{"name":"server","kind":["bin"]}},"profile":{{"test":false}},"executable":"{}"}}"#,
                 exe.display()
             ),
             r#"{"reason":"build-finished","success":true}"#,
         );
-        let arts = support_artifacts(&stdout, "requested-pkg");
+        let arts = checked_support_artifacts(&stdout, "requested-pkg").unwrap();
         assert_eq!(arts.len(), 1, "{arts:?}");
         assert_eq!(arts[0].package, "path+file:///x/server#server@1.0.0");
         assert_eq!(arts[0].target, "server");
         let before = support_fingerprint(&arts).unwrap();
         std::fs::write(&exe, b"v2").unwrap();
         assert_ne!(before, support_fingerprint(&arts).unwrap());
+    }
+
+    #[test]
+    fn a_support_build_requires_valid_artifacts_and_a_success_record() {
+        let finished = r#"{"reason":"build-finished","success":true}"#;
+        let valid = r#"{"reason":"compiler-artifact","package_id":"server","target":{"name":"server","kind":["bin"]},"profile":{"test":false},"executable":"/t/debug/server"}"#;
+        let missing_executable = r#"{"reason":"compiler-artifact","package_id":"other","target":{"name":"other","kind":["bin"]},"profile":{"test":false}}"#;
+        for stdout in [
+            format!("{valid}\n{missing_executable}\n{finished}\n"),
+            format!("{valid}\n{{\"reason\":\"compiler-artifact\"}}\n{finished}\n"),
+            format!("{valid}\n"),
+            format!("{valid}\n{{\"reason\":\"build-finished\"}}\n{finished}\n"),
+            format!("{valid}\n{{\"reason\":\"build-finished\",\"success\":false}}\n"),
+        ] {
+            let error = checked_support_artifacts(&stdout, "requested-pkg").unwrap_err();
+            assert!(error.to_string().contains("requested-pkg"), "{error}");
+        }
+        assert!(
+            checked_support_artifacts(&format!("unstructured output\n{finished}\n"), "lib")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            checked_support_artifacts(&format!("{valid}\n{finished}\n{missing_executable}\n"), "server")
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

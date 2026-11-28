@@ -1384,7 +1384,7 @@ impl Attempt<'_> {
             conditions: store::Conditions {
                 kernel: crate::host::kernel::collect().version,
                 cpu_governor: crate::host::cpu::collect().governor,
-                avail_memory_mb: i64::try_from(crate::host::memory::collect().available_mb).ok(),
+                avail_memory_mb: crate::host::memory::host_available_mib(),
                 captured_env,
                 previous_command: crate::bench::host_trace::previous_command(),
                 fstrim_timer_unix_ms: crate::bench::host_trace::fstrim_timer_unix_ms(),

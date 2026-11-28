@@ -297,9 +297,9 @@ A litehtml `expected = "fail"` fixture that passes is reported as `PASS
 fail the run, since the render improved, but the stale expectation is named
 so you drop it.
 
-Sluggrs reports `ERROR` if a previously published `approved.png` is
-missing. An interrupted first approval with no published image still
-counts as missing a baseline.
+Sluggrs reports `ERROR` for a missing `approved.png` when the local store
+has a record of publication. A first approval can still show as missing a
+baseline if the PNG disappears before brokkr records its publication.
 
 For scored comparisons, brokkr checks absolute thresholds before the
 approval ratchet. A score
@@ -334,10 +334,18 @@ self-contained litehtml fixture. It does these:
 
 `prepare` shells out to a Node.js script. Its image cache is in
 `.brokkr/prepare-cache/`. Brokkr caches responses by URL hash after reading
-their image dimensions. Downloads and cache hits have the same 20 MiB
-per-image limit. Brokkr discards invalid entries when it looks them up and
-prunes older entries as needed. A later run retries failed fetches. Fetches
-send a browser-like User-Agent.
+their image dimensions. Downloads, cache hits and base64 image data URIs
+have a 20 MiB per-image limit. Brokkr checks the PNG pixel data and uses
+image headers for other formats. It clears interrupted cache writes at
+startup, discards invalid entries on lookup and prunes older entries as
+needed. A later run retries failed fetches. Fetches send a browser-like
+User-Agent.
+
+Each placeholder has at most 4,194,304 pixels and 16,384 pixels per edge.
+When image data cannot supply a usable size, brokkr uses the image
+attributes and styles to size the placeholder. If those dimensions also
+exceed the limits or are unusable, it uses 200x100 for images and 100x100
+for inline SVGs.
 
 The prepared fixture should lay out like the raw email, so `prepare` follows
 these fidelity rules:
@@ -352,7 +360,7 @@ these fidelity rules:
   the cascade with a zero-specificity universal rule.
 - The pretty-printer keeps runs of inline siblings verbatim on one line
   regardless of length, so it can't invent or drop whitespace between inline
-  elements.
+  elements. It also preserves script and style text after CSS rewriting.
 
 The manual `scripts/litehtml-prepare/smoke.js` helper exercises these rules
 offline (`node scripts/litehtml-prepare/smoke.js`) once that package's
@@ -367,8 +375,9 @@ element, `--from` and `--to` for a sibling range. It keeps ancestor
 attributes, including those on `<body>`.
 
 Extraction keeps `<colgroup>` definitions and empties unselected sibling
-cells in place. Content in omitted rows can still affect auto-layout column
-widths in the full email.
+cells in place. It preserves the contents of retained script and style
+elements. Content in omitted rows can still affect auto-layout column widths
+in the full email.
 
 ## outline
 

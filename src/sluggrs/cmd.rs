@@ -135,6 +135,8 @@ fn read_baseline(
 ) -> Result<Option<(compare::DecodedPng, f64)>, DevError> {
     let bytes = read_image(path)?;
     if let Some(bytes) = bytes {
+        // Legacy scores have no historical fingerprint. Ordinary reads keep
+        // their pairs usable. Approval only pins the old bytes for replacement.
         let digest = image_digest(&bytes);
         let image = compare::decode_png_reader(Cursor::new(bytes), path)?;
         if let Some(record) = image
@@ -159,6 +161,26 @@ fn read_baseline(
     Err(DevError::Verify(format!(
         "{snapshot_id} has unmatched approval metadata and approved.png. Restore the matching baseline."
     )))
+}
+
+fn read_baseline_for_run(
+    db: &SnapshotDb,
+    snapshot_id: &str,
+    path: &Path,
+) -> Result<Option<(compare::DecodedPng, f64)>, DevError> {
+    let baseline = read_baseline(db, snapshot_id, path)?;
+    if let Some((image, _)) = &baseline
+        && image
+            .text
+            .iter()
+            .any(|chunk| chunk.keyword == APPROVAL_TEXT)
+        && let Err(error) = db.remember_publication(snapshot_id)
+    {
+        output::warn(&format!(
+            "could not remember the published baseline for '{snapshot_id}': {error}"
+        ));
+    }
+    Ok(baseline)
 }
 
 fn validate_output(
@@ -380,7 +402,8 @@ fn run_snapshot(
     };
 
     let comparison = (|| -> Result<_, DevError> {
-        let Some((baseline, approved)) = read_baseline(db, &snapshot.id, &approved_png)? else {
+        let Some((baseline, approved)) = read_baseline_for_run(db, &snapshot.id, &approved_png)?
+        else {
             return Ok(None);
         };
         let pixels = compare::compare_decoded(
@@ -636,6 +659,7 @@ pub(crate) fn approve(
         .write_all(&bytes)?;
     // The rename publishes pixels and approval metadata together. SQLite
     // tracks whether a missing file should be reported as a deleted baseline.
+    // A pending row and an absent PNG cannot tell whether the rename happened.
     db.stage_approval(&snapshot.id, previous_digest.as_deref())?;
     staged.commit()?;
     if let Err(error) = db.confirm_approval(&snapshot.id) {
@@ -759,6 +783,15 @@ mod tests {
 
     use super::*;
 
+    fn one_pixel_image() -> compare::DecodedPng {
+        compare::DecodedPng {
+            width: 1,
+            height: 1,
+            rgba: vec![1, 2, 3, 255],
+            text: Vec::new(),
+        }
+    }
+
     fn snapshot(id: &str) -> SluggrsSnapshot {
         SluggrsSnapshot {
             id: id.into(),
@@ -835,12 +868,7 @@ mod tests {
         let dir = crate::test_scratch::scratch("sluggrs_cmd", "portable_approval");
         let db = open_db_read_only(&dir).unwrap();
         let path = dir.join("approved.png");
-        let image = compare::DecodedPng {
-            width: 1,
-            height: 1,
-            rgba: vec![1, 2, 3, 255],
-            text: Vec::new(),
-        };
+        let image = one_pixel_image();
         let bytes = encode_approval("snapshot", "commit", &image).unwrap();
         std::fs::write(&path, &bytes).unwrap();
 
@@ -853,6 +881,65 @@ mod tests {
         // fails the full validation used before scoring or approval.
         let truncated = &bytes[..bytes.len() - 12];
         assert!(compare::decode_png_reader(Cursor::new(truncated), &path).is_err());
+    }
+
+    #[test]
+    fn visual_run_remembers_valid_embedded_approvals() {
+        let dir = crate::test_scratch::scratch("sluggrs_cmd", "observe_publication");
+        let db = open_db(&dir).unwrap();
+        db.stage_approval("pending", None).unwrap();
+        let path = dir.join("approved.png");
+        let image = one_pixel_image();
+
+        for id in ["pending", "from-git"] {
+            assert!(read_baseline(&db, id, &path).unwrap().is_none());
+            std::fs::write(&path, encode_approval(id, "commit", &image).unwrap()).unwrap();
+
+            // Reading through list or status does not record publication.
+            assert!(read_baseline(&db, id, &path).unwrap().is_some());
+            assert_eq!(db.baseline(id, None).unwrap(), SnapshotBaseline::Missing);
+            assert!(read_baseline_for_run(&db, "wrong-id", &path).is_err());
+            assert_eq!(
+                db.baseline("wrong-id", None).unwrap(),
+                SnapshotBaseline::Missing
+            );
+            assert!(read_baseline_for_run(&db, id, &path).unwrap().is_some());
+
+            std::fs::remove_file(&path).unwrap();
+            assert!(read_baseline(&db, id, &path).is_err());
+        }
+    }
+
+    #[test]
+    fn a_visual_run_keeps_legacy_png_pairs_readable() {
+        use crate::clean::layout::ProjectState;
+        use crate::visual::db::{DbSubject, VisualDb};
+
+        let dir = crate::test_scratch::scratch("sluggrs_cmd", "legacy_approval");
+        let legacy = VisualDb::open(&ProjectState::new(&dir), DbSubject::Sluggrs).unwrap();
+        legacy
+            .set_approval("snapshot", "commit", 1.5, None, None)
+            .unwrap();
+        drop(legacy);
+        let db = open_db(&dir).unwrap();
+        let path = dir.join("approved.png");
+
+        for gray in [100, 110] {
+            let mut bytes = Vec::new();
+            let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[gray, gray, gray, 255]).unwrap();
+            writer.finish().unwrap();
+            std::fs::write(&path, bytes).unwrap();
+
+            let (image, score) = read_baseline_for_run(&db, "snapshot", &path)
+                .unwrap()
+                .unwrap();
+            assert_eq!(image.rgba[0], gray);
+            assert_eq!(score, 1.5);
+        }
     }
 
     #[test]

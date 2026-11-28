@@ -779,10 +779,11 @@ When anything is omitted, the run warns naming each cause:
 - the sample limit
 - cut child output
 
-It also stores a truncation flag with that iteration's sidecar data, and
-querying an affected run with `brokkr sidecar` warns that the stored
-trajectory is incomplete. For typed sessions, the warning names the UUID
-and the selected run index or `--run all`.
+It also stores a truncation flag with that iteration's sidecar data.
+`brokkr sidecar` warns when a selected trajectory is incomplete. For typed
+sessions, it names the UUID and each affected run index in the selection.
+If the session has a loss flag and none of its declared run indices account
+for it, brokkr warns for the session under `--run all`.
 
 ### Child output
 

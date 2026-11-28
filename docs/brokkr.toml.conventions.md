@@ -527,10 +527,12 @@ message = "route through nautilus_network::net"
 
 A preset may set any `[[textlint]]` field except `name`, `pattern` and
 `message`, the three that identify one rule. An unknown or misspelled field
-in a preset is a load-time error, even if no rule uses the preset. A preset
-that **no rule references** is also a load-time error: brokkr rejects dead
-config that would load clean, so define a preset only where a rule draws on
-it.
+in a project preset is a load-time error, even if no rule uses the preset. A
+project preset that **no rule references** is also a load-time error: brokkr
+rejects dead config that would load clean, so define a preset only where a
+rule draws on it. The exception is a preset defined only in the user-wide
+file: brokkr drops it unvalidated and silently when no composed rule
+references it (see the user-wide layer in `brokkr.toml.md`).
 
 brokkr merges a preset into a rule by these rules:
 
@@ -1004,8 +1006,8 @@ the lints are denied in the product is the product clippy phase's question.
 file. The diagnostic's lint code must equal `lint`: the namespace exactly,
 with `-` and `_` unified in the lint name. One complete backticked token of
 its message must exactly equal `path`, never a substring, since
-`submit_order` is a prefix of `submit_order_list`. An entry repeated for the
-same lint and path needs one warning per repetition.
+`submit_order` is a prefix of `submit_order_list`. Each expectation needs a
+distinct warning, even when one message names several expected paths.
 
 Every fixture warning must match an expectation of the file its primary span
 is in. A `clean` file must produce nothing, and a warning whose span is in no
@@ -1037,11 +1039,13 @@ fixture pulls in fails, rather than resolving freely.
 That check is containment, not graph equivalence: where the main lock holds
 two versions of a crate, a fixture edge may resolve to either. Every lint run
 is then `--locked`, and the fixture lock must not change: brokkr reads it
-before and after each variant and compares the bytes, even when the variant
-returns an operational error. If seeding fails, brokkr restores the previous
-lock bytes, or removes a lock the seed created. The fixture's
-`Cargo.lock` must be gitignored, since brokkr rewrites it every run, or the
-phase refuses.
+before and after running the variants, even if one returns an operational
+error. A passing fixture keeps the resolved lock in its own directory. If
+seeding, validation or a lint variant fails, brokkr restores the previous
+file's contents and permission bits, restores the previous symlink, or removes
+the new lock if there was none. Seeding leaves a symlink's target untouched.
+The fixture's `Cargo.lock` must be gitignored because brokkr rewrites the
+entry every run.
 
 **Path identity** is always checked. Every path package in the fixture's
 resolve other than its root must be a path package of the main resolve, with

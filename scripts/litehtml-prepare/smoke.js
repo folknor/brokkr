@@ -16,8 +16,10 @@
 
 const fs = require("fs");
 const path = require("path");
+const crypto = require("crypto");
 const { execFileSync } = require("child_process");
 
+const cheerio = require("cheerio");
 const { PNG } = require("pngjs");
 const { imageSize } = require("image-size");
 
@@ -38,7 +40,25 @@ function pngDataUri(width, height, rgb) {
 }
 
 const redUri = pngDataUri(40, 30, [0xff, 0, 0]);
+const tallUri = pngDataUri(1, 16385, [0xff, 0, 0]);
 const longRun = `<span>${"a".repeat(60)}</span><span>${"b".repeat(60)}</span>`;
+const pngPrefix = "data:image/png;base64,";
+const redBytes = Buffer.from(redUri.slice(pngPrefix.length), "base64");
+const missingIend = pngPrefix + redBytes.subarray(0, -12).toString("base64");
+const duplicateIhdr = pngPrefix + Buffer.concat([
+	redBytes.subarray(0, 33), redBytes.subarray(8, 33), redBytes.subarray(33),
+]).toString("base64");
+// Both 4x4 PNGs have valid chunk CRCs and IEND. One lacks the zlib checksum;
+// the other inflates to 145 bytes, beyond the 4x4 validation limit of 144.
+const missingChecksum = pngPrefix +
+	"iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAACElEQVR4nGNgoBwAAPaQgkIAAAAASUVORK5CYII=";
+const excessPixels = pngPrefix +
+	"iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAADElEQVR4nGNgGGQAAACRAAGGNex4AAAAAElFTkSuQmCC";
+const rawScript = "\n  const message = `first  \n\n    second`;\n\t";
+const rawStyle = '\n  .literal::after {\n    content: " keep  ";  \n\n  }\n  ';
+// The invalid port makes any accidental fetch fail before opening a socket.
+const cacheUrl = "http://127.0.0.1:65536/cached.png";
+const brokenCacheUrl = "http://127.0.0.1:65536/broken.png";
 
 const input = `<!DOCTYPE html>
 <html>
@@ -51,10 +71,25 @@ p { font-family: Georgia; }
 .desktop img { background-color: blue; }
 img { background-color: #d0d0d0; }
 </style>
+<style id="raw-style">${rawStyle}</style>
+<style id="blank-style"> \n\t </style>
 </head>
 <body>
-<img src="${redUri}" width="20">
-<img src="${redUri}">
+<img id="author-width" src="${redUri}" width="20">
+<img id="natural" src="${redUri}">
+<img id="cache-hit" src="${cacheUrl}">
+<img id="broken-cache" src="${brokenCacheUrl}">
+<img id="missing-iend" src="${missingIend}" width="24" height="12">
+<img id="duplicate-ihdr" src="${duplicateIhdr}">
+<img id="missing-checksum" src="${missingChecksum}">
+<img id="excess-pixels" src="${excessPixels}">
+<img id="oversized-attrs" src="${missingIend}" width="4097" height="1024">
+<img id="oversized-style" src="${missingIend}" style="width:1024px;height:4097px">
+<img id="oversized-ratio" src="${missingIend}" width="3000">
+<img id="oversized-edge" src="${missingIend}" width="1" height="16385">
+<img id="oversized-natural" src="${tallUri}">
+<div id="oversized-svg"><svg viewBox="0 0 4097 1024"></svg></div>
+<div id="raw-fragment"><script id="raw-script">${rawScript}</script></div>
 <table><tr>
 <td background="https://cdn.example.com/banner.jpg">points banner</td>
 <td background="data:image/png;base64,AAAA">stable banner</td>
@@ -69,10 +104,24 @@ img { background-color: #d0d0d0; }
 
 const inputPath = path.join(tmpDir, "input.html");
 const outputPath = path.join(tmpDir, "output.html");
+const extractPath = path.join(tmpDir, "extract.html");
 const fontPath = path.join(tmpDir, "ahem.ttf");
+const cacheDir = path.join(tmpDir, "cache");
 fs.writeFileSync(inputPath, input);
 // injectAhemFont only base64s the bytes; content is irrelevant here.
 fs.writeFileSync(fontPath, Buffer.from("not a real font"));
+fs.mkdirSync(cacheDir);
+function cacheFile(url) {
+	return path.join(cacheDir, crypto.createHash("sha256").update(url).digest("hex"));
+}
+const cachePath = cacheFile(cacheUrl);
+const brokenCachePath = cacheFile(brokenCacheUrl);
+const orphan = `${cachePath}.${"a".repeat(16)}.part`;
+const unrelated = path.join(cacheDir, "other.part");
+fs.writeFileSync(cachePath, redBytes);
+fs.writeFileSync(brokenCachePath, redBytes.subarray(0, -12));
+fs.writeFileSync(orphan, "unfinished");
+fs.writeFileSync(unrelated, "outside the cache naming scheme");
 
 execFileSync(
 	process.execPath,
@@ -81,6 +130,8 @@ execFileSync(
 		"prepare",
 		inputPath,
 		outputPath,
+		"--cache-dir",
+		cacheDir,
 		"--ahem-font",
 		fontPath,
 		"--fallback-aspect-ratio",
@@ -90,6 +141,16 @@ execFileSync(
 );
 
 const out = fs.readFileSync(outputPath, "utf-8");
+const $ = cheerio.load(out);
+execFileSync(process.execPath, [
+	path.join(__dirname, "prepare.js"),
+	"extract",
+	outputPath,
+	extractPath,
+	"--selector",
+	"#raw-fragment",
+]);
+const extracted = fs.readFileSync(extractPath, "utf-8");
 
 let failures = 0;
 function check(name, ok) {
@@ -99,6 +160,13 @@ function check(name, ok) {
 		failures++;
 		process.stdout.write(`FAIL ${name}\n`);
 	}
+}
+
+function hasPlaceholderSize(selector, width, height) {
+	const src = $(selector).attr("src");
+	if (!src?.startsWith(pngPrefix)) return false;
+	const size = imageSize(Buffer.from(src.slice(pngPrefix.length), "base64"));
+	return size.width === width && size.height === height;
 }
 
 function rejectsUnknownOption(args, command) {
@@ -133,18 +201,40 @@ check(
 // Item 11: data-URI images are re-encoded to gray placeholders of the
 // same natural size.
 check("data-URI src replaced", !out.includes(redUri));
-const srcs = [...out.matchAll(/src="(data:image\/png;base64,[^"]+)"/g)].map((m) => m[1]);
-check("both imgs still data-URI PNGs", srcs.length === 2);
-const dims = srcs.map((s) => imageSize(Buffer.from(s.split(",")[1], "base64")));
 check(
 	"placeholders keep natural size 40x30",
-	dims.every((d) => d.width === 40 && d.height === 30),
+	hasPlaceholderSize("#author-width", 40, 30) && hasPlaceholderSize("#natural", 40, 30),
 );
+check("valid cached PNG supplies dimensions", hasPlaceholderSize("#cache-hit", 40, 30));
+check(
+	"truncated cached PNG is discarded and falls back",
+	!fs.existsSync(brokenCachePath) && hasPlaceholderSize("#broken-cache", 200, 100),
+);
+check("interrupted cache stage removed", !fs.existsSync(orphan));
+check(
+	"unrelated part file preserved",
+	fs.readFileSync(unrelated, "utf-8") === "outside the cache naming scheme",
+);
+check("PNG without IEND uses author dimensions", hasPlaceholderSize("#missing-iend", 24, 12));
+check("PNG with a duplicate IHDR uses fallback", hasPlaceholderSize("#duplicate-ihdr", 200, 100));
+check("PNG with incomplete zlib stream uses fallback", hasPlaceholderSize("#missing-checksum", 200, 100));
+check("PNG exceeding the inflate budget uses fallback", hasPlaceholderSize("#excess-pixels", 200, 100));
+check(
+	"oversized author dimensions use a bounded PNG",
+	hasPlaceholderSize("#oversized-attrs", 200, 100) &&
+		$("#oversized-attrs").attr("width") === "4097" &&
+		$("#oversized-attrs").attr("height") === "1024",
+);
+check("oversized style dimensions use a bounded PNG", hasPlaceholderSize("#oversized-style", 200, 100));
+check("oversized ratio-derived dimensions use a bounded PNG", hasPlaceholderSize("#oversized-ratio", 200, 100));
+check("long narrow image uses a bounded PNG", hasPlaceholderSize("#oversized-edge", 200, 100));
+check("oversized natural dimensions use fallback", hasPlaceholderSize("#oversized-natural", 200, 100));
+check("oversized SVG viewBox uses a bounded PNG", hasPlaceholderSize("#oversized-svg img", 100, 100));
 
 // Item 10: author width attr survives, no height invented next to it;
 // the attr-less img gets both attrs from the natural size.
 check("author width=20 preserved", /<img[^>]*width="20"(?![^>]*height=)/.test(out));
-check("attr-less img gains 40x30", /<img[^>]*width="40"[^>]*height="30"/.test(out));
+check("attr-less img gains 40x30", $("#natural").attr("width") === "40" && $("#natural").attr("height") === "30");
 
 // Item 12: font-family declarations rewritten, importance preserved,
 // author @font-face gone, ahem @font-face present.
@@ -168,6 +258,11 @@ check("inter-inline space survives", out.includes("</b> <i>"));
 // Legacy inline tags (`<font>` and kin) join the inline run too: treated as
 // blocks they were split onto their own line, inventing whitespace.
 check("font stays in the inline run", out.includes("</font><span>"));
+for (const [command, html] of [["prepare", out], ["extract", extracted]]) {
+	check(`${command} preserves multiline script text`, html.includes(`<script id="raw-script">${rawScript}</script>`));
+	check(`${command} preserves multiline style text`, html.includes(`<style id="raw-style">${rawStyle}</style>`));
+	check(`${command} preserves whitespace-only style text`, html.includes('<style id="blank-style"> \n\t </style>'));
+}
 
 // Legacy `background` attribute: remote URL stripped (Chrome would
 // fetch it at capture time), data URI left alone.

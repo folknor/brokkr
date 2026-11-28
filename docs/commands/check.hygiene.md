@@ -325,17 +325,18 @@ line. The lines mean:
 
 The holder never waits on `brokkr lock`: the socket serves the latest sample
 and starts a fresh one. `brokkr lock` asks once more half a second later when
-the first answer had no sample or said a fresh one was being collected. So
-the rows it prints are under a second old. A field the holder's reply leaves
-out prints no line.
+the first answer had no sample, said a fresh one was being collected, or
+reported a sample over two seconds old. The report gives the sample's age.
+When the report reaches its activity size or nesting limit, it gives the
+number of activities it left out.
 
 ### Processes
 
-The `processes:` rows come from two `/proc` scans about a quarter second
-apart. They list the holder's descendants, plus every process that has the
-hold's launch token. Every child brokkr spawns under a hold gets
-`BROKKR_EXEC=ACQUISITION_ID.SEQUENCE`, inherited by everything below it. So
-a grandchild that reparented or outlived its parent is still found.
+The `processes:` rows list observed descendants, launch token carriers and
+members of the hold's cgroup. With a known system tick rate, brokkr compares
+two `/proc` scans about a quarter second apart. Every child spawned under a hold
+gets `BROKKR_EXEC=ACQUISITION_ID.SEQUENCE`. Its descendants inherit the token,
+so brokkr can still find a grandchild that reparented or outlived its parent.
 
 Each row names the step it was launched under:
 
@@ -343,8 +344,9 @@ Each row names the step it was launched under:
 - `[from LAUNCH under STEP]` on one that process started, where LAUNCH is the
   spawned program and its first arguments
 
-A child that exited and waits for its parent to reap it is counted in the
-header as "exited awaiting reap", not listed.
+The header counts every observed child that exited and waits for its parent
+to reap it. The process list gives the number of live rows left out by its
+size limit. The same limit applies when the holder's socket is silent.
 
 Treat the list as observed, not complete. A process that cleared its
 environment, or work a daemon does on the hold's behalf, isn't in it. The
@@ -361,6 +363,9 @@ size bound, stands at the top level. Siblings stay busiest first.
 The figures on a row follow these rules:
 
 - A row's CPU rate needs the process in both scans with the same token.
+- Unavailable CPU time, CPU rate and process age appear as `n/a`. If only some
+  CPU rates are available, the header gives their sum and their count.
+- The cgroup line shows `CPU n/a` if its cumulative CPU counter is unavailable.
 - The summed RSS counts shared pages once per process.
 - IO counters include children the process has already waited for.
 - PIDs are printed only when they mean the same thing to you as to the
@@ -405,6 +410,9 @@ its state root, and its PID where that means the same thing to you. A command
 with no `brokkr.toml` shows as `(no brokkr.toml)` in place of a project, the
 holder too. A waiter whose cancel committed but which hasn't yet let go shows
 as `queued, cancelled`.
+
+An unreadable waiter record shows its token in a warning. A queue read error
+also appears as a warning.
 
 Then `brokkr lock` prints one `serve:` line per live `brokkr serve` server,
 since a serve holds no lock but makes every measurement refuse. It only
@@ -462,14 +470,19 @@ leaves the server running, saying so. Another project's queued commands keep
 their places.
 
 Kill reports queue and holder errors after attempting both steps and listing
-serves. It exits 0 when everything in its scope was stopped or cancelled,
-including when there was nothing to stop. It exits 1 in these cases:
+serves. It gives each failure its own line and names the stop target by project
+and acquisition ID when available. It exits 0 when everything in its scope
+was stopped or cancelled, including when there was nothing to stop. It exits
+1 in these cases:
 
 - The queue or holder state couldn't be inspected.
 - A stop failed, a refused or failed signal included.
 - A holder or queued command couldn't be placed in or out of the scope,
   because its record can't be read. Under `--all` an unreadable holder record
   fails too: the holder is in scope but can't be addressed.
+
+After the holder commits to stopping, a failed self-`SIGTERM` prints a warning.
+The commitment still takes effect when the holder next checks it.
 
 ## Strays
 
@@ -495,6 +508,9 @@ what it killed and who started it. The reap follows these rules:
 A second reap at the same point kills orphaned test processes. These are
 tests left running by a brokkr that died without a handler (the OOM killer).
 The reap finds them by the run token every test child has, not by name.
+If procfs uses a different PID namespace, the scan fails, or a relevant
+parent chain has a gap, the reap keeps the run registrations for the next
+hold.
 
 `brokkr strays` is the by-hand form. Bare, it lists; with `--kill`, it lists
 then kills. It doesn't list orphans, and it works with no `brokkr.toml`.

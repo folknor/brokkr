@@ -109,6 +109,8 @@ fn selected_stream_has(stream: Stream, stdout: bool, stderr: bool) -> bool {
 /// later holds it was never authorized for.
 pub fn run_one(check: &ScriptCheck, cwd: &Path, deadline: Duration) -> Result<Outcome, DevError> {
     let signal_guard = crate::shutdown::SigtermGuard::install();
+    // Gates deliberately use the host shell and inherit its ordinary environment.
+    // Confining shell effects would require a new OS isolation boundary.
     let run = crate::output::child::run_captured_bounded(
         "sh",
         &["-c", &check.command],
@@ -136,6 +138,8 @@ pub fn run_one(check: &ScriptCheck, cwd: &Path, deadline: Duration) -> Result<Ou
     };
     outcome.stdout.truncate(CAPTURE_LIMIT);
     outcome.stderr.truncate(CAPTURE_LIMIT);
+    // A numeric shell exit can also represent a descendant's signal death.
+    // The gate contract accepts every numeric exit when the sentinel matches.
     outcome.passed = run.captured.ending.exit_code().is_some()
         && !outcome.selected_drain_failed(check.stream)
         && !outcome.selected_truncated(check.stream)
@@ -189,6 +193,8 @@ pub fn evaluate(
         }
     };
     match mode {
+        // Preserve the configured trim semantics, including a whitespace-only
+        // sentinel matching empty output.
         MatchMode::Exact => text.trim() == expect.trim(),
         MatchMode::LastLine => last_non_empty_line(&text).map(str::trim) == Some(expect.trim()),
         MatchMode::Contains => text.contains(expect),

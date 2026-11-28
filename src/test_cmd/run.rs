@@ -337,16 +337,12 @@ pub(super) fn run_ready(
                 if report.outcome == Outcome::BuildFailed
                     && let Some(inv) = inventory
                 {
-                    // The sweep failed before any iteration could start.
-                    // The journal's lane result only stores a pass flag.
+                    // Each planned iteration was blocked by this rebuild.
                     for n in 1..=repeat {
                         let tap = inv.tap(si, n).inspect_err(|e| {
                             check_cmd::record_run_stop(e, None);
                         })?;
-                        tap.record(check_cmd::JournalRecord::LaneFinished {
-                            lane: tap.lane(),
-                            passed: false,
-                        });
+                        tap.record(check_cmd::JournalRecord::LaneBuildFailed { lane: tap.lane() });
                     }
                 }
                 reports.push(report);
@@ -397,13 +393,19 @@ pub(super) fn run_ready(
             }
             let result = run_iteration(&plan, n, tap.as_ref());
             if let Some(tap) = &tap {
-                let passed = result.as_ref().is_ok_and(|r| {
-                    matches!(r.outcome, Outcome::Pass | Outcome::NoMatch) && !r.timed_out
-                });
-                tap.record(check_cmd::JournalRecord::LaneFinished {
-                    lane: tap.lane(),
-                    passed,
-                });
+                let lane = tap.lane();
+                let finish = match &result {
+                    Ok(report) if report.outcome == Outcome::BuildFailed => {
+                        check_cmd::JournalRecord::LaneBuildFailed { lane }
+                    }
+                    _ => check_cmd::JournalRecord::LaneFinished {
+                        lane,
+                        passed: result.as_ref().is_ok_and(|r| {
+                            matches!(r.outcome, Outcome::Pass | Outcome::NoMatch) && !r.timed_out
+                        }),
+                    },
+                };
+                tap.record(finish);
             }
             let stop = |e: DevError| {
                 if let Some(tap) = &tap {
@@ -772,7 +774,10 @@ pub(super) fn run_iteration(
         // A doc-only sweep: one rustdoc run over the package, the user's
         // substring unchanged.
         let s = &plan.shape;
-        let args = test_argv(s, name);
+        let mut args = test_argv(s, name);
+        // Ask for Cargo's build status on stdout and keep rendered compiler
+        // diagnostics on stderr.
+        args.insert(1, "--message-format=json-render-diagnostics".into());
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let invocation = format!(
             "cargo {} (sweep: {}; cwd {})",

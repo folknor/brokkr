@@ -21,35 +21,105 @@
 //! which is what is compared.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
+use std::io::{self, Read};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::cargo::metadata::{CargoMetadata, CargoPackage, PackageId};
+use crate::error::DevError;
 
-/// Capture an existing lock before seeding. A dangling symlink is a read
-/// failure, since the path already has an entry that we cannot snapshot.
-pub(super) fn before_seed(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => match std::fs::symlink_metadata(path) {
-            Err(missing) if missing.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(other) => Err(other),
-            Ok(_) => Err(e),
-        },
-        Err(e) => Err(e),
+enum SavedLock {
+    Absent,
+    File { bytes: Vec<u8>, mode: u32 },
+    Symlink(PathBuf),
+}
+
+impl SavedLock {
+    fn capture(path: &Path) -> io::Result<Self> {
+        let metadata = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::Absent),
+            Err(e) => return Err(e),
+        };
+        if metadata.is_symlink() {
+            return Ok(Self::Symlink(std::fs::read_link(path)?));
+        }
+        if !metadata.is_file() {
+            return Err(io::Error::other("expected a regular lockfile or a symlink"));
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(io::Error::other(
+                "lockfile changed type while taking its snapshot",
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(Self::File {
+            bytes,
+            mode: metadata.permissions().mode() & 0o7777,
+        })
+    }
+
+    fn mode(&self) -> Option<u32> {
+        match self {
+            Self::File { mode, .. } => Some(*mode),
+            Self::Absent | Self::Symlink(_) => None,
+        }
+    }
+
+    fn restore(self, path: &Path) -> io::Result<()> {
+        match self {
+            Self::Absent => match std::fs::remove_file(path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                result => result,
+            },
+            Self::File { bytes, mode } => {
+                crate::atomic_write::replace_no_follow(path, &bytes, Some(mode))
+            }
+            Self::Symlink(link) => crate::atomic_write::replace_symlink(path, &link),
+        }
     }
 }
 
-/// Restore the lock's prior bytes or absence after the seed command fails.
-/// This is a byte snapshot, so it cannot restore a replaced symlink entry.
-pub(super) fn restore_seed(path: &Path, before: Option<&[u8]>) -> io::Result<()> {
-    match before {
-        Some(bytes) => crate::atomic_write::replace(path, bytes),
-        None => match std::fs::remove_file(path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            result => result,
-        },
+/// Install a fixture-local seed and keep it only if the whole fixture passes.
+pub(super) fn with_seed<T>(
+    path: &Path,
+    contents: &[u8],
+    name: &str,
+    run: impl FnOnce() -> Result<Option<T>, DevError>,
+) -> Result<Option<T>, DevError> {
+    let before = SavedLock::capture(path).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "seed_lock: cannot snapshot {}: {e}",
+                crate::output::path(path)
+            ),
+        )
+    })?;
+    // Replace the directory entry itself so an existing symlink never sends
+    // the seed or Cargo's writes to the original referent.
+    crate::atomic_write::replace_no_follow(path, contents, before.mode())?;
+    let result = run();
+    if !matches!(&result, Ok(Some(_)))
+        && let Err(e) = before.restore(path)
+    {
+        super::fail(
+            name,
+            &format!(
+                "could not restore {} after fixture lint failed: {e}",
+                crate::output::path(path)
+            ),
+        );
+        result?;
+        return Err(e.into());
     }
+    result
 }
 
 pub(super) fn verify_unchanged(path: &Path, before: &[u8]) -> Result<(), String> {
@@ -179,20 +249,84 @@ mod tests {
     use super::*;
 
     #[test]
-    fn failed_seed_can_restore_existing_bytes_or_absence() {
+    fn fixture_findings_restore_absence_or_original_file() {
         let dir = crate::test_scratch::scratch("fixture_lint", "seed_rollback");
         let path = dir.join("Cargo.lock");
-        let absent = before_seed(&path).unwrap();
-        assert!(absent.is_none());
-        std::fs::write(&path, "partial seed").unwrap();
-        restore_seed(&path, absent.as_deref()).unwrap();
-        assert!(!path.exists());
+        let other = dir.join("unrelated.lock");
+        std::fs::write(&other, "unrelated").unwrap();
+        let failing_validation = || {
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "seed");
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink("unrelated.lock", &path).unwrap();
+            Ok::<Option<()>, DevError>(None)
+        };
+        assert!(
+            with_seed(&path, b"seed", "fixture", failing_validation)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&path).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
 
         std::fs::write(&path, "old lock").unwrap();
-        let original = before_seed(&path).unwrap();
-        std::fs::write(&path, "partial seed").unwrap();
-        restore_seed(&path, original.as_deref()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(
+            with_seed(&path, b"seed", "fixture", failing_validation)
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "old lock");
+        let restored = std::fs::symlink_metadata(&path).unwrap();
+        assert!(restored.is_file());
+        assert_eq!(restored.permissions().mode() & 0o7777, 0o640);
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "unrelated");
+    }
+
+    #[test]
+    fn interrupted_fixture_restores_original_link_and_leaves_its_target_alone() {
+        let dir = crate::test_scratch::scratch("fixture_lint", "seed_symlink_rollback");
+        let fixture = dir.join("fixture");
+        std::fs::create_dir(&fixture).unwrap();
+        let path = fixture.join("Cargo.lock");
+        let other = dir.join("original.lock");
+        std::fs::write(&other, "unrelated").unwrap();
+        let target = Path::new(".././original.lock");
+        std::os::unix::fs::symlink(target, &path).unwrap();
+
+        let result = with_seed::<()>(&path, b"seed", "fixture", || {
+            assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "seed");
+            std::fs::write(&path, "resolved lock").unwrap();
+            Err(DevError::Interrupted)
+        });
+
+        assert!(matches!(result, Err(DevError::Interrupted)));
+        assert_eq!(
+            std::fs::read_link(&path).unwrap().as_os_str(),
+            target.as_os_str()
+        );
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "unrelated");
+    }
+
+    #[test]
+    fn passing_fixture_keeps_the_local_resolved_lock() {
+        let dir = crate::test_scratch::scratch("fixture_lint", "seed_commit");
+        let path = dir.join("Cargo.lock");
+        let other = dir.join("original.lock");
+        std::fs::write(&other, "original lock").unwrap();
+        std::os::unix::fs::symlink("original.lock", &path).unwrap();
+
+        let result = with_seed(&path, b"seed", "fixture", || {
+            std::fs::write(&path, "resolved lock")?;
+            Ok(Some("passed"))
+        });
+
+        assert_eq!(result.unwrap(), Some("passed"));
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "resolved lock");
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "original lock");
     }
 
     #[test]
@@ -200,7 +334,7 @@ mod tests {
         let dir = crate::test_scratch::scratch("fixture_lint", "seed_read_failure");
         let path = dir.join("Cargo.lock");
         std::fs::create_dir(&path).unwrap();
-        assert!(before_seed(&path).is_err());
+        assert!(SavedLock::capture(&path).is_err());
     }
 
     #[test]

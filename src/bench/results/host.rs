@@ -160,6 +160,8 @@ pub(crate) fn iteration_lines(iteration: &Iteration) -> Vec<String> {
     }
     // Both bounds must use the boot clock. A monotonic wall duration
     // omits suspend time and can put the end before readings from the block.
+    // The stored end is the post-block reading, so the window includes
+    // record extraction and sampler shutdown.
     let block = trace
         .block_start_us
         .zip(trace.end.as_ref().map(|reading| reading.at_us))

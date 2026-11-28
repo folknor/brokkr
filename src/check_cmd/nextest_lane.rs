@@ -763,22 +763,32 @@ pub(crate) fn assemble_nextest_lane(
     Ok(prepared)
 }
 
-/// With brokkr's zero grace period, nextest's Unix shutdown sends SIGKILL.
-/// The finish event reports the wait status without the signal sender, so
-/// SIGKILL after a shutdown request remains ambiguous.
-fn engine_result(result: &ExecutionResultDescription, shutdown_requested: bool) -> TestResult {
+/// The terminal verdict and, for a Unix abort classified as failed, its signal.
+fn engine_result(
+    result: &ExecutionResultDescription,
+    shutdown_requested: bool,
+) -> (TestResult, Option<i32>) {
     use nextest_runner::config::elements::LeakTimeoutResult;
     match result {
         ExecutionResultDescription::Pass
-        | ExecutionResultDescription::Leak { result: LeakTimeoutResult::Pass } => TestResult::Ok,
-        ExecutionResultDescription::Timeout { .. } => TestResult::TimedOut,
+        | ExecutionResultDescription::Leak { result: LeakTimeoutResult::Pass } => (TestResult::Ok, None),
+        ExecutionResultDescription::Timeout { .. } => (TestResult::TimedOut, None),
         ExecutionResultDescription::Fail {
             failure: FailureDescription::Abort {
-                abort: AbortDescription::UnixSignal { signal: libc::SIGKILL, .. },
+                abort: AbortDescription::UnixSignal { signal, .. },
             },
             ..
-        } if shutdown_requested => TestResult::Interrupted,
-        _ => TestResult::Failed,
+        } => {
+            // Zero-grace shutdown sends SIGKILL. The finish event gives the
+            // wait status without the sender, so an independent SIGKILL
+            // reported after shutdown starts gets the same verdict.
+            if shutdown_requested && *signal == libc::SIGKILL {
+                (TestResult::Interrupted, None)
+            } else {
+                (TestResult::Failed, Some(*signal))
+            }
+        }
+        _ => (TestResult::Failed, None),
     }
 }
 
@@ -900,7 +910,7 @@ fn run_nextest_engine(
     // targets stay distinct in the shared outcome reduction.
     let mut streams = std::collections::HashMap::<String, u64>::new();
     let mut execution = crate::test_runner::ExecutionOutcome::default();
-    let mut observe = |unit_id: String, event: ObsEvent| {
+    let mut observe = |unit_id: String, event: ObsEvent, signal: Option<i32>| {
         let stream = *streams
             .entry(unit_id.clone())
             .or_insert_with(crate::test_runner::next_stream_id);
@@ -909,7 +919,11 @@ fn run_nextest_engine(
             None => StreamOrigin::Unattributed { detail: format!("engine binary {unit_id}") },
         };
         execution.observe_event(stream, crate::test_runner::StreamSource::Engine, &event);
-        tap.record(JournalRecord::Observed { lane: tap.lane(), stream, origin, event });
+        let lane = tap.lane();
+        tap.record(match signal {
+            Some(signal) => JournalRecord::ObservedWithSignal { lane, stream, origin, event, signal },
+            None => JournalRecord::Observed { lane, stream, origin, event },
+        });
     };
     // The run's outcome carries no counts; they ride the engine's own
     // `RunFinished` event, which every completed run emits once.
@@ -926,9 +940,11 @@ fn run_nextest_engine(
                 | TestEventKind::TestRetryStarted { test_instance, .. } => observe(
                     test_instance.binary_id.to_string(),
                     ObsEvent::Started { name: test_instance.test_name.to_string() },
+                    None,
                 ),
                 TestEventKind::TestFinished { test_instance, run_statuses, .. } => {
-                    let result = engine_result(&run_statuses.last_status().result, shutdown_requested);
+                    let (result, signal) =
+                        engine_result(&run_statuses.last_status().result, shutdown_requested);
                     let unit_id = test_instance.binary_id.to_string();
                     let test_name = test_instance.test_name.to_string();
                     if result == TestResult::TimedOut {
@@ -950,6 +966,7 @@ fn run_nextest_engine(
                     observe(
                         unit_id,
                         ObsEvent::Finished { name: test_name, result },
+                        signal,
                     );
                 }
                 TestEventKind::RunBeginCancel { current_stats, .. }
@@ -1575,18 +1592,27 @@ mod nextest_lane_tests {
             },
             leaked: false,
         };
-        assert_eq!(engine_result(&aborted(libc::SIGKILL), true), TestResult::Interrupted);
-        assert_eq!(engine_result(&aborted(libc::SIGKILL), false), TestResult::Failed);
-        assert_eq!(engine_result(&aborted(libc::SIGABRT), true), TestResult::Failed);
-        assert_eq!(engine_result(&aborted(libc::SIGSEGV), true), TestResult::Failed);
+        assert_eq!(engine_result(&aborted(libc::SIGKILL), true), (TestResult::Interrupted, None));
+        assert_eq!(
+            engine_result(&aborted(libc::SIGKILL), false),
+            (TestResult::Failed, Some(libc::SIGKILL)),
+        );
+        assert_eq!(
+            engine_result(&aborted(libc::SIGABRT), true),
+            (TestResult::Failed, Some(libc::SIGABRT)),
+        );
+        assert_eq!(
+            engine_result(&aborted(libc::SIGSEGV), true),
+            (TestResult::Failed, Some(libc::SIGSEGV)),
+        );
         let exited = ExecutionResultDescription::Fail {
             failure: FailureDescription::ExitCode { code: 101 },
             leaked: false,
         };
-        assert_eq!(engine_result(&exited, true), TestResult::Failed);
+        assert_eq!(engine_result(&exited, true), (TestResult::Failed, None));
         let lenient = ExecutionResultDescription::Timeout { result: SlowTimeoutResult::Pass };
-        assert_eq!(engine_result(&lenient, false), TestResult::TimedOut);
-        assert_eq!(engine_result(&ExecutionResultDescription::Pass, true), TestResult::Ok);
+        assert_eq!(engine_result(&lenient, false), (TestResult::TimedOut, None));
+        assert_eq!(engine_result(&ExecutionResultDescription::Pass, true), (TestResult::Ok, None));
         assert_eq!(cancel_cause(Some(CancelReason::TestFailureImmediate)), TerminationCause::FailFast);
         assert_eq!(cancel_cause(Some(CancelReason::ReportError)), TerminationCause::EngineError);
     }

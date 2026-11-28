@@ -98,10 +98,11 @@ them:
 Store maintenance removes these the next time dispatch takes a fresh hold
 for a command whose spec locks, before that command does anything. Those
 commands are `check`, `test`, `build`, `run`, `clean` and the measured
-commands; not `crit`, `fmt` or `env`, which lock inside their own handler.
+commands; not `crit`, which locks inside its own handler, nor `fmt`, `env`
+or `install --names`, which take a hold only when the tree has a policy or
+interrupted edit to apply or recover.
 Maintenance prints one line saying how many went and the allocated bytes
-observed. Store maintenance requires a fresh hold, so its leftovers are
-outside the dry-run inventory.
+observed. See [dry-run](#dry-run) for the preview of these stores.
 
 Nothing sweeps these, and they can accumulate:
 
@@ -271,7 +272,11 @@ dir: about 1.3 GB apiece on the nautilus workload.
 ## dry-run
 
 `--dry-run` lists cleanup candidates without taking the global lock.
-Brokkr reads Cargo metadata for the target directory and lists candidates
-from the current filesystem. A clean run checks launch reservations and
-backup guards when it removes paths, and separately reclaims free leases.
-The preview includes only serve generations that are already retired.
+Brokkr reads the current filesystem and counts entries that match the
+maintenance sweep. Those entries can still have live writers. The preview
+includes only serve generations that are already retired.
+
+An actual clean resolves Cargo's target directory, checks for abandoned
+sidecar FIFOs, and decides which maintenance entries have no writers.
+It also reclaims free leases and applies reservation and backup guards.
+Previewed paths can change or be kept when you run clean.

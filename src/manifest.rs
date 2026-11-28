@@ -366,8 +366,8 @@ impl WorkspaceContext {
 }
 
 /// Resolve ownership from manifest paths and declarations. Context roots
-/// supply inherited versions and stop ancestor lookup. Adapter groups are
-/// still configured and validated only in scanned roots, per the selectors.
+/// supply inherited versions and stop ancestor lookup. Adapter groups use
+/// only scanned roots so existing selectors still control where they apply.
 struct WorkspaceRoots<'a> {
     scanned: BTreeMap<&'a Path, &'a DocumentMut>,
     context: BTreeMap<PathBuf, WorkspaceContext>,
@@ -786,8 +786,9 @@ fn check_version_align(
                 found.extend(versions.into_iter().map(|key| (name, key)));
             }
         }
-        // Alignment is between the configured dependency keys. A group
-        // with only one versioned key present stays dormant.
+        // Alignment compares configured dependency keys. A single versioned
+        // key stays dormant even if its declarations differ, preserving the
+        // behavior of groups that only apply where two keys are present.
         let Some((_, first)) = found.first() else {
             continue;
         };

@@ -861,6 +861,9 @@ fn compute_phase_summary(
     let mut ts = Running::default();
     let mut count: usize = 0;
 
+    // Keep the same half-open interval as `--phase` filtering. A sample
+    // stamped i64::MAX lies beyond any measured run and has no representable
+    // exclusive successor. Special-casing it here would split those views.
     for s in samples
         .iter()
         .filter(|s| s.timestamp_us >= start_us && s.timestamp_us < end_us)
@@ -1018,9 +1021,9 @@ fn print_phase_summary_jsonl(
     // Top-level summary record: how many phases, total wall time, peak
     // thread count observed across the whole run. Always emitted first so
     // a streaming parser can allocate based on `phases`. For typed rows,
-    // the legacy `wall_ms` field reports the sample span. For bench children
-    // it reports the actual wall, and peak thread count is unknown without
-    // samples.
+    // keep the legacy `wall_ms` key for JSONL consumers. Its value is the
+    // sample span. For bench children it reports the actual wall, and peak
+    // thread count is unknown without samples.
     let header = match process.wall_us() {
         None => {
             let wall_ms = samples
@@ -1751,15 +1754,25 @@ mod timeline_arg_tests {
 
     #[test]
     fn sampled_timeline_caps_its_exclusive_end_at_the_timestamp_limit() {
-        let samples = [sidecar::Sample {
-            timestamp_us: i64::MAX,
-            ..zero_sample()
-        }];
-        let timeline = sidecar::Timeline::new(&[], &samples);
-        let segments = timeline.segments();
-        assert_eq!(segments.len(), 1);
-        assert_eq!(segments[0].start_us, i64::MAX);
-        assert_eq!(segments[0].end_us, Some(i64::MAX));
+        let samples = [
+            sidecar::Sample {
+                timestamp_us: i64::MAX - 1,
+                anon_kb: 20,
+                ..zero_sample()
+            },
+            sidecar::Sample {
+                timestamp_us: i64::MAX,
+                anon_kb: 30,
+                ..zero_sample()
+            },
+        ];
+        let phases = build_phases(&[], &samples, Process::Sampled);
+        assert_eq!(phases, [("(all)".to_owned(), i64::MAX - 1, i64::MAX)]);
+        let (name, start, end) = &phases[0];
+        let summary = compute_phase_summary(name, *start, *end, &samples);
+        let compare = phase_stats(&samples, *start, *end);
+        assert_eq!((summary.samples, summary.peak_anon_kb), (1, 20));
+        assert_eq!((compare.samples, compare.peak_anon), (1, 20));
     }
 
     #[test]

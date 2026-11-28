@@ -131,16 +131,41 @@ impl ResultsDb {
     }
 
     /// Query rows with optional filters. Commit matches by prefix (LIKE).
-    /// Results ordered by id descending, limited to `filter.limit`.
+    /// Results include captured env and are ordered by id descending,
+    /// limited to `filter.limit`.
     pub fn query(&self, filter: &QueryFilter) -> Result<Vec<StoredRow>, DevError> {
         let (sql, params) = build_query_sql(filter);
+        // Limit the parent rows before joining their environment. The join
+        // keeps filters and displayed values on the same SQLite snapshot.
+        let sql = format!(
+            "SELECT env.key, env.value_int, env.value_real, env.value_text, listed.*
+             FROM ({sql}) AS listed
+             LEFT JOIN run_kv AS env ON env.run_id = listed.id AND env.key GLOB 'env.*'
+             ORDER BY listed.id DESC"
+        );
         let param_refs: Vec<&dyn rusqlite::types::ToSql> = params
             .iter()
             .map(|p| p as &dyn rusqlite::types::ToSql)
             .collect();
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(param_refs.as_slice(), map_stored_row)?;
-        collect_rows(rows)
+        let mut joined = stmt.query(param_refs.as_slice())?;
+        let mut rows: Vec<StoredRow> = Vec::new();
+        while let Some(row) = joined.next()? {
+            let id: i64 = row.get("id")?;
+            if rows.last().is_none_or(|last| last.id != id) {
+                rows.push(map_stored_row(row)?);
+            }
+            if row.get_ref(0)?.data_type() != rusqlite::types::Type::Null
+                && let Some(last) = rows.last_mut()
+            {
+                let pair = map_kv(row)?;
+                last.captured_env.insert(
+                    KvClass::Environment.suffix(&pair.key).to_owned(),
+                    pair.value.to_string(),
+                );
+            }
+        }
+        Ok(rows)
     }
 }
 
@@ -578,28 +603,30 @@ fn load_kv(conn: &rusqlite::Connection, run_id: i64) -> Result<Vec<KvPair>, DevE
     let mut stmt = conn.prepare(
         "SELECT key, value_int, value_real, value_text FROM run_kv WHERE run_id = ?1 ORDER BY key",
     )?;
-    let rows = stmt.query_map(rusqlite::params![run_id], |row| {
-        let key: String = row.get(0)?;
-        // Match the SQL filters and the historical env redaction step.
-        let value = if let Some(text) = row.get::<_, Option<String>>(3)? {
-            KvValue::Text(text)
-        } else if let Some(integer) = row.get::<_, Option<i64>>(1)? {
-            KvValue::Int(integer)
-        } else if let Some(real) = row.get::<_, Option<f64>>(2)? {
-            KvValue::Real(real)
-        } else {
-            KvValue::Text(String::new())
-        };
-        Ok(KvPair {
-            key: super::types::KvKey::from_stored(key),
-            value,
-        })
-    })?;
+    let rows = stmt.query_map(rusqlite::params![run_id], map_kv)?;
     let mut result = Vec::new();
     for row in rows {
         result.push(row?);
     }
     Ok(result)
+}
+
+fn map_kv(row: &rusqlite::Row<'_>) -> rusqlite::Result<KvPair> {
+    let key: String = row.get(0)?;
+    // Match the SQL filters and the historical env redaction step.
+    let value = if let Some(text) = row.get::<_, Option<String>>(3)? {
+        KvValue::Text(text)
+    } else if let Some(integer) = row.get::<_, Option<i64>>(1)? {
+        KvValue::Int(integer)
+    } else if let Some(real) = row.get::<_, Option<f64>>(2)? {
+        KvValue::Real(real)
+    } else {
+        KvValue::Text(String::new())
+    };
+    Ok(KvPair {
+        key: KvKey::from_stored(key),
+        value,
+    })
 }
 
 fn load_hotpath(
@@ -1880,8 +1907,7 @@ mod tests {
 
         // An env-gated A/B: the flag is set in the environment, so it appears
         // in *neither* argv column. This is the case --grep used to miss.
-        // Rows are otherwise identical, so `elapsed_ms` stands in as an id -
-        // `query` doesn't hydrate children, so `captured_env` is empty here.
+        // Rows are otherwise identical, so `elapsed_ms` stands in as an id.
         let make_row = |elapsed_ms: i64, env: Option<(&str, &str)>| {
             RunRowBuilder::new()
                 .update(|row| {
@@ -1927,6 +1953,13 @@ mod tests {
         let rows = grep(vec!["ELIVAGAR_LAYER_STATS=1".into()], Vec::new());
         assert_eq!(rows.len(), 1, "--grep NAME=VALUE selects the ON arm");
         assert_eq!(rows[0].elapsed.ms(), 101);
+        assert_eq!(
+            rows[0]
+                .captured_env
+                .get("ELIVAGAR_LAYER_STATS")
+                .map(String::as_str),
+            Some("1"),
+        );
 
         // grep_v's De Morgan flip: a term absent from every source, including
         // the env, excludes only the rows that actually carry it.
@@ -1938,6 +1971,7 @@ mod tests {
         let rows = grep(vec!["tilegen".into()], vec!["LAYER_STATS".into()]);
         assert_eq!(rows.len(), 1, "only the uncaptured row survives");
         assert_eq!(rows[0].elapsed.ms(), 103);
+        assert!(rows[0].captured_env.is_empty());
 
         // The `env.` storage prefix is stripped before matching, so it isn't
         // itself greppable - otherwise every captured row would match `env`.
@@ -1990,6 +2024,48 @@ mod tests {
             })
             .unwrap();
         assert_eq!(rows.len(), 1, "a Real env value must be matchable by --env");
+        assert_eq!(
+            rows[0].captured_env.get("RATIO").map(String::as_str),
+            Some("1.5"),
+        );
+    }
+
+    #[test]
+    fn listing_limits_runs_before_joining_captured_env() {
+        let path = crate::test_scratch::scratch_path("db-query", "listing-env.db");
+        let db = ResultsDb::open(&path).unwrap();
+        db.insert(&plain_row("older", vec![KvPair::text("env.FLAG", "old")]))
+            .unwrap();
+        db.insert(&plain_row(
+            "newer",
+            vec![
+                KvPair::text("env.FLAG", "new"),
+                KvPair::int("env.COUNT", 7),
+                KvPair::int("meta.count", 10),
+            ],
+        ))
+        .unwrap();
+        db.conn
+            .execute("UPDATE runs SET uuid = NULL WHERE command = 'newer'", [])
+            .unwrap();
+
+        let rows = db
+            .query(&QueryFilter {
+                limit: 1,
+                ..QueryFilter::default()
+            })
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].command, "newer");
+        assert!(rows[0].uuid.is_empty());
+        assert_eq!(
+            rows[0].captured_env,
+            std::collections::BTreeMap::from([
+                ("COUNT".to_owned(), "7".to_owned()),
+                ("FLAG".to_owned(), "new".to_owned()),
+            ]),
+        );
+        assert!(rows[0].kv.is_empty());
     }
 
     #[test]

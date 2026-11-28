@@ -24,19 +24,43 @@ use crate::output;
 /// project whose `.brokkr` is maintained; the per-user stores are maintained
 /// regardless.
 pub(crate) fn run(_phase: MaintenancePhase<'_>, state_root: Option<&Path>) {
-    apply(&leftovers(state_root));
+    apply(&store_candidates(state_root));
 }
 
-/// Every leftover the stores name, the per-user ones first.
-fn leftovers(state_root: Option<&Path>) -> Vec<PathBuf> {
+/// Count entries maintenance would inspect. A fresh hold is what proves the
+/// writers have stopped, so a lockless preview cannot call them leftovers.
+pub(crate) fn preview(state_root: &Path) {
+    let found = store_candidates(Some(state_root));
+    if !found.is_empty() {
+        output::dry_run_msg(&format!(
+            "found {} matching the maintenance sweep (a fresh hold establishes which are left over)",
+            output::count(found.len(), "entry"),
+        ));
+    }
+}
+
+/// Every entry the stores name, the per-user ones first.
+fn store_candidates(state_root: Option<&Path>) -> Vec<PathBuf> {
+    candidates_in(
+        crate::user_dirs::harness_dir().as_deref(),
+        crate::user_dirs::launch_dir().as_deref(),
+        state_root,
+    )
+}
+
+fn candidates_in(
+    harness: Option<&Path>,
+    launch: Option<&Path>,
+    state_root: Option<&Path>,
+) -> Vec<PathBuf> {
     let mut found = Vec::new();
-    if let Some(harness) = crate::user_dirs::harness_dir() {
-        found.extend(children(&harness, crate::test_runner::is_session_dir_name));
+    if let Some(harness) = harness {
+        found.extend(children(harness, crate::test_runner::is_session_dir_name));
     }
     // A launch's plan, receipt and probe record live only while the locked
     // command that wrote them runs; under a fresh hold every one is a killed
     // command's, and a probe record holds a recorded environment.
-    if let Some(launch) = crate::user_dirs::launch_dir() {
+    if let Some(launch) = launch {
         for store in ["plans", "probes"] {
             found.extend(children(&launch.join(store), |_| true));
         }
@@ -164,10 +188,7 @@ mod tests {
         std::fs::write(state.artifacts_dir().join(".staging-9-tool"), b"x").unwrap();
         std::fs::write(state.root().join("nextest-synth.9-2.toml"), b"x").unwrap();
         std::fs::write(state.root().join("notes.toml"), b"x").unwrap();
-        let mut found: Vec<PathBuf> = leftovers(Some(&root))
-            .into_iter()
-            .filter(|p| p.starts_with(&root))
-            .collect();
+        let mut found = candidates_in(None, None, Some(&root));
         found.sort();
         let mut expected = vec![
             state.artifacts_dir().join(".staging-9-tool"),
@@ -175,5 +196,25 @@ mod tests {
         ];
         expected.sort();
         assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn the_candidate_scan_leaves_session_and_launch_entries_in_place() {
+        let root = crate::test_scratch::scratch("maintenance", "candidate_scan");
+        let harness = root.join("harness");
+        let session = harness.join("4242-1730000000000000000-0");
+        let launch = root.join("launch");
+        let plan = launch.join("plans/plan");
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::create_dir_all(launch.join("plans")).unwrap();
+        std::fs::write(&plan, b"plan").unwrap();
+
+        assert_eq!(
+            candidates_in(Some(&harness), Some(&launch), None),
+            vec![session.clone(), plan.clone()]
+        );
+        assert!(session.is_dir());
+        assert_eq!(std::fs::read(plan).unwrap(), b"plan");
+        assert!(!launch.join("probes").exists());
     }
 }

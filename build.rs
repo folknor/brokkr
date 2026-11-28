@@ -146,6 +146,8 @@ fn launch_helper() {
 
 fn main() {
     launch_helper();
+    // `--version` can still name the release when Git cannot resolve HEAD.
+    // Keep the hash unknown so source archives and unborn checkouts build.
     let hash =
         capture("git", &["rev-parse", "--short=9", "HEAD"]).unwrap_or_else(|| "unknown".to_owned());
 

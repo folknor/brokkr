@@ -16,6 +16,9 @@ use crate::config::BinConfig;
 use crate::error::DevError;
 use crate::output;
 
+// Script benches use the same fallback when they have no profile of their own.
+pub(crate) use crate::build_purpose::profile as build_profile;
+
 /// `run`'s cargo feature selection, forwarded verbatim.
 ///
 /// Brokkr stays out of feature resolution: the value of `--features` goes to
@@ -40,32 +43,6 @@ struct Runnable {
     package_dir: PathBuf,
     /// True for an example target, false for a bin.
     example: bool,
-}
-
-/// The profile `run --with` and `build` build: the CLI choice > `[bin] profile` >
-/// `[bin] debug` > release.
-fn resolve_profile(
-    cfg: Option<&BinConfig>,
-    choice: Option<crate::build::RustProfile>,
-) -> crate::build::RustProfile {
-    let configured = cfg.and_then(BinConfig::configured_profile);
-    choice.or(configured).unwrap_or_default()
-}
-
-/// The profile `run` and `install` resolve through the build-purpose
-/// policy: the CLI choice and the `[bin]` default.
-fn bin_profile(
-    purpose: crate::build_purpose::Purpose,
-    cfg: Option<&BinConfig>,
-    choice: Option<crate::build::RustProfile>,
-) -> Result<crate::build_purpose::Profile, DevError> {
-    crate::build_purpose::profile(
-        purpose,
-        crate::build_purpose::Profiles {
-            invocation: choice,
-            configured: cfg.and_then(BinConfig::configured_profile),
-        },
-    )
 }
 
 /// An example target that builds a library (`crate-type` naming anything but
@@ -269,7 +246,7 @@ pub fn cmd_run(
     let purpose = crate::build_purpose::Purpose::Run;
     let shape = crate::build_purpose::resolve(crate::build_purpose::Request {
         purpose,
-        profile: bin_profile(purpose, cfg, choice)?,
+        profile: build_profile(cfg, choice).into(),
         packages: vec!["-p".into(), target.package.clone()],
         features: crate::build_purpose::Features::values(feat.features, feat.all, feat.no_default),
         unification: Vec::new(),
@@ -463,7 +440,7 @@ pub(crate) fn cmd_build_probed(
     let Some(target) = resolve_target(&discovered, cfg, name)? else {
         return Ok(None);
     };
-    let config = build_config(target, resolve_profile(cfg, choice), feat);
+    let config = build_config(target, build_profile(cfg, choice), feat);
     let built = crate::build::cargo_build_probed(&config, build_root, None)?;
     let (path, _) = snapshot_executable(&build_root.join(&built.path), store)?;
     let path = std::path::absolute(path)?;
@@ -530,7 +507,7 @@ pub fn cmd_build(
             "no target chosen: name one (`brokkr build <name>`) or set [bin] default".into(),
         ));
     };
-    let build = build_config(target, resolve_profile(cfg, choice), feat);
+    let build = build_config(target, build_profile(cfg, choice), feat);
     let exe = crate::build::cargo_build(&build, build_root)?;
     snapshot_executable(&exe.path, store).map(|(path, _)| path)
 }
@@ -576,15 +553,6 @@ pub(crate) fn resolve_build_target(
     Ok((target.package.clone(), target.name.clone(), target.example))
 }
 
-/// The profile `brokkr build` and a script bench resolve: the given choice
-/// > `[bin] profile` > `[bin] debug` > release.
-pub(crate) fn build_profile(
-    cfg: Option<&BinConfig>,
-    choice: Option<crate::build::RustProfile>,
-) -> crate::build::RustProfile {
-    resolve_profile(cfg, choice)
-}
-
 /// Copy `exe` to `store/<xxh128>/<file name>` and return that path and the
 /// digest naming its directory.
 ///
@@ -613,6 +581,8 @@ pub(crate) fn snapshot_executable(exe: &Path, store: &Path) -> Result<(PathBuf, 
     let digest_name = digest.to_string();
     let dir = store.join(&digest_name);
     let dest = dir.join(file_name);
+    // The brokkr lock serializes cache writers. Reuse and launch by path
+    // assume other processes leave this project-owned cache alone.
     ensure_cache_dir(&dir)?;
     let matching_mode = std::fs::symlink_metadata(&dest)
         .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() == permissions.mode());
@@ -799,9 +769,9 @@ fn select_install_packages(
 }
 
 /// `brokkr install --names`: the bin names `install` installs, one per line
-/// on stdout, in package order. Builds nothing and takes no lock. A package
-/// whose bins brokkr cannot name refuses the whole listing: a partial one
-/// would hide a binary from whoever audits the list.
+/// on stdout, in package order. Dispatch handles the tree policy needed for
+/// metadata. A package whose bins brokkr cannot name refuses the whole listing:
+/// a partial one would hide a binary from whoever audits the list.
 pub fn cmd_install_names(build_root: &Path, cfg: Option<&BinConfig>) -> Result<(), DevError> {
     let (selected, _) = select_install_packages(build_root, cfg)?;
     let mut names = Vec::new();
@@ -843,9 +813,8 @@ pub fn cmd_install(
     lock: Option<&crate::lockfile::LockGuard>,
 ) -> Result<(), DevError> {
     let purpose = crate::build_purpose::Purpose::Install;
-    // Resolved once, before the first package: a refused profile refuses
-    // the whole install, and the override warning prints once.
-    let profile = bin_profile(purpose, cfg, choice)?;
+    // Resolve the profile once and share it across all install packages.
+    let profile = crate::build_purpose::Profile::from(build_profile(cfg, choice));
     let (selected, workspace_root) = select_install_packages(build_root, cfg)?;
     // Sampled here, under the lock and before anything installs: each
     // package's stamp names its own checkout, which need not be the build

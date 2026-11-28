@@ -90,65 +90,28 @@ fn fail(name: &str, msg: &str) {
     output::error(&format!("fixture-lint {name}: {msg}"));
 }
 
-/// Seed the fixture's lock from the main one, then let cargo resolve it once,
-/// unlocked: it adds the fixture root and its path entries and prunes what
-/// the fixture does not use. `Ok(false)` when a failure was reported.
-fn seed_lock(
+/// Let cargo resolve a seeded lock once, unlocked, to add fixture entries
+/// and prune unused packages. `Ok(false)` when a failure was reported.
+fn resolve_seed(
     f: &FixtureLint,
     dir: &Path,
-    main_lock_path: &Path,
-    fixture_lock_path: &Path,
     env: &[(&str, &str)],
     commands: bool,
 ) -> Result<bool, DevError> {
-    let Ok(main_lock) = std::fs::read(main_lock_path) else {
-        fail(
-            &f.name,
-            &format!(
-                "seed_lock: no main lock at {}",
-                output::path(main_lock_path)
-            ),
-        );
-        return Ok(false);
-    };
-    let before = lock::before_seed(fixture_lock_path).map_err(|e| {
-        std::io::Error::new(
-            e.kind(),
-            format!(
-                "seed_lock: cannot snapshot {}: {e}",
-                output::path(fixture_lock_path)
-            ),
-        )
-    })?;
-    crate::atomic_write::replace(fixture_lock_path, &main_lock)?;
     let args = crate::cargo::metadata::Query::resolving().cargo_args();
     cargo_line(commands, &format!("cargo {}", args.join(" ")));
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let result = output::run_cargo(&arg_refs, dir, env, Some(Phase::FixtureLint));
-    if result.as_ref().is_ok_and(output::CapturedOutput::success) {
+    let prep = output::run_cargo(&arg_refs, dir, env, Some(Phase::FixtureLint))?;
+    if prep.success() {
         return Ok(true);
     }
-    if let Ok(prep) = &result {
-        fail(
-            &f.name,
-            &format!(
-                "resolving the seeded lock failed:\n{}",
-                String::from_utf8_lossy(&prep.stderr).trim_end()
-            ),
-        );
-    }
-    let restored = lock::restore_seed(fixture_lock_path, before.as_deref());
-    if let Err(e) = &restored {
-        fail(
-            &f.name,
-            &format!(
-                "could not restore {} after seeding failed: {e}",
-                output::path(fixture_lock_path)
-            ),
-        );
-    }
-    result?;
-    restored?;
+    fail(
+        &f.name,
+        &format!(
+            "resolving the seeded lock failed:\n{}",
+            String::from_utf8_lossy(&prep.stderr).trim_end()
+        ),
+    );
     Ok(false)
 }
 
@@ -175,8 +138,6 @@ fn lint_fixture(
         return Ok(None);
     }
 
-    // The lock transaction: seed, let cargo add the fixture's own entries,
-    // validate, then every lint runs `--locked` and the lock must not move.
     let main_meta = crate::cargo::metadata::load(
         project_root,
         crate::cargo::metadata::Query {
@@ -186,21 +147,59 @@ fn lint_fixture(
         &[],
         Some(Phase::FixtureLint),
     )?;
-    let main_lock_path = Path::new(&main_meta.workspace_root).join("Cargo.lock");
-    let fixture_lock_path = dir.join("Cargo.lock");
-    if f.seed_lock && !seed_lock(f, &dir, &main_lock_path, &fixture_lock_path, &env, commands)? {
-        return Ok(None);
+    let validate = || {
+        validate_fixture(
+            project_root,
+            f,
+            &dir,
+            &target_dir,
+            &env,
+            &main_meta,
+            commands,
+        )
+    };
+    if !f.seed_lock {
+        return validate();
     }
+    let main_lock_path = Path::new(&main_meta.workspace_root).join("Cargo.lock");
+    let Ok(main_lock) = std::fs::read(&main_lock_path) else {
+        fail(
+            &f.name,
+            &format!(
+                "seed_lock: no main lock at {}",
+                output::path(&main_lock_path)
+            ),
+        );
+        return Ok(None);
+    };
+    lock::with_seed(&dir.join("Cargo.lock"), &main_lock, &f.name, || {
+        if !resolve_seed(f, &dir, &env, commands)? {
+            return Ok(None);
+        }
+        validate()
+    })
+}
+
+/// Validate the resolve and inventory, then lint every variant with `--locked`.
+fn validate_fixture(
+    project_root: &Path,
+    f: &FixtureLint,
+    dir: &Path,
+    target_dir: &Path,
+    env: &[(&str, &str)],
+    main_meta: &crate::cargo::metadata::CargoMetadata,
+    commands: bool,
+) -> Result<Option<String>, DevError> {
     let fixture_meta = crate::cargo::metadata::load(
-        &dir,
+        dir,
         crate::cargo::metadata::Query {
             locked: true,
             ..Default::default()
         },
-        &env,
+        env,
         Some(Phase::FixtureLint),
     )?;
-    let fixture = match shape(&dir, &fixture_meta) {
+    let fixture = match shape(dir, &fixture_meta) {
         Ok(fx) => fx,
         Err(msg) => {
             fail(&f.name, &msg);
@@ -210,6 +209,8 @@ fn lint_fixture(
 
     let mut findings: Vec<String> = Vec::new();
     if f.seed_lock {
+        let main_lock_path = Path::new(&main_meta.workspace_root).join("Cargo.lock");
+        let fixture_lock_path = dir.join("Cargo.lock");
         let main_lock = std::fs::read_to_string(&main_lock_path)?;
         let fixture_lock = std::fs::read_to_string(&fixture_lock_path)?;
         match lock::containment_failures(&main_lock, &fixture_lock) {
@@ -218,7 +219,7 @@ fn lint_fixture(
         }
     }
     findings.extend(lock::path_failures(
-        &main_meta,
+        main_meta,
         &fixture_meta,
         &fixture.root_id,
     ));
@@ -241,7 +242,7 @@ fn lint_fixture(
         }
         return Ok(None);
     }
-    if !lint_variants(project_root, f, &fixture, &manifest, &env, commands)? {
+    if !lint_variants(project_root, f, &fixture, &manifest, env, commands)? {
         return Ok(None);
     }
     let expectations: usize = manifest.files.values().map(Vec::len).sum();
@@ -251,7 +252,7 @@ fn lint_fixture(
         output::count(f.variants.len(), "variant"),
         output::count(manifest.files.len(), "file"),
         output::count(expectations, "expectation"),
-        output::format_bytes(dir_size(&target_dir))
+        output::format_bytes(dir_size(target_dir))
     )))
 }
 
