@@ -140,6 +140,12 @@ pub(crate) enum RunCompletion {
     Complete,
 }
 
+pub(crate) struct RunReport {
+    pub(crate) summary: Option<RunSummary>,
+    pub(crate) completion: RunCompletion,
+    pub(crate) results: Vec<ResultRow>,
+}
+
 pub(crate) struct ResultRow {
     pub(crate) run_id: String,
     pub(crate) subject_id: String,
@@ -533,6 +539,56 @@ impl VisualDb {
             Some(Err(error)) => Err(error.into()),
             None => Ok(None),
         }
+    }
+
+    pub(crate) fn run_report(&self, id: &str) -> Result<RunReport, DevError> {
+        // Read completion before results so a concurrently finishing run
+        // cannot look complete with only a subset of its rows.
+        let summary = match self.run_summary(id)? {
+            Some(summary) => summary,
+            None => {
+                // Legacy imports can contain rows without matching run metadata.
+                let results = self.run_results(id)?;
+                if !results.is_empty() {
+                    return Ok(RunReport {
+                        summary: None,
+                        completion: RunCompletion::Unknown,
+                        results,
+                    });
+                }
+                self.resolve_report_prefix(id)?
+            }
+        };
+        let completion = self.run_completion(&summary.run_id)?;
+        let results = self.run_results(&summary.run_id)?;
+        Ok(RunReport {
+            summary: Some(summary),
+            completion,
+            results,
+        })
+    }
+
+    /// Resolve a unique literal prefix after checking for exact matches.
+    fn resolve_report_prefix(&self, id: &str) -> Result<RunSummary, DevError> {
+        if !id.is_empty() {
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT run_id, [commit], dirty, {} FROM {} \
+                 WHERE instr(run_id, ?1) = 1 ORDER BY run_id LIMIT 2",
+                self.layout.adapter_column(),
+                self.layout.runs,
+            ))?;
+            let mut matches = stmt.query_map([id], map_run_summary)?;
+            if let Some(first) = matches.next().transpose()? {
+                if let Some(second) = matches.next().transpose()? {
+                    return Err(DevError::Config(format!(
+                        "ambiguous run prefix '{id}', matches include {} and {}; use the full run ID",
+                        first.run_id, second.run_id,
+                    )));
+                }
+                return Ok(first);
+            }
+        }
+        Err(DevError::Config(format!("no run found for '{id}'")))
     }
 
     pub(crate) fn run_results(&self, run_id: &str) -> Result<Vec<ResultRow>, DevError> {
@@ -1088,4 +1144,57 @@ fn map_result_row(row: &Row<'_>) -> rusqlite::Result<ResultRow> {
         viewport_width: row.get(5)?,
         reference_id: row.get(6)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn report_resolves_literal_prefixes_and_keeps_empty_runs() -> Result<(), DevError> {
+        for subject in [DbSubject::Litehtml, DbSubject::Sluggrs] {
+            let conn = Connection::open_in_memory()?;
+            let layout = Layout::for_subject(subject);
+            initialize(&conn, &layout)?;
+            let db = VisualDb { conn, layout };
+            db.insert_run("1234567\u{e9}-run", "abc", true, None)?;
+            db.insert_run("1234567x-run", "def", false, None)?;
+            db.insert_run("%_literal", "def", false, None)?;
+
+            let report = db.run_report("1234567\u{e9}")?;
+            assert_eq!(
+                report.summary.as_ref().map(|run| run.run_id.as_str()),
+                Some("1234567\u{e9}-run"),
+            );
+            assert_eq!(report.completion, RunCompletion::Incomplete);
+            assert!(report.results.is_empty());
+            assert_eq!(
+                db.run_report("%_")?
+                    .summary
+                    .as_ref()
+                    .map(|run| run.commit.as_str()),
+                Some("def"),
+            );
+
+            assert!(
+                matches!(db.run_report("1234567"), Err(DevError::Config(message))
+                if message.contains("ambiguous run prefix"))
+            );
+            assert!(matches!(db.run_report("%-"), Err(DevError::Config(message))
+                if message.contains("no run found")));
+
+            db.insert_run("1234567", "exact", false, None)?;
+            db.insert_result("1234567", "subject", None, None, Status::Error, None)?;
+            db.mark_run_complete("1234567")?;
+            let report = db.run_report("1234567")?;
+            assert_eq!(
+                report.summary.as_ref().map(|run| run.commit.as_str()),
+                Some("exact"),
+            );
+            assert_eq!(report.completion, RunCompletion::Complete);
+            assert_eq!(report.results.len(), 1);
+            assert_eq!(report.results[0].subject_id, "subject");
+        }
+        Ok(())
+    }
 }

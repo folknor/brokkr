@@ -54,9 +54,7 @@ fn iterations(run: &StoredRun, run_arg: Option<&str>) -> Result<(Vec<usize>, boo
     match run_arg {
         Some("all") => Ok(((0..count).collect(), true)),
         Some(n) => {
-            let idx = n.parse::<usize>().map_err(|_| {
-                DevError::Usage(format!("--run: expected a number or 'all', got '{n}'"))
-            })?;
+            let idx = super::parse_run_index(n)?;
             if idx >= count {
                 return Err(DevError::Usage(format!(
                     "--run {idx}: bench run {} has {}",
@@ -187,6 +185,7 @@ impl BenchRun {
         let doc = &self.run.doc;
         let commit: String = doc.commit.chars().take(8).collect();
         let dirty = if doc.dirty { "-dirty" } else { "" };
+        // Bench results and typed sidecar provenance use the same UTC formatter.
         let started = crate::bench::results::timestamp(doc.started_unix_ms);
         let result = match &doc.outcome {
             RunOutcome::Completed => "completed".to_owned(),

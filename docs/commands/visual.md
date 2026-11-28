@@ -60,17 +60,15 @@ starts, and a failure there ends the command before any fixture runs.
 
 ### Completion
 
-Litehtml records whether a run finished, in `completed` on `mechanical_runs`.
-brokkr stamps a run complete once its fixture loop has run to the end,
-however the fixtures scored. A run that was interrupted (`brokkr kill`,
-Ctrl-C), aborted by an error, or killed outright never gets the stamp.
+Both projects record whether a visual run finished. Brokkr stamps a run
+complete once its subject loop reaches the end, regardless of the scores.
+An interrupted or aborted run never gets the stamp.
 
 On an unstamped run, `report` prints an `INCOMPLETE RUN` line above the
 partial rows, which are kept for diagnosis. `visual-status` and `approve`
 ignore its rows, so partial numbers are never the "last run". Runs written
-before completion tracking have unknown completion: `report` notes that, and
-they still count for `visual-status` and `approve`. Sluggrs doesn't track
-completion.
+before completion tracking still count for `visual-status` and `approve`.
+`report` shows their completion as unknown.
 
 ### Capture
 
@@ -134,7 +132,14 @@ against the Chrome reference published now (see Approvals and width).
 
 ## report
 
-`report RUN_ID` shows the results table for a past test run.
+`report RUN_ID` shows the run's commit, dirty-tree flag, and recorded results.
+Use the full ID or a unique prefix, including the short ID shown by
+`visual`. If the prefix is ambiguous, retry with the full run ID.
+
+A run with zero rows still shows its metadata and completion diagnostic.
+Litehtml also shows the width and reference ID for each scored fixture.
+Older scored rows show 800px and an unrecorded reference. Litehtml prints
+fixture error reasons during the run.
 
 ## visual-status
 
@@ -189,10 +194,9 @@ as 800, which is what every one of them measured (see `brokkr man
 litehtml`).
 
 An approval ratchets only the comparison it measured. At another width it
-doesn't apply: the fixture scores as unapproved (`NO_BASELINE`,
-`FAIL_THRESHOLD` or `EXPECTED_FAIL`) and the run prints a note naming the
-approved width. It isn't an `ERROR`, because `approve` refuses an `ERROR`
-result and the fixture could then never be approved at its new width.
+doesn't apply. With a usable reference at the new width, the fixture scores
+as unapproved (`PASS`, `FAIL_THRESHOLD` or `EXPECTED_FAIL`). The run prints a
+note naming the approved width.
 
 So a fixture moved from 800 to 720 runs `ERROR` until `--recapture`, since
 its reference is at 800 and it has an approval. It then scores unapproved at
@@ -210,14 +214,14 @@ that, the 800 approval applies again once an 800 reference is captured.
 
 An explicit `--recapture` at the same width keeps the approval. It is the
 documented, deliberate swap of the ground truth, and the approval then
-ratchets scores against the new reference. That lets you judge a Chrome bump
-against the prior baseline: a score that moved reads as a `REGRESSION` or an
-improvement, and approving the new run re-baselines.
+ratchets scores against the new reference after the absolute threshold
+checks. Use `visual-status` to see how the new comparison scored against
+the prior baseline. Approve the new run to update the baseline.
 
 Keying approvals by reference instead would leave every recaptured fixture
-unapproved, hiding that movement. References are local files brokkr
-publishes, so the only path that replaces one under an approval is that
-explicit flag; brokkr doesn't detect a hand edit of the files.
+unapproved, hiding that movement. Use `--recapture` to replace a reference
+under an approval. Brokkr checks the recorded artifact digests when it
+reads a reference. Older references without digests get content validation.
 
 ## Pixel comparison
 
@@ -300,22 +304,25 @@ A litehtml `expected = "fail"` fixture that passes is reported as `PASS
 fail the run, since the render improved, but the stale expectation is named
 so you drop it.
 
-A sluggrs snapshot with an approval record but no `approved.png` is an
-`ERROR`, not `NO_BASELINE`: the baseline was deleted, not never set.
+Sluggrs reports `ERROR` if a previously published `approved.png` is
+missing. An interrupted first approval with no published image still
+counts as missing a baseline.
 
-`REGRESSION` is the ratchet against the approved baseline, on either metric:
-the pixel diff rising more than the subject's `regression_tolerance`
-(default 0.5pp) above the approved value, or the element match dropping more
-than it below. The same tolerance decides the `(improved)` annotation in
-`status`. Absolute thresholds can't be meaningful across fixtures
-(denominator bias, email length), so the ratchet is the gate and absolute
-numbers are for humans.
+For scored comparisons, brokkr checks absolute thresholds before the
+approval ratchet. A score
+outside a threshold is `FAIL_THRESHOLD`, or `EXPECTED_FAIL` for a fixture
+marked `expected = "fail"`. If the score clears the thresholds, the ratchet
+reports `REGRESSION` when pixel difference rises or element match drops by
+more than `regression_tolerance` (default 0.5 percentage points).
 
-`NO_BASELINE` means the render succeeded but nothing has been approved yet.
-It is not a failure and doesn't set the exit code: it is the expected state
-of every newly registered snapshot. Folded into `FAIL_THRESHOLD`, a first run
-on a fresh project would report "4 failed" for what is "4 awaiting
-approval".
+`visual-status` adds `(improved)` to a pass when at least one metric
+improves beyond that tolerance and every comparable metric stays within the
+allowed worsening. The delta column shows the change in pixel difference.
+
+`NO_BASELINE` means sluggrs rendered the snapshot and found no approval.
+It counts as awaiting approval and leaves the exit code unchanged. To set a
+baseline, run `brokkr approve SNAPSHOT_ID` or `brokkr approve --all` after a
+clean run.
 
 brokkr records a snapshot whose binary exits 0 but omits the
 `{"adapter":...}` stdout line as one `ERROR` row; it doesn't abort the

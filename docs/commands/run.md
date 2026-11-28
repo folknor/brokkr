@@ -244,16 +244,20 @@ retains, least recently used first out, and `brokkr clean --worktrees`
 removes them. brokkr then runs the binary from the directory you invoked
 `brokkr run` in.
 
-Worktrees live in one container, `~/.brokkr/worktrees/CHECKOUT_KEY/HASH/`.
-It holds the checkout plus a symlink for each path dependency that leaves
-the repo, so `../pbfhogg` resolves to the live sibling. One pre-existing
-directory is the only shape a sandboxed agent's writable roots can grant,
+Worktrees live in `~/.brokkr/worktrees/CHECKOUT_KEY/SLOT_ID/`. New slots use
+the full commit ID, and brokkr reuses an abbreviated slot only after
+checking its full commit ID. Each slot holds the checkout and a symlink
+for each path dependency that leaves the repo. For example, `../pbfhogg`
+resolves to the live sibling. One pre-existing directory is the only
+shape a sandboxed agent's writable roots can grant,
 which is why worktrees live there rather than beside the checkout.
 Their isolated target dirs live under the project's own effective target
 dir (`TARGET/brokkr-worktrees/...`), so a worktree build writes to the same
 disk as any other build of the project. The lock-time free-space gate
 probes the live working directory's target and the environment override;
-it doesn't resolve cargo-config target overrides.
+it doesn't resolve cargo-config target overrides. If a reused slot's
+target link points outside the current target root, brokkr refuses reuse.
+Remove the link to let brokkr recreate it under the current root.
 
 The split between the two trees is the point. The build happens in the
 worktree, so the commit's own manifests, tracked lockfile and `.cargo`
@@ -495,12 +499,11 @@ fails after printing the same index `run` prints. A command whose output is
 a path has nothing to print when it chose nothing, and an exit 0 would hand
 the script an empty value.
 
-The snapshot is keyed by its own content: brokkr hashes the copy, not the
-source a later build could replace, and never writes it again once in place.
-Building identical bytes again reuses it, so a later build never changes
-what an earlier path runs. The file keeps its name, so it is the same
-executable in another directory, and that is the whole promise: it isn't a
-bundle. A program that finds siblings or resources beside its own path
+brokkr hashes the snapshot copy to choose its directory. A later build
+reuses a regular file there if its digest and permissions match. If the
+cache contains a changed file or a symlink, brokkr replaces the entry.
+The file keeps its name, so you get the executable in another directory.
+A program that finds siblings or resources beside its own path
 (`current_exe`), or loads libraries through an `$ORIGIN`-relative path, sees
 the snapshot directory instead of `target/PROFILE/`. Like running the
 uplifted file directly, it gets none of cargo's launch environment.
@@ -588,12 +591,16 @@ To know where the bins land, brokkr passes `--root` itself: the cargo home
 it), where cargo would install anyway. When `CARGO_INSTALL_ROOT` is set, or
 a cargo config `install` reads (from the package directory or the directory
 install runs in) sets `install.root`, brokkr leaves the root to cargo and
-warns that the bins have no stamp. Outside a git checkout the bins have none
-either, which brokkr says in one line. A stamp brokkr should write and
-can't fails the install, naming the bin: it is installed but unstamped.
+warns that the bins have no stamp. Outside a git checkout or before its
+first commit, brokkr reports that the bins have no stamp. If Git fails to
+run or reports an error reading the checkout, brokkr fails before installing
+any package. If brokkr cannot write a stamp after installing a bin, it fails
+the command and names the bin.
 
-`brokkr --version` prints brokkr's own stamp and protocol. A line per helper
-follows: `brokkr-rustc-guard` and `brokkr-results-server` beside the running
+`brokkr --version` prints brokkr's own stamp and protocol. If the build
+finds its commit but cannot read Git status, it adds `-unknown` to the
+short hash. A line per helper follows: `brokkr-rustc-guard` and
+`brokkr-results-server` beside the running
 brokkr, and `brokkr-fstrim` at its fixed root-owned path. Each line gives
 the helper's stamped commit as a short hash, `-dirty` for an unclean tree.
 The stamp is read from the file, never by running it. The line notes a helper built

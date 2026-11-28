@@ -228,12 +228,9 @@ pub(super) struct OneRun<'a> {
     /// Print the "built in Xs; running tests" framing line (the doc-only
     /// cargo run's; a directly run harness has no build phase).
     pub(super) announce: bool,
-    /// For a directly executed harness, how many tests discovery listed as
-    /// matching: the run must account for exactly that many. `None` for the
-    /// doc-only cargo run, which nothing enumerated.
-    pub(super) expected: Option<usize>,
-    /// The test names discovery listed as matching this harness: a failure
-    /// is a `Test` only under one of them. `None` where nothing enumerated.
+    /// The names discovery matched. A direct run must report these exact
+    /// names, and only these names can be selected for a rerun.
+    /// Doc-only runs have no listing.
     pub(super) listed: Option<&'a [String]>,
     /// Where the run's typed observations go (the run's journal), and no
     /// harness isolation: a directly executed harness is already one stream.
@@ -400,13 +397,14 @@ pub(super) fn run_one(
             }
         })
         .collect();
-    // A broken record fails the run beside any red test, and names itself:
-    // without it a clean exit and a green summary read as "harness failed".
-    // An unsuccessful exit with no red test is the harness's own failure, told
-    // in cargo's words with its suspect; an exit the observations alone
-    // explain (the process itself reported success) is named as a record line.
+    // A broken record and a signal both belong beside any failed tests.
+    // An ordinary unsuccessful exit needs its own diagnosis only when no
+    // failed test explains it.
     let red = !failures.is_empty();
-    let harness_died = !red && !run.captured.ending.success();
+    let harness_died = !run.captured.ending.success()
+        && (!red
+            || run.captured.ending.signal().is_some()
+            || (!direct && cargo_harness_signal(&stderr_lines).is_some()));
     let record_reasons = run.outcome.record_reasons();
     let exit_reasons = if harness_died {
         Vec::new()
@@ -426,7 +424,7 @@ pub(super) fn run_one(
                 msg: None,
             }),
     );
-    if verdict == LaneVerdict::Fail && !red && (harness_died || silent) {
+    if verdict == LaneVerdict::Fail && (harness_died || (!red && silent)) {
         failures.push(harness_failure(
             target,
             &run.captured.ending,
@@ -435,19 +433,12 @@ pub(super) fn run_one(
             &run.in_flight,
         ));
     }
-    // A failing harness is still held to its listing: three matched and one
-    // reported failing, in a complete stream, means two went missing - which a
-    // mutation check reading "what went red" needs to see beside the failure.
-    if !failures.is_empty()
-        && let Some(want) = shape.expected
-        && verdict == LaneVerdict::Fail
-        && run.outcome.terminal_count() != want
+    // Even a failing harness must account for the names discovery matched.
+    if matches!(verdict, LaneVerdict::Pass | LaneVerdict::Fail)
+        && let Some(listed) = shape.listed
+        && let Some(failure) = discovery_mismatch(target, listed, &run.outcome)
     {
-        failures.push(discovery_mismatch(
-            target,
-            want,
-            run.outcome.terminal_count(),
-        ));
+        failures.push(failure);
     }
     if !failures.is_empty() {
         // Suppress the streamed block when this exact failure set already
@@ -460,15 +451,6 @@ pub(super) fn run_one(
             timed_out: false,
             failures,
         });
-    }
-
-    if verdict == LaneVerdict::Pass
-        && let Some(want) = shape.expected
-        && let Some(report) =
-            disagrees_with_discovery(tag, target, &wall, want, verdict, &run.outcome)
-    {
-        flush_sink(sink, false);
-        return Ok(report);
     }
 
     // Zero tests ran in the doc-only run (a directly run harness answered
@@ -611,53 +593,37 @@ pub(super) fn hung_test_tag<'a>(
     }
 }
 
-/// The verdict for a directly run harness whose run does not account for
-/// exactly the `want` tests discovery listed as matching it, or `None` when it
-/// does.
-///
-/// The harness was chosen because discovery found the name in it, so zero is
-/// not a SKIP here: a run that then reports none - or a different number -
-/// disagrees with its own listing, and no verdict can rest on that. A stream
-/// that never finished reporting says so in its own words.
-pub(super) fn disagrees_with_discovery(
-    tag: &str,
+/// Compare names with multiplicity so an extra terminal record cannot stand
+/// in for a listed test, even when the verdict's totals agree.
+fn discovery_mismatch(
     target: &str,
-    wall: &str,
-    want: usize,
-    verdict: LaneVerdict,
+    listed: &[String],
     outcome: &test_runner::ExecutionOutcome,
-) -> Option<RunReport> {
-    if verdict == LaneVerdict::Incomplete {
-        let reason = outcome.incomplete_reason();
-        return Some(report_incomplete(tag, target, wall, &reason, outcome));
-    }
-    let got = outcome.terminal_count();
-    if got == want {
+) -> Option<Failure> {
+    let mut want: Vec<&str> = listed.iter().map(String::as_str).collect();
+    let mut got: Vec<&str> = outcome.terminal_names().collect();
+    want.sort_unstable();
+    got.sort_unstable();
+    if want == got {
         return None;
     }
-    let failure = discovery_mismatch(target, want, got);
-    output::test_msg(&format!("FAIL {tag} ({wall}) - {}", failure.describe()));
-    std::io::stdout().flush().ok();
-    Some(RunReport {
-        outcome: Outcome::Fail,
-        timed_out: false,
-        failures: vec![failure],
-    })
-}
-
-/// The failure a harness files when its run accounts for `got` tests where
-/// discovery matched `want` in it.
-pub(super) fn discovery_mismatch(target: &str, want: usize, got: usize) -> Failure {
-    Failure {
+    let msg = if want.len() == got.len() {
+        let (listed, reported) = want.iter().zip(&got).find(|(a, b)| a != b)?;
+        format!("first differing name: discovery listed {listed:?}, the run reported {reported:?}")
+    } else {
+        format!(
+            "discovery listed {} matching here, the run reported {}",
+            output::count(want.len(), "test"),
+            got.len()
+        )
+    };
+    Some(Failure {
         kind: FailureKind::Harness,
         target: target.to_owned(),
         what: "run disagrees with discovery".to_owned(),
         loc: None,
-        msg: Some(format!(
-            "discovery listed {} matching here, the run reported {got}",
-            output::count(want, "test")
-        )),
-    }
+        msg: Some(msg),
+    })
 }
 
 /// End the command because a test blew its time budget.
@@ -750,16 +716,30 @@ pub(super) fn report_incomplete(
     }
 }
 
+fn cargo_harness_exit(line: &str) -> Option<&str> {
+    let (_, suffix) = line
+        .trim_start()
+        .strip_prefix("process didn't exit successfully: `")?
+        .rsplit_once("` (")?;
+    suffix.strip_suffix(')')
+}
+
+fn cargo_harness_signal<'a>(stderr_lines: &[&'a str]) -> Option<&'a str> {
+    stderr_lines
+        .iter()
+        .rev()
+        .filter_map(|line| cargo_harness_exit(line))
+        .find(|detail| detail.starts_with("signal: "))
+}
+
 /// A harness that failed as a process rather than through a test verdict.
 ///
 /// For a directly run harness (`direct`) the status brokkr holds is the
 /// harness's own, so the detail is read from it. Under cargo the status is
 /// cargo's (101), so the detail comes from cargo's `process didn't exit
 /// successfully: ... (signal: 6, SIGABRT: process abort signal)` line when
-/// there is one. The last test the tracker saw start is named as the SUSPECT
-/// only: it is read from the stream the test itself writes to, so a lost start
-/// record or a record a test printed can move it, and a crash before the first
-/// start names nothing.
+/// there is one. Tests still in flight are suspects based on self-reported
+/// records. A crash before the first start names nothing.
 pub(super) fn harness_failure(
     target: &str,
     status: &crate::output::Ending,
@@ -767,25 +747,27 @@ pub(super) fn harness_failure(
     stderr_lines: &[&str],
     in_flight: &[String],
 ) -> Failure {
-    let detail = if direct {
+    let detail = if direct || status.signal().is_some() {
         describe_harness_status(status)
     } else {
-        stderr_lines
-            .iter()
-            .rev()
-            .find(|l| l.contains("process didn't exit successfully:"))
-            .and_then(|l| {
-                let open = l.rfind(" (")?;
-                l[open + 2..].strip_suffix(')').map(str::to_owned)
+        cargo_harness_signal(stderr_lines)
+            .or_else(|| {
+                stderr_lines
+                    .iter()
+                    .rev()
+                    .find_map(|line| cargo_harness_exit(line))
             })
-            .unwrap_or_else(|| match status.exit_code() {
-                Some(code) => format!("cargo exited with code {code}"),
-                None => "cargo was killed by a signal".to_owned(),
-            })
+            .map_or_else(
+                || match status.exit_code() {
+                    Some(code) => format!("cargo exited with code {code}"),
+                    None => "cargo exited unsuccessfully".to_owned(),
+                },
+                str::to_owned,
+            )
     };
     let msg = (!in_flight.is_empty()).then(|| {
         format!(
-            "last test seen starting: {} (a suspect - named by the harness's own output)",
+            "tests still in flight (suspects from the harness's own output): {}",
             in_flight.join(", ")
         )
     });
@@ -857,4 +839,52 @@ pub(super) fn print_fail_footer(
         }
     }
     std::io::stdout().flush().ok();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_runner::{ExecutionOutcome, ObsEvent, StreamEnd, StreamSource, TestResult};
+
+    #[test]
+    fn equal_terminal_counts_do_not_prove_the_exact_test_ran() {
+        let mut outcome = ExecutionOutcome::default();
+        for event in [
+            ObsEvent::SuiteStarted { test_count: 1 },
+            ObsEvent::Started {
+                name: "other".into(),
+            },
+            ObsEvent::Finished {
+                name: "other".into(),
+                result: TestResult::Ok,
+            },
+            ObsEvent::SuiteFinished {
+                passed: 1,
+                failed: 0,
+                ignored: 0,
+            },
+            ObsEvent::StreamEnded {
+                end: StreamEnd::Eof,
+            },
+        ] {
+            outcome.observe_event(1, StreamSource::Process, &event);
+        }
+        assert_eq!(test_runner::lane_verdict(&outcome), LaneVerdict::Pass);
+        let failure = discovery_mismatch("lib", &["wanted".into()], &outcome)
+            .expect("same count with a substituted name must fail");
+        assert_eq!(failure.kind, FailureKind::Harness);
+        let detail = failure.msg.expect("name mismatch detail");
+        assert!(detail.contains("wanted") && detail.contains("other"));
+        assert!(discovery_mismatch("lib", &["other".into()], &outcome).is_none());
+    }
+
+    #[test]
+    fn cargo_signal_detail_survives_an_ordinary_failure_exit() {
+        let stderr = [
+            "process didn't exit successfully: `rustdoc --test lib.rs` (signal: 6, SIGABRT)",
+            "process didn't exit successfully: `rustdoc --test other.rs` (exit status: 101)",
+        ];
+        assert_eq!(cargo_harness_signal(&stderr), Some("signal: 6, SIGABRT"));
+        assert_eq!(cargo_harness_signal(&stderr[1..]), None);
+    }
 }

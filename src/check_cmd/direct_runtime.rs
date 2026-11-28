@@ -84,10 +84,9 @@ impl PkgRuntimeMeta {
 /// `"1.2.3-beta.1"` -> `("1", "2", "3", "beta.1")`. Missing components come
 /// back empty rather than erroring: the value is re-exported, not interpreted.
 fn split_semver(version: &str) -> (String, String, String, String) {
-    let (core, pre) = version.split_once('-').unwrap_or((version, ""));
-    // A build-metadata suffix (`+meta`) belongs to neither core nor pre.
-    let pre = pre.split_once('+').map_or(pre, |(p, _)| p);
-    let core = core.split_once('+').map_or(core, |(c, _)| c);
+    // A dash in build metadata cannot start the prerelease suffix.
+    let without_build = version.split_once('+').map_or(version, |(core, _)| core);
+    let (core, pre) = without_build.split_once('-').unwrap_or((without_build, ""));
     let mut parts = core.split('.');
     let mut next = || parts.next().unwrap_or("").to_owned();
     (next(), next(), next(), pre.to_owned())
@@ -258,8 +257,20 @@ impl DirectRuntime {
             }
         }
         if let Some(bins) = self.index.bin_exes.get(&binary.package_id) {
+            // Artifact order does not identify which path Cargo would use
+            // for a target emitted more than once in this package.
+            let mut paths = HashMap::new();
             for (name, exe) in bins {
-                env.push((format!("CARGO_BIN_EXE_{name}"), exe.clone()));
+                match paths.insert(name, exe) {
+                    Some(first) if first != exe => {
+                        return Err(DevError::Build(format!(
+                            "package `{}` has two paths for CARGO_BIN_EXE_{name}: {first} and {exe}",
+                            binary.package
+                        )));
+                    }
+                    Some(_) => {}
+                    None => env.push((format!("CARGO_BIN_EXE_{name}"), exe.clone())),
+                }
             }
         }
 
@@ -559,6 +570,10 @@ mod direct_runtime_tests {
             ("0".into(), "10".into(), "0".into(), "beta.1".into())
         );
         assert_eq!(
+            split_semver("1.2.3+linux-x86"),
+            ("1".into(), "2".into(), "3".into(), String::new())
+        );
+        assert_eq!(
             split_semver("1.2.3-rc.1+build.5"),
             ("1".into(), "2".into(), "3".into(), "rc.1".into())
         );
@@ -650,6 +665,19 @@ mod direct_runtime_tests {
             executable: "/t/debug/deps/cli_sort-1".into(),
             manifest_dir: PathBuf::from("/x/a"),
         }
+    }
+
+    #[test]
+    fn an_envelope_refuses_conflicting_paths_for_one_bin_target() {
+        let binary = test_binary();
+        let mut index = BuildRuntimeIndex::default();
+        index.bin_exes.insert(binary.package_id.clone(), vec![
+            ("server".into(), "/t/one/server".into()),
+            ("server".into(), "/t/two/server".into()),
+        ]);
+        let runtime = runtime_with(index, HashMap::new());
+        let error = runtime.envelope(&binary, &[]).unwrap_err().to_string();
+        assert!(error.contains("two paths for CARGO_BIN_EXE_server"), "{error}");
     }
 
     // The launch contract in one assertion set: cwd is the package root, and

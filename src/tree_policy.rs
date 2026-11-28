@@ -13,7 +13,8 @@
 //! policy says: a run that died mid-transaction leaves the tree in a state
 //! only recovery can read, and that must be undone even after the key has
 //! been removed from `brokkr.toml`. With no leftovers, recovery only inspects
-//! the reserved names and changes nothing.
+//! the reserved names and changes nothing. A leftover toolchain pin is also
+//! recovered when the current policy has disabling turned off.
 //!
 //! [`HeldTree`] is the guard: the lock owns it, or `with_worktree` does on a
 //! `--commit` checkout. [`restore_active_hold`] is the watchdog backstop's
@@ -23,7 +24,7 @@ use std::path::{Path, PathBuf};
 
 use crate::cargo_config_strip::{self, Installed};
 use crate::error::DevError;
-use crate::toolchain::DisabledToolchain;
+use crate::toolchain::{self, DisabledToolchain};
 
 /// The edits a project's config asks for.
 #[derive(Debug, Clone, Default)]
@@ -63,8 +64,8 @@ pub struct HeldTree {
 }
 
 impl HeldTree {
-    /// Recover `dir`'s cargo config, then apply `policy`. An error part-way
-    /// drops what was already applied.
+    /// Recover leftovers and apply `policy`. An error part-way drops what
+    /// was already applied.
     pub fn activate(dir: &Path, policy: &TreePolicy) -> Result<Self, DevError> {
         cargo_config_strip::recover(dir)?;
         let mut held = Self {
@@ -74,6 +75,8 @@ impl HeldTree {
         };
         if policy.disable_toolchain {
             held.toolchain = Some(DisabledToolchain::activate(dir)?);
+        } else {
+            toolchain::recover(dir, crate::output::warn);
         }
         held.cargo = cargo_config_strip::activate(dir, &policy.strip_rustflags)?;
         Ok(held)
@@ -112,8 +115,9 @@ pub fn restore_active_hold() {
     let spawned = std::thread::Builder::new()
         .name("tree-restore".into())
         .spawn(move || {
-            crate::toolchain::restore_dirs(&dirs);
+            // Match HeldTree drop order, undoing the config edit first.
             cargo_config_strip::take_over_and_recover(&dirs);
+            toolchain::restore_dirs(&dirs);
             // A gone receiver means the backstop stopped waiting; fine.
             done.send(()).is_ok()
         });

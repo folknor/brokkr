@@ -1721,20 +1721,37 @@ warning: `b` (manifest) generated 1 warning
         std::fs::write(&exe, b"v1").unwrap();
         let stdout = format!(
             "{}\n{}\n{}\n{}\n",
-            r#"{"reason":"compiler-artifact","target":{"name":"dep","kind":["lib"]},"executable":null}"#,
-            r#"{"reason":"compiler-artifact","target":{"name":"build-script-build","kind":["custom-build"]},"executable":"/t/build/x/build-script-build"}"#,
+            r#"{"reason":"compiler-artifact","package_id":"dep","target":{"name":"dep","kind":["lib"]},"executable":null}"#,
+            r#"{"reason":"compiler-artifact","package_id":"dep","target":{"name":"build-script-build","kind":["custom-build"]},"executable":"/t/build/x/build-script-build"}"#,
             format_args!(
-                r#"{{"reason":"compiler-artifact","target":{{"name":"server","kind":["bin"]}},"executable":"{}"}}"#,
+                r#"{{"reason":"compiler-artifact","package_id":"path+file:///x/server#server@1.0.0","target":{{"name":"server","kind":["bin"]}},"executable":"{}"}}"#,
                 exe.display()
             ),
             r#"{"reason":"build-finished","success":true}"#,
         );
-        let arts = support_artifacts(&stdout, "server-pkg");
+        let arts = support_artifacts(&stdout, "requested-pkg");
         assert_eq!(arts.len(), 1, "{arts:?}");
+        assert_eq!(arts[0].package, "path+file:///x/server#server@1.0.0");
         assert_eq!(arts[0].target, "server");
         let before = support_fingerprint(&arts).unwrap();
         std::fs::write(&exe, b"v2").unwrap();
         assert_ne!(before, support_fingerprint(&arts).unwrap());
+    }
+
+    #[test]
+    fn distinct_support_identities_cannot_share_an_uplift_path() {
+        let first = SupportArtifact {
+            package: "path+file:///x/first#1.0.0".into(),
+            target: "server".into(),
+            executable: "/t/debug/server".into(),
+        };
+        assert!(verify_support_paths(&[first.clone(), first.clone()]).is_ok());
+        let second = SupportArtifact {
+            package: "path+file:///x/second#1.0.0".into(),
+            ..first.clone()
+        };
+        let err = verify_support_paths(&[first, second]).unwrap_err();
+        assert!(err.to_string().contains("share the path /t/debug/server"));
     }
 
     #[test]
@@ -2274,8 +2291,7 @@ mod build_gate_tests {
             gate: Arc::clone(&gate),
             tap: LaneTap::new(42_001),
             strict,
-            stream: String::new(),
-            closed: false,
+            stream: Some(ArtifactStream::default()),
         };
         (v, gate)
     }
@@ -2300,6 +2316,16 @@ mod build_gate_tests {
         v.line(&line);
         v.line(FINISHED);
         assert!(matches!(gate.state(), GateState::Drift(d) if d.iter().any(|l| l.contains("different content"))));
+    }
+
+    #[test]
+    fn malformed_artifacts_fail_the_gate_even_with_a_success_record() {
+        let (_, artifact, line) = planned("malformed");
+        let (mut verifier, gate) = verifier(artifact, false);
+        verifier.line(r#"{"reason":"compiler-artifact"}"#);
+        verifier.line(&line);
+        verifier.line(FINISHED);
+        assert!(matches!(gate.state(), GateState::Failed(detail) if detail.contains("malformed")));
     }
 
     /// A build the plan does not hold - a new executable, a runtime envelope
@@ -2336,6 +2362,7 @@ mod build_gate_tests {
         let drift = GateState::Drift(vec!["x was rebuilt".into()]);
         assert!(gate_outcome(&GateState::Clean, true, true, "u", &tap, "").is_ok());
         assert!(gate_outcome(&GateState::BuildFailed, true, false, "u", &tap, "").is_ok());
+        assert!(gate_outcome(&GateState::BuildFailed, false, true, "u", &tap, "").is_err());
         assert!(gate_outcome(&GateState::Pending, true, false, "u", &tap, "").is_ok(), "cargo's own failure");
         assert!(gate_outcome(&drift, true, true, "u", &tap, "").is_err());
         assert!(gate_outcome(&GateState::Expired, true, true, "u", &tap, "").is_err());

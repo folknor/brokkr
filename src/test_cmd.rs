@@ -1629,7 +1629,6 @@ include_ignored = false
             target: "lib",
             ceilings: Ceilings::one_test(Duration::from_secs(20), "tests::hang"),
             announce: false,
-            expected: Some(1),
             listed: None,
             observe: test_runner::Observe::default(),
             timings: None,

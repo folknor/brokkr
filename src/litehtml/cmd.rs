@@ -20,7 +20,7 @@ use crate::user_dirs;
 use crate::visual::engine::{self, Subject, SubjectItem, SummaryOptions};
 
 use super::compare;
-use super::db::{MechanicalDb, ReferenceStamp, RunCompletion, recorded_width};
+use super::db::{MechanicalDb, ReferenceStamp, recorded_width};
 use super::reference::{self, Inspection, ReferenceFiles};
 
 fn open_db(project_root: &Path) -> Result<MechanicalDb, DevError> {
@@ -215,6 +215,7 @@ fn record_error(
     fixture: &LitehtmlFixture,
     reason: &str,
 ) -> Result<FixtureOutcome, DevError> {
+    // The store records the ERROR status; the reason lives in operator output.
     output::litehtml_msg(&format!("  ERROR {}: {reason}", fixture.id));
     ctx.db.insert_result(
         ctx.run_id,
@@ -926,34 +927,24 @@ pub(crate) fn approve(
 
 pub(crate) fn report(project_root: &Path, run_id: &str) -> Result<(), DevError> {
     let db = open_db_read_only(project_root)?;
-    let results = db.run_results(run_id)?;
-
-    if results.is_empty() {
-        return Err(DevError::Config(format!(
-            "no results found for run '{run_id}'"
-        )));
-    }
-
-    match db.run_completion(run_id)? {
-        RunCompletion::Incomplete => output::litehtml_msg(
-            "  INCOMPLETE RUN: interrupted or aborted before every fixture ran; \
-             the rows below are partial, not a full result",
-        ),
-        RunCompletion::Unknown => output::litehtml_msg(
-            "  note: this run predates completion tracking; whether it ran every \
-             fixture is unknown",
-        ),
-        RunCompletion::Complete => {}
+    let report = db.report(run_id)?;
+    if !engine::print_report_header(&report, output::litehtml_msg) {
+        return Ok(());
     }
     print_table_header();
 
-    for row in &results {
+    for row in &report.results {
         let px = format_pct(row.pixel_diff_pct, 1);
         let el = format_pct(row.element_match_pct, 0);
         output::litehtml_msg(&format!(
             "  {:<25} {:<9} {:<11} {}",
             row.subject_id, px, el, row.status,
         ));
+        if row.pixel_diff_pct.is_some() {
+            let width = recorded_width(row.viewport_width);
+            let reference = row.reference_id.as_deref().unwrap_or("unrecorded");
+            output::litehtml_msg(&format!("    {width}px, reference {reference}"));
+        }
     }
 
     Ok(())
@@ -1056,6 +1047,12 @@ fn print_fixture_status(
         _ => None,
     };
 
+    let element_delta = latest
+        .as_ref()
+        .and_then(|row| row.element_match_pct)
+        .zip(applicable_approval.and_then(|entry| entry.element_match_pct))
+        .map(|(current, approved)| current - approved);
+
     let columns = match (latest_width, reference_stale) {
         (Some(measured), _) if measured != width => stale(format!(
             " (last run at {measured}px, fixture renders at {width}px - rerun)"
@@ -1065,6 +1062,7 @@ fn print_fixture_status(
             latest.as_ref().map(|row| row.status),
             latest.as_ref().and_then(|row| row.pixel_diff_pct),
             applicable_approval.map(|entry| entry.pixel_diff_pct),
+            element_delta,
             true,
             regression_tolerance,
         ),

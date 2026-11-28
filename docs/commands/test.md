@@ -115,10 +115,8 @@ focused run selects libtest names.
 `harness = true` isn't proof of libtest, since a `custom_test_frameworks`
 runner keeps it. That is why every eligible listing must prove itself
 complete, and why each executed harness must then account for exactly the
-tests its listing matched. A run that reports a different number than
-discovery listed (none, say) fails as `run disagrees with discovery`, never
-as a `SKIP` or a pass. A listing never has to be trusted on its own word: a
-harness whose listing and execution disagree can't produce a verdict.
+tests its listing matched. If the terminal results differ in name or count
+from the listing, brokkr reports `run disagrees with discovery`.
 
 brokkr runs one process per harness because a single `cargo test` stops at
 the first harness with a failing test. The harnesses after it never run,
@@ -280,10 +278,10 @@ successfully` detail, since cargo's exit code says nothing about how the
 harness died. The harness failure sits beside whatever tests the harness had
 already failed, and those survive the crash: the failed verdicts of a suite
 that never summarised stand in for the name list it never printed. brokkr
-offers the last test seen starting as a suspect, never as the failure
-itself. It reads the suspect from the harness's own output, so a lost or
-printed record can move it, and a crash before the first test names
-nothing.
+lists tests it saw start without a terminal result as suspects. It reads
+those records from the harness's own output. Missing start records or extra
+printed records can change the list. A crash before the first start names
+no suspects.
 
 When a harness's only failure is one failing test, the footer leads with
 that test's full name rather than your filter, which moves into the timing

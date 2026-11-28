@@ -62,6 +62,13 @@ invariant it can't enforce. Under the config-one-level-up layout the project
 root gives the wrong key, which is why the purge reports `removed N of M
 worktrees found` whenever the two counts differ.
 
+Brokkr constructs each isolated target path under Cargo's currently resolved
+target root. Reuse requires the slot's target link to match that path and the
+directories below the target root to be free of symlinks. That check also
+applies before brokkr recreates a missing target directory. During purge,
+brokkr removes an unverified link with the slot and keeps its destination.
+This includes links to a former target root after a configuration change.
+
 The purge doesn't spare a worktree with uncommitted work, unlike retention
 eviction: it was asked for by name, and a purge that quietly kept some
 would misreport what it reclaimed.

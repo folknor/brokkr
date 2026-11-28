@@ -49,7 +49,8 @@
 //! which a live waiter refreshes every poll round ([`Ticket::heartbeat`]), is
 //! older than [`HEARTBEAT_GRACE`] as observed under the mutex. Stale tickets
 //! are forfeited (deleted) only when that try succeeds, together with the
-//! winner's own, so a failed try costs nobody a place. A waiter that finds its
+//! winner's own. Failed deletions are reported and leave those tickets in
+//! place. A failed flock try costs nobody a place. A waiter that finds its
 //! ticket gone has forfeited and rejoins at the tail; its record, and so its
 //! cancellability, never changed. The invariant: at a successful exclusive
 //! try, every older ticket was already gone or was observed stale under the
@@ -320,7 +321,7 @@ impl Ticket {
                 }
             }
         }
-        let Some(_admit) = Admit::try_take(&self.dir)? else {
+        let Some(admit) = Admit::try_take(&self.dir)? else {
             return Ok(false);
         };
         let mut index = settled_index(&self.dir)?;
@@ -329,7 +330,14 @@ impl Ticket {
             None => {
                 // First round under the mutex, or a forfeit: take the tail.
                 // Arrival is this creation, so the turn is evaluated at once.
-                let seq = index.last().map_or(0, |(seq, _)| seq + 1);
+                // A wrapped sequence would place this waiter ahead of older
+                // ones. Keep the existing order if the tail cannot advance.
+                let seq = match index.last() {
+                    None => 0,
+                    Some((seq, _)) => seq.checked_add(1).ok_or_else(|| {
+                        io::Error::other("the queue ticket sequence is exhausted")
+                    })?,
+                };
                 create_ticket(&self.dir, seq, &self.token)?;
                 index.push((seq, self.token.clone()));
                 index.len() - 1
@@ -344,19 +352,17 @@ impl Ticket {
         if !try_lock()? {
             return Ok(false);
         }
-        for (seq, token) in &index[..=mine] {
-            remove_ticket(&self.dir, *seq, token)?;
-        }
+        retire_tickets(&self.dir, &index[..=mine], admit);
         Ok(true)
     }
 }
 
 /// A non-blocking acquisition's admission: `try_lock` runs only when no live
-/// waiter holds a fresh place. `Ok(Some(true))` it succeeded and every stale
-/// place was forfeited, `Ok(Some(false))` the lock is held, `Ok(None)` a
-/// waiter is ahead or the mutex is busy. The directory is created if missing:
-/// an empty queue is decided under the mutex like any other, since a waiter
-/// may be creating it at the same moment.
+/// waiter holds a fresh place. `Ok(Some(true))` it succeeded and stale
+/// places were retired where possible, `Ok(Some(false))` the lock is held,
+/// `Ok(None)` a waiter is ahead or the mutex is busy. The directory is created
+/// if missing: an empty queue is decided under the mutex like any other,
+/// since a waiter may be creating it at the same moment.
 pub(super) fn admit_nonblocking(
     dir: &Path,
     try_lock: &mut dyn FnMut() -> io::Result<bool>,
@@ -365,7 +371,7 @@ pub(super) fn admit_nonblocking(
         .recursive(true)
         .mode(0o700)
         .create(dir)?;
-    let Some(_admit) = Admit::try_take(dir)? else {
+    let Some(admit) = Admit::try_take(dir)? else {
         return Ok(None);
     };
     let index = settled_index(dir)?;
@@ -377,9 +383,7 @@ pub(super) fn admit_nonblocking(
     if !try_lock()? {
         return Ok(Some(false));
     }
-    for (seq, token) in &index {
-        remove_ticket(dir, *seq, token)?;
-    }
+    retire_tickets(dir, &index, admit);
     Ok(Some(true))
 }
 
@@ -419,6 +423,24 @@ fn remove_ticket(dir: &Path, seq: u64, token: &RunToken) -> io::Result<()> {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
+    }
+}
+
+/// The exclusive try already succeeded. Keep it even if only some of the
+/// ticket deletions succeed, and release the admission mutex before printing.
+fn retire_tickets(dir: &Path, tickets: &[(u64, RunToken)], admit: Admit) {
+    let mut failures = Vec::new();
+    for (seq, token) in tickets {
+        if let Err(error) = remove_ticket(dir, *seq, token) {
+            failures.push((ticket_path(dir, *seq, token), error));
+        }
+    }
+    drop(admit);
+    for (path, error) in failures {
+        crate::output::warn(&format!(
+            "cannot remove lock queue ticket {}: {error}",
+            crate::output::path(&path)
+        ));
     }
 }
 
@@ -822,6 +844,52 @@ mod tests {
     fn age(ticket: &Ticket) {
         let old = std::time::SystemTime::now() - HEARTBEAT_GRACE * 5;
         ticket.file.set_modified(old).unwrap();
+    }
+
+    #[test]
+    fn an_exhausted_sequence_refuses_a_new_ticket_without_trying_the_lock() {
+        let dir = scratch("sequence_exhausted");
+        let older = Ticket::join(&dir, &record("p")).unwrap();
+        let younger = Ticket::join(&dir, &record("p")).unwrap();
+        create_ticket(&dir, u64::MAX, &older.token).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let error = younger.admit(&mut try_lock(&calls, true)).unwrap_err();
+        assert!(error.to_string().contains("sequence is exhausted"));
+        assert_eq!(calls.get(), 0);
+        assert_eq!(tokens(&dir), std::slice::from_ref(&older.token));
+    }
+
+    #[test]
+    fn a_taken_lock_survives_partial_ticket_cleanup() {
+        for blocking in [true, false] {
+            let name = if blocking {
+                "cleanup_wait"
+            } else {
+                "cleanup_nowait"
+            };
+            let dir = scratch(name);
+            let first = Ticket::join(&dir, &record("p")).unwrap();
+            let second = Ticket::join(&dir, &record("p")).unwrap();
+            create_ticket(&dir, 0, &first.token).unwrap();
+            // A directory with a ticket name is indexed but cannot be unlinked.
+            let stuck = ticket_path(&dir, 1, &second.token);
+            std::fs::create_dir(&stuck).unwrap();
+            age(&first);
+            age(&second);
+            let calls = std::cell::Cell::new(0);
+            if blocking {
+                let winner = Ticket::join(&dir, &record("p")).unwrap();
+                assert!(winner.admit(&mut try_lock(&calls, true)).unwrap());
+            } else {
+                assert_eq!(
+                    admit_nonblocking(&dir, &mut try_lock(&calls, true)).unwrap(),
+                    Some(true)
+                );
+            }
+            assert_eq!(calls.get(), 1);
+            assert_eq!(tokens(&dir), std::slice::from_ref(&second.token));
+            std::fs::remove_dir(stuck).unwrap();
+        }
     }
 
     /// The younger of two placed waiters never tries the lock while the older

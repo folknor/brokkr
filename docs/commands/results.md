@@ -632,7 +632,8 @@ compact JSON; for a run without a result, each extracted iteration's record.
 `brokkr results UUID --json` prints the one script-bench run the prefix
 names, hidden or not, as a JSON document on stdout, for a project tool to
 read and gate on. A prefix naming no run, or several, fails the command.
-Typed rows have no JSON form, and `--json` takes no filter.
+Typed rows have no JSON form. `--json` conflicts with filters, `--top`
+and `--limit`.
 
 The document's `schema` is `brokkr-results-run` and its `version` is an
 integer. A change that would make a reader misread the document raises the

@@ -23,7 +23,6 @@ fn one_run(run_filter: Option<usize>, what: &str) -> Result<usize, DevError> {
 }
 
 pub(super) fn phase_summary(src: &Source<'_>, q: &SidecarQuery) -> Result<(), DevError> {
-    src.print_info()?;
     let run_filter = src.run_filter(q.run.as_deref())?;
     let run = one_run(run_filter, "the per-phase summary")?;
     src.check_call(run_filter, q.call.as_deref())?;
@@ -139,7 +138,6 @@ fn windowed_samples(
 
 #[allow(clippy::print_stdout)] // Data output; preserve its bytes and stdout stream.
 pub(super) fn samples(src: &Source<'_>, q: &SidecarQuery) -> Result<(), DevError> {
-    src.print_info()?;
     sample_call_needs_phase(q)?;
     let run_filter = src.run_filter(q.run.as_deref())?;
     src.check_call(run_filter, q.call.as_deref())?;
@@ -176,7 +174,6 @@ fn call_markers(
 
 #[allow(clippy::print_stdout)] // Data output; preserve its bytes and stdout stream.
 pub(super) fn markers(src: &Source<'_>, q: &SidecarQuery) -> Result<(), DevError> {
-    src.print_info()?;
     let run_filter = src.run_filter(q.run.as_deref())?;
     src.check_call(run_filter, q.call.as_deref())?;
     let markers = call_markers(src, run_filter, q.call.as_deref())?;
@@ -195,7 +192,6 @@ pub(super) fn markers(src: &Source<'_>, q: &SidecarQuery) -> Result<(), DevError
 /// return to close it, and one that crosses the return is what the harness
 /// marked (`docs/commands/measure.md`, Marker and counter rules).
 pub(super) fn durations(src: &Source<'_>, q: &SidecarQuery) -> Result<(), DevError> {
-    src.print_info()?;
     let run_filter = src.run_filter(q.run.as_deref())?;
     src.check_call(run_filter, q.call.as_deref())?;
     let markers = call_markers(src, run_filter, q.call.as_deref())?;
@@ -209,7 +205,6 @@ pub(super) fn durations(src: &Source<'_>, q: &SidecarQuery) -> Result<(), DevErr
 }
 
 pub(super) fn stalls(src: &Source<'_>, q: &SidecarQuery) -> Result<(), DevError> {
-    src.print_info()?;
     let run_filter = src.run_filter(q.run.as_deref())?;
     let run = one_run(run_filter, "--stalls")?;
     src.check_call(run_filter, q.call.as_deref())?;
@@ -227,7 +222,6 @@ pub(super) fn stalls(src: &Source<'_>, q: &SidecarQuery) -> Result<(), DevError>
 }
 
 pub(super) fn counters(src: &Source<'_>, q: &SidecarQuery) -> Result<(), DevError> {
-    src.print_info()?;
     let run_filter = src.run_filter(q.run.as_deref())?;
     src.check_call(run_filter, q.call.as_deref())?;
     // The phase is validated before any empty result can return.
@@ -269,7 +263,6 @@ pub(super) fn counters(src: &Source<'_>, q: &SidecarQuery) -> Result<(), DevErro
 }
 
 pub(super) fn stat(src: &Source<'_>, field: &str, q: &SidecarQuery) -> Result<(), DevError> {
-    src.print_info()?;
     sample_call_needs_phase(q)?;
     let run_filter = src.run_filter(q.run.as_deref())?;
     src.check_call(run_filter, q.call.as_deref())?;

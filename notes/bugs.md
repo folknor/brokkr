@@ -17,12 +17,6 @@ Defects turned up by the hygiene hunt. Each entry says what the hunter traced; n
 
 ## Check and test
 
-## BUG-001 - CARGO_PKG_VERSION_PRE is wrong when build metadata contains a dash
-
-Sites: `src/check_cmd/direct_runtime.rs`.
-The direct launch envelope splits the package version at `-` before removing `+` build metadata, so `1.2.3+linux-x86` yields `CARGO_PKG_VERSION_PRE=x86`.
-Reported by: check-orchestration.
-
 ## BUG-102 - Typed reducer checks EOF only on streams with test activity
 
 Sites: `src/test_runner/outcome.rs`.
@@ -71,23 +65,35 @@ Sites: `src/check_cmd/isolate.rs`.
 The text listing tally sums `u64`s from the child with unchecked addition: a panic under overflow checks, a wrap otherwise.
 Reported by: check-orchestration.
 
-## BUG-004 - Focused test success compares counts, not identities
+## BUG-006 - Journal replay cannot name a build failure
 
-Sites: `src/test_cmd/verdict.rs`, `src/test_cmd/plan.rs`, `src/test_cmd/run.rs`.
-Success compares `terminal_count()` with `want`; the matched names are used only to classify failures. A harness reporting the same number of different names passes, including under an exact `--timeout` invocation.
+Sites: `src/test_cmd/run.rs`, `src/check_cmd/accounting/reconcile.rs`.
+`BuildFailed` lanes now record `passed: false`, but replay ignores the `passed` field and has no build-specific record, so it cannot say a build failure is why those tests never ran.
 Reported by: test-runner.
 
-## BUG-005 - Focused test drops the crash diagnosis when red tests are present
+## BUG-116 - Test-lint allow announcement vanishes on a refused destination
 
-Sites: `src/test_cmd/verdict.rs`, `src/test_runner/outcome.rs`, `docs/commands/test.md`.
-The harness-failure fallback is guarded by `!red`, and the typed exit renderer also suppresses the exit when the stream has a red test. So a signal after a failing test loses its crash report, contrary to the manual. The fallback also labels a sorted list of in-flight names as the "last test seen starting".
-Reported by: test-runner.
+Sites: `src/check_cmd/diagnostics.rs` (`announce_test_allows`).
+An `Err` from `allow_destination`, such as a refused string destination, is discarded and nothing is printed. The error should surface later in the test phase, but the announce line disappears in exactly the case a reader would want explained.
+Reported by: wave 2 reviewer (lateral).
 
-## BUG-006 - Focused journal records BuildFailed lanes as passed
+## BUG-117 - Linker failure pairing dropped its leading-whitespace trim
 
-Sites: `src/test_cmd/run.rs`.
-`LaneFinished.passed` is `outcome != Fail`, which admits `BuildFailed`. A failed recheck can leave lanes without a recorded build failure. The fallible `single_run` construction can exit without running the run-stop closure, and an invalid sweep index silently falls back to lane zero.
-Reported by: test-runner.
+Sites: `src/cargo_filter.rs` (`linker_failure_detail`).
+The could-not-compile pairing compares `starts_with` without the `trim_start()` the old code applied, so a block that keeps leading whitespace stops matching.
+Reported by: wave 2 reviewer (lateral).
+
+## BUG-109 - Harness shim labels a sorted in-flight list as the last test started
+
+Sites: `src/test_runner/harness_shim.rs`.
+The focused footer now calls unfinished tests suspects, but the shared shim still describes a sorted list of in-flight names as the "last test seen starting".
+Reported by: wave 2 fixer (lateral).
+
+## BUG-110 - Test prebuild blames every capture failure on a held pipe
+
+Sites: `src/test_cmd/plan.rs`.
+The prebuild describes every aggregate capture failure as a pipe held open by a descendant, but a reader fault now triggers it too, so the diagnostic can misname the cause. The incomplete artifact list is still rejected.
+Reported by: wave 2 fixer (lateral).
 
 ## BUG-007 - Focused build-error scan misreads doc-only test output as a compiler error
 
@@ -107,17 +113,17 @@ Sites: `src/check_cmd/test_execution.rs`, `src/check_cmd/accounting/plan.rs`, `s
 The argv builder reads forwarded selectors, including `--doc`, but `lane_runs_doctests` reads only the sweep and the project boolean. A forwarded named test can make accounting predict doctests Cargo will omit, and forwarded `--doc` can cause the reverse. Carrier derivation uses ambient doctest facts while carrier preparation queries them under the lane env.
 Reported by: check-orchestration.
 
-## BUG-010 - Support artifacts are attributed to the requested package, not their own
+## BUG-010 - Support fingerprint omits linked-library directory contents
 
-Sites: `src/check_cmd/test_execution.rs`, `src/check_cmd/binaries.rs`, `src/check_cmd/direct_runtime.rs`, `src/check_cmd/prepare.rs`.
-`support_artifacts` ignores the reported package id and gives every accepted executable the requested package's name. Two paths for one `CARGO_BIN_EXE_<name>` both survive and are applied in sequence. Hashing happens after builds, so a shared uplift path gives both identities the last writer's bytes. The fingerprint omits linked-library directory contents.
+Sites: `src/check_cmd/test_execution.rs`.
+Support artifacts are now attributed by Cargo's package id and colliding paths are refused. Link-search directory contents remain outside the fingerprint: Cargo reports directory names, and hashing them recursively would take in unrelated files while still missing libraries found through inherited search paths.
 Reported by: check-orchestration.
 
-## BUG-011 - Cargo build-finished means three different things
+## BUG-111 - Nextest list builder receives the whole captured stream
 
-Sites: `src/check_cmd/binaries.rs`, `src/check_cmd/nextest_lane.rs`, `src/check_cmd/test_execution.rs`.
-Binary discovery accepts any `build-finished` record regardless of `success`. The nextest precheck searches for a literal substring, so a non-record or nested text can satisfy it and a whitespace change can defeat it. The serial gate parses and uses `success`. Discovery also drops malformed artifact records silently, and the serial verifier accumulates strings with no bound until the terminal record.
-Reported by: check-orchestration, cargo-integration.
+Sites: `src/check_cmd/nextest_lane.rs`.
+Brokkr's typed inventory decoder stops at the terminal record, but nextest's own list builder still gets the whole captured stream. Cargo's normal `--no-run` stream ends at that record.
+Reported by: wave 2 fixer (lateral).
 
 ## BUG-012 - Nextest maps an independent abort after cancellation to Interrupted
 
@@ -133,60 +139,42 @@ Reported by: convention-gates, check-orchestration.
 
 ## Convention gates
 
-## BUG-014 - Gremlins ban entries for LF and CR are accepted and never checked
-
-Sites: `src/gremlins.rs`, `src/config_parts/parser.rs`.
-Config load accepts `ban` entries for LF and CR, but the scanner skips both before the ban lookup.
-Reported by: convention-gates.
-
 ## BUG-016 - Manifest workspace lookup depends on the scan including the owning root
 
 Sites: `src/manifest.rs`.
 Both checks now resolve a member against its own scanned workspace, but only roots the manifest selector scans are known. If a nested workspace root is left out of the scan, the outer scanned workspace becomes the nearest match and supplies the wrong aliases or versions. Version alignment also still takes the first applicable declaration per dependency key, so differing versions under one key across target or kind tables escape comparison.
 Reported by: convention-gates.
 
-## BUG-017 - Script check passes on a sentinel followed by a crash
+## BUG-017 - Script check still passes two crash shapes
 
-Sites: `src/script_check.rs`, `src/config_parts/parser.rs`, `src/fs_probe.rs`, `src/output/child.rs`.
-A sentinel followed by a crashing or signalled process passes. A whitespace-only `expect` passes load and can match empty output in `exact` mode after trimming. A pipe poll or read error returns the same `None` as EOF and drain-thread join failure is discarded, so a retained sentinel looks like complete output.
+Sites: `src/script_check.rs`, `src/config_parts/parser.rs`.
+Signal death and incomplete capture now fail the entry. A whitespace-only `expect` still matches empty output in `exact` mode, and a child crash that `sh` reports as an ordinary numeric exit still passes on the sentinel. Rejecting either changes the existing matching or exit-code contract, which needs approval.
 Reported by: convention-gates.
 
-## BUG-018 - Script check stream selection: an unselected stream can fail the gate
+## BUG-020 - One fixture warning naming two paths can satisfy both
 
-Sites: `src/script_check.rs`, `src/check_cmd/conventions.rs`.
-Truncation is checked only on the selected stream, but an open-pipe drain is rejected globally because the supervisor records one `output_cut` bit. An unselected stream can fail the gate on drain grace while an overflow on it passes. The rustc-shaped failure branch returns before showing either truncation marker.
-Reported by: convention-gates.
+Sites: `src/check_cmd/fixture_lint/manifest.rs`.
+Repeated identical expectations now need distinct warnings, but a single warning whose message names two distinct paths can still satisfy an expectation for each path.
+Reported by: wave 2 fixer (lateral).
 
-## BUG-019 - Fixture lint can certify missing artifact evidence
+## BUG-021 - Fixture lock rollback restores bytes only
 
-Sites: `src/check_cmd/fixture_lint/mod.rs`, `src/check_cmd/member_check.rs`.
-`fresh` defaults to false and an absent `profile` passes. For a lib fixture any non-`bin` kind matches, including unknown kinds.
-Reported by: convention-gates.
-
-## BUG-020 - Fixture lint verdict attribution gaps
-
-Sites: `src/check_cmd/fixture_lint/mod.rs`, `src/check_cmd/fixture_lint/manifest.rs`, `src/config_parts/check.rs`.
-A warning with no package id is filtered out before the unattributed-warning check. One warning satisfies repeated identical expectations. A trailing unpaired backtick yields a token (`split` plus `step_by`). `same_lint` folds dash and underscore separately from the central lint identity.
-Reported by: convention-gates.
-
-## BUG-021 - Fixture Cargo.lock comparison treats two read failures as equal
-
-Sites: `src/check_cmd/fixture_lint/mod.rs`.
-Before/after lock reads use `.ok()`, so two failed reads compare equal. An operational error inside the variant loop skips the after-check, and a seeding failure leaves changed state behind.
+Sites: `src/check_cmd/fixture_lint/lock.rs`.
+Lock reads are now required before and after, and a failed seed restores the previous bytes or removes a new lock. The snapshot cannot reconstruct a symlink entry if Cargo replaces it, and a successful seed stays on disk if a later validation step fails.
 Reported by: convention-gates.
 
 ## Cargo integration and launch
 
-## BUG-023 - Injected cfg(all()) rustflags can lose to a later -D
+## BUG-023 - Injected lint allows can still lose to a later -D on fallback
 
 Sites: `src/rustflags.rs`.
-The injection comment promises `cfg(all())` lands last, but reconstruction traverses matching keys in key order and `cfg(all())` sorts ahead of `cfg(target_os = ...)`, so a later `-D` can beat the injected `-A`. A plain encoding can also be promoted to encoded after the sink was announced as `RUSTFLAGS`.
+Test lint allows now go to the final matching cfg key when every target provably shares it. Unknown selectors, differing final keys and string-valued final keys keep the `cfg(all())` fallback, where a later `-D` can still win. Bench placement keeps its existing keys because the result-store validator accepts only those. Separately, Cargo skips cfg-table `rustdocflags` while brokkr models them as active.
 Reported by: cargo-integration.
 
-## BUG-024 - Text diagnostic parser invents lint codes from bracketed text
+## BUG-024 - A message ending in a bare bracketed identifier is still ambiguous
 
-Sites: `src/cargo_filter.rs`, `src/cargo_json.rs`.
-Any bracket pair in the tail is treated as a lint suffix, so a message containing `[...]` followed by more text gains a fake lint code and loses the rest. The linker cleanup hint reaches forward across unrelated diagnostics to the next `could not compile`.
+Sites: `src/cargo_filter.rs`.
+The text parser now recognises only a trailing, space-delimited lint-shaped suffix, but a message that genuinely ends in `[identifier]` is indistinguishable from a lint code.
 Reported by: cargo-integration.
 
 ## BUG-025 - cargo_env help scan stops at a global option's value
@@ -207,40 +195,22 @@ Sites: `src/build_info.rs`, `src/cargo_env.rs`, `src/rustflags.rs`.
 Install root discovery knows Cargo reloads config from the `install --path` package, but the `[env]` conflict check starts from the launch cwd.
 Reported by: cargo-integration.
 
-## BUG-028 - Crit config digest misses include contents
-
-Sites: `src/crit_cmd/stamp.rs`.
-The config digest walk fingerprints root documents by depth and misses their includes, so an include edit can change compiler or linker behaviour without changing the stamp. A failed compiler probe is silently omitted.
-Reported by: cargo-integration.
-
 ## BUG-030 - Guard config edit can race between compare and rename
 
 Sites: `src/guard.rs`.
 Install and remove now compare the original file contents before replacing and refuse a detected change, but a writer can still land between that comparison and the rename.
 Reported by: lock.
 
-## BUG-032 - Snapshot publication trusts whatever already sits at the destination
+## BUG-032 - Cache publication assumes no concurrent path swap
 
 Sites: `src/runnables.rs`, `src/launch/helper.rs`.
-Snapshot publication hashes the staging copy, then trusts any file already at the digest/name destination, including an edited file or a symlink. Stage names use PID plus a lossy basename. Helper reuse compares bytes but accepts a bad mode.
+Snapshots and the launch helper now verify digest and mode before reuse, replace symlink entries and stage exclusively. The checks assume nobody swaps cache paths during publication or launch. Interrupted helper writes can leave staging files in the launch cache that store maintenance does not recognise.
 Reported by: launch-and-install.
 
-## BUG-033 - Install rerun refuses at an existing stamp
-
-Sites: `src/build_info.rs`, `src/runnables.rs`.
-`stamp_file` refuses any existing stamp, and the caller doesn't distinguish a newly installed file from a Cargo run that left a stamped binary in place. A rerun reaches that refusal before post-install steps.
-Reported by: launch-and-install.
-
-## BUG-034 - build.rs treats a failed git status as a clean tree
+## BUG-034 - Git's quiet exit on an unresolvable HEAD yields an unstamped install
 
 Sites: `build.rs`, `src/build_info.rs`.
-`build.rs` silently treats failed or empty porcelain output as clean. `build_info::git_line` collapses missing Git, failed commands and invalid UTF-8 into the ordinary unstamped case.
-Reported by: launch-and-install.
-
-## BUG-035 - passthrough --runs reserves capacity for any nonzero usize
-
-Sites: `src/passthrough_cmd.rs`.
-An extreme `--runs` reserves that capacity immediately and can panic or fail allocation.
+A failed build-time status now warns and marks the commit `-unknown`, and install stamping reports probe failures. Git's quiet exit when HEAD cannot resolve to a commit still yields an unstamped install, including for an invalid HEAD.
 Reported by: launch-and-install.
 
 ## BUG-036 - Non-UTF-8 argv or environment panics before any refusal
@@ -249,11 +219,17 @@ Sites: `src/main_parts/bootstrap.rs`, `src/bin/fstrim_helper.rs`, `src/config_pa
 Startup collects `std::env::args()` twice, including before the version fast path, and on Unix it panics on non-UTF-8 arguments. The fstrim helper repeats this. `std::env::vars()` in env capture panics on an unrelated non-UTF-8 entry before the name filter runs.
 Reported by: launch-and-install, lock, process-and-reservations, config-cli-startup, host-fs-output, bench.
 
-## BUG-037 - Data output swallows write failures, raw prints panic on broken pipes
+## BUG-037 - Some data and notice writes stay best-effort
 
-Sites: `src/output/console.rs` (`data_stdout`), `src/passthrough_cmd.rs`, `src/man.rs`, `src/history_cmd.rs`, `src/results_cmd.rs`.
-`data_stdout` discards write and flush errors, so `build` can exit successfully without delivering its path. Passthrough timing, history and results use `println!`, which can panic on a closed pipe. `man` treats a broken pipe as success and writes other failure warnings to stdout. Run-log writes discard errors, including a full disk.
+Sites: `src/output/console.rs`, `src/main_parts/bootstrap.rs`.
+Build, passthrough, history and results output now propagate write errors, and a failed run log closes and warns once. `--version` and `install --names` still use the best-effort writer and warn without changing exit status, and operator notices such as empty-result messages stay best-effort.
 Reported by: launch-and-install, results-server-and-stores, config-cli-startup, host-fs-output.
+
+## BUG-112 - results --invocation ignores filters it is documented to reject
+
+Sites: `src/cli/schema.rs`, `src/results_cmd.rs`.
+`results --invocation` accepts and ignores explicit `--top`, `--limit` and `--hidden`, though the docs say filters conflict with that view.
+Reported by: wave 2 fixer (lateral).
 
 ## Lock, process and reservations
 
@@ -266,38 +242,20 @@ Reported by: lock.
 ## BUG-041 - Queue ticket sequence overflow and cleanup failures
 
 Sites: `src/lock/queue.rs`.
-An on-disk ticket sequence of `u64::MAX` makes `seq + 1` overflow. A successful flock followed by a failed ticket unlink can forfeit older tickets and abort the new acquisition.
+Exhaustion is now refused and cleanup after acquisition is best-effort. A ticket that could not be removed keeps its place, and a later scan can still fail when it cannot remove a gone waiter's ticket.
 Reported by: lock.
 
-## BUG-046 - Exact spawn misreads marker bytes
+## BUG-113 - Spawn refusal-marker writes and lease paths are unchecked
 
-Sites: `src/process/spawn.rs`.
-Exact spawn treats any byte other than the refusal marker as an exec-stage marker. `read_marker` drops read errors.
-Reported by: process-and-reservations.
+Sites: `src/process/spawn.rs`, `src/reservations/mod.rs`.
+Child-side refusal-marker writes ignore write failures, so an interrupted write can surface a refused launch as a generic spawn error. Per-lease diagnostics still show an unquoted path pattern, which splits if copied into a shell when the store path has spaces.
+Reported by: wave 2 fixer (lateral).
 
-## BUG-047 - Lease cleanup renders a store-wide error as a path glob
+## BUG-114 - Worktree checkout key uses a 32-bit path hash
 
-Sites: `src/reservations/mod.rs`.
-A store-wide read error is represented by id `*` and rendered with the per-lease manual-removal template, producing `*.*` under the store, unquoted.
-Reported by: process-and-reservations.
-
-## BUG-048 - Worktree target removal trusts a suffix match
-
-Sites: `src/worktree.rs`, `reference/clean.md`.
-A reused slot recreates the destination of its dangling target link. Removal accepts any destination ending in `brokkr-worktrees/<key>/<short>`, so a repointed link with that suffix lets brokkr write to or delete a different tree. The documented ownership rule says a repointed destination is left alone.
-Reported by: cargo-integration, launch-and-install, process-and-reservations, worktree-clean-git-deps.
-
-## BUG-049 - Toolchain pin restoration has two writers with opposite rules
-
-Sites: `src/toolchain.rs`, `src/tree_policy.rs`.
-Normal `Drop` renames the saved pin over whatever is there, so a pin recreated during the hold is lost. Watchdog recovery restores only if the original is absent. A later activation with both names present deletes the sidecar as stale. Recovery depends on `disable_toolchain` still being set, unlike Cargo config recovery, so a killed run followed by removing that option leaves the pin absent. Normal cleanup restores config before the pin and the backstop does the reverse.
-Reported by: convention-gates, cargo-integration, lock, config-cli-startup.
-
-## BUG-050 - Worktree slot keyed by a 9-digit commit prefix
-
-Sites: `src/git.rs`, `src/worktree.rs`, `src/crit_cmd/mod.rs`.
-A commit-prefix collision takes the stale-replacement path, so a pristine slot can be evicted by another commit with the same prefix. Criterion can reuse the same baseline label. A transient canonicalisation failure creates a second checkout identity. Discovery accepts any nonempty hex basename.
-Reported by: worktree-clean-git-deps.
+Sites: `src/worktree.rs`.
+Slots now key on full commit ids, but the checkout directory key is 32 bits of the canonical-path hash plus the directory name, so same-named checkouts can collide independently of the commit.
+Reported by: wave 2 fixer (lateral).
 
 ## Config and CLI
 
@@ -318,12 +276,6 @@ Reported by: config-cli-startup.
 Sites: `src/project.rs`, `src/main_parts/bootstrap.rs`.
 `find_config_dir` uses `Path::exists`, so a metadata failure such as a symlink loop sends discovery to the parent or to unconfigured mode, and `check` can run without its gates. Startup otherwise refuses to ignore a broken project config. Turning this into a refusal needs config-contract approval.
 Reported by: config-cli-startup.
-
-## BUG-054 - results --rename with a bad arity falls through to a query
-
-Sites: `src/main_parts/dispatch.rs`.
-The `--rename` conversion silently discards a bad arity and runs a query. `results --json UUID` ignores explicit `--top` and `--limit`.
-Reported by: config-cli-startup, results-server-and-stores.
 
 ## BUG-055 - fmt and env take the lock under different conditions
 
@@ -377,12 +329,6 @@ Sites: `src/bench/results/mod.rs`.
 The run reader now checks UUID, project and index against the selection, but a remote `Selected` reply is not itself checked against the requested prefix, so the check verifies against whatever the server selected.
 Reported by: wave 1 fixer (lateral).
 
-## BUG-069 - Short-ID helpers slice bytes and panic on multibyte ids
-
-Sites: `src/db/types.rs` (`short_uuid`), `src/sidecar_fmt.rs`, `src/invalidate_cmd.rs`, visual report paths.
-UUID and hash abbreviators slice by byte length, and historical SQL fields and `RunId::new` accept unrestricted text, so a multibyte character crossing byte eight panics in preview, report and sidecar views.
-Reported by: bench, results-server-and-stores, worktree-clean-git-deps, visual-projects.
-
 ## BUG-070 - Host trace window mixes clocks
 
 Sites: `src/bench/runner/host.rs`, `src/bench/lua.rs`, `src/bench/results/host.rs`.
@@ -395,17 +341,11 @@ Sites: `src/bench/runner/preflight.rs`, `src/bench/runner/host.rs`, `src/bench/r
 Preflight folds `output_cut` into `stderr_truncated` only, so losing the end of stdout looks like a stderr problem. Real capture checks raw bytes against the per-file cap but can retain a serialised report larger than that cap. A failed trim reap returns `DevError::Reported` whose message was never emitted.
 Reported by: bench.
 
-## BUG-072 - Typed sidecar --run returns another run's samples
+## BUG-115 - Typed --stalls divides by the sample span
 
-Sites: `src/sidecar_cmd/mod.rs`, `src/db/sidecar.rs`, `src/sidecar_cmd/bench.rs`.
-Typed selection parses `--run` as `usize` without checking `total_runs`. An index above `i64::MAX` binds as `0` for samples, markers and counters but as `i64::MAX` for truncation, calls and sink records. A representable missing run still gets a provenance header from the best run. Bench selection rejects out-of-range values.
-Reported by: results-server-and-stores.
-
-## BUG-073 - Typed provenance "wall" is the best run's sample span
-
-Sites: `src/sidecar_fmt.rs`, `src/sidecar_cmd/bench.rs`.
-The formatter always loads the best run's samples, subtracts first from last, truncates to whole seconds and labels the result `wall`, even for `--run N`. Script-bench provenance uses the chosen child's real wall. Typed timestamps go through the viewer's local timezone with no offset shown and `localtime_r` unchecked, while bench and history use UTC.
-Reported by: results-server-and-stores.
+Sites: `src/sidecar_cmd/source.rs`.
+Typed `--stalls` uses the sample span as a wall denominator and subtracts signed timestamps directly.
+Reported by: wave 2 fixer (lateral).
 
 ## BUG-074 - Read-only typed-store opens migrate, and an old migration deletes data
 
@@ -463,12 +403,6 @@ Sites: `src/deps/publish_cycle.rs`.
 Publication checks now need a declared local path to identify a member. A registry-only declaration naming a member (a future workspace release) cannot be proved to be that member from the declaration alone, so such edges stay outside the publication check.
 Reported by: worktree-clean-git-deps.
 
-## BUG-086 - cargo clean -p reports the last stderr line as its summary
-
-Sites: `src/clean.rs`.
-The last stderr line is taken as the summary, so an unrelated trailing warning can be shown as the result.
-Reported by: worktree-clean-git-deps.
-
 ## Visual projects and datasets
 
 ## BUG-088 - Sluggrs legacy approvals lack a digest
@@ -482,18 +416,6 @@ Reported by: visual-projects.
 Sites: `src/litehtml/reference.rs`, `src/cli/visibility.rs`.
 Publish now validates both artifacts, stages beside the destinations and records digests. It keeps the three `chrome.*` paths rather than generation directories behind one atomic pointer, so a failure after marker removal can still leave the reference unusable, and the unlocked `visual-status` can briefly show `STALE` during publication. A scoring error also returns before refreshing `offenders.txt`, leaving a prior run's list (`src/litehtml/cmd.rs`).
 Reported by: visual-projects, host-fs-output.
-
-## BUG-090 - Printed visual run handle can't be passed to report
-
-Sites: `src/cli/schema.rs`, `src/visual/db.rs`, `src/litehtml/cmd.rs`, `src/sluggrs/cmd.rs`.
-Banners print an eight-character id and clap advertises a prefix, but both `report` paths query by exact equality. A run with no rows reports "no results found" before the completion diagnostic. The litehtml report omits commit, width, reference id and stored reasons.
-Reported by: visual-projects.
-
-## BUG-091 - Visual status hints and docs contradict the scorer
-
-Sites: `src/visual/status.rs`, `src/visual/engine.rs`, `docs/commands/visual.md`.
-The `NO_BASELINE` hint suggests bare `brokkr approve`, which the handler refuses without an id or `--all`. The docs list `NO_BASELINE` for an unapproved litehtml subject at a changed width, but the scorer returns pass, threshold failure or expected failure there. The docs call the ratchet the gate, but `determine_status` checks absolute thresholds first. Litehtml reports improvement from pixels alone. The summary emits `ExitCode(1)` instead of the shared failure constant.
-Reported by: visual-projects.
 
 
 ## BUG-094 - Prepare and extract alter the documents they process

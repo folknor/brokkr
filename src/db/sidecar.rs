@@ -630,6 +630,12 @@ fn insert_run(
     Ok(())
 }
 
+/// Keep a selected index distinct from the SQL NULL used for every run.
+fn sql_run_index(idx: usize) -> Result<i64, DevError> {
+    i64::try_from(idx)
+        .map_err(|_| DevError::Usage(format!("sidecar run index {idx} exceeds SQLite's range")))
+}
+
 impl SidecarDb {
     /// Query metadata for one identity already resolved by `RunStore`.
     /// Missing metadata keeps the historical default, while database errors
@@ -665,7 +671,7 @@ impl SidecarDb {
                     SELECT 1 FROM sidecar_summary
                     WHERE result_uuid = ?1 AND run_idx = ?2 AND capture_truncated != 0
                  )",
-                rusqlite::params![id.as_str(), i64::try_from(idx).unwrap_or(i64::MAX)],
+                rusqlite::params![id.as_str(), sql_run_index(idx)?],
                 |row| row.get::<_, bool>(0),
             )?,
             None => self.conn.query_row(
@@ -694,7 +700,7 @@ impl SidecarDb {
                AND clock_outliers > 0
              ORDER BY run_idx",
         )?;
-        let selected = run_idx.map(|idx| i64::try_from(idx).unwrap_or(i64::MAX));
+        let selected = run_idx.map(sql_run_index).transpose()?;
         let rows = stmt.query_map(rusqlite::params![id.as_str(), selected], |row| {
             let run: i64 = row.get(0)?;
             let count: i64 = row.get(1)?;
@@ -794,7 +800,7 @@ impl SidecarDb {
                     "SELECT {columns} FROM sidecar_samples \
                      WHERE result_uuid = ?1 AND run_idx = ?2 ORDER BY sample_idx"
                 ),
-                Some(i64::try_from(idx).unwrap_or(0)),
+                Some(sql_run_index(idx)?),
             ),
             None => (
                 format!(
@@ -827,7 +833,7 @@ impl SidecarDb {
                  FROM sidecar_markers
                  WHERE result_uuid = ?1 AND run_idx = ?2
                  ORDER BY marker_idx",
-                Some(i64::try_from(idx).unwrap_or(0)),
+                Some(sql_run_index(idx)?),
             ),
             None => (
                 "SELECT marker_idx, timestamp_us, name, run_idx, call_id
@@ -867,7 +873,7 @@ impl SidecarDb {
                  FROM sidecar_counters
                  WHERE result_uuid = ?1 AND run_idx = ?2
                  ORDER BY record_idx IS NULL, record_idx, timestamp_us, name",
-                Some(i64::try_from(idx).unwrap_or(0)),
+                Some(sql_run_index(idx)?),
             ),
             None => (
                 "SELECT timestamp_us, name, value, run_idx, call_id
@@ -907,7 +913,7 @@ impl SidecarDb {
              WHERE result_uuid = ?1 AND (?2 IS NULL OR run_idx = ?2)
              ORDER BY run_idx, call_id",
         )?;
-        let filter = run_idx.map(|idx| i64::try_from(idx).unwrap_or(i64::MAX));
+        let filter = run_idx.map(sql_run_index).transpose()?;
         let rows = stmt.query_map(rusqlite::params![id.as_str(), filter], |row| {
             let drops: String = row.get(5)?;
             Ok(crate::sidecar::CallSpan {
@@ -936,7 +942,7 @@ impl SidecarDb {
              WHERE result_uuid = ?1 AND (?2 IS NULL OR run_idx = ?2)
              ORDER BY run_idx, record_idx",
         )?;
-        let filter = run_idx.map(|idx| i64::try_from(idx).unwrap_or(i64::MAX));
+        let filter = run_idx.map(sql_run_index).transpose()?;
         let rows = stmt.query_map(rusqlite::params![id.as_str(), filter], |row| {
             let kind: String = row.get(4)?;
             let kind = if kind == "sealing" {
@@ -1362,6 +1368,43 @@ mod tests {
                 clock: crate::sidecar::ClockOutliers::default(),
             },
         }
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn readers_refuse_indexes_outside_sqlite_range() {
+        let path = crate::test_scratch::scratch("db-sidecar", "run_index_overflow").join("s.db");
+        let db = SidecarDb::open(&path).unwrap();
+        let id = super::super::RunId::new("overflow".to_owned());
+        let run = Some(usize::MAX);
+        assert!(matches!(
+            db.query_samples_for(&id, run),
+            Err(DevError::Usage(_))
+        ));
+        assert!(matches!(
+            db.query_markers_for(&id, run),
+            Err(DevError::Usage(_))
+        ));
+        assert!(matches!(
+            db.query_counters_for(&id, run),
+            Err(DevError::Usage(_))
+        ));
+        assert!(matches!(
+            db.query_calls_for(&id, run),
+            Err(DevError::Usage(_))
+        ));
+        assert!(matches!(
+            db.query_sink_ends_for(&id, run),
+            Err(DevError::Usage(_))
+        ));
+        assert!(matches!(
+            db.query_capture_truncated_for(&id, run),
+            Err(DevError::Usage(_))
+        ));
+        assert!(matches!(
+            db.query_clock_outliers_for(&id, run),
+            Err(DevError::Usage(_))
+        ));
     }
 
     // A call-tagged session keeps every record kind in its arrival order,

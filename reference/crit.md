@@ -15,10 +15,10 @@ that measures into a name another run already owns without being asked.
 
 ## Baseline naming
 
-Names use the fixed-width `git::SHORT_HASH_LEN` abbreviation, never `git
-rev-parse --short`, whose width grows with the repo, so a commit keeps its
-name. `--compare` resolves a non-name as a revision so that baselines saved
-under a shorter abbreviation still resolve.
+Automatic names use the full Git object ID. Fixed-width prefixes can collide
+and cause saves to overwrite another commit's data. `--compare` takes exact
+stored names and can find an old abbreviated label by revision when its
+prefix uniquely identifies the commit in the repository.
 
 A dirty tree is refused rather than named `HASH-dirty`. Edit, measure, edit,
 measure is the most common way to use the command, and a dirty-suffixed name
@@ -39,9 +39,12 @@ The stamp's comparison rules each prevent a specific false answer:
 
 - A digest of a cargo config stands in for its flags, because no stable
   cargo interface exposes them. Saying the file changed is enough to refuse.
+  The include digest uses the shared Cargo config reader to find nested
+  includes in precedence order. It hashes their paths relative to the config
+  directory and their bytes. A separate field keeps old root digests comparable.
 - "Not there" is a recorded value (`(unset)`, `(absent)`), so unset against
   set refuses. "Could not read" is not a value and doesn't refuse on its
-  own.
+  own. Failed include reads and compiler probes warn and omit their fields.
 - Only fields both stamps recorded are compared, so adding a stamp field
   never invalidates the existing baselines.
 - A stamp that exists but can't be read refuses, since the environments
@@ -90,7 +93,7 @@ root's pin alone and moves the worktree's pin once the checkout exists.
 ## Worktree target isolation
 
 A `--commit` run pins `CARGO_TARGET_DIR` to
-`TARGET/brokkr-worktrees/CHECKOUT_KEY/SHORT_HASH`. On a host that points
+`TARGET/brokkr-worktrees/CHECKOUT_KEY/SLOT_ID`. On a host that points
 every checkout at one shared target dir, the artifact path doesn't encode
 the worktree, cargo's freshness check is mtime-based, and a reused
 worktree's sources are older than an artifact a later commit built. Cargo

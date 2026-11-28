@@ -19,7 +19,7 @@ impl RunId {
         super::types::short_uuid(&self.0)
     }
 
-    pub(super) fn new(uuid: String) -> Self {
+    pub(crate) fn new(uuid: String) -> Self {
         Self(uuid)
     }
 }

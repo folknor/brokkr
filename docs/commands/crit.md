@@ -49,19 +49,13 @@ makes it cheap, not instant.
 
 ## Baseline names
 
-A clean tree names its baseline after the short commit hash, which is
-stable, meaningful and recoverable from the git log. The hash is always the
-same fixed-width abbreviation, never `git rev-parse --short`'s width, which
-depends on the repo's size. A commit keeps its baseline name as the repo
-grows.
+A clean tree names its baseline after its full Git commit ID. A `--commit`
+run uses the resolved commit ID for both the name and the checkout.
 
-A `--commit` run takes its name from the commit the ref resolves to and
-never consults the working tree. The worktree is a fresh checkout of exactly
-that commit, so nothing uncommitted can make the name misleading.
-
-`--compare` takes a recorded name as it is. brokkr resolves anything else as
-a revision: a hash at any width, or a ref, finds the baseline saved for that
-commit, including one saved under a shorter abbreviation.
+`--compare` accepts an exact stored label or a Git revision. For a revision,
+brokkr looks for the full ID first. It can also find a baseline saved under
+an abbreviated ID if Git still resolves the prefix uniquely. To use an old
+label with an ambiguous prefix, give its exact stored name.
 
 For a run against the working tree, brokkr refuses a dirty tree unless you
 pass `--name LABEL`. A label must be a single path component, since brokkr
@@ -95,7 +89,10 @@ legacy `config` when both it and `config.toml` exist (cargo warns and
 ignores `config.toml`), otherwise whichever exists. The repo-local configs
 matter as much as the user-level one. A project pins `target-cpu`, a linker
 or target-specific rustflags there, cargo merges the two, and under
-`--commit` such a file can differ between the sides you compare.
+`--commit` such a file can differ between the sides you compare. Each
+selected config also gets a separate digest for its nested includes. An edit to an included file or the appearance of
+an optional include can change that digest even when the root file stays
+the same.
 
 `--lenient` downgrades the refusal to a warning, because "these differ and I
 know why" is a legitimate position. Not being told is not.
@@ -117,7 +114,7 @@ The gate has these limits:
   never had isn't a difference, so a new field doesn't invalidate every
   existing baseline. A reading that failed, such as a digest brokkr
   couldn't compute or a CPU model the host doesn't report, doesn't refuse
-  on its own.
+  on its own. brokkr warns when the compiler probe or include digest fails.
 - A stamp that exists but can't be read (permissions, I/O) isn't a pass:
   `--compare` refuses, since the environments were never checked.
   `--lenient` downgrades that to a warning like any other mismatch.
@@ -191,7 +188,7 @@ and moves the worktree's pin instead.
 A `--commit` run builds in a persistent worktree, and `brokkr crit` pins its
 cargo invocation to a per-worktree `CARGO_TARGET_DIR`. brokkr's cargo build
 and workspace metadata helpers use the same target dir. It sits under the
-project's own target, at `TARGET/brokkr-worktrees/CHECKOUT_KEY/SHORT_HASH`,
+project's own target, at `TARGET/brokkr-worktrees/CHECKOUT_KEY/SLOT_ID`,
 reached through the worktree slot's `.brokkr-target` link.
 
 The isolation applies even on a host that points every checkout at one

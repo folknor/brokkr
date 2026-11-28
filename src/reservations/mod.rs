@@ -97,14 +97,40 @@ pub(crate) fn reclaim() -> Vec<String> {
             Some(why) => format!("launch lease {} kept: {why}; {}", r.id, by_hand(&r.id)),
         })
         .collect();
-    lines.extend(scan.unknown.iter().map(|(id, why)| {
-        format!(
-            "launch lease {id} cannot be established ({why}); kept, and it blocks launches, \
-             gated cleanup and script-bench iterations and their reclamation until resolved; {}",
-            by_hand(id)
-        )
-    }));
+    lines.extend(
+        scan.unknown
+            .iter()
+            .map(|(id, why)| unknown_lease_message(&root, id, why)),
+    );
     lines
+}
+
+fn unknown_lease_message(root: &str, id: &str, why: &str) -> String {
+    let blocked = "launches, gated cleanup and script-bench iterations and their reclamation";
+    // Store::classify uses "*" when reading the directory fails. No lease
+    // has been identified for manual removal in that case.
+    if id == "*" {
+        return format!(
+            "cannot inventory the launch lease store at {root} ({why}). \
+             Restore access to the store to unblock {blocked}"
+        );
+    }
+    format!(
+        "launch lease {id} cannot be established ({why}); kept, and it blocks {blocked} \
+         until resolved; once nothing uses its paths, remove every {root}/{id}.* file by hand"
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn store_inventory_failure_names_the_directory_without_removal_instructions() {
+    let root = "/state with spaces/leases";
+    let message = unknown_lease_message(root, "*", "permission denied");
+    assert!(message.contains(root));
+    assert!(message.contains("permission denied"));
+    assert!(message.contains("Restore access"));
+    assert!(!message.contains('*'));
+    assert!(!message.contains("remove"));
 }
 
 static SERIAL: Mutex<()> = Mutex::new(());

@@ -9,6 +9,7 @@
 use std::path::PathBuf;
 
 use crate::error::DevError;
+use crate::runnables::{Staging, ensure_cache_dir};
 
 #[cfg(launch_helper)]
 static BYTES: &[u8] = include_bytes!(env!("BROKKR_LAUNCH_HELPER"));
@@ -37,23 +38,30 @@ pub(crate) fn path() -> Result<PathBuf, DevError> {
 }
 
 /// Write `bytes` to `base/helper/DIGEST/brokkr-launch`, executable, unless an
-/// identical file is already there. A file of the right name holding other
-/// bytes (a write cut short) is replaced, never trusted.
+/// regular file with matching bytes and permissions is already there.
 #[cfg_attr(not(launch_helper), allow(dead_code))]
 fn install_at(base: &std::path::Path, bytes: &[u8]) -> Result<PathBuf, DevError> {
+    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
 
     let digest = format!("{:032x}", xxhash_rust::xxh3::xxh3_128(bytes));
-    let dir = base.join("helper").join(digest);
+    std::fs::create_dir_all(base)?;
+    let helpers = base.join("helper");
+    ensure_cache_dir(&helpers)?;
+    let dir = helpers.join(digest);
+    ensure_cache_dir(&dir)?;
     let file = dir.join(NAME);
-    if std::fs::read(&file).is_ok_and(|on_disk| on_disk == bytes) {
+    if std::fs::symlink_metadata(&file)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o7777 == 0o755)
+        && std::fs::read(&file).is_ok_and(|on_disk| on_disk == bytes)
+    {
         return Ok(file);
     }
-    std::fs::create_dir_all(&dir)?;
-    let staging = dir.join(format!(".{NAME}.{}", std::process::id()));
-    std::fs::write(&staging, bytes)?;
-    std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755))?;
-    std::fs::rename(&staging, &file)?;
+    let (staging, mut copy) = Staging::create(&dir)?;
+    copy.write_all(bytes)?;
+    copy.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+    drop(copy);
+    staging.publish(&file)?;
     Ok(file)
 }
 
@@ -64,6 +72,8 @@ mod tests {
 
     #[test]
     fn the_copy_is_content_addressed_and_repaired() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
         let base = crate::test_scratch::scratch("launch", "helper");
         let first = install_at(&base, b"helper bytes").unwrap();
         assert_eq!(first.file_name().unwrap(), NAME);
@@ -72,6 +82,19 @@ mod tests {
         std::fs::write(&first, b"helper").unwrap();
         assert_eq!(install_at(&base, b"helper bytes").unwrap(), first);
         assert_eq!(std::fs::read(&first).unwrap(), b"helper bytes");
+        std::fs::set_permissions(&first, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(install_at(&base, b"helper bytes").unwrap(), first);
+        assert_eq!(
+            std::fs::metadata(&first).unwrap().permissions().mode() & 0o7777,
+            0o755
+        );
+
+        let other = base.join("same-bytes");
+        std::fs::rename(&first, &other).unwrap();
+        symlink(&other, &first).unwrap();
+        assert_eq!(install_at(&base, b"helper bytes").unwrap(), first);
+        assert!(std::fs::symlink_metadata(&first).unwrap().is_file());
+        assert_eq!(std::fs::read(&other).unwrap(), b"helper bytes");
         // Other bytes get their own directory.
         assert_ne!(install_at(&base, b"other").unwrap(), first);
     }

@@ -81,6 +81,11 @@ deltas go through `Running::delta` and `phase_stats` in `src/sidecar_fmt.rs`,
 which clamp to zero, because a cumulative `/proc` counter can read lower when
 the process exits between reads.
 
+Typed sidecar views validate an explicit run index against the session
+count before printing provenance. The header uses session metadata and
+shows a sample span only for a single selected run with a positive span.
+Script-bench provenance reads the recorded wall from the selected child.
+
 The prefixed console printers live in `src/output/console.rs` and share one
 renderer (see `reference/output.md`).
 

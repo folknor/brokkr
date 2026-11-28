@@ -48,6 +48,8 @@ The keys:
 - **`ban`**: codepoints to flag beyond the built-in set. This is
   **scan-only**: brokkr has no ASCII mapping for an arbitrary codepoint, so
   `--fix-gremlins` doesn't rewrite them, and you fix them by hand.
+  Use `U+000A` to flag line feeds or `U+000D` to flag carriage returns.
+  If you ban both, a CRLF pair yields two findings at the same column.
 
 `--fix-gremlins` follows the scan, so it can rewrite an included file too.
 Name paths deliberately, never test fixtures that have typographic Unicode on
@@ -554,13 +556,14 @@ fully resolved rules and have no notion of a preset.
 The `[[script_check]]` array runs commands and asserts their output, the
 script-check phase. It is the escape hatch for gates brokkr's native phases
 can't express, such as semantic analysers or external formatter conventions.
-Each entry runs `command` through `sh -c` and passes only if the captured
-output matches `expect`; on failure, brokkr shows the captured output.
-Matching a sentinel, not the exit code, catches a check stubbed to `exit 0`.
+Each entry runs `command` through `sh -c`. The shell must exit normally
+and the selected output must match `expect`. brokkr accepts any numeric
+exit code. If a signal kills the shell, the entry fails.
 
-brokkr keeps at most 1 MiB per output stream. If a stream the rule selects
-exceeds that bound, or its pipe stays open past the drain grace, the check
-fails, because the capture can't prove the full output matched.
+brokkr keeps at most 1 MiB per output stream. For each selected stream,
+brokkr must reach end of file within the drain grace and retain the full
+output. On failure, brokkr shows the captured output and marks any capture
+loss in either stream.
 
 This example sets every key, with each key's values and default in its
 comment:
@@ -607,9 +610,6 @@ last non-empty line of the concatenation, which comes from stderr whenever
 stderr has a non-empty line. If the sentinel must follow actual print order,
 redirect both streams into one in the command, for example with `2>&1`, and
 select that stream.
-
-brokkr ignores the command's exit code; only the output match decides. See
-also `brokkr man check`.
 
 A passing stage reports once, not one line per entry. For `pre-clippy` that
 is `script-check (N checks)` on the conventions line; a later stage prints
@@ -683,8 +683,8 @@ brokkr shows at most five note lines per entry, then
 - redacts recognized credential forms and the current home path
 - clips it to 240 characters
 
-When a stream overran the 1 MiB capture limit, a line says brokkr didn't scan
-the output past it.
+If capture is incomplete, brokkr scans only complete retained lines from
+that stream and reports that some output went unscanned.
 
 Notes print as each entry finishes, so under `pre-clippy` they come before
 the conventions line. A `background` stage prints its notes when it is
@@ -695,8 +695,8 @@ proof the optional part ran.
 ### diagnostics
 
 The `diagnostics` key declares what a script check's output looks like, so
-brokkr can render a failure down to the part worth reading. It doesn't change
-whether the entry passes: the `expect` match always decides.
+brokkr can render a failure down to the part worth reading. The same pass
+rule applies to both views.
 
 | `diagnostics` | Failure shows |
 | --- | --- |
@@ -981,7 +981,8 @@ variable outright, since an empty value wouldn't test absence.
 The clean is there because cargo replays a fresh unit's cached diagnostics.
 Without it, a variant whose difference clippy didn't fingerprint would
 silently report the previous variant's output. The run must also produce the
-fixture target's artifact with `fresh: false`. `--no-deps` limits clippy to
+selected fixture target's artifact with `fresh: false` and
+`profile.test: false`. `--no-deps` limits clippy to
 the fixture: the product crates it depends on are path dependencies and would
 otherwise be linted under the variant's config too. brokkr injects no
 `[lints]` allows, since one could suppress the very lint being proven.
@@ -994,14 +995,16 @@ from an ambient `-D warnings` in a cargo config the fixture inherits. Whether
 the lints are denied in the product is the product clippy phase's question.
 
 **The verdict, per file and variant.** Every expectation must appear in its
-file. The diagnostic's lint code must equal `lint`, with `-` and `_` unified.
-One backticked token of its message must exactly equal `path`, never a
-substring, since `submit_order` is a prefix of `submit_order_list`.
+file. The diagnostic's lint code must equal `lint`: the namespace exactly,
+with `-` and `_` unified in the lint name. One complete backticked token of
+its message must exactly equal `path`, never a substring, since
+`submit_order` is a prefix of `submit_order_list`. An entry repeated for the
+same lint and path needs one warning per repetition.
 
 Every fixture warning must match an expectation of the file its primary span
 is in. A `clean` file must produce nothing, and a warning whose span is in no
-listed file fails as unattributed. brokkr refuses a manifest where every file
-is clean. Reading the path out of the message is a toolchain-dependent
+listed file, or that carries no package ID, fails as unattributed. brokkr
+refuses a manifest where every file is clean. Reading the path out of the message is a toolchain-dependent
 adapter: a rewording shows up as a visible failure, never a loose match.
 
 **The inventory.** The `.rs` files under the fixture dir, except its own
@@ -1027,7 +1030,10 @@ fixture pulls in fails, rather than resolving freely.
 
 That check is containment, not graph equivalence: where the main lock holds
 two versions of a crate, a fixture edge may resolve to either. Every lint run
-is then `--locked`, and the fixture lock must not change. The fixture's
+is then `--locked`, and the fixture lock must not change: brokkr reads it
+before and after each variant and compares the bytes, even when the variant
+returns an operational error. If seeding fails, brokkr restores the previous
+lock bytes, or removes a lock the seed created. The fixture's
 `Cargo.lock` must be gitignored, since brokkr rewrites it every run, or the
 phase refuses.
 

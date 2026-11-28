@@ -163,15 +163,16 @@ pub(crate) fn main() {
     }
     let (cli, command_id, invocation) = parse_cli(detection.as_ref().map(|d| &d.project));
     cli::set_invocation(command_id);
-    // `build`'s stdout is its value - the snapshot path - and `run`'s is the
-    // program's, so everything else the run says, from the lock wait on, goes
-    // to stderr.
-    if matches!(command_id, cli::CommandId::Build | cli::CommandId::Run)
-        || matches!(
-            cli.command,
-            Command::Install(cli::InstallCmd { names: true, .. })
-        )
-    {
+    // Reserve stdout for data and inherited program output before any command
+    // narration or error can be printed.
+    if matches!(
+        command_id,
+        cli::CommandId::Build | cli::CommandId::Run | cli::CommandId::Man
+    ) || matches!(
+        cli.command,
+        Command::Install(cli::InstallCmd { names: true, .. })
+            | Command::Results(cli::ResultsCmd { json: true, .. })
+    ) {
         output::reserve_stdout();
     }
 
@@ -605,7 +606,7 @@ pub(super) fn run_build(
     detection: Option<&project::Detection>,
 ) -> Result<(), DevError> {
     let path = build_snapshot(name, choice, feat, commit, detection)?;
-    output::data_stdout(&path.display().to_string());
+    output::try_data_stdout(&path.display().to_string())?;
     Ok(())
 }
 

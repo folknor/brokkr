@@ -369,8 +369,6 @@ pub(super) struct HarnessRun {
     pub(super) program: String,
     pub(super) cwd: PathBuf,
     pub(super) env: Vec<(String, String)>,
-    /// How many of its discovered tests matched - what its run must report.
-    pub(super) matched: usize,
     /// The matched test names: the executions this harness is expected to
     /// report, which the run's inventory records.
     pub(super) names: Vec<String>,
@@ -496,7 +494,6 @@ pub(super) fn plan_focused(
             program: b.executable.clone(),
             cwd: cwd.clone(),
             env: envelope.clone(),
-            matched: names.len(),
             names,
             unit: check_cmd::BinaryUnit::of(b),
             exact,

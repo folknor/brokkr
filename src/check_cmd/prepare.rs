@@ -2023,6 +2023,9 @@ fn build_lane(
             inputs.commands,
         )?);
     }
+    verify_support_paths(&support)?;
+    // The lane build can re-uplift the same support target. The snapshot
+    // describes the files the harness will read after that build.
     let shape = match kind {
         LaneKind::DocOnly => None,
         LaneKind::Nextest => {

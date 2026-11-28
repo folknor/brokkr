@@ -507,30 +507,31 @@ mod tests {
     #[test]
     fn status_columns_render_missing_values_and_delta_annotations() {
         let tol = DEFAULT_REGRESSION_TOLERANCE;
-        let missing = status_columns(None, None, None, true, tol);
+        let missing = status_columns(None, None, None, None, true, tol);
         assert_eq!(missing.pixel, "\u{2014}");
         assert_eq!(missing.delta, "\u{2014}");
         assert_eq!(missing.status, "\u{2014}");
         assert_eq!(missing.annotation, "");
 
-        let improved = status_columns(Some(Status::Pass), Some(1.0), Some(1.6), true, tol);
+        let improved = status_columns(Some(Status::Pass), Some(1.0), Some(1.6), None, true, tol);
         assert_eq!(improved.pixel, "1.0%");
         assert_eq!(improved.delta, "-0.6%");
         assert_eq!(improved.status, "PASS");
         assert_eq!(improved.annotation, " (improved)");
 
-        let small_delta = status_columns(Some(Status::Pass), Some(1.0), Some(1.04), false, tol);
+        let small_delta =
+            status_columns(Some(Status::Pass), Some(1.0), Some(1.04), None, false, tol);
         assert_eq!(small_delta.delta, "\u{2014}");
         assert_eq!(small_delta.annotation, "");
 
         // An approved pass that did not improve is not "unapproved"; only a
         // pass with no approval behind it is.
-        let approved = status_columns(Some(Status::Pass), Some(1.0), Some(1.04), true, tol);
+        let approved = status_columns(Some(Status::Pass), Some(1.0), Some(1.04), None, true, tol);
         assert_eq!(approved.annotation, "");
-        let unapproved = status_columns(Some(Status::Pass), Some(1.0), None, true, tol);
+        let unapproved = status_columns(Some(Status::Pass), Some(1.0), None, None, true, tol);
 
         // A wider configured tolerance stops calling the same drop improved.
-        let wide = status_columns(Some(Status::Pass), Some(1.0), Some(1.6), true, 1.0);
+        let wide = status_columns(Some(Status::Pass), Some(1.0), Some(1.6), None, true, 1.0);
         assert_eq!(wide.annotation, "");
         assert_eq!(unapproved.annotation, " (unapproved)");
     }

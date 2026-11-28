@@ -1099,9 +1099,11 @@ pub(crate) struct ResultsCmd {
 
     /// Print the one script-bench run the UUID prefix names as a
     /// versioned JSON document on stdout, for a tool to read. Takes no
-    /// filter.
+    /// filter, and the whole run is printed, so `--top` and `--limit` are
+    /// refused too (clap ignores their defaults when checking conflicts).
     #[arg(long, requires = "query", conflicts_with_all = [
         "command", "mode", "dataset", "meta", "env", "param", "grep", "grep_v", "hidden",
+        "top", "limit",
     ])]
     pub(crate) json: bool,
 
@@ -1485,7 +1487,7 @@ pub(crate) struct ApproveCmd {
 // `brokkr report`'s arguments; see `Command::Report`.
 #[derive(Args)]
 pub(crate) struct ReportCmd {
-    /// Run ID (or prefix)
+    /// Run ID or unique prefix, such as the ID shown by visual
     pub(crate) run_id: String,
 }
 

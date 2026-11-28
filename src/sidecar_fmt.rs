@@ -116,7 +116,6 @@ fn host_human((w, capped): &HostWindow) -> String {
     )
 }
 
-/// Format a Unix epoch as a local ISO-8601 timestamp.
 /// The provenance line for an abnormal ending, `None` for a clean exit or an
 /// intentional stop-marker end.
 fn ending_line(ending: &crate::output::Ending) -> Option<String> {
@@ -143,26 +142,27 @@ fn ending_line(ending: &crate::output::Ending) -> Option<String> {
 }
 
 fn format_epoch(epoch: i64) -> String {
-    // Use libc localtime_r for zero-dependency local time formatting.
-    let mut tm = unsafe { std::mem::zeroed::<libc::tm>() };
-    let time_t = epoch as libc::time_t;
-    unsafe { libc::localtime_r(&time_t, &mut tm) };
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min,
-        tm.tm_sec,
+    epoch.checked_mul(1000).map_or_else(
+        || format!("{epoch} s since the epoch"),
+        |ms| format!("{} UTC", crate::bench::results::timestamp(ms)),
     )
+}
+
+fn sample_span(samples: &[sidecar::Sample]) -> Option<std::time::Duration> {
+    let first = samples.first()?.timestamp_us;
+    let last = samples.last()?.timestamp_us;
+    (last > first).then(|| std::time::Duration::from_micros(last.abs_diff(first)))
 }
 
 /// Print run provenance header for sidecar queries.
 ///
 /// Writes to stderr so it never contaminates the raw JSONL stream on
 /// stdout (`--samples`, `--markers`, the default phase summary, etc.).
-pub(crate) fn print_run_info(store: &db::RunStore, id: &db::RunId) -> Result<(), DevError> {
+pub(crate) fn print_run_info(
+    store: &db::RunStore,
+    id: &db::RunId,
+    run: Option<usize>,
+) -> Result<(), DevError> {
     let Some(info) = store.query_sidecar_run_info(id)? else {
         return Ok(());
     };
@@ -190,34 +190,19 @@ pub(crate) fn print_run_info(store: &db::RunStore, id: &db::RunId) -> Result<(),
         crate::output::sidecar_info(&parts.join("  "));
     }
 
-    // Line 2: git commit + wall time measured from the selected sample run.
-    let (best_idx, _) = store.query_sidecar_meta(id)?;
-    let samples = store.query_sidecar_samples(id, Some(best_idx))?;
-    let wall_time = if samples.len() < 2 {
-        None
-    } else {
-        let first = samples[0].timestamp_us;
-        let last = samples[samples.len() - 1].timestamp_us;
-        let secs = (last - first) / 1_000_000;
-        (secs > 0).then_some(secs)
-    };
-    match (&info.git_commit, wall_time) {
-        (Some(commit), Some(secs)) => {
-            let wall = crate::output::format_duration(std::time::Duration::from_secs(
-                u64::try_from(secs).unwrap_or(0),
-            ));
-            crate::output::sidecar_info(&format!("commit: {commit}  wall: {wall}"));
-        }
-        (Some(commit), None) => {
-            crate::output::sidecar_info(&format!("commit: {commit}"));
-        }
-        (None, Some(secs)) => {
-            let wall = crate::output::format_duration(std::time::Duration::from_secs(
-                u64::try_from(secs).unwrap_or(0),
-            ));
-            crate::output::sidecar_info(&format!("wall: {wall}"));
-        }
-        (None, None) => {}
+    let mut parts = Vec::new();
+    if let Some(commit) = &info.git_commit {
+        parts.push(format!("commit: {commit}"));
+    }
+    // Each run has its own sample clock. A session-wide span has no meaning.
+    if let Some(run) = run
+        && let Some(span) = sample_span(&store.query_sidecar_samples(id, Some(run))?)
+    {
+        let span = crate::output::format_duration(span);
+        parts.push(format!("sample span: {span}"));
+    }
+    if !parts.is_empty() {
+        crate::output::sidecar_info(&parts.join("  "));
     }
 
     // Line 3: how the run ended (only if abnormal).
@@ -228,7 +213,7 @@ pub(crate) fn print_run_info(store: &db::RunStore, id: &db::RunId) -> Result<(),
     // Line 4-5: binary path and hash verification.
     if let Some(ref path) = info.binary_path {
         if let Some(ref hash) = info.binary_xxh128 {
-            let short = &hash[..12.min(hash.len())];
+            let short: String = hash.chars().take(12).collect();
             crate::output::sidecar_info(&format!("binary: {path} (xxh128: {short}...)"));
 
             // Check if current binary on disk still matches.
@@ -239,7 +224,7 @@ pub(crate) fn print_run_info(store: &db::RunStore, id: &db::RunId) -> Result<(),
                     if current_hash == *hash {
                         crate::output::sidecar_info("current binary xxh128: match");
                     } else {
-                        let current_short = &current_hash[..12.min(current_hash.len())];
+                        let current_short: String = current_hash.chars().take(12).collect();
                         crate::output::sidecar_warn(&format!(
                             "current binary differs (xxh128: {current_short}...)"
                         ));
@@ -1683,6 +1668,33 @@ pub(crate) fn print_counters(counters: &[sidecar::Counter], human: bool) {
 mod timeline_arg_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+
+    #[test]
+    fn provenance_timestamps_use_utc() {
+        assert_eq!(format_epoch(-1), "1969-12-31 23:59:59 UTC");
+        assert_eq!(
+            format_epoch(i64::MAX),
+            "9223372036854775807 s since the epoch"
+        );
+    }
+
+    #[test]
+    fn sample_span_preserves_subsecond_intervals() {
+        let first = sidecar::Sample {
+            timestamp_us: 20_000,
+            ..zero_sample()
+        };
+        let last = sidecar::Sample {
+            timestamp_us: 420_000,
+            ..zero_sample()
+        };
+        assert_eq!(sample_span(&[]), None);
+        assert_eq!(sample_span(std::slice::from_ref(&first)), None);
+        assert_eq!(
+            sample_span(&[first, last]),
+            Some(std::time::Duration::from_millis(400))
+        );
+    }
 
     pub(super) fn zero_sample() -> sidecar::Sample {
         sidecar::Sample {

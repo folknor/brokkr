@@ -95,8 +95,8 @@ impl SnapshotDb {
         self.inner.mark_run_complete(run_id)
     }
 
-    pub fn run_results(&self, run_id: &str) -> Result<Vec<ResultRow>, DevError> {
-        self.inner.run_results(run_id)
+    pub fn report(&self, id: &str) -> Result<db::RunReport, DevError> {
+        self.inner.run_report(id)
     }
 
     pub fn run_summary(&self, run_id: &str) -> Result<Option<RunSummary>, DevError> {

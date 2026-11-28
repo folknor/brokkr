@@ -373,11 +373,29 @@ pub(crate) fn run_captured_bounded_unsetting(
 /// output paths cannot trigger a deadline and keep their plain return type.
 pub struct DeadlineCapture {
     pub captured: CapturedOutput,
-    /// `true` when the child exited but its output did not close in time and
-    /// capture was stopped (see `settle_drains`): `stdout`/`stderr` may be
-    /// truncated, whatever ending was observed. A caller whose verdict reads
-    /// the output must not trust it when this is set.
+    /// Whether either stream failed to reach EOF. Retained for callers
+    /// that need both streams to be complete.
     pub output_cut: bool,
+    pub stdout_drain_issue: Option<DrainIssue>,
+    pub stderr_drain_issue: Option<DrainIssue>,
+}
+
+/// Why a captured stream could not be read through EOF.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrainIssue {
+    GraceExpired,
+    ReadFailed,
+    ReaderPanicked,
+}
+
+impl DrainIssue {
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::GraceExpired => "pipe stayed open past the drain grace",
+            Self::ReadFailed => "pipe read or poll failed",
+            Self::ReaderPanicked => "pipe reader panicked",
+        }
+    }
 }
 
 impl DeadlineCapture {
@@ -409,6 +427,8 @@ pub(crate) struct SupervisedChild {
     /// failed.
     pub ended_boot: Option<crate::boot_clock::BootInstant>,
     pub output_cut: bool,
+    stdout_drain_issue: Option<DrainIssue>,
+    stderr_drain_issue: Option<DrainIssue>,
     pub stdout_truncated: bool,
     pub stderr_truncated: bool,
 }
@@ -526,19 +546,22 @@ where
     let handle = std::thread::spawn(move || {
         let mut reader = pipe;
         let mut chunk = [0u8; 8192];
-        while let Some(n) =
-            crate::fs_probe::read_unless_cancelled(&mut reader, &mut chunk, &cancel_t)
-        {
-            match buf_t.lock() {
-                Ok(mut b) => {
-                    let room = cap.saturating_sub(b.len());
-                    let take = n.min(room);
-                    b.extend_from_slice(chunk.get(..take).unwrap_or_default());
-                    if take < n {
-                        truncated_t.store(true, Ordering::Release);
-                    }
-                }
-                Err(_) => truncated_t.store(true, Ordering::Release),
+        loop {
+            let n = match crate::fs_probe::read_unless_cancelled(&mut reader, &mut chunk, &cancel_t)
+            {
+                Ok(Some(0)) => return None,
+                Ok(Some(n)) => n,
+                Ok(None) => return Some(DrainIssue::GraceExpired),
+                Err(_) => return Some(DrainIssue::ReadFailed),
+            };
+            let Ok(mut b) = buf_t.lock() else {
+                return Some(DrainIssue::ReaderPanicked);
+            };
+            let room = cap.saturating_sub(b.len());
+            let take = n.min(room);
+            b.extend_from_slice(chunk.get(..take).unwrap_or_default());
+            if take < n {
+                truncated_t.store(true, Ordering::Release);
             }
             let now = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
             // Either drain may publish after the other has sampled a later time.
@@ -557,13 +580,14 @@ struct Drain {
     buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     truncated: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    handle: std::thread::JoinHandle<()>,
+    handle: std::thread::JoinHandle<Option<DrainIssue>>,
 }
 
 #[derive(Default)]
 struct DrainOutput {
     bytes: Vec<u8>,
     truncated: bool,
+    issue: Option<DrainIssue>,
 }
 
 const DRAIN_SETTLE: Duration = Duration::from_secs(2);
@@ -573,7 +597,7 @@ fn settle_drains(
     label: &str,
     drain_grace: Duration,
     poll_interval: Duration,
-) -> (Vec<DrainOutput>, bool) {
+) -> Vec<DrainOutput> {
     let until = Instant::now() + drain_grace;
     while Instant::now() < until
         && !drains
@@ -583,32 +607,41 @@ fn settle_drains(
     {
         std::thread::sleep(Duration::from_millis(10).min(poll_interval));
     }
-    let cut = drains
+    for drain in drains.iter().flatten() {
+        drain.cancel.store(true, Ordering::Release);
+    }
+    let outputs: Vec<_> = drains
+        .into_iter()
+        .map(|drain| {
+            let Some(drain) = drain else {
+                return DrainOutput::default();
+            };
+            let issue = drain
+                .handle
+                .join()
+                .unwrap_or(Some(DrainIssue::ReaderPanicked));
+            let bytes = match drain.buf.lock() {
+                Ok(mut buf) => std::mem::take(&mut *buf),
+                Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+            };
+            DrainOutput {
+                bytes,
+                truncated: drain.truncated.load(Ordering::Acquire),
+                issue,
+            }
+        })
+        .collect();
+    if outputs
         .iter()
-        .flatten()
-        .any(|drain| !drain.handle.is_finished());
-    if cut {
+        .any(|out| out.issue == Some(DrainIssue::GraceExpired))
+    {
         super::console::warn(&format!(
             "{label} exited but its output did not close within {} - something it started \
              still holds the pipe; capture stopped there",
             super::console::format_duration(drain_grace)
         ));
     }
-    let outputs = drains
-        .into_iter()
-        .map(|drain| {
-            let Some(drain) = drain else {
-                return DrainOutput::default();
-            };
-            drain.cancel.store(true, Ordering::Release);
-            drain.handle.join().ok();
-            DrainOutput {
-                bytes: drain.buf.lock().map(|b| b.clone()).unwrap_or_default(),
-                truncated: drain.truncated.load(Ordering::Acquire),
-            }
-        })
-        .collect();
-    (outputs, cut)
+    outputs
 }
 
 /// Supervise a spawned child. The observer runs once before each child poll and
@@ -862,8 +895,7 @@ fn supervise_child_capped(
     };
 
     let drains = vec![stdout_thread, stderr_thread];
-    let (bufs, output_cut) =
-        settle_drains(drains, label, options.drain_grace, options.poll_interval);
+    let bufs = settle_drains(drains, label, options.drain_grace, options.poll_interval);
     let mut bufs = bufs.into_iter();
     let stdout = bufs.next().unwrap_or_default();
     let stderr = bufs.next().unwrap_or_default();
@@ -874,7 +906,9 @@ fn supervise_child_capped(
         stderr: stderr.bytes,
         elapsed,
         ended_boot,
-        output_cut,
+        output_cut: stdout.issue.is_some() || stderr.issue.is_some(),
+        stdout_drain_issue: stdout.issue,
+        stderr_drain_issue: stderr.issue,
         stdout_truncated: stdout.truncated,
         stderr_truncated: stderr.truncated,
     }
@@ -1013,6 +1047,8 @@ fn collect_captured(
             elapsed: run.elapsed,
         },
         output_cut: run.output_cut,
+        stdout_drain_issue: run.stdout_drain_issue,
+        stderr_drain_issue: run.stderr_drain_issue,
     })
 }
 
@@ -1029,6 +1065,17 @@ fn deadline_capture_without_incomplete_output(
     capture: DeadlineCapture,
     options: ChildOptions,
 ) -> Result<DeadlineCapture, DevError> {
+    for (stream, issue) in [
+        ("stdout", capture.stdout_drain_issue),
+        ("stderr", capture.stderr_drain_issue),
+    ] {
+        if let Some(issue @ (DrainIssue::ReadFailed | DrainIssue::ReaderPanicked)) = issue {
+            return Err(DevError::Io(std::io::Error::other(format!(
+                "{program}: {stream} capture incomplete ({})",
+                issue.description()
+            ))));
+        }
+    }
     if capture.output_cut {
         return Err(DevError::ChildFailure {
             program: program.to_owned(),
@@ -1811,6 +1858,56 @@ mod tests {
         );
         assert_eq!(run.ending, Ending::Deadline(limit));
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_read_error_keeps_the_prefix_and_marks_only_its_stream() {
+        use std::os::fd::{AsRawFd, RawFd};
+        use std::os::unix::net::UnixStream;
+
+        struct FaultingReader(UnixStream, Option<&'static [u8]>);
+
+        impl AsRawFd for FaultingReader {
+            fn as_raw_fd(&self) -> RawFd {
+                self.0.as_raw_fd()
+            }
+        }
+
+        impl std::io::Read for FaultingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let Some(prefix) = self.1.take() else {
+                    return Err(std::io::Error::other("injected read error"));
+                };
+                let dest = buf
+                    .get_mut(..prefix.len())
+                    .ok_or_else(|| std::io::Error::other("test buffer too small"))?;
+                dest.copy_from_slice(prefix);
+                Ok(prefix.len())
+            }
+        }
+
+        // Closing the peer makes the descriptor poll-ready for both reads.
+        let (faulty, peer) = UnixStream::pair().expect("socket pair");
+        drop(peer);
+        let drain = drain_stamped(
+            FaultingReader(faulty, Some(b"DONE\n")),
+            Instant::now(),
+            Default::default(),
+            1024,
+        );
+        let drains = settle_drains(
+            vec![None, Some(drain)],
+            "reader test",
+            Duration::from_secs(2),
+            DEADLINE_POLL_INTERVAL,
+        );
+        let [stdout, stderr] = drains.as_slice() else {
+            unreachable!("one result per stream");
+        };
+        assert_eq!(stdout.issue, None);
+        assert_eq!(stderr.bytes, b"DONE\n");
+        assert_eq!(stderr.issue, Some(DrainIssue::ReadFailed));
+        assert!(!stderr.truncated);
     }
 
     #[test]

@@ -148,10 +148,8 @@ fn format_cargo_build_failure(stderr: &str, tool: &str, empty_message: &str) -> 
 /// a link block's undefined symbol is in the failing crate's own namespace and
 /// referenced by an `.rcgu.o` incremental codegen unit, name the fix:
 /// `brokkr clean --cargo <pkg>`. Each link block is paired with the `could
-/// not compile` line that follows it, so one crate's failure never lends its
-/// name to another's. A genuinely missing symbol from another crate matches
-/// neither the namespace nor the rcgu test, so the hint stays off the
-/// ordinary link-error path.
+/// not compile` line that follows it before any other actionable diagnostic.
+/// A missing symbol from another crate fails the namespace check.
 fn linker_failure_detail(stderr: &str) -> Option<String> {
     let blocks = rustc_text::rustc_blocks(stderr);
     let mut hints = Vec::new();
@@ -178,14 +176,15 @@ fn linker_failure_detail(stderr: &str) -> Option<String> {
         }
         // `error: could not compile `pkg` (lib test)` names the crate whose
         // build cache is suspect; its symbols are `pkg`-with-underscores paths.
-        let package = blocks[index + 1..].iter().find_map(|later| {
-            let rest = later
-                .text
-                .trim_start()
-                .strip_prefix("error: could not compile `")?;
-            let (pkg, _) = rest.split_once('`')?;
-            Some(pkg.to_string())
-        });
+        let package = blocks[index + 1..]
+            .iter()
+            .find(|later| {
+                later.text.starts_with("error: could not compile ")
+                    || rustc_text::classify_block(later) == BlockKind::Finding
+            })
+            .and_then(|later| later.text.strip_prefix("error: could not compile `"))
+            .and_then(|rest| rest.lines().next()?.split_once('`'))
+            .map(|(pkg, _)| pkg);
         if let Some(pkg) = package {
             let ident = format!("{}::", pkg.replace('-', "_"));
             if block.text.contains(".rcgu.o") && undefined.iter().any(|t| t.contains(&ident)) {
@@ -303,14 +302,19 @@ fn parse_header(line: &str) -> (String, String) {
         return (line.to_string(), String::new());
     };
 
-    // Check for trailing [rule].
-    if let Some(bracket_start) = rest.rfind('[')
-        && let Some(bracket_end) = rest.rfind(']')
-        && bracket_end > bracket_start
+    // Short diagnostics can suffix a lint name after a space. Brackets
+    // elsewhere in the message are ordinary diagnostic text. A final bare
+    // identifier in brackets is ambiguous in text output.
+    if let Some((message, rule)) = rest
+        .trim_end()
+        .strip_suffix(']')
+        .and_then(|text| text.rsplit_once(" ["))
+        && rule.split("::").all(|part| {
+            part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        })
     {
-        let rule = &rest[bracket_start + 1..bracket_end];
-        let message = rest[..bracket_start].trim();
-        return (format!("{level}[{rule}]"), message.to_string());
+        return (format!("{level}[{rule}]"), message.trim_end().to_owned());
     }
 
     (level.to_string(), rest.to_string())
@@ -517,6 +521,38 @@ error: could not compile `mycrate` (lib) due to 1 previous error
         );
         assert!(!result.contains("PATH="), "got: {result}");
         assert!(!result.contains("arguments are omitted"), "got: {result}");
+    }
+
+    #[test]
+    fn brackets_in_diagnostic_prose_are_preserved() {
+        for message in [
+            "expected [value] before end",
+            "expected [u8; 4]",
+            "expected array[u8]",
+        ] {
+            assert_eq!(
+                parse_header(&format!("error: {message}")),
+                ("error".into(), message.into())
+            );
+        }
+        assert_eq!(
+            parse_header("warning: replace [value] with a literal [clippy::example]"),
+            (
+                "warning[clippy::example]".into(),
+                "replace [value] with a literal".into()
+            )
+        );
+    }
+
+    #[test]
+    fn stale_hint_stops_at_an_unrelated_diagnostic() {
+        let stderr = "\
+error: linking with `cc` failed: exit status: 1
+  = note: wild: error: Undefined symbol other::tests::x, referenced by other.rcgu.o
+error[E0308]: mismatched types
+error: could not compile `other` (lib test) due to 1 previous error
+";
+        assert!(linker_failure_detail(stderr).is_none());
     }
 
     #[test]

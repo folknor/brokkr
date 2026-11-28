@@ -3,9 +3,10 @@
 use std::path::Path;
 
 use crate::clean::layout::ProjectState;
-use crate::error::DevError;
+use crate::error::{DevError, EXIT_FAILURE};
 use crate::git::{self, GitInfo};
 
+use super::db::RunReport;
 use super::status::{Status, StatusTally};
 
 pub(crate) trait SubjectItem {
@@ -94,6 +95,40 @@ pub(crate) fn print_result_header(
         ));
         emit(&format!("  {}", "\u{2500}".repeat(50)));
     }
+}
+
+/// Print shared report metadata and return whether there are rows to print.
+pub(crate) fn print_report_header(report: &RunReport, mut emit: impl FnMut(&str)) -> bool {
+    use super::db::RunCompletion;
+
+    let Some(summary) = &report.summary else {
+        emit("  note: this run has no stored metadata; completion is unknown");
+        return true;
+    };
+    let dirty = if summary.dirty { ", dirty" } else { "" };
+    let adapter = summary
+        .adapter_name
+        .as_ref()
+        .map(|adapter| format!(", adapter: {adapter}"))
+        .unwrap_or_default();
+    emit(&format!(
+        "Run {} (commit {}{dirty}{adapter})",
+        summary.run_id, summary.commit,
+    ));
+    match report.completion {
+        RunCompletion::Incomplete => {
+            emit("  INCOMPLETE RUN: interrupted or aborted before every subject ran");
+        }
+        RunCompletion::Unknown => {
+            emit("  note: this run predates completion tracking; completion is unknown");
+        }
+        RunCompletion::Complete => {}
+    }
+    if report.results.is_empty() {
+        emit("  No results recorded.");
+        return false;
+    }
+    true
 }
 
 pub(crate) fn format_status_row(
@@ -204,7 +239,7 @@ pub(crate) fn print_run_summary(
         emit(hint);
     }
     if tally.fails_run() {
-        return Err(DevError::ExitCode(1));
+        return Err(DevError::ExitCode(EXIT_FAILURE));
     }
     Ok(())
 }
@@ -221,6 +256,25 @@ mod tests {
             dirty,
             adapter_name: None,
         }
+    }
+
+    #[test]
+    fn report_shows_completion_before_the_empty_results_notice() {
+        let report = RunReport {
+            summary: Some(run_summary("abc123", true)),
+            completion: crate::visual::db::RunCompletion::Incomplete,
+            results: Vec::new(),
+        };
+        let mut lines = Vec::new();
+        assert!(!print_report_header(&report, |line| lines.push(line.to_owned())));
+        assert_eq!(
+            lines,
+            [
+                "Run run (commit abc123, dirty)",
+                "  INCOMPLETE RUN: interrupted or aborted before every subject ran",
+                "  No results recorded.",
+            ],
+        );
     }
 
     #[test]

@@ -37,19 +37,21 @@ impl Status {
         )
     }
 
-    pub(crate) fn annotation(
+    fn annotation(
         self,
         current_pixel_diff: Option<f64>,
         approved_pixel_diff: Option<f64>,
+        element_delta: Option<f64>,
         show_unapproved_pass: bool,
         regression_tolerance: f64,
     ) -> &'static str {
         match self {
             Status::Pass
-                if matches!(
-                    (current_pixel_diff, approved_pixel_diff),
-                    (Some(current), Some(approved))
-                        if current < approved - regression_tolerance
+                if improved(
+                    current_pixel_diff,
+                    approved_pixel_diff,
+                    element_delta,
+                    regression_tolerance,
                 ) =>
             {
                 " (improved)"
@@ -59,10 +61,27 @@ impl Status {
             Status::Pass if show_unapproved_pass && approved_pixel_diff.is_none() => {
                 " (unapproved)"
             }
-            Status::NoBaseline => " (run `brokkr approve`)",
+            Status::NoBaseline if approved_pixel_diff.is_none() => " (run `brokkr approve --all`)",
             _ => "",
         }
     }
+}
+
+/// Require at least one improvement beyond tolerance and no worsening
+/// beyond tolerance among the metrics that have a baseline.
+fn improved(
+    current_pixel_diff: Option<f64>,
+    approved_pixel_diff: Option<f64>,
+    element_delta: Option<f64>,
+    tolerance: f64,
+) -> bool {
+    let (Some(current), Some(approved)) = (current_pixel_diff, approved_pixel_diff) else {
+        return false;
+    };
+    let element_delta = element_delta.unwrap_or(0.0);
+    current <= approved + tolerance
+        && element_delta >= -tolerance
+        && (current < approved - tolerance || element_delta > tolerance)
 }
 
 impl fmt::Display for Status {
@@ -188,6 +207,7 @@ pub(crate) fn determine_status(input: &StatusInput) -> Status {
     };
     let threshold_exceeded = pixel_exceeds || element_below;
 
+    // The absolute limits are checked before the approval ratchet.
     if input.expected_fail && threshold_exceeded {
         return Status::ExpectedFail;
     }
@@ -232,6 +252,7 @@ pub(crate) fn status_columns(
     status: Option<Status>,
     current_pixel_diff: Option<f64>,
     approved_pixel_diff: Option<f64>,
+    element_delta: Option<f64>,
     show_unapproved_pass: bool,
     regression_tolerance: f64,
 ) -> StatusColumns {
@@ -252,9 +273,41 @@ pub(crate) fn status_columns(
             .annotation(
                 current_pixel_diff,
                 approved_pixel_diff,
+                element_delta,
                 show_unapproved_pass,
                 regression_tolerance,
             )
             .to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn improvement_considers_both_metrics() {
+        let annotate = |pixel, element_delta| {
+            status_columns(
+                Some(Status::Pass),
+                Some(pixel),
+                Some(2.0),
+                element_delta,
+                true,
+                0.5,
+            )
+            .annotation
+        };
+        assert_eq!(annotate(2.0, Some(1.0)), " (improved)");
+        assert_eq!(annotate(1.0, Some(-0.25)), " (improved)");
+        assert_eq!(annotate(1.0, Some(-1.0)), "");
+        assert_eq!(annotate(3.0, Some(1.0)), "");
+        assert_eq!(annotate(2.0, Some(0.5)), "");
+    }
+
+    #[test]
+    fn no_baseline_hint_supplies_an_approval_selector() {
+        let columns = status_columns(Some(Status::NoBaseline), None, None, None, false, 0.5);
+        assert_eq!(columns.annotation, " (run `brokkr approve --all`)");
     }
 }

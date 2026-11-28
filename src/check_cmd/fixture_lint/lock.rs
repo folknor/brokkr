@@ -21,9 +21,49 @@
 //! which is what is compared.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::cargo::metadata::{CargoMetadata, CargoPackage, PackageId};
+
+/// Capture an existing lock before seeding. A dangling symlink is a read
+/// failure, since the path already has an entry that we cannot snapshot.
+pub(super) fn before_seed(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => match std::fs::symlink_metadata(path) {
+            Err(missing) if missing.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(other) => Err(other),
+            Ok(_) => Err(e),
+        },
+        Err(e) => Err(e),
+    }
+}
+
+/// Restore the lock's prior bytes or absence after the seed command fails.
+/// This is a byte snapshot, so it cannot restore a replaced symlink entry.
+pub(super) fn restore_seed(path: &Path, before: Option<&[u8]>) -> io::Result<()> {
+    match before {
+        Some(bytes) => crate::atomic_write::replace(path, bytes),
+        None => match std::fs::remove_file(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        },
+    }
+}
+
+pub(super) fn verify_unchanged(path: &Path, before: &[u8]) -> Result<(), String> {
+    let after = std::fs::read(path).map_err(|e| {
+        format!(
+            "cannot read {} after linting: {e}",
+            crate::output::path(path)
+        )
+    })?;
+    if after.as_slice() != before {
+        return Err("the fixture's Cargo.lock changed during the locked lint runs".into());
+    }
+    Ok(())
+}
 
 /// `(name, version, source)` of every sourced package in a `Cargo.lock`.
 pub(super) fn sourced_packages(lock: &str) -> Result<BTreeSet<(String, String, String)>, String> {
@@ -137,6 +177,52 @@ pub(super) fn path_failures(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn failed_seed_can_restore_existing_bytes_or_absence() {
+        let dir = crate::test_scratch::scratch("fixture_lint", "seed_rollback");
+        let path = dir.join("Cargo.lock");
+        let absent = before_seed(&path).unwrap();
+        assert!(absent.is_none());
+        std::fs::write(&path, "partial seed").unwrap();
+        restore_seed(&path, absent.as_deref()).unwrap();
+        assert!(!path.exists());
+
+        std::fs::write(&path, "old lock").unwrap();
+        let original = before_seed(&path).unwrap();
+        std::fs::write(&path, "partial seed").unwrap();
+        restore_seed(&path, original.as_deref()).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old lock");
+    }
+
+    #[test]
+    fn unreadable_seed_path_is_not_a_missing_lock() {
+        let dir = crate::test_scratch::scratch("fixture_lint", "seed_read_failure");
+        let path = dir.join("Cargo.lock");
+        std::fs::create_dir(&path).unwrap();
+        assert!(before_seed(&path).is_err());
+    }
+
+    #[test]
+    fn lock_stability_requires_matching_readable_bytes() {
+        let dir = crate::test_scratch::scratch("fixture_lint", "lock_stability");
+        let path = dir.join("Cargo.lock");
+        std::fs::write(&path, "before").unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(verify_unchanged(&path, &before).is_ok());
+        std::fs::write(&path, "after").unwrap();
+        assert!(
+            verify_unchanged(&path, &before)
+                .unwrap_err()
+                .contains("changed")
+        );
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            verify_unchanged(&path, &before)
+                .unwrap_err()
+                .contains("cannot read")
+        );
+    }
 
     const MAIN: &str = r#"
 version = 4

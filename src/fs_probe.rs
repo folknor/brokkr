@@ -1,11 +1,10 @@
 //! Descriptor-level probes used by child-process output readers.
 
-use std::io::Read;
+use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Read a ready chunk from a descriptor, returning `None` at EOF, on error,
-/// or when cancellation is requested.
+/// Read a ready chunk. Zero bytes means EOF, and `None` means cancellation.
 ///
 /// Polling with a short timeout makes cancellation observable even while the
 /// descriptor is idle. This is used for child pipes whose reader thread must
@@ -14,10 +13,10 @@ pub(crate) fn read_unless_cancelled<R: Read + AsRawFd>(
     pipe: &mut R,
     buf: &mut [u8],
     cancel: &AtomicBool,
-) -> Option<usize> {
+) -> io::Result<Option<usize>> {
     loop {
         if cancel.load(Ordering::Acquire) {
-            return None;
+            return Ok(None);
         }
         let mut pfd = libc::pollfd {
             fd: pipe.as_raw_fd(),
@@ -30,16 +29,18 @@ pub(crate) fn read_unless_cancelled<R: Read + AsRawFd>(
             continue;
         }
         if ready < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            return None;
+            return Err(error);
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Ok(None);
         }
         return match pipe.read(buf) {
-            Ok(0) => None,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => None,
-            Ok(n) => Some(n),
+            result => result.map(Some),
         };
     }
 }

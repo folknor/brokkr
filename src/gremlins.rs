@@ -391,19 +391,6 @@ fn scan_chars(
 ) {
     let (mut line, mut col) = *pos;
     for c in content.chars() {
-        if c == '\n' {
-            line += 1;
-            col = 1;
-            continue;
-        }
-        // CRLF: editors show columns starting fresh at the next line, so
-        // treating `\r` as a column character makes reported columns one
-        // off on Windows-newline files. `\r` itself isn't on the gremlin
-        // list (LF/CR/Tab are explicitly allowed in `gremlin_name`), so
-        // skipping the increment is safe.
-        if c == '\r' {
-            continue;
-        }
         if let Some(name) = gremlin_name(c, allow, ban) {
             out.push(Gremlin {
                 path: rel.to_path_buf(),
@@ -413,7 +400,16 @@ fn scan_chars(
                 name,
             });
         }
-        col += 1;
+        // Check explicit bans before moving past the line ending. CR
+        // shares the current column with LF in a CRLF pair.
+        match c {
+            '\n' => {
+                line += 1;
+                col = 1;
+            }
+            '\r' => {}
+            _ => col += 1,
+        }
     }
     *pos = (line, col);
 }
@@ -612,6 +608,28 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].line, 1);
         assert_eq!(out[0].column, 4);
+    }
+
+    #[test]
+    fn explicit_newline_bans_preserve_positions_and_allow_overrides() {
+        let mut ban = CodepointSet::default();
+        ban.singles.insert('\r');
+        ban.singles.insert('\n');
+        let mut allow = CodepointSet::default();
+        let mut out = Vec::new();
+        let path = Path::new("t.rs");
+        scan_content(path, "ok\r\nx\n", &mut out, &allow, &ban);
+        let positions: Vec<_> = out
+            .iter()
+            .map(|g| (g.codepoint, g.line, g.column))
+            .collect();
+        assert_eq!(positions, [(13, 1, 3), (10, 1, 3), (10, 2, 2)]);
+
+        allow.singles.insert('\n');
+        out.clear();
+        scan_content(path, "ok\r\nx\n", &mut out, &allow, &ban);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].codepoint, 13);
     }
 
     #[test]

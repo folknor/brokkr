@@ -63,21 +63,15 @@ pub(crate) fn view_selector_hint() -> &'static str {
     })
 }
 
-/// Resolve `--run`: `"all"` → None (all runs), N → Some(N), absent → best run.
-/// Also logs which run(s) will be shown when the result has multiple runs.
+/// Validate the typed selection before printing provenance or reading evidence.
 fn resolve_run_filter(
     store: &db::RunStore,
     id: &db::RunId,
     run_arg: Option<&str>,
 ) -> Result<Option<usize>, DevError> {
     let (best_idx, total) = store.query_sidecar_meta(id)?;
-    let run_filter = match run_arg {
-        Some("all") => None,
-        Some(n) => Some(n.parse::<usize>().map_err(|_| {
-            DevError::Usage(format!("--run: expected a number or 'all', got '{n}'"))
-        })?),
-        None => Some(best_idx),
-    };
+    let run_filter = typed_run_filter(id, run_arg, best_idx, total)?;
+    crate::sidecar_fmt::print_run_info(store, id, run_filter)?;
     warn_about_stored_capture(store, id, run_filter)?;
     if total > 1 {
         let showing = match run_filter {
@@ -87,6 +81,35 @@ fn resolve_run_filter(
         output::sidecar_msg(&format!("showing {showing} (use --run to override)"));
     }
     Ok(run_filter)
+}
+
+fn typed_run_filter(
+    id: &db::RunId,
+    run_arg: Option<&str>,
+    best_idx: usize,
+    total: usize,
+) -> Result<Option<usize>, DevError> {
+    match run_arg {
+        Some("all") => Ok(None),
+        Some(n) => {
+            let idx = parse_run_index(n)?;
+            if idx >= total {
+                return Err(DevError::Usage(format!(
+                    "--run {idx}: typed session {} has {}",
+                    id.short(),
+                    output::count(total, "run")
+                )));
+            }
+            Ok(Some(idx))
+        }
+        None => Ok(Some(best_idx)),
+    }
+}
+
+fn parse_run_index(value: &str) -> Result<usize, DevError> {
+    value
+        .parse()
+        .map_err(|_| DevError::Usage(format!("--run: expected a number or 'all', got '{value}'")))
 }
 
 fn warn_about_stored_capture(
@@ -464,6 +487,28 @@ impl SideData {
             markers: &self.markers,
             process: self.process,
             host,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_selection_checks_explicit_index_against_count() {
+        let id = db::RunId::new("typed".to_owned());
+        assert!(matches!(typed_run_filter(&id, None, 1, 2), Ok(Some(1))));
+        assert!(matches!(
+            typed_run_filter(&id, Some("0"), 1, 2),
+            Ok(Some(0))
+        ));
+        assert!(matches!(typed_run_filter(&id, Some("all"), 1, 2), Ok(None)));
+        for invalid in ["2", "invalid", "9223372036854775808"] {
+            assert!(matches!(
+                typed_run_filter(&id, Some(invalid), 1, 2),
+                Err(DevError::Usage(_))
+            ));
         }
     }
 }

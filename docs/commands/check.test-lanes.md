@@ -212,7 +212,9 @@ directly, never re-entering cargo. What runs is exactly what the prebuild
 built, on every selection shape, `test_exclude_packages` included. brokkr
 reproduces cargo's launch contract for each binary: cwd, loader path,
 `[env]`, build-script env, `CARGO_PKG_*` and `CARGO_BIN_EXE_*`. It doesn't set
-`OUT_DIR`, which cargo never gives a test. As a result:
+`OUT_DIR`, which cargo never gives a test. Direct execution refuses a bin
+target with conflicting runtime executable paths. The lane also applies
+these rules:
 
 - A configured target runner or ambient build target refuses the lane, and
   every other direct-execution path, `brokkr test` included, rather than
@@ -303,9 +305,9 @@ brokkr and the engine split the work this way:
   pin, cargo profile, `[lints]` allows and env, streamed into nextest's
   binary list builder. So a nextest lane and a libtest lane with equal compile
   inputs share the target dir and dedupe in clippy. `harness` is execution
-  policy, never part of the build shape. The build's artifact stream must end
-  in a `build-finished` record, for the run as for the coverage listing; a
-  stream without one fails the lane rather than yielding an empty binary set.
+  policy, never part of the build shape. The run and the coverage listing
+  require valid Cargo artifact records and a `build-finished` record with
+  `success: true`. An incomplete or invalid stream fails the lane.
 - **Cargo's target runner is honoured, and a failure to resolve it fails the
   lane.** The engine resolves `[target.TRIPLE].runner` from the cargo config
   chain. When that resolution errors, the lane stops with the error rather

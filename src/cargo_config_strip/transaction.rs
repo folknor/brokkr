@@ -93,7 +93,7 @@ fn exists(path: &Path) -> Result<bool, DevError> {
 }
 
 /// `rename(from, to)` that fails rather than replace an existing `to`.
-fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt as _;
     let from_c = std::ffi::CString::new(from.as_os_str().as_bytes())
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "nul in path"))?;

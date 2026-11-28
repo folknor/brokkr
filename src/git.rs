@@ -11,16 +11,10 @@ use crate::error::DevError;
 mod tree_state;
 pub(crate) use tree_state::TreeState;
 
-/// Width, in hex digits, of every abbreviated commit hash brokkr stores or
-/// names something by: results rows, `--commit` worktree names, bench
-/// baselines. Matches the crate's own `build.rs` stamp.
+/// Width of the abbreviated commit shown in messages and stored in results.
 ///
-/// Fixed rather than `git rev-parse --short`'s default, which grows with the
-/// repo (7, then 8, ...): the same commit got a new worktree/baseline
-/// name once the repo crossed a threshold, orphaning the old one, and a hash
-/// copied at one width failed to find artefacts named at another. Truncation
-/// of the full hash, not `--short=9`, because `--short=N` still lengthens an
-/// ambiguous abbreviation - the name must be a pure function of the commit.
+/// Full object ids key new worktree slots and automatic Criterion labels,
+/// since a fixed-width prefix can name more than one commit.
 pub const SHORT_HASH_LEN: usize = 9;
 
 /// A full Git commit object id. Only SHA-1 (40 hex digits) and SHA-256
@@ -33,8 +27,7 @@ impl Commit {
         &self.0
     }
 
-    /// The single abbreviation rule used for commit identity throughout
-    /// brokkr.
+    /// The fixed-width abbreviation used for display and result provenance.
     pub fn short(&self) -> ShortCommit {
         ShortCommit(self.0[..SHORT_HASH_LEN].to_owned())
     }
@@ -65,7 +58,7 @@ impl fmt::Display for Commit {
     }
 }
 
-/// A commit abbreviation used for persistent keys and display. Stored legacy
+/// A commit abbreviation used for result provenance and display. Stored legacy
 /// prefixes may be shorter than the current fixed width, and a value read
 /// from an old store may be non-hex legacy text kept verbatim
 /// ([`ShortCommit::from_stored_lossy`]); new abbreviations always come from
@@ -155,6 +148,20 @@ pub fn resolve_commit(repo: &Path, rev: &str) -> Result<Commit, DevError> {
                 "git returned an invalid commit id for {rev:?}: {error}"
             ))
         })
+}
+
+/// Check an old abbreviated label against Git's object namespace. Looking
+/// up the prefix as a revision could resolve a same-named ref instead.
+pub(crate) fn uniquely_abbreviates(repo: &Path, prefix: &str, commit: &Commit) -> bool {
+    let spec = format!("--disambiguate={prefix}");
+    crate::output::child::command_output(
+        crate::process::spawn::ChildPolicy::plain_command("git")
+            .args(["rev-parse", &spec])
+            .current_dir(repo),
+    )
+    .is_ok_and(|output| {
+        output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == commit.as_str()
+    })
 }
 
 /// Whether `ancestor` is `descendant` or one of its ancestors in `repo`

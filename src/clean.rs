@@ -309,16 +309,35 @@ pub(crate) fn cmd_clean(
 /// errors).
 pub(crate) fn cargo_clean_package(build_root: &Path, pkg: &str) -> Result<(), DevError> {
     output::run_msg(&format!("cargo clean -p {pkg}"));
-    let captured = output::run_cargo(&["clean", "-p", pkg], build_root, &[], None)?;
+    let captured = output::run_cargo(
+        &["clean", "--color", "never", "-p", pkg],
+        build_root,
+        &[],
+        None,
+    )?;
     captured.check_success("cargo clean")?;
-    // cargo clean reports "Removed N files, X total" on stderr.
     let stderr = String::from_utf8_lossy(&captured.stderr);
-    if let Some(summary) = stderr.trim().lines().last()
-        && !summary.is_empty()
-    {
-        output::run_msg(summary.trim());
+    if let Some(summary) = cargo_clean_summary(&stderr) {
+        output::run_msg(summary);
     }
     Ok(())
+}
+
+/// Cargo prints the removal status on stderr alongside diagnostics.
+fn cargo_clean_summary(stderr: &str) -> Option<&str> {
+    stderr.lines().rev().map(str::trim).find(|line| {
+        let Some((count, units)) = line
+            .strip_prefix("Removed ")
+            .and_then(|rest| rest.split_once(' '))
+        else {
+            return false;
+        };
+        let (unit, size) = units.split_once(", ").unwrap_or((units, ""));
+        !count.is_empty()
+            && count.bytes().all(|byte| byte.is_ascii_digit())
+            && matches!(unit, "file" | "files" | "directory" | "directories")
+            && (units == unit || size.ends_with(" total"))
+    })
 }
 
 /// Clean the exact scratch paths named by each project's typed layout.
@@ -494,4 +513,34 @@ fn clean_rustflags_target_dirs(target_dir: &Path, c: &Cleaner) -> Result<(), Dev
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cargo_clean_summary;
+
+    #[test]
+    fn finds_the_removal_status_among_diagnostics() {
+        let stderr = "warning: first\n     Removed 12 files, 2.0 MiB total\nwarning: last\n";
+        assert_eq!(
+            cargo_clean_summary(stderr),
+            Some("Removed 12 files, 2.0 MiB total")
+        );
+    }
+
+    #[test]
+    fn accepts_cargos_count_only_forms() {
+        for summary in [
+            "Removed 0 files",
+            "Removed 1 file",
+            "Removed 1 directory",
+            "Removed 2 directories",
+        ] {
+            assert_eq!(cargo_clean_summary(summary), Some(summary));
+        }
+        assert_eq!(
+            cargo_clean_summary("warning: Removed 1 file\nRemoved 2 files unexpectedly"),
+            None
+        );
+    }
 }

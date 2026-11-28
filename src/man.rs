@@ -25,7 +25,7 @@
 mod render;
 mod sections;
 
-use std::io::{IsTerminal, Write};
+use std::io::IsTerminal;
 
 use crate::cli::CommandId;
 use crate::project::Project;
@@ -246,7 +246,7 @@ pub fn run(
     project: Option<Project>,
 ) -> Result<(), crate::error::DevError> {
     let Some(name) = topic else {
-        write_stdout(&list_topics(project));
+        write_stdout(&list_topics(project))?;
         return Ok(());
     };
 
@@ -285,19 +285,21 @@ pub fn run(
             })?);
         }
         for hit in sections::merge(hits) {
-            write_stdout(&render::render(
+            if !write_stdout(&render::render(
                 &found.content[hit.start..hit.end],
                 no_color(),
-            ));
+            ))? {
+                break;
+            }
         }
         return Ok(());
     }
 
     let tops = secs.iter().filter(|s| s.level == 2).count();
     if full || tops < INDEX_MIN_SECTIONS {
-        write_stdout(&render::render(found.content, no_color()));
+        write_stdout(&render::render(found.content, no_color()))?;
     } else {
-        write_stdout(&list_sections(found, &secs));
+        write_stdout(&list_sections(found, &secs))?;
     }
     Ok(())
 }
@@ -318,14 +320,13 @@ fn list_sections(topic: &Topic, secs: &[sections::Section]) -> String {
     out
 }
 
-/// Write to stdout, treating a closed downstream pipe (EPIPE, e.g. `| less`
-/// quit early) as a clean exit; any other write error is reported but left
-/// non-fatal for a one-shot doc print.
-fn write_stdout(text: &str) {
-    if let Err(e) = std::io::stdout().write_all(text.as_bytes())
-        && e.kind() != std::io::ErrorKind::BrokenPipe
-    {
-        crate::output::warn(&format!("man: write error: {e}"));
+/// A pager may quit as soon as the reader has seen enough of the manual.
+/// False means it closed the pipe and there is no reason to render more.
+fn write_stdout(text: &str) -> Result<bool, crate::error::DevError> {
+    match crate::output::write_stdout(text) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),
+        Err(error) => Err(error.into()),
     }
 }
 

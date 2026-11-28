@@ -828,12 +828,10 @@ are named in the run log and not counted on the stage's line.
 
 ### Pass rule
 
-Each entry runs `command` via `sh -c`, so pipes, redirects and env expansion
-work, with the code tree as cwd. It passes if and only if the captured output
-matches `expect`. Asserting on a success sentinel rather than the exit code
-is the point: it catches a check silently stubbed to `exit 0`, because the
-script must prove it ran to completion by printing the sentinel. brokkr
-ignores the exit code; only a spawn failure is a hard error.
+Each entry runs `command` via `sh -c` with the code tree as the working
+directory. The shell must exit normally and the selected output must
+match `expect`. brokkr accepts any numeric exit code. If a signal kills
+the shell, the entry fails.
 
 Each entry runs in its own process group under a deadline: whatever is left
 of the `script_check` phase ceiling, less ten seconds for the report. brokkr
@@ -842,9 +840,8 @@ kills a hung script, pipeline and all, and fails that entry
 watchdog end the whole run. A killed entry never passes, whatever it printed
 first.
 
-brokkr retains at most 1 MiB per stream. The entry fails if a selected stream
-exceeds that bound, or if a child keeps its output pipe open past the drain
-grace, because capture can't prove the complete stream matched.
+brokkr retains at most 1 MiB per stream. For each selected stream, brokkr
+must reach end of file within the drain grace and retain the full output.
 
 ### Reporting
 

@@ -100,7 +100,8 @@ to the most recent typed run that filed no row (see "Stored history"), and
 each earlier one by its own id. A typed `--bench N` session holds all N runs
 in sidecar.db but marks `best_run_idx`, the run whose wall clock matched the
 reported `elapsed_ms`. The default view and `--stat` and `--phase` read that
-best run unless another `run_idx` is selected.
+best run by default. Use `--run N` to select a zero-based run index below
+the session's run count, or `--run all` for views that read multiple runs.
 
 The UUID argument is a prefix, matched literally (`_` and `%` aren't
 wildcards), and it must name one session. A prefix shared by several sessions
@@ -552,10 +553,12 @@ consumption; `--human` switches to fixed-width tables. The rendering follows
 these rules:
 
 - **The provenance header** goes to stderr, so it never contaminates the
-  stdout JSONL. It has the run timestamp, PID, command, mode and dataset; the
-  git commit and wall time; a non-zero exit code with its signal name (such
-  as SIGKILL or OOM); and the recorded binary path and xxh128 with a live
-  match check against disk.
+  stdout JSONL. For typed sessions, it shows the UTC start timestamp, PID,
+  command, mode, dataset and commit where recorded. For one selected run it
+  shows `sample span` when the last sample is later than the first. The
+  span measures time between samples. With `--run all`, the header omits it
+  because each run has its own sample clock. The header also reports
+  abnormal endings and checks the recorded binary digest against disk.
 - **The per-phase summary** (the default view) is a `summary` record, then
   one `phase` record per segment. The human table's columns are Phase,
   Duration, Peak RSS, Peak Anon, Peak Mflt, Disk Read, Disk Write and Avg
@@ -824,6 +827,7 @@ a brokkr started beneath the lock holder included, are under "Refusals" in
 | `script-bench run ID belongs to project NAME` | The prefix names only another project's bench run. | Run `brokkr sidecar` from that project. |
 | `usage: --child selects a child of a script-bench run's iteration; ID is a typed run` | `--child` was given for a typed run, which has one process. | Drop `--child`. |
 | `config: bench run ID: ...` | The selected iterations launched several children without `--child`, or fewer than `--child` names (see "Selecting a child"). | Pass `--child N`, or a `--run` that launched the child you want. |
+| `usage: --run N: typed session ID has N runs` | `--run` names an index outside the typed session. | Pass a zero-based index below the run count. |
 | `usage: --run N: bench run ID has N iterations` | `--run` names an iteration the run doesn't have. | Pass an iteration the run has, or `--run all`. |
 | `usage: VIEW reads one run; pass --run N instead of --run all` | The default summary, `--stalls` and `--phase` read one timeline (see "Streams in views"). | Pass `--run N`. |
 | `config: --phase: no marker matching 'NAME'. Available:` | The phase doesn't resolve in the selected stream (see "Marker views"). | Pass one of the listed names. |

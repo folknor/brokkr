@@ -80,13 +80,6 @@ Sites: `src/bench/host_trace.rs`, `src/bench/runner/host.rs`, `src/process/ident
 Enforcement: put the cursor API on the lock guard with typed outcomes, an injected host-observation provider with reasoned availability, and one page-cache adapter shared by preflight and execution.
 Reported by: bench, results-server-and-stores.
 
-## STORE-010 - Bench resource consumers are uncapped
-
-Sites: `reference/bench-resources.md`, `src/reservations/iteration.rs`, `src/bench/params.rs`, `src/bench/runner/rounds/mod.rs`, `src/bench/library.rs`, `src/bench/lua.rs`, `src/sidecar.rs`.
-Each child writes full stdout and stderr spools and can write a full report before its size is checked. Call count, scratch bytes, handles and sample duration have no aggregate cap. Binding builds the Cartesian product before rounds enforces its slot bound, and plain runs have no arm bound. The contract driver captures every print. Sidecar evidence is bounded per child but not across children and iterations. Rounds clones the whole plan into each run.
-Enforcement: iteration-level quotas, bounds checked before expansion and reads, and the plan as an invocation-owned row referenced by cells.
-Reported by: bench.
-
 ## STORE-011 - Bench diagnostics lose context or disagree on level
 
 Sites: `src/bench/evidence.rs`, `src/bench/host_trace.rs`, `src/bench/runner/host.rs`, `src/bench/runner/mod.rs`, `src/bench/runner/rounds/mod.rs`, `src/bench/lua.rs`, `src/bench/results/single.rs`.
@@ -202,13 +195,6 @@ Sites: `src/history.rs`, `src/bench/runner/mod.rs`, `src/main_parts/bootstrap.rs
 SQLite supplies `datetime('now')`, and `latest` means the greatest rowid, with no cutoff at bench start, so a concurrent completion or clock step gives a negative "ago" or a command that finished after the reported start. The slow filter subtracts lock wait in SQL while display clamps separately. History is recorded even for read-only commands.
 Enforcement: supply the clock and completed command identity at the boundary, with one own-time expression.
 Reported by: results-server-and-stores.
-
-## STORE-027 - Durable stores grow indefinitely
-
-Sites: `src/bench/store/mod.rs`, `reference/bench-store.md`, `docs/commands/clean.md`, `src/history.rs`, `src/visual/db.rs`, `src/runnables.rs`, `src/sidecar.rs`, `src/bin/results_server/http.rs`.
-Bench runs, configs, evidence and marks are append-only, and the docs say `bench.db` is never pruned. History grows per invocation. Visual history grows per run, partial failures included, and `latest` orders by wall time first. Snapshots and rustflags caches accumulate until an explicit clean, and an unconfigured checkout can't run the documented snapshot cleanup. The sidecar can warn once per tick on invalid FIFO input, and the server logs every refusal.
-Enforcement: per-store retention or archival policy (an operator decision for history), quotas for regenerable caches, rate-limited diagnostics, and insertion-sequence ordering.
-Reported by: bench, results-server-and-stores, config-cli-startup, launch-and-install, visual-projects.
 
 ## STORE-028 - Results write roots can escape their owner
 

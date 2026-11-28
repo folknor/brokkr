@@ -307,7 +307,10 @@ struct NextestArtifacts {
 /// verification needs, with each support bin's digest from `digests` (the
 /// lane's snapshot on the checked route).
 fn nextest_lane_artifacts(stdout: &str, digests: crate::check_cmd::Digests<'_>) -> Result<NextestArtifacts, DevError> {
-    let (binaries, index, _) = parse_test_binaries(stdout);
+    let (binaries, index, complete) = parse_test_binaries(stdout);
+    if !complete {
+        return Err(DevError::Build("nextest needs valid cargo artifacts and a successful build-finished record".into()));
+    }
     let by_id = binaries
         .iter()
         .map(|b| {
@@ -1092,15 +1095,13 @@ fn run_nextest_engine(
 /// A successful cargo status alone cannot establish which binaries were built.
 /// Both execution and coverage enumeration need the completed artifact stream.
 fn require_build_finished(stdout: &[u8], args: &[String]) -> Result<(), DevError> {
-    if String::from_utf8_lossy(stdout)
-        .lines()
-        .any(|line| line.contains(r#""reason":"build-finished""#))
-    {
+    let (_, _, complete) = parse_test_binaries(&String::from_utf8_lossy(stdout));
+    if complete {
         return Ok(());
     }
     Err(DevError::Build(format!(
         "cargo exited successfully but produced no recognisable artifact stream \
-         (no build-finished record) for: cargo {}",
+         (expected valid artifacts and a successful build-finished record) for: cargo {}",
         args.join(" ")
     )))
 }
@@ -1228,13 +1229,19 @@ mod nextest_lane_tests {
     #[test]
     fn artifact_stream_requires_build_finished() {
         let args = vec!["test".to_owned(), "--no-run".to_owned()];
-        let incomplete = br#"{"reason":"compiler-artifact"}"#;
-        let err = require_build_finished(incomplete, &args).unwrap_err();
-        let message = err.to_string();
-        assert!(message.contains("no build-finished record"), "{message}");
-        assert!(message.contains("cargo test --no-run"), "{message}");
-
-        let complete = b"{\"reason\":\"compiler-artifact\"}\n{\"reason\":\"build-finished\",\"success\":true}\n";
+        for invalid in [
+            br#"{"reason":"compiler-artifact"}"#.as_slice(),
+            br#"{"reason":"build-finished","success":false}"#,
+            br#"{"reason":"build-finished","success":"true"}"#,
+            br#"{"nested":{"reason":"build-finished","success":true}}"#,
+            b"{\"reason\":\"compiler-artifact\"}\n{\"reason\":\"build-finished\",\"success\":true}",
+        ] {
+            let err = require_build_finished(invalid, &args).unwrap_err();
+            let message = err.to_string();
+            assert!(message.contains("successful build-finished record"), "{message}");
+            assert!(message.contains("cargo test --no-run"), "{message}");
+        }
+        let complete = br#" { "success": true, "reason": "build-finished" } "#;
         assert!(require_build_finished(complete, &args).is_ok());
     }
 

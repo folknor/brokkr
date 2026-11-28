@@ -375,11 +375,11 @@ agreement. Every consumer checks it before reading a count as a fact:
 lane. The parallel lane also can't infer a pass from a clean exit, because it
 derives its count from observed completion events.
 
-The same rule governs enumeration. A listing with no `N tests, M benchmarks`
-tally isn't an empty listing, and a cargo artifact stream with no
-`build-finished` record isn't an empty selection. Both fail rather than
-contribute an empty set, because the coverage audit certifies over exactly
-those sets. An audit that attests to nothing while printing
+The same rule governs enumeration. A listing must include an
+`N tests, M benchmarks` tally. A cargo artifact stream must contain valid
+artifact records and end with `build-finished` reporting `success: true`.
+Enumeration fails when either input is invalid because the coverage audit
+certifies over exactly those sets. An audit that attests to nothing while printing
 `0 pairs, 0 orphaned` is worse than one that refuses, since a green audit is
 taken as evidence.
 
@@ -1336,11 +1336,12 @@ its `relocation-model=pic`, all at once. It's also why `[[check]] rustflags`
 isolates a sweep into `target/rustflags-HASH` and shouldn't be used for a
 lint allow.
 
-Instead, brokkr finds the layer already live and adds to *that* one, where
-cargo's own array merging applies and brokkr's entry comes last. A lint allow
-needs that, since rustc resolves conflicting lint levels last-wins. brokkr
-reaches a config layer with `--config`, the highest-precedence config source,
-so the project's `.cargo/config.toml` is untouched.
+Instead, brokkr adds flags at the live layer. A `--config` array appends
+within one key, and Cargo joins matching cfg keys in table-name order.
+Rustc resolves conflicting lint levels last-wins. For lint allows, brokkr
+appends to the final matching cfg key if all targets share it and it accepts
+an array. Otherwise the target-layer destination is `target."cfg(all())"`.
+A later matching table can override an allow at that fallback key.
 
 Cargo refuses to merge an array with a string, even from `--config`. When a
 config file sets the chosen key as a string (`build.rustflags = "-Dwarnings"`),
@@ -1371,14 +1372,13 @@ The target layer is judged per triple the invocation builds for: a sweep's
 `cfg(...)` table is judged with the host's values only for the host triple.
 For an ambient cross triple, only a selector needing no platform fact
 (`cfg(all())`) decides anything. One `--config` key serves the whole
-invocation, so brokkr chooses `target."cfg(all())"` only when the target layer
+invocation, so brokkr chooses a target key only when the target layer
 is live for every triple; triples that disagree get `build.rustflags`, on the
 inert side. A set-but-empty `CARGO_TARGET_TRIPLE_RUSTFLAGS` doesn't make the
 target layer live: cargo falls through to `build.rustflags` when the joined
 target source is empty.
 
-The run always prints which layer it used, so an inert injection is
-diagnosable rather than mysterious:
+The run log names the plain-sweep destination when placement succeeds:
 
 ```text
 test: allowing deprecated via --config target."cfg(all())".rustflags ([lints] allow)
@@ -1651,7 +1651,9 @@ contract per binary (`src/check_cmd/direct_runtime.rs`, read against cargo's
   empty, matching cargo.
 - **Build-script `rustc-env` values**, from the prebuild's
   `build-script-executed` messages.
-- **`CARGO_BIN_EXE_NAME`** at runtime, for the package's own bins.
+- **`CARGO_BIN_EXE_NAME`** at runtime, for the package's own bins. Direct
+  execution refuses a package's envelope if one bin target has multiple
+  executable paths in the artifact stream.
 - **`CARGO`**: the cargo executable itself, resolved through rustup when
   rustup is the `cargo` on PATH, since cargo exports its own path, not the
   proxy's.
@@ -2064,7 +2066,10 @@ the lane's own build and the observation just before its listings, since
 brokkr runs nothing between that build and the read. A dylib a build script
 placed in a link-search directory isn't in it, as no artifact stream names one
 (the same limit the rebuild comparison has). Every fact of the plan, support
-executables included, comes from the one build it is listed from.
+executables included, comes from the one build it is listed from. Each
+support executable uses the package ID reported by cargo. Preparation
+refuses if two support identities report the same executable path, since
+that path holds only one executable when the harness runs.
 
 The snapshot is checked again after the listings. A file that changed while
 the lane's own binaries were being listed fails the lane, since its inventory
@@ -2160,8 +2165,9 @@ happens before it, and the lane enters cargo once. Its `cargo test` already
 streams `--message-format=json`, and cargo writes `build-finished` before it
 spawns its first test runner.
 
-The lane reads that stream up to `build-finished` and, for that resolution,
-makes the comparison a rebuild would:
+The lane decodes artifact records as they arrive, up to `build-finished`.
+A successful record and valid artifacts permit the same comparison a rebuild
+would make for that resolution:
 
 - test executables by path and content hash, under the lane's target
   selectors
@@ -2344,19 +2350,17 @@ record on one is already an anomaly.
 
 ### Test record lines
 
-A verdict can fail on its record rather than a red test: a protocol issue, an
-attribution refusal, an engine failure. It can also fail on an unsuccessful
-exit that no kill and no red test explains; a harness's own red test explains
-its exit, and any red test explains cargo's. In those cases the failure output
-names each cause as a `test record:` line, beside any red test, on the cargo,
-parallel and isolated lanes. Cargo's own summary can read all green while the
-record fails the sweep.
+A protocol issue, attribution refusal or engine failure can fail a verdict.
+A signal fails it independently of any red test unless the runner recorded
+a kill. A harness's red test can explain its nonzero exit code, and any red
+test can explain cargo's exit code. The cargo, parallel and isolated lanes
+print each remaining cause as a `test record:` line alongside any red tests.
 
-An exit line names the tests a death left unfinished, its suspects. Cargo's
-own exit is named only when no harness stream explains it, and a run that saw
-no test at all (a failed build) has its own report. `brokkr test` prints the
-record lines the same way, and reports an unsuccessful process with no red
-test as a harness failure in cargo's words, with its suspect.
+An exit line names tests left unfinished. Cargo's nonzero exit code is
+reported only when no harness stream explains the failure. A run with no
+test activity has its own report. `brokkr test` uses the same record lines
+and reports a signal or an unexplained nonzero exit in cargo's words when
+it has the process status or cargo's exit diagnostic.
 
 A serial sweep requires a typed `Pass` and a successful cargo exit before
 it checks the summary for a zero-test run. Active test streams must reach
@@ -2585,7 +2589,8 @@ otherwise run the first sweep's tests against the second sweep's CLI. So each
 sweep is built **again** immediately before it runs: its support builds, then
 its test build, a no-op that re-uplifts its support binaries. The rebuild is
 held to the sweep's prepared record: harness content, runtime index and
-support executables.
+support executables. If the rebuild fails, the journal records each planned
+iteration as unsuccessful before any tests start.
 
 If it differs, the plan is superseded, as a partial `check` lane's is:
 

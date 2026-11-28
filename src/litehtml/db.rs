@@ -8,6 +8,7 @@ use crate::visual::status::Status;
 pub(crate) type Approval = db::Approval;
 pub(crate) type RunSummary = db::RunSummary;
 pub(crate) type ResultRow = db::ResultRow;
+#[cfg(test)]
 pub(crate) type RunCompletion = db::RunCompletion;
 pub(crate) type ReferenceStamp<'a> = db::ReferenceStamp<'a>;
 
@@ -66,6 +67,7 @@ impl MechanicalDb {
         self.inner.mark_run_complete(run_id)
     }
 
+    #[cfg(test)]
     pub fn run_completion(&self, run_id: &str) -> Result<RunCompletion, DevError> {
         self.inner.run_completion(run_id)
     }
@@ -112,10 +114,15 @@ impl MechanicalDb {
         )
     }
 
+    pub fn report(&self, id: &str) -> Result<db::RunReport, DevError> {
+        self.inner.run_report(id)
+    }
+
     pub fn run_summary(&self, run_id: &str) -> Result<Option<RunSummary>, DevError> {
         self.inner.run_summary(run_id)
     }
 
+    #[cfg(test)]
     pub fn run_results(&self, run_id: &str) -> Result<Vec<ResultRow>, DevError> {
         self.inner.run_results(run_id)
     }

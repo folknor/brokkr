@@ -21,26 +21,25 @@ use crate::request::{ResultsQuery, ResultsView};
 /// cli_args, brokkr_args surfaced, sidecar hint folded in as a field.
 /// When the result set has multiple rows (a UUID prefix that matched
 /// many), fall back to `format_table` + per-row `format_details`.
-#[allow(clippy::print_stdout)] // Data output; preserve its bytes and stdout stream.
 fn render_single_or_multi(
     rows: &[db::StoredRow],
     sidecar_ids: &std::collections::BTreeSet<String>,
     top: usize,
     matcher: &DatasetMatcher,
     force_table: bool,
-) {
+) -> Result<(), DevError> {
     let has_sidecar = |uuid: &str| sidecar_ids.contains(uuid);
 
     if rows.len() == 1 && !force_table {
         let row = &rows[0];
         let block = db::format_single_result(row, has_sidecar(&row.uuid));
-        println!("{block}");
+        output::try_data_stdout(&block)?;
         if let Some(ref hotpath) = row.hotpath
             && let Some(report) = hotpath_fmt::format_hotpath_report(hotpath, top)
         {
-            println!("\n{report}");
+            output::try_data_stdout(&format!("\n{report}"))?;
         }
-        return;
+        return Ok(());
     }
 
     // One stored group (a retired library measurement's): its rows share one
@@ -49,25 +48,25 @@ fn render_single_or_multi(
     if !force_table && rows.len() > 1 && rows.iter().all(|r| r.uuid == rows[0].uuid) {
         for (i, row) in rows.iter().enumerate() {
             if i > 0 {
-                println!();
+                output::try_data_stdout("")?;
             }
-            println!("{}", db::format_single_result(row, has_sidecar(&row.uuid)));
+            output::try_data_stdout(&db::format_single_result(row, has_sidecar(&row.uuid)))?;
         }
-        return;
+        return Ok(());
     }
 
     // Multi-row result set - keep the compact table + per-row details.
     let table = db::format_table(rows, matcher);
-    println!("{table}");
+    output::try_data_stdout(&table)?;
     for row in rows {
         let details = db::format_details(row);
         if !details.is_empty() {
-            println!("\n{details}");
+            output::try_data_stdout(&format!("\n{details}"))?;
         }
         if let Some(ref hotpath) = row.hotpath
             && let Some(report) = hotpath_fmt::format_hotpath_report(hotpath, top)
         {
-            println!("\n{report}");
+            output::try_data_stdout(&format!("\n{report}"))?;
         }
     }
     // One hint for the whole set, naming the rows it applies to.
@@ -83,9 +82,9 @@ fn render_single_or_multi(
             crate::sidecar_cmd::view_selector_hint(),
         ));
     }
+    Ok(())
 }
 
-#[allow(clippy::print_stdout)] // Data output; preserve its bytes and stdout stream.
 pub(crate) fn cmd_results(
     dev_config: &DevConfig,
     project_root: &Path,
@@ -125,8 +124,7 @@ pub(crate) fn cmd_results(
         {
             let lookup = bench.lookup(prefix, &bench_filter)?;
             if !lookup.elsewhere.is_empty() {
-                show_bench_uuid(&lookup, false, 0, q.top);
-                return Ok(());
+                return show_bench_uuid(&lookup, false, 0, q.top);
             }
         }
         output::result_msg("no results yet (run a benchmark first)");
@@ -162,7 +160,7 @@ pub(crate) fn cmd_results(
                 0
             };
             if let Some(lookup) = lookup {
-                show_bench_uuid(&lookup, typed, typed_candidates, q.top);
+                show_bench_uuid(&lookup, typed, typed_candidates, q.top)?;
             } else if !typed {
                 output::result_msg("no matching results");
             }
@@ -179,20 +177,17 @@ pub(crate) fn cmd_results(
                 typed && show_typed_compare(&store, commit_a, commit_b, q, &matcher, bench_empty)?;
             if !bench_empty {
                 if typed_shown {
-                    println!();
+                    output::try_data_stdout("")?;
                 }
-                println!(
-                    "{}",
-                    crate::bench::results::format_compare(
-                        commit_a,
-                        commit_b,
-                        &comparison,
-                        q.top,
-                        q.filter.limit,
-                    )
-                );
+                output::try_data_stdout(&crate::bench::results::format_compare(
+                    commit_a,
+                    commit_b,
+                    &comparison,
+                    q.top,
+                    q.filter.limit,
+                ))?;
             } else if !typed {
-                println!("(no results)");
+                output::try_data_stdout("(no results)")?;
             }
         }
         ResultsView::Invocation { .. } => {}
@@ -210,7 +205,6 @@ pub(crate) fn cmd_results(
 
 /// `results UUID --json`: one script-bench run as JSON on stdout. Only the
 /// bench store is read; typed rows have no JSON form.
-#[allow(clippy::print_stdout)] // Data output; preserve its bytes and stdout stream.
 pub(crate) fn cmd_results_json(
     dev_config: &DevConfig,
     project: &str,
@@ -221,27 +215,27 @@ pub(crate) fn cmd_results_json(
             "no script-bench run of this project starts with {prefix}: there is no bench store"
         )));
     };
-    println!("{}", crate::bench::results::run_json(&bench, prefix)?);
+    output::try_data_stdout(&crate::bench::results::run_json(&bench, prefix)?)?;
     Ok(())
 }
 
 /// `--invocation ID`: one `--rounds` invocation's summary. Typed rows have
 /// no invocations, so only the bench store is read.
-#[allow(clippy::print_stdout)] // Data output; preserve its bytes and stdout stream.
 fn show_invocation(bench: Option<&BenchReader>, prefix: &str) -> Result<(), DevError> {
     match bench {
-        Some(bench) => println!(
-            "{}",
-            crate::bench::results::format_rounds(prefix, &bench.invocation(prefix)?)
-        ),
-        None => println!("no --rounds invocation of this project starts with {prefix}"),
+        Some(bench) => output::try_data_stdout(&crate::bench::results::format_rounds(
+            prefix,
+            &bench.invocation(prefix)?,
+        ))?,
+        None => output::try_data_stdout(&format!(
+            "no --rounds invocation of this project starts with {prefix}"
+        ))?,
     }
     Ok(())
 }
 
 /// The table view: the typed table, then the script-bench table, each only
 /// when it has rows.
-#[allow(clippy::print_stdout)] // Data output; preserve its bytes and stdout stream.
 fn show_table(
     store: &db::RunStore,
     typed: bool,
@@ -259,16 +253,16 @@ fn show_table(
         Vec::new()
     };
     if !typed_rows.is_empty() {
-        println!("{}", db::format_table(&typed_rows, matcher));
+        output::try_data_stdout(&db::format_table(&typed_rows, matcher))?;
     }
     if !bench_rows.is_empty() {
         if !typed_rows.is_empty() {
-            println!();
+            output::try_data_stdout("")?;
         }
-        println!(
-            "{}",
-            crate::bench::results::format_table(bench_rows, &bench.marks)
-        );
+        output::try_data_stdout(&crate::bench::results::format_table(
+            bench_rows,
+            &bench.marks,
+        ))?;
     }
     if typed_rows.is_empty() && bench_rows.is_empty() {
         output::result_msg("no matching results");
@@ -296,22 +290,27 @@ fn bench_filter(q: &ResultsQuery) -> BenchFilter {
 
 /// The script-bench half of a uuid lookup: one run's block when the prefix
 /// named exactly one run in either store, the table otherwise.
-#[allow(clippy::print_stdout)] // Data output; preserve its bytes and stdout stream.
-fn show_bench_uuid(lookup: &Lookup, typed: bool, typed_candidates: usize, top: usize) {
+fn show_bench_uuid(
+    lookup: &Lookup,
+    typed: bool,
+    typed_candidates: usize,
+    top: usize,
+) -> Result<(), DevError> {
     if !lookup.runs.is_empty() {
         if typed_candidates > 0 {
-            println!();
+            output::try_data_stdout("")?;
         }
         if lookup.runs.len() == 1 && lookup.candidates + typed_candidates == 1 {
-            println!(
-                "{}",
-                crate::bench::results::format_single(&lookup.runs[0], &lookup.marks, top)
-            );
+            output::try_data_stdout(&crate::bench::results::format_single(
+                &lookup.runs[0],
+                &lookup.marks,
+                top,
+            ))?;
         } else {
-            println!(
-                "{}",
-                crate::bench::results::format_table(&lookup.runs, &lookup.marks)
-            );
+            output::try_data_stdout(&crate::bench::results::format_table(
+                &lookup.runs,
+                &lookup.marks,
+            ))?;
         }
     }
     if lookup.omitted > 0 {
@@ -331,12 +330,12 @@ fn show_bench_uuid(lookup: &Lookup, typed: bool, typed_candidates: usize, top: u
             db::short_uuid(uuid)
         ));
     }
+    Ok(())
 }
 
 /// The typed comparison, printed exactly as before script benches existed,
 /// except that its empty answer is left out when the bench comparison has
 /// pairs to show. Returns whether it printed anything.
-#[allow(clippy::print_stdout)] // Data output; preserve its bytes and stdout stream.
 fn show_typed_compare(
     store: &db::RunStore,
     commit_a: &str,
@@ -363,7 +362,7 @@ fn show_typed_compare(
         q.filter.limit,
         matcher,
     );
-    println!("{table}");
+    output::try_data_stdout(&table)?;
     Ok(true)
 }
 
@@ -427,7 +426,7 @@ fn show_uuid(
             output::result_msg("no matching results");
         }
     } else {
-        render_single_or_multi(&rows, &sidecar_ids, top, matcher, !unique);
+        render_single_or_multi(&rows, &sidecar_ids, top, matcher, !unique)?;
         if omitted > 0 {
             output::result_msg(&format!(
                 "{omitted} more matching result row(s) not shown - raise --limit",

@@ -261,6 +261,7 @@ fn spawn_command(
 
 /// The byte a child writes to its gate pipe when the launch gate refuses it.
 const GATE_REFUSED: u8 = b's';
+const EXEC_REACHED: u8 = b'x';
 
 /// The admission of one launch against a committed stop (`brokkr kill`).
 ///
@@ -309,11 +310,14 @@ impl LaunchGuard {
     /// A failed spawn's error: [`DevError::Interrupted`] when the child's
     /// gate refused it, else `error` as it is.
     fn classify(&self, error: DevError) -> DevError {
-        if read_marker(&self.reader) == Some(GATE_REFUSED) {
-            DevError::Interrupted
-        } else {
-            error
+        match read_marker(&self.reader) {
+            Ok(Some(GATE_REFUSED)) => return DevError::Interrupted,
+            Err(read_error) => {
+                crate::output::warn(&format!("cannot read the launch marker: {read_error}"));
+            }
+            Ok(_) => {}
         }
+        error
     }
 }
 
@@ -375,14 +379,25 @@ fn parent_admission() -> bool {
 }
 
 /// The one byte a failed child left in its marker pipe, if any. Once spawn
-/// has returned, the child's marker is in the pipe or never will be, so the
-/// non-blocking read is final.
-fn read_marker(reader: &std::os::fd::OwnedFd) -> Option<u8> {
+/// has returned, the child's marker is in the pipe or never will be. EOF
+/// and an empty non-blocking pipe both mean the child left no marker.
+fn read_marker(reader: &std::os::fd::OwnedFd) -> std::io::Result<Option<u8>> {
     use std::os::fd::AsRawFd as _;
     let mut byte = [0u8; 1];
-    // SAFETY: a valid one-byte buffer.
-    let read = unsafe { libc::read(reader.as_raw_fd(), byte.as_mut_ptr().cast(), 1) };
-    (read == 1).then_some(byte[0])
+    loop {
+        // SAFETY: a valid one-byte buffer and a borrowed descriptor.
+        match unsafe { libc::read(reader.as_raw_fd(), byte.as_mut_ptr().cast(), 1) } {
+            1 => return Ok(Some(byte[0])),
+            0 => return Ok(None),
+            _ => {}
+        }
+        let error = std::io::Error::last_os_error();
+        match error.kind() {
+            std::io::ErrorKind::Interrupted => {}
+            std::io::ErrorKind::WouldBlock => return Ok(None),
+            _ => return Err(error),
+        }
+    }
 }
 
 /// The variables that tie a process to a hold, a run or a sidecar. A process
@@ -564,7 +579,7 @@ pub(crate) fn spawn_exact(command: ExactCommand) -> Result<std::process::Child, 
                 libc::write(signal, [GATE_REFUSED].as_ptr().cast(), 1);
                 return Err(std::io::Error::from_raw_os_error(libc::ECANCELED));
             }
-            if libc::write(signal, b"x".as_ptr().cast(), 1) != 1 {
+            if libc::write(signal, [EXEC_REACHED].as_ptr().cast(), 1) != 1 {
                 return Err(std::io::Error::last_os_error());
             }
             libc::execve(exact.path(), exact.argv(), exact.envp());
@@ -573,13 +588,26 @@ pub(crate) fn spawn_exact(command: ExactCommand) -> Result<std::process::Child, 
     }
     let spawned = command.spawn();
     drop(writer);
-    match spawned {
-        Ok(child) => Ok(child),
-        Err(error) => match read_marker(&reader) {
-            Some(GATE_REFUSED) => Err(ExactSpawnError::Setup(DevError::Interrupted)),
-            Some(_) => Err(ExactSpawnError::Exec(error)),
-            None => Err(setup(error)),
-        },
+    spawned.map_err(|error| classify_exact_failure(read_marker(&reader), error, setup))
+}
+
+fn classify_exact_failure(
+    marker: std::io::Result<Option<u8>>,
+    error: std::io::Error,
+    setup: impl FnOnce(std::io::Error) -> ExactSpawnError,
+) -> ExactSpawnError {
+    // The private pipe has two defined bytes. Anything else leaves the
+    // failing stage unestablished, so treat it as a setup failure.
+    match marker {
+        Ok(Some(GATE_REFUSED)) => ExactSpawnError::Setup(DevError::Interrupted),
+        Ok(Some(EXEC_REACHED)) => ExactSpawnError::Exec(error),
+        Ok(None) => setup(error),
+        Ok(Some(byte)) => setup(std::io::Error::other(format!(
+            "{error} (unexpected launch marker byte {byte:#04x})"
+        ))),
+        Err(read_error) => setup(std::io::Error::other(format!(
+            "{error} (cannot read the launch marker: {read_error})"
+        ))),
     }
 }
 
@@ -705,6 +733,38 @@ pub(crate) fn capture_stdio(command: &mut Command) {
 mod exact_tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
+
+    #[test]
+    fn unexpected_or_unreadable_markers_are_setup_failures() {
+        let classify = |marker| {
+            classify_exact_failure(
+                marker,
+                std::io::Error::from_raw_os_error(libc::ENOEXEC),
+                |error| {
+                    ExactSpawnError::Setup(DevError::Spawn {
+                        program: "test program".into(),
+                        error,
+                    })
+                },
+            )
+        };
+        let write_only: std::os::fd::OwnedFd = std::fs::File::options()
+            .write(true)
+            .open("/dev/null")
+            .unwrap()
+            .into();
+        for (marker, diagnostic) in [
+            (Ok(Some(b'?')), "unexpected launch marker byte 0x3f"),
+            (read_marker(&write_only), "cannot read the launch marker"),
+        ] {
+            match classify(marker) {
+                ExactSpawnError::Setup(DevError::Spawn { error, .. }) => {
+                    assert!(error.to_string().contains(diagnostic));
+                }
+                other => panic!("expected a setup failure: {other:?}"),
+            }
+        }
+    }
 
     fn exact(program: &str, args: &[&str], cwd: &Path) -> ExactCommand {
         let mut command = ChildPolicy::plain()

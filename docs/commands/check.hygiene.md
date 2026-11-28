@@ -389,8 +389,10 @@ side knows. A holder in another PID namespace can't be sampled from here, and
 Waiters take the lock in the order they joined the queue. A command passes an
 older waiter only when that waiter has stopped polling for a second (stopped,
 or starved of CPU). The passed waiter loses its place and rejoins at the back
-when it resumes. A command that doesn't wait for the lock refuses while a
-waiter is ahead of it, even in the moment after a release.
+when it resumes. If brokkr can't remove a passed waiter's ticket, it reports
+the error and that waiter keeps its place. A command that doesn't wait for
+the lock refuses while a waiter is ahead of it, even in the moment after a
+release.
 
 A small mutex beside the queue serializes admission. A command stopped while
 it holds that mutex stops admission until it resumes or dies, though

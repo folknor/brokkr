@@ -41,8 +41,8 @@ Reported by: cargo-integration, launch-and-install, lock, config-cli-startup, co
 ## CARGO-004 - Rustflags resolver, injector and explanation are separate
 
 Sites: `src/rustflags.rs`, `src/config_parts/check.rs`.
-`effective_rustflags` reconstructs tokens, `triple_source_live` decides separately whether a layer wins, and `compose` encodes the environment separately. An unknown matching table can make reconstruction give up while placement proves the layer live. The ordering defect is in `bugs.md`.
-Enforcement: one placement result with tokens, order, provenance and uncertainty, and the operator notice derived from the rendered invocation.
+Placement and provenance now share ordered target-flag resolution and environment decoding, and the plain-sweep notice is derived from the rendered argument. An unknown matching selector can still prove the target layer live while preventing a complete recorded argv, and the check log describes the plain-sweep placement only.
+Enforcement: one placement result with tokens, order, provenance and uncertainty.
 Reported by: cargo-integration.
 
 ## CARGO-005 - Rustc argument grammar is implemented three times

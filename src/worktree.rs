@@ -10,10 +10,10 @@
 //! Every worktree lives under one fixed container, `~/.brokkr/worktrees/`:
 //!
 //! ```text
-//! ~/.brokkr/worktrees/<checkout key>/<short hash>/   the slot
+//! ~/.brokkr/worktrees/<checkout key>/<commit id>/    the slot
 //!     <checkout name>/                                the git worktree
 //!     <dep>  ->  <live parent>/<dep>                  one per path dep leaving the repo
-//!     .brokkr-target  ->  <effective target>/brokkr-worktrees/<checkout key>/<short hash>
+//!     .brokkr-target  ->  <effective target>/brokkr-worktrees/<checkout key>/<commit id>
 //! ```
 //!
 //! **One container that exists before the run starts** is the only shape a
@@ -109,15 +109,25 @@ fn checkout_name(git_root: &Path) -> String {
 
 /// `<name>-<hash of the canonical path>`: unique per checkout, readable at a
 /// glance.
-fn checkout_key(git_root: &Path) -> String {
-    let canonical = std::fs::canonicalize(git_root).unwrap_or_else(|_| git_root.to_owned());
+fn checkout_key(git_root: &Path) -> Result<String, DevError> {
+    let canonical = std::fs::canonicalize(git_root).map_err(|error| {
+        DevError::Io(std::io::Error::new(
+            error.kind(),
+            format!(
+                "cannot canonicalize checkout {}: {error}",
+                output::path(git_root)
+            ),
+        ))
+    })?;
     let hash = xxhash_rust::xxh3::xxh3_64(canonical.as_os_str().as_encoded_bytes());
-    format!("{}-{:08x}", checkout_name(git_root), hash >> 32)
+    Ok(format!("{}-{:08x}", checkout_name(git_root), hash >> 32))
 }
 
 /// The directory holding every slot of one checkout.
 fn checkout_dir(git_root: &Path) -> Result<PathBuf, DevError> {
-    Ok(container()?.join(checkout_key(git_root)))
+    let dir = container()?.join(checkout_key(git_root)?);
+    directory_present(&dir)?;
+    Ok(dir)
 }
 
 /// The git worktree inside a slot.
@@ -125,16 +135,16 @@ pub fn checkout_in(git_root: &Path, slot: &Path) -> PathBuf {
     slot.join(checkout_name(git_root))
 }
 
-/// A slot's name in `.brokkr/worktrees.toml`: `<checkout key>/<short hash>`.
+/// A slot's name in `.brokkr/worktrees.toml`: `<checkout key>/<commit id>`.
 pub fn record_name(slot: &Path) -> Option<String> {
-    let short = slot.file_name()?.to_str()?;
+    let id = slot.file_name()?.to_str()?;
     let key = slot.parent()?.file_name()?.to_str()?;
-    Some(format!("{key}/{short}"))
+    Some(format!("{key}/{id}"))
 }
 
 /// The record-name prefix shared by every slot of `git_root`: `<key>/`.
-pub fn record_prefix(git_root: &Path) -> String {
-    format!("{}/", checkout_key(git_root))
+pub fn record_prefix(git_root: &Path) -> Result<String, DevError> {
+    Ok(format!("{}/", checkout_key(git_root)?))
 }
 
 /// The target dir a build in `build_root` must use, when `build_root` is a
@@ -208,15 +218,20 @@ impl Worktree {
         commit_ref: &str,
         before_cut: impl FnOnce(&Path),
     ) -> Result<Self, DevError> {
-        // Validate the commit exists and resolve to a full hash for comparison.
-        // The slot name is the fixed-width abbreviation, so the same commit
-        // names the same worktree whatever width (or ref) it was asked for by,
-        // and however large the repo has grown since.
         let full_hash = crate::git::resolve_commit(git_root, commit_ref)?;
         let short = full_hash.short();
-        let subject = run_git(git_root, &["log", "-1", "--format=%s", full_hash.as_str()])?;
+        let subject = crate::git::commit_subject(git_root, &full_hash)?;
 
-        let slot = checkout_dir(git_root)?.join(short.as_str());
+        let dir = checkout_dir(git_root)?;
+        let full_slot = dir.join(full_hash.as_str());
+        let stale = directory_present(&full_slot)?;
+        // Old slots used a shared prefix. Reuse one only with proof of its
+        // full HEAD, and never send a prefix collision to stale replacement.
+        let legacy = dir.join(short.as_str());
+        let reused_legacy = !stale
+            && std::fs::symlink_metadata(&legacy).is_ok_and(|meta| meta.is_dir())
+            && complete_at(&legacy, &checkout_in(git_root, &legacy), &full_hash);
+        let slot = if reused_legacy { legacy } else { full_slot };
         let checkout = checkout_in(git_root, &slot);
         let record_name = record_name(&slot).ok_or_else(|| {
             DevError::Config(format!("bad worktree slot {}", crate::output::path(&slot)))
@@ -226,17 +241,14 @@ impl Worktree {
         // checkout in a state only recovery can read; put it back before any
         // cleanliness question is asked of it, or it reads as modified and is
         // refused forever. Policy-independent, and a no-op without leftovers.
-        if checkout.exists() {
+        let has_checkout = directory_present(&checkout)?;
+        if has_checkout {
             crate::cargo_config_strip::recover(&checkout)?;
         }
 
         // Reuse path: if a worktree already exists here and its HEAD matches
         // the requested commit, skip remove + re-add.
-        if checkout.exists()
-            && slot.join(CUTTING_MARK).symlink_metadata().is_err()
-            && let Ok(head) = run_git(&checkout, &["rev-parse", "HEAD"])
-            && head == full_hash.as_str()
-        {
+        if reused_legacy || (stale && complete_at(&slot, &checkout, &full_hash)) {
             // The caller names the commit once; reuse vs cut is log narration.
             // `detail_or_console`: `run`, `verify` and `sync` take `--commit`
             // without opening a run log.
@@ -262,8 +274,7 @@ impl Worktree {
         // could not answer" as dirty, and a dirty tree is refused rather than
         // force-removed. The cost of a wrong refusal is one rerun; the cost of
         // a wrong removal is somebody's uncommitted work.
-        let stale = slot.exists();
-        if stale && checkout.exists() && is_dirty(&checkout) {
+        if stale && has_checkout && is_dirty(&checkout) {
             return Err(DevError::Refused(format!(
                 "worktree at {} is not a complete checkout of {short} and has uncommitted \
                  work (or git could not read it); refusing to replace it. Commit or move the \
@@ -321,6 +332,28 @@ impl Worktree {
     }
 }
 
+fn complete_at(slot: &Path, checkout: &Path, commit: &crate::git::Commit) -> bool {
+    std::fs::symlink_metadata(checkout).is_ok_and(|meta| meta.is_dir())
+        && matches!(
+            std::fs::symlink_metadata(slot.join(CUTTING_MARK)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        )
+        && run_git(checkout, &["rev-parse", "HEAD"]).is_ok_and(|head| head == commit.as_str())
+}
+
+/// Permit a missing directory or a real one without following its final link.
+fn directory_present(path: &Path) -> Result<bool, DevError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => Ok(true),
+        Ok(_) => Err(DevError::Refused(format!(
+            "expected a directory at {}",
+            output::path(path)
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Settle an admitted checkout's root lock and narrate where it came from.
 /// After [`admit`], so a seeded file never decides the pristine check, and
 /// before any cargo call in the checkout.
@@ -357,31 +390,59 @@ fn admit(
     Ok(pointers)
 }
 
-/// Create the slot's links: the isolated target dir and one link per path
-/// dependency that leaves the repo. Skips any that already exist.
+/// The only target path this slot may use. Check the constructed descendants
+/// of Cargo's target root for symlinks before writing or removing anything.
+fn target_destination(
+    base: &Path,
+    slot: &Path,
+    linked: Option<&Path>,
+) -> Result<Option<PathBuf>, DevError> {
+    let (Some(key), Some(id)) = (slot.parent().and_then(Path::file_name), slot.file_name()) else {
+        return Err(DevError::Config(format!(
+            "bad worktree slot {}",
+            output::path(slot)
+        )));
+    };
+    let canonical = match std::fs::canonicalize(base) {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => base.to_owned(),
+        Err(error) => return Err(error.into()),
+    };
+    let namespace = canonical.join(TARGET_SUBDIR);
+    let checkout_targets = namespace.join(key);
+    let dest = checkout_targets.join(id);
+    // A link written before the target root existed can use Cargo's raw
+    // spelling. Both spellings must name the same constructed destination.
+    if linked.is_some_and(|linked| {
+        linked != dest && linked != base.join(TARGET_SUBDIR).join(key).join(id)
+    }) {
+        return Ok(None);
+    }
+    for path in [&namespace, &checkout_targets, &dest] {
+        directory_present(path)?;
+    }
+    Ok(Some(dest))
+}
+
+/// Create the slot's links and repair an owned dangling target link.
 fn furnish(git_root: &Path, slot: &Path, checkout: &Path) -> Result<(), DevError> {
     let target_link = slot.join(TARGET_LINK);
-    if target_link.symlink_metadata().is_err() {
-        let info = crate::build::project_info(Some(git_root))?;
-        let base = std::fs::canonicalize(&info.target_dir).unwrap_or(info.target_dir);
-        let (Some(key), Some(short)) = (slot.parent().and_then(Path::file_name), slot.file_name())
-        else {
-            return Err(DevError::Config(format!(
-                "bad worktree slot {}",
-                crate::output::path(slot)
-            )));
-        };
-        let dir = base.join(TARGET_SUBDIR).join(key).join(short);
-        std::fs::create_dir_all(&dir)?;
+    let linked = match std::fs::read_link(&target_link) {
+        Ok(path) => Some(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let base = crate::build::project_info(Some(git_root))?.target_dir;
+    let dir = target_destination(&base, slot, linked.as_deref())?.ok_or_else(|| {
+        DevError::Refused(format!(
+            "worktree target link {} does not point into Cargo's current target root; \
+             remove the link or run `brokkr clean --worktrees`, then rerun",
+            output::path(&target_link)
+        ))
+    })?;
+    std::fs::create_dir_all(&dir)?;
+    if linked.is_none() {
         std::os::unix::fs::symlink(&dir, &target_link)?;
-    } else if let Ok(dest) = std::fs::read_link(&target_link)
-        && !target_link.is_dir()
-    {
-        // A reused slot whose isolated target dir was removed (a target-dir
-        // wipe, a cargo clean): the link dangles and cargo cannot create a
-        // directory through it. Recreate what it names, so the slot keeps its
-        // own target rather than failing every later build.
-        std::fs::create_dir_all(&dest)?;
     }
 
     let live_parent = git_root
@@ -538,7 +599,7 @@ pub fn list(git_root: &Path) -> Result<Vec<PathBuf>, DevError> {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if is_worktree_name("", name) {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) && is_slot_name(name) {
             found.push(path);
         }
     }
@@ -563,7 +624,7 @@ pub fn list_legacy(git_root: &Path) -> Result<Vec<PathBuf>, DevError> {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if is_worktree_name(&prefix, name) {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) && is_worktree_name(&prefix, name) {
             found.push(path);
         }
     }
@@ -575,7 +636,14 @@ fn legacy_prefix(root: &Path) -> String {
     format!("{LEGACY_PREFIX}{}-", checkout_name(root))
 }
 
-/// True when `name` is `prefix` followed by a bare short hash.
+/// A container slot: a full object id, or any abbreviation an older brokkr
+/// named one by. Listing feeds eviction and purge, so a narrower rule would
+/// strand older slots where `clean --worktrees` never reaches them.
+fn is_slot_name(name: &str) -> bool {
+    is_worktree_name("", name)
+}
+
+/// True when `name` is `prefix` followed by a Git object id or abbreviation.
 ///
 /// Matched by construction, not by prefix alone. A prefix test lets checkout
 /// `foo` claim checkout `foo-bar`'s legacy worktrees
@@ -584,8 +652,12 @@ fn legacy_prefix(root: &Path) -> String {
 /// another's. A short hash is hex with no hyphen, which the other checkout's
 /// remainder (`bar-1a2b`) can never be.
 pub fn is_worktree_name(prefix: &str, name: &str) -> bool {
-    name.strip_prefix(prefix)
-        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_hexdigit()))
+    name.strip_prefix(prefix).is_some_and(|rest| {
+        (4..=64).contains(&rest.len())
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    })
 }
 
 /// Remove every worktree of `git_root`'s checkout - container slots and legacy
@@ -641,17 +713,32 @@ fn kept_if_reserved(result: Result<(), DevError>, path: &Path) -> Result<bool, D
 /// path. Callers decide *whether* to remove (eviction and `create` apply the
 /// dirty rule first; the purge does not); this decides *how*.
 ///
-/// The target dir is followed through the slot's link only when the link's
-/// destination is the name brokkr constructs for this slot
-/// (`brokkr-worktrees/<key>/<short>`). A link someone repointed is removed as a
-/// link and its destination left alone.
+/// Only the exact destination constructed under Cargo's current target root
+/// is eligible for removal. Unverified links go with the slot itself.
 pub fn remove_one(git_root: &Path, slot: &Path) -> Result<(), DevError> {
-    let dest = std::fs::read_link(slot.join(TARGET_LINK)).ok().filter(|dest| {
-        matches!(
-            (slot.parent().and_then(Path::file_name), slot.file_name()),
-            (Some(key), Some(short)) if dest.ends_with(Path::new(TARGET_SUBDIR).join(key).join(short))
-        ) && dest.exists()
-    });
+    let dest = std::fs::read_link(slot.join(TARGET_LINK))
+        .ok()
+        .and_then(|linked| {
+            let candidate = crate::build::project_info(Some(git_root))
+                .and_then(|info| target_destination(&info.target_dir, slot, Some(&linked)));
+            match candidate {
+                Ok(Some(dest)) => dest.is_dir().then_some(dest),
+                Ok(None) => {
+                    output::warn(&format!(
+                        "kept unverified worktree target {}",
+                        output::path(&linked)
+                    ));
+                    None
+                }
+                Err(error) => {
+                    output::warn(&format!(
+                        "kept unverified worktree target {}: {error}",
+                        output::path(&linked)
+                    ));
+                    None
+                }
+            }
+        });
     // A reserved launch can read inputs or write outputs anywhere, a
     // worktree included (`crate::reservations`): the whole removal runs under
     // the gate, refused while a lease overlaps the slot or its target dir.
@@ -775,7 +862,10 @@ fn run_git_env(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String
 
 #[cfg(test)]
 mod tests {
-    use super::{Escape, collect_dep_paths, escape_of, is_worktree_name, legacy_prefix};
+    use super::{
+        Escape, checkout_key, collect_dep_paths, escape_of, is_slot_name, is_worktree_name,
+        legacy_prefix, target_destination,
+    };
     use std::path::Path;
 
     #[test]
@@ -803,10 +893,51 @@ mod tests {
     }
 
     #[test]
-    fn a_slot_name_is_a_bare_short_hash() {
-        assert!(is_worktree_name("", "a5cc1f8"));
-        assert!(!is_worktree_name("", ".brokkr-target"));
-        assert!(!is_worktree_name("", ""));
+    fn slot_names_match_full_ids_and_older_abbreviations() {
+        assert!(is_slot_name("a5cc1f812"));
+        assert!(is_slot_name(&"a".repeat(40)));
+        assert!(is_slot_name(&"b".repeat(64)));
+        assert!(is_slot_name("a5cc1f8"));
+        assert!(!is_slot_name("A5CC1F8"));
+        assert!(!is_slot_name(".brokkr-target"));
+        assert!(!is_slot_name(""));
+    }
+
+    #[test]
+    fn checkout_key_requires_a_canonical_path() {
+        let missing = crate::test_scratch::scratch_path("worktree", "missing_checkout");
+        assert!(checkout_key(&missing).is_err());
+    }
+
+    #[test]
+    fn target_ownership_checks_the_root_and_rejects_redirected_components() {
+        let scratch = crate::test_scratch::scratch("worktree", "target_ownership");
+        let base = scratch.join("target");
+        let slot = Path::new("/slots/checkout/012345678");
+        let relative = Path::new(super::TARGET_SUBDIR).join("checkout/012345678");
+        let owned = base.join(&relative);
+        let foreign = scratch.join("foreign").join(&relative);
+        assert_eq!(
+            target_destination(&base, slot, Some(&foreign)).expect("foreign link"),
+            None
+        );
+        assert_eq!(
+            target_destination(&base, slot, Some(&relative)).expect("relative link"),
+            None
+        );
+        assert_eq!(
+            target_destination(&base, slot, Some(&owned)).expect("owned dangling link"),
+            Some(owned.clone())
+        );
+
+        std::fs::create_dir_all(&foreign).expect("foreign directory");
+        std::fs::create_dir(&base).expect("target root");
+        std::os::unix::fs::symlink(
+            scratch.join("foreign").join(super::TARGET_SUBDIR),
+            base.join(super::TARGET_SUBDIR),
+        )
+        .expect("redirect target namespace");
+        assert!(target_destination(&base, slot, Some(&owned)).is_err());
     }
 
     #[test]

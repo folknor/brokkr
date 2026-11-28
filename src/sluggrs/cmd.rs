@@ -703,6 +703,7 @@ fn print_snapshot_status(
         last_status,
         latest.as_ref().and_then(|row| row.pixel_diff_pct),
         score,
+        None,
         false,
         regression_tolerance,
     );
@@ -725,34 +726,16 @@ fn print_snapshot_status(
 
 pub(crate) fn report(project_root: &Path, run_id: &str) -> Result<(), DevError> {
     let db = open_db_read_only(project_root)?;
-    let results = db.run_results(run_id)?;
-
-    if results.is_empty() {
-        return Err(DevError::Config(format!(
-            "no results found for run '{run_id}'"
-        )));
-    }
-
-    if let Some(summary) = db.run_summary(run_id)? {
-        let adapter = summary
-            .adapter_name
-            .as_ref()
-            .map(|adapter| format!(", adapter: {adapter}"))
-            .unwrap_or_default();
-        let dirty_label = if summary.dirty { ", dirty" } else { "" };
-        let short_run_id = crate::db::short_uuid(&summary.run_id);
-        output::sluggrs_msg(&format!(
-            "Run {} \u{2014} commit {}{dirty_label}{adapter}",
-            short_run_id, summary.commit,
-        ));
-        output::sluggrs_msg("");
+    let report = db.report(run_id)?;
+    if !engine::print_report_header(&report, output::sluggrs_msg) {
+        return Ok(());
     }
 
     print_table_header();
 
-    for row in &results {
+    for row in &report.results {
         let device = db
-            .render(run_id, &row.subject_id)?
+            .render(&row.run_id, &row.subject_id)?
             .map(|render| {
                 format!(
                     " (adapter: {}, backend: {})",

@@ -87,8 +87,8 @@ them:
 - `.brokkr/nextest-synth.PID-N.toml` and
   `.brokkr/nextest-sweep-env.PID-N.toml`, one private config file per
   nextest-lane read
-- `.brokkr/artifacts/.staging-PID-NAME`, a `brokkr build` snapshot's partial
-  copy
+- `.brokkr/artifacts/.staging-PID-N`, a `brokkr build` snapshot's partial
+  copy. Older names with a file name in place of `N` are also removed.
 - `~/.brokkr/launch/plans/` and `~/.brokkr/launch/probes/` entries, a
   launch's plan, receipt and probe record (`brokkr man run`). A probe record
   holds the environment cargo recorded.
@@ -235,17 +235,16 @@ saying so, rather than parsing and ignoring them.
 
 `--worktrees` purges every persistent `--commit` worktree of this checkout:
 each slot under `~/.brokkr/worktrees/CHECKOUT_KEY/`, together with its
-isolated target dir, `TARGET/brokkr-worktrees/CHECKOUT_KEY/SHORT_HASH`.
-Clean follows the slot's `.brokkr-target` link to that dir only when the
-link still points at that constructed name. It removes the dependency
-symlinks in a slot as links and leaves the live checkouts they point at
-untouched. `--commit` in `brokkr man run` describes the placement.
+isolated target dir, `TARGET/brokkr-worktrees/CHECKOUT_KEY/SLOT_ID`.
+Clean removes the target only when the slot's `.brokkr-target` link still
+matches the path under Cargo's current target root. If the link points
+elsewhere, clean removes the slot and keeps that destination. Clean also
+removes dependency symlinks with the slot and keeps the live checkouts.
 
 The purge also finds sibling `.brokkr-worktree-PROJECT-SHORT_HASH`
-directories next to the checkout, the layout worktrees had before the
-container, so nothing is orphaned. Clean matches that name by construction,
-the prefix followed by a bare hex hash, so a checkout named `foo` never
-claims a sibling checkout `foo-bar`'s worktrees.
+directories next to the checkout. Clean matches the exact project prefix
+followed by a Git hash or abbreviation, so checkout `foo` leaves
+`foo-bar`'s worktrees in place.
 
 Unlike retention eviction, the purge doesn't spare a worktree with
 uncommitted work. Commit or copy anything you need from one first.

@@ -192,17 +192,20 @@ fn pre_build_args(sweep: &PlannedSweep, req: &SupportRequest, config_args: &[Str
 /// when the package sits outside the test selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SupportArtifact {
+    /// Full cargo package id from the artifact stream.
     pub(crate) package: String,
     pub(crate) target: String,
     pub(crate) executable: String,
 }
 
 /// The executables in a pre-build's artifact stream (non-test artifacts that
-/// carry an `executable`), attributed to the pre-built package.
-pub(crate) fn support_artifacts(stdout: &str, package: &str) -> Vec<SupportArtifact> {
+/// carry an `executable`), attributed to the package id in each record.
+/// The request label is retained for the shared `brokkr test` caller.
+pub(crate) fn support_artifacts(stdout: &str, _requested_package: &str) -> Vec<SupportArtifact> {
     #[derive(serde::Deserialize)]
     struct Artifact {
         reason: String,
+        package_id: String,
         #[serde(default)]
         target: Option<Target>,
         #[serde(default)]
@@ -226,12 +229,28 @@ pub(crate) fn support_artifacts(stdout: &str, package: &str) -> Vec<SupportArtif
         if target.kind.iter().any(|k| k == "custom-build") {
             continue;
         }
-        let art = SupportArtifact { package: package.to_owned(), target: target.name, executable };
+        let art = SupportArtifact { package: a.package_id, target: target.name, executable };
         if !out.contains(&art) {
             out.push(art);
         }
     }
     out
+}
+
+/// A shared uplift path can hold only one support executable at launch.
+fn verify_support_paths(artifacts: &[SupportArtifact]) -> Result<(), DevError> {
+    let mut by_path = std::collections::HashMap::new();
+    for artifact in artifacts {
+        if let Some(first) = by_path.insert(&artifact.executable, artifact)
+            && first != artifact
+        {
+            return Err(DevError::Build(format!(
+                "support executables {} ({}) and {} ({}) share the path {}",
+                first.target, first.package, artifact.target, artifact.package, artifact.executable
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The support executables' identities as fingerprint lines: package,
@@ -252,6 +271,7 @@ pub(crate) fn support_fingerprint_with(
     artifacts: &[SupportArtifact],
     digest: &mut dyn FnMut(&str) -> Result<String, DevError>,
 ) -> Result<Vec<String>, DevError> {
+    verify_support_paths(artifacts)?;
     let mut out = Vec::with_capacity(artifacts.len());
     for a in artifacts {
         let hash = digest(&a.executable)?;
@@ -566,16 +586,6 @@ fn superseded_reason(drift: &[String]) -> String {
     format!("artifacts changed since the plan - {}", drift.join("; "))
 }
 
-/// The `success` of cargo's `build-finished` record, when `line` is one.
-fn build_finished(line: &str) -> Option<bool> {
-    #[derive(serde::Deserialize)]
-    struct Finished {
-        reason: String,
-        success: bool,
-    }
-    serde_json::from_str::<Finished>(line).ok().filter(|f| f.reason == "build-finished").map(|f| f.success)
-}
-
 /// Reads a serial run's cargo stdout up to `build-finished`, then holds the
 /// build that stream describes to the plan and settles the gate the shim's
 /// connections wait on. On drift outside a certifying claim the lane is
@@ -588,24 +598,22 @@ struct BuildVerifier {
     gate: std::sync::Arc<crate::test_runner::BuildGate>,
     tap: LaneTap,
     strict: bool,
-    stream: String,
-    closed: bool,
+    stream: Option<ArtifactStream>,
 }
 
 impl BuildVerifier {
     fn line(&mut self, line: &str) {
-        if self.closed {
-            return;
-        }
-        self.stream.push_str(line);
-        self.stream.push('\n');
-        let Some(success) = build_finished(line) else {
-            return;
-        };
-        self.closed = true;
+        let Some(stream) = &mut self.stream else { return };
+        let Some(status) = stream.line(line) else { return };
+        let Some(stream) = self.stream.take() else { return };
         self.gate.receive();
-        let verdict = if success { self.compare() } else { crate::test_runner::GateState::BuildFailed };
-        self.stream = String::new();
+        use crate::test_runner::GateState;
+        let verdict = match status {
+            Ok(false) => GateState::BuildFailed,
+            Err(()) => GateState::Failed("cargo reported a malformed build-finished record".into()),
+            Ok(true) if stream.malformed => GateState::Failed("cargo reported malformed build artifacts".into()),
+            Ok(true) => self.compare(stream.binaries, &stream.index),
+        };
         // Recorded before the gate opens, so no harness of a superseded lane
         // runs ahead of the record that says so.
         if let crate::test_runner::GateState::Drift(drift) = &verdict
@@ -617,8 +625,7 @@ impl BuildVerifier {
         self.gate.settle(verdict);
     }
 
-    fn compare(&self) -> crate::test_runner::GateState {
-        let (binaries, index, _) = parse_test_binaries(&self.stream);
+    fn compare(&self, binaries: Vec<TestBinary>, index: &BuildRuntimeIndex) -> crate::test_runner::GateState {
         let check = DriftCheck {
             artifacts: self.check.artifacts.clone(),
             target_filters: &self.check.target_filters,
@@ -626,7 +633,7 @@ impl BuildVerifier {
             runtime_fingerprint: self.check.runtime_fingerprint.as_ref(),
             support_fingerprint: &self.check.support_fingerprint,
         };
-        match check.compare_built(&[(self.resolution.clone(), binaries)], &index, &self.check.support) {
+        match check.compare_built(&[(self.resolution.clone(), binaries)], index, &self.check.support) {
             Ok(drift) if drift.is_empty() => crate::test_runner::GateState::Clean,
             Ok(drift) => crate::test_runner::GateState::Drift(drift),
             Err(e) => crate::test_runner::GateState::Failed(e.to_string()),
@@ -636,8 +643,8 @@ impl BuildVerifier {
 
 /// What a gated serial run's build verdict means once cargo is done.
 ///
-/// - The planned build, or a build that failed (the ordinary failure path
-///   reports it): nothing.
+/// - The planned build, or a failed build with a failing cargo exit status:
+///   the ordinary result path reports it.
 /// - No build stream from a cargo that itself failed: cargo's failure, which
 ///   the ordinary path reports.
 /// - A comparison that could not be made: the run's error in every mode, as
@@ -658,7 +665,11 @@ fn gate_outcome(
 ) -> Result<(), DevError> {
     use crate::test_runner::GateState as G;
     match state {
-        G::Clean | G::BuildFailed => Ok(()),
+        G::Clean => Ok(()),
+        G::BuildFailed if !cargo_succeeded => Ok(()),
+        G::BuildFailed => Err(DevError::Build(format!(
+            "cargo reported a failed build but exited successfully for: {full_command}"
+        ))),
         G::Pending | G::Received if !cargo_succeeded => Ok(()),
         G::Failed(detail) => Err(DevError::Build(format!(
             "test {unit}: the build could not be verified against the plan: {detail}"
@@ -850,8 +861,7 @@ fn run_one_test_sweep(
         gate,
         tap: observe.tap.clone(),
         strict,
-        stream: String::new(),
-        closed: false,
+        stream: Some(ArtifactStream::default()),
     });
 
     let mut args: Vec<String> = vec!["test".into(), "--message-format=json".into()];

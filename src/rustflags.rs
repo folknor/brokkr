@@ -15,10 +15,9 @@
 //! `-fuse-ld=lld`, its `relocation-model=pic` all vanish at once. Within a
 //! single source cargo *does* merge across config files, joining arrays with
 //! higher-precedence entries placed later - and `--config` on the command line
-//! is the highest-precedence config source there is. So a flag injected with
-//! `--config` lands in the same layer the project already uses, appended after
-//! the project's own entries, which is exactly what a lint allow needs (rustc
-//! resolves conflicting lint levels last-wins).
+//! is the highest-precedence config source there is. Its flags come last
+//! within the selected key. Cargo still joins matching cfg keys in key order,
+//! which matters for lint levels because rustc resolves conflicts last-wins.
 //!
 //! The catch, and the reason this module exists rather than a one-line
 //! `--config` in the caller: injecting at the *wrong* layer is silently
@@ -174,21 +173,12 @@ impl RustflagsEnv {
         })?;
         let encoded = self.kind.encoded_env();
         if key == encoded {
-            let mut parts: Vec<String> = if existing.is_empty() {
-                Vec::new()
-            } else {
-                existing.split('\u{1f}').map(str::to_owned).collect()
-            };
+            let mut parts = decode_encoded_flags(existing);
             parts.extend(additions.iter().cloned());
             return Ok(Some((key.to_owned(), parts.join("\u{1f}"))));
         }
         if !additions.iter().all(|a| survives_plain_split(a)) {
-            let mut parts: Vec<String> = existing
-                .split(' ')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect();
+            let mut parts = decode_plain_flags(existing);
             parts.extend(additions.iter().cloned());
             return Ok(Some((encoded.to_owned(), parts.join("\u{1f}"))));
         }
@@ -222,7 +212,7 @@ impl RustflagsEnv {
 
     /// Include Cargo's config-shaped rustflags environment sources in the
     /// invocation notice, identifying target variables through the same
-    /// target/config view as [`sink`].
+    /// target/config view as [`decide`].
     pub(crate) fn invocation_notes_for(&self, build_root: &Path) -> Vec<String> {
         let mut notes = self.invocation_notes();
         match read_config_files_under(build_root, EffectiveEnv::new(&[])) {
@@ -252,6 +242,23 @@ impl RustflagsEnv {
         }
         notes
     }
+}
+
+fn decode_encoded_flags(value: &str) -> Vec<String> {
+    if value.is_empty() {
+        Vec::new()
+    } else {
+        value.split('\u{1f}').map(str::to_owned).collect()
+    }
+}
+
+fn decode_plain_flags(value: &str) -> Vec<String> {
+    value
+        .split(' ')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Whether one argument comes back unchanged from cargo's decoding of a plain
@@ -964,7 +971,7 @@ fn config_env_entry(
 }
 
 /// The one place brokkr can add flags for this invocation without displacing
-/// the project's own. Determined by [`sink`].
+/// the project's own. Determined by [`decide`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sink {
     /// Source 1 is live: append to `CARGO_ENCODED_RUSTFLAGS` (0x1f-separated).
@@ -972,7 +979,7 @@ pub enum Sink {
     /// Source 2 is live: append to `RUSTFLAGS` (space-separated).
     Env,
     /// Source 3 is live: `--config target."cfg(all())".rustflags=[..]`, which
-    /// joins the matching target entries and lands last. A matching
+    /// joins the matching target entries in Cargo's key order. A matching
     /// `CARGO_TARGET_<triple>_RUSTFLAGS` is the environment form of this source.
     TargetConfig,
     /// Source 4 (or nothing at all): `--config build.rustflags=[..]`. This
@@ -1000,28 +1007,30 @@ impl Sink {
     }
 }
 
-/// Decide the rustflags sink for a cargo invocation rooted at `build_root`:
-/// [`decide`] for [`FlagKind::Rustc`], keeping only the layer.
-pub(crate) fn sink(
+/// Describe the plain-sweep destination from the rendered flags.
+pub(crate) fn allow_destination(
     build_root: &Path,
-    sweep_sets_rustflags: bool,
-    target: Option<&crate::target_platform::TargetFacts>,
-    cargo_env: EffectiveEnv<'_>,
-) -> Sink {
-    decide(
-        FlagKind::Rustc,
-        build_root,
-        sweep_sets_rustflags,
-        target,
-        cargo_env,
-    )
-    .sink
+    flags: &[String],
+) -> Result<Option<String>, crate::error::DevError> {
+    let cargo_env = EffectiveEnv::new(&[]);
+    let (env_flags, args) = plumbing(build_root, false, None, cargo_env, flags)?;
+    if let Some(arg) = args.get(1) {
+        // The key comes first; a flag value may itself contain `=[`.
+        return Ok(arg
+            .split_once("=[")
+            .map(|(key, _)| format!("--config {key}")));
+    }
+    Ok(RustflagsEnv::from(cargo_env)
+        .compose(env_flags)?
+        .map(|(key, _)| key))
 }
 
 /// Where brokkr's flags of one kind go, and whether that answer is proven.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SinkDecision {
     pub(crate) sink: Sink,
+    /// A shared final cfg key writable as an array, for lint allows.
+    last_cfg: Option<String>,
     /// A config file that sets the sink's `--config` key as a string. Cargo
     /// refuses to merge brokkr's array into it, so placing flags there is
     /// refused ([`SinkDecision::refuse_string_destination`]). Only set for
@@ -1114,6 +1123,7 @@ pub(crate) fn decide(
     if let Some(sink) = env_sink(sweep_sets_env, &env) {
         return SinkDecision {
             sink,
+            last_cfg: None,
             certain: true,
             string_destination: None,
         };
@@ -1127,6 +1137,7 @@ pub(crate) fn decide(
         Err(_) => {
             return SinkDecision {
                 sink: Sink::BuildConfig,
+                last_cfg: None,
                 certain: false,
                 string_destination: None,
             };
@@ -1177,121 +1188,153 @@ fn decide_config_layer(
             None => {
                 return SinkDecision {
                     sink: Sink::BuildConfig,
+                    last_cfg: None,
                     certain: false,
                     string_destination: None,
                 };
             }
         },
     };
-    let answers: Vec<Option<bool>> = if triples.is_empty() {
-        // No host triple could be read: the host's cfg values still decide
-        // `cfg(...)` tables, but no bare triple table can be confirmed.
-        vec![triple_source_live(
-            kind,
-            files,
-            None,
-            Platform::Host(None),
-            cargo_env,
-        )]
+    let platforms: Vec<_> = if triples.is_empty() {
+        vec![Platform::Host(None)]
     } else {
         triples
             .iter()
-            .map(|triple| {
-                let platform = match target {
-                    Some(t) => Platform::Target(t),
-                    None if host.as_deref() == Some(triple.as_str()) => {
-                        Platform::Host(host.as_deref())
-                    }
-                    None => Platform::Unknown(triple),
-                };
-                triple_source_live(kind, files, Some(triple), platform, cargo_env)
+            .map(|triple| match target {
+                Some(t) => Platform::Target(t),
+                None if host.as_deref() == Some(triple.as_str()) => Platform::Host(host.as_deref()),
+                None => Platform::Unknown(triple),
             })
             .collect()
     };
-    if answers.iter().all(|a| *a == Some(true)) {
+    decide_config_platforms(kind, files, &platforms, cargo_env)
+}
+
+fn decide_config_platforms(
+    kind: FlagKind,
+    files: &[(PathBuf, toml::Table)],
+    platforms: &[Platform<'_>],
+    cargo_env: EffectiveEnv<'_>,
+) -> SinkDecision {
+    let answers: Vec<_> = platforms
+        .iter()
+        .map(|platform| resolve_target_flags(kind, files, *platform, cargo_env))
+        .collect();
+    if answers.iter().all(|answer| answer.live() == Some(true)) {
+        let last_cfg = answers
+            .first()
+            .and_then(|answer| answer.last_cfg)
+            .filter(|last| {
+                *last > "cfg(all())"
+                    && answers
+                        .iter()
+                        .all(|answer| !answer.uncertain && answer.last_cfg == Some(*last))
+                    && !files.iter().any(|(_, doc)| {
+                        matches!(
+                            target_flag_value(doc, last, kind),
+                            Some(toml::Value::String(_))
+                        )
+                    })
+            });
         SinkDecision {
             sink: Sink::TargetConfig,
+            last_cfg: last_cfg.map(str::to_owned),
             certain: true,
             string_destination: None,
         }
     } else {
         SinkDecision {
             sink: Sink::BuildConfig,
-            certain: answers.iter().all(|a| *a == Some(false)),
+            last_cfg: None,
+            certain: answers.iter().all(|answer| answer.live() == Some(false)),
             string_destination: None,
         }
     }
 }
 
-/// Whether source 3 is live for one platform, three-valued: `Some(true)` when
-/// some contribution is proven - the triple key or a `cfg(...)` that evaluates
-/// true having non-empty flags once merged across the chain as cargo merges
-/// them (a string replaces lower layers, an array appends), or a non-empty
-/// `CARGO_TARGET_<triple>_<KIND>` - `Some(false)` when none can contribute,
-/// `None` when nothing is proven but something could not be judged. An
-/// undecided table cannot cancel a proven one, and a lower layer's flags a
-/// higher layer replaced cannot prove anything. A set-but-empty target env
-/// variable proves nothing: unlike the two top-level env sources, an empty
-/// target source falls through to `build.<key>`.
-fn triple_source_live(
+/// Known flags in Cargo order. A known nonempty contribution proves the
+/// layer live even when an unknown contribution prevents recording full argv.
+#[derive(Default)]
+struct TargetFlags<'a> {
+    flags: Vec<String>,
+    uncertain: bool,
+    last_cfg: Option<&'a str>,
+}
+
+impl TargetFlags<'_> {
+    fn live(&self) -> Option<bool> {
+        if self.flags.is_empty() {
+            (!self.uncertain).then_some(false)
+        } else {
+            Some(true)
+        }
+    }
+}
+
+fn target_flag_value<'a>(
+    doc: &'a toml::Table,
+    selector: &str,
     kind: FlagKind,
-    files: &[(PathBuf, toml::Table)],
-    triple: Option<&str>,
+) -> Option<&'a toml::Value> {
+    doc.get("target")?
+        .as_table()?
+        .get(selector)?
+        .as_table()?
+        .get(kind.key())
+}
+
+fn resolve_target_flags<'a>(
+    kind: FlagKind,
+    files: &'a [(PathBuf, toml::Table)],
     platform: Platform<'_>,
-    cargo_env: EffectiveEnv<'_>,
-) -> Option<bool> {
-    let flags_of = |selector: &str| {
-        let selector = selector.to_owned();
-        merged_config_flags(files, move |doc: &toml::Table| {
-            doc.get("target")?
-                .as_table()?
-                .get(&selector)?
-                .as_table()?
-                .get(kind.key())
-                .cloned()
-        })
-    };
-    // `Some(true)` non-empty, `Some(false)` absent or empty, `None` unreadable.
-    let non_empty = |merged: Option<Option<Vec<String>>>| match merged {
-        Some(Some(flags)) => Some(!flags.is_empty()),
-        Some(None) => Some(false),
-        None => None,
-    };
-    let mut undecided = false;
+    env: EffectiveEnv<'_>,
+) -> TargetFlags<'a> {
+    let mut resolved = TargetFlags::default();
     let selectors: BTreeSet<&str> = files
         .iter()
         .filter_map(|(_, doc)| doc.get("target")?.as_table())
         .flat_map(|targets| targets.keys().map(String::as_str))
         .collect();
-    for selector in selectors {
-        let flagged = non_empty(flags_of(selector));
-        if flagged == Some(false) {
-            continue;
+    let merged = |selector| {
+        merged_config_flags(files, |doc| target_flag_value(doc, selector, kind).cloned())
+    };
+    if let Some(triple) = platform.triple() {
+        match merged(triple) {
+            Some(flags) => resolved.flags.extend(flags.into_iter().flatten()),
+            None => resolved.uncertain = true,
         }
+        if let Some(value) = env.get_os(&kind.target_env_var(triple)) {
+            match value.to_str() {
+                Some(value) => resolved
+                    .flags
+                    .extend(value.split_whitespace().map(str::to_owned)),
+                None => resolved.uncertain = true,
+            }
+        }
+    }
+    for selector in selectors {
         let matches = match selector
             .strip_prefix("cfg(")
             .and_then(|s| s.strip_suffix(')'))
         {
             Some(expr) => eval_cfg_on(expr, platform),
-            None => triple.map(|t| t == selector),
+            None if platform.triple().is_none() || selector.starts_with("cfg(") => None,
+            None => continue,
         };
-        match (matches, flagged) {
-            (Some(true), Some(true)) => return Some(true),
-            (Some(false), _) => {}
-            _ => undecided = true,
+        if matches == Some(false) {
+            continue;
+        }
+        match (matches, merged(selector)) {
+            (_, Some(None)) => {}
+            (_, Some(Some(flags))) if flags.is_empty() => {}
+            (Some(true), Some(Some(flags))) => {
+                resolved.flags.extend(flags);
+                resolved.last_cfg = Some(selector);
+            }
+            _ => resolved.uncertain = true,
         }
     }
-    if let Some(t) = triple {
-        match cargo_env
-            .get_os(&kind.target_env_var(t))
-            .map(std::ffi::OsString::into_string)
-        {
-            Some(Ok(v)) if v.split_whitespace().next().is_some() => return Some(true),
-            Some(Err(_)) => undecided = true,
-            _ => {}
-        }
-    }
-    if undecided { None } else { Some(false) }
+    resolved
 }
 
 /// Resolve the environment-backed sink independently from process and config
@@ -1374,20 +1417,9 @@ pub(crate) fn effective_rustflags(build_root: &Path, env: EffectiveEnv<'_>) -> E
             return undecided;
         };
         let flags = if key == "CARGO_ENCODED_RUSTFLAGS" {
-            value
-                .split('\u{1f}')
-                .filter(|f| !f.is_empty())
-                .map(str::to_owned)
-                .collect()
+            decode_encoded_flags(value)
         } else {
-            // Cargo's split: literal spaces, each piece trimmed, empties
-            // dropped. A tab or non-breaking space inside a piece stays.
-            value
-                .split(' ')
-                .map(str::trim)
-                .filter(|f| !f.is_empty())
-                .map(str::to_owned)
-                .collect()
+            decode_plain_flags(value)
         };
         let source = if key == "CARGO_ENCODED_RUSTFLAGS" {
             "env:CARGO_ENCODED_RUSTFLAGS"
@@ -1450,40 +1482,12 @@ fn target_table_flags(
     platform: Platform<'_>,
     env: EffectiveEnv<'_>,
 ) -> Option<Option<Vec<String>>> {
-    let target_key = |selector: &str| {
-        let selector = selector.to_owned();
-        move |doc: &toml::Table| -> Option<toml::Value> {
-            doc.get("target")?
-                .as_table()?
-                .get(&selector)?
-                .as_table()?
-                .get("rustflags")
-                .cloned()
-        }
-    };
-    let mut flags: Vec<String> =
-        merged_config_flags(files, target_key(triple))?.unwrap_or_default();
-    if let Some(value) = env.get_os(&target_rustflags_env_var(triple)) {
-        flags.extend(value.to_str()?.split_whitespace().map(str::to_owned));
+    debug_assert_eq!(platform.triple(), Some(triple));
+    let resolved = resolve_target_flags(FlagKind::Rustc, files, platform, env);
+    if resolved.uncertain {
+        return None;
     }
-    let cfg_selectors: BTreeSet<&str> = files
-        .iter()
-        .filter_map(|(_, doc)| doc.get("target")?.as_table())
-        .flat_map(|targets| targets.keys().map(String::as_str))
-        .filter(|selector| selector.starts_with("cfg("))
-        .collect();
-    for selector in cfg_selectors {
-        let Some(cfg_flags) = merged_config_flags(files, target_key(selector))? else {
-            continue;
-        };
-        let expr = selector
-            .strip_prefix("cfg(")
-            .and_then(|s| s.strip_suffix(')'))?;
-        if eval_cfg_on(expr, platform)? {
-            flags.extend(cfg_flags);
-        }
-    }
-    Some((!flags.is_empty()).then_some(flags))
+    Some((!resolved.flags.is_empty()).then_some(resolved.flags))
 }
 
 /// Source 4: `build.rustflags` merged across the chain, then
@@ -1562,6 +1566,13 @@ pub(crate) fn plumbing<'a>(
     if decision.sink.is_env() {
         Ok((allow_flags, Vec::new()))
     } else {
+        if let Some(selector) = &decision.last_cfg {
+            let key = format!("target.{}.rustflags", toml_string(selector));
+            return Ok((&[], config_args_at(&key, allow_flags)));
+        }
+        // A final key can differ between targets, be a string, or depend on
+        // unknown cfg facts. Keep the original key in those cases. Moving to
+        // an env source would replace Cargo's per-target flag lists.
         decision.refuse_string_destination(FlagKind::Rustc, allow_flags)?;
         Ok((&[], config_args(decision.sink, allow_flags)))
     }
@@ -1582,6 +1593,13 @@ pub(crate) fn config_args_for(kind: FlagKind, sink: Sink, flags: &[String]) -> V
         Sink::TargetConfig => format!("target.\"cfg(all())\".{}", kind.key()),
         _ => format!("build.{}", kind.key()),
     };
+    config_args_at(&key, flags)
+}
+
+fn config_args_at(key: &str, flags: &[String]) -> Vec<String> {
+    if flags.is_empty() {
+        return Vec::new();
+    }
     let list = flags
         .iter()
         .map(|f| toml_string(f))
@@ -1684,7 +1702,7 @@ fn target_key_triple(value: &str, host: Option<&str>) -> Option<String> {
     )
 }
 
-/// Whether [`sink`]'s answer for a plain sweep (one exporting no `rustflags`)
+/// Whether [`decide`]'s answer for a plain sweep (one exporting no `rustflags`)
 /// might be inert: it fell through to `build.rustflags` on a guess
 /// ([`SinkDecision::certain`]). If an undecided target table does match,
 /// cargo reads it instead and the injected flags do nothing. The fall-through
@@ -1945,20 +1963,15 @@ mod tests {
         let host = Platform::Host(Some("x86_64-unknown-linux-gnu"));
         let none: [(&str, &str); 0] = [];
         let live = |files: &[(PathBuf, toml::Table)]| {
-            triple_source_live(
-                FlagKind::Rustc,
-                files,
-                Some("x86_64-unknown-linux-gnu"),
-                host,
-                EffectiveEnv::new(&none),
-            ) == Some(true)
+            resolve_target_flags(FlagKind::Rustc, files, host, EffectiveEnv::new(&none)).live()
+                == Some(true)
         };
 
         // A string value counts, not only a non-empty array.
         assert!(live(&[doc(
             "[target.'cfg(all())']\nrustflags = \"-Dwarnings\"\n"
         )]));
-        // A higher layer's empty string replaces the lower array: nothing left.
+        // A string and array conflict gives no proof the target source is live.
         assert!(!live(&[
             doc("[target.'cfg(all())']\nrustflags = \"\"\n"),
             doc("[target.'cfg(all())']\nrustflags = [\"-Dwarnings\"]\n"),
@@ -1969,8 +1982,7 @@ mod tests {
              [target.'cfg(target_has_atomic = \"128\")']\nrustflags = [\"-Cx\"]\n"
         )]));
         assert!(!live(&[doc("[build]\nrustflags = [\"-Cx\"]\n")]));
-        // Replacement and an undecided table together: the replaced lower
-        // layer's flags prove nothing (the review's counterexample).
+        // A merge conflict and an undecided table prove no live contribution.
         assert!(!live(&[
             doc("[build]\nrustflags = [\"-Ctarget-cpu=native\"]\n\
                  [target.'cfg(all())']\nrustflags = \"\"\n\
@@ -1981,6 +1993,40 @@ mod tests {
         assert!(live(&[doc(
             "[target.x86_64-unknown-linux-gnu]\nrustflags = [\"-Cx\"]\n"
         )]));
+    }
+
+    #[test]
+    fn lint_allows_can_use_the_final_matching_array_key() {
+        let triple = "x86_64-unknown-linux-gnu";
+        let env = EffectiveEnv::new(&[]);
+        let files = [(
+            PathBuf::from("c"),
+            doc("[target.'cfg(all())']\nrustflags = [\"-Cfirst\"]\n\
+             [target.'cfg(not(any()))']\nrustflags = [\"-Dwarnings\"]\n"),
+        )];
+        let platform = Platform::Unknown(triple);
+        let resolved = resolve_target_flags(FlagKind::Rustc, &files, platform, env);
+        assert_eq!(resolved.flags, ["-Cfirst", "-Dwarnings"]);
+        let decision = decide_config_platforms(FlagKind::Rustc, &files, &[platform], env);
+        assert_eq!(decision.sink, Sink::TargetConfig);
+        assert_eq!(decision.last_cfg.as_deref(), Some("cfg(not(any()))"));
+    }
+
+    #[test]
+    fn unknown_cfg_does_not_hide_a_proven_live_layer() {
+        let triple = "x86_64-unknown-linux-gnu";
+        let env = EffectiveEnv::new(&[]);
+        let files = [(
+            PathBuf::from("c"),
+            doc("[target.'cfg(all())']\nrustflags = [\"-Cfirst\"]\n\
+             [target.'cfg(unix)']\nrustflags = [\"-Dwarnings\"]\n"),
+        )];
+        let platform = Platform::Unknown(triple);
+        let decision = decide_config_platforms(FlagKind::Rustc, &files, &[platform], env);
+        assert_eq!(decision.sink, Sink::TargetConfig);
+        assert!(decision.certain);
+        assert_eq!(decision.last_cfg, None);
+        assert_eq!(target_table_flags(&files, triple, platform, env), None);
     }
 
     #[test]
@@ -2089,6 +2135,7 @@ mod tests {
         );
         let decision = SinkDecision {
             sink: Sink::BuildConfig,
+            last_cfg: None,
             certain: true,
             string_destination: found,
         };
@@ -2413,13 +2460,14 @@ mod tests {
     /// whose triple is `triple` (`None`: the host triple could not be read).
     fn has_matching_target_rustflags(doc: &toml::Table, triple: Option<&str>) -> bool {
         let none: [(&str, &str); 0] = [];
-        triple_source_live(
+        resolve_target_flags(
             FlagKind::Rustc,
             &[(PathBuf::from("c"), doc.clone())],
-            triple,
             Platform::Host(triple),
             EffectiveEnv::new(&none),
-        ) == Some(true)
+        )
+        .live()
+            == Some(true)
     }
 
     #[test]
@@ -2429,13 +2477,13 @@ mod tests {
         let none: [(&str, &str); 0] = [];
         let env = EffectiveEnv::new(&none);
         let live = |text: &str| {
-            triple_source_live(
+            resolve_target_flags(
                 FlagKind::Rustdoc,
                 &[(PathBuf::from("c"), doc(text))],
-                Some("aarch64-pc-windows-msvc"),
                 Platform::Unknown("aarch64-pc-windows-msvc"),
                 env,
             )
+            .live()
         };
         assert_eq!(
             live("[target.'cfg(unix)']\nrustdocflags = [\"-x\"]\n"),
@@ -2465,13 +2513,13 @@ mod tests {
         assert_eq!(var, "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTDOCFLAGS");
         let live = |value: &str| {
             let pairs = [(var.as_str(), value)];
-            triple_source_live(
+            resolve_target_flags(
                 FlagKind::Rustdoc,
                 &[],
-                Some(triple),
                 Platform::Host(Some(triple)),
                 EffectiveEnv::new(&pairs),
             )
+            .live()
         };
         assert_eq!(live("  "), Some(false));
         assert_eq!(live("--cfg x"), Some(true));
@@ -2521,6 +2569,14 @@ mod tests {
             EffectiveEnv::new(&[("RUSTDOCFLAGS", "x")]),
         );
         assert_eq!(env_sink(false, &env), Some(Sink::Env));
+    }
+
+    #[test]
+    fn encoded_flags_keep_empty_fields_when_the_value_is_nonempty() {
+        let pairs = [("CARGO_ENCODED_RUSTFLAGS", "-Dwarnings\u{1f}\u{1f}-Aval")];
+        let effective = effective_rustflags(Path::new("."), EffectiveEnv::new(&pairs));
+        assert_eq!(effective.source, "env:CARGO_ENCODED_RUSTFLAGS");
+        assert_eq!(effective.flags.unwrap(), ["-Dwarnings", "", "-Aval"]);
     }
 
     #[test]

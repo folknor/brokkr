@@ -138,6 +138,18 @@ pub fn run(args: &CritArgs, detection: Option<&crate::project::Detection>) -> Re
     // The guard exists to catch changes that make a commit hash a lie about
     // what was measured. It therefore has to be asked at a moment when the only
     // thing that could have made the tree dirty is the user.
+    // A moving ref must name the same commit for the label and the checkout.
+    let pinned_commit = match (
+        args.commit.as_deref(),
+        args.target.as_deref(),
+        &compare,
+        &args.name,
+    ) {
+        (Some(rev), Some(_), None, None) => {
+            Some(crate::git::resolve_commit(build_root.as_path(), rev)?)
+        }
+        _ => None,
+    };
     let baseline = match (&compare, args.target.as_deref()) {
         // Comparison samples nothing, and the bare index measures nothing;
         // neither needs a name, and neither should be blocked by a dirty tree.
@@ -146,6 +158,7 @@ pub fn run(args: &CritArgs, detection: Option<&crate::project::Detection>) -> Re
             build_root.as_path(),
             &included_config_files,
             args,
+            pinned_commit.as_ref(),
         )?),
     };
 
@@ -162,7 +175,10 @@ pub fn run(args: &CritArgs, detection: Option<&crate::project::Detection>) -> Re
         project.as_ref(),
         project_root,
         build_root,
-        args.commit.as_deref(),
+        pinned_commit
+            .as_ref()
+            .map(crate::git::Commit::as_str)
+            .or(args.commit.as_deref()),
         false,
         &tree,
         keep,
@@ -322,12 +338,8 @@ fn compare_baselines(
 
 /// The recorded baseline `name` refers to.
 ///
-/// A stored name is taken as-is. Otherwise, when `name` is a revision git can
-/// resolve, the baseline recorded for that commit: first under the fixed-width
-/// name ([`crate::git::Commit::short`]) a measuring run now saves under, then under
-/// any shorter hash prefix of the same commit - the names `git rev-parse
-/// --short` produced before the width was pinned, which grew with the repo. So
-/// `--compare` takes a hash at whatever width it was copied, or a ref.
+/// An exact label wins. A revision looks up the full object id first, then
+/// historical labels that uniquely abbreviate that object in this repo.
 fn resolve_stored_baseline(home: &Path, build_root: &Path, name: &str) -> Result<String, DevError> {
     stamp::validate_label(name)?;
     if stamp::stamp_path(home, name).exists() {
@@ -341,8 +353,13 @@ fn resolve_stored_baseline(home: &Path, build_root: &Path, name: &str) -> Result
     let Ok(commit) = crate::git::resolve_commit(build_root, name) else {
         return Err(missing());
     };
+    if stamp::stamp_path(home, commit.as_str()).exists() {
+        return Ok(commit.as_str().to_owned());
+    }
     let short = commit.short();
-    if stamp::stamp_path(home, short.as_str()).exists() {
+    if stamp::stamp_path(home, short.as_str()).exists()
+        && crate::git::uniquely_abbreviates(build_root, short.as_str(), &commit)
+    {
         return Ok(short.as_str().to_owned());
     }
     let legacy: Vec<String> = stored_baseline_names(home)
@@ -350,7 +367,9 @@ fn resolve_stored_baseline(home: &Path, build_root: &Path, name: &str) -> Result
         .filter(|n| {
             n.len() >= 4
                 && n.bytes().all(|b| b.is_ascii_hexdigit())
+                && n.as_str() != short.as_str()
                 && commit.as_str().starts_with(n.as_str())
+                && crate::git::uniquely_abbreviates(build_root, n, &commit)
         })
         .collect();
     match legacy.as_slice() {
@@ -436,7 +455,7 @@ fn check_environments(home: &Path, a: &str, b: &str, lenient: bool) -> Result<()
 
 /// Decide what to call the baseline this run produces.
 ///
-/// A clean tree names itself: the short hash is stable, meaningful, and
+/// A clean tree names itself: the full object id is stable, unique, and
 /// reproducible from the git log. A dirty tree has no such name - and the
 /// obvious fallback of `<hash>-dirty` is the worst option available, because
 /// the edit-measure-edit-measure loop is the most common way to use this
@@ -450,40 +469,28 @@ fn resolve_baseline_name(
     build_root: &Path,
     included_config_files: &[PathBuf],
     args: &CritArgs,
+    pinned_commit: Option<&crate::git::Commit>,
 ) -> Result<String, DevError> {
     if let Some(name) = &args.name {
         stamp::validate_label(name)?;
         return Ok(name.clone());
     }
-    // A `--commit` run measures a fresh checkout of exactly that ref, so the
-    // ref names the baseline and the working tree's state is irrelevant - there
-    // is nothing uncommitted in a tree nobody has edited. Resolved against the
-    // live repo, before the worktree exists.
-    //
-    // Named by the fixed-width abbreviation (`Commit::short`), so a commit's
-    // baseline keeps its name as the repo grows and whatever ref or hash width
-    // `--commit` was given.
-    if let Some(commit) = &args.commit {
-        return Ok(crate::git::resolve_commit(build_root, commit)?
-            .short()
-            .as_str()
-            .to_owned());
+    if let Some(commit) = pinned_commit {
+        return Ok(commit.as_str().to_owned());
     }
-    let short = crate::git::resolve_commit(build_root, "HEAD")?
-        .short()
-        .as_str()
-        .to_owned();
+    let commit = crate::git::resolve_commit(build_root, "HEAD")?;
     if is_dirty(build_root, included_config_files)? {
         return Err(DevError::Preflight(vec![
             format!(
-                "the tree has uncommitted changes, so '{short}' would not \
-                 identify what was measured"
+                "the tree has uncommitted changes, so '{}' would not \
+                 identify what was measured",
+                commit.short()
             ),
             "re-running after another edit would silently overwrite it".into(),
             "name this baseline with `--name <label>`, or commit first".into(),
         ]));
     }
-    Ok(short)
+    Ok(commit.as_str().to_owned())
 }
 
 /// True when a source or build-input change keeps a commit from naming the
@@ -595,6 +602,32 @@ fn cargo_bench(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colliding_short_ids_get_distinct_automatic_baseline_names() {
+        let first: crate::git::Commit = format!("012345678{}", "a".repeat(31))
+            .parse()
+            .expect("first id");
+        let second: crate::git::Commit = format!("012345678{}", "b".repeat(31))
+            .parse()
+            .expect("second id");
+        assert_eq!(first.short(), second.short());
+
+        let args = CritArgs {
+            target: Some("sample".into()),
+            commit: Some("sample-ref".into()),
+            compare: None,
+            baselines: false,
+            name: None,
+            lenient: false,
+            args: Vec::new(),
+        };
+        for commit in [&first, &second] {
+            let name = resolve_baseline_name(Path::new("."), &[], &args, Some(commit))
+                .expect("automatic baseline name");
+            assert_eq!(name, commit.as_str());
+        }
+    }
 
     fn estimate(dir: &Path, bench: &str, baseline: &str) -> PathBuf {
         let path = dir.join(bench).join(baseline).join("estimates.json");

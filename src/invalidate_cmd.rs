@@ -79,7 +79,7 @@ pub(crate) fn cmd_invalidate(
 fn preview(ids: &[RunId], store: &RunStore, descriptor: &str) -> Result<(), DevError> {
     output::result_msg(&format!("{} UUID(s) match {descriptor}:", ids.len()));
     for id in ids {
-        let short = &id.as_str()[..8.min(id.as_str().len())];
+        let short = id.short();
         let results_row = store.result_preview(id)?;
         let sidecar_present = store.has_sidecar_data(id)?;
         let detail = match results_row {

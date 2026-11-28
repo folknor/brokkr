@@ -198,6 +198,15 @@ impl ExecutionOutcome {
             .count()
     }
 
+    /// Each terminal record's name, retaining occurrences across streams and suites.
+    pub(crate) fn terminal_names(&self) -> impl Iterator<Item = &str> {
+        self.streams
+            .values()
+            .flat_map(|stream| stream.tests.iter())
+            .filter(|(_, test)| test.terminal.is_some())
+            .map(|((_, name), _)| name.as_str())
+    }
+
     /// The result of the one test by this name. `None` when no stream or
     /// several report it - a second occurrence, finished or not, makes the
     /// name ambiguous, and an ambiguous name proves nothing passed.
@@ -244,16 +253,15 @@ impl ExecutionOutcome {
         reasons
     }
 
-    /// Each unsuccessful exit or signal no red test of its own (or, for
-    /// cargo's, anywhere) and no kill explains, in a
+    /// Each signal not attributed to a runner kill, and each unsuccessful
+    /// exit no red test explains (on that stream, or anywhere for cargo), in a
     /// run that saw tests: cargo killed after green suites (its own stream
     /// carries none when harnesses are isolated), an `exit(1)` after the last
     /// test, a death mid-test - naming the tests it left unfinished.
     pub(crate) fn exit_reasons(&self) -> Vec<String> {
         // A run with no test activity anywhere (a build that failed) has its
-        // own report. A red test explains its own harness's exit, and cargo's
-        // - cargo exits nonzero for a harness that failed one - but never
-        // another harness's.
+        // own report. A red test explains its own harness's exit code and
+        // cargo's exit code. A signal is a separate failure.
         if !self.has_test_activity() {
             return Vec::new();
         }
@@ -270,13 +278,16 @@ impl ExecutionOutcome {
         let mut cargo = Vec::new();
         for (id, stream) in &self.streams {
             let is_cargo = matches!(stream.source, StreamSource::Cargo);
-            if !stream.kills.is_empty() || red(stream) || (is_cargo && red_anywhere) {
+            if !stream.kills.is_empty() {
                 continue;
             }
-            let into = if is_cargo { &mut cargo } else { &mut reasons };
-            let how = match stream.exit {
-                Some((_, Some(signal))) => format!("was killed by signal {signal}"),
-                Some((Some(code), None)) if code != 0 => format!("exited with code {code}"),
+            let has_red = red(stream) || (is_cargo && red_anywhere);
+            let (how, into) = match stream.exit {
+                Some((_, Some(signal))) => (format!("was killed by signal {signal}"), &mut reasons),
+                Some((Some(code), None)) if code != 0 && !has_red => (
+                    format!("exited with code {code}"),
+                    if is_cargo { &mut cargo } else { &mut reasons },
+                ),
                 _ => continue,
             };
             // A death mid-test names what was running: the suspect.
@@ -288,7 +299,11 @@ impl ExecutionOutcome {
                 .collect();
             let label = stream.label(*id);
             into.push(if unfinished.is_empty() {
-                format!("{label}: the process {how} though no test failed")
+                if has_red {
+                    format!("{label}: the process {how}")
+                } else {
+                    format!("{label}: the process {how} though no test failed")
+                }
             } else {
                 format!(
                     "{label}: the process {how} while running {}",
@@ -583,4 +598,49 @@ pub(crate) fn lane_verdict(outcome: &ExecutionOutcome) -> LaneVerdict {
         return LaneVerdict::Incomplete;
     }
     LaneVerdict::Pass
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_test_explains_an_exit_code_but_not_a_signal() {
+        let mut outcome = ExecutionOutcome::default();
+        for event in [
+            ObsEvent::SuiteStarted { test_count: 2 },
+            ObsEvent::Started { name: "red".into() },
+            ObsEvent::Finished {
+                name: "red".into(),
+                result: TestResult::Failed,
+            },
+            ObsEvent::Exited {
+                code: Some(101),
+                signal: None,
+            },
+        ] {
+            outcome.observe_event(1, StreamSource::Process, &event);
+        }
+        assert!(outcome.exit_reasons().is_empty());
+
+        outcome.observe_event(
+            1,
+            StreamSource::Process,
+            &ObsEvent::Started {
+                name: "next".into(),
+            },
+        );
+        outcome.observe_event(
+            1,
+            StreamSource::Process,
+            &ObsEvent::Exited {
+                code: None,
+                signal: Some(6),
+            },
+        );
+        assert_eq!(outcome.failed_tests(), vec!["red".to_owned()]);
+        let reasons = outcome.exit_reasons();
+        assert_eq!(reasons.len(), 1);
+        assert!(reasons[0].contains("killed by signal 6 while running next"));
+    }
 }

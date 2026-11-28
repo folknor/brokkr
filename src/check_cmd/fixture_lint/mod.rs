@@ -39,7 +39,7 @@ use crate::config::FixtureLint;
 use crate::error::DevError;
 use crate::output;
 
-use super::{Phase, cargo_line, fmt_wall, phase_elapsed};
+use super::{Phase, TargetClass, cargo_line, fmt_wall, phase_elapsed};
 
 /// Run every selected `[[fixture_lint]]` entry; each failure is reported as
 /// it is found and the phase fails once at the end.
@@ -83,8 +83,7 @@ struct Fixture {
     selector: Vec<String>,
     /// The target's name and root source file.
     target: (String, PathBuf),
-    /// Whether the selected target is the lib (artifact class check).
-    is_lib: bool,
+    class: TargetClass,
 }
 
 fn fail(name: &str, msg: &str) {
@@ -112,12 +111,24 @@ fn seed_lock(
         );
         return Ok(false);
     };
+    let before = lock::before_seed(fixture_lock_path).map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!(
+                "seed_lock: cannot snapshot {}: {e}",
+                output::path(fixture_lock_path)
+            ),
+        )
+    })?;
     crate::atomic_write::replace(fixture_lock_path, &main_lock)?;
     let args = crate::cargo::metadata::Query::resolving().cargo_args();
     cargo_line(commands, &format!("cargo {}", args.join(" ")));
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let prep = output::run_cargo(&arg_refs, dir, env, Some(Phase::FixtureLint))?;
-    if !prep.success() {
+    let result = output::run_cargo(&arg_refs, dir, env, Some(Phase::FixtureLint));
+    if result.as_ref().is_ok_and(output::CapturedOutput::success) {
+        return Ok(true);
+    }
+    if let Ok(prep) = &result {
         fail(
             &f.name,
             &format!(
@@ -125,9 +136,20 @@ fn seed_lock(
                 String::from_utf8_lossy(&prep.stderr).trim_end()
             ),
         );
-        return Ok(false);
     }
-    Ok(true)
+    let restored = lock::restore_seed(fixture_lock_path, before.as_deref());
+    if let Err(e) = &restored {
+        fail(
+            &f.name,
+            &format!(
+                "could not restore {} after seeding failed: {e}",
+                output::path(fixture_lock_path)
+            ),
+        );
+    }
+    result?;
+    restored?;
+    Ok(false)
 }
 
 /// Lint one fixture under every variant. `Ok(Some(summary))` on a pass,
@@ -219,20 +241,7 @@ fn lint_fixture(
         }
         return Ok(None);
     }
-    let lock_before = std::fs::read(&fixture_lock_path).ok();
-
-    let mut ok = true;
-    for v in &f.variants {
-        ok &= lint_variant(project_root, f, v, &fixture, &manifest, &env, commands)?;
-    }
-    if std::fs::read(&fixture_lock_path).ok() != lock_before {
-        fail(
-            &f.name,
-            "the fixture's Cargo.lock changed during the locked lint runs",
-        );
-        ok = false;
-    }
-    if !ok {
+    if !lint_variants(project_root, f, &fixture, &manifest, &env, commands)? {
         return Ok(None);
     }
     let expectations: usize = manifest.files.values().map(Vec::len).sum();
@@ -244,6 +253,36 @@ fn lint_fixture(
         output::count(expectations, "expectation"),
         output::format_bytes(dir_size(&target_dir))
     )))
+}
+
+/// Run the variants with the fixture lock held to its pre-lint bytes.
+fn lint_variants(
+    project_root: &Path,
+    f: &FixtureLint,
+    fixture: &Fixture,
+    manifest: &manifest::Manifest,
+    env: &[(&str, &str)],
+    commands: bool,
+) -> Result<bool, DevError> {
+    let fixture_lock_path = fixture.dir.join("Cargo.lock");
+    let lock_before = std::fs::read(&fixture_lock_path).map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!(
+                "cannot read {} before linting: {e}",
+                output::path(&fixture_lock_path)
+            ),
+        )
+    })?;
+    let variants = f.variants.iter().try_fold(true, |ok, v| {
+        lint_variant(project_root, f, v, fixture, manifest, env, commands).map(|passed| ok & passed)
+    });
+    // Check even when a variant could not run to completion.
+    let lock_check = lock::verify_unchanged(&fixture_lock_path, &lock_before);
+    if let Err(e) = &lock_check {
+        fail(&f.name, e);
+    }
+    Ok(variants? && lock_check.is_ok())
 }
 
 /// Checks that need only the filesystem and git.
@@ -313,19 +352,22 @@ fn shape(dir: &Path, meta: &crate::cargo::metadata::CargoMetadata) -> Result<Fix
         .iter()
         .find(|p| &p.id == root_id)
         .ok_or("the fixture's root package is missing from its metadata")?;
-    let lib_kinds = ["lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"];
     let lib = pkg
         .targets
         .iter()
-        .find(|t| t.kind.iter().any(|k| lib_kinds.contains(&k.as_str())));
+        .find(|t| TargetClass::of(&t.kind) == Some(TargetClass::Lib));
     let bins: Vec<_> = pkg
         .targets
         .iter()
-        .filter(|t| t.kind.iter().any(|k| k == "bin"))
+        .filter(|t| TargetClass::of(&t.kind) == Some(TargetClass::Bin))
         .collect();
-    let (selector, target, is_lib) = match (lib, bins.as_slice()) {
-        (Some(t), _) => (vec!["--lib".to_owned()], t, true),
-        (None, [t]) => (vec!["--bin".to_owned(), t.name.clone()], *t, false),
+    let (selector, target, class) = match (lib, bins.as_slice()) {
+        (Some(t), _) => (vec!["--lib".to_owned()], t, TargetClass::Lib),
+        (None, [t]) => (
+            vec!["--bin".to_owned(), t.name.clone()],
+            *t,
+            TargetClass::Bin,
+        ),
         (None, _) => {
             return Err(format!(
                 "the fixture needs a lib target or exactly one bin; it has {} bins and no lib",
@@ -339,7 +381,7 @@ fn shape(dir: &Path, meta: &crate::cargo::metadata::CargoMetadata) -> Result<Fix
         root_name: pkg.name.clone(),
         selector,
         target: (target.name.clone(), PathBuf::from(&target.src_path)),
-        is_lib,
+        class,
     })
 }
 
@@ -479,11 +521,37 @@ fn lint_variant(
         ));
     }
 
+    let observed = fixture_warnings(diagnostics, fixture, manifest, &mut failures);
+    failures.extend(manifest::verdict(manifest, &observed));
+    for failure in &failures {
+        fail(&label, failure);
+    }
+    Ok(failures.is_empty())
+}
+
+/// Warnings can credit the fixture only if Cargo identifies its package.
+fn fixture_warnings(
+    diagnostics: Vec<crate::diagnostic::Diagnostic>,
+    fixture: &Fixture,
+    manifest: &manifest::Manifest,
+    failures: &mut Vec<String>,
+) -> Vec<manifest::Observed> {
     let root_id = fixture.root_id.to_string();
-    let observed: Vec<manifest::Observed> = diagnostics
-        .iter()
-        .filter(|d| !d.is_error() && d.package_id.as_deref() == Some(root_id.as_str()))
-        .map(|d| {
+    diagnostics
+        .into_iter()
+        .filter(|d| !d.is_error())
+        .filter_map(|d| {
+            match d.package_id.as_deref() {
+                Some(id) if id == root_id.as_str() => {}
+                Some(id) if !id.trim().is_empty() => return None,
+                _ => {
+                    failures.push(format!(
+                        "unattributed: {} (missing package id)",
+                        d.format_one()
+                    ));
+                    return None;
+                }
+            }
             let file = d.site.as_ref().and_then(|s| {
                 let p = if s.file.is_relative() {
                     fixture.dir.join(&s.file)
@@ -496,19 +564,14 @@ fn lint_variant(
                 || "no span".to_owned(),
                 |s| format!("{}:{}", s.file.display(), s.line.unwrap_or(0)),
             );
-            manifest::Observed {
+            Some(manifest::Observed {
                 file,
-                lint: d.code.as_ref().map(|c| c.as_str().to_owned()),
-                message: d.message.clone(),
+                lint: d.code,
+                message: d.message,
                 at,
-            }
+            })
         })
-        .collect();
-    failures.extend(manifest::verdict(manifest, &observed));
-    for failure in &failures {
-        fail(&label, failure);
-    }
-    Ok(failures.is_empty())
+        .collect()
 }
 
 /// The selected target's artifact, compiled (not replayed) and not as a test.
@@ -518,10 +581,8 @@ fn fresh_artifact(stdout: &str, fixture: &Fixture) -> bool {
         reason: String,
         package_id: String,
         target: Target,
-        #[serde(default)]
         fresh: bool,
-        #[serde(default)]
-        profile: Option<Profile>,
+        profile: Profile,
     }
     #[derive(serde::Deserialize)]
     struct Target {
@@ -530,7 +591,6 @@ fn fresh_artifact(stdout: &str, fixture: &Fixture) -> bool {
     }
     #[derive(serde::Deserialize)]
     struct Profile {
-        #[serde(default)]
         test: bool,
     }
     let root = fixture.root_id.to_string();
@@ -541,9 +601,9 @@ fn fresh_artifact(stdout: &str, fixture: &Fixture) -> bool {
             a.reason == "compiler-artifact"
                 && a.package_id == root
                 && a.target.name == fixture.target.0
-                && a.target.kind.iter().any(|k| (k == "bin") != fixture.is_lib)
+                && TargetClass::of(&a.target.kind) == Some(fixture.class)
                 && !a.fresh
-                && !a.profile.is_some_and(|p| p.test)
+                && !a.profile.test
         })
 }
 
@@ -574,14 +634,14 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
-    fn fixture(is_lib: bool) -> Fixture {
+    fn fixture(class: TargetClass) -> Fixture {
         Fixture {
             dir: PathBuf::new(),
             root_id: "path+file:///f#seal@0.0.0".into(),
             root_name: "seal".into(),
             selector: Vec::new(),
             target: ("seal".into(), PathBuf::new()),
-            is_lib,
+            class,
         }
     }
 
@@ -594,11 +654,46 @@ mod tests {
                 r#"{{"reason":"compiler-artifact","package_id":"path+file:///f#seal@0.0.0","target":{{"name":"seal","kind":["{kind}"]}},"fresh":{fresh},"profile":{{"test":{test}}}}}"#
             )
         };
-        assert!(fresh_artifact(&line(false, false, "lib"), &fixture(true)));
-        assert!(!fresh_artifact(&line(true, false, "lib"), &fixture(true)));
-        assert!(!fresh_artifact(&line(false, true, "lib"), &fixture(true)));
+        let lib = fixture(TargetClass::Lib);
+        let bin = fixture(TargetClass::Bin);
+        assert!(fresh_artifact(&line(false, false, "lib"), &lib));
+        assert!(!fresh_artifact(&line(true, false, "lib"), &lib));
+        assert!(!fresh_artifact(&line(false, true, "lib"), &lib));
+        assert!(!fresh_artifact(&line(false, false, "custom-build"), &lib));
+        assert!(!fresh_artifact(&line(false, false, "unknown"), &lib));
         // A lib artifact does not stand in for a selected bin.
-        assert!(!fresh_artifact(&line(false, false, "lib"), &fixture(false)));
-        assert!(fresh_artifact(&line(false, false, "bin"), &fixture(false)));
+        assert!(!fresh_artifact(&line(false, false, "lib"), &bin));
+        assert!(fresh_artifact(&line(false, false, "bin"), &bin));
+    }
+
+    #[test]
+    fn an_artifact_must_explicitly_report_freshness_and_test_mode() {
+        let lib = fixture(TargetClass::Lib);
+        let base = r#"{"reason":"compiler-artifact","package_id":"path+file:///f#seal@0.0.0","target":{"name":"seal","kind":["lib"]}"#;
+        for tail in [
+            r#","profile":{"test":false}}"#,
+            r#","fresh":false}"#,
+            r#","fresh":false,"profile":{}}"#,
+        ] {
+            assert!(!fresh_artifact(&format!("{base}{tail}"), &lib));
+        }
+    }
+
+    #[test]
+    fn warnings_without_package_evidence_fail_and_dependency_warnings_are_ignored() {
+        let diagnostics = crate::cargo_json::parse_cargo_diagnostics(concat!(
+            r#"{"reason":"compiler-message","message":{"level":"warning","message":"missing owner"}}"#,
+            "\n",
+            r#"{"reason":"compiler-message","package_id":"dep","message":{"level":"warning","message":"known dependency"}}"#,
+        ));
+        let fixture = fixture(TargetClass::Lib);
+        let manifest = manifest::Manifest {
+            files: Default::default(),
+        };
+        let mut failures = Vec::new();
+        assert!(fixture_warnings(diagnostics, &fixture, &manifest, &mut failures).is_empty());
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].starts_with("unattributed:"));
+        assert!(failures[0].contains("missing package id"));
     }
 }

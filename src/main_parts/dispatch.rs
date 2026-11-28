@@ -533,12 +533,13 @@ fn run_project(command: Command, detection: &project::Detection) -> Result<(), D
                 Some(MarkAction::Invalidate { run, reason })
             } else if let Some(run) = revalidate {
                 Some(MarkAction::Revalidate { run })
+            } else if let Some(names) = rename {
+                // Clap enforces the arity before dispatch. Keep the check
+                // here so a malformed request cannot become a read.
+                let (from, to) = crate::request::compare_pair(names, "--rename")?;
+                Some(MarkAction::Rename { from, to })
             } else {
-                // clap takes exactly two values for --rename.
-                rename.and_then(|names| match <[String; 2]>::try_from(names) {
-                    Ok([from, to]) => Some(MarkAction::Rename { from, to }),
-                    Err(_) => None,
-                })
+                None
             };
             if let Some(action) = action {
                 return crate::bench::marking::apply(
@@ -548,6 +549,7 @@ fn run_project(command: Command, detection: &project::Detection) -> Result<(), D
                 );
             }
             if json && let Some(prefix) = &query {
+                // clap rejects an explicit --top or --limit beside --json.
                 return results_cmd::cmd_results_json(dev_config, project.name(), prefix);
             }
             let params = param

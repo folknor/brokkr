@@ -102,6 +102,18 @@ impl LintName {
                     (LintTool::Rustc, LintTool::Clippy) | (LintTool::Clippy, LintTool::Rustc)
                 ))
     }
+
+    /// Match a fixture expectation, which requires the same namespace and
+    /// treats dashes and underscores as alternate spellings of the name.
+    pub(crate) fn matches_fixture_code(&self, code: &Self) -> bool {
+        let normalized = |byte| if byte == b'-' { b'_' } else { byte };
+        self.tool == code.tool
+            && self
+                .name
+                .bytes()
+                .map(normalized)
+                .eq(code.name.bytes().map(normalized))
+    }
 }
 
 /// Whether an allow becomes a test-phase build flag: only a lint

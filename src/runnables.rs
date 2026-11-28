@@ -9,6 +9,7 @@
 //! matching `brokkr test`; `--debug`/`--release`/`--profile` override).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::cargo::metadata::{self, Query};
 use crate::config::BinConfig;
@@ -589,13 +590,14 @@ pub(crate) fn build_profile(
 ///
 /// The cargo-uplifted path is rewritten by the next build of anything sharing
 /// it, so a script holding it runs whatever was built last. The snapshot is
-/// keyed by its own content and never written again once in place: the copy
-/// is hashed (not the source, which a build could replace in between), then
-/// renamed into its digest directory, and an identical earlier snapshot is
-/// reused as it is. The file keeps its name, so it is the same executable
+/// keyed by its own content: the copy is hashed, then renamed into its
+/// digest directory. An earlier regular file with matching bytes and
+/// permissions is reused. The file keeps its name, so it is the same executable
 /// under another directory - which is all it is: a program that looks beside
 /// itself for siblings or resources sees the snapshot directory.
 pub(crate) fn snapshot_executable(exe: &Path, store: &Path) -> Result<(PathBuf, String), DevError> {
+    use std::os::unix::fs::PermissionsExt;
+
     let file_name = exe.file_name().ok_or_else(|| {
         DevError::Build(format!(
             "built executable has no file name: {}",
@@ -603,25 +605,50 @@ pub(crate) fn snapshot_executable(exe: &Path, store: &Path) -> Result<(PathBuf, 
         ))
     })?;
     std::fs::create_dir_all(store)?;
-    let staging = Staging(store.join(format!(
-        ".staging-{}-{}",
-        std::process::id(),
-        file_name.to_string_lossy()
-    )));
-    std::fs::copy(exe, &staging.0)?;
-    let digest = crate::preflight::compute_file_digest(&staging.0)?.to_string();
-    let dir = store.join(&digest);
+    let (staging, mut copy) = Staging::create(store)?;
+    let mut source = std::fs::File::open(exe)?;
+    let permissions = source.metadata()?.permissions();
+    std::io::copy(&mut source, &mut copy)?;
+    let digest = crate::preflight::compute_file_digest(&staging.0)?;
+    let digest_name = digest.to_string();
+    let dir = store.join(&digest_name);
     let dest = dir.join(file_name);
-    if !dest.is_file() {
-        std::fs::create_dir_all(&dir)?;
-        std::fs::rename(&staging.0, &dest)?;
+    ensure_cache_dir(&dir)?;
+    let matching_mode = std::fs::symlink_metadata(&dest)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() == permissions.mode());
+    if matching_mode
+        && crate::preflight::compute_file_digest(&dest).is_ok_and(|existing| existing == digest)
+    {
+        return Ok((dest, digest_name));
     }
-    Ok((dest, digest))
+    copy.set_permissions(permissions)?;
+    drop(copy);
+    staging.publish(&dest)?;
+    Ok((dest, digest_name))
+}
+
+/// Make a cache directory or reuse a real directory already at that path.
+pub(crate) fn ensure_cache_dir(dir: &Path) -> std::io::Result<()> {
+    match std::fs::create_dir(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            if std::fs::symlink_metadata(dir)?.is_dir() {
+                Ok(())
+            } else {
+                Err(std::io::Error::new(
+                    e.kind(),
+                    format!("cache directory {} is occupied", output::path(dir)),
+                ))
+            }
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Whether `name` is a staging copy [`snapshot_executable`] makes,
-/// `.staging-PID-NAME`: what a killed snapshot leaves in the artifact store,
+/// `.staging-PID-N`: what a killed snapshot leaves in the artifact store,
 /// which store maintenance removes (`crate::maintenance`).
+/// The suffix also accepts older staging names left on disk.
 pub(crate) fn is_staging_copy_name(name: &str) -> bool {
     name.strip_prefix(".staging-")
         .and_then(|rest| rest.split_once('-'))
@@ -630,19 +657,48 @@ pub(crate) fn is_staging_copy_name(name: &str) -> bool {
         })
 }
 
-/// The staging copy, removed however the snapshot ends - published (renamed
-/// away, so nothing is left to remove), reused, or failed partway. A failed
-/// copy is the case that matters: an out-of-space write leaves a partial
-/// executable on the disk that just ran out, under a name no later run reuses.
-struct Staging(PathBuf);
+/// An exclusive staging file for a snapshot or embedded launch helper.
+/// Drop removes a partial or unused copy. Publication renames it into place.
+pub(crate) struct Staging(PathBuf);
+
+impl Staging {
+    pub(crate) fn create(dir: &Path) -> std::io::Result<(Self, std::fs::File)> {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!(".staging-{}-{sequence}", std::process::id()));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                Ok(file) => return Ok((Self(path), file)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    pub(crate) fn publish(mut self, dest: &Path) -> std::io::Result<()> {
+        std::fs::rename(&self.0, dest)?;
+        self.0.clear();
+        Ok(())
+    }
+}
 
 impl Drop for Staging {
     fn drop(&mut self) {
+        if self.0.as_os_str().is_empty() {
+            return;
+        }
         match std::fs::remove_file(&self.0) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => output::warn(&format!(
-                "could not remove snapshot staging copy {}: {e}",
+                "could not remove executable staging copy {}: {e}",
                 output::path(&self.0)
             )),
         }
@@ -816,6 +872,8 @@ pub fn cmd_install(
             ));
         }
         let mut cargo_args: Vec<String> = vec!["install".into()];
+        // Cargo always reinstalls a successful --path install, even when
+        // its build artifacts are fresh, so stamping sees the new file.
         let shape = crate::build_purpose::resolve(crate::build_purpose::Request {
             purpose,
             profile: profile.clone(),
@@ -1041,12 +1099,15 @@ mod tests {
     #[test]
     #[allow(clippy::unwrap_used)]
     fn a_snapshot_is_keyed_by_content_and_survives_a_rebuild() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
         let root = crate::test_scratch::scratch("runnables", "snapshot");
         let exe = root.join("target/release/tool");
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         let store = crate::clean::layout::ProjectState::new(&root).artifacts_dir();
 
         std::fs::write(&exe, b"first build").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
         let (first, digest) = snapshot_executable(&exe, &store).unwrap();
         assert_eq!(first.file_name().unwrap(), "tool", "the name is kept");
         assert_eq!(
@@ -1056,6 +1117,22 @@ mod tests {
         );
         // The same bytes again reuse the snapshot rather than rewrite it.
         assert_eq!(snapshot_executable(&exe, &store).unwrap().0, first);
+
+        std::fs::write(&first, b"edited snapshot").unwrap();
+        assert_eq!(snapshot_executable(&exe, &store).unwrap().0, first);
+        assert_eq!(std::fs::read(&first).unwrap(), b"first build");
+
+        std::fs::set_permissions(&first, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(snapshot_executable(&exe, &store).unwrap().0, first);
+        assert_eq!(
+            std::fs::metadata(&first).unwrap().permissions().mode() & 0o7777,
+            0o755
+        );
+
+        std::fs::remove_file(&first).unwrap();
+        symlink(&exe, &first).unwrap();
+        assert_eq!(snapshot_executable(&exe, &store).unwrap().0, first);
+        assert!(std::fs::symlink_metadata(&first).unwrap().is_file());
 
         // A rebuild replaces the uplifted file; the snapshot a script holds
         // keeps the bytes it was handed, and the new build gets its own.
@@ -1086,5 +1163,19 @@ mod tests {
             0,
             "a failed snapshot leaves no staging copy"
         );
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn concurrent_staging_files_have_distinct_names() {
+        let dir = crate::test_scratch::scratch("runnables", "staging");
+        let (first, _first_file) = Staging::create(&dir).unwrap();
+        let (second, _second_file) = Staging::create(&dir).unwrap();
+        assert_ne!(first.0, second.0);
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            assert!(is_staging_copy_name(
+                entry.unwrap().file_name().to_str().unwrap()
+            ));
+        }
     }
 }

@@ -33,7 +33,7 @@
 //! its own - a missing reading is not evidence of a difference, and a stamp
 //! written before a field existed must stay comparable.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::error::DevError;
@@ -56,12 +56,19 @@ impl Stamp {
     pub fn capture(build_root: &Path) -> Self {
         let mut fields = BTreeMap::new();
 
-        if let Ok(info) = crate::cargo::rustc::load(build_root) {
-            fields.insert("rustc".into(), info.release.clone());
-            fields.insert("host".into(), info.host.clone());
-            if let Some(commit_hash) = &info.commit_hash {
-                fields.insert("rustc_commit".into(), commit_hash.clone());
+        // Probe the directory-selected rustc. Cargo may select a different
+        // compiler via RUSTC or build.rustc.
+        match crate::cargo::rustc::load(build_root) {
+            Ok(info) => {
+                fields.insert("rustc".into(), info.release.clone());
+                fields.insert("host".into(), info.host.clone());
+                if let Some(commit_hash) = &info.commit_hash {
+                    fields.insert("rustc_commit".into(), commit_hash.clone());
+                }
             }
+            Err(error) => crate::output::warn(&format!(
+                "crit: could not record compiler identity from the rustc probe:{error}"
+            )),
         }
         if let Some(cpu) = crate::host::cpu::collect().model {
             fields.insert("cpu".into(), cpu);
@@ -75,18 +82,22 @@ impl Stamp {
                 .map_or_else(|| UNSET.to_owned(), |v| v.to_string_lossy().into_owned());
             fields.insert(var.to_lowercase(), val);
         }
-        if let Some(digest) = cargo_config_digest() {
-            fields.insert("cargo_config".into(), digest);
+        if let Some(home) = crate::user_dirs::cargo_home() {
+            if no_config_candidate(&home) {
+                fields.insert("cargo_config".into(), ABSENT.into());
+            } else {
+                record_config(&mut fields, &home, "cargo_config");
+            }
         }
-        // The repo's own `.cargo/config.toml` and those of its ancestors, which
-        // is where a project pins `target-cpu`, a linker, or target-specific
-        // rustflags. Cargo merges these with the user-level file, so a stamp
-        // reading only `$CARGO_HOME` can call two baselines compatible while
-        // the code generated for them differs - and a `--commit` run is exactly
-        // the case where this file can legitimately change between the two
-        // sides being compared.
-        for (depth, digest) in repo_config_digests(build_root) {
-            fields.insert(format!("repo_cargo_config_d{depth}"), digest);
+        // Use ancestor depth rather than discovery order. If one side lacks
+        // a config, the shared-fields rule must not pair the next one up
+        // with a config at a different depth.
+        for (depth, dir) in build_root.ancestors().enumerate() {
+            record_config(
+                &mut fields,
+                &dir.join(".cargo"),
+                &format!("repo_cargo_config_d{depth}"),
+            );
         }
         // The build root's own config is the same directory on both sides of
         // any comparison, so its absence is a reading like any other: a config
@@ -162,43 +173,62 @@ fn no_config_candidate(dir: &Path) -> bool {
     })
 }
 
-/// Digest of the user's cargo config, the usual home of standing rustflags.
-///
-/// Digests the file cargo actually reads, which is the extensionless legacy
-/// `config` when cargo's probe selects it (`rustflags::selected_config_file`).
-/// No file at either spelling is [`ABSENT`], a value like any other; a file
-/// that exists but cannot be selected or digested, or no cargo home at all,
-/// is no reading.
-fn cargo_config_digest() -> Option<String> {
-    let home = crate::user_dirs::cargo_home()?;
-    if no_config_candidate(&home) {
-        return Some(ABSENT.into());
+/// Keep the root digest in its historical format. Record the include tree
+/// separately so older stamps still compare on the root config they recorded.
+fn record_config(fields: &mut BTreeMap<String, String>, dir: &Path, key: &str) {
+    let Some(path) = crate::rustflags::selected_config_file(dir) else {
+        return;
+    };
+    if let Ok(digest) = preflight::compute_file_digest(&path) {
+        fields.insert(key.to_owned(), digest.to_string());
     }
-    let path = crate::rustflags::selected_config_file(&home)?;
-    preflight::compute_file_digest(&path)
-        .map(|d| d.to_string())
-        .ok()
+    match config_tree_digest(&path, dir) {
+        Ok(digest) => {
+            fields.insert(format!("{key}_include_tree"), format!("{digest:032x}"));
+        }
+        Err(error) => crate::output::warn(&format!(
+            "crit: could not record the include tree for {}: {error}",
+            crate::output::path(&path)
+        )),
+    }
 }
 
-/// Digests of every `.cargo/config{.toml}` from `build_root` upwards, paired
-/// with the depth at which each was found (0 = `build_root` itself).
-///
-/// Keyed by depth rather than discovery order on purpose. Order-based keys
-/// shift when one side of a comparison has a config the other lacks, so the
-/// shared-fields rule in [`Stamp::differences`] would line up a repo config
-/// against a workspace one and report a difference that is really a
-/// misalignment. Depth is stable, and it is the same in a `--commit` worktree
-/// as in the live tree because the layout below the root is identical.
-fn repo_config_digests(build_root: &Path) -> Vec<(usize, String)> {
-    let mut out = Vec::new();
-    for (depth, dir) in build_root.ancestors().enumerate() {
-        if let Some(path) = crate::rustflags::selected_config_file(&dir.join(".cargo"))
-            && let Ok(d) = preflight::compute_file_digest(&path).map(|d| d.to_string())
-        {
-            out.push((depth, d));
-        }
+fn config_tree_digest(path: &Path, dir: &Path) -> Result<u128, DevError> {
+    let mut files = Vec::new();
+    crate::rustflags::read_config_file_into(path, &mut files, &mut HashSet::new())?;
+    let mut hash = xxhash_rust::xxh3::Xxh3::new();
+
+    // The reader returns the root first. Its bytes are already stamped.
+    // Include paths distinguish optional files with identical contents.
+    // Use relative paths so moving a checkout preserves the digest.
+    for (included, _) in files.into_iter().skip(1) {
+        let relative = relative_include_path(dir, &included);
+        let name = relative.as_os_str().as_encoded_bytes();
+        hash.update(&(name.len() as u64).to_be_bytes());
+        hash.update(name);
+        let digest = preflight::compute_file_digest(&included)?;
+        hash.update(digest.to_string().as_bytes());
     }
-    out
+    Ok(hash.digest128())
+}
+
+fn relative_include_path(dir: &Path, included: &Path) -> PathBuf {
+    let common = dir
+        .components()
+        .zip(included.components())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut relative = PathBuf::new();
+    for _ in dir.components().skip(common) {
+        relative.push("..");
+    }
+    relative.extend(
+        included
+            .components()
+            .skip(common)
+            .map(std::path::Component::as_os_str),
+    );
+    relative
 }
 
 /// Reject a baseline label that isn't a single path component.
@@ -330,6 +360,39 @@ mod tests {
             );
         }
         assert_eq!(stamp.fields["repo_cargo_config_d0"], super::ABSENT);
+    }
+
+    #[test]
+    fn included_edits_and_optional_appearance_change_the_stamp() -> std::io::Result<()> {
+        let root = crate::test_scratch::scratch("crit_stamp", "include_tree");
+        let dir = root.join(".cargo");
+        let shared = dir.join("shared");
+        std::fs::create_dir_all(&shared)?;
+        std::fs::write(dir.join("config"), "include = ['shared/flags.toml']")?;
+        std::fs::write(
+            shared.join("flags.toml"),
+            "include = [{ path = 'local.toml', optional = true }]\n[build]\nrustflags = []",
+        )?;
+
+        let capture = || {
+            let mut stamp = Stamp::parse("");
+            super::record_config(&mut stamp.fields, &dir, "repo_cargo_config_d0");
+            stamp
+        };
+        let before = capture();
+        std::fs::write(
+            shared.join("flags.toml"),
+            "include = [{ path = 'local.toml', optional = true }]\n[build]\nrustflags = ['-g']",
+        )?;
+        let edited = capture();
+        std::fs::write(shared.join("local.toml"), "")?;
+        let added = capture();
+
+        for (a, b) in [(&before, &edited), (&edited, &added)] {
+            let keys: Vec<_> = a.differences(b).into_iter().map(|diff| diff.0).collect();
+            assert_eq!(keys, ["repo_cargo_config_d0_include_tree"]);
+        }
+        Ok(())
     }
 
     #[test]

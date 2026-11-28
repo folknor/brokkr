@@ -36,7 +36,13 @@ pub(crate) fn summarize_runs(samples_ms: &[u64]) -> Result<RunStats, DevError> {
         return Err(DevError::Usage("run requires at least one sample".into()));
     }
 
-    let mut sorted = samples_ms.to_vec();
+    let mut sorted = Vec::new();
+    sorted
+        .try_reserve_exact(samples_ms.len())
+        .map_err(|error| {
+            DevError::Internal(format!("could not allocate sorted timing samples: {error}"))
+        })?;
+    sorted.extend_from_slice(samples_ms);
     sorted.sort_unstable();
     let n = sorted.len();
     let min_ms = sorted[0];
@@ -45,10 +51,10 @@ pub(crate) fn summarize_runs(samples_ms: &[u64]) -> Result<RunStats, DevError> {
     } else {
         let a = sorted[(n / 2) - 1];
         let b = sorted[n / 2];
-        a.saturating_add(b) / 2
+        a.midpoint(b)
     };
-    let p95_rank = (95 * n).div_ceil(100);
-    let p95_index = p95_rank.saturating_sub(1);
+    // ceil(0.95 * n), expressed without multiplying the sample count.
+    let p95_index = n - n / 20 - 1;
     let p95_ms = sorted[p95_index];
 
     Ok(RunStats {
@@ -58,7 +64,6 @@ pub(crate) fn summarize_runs(samples_ms: &[u64]) -> Result<RunStats, DevError> {
     })
 }
 
-#[allow(clippy::print_stdout)] // Data output; preserve its bytes and stdout stream.
 pub(crate) fn print_run_timing(
     opts: &RunOptions,
     build_ms: u64,
@@ -71,16 +76,16 @@ pub(crate) fn print_run_timing(
 
     if opts.json {
         if runs == 1 {
-            println!(
+            output::try_data_stdout(&format!(
                 "{}",
                 serde_json::json!({
                     "build_ms": build_ms,
                     "run_ms": run_ms,
                     "elapsed_ms": elapsed_ms,
                 })
-            );
+            ))?;
         } else {
-            println!(
+            output::try_data_stdout(&format!(
                 "{}",
                 serde_json::json!({
                     "build_ms": build_ms,
@@ -92,19 +97,21 @@ pub(crate) fn print_run_timing(
                     "p95_ms": stats.p95_ms,
                     "run_samples_ms": samples_ms,
                 })
-            );
+            ))?;
         }
         return Ok(());
     }
 
     if opts.time {
         if runs == 1 {
-            println!("elapsed_ms={elapsed_ms} build_ms={build_ms} run_ms={run_ms}");
+            output::try_data_stdout(&format!(
+                "elapsed_ms={elapsed_ms} build_ms={build_ms} run_ms={run_ms}"
+            ))?;
         } else {
-            println!(
+            output::try_data_stdout(&format!(
                 "elapsed_ms={elapsed_ms} build_ms={build_ms} run_ms={run_ms} runs={} min_ms={} median_ms={} p95_ms={}",
                 runs, stats.min_ms, stats.median_ms, stats.p95_ms,
-            );
+            ))?;
         }
         return Ok(());
     }
@@ -156,9 +163,13 @@ pub(crate) fn cmd_run(
     std::fs::create_dir_all(&paths.scratch_dir)?;
 
     let mut run_total = Duration::ZERO;
-    let mut samples_ms = Vec::with_capacity(runs);
+    // Grow with the runs that actually execute, even if --runs is enormous.
+    let mut samples_ms = Vec::new();
 
     for idx in 0..runs {
+        samples_ms.try_reserve(1).map_err(|error| {
+            DevError::Internal(format!("could not allocate another timing sample: {error}"))
+        })?;
         if runs > 1 {
             output::run_msg(&format!("run {}/{}", idx + 1, runs));
         }
@@ -177,4 +188,20 @@ pub(crate) fn cmd_run(
     print_run_timing(opts, build_ms, duration_ms(run_total), &samples_ms)?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timing_summary_uses_nearest_rank_and_preserves_sample_order() -> Result<(), DevError> {
+        let samples: Vec<u64> = (1..=20).rev().collect();
+        let stats = summarize_runs(&samples)?;
+        assert_eq!((stats.min_ms, stats.median_ms, stats.p95_ms), (1, 10, 19));
+        assert!(samples.iter().copied().eq((1..=20).rev()));
+        let stats = summarize_runs(&[u64::MAX - 2, u64::MAX])?;
+        assert_eq!(stats.median_ms, u64::MAX - 1);
+        Ok(())
+    }
 }

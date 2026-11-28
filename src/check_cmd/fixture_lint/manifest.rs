@@ -20,6 +20,8 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
+use crate::config::check::LintName;
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawManifest {
@@ -39,8 +41,13 @@ struct RawFile {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Expectation {
-    pub(super) lint: String,
+    #[serde(deserialize_with = "parse_lint")]
+    pub(super) lint: LintName,
     pub(super) path: String,
+}
+
+fn parse_lint<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<LintName, D::Error> {
+    String::deserialize(deserializer).map(|name| LintName::parse(&name))
 }
 
 /// A parsed manifest: fixture-relative file (forward slashes) to its
@@ -69,7 +76,7 @@ impl Manifest {
                 _ => {}
             }
             for e in &entry.expect {
-                if e.lint.trim().is_empty() || e.path.trim().is_empty() {
+                if e.lint.as_str().trim().is_empty() || e.path.trim().is_empty() {
                     return Err(format!("{file}: an expectation has a blank lint or path"));
                 }
             }
@@ -93,25 +100,26 @@ impl Manifest {
 pub(super) struct Observed {
     /// Fixture-relative file, when the primary span is in a listed file.
     pub(super) file: Option<String>,
-    pub(super) lint: Option<String>,
+    pub(super) lint: Option<LintName>,
     pub(super) message: String,
     /// `file:line` for the report.
     pub(super) at: String,
 }
 
-/// Lint spellings compare with `-` and `_` unified (`unfulfilled-lint-expectations`
-/// on the command line is `unfulfilled_lint_expectations` in the JSON).
-fn same_lint(a: &str, b: &str) -> bool {
-    a.replace('-', "_") == b.replace('-', "_")
-}
-
 /// The backticked tokens of a diagnostic message.
-fn backticked(message: &str) -> impl Iterator<Item = &str> {
-    message.split('`').skip(1).step_by(2)
+fn backticked(mut message: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        let (_, opening) = message.split_once('`')?;
+        let (token, rest) = opening.split_once('`')?;
+        message = rest;
+        Some(token)
+    })
 }
 
 fn matches(e: &Expectation, o: &Observed) -> bool {
-    o.lint.as_deref().is_some_and(|l| same_lint(l, &e.lint))
+    o.lint
+        .as_ref()
+        .is_some_and(|l| e.lint.matches_fixture_code(l))
         && backticked(&o.message).any(|t| t == e.path)
 }
 
@@ -141,12 +149,24 @@ pub(super) fn verdict(manifest: &Manifest, observed: &[Observed]) -> Vec<String>
         }
     }
     for (file, expected) in &manifest.files {
-        for e in expected {
+        for (index, e) in expected.iter().enumerate() {
+            // Repeated entries specify a count for the same lint and path.
+            // Distinct paths can both be named by one warning.
+            let previous = expected[..index]
+                .iter()
+                .filter(|prior| prior.path == e.path && prior.lint.matches_fixture_code(&e.lint))
+                .count();
             let seen = observed
                 .iter()
-                .any(|o| o.file.as_deref() == Some(file.as_str()) && matches(e, o));
+                .filter(|o| o.file.as_deref() == Some(file.as_str()) && matches(e, o))
+                .nth(previous)
+                .is_some();
             if !seen {
-                failures.push(format!("{file}: missing {} naming `{}`", e.lint, e.path));
+                failures.push(format!(
+                    "{file}: missing {} naming `{}`",
+                    e.lint.as_str(),
+                    e.path
+                ));
             }
         }
     }
@@ -172,7 +192,7 @@ clean = true
     fn seen(file: &str, lint: &str, path: &str) -> Observed {
         Observed {
             file: Some(file.into()),
-            lint: Some(lint.into()),
+            lint: Some(LintName::parse(lint)),
             message: format!("use of a disallowed method `{path}`"),
             at: format!("{file}:1"),
         }
@@ -250,11 +270,36 @@ clean = true
     }
 
     #[test]
-    fn lint_spellings_unify_dashes() {
-        assert!(same_lint(
-            "unfulfilled-lint-expectations",
-            "unfulfilled_lint_expectations"
+    fn repeated_expectations_require_distinct_warnings() {
+        let m = Manifest::parse(
+            r#"
+[files."a.rs"]
+expect = [
+    { lint = "clippy::disallowed-methods", path = "x" },
+    { lint = "clippy::disallowed_methods", path = "x" },
+]
+"#,
+        )
+        .unwrap();
+        let warning = seen("a.rs", "clippy::disallowed_methods", "x");
+        assert_eq!(verdict(&m, std::slice::from_ref(&warning)).len(), 1);
+        assert!(verdict(&m, &[warning.clone(), warning]).is_empty());
+    }
+
+    #[test]
+    fn fixture_matches_keep_the_namespace_and_require_a_complete_token() {
+        let expected = Expectation {
+            lint: LintName::parse("clippy::disallowed_methods"),
+            path: "x".into(),
+        };
+        assert!(!matches(
+            &expected,
+            &seen("a.rs", "disallowed_methods", "x")
         ));
+        let mut warning = seen("a.rs", "clippy::disallowed-methods", "x");
+        assert!(matches(&expected, &warning));
+        warning.message = "use of a disallowed method `x".into();
+        assert!(!matches(&expected, &warning));
     }
 
     #[test]

@@ -190,13 +190,6 @@ Quiet, stream reservation, status enablement, renderer, log file and log reserva
 Enforcement: explicit session and stream ownership with a structured event fan-out. A typed `RunLogKind` with one reservation owner.
 Reported by: host-fs-output, config-cli-startup.
 
-## HOST-026 - Terminal width and control characters are assumptions
-
-Sites: `src/output/console.rs`, `src/output/paths.rs`, `src/bench/results/table.rs`, `src/db/format/table.rs`, `src/lock/report.rs`.
-Status uses a fixed 100-character cap and an ANSI clear sequence whenever stdout is a TTY, with no width or display-cell calculation, and assumes stderr shares the terminal. Persistent output has no line-length or control-character policy, so compiler output, kernel strings, marker text and paths can produce long or misleading lines. Table widths count bytes or scalars, not display cells. Lock indentation has no width bound. Byte formatting uses different binary-unit policies in the lock report and the console.
-Enforcement: separate operator text, lossless data and private evidence in the types, and give the renderer width and escaping policy.
-Reported by: host-fs-output, bench, results-server-and-stores, lock.
-
 ## HOST-027 - Errors lose their operation, path or cause
 
 Sites: `src/error.rs`, `src/preflight/digest.rs`, `src/output/child.rs`, `src/scope.rs`, `src/history_cmd.rs`, `src/maintenance.rs`, `src/reservations/launch.rs`, `src/cargo/rustc.rs`, `src/cargo/metadata.rs`.
@@ -268,10 +261,3 @@ Sites: `src/env.rs`, `src/output/child.rs`, `src/git.rs`, `src/cli/visibility.rs
 `env` runs `--version` on the inherited PATH and cwd and assumes the first stdout line has a digit-leading token. Spawn failure, nonzero exit and incomplete capture all show as `not found`. The command-output adapter has no wall limit, so a wrapper can hang `env`. Cargo metadata is a prerequisite even for CPU and memory facts. The Git revision reimplements the Git reader's `rev-parse HEAD`. The tool catalogue omits pnpm for litehtml.
 Enforcement: bounded injected probes that report missing, failed, timed out and unrecognised separately.
 Reported by: host-fs-output, visual-projects.
-
-## HOST-034 - Linux and kernel capabilities are discovered at use
-
-Sites: `src/shutdown.rs`, `src/serve.rs`, `src/cargo_config_strip/transaction.rs`, `src/install_step/transaction.rs`, `src/bench/cache.rs`, `src/test_runner/harness_shim.rs`, `src/launch/helper_main.rs`.
-Startup silently accepts a `setpgid` failure although group-wide cleanup depends on isolation. Bootstrap treats every `/dev/tty` open failure as absence. Serve needs boot, PID-namespace and time-namespace identity and refuses when the namespace files are missing. Tree transactions and copy install need `renameat2` exchange and no-replace plus directory fsync. Bench cache operations need `faccessat2` with descriptor flags plus working `mmap` and `mincore`. The shim needs procfs, same-UID credentials and pidfds. The launch helper needs `/proc/self/exe`. Each fails at the operation rather than at admission.
-Enforcement: capture each as a separate capability result at startup, distinguishing absence from a failed probe. Tests can enforce fallback and refusal policy, though not what a given kernel exposes.
-Reported by: config-cli-startup, process-and-reservations, launch-and-install, bench, test-runner, cargo-integration.

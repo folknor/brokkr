@@ -15,6 +15,7 @@
 //! path dependencies outside the checkout, or cargo's freshness judgment.
 
 use std::collections::{HashMap, HashSet};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crate::cargo::metadata::CargoPackage;
@@ -35,22 +36,30 @@ pub(crate) struct Stamp {
 /// clean. `None` outside a git checkout or before its first commit, where
 /// there is no commit to name.
 pub(crate) fn sample(package_dir: &Path) -> Result<Option<Stamp>, DevError> {
-    let Some(toplevel) = git_line(package_dir, &["rev-parse", "--show-toplevel"]) else {
+    let Some(toplevel) = git_line(package_dir, &["rev-parse", "--show-toplevel"], |out| {
+        out.status.code() == Some(128) && out.stderr.starts_with(b"fatal: not a git repository (")
+    })?
+    else {
         return Ok(None);
     };
-    let toplevel = PathBuf::from(toplevel);
+    let toplevel = PathBuf::from(std::ffi::OsStr::from_bytes(&toplevel));
     let Some(sha) = git_line(
         &toplevel,
         &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
-    ) else {
+        // Git uses a quiet exit 1 when HEAD cannot resolve to a commit.
+        |out| out.status.code() == Some(1) && out.stderr.is_empty(),
+    )?
+    else {
         return Ok(None);
     };
-    if sha.is_empty() || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !matches!(sha.len(), 40 | 64) || !sha.iter().all(u8::is_ascii_hexdigit) {
         return Err(DevError::Build(format!(
-            "git named HEAD of {} as {sha:?}, not a commit id",
-            crate::output::path(&toplevel)
+            "git returned an invalid commit id for HEAD of {}: {:?}",
+            crate::output::path(&toplevel),
+            String::from_utf8_lossy(&sha)
         )));
     }
+    let sha = String::from_utf8_lossy(&sha);
     let state = TreeState::read_for_install(&toplevel).ok_or_else(|| {
         DevError::Build(format!(
             "cannot read git status of {} for the build stamp",
@@ -63,18 +72,46 @@ pub(crate) fn sample(package_dir: &Path) -> Result<Option<Stamp>, DevError> {
     }))
 }
 
-fn git_line(dir: &Path, args: &[&str]) -> Option<String> {
+/// Read Git's line as bytes so checkout paths retain their original names.
+fn git_line(
+    dir: &Path,
+    args: &[&str],
+    absent: impl FnOnce(&std::process::Output) -> bool,
+) -> Result<Option<Vec<u8>>, DevError> {
     let out = crate::output::child::command_output(
         crate::process::spawn::ChildPolicy::plain_command("git")
             .args(args)
+            .env("LC_ALL", "C")
             .current_dir(dir),
     )
-    .ok()?;
+    .map_err(|e| {
+        DevError::Build(format!(
+            "cannot run git {} in {} for the build stamp: {e}",
+            args.join(" "),
+            crate::output::path(dir)
+        ))
+    })?;
     if !out.status.success() {
-        return None;
+        if absent(&out) {
+            return Ok(None);
+        }
+        return Err(DevError::Build(format!(
+            "git {} failed in {} for the build stamp ({}): {}",
+            args.join(" "),
+            crate::output::path(dir),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
     }
-    let line = String::from_utf8(out.stdout).ok()?;
-    Some(line.trim().to_owned())
+    let mut line = out.stdout;
+    if line.pop() == Some(b'\n') && !line.is_empty() {
+        return Ok(Some(line));
+    }
+    Err(DevError::Build(format!(
+        "git {} returned no line in {} for the build stamp",
+        args.join(" "),
+        crate::output::path(dir)
+    )))
 }
 
 /// Where `cargo install --path` puts a package's bins when nothing overrides
@@ -217,6 +254,8 @@ pub(crate) fn stamp_file(path: &Path, stamp: &Stamp) -> Result<(), DevError> {
         .to_string_lossy()
         .into_owned();
     let scratch = Scratch::new(dir, &name);
+    // A successful cargo install --path replaces the bin even on a rerun.
+    // An existing section is unexpected input, not evidence of a no-op.
     if !stamp_sections(path)?.is_empty() {
         return Err(DevError::Build(format!(
             "{} already carries {SECTION}; cargo installed a file brokkr did not expect",
@@ -304,7 +343,30 @@ mod tests {
 
     use std::collections::HashMap;
 
-    use super::{default_closure, installable_bins};
+    use super::{default_closure, git_line, installable_bins, sample};
+
+    #[test]
+    fn an_unborn_checkout_has_no_stamp_but_a_failed_probe_is_an_error() {
+        let checkout = crate::scope::test_git_tree("build-info", "unborn");
+        assert_eq!(sample(&checkout).unwrap(), None);
+        let err = sample(&checkout.join("missing-directory")).unwrap_err();
+        assert!(err.to_string().contains("cannot run git"));
+    }
+
+    #[test]
+    fn git_top_level_preserves_non_utf8_and_trailing_space() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let original = crate::scope::test_git_tree("build-info", "native-path");
+        let moved = original.join(std::ffi::OsStr::from_bytes(b"checkout-\xff "));
+        std::fs::create_dir(&moved).unwrap();
+        std::fs::rename(original.join(".git"), moved.join(".git")).unwrap();
+        let expected = moved.canonicalize().unwrap();
+        let top = git_line(&moved, &["rev-parse", "--show-toplevel"], |_| false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(top.as_slice(), expected.as_os_str().as_bytes());
+    }
 
     fn package(json: serde_json::Value) -> crate::cargo::metadata::CargoPackage {
         serde_json::from_value(json).unwrap()

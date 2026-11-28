@@ -28,7 +28,7 @@
 //! trip the dirty-tree refusal, the same way brokkr's own toolchain sidecar
 //! did.
 //!
-//! Records are keyed `<checkout key>/<short hash>`
+//! Records are keyed `<checkout key>/<commit id>`
 //! ([`crate::worktree::record_name`]). One project root can govern several
 //! checkouts (the config-one-level-up layout), each a separate git root with
 //! its own worktrees. They share this one file, so everything that walks it is
@@ -214,7 +214,7 @@ pub fn enforce(
         .iter()
         .filter_map(|p| crate::worktree::record_name(p))
         .collect();
-    let prefix = crate::worktree::record_prefix(git_root);
+    let prefix = crate::worktree::record_prefix(git_root)?;
 
     let mut store = Store::load(project_root)?;
     store.prune_missing(&prefix, &listed);
@@ -325,7 +325,9 @@ mod tests {
     fn prune_missing_keeps_a_stale_record_from_inflating_the_count() {
         // A record for a worktree removed behind brokkr's back would otherwise
         // make the count look over the bound and evict a live one.
-        let (a, b, c) = (format!("{P}a"), format!("{P}b"), format!("{P}c"));
+        let a = format!("{P}abcdef000");
+        let b = format!("{P}{}", "b".repeat(40));
+        let c = format!("{P}{}", "c".repeat(64));
         let mut store = store_with(&[(a.as_str(), 1), (b.as_str(), 2), (c.as_str(), 3)]);
         store.prune_missing(P, std::slice::from_ref(&a));
         assert_eq!(store.entries.len(), 1);

@@ -149,13 +149,29 @@ fn main() {
     let hash =
         capture("git", &["rev-parse", "--short=9", "HEAD"]).unwrap_or_else(|| "unknown".to_owned());
 
-    // A non-empty porcelain status means the tree carried uncommitted changes at
-    // build time - flag it. Honest only as of the last time this script ran; the
-    // rerun triggers below are what keep that moment current.
-    let hash = if capture("git", &["status", "--porcelain"]).is_some() {
-        format!("{hash}-dirty")
-    } else {
+    // A successful status with empty output means clean. On failure, keep
+    // the known commit and mark its working tree status as unknown.
+    let hash = if hash == "unknown" {
         hash
+    } else {
+        match Command::new("git")
+            .args(["status", "--porcelain", "-z"])
+            .output()
+        {
+            Ok(out) if out.status.success() && out.stdout.is_empty() => hash,
+            Ok(out) if out.status.success() => format!("{hash}-dirty"),
+            Ok(out) => {
+                println!(
+                    "cargo:warning=cannot read git status for brokkr's version ({})",
+                    out.status
+                );
+                format!("{hash}-unknown")
+            }
+            Err(e) => {
+                println!("cargo:warning=cannot run git status for brokkr's version: {e}");
+                format!("{hash}-unknown")
+            }
+        }
     };
 
     let semver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "unknown".to_owned());

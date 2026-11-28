@@ -651,7 +651,7 @@ impl PhaseRuns {
 ///
 /// The clippy phase can say "allowing X" and leave it there - it passes `-A` on
 /// its own argv. The test phase cannot: it has no rustc passthrough, so the
-/// flags go into cargo's rustflags at whichever layer [`rustflags::sink`] found
+/// flags go into cargo's rustflags at whichever layer [`rustflags::plumbing`] found
 /// live, and injecting at the `build.rustflags` layer while some
 /// `target.<cfg>` table actually wins is inert. That case is not an error - it
 /// is the deliberately safe direction, since the alternative silently discards
@@ -673,7 +673,7 @@ fn announce_test_allows(
         .collect();
     // The sink can differ per sweep (a `rustflags` sweep exports an env var and
     // so always lands in the env layer); report the plain-sweep shape explicitly.
-    let sink = rustflags::sink(project_root, false, None, rustflags::EffectiveEnv::new(&[]));
+    let destination = rustflags::allow_destination(project_root, allow_flags);
     // One clause, not a second line: that a sited entry widens here is a
     // property of the phase, not news about any particular entry, so it does
     // not earn a line of its own - let alone one per entry.
@@ -687,11 +687,12 @@ fn announce_test_allows(
     // sink brokkr is sure of does what it says. The one case a reader must
     // see is the sink chosen on a guess - then the allows may do nothing,
     // and a lint the gate claims to suppress fails the test build instead.
-    output::detail(&format!(
-        "test: allowing {} via {} ([lints]{widened})",
-        lints.join(", "),
-        sink.describe()
-    ));
+    if let Ok(Some(destination)) = destination {
+        output::detail(&format!(
+            "test: allowing {} via {destination} ([lints]{widened})",
+            lints.join(", ")
+        ));
+    }
     let plain: Vec<&str> = sweeps
         .iter()
         .filter(|s| s.rustflags.is_empty())

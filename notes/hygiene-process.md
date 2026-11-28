@@ -136,13 +136,6 @@ The supervisor issues signals, discards delivery errors and can block in `Child:
 Enforcement: one cancellable drain primitive with EOF, error and stopped results, one lifecycle owner that reports incomplete reap, and presentation kept off reader threads.
 Reported by: test-runner, process-and-reservations, host-fs-output, convention-gates.
 
-## PROC-015 - Capture is bounded per child at best
-
-Sites: `src/output/child.rs`, `src/test_runner/procgroup.rs`, `src/test_runner/run.rs`, `src/check_cmd/parallel.rs`, `src/check_cmd/conventions.rs`, `src/check_cmd/concurrency.rs`, `src/script_check.rs`, `src/test_runner/harness_shim.rs`, `src/test_cmd/run.rs`, `src/test_runner/evidence.rs`.
-Ordinary Cargo streams have byte caps. The test runner appends to growing vectors, and so do newline assembly, shim blocks, issue lists, tracked names, repeat buffers and final clones, with listings parsed from them. Parallel orchestration keeps each binary's capture until the lane reports. Serial script failures keep full captures until the stage reports, background ones keep every outcome until join, and note collection stores every match before keeping five. The shim keeps every admitted harness's pidfd, tracker and identity. `test -N` accepts any `u32` and builds every iteration's inventory up front. The evidence collectors' dispatch queue is unbounded.
-Enforcement: byte, line, record and identity budgets at each owner, bounded queues, and inventory shared across repeats. Flood and many-entry tests.
-Reported by: check-orchestration, test-runner, convention-gates, host-fs-output.
-
 ## PROC-016 - Lock-wait diagnostics are another kernel parser
 
 Sites: `src/process/inflight.rs`, `src/fstrim.rs`.
@@ -299,13 +292,6 @@ Reported by: process-and-reservations.
 Sites: `src/reservations/iteration.rs`, `src/bench/runner/host.rs`.
 Preflight `open_input` and `open_admitted` repeat flags, symlink translation and regular-file checks. Three inode checks turn inspection errors into "replaced". `write_file` unlinks the old entry before the new write completes. Scratch claims its name before admission succeeds, and call setup bumps its index and pins spools before the borrow is published. Preview returns a short result when a spool shrank, while tail refuses. Pending and temp cleanup drop errors, and bench spawn failure paths drop `finish()` results.
 Enforcement: one owned-directory I/O API that commits after admission, and joint preview and tail semantics.
-Reported by: process-and-reservations, bench.
-
-## PROC-038 - Reservation resources grow without bound
-
-Sites: `src/reservations/iteration.rs`, `src/reservations/store.rs`, `reference/bench-resources.md`.
-A child can fill stdout and stderr spools on scratch. Every call pins two more descriptors and a child record. The two-second release window can't cap a child or its writes. Scans hold a descriptor per free lease and read unbounded records. Retained records and future-dated pending files accumulate.
-Enforcement: per-call and per-iteration spool quotas, fd and call budgets, and bounded record input.
 Reported by: process-and-reservations, bench.
 
 ## PROC-039 - Writes can escape the reservation boundary

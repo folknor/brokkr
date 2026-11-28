@@ -918,6 +918,8 @@ fn parse_script_checks(
                 check.name
             )));
         }
+        // Preserve whitespace-only sentinels, including the empty-output
+        // match they represent in exact mode after trimming.
         if check.expect.is_empty() {
             return Err(DevError::Config(format!(
                 "[[script_check]] {:?} has empty `expect`",

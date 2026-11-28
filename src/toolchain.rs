@@ -19,11 +19,10 @@
 //! (`brokkr kill --hard`, SIGKILL) or a signal during an unguarded window (a
 //! bare `cargo build`), which terminates brokkr with no unwinding - that
 //! mirrors how the rest of brokkr
-//! treats a hard kill (scratch is left for `brokkr clean`). We self-heal that
-//! case instead: [`activate`](DisabledToolchain::activate) adopts a leftover
-//! `*.brokkr-disabled` sidecar from a prior aborted run and restores it on the
-//! next drop, so the foreign repo returns to normal the next time brokkr runs
-//! there.
+//! treats a hard kill (scratch is left for `brokkr clean`). The next locked
+//! command that applies tree policy adopts the leftover sidecar if disabling
+//! is still configured, or restores it immediately otherwise. A pin recreated
+//! during the hold takes precedence over the saved pin.
 //!
 //! A `--commit` run builds in a persistent worktree rather than the live build
 //! root, so [`with_worktree`](crate::context::with_worktree), which holds the
@@ -55,43 +54,63 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::cargo_config_strip::transaction::rename_noreplace;
 use crate::error::DevError;
 use crate::output;
 
-/// Put back toolchain pins held aside in `dirs`, for a process about to exit
-/// without unwinding - the `check` watchdog's backstop, through
-/// [`crate::tree_policy::restore_active_hold`], whose main thread (and so the
-/// guard whose drop normally restores) is stuck. Only a sidecar whose original
-/// is absent is renamed back, as the guard's drop would do.
+/// Restore the pins for the watchdog backstop.
 pub fn restore_dirs(dirs: &[PathBuf]) {
     for dir in dirs {
-        restore_dir(dir);
+        recover(dir, output::error_forced);
     }
 }
 
-fn restore_dir(dir: &Path) {
+/// Restore leftover pins when disabling is off, or when the watchdog exits.
+pub fn recover(dir: &Path, report: fn(&str)) {
     for (name, sidecar) in moved_paths() {
-        let orig = dir.join(name);
-        let aside = dir.join(sidecar);
-        let should_restore = match path_exists(&aside).and_then(|exists| {
-            if exists {
-                path_exists(&orig).map(|original_exists| !original_exists)
-            } else {
-                Ok(false)
-            }
-        }) {
-            Ok(should_restore) => should_restore,
-            Err(error) => {
-                output::error_forced(&format!("disable_toolchain: {error}"));
-                false
-            }
-        };
-        if should_restore && let Err(e) = std::fs::rename(&aside, &orig) {
-            output::error_forced(&format!(
-                "disable_toolchain: failed to restore {}: {e}",
-                crate::output::path(&orig)
-            ));
+        if let Err(error) = restore_pin(&dir.join(sidecar), &dir.join(name)) {
+            report(&error.to_string());
         }
+    }
+}
+
+fn restore_pin(aside: &Path, orig: &Path) -> Result<(), DevError> {
+    match rename_noreplace(aside, orig) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            // A recreated pin is current. Use the same precedence here as
+            // activation uses for a stale sidecar beside a current pin.
+            discard_superseded_pin(aside, orig)
+        }
+        Err(error) => Err(DevError::Io(std::io::Error::new(
+            error.kind(),
+            format!(
+                "disable_toolchain: failed to restore {}: {error}",
+                output::path(orig)
+            ),
+        ))),
+    }
+}
+
+fn discard_superseded_pin(aside: &Path, orig: &Path) -> Result<(), DevError> {
+    match std::fs::remove_file(aside) {
+        Ok(()) => {
+            output::warn(&format!(
+                "disable_toolchain: kept the current {}; discarded {}",
+                output::path(orig),
+                output::path(aside)
+            ));
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(DevError::Io(std::io::Error::new(
+            error.kind(),
+            format!(
+                "disable_toolchain: cannot remove stale {}: {error}",
+                output::path(aside)
+            ),
+        ))),
     }
 }
 
@@ -143,32 +162,12 @@ impl DisabledToolchain {
             let orig = dir.join(name);
             let aside = dir.join(sidecar);
             if path_exists(&orig)? {
-                // Both-exist case: a stale sidecar from a prior hard-killed run
-                // sits next to a current original (rustup/the user recreated the
-                // real file since). The stale sidecar no longer matches anything;
-                // its original was superseded. Remove it before we move the
-                // current file into its place, so that file becomes the restore
-                // target rather than being silently clobbered.
                 if path_exists(&aside)? {
-                    match std::fs::remove_file(&aside) {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => {
-                            return Err(DevError::Io(std::io::Error::new(
-                                error.kind(),
-                                format!(
-                                    "disable_toolchain: cannot remove stale {}: {error}",
-                                    crate::output::path(&aside)
-                                ),
-                            )));
-                        }
-                    }
+                    discard_superseded_pin(&aside, &orig)?;
                 }
-                // This same-directory rename hides the intact toolchain pin
-                // for the locked window and is reversed by Drop. Atomic file
-                // replacement changes bytes at a stable path; this operation
-                // must preserve the original and make that path absent.
-                std::fs::rename(&orig, &aside).map_err(|e| {
+                // Hide the intact pin for the locked window. A sidecar
+                // created concurrently must not be overwritten.
+                rename_noreplace(&orig, &aside).map_err(|e| {
                     DevError::Io(std::io::Error::new(
                         e.kind(),
                         format!(
@@ -200,13 +199,8 @@ impl DisabledToolchain {
 impl Drop for DisabledToolchain {
     fn drop(&mut self) {
         for (aside, orig) in &self.moved {
-            if let Err(e) = std::fs::rename(aside, orig) {
-                // Best-effort: warn rather than panic in a destructor. The next
-                // `activate` will re-adopt the sidecar and try again.
-                output::warn(&format!(
-                    "disable_toolchain: failed to restore {}: {e}",
-                    crate::output::path(orig)
-                ));
+            if let Err(error) = restore_pin(aside, orig) {
+                output::warn(&error.to_string());
             }
         }
     }
@@ -338,6 +332,44 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn drop_and_watchdog_keep_a_recreated_pin() {
+        for watchdog in [false, true] {
+            let dir = tmpdir(if watchdog {
+                "recreated_watchdog"
+            } else {
+                "recreated_drop"
+            });
+            let orig = dir.join("rust-toolchain.toml");
+            let aside = dir.join(format!("rust-toolchain.toml{SUFFIX}"));
+            fs::write(&orig, "saved").unwrap();
+            let guard = DisabledToolchain::activate(&dir).unwrap();
+            fs::write(&orig, "current").unwrap();
+            if watchdog {
+                super::restore_dirs(std::slice::from_ref(&dir));
+                assert!(!aside.exists());
+            }
+            drop(guard);
+            assert_eq!(fs::read_to_string(orig).unwrap(), "current");
+            assert!(!aside.exists());
+        }
+    }
+
+    #[test]
+    fn inactive_policy_restores_an_abandoned_pin() {
+        let dir = tmpdir("inactive_recovery");
+        let orig = dir.join("rust-toolchain.toml");
+        let aside = dir.join(format!("rust-toolchain.toml{SUFFIX}"));
+        fs::write(&aside, "saved").unwrap();
+        let _hold = crate::tree_policy::HeldTree::activate(
+            &dir,
+            &crate::tree_policy::TreePolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(orig).unwrap(), "saved");
+        assert!(!aside.exists());
     }
 
     #[test]

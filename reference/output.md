@@ -29,14 +29,14 @@ either.
 Operator messages default to stdout. Sidecar query provenance, including its
 errors and warnings, goes to stderr so query data on stdout stays parseable.
 
-Some commands have a stdout that is a value (`brokkr build`, whose one line
-is a path) or that belongs to a program they run (`brokkr run`). Such a
-command calls `console::reserve_stdout` at startup, before the lock is
-taken. From then on:
+Some commands reserve stdout for data or for a program's inherited output.
+Examples include `brokkr build`, `brokkr man`, `brokkr results UUID --json`
+and `brokkr run`. These commands call `console::reserve_stdout` at startup,
+before any lock is taken. From then on:
 
 - every prefixed line and raw replay goes to stderr
 - the transient status line is off
-- `console::data_stdout` is brokkr's only writer left on stdout
+- command data still goes to stdout
 
 A child with inherited streams still writes where it likes.
 
@@ -55,6 +55,9 @@ When one of those mutexes is busy:
 
 This exception is for shutdown and finalization, not routine narration.
 
+A run log that fails to accept a write is closed. brokkr warns once on
+stderr through the same bounded renderer path and continues the command.
+
 ## Data output
 
 Genuine data output keeps its existing stream and bytes. The crate denies
@@ -62,6 +65,11 @@ Clippy's `print_stdout` and `print_stderr`, and function-scoped exceptions
 cover JSON, tables, outline and subprocess protocols. Those exceptions don't
 permit operator narration. Textlint also rejects hand-written operator
 prefixes and warning tags.
+
+`build`, `history`, `results` and `passthrough` timing reports fail if a
+data write or flush fails. `man` also fails on these errors, except when
+a downstream reader such as a pager closes the pipe early. In that case
+`man` stops writing and exits successfully.
 
 Raw captured replay uses `output::raw_stdout` or `output::raw_stderr`, which
 add no newline and use the renderer and the log. No captured stream is

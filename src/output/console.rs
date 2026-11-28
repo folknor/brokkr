@@ -64,31 +64,40 @@ static RENDER: Mutex<Renderer> = Mutex::new(Renderer {
 static RUN_LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
 static STATUS_ENABLED: AtomicBool = AtomicBool::new(false);
 /// Set by [`reserve_stdout`]: every console line goes to stderr, and stdout
-/// carries only [`data_stdout`] lines.
+/// carries only command data or inherited program output.
 static STDOUT_RESERVED: AtomicBool = AtomicBool::new(false);
 
-/// Reserve stdout for a command's data. From here on every prefixed line, raw
-/// replay and status line goes to stderr instead, so a caller capturing stdout
-/// (`bin=$(brokkr build NAME)`) gets exactly what [`data_stdout`] wrote and
-/// nothing a lock wait or a build said. Set once at startup, before the lock
-/// is taken, by a command whose stdout is a value.
+/// Reserve stdout for a command's data. Send prefixed lines and raw replay
+/// to stderr and disable the status line. Set once at startup so a caller
+/// capturing stdout (`bin=$(brokkr build NAME)`) sees only the command data.
 pub fn reserve_stdout() {
     STDOUT_RESERVED.store(true, Ordering::Relaxed);
     STATUS_ENABLED.store(false, Ordering::Relaxed);
 }
 
-/// One line of a command's data on stdout, teed to the run log. The one
-/// printer [`reserve_stdout`] leaves on stdout.
+/// A data line for callers whose output is best-effort.
 pub fn data_stdout(line: &str) {
-    use std::io::Write;
+    if let Err(error) = try_data_stdout(line) {
+        warn_forced(&format!("could not write stdout: {error}"));
+    }
+}
+
+/// One line of a command's data on stdout, teed to the run log.
+pub fn try_data_stdout(line: &str) -> std::io::Result<()> {
     let text = format!("{line}\n");
     log_write(&text, false);
+    write_stdout(&text)
+}
+
+/// Write data verbatim and report errors from either the write or flush.
+pub fn write_stdout(text: &str) -> std::io::Result<()> {
+    use std::io::Write;
     let _held = RENDER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut out = std::io::stdout().lock();
-    out.write_all(text.as_bytes()).ok();
-    out.flush().ok();
+    out.write_all(text.as_bytes())?;
+    out.flush()
 }
 
 /// The longest status line drawn, in chars. The line is transient and is
@@ -213,8 +222,16 @@ fn log_write_bytes(text: &[u8], forced: bool) {
     };
     if let Some(mut guard) = guard
         && let Some(file) = guard.as_mut()
+        && let Err(error) = file.write_all(text)
     {
-        file.write_all(text).ok();
+        guard.take();
+        drop(guard);
+        // The log may end in a partial line. Stop appending and report once.
+        // Send the warning to stderr without attempting another log write.
+        render_shutdown_warning(&prefixed(
+            "[warn]    ",
+            &format!("could not write run log: {error}; continuing without a run log"),
+        ));
     }
 }
 
@@ -535,14 +552,17 @@ pub fn warn_forced(msg: &str) {
     if !msg.is_empty() {
         let text = prefixed("[warn]    ", msg);
         log_write(&text, true);
-        if let Some(mut r) = lock_patiently(&RENDER) {
-            render(&mut r, Stream::Err, text.as_bytes());
-        } else {
-            // A renderer held elsewhere must not swallow the warning: write it
-            // straight to stderr, as the pre-renderer path always did.
-            use std::io::Write;
-            std::io::stderr().lock().write_all(text.as_bytes()).ok();
-        }
+        render_shutdown_warning(&text);
+    }
+}
+
+fn render_shutdown_warning(text: &str) {
+    if let Some(mut r) = lock_patiently(&RENDER) {
+        render(&mut r, Stream::Err, text.as_bytes());
+    } else {
+        // A renderer held elsewhere must not swallow the warning.
+        use std::io::Write;
+        std::io::stderr().lock().write_all(text.as_bytes()).ok();
     }
 }
 
@@ -698,6 +718,39 @@ mod capture_tests {
 mod channel_tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn full_run_log_warns_once_and_data_still_reaches_stdout() {
+        const CHILD: &str = "BROKKR_OUTPUT_FULL_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            open_run_log(
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open("/dev/full")
+                    .unwrap(),
+            );
+            for line in ["first", "second"] {
+                try_data_stdout(line).unwrap();
+            }
+            assert!(RUN_LOG.lock().unwrap().is_none());
+            return;
+        }
+        let captured = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "output::console::channel_tests::full_run_log_warns_once_and_data_still_reaches_stdout",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(captured.stderr).unwrap();
+        assert!(captured.status.success(), "{stderr}");
+        assert_eq!(stderr.matches("could not write run log").count(), 1);
+        let stdout = String::from_utf8(captured.stdout).unwrap();
+        assert!(stdout.contains("first\nsecond\n"));
+        assert!(!stdout.contains("could not write run log"));
+    }
 
     /// Exercise the real stdout/stderr and run-log boundary in an isolated
     /// process, so parallel unit tests cannot mutate the renderer or quiet flag.

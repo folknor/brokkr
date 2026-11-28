@@ -18,23 +18,12 @@ pub(super) enum Source<'a> {
 }
 
 impl Source<'_> {
-    /// The provenance header, on stderr.
-    pub(super) fn print_info(&self) -> Result<(), DevError> {
-        match self {
-            Self::Typed { store, id } => crate::sidecar_fmt::print_run_info(store, id),
-            Self::Bench(run) => {
-                run.print_header();
-                Ok(())
-            }
-        }
-    }
-
-    /// `--run`'s selection, with the stored capture's warnings and which run
-    /// is shown. A bench run's selection was judged when it resolved.
+    /// Resolve the selection, print its provenance and warn about capture loss.
     pub(super) fn run_filter(&self, run_arg: Option<&str>) -> Result<Option<usize>, DevError> {
         match self {
             Self::Typed { store, id } => super::resolve_run_filter(store, id, run_arg),
             Self::Bench(run) => {
+                run.print_header();
                 run.warn_and_show();
                 Ok(run.filter())
             }

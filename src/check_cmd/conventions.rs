@@ -535,9 +535,8 @@ const SCRIPT_CHECK_MARGIN: std::time::Duration = std::time::Duration::from_secs(
 /// that named this stage and assert each one's output matches its sentinel.
 /// Inert when no entry sits at this stage. Every check runs (failures are
 /// collected, not fail-fast) so one `brokkr check` surfaces all broken gates at
-/// once. The command's exit code is ignored - only the output match decides
-/// pass/fail; a spawn failure is a hard error, and an entry that outlives its
-/// deadline fails as that entry. See [`crate::script_check`].
+/// once. The shell must exit normally and its selected output must match.
+/// A spawn failure is a hard error. See [`crate::script_check`].
 pub(super) fn run_script_checks(
     project_root: &Path,
     checks: &[ScriptCheck],
@@ -610,19 +609,22 @@ pub(super) fn report_script_stage(
     for (check, outcome) in failures {
         msg.push_str("  ");
         msg.push_str(&check.name);
-        match outcome.timed_out {
-            Some(deadline) => msg.push_str(&format!(
+        match (outcome.timed_out, outcome.signal) {
+            (Some(deadline), _) => msg.push_str(&format!(
                 ": killed after {} (its share of the script_check phase ceiling), output so far:\n",
                 fmt_wall(deadline)
             )),
-            None if outcome.capture_incomplete => msg.push_str(
-                ": output capture incomplete (a writer kept a pipe open past the drain grace), output so far:\n",
+            (None, Some(signal)) => msg.push_str(&format!(
+                ": shell killed by signal {signal}, output so far:\n"
+            )),
+            (None, None) if outcome.selected_drain_failed(check.stream) => msg.push_str(
+                ": selected output capture incomplete, output so far:\n",
             ),
-            None if relevant_truncated(check.stream, outcome) => msg.push_str(&format!(
+            (None, None) if outcome.selected_truncated(check.stream) => msg.push_str(&format!(
                 ": {} exceeded the capture limit, so the match cannot be proven; retained prefix:\n",
                 stream_label(check.stream)
             )),
-            None => msg.push_str(&format!(
+            (None, None) => msg.push_str(&format!(
                 ": {} did not match {:?}\n",
                 stream_label(check.stream),
                 check.expect
@@ -666,6 +668,7 @@ fn append_script_failure(
     check: &ScriptCheck,
     outcome: &crate::script_check::Outcome,
 ) {
+    let mut rendered_rustc = false;
     if check.diagnostics == Diagnostics::Rustc {
         let stdout = String::from_utf8_lossy(&outcome.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&outcome.stderr).into_owned();
@@ -679,28 +682,32 @@ fn append_script_failure(
             })
         }) {
             append_rustc_errors(msg, &streams);
-            return;
+            rendered_rustc = true;
         }
     }
-    append_captured_stream(msg, "stdout", &outcome.stdout);
-    if outcome.stdout_truncated {
-        msg.push_str("    (stdout truncated at the capture limit)\n");
-    }
-    append_captured_stream(msg, "stderr", &outcome.stderr);
-    if outcome.stderr_truncated {
-        msg.push_str("    (stderr truncated at the capture limit)\n");
-    }
-}
-
-/// Whether the stream(s) a check matches against overran the capture limit.
-fn relevant_truncated(
-    stream: crate::config::Stream,
-    outcome: &crate::script_check::Outcome,
-) -> bool {
-    match stream {
-        crate::config::Stream::Stdout => outcome.stdout_truncated,
-        crate::config::Stream::Stderr => outcome.stderr_truncated,
-        crate::config::Stream::Both => outcome.stdout_truncated || outcome.stderr_truncated,
+    for (stream, bytes, truncated, issue) in [
+        (
+            "stdout",
+            &outcome.stdout,
+            outcome.stdout_truncated,
+            outcome.stdout_drain_issue,
+        ),
+        (
+            "stderr",
+            &outcome.stderr,
+            outcome.stderr_truncated,
+            outcome.stderr_drain_issue,
+        ),
+    ] {
+        if !rendered_rustc {
+            append_captured_stream(msg, stream, bytes);
+        }
+        if truncated {
+            msg.push_str(&format!("    ({stream} truncated at the capture limit)\n"));
+        }
+        if let Some(issue) = issue {
+            msg.push_str(&format!("    ({stream}: {})\n", issue.description()));
+        }
     }
 }
 
@@ -909,7 +916,9 @@ mod script_failure_render_tests {
             stderr: stderr.as_bytes().to_vec(),
             stdout_truncated: false,
             stderr_truncated: false,
-            capture_incomplete: false,
+            signal: None,
+            stdout_drain_issue: None,
+            stderr_drain_issue: None,
         }
     }
 
@@ -921,6 +930,21 @@ mod script_failure_render_tests {
         append_script_failure(&mut msg, &check(Diagnostics::Opaque), &truncated);
         assert!(msg.contains("partial"));
         assert!(msg.contains("stdout truncated at the capture limit"));
+    }
+
+    #[test]
+    fn rustc_view_marks_incomplete_capture_on_both_streams() {
+        let mut msg = String::new();
+        let mut partial = outcome("", &noisy());
+        partial.stdout_truncated = true;
+        partial.stderr_truncated = true;
+        partial.stderr_drain_issue = Some(crate::output::child::DrainIssue::ReadFailed);
+        append_script_failure(&mut msg, &check(Diagnostics::Rustc), &partial);
+        assert!(msg.contains("stdout truncated at the capture limit"));
+        assert!(msg.contains("stderr truncated at the capture limit"));
+        assert!(msg.contains("stderr: pipe read or poll failed"));
+        assert!(msg.contains("unused imports"));
+        assert!(!msg.contains("public documentation"));
     }
 
     /// The shape of the reported case: a few errors buried in warnings.

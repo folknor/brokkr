@@ -19,12 +19,11 @@ pub(crate) struct HistoryQuery {
     pub all: bool,
 }
 
-#[allow(clippy::print_stdout)] // Data output; preserve its bytes and stdout stream.
 pub(crate) fn cmd_history(q: HistoryQuery) -> Result<(), DevError> {
     let db = history::HistoryDb::open()?;
     if let Some(id) = q.id {
         match db.get_by_id(id)? {
-            Some(entry) => println!("{}", history::format_detail(&entry)),
+            Some(entry) => crate::output::try_data_stdout(&history::format_detail(&entry))?,
             None => crate::output::result_msg(&format!("no history entry with id {id}")),
         }
         return Ok(());
@@ -41,8 +40,7 @@ pub(crate) fn cmd_history(q: HistoryQuery) -> Result<(), DevError> {
         all: q.all,
     };
     let entries = db.query(&filter)?;
-    let output = history::format_history(&entries);
-    println!("{output}");
+    crate::output::try_data_stdout(&history::format_history(&entries))?;
     Ok(())
 }
 

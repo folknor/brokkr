@@ -916,9 +916,9 @@ pub(crate) fn generate_uuid() -> Result<String, DevError> {
     Ok(hex)
 }
 
-/// Return the first 8 hex chars of a UUID.
+/// Return the first eight characters of a UUID, including legacy text.
 pub(crate) fn short_uuid(uuid: &str) -> String {
-    uuid[..8.min(uuid.len())].to_owned()
+    uuid.chars().take(8).collect()
 }
 
 #[cfg(test)]
@@ -958,6 +958,11 @@ mod tests {
     fn short_uuid_shorter_than_8() {
         let result = short_uuid("abc");
         assert_eq!(result, "abc");
+    }
+
+    #[test]
+    fn short_uuid_multibyte() {
+        assert_eq!(short_uuid("1234567\u{e9}abc"), "1234567\u{e9}");
     }
 
     #[test]

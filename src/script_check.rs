@@ -3,11 +3,10 @@
 //! Some pre-commit gates do not fit a built-in phase because their logic is
 //! semantic or formatter-specific (e.g. a `# Panics`/`# Errors` doc analyser). A
 //! `[[script_check]]` runs an arbitrary `command` via `sh -c` and passes iff
-//! its captured output matches a configured `expect` sentinel per `match` and
-//! `stream`. Asserting on a success sentinel - not the exit code - is the
-//! point: it catches a check silently stubbed to exit 0, because the script
-//! must prove it ran to completion by emitting the sentinel. The exit code is
-//! therefore ignored; spawn failure and cooperative shutdown are errors.
+//! its selected output matches the configured sentinel and the shell exits
+//! normally. The sentinel catches a check silently stubbed to exit 0. All
+//! numeric exit codes are accepted, including nonzero codes. Signal death
+//! fails the entry. Spawn failure and cooperative shutdown are errors.
 //!
 //! A script-check may run cargo under the lock brokkr already holds; it is
 //! admitted by the inherited hold capability like every other child - see
@@ -18,7 +17,7 @@
 //! other entries still run - instead of taking the whole run down through the
 //! phase watchdog.
 //! Each output stream retains at most [`CAPTURE_LIMIT`] bytes. If a selected
-//! stream exceeds that cap, or its pipe remains open past the drain grace, the
+//! stream exceeds that cap or the reader does not reach EOF, the
 //! entry fails because capture cannot prove the complete stream matched.
 //!
 //! This module is the logic (`evaluate` + `run_one`); orchestration and
@@ -30,6 +29,7 @@ use std::time::Duration;
 
 use crate::config::{MatchMode, ScriptCheck, Stream};
 use crate::error::DevError;
+use crate::output::child::DrainIssue;
 
 /// Maximum retained bytes per stream for one script-check. The child keeps
 /// running after this point, but the supervisor drains and discards the rest.
@@ -53,8 +53,32 @@ pub struct Outcome {
     pub stdout_truncated: bool,
     /// True when stderr exceeded the retained prefix.
     pub stderr_truncated: bool,
-    /// True when a writer kept a pipe open beyond the supervisor's drain grace.
-    pub capture_incomplete: bool,
+    /// The signal that killed the shell, if any.
+    pub signal: Option<i32>,
+    pub stdout_drain_issue: Option<DrainIssue>,
+    pub stderr_drain_issue: Option<DrainIssue>,
+}
+
+impl Outcome {
+    pub fn selected_drain_failed(&self, stream: Stream) -> bool {
+        selected_stream_has(
+            stream,
+            self.stdout_drain_issue.is_some(),
+            self.stderr_drain_issue.is_some(),
+        )
+    }
+
+    pub fn selected_truncated(&self, stream: Stream) -> bool {
+        selected_stream_has(stream, self.stdout_truncated, self.stderr_truncated)
+    }
+}
+
+fn selected_stream_has(stream: Stream, stdout: bool, stderr: bool) -> bool {
+    match stream {
+        Stream::Stdout => stdout,
+        Stream::Stderr => stderr,
+        Stream::Both => stdout || stderr,
+    }
 }
 
 /// Run one `[[script_check]]` and evaluate its output.
@@ -98,48 +122,46 @@ pub fn run_one(check: &ScriptCheck, cwd: &Path, deadline: Duration) -> Result<Ou
             stderr: CAPTURE_LIMIT + 1,
         },
     )?;
-    let timed_out = run.killed_on_deadline().then_some(deadline);
-    let capture_incomplete = run.output_cut;
-    let mut captured = run.captured;
-    let stdout_truncated = captured.stdout.len() > CAPTURE_LIMIT;
-    let stderr_truncated = captured.stderr.len() > CAPTURE_LIMIT;
-    captured.stdout.truncate(CAPTURE_LIMIT);
-    captured.stderr.truncate(CAPTURE_LIMIT);
-    let relevant_output_truncated = match check.stream {
-        Stream::Stdout => stdout_truncated,
-        Stream::Stderr => stderr_truncated,
-        Stream::Both => stdout_truncated || stderr_truncated,
+    let mut outcome = Outcome {
+        passed: false,
+        notes: Vec::new(),
+        timed_out: run.killed_on_deadline().then_some(deadline),
+        signal: run.captured.ending.signal(),
+        stdout_truncated: run.captured.stdout.len() > CAPTURE_LIMIT,
+        stderr_truncated: run.captured.stderr.len() > CAPTURE_LIMIT,
+        stdout: run.captured.stdout,
+        stderr: run.captured.stderr,
+        stdout_drain_issue: run.stdout_drain_issue,
+        stderr_drain_issue: run.stderr_drain_issue,
     };
-    let passed = timed_out.is_none()
-        && !capture_incomplete
-        && !relevant_output_truncated
+    outcome.stdout.truncate(CAPTURE_LIMIT);
+    outcome.stderr.truncate(CAPTURE_LIMIT);
+    outcome.passed = run.captured.ending.exit_code().is_some()
+        && !outcome.selected_drain_failed(check.stream)
+        && !outcome.selected_truncated(check.stream)
         && evaluate(
             &check.expect,
             check.match_mode,
             check.stream,
-            &captured.stdout,
-            &captured.stderr,
+            &outcome.stdout,
+            &outcome.stderr,
         );
-    let notes = match (&check.note, passed) {
-        (Some(prefix), true) => collect_notes(
+    if let (Some(prefix), true) = (&check.note, outcome.passed) {
+        outcome.notes = collect_notes(
             prefix,
             [
-                (&captured.stdout[..], stdout_truncated),
-                (&captured.stderr[..], stderr_truncated),
+                (
+                    &outcome.stdout,
+                    outcome.stdout_truncated || outcome.stdout_drain_issue.is_some(),
+                ),
+                (
+                    &outcome.stderr,
+                    outcome.stderr_truncated || outcome.stderr_drain_issue.is_some(),
+                ),
             ],
-        ),
-        _ => Vec::new(),
-    };
-    Ok(Outcome {
-        passed,
-        notes,
-        timed_out,
-        stdout: captured.stdout,
-        stderr: captured.stderr,
-        stdout_truncated,
-        stderr_truncated,
-        capture_incomplete,
-    })
+        );
+    }
+    Ok(outcome)
 }
 
 /// Decide whether captured output matches `expect`. Pure - no process spawn -
@@ -183,14 +205,13 @@ const NOTE_WIDTH: usize = 240;
 /// `prefix`. Matching uses the original text; each shown line is then stripped
 /// of terminal escapes and control characters, passed through the credential
 /// and home-path redactor, and clipped. Past [`NOTE_LINES`] matches the rest are
-/// counted, not shown. A stream cut at the capture limit drops its unterminated
-/// final fragment, and earns a line saying output went unscanned whether or not
-/// any retained line matched, so a note beyond the limit is not silently lost.
+/// counted, not shown. An incomplete stream drops its unterminated final
+/// fragment and earns a disclosure even when no retained line matched.
 pub(crate) fn collect_notes(prefix: &str, streams: [(&[u8], bool); 2]) -> Vec<String> {
     let mut matched: Vec<String> = Vec::new();
     let mut unscanned = false;
-    for (bytes, truncated) in streams {
-        let bytes = if truncated {
+    for (bytes, incomplete) in streams {
+        let bytes = if incomplete {
             unscanned = true;
             match bytes.iter().rposition(|&b| b == b'\n') {
                 Some(end) => &bytes[..end],
@@ -217,7 +238,7 @@ pub(crate) fn collect_notes(prefix: &str, streams: [(&[u8], bool); 2]) -> Vec<St
         shown.push(format!("and {extra} more note line(s)"));
     }
     if unscanned {
-        shown.push("output past the capture limit was not scanned for notes".into());
+        shown.push("incomplete capture left some output unscanned for notes".into());
     }
     shown
 }
@@ -293,6 +314,61 @@ mod tests {
         assert_eq!(outcome.timed_out, Some(deadline));
         assert!(!outcome.passed);
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn matching_output_requires_a_normal_shell_exit() {
+        let mut check = ScriptCheck {
+            name: "shell-exit".into(),
+            command: "echo DONE; kill -TERM $$".into(),
+            expect: "DONE".into(),
+            match_mode: MatchMode::Exact,
+            stream: Stream::Stdout,
+            stage: Stage::PreClippy,
+            diagnostics: Diagnostics::Opaque,
+            when: crate::config::Cadence::Always,
+            note: None,
+        };
+        let here = std::path::Path::new(".");
+        let deadline = std::time::Duration::from_secs(10);
+        let outcome = run_one(&check, here, deadline).expect("spawned");
+        assert_eq!(outcome.stdout, b"DONE\n");
+        assert_eq!(outcome.signal, Some(libc::SIGTERM));
+        assert!(!outcome.passed);
+
+        check.command = "echo DONE; exit 7".into();
+        assert!(run_one(&check, here, deadline).expect("spawned").passed);
+    }
+
+    #[test]
+    fn an_open_unselected_pipe_does_not_fail_the_entry() {
+        let mut check = ScriptCheck {
+            name: "open-stderr".into(),
+            command: "sleep 4 >/dev/null & echo DONE".into(),
+            expect: "DONE".into(),
+            match_mode: MatchMode::Exact,
+            stream: Stream::Stdout,
+            stage: Stage::PreClippy,
+            diagnostics: Diagnostics::Opaque,
+            when: crate::config::Cadence::Always,
+            note: Some("note:".into()),
+        };
+        let here = std::path::Path::new(".");
+        let deadline = std::time::Duration::from_secs(10);
+        let outcome = run_one(&check, here, deadline).expect("spawned");
+        assert_eq!(outcome.stdout_drain_issue, None);
+        assert_eq!(
+            outcome.stderr_drain_issue,
+            Some(super::DrainIssue::GraceExpired)
+        );
+        assert!(outcome.passed);
+        assert_eq!(
+            outcome.notes,
+            ["incomplete capture left some output unscanned for notes"]
+        );
+
+        check.stream = Stream::Both;
+        assert!(!run_one(&check, here, deadline).expect("spawned").passed);
     }
 
     #[test]
@@ -484,7 +560,7 @@ errors are bad prose
             notes,
             vec![
                 "n: whole",
-                "output past the capture limit was not scanned for notes"
+                "incomplete capture left some output unscanned for notes"
             ]
         );
         // The capture loss is disclosed even with no retained match.

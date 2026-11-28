@@ -384,8 +384,9 @@ overwrites it; delete it to recover.
 Where one project root governs several checkouts (the one-level-up layout in
 `brokkr man config location`), they share that one file. Each checkout's
 eviction and pruning touch only records named for its own worktrees,
-`CHECKOUT_KEY/SHORT_HASH`. The key is the checkout's name plus a hash of its
-path, matched by construction, so checkout `foo` never claims `foo-bar`'s.
+`CHECKOUT_KEY/SLOT_ID`. The key is the checkout's name plus a hash of its
+canonical path. New slots use the full commit ID, and reused slots can keep
+their historical fixed-width abbreviation.
 
 **Reuse.** brokkr reuses a worktree only if its checkout is exactly its
 commit. Sandboxed agents can write to the worktree container
@@ -426,9 +427,13 @@ cargo nothing. A command that takes no lock leaves the file alone.
 **Restoring.** brokkr restores the file when it releases the lock: on normal
 exit, on error, or on a cooperative interrupt. A hard kill
 (`brokkr kill --hard`, SIGKILL) during a non-tracked window can leave it
-moved aside as `rust-toolchain.toml.brokkr-disabled`. The next brokkr run in
-that directory adopts the leftover and restores it, printing a `[warn]` that
-it did so. The routine move aside is identical on every run, so a command
+moved aside as `rust-toolchain.toml.brokkr-disabled`. The next locked command
+that applies tree policy there adopts the leftover if disabling is still on
+and warns that it will restore the pin on exit. If you turn disabling off,
+brokkr restores the leftover before running the command. If you recreate the
+pin, brokkr keeps the current file and discards the saved copy with a warning.
+
+The routine move aside is identical on every run, so a command
 that keeps a run log (`check`, `test`, measured runs, `crit`) records it only
 there. Any other command prints it as a quiet-gated `[run]` line.
 
@@ -843,9 +848,14 @@ fixes the build failure it was written for.
 `rustdoc::` and `cargo::` names never reach a build. Each injected allow
 changes every unit's fingerprint, so a lint the project can allow in its
 manifest's `[lints]` is better allowed there. brokkr adds the `-A` flags to
-whichever rustflags source cargo already uses, never by exporting
-`RUSTFLAGS`, which would discard the project's own flags. It prints the layer
-it chose:
+whichever rustflags source cargo already uses. Starting an environment
+source would discard the project's config flags. The run log gives the
+plain-sweep destination. With target flags, Cargo reads matching cfg keys in
+table-name order. Brokkr appends to the final matching cfg key when every
+target shares it and the key accepts an array. A later matching cfg key can
+override an allow added at the fallback `cfg(all())` key.
+
+A run using the fallback key might log:
 
 ```text
 test: allowing deprecated via --config target."cfg(all())".rustflags ([lints] allow)

@@ -95,8 +95,7 @@ pub(crate) struct BuildRuntimeIndex {
 
 impl BuildRuntimeIndex {
     /// Fold another prebuild's stream in (package mode runs one prebuild per
-    /// package; their indexes union, and a duplicate key carries the same
-    /// facts, so last-wins is harmless).
+    /// package; their indexes union and identical facts are deduplicated).
     fn merge(&mut self, other: BuildRuntimeIndex) {
         for (k, runs) in other.build_scripts {
             let slot = self.build_scripts.entry(k).or_default();
@@ -121,8 +120,9 @@ impl BuildRuntimeIndex {
     /// pairs and link-search dirs, and every support bin behind runtime
     /// `CARGO_BIN_EXE_<name>` with the xxh3 of its content. Two equal
     /// fingerprints give the same envelope for every binary. The contents of
-    /// the link-search DIRECTORIES (a dylib a build script dropped there) are
-    /// not hashed - those are files no artifact stream names.
+    /// the link-search directories are outside the fingerprint. Cargo names
+    /// directories, and a recursive hash would include unrelated files and
+    /// still miss libraries resolved through the inherited loader path.
     pub(crate) fn fingerprint(&self) -> Result<Vec<String>, DevError> {
         self.fingerprint_with(&mut |exe| {
             crate::test_runner::hash_file_at(crate::test_runner::HashSite::RuntimeIndex, Path::new(exe))
@@ -250,7 +250,7 @@ pub(crate) fn test_binaries_as_selected(
     if !recognised {
         output::error(&format!(
             "cargo exited successfully but produced no recognisable artifact stream \
-             (no build-finished record) for: cargo {}. brokkr cannot tell an empty \
+             (expected valid artifacts and a successful build-finished record) for: cargo {}. brokkr cannot tell an empty \
              selection from an unparsed one, and the coverage audit certifies over \
              this set, so this is a hard stop rather than an empty universe.",
             args.join(" ")
@@ -264,67 +264,95 @@ pub(crate) fn test_binaries_as_selected(
 /// [`TestBinary`]s, while `build-script-executed` messages and non-test bin
 /// executables land in the [`BuildRuntimeIndex`] the direct-execution lane
 /// reconstructs cargo's runtime env from.
-/// Returns the binaries, the runtime index, and whether the stream was
-/// recognisably cargo's (see `saw_build_finished` inside).
+/// The final flag requires a successful terminal record and valid artifact facts.
 fn parse_test_binaries(stdout: &str) -> (Vec<TestBinary>, BuildRuntimeIndex, bool) {
-    #[derive(serde::Deserialize)]
-    struct Artifact {
-        reason: String,
-        package_id: String,
-        #[serde(default)]
-        manifest_path: Option<String>,
-        #[serde(default)]
-        target: Option<ArtifactTarget>,
-        #[serde(default)]
-        profile: Option<ArtifactProfile>,
-        #[serde(default)]
-        executable: Option<String>,
-        // build-script-executed fields.
-        #[serde(default)]
-        out_dir: Option<String>,
-        #[serde(default)]
-        env: Vec<(String, String)>,
-        #[serde(default)]
-        linked_paths: Vec<String>,
-    }
-    #[derive(serde::Deserialize)]
-    struct ArtifactTarget {
-        name: String,
-        kind: Vec<String>,
-    }
-    #[derive(serde::Deserialize)]
-    struct ArtifactProfile {
-        test: bool,
-    }
+    let mut stream = ArtifactStream::default();
+    let finished = stdout.lines().find_map(|line| stream.line(line));
+    let complete = finished == Some(Ok(true)) && !stream.malformed;
+    (stream.binaries, stream.index, complete)
+}
 
-    let mut out = Vec::new();
-    let mut index = BuildRuntimeIndex::default();
-    // Whether the stream was recognisably cargo's at all. Cargo closes a
-    // `--message-format=json` run with `{"reason":"build-finished","success":...}`,
-    // so its absence means these were not cargo's artifact facts - and an empty
-    // `out` then means "nothing was parsed" rather than "no test binaries exist".
-    // The distinction matters because the coverage audit certifies over `out`: an
-    // unparsed stream produced an empty universe and a green `0 pairs, 0 orphaned`
-    // audit, which attests to nothing while looking like proof.
-    let mut saw_build_finished = false;
-    #[derive(serde::Deserialize)]
-    struct AnyRecord {
-        reason: String,
-    }
-    for line in stdout.lines() {
-        // `build-finished` carries no `package_id`, so the strict `Artifact`
-        // parse below rejects it. Sniff the reason first.
-        if let Ok(r) = serde_json::from_str::<AnyRecord>(line)
-            && r.reason == "build-finished"
-        {
-            saw_build_finished = true;
-            continue;
+/// Incremental cargo artifact decoder. Keep only facts used by the inventory
+/// and launch envelope, and stop at cargo's terminal record.
+#[derive(Default)]
+struct ArtifactStream {
+    binaries: Vec<TestBinary>,
+    index: BuildRuntimeIndex,
+    malformed: bool,
+}
+
+impl ArtifactStream {
+    /// Return the build status, or a malformed-record error, at the terminator.
+    fn line(&mut self, line: &str) -> Option<Result<bool, ()>> {
+        #[derive(serde::Deserialize)]
+        struct Record {
+            reason: String,
         }
-        let Ok(a) = serde_json::from_str::<Artifact>(line) else {
-            continue;
+        let Ok(record) = serde_json::from_str::<Record>(line) else {
+            // Cargo also permits plain text on stdout.
+            return None;
         };
+        match record.reason.as_str() {
+            "build-finished" => {
+                #[derive(serde::Deserialize)]
+                struct Finished {
+                    success: bool,
+                }
+                Some(serde_json::from_str::<Finished>(line).map(|r| r.success).map_err(|_| ()))
+            }
+            "compiler-artifact" | "build-script-executed" => {
+                if self.artifact(&record.reason, line).is_none() {
+                    self.malformed = true;
+                }
+                None
+            }
+            _ => None,
+        }
+    }
 
-        if a.reason == "build-script-executed" {
+    fn artifact(&mut self, reason: &str, line: &str) -> Option<()> {
+        #[derive(serde::Deserialize)]
+        struct Artifact {
+            package_id: String,
+            #[serde(default)]
+            manifest_path: Option<String>,
+            #[serde(default)]
+            target: Option<ArtifactTarget>,
+            #[serde(default)]
+            profile: Option<ArtifactProfile>,
+            #[serde(default)]
+            executable: Executable,
+            // build-script-executed fields.
+            #[serde(default)]
+            out_dir: Option<String>,
+            #[serde(default)]
+            env: Vec<(String, String)>,
+            #[serde(default)]
+            linked_paths: Vec<String>,
+        }
+        // The compiler-artifact field is required and may be null.
+        #[derive(Default)]
+        struct Executable(Option<Option<String>>);
+
+        impl<'de> serde::Deserialize<'de> for Executable {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                <Option<String> as serde::Deserialize>::deserialize(deserializer)
+                    .map(|value| Self(Some(value)))
+            }
+        }
+
+        #[derive(serde::Deserialize)]
+        struct ArtifactTarget {
+            name: String,
+            kind: Vec<String>,
+        }
+        #[derive(serde::Deserialize)]
+        struct ArtifactProfile {
+            test: bool,
+        }
+
+        let a = serde_json::from_str::<Artifact>(line).ok()?;
+        if reason == "build-script-executed" {
             let run = BuildScriptOut {
                 out_dir: a.out_dir,
                 env: a.env,
@@ -336,32 +364,27 @@ fn parse_test_binaries(stdout: &str) -> (Vec<TestBinary>, BuildRuntimeIndex, boo
                     .map(|p| p.split_once('=').map_or(p.as_str(), |(_, path)| path).to_owned())
                     .collect(),
             };
-            let slot = index.build_scripts.entry(a.package_id).or_default();
+            let slot = self.index.build_scripts.entry(a.package_id).or_default();
             if !slot.contains(&run) {
                 slot.push(run);
             }
-            continue;
+            return Some(());
         }
-        if a.reason != "compiler-artifact" {
-            continue;
-        }
-        let (Some(target), Some(profile)) = (a.target, a.profile) else {
-            continue;
-        };
-        let Some(exe) = a.executable else { continue };
-        let kind = target.kind.first().cloned().unwrap_or_default();
+
+        let (target, profile) = (a.target?, a.profile?);
+        let kind = target.kind.first()?.clone();
+        let Some(exe) = a.executable.0? else { return Some(()) };
         if !profile.test {
-            // The runnable bin behind runtime `CARGO_BIN_EXE_<name>` reads.
             if kind == "bin" {
-                index
-                    .bin_exes
-                    .entry(a.package_id)
-                    .or_default()
-                    .push((target.name, exe));
+                let bins = self.index.bin_exes.entry(a.package_id).or_default();
+                let pair = (target.name, exe);
+                if !bins.contains(&pair) {
+                    bins.push(pair);
+                }
             }
-            continue;
+            return Some(());
         }
-        out.push(TestBinary {
+        self.binaries.push(TestBinary {
             package: package_name_from_id(&a.package_id),
             package_id: a.package_id,
             target: target.name,
@@ -374,8 +397,8 @@ fn parse_test_binaries(stdout: &str) -> (Vec<TestBinary>, BuildRuntimeIndex, boo
                 .and_then(Path::parent)
                 .map_or_else(PathBuf::new, Path::to_path_buf),
         });
+        Some(())
     }
-    (out, index, saw_build_finished)
 }
 
 /// The unit kind a harness answers to under cargo's selectors: its own kind for
@@ -807,6 +830,17 @@ mod binaries_tests {
         let (bins, _, recognised) = parse_test_binaries(truncated);
         assert_eq!(bins.len(), 1, "the artifact is still parsed");
         assert!(!recognised, "but the stream never said it finished");
+    }
+
+    #[test]
+    fn invalid_artifacts_cannot_certify_an_empty_inventory() {
+        for artifact in [
+            r#"{"reason":"compiler-artifact","package_id":"pkg","target":{"name":"suite","kind":["test"]},"profile":{"test":true}}"#,
+            r#"{"reason":"compiler-artifact","package_id":"pkg","target":{"name":"suite","kind":["test"]},"profile":{"test":"true"},"executable":"/t/suite"}"#,
+        ] {
+            let stdout = format!("{artifact}\n{{\"reason\":\"build-finished\",\"success\":true}}");
+            assert!(super::prebuilt_harnesses(&stdout).is_none(), "{stdout}");
+        }
     }
 
     // The runtime index is what direct execution reconstructs cargo's env

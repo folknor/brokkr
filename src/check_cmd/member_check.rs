@@ -242,8 +242,7 @@ fn scan_artifacts(stdout: &str, package_id: &str) -> ArtifactScan {
     }
     #[derive(serde::Deserialize)]
     struct ArtifactProfile {
-        #[serde(default)]
-        test: bool,
+        test: Option<bool>,
     }
 
     let mut checked = std::collections::BTreeSet::new();
@@ -259,11 +258,13 @@ fn scan_artifacts(stdout: &str, package_id: &str) -> ArtifactScan {
         let class = TargetClass::of(&a.target.kind);
         if a.package_id == package_id {
             if let Some(class) = class
-                && !a.profile.is_some_and(|p| p.test)
+                && a.profile.and_then(|p| p.test) == Some(false)
             {
                 checked.insert((class, a.target.name));
             }
         } else if class == Some(TargetClass::Lib) {
+            // Dependency features are advisory and do not credit a target.
+            // Their comparison does not depend on profile evidence.
             let mut features = a.features;
             features.sort();
             lib_features.entry(a.package_id).or_default().insert(features);
@@ -788,6 +789,10 @@ mod member_check_tests {
             "\n",
             // A test-harness compile of the lib does not credit the lib.
             r#"{"reason":"compiler-artifact","package_id":"path+file:///x/daemon#daemon-pkg@0.1.0","target":{"name":"daemon","kind":["lib"]},"profile":{"test":true}}"#,
+            "\n",
+            r#"{"reason":"compiler-artifact","package_id":"path+file:///x/daemon#daemon-pkg@0.1.0","target":{"name":"missing_profile","kind":["lib"]}}"#,
+            "\n",
+            r#"{"reason":"compiler-artifact","package_id":"path+file:///x/daemon#daemon-pkg@0.1.0","target":{"name":"missing_test","kind":["lib"]},"profile":{}}"#,
             "\n",
             // A sibling's bin of the same name does not credit this member.
             r#"{"reason":"compiler-artifact","package_id":"path+file:///x/other#other@0.1.0","target":{"name":"ba-worker","kind":["bin"]},"profile":{"test":false}}"#,

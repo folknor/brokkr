@@ -334,6 +334,21 @@ pub(super) fn run_ready(
                 &fresh
             }
             Ok(Settled::Failed(report)) => {
+                if report.outcome == Outcome::BuildFailed
+                    && let Some(inv) = inventory
+                {
+                    // The sweep failed before any iteration could start.
+                    // The journal's lane result only stores a pass flag.
+                    for n in 1..=repeat {
+                        let tap = inv.tap(si, n).inspect_err(|e| {
+                            check_cmd::record_run_stop(e, None);
+                        })?;
+                        tap.record(check_cmd::JournalRecord::LaneFinished {
+                            lane: tap.lane(),
+                            passed: false,
+                        });
+                    }
+                }
                 reports.push(report);
                 continue;
             }
@@ -351,7 +366,9 @@ pub(super) fn run_ready(
             shape: BuildShape {
                 sweep: r.sweep,
                 config_args: &r.config_args,
-                run: single_run(r.sweep, &r.attempt)?,
+                run: single_run(r.sweep, &r.attempt).inspect_err(|e| {
+                    check_cmd::record_run_stop(e, None);
+                })?,
                 jobs: cx.jobs,
                 profile: r.profile,
             },
@@ -369,15 +386,20 @@ pub(super) fn run_ready(
         for n in 1..=repeat {
             // Each iteration is its own bounded unit, with its own phase clock.
             check_cmd::enter_phase(check_cmd::Phase::Test);
-            let tap = inventory.map(|i| i.tap(si, n));
+            let tap = inventory
+                .map(|i| i.tap(si, n))
+                .transpose()
+                .inspect_err(|e| {
+                    check_cmd::record_run_stop(e, None);
+                })?;
             if let Some(tap) = &tap {
                 tap.record(check_cmd::JournalRecord::LaneStarted { lane: tap.lane() });
             }
             let result = run_iteration(&plan, n, tap.as_ref());
             if let Some(tap) = &tap {
-                let passed = result
-                    .as_ref()
-                    .is_ok_and(|r| r.outcome != Outcome::Fail && !r.timed_out);
+                let passed = result.as_ref().is_ok_and(|r| {
+                    matches!(r.outcome, Outcome::Pass | Outcome::NoMatch) && !r.timed_out
+                });
                 tap.record(check_cmd::JournalRecord::LaneFinished {
                     lane: tap.lane(),
                     passed,
@@ -451,7 +473,7 @@ pub(super) fn settle_sweep<'s>(
     let reason = format!("artifacts changed since the plan - {}", drift.join("; "));
     if let Some(inv) = inventory {
         for n in 1..=repeat {
-            let tap = inv.tap(sweep_index, n);
+            let tap = inv.tap(sweep_index, n)?;
             tap.record(check_cmd::JournalRecord::LaneSuperseded {
                 lane: tap.lane(),
                 reason: reason.clone(),
@@ -613,9 +635,21 @@ impl TestInventory {
     }
 
     /// The tap of sweep `sweep_index`'s iteration `n`.
-    pub(super) fn tap(&self, sweep_index: usize, n: u32) -> check_cmd::LaneTap {
-        let lane = self.first_lane.get(sweep_index).copied().unwrap_or(0) + (n as usize - 1);
-        check_cmd::LaneTap::new(lane)
+    pub(super) fn tap(&self, sweep_index: usize, n: u32) -> Result<check_cmd::LaneTap, DevError> {
+        let invalid_lane = || {
+            DevError::Build(format!(
+                "no test journal lane for sweep index {sweep_index}, iteration {n}"
+            ))
+        };
+        let first = *self.first_lane.get(sweep_index).ok_or_else(invalid_lane)?;
+        let end = self
+            .first_lane
+            .get(sweep_index + 1)
+            .copied()
+            .unwrap_or(self.plan.lanes.len());
+        let offset = n.checked_sub(1).ok_or_else(invalid_lane)? as usize;
+        let lane = first.checked_add(offset).filter(|lane| *lane < end);
+        Ok(check_cmd::LaneTap::new(lane.ok_or_else(invalid_lane)?))
     }
 
     /// The journal's closing line: the run is over.
@@ -761,7 +795,6 @@ pub(super) fn run_iteration(
                 target: "",
                 ceilings: ceilings_for(&None, plan.ceiling),
                 announce,
-                expected: None,
                 listed: None,
                 // Doctests have no inventory: nothing to attribute them to.
                 observe: test_runner::Observe::default(),
@@ -840,7 +873,6 @@ pub(super) fn run_iteration(
                 target: &run.label,
                 ceilings: ceilings_for(&run.exact, plan.ceiling),
                 announce: false,
-                expected: Some(run.matched),
                 listed: Some(&run.names),
                 observe,
                 timings,
@@ -862,4 +894,19 @@ pub(super) fn run_iteration(
         }
     }
     Ok(RunReport::merge(parts))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unknown_sweep_cannot_write_to_lane_zero() {
+        let inventory = TestInventory {
+            plan: check_cmd::AccountingPlan::default(),
+            journal: PathBuf::new(),
+            first_lane: Vec::new(),
+        };
+        assert!(inventory.tap(0, 1).is_err());
+    }
 }

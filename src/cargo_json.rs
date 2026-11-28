@@ -178,6 +178,9 @@ pub fn parse_cargo_diagnostics(stdout: &str) -> Vec<Diagnostic> {
             })
             .unwrap_or_default();
 
+        // JSON supplies the code separately and attaches linker notes to
+        // their diagnostic. Bracketed prose and later Cargo summaries never
+        // supply either field.
         let detail = if is_link_failure(&message) {
             linker_detail(
                 children
