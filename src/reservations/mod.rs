@@ -68,6 +68,7 @@ pub(crate) use launch::{
 };
 pub(crate) use store::Access;
 
+use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Reclaim every free lease with its private directories; one line for each
@@ -81,11 +82,7 @@ pub(crate) fn reclaim() -> Vec<String> {
         Err(e) => return vec![format!("launch leases were not reclaimed: {e}")],
     };
     let scan = store.scan();
-    let root = store.root().display().to_string();
-    // A kept lease is never dropped automatically; these say what to remove
-    // by hand, once whatever it names is no longer in use.
-    let by_hand =
-        |id: &str| format!("once nothing uses its paths, remove every {root}/{id}.* file by hand");
+    let root = store.root();
     let mut lines: Vec<String> = scan
         .reservations
         .iter()
@@ -94,30 +91,52 @@ pub(crate) fn reclaim() -> Vec<String> {
                 "launch lease {} is still held by a running process; kept",
                 r.id
             ),
-            Some(why) => format!("launch lease {} kept: {why}; {}", r.id, by_hand(&r.id)),
+            Some(why) => format!(
+                "launch lease {} kept: {why}; {}",
+                r.id,
+                lease_removal(root, &r.id)
+            ),
         })
         .collect();
     lines.extend(
         scan.unknown
             .iter()
-            .map(|(id, why)| unknown_lease_message(&root, id, why)),
+            .map(|(id, why)| unknown_lease_message(root, id, why)),
     );
     lines
 }
 
-fn unknown_lease_message(root: &str, id: &str, why: &str) -> String {
+fn lease_removal(root: &Path, id: &str) -> String {
+    let prefix = root.join(format!("{id}."));
+    let files = if prefix.to_str().is_some() {
+        // Only the final wildcard should be expanded by the shell.
+        let literal = crate::output::path(&prefix)
+            .to_string()
+            .replace('\'', "'\\''");
+        let lead = if literal.starts_with('-') { "./" } else { "" };
+        format!("file matching '{lead}{literal}'*")
+    } else {
+        // A lossy path cannot be pasted into a shell as the original bytes.
+        format!("file starting with {id}. in {root:?}")
+    };
+    format!("once nothing uses its paths, remove every {files} by hand")
+}
+
+fn unknown_lease_message(root: &Path, id: &str, why: &str) -> String {
     let blocked = "launches, gated cleanup and script-bench iterations and their reclamation";
     // Store::classify uses "*" when reading the directory fails. No lease
     // has been identified for manual removal in that case.
     if id == "*" {
         return format!(
-            "cannot inventory the launch lease store at {root} ({why}). \
-             Restore access to the store to unblock {blocked}"
+            "cannot inventory the launch lease store at {} ({why}). \
+             Restore access to the store to unblock {blocked}",
+            crate::output::path(root)
         );
     }
     format!(
         "launch lease {id} cannot be established ({why}); kept, and it blocks {blocked} \
-         until resolved; once nothing uses its paths, remove every {root}/{id}.* file by hand"
+         until resolved; {}",
+        lease_removal(root, id)
     )
 }
 
@@ -125,12 +144,39 @@ fn unknown_lease_message(root: &str, id: &str, why: &str) -> String {
 #[test]
 fn store_inventory_failure_names_the_directory_without_removal_instructions() {
     let root = "/state with spaces/leases";
-    let message = unknown_lease_message(root, "*", "permission denied");
+    let message = unknown_lease_message(Path::new(root), "*", "permission denied");
     assert!(message.contains(root));
     assert!(message.contains("permission denied"));
     assert!(message.contains("Restore access"));
     assert!(!message.contains('*'));
     assert!(!message.contains("remove"));
+}
+
+#[cfg(test)]
+#[test]
+fn per_lease_diagnostics_quote_the_literal_path_and_leave_one_glob() {
+    let root = Path::new("/state with spaces/it's [$]/*/leases");
+    let id = "0123456789abcdef0123456789abcdef";
+    let removal = lease_removal(root, id);
+    assert!(removal.contains(&format!(
+        "'/state with spaces/it'\\''s [$]/*/leases/{id}.'*"
+    )));
+    let unknown = unknown_lease_message(root, id, "cannot open lock");
+    assert!(unknown.ends_with(&removal));
+    assert!(lease_removal(Path::new("-home/leases"), id).contains("'./-home/leases/"));
+}
+
+#[cfg(test)]
+#[test]
+fn a_non_utf8_store_path_is_described_without_a_lossy_glob() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let root = Path::new(std::ffi::OsStr::from_bytes(b"/state/\xff/leases"));
+    let id = "0123456789abcdef0123456789abcdef";
+    let message = lease_removal(root, id);
+    assert!(message.contains(&format!("file starting with {id}.")));
+    assert!(message.ends_with(&format!("in {root:?} by hand")));
+    assert!(!message.contains('*'));
 }
 
 static SERIAL: Mutex<()> = Mutex::new(());

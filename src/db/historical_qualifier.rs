@@ -97,6 +97,7 @@ fn negotiated_tail(tail: &[&str], output: &str) -> Option<()> {
         Some(_) => "/.brokkr-pbfhogg".to_owned(),
         None => ".brokkr-pbfhogg".to_owned(),
     };
+    // `results.db` can contain either spelling of the private directory.
     let private = |dir: &str| dir == PRIVATE_DIR_PLACEHOLDER || dir == fixed_dir;
     let mut rest = tail;
     if let ["--overwrite", after @ ..] = rest {

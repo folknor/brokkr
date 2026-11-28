@@ -203,7 +203,10 @@ fn run_pipeline(
 // Per-fixture test
 // ---------------------------------------------------------------------------
 
-/// Record one fixture as `ERROR` and say why, then let the run continue.
+const OFFENDERS_FILE: &str = "offenders.txt";
+
+/// Clear stale offenders, record one fixture as `ERROR` and say why, then
+/// let the run continue.
 ///
 /// A capture or pipeline failure is this fixture's problem, not the run's:
 /// propagating it would abort the loop and leave the run holding only the
@@ -213,8 +216,10 @@ fn run_pipeline(
 fn record_error(
     ctx: &TestContext,
     fixture: &LitehtmlFixture,
+    fixture_dir: &Path,
     reason: &str,
 ) -> Result<FixtureOutcome, DevError> {
+    clear_offenders_file(fixture_dir);
     // The store records the ERROR status; the reason lives in operator output.
     output::litehtml_msg(&format!("  ERROR {}: {reason}", fixture.id));
     ctx.db.insert_result(
@@ -234,12 +239,13 @@ fn record_error(
 fn record_step_error(
     ctx: &TestContext,
     fixture: &LitehtmlFixture,
+    fixture_dir: &Path,
     error: &DevError,
 ) -> Result<FixtureOutcome, DevError> {
     if matches!(error, DevError::Interrupted) {
         return Err(DevError::Interrupted);
     }
-    record_error(ctx, fixture, &error.to_string())
+    record_error(ctx, fixture, fixture_dir, &error.to_string())
 }
 
 /// Remove a file if present. Used to clear the previous run's pipeline
@@ -256,14 +262,14 @@ fn remove_if_present(path: &Path) -> Result<(), DevError> {
 fn run_fixture(ctx: &TestContext, fixture: &LitehtmlFixture) -> Result<FixtureOutcome, DevError> {
     let fixture_dir = ctx.project_root.join("fixtures").join(&fixture.id);
     if let Err(e) = std::fs::create_dir_all(&fixture_dir) {
-        return record_step_error(ctx, fixture, &e.into());
+        return record_step_error(ctx, fixture, &fixture_dir, &e.into());
     }
 
     let width = fixture.resolved_viewport_width(ctx.config);
     let reference_id = match ensure_reference(ctx, fixture, &fixture_dir, width) {
         Ok(Ok(id)) => id,
-        Ok(Err(reason)) => return record_error(ctx, fixture, &reason),
-        Err(e) => return record_step_error(ctx, fixture, &e),
+        Ok(Err(reason)) => return record_error(ctx, fixture, &fixture_dir, &reason),
+        Err(e) => return record_step_error(ctx, fixture, &fixture_dir, &e),
     };
 
     // Clear the previous run's outputs first: existence is the only signal
@@ -280,13 +286,14 @@ fn run_fixture(ctx: &TestContext, fixture: &LitehtmlFixture) -> Result<FixtureOu
         ctx.project_root,
         &fixture_dir,
     ) {
-        return record_step_error(ctx, fixture, &e);
+        return record_step_error(ctx, fixture, &fixture_dir, &e);
     }
 
     if !fixture_dir.join("pipeline.png").exists() || !fixture_dir.join("pipeline.json").exists() {
         return record_error(
             ctx,
             fixture,
+            &fixture_dir,
             "pipeline exited 0 but did not write both pipeline.png and pipeline.json",
         );
     }
@@ -386,7 +393,14 @@ fn score_fixture(
         ctx.config.effective_pixel_fuzz_percent(),
     ) {
         Ok(px) => px,
-        Err(e) => return record_error(ctx, fixture, &format!("pixel comparison failed: {e}")),
+        Err(e) => {
+            return record_error(
+                ctx,
+                fixture,
+                fixture_dir,
+                &format!("pixel comparison failed: {e}"),
+            );
+        }
     };
     let em = match compare::compare_elements(
         &pipeline_json,
@@ -394,7 +408,14 @@ fn score_fixture(
         compare::ElementComparisonPolicy::from_config(ctx.config),
     ) {
         Ok(em) => em,
-        Err(e) => return record_error(ctx, fixture, &format!("element comparison failed: {e}")),
+        Err(e) => {
+            return record_error(
+                ctx,
+                fixture,
+                fixture_dir,
+                &format!("element comparison failed: {e}"),
+            );
+        }
     };
     let offenders = em.offenders;
     write_offenders_file(fixture_dir, &offenders)?;
@@ -435,16 +456,23 @@ fn score_fixture(
     })
 }
 
-/// Persist the full offender list next to diff.png so triage survives
-/// the run (the table prints only the top few). Removes a stale file
-/// when the current run has no offenders, so it can't lie.
+/// Clear the previous list when this fixture produces no offenders. A
+/// cleanup failure should preserve the comparison result and its diagnostic.
+fn clear_offenders_file(fixture_dir: &Path) {
+    let path = fixture_dir.join(OFFENDERS_FILE);
+    if let Err(e) = remove_if_present(&path) {
+        output::warn(&format!("cannot clear {}: {e}", output::path(&path)));
+    }
+}
+
+/// Persist the full offender list next to diff.png so triage survives the
+/// run. Clear the previous list if the comparison finds no offenders.
 fn write_offenders_file(
     fixture_dir: &Path,
     offenders: &[compare::Offender],
 ) -> Result<(), DevError> {
-    let path = fixture_dir.join("offenders.txt");
     if offenders.is_empty() {
-        drop(std::fs::remove_file(&path));
+        clear_offenders_file(fixture_dir);
         return Ok(());
     }
 
@@ -456,7 +484,7 @@ fn write_offenders_file(
         body.push_str(&format_offender(o));
         body.push('\n');
     }
-    std::fs::write(&path, body)?;
+    std::fs::write(fixture_dir.join(OFFENDERS_FILE), body)?;
     Ok(())
 }
 
@@ -1644,6 +1672,67 @@ mod tests {
             reference_mismatch(&legacy, &Inspection::Unusable("gone".into())),
             Some(ReferenceMismatch::Unusable("gone".into()))
         );
+    }
+
+    #[test]
+    fn scoring_errors_clear_previous_offenders() {
+        const VALID_LAYOUT: &str = r#"[{"path":"html","x":0,"y":0,"w":1,"h":1}]"#;
+
+        let project_root = crate::test_scratch::scratch("litehtml_cmd", "scoring_errors");
+        let cfg = config(vec![fixture("sample")]);
+        let fixture = &cfg.fixtures[0];
+        let fixture_dir = project_root.join("fixtures").join(&fixture.id);
+        std::fs::create_dir_all(&fixture_dir).unwrap();
+        let reference = ReferenceFiles::in_dir(&fixture_dir);
+        std::fs::write(&reference.json, VALID_LAYOUT).unwrap();
+        let mut encoder = png::Encoder::new(std::fs::File::create(&reference.png).unwrap(), 1, 1);
+        encoder.set_color(png::ColorType::Rgb);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[0, 0, 0]).unwrap();
+        writer.finish().unwrap();
+
+        let db = open_db(&project_root).unwrap();
+        let pipeline_png = fixture_dir.join("pipeline.png");
+        let offenders = fixture_dir.join(OFFENDERS_FILE);
+        for (run_id, valid_png, layout) in [("pixel", false, VALID_LAYOUT), ("element", true, "{")]
+        {
+            if valid_png {
+                std::fs::copy(&reference.png, &pipeline_png).unwrap();
+            } else {
+                std::fs::write(&pipeline_png, "invalid PNG").unwrap();
+            }
+            std::fs::write(fixture_dir.join("pipeline.json"), layout).unwrap();
+            std::fs::write(&offenders, "previous run's offenders\n").unwrap();
+
+            db.insert_run(run_id, "abc", false).unwrap();
+            let ctx = TestContext {
+                binary: Path::new("unused"),
+                config: &cfg,
+                project_root: &project_root,
+                db: &db,
+                run_id,
+                capture_script: None,
+            };
+            let stamp = ReferenceStamp {
+                viewport_width: 800,
+                reference_id: "reference",
+            };
+            let outcome = score_fixture(&ctx, fixture, &fixture_dir, stamp).unwrap();
+            assert_eq!(outcome.status, compare::Status::Error, "{run_id}");
+            assert_eq!(
+                fixture_dir.join("diff.png").is_file(),
+                valid_png,
+                "{run_id}"
+            );
+            assert_eq!(
+                std::fs::symlink_metadata(&offenders).unwrap_err().kind(),
+                std::io::ErrorKind::NotFound,
+                "{run_id}"
+            );
+            let rows = db.run_results(run_id).unwrap();
+            assert_eq!(rows.len(), 1, "{run_id}");
+            assert_eq!(rows[0].status, compare::Status::Error, "{run_id}");
+        }
     }
 
     #[test]

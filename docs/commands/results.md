@@ -30,17 +30,18 @@ file. `invalidate`, which reads nothing else, is hidden from litehtml's
 
 ## Table
 
-Bare `brokkr results` prints the last `-n` rows (default 20), newest first.
-With no database yet and no script-bench run of the project, it prints `no
-results yet (run a benchmark first)` rather than an error: not having
-measured anything is a normal state.
+Bare `brokkr results` prints up to `-n` rows from each store (default 20).
+Typed rows appear first in reverse insertion order. Script-bench runs
+follow in reverse start-time order. With no results database and no
+script-bench run of the project, it prints `no results yet (run a benchmark
+first)`.
 
 Two flags cap the output:
 
 - **`--limit N`**: caps rows in the table and UUID-prefix views, and
-  comparison pairs in `--compare` (default 20). brokkr forms compare pairs
-  before applying the cap. A capped UUID-prefix view prints how many
-  matching result rows it omitted, so the cap is visible.
+  comparison pairs in `--compare` (default 20 per store). brokkr forms
+  compare pairs before applying the cap. A capped UUID-prefix view prints
+  how many matching results each section omitted.
 - **`--top N`**: caps the functions shown in hotpath reports (default 10,
   `0` for all).
 
@@ -174,8 +175,10 @@ Rows stored by the retired `brokkr library` still read:
 - A measurement stored one group of rows under one uuid: its scenario row
   and one per call. Its uuid shows every row of the group as such a block,
   the scenario's first.
-- A library-against-CLI group has a `/cli` row, and its uuid shows the
-  comparison of the call with its CLI counterpart after the rows.
+- When a library-against-CLI group shows a call and its `/cli` counterpart,
+  the comparison follows the rows. It gives each arm's minimum and median,
+  the median of the paired CLI/library ratios, the builds and the declared
+  policy differences.
 - A profiled measurement is the scenario row alone, with its profile.
 
 A prefix matching several runs falls back to the table plus per-row
@@ -190,9 +193,11 @@ details. UUID resolution works across the stores this way:
 An empty prefix is refused rather than matching every row.
 
 A UUID with sidecar data but no results row reports itself as a sidecar-only
-run (a dirty tree, or a run that failed before it could file a result) and
-points at `brokkr sidecar`. Sidecar latest-keys such as `dirty` resolve to
-the real UUID first, so an alias works wherever a prefix does.
+run and points at `brokkr sidecar`, even if `results.db` is absent. A dirty
+tree or a run that failed before filing a result can leave such a session.
+Sidecar latest-keys such as `dirty` resolve to the real UUID first, so an
+alias works wherever a prefix does. A lookup with no matches reports `no
+matching results`.
 
 ## compare
 
@@ -489,10 +494,9 @@ sidecar-only runs and the `--limit` cap, still print.
 
 brokkr opens the bench store read-only and never creates it. A store on an
 older schema is migrated first, as results.db is. A store stamped newer than
-this brokkr, or a file at that path that isn't a bench store, fails the
-command naming the file, in every view: a history that can't be read is not
-an empty one. With no data home to name the store in (neither
-`XDG_DATA_HOME` nor `HOME`) there is no store.
+this brokkr, or a file at that path that isn't a bench store, fails a query
+that reads it. brokkr names the file in the error. With no data home to name
+the store in (neither `XDG_DATA_HOME` nor `HOME`) there is no store.
 
 With `results_server` set in the user-wide config (`brokkr man config`),
 the script-bench runs come from that server instead, and brokkr doesn't open
@@ -523,7 +527,8 @@ its key:
 - `--param NAME=VALUE` matches a bound param whose value, as the table lists
   it, is exactly VALUE (see the next paragraph).
 - `--mode`, `--dataset` and `--meta` have no meaning for a script bench and
-  exclude every bench run.
+  exclude every bench run. With any of these filters, brokkr skips the bench
+  store and the results server.
 
 A param's listed value is a scalar's key, a collection's keys joined by `,`
 in bound order (`--param osc=12,10` doesn't match `10,12`), or the empty
@@ -793,9 +798,9 @@ compared run and the mark hiding it.
 
 `--invocation ID` summarizes one `brokkr bench --rounds` invocation
 (`brokkr man bench`, Rounds), named by a prefix of its id, on the plan its
-runs have. brokkr reads every run of it, hidden or not, at one revision. No
-other filter applies, and each conflicts with `--invocation`, since a cell
-filtered away would read as missing. brokkr doesn't open results.db.
+runs have. brokkr reads every run of it, hidden or not, at one revision. A
+filtered cell would read as missing, so row filters, `--top`, `--limit` and
+`--hidden` conflict with `--invocation`. brokkr doesn't open results.db.
 
 A prefix naming several invocations lists them, and one naming none says
 so. brokkr refuses these as not one invocation's runs:

@@ -2,7 +2,9 @@
 //! snapshots (`ProcTable`).
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::io;
+use std::path::Path;
 
 use super::{Pid, ProcIdentity, StartTicks};
 
@@ -27,10 +29,12 @@ pub struct ProcStat {
 impl ProcStat {
     /// Read and parse one process row.
     pub fn read(pid: Pid) -> io::Result<Self> {
-        let path = format!("/proc/{}/stat", pid.get());
-        let text = std::fs::read_to_string(path)?;
-        let row = Self::parse(&text)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid /proc stat row"))?;
+        Self::read_at(Path::new("/proc"), pid)
+    }
+
+    pub(crate) fn read_at(procfs: &Path, pid: Pid) -> io::Result<Self> {
+        let path = procfs.join(format!("{}/stat", pid.get()));
+        let row = Self::read_path(path)?;
         if row.identity.pid() != pid {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -42,9 +46,20 @@ impl ProcStat {
 
     /// Read this process through procfs's `/proc/self` alias.
     pub fn read_self() -> io::Result<Self> {
-        let text = std::fs::read_to_string("/proc/self/stat")?;
-        Self::parse(&text)
+        Self::read_path("/proc/self/stat")
+    }
+
+    fn read_path(path: impl AsRef<Path>) -> io::Result<Self> {
+        // Linux task names can contain arbitrary bytes. The numeric fields
+        // still parse when a task name requires UTF-8 replacement characters.
+        let bytes = std::fs::read(path)?;
+        Self::parse(&String::from_utf8_lossy(&bytes))
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid /proc stat row"))
+    }
+
+    /// A row can disappear between reads during ordinary process exit.
+    pub(crate) fn is_missing(error: &io::Error) -> bool {
+        error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
     }
 
     /// Parse one Linux proc stat row. The command field can contain spaces
@@ -147,33 +162,109 @@ impl ProcStat {
 #[derive(Debug, Default)]
 pub struct ProcTable {
     rows: HashMap<Pid, ProcStat>,
+    incomplete: Option<String>,
 }
 
 impl ProcTable {
-    /// Capture every readable numeric process entry under `/proc`.
+    /// Capture readable numeric process entries under `/proc`. Callers that
+    /// require completeness must also check `incomplete()`.
     pub fn snapshot() -> io::Result<Self> {
-        let mut rows = HashMap::new();
-        for entry in std::fs::read_dir("/proc")? {
+        Self::snapshot_at(Path::new("/proc"))
+    }
+
+    pub(crate) fn snapshot_at(procfs: &Path) -> io::Result<Self> {
+        let entries = std::fs::read_dir(procfs)?.map(|entry| entry.map(|entry| entry.file_name()));
+        Ok(Self::from_entries(entries, |pid| {
+            ProcStat::read_at(procfs, pid)
+        }))
+    }
+
+    fn from_entries(
+        entries: impl IntoIterator<Item = io::Result<OsString>>,
+        read_stat: impl Fn(Pid) -> io::Result<ProcStat>,
+    ) -> Self {
+        let mut table = Self::default();
+        for entry in entries {
             let entry = match entry {
                 Ok(entry) => entry,
-                Err(_) => continue,
+                Err(error) => {
+                    table
+                        .incomplete
+                        .get_or_insert_with(|| format!("cannot list /proc: {error}"));
+                    continue;
+                }
             };
             let Some(pid) = entry
-                .file_name()
                 .to_str()
                 .and_then(|name| name.parse::<u32>().ok())
                 .and_then(Pid::new)
             else {
                 continue;
             };
-            if let Ok(stat) = ProcStat::read(pid) {
-                rows.insert(pid, stat);
+            match read_stat(pid) {
+                Ok(stat) => {
+                    table.rows.insert(pid, stat);
+                }
+                Err(error) if ProcStat::is_missing(&error) => {}
+                Err(error) => {
+                    table.incomplete.get_or_insert_with(|| {
+                        format!("cannot read /proc/{}/stat: {error}", pid.get())
+                    });
+                }
             }
         }
-        Ok(Self { rows })
+        table
+    }
+
+    /// The first unexpected failure reading a visible entry. Processes can
+    /// still appear or exit between reads even when no failures are recorded.
+    pub(crate) fn incomplete(&self) -> Option<&str> {
+        self.incomplete.as_deref()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&Pid, &ProcStat)> {
         self.rows.iter()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_reports_entry_and_stat_errors_but_tolerates_exits() {
+        let read_stat = |pid: Pid| match pid.get() {
+            101 => Ok(
+                ProcStat::parse("101 (worker) S 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 1 0 5 0 0")
+                    .expect("valid stat"),
+            ),
+            102 => Err(io::Error::from_raw_os_error(libc::ENOENT)),
+            103 => Err(io::Error::from_raw_os_error(libc::ESRCH)),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "bad row")),
+        };
+        let pids = || ["self", "101", "102", "103"].map(|name| Ok(OsString::from(name)));
+        let table = ProcTable::from_entries(pids(), read_stat);
+        assert_eq!(table.iter().count(), 1);
+        assert!(table.incomplete().is_none());
+
+        let table = ProcTable::from_entries(
+            pids().into_iter().chain([Ok(OsString::from("104"))]),
+            read_stat,
+        );
+        assert_eq!(table.iter().count(), 1);
+        assert!(
+            table
+                .incomplete()
+                .is_some_and(|error| error.contains("/proc/104/stat"))
+        );
+
+        let entry_error = Err(io::Error::other("entry failed"));
+        let table = ProcTable::from_entries(pids().into_iter().chain([entry_error]), read_stat);
+        assert_eq!(table.iter().count(), 1);
+        assert!(
+            table
+                .incomplete()
+                .is_some_and(|error| error.contains("entry failed"))
+        );
     }
 }

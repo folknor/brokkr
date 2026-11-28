@@ -280,10 +280,12 @@ brokkr prunes each kind against its own ten only.
 brokkr reserves the log before taking the lock and opens it under the lock,
 before the compile-lease drain and toolchain narration. Waiting commands
 can't open or prune logs. An open failure warns and keeps history. Names
-advance past the newest same-kind stamp after a clock rollback, so retention
-still prunes in creation order. If listing the directory fails, brokkr warns
-and skips retention for that run. A log it couldn't remove warns too, since a
-silent failure would defeat the bound.
+advance past the newest visible same-kind stamp even after a clock rollback.
+If the next name exceeds the filesystem's length limit, the open fails and
+the command continues without a log. If brokkr can't list the whole
+directory, it warns and prunes using the entries it could read. Unseen logs
+can leave more than ten of a kind. brokkr also warns when it can't
+remove a log it selected for pruning.
 
 The log keeps every line printed after it opened, plus the narration a green
 run doesn't print:

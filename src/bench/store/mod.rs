@@ -117,6 +117,7 @@ impl Store {
     }
 
     /// The run stored under `uuid`, as it was published.
+    #[cfg(test)]
     pub fn load(&self, uuid: &str) -> Result<Option<RunDocument>, StoreError> {
         read::load(&self.conn, uuid)
     }
@@ -144,6 +145,10 @@ impl Store {
     }
 
     /// Every mark request of `project`, in the order they applied.
+    #[allow(
+        dead_code,
+        reason = "the results server exposes the mark log over the wire"
+    )]
     pub fn marks(&self, project: &str) -> Result<Vec<MarkRequest>, StoreError> {
         marks::log(&self.conn, project, i64::MAX)
     }
@@ -166,6 +171,7 @@ impl Store {
     /// Whether the connection is inside a transaction. A long-lived owner
     /// checks this after every operation: one left open by a failed
     /// rollback would poison every later request.
+    #[allow(dead_code, reason = "the results server worker checks its connection")]
     pub fn in_transaction(&self) -> bool {
         !self.conn.is_autocommit()
     }

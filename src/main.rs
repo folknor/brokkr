@@ -96,6 +96,7 @@ mod textlint;
 mod toolchain;
 mod tree_policy;
 mod user_dirs;
+#[cfg(test)]
 mod utf8_path;
 mod version_cmd;
 mod visual;

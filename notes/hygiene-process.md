@@ -146,8 +146,8 @@ Reported by: process-and-reservations.
 ## PROC-017 - Dead or redundant process and spawn APIs
 
 Sites: `src/reservations/launch.rs`, `src/bench/runner/preflight.rs`, `src/db/historical_qualifier.rs`, `src/output/child.rs`, `src/clean.rs`, `src/clean/layout.rs`.
-`LaunchSpec`'s only production constructor (preflight) passes empty read and write lists and no private dir, so the general placement check, private-dir prefix, argv substitution and disposable-file path are test-only. `command_status` is test-only, though the docs present it as general. Retired nidhogg ingest and pbfhogg verify paths remain cleanup operands with no writer. V1 lease records have recovery tests.
-Enforcement: replace preflight with the empty child lease it needs, and keep historical decoding with the readers.
+Preflight now takes an empty child lease directly and the general launch path compiles only for tests. The `src/process/spawn.rs` module doc still presents the test-only `command_status` as a general helper. The retired nidhogg ingest, pbfhogg `TARGET/verify` and `.brokkr/verify-reference` cleanup operands stay deliberately, so clean can still reclaim artifacts it names exactly.
+Enforcement: correct the spawn module doc; leave the cleanup operands with a comment saying why.
 Reported by: process-and-reservations.
 
 ## Lock and guard
@@ -225,8 +225,8 @@ Reported by: convention-gates, lock.
 ## PROC-028 - Retired lock fields still travel
 
 Sites: `src/lock/mod.rs`, `src/lock_record_codec.rs`, `src/lock/service.rs`, `src/lock_protocol.rs`, `src/guard.rs`.
-`mocks` has no production writer since its setters were removed, yet travels through state, file, socket and hard kill. `LockGuard::set_progress` is test-only. `threads` and `codex_session` have no consumer. Legacy single-child keys, whole-second CPU, namespace and configured fallbacks and the old stop-error grammar support older peers. The shared version is still `1`, so it doesn't prove capability behaviour.
-Enforcement: remove unused fields after checking external consumers, with a versioned schema and a consumer test per field.
+The in-memory mock list and `codex_session` and `threads` collection are gone, but the socket keys `mocks`, `codex_session` and `threads` and the lockfile's empty `mock_pids` and `codex_session` stay, because brokkr snapshots vendored in elivagar, nidhogg, pbfhogg and piners require them, and hard kill still verifies mock identities from older records. `docs/commands/check.hygiene.md` still mentions live progress for the retired `verify` command.
+Enforcement: drop the wire keys once those sibling snapshots no longer decode them.
 Reported by: lock.
 
 ## PROC-029 - Lock observation has several definitions of unknown

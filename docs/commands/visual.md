@@ -253,8 +253,8 @@ rather than flattering:
   scorable boxes yields `ERROR`.
 - **`br` is filtered from both sides**: Chrome emits `br` boxes, and the
   pipeline folds line breaks into rich-text leaves and never will emit them.
-- **Chrome-only inline elements leave the denominator**: see the next
-  paragraph.
+- **Chrome-only boxes on inline tags leave the denominator** as possible
+  rich-text folds.
 - **Zero-height reference elements are skipped**: empty `tbody` and `tr`
   differ only in an invisible convention (Chrome: container width at h=0;
   pipeline: 0x0). They still anchor their children's frames.
@@ -262,17 +262,11 @@ rather than flattering:
   nonzero at the dump's precision. Missing non-inline Chrome boxes also
   count against the score.
 
-The pipeline folds plain CSS-inline tags (`span`, `a`, `b` and so on) into
-rich-text leaves, so a Chrome-only inline element is a representation
-choice, not a defect. The local tag list mirrors the sister project's
-`is_inline_tag` in its `src/style.rs`. A Rust unit test checks that the local
-prepare list covers the scorer list; the sibling repository's separate copy
-still needs review when either list changes.
-
-Unlike `br`, this filter applies to the Chrome-only side only. The pipeline
-does emit inline elements when they are `display:inline-block` (MJML nav
-links, buttons, social tables), and those path-matched comparisons catch real
-bugs, so they are always scored.
+Chrome captures visible inline elements. The pipeline can fold inline tags
+such as `span`, `a` and `b` into rich-text leaves. The dumps give brokkr the
+tags and paths, so brokkr uses the tag to identify possible folds among
+Chrome-only boxes. Matched inline boxes, including `display:inline-block`
+links, still go through geometry comparison.
 
 brokkr writes every scored mismatch to `fixtures/ID/offenders.txt`. Missing
 boxes come first, then geometry mismatches by largest absolute delta. Ties
@@ -281,16 +275,15 @@ offenders, up to
 `[litehtml] offender_print_limit` (default 10), print below the fixture's row
 when its status is `FAIL_THRESHOLD` or `REGRESSION`.
 
-brokkr removes the file only when a run finds that fixture completely clean.
-A `PASS` whose score cleared the threshold can still keep a file listing its
-out-of-tolerance stragglers.
+brokkr removes the previous list when a fixture scores with no offenders or
+records an `ERROR`. If removal fails, brokkr warns and keeps the fixture's
+result. A `PASS` can still list mismatches within the fixture's overall score
+thresholds.
 
 The consumer repo should gitignore `fixtures/*/offenders.txt` (litehtml-rs
-does) alongside the other run artifacts. brokkr rewrites or deletes it every
-run, so tracking it would dirty the tree in both directions and block
-`approve`'s clean-tree check. The clean-tree check deliberately doesn't
-exempt it: git already treats ignored files as clean, and the exemption list
-stays minimal so a pinned approval keeps describing the tree.
+does) alongside the other run artifacts. Rewriting or deleting a tracked
+offender list would dirty the tree and block `approve`'s clean-tree check.
+Git already treats ignored files as clean, so the check needs no exemption.
 
 ## Statuses
 
@@ -334,16 +327,17 @@ remaining snapshots.
 self-contained litehtml fixture. It does these:
 
 - replaces images with correctly-sized gray PNGs
-- strips `background-image`, external CSS and remote-URL legacy `background`
-  attributes
+- removes external stylesheet links and external `@import` rules
+- strips `background-image` and remote-URL legacy `background` attributes
 - injects the Ahem font
 - pretty-prints
 
 `prepare` shells out to a Node.js script. Its image cache is in
-`.brokkr/prepare-cache/`: brokkr caches successful responses by URL hash in
-a bounded cache, pruning older entries as needed. Failed fetches aren't
-cached, so a later prepare retries them, and responses above the size limit
-are refused. Fetches send a browser-like User-Agent.
+`.brokkr/prepare-cache/`. Brokkr caches responses by URL hash after reading
+their image dimensions. Downloads and cache hits have the same 20 MiB
+per-image limit. Brokkr discards invalid entries when it looks them up and
+prunes older entries as needed. A later run retries failed fetches. Fetches
+send a browser-like User-Agent.
 
 The prepared fixture should lay out like the raw email, so `prepare` follows
 these fidelity rules:
@@ -369,12 +363,12 @@ all three subcommands. It isn't part of `brokkr test` or `brokkr check`.
 
 `html-extract INPUT.html [--selector S | --from S --to S] OUTPUT.html`
 extracts a sub-fixture from prepared HTML: `--selector` for a single
-element, `--from` and `--to` for a sibling range. It keeps ancestor context
-and table cell stubs.
+element, `--from` and `--to` for a sibling range. It keeps ancestor
+attributes, including those on `<body>`.
 
-Sibling `<td>` stubs are kept, but `<colgroup>` and other rows are not, so
-auto-layout column widths in a sub-fixture can legitimately differ from the
-full email.
+Extraction keeps `<colgroup>` definitions and empties unselected sibling
+cells in place. Content in omitted rows can still affect auto-layout column
+widths in the full email.
 
 ## outline
 

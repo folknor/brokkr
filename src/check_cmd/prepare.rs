@@ -1212,6 +1212,10 @@ fn prepare_serial(
     let libtest_extra = libtest_extra.as_slice();
     let env_refs = env.refs();
     let runs_doctests = lane_runs_doctests_with_args(sweep, inputs.doctests, &forwarded);
+    // Inline doctests run only outside complete claims. Forwarded package
+    // flags can change Cargo's selection, so this is a planned estimate.
+    // Partial-run continuation uses only binary executions, and Cargo's
+    // status supplies the doctest verdict.
     let doc_required = if runs_doctests {
         workspace_doc_facts(inputs.project_root, &env_refs)?.obliged_resolutions(attempt)
     } else {

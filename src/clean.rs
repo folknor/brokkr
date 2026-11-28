@@ -233,9 +233,9 @@ pub(crate) fn cmd_clean(
         reclaim_launch_leases();
     }
     // The retired verify harness wrote only under cargo's resolved target dir
-    // (`pi.target_dir`), never under a host `target`, so that is where its
-    // leftovers are swept. A leftover under a cargo target root that has since
-    // moved is not found; the host key is no evidence of where one was.
+    // (`pi.target_dir`). Keep sweeping that fixed name: a verify run could
+    // leave a full output tree there. If the target root has since moved,
+    // the host `target` key gives no evidence of where the harness wrote it.
     if *project == Project::Pbfhogg {
         let verify_dir = layout::PbfhoggLayout::verify_output(&pi.target_dir);
         if c.guarded_dir(&verify_dir)? {
@@ -354,9 +354,9 @@ fn clean_scratch(
     c: &Cleaner,
 ) -> Result<(), DevError> {
     if *project == Project::Nidhogg {
-        // The ingest outputs the retired nidhogg commands left, by the names
-        // NidhoggLayout constructs. The similarly named project-root tmp
-        // directories were never created by brokkr.
+        // A retired ingest run could leave a full store at any of these
+        // three constructed names. Keep the overlap gate for this cleanup.
+        // The similarly named project-root tmp directories belong to nidhogg.
         for ingest_output in layout::NidhoggLayout::new(paths).ingest_outputs() {
             if c.reserved_dir(&ingest_output)? {
                 output::run_msg(&format!(
@@ -436,7 +436,7 @@ fn clean_isolated_targets_and_snapshots(
             output::count(ended, "ended serve generation")
         ));
     }
-    // Left by the retired pbfhogg verify; nothing writes it now.
+    // The fixed state path still names the retired verify reference cache.
     if *project == Project::Pbfhogg && c.guarded_dir(&state.verify_reference_dir())? {
         output::run_msg(&format!("{} verify reference cache", c.verb()));
     }

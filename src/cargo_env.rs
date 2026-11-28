@@ -28,7 +28,8 @@
 //!   build script runs is outside it, as is the `cargo --version` probe in
 //!   `env.rs`. Invocations that run no build script skip the evaluation
 //!   ([`CargoPrefix::needs_evaluation`]): `metadata`, `clean`, `tree`, ...,
-//!   and cargo's own `--version`/`--help`.
+//!   cargo's own `--version`/`--help`, and help for literal built-in
+//!   subcommands.
 //! - **Where it runs.** cwd is cargo's launch directory - the worktree for a
 //!   `--commit` build, so a relative command runs that tree's own script
 //!   against that tree. The entries themselves are the live tree's, so a
@@ -49,10 +50,10 @@
 //!   a command that exists and fails still fails.
 //! - **Failure is fatal.** A non-zero exit, a kill on the deadline, output that
 //!   is empty, too long, not UTF-8, multi-line or carries a control character,
-//!   or output that did not close cleanly, fails that cargo spawn - and every
-//!   later one: the first failure is recorded process-wide ([`seal`]), so a
-//!   caller that tolerates a failed build and retries cannot run past it, and
-//!   the command exits non-zero whatever path it took.
+//!   or output that did not close cleanly, fails that cargo spawn. A failure
+//!   checking cargo configuration for conflicting values also fails the spawn.
+//!   The first failure is recorded process-wide ([`seal`]), so later launches
+//!   that need evaluation are refused and the command exits non-zero.
 //! - **Build inputs, not test environment.** The value is set on cargo, so its
 //!   build scripts and rustc see it, and a test `cargo test` runs inherits it
 //!   incidentally. The direct-execution lanes do not set it: tests must not
@@ -117,9 +118,11 @@ static PHASE_CLOCK: Mutex<Option<(Phase, Instant)>> = Mutex::new(None);
 static PHASE_CLOCK_POISON_REPORTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// The first evaluation failure of this process, with the `check` phase it
-/// happened in (when there was one).
-static FAILED: Mutex<Option<FailureRecord>> = Mutex::new(None);
+/// The first Cargo environment failure of this process, with its `check` phase.
+static FAILED: FailureState = FailureState(Mutex::new(None));
+
+#[derive(Default)]
+struct FailureState(Mutex<Option<FailureRecord>>);
 
 #[derive(Debug, Clone)]
 struct FailureRecord {
@@ -188,11 +191,7 @@ pub(crate) fn current_phase() -> Option<Phase> {
 
 /// The phase a recorded failure happened in, if one is recorded.
 pub fn failure() -> Option<(String, Option<Phase>)> {
-    FAILED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-        .map(|record| (record.message.clone(), record.phase))
+    FAILED.failure()
 }
 
 /// The command's result with any recorded failure folded in: a run that
@@ -244,16 +243,22 @@ pub(crate) fn apply_unsetting(
     }
     let dir: PathBuf = match cwd {
         Some(d) => d.to_path_buf(),
-        None => std::env::current_dir()?,
+        None => std::env::current_dir().map_err(|error| {
+            FAILED.record(
+                format!("could not determine the cargo launch directory: {error}"),
+                phase,
+            )
+        })?,
     };
     // Every configured name, applicable to this tree or not: a cargo config
     // `[env]` entry would hand cargo a value for a skipped name too, and the
     // evaluator must not read a stale value of any of them.
     let names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
     let effective_env = EffectiveEnv::unsetting(env, unset);
-    if let Some(conflict) = config_conflict(&names, &dir, args, &prefix, effective_env)? {
-        return Err(record(conflict, phase));
-    }
+    FAILED.check_config(
+        config_conflict(&names, &dir, args, &prefix, effective_env),
+        phase,
+    )?;
     for (name, entry) in &entries {
         if crate::shutdown::is_shutdown_requested() {
             return Err(DevError::Interrupted);
@@ -275,7 +280,7 @@ pub(crate) fn apply_unsetting(
                 continue;
             }
             Err(why) => {
-                return Err(record(
+                return Err(FAILED.record(
                     format!("{name}: if_exists {why} (in {})", output::path(&dir)),
                     phase,
                 ));
@@ -294,7 +299,7 @@ pub(crate) fn apply_unsetting(
             }
             Err(Failure::Interrupted) => return Err(DevError::Interrupted),
             Err(Failure::Failed(why)) => {
-                return Err(record(
+                return Err(FAILED.record(
                     format!(
                         "{name}: `{command}` (in {}) {why}",
                         crate::output::path(&dir)
@@ -328,18 +333,44 @@ fn applies(entry: &Entry, dir: &Path) -> Result<bool, String> {
 /// when the first failure is recorded, and never again.
 const REPORTED: &str = "cargo_env failed";
 
-/// Record the first failure - printed once, here, so a caller that swallows
-/// the error cannot lose it and one that reports it cannot repeat it - and
-/// return the error for this spawn.
-fn record(message: String, phase: Option<Phase>) -> DevError {
-    let mut failed = FAILED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if failed.is_none() {
-        output::error(&format!("cargo_env: {message}"));
-        *failed = Some(FailureRecord { message, phase });
+impl FailureState {
+    fn failure(&self) -> Option<(String, Option<Phase>)> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|record| (record.message.clone(), record.phase))
     }
-    DevError::CargoEnv(REPORTED.into())
+
+    fn check_config(
+        &self,
+        result: Result<Option<String>, DevError>,
+        phase: Option<Phase>,
+    ) -> Result<(), DevError> {
+        match result {
+            Ok(None) => Ok(()),
+            Ok(Some(conflict)) => Err(self.record(conflict, phase)),
+            Err(DevError::Interrupted) => Err(DevError::Interrupted),
+            Err(error) => Err(self.record(
+                format!("could not check cargo configuration: {error}"),
+                phase,
+            )),
+        }
+    }
+
+    /// Print the first failure so callers can propagate or tolerate the error
+    /// without losing its detail or printing it again.
+    fn record(&self, message: String, phase: Option<Phase>) -> DevError {
+        let mut failed = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if failed.is_none() {
+            output::error(&format!("cargo_env: {message}"));
+            *failed = Some(FailureRecord { message, phase });
+        }
+        DevError::CargoEnv(REPORTED.into())
+    }
 }
 
 fn fmt_ms(d: Duration) -> String {
@@ -364,6 +395,50 @@ const NO_BUILD: &[&str] = &[
     "verify-project",
 ];
 
+// The literal Cargo subcommands that need a help check. Entries in NO_BUILD
+// already skip evaluation. Cargo aliases can be redefined in config and
+// external subcommands own their flags, so neither is included here.
+const BUILTIN_WITH_HELP: &[&str] = &[
+    "add",
+    "bench",
+    "build",
+    "check",
+    "config",
+    "doc",
+    "fetch",
+    "fix",
+    "generate-lockfile",
+    "git-checkout",
+    "info",
+    "init",
+    "install",
+    "new",
+    "package",
+    "publish",
+    "remove",
+    "report",
+    "run",
+    "rustc",
+    "rustdoc",
+    "test",
+    "uninstall",
+    "update",
+    "vendor",
+    "yank",
+];
+
+/// Each short option and the rest of its cluster. An option that takes a
+/// value owns the entire tail, or the next word if the tail is empty.
+fn short_options(arg: &str) -> impl Iterator<Item = (char, &str)> {
+    let cluster = arg
+        .strip_prefix('-')
+        .filter(|tail| !tail.starts_with('-'))
+        .unwrap_or_default();
+    cluster
+        .char_indices()
+        .map(move |(index, flag)| (flag, &cluster[index + flag.len_utf8()..]))
+}
+
 #[derive(Default)]
 struct CargoPrefix<'a> {
     subcommand: Option<&'a str>,
@@ -378,18 +453,29 @@ impl<'a> CargoPrefix<'a> {
         let mut args = args.iter().copied().take_while(|&arg| arg != "--");
         while let Some(arg) = args.next() {
             match arg {
-                "-V" | "--version" | "-h" | "--help" | "--list" => prefix.informational = true,
-                "-C" => prefix.directory = args.next(),
-                "--config" | "-Z" | "--color" | "--explain" => {
+                "--version" | "--help" | "--list" => prefix.informational = true,
+                "--config" | "--color" | "--explain" => {
                     args.next();
                 }
-                arg if arg.starts_with("-C") => {
-                    let value = &arg[2..];
-                    prefix.directory = Some(value.strip_prefix('=').unwrap_or(value));
+                arg if arg.starts_with('-') => {
+                    match short_options(arg).find(|&(flag, _)| !matches!(flag, 'v' | 'q')) {
+                        Some(('h' | 'V', _)) => prefix.informational = true,
+                        Some(('C', "")) => prefix.directory = args.next(),
+                        Some(('C', tail)) => {
+                            prefix.directory = Some(tail.strip_prefix('=').unwrap_or(tail));
+                        }
+                        Some(('Z', "")) => {
+                            args.next();
+                        }
+                        _ => {}
+                    }
                 }
-                arg if arg.starts_with('-') || arg.starts_with('+') => {}
+                arg if arg.starts_with('+') => {}
                 subcommand => {
                     prefix.subcommand = Some(subcommand);
+                    if BUILTIN_WITH_HELP.contains(&subcommand) {
+                        prefix.informational |= builtin_help(subcommand, args.clone());
+                    }
                     break;
                 }
             }
@@ -416,12 +502,55 @@ impl<'a> CargoPrefix<'a> {
         prefix
     }
 
-    /// Unknown commands evaluate. Help and version flags in the cargo
-    /// prefix are Cargo's own. Later flags can belong to the subcommand or
-    /// the launched program, as in `cargo test -- --help`.
+    /// Unknown commands evaluate. Built-in help is Cargo's own only before
+    /// the forwarded arguments, which start after `--` in `cargo test`.
     fn needs_evaluation(&self) -> bool {
         !self.informational && !self.subcommand.is_some_and(|s| NO_BUILD.contains(&s))
     }
+}
+
+/// Scan the subcommand arguments preceding `--`. Run, rustc and rustdoc can
+/// also start forwarding arguments at their first positional word.
+fn builtin_help<'a>(subcommand: &str, args: impl Iterator<Item = &'a str>) -> bool {
+    let forwards_positionals = matches!(subcommand, "run" | "rustc" | "rustdoc");
+    let is_value = |arg: &&str| *arg == "-" || !arg.starts_with('-');
+    let mut args = args.peekable();
+    while let Some(arg) = args.next() {
+        match arg {
+            "--help" => return true,
+            // Cargo lets --jobs and -j take a value beginning with a hyphen.
+            "--jobs" => {
+                args.next();
+            }
+            "--color" | "--config" => {
+                args.next_if(is_value);
+            }
+            "--package" | "--bin" | "--example" | "--test" | "--bench" | "--features"
+            | "--profile" | "--target" | "--target-dir" | "--manifest-path" | "--lockfile-path"
+            | "--message-format" | "--print" | "--crate-type" | "--output-format"
+                if forwards_positionals =>
+            {
+                args.next_if(is_value);
+            }
+            arg if arg != "-" && arg.starts_with('-') => {
+                let flag =
+                    short_options(arg).find(|&(flag, _)| !matches!(flag, 'v' | 'q' | 'r' | 'f'));
+                match flag {
+                    Some(('h', _)) => return true,
+                    Some(('j', "")) => {
+                        args.next();
+                    }
+                    Some(('F' | 'p' | 'Z', "")) => {
+                        args.next_if(is_value);
+                    }
+                    _ => {}
+                }
+            }
+            _ if forwards_positionals => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// A cargo config `[env]` entry naming a configured variable, in the chain
@@ -712,12 +841,64 @@ mod tests {
             "--",
             "-V"
         ]));
-        // Past the subcommand or past `--`, a help flag is not cargo's: these
-        // build first.
+        // The arguments after `--` go to the test harness or program.
         assert!(needs_evaluation(&["test", "--", "--help"]));
         assert!(needs_evaluation(&["run", "--", "--version"]));
         // Nothing classifiable evaluates.
         assert!(needs_evaluation(&[]));
+    }
+
+    #[test]
+    fn clustered_global_options_keep_their_values_and_flags() {
+        for args in [
+            &["-vCproject", "build"][..],
+            &["-vvC", "project", "build"][..],
+            &["-qC=project", "build"][..],
+        ] {
+            let prefix = CargoPrefix::parse(args);
+            assert_eq!(prefix.directory, Some("project"), "{args:?}");
+            assert_eq!(prefix.subcommand, Some("build"), "{args:?}");
+            assert!(prefix.needs_evaluation(), "{args:?}");
+        }
+        for args in [
+            &["-vZh", "metadata"][..],
+            &["-vZ", "unstable-options", "metadata"][..],
+        ] {
+            let prefix = CargoPrefix::parse(args);
+            assert_eq!(prefix.subcommand, Some("metadata"), "{args:?}");
+            assert!(!prefix.informational, "{args:?}");
+            assert!(!prefix.needs_evaluation(), "{args:?}");
+        }
+        assert!(!CargoPrefix::parse(&["-vh"]).needs_evaluation());
+        assert!(!CargoPrefix::parse(&["-Vv"]).needs_evaluation());
+        assert!(CargoPrefix::parse(&["-vCpathh", "build"]).needs_evaluation());
+    }
+
+    #[test]
+    fn literal_builtin_help_skips_evaluation_before_forwarded_arguments() {
+        for args in [
+            &["build", "--help"][..],
+            &["build", "-vh"][..],
+            &["test", "-p", "pkg", "--help"][..],
+            &["install", "--path", ".", "-h"][..],
+            &["run", "--bin", "example", "--help"][..],
+            &["build", "--jobs", "-1", "--help"][..],
+        ] {
+            assert!(!CargoPrefix::parse(args).needs_evaluation(), "{args:?}");
+        }
+        for args in [
+            &["build", "-pmy-path"][..],
+            &["build", "-vj", "--help"][..],
+            &["run", "--bin=example", "argument", "--help"][..],
+            &["rustc", "argument", "-h"][..],
+            &["run", "--", "--help"][..],
+            &["test", "--", "--help"][..],
+            &["install", "pkg", "--version", "1.2.3"][..],
+            &["external", "--help"][..],
+            &["b", "--help"][..],
+        ] {
+            assert!(CargoPrefix::parse(args).needs_evaluation(), "{args:?}");
+        }
     }
 
     #[test]
@@ -832,12 +1013,54 @@ mod tests {
         let doc = "[env]\nFX_ID = \"x\"\n";
         std::fs::write(project.join("extra.toml"), doc).unwrap();
         assert!(
-            check(&["-Cproject", "--config", "extra.toml", "build"]).contains("project/extra.toml")
+            check(&["-vCproject", "--config", "extra.toml", "build"])
+                .contains("project/extra.toml")
         );
         std::fs::write(project.join("cargo-home/config.toml"), doc).unwrap();
         assert!(check(&["-C=project", "build"]).contains("project/cargo-home/config.toml"));
         std::fs::write(project.join(".cargo/config.toml"), doc).unwrap();
         assert!(check(&["-C", "project", "build"]).contains("project/.cargo/config.toml"));
+    }
+
+    #[test]
+    fn cargo_config_load_error_records_the_first_failure_and_phase() {
+        let dir = crate::test_scratch::scratch("cargo_env", "config_load_failure");
+        std::fs::create_dir(dir.join(".cargo")).unwrap();
+        let config = dir.join(".cargo/config.toml");
+        std::fs::write(&config, "[env\n").unwrap();
+        let args = ["build"];
+        let result = config_conflict(
+            &["FX_ID"],
+            &dir,
+            &args,
+            &CargoPrefix::parse(&args),
+            EffectiveEnv::new(&[("CARGO_HOME", "cargo-home")]),
+        );
+        let filename = "config_load_failure/.cargo/config.toml";
+        assert!(matches!(&result, Err(DevError::Config(message)) if message.contains(filename)));
+
+        let failed = FailureState::default();
+        let phase = Some(Phase::Prepare);
+        assert!(matches!(
+            failed.check_config(Err(DevError::Interrupted), phase),
+            Err(DevError::Interrupted)
+        ));
+        assert!(failed.failure().is_none());
+        assert!(matches!(
+            failed.check_config(result, phase),
+            Err(DevError::CargoEnv(label)) if label == REPORTED
+        ));
+        let (message, recorded_phase) = failed.failure().unwrap();
+        assert_eq!(recorded_phase, phase);
+        assert!(message.contains("could not check cargo configuration"));
+        assert!(message.contains(filename));
+
+        assert!(
+            failed
+                .check_config(Ok(Some("later conflict".into())), None)
+                .is_err()
+        );
+        assert_eq!(failed.failure(), Some((message, phase)));
     }
 
     #[test]

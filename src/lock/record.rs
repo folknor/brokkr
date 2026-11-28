@@ -38,6 +38,7 @@ pub struct LockInfo {
     pub project_root: String,
     /// Every published workload child (one per spawning thread).
     pub children: Vec<(u32, String)>,
+    /// Mock generations from older records still enter hard-kill preflight.
     pub mocks: Vec<(u32, String)>,
     pub progress: Option<(u32, u32)>,
 }
@@ -64,7 +65,7 @@ impl LockInfo {
 
 /// Publish updated state to the lock file, degrading safely on failure: a
 /// state update that cannot be written must not leave the *previous* state
-/// standing, because that state may advertise a child or mock PID we no
+/// standing, because that state may advertise a child PID we no
 /// longer track - which `kill --hard` could legitimately verify and signal.
 /// So on failure the metadata is invalidated (truncated to zero, readers
 /// fail closed) and the run continues; a later successful update republishes
@@ -83,7 +84,7 @@ pub(super) fn publish(fd: RawFd, state: &LockState) {
 /// subsequent child of the *current* holder would be refused by the guard: a
 /// bookkeeping failure would silently become an inability to compile. So the
 /// identity and authorization block is rewritten and only the mutable tail
-/// (child, mocks, progress) is cleared, which is the part that could otherwise
+/// (children and progress) is cleared, which is the part that could otherwise
 /// advertise a PID we no longer track to `kill --hard`.
 ///
 /// If even that write fails there is nothing honest left but full
@@ -101,11 +102,9 @@ fn invalidate_mutable_metadata(fd: RawFd, state: &LockState) {
         scope: state.scope.clone(),
         acq_id: state.acq_id.clone(),
         codex_thread: state.codex_thread.clone(),
-        codex_session: state.codex_session.clone(),
         auth: state.auth.clone(),
         draining: state.draining,
         children: Vec::new(),
-        mocks: Vec::new(),
         progress: None,
     };
     if let Err(e) = rewrite_from_state(fd, &cleared) {
@@ -167,7 +166,7 @@ pub(super) fn rewrite_from_state(fd: RawFd, state: &LockState) -> std::io::Resul
             .map(|scope| scope.time_ns().get().to_string())
             .unwrap_or_default(),
         codex_thread: state.codex_thread.clone(),
-        codex_session: state.codex_session.clone(),
+        codex_session: String::new(),
         auth: state.auth.as_ref().map_or("", AuthHash::as_str).to_owned(),
         draining: state.draining,
         children: state
@@ -175,11 +174,7 @@ pub(super) fn rewrite_from_state(fd: RawFd, state: &LockState) -> std::io::Resul
             .iter()
             .map(|(_, tracked)| tracked.wire())
             .collect(),
-        mocks: state
-            .mocks
-            .iter()
-            .map(super::TrackedProcess::wire)
-            .collect(),
+        mocks: Vec::new(),
         progress: state.progress,
         configured: state.configured,
         project: state.project.clone(),

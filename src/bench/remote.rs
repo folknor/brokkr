@@ -3,10 +3,11 @@
 //! HTTP, for a user whose user-wide config names one (`results_server`).
 //!
 //! One attempt is one HTTP exchange. Its answer is classified by the failure
-//! envelope when there is one (`wire::Failure::classify`), and by its status
-//! alone when there is not: a bare 4xx is proved unapplied and final (408 and
-//! 429 retryable), anything else uncertain and retryable. A transport error
-//! is proved unapplied only when no byte of the request can have left.
+//! envelope when there is one (`wire::Failure::classify_attempt`), and by its
+//! status alone when there is not: a bare 4xx is proved unapplied and final
+//! (408 and 429 retryable), anything else uncertain and retryable. A
+//! transport error is proved unapplied only when no byte of the request can
+//! have left.
 //! Retries follow [`super::publication`]'s admission; an attempt is never cut
 //! short of the server's own connection deadline, so a server that is not
 //! stuck always answers or closes first.
@@ -90,14 +91,14 @@ impl Client {
     }
 
     /// One `POST` of `body`.
-    fn post(&self, body: &[u8], published: Option<&str>) -> Exchange {
+    fn post(&self, body: &[u8]) -> Exchange {
         let sent = self
             .agent
             .post(&self.server.endpoint)
             .header(wire::PROTOCOL_HEADER, wire::PROTOCOL_VERSION.to_string())
             .header("content-type", "application/json")
             .send(body);
-        answer(sent, published)
+        answer(sent)
     }
 
     /// One `GET` of the server's identity.
@@ -107,7 +108,7 @@ impl Client {
             .get(&self.server.endpoint)
             .header(wire::PROTOCOL_HEADER, wire::PROTOCOL_VERSION.to_string())
             .call();
-        answer(sent, None)
+        answer(sent)
     }
 
     /// Retry `exchange` under the read policy until it answers, a failure is
@@ -183,7 +184,7 @@ impl Client {
     pub(crate) fn request(&self, request: &wire::Request) -> Result<wire::Answer, DevError> {
         let body = serde_json::to_vec(request)
             .map_err(|e| self.named(&format!("the request cannot be encoded: {e}")))?;
-        let answer = self.retried(|| self.post(&body, None))?;
+        let answer = self.retried(|| self.post(&body))?;
         serde_json::from_slice(&answer).map_err(|e| {
             self.named(&format!(
                 "its answer does not decode as protocol {}: {e}",
@@ -206,7 +207,7 @@ impl Client {
             &document.uuid,
             &self.server.shown,
             self.publish,
-            || match self.post(&body, Some(&document.uuid)) {
+            || match self.post(&body) {
                 Exchange::Answered(answer) => {
                     if !matches!(
                         serde_json::from_slice::<wire::Answer>(&answer),
@@ -236,9 +237,8 @@ impl Client {
     }
 
     /// Append the mark `request`, retried and latched as a publication is,
-    /// its conflict read under the mark's own uuid. A 200 settles it; its
-    /// answer is `None` when the body does not read as a mark's, which is
-    /// warned.
+    /// with the mark's own uuid. A 200 settles it; its answer is `None`
+    /// when the body does not read as a mark's, which is warned.
     pub(crate) fn mark(
         &self,
         request: &super::store::MarkRequest,
@@ -250,7 +250,7 @@ impl Client {
         .map_err(|e| DevError::Database(format!("{} cannot be encoded: {e}", subject.named)))?;
         let mut marked = None;
         publication::write(subject, &self.server.shown, self.publish, || {
-            match self.post(&body, Some(&request.uuid)) {
+            match self.post(&body) {
                 Exchange::Answered(answer) => {
                     match serde_json::from_slice::<wire::Answer>(&answer) {
                         Ok(wire::Answer::Marked(m)) => marked = Some(m),
@@ -280,10 +280,7 @@ impl Client {
 }
 
 /// Read what one exchange came to.
-fn answer(
-    sent: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
-    published: Option<&str>,
-) -> Exchange {
+fn answer(sent: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Exchange {
     let mut response = match sent {
         Ok(response) => response,
         Err(error) => return Exchange::Failed(transport(&error)),
@@ -301,13 +298,13 @@ fn answer(
             Err(error) => Exchange::Unreadable(error.to_string()),
         };
     }
-    Exchange::Failed(refusal(status, &body.unwrap_or_default(), published))
+    Exchange::Failed(classify_refusal(status, &body.unwrap_or_default()))
 }
 
 /// A non-200 answer: by its envelope, else by its status alone.
-fn refusal(status: u16, body: &[u8], published: Option<&str>) -> Failure {
+fn classify_refusal(status: u16, body: &[u8]) -> Failure {
     if let Some(envelope) = wire::Failure::decode(body) {
-        let class = envelope.classify(published);
+        let class = envelope.classify_attempt();
         return Failure {
             unapplied: class.unapplied,
             retry: class.retry,

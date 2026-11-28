@@ -940,11 +940,9 @@ fn build_state(ctx: &LockContext<'_>, acq_id: Option<&AcqId>) -> LockState {
         scope,
         acq_id: acq_id.cloned(),
         codex_thread: identity.codex_thread,
-        codex_session: identity.codex_session,
         auth: None,
         draining: true,
         children: Vec::new(),
-        mocks: Vec::new(),
         progress: None,
     }
 }
@@ -968,7 +966,7 @@ fn identity_of(ctx: &LockContext<'_>) -> crate::lock_service::Identity {
         // is what offsets the value it reads.
         time_ns: ns("/proc/thread-self/ns/time"),
         codex_thread: std::env::var("CODEX_THREAD_ID").unwrap_or_default(),
-        codex_session: std::env::var("CODEX_SESSION_ID").unwrap_or_default(),
+        codex_session: String::new(),
     }
 }
 

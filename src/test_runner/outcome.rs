@@ -344,39 +344,15 @@ impl ExecutionOutcome {
     }
 
     pub(crate) fn incomplete_reason(&self) -> String {
-        if self.streams.is_empty() || !self.has_test_activity() {
-            return "no libtest suite or terminal test record was observed".into();
-        }
-        for stream in self
+        if let Some(reason) = self
             .streams
             .values()
-            .filter(|stream| stream.has_test_activity())
+            .find_map(StreamOutcome::incomplete_reason)
         {
-            match stream.end {
-                Some(StreamEnd::Cancelled) => {
-                    return "brokkr stopped reading a test stream before it reached EOF".into();
-                }
-                Some(StreamEnd::ReadError) => {
-                    return "reading a test observation stream failed".into();
-                }
-                None => return "a test observation stream never recorded how it ended".into(),
-                Some(StreamEnd::Eof) => {}
-            }
-            if stream.suite_open {
-                return "a test suite started but did not report its summary".into();
-            }
-            if stream.requires_suite()
-                && (stream.suites_started == 0 || stream.suites_started != stream.suites_finished)
-            {
-                return "the observed test suites did not all report their summaries".into();
-            }
-            if stream
-                .tests
-                .values()
-                .any(|test| test.started && test.terminal.is_none())
-            {
-                return "a started test did not report a terminal result".into();
-            }
+            return reason.into();
+        }
+        if !self.has_test_activity() {
+            return "no libtest suite or terminal test record was observed".into();
         }
         "the observation stream did not contain a complete test run".into()
     }
@@ -450,8 +426,7 @@ impl StreamOutcome {
                 self.slot = Slot::Outside;
                 self.suites_finished += 1;
             }
-            // No test activity: a decline-only stream is outside every
-            // completeness judgement, and the accounting records it apart.
+            // A decline alone is policy evidence. It opens no stdout pipe.
             ObsEvent::SlowWarning { .. } | ObsEvent::DoctestDeclined { .. } => {}
         }
     }
@@ -514,21 +489,42 @@ impl StreamOutcome {
         !matches!(self.source, StreamSource::Engine)
     }
 
-    fn complete(&self) -> bool {
-        if !self.has_test_activity() {
-            return false;
+    /// Whether the observations establish a stream that owes an end.
+    pub(crate) fn expects_end(&self) -> bool {
+        self.has_test_activity() || self.exit.is_some()
+    }
+
+    fn incomplete_reason(&self) -> Option<&'static str> {
+        // The drain can lose records before the first suite, including on
+        // cargo's own stdout when the harnesses use dedicated pipes. A
+        // process exit also identifies a stream whose drain owes an end.
+        match self.end {
+            Some(StreamEnd::Cancelled) => {
+                return Some("brokkr stopped reading a test stream before it reached EOF");
+            }
+            Some(StreamEnd::ReadError) => {
+                return Some("reading a test observation stream failed");
+            }
+            None if self.expects_end() => {
+                return Some("a test observation stream never recorded how it ended");
+            }
+            None | Some(StreamEnd::Eof) => {}
         }
-        if self.end != Some(StreamEnd::Eof) || self.suite_open {
-            return false;
+        if !self.has_test_activity() {
+            return None;
+        }
+        if self.suite_open {
+            return Some("a test suite started but did not report its summary");
         }
         if self.requires_suite()
             && (self.suites_started == 0 || self.suites_started != self.suites_finished)
         {
-            return false;
+            return Some("the observed test suites did not all report their summaries");
         }
         self.tests
             .values()
-            .all(|test| !test.started || test.terminal.is_some())
+            .any(|test| test.started && test.terminal.is_none())
+            .then_some("a started test did not report a terminal result")
     }
 
     fn has_failure(&self) -> bool {
@@ -575,12 +571,11 @@ pub(crate) fn lane_verdict(outcome: &ExecutionOutcome) -> LaneVerdict {
     if streams.iter().any(|stream| stream.has_failure()) {
         return LaneVerdict::Fail;
     }
-    let active: Vec<_> = streams
-        .iter()
-        .copied()
-        .filter(|stream| stream.has_test_activity())
-        .collect();
-    if active.is_empty() || active.iter().any(|stream| !stream.complete()) {
+    if !outcome.has_test_activity()
+        || streams
+            .iter()
+            .any(|stream| stream.incomplete_reason().is_some())
+    {
         return LaneVerdict::Incomplete;
     }
     if streams
@@ -603,6 +598,75 @@ pub(crate) fn lane_verdict(outcome: &ExecutionOutcome) -> LaneVerdict {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn green_harness_requires_the_silent_cargo_stream_to_reach_eof() {
+        let mut green = ExecutionOutcome::default();
+        let harness = StreamSource::Harness {
+            executable: "example".into(),
+        };
+        for event in [
+            ObsEvent::SuiteStarted { test_count: 1 },
+            ObsEvent::Started { name: "a".into() },
+            ObsEvent::Finished {
+                name: "a".into(),
+                result: TestResult::Ok,
+            },
+            ObsEvent::SuiteFinished {
+                passed: 1,
+                failed: 0,
+                ignored: 0,
+            },
+            ObsEvent::StreamEnded {
+                end: StreamEnd::Eof,
+            },
+        ] {
+            green.observe_event(2, harness.clone(), &event);
+        }
+        green.observe_event(
+            3,
+            StreamSource::Rustdoc,
+            &ObsEvent::DoctestDeclined {
+                package: "example".into(),
+            },
+        );
+        assert_eq!(lane_verdict(&green), LaneVerdict::Pass);
+
+        for (end, reason) in [
+            (
+                None,
+                Some("a test observation stream never recorded how it ended"),
+            ),
+            (
+                Some(StreamEnd::Cancelled),
+                Some("brokkr stopped reading a test stream before it reached EOF"),
+            ),
+            (
+                Some(StreamEnd::ReadError),
+                Some("reading a test observation stream failed"),
+            ),
+            (Some(StreamEnd::Eof), None),
+        ] {
+            let mut outcome = green.clone();
+            if let Some(end) = end {
+                outcome.observe_event(1, StreamSource::Cargo, &ObsEvent::StreamEnded { end });
+            }
+            outcome.observe_event(
+                1,
+                StreamSource::Cargo,
+                &ObsEvent::Exited {
+                    code: Some(0),
+                    signal: None,
+                },
+            );
+            if let Some(reason) = reason {
+                assert_eq!(lane_verdict(&outcome), LaneVerdict::Incomplete, "{end:?}");
+                assert_eq!(outcome.incomplete_reason(), reason);
+            } else {
+                assert_eq!(lane_verdict(&outcome), LaneVerdict::Pass);
+            }
+        }
+    }
 
     #[test]
     fn a_failed_test_explains_an_exit_code_but_not_a_signal() {

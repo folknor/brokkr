@@ -163,10 +163,10 @@ In depth: `brokkr man clippy`."
     /// Bare lists the live serves, all projects. `serve TARGET` builds it as
     /// `run` would (same flags, `--with` included), replaces a serve of the
     /// same name in this project, starts it detached under a brokkr
-    /// supervisor and returns; the global lock is released then. Every
-    /// measurement (`--bench`, `--hotpath`, `--alloc`, `brokkr bench`, `crit`
-    /// sampling, `sync --bench`) refuses while a serve is live; every other
-    /// command runs beside it with a warning. `--stop` stops one.
+    /// supervisor and returns. The global lock is then released.
+    /// Script-bench runs and `brokkr crit` baseline sampling refuse while a
+    /// serve is live. Other commands that take the lock proceed with a
+    /// warning. `--stop` stops a serve.
     ///
     /// In depth: `brokkr man serve`.
     #[command(display_order = 0)]
@@ -296,21 +296,19 @@ In depth: `brokkr man results`."
     #[command(
         display_order = 4,
         long_about = "\
-Query sidecar data captured in .brokkr/sidecar.db during `--bench`,
-`--hotpath`, and `--alloc` runs. A UUID prefix is required - use
-`brokkr results` to find one. `--run N|all` picks a specific run
-within the result (default: best run).
+Query sidecar data from script-bench runs and stored typed history. Use
+`brokkr results` to find a UUID prefix. Supply the prefix or use
+`--compare UUID_A UUID_B`.
 
-A run on a dirty tree (allowed by `--force`) or one that failed has no
-results.db row, but its sidecar data is still stored, under an id of its
-own that the run's `[sidecar]` line names even under quiet. The `dirty`
-pseudo-UUID resolves to the most recent such run; earlier ones stay
-readable by their ids. To A/B a variant and keep every cell, commit it
-locally so each cell stores a row (`brokkr man measure`).
+For a script bench, `--run N|all` selects iterations and `--child N`
+selects a child. The default iteration is the result's iteration, or the
+last iteration if the run has no result. For typed history, `--run N|all`
+selects runs within the session and defaults to its best run. The `dirty`
+alias names the latest typed session that has no results.db row.
 
 Examples:
   brokkr sidecar <uuid>                               # per-phase summary (default view)
-  brokkr sidecar dirty                                # the last forced/failed run
+  brokkr sidecar dirty                                # latest typed session with no results row
   brokkr sidecar <uuid> --human                       # same, as a fixed-width table
   brokkr sidecar <uuid> --samples                     # raw /proc sample stream (JSONL)
   brokkr sidecar <uuid> --samples --phase STAGE2      # samples within a marker phase
@@ -976,13 +974,13 @@ pub(crate) struct BenchCmd {
 // `brokkr deps`'s arguments; see `Command::Deps`.
 #[derive(Args)]
 pub(crate) struct DepsCmd {
-    /// Emit NDJSON events on stdout (one JSON object per line). No
-    /// prefixed log output, no terminal colors.
+    /// Emit NDJSON events on stdout (one JSON object per line).
+    /// Operator messages go to stderr.
     #[arg(long)]
     pub(crate) json: bool,
 
-    /// Always exit 0, even when findings exist. Useful for
-    /// report-only invocations in CI.
+    /// Let a completed audit exit 0 even when findings exist.
+    /// Errors still fail the command.
     #[arg(long)]
     pub(crate) no_fail: bool,
 
@@ -1035,10 +1033,10 @@ pub(crate) struct ResultsCmd {
 
     /// Summarize one `brokkr bench --rounds` invocation by its id
     /// prefix: each competitor's median and per-round sign, and every
-    /// planned cell without a result. Takes no filter.
+    /// planned cell without a result. Takes no filter, limit or --hidden.
     #[arg(long, value_name = "ID", conflicts_with_all = [
         "query", "commit", "compare", "command", "mode", "dataset", "meta", "env",
-        "param", "grep", "grep_v",
+        "param", "grep", "grep_v", "top", "limit", "hidden",
     ])]
     pub(crate) invocation: Option<String>,
 
@@ -1108,7 +1106,7 @@ pub(crate) struct ResultsCmd {
     ])]
     pub(crate) json: bool,
 
-    /// Maximum number of results to show
+    /// Maximum rows or comparison pairs per store
     #[arg(long, short = 'n', default_value = "20")]
     pub(crate) limit: usize,
 
@@ -1633,6 +1631,28 @@ pub(crate) struct LitehtmlVisualArgs {
     /// Force-regenerate Chrome reference artifacts before comparing
     #[arg(long)]
     pub(crate) recapture: bool,
+}
+
+#[cfg(test)]
+mod results_args_tests {
+    use super::Cli;
+    use clap::{Parser, error::ErrorKind};
+
+    #[test]
+    fn invocation_rejects_explicit_limits_and_hidden() {
+        let args = ["brokkr", "results", "--invocation", "abc"];
+        assert!(Cli::try_parse_from(args).is_ok());
+        for extra in [
+            &["--top", "0"][..],
+            &["--top", "10"][..],
+            &["--limit", "20"][..],
+            &["-n", "20"][..],
+            &["--hidden"][..],
+        ] {
+            let parsed = Cli::try_parse_from(args.into_iter().chain(extra.iter().copied()));
+            assert!(matches!(parsed, Err(error) if error.kind() == ErrorKind::ArgumentConflict));
+        }
+    }
 }
 
 #[cfg(test)]

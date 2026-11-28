@@ -59,7 +59,6 @@ pub(super) fn run_focus(project_root: &Path, spec: &str, json: bool) -> Result<(
     emit_traces(&unfiltered, &predicate, Some(&note), json)
 }
 
-#[allow(clippy::print_stdout)] // Data output; preserve its bytes and stdout stream.
 fn emit_traces(
     md: &CargoMetadata,
     predicate: &dyn Fn(&CargoPackage) -> bool,
@@ -78,7 +77,7 @@ fn emit_traces(
             krate: p.name.clone(),
             version: p.version.clone(),
             source: format_source(p, md.source_kind(&p.id)),
-            manifest_path: tildify(&p.manifest_path),
+            manifest_path: &p.manifest_path,
             prefix_note: prefix_note.map(str::to_owned),
             chains: chains_to_workspace(md, &p.id, &reachable),
         };
@@ -88,7 +87,7 @@ fn emit_traces(
                     "could not serialize dependency focus result: {error}"
                 ))
             })?;
-            println!("{line}");
+            output::try_data_stdout(&line)?;
             continue;
         }
         let chain_label = if t.chains.len() == 1 {
@@ -98,7 +97,10 @@ fn emit_traces(
         };
         output::deps_msg(&format!(
             "{} {}  source={}  manifest={}  ({chain_label})",
-            t.krate, t.version, t.source, t.manifest_path
+            t.krate,
+            t.version,
+            t.source,
+            tildify(t.manifest_path),
         ));
         if t.chains.is_empty() {
             output::deps_msg("  (no parents - package is a workspace member or unreachable)");
@@ -112,7 +114,7 @@ fn emit_traces(
 }
 
 #[derive(serde::Serialize)]
-pub struct ChainTrace {
+struct ChainTrace<'a> {
     #[serde(rename = "crate")]
     pub krate: String,
     pub version: String,
@@ -121,10 +123,8 @@ pub struct ChainTrace {
     /// `source` string from cargo metadata which is verbose and full
     /// of `registry+` URL noise.
     pub source: String,
-    /// Manifest path with `$HOME` prefix replaced by `~` for read-
-    /// ability. The JSON value is the same shortened form so scripts
-    /// match what the text renderer shows.
-    pub manifest_path: String,
+    /// Manifest path in cargo metadata's spelling.
+    pub manifest_path: &'a str,
     /// Why focus mode fell back from an exact host-graph match, when it did.
     /// Included in JSON so consumers can distinguish an exact result from a
     /// result selected by an all-target or substring fallback.
@@ -327,11 +327,12 @@ mod tests {
             krate: "x".into(),
             version: "1.0.0".into(),
             source: "crates.io".into(),
-            manifest_path: "~/Cargo.toml".into(),
+            manifest_path: "/home/folk/Cargo.toml",
             prefix_note: Some("x: not in host-filtered graph; showing all-target chains".into()),
             chains: Vec::new(),
         };
         let value = serde_json::to_value(trace).unwrap();
+        assert_eq!(value["manifest_path"], "/home/folk/Cargo.toml");
         assert_eq!(
             value["prefix_note"],
             "x: not in host-filtered graph; showing all-target chains"
@@ -344,7 +345,7 @@ mod tests {
             krate: "x".into(),
             version: "1.0.0".into(),
             source: "crates.io".into(),
-            manifest_path: "~/Cargo.toml".into(),
+            manifest_path: "/home/folk/Cargo.toml",
             prefix_note: None,
             chains: Vec::new(),
         };

@@ -577,12 +577,15 @@ The rules for entries:
   point in time. An edit between builds changes what the second gets.
   Detecting an edit during a build is the command's job.
 - **What counts.** Every cargo brokkr launches itself that may build code,
-  except a launch probe. Commands that run no build script include `metadata`, `clean`, `tree`, `locate-project`,
-  `pkgid`, `version`, `help`, `fmt`, and cargo's own `--version` and
-  `--help`. A cargo run by a script check, a test or a build script is
-  outside it. A `brokkr check` lane that runs its prepared binaries without
-  invoking cargo evaluates nothing: those binaries have the value they were
-  built with.
+  except a launch probe. Commands that run no build script include
+  `metadata`, `clean`, `tree`, `locate-project`, `pkgid`, `version`, `help`,
+  and `fmt`. brokkr skips evaluation for Cargo's own `--version` and
+  `--help`, including help for a built-in subcommand named directly, such
+  as `cargo build --help`. Help passed to a program, as in
+  `cargo test -- --help`, still allows a build and evaluates commands.
+  A cargo run by a script check, a test or a build script is outside this
+  rule. A `brokkr check` lane that runs prepared binaries uses the value
+  those binaries were built with.
 - **Where it runs.** brokkr runs `sh -c` in cargo's launch directory,
   before cargo handles `-C`. For a `--commit` build, a relative command runs
   that tree's own script against that tree. The entries are the current
@@ -599,10 +602,11 @@ The rules for entries:
 - **Failure is fatal.** Any of these fails that cargo spawn: a non-zero exit,
   30s without finishing, more than 4 KiB of output, output that is empty,
   not UTF-8, more than one line or has a control character, or output that
-  didn't close. brokkr prints the failure once, with the command, the
-  directory and its stderr. Every later cargo of the run is refused, and the
-  command exits non-zero even where a path that tolerates a failed build
-  carried on.
+  didn't close. Failure to read Cargo configuration during the conflict
+  check also fails the spawn. brokkr prints the first failure once, with
+  the command, directory and stderr for evaluation failures. brokkr refuses
+  later cargo invocations that need evaluation and exits non-zero even if
+  the caller handled the failed build and carried on.
 - **Build inputs, not test environment.** brokkr sets the value on cargo, so
   build scripts and rustc see it, and a test `cargo test` runs inherits it.
   The lanes that execute test binaries directly don't set it. Tests must not

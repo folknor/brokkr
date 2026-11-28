@@ -60,6 +60,8 @@ pub enum DatasetStatus {
     HashMismatch(PathDigest),
     /// The configured input path is missing.
     Missing,
+    /// A `file` entry points to something other than a regular file.
+    NotRegularFile,
     /// The input exists but could not be hashed; contains a one-line reason.
     HashError(String),
     /// The dataset has no file entries or plain input path.
@@ -73,53 +75,56 @@ impl config::ResolvedPaths {
     pub fn dataset_status(&self, project_root: &Path) -> Vec<(String, DatasetStatus)> {
         let mut out = Vec::new();
 
-        for (name, dataset) in &self.datasets {
+        for (key, dataset) in &self.datasets {
+            let name = inventory_key(key);
+            let start = out.len();
             check_file_entries(
                 &mut out,
-                name,
+                &name,
                 &dataset.pbf,
-                "",
+                "pbf",
                 &self.data_dir,
                 project_root,
             );
             check_file_entries(
                 &mut out,
-                name,
+                &name,
                 &dataset.osc,
-                "osc.",
+                "osc",
                 &self.data_dir,
                 project_root,
             );
             check_file_entries(
                 &mut out,
-                name,
+                &name,
                 &dataset.pmtiles,
-                "pmtiles.",
+                "pmtiles",
                 &self.data_dir,
                 project_root,
             );
             check_file_entries(
                 &mut out,
-                name,
+                &name,
                 &dataset.polygon,
-                "polygon.",
+                "polygon",
                 &self.data_dir,
                 project_root,
             );
             for (key, snap) in &dataset.snapshot {
+                let key = inventory_key(key);
                 check_file_entries(
                     &mut out,
-                    name,
+                    &name,
                     &snap.pbf,
-                    &format!("snapshot.{key}.pbf."),
+                    &format!("snapshot.{key}.pbf"),
                     &self.data_dir,
                     project_root,
                 );
                 check_file_entries(
                     &mut out,
-                    name,
+                    &name,
                     &snap.osc,
-                    &format!("snapshot.{key}.osc."),
+                    &format!("snapshot.{key}.osc"),
                     &self.data_dir,
                     project_root,
                 );
@@ -128,27 +133,29 @@ impl config::ResolvedPaths {
             // Plain out-of-git inputs have one configured path and digest.
             // Reporting the computed digest lets the user register the pin.
             if let Some(path) = dataset.resolve_path(project_root) {
-                let status = if path.exists() {
-                    check_hash_status(&path, dataset.xxh128, project_root)
-                } else {
-                    DatasetStatus::Missing
-                };
-                out.push((name.clone(), status));
-                continue;
-            }
-
-            if dataset.pbf.is_empty()
-                && dataset.osc.is_empty()
-                && dataset.pmtiles.is_empty()
-                && dataset.polygon.is_empty()
-                && dataset.snapshot.is_empty()
-            {
-                out.push((name.clone(), DatasetStatus::NoFiles));
+                let status = check_hash_status(&path, dataset.xxh128, project_root, true);
+                out.push((name, status));
+            } else if out.len() == start {
+                out.push((name, DatasetStatus::NoFiles));
             }
         }
 
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out
+    }
+}
+
+/// Quote keys containing separators or whitespace so a name cannot look
+/// like several segments or break the row across lines.
+fn inventory_key(key: &str) -> String {
+    if !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        key.to_owned()
+    } else {
+        format!("{key:?}")
     }
 }
 
@@ -161,13 +168,14 @@ fn check_file_entries<E: FileEntry>(
     project_root: &Path,
 ) {
     for (key, entry) in entries {
-        let label = format!("{dataset_name}/{prefix}{key}");
+        let label = format!("{dataset_name}/{prefix}.{}", inventory_key(key));
         let path = data_dir.join(entry.file());
-        let status = if !path.exists() {
-            DatasetStatus::Missing
-        } else {
-            check_hash_status(&path, entry.xxhash().map(FileDigest::value), project_root)
-        };
+        let status = check_hash_status(
+            &path,
+            entry.xxhash().map(FileDigest::value),
+            project_root,
+            false,
+        );
         out.push((label, status));
     }
 }
@@ -176,8 +184,19 @@ fn check_hash_status(
     path: &Path,
     expected: Option<crate::preflight::Xxh128>,
     project_root: &Path,
+    allow_tree: bool,
 ) -> DatasetStatus {
+    // Check shape before hashing so a directory registered as `file` does
+    // not trigger a tree walk. Bench preflight uses the same file contract.
+    match std::fs::metadata(path) {
+        Ok(meta) if !allow_tree && !meta.is_file() => return DatasetStatus::NotRegularFile,
+        Ok(_) => {}
+        Err(_) => return DatasetStatus::Missing,
+    }
     let digest = match preflight::digest::read_only_path_digest(path, project_root) {
+        // The digester stats the path again. A replacement between the two
+        // reads can yield a tree digest, which cannot satisfy a `file` pin.
+        Ok(PathDigest::Tree(_)) if !allow_tree => return DatasetStatus::NotRegularFile,
         Ok(digest) => digest,
         Err(error) => return DatasetStatus::HashError(first_line(&error.to_string())),
     };
@@ -191,4 +210,91 @@ fn check_hash_status(
 
 fn first_line(message: &str) -> String {
     message.lines().next().unwrap_or(message).trim().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn paths(root: &Path, registry: &str) -> config::ResolvedPaths {
+        config::ResolvedPaths {
+            hostname: "test".into(),
+            data_dir: root.join("data"),
+            scratch_dir: root.join("scratch"),
+            drives: None,
+            features: Vec::new(),
+            datasets: toml::from_str(registry).unwrap(),
+        }
+    }
+
+    #[test]
+    fn names_distinguish_entry_kinds_and_literal_separators() {
+        let root = crate::test_scratch::scratch("dataset_status", "inventory_labels");
+        let paths = paths(
+            &root,
+            r#"
+            [maps.pbf."osc.1"]
+            file = "missing.pbf"
+            [maps.osc.1]
+            file = "missing.osc"
+            [maps.snapshot.past.pbf.raw]
+            file = "missing-snapshot.pbf"
+            ["maps/osc.1".snapshot.empty]
+            "#,
+        );
+        let rows = paths.dataset_status(&root);
+        let labels: Vec<_> = rows.iter().map(|(label, _)| label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "\"maps/osc.1\"",
+                "maps/osc.1",
+                "maps/pbf.\"osc.1\"",
+                "maps/snapshot.past.pbf.raw",
+            ]
+        );
+        assert!(matches!(&rows[0].1, DatasetStatus::NoFiles));
+        assert!(
+            rows[1..]
+                .iter()
+                .all(|(_, status)| matches!(status, DatasetStatus::Missing))
+        );
+    }
+
+    #[test]
+    fn file_entries_refuse_directories_even_when_the_tree_digest_matches() {
+        let root = crate::test_scratch::scratch("dataset_status", "file_and_tree");
+        let delivery = root.join("data/delivery");
+        std::fs::create_dir_all(&delivery).unwrap();
+        std::fs::write(delivery.join("input"), b"contents").unwrap();
+        let tree_pin = preflight::digest::read_only_path_digest(&delivery, &root).unwrap();
+        let paths = paths(
+            &root,
+            &format!(
+                r#"
+                [mixed]
+                path = "data/delivery"
+                xxh128 = "{tree_pin}"
+                [mixed.pbf.pinned]
+                file = "delivery"
+                xxhash = "{tree_pin}"
+                [mixed.pbf.unpinned]
+                file = "delivery"
+                [mixed.pbf.regular]
+                file = "delivery/input"
+                "#,
+            ),
+        );
+        let rows = paths.dataset_status(&root);
+        assert!(matches!(
+            rows.as_slice(),
+            [
+                (_, DatasetStatus::Verified),
+                (_, DatasetStatus::NotRegularFile),
+                (_, DatasetStatus::Present(PathDigest::File(_))),
+                (_, DatasetStatus::NotRegularFile),
+            ]
+        ));
+    }
 }

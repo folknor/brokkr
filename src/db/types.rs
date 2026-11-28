@@ -361,7 +361,6 @@ impl Wall {
     }
 
     /// Exact microseconds when measured, otherwise `None`.
-    #[cfg(test)]
     pub const fn micros(self) -> Option<i64> {
         match self {
             Self::Micros(value) => Some(value),

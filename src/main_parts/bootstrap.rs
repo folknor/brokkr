@@ -130,6 +130,19 @@ fn shed_inherited_run_env() {
     }
 }
 
+fn reserves_stdout(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Build(_)
+            | Command::Run(_)
+            | Command::Man(_)
+            | Command::Install(cli::InstallCmd { names: true, .. })
+            | Command::Results(cli::ResultsCmd { json: true, .. })
+            | Command::Sidecar(_)
+            | Command::Deps(cli::DepsCmd { json: true, .. })
+    )
+}
+
 pub(crate) fn main() {
     if let Some(code) = test_runner::maybe_run_harness_shim() {
         std::process::exit(code);
@@ -190,14 +203,7 @@ pub(crate) fn main() {
     cli::set_invocation(command_id);
     // Reserve stdout for data and inherited program output before any command
     // handler can print narration or an error.
-    if matches!(
-        command_id,
-        cli::CommandId::Build | cli::CommandId::Run | cli::CommandId::Man
-    ) || matches!(
-        cli.command,
-        Command::Install(cli::InstallCmd { names: true, .. })
-            | Command::Results(cli::ResultsCmd { json: true, .. })
-    ) {
+    if reserves_stdout(&cli.command) {
         output::reserve_stdout();
     }
 
@@ -963,4 +969,24 @@ pub(super) fn run_deps(
     )
 }
 
-// The command table: one arm per subcommand, so its size tracks the CLI's.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn sidecar_and_deps_json_reserve_stdout() {
+        for (args, reserved) in [
+            (&["sidecar", "abc"][..], true),
+            (&["sidecar", "abc", "--human"][..], true),
+            (&["sidecar", "--compare", "abc", "def"][..], true),
+            (&["deps", "--json"][..], true),
+            (&["deps", "pkg", "--json"][..], true),
+            (&["deps"][..], false),
+            (&["deps", "pkg"][..], false),
+        ] {
+            let parsed = Cli::try_parse_from(["brokkr"].into_iter().chain(args.iter().copied()));
+            assert!(matches!(parsed, Ok(cli) if reserves_stdout(&cli.command) == reserved));
+        }
+    }
+}

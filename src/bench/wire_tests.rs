@@ -713,36 +713,29 @@ fn envelope(json: &str) -> Option<Failure> {
     Failure::decode(json.as_bytes())
 }
 
-/// A client's reading is the envelope's, never more: a store error is
-/// rebuilt only from an envelope that is exactly one.
+/// A client trusts the supplied status of an attempt only when the
+/// envelope establishes it.
 #[test]
 fn the_failure_envelope_is_tolerant_but_never_claims_more_than_it_proves() {
     let exact = envelope(
         r#"{"error": {"kind": "failed", "message": "disk", "applied": false, "retry": true}}"#,
     )
     .unwrap()
-    .classify(None);
+    .classify_attempt();
     assert!(exact.unapplied && exact.retry);
-    assert_eq!(exact.store, Some(StoreError::Failed("disk".into())));
 
-    // Without `applied`, a failed kind proves nothing: uncertain, and no
-    // StoreError::Failed whose class would claim it unapplied.
+    // Without `applied`, a failed kind leaves the outcome uncertain.
     let unproved = envelope(r#"{"error": {"kind": "failed", "message": "disk", "retry": true}}"#)
         .unwrap()
-        .classify(None);
+        .classify_attempt();
     assert!(!unproved.unapplied && unproved.retry);
-    assert_eq!(unproved.store, None);
 
     let uncertain = envelope(
         r#"{"error": {"kind": "commit_uncertain", "message": "io", "retry": true, "later": 1}}"#,
     )
     .unwrap()
-    .classify(None);
-    assert!(!uncertain.unapplied);
-    assert_eq!(
-        uncertain.store,
-        Some(StoreError::CommitUncertain("io".into()))
-    );
+    .classify_attempt();
+    assert!(!uncertain.unapplied && uncertain.retry);
 
     // A known kind contradicting its own envelope proves nothing either:
     // commit_uncertain never carries applied false.
@@ -750,21 +743,20 @@ fn the_failure_envelope_is_tolerant_but_never_claims_more_than_it_proves() {
         r#"{"error": {"kind": "commit_uncertain", "message": "io", "applied": false, "retry": true}}"#,
     )
     .unwrap()
-    .classify(None);
-    assert!(!contradicted.unapplied);
-    assert_eq!(contradicted.store, None);
+    .classify_attempt();
+    assert!(!contradicted.unapplied && contradicted.retry);
     let final_busy = envelope(
         r#"{"error": {"kind": "busy", "message": "x", "applied": false, "retry": false}}"#,
     )
     .unwrap()
-    .classify(None);
-    assert!(!final_busy.unapplied);
+    .classify_attempt();
+    assert!(!final_busy.unapplied && !final_busy.retry);
     for withdrawn in [r#""applied": false, "#, ""] {
         let expired = envelope(&format!(
             r#"{{"error": {{"kind": "wait_expired", "message": "x", {withdrawn}"retry": true}}}}"#
         ))
         .unwrap()
-        .classify(None);
+        .classify_attempt();
         assert_eq!(expired.unapplied, !withdrawn.is_empty());
     }
 
@@ -772,27 +764,22 @@ fn the_failure_envelope_is_tolerant_but_never_claims_more_than_it_proves() {
         r#"{"error": {"kind": "refused", "message": "x", "applied": true, "retry": false}}"#,
     )
     .unwrap()
-    .classify(None);
+    .classify_attempt();
     assert!(!applied_true.unapplied);
-    assert_eq!(applied_true.store, None);
 
     let future = envelope(
         r#"{"error": {"kind": "quota", "message": "x", "applied": false, "retry": false}}"#,
     )
     .unwrap()
-    .classify(None);
+    .classify_attempt();
     assert!(future.unapplied && !future.retry);
-    assert_eq!(future.store, None);
 
     let conflict = envelope(
         r#"{"error": {"kind": "conflict", "message": "x", "applied": false, "retry": false}}"#,
     )
-    .unwrap();
-    assert_eq!(conflict.classify(None).store, None);
-    assert_eq!(
-        conflict.classify(Some("ab")).store,
-        Some(StoreError::Conflict { uuid: "ab".into() })
-    );
+    .unwrap()
+    .classify_attempt();
+    assert!(conflict.unapplied && !conflict.retry);
 
     assert_eq!(
         envelope(r#"{"error": {"kind": "busy", "message": "x"}}"#),
@@ -817,8 +804,7 @@ fn the_failure_envelope_is_tolerant_but_never_claims_more_than_it_proves() {
             _ => StoreError::CommitUncertain("m".into()),
         };
         let failure = Failure::new(Kind::of(&error), "m");
-        let read = failure.classify(Some("ab"));
-        assert_eq!(read.store, Some(error.clone()), "{kind:?}");
+        let read = failure.classify_attempt();
         assert_eq!(read.unapplied, !error.outcome_uncertain(), "{kind:?}");
     }
 }

@@ -42,8 +42,13 @@ The `scripts/litehtml-prepare/` dependencies are managed with pnpm
 (`package.json`, `pnpm-lock.yaml`). A Rust unit test parses
 `INLINE_ELEMENTS` and checks that it covers every tag in `compare.rs`'s
 `is_inline_tag`. The sibling litehtml-rs repository's pipeline keeps a
-separate copy of that list, so a tag added on one side has to be added on
-the other by hand.
+separate copy in `src/style.rs`. Update both copies when you add a tag.
+
+The scorer uses the inline tag list as a proxy for rich-text folding on the
+Chrome-only side. The pipeline omits folded descendants from its dump.
+An emitted pipeline box with no Chrome path still counts as a mismatch.
+The dumps lack the computed display styles needed to identify exactly which
+Chrome-only boxes can fold.
 
 ## litehtml visual store
 

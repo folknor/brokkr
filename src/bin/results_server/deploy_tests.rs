@@ -239,7 +239,7 @@ fn a_missing_declaration_is_no_server_and_a_bad_one_is_refused() {
         ),
         (
             "url = \"http://h/bench\"\nrestart = [\"true\"]\nhost = \"x\"\n",
-            "unknown field",
+            "invalid deploy declaration at line 3",
         ),
     ] {
         std::fs::write(&path, text).unwrap();
@@ -251,4 +251,29 @@ fn a_missing_declaration_is_no_server_and_a_bad_one_is_refused() {
     std::os::unix::fs::symlink(dir.join("gone.toml"), &dangling).unwrap();
     let error = deploy::load(&dangling).unwrap_err();
     assert!(error.contains("cannot read"), "{error}");
+}
+
+#[test]
+fn declaration_decode_errors_omit_source_and_custom_field_names() {
+    let dir = scratch("deploy-decode-errors");
+    let path = dir.join("deploy.toml");
+    for (text, line) in [
+        (
+            "restart = [\"true\"]\nurl = \"https://user:secret@host/bench\" trailing\n",
+            2,
+        ),
+        (
+            "restart = [\"true\"]\nurl = \"http://h/bench\"\n\"user:secret\" = true\n",
+            3,
+        ),
+    ] {
+        std::fs::write(&path, text).unwrap();
+        let error = deploy::load(&path).unwrap_err();
+        assert!(error.contains("deploy.toml"), "{error}");
+        assert!(
+            error.contains(&format!("invalid deploy declaration at line {line}")),
+            "{error}"
+        );
+        assert!(!error.contains("secret"), "{error}");
+    }
 }

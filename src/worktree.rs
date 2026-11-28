@@ -29,9 +29,9 @@
 //! `Cargo.toml` above it and refuse to build. Nothing above `~/.brokkr` has a
 //! manifest.
 //!
-//! **The checkout key** is the checkout's directory name plus a hash of its
-//! canonical path, so `~/Programs/foo` and `~/Programs/PRs/foo` keep separate
-//! worktrees - what the parent directory used to do for siblings.
+//! **The checkout key** includes a 128-bit hash of the canonical build root.
+//! Existing slots under the earlier 32-bit key stay in place so their Git
+//! registrations, target links and retention records keep resolving.
 //!
 //! **The checkout sits one level down in its slot** so relative path
 //! dependencies (`../pbfhogg`) keep resolving: `<slot>/<name>/../pbfhogg` is
@@ -65,6 +65,9 @@
 //! last two refuse a dirty worktree first ([`is_dirty`]). [`list`] must be
 //! given the build root, since the checkout key derives from it.
 
+use std::ffi::OsStr;
+use std::io;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Component, Path, PathBuf};
 
 use crate::error::DevError;
@@ -107,9 +110,12 @@ fn checkout_name(git_root: &Path) -> String {
         .to_owned()
 }
 
-/// `<name>-<hash of the canonical path>`: unique per checkout, readable at a
-/// glance.
-fn checkout_key(git_root: &Path) -> Result<String, DevError> {
+/// The current directory for new slots and the earlier directory, in order.
+pub(crate) fn checkout_dirs(git_root: &Path) -> Result<[PathBuf; 2], DevError> {
+    checkout_dirs_at(&container()?, git_root)
+}
+
+fn checkout_dirs_at(root: &Path, git_root: &Path) -> Result<[PathBuf; 2], DevError> {
     let canonical = std::fs::canonicalize(git_root).map_err(|error| {
         DevError::Io(std::io::Error::new(
             error.kind(),
@@ -119,15 +125,16 @@ fn checkout_key(git_root: &Path) -> Result<String, DevError> {
             ),
         ))
     })?;
-    let hash = xxhash_rust::xxh3::xxh3_64(canonical.as_os_str().as_encoded_bytes());
-    Ok(format!("{}-{:08x}", checkout_name(git_root), hash >> 32))
-}
-
-/// The directory holding every slot of one checkout.
-fn checkout_dir(git_root: &Path) -> Result<PathBuf, DevError> {
-    let dir = container()?.join(checkout_key(git_root)?);
-    directory_present(&dir)?;
-    Ok(dir)
+    let bytes = canonical.as_os_str().as_encoded_bytes();
+    let name = checkout_name(git_root);
+    let current = xxhash_rust::xxh3::xxh3_128(bytes);
+    let legacy = xxhash_rust::xxh3::xxh3_64(bytes) >> 32;
+    // Leave room for the current hash in a 255-byte filename component.
+    let stem = &name[..name.floor_char_boundary(255 - 33)];
+    Ok([
+        root.join(format!("{stem}-{current:032x}")),
+        root.join(format!("{name}-{legacy:08x}")),
+    ])
 }
 
 /// The git worktree inside a slot.
@@ -140,11 +147,6 @@ pub fn record_name(slot: &Path) -> Option<String> {
     let id = slot.file_name()?.to_str()?;
     let key = slot.parent()?.file_name()?.to_str()?;
     Some(format!("{key}/{id}"))
-}
-
-/// The record-name prefix shared by every slot of `git_root`: `<key>/`.
-pub fn record_prefix(git_root: &Path) -> Result<String, DevError> {
-    Ok(format!("{}/", checkout_key(git_root)?))
 }
 
 /// The target dir a build in `build_root` must use, when `build_root` is a
@@ -222,16 +224,17 @@ impl Worktree {
         let short = full_hash.short();
         let subject = crate::git::commit_subject(git_root, &full_hash)?;
 
-        let dir = checkout_dir(git_root)?;
+        let [dir, legacy_dir] = checkout_dirs(git_root)?;
+        directory_present(&dir)?;
         let full_slot = dir.join(full_hash.as_str());
         let stale = directory_present(&full_slot)?;
-        // Old slots used a shared prefix. Reuse one only with proof of its
-        // full HEAD, and never send a prefix collision to stale replacement.
-        let legacy = dir.join(short.as_str());
-        let reused_legacy = !stale
-            && std::fs::symlink_metadata(&legacy).is_ok_and(|meta| meta.is_dir())
-            && complete_at(&legacy, &checkout_in(git_root, &legacy), &full_hash);
-        let slot = if reused_legacy { legacy } else { full_slot };
+        let legacy = if stale {
+            None
+        } else {
+            reusable_legacy_slot(git_root, &legacy_dir, &full_hash)?
+        };
+        let reused_legacy = legacy.is_some();
+        let slot = legacy.unwrap_or(full_slot);
         let checkout = checkout_in(git_root, &slot);
         let record_name = record_name(&slot).ok_or_else(|| {
             DevError::Config(format!("bad worktree slot {}", crate::output::path(&slot)))
@@ -330,6 +333,32 @@ impl Worktree {
             lockfile,
         })
     }
+}
+
+/// Reuse a legacy slot only when both its Git repository and full HEAD
+/// match. Leave stale legacy slots for normal retention or explicit clean.
+fn reusable_legacy_slot(
+    git_root: &Path,
+    dir: &Path,
+    commit: &crate::git::Commit,
+) -> Result<Option<PathBuf>, DevError> {
+    if !directory_present(dir)? {
+        return Ok(None);
+    }
+    let short = commit.short();
+    for id in [commit.as_str(), short.as_str()] {
+        let slot = dir.join(id);
+        if std::fs::symlink_metadata(&slot).is_ok_and(|meta| meta.is_dir()) {
+            let checkout = checkout_in(git_root, &slot);
+            if let Some(repo) = legacy_git_dir(&checkout)?
+                && repo == git_common_dir(git_root)?
+                && complete_at(&slot, &checkout, commit)
+            {
+                return Ok(Some(slot));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn complete_at(slot: &Path, checkout: &Path, commit: &crate::git::Commit) -> bool {
@@ -587,8 +616,33 @@ fn escape_of(manifest_dir: &Path, dep: &str) -> Escape {
 /// be the **build** root - the same root [`Worktree::create`] was given - since
 /// the checkout key is derived from it.
 pub fn list(git_root: &Path) -> Result<Vec<PathBuf>, DevError> {
-    let dir = checkout_dir(git_root)?;
-    let entries = match std::fs::read_dir(&dir) {
+    list_at(git_root, &checkout_dirs(git_root)?)
+}
+
+fn list_at(git_root: &Path, [current, legacy]: &[PathBuf; 2]) -> Result<Vec<PathBuf>, DevError> {
+    let mut found = list_slots(current)?;
+    let mut common_dir = None;
+    for slot in list_slots(legacy)? {
+        if let Some(repo) = legacy_git_dir(&checkout_in(git_root, &slot))? {
+            if common_dir.is_none() {
+                common_dir = Some(git_common_dir(git_root)?);
+            }
+            if common_dir.as_ref() != Some(&repo) {
+                continue;
+            }
+        }
+        // An unfinished or unregistered slot has only its original key as
+        // evidence of ownership. Keep it visible to the explicit purge.
+        found.push(slot);
+    }
+    Ok(found)
+}
+
+fn list_slots(dir: &Path) -> Result<Vec<PathBuf>, DevError> {
+    if !directory_present(dir)? {
+        return Ok(Vec::new());
+    }
+    let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
@@ -604,6 +658,46 @@ pub fn list(git_root: &Path) -> Result<Vec<PathBuf>, DevError> {
         }
     }
     Ok(found)
+}
+
+/// A linked checkout's `.git` file points into its repository's `worktrees`
+/// directory. The earlier key can coincide across repositories, even when
+/// both contain the same commit. An abandoned cut may have no Git metadata.
+fn legacy_git_dir(checkout: &Path) -> Result<Option<PathBuf>, DevError> {
+    let link = checkout.join(".git");
+    match std::fs::symlink_metadata(&link) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let bytes = std::fs::read(link)?;
+    let Some(raw) = bytes.strip_prefix(b"gitdir: ") else {
+        return Ok(None);
+    };
+    let path = checkout.join(OsStr::from_bytes(raw.strip_suffix(b"\n").unwrap_or(raw)));
+    let Some(repo) = path
+        .parent()
+        .filter(|dir| dir.file_name() == Some(OsStr::new("worktrees")))
+        .and_then(Path::parent)
+    else {
+        return Ok(None);
+    };
+    match std::fs::canonicalize(repo) {
+        Ok(repo) => Ok(Some(repo)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn git_common_dir(git_root: &Path) -> Result<PathBuf, DevError> {
+    let bytes = run_git_bytes(
+        git_root,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        &[],
+    )?;
+    let raw = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+    Ok(std::fs::canonicalize(OsStr::from_bytes(raw))?)
 }
 
 /// Legacy sibling worktrees of `git_root`
@@ -837,6 +931,11 @@ fn run_git(cwd: &Path, args: &[&str]) -> Result<String, DevError> {
 
 /// [`run_git`] with extra environment for the child.
 fn run_git_env(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String, DevError> {
+    let bytes = run_git_bytes(cwd, args, env)?;
+    Ok(String::from_utf8_lossy(&bytes).trim().to_owned())
+}
+
+fn run_git_bytes(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u8>, DevError> {
     let output = crate::output::child::command_output(
         crate::process::spawn::ChildPolicy::plain_command("git")
             .args(args)
@@ -857,14 +956,14 @@ fn run_git_env(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String
         });
     }
 
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    Ok(output.stdout)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        Escape, checkout_key, collect_dep_paths, escape_of, is_slot_name, is_worktree_name,
-        legacy_prefix, target_destination,
+        Escape, checkout_dirs_at, collect_dep_paths, escape_of, is_slot_name, is_worktree_name,
+        legacy_prefix, list_at, reusable_legacy_slot, run_git, target_destination,
     };
     use std::path::Path;
 
@@ -904,9 +1003,120 @@ mod tests {
     }
 
     #[test]
-    fn checkout_key_requires_a_canonical_path() {
+    fn checkout_keys_require_a_canonical_path() {
         let missing = crate::test_scratch::scratch_path("worktree", "missing_checkout");
-        assert!(checkout_key(&missing).is_err());
+        assert!(checkout_dirs_at(Path::new("/slots"), &missing).is_err());
+    }
+
+    #[test]
+    fn current_and_earlier_keys_are_both_listed_without_moving_slots() {
+        let scratch = crate::test_scratch::scratch("worktree", "list_both_keys");
+        let git_root = scratch.join("checkout");
+        std::fs::create_dir(&git_root).expect("checkout directory");
+        let slots = scratch.join("slots");
+        let dirs = checkout_dirs_at(&slots, &git_root).expect("checkout keys");
+        let canonical = std::fs::canonicalize(&git_root).expect("canonical root");
+        let old_hash = xxhash_rust::xxh3::xxh3_64(canonical.as_os_str().as_encoded_bytes()) >> 32;
+        assert_eq!(dirs[1], slots.join(format!("checkout-{old_hash:08x}")));
+        assert_eq!(
+            dirs[0].file_name().expect("key name").len(),
+            "checkout-".len() + 32
+        );
+
+        let current = dirs[0].join("a".repeat(40));
+        let earlier = dirs[1].join("b".repeat(40));
+        let earlier_short = dirs[1].join("abcde1234");
+        for slot in [&current, &earlier, &earlier_short] {
+            std::fs::create_dir_all(slot).expect("slot directory");
+        }
+        let target = scratch.join("target");
+        let earlier_target = target
+            .join(super::TARGET_SUBDIR)
+            .join(dirs[1].file_name().expect("earlier key"))
+            .join(earlier.file_name().expect("slot ID"));
+        assert_eq!(
+            target_destination(&target, &earlier, Some(&earlier_target)).expect("earlier target"),
+            Some(earlier_target)
+        );
+
+        let mut listed = list_at(&git_root, &dirs).expect("list both checkout keys");
+        listed.sort();
+        let mut expected = vec![current, earlier, earlier_short];
+        expected.sort();
+        assert_eq!(listed, expected);
+    }
+
+    #[test]
+    fn a_colliding_legacy_slot_of_another_repo_is_skipped_even_at_the_same_commit() {
+        let scratch = crate::test_scratch::scratch("worktree", "colliding_legacy_key");
+        let git_root = scratch.join("mine/checkout");
+        std::fs::create_dir_all(&git_root).expect("checkout directory");
+        run_git(&git_root, &["init", "--quiet", "--template="]).expect("init Git repo");
+        run_git(
+            &git_root,
+            &[
+                "-c",
+                "user.name=Tester",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "--no-gpg-sign",
+                "-m",
+                "initial commit",
+            ],
+        )
+        .expect("commit");
+        let commit = crate::git::resolve_commit(&git_root, "HEAD").expect("resolve HEAD");
+        let other_parent = scratch.join("theirs");
+        std::fs::create_dir(&other_parent).expect("clone parent");
+        let other = other_parent.join("checkout");
+        run_git(
+            &scratch,
+            &[
+                "clone",
+                "--quiet",
+                "--local",
+                "--template=",
+                git_root.to_str().expect("root path"),
+                other.to_str().expect("clone path"),
+            ],
+        )
+        .expect("clone Git repo");
+
+        let dirs = checkout_dirs_at(&scratch.join("slots"), &git_root).expect("checkout keys");
+        let slot = dirs[1].join(commit.as_str());
+        std::fs::create_dir_all(&slot).expect("slot directory");
+        let checkout = super::checkout_in(&git_root, &slot);
+        run_git(
+            &other,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                checkout.to_str().expect("checkout path"),
+                commit.as_str(),
+            ],
+        )
+        .expect("linked worktree");
+        assert_eq!(
+            reusable_legacy_slot(&other, &dirs[1], &commit).expect("own slot"),
+            Some(slot.clone())
+        );
+        assert!(
+            reusable_legacy_slot(&git_root, &dirs[1], &commit)
+                .expect("foreign slot")
+                .is_none()
+        );
+        assert!(
+            list_at(&git_root, &dirs)
+                .expect("foreign inventory")
+                .is_empty()
+        );
+        assert_eq!(list_at(&other, &dirs).expect("own inventory"), vec![slot]);
     }
 
     #[test]

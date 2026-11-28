@@ -2551,35 +2551,32 @@ fn validate_complete_universe(
     Ok(())
 }
 
-/// Refuse the retired `sha256` key anywhere under `[<host>.datasets]`, before
-/// serde sees it. The key was once an alias of `xxhash`, and dataset blocks are
-/// shared between projects through `include`, so a sibling's config can still
-/// carry it; without this pass it would surface as a bare unknown-field error
-/// that says nothing about what to do. brokkr pins XXH128 only, under `xxhash`
-/// (`path` entries use `xxh128`); `brokkr env` prints the digest of every
-/// registered file that has no pin.
+/// Give a migration remedy at the fields where a dataset takes a pin.
+/// Dataset, snapshot and file-entry map keys are names, so inspect their
+/// values for the retired field and let serde validate the rest.
 fn refuse_retired_sha256(table: &toml::Table) -> Result<(), DevError> {
-    fn walk(value: &toml::Value, at: &str) -> Result<(), DevError> {
-        let Some(table) = value.as_table() else {
-            return Ok(());
-        };
-        for (key, child) in table {
-            let here = format!("{at}.{key}");
-            if key == "sha256" {
-                return Err(DevError::Config(format!(
-                    "{here}: the `sha256` key is retired - brokkr pins datasets by XXH128 under \
-                     `xxhash`. If the value is already a 32-hex XXH128 digest, rename the key; \
-                     otherwise delete it and run `brokkr env`, which prints the XXH128 of every \
-                     registered file without a pin, and paste that in as `xxhash`."
-                )));
-            }
-            walk(child, &here)?;
+    fn refuse_pin(entry: &toml::Value, at: &str, pin: &str) -> Result<(), DevError> {
+        if entry.get("sha256").is_some() {
+            return Err(DevError::Config(format!(
+                "{at}.sha256: the `sha256` key is retired. If the value is already a 32-hex \
+                 XXH128 digest, rename the key to `{pin}`. Otherwise delete it, run `brokkr env`, \
+                 and use the computed XXH128 digest as `{pin}`."
+            )));
         }
         Ok(())
     }
-    // Host sections in both spellings. The script-bench namespaces are not
-    // host sections and hold data brokkr does not interpret, so a `datasets`
-    // table inside them is not a dataset registry.
+
+    fn refuse_file_pins(value: &toml::Value, at: &str, kinds: &[&str]) -> Result<(), DevError> {
+        for kind in kinds {
+            if let Some(entries) = value.get(*kind).and_then(toml::Value::as_table) {
+                for (name, entry) in entries {
+                    refuse_pin(entry, &format!("{at}.{kind}.{name}"), "xxhash")?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     let explicit = table
         .get("host")
         .and_then(toml::Value::as_table)
@@ -2588,14 +2585,86 @@ fn refuse_retired_sha256(table: &toml::Table) -> Result<(), DevError> {
         .map(|(name, value)| (format!("host.{name}"), value));
     let legacy = table
         .iter()
-        .filter(|(key, _)| !matches!(key.as_str(), "host" | "bench" | "bench_params" | "data"))
+        .filter(|(key, value)| is_host_key(key, value))
         .map(|(name, value)| (name.clone(), value));
-    for (host, value) in explicit.chain(legacy) {
-        if let Some(datasets) = value.as_table().and_then(|t| t.get("datasets")) {
-            walk(datasets, &format!("{host}.datasets"))?;
+    for (host, section) in explicit.chain(legacy) {
+        if let Some(datasets) = section.get("datasets").and_then(toml::Value::as_table) {
+            for (name, dataset) in datasets {
+                let at = format!("{host}.datasets.{name}");
+                refuse_pin(dataset, &at, "xxh128")?;
+                refuse_file_pins(dataset, &at, &["pbf", "osc", "pmtiles", "polygon"])?;
+                if let Some(snapshots) = dataset.get("snapshot").and_then(toml::Value::as_table) {
+                    for (key, snapshot) in snapshots {
+                        let at = format!("{at}.snapshot.{key}");
+                        refuse_file_pins(snapshot, &at, &["pbf", "osc"])?;
+                    }
+                }
+            }
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod retired_dataset_pin_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn sha256_can_name_a_dataset_snapshot_or_file_entry() {
+        let table: toml::Table = toml::from_str(
+            r#"
+            [legacy.datasets.sha256.pbf.sha256]
+            file = "base.pbf"
+            expect.diff.sha256 = "same"
+            [legacy.datasets.sha256.osc.sha256]
+            file = "base.osc"
+            [legacy.datasets.sha256.snapshot.sha256.pbf.sha256]
+            file = "snapshot.pbf"
+            [host.explicit.datasets.sha256.pmtiles.sha256]
+            file = "test.pmtiles"
+            [host.explicit.datasets.sha256.polygon.sha256]
+            file = "region.json"
+            "#,
+        )
+        .unwrap();
+        let cfg = parse_dev_config(&table, &ConfigSources::default()).unwrap();
+        let dataset = &cfg.hosts["legacy"].datasets["sha256"];
+        assert_eq!(dataset.pbf["sha256"].file, "base.pbf");
+        assert_eq!(dataset.osc["sha256"].file, "base.osc");
+        assert_eq!(
+            dataset.snapshot["sha256"].pbf["sha256"].file,
+            "snapshot.pbf"
+        );
+        let dataset = &cfg.hosts["explicit"].datasets["sha256"];
+        assert_eq!(dataset.pmtiles["sha256"].file, "test.pmtiles");
+        assert_eq!(dataset.polygon["sha256"].file, "region.json");
+    }
+
+    #[test]
+    fn retired_pin_remedy_matches_the_entry_shape() {
+        for (section, input, pin) in [
+            ("host.test.datasets.x", r#"path = "delivery""#, "xxh128"),
+            (
+                "host.test.datasets.x.polygon.sha256",
+                r#"file = "region.json""#,
+                "xxhash",
+            ),
+            (
+                "host.test.datasets.x.snapshot.sha256.osc.1",
+                r#"file = "delta.osc""#,
+                "xxhash",
+            ),
+        ] {
+            let input = format!("[{section}]\n{input}\nsha256 = \"old\"");
+            let table: toml::Table = toml::from_str(&input).unwrap();
+            let error = parse_dev_config(&table, &ConfigSources::default())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(&format!("{section}.sha256")), "{error}");
+            assert!(error.contains(&format!("rename the key to `{pin}`")), "{error}");
+        }
+    }
 }
 
 /// Validate all datasets across all hosts for empty file names and snapshot

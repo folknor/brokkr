@@ -185,7 +185,7 @@ impl LitehtmlLayout {
 
 /// The per-mode ingest output directories the retired nidhogg `nid-ingest`
 /// and `suite nidhogg` left in scratch, a whole ingested store each when a
-/// run failed. Nothing writes them now; `brokkr clean` still sweeps them.
+/// run failed. These exact names let `brokkr clean` reclaim those stores.
 pub(crate) struct NidhoggLayout<'a> {
     paths: &'a config::ResolvedPaths,
 }

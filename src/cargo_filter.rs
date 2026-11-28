@@ -176,6 +176,8 @@ fn linker_failure_detail(stderr: &str) -> Option<String> {
         }
         // `error: could not compile `pkg` (lib test)` names the crate whose
         // build cache is suspect; its symbols are `pkg`-with-underscores paths.
+        // Block headers start at column zero. Indented lines are continuations
+        // and can contain text that looks like a Cargo summary.
         let package = blocks[index + 1..]
             .iter()
             .find(|later| {
@@ -553,6 +555,22 @@ error[E0308]: mismatched types
 error: could not compile `other` (lib test) due to 1 previous error
 ";
         assert!(linker_failure_detail(stderr).is_none());
+    }
+
+    #[test]
+    fn an_indented_summary_is_not_a_linker_pair() {
+        let stderr = "\
+error: linking with `cc` failed: exit status: 1
+  = note: wild: error: Undefined symbol other::tests::x, referenced by other.rcgu.o
+  error: could not compile `other` (lib test) due to 1 previous error
+error: could not compile `different` (lib) due to 1 previous error
+";
+        assert!(linker_failure_detail(stderr).is_none());
+        let column_zero = stderr.replace("\n  error:", "\nerror:");
+        assert!(
+            linker_failure_detail(&column_zero)
+                .is_some_and(|hint| hint.contains("brokkr clean --cargo other"))
+        );
     }
 
     #[test]

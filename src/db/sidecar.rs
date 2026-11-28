@@ -339,8 +339,7 @@ fn decode_drops(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<u64>
         .map_err(|_| invalid_stored_text(column, "invalid sidecar drop count"))
 }
 
-/// The legacy integer column, still written so older brokkr versions reading
-/// this database see what they always saw: the exit code, or `128 + signal`.
+/// The integer status for fixtures with an exit code or `128 + signal`.
 #[cfg(test)]
 fn legacy_exit_code(ending: &Ending) -> Option<i32> {
     match ending {
@@ -394,7 +393,7 @@ pub struct SidecarDb {
 }
 
 impl SidecarDb {
-    /// Access the underlying connection (for tests and backup).
+    /// Access the underlying connection for fixture inspection.
     #[cfg(test)]
     pub(crate) fn conn(&self) -> &rusqlite::Connection {
         &self.conn
@@ -425,11 +424,8 @@ impl SidecarDb {
     // Write
     // -------------------------------------------------------------------
 
-    /// A whole session, every run and its metadata, in one transaction: a
-    /// failure stores none of it, so no committed run is left under an id
-    /// nothing announced. Sidecar rows share the durable lifetime of
-    /// results; only an explicit `invalidate` removes them, so the store has
-    /// no age-based pruning.
+    /// Seed a complete typed session for reader fixtures. The rollback
+    /// fixture also exercises a session whose second run fails to insert.
     #[cfg(test)]
     pub(crate) fn store_session(
         &self,
@@ -774,14 +770,9 @@ impl SidecarDb {
         Ok(info)
     }
 
-    /// Record a UUID as the latest for a given key (e.g. "dirty").
-    ///
-    /// Used so `brokkr results dirty` resolves to the most recent
-    /// dirty/failed run, even though each run gets a unique UUID. It moves
-    /// only the pointer: every earlier session keeps its rows and its own
-    /// id, so nothing is lost when the alias moves on.
+    /// Seed the alias that reader fixtures resolve through `sidecar_latest`.
     #[cfg(test)]
-    pub fn set_latest(&self, key: &str, uuid: &str) -> Result<(), DevError> {
+    pub(crate) fn set_latest(&self, key: &str, uuid: &str) -> Result<(), DevError> {
         self.conn.execute(
             "INSERT OR REPLACE INTO sidecar_latest (key, uuid) VALUES (?1, ?2)",
             rusqlite::params![key, uuid],
@@ -1075,55 +1066,6 @@ impl SidecarDb {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Backup
-// ---------------------------------------------------------------------------
-
-/// Create a self-contained backup of a sidecar database using SQLite's
-/// online backup API.
-///
-/// The destination is opened in DELETE journal mode (no WAL side files),
-/// so the backup is a single restorable file. Returns `Ok(())` on success.
-#[cfg(test)]
-pub fn backup_to_path(src: &Path, dst: &Path) -> Result<(), DevError> {
-    let src_conn =
-        rusqlite::Connection::open_with_flags(src, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|e| DevError::Database(format!("backup: open source: {e}")))?;
-
-    let mut dst_conn = rusqlite::Connection::open(dst)
-        .map_err(|e| DevError::Database(format!("backup: open dest: {e}")))?;
-    dst_conn
-        .pragma_update(None, "journal_mode", "DELETE")
-        .map_err(|e| DevError::Database(format!("backup: set journal mode: {e}")))?;
-
-    let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)
-        .map_err(|e| DevError::Database(format!("backup: init: {e}")))?;
-
-    // Copy all pages in one step (-1 = all remaining pages).
-    backup
-        .step(-1)
-        .map_err(|e| DevError::Database(format!("backup: step: {e}")))?;
-
-    // Drop the backup handle to release the mutable borrow on dst_conn.
-    drop(backup);
-
-    // Verify the backup is consistent.
-    let result: String = dst_conn
-        .query_row("PRAGMA quick_check", [], |row| row.get(0))
-        .map_err(|e| DevError::Database(format!("backup: quick_check: {e}")))?;
-    if result != "ok" {
-        return Err(DevError::Database(format!(
-            "backup: integrity check failed on destination ({result})"
-        )));
-    }
-
-    // Close connections explicitly before caller fsyncs.
-    drop(dst_conn);
-    drop(src_conn);
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(
@@ -1144,26 +1086,6 @@ mod tests {
         clippy::useless_vec
     )]
     use super::*;
-    use std::path::PathBuf;
-
-    fn temp_dir(suffix: &str) -> PathBuf {
-        crate::test_scratch::scratch("db-sidecar", suffix)
-    }
-
-    /// Create a sidecar DB and insert a minimal marker row, returning the path.
-    fn create_test_sidecar(dir: &Path, name: &str) -> PathBuf {
-        let path = dir.join(name);
-        let db = SidecarDb::open(&path).unwrap();
-        db.conn
-            .execute(
-                "INSERT INTO sidecar_markers (result_uuid, run_idx, marker_idx, \
-                 timestamp_us, name) VALUES ('test-uuid', 0, 0, 1000, 'test')",
-                [],
-            )
-            .unwrap();
-        drop(db);
-        path
-    }
 
     fn insert_session(db: &SidecarDb, uuid: &str, marker: &str) {
         db.conn
@@ -1678,107 +1600,5 @@ mod tests {
                 .unwrap(),
             1
         );
-    }
-
-    #[test]
-    fn creates_restorable_backup() {
-        let dir = temp_dir("restorable");
-        let src = create_test_sidecar(&dir, "src.db");
-        let dst = dir.join("backup.db");
-
-        backup_to_path(&src, &dst).unwrap();
-
-        // Verify the backup is a single file (no WAL).
-        assert!(dst.exists());
-        assert!(!dir.join("backup.db-wal").exists());
-
-        // Verify expected data.
-        let conn =
-            rusqlite::Connection::open_with_flags(&dst, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .unwrap();
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM sidecar_markers WHERE result_uuid = 'test-uuid'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(count, 1);
-
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn backup_contains_latest_data_even_with_reader_open() {
-        let dir = temp_dir("reader");
-        let src = create_test_sidecar(&dir, "src-reader.db");
-        let dst = dir.join("backup-reader.db");
-
-        // Open a reader connection that stays alive during backup.
-        let _reader =
-            rusqlite::Connection::open_with_flags(&src, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .unwrap();
-
-        // Write more data while the reader is open.
-        {
-            let db = SidecarDb::open(&src).unwrap();
-            db.conn
-                .execute(
-                    "INSERT INTO sidecar_markers (result_uuid, run_idx, marker_idx, \
-                     timestamp_us, name) VALUES ('second-uuid', 0, 0, 2000, 'second')",
-                    [],
-                )
-                .unwrap();
-            // Don't drop db yet - keep writer alive too.
-
-            backup_to_path(&src, &dst).unwrap();
-        }
-
-        // Verify backup has both rows.
-        let conn =
-            rusqlite::Connection::open_with_flags(&dst, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .unwrap();
-        let count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM sidecar_markers", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(count, 2);
-
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn backup_overwrites_existing_destination() {
-        let dir = temp_dir("overwrite");
-        let src = create_test_sidecar(&dir, "src-overwrite.db");
-        let dst = dir.join("backup-overwrite.db");
-
-        // Create an initial backup.
-        backup_to_path(&src, &dst).unwrap();
-
-        // Add more data to source.
-        {
-            let db = SidecarDb::open(&src).unwrap();
-            db.conn()
-                .execute(
-                    "INSERT INTO sidecar_markers (result_uuid, run_idx, marker_idx, \
-                     timestamp_us, name) VALUES ('second', 0, 0, 2000, 'second')",
-                    [],
-                )
-                .unwrap();
-        }
-
-        // Backup again over the existing destination.
-        backup_to_path(&src, &dst).unwrap();
-
-        // Verify the backup has both rows.
-        let conn =
-            rusqlite::Connection::open_with_flags(&dst, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .unwrap();
-        let count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM sidecar_markers", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(count, 2);
-
-        std::fs::remove_dir_all(&dir).ok();
     }
 }

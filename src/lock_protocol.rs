@@ -13,6 +13,8 @@ pub const LEASE_MARKER_ENV: &str = "BROKKR_COMPILE_LEASE";
 pub const CARGO_OVERRIDE_ENV: &str = "BROKKR_CARGO";
 
 pub const GUARD_INFO_ARG: &str = "--brokkr-guard-info";
+/// Version of the guard handshake. The lock file and status reply use their
+/// own field contracts.
 pub const GUARD_PROTOCOL: u32 = 1;
 pub const GUARD_HANDSHAKE_PREFIX: &str = "brokkr-rustc-guard protocol=";
 pub const GUARD_CAPABILITIES_KEY: &str = "capabilities";

@@ -33,12 +33,14 @@ drops embedded sidecar tables on that copy. For forced deletion,
 from the source. For rows from before UUIDs, both paths derive the same IDs
 from the stored run identity so a preview can select them for deletion.
 
-The row and session writers (`ResultsDb::insert`, `SidecarDb::store_session`)
-survive only under `cfg(test)`, as the fixtures that seed those stores
-for the readers' tests. A field only a fixture writer
-reads carries `cfg_attr(not(test), allow(dead_code))` with a note saying so.
-Don't grow them back into a production writer: a new measuring path stores
-through the bench store (`reference/bench-store.md`).
+`ResultsDb::insert`, `SidecarDb::store_session` and `SidecarDb::set_latest`
+compile under `cfg(test)` to seed reader fixtures. A field only a fixture
+writer reads carries `cfg_attr(not(test), allow(dead_code))`. Script benches
+write through the bench store (`reference/bench-store.md`).
+
+The results v25-to-v26 migration creates `library_documents`. Current
+readers use the digests on the runs and leave any stored documents intact.
+`brokkr env` still reports the space occupied by retained sidecar backups.
 
 ## Child supervisor
 

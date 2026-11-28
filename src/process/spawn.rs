@@ -318,7 +318,7 @@ impl LaunchGuard {
                 if crate::shutdown::gate_open(gate) {
                     return Ok(());
                 }
-                libc::write(signal, [GATE_REFUSED].as_ptr().cast(), 1);
+                write_marker(signal, GATE_REFUSED)?;
                 Err(std::io::Error::from_raw_os_error(libc::ECANCELED))
             });
         }
@@ -393,6 +393,29 @@ fn parent_admission() -> bool {
     #[cfg(not(test))]
     {
         true
+    }
+}
+
+/// Write the child-side marker without allocating or blocking after fork.
+/// An interrupted write made no progress. Any other failure is a spawn
+/// setup error, and the child still cannot reach exec.
+fn write_marker(writer: std::os::fd::RawFd, byte: u8) -> std::io::Result<()> {
+    retry_marker_write(|| {
+        // SAFETY: the byte is live for the call and write checks the fd.
+        match unsafe { libc::write(writer, (&raw const byte).cast(), 1) } {
+            1 => Ok(()),
+            0 => Err(std::io::Error::from_raw_os_error(libc::EIO)),
+            _ => Err(std::io::Error::last_os_error()),
+        }
+    })
+}
+
+fn retry_marker_write(mut write: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    loop {
+        match write() {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
     }
 }
 
@@ -594,12 +617,10 @@ pub(crate) fn spawn_exact(command: ExactCommand) -> Result<std::process::Child, 
     unsafe {
         command.pre_exec(move || {
             if !crate::shutdown::gate_open(gate) {
-                libc::write(signal, [GATE_REFUSED].as_ptr().cast(), 1);
+                write_marker(signal, GATE_REFUSED)?;
                 return Err(std::io::Error::from_raw_os_error(libc::ECANCELED));
             }
-            if libc::write(signal, [EXEC_REACHED].as_ptr().cast(), 1) != 1 {
-                return Err(std::io::Error::last_os_error());
-            }
+            write_marker(signal, EXEC_REACHED)?;
             libc::execve(exact.path(), exact.argv(), exact.envp());
             Err(std::io::Error::last_os_error())
         });
@@ -751,6 +772,30 @@ pub(crate) fn capture_stdio(command: &mut Command) {
 mod exact_tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
+
+    #[test]
+    fn marker_write_retries_only_interruption() {
+        for result in [Ok(()), Err(std::io::Error::from_raw_os_error(libc::EIO))] {
+            let errno = result.as_ref().err().and_then(std::io::Error::raw_os_error);
+            let interrupted = Err(std::io::Error::from_raw_os_error(libc::EINTR));
+            let mut writes = [interrupted, result].into_iter();
+            let observed = retry_marker_write(|| writes.next().expect("one retry"));
+            assert_eq!(observed.err().and_then(|error| error.raw_os_error()), errno);
+            assert!(writes.next().is_none());
+        }
+    }
+
+    #[test]
+    fn marker_writes_preserve_the_byte_and_a_permanent_errno() {
+        use std::os::fd::AsRawFd as _;
+
+        let (reader, writer) = std::io::pipe().unwrap();
+        write_marker(writer.as_raw_fd(), GATE_REFUSED).unwrap();
+        drop(writer);
+        assert_eq!(read_marker(&reader.into()).unwrap(), Some(GATE_REFUSED));
+        let error = write_marker(-1, GATE_REFUSED).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EBADF));
+    }
 
     #[test]
     fn unexpected_or_unreadable_markers_are_setup_failures() {

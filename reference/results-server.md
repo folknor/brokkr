@@ -250,6 +250,10 @@ Deploy sends the wire protocol header with every probe. Its own URL
 diagnostics name the setting or the declared endpoint without printing the
 configured URL.
 
+If the declaration fails to decode, deploy names the file and includes the
+line number when the decoder supplies a location. It omits the decoder's
+message and source excerpt, which can quote credentials.
+
 The work runs on a thread of its own (`deploy::watched`), which the caller
 waits for until the deadline plus a second's grace. So a spawn, a reap or a
 TLS handshake that ignores its own timeout can't hold deploy past its

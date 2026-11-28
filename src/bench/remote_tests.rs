@@ -14,7 +14,7 @@ use super::super::publication::Policy;
 use super::super::results::BenchReader;
 use super::super::results::tests::{filter, run};
 use super::super::store::{self, wire};
-use super::{Client, refusal};
+use super::{Client, classify_refusal};
 use crate::config::ResultsServer;
 
 /// Retries without pauses, so a test never waits on a backoff.
@@ -375,7 +375,7 @@ fn an_answer_without_an_envelope_is_classified_by_its_status_alone() {
         (408, true),
         (429, true),
     ] {
-        let failure = refusal(status, b"<html/>", None);
+        let failure = classify_refusal(status, b"<html/>");
         assert!(
             failure.unapplied && failure.retry == retry,
             "{status}: {failure:?}"
@@ -383,13 +383,13 @@ fn an_answer_without_an_envelope_is_classified_by_its_status_alone() {
     }
     // Anything else may have reached the server, a proxy's 502 and 503 too.
     for status in [500, 502, 503, 504, 301, 204] {
-        let failure = refusal(status, b"", None);
+        let failure = classify_refusal(status, b"");
         assert!(!failure.unapplied && failure.retry, "{status}: {failure:?}");
     }
     // An envelope decides over its status.
     let busy = wire::Failure::new(wire::Kind::Busy, "full").encode();
-    let failure = refusal(503, &busy, None);
+    let failure = classify_refusal(503, &busy);
     assert!(failure.unapplied && failure.retry, "{failure:?}");
     let uncertain = wire::Failure::new(wire::Kind::CommitUncertain, "disk").encode();
-    assert!(!refusal(400, &uncertain, None).unapplied);
+    assert!(!classify_refusal(400, &uncertain).unapplied);
 }

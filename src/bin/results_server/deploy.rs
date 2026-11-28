@@ -139,8 +139,17 @@ pub(crate) fn load(path: &Path) -> Result<Option<Declaration>, String> {
     }
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let declaration: Declaration =
-        toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let declaration: Declaration = toml::from_str(&text).map_err(|e| {
+        // The source excerpt and the decoder's message can expose values or keys.
+        let location = e
+            .span()
+            .and_then(|span| text.as_bytes().get(..span.start))
+            .map_or_else(String::new, |before| {
+                let line = before.iter().filter(|&&byte| byte == b'\n').count() + 1;
+                format!(" at line {line}")
+            });
+        format!("{}: invalid deploy declaration{location}", path.display())
+    })?;
     declaration
         .check()
         .map_err(|e| format!("{}: {e}", path.display()))?;

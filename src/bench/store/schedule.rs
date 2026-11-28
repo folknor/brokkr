@@ -86,6 +86,7 @@ impl Plan {
 /// against the plan's competitors and slot bound and read as the same row in
 /// every workload. Only stored history takes that shape: the wire and every
 /// new write carry the matrix, and nothing else decodes the legacy one.
+/// The stored-run reader also uses this path when checking a replay.
 pub(crate) fn from_stored(text: &str) -> Result<Schedule, String> {
     let mut value: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
     if let Some(plan) = value

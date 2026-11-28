@@ -1,9 +1,9 @@
-//! Admission and release of one launch: the lease, the private directory and
-//! the descriptor the child inherits.
+//! Admission and release of a preflight child's lease, and handoff of the
+//! descriptor a child inherits.
 //!
-//! Admission refuses conflicts and checks placement. The spawn choke point
-//! (`process::spawn`) makes the lease descriptor inheritable for that one
-//! child. [`ReadHold`] reserves a run's inputs for reading with no child.
+//! The spawn choke point (`process::spawn`) makes a lease descriptor
+//! inheritable for one child. [`ReadHold`] reserves a run's inputs for
+//! reading with no child. Iterations also use the private-directory helper.
 
 use std::cell::RefCell;
 use std::io;
@@ -15,28 +15,54 @@ use super::paths::Spelled;
 use super::store::{Access, Disposition, Lease, Resource};
 use crate::error::DevError;
 
-/// The argv value standing for the launch's private directory until the
-/// launch exists. Recorded `cli_args` keep it, so a row does not change with
-/// the random name each launch gets. Spelled with no shell metacharacter, so
-/// a pasted `cli_args` line is not a redirect.
+/// The spelling in stored typed benchmark `cli_args`. The history migration
+/// and the legacy launch fixtures both use it.
 pub(crate) const PRIVATE_DIR_PLACEHOLDER: &str = "@brokkr-private-dir@";
 
 /// The private directory's name prefix; a 128-bit random token follows.
-pub(crate) const PRIVATE_DIR_PREFIX: &str = ".brokkr-launch-";
+#[cfg(test)]
+const PRIVATE_DIR_PREFIX: &str = ".brokkr-launch-";
 
-/// What one launch uses, declared with its argv.
+/// Admission for preflight children. The resource declarations are fixtures
+/// for conflict checks and recovery of leases with private resources.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LaunchSpec {
+    #[cfg(test)]
     cwd: PathBuf,
+    #[cfg(test)]
     reads: Vec<PathBuf>,
+    #[cfg(test)]
     writes: Vec<PathBuf>,
+    #[cfg(test)]
     private_in: Option<PathBuf>,
 }
 
 impl LaunchSpec {
+    /// Admit a child with no declared resources. Still scan under the gate
+    /// to reclaim free leases and refuse when a lease cannot be established.
+    pub(crate) fn admit_child(program: &Path) -> Result<Launched, DevError> {
+        let store = super::store().ok_or_else(|| {
+            DevError::Config("$HOME is not set: the launch lease store has nowhere to live".into())
+        })?;
+        let _serial = super::serialize().map_err(|e| io_error("cannot admit a launch", e))?;
+        refuse_conflicts(&store.scan(), &[])?;
+        let lease = store
+            .create(Vec::new())
+            .map_err(|e| io_error("cannot create a launch lease", e))?;
+        if let Some(fd) = lease.fd() {
+            arm(fd, program);
+        }
+        Ok(Launched {
+            #[cfg(test)]
+            args: Vec::new(),
+            lease: Some(lease),
+        })
+    }
+
     /// `reads` and `writes` relative to `cwd`, the directory the child runs
     /// in. `private_in`: the directory the private directory is made in, when
     /// the argv carries [`PRIVATE_DIR_PLACEHOLDER`].
+    #[cfg(test)]
     pub(crate) fn new(
         cwd: PathBuf,
         reads: Vec<PathBuf>,
@@ -58,6 +84,7 @@ impl LaunchSpec {
     /// this one launch beside the argv (a profiler's report, at a fresh
     /// path): written by the child and removed with the lease, by its release
     /// or by a later scan, like the private directory.
+    #[cfg(test)]
     pub(crate) fn launch(
         &self,
         program: &Path,
@@ -155,15 +182,12 @@ impl LaunchSpec {
 /// has been reaped (or never spawned).
 #[derive(Debug)]
 pub(crate) struct Launched {
+    #[cfg(test)]
     pub(crate) args: Vec<String>,
     lease: Option<Lease>,
 }
 
 impl Launched {
-    pub(crate) fn arg_refs(&self) -> Vec<&str> {
-        self.args.iter().map(String::as_str).collect()
-    }
-
     /// Close this process's own descriptor on the lease, as a test of what
     /// the child's inherited one holds alone.
     #[cfg(test)]
@@ -346,6 +370,7 @@ impl Drop for ReadHold {
 
 /// The private directory's location must exist and sit on the same mount as
 /// every output's directory, or a rename from it could not publish.
+#[cfg(test)]
 fn check_placement(location: &Path, writes: &[PathBuf], cwd: &Path) -> Result<(), DevError> {
     let here = mount_identity(location).map_err(|e| {
         io_error(
@@ -393,11 +418,13 @@ fn record_private(lease: &mut Lease, index: usize, dir: &Path) -> io::Result<(u6
     Ok(identity)
 }
 
+#[cfg(test)]
 struct MountIdentity {
     dev: u64,
     mount: Option<u64>,
 }
 
+#[cfg(test)]
 impl MountIdentity {
     fn same_mount(&self, other: &Self) -> bool {
         self.dev == other.dev
@@ -406,6 +433,7 @@ impl MountIdentity {
 }
 
 /// The device and, where the kernel reports it, the mount id of `path`.
+#[cfg(test)]
 fn mount_identity(path: &Path) -> io::Result<MountIdentity> {
     use std::os::unix::ffi::OsStrExt as _;
     let meta = std::fs::metadata(path)?;

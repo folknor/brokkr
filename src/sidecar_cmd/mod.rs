@@ -118,18 +118,23 @@ fn warn_about_stored_capture(
     run_idx: Option<usize>,
 ) -> Result<(), DevError> {
     if store.query_sidecar_capture_truncated(id, run_idx)? {
-        output::warn(
-            "stored sidecar trajectory is incomplete: a capture limit was reached, FIFO \
+        // The all-runs query reports whether any capture is incomplete. It
+        // has no per-run indices to attribute the loss to.
+        let selection = run_idx.map_or_else(|| "all".to_owned(), |idx| idx.to_string());
+        output::sidecar_warn(&format!(
+            "sidecar {} --run {selection}: stored sidecar trajectory is incomplete: \
+             a capture limit was reached, FIFO \
              lines were rejected or left unread, child output was cut, or (for a run stored \
              before sidecar.db v10) sink-end records had no place to be stored",
-        );
+            id.as_str(),
+        ));
     }
     // A separate fact from truncation: every record may have arrived intact
     // and still sit off the sample clock. One line per run, so `--run all`
     // and `--compare` never fold several runs' counts into one.
     for (run, outliers) in store.query_sidecar_clock_outliers(id, run_idx)? {
         if let Some(message) = outliers.message(&format!("sidecar {} --run {run}", id.as_str())) {
-            output::warn(&message);
+            output::sidecar_warn(&message);
         }
     }
     Ok(())
@@ -494,6 +499,59 @@ impl SideData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn typed_capture_warnings_name_the_session_and_selection() {
+        const CHILD: &str = "BROKKR_SIDECAR_CAPTURE_TEST_CHILD";
+        const UUID: &str = "0123456789abcdef";
+        if std::env::var_os(CHILD).is_some() {
+            let root = crate::test_scratch::scratch("sidecar-cmd", "stored-capture");
+            let path = root.join("sidecar.db");
+            let sidecar = db::sidecar::SidecarDb::open(&path).unwrap();
+            let clean = crate::sidecar::SidecarData::for_test(Vec::new());
+            let mut lossy = crate::sidecar::SidecarData::for_test(Vec::new());
+            lossy.summary.loss.samples_capped = true;
+            sidecar
+                .store_session(
+                    UUID,
+                    &[&clean, &lossy],
+                    &db::sidecar::SessionMeta {
+                        best_run_idx: 1,
+                        total_runs: 2,
+                        run_info: None,
+                        sidecar_only: true,
+                    },
+                )
+                .unwrap();
+            drop(sidecar);
+            let store = db::RunStore::open_read_only(&root.join("results.db"), &path).unwrap();
+            let id = db::RunId::new(UUID.to_owned());
+            for selected in [Some(0), Some(1), None] {
+                warn_about_stored_capture(&store, &id, selected).unwrap();
+            }
+            return;
+        }
+        let capture = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sidecar_cmd::tests::typed_capture_warnings_name_the_session_and_selection",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(capture.status.success());
+        let stdout = String::from_utf8(capture.stdout).unwrap();
+        let stderr = String::from_utf8(capture.stderr).unwrap();
+        let warning = |selection: &str| {
+            format!("sidecar {UUID} --run {selection}: stored sidecar trajectory is incomplete")
+        };
+        assert!(stderr.contains(&warning("1")));
+        assert!(stderr.contains(&warning("all")));
+        assert!(!stderr.contains(&warning("0")));
+        assert!(!stdout.contains("stored sidecar trajectory"));
+    }
 
     #[test]
     fn typed_selection_checks_explicit_index_against_count() {

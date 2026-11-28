@@ -71,18 +71,21 @@ fields:
   after parsing (`n1` and `n01` collide). brokkr keeps the parsed order.
 
 brokkr parses every digest value as 32 hexadecimal XXH128 digits, in either
-case, and rejects anything else at config load, a 64-digit SHA-256
-included. brokkr refuses a `sha256` key anywhere under `[HOST.datasets]`,
-with this remedy: rename it to `xxhash` when its value already is a 32-digit
-XXH128, otherwise delete it and take the digest `brokkr env` prints for the
-unpinned file.
+case, and rejects other digest formats at config load. For a retired
+`sha256` field, use `xxhash` alongside `file` or `xxh128` alongside `path`.
+If you have a SHA-256 digest, delete the field and copy the XXH128 digest
+from `brokkr env`. Dataset, variant and snapshot names can be `sha256`.
 
 `brokkr env` lists every `pbf`, `osc`, `pmtiles` and `polygon` entry, and
 every `snapshot.KEY.pbf.VARIANT` and `snapshot.KEY.osc.SEQ` entry. It names
-a snapshot entry as `DATASET/snapshot.KEY.pbf.VARIANT` and a polygon as
-`DATASET/polygon.NAME`. Each line has a presence mark and the pin check. An
-existing file with no `xxhash` prints the computed digest (`no hash
-configured, actual: ...`) for you to copy into the config.
+entries by kind, such as `DATASET/pbf.VARIANT`, `DATASET/polygon.NAME` and
+`DATASET/snapshot.KEY.pbf.VARIANT`. It quotes names that contain separators
+such as `.` or `/`. A plain `path` appears under the dataset name alone.
+
+Each input row shows its presence and pin status. A `file` must point to
+a regular file. A plain `path` may also point to a directory. If an input
+has no pin, `brokkr env` prints the computed digest (`no hash configured,
+actual: ...`). A dataset with no inputs shows `(no files configured)`.
 
 This example declares one dataset with a PBF variant, an OSC diff and a
 polygon:

@@ -556,8 +556,9 @@ The README's "Sidecar conventions" section has the emitter-side contract.
 ## Rendering
 
 `brokkr sidecar` prints JSONL by default for every view, for machine and LLM
-consumption; `--human` switches to fixed-width tables. The rendering follows
-these rules:
+consumption. Pass `--human` for fixed-width tables. Both formats use stdout.
+Operator output goes to stderr, including warnings, errors and notices for
+empty queries.
 
 - **The provenance header** goes to stderr, so it never contaminates the
   stdout JSONL. For typed sessions, it shows the UTC start timestamp, PID,
@@ -780,7 +781,8 @@ When anything is omitted, the run warns naming each cause:
 
 It also stores a truncation flag with that iteration's sidecar data, and
 querying an affected run with `brokkr sidecar` warns that the stored
-trajectory is incomplete.
+trajectory is incomplete. For typed sessions, the warning names the UUID
+and the selected run index or `--run all`.
 
 ### Child output
 

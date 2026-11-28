@@ -60,7 +60,8 @@ Lines go to stdout, with these exceptions on stderr:
 - the warning that a failed write closed the run log
 - sidecar provenance errors and warnings
 - operator messages from commands that reserve stdout for data or a program,
-  including `build`, `run`, `install --names`, `man` and `results UUID --json`
+  including `build`, `run`, `install --names`, `man`, `sidecar`, `deps --json`
+  and `results UUID --json`
 
 Quiet mode hides progress on the console but keeps it in the run log.
 Warnings, errors, requested test verdicts and lock, guard and stray actions

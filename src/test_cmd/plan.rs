@@ -675,6 +675,14 @@ pub(super) fn cargo_with_deadline(
             phase: crate::check_cmd::current_phase(),
         },
     )?;
+    check_cargo_capture(run, args, what)
+}
+
+fn check_cargo_capture(
+    run: output::child::DeadlineCapture,
+    args: &[&str],
+    what: &str,
+) -> Result<output::CapturedOutput, DevError> {
     if run.killed_on_deadline() {
         let stderr = String::from_utf8_lossy(&run.captured.stderr);
         return Err(DevError::Build(format!(
@@ -685,13 +693,20 @@ pub(super) fn cargo_with_deadline(
             stderr.trim_end()
         )));
     }
-    // The prebuild's artifact stream is what names the harnesses; one cut off
-    // mid-stream could name fewer than were built.
-    if run.output_cut {
+    // An incomplete capture can omit artifacts on stdout or build diagnostics
+    // on stderr. Reject it before either stream is interpreted.
+    let issues: Vec<_> = [
+        ("stdout", run.stdout_drain_issue),
+        ("stderr", run.stderr_drain_issue),
+    ]
+    .into_iter()
+    .filter_map(|(stream, issue)| issue.map(|issue| format!("{stream}: {}", issue.description())))
+    .collect();
+    if !issues.is_empty() {
+        let command = args.join(" ");
         return Err(DevError::Build(format!(
-            "{what} (`cargo {}`) exited, but its output did not close - something it started \
-             still holds the pipe - so what it reported may be truncated and is not used",
-            args.join(" ")
+            "{what} (`cargo {command}`) captured incomplete output ({}). Discarding the capture",
+            issues.join(", ")
         )));
     }
     Ok(run.captured)
@@ -1314,4 +1329,62 @@ pub(super) fn select_sweep(
         "--sweep {label} matches no sweep in the resolved profile; available: {}",
         available.join(", ")
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+    use super::*;
+    use output::child::{DeadlineCapture, DrainIssue};
+
+    #[test]
+    fn prebuild_rejects_incomplete_capture_with_the_affected_streams_and_causes() {
+        for (stdout_drain_issue, stderr_drain_issue, expected) in [
+            (
+                Some(DrainIssue::ReadFailed),
+                None,
+                Some("stdout: pipe read or poll failed"),
+            ),
+            (
+                None,
+                Some(DrainIssue::ReaderPanicked),
+                Some("stderr: pipe reader panicked"),
+            ),
+            (
+                Some(DrainIssue::GraceExpired),
+                Some(DrainIssue::ReadFailed),
+                Some(
+                    "stdout: pipe stayed open past the drain grace, stderr: pipe read or poll failed",
+                ),
+            ),
+            (None, None, None),
+        ] {
+            let run = DeadlineCapture {
+                captured: output::CapturedOutput {
+                    ending: output::Ending::Exited(0),
+                    stdout: b"artifacts".to_vec(),
+                    stderr: Vec::new(),
+                    elapsed: std::time::Duration::ZERO,
+                },
+                output_cut: stdout_drain_issue.is_some() || stderr_drain_issue.is_some(),
+                stdout_drain_issue,
+                stderr_drain_issue,
+            };
+            let checked = check_cargo_capture(run, &["test", "--no-run"], "test build");
+            if let Some(details) = expected {
+                let Err(DevError::Build(message)) = checked else {
+                    panic!("expected a build error for {details}");
+                };
+                assert_eq!(
+                    message,
+                    format!(
+                        "test build (`cargo test --no-run`) captured incomplete output ({details}). \
+                         Discarding the capture"
+                    )
+                );
+            } else {
+                assert_eq!(checked.unwrap().stdout, b"artifacts");
+            }
+        }
+    }
 }

@@ -243,8 +243,8 @@ plain check skipping a gate's `#[ignore]`d tests, doesn't overwrite their
 records. A tree with no history weights by test count, so measuring a budget
 change there takes two runs. The budget forms:
 
-- **`parallel = {}`**: the physical cores in one last-level cache domain
-  (`brokkr env`'s `l3 domain:` line)
+- **`parallel = {}`**: the cache-domain budget with topology fallbacks
+  (`brokkr env`'s `parallel:` line)
 - **`budget = "cores"`**: every physical core the process may use
 
 Both are capped by cgroup v2 `cpu.max` quotas, and the plan line names which

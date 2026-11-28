@@ -128,13 +128,15 @@ const MAX_IMAGE_CACHE_BYTES = 128 * 1024 * 1024;
 const MAX_IMAGE_CACHE_ENTRIES = 512;
 const IMAGE_CACHE_KEY = /^[a-f0-9]{64}$/;
 
-function fetchUrl(url, redirectCount) {
-	if (redirectCount === undefined) redirectCount = 0;
-	if (redirectCount > 5)
-		return Promise.reject(new Error(`too many redirects: ${url}`));
+async function fetchUrl(location, redirectCount = 0, base) {
+	const url = new URL(location, base);
+	if (redirectCount > 5) throw new Error(`too many redirects: ${url}`);
+	if (url.protocol !== "https:" && url.protocol !== "http:") {
+		throw new Error(`unsupported image URL protocol: ${url.protocol}`);
+	}
 
 	return new Promise((resolve, reject) => {
-		const mod = url.startsWith("https") ? https : http;
+		const mod = url.protocol === "https:" ? https : http;
 		// Some image CDNs 403 node's default UA; present a browser-like one.
 		const options = {
 			timeout: 10000,
@@ -144,18 +146,14 @@ function fetchUrl(url, redirectCount) {
 			},
 		};
 		const req = mod.get(url, options, (res) => {
+			res.on("error", reject);
 			if (
 				res.statusCode >= 300 &&
 				res.statusCode < 400 &&
 				res.headers.location
 			) {
 				res.resume();
-				let location = res.headers.location;
-				if (location.startsWith("/")) {
-					const parsed = new URL(url);
-					location = parsed.origin + location;
-				}
-				resolve(fetchUrl(location, redirectCount + 1));
+				resolve(fetchUrl(res.headers.location, redirectCount + 1, url));
 				return;
 			}
 			if (res.statusCode !== 200) {
@@ -204,7 +202,6 @@ function fetchUrl(url, redirectCount) {
 				if (!tooLarge) resolve(Buffer.concat(chunks));
 			});
 			res.on("aborted", () => reject(new Error("incomplete image response for " + url)));
-			res.on("error", reject);
 		});
 		req.on("error", reject);
 		req.on("timeout", () => {
@@ -264,40 +261,36 @@ function pruneImageCache(
 	}
 }
 
-function cachedFetch(url, cacheDir) {
-	const key = cacheKey(url);
-	const cachePath = path.join(cacheDir, key);
-	// Remove old negative markers so transient fetch failures are retried.
-	const missPath = cachePath + ".miss";
+async function cachedImageDimensions(url, cacheDir) {
+	const cachePath = path.join(cacheDir, cacheKey(url));
 
 	pruneImageCache(cacheDir, 0, cachePath);
 	if (fs.existsSync(cachePath)) {
-		if (fs.statSync(cachePath).size <= MAX_IMAGE_CACHE_BYTES) {
-			const cached = fs.readFileSync(cachePath);
-			const now = new Date();
-			fs.utimesSync(cachePath, now, now);
-			return Promise.resolve(cached);
+		if (fs.statSync(cachePath).size <= MAX_IMAGE_RESPONSE_BYTES) {
+			try {
+				const dims = imageDimensions(fs.readFileSync(cachePath));
+				const now = new Date();
+				fs.utimesSync(cachePath, now, now);
+				return dims;
+			} catch (error) {
+				warn(`discarding cached image for ${url}: ${error.message}`);
+			}
 		}
-		// Old cache versions had no response bound; discard oversized entries.
+		// Re-fetch invalid responses and files from before the per-image limit.
 		fs.rmSync(cachePath, { force: true });
 	}
-	if (fs.existsSync(missPath)) {
-		fs.rmSync(missPath, { force: true });
-	}
 
-	return fetchUrl(url).then(
-		(buf) => {
-			if (buf.length <= MAX_IMAGE_CACHE_BYTES) {
-				pruneImageCache(cacheDir, buf.length, cachePath, 1);
-				fs.writeFileSync(cachePath, buf);
-			}
-			return buf;
-		},
-		(err) => {
-			fs.rmSync(missPath, { force: true });
-			throw err;
-		},
-	);
+	const buf = await fetchUrl(url);
+	const dims = imageDimensions(buf);
+	pruneImageCache(cacheDir, buf.length, cachePath, 1);
+	const stagedPath = `${cachePath}.${crypto.randomBytes(8).toString("hex")}.part`;
+	try {
+		fs.writeFileSync(stagedPath, buf, { flag: "wx" });
+		fs.renameSync(stagedPath, cachePath);
+	} finally {
+		fs.rmSync(stagedPath, { force: true });
+	}
+	return dims;
 }
 
 // ---------------------------------------------------------------------------
@@ -339,6 +332,16 @@ function decodeImageDataUri(src) {
 // ---------------------------------------------------------------------------
 // Dimension resolution helpers
 // ---------------------------------------------------------------------------
+
+function imageDimensions(buf) {
+	// Placeholders need dimensions only. image-size reads format headers
+	// without decoding the pixels.
+	const { width, height } = sizeOf(buf);
+	if (!Number.isSafeInteger(width) || width <= 0 || !Number.isSafeInteger(height) || height <= 0) {
+		throw new Error("image has no usable dimensions");
+	}
+	return { width, height };
+}
 
 function parsePxValue(val) {
 	if (!val) return null;
@@ -493,22 +496,112 @@ function stripBackgroundImages($) {
 }
 
 // ---------------------------------------------------------------------------
-// External @import stripping
+// External stylesheet stripping
 // ---------------------------------------------------------------------------
 
-function stripExternalImports($) {
+const CSS_ESCAPE = String.raw`\\(?:(?:[a-f0-9]{6}|[a-f0-9]{1,5}(?![a-f0-9]))(?:\r\n|[ \t\n\r\f])?|\r\n|[^a-f0-9])`;
+const CSS_STRING = String.raw`"(?:${CSS_ESCAPE}|[^"\\\r\n\f])*"|'(?:${CSS_ESCAPE}|[^'\\\r\n\f])*'`;
+const CSS_NAME = String.raw`(?:[-\w\u0080-\uFFFF]|${CSS_ESCAPE})+`;
+const CSS_COMMENT = String.raw`/\*[\s\S]*?(?:\*/|$)`;
+const CSS_SPACE = String.raw`[ \t\n\r\f]`;
+const CSS_BARE_URL = String.raw`(?:${CSS_ESCAPE}|[^()"'\\ \t\n\r\f])*`;
+const CSS_TOKEN = new RegExp([
+	CSS_COMMENT,
+	CSS_STRING,
+	String.raw`(${CSS_NAME})\(${CSS_SPACE}*(?:(${CSS_STRING})(?:${CSS_SPACE}|${CSS_COMMENT})*|(${CSS_BARE_URL})${CSS_SPACE}*)\)`,
+	`@?${CSS_NAME}`,
+	String.raw`[^ \t\n\r\f]`,
+].join("|"), "gi");
+const CSS_ESCAPE_RE = new RegExp(CSS_ESCAPE, "gi");
+
+function decodeCssEscapes(value) {
+	return value.replace(CSS_ESCAPE_RE, (escape) => {
+		const escaped = escape.slice(1);
+		const hex = escaped.match(/^[a-f0-9]{1,6}/i);
+		if (!hex) return /^[\r\n\f]/.test(escaped) ? "" : escaped;
+		const code = parseInt(hex[0], 16);
+		if (!code || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) {
+			return "\ufffd";
+		}
+		return String.fromCodePoint(code);
+	});
+}
+
+function cssImportUrl(token, functionName, argument) {
+	let value = token;
+	if (functionName && decodeCssEscapes(functionName).toLowerCase() === "url") {
+		value = argument;
+	} else if (token[0] !== '"' && token[0] !== "'") {
+		return null;
+	}
+	if (value[0] === '"' || value[0] === "'") value = value.slice(1, -1);
+	return decodeCssEscapes(value).trimStart();
+}
+
+function stripCssImports(css) {
+	if (!css.includes("@")) return css;
+
+	// Scan top-level statements so comments, strings and import qualifiers can
+	// contain semicolons and braces without ending the rule.
+	const groups = [];
+	let pending = null;
+	let copiedUntil = 0;
+	let output = "";
+	function removeImport(end) {
+		if (typeof pending?.url !== "string" || /^data:/i.test(pending.url)) return;
+		warn(`stripped @import: ${pending.url.slice(0, 80)}`);
+		output += css.slice(copiedUntil, pending.start);
+		copiedUntil = end;
+	}
+
+	for (const match of css.matchAll(CSS_TOKEN)) {
+		const [token, functionName, quotedArgument, bareArgument] = match;
+		if (token.startsWith("/*")) continue;
+		if (pending && pending.url === undefined) {
+			pending.url = cssImportUrl(token, functionName, quotedArgument ?? bareArgument);
+		}
+
+		if (groups.length === 0) {
+			if (token === ";") {
+				removeImport(match.index + 1);
+				pending = null;
+			} else if (token === "{") {
+				pending = null;
+			} else if (
+				!pending && token[0] === "@" && decodeCssEscapes(token).toLowerCase() === "@import"
+			) {
+				pending = { start: match.index };
+			}
+		}
+		if (token === "(") groups.push(")");
+		else if (token === "[") groups.push("]");
+		else if (token === "{") groups.push("}");
+		else if (token === groups.at(-1)) groups.pop();
+	}
+	if (groups.length === 0) removeImport(css.length);
+	return output + css.slice(copiedUntil);
+}
+
+function stylesheetHref(el) {
+	if (el[0].name !== "link") return "";
+	const rel = (el.attr("rel") || "").toLowerCase().split(/[ \t\n\r\f]+/);
+	return rel.includes("stylesheet") ? (el.attr("href") || "").trim() : "";
+}
+
+function stripExternalStylesheets($) {
+	$("link[href][rel]").each(function () {
+		const el = $(this);
+		const href = stylesheetHref(el);
+		if (href && !/^data:/i.test(href)) {
+			warn(`stripped stylesheet link: ${href.slice(0, 80)}`);
+			el.remove();
+		}
+	});
 	$("style").each(function () {
 		const el = $(this);
 		const css = el.html();
 		if (!css) return;
-		const replaced = css.replace(
-			/@import\s+url\(\s*(['"]?)([^)'"]+)\1\s*\)\s*;?/gi,
-			(match, _q, url) => {
-				if (url.startsWith("data:")) return match;
-				warn(`stripped @import: ${url}`);
-				return "";
-			},
-		);
+		const replaced = stripCssImports(css);
 		if (replaced !== css) el.html(replaced);
 	});
 }
@@ -844,8 +937,9 @@ function serializeAttributes(node) {
 		if (val === "") {
 			parts.push(key);
 		} else {
-			// Use double quotes; escape any double quotes in value.
-			parts.push(`${key}="${val.replace(/"/g, "&quot;")}"`);
+			// parse5 returns decoded values. Escape ampersands before quotes.
+			const escaped = val.replace(/&/g, "&amp;").replace(/"/g, "&quot;");
+			parts.push(`${key}="${escaped}"`);
 		}
 	}
 	return parts.join(" ");
@@ -890,10 +984,7 @@ async function cmdPrepare(input, output, opts) {
 			const decoded = decodeImageDataUri(src);
 			if (!decoded) continue; // non-image or non-base64 data URI
 			try {
-				const size = sizeOf(decoded);
-				if (size.width && size.height) {
-					dims = { width: size.width, height: size.height };
-				}
+				dims = imageDimensions(decoded);
 			} catch (e) {
 				warn(`could not read dimensions from data URI: ${e.message}`);
 			}
@@ -901,21 +992,14 @@ async function cmdPrepare(input, output, opts) {
 			// Try to fetch and read natural dimensions.
 			if (cacheDir) {
 				try {
-					const buf = await cachedFetch(src, cacheDir);
-					try {
-						const size = sizeOf(buf);
-						if (size.width && size.height) {
-							dims = { width: size.width, height: size.height };
-						}
-					} catch (e) {
-						warn(`could not read dimensions from ${src}: ${e.message}`);
-					}
+					dims = await cachedImageDimensions(src, cacheDir);
 				} catch (e) {
-					warn(`could not fetch ${src}: ${e.message}`);
+					warn(`could not get image dimensions from ${src}: ${e.message}`);
 				}
 			}
 		} else {
-			// Other schemes (cid:, file:) stay untouched.
+			// Keep other schemes and relative sources. The input may have no
+			// page URL against which to resolve them.
 			continue;
 		}
 
@@ -968,12 +1052,12 @@ async function cmdPrepare(input, output, opts) {
 		el.replaceWith(img);
 	});
 
-	// 4. Strip CSS background-images and legacy `background` attributes.
+	// 4. Strip external stylesheets before rewriting the remaining CSS.
+	stripExternalStylesheets($);
+
+	// 5. Strip CSS background-images and legacy `background` attributes.
 	stripBackgroundAttrs($);
 	stripBackgroundImages($);
-
-	// 5. Strip external @import rules.
-	stripExternalImports($);
 
 	// 6. Strip img { background-color } CSS hacks.
 	stripImgBackgroundColorHack($);
@@ -1024,101 +1108,44 @@ function resolveOne($, selector, label) {
 	return matches.first();
 }
 
-function collectHeadContent($) {
-	const headContent = [];
-	$("head")
-		.children()
-		.each(function () {
-			const el = $(this);
-			const tag = this.name;
-			if (tag === "style" || tag === "meta") {
-				headContent.push($.html(el));
-			}
-		});
-	return headContent;
+function isHeadContext(el) {
+	const tag = el[0].name;
+	return tag === "style" || tag === "meta" || /^data:/i.test(stylesheetHref(el));
 }
 
-function buildAncestorChain(el) {
-	const ancestors = [];
-	let current = el;
-	while (
-		current.length &&
-		current[0].name !== "body" &&
-		current[0].name !== "html"
-	) {
-		ancestors.unshift(current);
-		current = current.parent();
-	}
-	return ancestors;
-}
-
-function buildExtractedDoc($, headContent, ancestors, targetHtmlFragments) {
-	const out = cheerio.load(
-		"<!DOCTYPE html><html><head></head><body></body></html>",
-		{ decodeEntities: false },
-	);
-
-	for (const h of headContent) {
-		out("head").append(h);
-	}
-
-	let parent = out("body");
-
-	for (let i = 0; i < ancestors.length; i++) {
-		const ancestorNode = ancestors[i];
-		const isTarget = i === ancestors.length - 1;
-		const tagName = ancestorNode[0].name;
-		const attrs = serializeAttributes(ancestorNode);
-		const attrStr = attrs ? " " + attrs : "";
-
-		if (isTarget) {
-			// At the target level, append all target fragments.
-			for (const frag of targetHtmlFragments) {
-				parent.append(frag);
+function buildExtractedDoc($, targets) {
+	let keep = new Set(targets);
+	let parent = $(targets[0]).parent();
+	while (parent.length && parent[0].name && parent[0].name !== "html") {
+		const tag = parent[0].name;
+		for (const child of parent.contents().toArray()) {
+			if (keep.has(child)) continue;
+			if (tag === "head" && isHeadContext($(child))) continue;
+			// Keep explicit column definitions. Other rows stay outside the
+			// extraction because their contents are outside the selected range.
+			if (tag === "table" && child.name === "colgroup") continue;
+			if (tag === "tr" && (child.name === "td" || child.name === "th")) {
+				// Empty sibling cells in place to preserve column order and spans.
+				$(child).empty();
+			} else {
+				$(child).remove();
 			}
-		} else {
-			const wrapper = out(`<${tagName}${attrStr}></${tagName}>`);
-			parent.append(wrapper);
-
-			// Table context: preserve sibling <td>/<th> in the same <tr> as
-			// empty stubs. Known limitation: <colgroup> and the other rows
-			// of the table are NOT preserved, so auto-layout column widths
-			// in a sub-fixture can legitimately differ from the full email
-			// (other rows' content no longer influences the columns).
-			if (tagName === "tr") {
-				const nextAncestor = ancestors[i + 1];
-				ancestorNode.children().each(function () {
-					const child = $(this);
-					const childTag = this.name;
-					if (
-						(childTag === "td" || childTag === "th") &&
-						!child.is(nextAncestor)
-					) {
-						const stubAttrs = serializeAttributes(child);
-						const stubAttrStr = stubAttrs ? " " + stubAttrs : "";
-						wrapper.append(out(`<${childTag}${stubAttrStr}></${childTag}>`));
-					}
-				});
-			}
-
-			parent = wrapper;
 		}
+		keep = new Set(parent.toArray());
+		parent = parent.parent();
 	}
 
-	if (ancestors.length === 0) {
-		for (const frag of targetHtmlFragments) {
-			parent.append(frag);
-		}
+	if (keep.has($("body")[0])) {
+		$("head").contents().filter((_, node) => !isHeadContext($(node))).remove();
+	} else if (keep.has($("head")[0])) {
+		$("body").empty();
 	}
-
-	return prettyPrint(out);
+	return prettyPrint($);
 }
 
 function cmdExtract(input, output, opts) {
 	const html = fs.readFileSync(input, "utf-8");
 	const $ = cheerio.load(html, { decodeEntities: false });
-
-	const headContent = collectHeadContent($);
 
 	if (opts.from && opts.to) {
 		// Range extraction: --from / --to
@@ -1163,37 +1190,23 @@ function cmdExtract(input, output, opts) {
 			commonDepth < fromPath.length ? fromPath[commonDepth] : fromEl[0];
 		const toChild = commonDepth < toPath.length ? toPath[commonDepth] : toEl[0];
 
-		// Collect all children of the common ancestor from fromChild to toChild inclusive.
-		const fragments = [];
-		let found = false;
-		let finished = false;
-		commonAncestor.children().each(function () {
-			if (finished) return;
-			if (this === fromChild) found = true;
-			if (found) fragments.push($.html($(this)));
-			if (this === toChild) finished = true;
-		});
-
-		if (!found || !finished) {
+		const siblings = commonAncestor.contents().toArray();
+		const fromIndex = siblings.indexOf(fromChild);
+		const toIndex = siblings.indexOf(toChild);
+		if (fromIndex < 0 || toIndex < fromIndex) {
 			process.stderr.write(
 				"error: --from element does not appear before --to in document order within their common ancestor\n",
 			);
 			process.exit(1);
 		}
 
-		// Ancestor chain from the common ancestor up to body.
-		const ancestors = buildAncestorChain(commonAncestor);
-
-		const result = buildExtractedDoc($, headContent, ancestors, fragments);
+		const result = buildExtractedDoc($, siblings.slice(fromIndex, toIndex + 1));
 		fs.mkdirSync(path.dirname(output), { recursive: true });
 		fs.writeFileSync(output, result, "utf-8");
 	} else if (opts.selector) {
 		// Single element extraction: --selector
 		const target = resolveOne($, opts.selector, "--selector");
-		const ancestors = buildAncestorChain(target);
-		const fragments = [$.html(target)];
-
-		const result = buildExtractedDoc($, headContent, ancestors, fragments);
+		const result = buildExtractedDoc($, target.toArray());
 		fs.mkdirSync(path.dirname(output), { recursive: true });
 		fs.writeFileSync(output, result, "utf-8");
 	} else {
@@ -1320,54 +1333,40 @@ function sectionSummary(el, $) {
 	return annotations.length > 0 ? annotations.join(", ") : "";
 }
 
-function buildSelectorForSection(el, $) {
-	// Build an actual CSS selector by walking the DOM path from <body> to this element.
-	const tag = el[0].name;
-	const id = el.attr("id");
-	if (id) return `#${id}`;
+function escapeCssIdentifier(value) {
+	return value.replace(/^-?\d|^-$|[^A-Za-z0-9_-]/gu, (chars) =>
+		Array.from(chars, (char) => `\\${char.codePointAt(0).toString(16)} `).join(""),
+	);
+}
 
+function buildSelectorForSection(el, $) {
 	const parts = [];
 	let current = el;
-	while (
-		current.length &&
-		current[0].name &&
-		current[0].name !== "body" &&
-		current[0].name !== "html"
-	) {
-		const node = current;
-		const t = node[0].name;
-		const nid = node.attr("id");
-		if (nid) {
-			parts.unshift(`#${nid}`);
-			break; // id is unique, no need to go higher
+	for (;;) {
+		const node = current[0];
+		const id = current.attr("id");
+		if (id) {
+			const anchor = `#${escapeCssIdentifier(id)}`;
+			const matches = $(anchor);
+			if (matches.length === 1 && matches[0] === node) {
+				return [anchor, ...parts].join(" > ");
+			}
 		}
-		const cls = node.attr("class");
-		// Count same-tag siblings before this node to get nth-of-type index.
-		let idx = 1;
-		let sib = node.prev();
-		while (sib.length) {
-			if (sib[0].name === t) idx++;
-			sib = sib.prev();
-		}
-		// Count total same-tag siblings to decide if :nth-of-type is needed.
-		let totalSameTag = idx;
-		sib = node.next();
-		while (sib.length) {
-			if (sib[0].name === t) totalSameTag++;
-			sib = sib.next();
-		}
-		let part = t;
-		if (cls) {
-			const first = cls.trim().split(/\s+/)[0];
-			part += `.${first}`;
-		} else if (totalSameTag > 1) {
-			part += `:nth-of-type(${idx})`;
+		if (node.name === "body") return ["html > body", ...parts].join(" > ");
+
+		const parent = current.parent();
+		const siblings = parent.children();
+		const firstClass = (current.attr("class") || "").split(/[ \t\n\r\f]+/).find(Boolean);
+		let part = escapeCssIdentifier(node.name);
+		if (firstClass) part += `.${escapeCssIdentifier(firstClass)}`;
+		const matches = siblings.filter(part);
+		if (matches.length !== 1 || matches[0] !== node) {
+			const position = siblings.toArray().indexOf(node) + 1;
+			part = `:nth-child(${position})`;
 		}
 		parts.unshift(part);
-		current = current.parent();
+		current = parent;
 	}
-
-	return parts.join(" > ");
 }
 
 function cmdOutline(input, opts) {

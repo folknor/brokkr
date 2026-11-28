@@ -228,10 +228,18 @@ fn the_table_shows_the_wall_used_to_pick_the_result() {
         iteration.children[0].wall_us = wall;
     }
     let plain = run(2, "plain", 'a', 1_000, 4_000);
+    let measured_uuid = measured.uuid.clone();
     publish(&path, &[measured, plain]);
 
-    let listing = reader(&path).table(&filter()).unwrap();
+    let reader = reader(&path);
+    let summary = reader.run(&measured_uuid, false).unwrap().unwrap();
+    assert_eq!(summary.best_iteration, Some(1));
+    assert_eq!(summary.doc.iterations[1].wall_us, Some(5_000));
+    assert!(summary.doc.iterations[1].children.is_empty());
+
+    let listing = reader.table(&filter()).unwrap();
     assert_eq!(listing.runs[0].best_iteration, Some(1));
+    assert!(listing.runs[0].children_loaded);
     assert!(!listing.runs[1].children_loaded);
     let rendered = format_table(&listing.runs, &listing.marks);
     assert!(rendered.contains("0.250 ms"), "{rendered}");
@@ -266,6 +274,70 @@ fn a_remote_run_answer_must_match_the_request_and_have_a_valid_result_index() {
     stored.doc.project = "pbfhogg".into();
     stored.doc.uuid = "00000000000000000000000000000002".into();
     assert!(check(&stored).unwrap_err().contains("UUID"));
+}
+
+#[test]
+fn a_remote_selection_must_honor_the_literal_uuid_prefix() {
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    use crate::bench::remote::{Client, tests::read_request};
+    use crate::bench::store::{Selection, wire};
+    use crate::config::ResultsServer;
+
+    let matching = "abcd0123456789abcdef0123456789ab";
+    let other = "abc00123456789abcdef0123456789ab";
+    for (prefix, uuids, outside) in [
+        ("ABcD", vec![matching], None),
+        ("ABcD", vec![matching, other], Some(other)),
+        ("abc_", vec![matching], Some(matching)),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server =
+            ResultsServer::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let selection = Selection {
+            uuids: uuids.into_iter().map(str::to_owned).collect(),
+            revision: Default::default(),
+            marks: Default::default(),
+        };
+        let body = serde_json::to_string(&wire::Answer::Selected(selection)).unwrap();
+        let responder = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let seen = read_request(&mut stream).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\n\
+                 Content-Type: application/json\r\n\
+                 {}: {}\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\r\n{body}",
+                wire::PROTOCOL_HEADER,
+                wire::PROTOCOL_VERSION,
+                body.len()
+            )
+            .unwrap();
+            serde_json::from_slice::<wire::Request>(&seen.body).unwrap()
+        });
+
+        let found = BenchReader::remote(Client::new(&server), "pbfhogg").named_by(prefix);
+        if let Some(uuid) = outside {
+            let error = found.unwrap_err().to_string();
+            assert!(error.contains(&server.shown), "{error}");
+            assert!(
+                error.contains(&format!(
+                    "UUID {uuid:?} outside requested prefix {prefix:?}"
+                )),
+                "{error}"
+            );
+        } else {
+            assert_eq!(found.unwrap(), [matching.to_owned()]);
+        }
+        let request = responder.join().unwrap();
+        assert!(matches!(
+            request,
+            wire::Request::Select { filter, .. } if filter.uuid_prefix.as_deref() == Some(prefix)
+        ));
+    }
 }
 
 #[test]

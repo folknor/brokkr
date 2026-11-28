@@ -233,11 +233,13 @@ saying so, rather than parsing and ignoring them.
 
 ## worktrees
 
-`--worktrees` purges every persistent `--commit` worktree of this checkout:
-each slot under `~/.brokkr/worktrees/CHECKOUT_KEY/`, together with its
-isolated target dir, `TARGET/brokkr-worktrees/CHECKOUT_KEY/SLOT_ID`.
-Clean removes the target only when the slot's `.brokkr-target` link still
-matches the path under Cargo's current target root. If the link points
+`--worktrees` purges persistent `--commit` worktrees for this checkout.
+Clean checks the current and earlier checkout keys under
+`~/.brokkr/worktrees/`, so slots keep their existing paths and remain
+eligible for purge. Each slot's isolated target dir is
+`TARGET/brokkr-worktrees/CHECKOUT_KEY/SLOT_ID`. Clean removes the target
+only when the slot's `.brokkr-target` link still matches the path under
+Cargo's current target root. If the link points
 elsewhere, clean removes the slot and keeps that destination. Clean also
 removes dependency symlinks with the slot and keeps the live checkouts.
 

@@ -24,7 +24,8 @@ pub(crate) struct StorageInfo {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MountEntry {
-    device: String,
+    /// The source field as read from procfs, including kernel escapes.
+    device: Vec<u8>,
     mount_point: PathBuf,
     fstype: String,
     options: String,
@@ -68,7 +69,7 @@ fn probe_storage(label: &str, path: &Path, mounts: &[MountEntry]) -> Option<Stor
     Some(StorageInfo {
         label: label.to_owned(),
         mount_point: mount.mount_point.clone(),
-        device: mount.device.clone(),
+        device: String::from_utf8_lossy(&mount.device).into_owned(),
         fstype: mount.fstype.clone(),
         options: mount.options.clone(),
         model,
@@ -105,7 +106,7 @@ fn parse_mount_line(line: &[u8]) -> Option<MountEntry> {
     let mut parts = line
         .split(|&byte| matches!(byte, b' ' | b'\t'))
         .filter(|part| !part.is_empty());
-    let device = String::from_utf8_lossy(parts.next()?).into_owned();
+    let device = parts.next()?.to_vec();
     let mount_bytes = unescape_mount_field(parts.next()?);
     let mount_point = PathBuf::from(OsStr::from_bytes(&mount_bytes));
     let fstype = String::from_utf8_lossy(parts.next()?).into_owned();
@@ -164,11 +165,8 @@ fn statvfs_bytes(path: &Path) -> Option<(u64, u64)> {
     Some((free, total))
 }
 
-fn block_device_info(device: &str) -> (Option<String>, Option<bool>) {
-    let Some(name) = device.strip_prefix("/dev/") else {
-        return (None, None);
-    };
-    let Some(disk) = whole_disk(name) else {
+fn block_device_info(device: &[u8]) -> (Option<String>, Option<bool>) {
+    let Some(disk) = block_device_path(device).and_then(|path| whole_disk(&path)) else {
         return (None, None);
     };
     let model = std::fs::read_to_string(disk.join("device/model"))
@@ -185,14 +183,21 @@ fn block_device_info(device: &str) -> (Option<String>, Option<bool>) {
     (model, rotational)
 }
 
-/// The sysfs node of the disk holding block device `name` (`/dev/` already
-/// stripped, a symlink such as `mapper/x` followed): a partition's parent,
-/// else the node itself. Read from sysfs, never from the name's spelling,
-/// which an unpartitioned `nvme0n1` or a `dm-0` defeats.
-fn whole_disk(name: &str) -> Option<PathBuf> {
-    let dev = std::fs::canonicalize(format!("/dev/{name}")).ok()?;
-    let kernel = dev.file_name()?.to_str()?;
-    let node = std::fs::canonicalize(format!("/sys/class/block/{kernel}")).ok()?;
+/// Decode the path for lookup. Keep the procfs spelling in the report so
+/// embedded whitespace does not split a storage row.
+fn block_device_path(field: &[u8]) -> Option<PathBuf> {
+    let bytes = unescape_mount_field(field);
+    bytes
+        .starts_with(b"/dev/")
+        .then(|| PathBuf::from(OsStr::from_bytes(&bytes)))
+}
+
+/// The sysfs node for a block device, following an alias such as a path
+/// under `/dev/mapper`. A partition uses its parent node, as identified by
+/// sysfs, so digits in a disk's name never imply that it is a partition.
+fn whole_disk(device: &Path) -> Option<PathBuf> {
+    let dev = std::fs::canonicalize(device).ok()?;
+    let node = std::fs::canonicalize(Path::new("/sys/class/block").join(dev.file_name()?)).ok()?;
     if node.join("partition").exists() {
         node.parent().map(Path::to_path_buf)
     } else {
@@ -220,10 +225,25 @@ mod tests {
         ] {
             let path = Path::new(OsStr::from_bytes(path));
             assert_eq!(
-                find_mount_for(path, &mounts).map(|m| m.device.as_str()),
-                Some(device)
+                find_mount_for(path, &mounts).map(|m| m.device.as_slice()),
+                Some(device.as_bytes())
             );
         }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn device_lookup_decodes_the_kernel_source_without_losing_path_bytes() {
+        let field = b"/dev/mapper/my\\040disk\\011\\012\\134\xff";
+        let line = [field.as_slice(), b" /data ext4 rw 0 0"].concat();
+        let mount = parse_mount_line(&line).unwrap();
+        assert_eq!(mount.device.as_slice(), field);
+        let path = block_device_path(&mount.device).unwrap();
+        assert_eq!(
+            path.as_os_str().as_bytes(),
+            b"/dev/mapper/my disk\t\n\\\xff"
+        );
+        assert!(block_device_path(b"server:/share\\040name").is_none());
     }
 
     #[test]

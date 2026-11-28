@@ -791,8 +791,10 @@ parts count P-cores and E-cores alike.
 
 brokkr intersects the detected cache CPUs with the calling thread's affinity
 (`Cpus_allowed_list` in procfs), so a cpuset or affinity restriction doesn't
-count CPUs the process can't run on. `brokkr env` prints this topology count
-on its `l3 domain:` line.
+count CPUs the process can't run on. `brokkr env` prints a detected domain's
+core count on its `l3 domain:` line. When the domain is unavailable, the
+line reads `not detected` and brokkr counts physical cores across the
+affinity set for the default budget.
 
 brokkr also caps the default budget by the cgroup v2 `cpu.max` quotas in the
 calling thread's group and its visible ancestors: quota divided by period,

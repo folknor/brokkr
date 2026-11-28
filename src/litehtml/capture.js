@@ -1,6 +1,7 @@
 const puppeteer = require('puppeteer');
 const path = require('path');
 const fs = require('fs');
+const { pathToFileURL } = require('url');
 
 const htmlPath = process.argv[2];
 const pngPath = process.argv[3];
@@ -18,17 +19,11 @@ if (
   process.exit(1);
 }
 
-const absPath = path.resolve(htmlPath);
-
-(async () => {
-  const browser = await puppeteer.launch({
-    headless: 'new',
-    args: ['--no-sandbox', '--disable-setuid-sandbox'],
-  });
+async function capture(browser) {
   const page = await browser.newPage();
   await page.setViewport({ width: viewportWidth, height: 600 });
   // 30s: multi-MB data-URI emails get close to the old 10s budget.
-  await page.goto('file://' + absPath, { waitUntil: 'networkidle0', timeout: 30000 });
+  await page.goto(pathToFileURL(htmlPath).href, { waitUntil: 'networkidle0', timeout: 30000 });
   // networkidle0 does not cover data-URI @font-face decoding; without
   // this the measurement pass can run against fallback-font geometry.
   await page.evaluate(() => document.fonts.ready.then(() => true));
@@ -90,6 +85,28 @@ const absPath = path.resolve(htmlPath);
   fs.mkdirSync(path.dirname(pngPath), { recursive: true });
   await page.screenshot({ path: pngPath, fullPage: true });
   console.error(`Screenshot: ${bodyHeight}px`);
+}
 
-  await browser.close();
-})();
+async function main() {
+  const browser = await puppeteer.launch({
+    headless: 'new',
+    args: ['--no-sandbox', '--disable-setuid-sandbox'],
+  });
+  let captured = false;
+  try {
+    await capture(browser);
+    captured = true;
+  } finally {
+    try {
+      await browser.close();
+    } catch (error) {
+      if (captured) throw error;
+      console.error('Closing Chrome after capture failure:', error);
+    }
+  }
+}
+
+main().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

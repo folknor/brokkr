@@ -268,11 +268,11 @@ with a path is undeclared, as a literal path is in an iteration.
 
 ## Preflight children
 
-A preflight runs before any build and outside any iteration, so its
-children have no owner and no borrow. Each launches on a lease of its own
-(`LaunchSpec` with nothing declared) that reserves no resource and is armed
-for that one spawn. So the child inherits it, dies with brokkr, and has the
-orphan token, as any armed launch does.
+A preflight runs before any build and outside any iteration. Each child
+inherits its own lease, armed for that spawn, with an empty resource list.
+Admission scans the store to reclaim free leases and refuses if the scan
+cannot account for a lease. The child dies with brokkr and has the orphan
+token, as any armed launch does.
 
 The lease's release after the child is reaped is the call's completion, as
 a borrow's is: a descendant still holding the lease past the release window

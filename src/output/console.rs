@@ -725,6 +725,47 @@ mod channel_tests {
     use super::*;
 
     #[test]
+    fn reserving_stdout_keeps_operator_messages_out_of_jsonl() {
+        const CHILD: &str = "BROKKR_OUTPUT_RESERVED_TEST_CHILD";
+        const RECORD: &str = r#"{"type":"summary"}"#;
+        type Emit = fn(&str);
+        let messages: [(Emit, &str); 6] = [
+            (startup_warn, "startup warning"),
+            (lock_msg, "waiting for the lock"),
+            (warn, "ordinary warning"),
+            (sidecar_warn, "sidecar capture warning"),
+            (result_msg, "empty query notice"),
+            (error, "command error"),
+        ];
+        if std::env::var_os(CHILD).is_some() {
+            startup_warn(messages[0].1);
+            reserve_stdout();
+            for (emit, message) in &messages[1..] {
+                emit(message);
+            }
+            try_data_stdout(RECORD).unwrap();
+            return;
+        }
+        let captured = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "output::console::channel_tests::reserving_stdout_keeps_operator_messages_out_of_jsonl",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(captured.status.success());
+        let stdout = String::from_utf8(captured.stdout).unwrap();
+        let stderr = String::from_utf8(captured.stderr).unwrap();
+        assert!(stdout.lines().any(|line| line == RECORD));
+        for (_, message) in messages {
+            assert!(stderr.contains(message));
+            assert!(!stdout.contains(message));
+        }
+    }
+
+    #[test]
     fn full_run_log_warns_once_and_data_still_reaches_stdout() {
         const CHILD: &str = "BROKKR_OUTPUT_FULL_TEST_CHILD";
         if std::env::var_os(CHILD).is_some() {

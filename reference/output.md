@@ -30,9 +30,9 @@ Operator messages default to stdout. Sidecar query provenance, including its
 errors and warnings, goes to stderr so query data on stdout stays parseable.
 
 Some commands reserve stdout for data or for a program's inherited output.
-Examples include `brokkr build`, `brokkr man`, `brokkr results UUID --json`
-and `brokkr run`. These commands call `console::reserve_stdout` at startup,
-before any lock is taken. From then on:
+Examples include `brokkr build`, `brokkr man`, `brokkr results UUID --json`,
+`brokkr run`, `brokkr sidecar` and `brokkr deps --json`. These commands call
+`console::reserve_stdout` at startup, before any lock is taken. From then on:
 
 - every prefixed line and raw replay goes to stderr
 - the transient status line is off
@@ -66,10 +66,10 @@ cover JSON, tables, outline and subprocess protocols. Those exceptions don't
 permit operator narration. Textlint also rejects hand-written operator
 prefixes and warning tags.
 
-`build`, `history`, `results` and `passthrough` timing reports fail if a
-data write or flush fails. `man` also fails on these errors, except when
-a downstream reader such as a pager closes the pipe early. In that case
-`man` stops writing and exits successfully.
+`build`, `history`, `results`, `deps --json` and `passthrough` timing reports
+fail if a data write or flush fails. `man` also fails on these errors, except
+when a downstream reader such as a pager closes the pipe early. In that
+case `man` stops writing and exits successfully.
 
 Raw captured replay uses `output::raw_stdout` or `output::raw_stderr`, which
 add no newline and use the renderer and the log. No captured stream is

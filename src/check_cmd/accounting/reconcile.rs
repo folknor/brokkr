@@ -879,12 +879,14 @@ pub(crate) fn reconcile(
         }
     }
 
-    // Streams whose record may be short. Doctest and attributed binary
-    // streams must say how they ended, and must have ended by their writer
-    // closing them; any stream that says it was cut short or failed to read
-    // is short too, attributed or not.
+    // Named binary and doctest streams owe an end. So do streams whose
+    // records establish that they ran, including cargo with only an exit.
+    // An explicit cancellation or read error can truncate any stream.
     let mut truncated_streams: Vec<String> = Vec::new();
-    for (id, st) in streams.iter().filter(|(_, st)| !st.declined) {
+    for (id, st) in &streams {
+        if st.declined || superseded.contains_key(&st.lane) {
+            continue;
+        }
         let name = match &st.origin {
             Some(StreamOrigin::Binary { unit, .. }) => Some(unit.id()),
             Some(StreamOrigin::Doctest { .. }) => Some("rustdoc".to_owned()),
@@ -893,20 +895,24 @@ pub(crate) fn reconcile(
         let label = plan
             .lane(LaneIdx::new(st.lane))
             .map_or_else(|| format!("lane {}", st.lane), |l| l.label.clone());
-        let end = reduced(st, &lane_outcomes).and_then(StreamOutcome::end);
-        match (end, &name) {
-            (Some(StreamEnd::Cancelled), _) => truncated_streams.push(format!(
+        let observed = reduced(st, &lane_outcomes);
+        let suffix = || name.as_ref().map_or_else(String::new, |n| format!(" ({n})"));
+        match observed.and_then(StreamOutcome::end) {
+            Some(StreamEnd::Cancelled) => truncated_streams.push(format!(
                 "{label}: stream {id}{} was cut short - brokkr stopped reading with the pipe open",
-                name.as_ref().map_or_else(String::new, |n| format!(" ({n})"))
+                suffix()
             )),
-            (Some(StreamEnd::ReadError), _) => truncated_streams.push(format!(
+            Some(StreamEnd::ReadError) => truncated_streams.push(format!(
                 "{label}: stream {id}{} ended in a read error",
-                name.as_ref().map_or_else(String::new, |n| format!(" ({n})"))
+                suffix()
             )),
-            (None, Some(n)) => truncated_streams.push(format!(
-                "{label}: stream {id} ({n}) never recorded how it ended"
-            )),
-            _ => {}
+            None if name.is_some() || observed.is_some_and(StreamOutcome::expects_end) => {
+                truncated_streams.push(format!(
+                    "{label}: stream {id}{} never recorded how it ended",
+                    suffix()
+                ));
+            }
+            None | Some(StreamEnd::Eof) => {}
         }
     }
 
@@ -956,9 +962,10 @@ pub(crate) fn reconcile(
         let unit = &key.unit;
         let test = key.test.as_str();
         let state = execs.get(key);
-        let terminal = state
+        let owner = state
             .and_then(|state| state.owner)
-            .and_then(|stream_id| streams.get(&stream_id))
+            .and_then(|stream_id| streams.get(&stream_id));
+        let terminal = owner
             .and_then(|stream| reduced(stream, &lane_outcomes))
             .and_then(|stream| stream.test(test))
             .and_then(|test| test.terminal);
@@ -983,7 +990,15 @@ pub(crate) fn reconcile(
         let (outcome, detail) = if let Some(result) = terminal {
             match result {
                 TestResult::Ok => (Outcome::Passed, None),
-                TestResult::Failed => (Outcome::Failed, Some(Detail::Assertion)),
+                TestResult::Failed => {
+                    // Nextest journals a generic failure on the binary's
+                    // shared event stream. The per-test cause is lost before
+                    // replay, so only libtest keeps the assertion label.
+                    let detail = owner
+                        .is_some_and(|s| matches!(&s.origin, Some(StreamOrigin::Binary { .. })))
+                        .then_some(Detail::Assertion);
+                    (Outcome::Failed, detail)
+                }
                 TestResult::Ignored => (Outcome::Ignored, None),
                 TestResult::TimedOut => (Outcome::TimedOut, Some(Detail::PerTestDeadline)),
                 TestResult::Interrupted => (Outcome::Interrupted, Some(wider().unwrap_or(Detail::FailFast))),
@@ -1081,3 +1096,78 @@ pub(crate) fn reconcile(
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::plan::{LaneKind, LaneRecord};
+
+    #[test]
+    fn an_exit_without_an_end_is_truncated_unless_the_lane_was_superseded() {
+        let lane = LaneRecord::empty(LaneIdx::new(0), "doc".into(), LaneKind::DocOnly, "doc".into());
+        let plan = AccountingPlan { complete: true, lanes: vec![lane], ..AccountingPlan::default() };
+        let mut records = vec![
+            JournalRecord::ProcessExited { lane: 0, stream: 1, code: Some(0), signal: None },
+            JournalRecord::Closed,
+        ];
+        let report = reconcile(&plan, &records, true, Vec::new());
+        assert_eq!(report.status(), AccountingStatus::Incomplete);
+        assert_eq!(report.truncated_streams, vec!["doc: stream 1 never recorded how it ended".to_owned()]);
+
+        records.insert(0, JournalRecord::LaneSuperseded { lane: 0, reason: "build drift".into() });
+        let report = reconcile(&plan, &records, true, Vec::new());
+        assert_eq!(report.status(), AccountingStatus::Complete);
+        assert!(report.truncated_streams.is_empty());
+    }
+
+    #[test]
+    fn terminal_engine_failure_has_no_assertion_detail() {
+        let unit = BinaryUnit {
+            package_id: "path+file:///example#0.1.0".into(),
+            package: "example".into(),
+            kind: "lib".into(),
+            target: "example".into(),
+        };
+        let pair = PairId {
+            shape: "default".into(),
+            resolution: Resolution::Combined,
+            unit: unit.clone(),
+            test: "fails".into(),
+        };
+        let binary = StreamOrigin::Binary { resolution: None, unit: unit.clone(), one_test: None };
+        let engine = StreamOrigin::Engine { resolution: None, unit };
+        for (kind, origin, detail) in [
+            (LaneKind::Parallel, binary, Some(Detail::Assertion)),
+            (LaneKind::Nextest, engine, None),
+        ] {
+            let mut lane = LaneRecord::empty(LaneIdx::new(0), "default".into(), kind, pair.shape.clone());
+            lane.inventory = Inventory::Prepared {
+                executions: vec![pair.clone()],
+                ignored_selected: Vec::new(),
+                outside_claim: Vec::new(),
+                artifacts: Vec::new(),
+                unlisted: Vec::new(),
+            };
+            let plan = AccountingPlan { complete: true, lanes: vec![lane], ..AccountingPlan::default() };
+            let observed = |event| JournalRecord::Observed { lane: 0, stream: 1, origin: origin.clone(), event };
+            let mut records = Vec::new();
+            if kind == LaneKind::Parallel {
+                records.push(observed(ObsEvent::SuiteStarted { test_count: 1 }));
+            }
+            records.push(observed(ObsEvent::Started { name: "fails".into() }));
+            records.push(observed(ObsEvent::Finished { name: "fails".into(), result: TestResult::Failed }));
+            if kind == LaneKind::Parallel {
+                records.push(observed(ObsEvent::SuiteFinished { passed: 0, failed: 1, ignored: 0 }));
+            }
+            records.push(observed(ObsEvent::StreamEnded { end: StreamEnd::Eof }));
+            records.push(JournalRecord::Closed);
+
+            let report = reconcile(&plan, &records, true, Vec::new());
+            assert_eq!(report.status(), AccountingStatus::Complete, "{kind:?}");
+            assert_eq!(report.lane_verdicts.get(&0), Some(&LaneVerdict::Fail));
+            assert!(!report.green());
+            assert_eq!(report.accounted.len(), 1);
+            let execution = &report.accounted[0];
+            assert_eq!((execution.outcome, execution.detail), (Outcome::Failed, detail));
+        }
+    }
+}

@@ -194,16 +194,10 @@ pub(super) fn make_stderr_forwarder(
     sink: Option<LineSink>,
     direct: bool,
 ) -> impl FnMut(&str) + Send + 'static {
-    // Cargo emits compile noise (warnings, errors, progress) on stderr before
-    // launching the test binary. The test's own eprintln! also lands here
-    // once the binary runs. Split on the first "Running tests/..." line:
-    // before it, filter aggressively; after it, pass through (it's the test
-    // talking) - except further `Running <target> (<path>/deps/...)` lines,
-    // which cargo re-emits between every test binary in the package and
-    // which carry no signal (one such line per suite, ~10 in piners-runner),
-    // and the test-phase noise lines (`note: run with RUST_BACKTRACE`,
-    // cargo's `error: test failed, to rerun pass ...` - brokkr *is* the
-    // rerun tool).
+    // Cargo and its children share stderr. Cargo's launch marker ends
+    // compile filtering before the child writes its own diagnostics. The
+    // `Doc-tests` banner stays visible and starts the test phase even when
+    // a doc-only invocation has no `Running` line.
     let mut in_test_phase = direct;
     let mut in_compile_block = false;
     let mut prev_blank = true;
@@ -211,6 +205,9 @@ pub(super) fn make_stderr_forwarder(
         let want = if is_cargo_running_line(line) {
             in_test_phase = true;
             false
+        } else if line.trim_start().starts_with("Doc-tests ") {
+            in_test_phase = true;
+            true
         } else if in_test_phase {
             !is_test_phase_noise(line)
         } else {
@@ -348,4 +345,36 @@ pub(super) fn keep_stderr_compile_line(line: &str, in_block: &mut bool) -> bool 
         return false;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn cargo_doctest_banner_ends_compile_stderr_filtering() {
+        let sink = LineSink::default();
+        let mut forward = make_stderr_forwarder(Some(std::sync::Arc::clone(&sink)), false);
+        for line in [
+            "   Compiling example v0.1.0",
+            "warning: compile diagnostic",
+            "   Doc-tests example",
+            "warning: doctest diagnostic",
+            "error[E0425]: cannot find value",
+            "error: test failed, to rerun pass `--doc`",
+        ] {
+            forward(line);
+        }
+        let expected = [
+            "   Doc-tests example",
+            "warning: doctest diagnostic",
+            "error[E0425]: cannot find value",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            sink.lock().expect("stderr buffer").as_slice(),
+            expected.as_slice()
+        );
+    }
 }

@@ -130,79 +130,89 @@ fn open_run_log_with(
         ));
         return;
     }
-    let mut before = Vec::new();
-    let listing = std::fs::read_dir(&dir).and_then(|mut entries| {
-        entries.try_for_each(|entry| {
-            before.push(entry?.path());
-            Ok(())
-        })
-    });
-    if let Err(error) = &listing {
+    let (before, list_error) = match std::fs::read_dir(&dir) {
+        Ok(entries) => collect_log_paths(entries.map(|entry| entry.map(|entry| entry.path()))),
+        Err(error) => (Vec::new(), Some(error)),
+    };
+    if let Some(error) = list_error {
         crate::output::warn(&format!(
-            "could not list existing run logs in {}: {error}; skipping pruning and using the visible stamps for naming",
+            "could not list all existing run logs in {}: {error}. \
+             Using the visible logs for naming and retention",
             crate::output::path(&dir)
         ));
     }
     let first_stamp = next_log_stamp(&before, kind, now());
-    // Raise the epoch stamp to preserve numeric order across clock rollback.
-    // create_new prevents another writer's log from being truncated.
-    let mut opened = None;
-    let mut open_error = None;
-    for step in 0..tunables.name_attempts.max(1) {
-        let step = u128::try_from(step).unwrap_or(u128::MAX);
-        let path = dir.join(format!(
-            "{kind}-{:015}.log",
-            first_stamp.saturating_add(step)
-        ));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(file) => {
-                opened = Some((path, file));
-                break;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                open_error = Some(error);
-            }
-            Err(error) => {
-                open_error = Some(error);
-                break;
-            }
+    let (current, file) = match create_unique_log(&dir, kind, first_stamp, tunables.name_attempts) {
+        Ok(opened) => opened,
+        Err(error) => {
+            crate::output::warn(&format!(
+                "could not open a unique {kind} run log in {}: {error}; continuing without a run log",
+                crate::output::path(&dir)
+            ));
+            return;
+        }
+    };
+    // Prune only after creating the log. Even with a partial listing, each
+    // removal leaves enough later-sorting visible logs to fill the budget.
+    let prune_failures = remove_logs(logs_to_prune_with(
+        &before,
+        kind,
+        &current,
+        tunables.retained,
+    ));
+    crate::output::open_run_log(file);
+    // Reported once the log is open, so the run's own log records them.
+    for failure in prune_failures {
+        crate::output::warn(&format!("{kind} run log retention: {failure}"));
+    }
+    let argv: Vec<String> = std::env::args().collect();
+    crate::output::detail(&format!("argv: {}", argv.join(" ")));
+    if let Ok(cwd) = std::env::current_dir() {
+        crate::output::detail(&format!("cwd: {}", cwd.display()));
+    }
+}
+
+/// Keep the paths yielded on either side of an entry error and report the
+/// first error for the listing as a whole.
+fn collect_log_paths(
+    entries: impl Iterator<Item = std::io::Result<PathBuf>>,
+) -> (Vec<PathBuf>, Option<std::io::Error>) {
+    let mut paths = Vec::new();
+    let mut first_error = None;
+    for entry in entries {
+        match entry {
+            Ok(path) => paths.push(path),
+            Err(error) if first_error.is_none() => first_error = Some(error),
+            Err(_) => {}
         }
     }
-    if let Some((current, file)) = opened {
-        // Prune only after creating it: a failed open must not evict history.
-        let prune_failures = if listing.is_ok() {
-            remove_logs(logs_to_prune_with(
-                &before,
-                kind,
-                &current,
-                tunables.retained,
-            ))
-        } else {
-            Vec::new()
-        };
-        crate::output::open_run_log(file);
-        // Reported once the log is open, so the run's own log records them.
-        for failure in prune_failures {
-            crate::output::warn(&format!("{kind} run log retention: {failure}"));
+    (paths, first_error)
+}
+
+/// Open exclusively and retry only when the candidate is already occupied.
+/// If the next decimal name exceeds the filesystem limit, return the error.
+fn create_unique_log(
+    dir: &Path,
+    kind: &str,
+    mut stamp: String,
+    name_attempts: usize,
+) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let mut attempts_left = name_attempts.max(1);
+    loop {
+        let path = dir.join(format!("{kind}-{stamp:0>15}.log"));
+        let opened = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path);
+        match opened {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AlreadyExists && attempts_left > 1 =>
+            {
+                stamp = increment_log_stamp(&stamp);
+                attempts_left -= 1;
+            }
+            result => return result.map(|file| (path, file)),
         }
-        let argv: Vec<String> = std::env::args().collect();
-        crate::output::detail(&format!("argv: {}", argv.join(" ")));
-        if let Ok(cwd) = std::env::current_dir() {
-            crate::output::detail(&format!("cwd: {}", cwd.display()));
-        }
-    } else {
-        let detail = open_error.map_or_else(
-            || "no filename was attempted".to_owned(),
-            |error| error.to_string(),
-        );
-        crate::output::warn(&format!(
-            "could not open a unique {kind} run log in {}: {detail}; continuing without a run log",
-            crate::output::path(&dir)
-        ));
     }
 }
 
@@ -221,23 +231,41 @@ fn remove_logs(paths: Vec<PathBuf>) -> Vec<String> {
         .collect()
 }
 
-/// Choose a stamp at least as large as the wall time and greater than the
-/// greatest parseable prior stamp when the integer range allows it.
-fn next_log_stamp(existing: &[PathBuf], kind: &str, now: SystemTime) -> u128 {
+/// Choose a stamp at least as large as the wall time and greater than every
+/// visible stamp of this kind, even when the clock has moved backwards.
+fn next_log_stamp(existing: &[PathBuf], kind: &str, now: SystemTime) -> String {
     let wall_stamp = now
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_millis());
+        .map_or(0, |duration| duration.as_millis())
+        .to_string();
     let latest = existing
         .iter()
-        .filter_map(|path| run_log_stamp(path, kind))
+        .filter_map(|path| run_log_digits(path, kind).map(stamp_order))
         .max();
-    latest.map_or(wall_stamp, |latest| {
-        wall_stamp.max(latest.saturating_add(1))
-    })
+    match latest {
+        Some(latest) if latest >= stamp_order(&wall_stamp) => increment_log_stamp(latest.1),
+        _ => wall_stamp,
+    }
 }
 
-fn run_log_stamp(path: &Path, kind: &str) -> Option<u128> {
-    run_log_digits(path, kind)?.parse().ok()
+/// Order decimal stamps by magnitude with no fixed-width integer limit.
+fn stamp_order(digits: &str) -> (usize, &str) {
+    let digits = digits.trim_start_matches('0');
+    (digits.len(), digits)
+}
+
+/// Add one to the significant ASCII digits. An empty sequence represents zero.
+fn increment_log_stamp(digits: &str) -> String {
+    let prefix = digits.trim_end_matches('9');
+    let mut next = String::with_capacity(digits.len() + 1);
+    if let Some(last) = prefix.bytes().next_back() {
+        next.push_str(&prefix[..prefix.len() - 1]);
+        next.push(char::from(last + 1));
+    } else {
+        next.push('1');
+    }
+    next.extend(std::iter::repeat_n('0', digits.len() - prefix.len()));
+    next
 }
 
 /// Reserve one retention slot for the current file, even after a clock
@@ -257,17 +285,16 @@ fn logs_to_prune_with(
         .iter()
         .filter(|path| path.as_path() != current)
         .filter_map(|path| {
-            let digits = run_log_digits(path, kind)?.trim_start_matches('0');
-            Some((digits.len(), digits, path))
+            let digits = run_log_digits(path, kind)?;
+            Some((stamp_order(digits), path))
         })
         .collect();
-    // Compare decimal magnitude without a fixed-width integer limit.
     // The path breaks ties between spellings of the same stamp.
     logs.sort_unstable();
     let count = logs.len().saturating_sub(retained.max(1) - 1);
     logs.into_iter()
         .take(count)
-        .map(|(_, _, path)| path.clone())
+        .map(|(_, path)| path.clone())
         .collect()
 }
 
@@ -284,7 +311,67 @@ fn run_log_digits<'a>(path: &'a Path, kind: &str) -> Option<&'a str> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn partial_listings_use_entries_after_an_error_for_naming_and_pruning() {
+        let older = PathBuf::from("/x/check-000000000000002.log");
+        let newer = PathBuf::from("/x/check-9.log");
+        let (seen, error) = collect_log_paths(
+            [
+                Ok(older.clone()),
+                Err(std::io::Error::other("entry read failed")),
+                Ok(newer),
+            ]
+            .into_iter(),
+        );
+        let kind = run_log_kind::CHECK;
+        let current = Path::new("/x/check-000000000000010.log");
+        assert_eq!(error.unwrap().to_string(), "entry read failed");
+        assert_eq!(next_log_stamp(&seen, kind, UNIX_EPOCH), "10");
+        assert_eq!(logs_to_prune_with(&seen, kind, current, 2), vec![older]);
+        assert!(logs_to_prune_with(&seen, kind, current, 3).is_empty());
+    }
+
+    #[test]
+    fn naming_advances_past_an_oversized_stamp_with_decimal_carry() {
+        let nines = "9".repeat(40);
+        let logs = [
+            PathBuf::from(format!("/x/check-000{nines}.log")),
+            PathBuf::from("/x/check-000000000000012.log"),
+            PathBuf::from(format!("/x/test-1{nines}.log")),
+        ];
+        assert_eq!(
+            next_log_stamp(&logs, run_log_kind::CHECK, UNIX_EPOCH),
+            format!("1{}", "0".repeat(40))
+        );
+    }
+
+    #[test]
+    fn naming_uses_wall_time_when_it_exceeds_visible_stamps() {
+        let logs = [PathBuf::from("/x/check-000000000000012.log")];
+        let now = UNIX_EPOCH + std::time::Duration::from_millis(13);
+        assert_eq!(next_log_stamp(&logs, run_log_kind::CHECK, now), "13");
+    }
+
+    #[test]
+    fn collision_retry_crosses_u128_max_without_overwriting() {
+        let dir = crate::test_scratch::scratch("run_log", "collision_past_u128_max");
+        let kind = run_log_kind::CHECK;
+        let stamp = u128::MAX.to_string();
+        let occupied = dir.join(format!("{kind}-{stamp}.log"));
+        std::fs::write(&occupied, b"existing log").unwrap();
+
+        let error = create_unique_log(&dir, kind, stamp.clone(), 1).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        let (path, _file) = create_unique_log(&dir, kind, stamp, 2).unwrap();
+        assert_eq!(
+            path,
+            dir.join("check-340282366920938463463374607431768211456.log")
+        );
+        assert_eq!(std::fs::read(occupied).unwrap(), b"existing log");
+    }
 
     #[test]
     fn retention_protects_current_log_and_other_kinds_during_a_burst() {

@@ -69,12 +69,10 @@ impl PreflightHost {
         })?;
         // The hold before the lease, which it would otherwise have to release.
         let hold = super::host::launch_hold()?;
-        let lease =
-            crate::reservations::LaunchSpec::new(self.cwd.clone(), Vec::new(), Vec::new(), None)
-                .launch(&program, argv, &self.cwd, &[])
-                .map_err(|e| Abort::Machinery(format!("cannot admit {name}: {e}")))?;
+        let lease = crate::reservations::LaunchSpec::admit_child(&program)
+            .map_err(|e| Abort::Machinery(format!("cannot admit {name}: {e}")))?;
         let env: Vec<(&str, &str)> = env.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
-        let arg_refs = lease.arg_refs();
+        let arg_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let guard = crate::shutdown::SigtermGuard::install();
         let command = crate::process::spawn::ChildPolicy::plain().exact(
             &program_str,

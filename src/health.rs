@@ -167,11 +167,11 @@ fn user_stores() -> Vec<Store> {
             crate::user_dirs::worktrees(),
             "brokkr clean --worktrees, from each checkout",
         ),
+        // Retained backups still occupy space that env and check report.
         (
             "sidecar-backups",
             crate::user_dirs::sidecar_backups_dir(),
-            "no pruning: three whole copies per project root, each dir named by its origin \
-             file, plus any kind-keyed rotation an earlier brokkr left; delete by hand",
+            "no pruning: retained typed sidecar backups; delete by hand",
         ),
         (
             "history.db",

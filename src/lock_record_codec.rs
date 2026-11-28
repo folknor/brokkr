@@ -32,6 +32,7 @@ pub struct Record {
     pub pid_ns: String,
     pub time_ns: String,
     pub codex_thread: String,
+    /// Kept in the record's always-emitted key sequence. New holds leave it empty.
     pub codex_session: String,
     pub auth: String,
     pub draining: bool,
@@ -39,6 +40,8 @@ pub struct Record {
     /// also written as `child_pid`/`child_starttime`, the single slot older
     /// readers know.
     pub children: Vec<(u32, String)>,
+    /// New holds emit an empty key to shadow any stale tail. Hard kill still
+    /// verifies any mock identities it reads from a record.
     pub mocks: Vec<(u32, String)>,
     pub progress: Option<(u32, u32)>,
     /// Whether `project` is a `brokkr.toml` key; empty project and `false`

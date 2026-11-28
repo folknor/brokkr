@@ -21,12 +21,13 @@
 //!   core id is unique only within a package, collapses SMT siblings onto
 //!   their physical core.
 //!
-//! The count supplies `brokkr env`'s `l3 domain:` line and the input to the
-//! default parallel test budget. The `parallel:` line reports the resolved
-//! budget, and `domain_label` picks the vendor's word for the domain. `budget = "cores"` takes `all_cores_probe`
-//! instead, every allowed physical core. Both probes return a `CoreProbe`
-//! for the plan line, whose budget `quota` caps by every visible cgroup v2
-//! `cpu.max`; the topology count and a numeric budget are left alone.
+//! A detected domain supplies `brokkr env`'s `l3 domain:` line. The
+//! `parallel:` line reports the resolved budget, including fallbacks, and
+//! `domain_label` picks the vendor's word for a detected domain.
+//! `budget = "cores"` takes `all_cores_probe` for every allowed physical
+//! core. Both probes return a `CoreProbe` for the plan line. Every visible
+//! cgroup v2 `cpu.max` can cap the probe's budget, while the topology count
+//! and an explicit numeric budget retain their values.
 //!
 //! # What it means per vendor
 //!
@@ -166,11 +167,17 @@ fn allowed_domain(allowed: &BTreeSet<u32>, cache: &BTreeSet<u32>) -> BTreeSet<u3
     allowed.intersection(cache).copied().collect()
 }
 
-/// Discover a cache-domain count from explicit procfs and sysfs paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoreCount {
+    CacheDomain(usize),
+    Physical(usize),
+}
+
+/// Find the topology input to the default budget from procfs and sysfs.
 ///
 /// This keeps the production probe testable without changing process-global
 /// affinity or depending on the host's CPU layout.
-pub(crate) fn cache_domain_cores_at(status_path: &Path, cpu_root: &Path) -> Option<usize> {
+fn default_parallel_cores_at(status_path: &Path, cpu_root: &Path) -> Option<CoreCount> {
     let allowed = allowed_cpus_at(status_path, cpu_root)?;
     for cpu in &allowed {
         let l3 = cpu_root.join(format!("cpu{cpu}/cache/index3/shared_cpu_list"));
@@ -178,14 +185,14 @@ pub(crate) fn cache_domain_cores_at(status_path: &Path, cpu_root: &Path) -> Opti
             let domain = allowed_domain(&allowed, &parse_cpu_list(&list));
             let n = physical_cores_at(cpu_root, &domain);
             if n > 0 {
-                return Some(n);
+                return Some(CoreCount::CacheDomain(n));
             }
         }
     }
     // No L3 (or no sysfs cache tree): erase the cache boundary while retaining
     // the calling thread's affinity restriction.
     let n = physical_cores_at(cpu_root, &allowed);
-    (n > 0).then_some(n)
+    (n > 0).then_some(CoreCount::Physical(n))
 }
 
 /// How a host-relative budget was counted, for the lane's plan line.
@@ -195,6 +202,8 @@ pub(crate) struct CoreProbe {
     pub(crate) budget: u32,
     /// The topology count before the quota cap.
     pub(crate) counted: u32,
+    /// The count came from one usable cache domain in sysfs.
+    pub(crate) cache_domain_detected: bool,
     /// The tightest visible cgroup v2 `cpu.max` cap, when one applies.
     pub(crate) quota: Option<u32>,
     /// True when no usable physical topology was found and `counted` came
@@ -206,18 +215,20 @@ pub(crate) struct CoreProbe {
 impl CoreProbe {
     /// A detected physical count, or the logical fallback when there is
     /// none, then the quota cap; never zero.
-    fn from_detected(detected: Option<usize>) -> Self {
-        let n = detected.unwrap_or_else(|| {
-            available_parallelism_or_default_with(
+    fn from_detected(detected: Option<CoreCount>) -> Self {
+        let n = match detected {
+            Some(CoreCount::CacheDomain(n) | CoreCount::Physical(n)) => n,
+            None => available_parallelism_or_default_with(
                 DEFAULT_CPU_TOPOLOGY_TUNABLES.fallback_parallelism,
                 std::thread::available_parallelism,
-            )
-        });
+            ),
+        };
         let counted = u32::try_from(n).unwrap_or(u32::MAX).max(1);
         let quota = quota::cpu_budget();
         Self {
             budget: quota.map_or(counted, |q| counted.min(q)).max(1),
             counted,
+            cache_domain_detected: matches!(detected, Some(CoreCount::CacheDomain(_))),
             quota,
             topology_fallback: detected.is_none(),
         }
@@ -231,7 +242,7 @@ impl CoreProbe {
 /// part - accepted because a default that is too high is a slow test run,
 /// while a default of zero is no test run at all.
 pub(crate) fn cache_domain_probe() -> CoreProbe {
-    CoreProbe::from_detected(cache_domain_cores_at(
+    CoreProbe::from_detected(default_parallel_cores_at(
         Path::new(PROC_STATUS),
         Path::new(CPU_ROOT),
     ))
@@ -249,10 +260,8 @@ pub(crate) fn cache_domain_probe() -> CoreProbe {
 /// sibling list, the count is not trusted at all and the lane falls back to
 /// `available_parallelism()`, which counts logical CPUs.
 pub(crate) fn all_cores_probe() -> CoreProbe {
-    CoreProbe::from_detected(all_physical_cores_at(
-        Path::new(PROC_STATUS),
-        Path::new(CPU_ROOT),
-    ))
+    let detected = all_physical_cores_at(Path::new(PROC_STATUS), Path::new(CPU_ROOT));
+    CoreProbe::from_detected(detected.map(CoreCount::Physical))
 }
 
 /// Physical cores in the calling thread's online affinity set, or `None`
@@ -380,6 +389,34 @@ mod cpu_topology_tests {
         assert_eq!(
             allowed_domain(&allowed, &cache),
             [4, 5].into_iter().collect()
+        );
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn default_count_distinguishes_a_cache_domain_from_the_affinity_fallback() {
+        let root = crate::test_scratch::scratch("cpu_topology", "cache_domain_provenance");
+        let status = root.join("status");
+        std::fs::write(&status, "Cpus_allowed_list:\t0,2\n").unwrap();
+        std::fs::write(root.join("online"), "0-2\n").unwrap();
+        assert_eq!(default_parallel_cores_at(&status, &root), None);
+
+        for cpu in 0..=2 {
+            let topology = root.join(format!("cpu{cpu}/topology"));
+            std::fs::create_dir_all(&topology).unwrap();
+            std::fs::write(topology.join("core_id"), cpu.to_string()).unwrap();
+        }
+        assert_eq!(
+            default_parallel_cores_at(&status, &root),
+            Some(CoreCount::Physical(2))
+        );
+
+        let cache = root.join("cpu0/cache/index3");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("shared_cpu_list"), "0-1\n").unwrap();
+        assert_eq!(
+            default_parallel_cores_at(&status, &root),
+            Some(CoreCount::CacheDomain(1))
         );
     }
 

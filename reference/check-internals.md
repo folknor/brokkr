@@ -1435,10 +1435,10 @@ boundary, so brokkr stops sharing it.
 
 brokkr installs itself as cargo's host target runner and as rustdoc
 (`src/test_runner/harness_shim.rs`). Each harness cargo launches is brokkr
-first. It connects to brokkr's listener over a unix socket, receives the
-write end of a fresh pipe whose read end brokkr keeps, puts that write end on
-its stdout, and execs the real harness, keeping its PID and
-parent.
+first. The shim connects to brokkr's listener over a Unix socket. The
+listener creates a pipe, keeps the read end and sends the write end to the
+shim. The shim puts the write end on stdout and execs the real harness,
+keeping its PID and parent. The shim inherits cargo's stderr.
 
 brokkr authenticates each connection from the kernel, once per process
 identity. `SO_PEERCRED`'s PID must have the root cargo as its parent, and its
@@ -1865,8 +1865,11 @@ only on the presence of `parallel`, so loading never depends on the host. The
 budget forms are:
 
 - **Unset** (`parallel = {}`): the physical cores in one last-level cache
-  domain that the calling thread may use. `brokkr env`'s `l3 domain:` line
-  prints the topology count.
+  domain that the calling thread may use. The probe falls back to the physical
+  cores in the affinity set when no usable domain is found, then to logical
+  parallelism if no usable physical count is available. `brokkr env` shows
+  the effective budget on `parallel:` and marks an unavailable `l3 domain:`
+  as `not detected`.
 - **`budget = "cores"`**: every allowed physical core, counted as distinct SMT
   sibling groups restricted to the allowed set. It fails closed to
   `available_parallelism()` when any allowed CPU's sibling list is unreadable
@@ -2284,10 +2287,15 @@ ends with one outcome:
 | `ignored` | an explicit ignored result |
 | `unobserved` | expected, never started, never finished |
 
-Each outcome has a detail: `assertion`, `signal`, `spawn_error`,
+Possible details include `assertion`, `signal`, `spawn_error`,
 `per_test_deadline`, `run_deadline`, `phase_deadline`, `sibling_timeout`,
 `fail_fast`, `stream_truncated`, `read_error`, `interrupt`,
 `missing_terminal` or `engine_error`.
+
+Accounting uses `assertion` for a libtest terminal `failed`. A nextest
+terminal `failed` has no detail because the journal retains only the generic
+failure result. The engine supplies a nextest abort's signal in its live
+finish event.
 
 ### Termination rules
 
@@ -2313,11 +2321,12 @@ Each kind of termination resolves the executions it touches:
 - **A stream brokkr stopped reading** (the drain grace ran out with something
   still holding the pipe) is told apart from one its writer closed and one a
   read error ended. The first marks its unfinished executions
-  `stream_truncated`. A truncated stream, or an attributed stream that never
-  recorded how it ended, also makes the accounting `incomplete` on its own,
-  whatever its executions' terminals say. What followed the cut (a duplicate,
-  an unplanned test, the suite total) is unknowable, so the record can't be
-  whole.
+  `stream_truncated`. A truncated stream also makes the accounting
+  `incomplete`, as does a missing end on a stream that owes one. Test
+  activity and process exits establish that a stream owes an end. So does
+  attribution to a binary harness or a doctest, except for a doctest
+  decline. An unread tail could contain a duplicate, an unplanned test or
+  the suite total.
 
 ### Anomalies
 
@@ -2367,9 +2376,11 @@ and reports a signal or an unexplained nonzero exit in cargo's words when
 it has the process status or cargo's exit diagnostic.
 
 A serial sweep requires a typed `Pass` and a successful cargo exit before
-it checks the summary for a zero-test run. Active test streams must reach
-EOF even when all observed suites have reported their summaries. If drain
-grace expires first, the sweep reports the incomplete record and fails.
+it checks the summary for a zero-test run. For a pass, a stream with test
+activity or a recorded process exit must reach EOF. A drain cancellation or
+read error on any observation stream blocks a pass, even before the first
+test record. A doctest decline opens no pipe and owes no EOF.
+
 Serial success totals for passed and ignored tests come from terminal
 observations. The filtered-out count still comes from the summary.
 
@@ -2377,9 +2388,9 @@ observations. The filtered-out count still comes from the summary.
 
 **The green invariant** holds when all of these do:
 
-- the plan is complete
+- the accounting status is `complete` (see "Accounting status")
+- every recorded lane verdict is `Pass`
 - every expected execution `passed`
-- nothing anomalous was seen
 - no termination is on the record
 - every planned doctest carrier completed (see "Doctest accounting")
 
@@ -2586,6 +2597,10 @@ harnesses discovered before the first test runs. Then one lane per sweep and
 `-N` iteration records the matched executions in its journal. A doc-only
 sweep's lane expects nothing. A timeout, a watchdog kill or an interrupt
 prints the same report as a `check` run.
+
+The stderr forwarder uses cargo's launch banners to end compile filtering.
+`Running` starts the test phase for binary harnesses. `Doc-tests` starts it
+for rustdoc and stays visible.
 
 Preparing every sweep up front must not let one sweep's build stand in for
 another's. Two feature sweeps sharing a `build_packages` executable would

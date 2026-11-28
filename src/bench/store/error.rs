@@ -23,6 +23,7 @@ pub enum StoreError {
 impl StoreError {
     /// Whether the write's outcome is unknown; every other error is known
     /// unapplied.
+    #[cfg(test)]
     pub fn outcome_uncertain(&self) -> bool {
         matches!(self, Self::CommitUncertain(_))
     }

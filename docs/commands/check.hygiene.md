@@ -246,11 +246,10 @@ itself while it runs, and the orphan reap covers its test processes too.
 
 A SIGKILLed brokkr runs no handler. So `brokkr kill --hard` stops brokkr and
 SIGKILLs every process beneath it itself, which reaches a test binary under
-cargo. It verifies every recorded child and mock by starttime first, and
-refuses the whole kill on one it can't verify. The exception is a recorded
-process that has provably exited, or whose pid now names another process: it
-is skipped with a line saying so. So a wedged holder whose child already died
-stays killable.
+cargo. It first verifies every recorded child by starttime, including any
+mock a lock record lists, and refuses the whole kill on one it can't verify.
+The exception is a recorded process that has provably exited or whose PID now
+names another process. brokkr reports the skip and can still kill the holder.
 
 Before scanning descendants, hard kill sends SIGSTOP to the holder and waits
 up to one second for its threads to stop. A debugger stop counts too. If

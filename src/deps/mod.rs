@@ -162,6 +162,8 @@ pub fn run(project_root: &Path, args: &DepsArgs) -> Result<(), DevError> {
         render::render_text(&events);
     }
 
+    // Only a completed audit's findings are advisory under --no-fail.
+    // A command that could not complete its report still has to fail CI.
     if findings > 0 && !args.no_fail {
         return Err(DevError::ExitCode(1));
     }

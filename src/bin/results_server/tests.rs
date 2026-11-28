@@ -15,7 +15,7 @@ use std::time::Duration;
 use crate::Limits;
 use crate::store::wire::{self, Failure, Kind};
 use crate::store::{
-    Build, Conditions, DOCUMENT_FORMAT, Measurement, RunDocument, RunOutcome, Store, StoreError,
+    Build, Conditions, DOCUMENT_FORMAT, Measurement, RunDocument, RunOutcome, Store,
 };
 use crate::worker::{self, Job, RUNNING, WITHDRAWN};
 
@@ -276,12 +276,10 @@ fn publication_replay_conflict_and_reads_answer_over_http() {
     let conflict = post(server.addr, &publish(&changed));
     assert_eq!(conflict.status, 409);
     assert!(conflict.has_protocol());
-    let classified = conflict.failure().classify(Some(UUID));
+    let failure = conflict.failure();
+    assert_eq!(failure.kind, "conflict");
+    let classified = failure.classify_attempt();
     assert!(classified.unapplied && !classified.retry);
-    assert_eq!(
-        classified.store,
-        Some(StoreError::Conflict { uuid: UUID.into() })
-    );
 
     let mut other = document("ffffffffffffffffffffffffffffffff", "other");
     other.started_unix_ms += 1;
@@ -444,9 +442,10 @@ fn an_invalid_document_is_refused_by_the_store_and_capacity_answers_busy() {
     let server = server("refused", Limits::DEFAULT);
     let refused = post(server.addr, &publish(&document("NOT-A-UUID", "demo")));
     assert_eq!(refused.status, 400);
-    let classified = refused.failure().classify(None);
+    let failure = refused.failure();
+    assert_eq!(failure.kind, "refused");
+    let classified = failure.classify_attempt();
     assert!(classified.unapplied && !classified.retry);
-    assert!(matches!(classified.store, Some(StoreError::Refused(_))));
 
     let full = server_with_no_slots();
     let busy = post(full.addr, &publish(&document(UUID, "demo")));
@@ -454,9 +453,8 @@ fn an_invalid_document_is_refused_by_the_store_and_capacity_answers_busy() {
     assert!(busy.has_protocol());
     let failure = busy.failure();
     assert_eq!(failure.kind, "busy");
-    let classified = failure.classify(Some(UUID));
+    let classified = failure.classify_attempt();
     assert!(classified.unapplied && classified.retry);
-    assert_eq!(classified.store, None);
 }
 
 fn server_with_no_slots() -> Server {

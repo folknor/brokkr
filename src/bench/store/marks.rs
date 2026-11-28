@@ -161,7 +161,8 @@ impl MarkView {
     /// resolved name, so runs of one bench across a rename pair. The tag and
     /// class stay: two keys of different algorithms never become equal. A
     /// key whose shape is not a known tag's comes back unchanged. The stored
-    /// key itself is never rewritten.
+    /// key itself is never rewritten. Current publications and stored runs
+    /// both use these tags.
     pub fn comparison_key(&self, pairing_key: &str) -> String {
         let Ok(serde_json::Value::Array(mut parts)) =
             serde_json::from_str::<serde_json::Value>(pairing_key)

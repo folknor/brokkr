@@ -188,16 +188,11 @@ fn print_header(info: &EnvInfo) {
     );
     println!("{:<12} {}", "cpu:", info.cpu.summary());
     let probe = info.default_parallel;
-    if probe.topology_fallback {
-        println!("{:<12} not detected", "l3 domain:");
-    } else {
-        println!(
-            "{:<12} {} cores per {}",
-            "l3 domain:",
-            probe.counted,
-            crate::cpu_topology::domain_label(info.cpu.model.as_deref().unwrap_or("unknown")),
-        );
-    }
+    println!(
+        "{:<12} {}",
+        "l3 domain:",
+        l3_domain(probe, info.cpu.model.as_deref().unwrap_or("unknown")),
+    );
     println!("{:<12} {}", "parallel:", default_parallel_budget(probe));
     println!(
         "{:<12} {}",
@@ -238,9 +233,20 @@ fn print_header(info: &EnvInfo) {
     }
 }
 
+fn l3_domain(probe: crate::cpu_topology::CoreProbe, cpu_model: &str) -> String {
+    if probe.cache_domain_detected {
+        let label = crate::cpu_topology::domain_label(cpu_model);
+        format!("{} cores per {label}", probe.counted)
+    } else {
+        "not detected".to_owned()
+    }
+}
+
 fn default_parallel_budget(probe: crate::cpu_topology::CoreProbe) -> String {
     let fallback = if probe.topology_fallback {
         ", topology fallback"
+    } else if !probe.cache_domain_detected {
+        ", affinity-wide physical cores"
     } else {
         ""
     };
@@ -396,6 +402,7 @@ fn format_dataset(name: &str, status: &DatasetStatus) -> String {
             format!("{name} \u{2717} (hash mismatch, actual: {hash})")
         }
         DatasetStatus::Missing => format!("{name} \u{2717} (missing)"),
+        DatasetStatus::NotRegularFile => format!("{name} \u{2717} (not a regular file)"),
         DatasetStatus::HashError(why) => format!("{name} \u{2717} (cannot hash: {why})"),
         DatasetStatus::NoFiles => format!("{name} (no files configured)"),
     }
@@ -681,20 +688,34 @@ mod tests {
         let probe = CoreProbe {
             budget: 2,
             counted: 8,
+            cache_domain_detected: true,
             quota: Some(2),
             topology_fallback: false,
         };
+        assert_eq!(l3_domain(probe, "AMD Ryzen"), "8 cores per CCX/CCD");
         assert_eq!(
             default_parallel_budget(probe),
             "2 (default budget, CPU quota cap)"
         );
 
         let probe = CoreProbe {
+            cache_domain_detected: false,
+            ..probe
+        };
+        assert_eq!(l3_domain(probe, "AMD Ryzen"), "not detected");
+        assert_eq!(
+            default_parallel_budget(probe),
+            "2 (default budget, affinity-wide physical cores, CPU quota cap)"
+        );
+
+        let probe = CoreProbe {
             budget: 4,
             counted: 4,
+            cache_domain_detected: false,
             quota: None,
             topology_fallback: true,
         };
+        assert_eq!(l3_domain(probe, "AMD Ryzen"), "not detected");
         assert_eq!(
             default_parallel_budget(probe),
             "4 (default budget, topology fallback)"

@@ -87,13 +87,6 @@ Destination open can flatten a SQLite error without the path. Cursor write error
 Enforcement: typed errors and events rendered once with project, run, iteration and child.
 Reported by: bench.
 
-## STORE-012 - Bench code that is dead or kept for history
-
-Sites: `src/bench/store/wire.rs`, `src/bench/remote.rs`, `src/bench/wire_tests.rs`, `src/bench/mod.rs`, `src/bench/store/schedule.rs`, `reference/bench-store.md`.
-`Failure::classify` reconstructs a typed `Classification.store` error that only tests read, while the live caller uses `retry` and `unapplied`. The module-wide dead-code expectation on the shared store is too broad to find individual unused items. The flat schedule decoder, legacy measurement columns, old pairing tags and old borrow naming all have live inputs.
-Enforcement: split shared APIs by consumer so ordinary dead-code checks apply, and keep each historical adapter at its storage boundary with a fixture.
-Reported by: bench.
-
 ## Results server and wire
 
 ## STORE-013 - Endpoint and identity have several definitions
@@ -185,7 +178,7 @@ Reported by: results-server-and-stores.
 ## STORE-025 - Retired typed-history writers and tables survive
 
 Sites: `src/db/sidecar.rs`, `src/db/schema.rs`, `src/health.rs`, `src/cli/schema.rs`, `reference/measure-harness.md`.
-`ResultsDb::insert`, sidecar `store_session`, `set_latest`, `reopen`, `backup_to_path` and `sidecar_forced` are test-only. `library_documents` is created and migrated with no reader or writer. Sidecar backup directories still have a size reporter. Help describes retired `--bench`, `--hotpath`, `--alloc` and `--force`.
+`backup_to_path` is removed and `library_documents` is created only by its migration. `ResultsDb::insert`, `store_session` and `set_latest` stay as test fixtures (38, six and two call sites). `reopen` and `sidecar_forced` are test-only, and `reference/output.md` still describes `sidecar_forced` as production output. The sidecar backup size reporter stays because retained backups still use disk.
 Enforcement: a static reference check for current DB tables and test-only writers.
 Reported by: results-server-and-stores.
 

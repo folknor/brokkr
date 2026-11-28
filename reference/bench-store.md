@@ -32,6 +32,10 @@ project. `brokkr bench` publishes there, `brokkr results` reads there, and
 brokkr neither reads nor writes the local file. The two are one store behind
 two backends, never merged: runs already in the local file stay there.
 
+If the user-wide TOML fails to decode, brokkr names the file and includes the
+line number when the decoder supplies a location. It omits the decoder's
+message and source excerpt, which can quote credentials.
+
 ## The seam
 
 `src/bench/store/` reaches only std, rusqlite, serde, serde_json and
@@ -49,9 +53,9 @@ The exception is the frozen-step check, which needs nothing else.
 
 That second binary is `brokkr-results-server` (`src/bin/results_server/`,
 `reference/results-server.md`). It includes the module with a `#[path]`
-attribute and serves its wire contract (On the wire, below). The wire is in
-the module too (`wire.rs`), so the server and a client decode the same
-types.
+attribute and serves its wire contract (On the wire, below). The client and
+server share types in `wire.rs`. The request dispatcher and reply encoder
+are in `wire/server.rs`.
 
 In the `brokkr` binary, the bench runner (`src/bench/runner/`) is the one
 publisher of runs and `src/bench/marking.rs` the one writer of marks. Each
@@ -716,9 +720,8 @@ in place rather than being buffered to find its tag. The kinds:
 A run read without children (`children_loaded` false) is a summary. Its
 iterations' children are empty because they weren't read, so it's never a
 document to republish, and a client checks the flag is what it asked for.
-`wire::execute` runs a decoded request on a `Store`. `wire::serve` decodes a
-body, executes it and encodes the reply, which is all a server does with a
-body once it holds the store.
+`wire::serve` decodes a body, executes the request on a `Store` and encodes
+the reply.
 
 **Strict, one protocol at a time.** Requests and answers refuse unknown
 fields and require every non-optional one, in both directions; there are no
@@ -776,17 +779,15 @@ Three rows need more than the table holds:
   before it started.
 - `internal` covers a panic and an unencodable answer.
 
-A client reads the envelope through `Failure::classify`:
+A client reads the envelope through `Failure::classify_attempt`:
 
 - `applied: false` proves this attempt unapplied.
 - `applied: true` is no value the protocol uses, and reads as uncertain.
 - A known kind whose `applied` or `retry` contradicts the table proves
   nothing, and reads as uncertain.
 - An unknown kind is read by its `applied` and `retry` alone.
-- A `StoreError` is rebuilt only for a store kind whose `applied` and
-  `retry` are exactly that kind's (`conflict` with the uuid the client
-  published). A contradiction never reaches a caller as a store error whose
-  class claims more than the envelope proves.
+- The client uses the envelope's `retry` value and includes its kind and
+  message in the diagnostic.
 - A body without a well-formed envelope (a proxy's page, hyper's own
   refusal of malformed HTTP, a truncated answer) is classified by its
   status alone, whatever its headers.
@@ -845,8 +846,14 @@ rules of its own:
   command before anything is built. The probe proves reachability, not that
   the publication will be stored.
 - **Reads** are retried without a latch, since they're idempotent, and a
-  200 whose body doesn't decode as the expected answer is final. A listing
-  costs one `run` request per run, since the protocol has no batch read.
+  200 whose body doesn't decode as the expected answer is final. For a
+  `select` with a UUID prefix, brokkr refuses the reply if any UUID falls
+  outside that literal prefix, with ASCII case ignored in the prefix.
+- **Table reads** use one summary request per listed run after selection.
+  If the pairing key can't establish that a result uses block wall, brokkr
+  requests the run again with children. The selection gives only UUIDs for
+  the runs, and the summary gives the result index and pairing key without
+  the measured child's wall.
 
 The same latch serves the local store. brokkr classifies a `StoreError` by
 the kind it would travel as (`Kind::of`), so a local `Failed` is retried,
@@ -855,10 +862,9 @@ uncertain.
 
 **Marks** (`src/bench/marking.rs`) are written under the same latch and the
 publication policy, as one request minted once per command. Every attempt
-sends the same uuid, time, host and encoded bytes, and a conflict is read
-under the mark's uuid. Only a success settles it: locally `Applied` or
-`AlreadyApplied`, remotely any HTTP 200, whatever its body. Running a
-command again makes a new request with a new uuid, never a replay. So
+sends the same uuid, time, host and encoded bytes. Only a success settles
+it: locally `Applied` or `AlreadyApplied`, remotely any HTTP 200, whatever
+its body. Running a command again makes a new request with a new uuid. So
 brokkr answers an uncertain end by reading the current state, which proves
 nothing about whether the uncertain attempt may still commit. A local mark
 needs an existing store (`Store::open_existing`, which never creates the
@@ -879,3 +885,7 @@ them to the store's sample fields and those to the sidecar's, so a new
 the code, and a file with tables but no stamp, which isn't a bench store.
 Tables are `STRICT`, and the checks that tie an outcome to its result,
 failure and verdict columns are in the schema as well as in validation.
+
+The stored schedule reader expands a flat build list into one row per
+workload. The wire and new writes use the build matrix. Both reads and
+publication replays use the stored-run reader.

@@ -15,7 +15,18 @@ use serde::{Deserialize, Serialize};
 use super::document::RunDocument;
 use super::list::{RunFilter, Selection, StoredRun};
 use super::marks::{MarkRequest, Marked, Revision};
-use super::{Published, Store, StoreError};
+use super::{Published, StoreError};
+
+#[allow(
+    dead_code,
+    reason = "the wire server runs in brokkr-results-server and CLI tests"
+)]
+mod server;
+#[allow(
+    unused_imports,
+    reason = "the results server imports these through the shared wire module"
+)]
+pub use server::{MAX_REQUEST_BYTES, PATH, Reply, serve};
 
 /// The protocol both sides speak. A request naming another is refused.
 pub const PROTOCOL_VERSION: u32 = 13;
@@ -23,13 +34,6 @@ pub const PROTOCOL_VERSION: u32 = 13;
 /// The header carrying [`PROTOCOL_VERSION`], on every request and on every
 /// answer the server itself writes.
 pub const PROTOCOL_HEADER: &str = "brokkr-bench-protocol";
-
-/// The one route: `POST` a [`Request`], or `GET` the server's identity.
-pub const PATH: &str = "/bench";
-
-/// The largest request body the server reads. A larger document is
-/// publishable to a local store but refused remotely as `too_large`.
-pub const MAX_REQUEST_BYTES: u64 = 256 << 20;
 
 /// How long the server keeps one connection, head to the last byte of its
 /// answer. A client attempt waits longer than this, so a server that is not
@@ -77,21 +81,6 @@ pub enum Answer {
     Elsewhere(Vec<(String, String)>),
     Marked(Marked),
     Marks(Vec<MarkRequest>),
-}
-
-/// Run one decoded request against the store.
-pub fn execute(store: &mut Store, request: Request) -> Result<Answer, StoreError> {
-    Ok(match request {
-        Request::Publish { document } => Answer::Published(store.publish(&document)?),
-        Request::Select { filter, at } => Answer::Selected(store.select(&filter, at)?),
-        Request::Run { uuid, children } => Answer::Run(store.run(&uuid, children)?.map(Box::new)),
-        Request::HasRuns { project } => Answer::HasRuns(store.has_runs(&project)?),
-        Request::Elsewhere { project, prefix } => {
-            Answer::Elsewhere(store.elsewhere(&project, &prefix)?)
-        }
-        Request::Mark { request } => Answer::Marked(store.mark(&request)?),
-        Request::Marks { project } => Answer::Marks(store.marks(&project)?),
-    })
 }
 
 /// Why a request failed, as the server classifies it. Each kind fixes what
@@ -197,26 +186,6 @@ struct Envelope {
 }
 
 impl Failure {
-    /// The envelope for `kind`.
-    pub fn new(kind: Kind, message: impl Into<String>) -> Self {
-        Self {
-            kind: kind.name().to_owned(),
-            message: message.into(),
-            applied: kind.unapplied().then_some(false),
-            retry: kind.retry(),
-        }
-    }
-
-    /// The envelope as the body of an answer.
-    pub fn encode(&self) -> Vec<u8> {
-        // Strings and booleans only: encoding cannot fail, and an empty body
-        // would still classify as no envelope at all.
-        serde_json::to_vec(&Envelope {
-            error: self.clone(),
-        })
-        .unwrap_or_default()
-    }
-
     /// The envelope in an answer's body, if it holds a well-formed one. A
     /// body without one (a proxy's page, a truncated answer) is `None`, and
     /// the answer is then classified by its status alone.
@@ -229,15 +198,10 @@ impl Failure {
     /// What a client may conclude from this envelope. `applied: true` is no
     /// value the protocol uses and proves nothing, so it is read as
     /// uncertain.
-    pub fn classify(&self, published_uuid: Option<&str>) -> Classification {
-        let consistent = self.consistent();
-        let unapplied = self.applied == Some(false) && consistent;
+    pub fn classify_attempt(&self) -> Classification {
         Classification {
-            unapplied,
+            unapplied: self.applied == Some(false) && self.consistent(),
             retry: self.retry,
-            store: consistent
-                .then(|| self.store_error(unapplied, published_uuid))
-                .flatten(),
         }
     }
 
@@ -269,27 +233,6 @@ impl Failure {
                     && kind.retry() == self.retry
             })
     }
-
-    /// The store error this envelope reports, only when its kind is a store
-    /// kind and its `applied` and `retry` are exactly that kind's: a
-    /// contradiction never reaches the caller as a store error whose class
-    /// claims more than the envelope proves.
-    fn store_error(&self, unapplied: bool, published_uuid: Option<&str>) -> Option<StoreError> {
-        let error = match self.kind.as_str() {
-            "refused" => StoreError::Refused(self.message.clone()),
-            "conflict" => StoreError::Conflict {
-                uuid: published_uuid?.to_owned(),
-            },
-            "failed" => StoreError::Failed(self.message.clone()),
-            "commit_uncertain" => StoreError::CommitUncertain(self.message.clone()),
-            _ => return None,
-        };
-        let kind = Kind::of(&error);
-        let exact = kind.unapplied() == unapplied
-            && self.applied != Some(true)
-            && kind.retry() == self.retry;
-        exact.then_some(error)
-    }
 }
 
 /// A client's reading of a failure envelope.
@@ -300,55 +243,6 @@ pub struct Classification {
     pub unapplied: bool,
     /// Repeating the request may succeed.
     pub retry: bool,
-    /// The store error, when the envelope is exactly one.
-    pub store: Option<StoreError>,
-}
-
-/// The server's reply to one request body: the failure kind, if any, and
-/// the bytes to send. Success bytes exist before a success is reported, so
-/// an answer that cannot be encoded is a failure, never a success without a
-/// body.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Reply {
-    pub failure: Option<Kind>,
-    pub body: Vec<u8>,
-}
-
-impl Reply {
-    /// A failure reply.
-    pub fn failure(kind: Kind, message: impl Into<String>) -> Self {
-        Self {
-            failure: Some(kind),
-            body: Failure::new(kind, message).encode(),
-        }
-    }
-}
-
-/// Decode a request body, run it and encode the answer: everything a server
-/// does with a body once it holds the store.
-pub fn serve(store: &mut Store, body: &[u8]) -> Reply {
-    let request: Request = match serde_json::from_slice(body) {
-        Ok(request) => request,
-        Err(error) => {
-            return Reply::failure(
-                Kind::BadRequest,
-                format!("the request does not decode as protocol {PROTOCOL_VERSION}: {error}"),
-            );
-        }
-    };
-    match execute(store, request) {
-        Ok(answer) => match serde_json::to_vec(&answer) {
-            Ok(body) => Reply {
-                failure: None,
-                body,
-            },
-            Err(error) => Reply::failure(
-                Kind::Internal,
-                format!("the answer could not be encoded: {error}"),
-            ),
-        },
-        Err(error) => Reply::failure(Kind::of(&error), error.to_string()),
-    }
 }
 
 /// Each shipped protocol's fingerprint, indexed by version - 1: the xxh3-128

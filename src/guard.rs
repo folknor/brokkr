@@ -328,7 +328,7 @@ fn do_remove(config_path: &std::path::Path) -> Result<(), DevError> {
 
 /// How the enrolled guard answered the `--brokkr-guard-info` handshake.
 enum GuardProbe {
-    /// Answered with the protocol this brokkr expects.
+    /// Reported the protocol version this brokkr expects.
     Current,
     /// Answered, but with a different protocol number.
     Mismatch(u32),
@@ -383,6 +383,8 @@ fn interpret_handshake(capture: &output::CapturedOutput) -> GuardProbe {
             "does not speak the handshake (predates it, or is not the guard)".into(),
         );
     };
+    // The reply identifies the guard's advertised version. Compile admission
+    // happens in the wrapper when it checks the lease and capability.
     if proto == GUARD_PROTOCOL {
         GuardProbe::Current
     } else {

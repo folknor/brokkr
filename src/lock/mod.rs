@@ -59,8 +59,7 @@ pub(crate) use lock_probe::{AcqId, AuthHash, Nonce, RunToken};
 pub(crate) use lock_record::{Record as LockRecord, escape_value, unescape_value};
 
 /// Mutable lock-file state - maintained while brokkr holds the lock so
-/// `brokkr lock` (from another invocation) can see the current child PID
-/// and bench-run progress.
+/// `brokkr lock` (from another invocation) can see the current child PIDs.
 struct LockState {
     /// Whether the holder found a `brokkr.toml`; `project` is its key when it
     /// did and empty when not.
@@ -79,11 +78,9 @@ struct LockState {
     /// This acquisition's public id, naming its control socket
     /// (`crate::lock_service`). `None` for a hold that runs no service (tests).
     acq_id: Option<AcqId>,
-    /// `CODEX_THREAD_ID` / `CODEX_SESSION_ID` from the holder's environment,
-    /// when set. Advisory attribution only ("the holder reports the same codex
-    /// thread as you"); never an identity anything is authorised on.
+    /// `CODEX_THREAD_ID` from the holder's environment, when set. Advisory
+    /// attribution for the same-thread hint.
     codex_thread: String,
-    codex_session: String,
     /// Hash of this acquisition's capability nonce (`crate::hold`), or `None`
     /// while the hold is still draining and has not minted one. `None` is what
     /// makes the drain safe: a guard that reads an empty `auth` refuses, so no
@@ -104,13 +101,7 @@ struct LockState {
     /// captured runner returns. A slot left behind is harmless to a recycled
     /// PID: `--hard` signals only a generation whose starttime still matches.
     children: Vec<(std::thread::ThreadId, TrackedProcess)>,
-    /// Auxiliary long-running child PIDs - mock-servers (sæhrimnir) that
-    /// live across many `child` rotations, each paired with its starttime
-    /// token. Plural because `service --all` keeps one mock per distinct
-    /// fixture alive for the whole cohort. `brokkr kill --hard` SIGKILLs
-    /// each of these alongside `child` so none leak.
-    mocks: Vec<TrackedProcess>,
-    /// Current bench-run progress as `(run, total)` (1-based).
+    /// The nested-guard fixture publishes progress through the legacy field.
     progress: Option<(u32, u32)>,
 }
 
@@ -202,7 +193,7 @@ fn snapshot_of(state: &LockState) -> crate::lock_service::Snapshot {
         draining: state.draining,
         progress: state.progress,
         has_child: !state.children.is_empty(),
-        mocks: state.mocks.len(),
+        mocks: 0,
     }
 }
 
@@ -335,7 +326,6 @@ impl LockGuard {
             state
                 .children
                 .retain(|(thread, tracked)| *thread != me && !tracked.gone());
-            state.mocks.retain(|tracked| !tracked.gone());
             state.children.push((me, child));
             self.inner.publish(&state);
         }
@@ -352,14 +342,12 @@ impl LockGuard {
             state
                 .children
                 .retain(|(thread, tracked)| *thread != me && !tracked.gone());
-            state.mocks.retain(|tracked| !tracked.gone());
             self.inner.publish(&state);
         }
     }
 
-    /// Record current bench-run progress (1-based run index out of total).
-    /// Skips the update when `total <= 1` - a lone "run 1/1" line in
-    /// `brokkr lock` is noise.
+    /// Publish legacy progress to verify that a nested guard updates the
+    /// shared lock record. Live progress uses `lockfile::activity`.
     #[cfg(test)]
     pub fn set_progress(&self, run: u32, total: u32) {
         if total <= 1 {

@@ -1522,7 +1522,7 @@ pub(crate) fn command_output(
     )
 }
 
-/// Run a caller-configured plain command with its chosen inherited streams.
+/// Run the scope fixture's `git init` with its inherited streams.
 #[cfg(test)]
 pub(crate) fn command_status(command: &mut std::process::Command) -> std::io::Result<ExitStatus> {
     run_prepared_plain(command, ChildOptions::DEFAULT).map(|output| output.status)

@@ -80,6 +80,7 @@ pub struct Identity {
     pub pid_ns: String,
     pub time_ns: String,
     pub codex_thread: String,
+    /// Required by the status decoder. New holds send an empty value.
     pub codex_session: String,
 }
 
@@ -90,6 +91,8 @@ pub struct Snapshot {
     pub draining: bool,
     pub progress: Option<(u32, u32)>,
     pub has_child: bool,
+    /// Older status decoders require a count. Keep accepting reported counts
+    /// and send zero for new holds.
     pub mocks: usize,
 }
 
@@ -341,14 +344,13 @@ fn status_reply(shared: &Shared) -> String {
     let Ok(snapshot) = shared.snapshot.try_lock().map(|s| *s) else {
         return "busy\n".into();
     };
-    let (rss_kb, threads) = self_status();
     HolderStatus {
         identity: shared.identity.clone(),
         snapshot,
         held: shared.started.elapsed(),
         cpu: self_cpu().map(|cpu| Duration::from_secs(cpu.as_secs())),
-        rss_kb,
-        threads,
+        rss_kb: self_rss_kb(),
+        threads: None,
         own_cpu: self_cpu(),
         ext: Some(extension(shared)),
     }
@@ -383,21 +385,11 @@ fn extension(shared: &Shared) -> Extension {
     }
 }
 
-/// `VmRSS` (kB) and `Threads` of this process.
-fn self_status() -> (Option<u64>, Option<u64>) {
-    let Ok(text) = std::fs::read_to_string("/proc/self/status") else {
-        return (None, None);
-    };
-    let mut rss = None;
-    let mut threads = None;
-    for line in text.lines() {
-        if let Some(v) = line.strip_prefix("VmRSS:") {
-            rss = v.trim().trim_end_matches(" kB").trim().parse().ok();
-        } else if let Some(v) = line.strip_prefix("Threads:") {
-            threads = v.trim().parse().ok();
-        }
-    }
-    (rss, threads)
+/// `VmRSS` (kB) of this process.
+fn self_rss_kb() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/self/status").ok()?;
+    let value = text.lines().find_map(|line| line.strip_prefix("VmRSS:"))?;
+    value.trim().trim_end_matches(" kB").trim().parse().ok()
 }
 
 /// User plus system CPU of this process (`utime` + `stime`), at tick
@@ -487,6 +479,7 @@ pub struct HolderStatus {
     pub held: Duration,
     pub cpu: Option<Duration>,
     pub rss_kb: Option<u64>,
+    /// Status decoders expect the key. An empty value means unavailable.
     pub threads: Option<u64>,
     /// The holder's own CPU at millisecond resolution (`own_cpu_ms`, absent
     /// from older holders, which send whole seconds only).

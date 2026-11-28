@@ -32,12 +32,10 @@
 //! ([`crate::worktree::record_name`]). One project root can govern several
 //! checkouts (the config-one-level-up layout), each a separate git root with
 //! its own worktrees. They share this one file, so everything that walks it is
-//! scoped to one checkout's names ([`crate::worktree::is_worktree_name`] under
-//! [`crate::worktree::record_prefix`]): pruning drops only *this*
-//! checkout's vanished records, and another checkout's records - which look
-//! missing from here only because they live under a different prefix - are
-//! left alone rather than deleted, which would make that checkout's worktrees
-//! sort oldest and go first at its next eviction.
+//! scoped to the checkout's current and earlier directory keys
+//! ([`crate::worktree::checkout_dirs`]). A record is pruned only when its
+//! slot is absent on disk. This preserves live records in an earlier
+//! directory shared by checkouts whose 32-bit keys collide.
 //!
 //! ## What the bound is and isn't
 //!
@@ -153,13 +151,22 @@ impl Store {
         store.save(project_root)
     }
 
-    /// Drop this checkout's records for worktrees that no longer exist on
-    /// disk, so a stale entry can't be chosen as an eviction victim or inflate
-    /// the count. Records outside `prefix` belong to another checkout sharing
-    /// this project root and are kept (see the module doc).
-    fn prune_missing(&mut self, prefix: &str, existing: &[String]) {
+    /// Drop records for absent slots under this key. A slot that another
+    /// repository owns under the earlier key still has a record to keep.
+    fn prune_missing(&mut self, dir: &Path) {
+        let Some(key) = dir.file_name().and_then(|name| name.to_str()) else {
+            return;
+        };
+        let prefix = format!("{key}/");
         self.entries.retain(|name, _| {
-            !crate::worktree::is_worktree_name(prefix, name) || existing.contains(name)
+            if !crate::worktree::is_worktree_name(&prefix, name) {
+                return true;
+            }
+            let slot = dir.join(&name[prefix.len()..]);
+            match slot.symlink_metadata() {
+                Ok(meta) => meta.is_dir(),
+                Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+            }
         });
     }
 
@@ -214,10 +221,10 @@ pub fn enforce(
         .iter()
         .filter_map(|p| crate::worktree::record_name(p))
         .collect();
-    let prefix = crate::worktree::record_prefix(git_root)?;
-
     let mut store = Store::load(project_root)?;
-    store.prune_missing(&prefix, &listed);
+    for dir in crate::worktree::checkout_dirs(git_root)? {
+        store.prune_missing(&dir);
+    }
 
     let cutting_name = crate::worktree::record_name(cutting);
     let existing: Vec<String> = listed
@@ -309,43 +316,34 @@ mod tests {
         assert_eq!(store.lru_order(&existing), vec!["unrecorded", "known"]);
     }
 
-    const P: &str = "foo-0a1b2c3d/";
-
     #[test]
-    fn prune_missing_drops_records_for_vanished_worktrees() {
-        let gone = format!("{P}0001");
-        let here = format!("{P}0002");
-        let mut store = store_with(&[(gone.as_str(), 100), (here.as_str(), 200)]);
-        store.prune_missing(P, std::slice::from_ref(&here));
-        assert!(store.entries.contains_key(&here));
-        assert!(!store.entries.contains_key(&gone));
-    }
-
-    #[test]
-    fn prune_missing_keeps_a_stale_record_from_inflating_the_count() {
-        // A record for a worktree removed behind brokkr's back would otherwise
-        // make the count look over the bound and evict a live one.
-        let a = format!("{P}abcdef000");
-        let b = format!("{P}{}", "b".repeat(40));
-        let c = format!("{P}{}", "c".repeat(64));
-        let mut store = store_with(&[(a.as_str(), 1), (b.as_str(), 2), (c.as_str(), 3)]);
-        store.prune_missing(P, std::slice::from_ref(&a));
-        assert_eq!(store.entries.len(), 1);
-    }
-
-    #[test]
-    fn prune_missing_leaves_another_checkouts_records_alone() {
-        // One project root governing checkouts `foo` and `foo-bar`: `foo`'s
-        // listing cannot see `foo-bar`'s worktrees, and must not read that as
-        // their having vanished. A pre-container record is likewise left alone.
-        let mine = format!("{P}0001");
-        let theirs = "foo-bar-4e5f6a7b/0001";
-        let legacy = ".brokkr-worktree-foo-0001";
-        let mut store = store_with(&[(mine.as_str(), 1), (theirs, 2), (legacy, 3)]);
-        store.prune_missing(P, &[]);
-        assert!(!store.entries.contains_key(&mine));
-        assert!(store.entries.contains_key(theirs));
-        assert!(store.entries.contains_key(legacy));
+    fn pruning_keeps_live_records_under_both_keys_and_ignores_other_keys() {
+        let dir = crate::test_scratch::scratch("worktree_record", "prune_both_keys");
+        let current = "foo-0000000000000000000000000a1b2c3d";
+        let earlier = "foo-0a1b2c3d";
+        let current_live = format!("{current}/{}", "b".repeat(40));
+        let current_gone = format!("{current}/{}", "c".repeat(64));
+        let earlier_live = format!("{earlier}/0001");
+        let earlier_gone = format!("{earlier}/0002");
+        let other = "foo-bar-4e5f6a7b/0001";
+        let sibling = ".brokkr-worktree-foo-0001";
+        let mut store = store_with(&[
+            (&current_live, 1),
+            (&current_gone, 2),
+            (&earlier_live, 3),
+            (&earlier_gone, 4),
+            (other, 5),
+            (sibling, 6),
+        ]);
+        std::fs::create_dir_all(dir.join(&current_live)).expect("current slot");
+        std::fs::create_dir_all(dir.join(&earlier_live)).expect("earlier slot");
+        for key in [current, earlier] {
+            store.prune_missing(&dir.join(key));
+        }
+        assert_eq!(store.entries.len(), 4);
+        for name in [current_live.as_str(), earlier_live.as_str(), other, sibling] {
+            assert!(store.entries.contains_key(name));
+        }
     }
 
     #[test]

@@ -143,6 +143,10 @@ pub(crate) fn publish(staging: &Path, dir: &Path, width: u32) -> Result<String, 
     stamp_artifacts(&mut meta, png.tmp_path(), json.tmp_path())?;
     std::fs::write(marker.tmp_path(), meta_bytes(&meta)?)?;
 
+    // Digests let readers reject a partial replacement under an old marker.
+    // Retire the marker before either rename so legacy markers without digests
+    // cannot validate a partial replacement left on disk. Generation directories
+    // would require a migration to remove this already fail-closed window.
     match std::fs::remove_file(&published.meta) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

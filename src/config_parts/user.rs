@@ -190,7 +190,17 @@ fn load_user_table() -> Result<Option<(PathBuf, toml::Table)>, DevError> {
 fn parse_user_table(text: &str, path: &Path) -> Result<toml::Table, DevError> {
     let at = |msg: String| DevError::Config(format!("{}: {msg}", crate::output::path(path)));
 
-    let root: toml::Value = toml::from_str(text).map_err(|e| at(e.to_string()))?;
+    let root: toml::Value = toml::from_str(text).map_err(|e| {
+        // Both the source excerpt and the decoder's message can contain input.
+        let location = e
+            .span()
+            .and_then(|span| text.as_bytes().get(..span.start))
+            .map_or_else(String::new, |before| {
+                let line = before.iter().filter(|&&byte| byte == b'\n').count() + 1;
+                format!(" at line {line}")
+            });
+        at(format!("invalid TOML{location}"))
+    })?;
     let table = root
         .as_table()
         .ok_or_else(|| at("root is not a table".into()))?;
@@ -207,4 +217,18 @@ fn parse_user_table(text: &str, path: &Path) -> Result<toml::Table, DevError> {
         }
     }
     Ok(table.clone())
+}
+
+#[cfg(test)]
+#[test]
+fn user_config_toml_errors_locate_the_error_without_printing_the_source() {
+    let path = Path::new("user-layer.toml");
+    let text = "# User configuration\nresults_server = \"https://user:secret@host\" trailing\n";
+    let error = parse_user_table(text, path)
+        .err()
+        .map(|error| error.to_string())
+        .unwrap_or_default();
+    assert!(error.contains("user-layer.toml"), "{error}");
+    assert!(error.contains("invalid TOML at line 2"), "{error}");
+    assert!(!error.contains("secret"), "{error}");
 }

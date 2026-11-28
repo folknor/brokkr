@@ -9,10 +9,15 @@
 //! A scan is not an absence proof: `/proc` enumeration is not atomic, so a
 //! carrier that forks a child and exits while the scan passes it can leave
 //! the child unobserved. What it gives is a best-effort cleanup that is
-//! conservative on every uncertainty it can see: a scan that cannot read the
-//! process table is [`Scan::Unknown`], never an empty one.
+//! conservative about unexpected read failures: a scan with an incomplete
+//! process table is [`Scan::Unknown`]. Permission-denied environment reads
+//! are normal for other users' processes. The serve contract requires its
+//! own processes' environments to remain readable.
 
-use crate::process::{Pid, ProcIdentity, ProcStat};
+use std::io;
+use std::path::Path;
+
+use crate::process::{Pid, ProcIdentity, ProcStat, ProcTable};
 
 /// The variable carrying a served program's generation token.
 pub(crate) const SERVE_ENV: &str = "BROKKR_SERVE";
@@ -57,13 +62,21 @@ pub(crate) enum Exempt {
 
 /// Every visible process carrying `token`. Each environment read is bound to
 /// the generation it was read from: the row is read again afterwards and
-/// discarded when its starttime moved, so a recycled PID never lends one
-/// process's token to another's identity.
+/// discarded when its starttime moved, so a recycled PID cannot lend one
+/// process's token to another's identity. The sweep verifies that identity
+/// again when it binds the signal to a pidfd.
 pub(crate) fn scan(token: &str, exempt: Exempt) -> Scan {
-    let table = match crate::process::ProcTable::snapshot() {
+    scan_at(Path::new("/proc"), token, exempt)
+}
+
+fn scan_at(procfs: &Path, token: &str, exempt: Exempt) -> Scan {
+    let table = match ProcTable::snapshot_at(procfs) {
         Ok(table) => table,
         Err(e) => return Scan::Unknown(format!("cannot read the process table: {e}")),
     };
+    if let Some(reason) = table.incomplete() {
+        return Scan::Unknown(reason.to_owned());
+    }
     let me = std::process::id();
     let exemptions = crate::process::ReaperExemptions::from_parent_pairs(
         me,
@@ -73,14 +86,29 @@ pub(crate) fn scan(token: &str, exempt: Exempt) -> Scan {
     );
     let mut out = Vec::new();
     for (pid, stat) in table.iter() {
-        let Ok(environ) = std::fs::read(format!("/proc/{}/environ", pid.get())) else {
-            continue;
+        let path = procfs.join(format!("{}/environ", pid.get()));
+        let environ = match std::fs::read(&path) {
+            Ok(environ) => environ,
+            Err(error) if ProcStat::is_missing(&error) => continue,
+            // Processes outside the serve contract, including other users'
+            // processes, can legitimately deny access to their environment.
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => continue,
+            Err(error) => {
+                return Scan::Unknown(format!(
+                    "cannot read {}: {error}",
+                    crate::output::path(&path)
+                ));
+            }
         };
         if token_in_environ(&environ) != Some(token.as_bytes()) {
             continue;
         }
-        let Ok(again) = ProcStat::read(*pid) else {
-            continue;
+        let again = match ProcStat::read_at(procfs, *pid) {
+            Ok(again) => again,
+            Err(error) if ProcStat::is_missing(&error) => continue,
+            Err(error) => {
+                return Scan::Unknown(format!("cannot verify /proc/{}/stat: {error}", pid.get()));
+            }
         };
         if again.start() != stat.start() || matches!(again.state(), 'Z' | 'X') {
             continue;
@@ -143,6 +171,38 @@ mod tests {
         let block = b"A=1\0BROKKR_SERVE=abc\0BROKKR_SERVE=def\0";
         assert_eq!(token_in_environ(block), Some(&b"abc"[..]));
         assert_eq!(token_in_environ(b"BROKKR_SERVER=x\0"), None);
+    }
+
+    #[test]
+    fn an_unreadable_visible_process_does_not_retire_a_serve() {
+        let procfs = crate::test_scratch::scratch("serve_carriers", "incomplete_scan");
+        let process = procfs.join("101");
+        std::fs::create_dir(&process).unwrap();
+        let stat = process.join("stat");
+        std::fs::write(&stat, b"malformed row").unwrap();
+        assert!(matches!(
+            scan_at(&procfs, "abc", Exempt::Nothing),
+            Scan::Unknown(why) if why.contains("/101/stat")
+        ));
+
+        // A valid row can have a non-UTF-8 command name.
+        std::fs::write(
+            &stat,
+            b"101 (\xff) S 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 1 0 5 0 0",
+        )
+        .unwrap();
+        let environ = process.join("environ");
+        std::fs::create_dir(&environ).unwrap();
+        assert!(matches!(
+            scan_at(&procfs, "abc", Exempt::Nothing),
+            Scan::Unknown(why) if why.contains("/101/environ")
+        ));
+        std::fs::remove_dir(&environ).unwrap();
+        std::fs::write(&environ, b"BROKKR_SERVE=abc\0").unwrap();
+        assert!(matches!(
+            scan_at(&procfs, "abc", Exempt::Nothing),
+            Scan::Known(carriers) if carriers.len() == 1 && carriers[0].identity.pid().get() == 101
+        ));
     }
 
     /// A real carrier is found; a reader's sweep counts but spares it, being

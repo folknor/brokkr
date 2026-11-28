@@ -34,11 +34,9 @@ CREATE TABLE IF NOT EXISTS run_iterations (
 );
 ";
 
-/// DDL for the canonical plan and context documents of library rows
-/// (`brokkr man library`, Measuring a scenario), keyed by their digest
-/// (`plan-v1:...`, `context-v1:...`) so a document many rows share is stored
-/// once. Content-addressed and never deleted with a row. Referenced by both
-/// the fresh-database path and the v25->v26 migration.
+/// The v25->v26 migration creates this table for canonical library plans
+/// and contexts. Keep the migration DDL and any documents already on disk.
+/// Current readers use the digests stored with the runs.
 pub(super) const LIBRARY_DOCUMENTS_DDL: &str = "\
 CREATE TABLE IF NOT EXISTS library_documents (
     digest      TEXT NOT NULL PRIMARY KEY,
@@ -213,6 +211,7 @@ input_file, input_mb, elapsed_ms, elapsed_us, peak_rss_mb, cargo_features, cargo
 kernel, cpu_governor, avail_memory_mb, storage_notes, uuid, \
 cli_args, project, stop_marker, stop_marker_requested, brokkr_args, arm_key";
 
+// ResultsDb::insert uses this to seed query and deletion fixtures.
 #[cfg(test)]
 pub(super) const INSERT_SQL: &str = "\
 INSERT INTO runs (\
@@ -321,7 +320,6 @@ fn apply_schema(conn: &rusqlite::Connection, version: i64) -> Result<(), DevErro
     conn.execute_batch(SCHEMA)?;
     conn.execute_batch(HOTPATH_TYPED_DDL)?;
     conn.execute_batch(RUN_ITERATIONS_DDL)?;
-    conn.execute_batch(LIBRARY_DOCUMENTS_DDL)?;
     Ok(())
 }
 

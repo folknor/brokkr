@@ -132,11 +132,9 @@ fn is_br(el: &LayoutElement) -> bool {
 /// (src/style.rs) - keep in sync. `INLINE_ELEMENTS` in
 /// `scripts/litehtml-prepare/prepare.js` must be a superset of this list.
 ///
-/// Unlike `br`, this filter applies ONLY to the chrome-only bucket:
-/// the pipeline *does* emit these elements when they are
-/// display:inline-block (MJML nav links, buttons, social tables), and
-/// those matched comparisons catch real bugs, so a path-matched inline
-/// element is always scored.
+/// Chrome emits boxes for visible inline elements. A Chrome-only path on
+/// this list can be a rich-text fold. Matched boxes keep their geometry
+/// comparison, including display:inline-block.
 const INLINE_TAGS: &[&str] = &[
     "span", "a", "strong", "em", "b", "i", "u", "small", "big", "sub", "sup", "code", "kbd",
     "samp", "var", "cite", "abbr", "mark", "del", "ins", "s", "q", "dfn", "ruby", "rt", "rp",
@@ -237,10 +235,8 @@ fn compare_element_sets_with_policy(
         }
 
         let Some(pipe_el) = pipeline_by_path.get(path) else {
-            // Chrome-only. A plain inline element here was folded into a
-            // rich-text leaf - a representation choice, not a defect -
-            // so it leaves the denominator. Other missing boxes count
-            // against the score and are reported without geometry deltas.
+            // The dumps lack the computed display style. Use the tag as
+            // a proxy for a possible rich-text fold on the Chrome side.
             if !is_inline_tag(leaf_tag(ref_el)) {
                 scored += 1;
                 offenders.push(Offender {
@@ -263,6 +259,8 @@ fn compare_element_sets_with_policy(
         }
     }
 
+    // The pipeline emitted these boxes, so rich-text folding cannot explain
+    // a missing path in Chrome's dump.
     for (path, pipe_el) in &pipeline_by_path {
         if !reference_by_path.contains_key(path) && pipe_el.h.abs() >= policy.zero_height_threshold
         {
@@ -611,6 +609,24 @@ mod tests {
         let r = compare_element_sets(&pipeline, &reference);
         assert_eq!(r.total_elements, 2);
         assert_eq!(r.match_pct, 100.0);
+    }
+
+    #[test]
+    fn pipeline_only_inline_box_counts_against_score() {
+        let reference = [el("html", 0.0, 0.0, 800.0, 100.0)];
+        let pipeline = [
+            el("html", 0.0, 0.0, 800.0, 100.0),
+            el("html>span[0]", 10.0, 10.0, 80.0, 16.0),
+        ];
+        let r = compare_element_sets(&pipeline, &reference);
+        assert_eq!(r.total_elements, 2);
+        assert_eq!(r.match_pct, 50.0);
+        assert_eq!(r.offenders.len(), 1);
+        assert_eq!(r.offenders[0].path, "html>span[0]");
+        assert!(matches!(
+            r.offenders[0].kind,
+            OffenderKind::MissingFromReference
+        ));
     }
 
     #[test]

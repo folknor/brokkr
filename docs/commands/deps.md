@@ -25,10 +25,12 @@ brokkr deps --json              # NDJSON
 brokkr deps --no-fail           # exit 0 even when findings exist
 ```
 
-The exit code is `1` if any finding exists and `0` otherwise. Findings are a
-duplicate version, a git or path dependency, a publish cycle, or an unused
-workspace dependency. Native-code and ccu events are informational and
-don't drive the exit code. `--no-fail` always exits 0, for report-only CI runs.
+A completed audit exits `1` if it has any findings and `0` otherwise.
+Findings include duplicate versions, git and path dependencies,
+publish cycles and unused workspace dependencies. Native-code and ccu
+events are informational. With `--no-fail`, findings also exit `0`.
+Errors such as invalid configuration, failed metadata loading or failed
+output still fail the command.
 
 ## Output
 
@@ -38,6 +40,7 @@ more events.
 - **Text**: the default, `[deps]`-prefixed lines grouped by phase. Every
   finding prints, with no cap and no flag to set one.
 - **JSON**: `--json` emits NDJSON on stdout, one type-tagged event per line.
+  Operator messages, including lock waits and errors, go to stderr.
 
 A successful full audit ends with a `summary` event; focus mode emits chain
 records instead. The summary has these fields:
@@ -106,9 +109,9 @@ The header (wrapped here for width) has these fields:
   sparse-index `sparse+` alike), `workspace` or `path`.
 - **`manifest`**: the resolved `Cargo.toml`, with `$HOME` collapsed to `~`.
 
-The JSON output has the same `source` and `manifest` on each chain record.
-An optional `prefix_note` keeps the explanation when a record came from an
-all-target or substring fallback.
+Each JSON record has the same `source` and uses Cargo's absolute path in
+`manifest_path`. An optional `prefix_note` keeps the explanation when a
+record came from an all-target or substring fallback.
 
 Resolution falls back in three steps:
 

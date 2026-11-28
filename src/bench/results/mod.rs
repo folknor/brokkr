@@ -8,8 +8,9 @@
 //! Each view reads runs against the marks they were selected under, held
 //! in a `Listing`, `Lookup` or `Comparison`. A hidden run is shown with what
 //! hid it, and every run under the name its rename chain resolves to, a
-//! differing stored name disclosed. A remote run answer must match the
-//! requested identity and child loading, with an in-bounds result index.
+//! differing stored name disclosed. A remote selection must honor a requested
+//! uuid prefix. A remote run answer must match the requested identity and child
+//! loading, with an in-bounds result index.
 //! [`BenchReader::resolve`] is `brokkr sidecar`'s lookup, one run read whole.
 
 mod annotations;
@@ -261,7 +262,22 @@ impl BenchReader {
                     filter: filter.clone(),
                     at,
                 })? {
-                    wire::Answer::Selected(selection) => Ok(selection),
+                    wire::Answer::Selected(selection) => {
+                        if let Some(prefix) = &filter.uuid_prefix {
+                            let needle = prefix.to_ascii_lowercase();
+                            if let Some(uuid) = selection
+                                .uuids
+                                .iter()
+                                .find(|uuid| !uuid.starts_with(needle.as_str()))
+                            {
+                                return Err(DevError::Database(format!(
+                                    "results server {}: select returned UUID {uuid:?} outside requested prefix {prefix:?}",
+                                    client.shown()
+                                )));
+                            }
+                        }
+                        Ok(selection)
+                    }
                     other => Err(mismatched(client, "select", &other)),
                 }
             }
@@ -369,8 +385,9 @@ impl BenchReader {
         selection.uuids.truncate(filter.limit);
         let mut runs = self.load(&selection.uuids, false)?;
         for run in &mut runs {
-            // The summary preserves the result index and pairing key. A
-            // child-ranked result needs the full iteration for its wall.
+            // The wire's selection has no wall kind, and its summary has
+            // no child wall. Fetching children up front would also read full
+            // evidence for block-ranked runs that only need their summary.
             if run.best_iteration.is_some() && !block_wall_key(&run.pairing_key) {
                 *run = self.load_one(&run.doc.uuid, true)?;
             }

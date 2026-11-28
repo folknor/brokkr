@@ -62,6 +62,16 @@ invariant it can't enforce. Under the config-one-level-up layout the project
 root gives the wrong key, which is why the purge reports `removed N of M
 worktrees found` whenever the two counts differ.
 
+New slots use a 128-bit hash of the canonical build root in their checkout
+key. `worktree::list` looks under that key and the earlier 32-bit key for
+purge, preview and eviction. Brokkr leaves earlier slots in place because
+Git registrations, target links and retention records refer to their paths.
+
+For slots under the earlier key, brokkr checks the Git repository when the
+checkout's `.git` file identifies it. A slot without usable Git metadata
+stays eligible for purge by its original key. If two build roots share that
+key and Git gives no distinction, the layout cannot say which root cut it.
+
 Brokkr constructs each isolated target path under Cargo's currently resolved
 target root. Reuse requires the slot's target link to match that path and the
 directories below the target root to be free of symlinks. That check also

@@ -34,17 +34,6 @@ mod resources;
 pub(crate) mod results;
 pub(crate) mod runner;
 mod script_lines;
-// The server's side of the wire (`wire::execute`, `wire::serve`) and the
-// readers of a whole stored document and of the transaction state are the
-// server's alone: an expectation goes unfulfilled, and so fails the build,
-// once brokkr uses them all.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the store's server-side entry points are used by brokkr-results-server only"
-    )
-)]
 pub(crate) mod store;
 #[cfg(test)]
 mod store_tests;

@@ -291,6 +291,7 @@ impl Measurement {
         }
     }
 
+    /// Read the same column pair from both current and historical rows.
     pub(super) fn from_columns(name: &str, alloc: bool) -> Option<Self> {
         match (name, alloc) {
             ("timing", false) => Some(Self::Timing),
@@ -852,6 +853,7 @@ pub struct StderrCapture {
     /// Whether the call's borrow was released before the snapshot. Without
     /// it something the child started may still have been writing, so the
     /// size and tail are what the spool held then, not its final contents.
+    /// The store and wire both use the field name `released`.
     pub released: bool,
     /// The spool's size as observed for the snapshot; absent when it could
     /// not be observed.

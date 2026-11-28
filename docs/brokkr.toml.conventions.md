@@ -818,10 +818,10 @@ The keys:
   alphabetical within each blank-line-separated group of a dependency table.
   The tables are `[dependencies]`, `[dev-dependencies]`,
   `[build-dependencies]` and `[workspace.dependencies]`, including the Cargo
-  underscore aliases and target-cfg variants. Only package, target and
-  workspace dependency tables are checked; brokkr ignores similarly named
-  tables under package metadata. A blank line resets the ordering, so
-  intentionally grouped manifests pass.
+  underscore aliases and target-cfg variants. The same ordering applies to
+  inline tables. brokkr checks package, target and workspace dependency
+  tables and ignores similarly named tables under package metadata. A blank
+  line resets the ordering, so intentionally grouped manifests pass.
 - **`section_order`** (a list; empty means off): the required relative order
   of top-level sections. Only sections both present and listed are
   constrained; a listed section before an earlier-listed one is a violation.
@@ -845,13 +845,19 @@ The keys:
 
 Each `[[manifest.version_align]]` entry lists `crates` whose version
 requirements must agree at `granularity`, `"minor"` (the default) or
-`"major"`. brokkr skips absent crates, so a group fires only when two or more
-are present. brokkr reads bare strings, version fields and inherited
-workspace requirements. For inheritance, include the owning workspace's
-`Cargo.toml` in the scan. brokkr uses the manifest's own workspace, its
-explicit `package.workspace` within the scan, or the nearest scanned
-ancestor workspace. Workspace declarations can use regular or inline TOML
-tables. This example keeps `arrow` and `parquet` on one minor version:
+`"major"`. When two or more listed dependency keys have version
+requirements, brokkr compares every version it finds for those keys across
+package, target and workspace dependency tables. It reads bare strings,
+version fields and inherited workspace requirements in regular and inline
+TOML tables.
+
+For inheritance, brokkr uses the manifest's own workspace, the root named
+by `package.workspace` within the project, or the nearest ancestor
+workspace within the project. brokkr can read a root for inheritance even
+when `paths` or `exclude` leaves it out of the scan. An unreadable or
+unparseable ancestor manifest ends the lookup.
+
+This example keeps `arrow` and `parquet` on one minor version:
 
 ```toml
 [[manifest.version_align]]
@@ -866,10 +872,10 @@ subtables can provide a header comment above the table header. A matching
 group must contain at least one dependency declaration.
 
 For each package in `forbidden_in`, brokkr checks package and target
-dependencies against the group in the package's workspace. A workspace
-without a matching group contributes no restriction. The marker must match
-in at least one scanned workspace. This example keeps adapter dependencies
-out of two core crates:
+dependencies against the group in the package's workspace. Include the
+workspace root in the scan to apply its group. The marker must match in at
+least one scanned workspace. This example keeps adapter dependencies out of
+two core crates:
 
 ```toml
 [manifest.adapter_group]
