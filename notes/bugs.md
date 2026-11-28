@@ -31,12 +31,6 @@ Defects turned up by the hygiene hunt. Each entry says what the hunter traced; n
 
 ## Visual projects and datasets
 
-## BUG-190 - The test output fallback can replay malformed Cargo lines
-
-Sites: `src/test_runner/output.rs`.
-`filter_test` replays the whole captured stdout when it sees a generic `FAILED` marker with no parsed failures or count, so the raw fallback can include Cargo-looking lines the JSON parser now declines to echo.
-Reported by: wave 15 fixer (lateral).
-
 ## BUG-191 - An unknown publication outcome can hide the final refusal
 
 Sites: `src/bench/publication.rs`.

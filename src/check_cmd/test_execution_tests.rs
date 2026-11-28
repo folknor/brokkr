@@ -44,6 +44,56 @@ mod serial_shim_tests {
 }
 
 #[cfg(test)]
+mod serial_stdout_tests {
+    use super::SerialStdout;
+
+    const ARTIFACT: &str = r#"{"reason":"compiler-artifact","target":{"name":"FAILED_crate"}}"#;
+    const BROKEN: &str = r#"{"reason":"compiler-message","message":{"rendered":"secret FAILED"#;
+    const FINISHED: &str = r#"{"reason":"build-finished","success":true}"#;
+
+    #[test]
+    fn cargo_records_never_reach_the_test_renderer() {
+        let stdout = format!("{ARTIFACT}\n{BROKEN}\ntool print\n{FINISHED}\nrunning 1 test\n");
+        let streams = SerialStdout::split(&stdout);
+        assert!(streams.build.ends_with(&format!("{FINISHED}\n")));
+        assert_eq!(streams.tests, "running 1 test\n");
+        let out = streams.test_output();
+        assert_eq!(out, "tool print\nrunning 1 test\n");
+        // The raw fallback has no FAILED to key on and nothing to echo.
+        let rendered = crate::test_runner::filter_test(&out, "");
+        assert!(!rendered.contains("secret"), "{rendered}");
+        assert!(!rendered.contains("compiler-artifact"), "{rendered}");
+    }
+
+    #[test]
+    fn a_tests_own_cargo_shaped_line_stays_test_output() {
+        let own = r#"{"reason":"fixture check FAILED"}"#;
+        let stdout = format!("{FINISHED}\n{own}\n");
+        let streams = SerialStdout::split(&stdout);
+        assert_eq!(streams.tests, format!("{own}\n"));
+        assert!(streams.test_output().contains(own));
+    }
+
+    #[test]
+    fn no_terminator_keeps_everything_build_side() {
+        let stdout = format!("{ARTIFACT}\n{BROKEN}\n");
+        let streams = SerialStdout::split(&stdout);
+        assert_eq!(streams.build, stdout);
+        assert_eq!(streams.tests, "");
+        assert_eq!(streams.test_output(), "");
+        assert!(!streams.malformed_terminator);
+    }
+
+    #[test]
+    fn an_undecodable_success_is_flagged() {
+        let stdout = "{\"reason\":\"build-finished\",\"success\":\"true\"}\nrunning 1 test\n";
+        let streams = SerialStdout::split(stdout);
+        assert!(streams.malformed_terminator);
+        assert_eq!(streams.tests, "running 1 test\n");
+    }
+}
+
+#[cfg(test)]
 mod serial_record_tests {
     #![allow(clippy::expect_used)]
 

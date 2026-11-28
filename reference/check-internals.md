@@ -1331,9 +1331,22 @@ stdout loses cargo's JSON records, since a workspace emits one
 `compiler-artifact` record per unit, the bulk of the stream. The exception is
 an error-level `compiler-message` the allow lists removed from the list. It
 keeps its formatted diagnostic, since it's still a reason cargo failed. A
-cargo line the JSON decoder rejects is already in the list verbatim, in its
-parser error, including when a macro backtrace exceeds serde_json's nesting
-limit.
+cargo line the JSON decoder rejects is already in the list as its line number
+and parser error, including when a macro backtrace exceeds serde_json's
+nesting limit. The line itself is never echoed: it can carry environment
+values or unbounded text.
+
+A failed serial `cargo test` run cuts stdout at its first `build-finished`
+record. The part before it is cargo's record stream and feeds the build
+diagnostics; the part after is what the test binaries printed. The test
+renderer, raw `FAILED` fallback included, sees only the test part plus any
+non-record line from the build part, so it never replays a cargo record, and
+a test's own cargo-shaped line is not mistaken for one. Only the test part
+can supply the `test result:` summary that selects the test report. A build
+error beside a test summary, such as an undecodable record ahead of the
+terminator, prints above the test report, and a terminator whose `success`
+does not decode is named on its own line. The parallel and isolated lanes launch test binaries
+directly, so their stdout holds no cargo records to drop.
 
 stderr, when it holds an `error` block, prints every error block the list
 doesn't already have, plus a trailer counting the warnings withheld

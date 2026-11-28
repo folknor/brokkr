@@ -1305,8 +1305,8 @@ fn is_self_contained(text: &str, has_header: bool) -> bool {
 /// What one line of a failed run's stdout contributes to its report
 /// ([`failed_run_streams`]): a non-JSON line itself, an error-level
 /// `compiler-message` that `keep` rejected as a typed diagnostic, any other
-/// cargo record nothing. A cargo JSON decode error, including its raw line,
-/// is already in the diagnostic list.
+/// cargo record nothing. A cargo JSON decode error is already in the
+/// diagnostic list, by position and parser error, without the raw line.
 /// Parsed rather than prefix-matched, so a tool line that merely starts with
 /// `{` survives.
 fn failed_stdout_line(

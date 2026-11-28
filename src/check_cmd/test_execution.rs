@@ -263,6 +263,60 @@ pub(crate) fn cargo_build_status<'a>(
     })
 }
 
+/// A serial `cargo test --message-format=json` stdout, cut at its first
+/// `build-finished` record. Cargo writes one terminator per invocation after
+/// compiling every target and before running any, so `build` is cargo's record
+/// stream (terminator included) and `tests` is what the test binaries printed,
+/// which can hold cargo-shaped lines of their own. With no terminator the
+/// whole capture is build-side.
+struct SerialStdout<'a> {
+    build: &'a str,
+    tests: &'a str,
+    /// The terminator was a `build-finished` record whose `success` did not
+    /// decode. The diagnostic reader sees it as an ordinary record, so the
+    /// failure report has to name it.
+    malformed_terminator: bool,
+}
+
+impl<'a> SerialStdout<'a> {
+    fn split(stdout: &'a str) -> Self {
+        let mut offset = 0;
+        for line in stdout.split_inclusive('\n') {
+            offset += line.len();
+            if let Some(CargoRecord::BuildFinished(status)) =
+                CargoRecord::parse(line.trim_end_matches(['\n', '\r']))
+            {
+                return Self {
+                    build: &stdout[..offset],
+                    tests: &stdout[offset..],
+                    malformed_terminator: status.is_err(),
+                };
+            }
+        }
+        Self {
+            build: stdout,
+            tests: "",
+            malformed_terminator: false,
+        }
+    }
+
+    /// What the test renderer may replay: the build side's non-record lines
+    /// (a tool's own stdout during the build), then the tests' output
+    /// verbatim. Cargo records stay out, so a raw fallback never echoes one,
+    /// an undecodable one included; the build diagnostics report those.
+    fn test_output(&self) -> String {
+        let mut out = String::new();
+        for line in crate::cargo_json::cargo_lines(self.build) {
+            if matches!(line.event, crate::cargo_json::CargoEvent::OtherOutput) {
+                out.push_str(line.text);
+                out.push('\n');
+            }
+        }
+        out.push_str(self.tests);
+        out
+    }
+}
+
 /// A shared uplift path can hold only one support executable at launch.
 fn verify_support_paths(artifacts: &[SupportArtifact]) -> Result<(), DevError> {
     let mut by_path = std::collections::HashMap::new();
@@ -1130,11 +1184,26 @@ fn run_one_test_sweep(
     {
         observe.missing_streams();
     }
-    let diagnostics = owned_build_diagnostics(&stdout, &stderr, owners);
+    let streams = SerialStdout::split(&stdout);
+    let diagnostics = owned_build_diagnostics(streams.build, &stderr, owners);
     if !captured.success() || verdict != test_runner::LaneVerdict::Pass {
         output::error(&full_command);
-        let has_test_summary = stdout.lines().any(|line| line.starts_with("test result:"));
+        let test_stdout = streams.test_output();
+        // Only a test binary writes a real summary; a build tool's lookalike
+        // ahead of the terminator does not count.
+        let has_test_summary = streams.tests.lines().any(|line| line.starts_with("test result:"));
+        if streams.malformed_terminator {
+            output::error("cargo reported a malformed build-finished record");
+        }
         let has_compile_error = diagnostics.iter().any(crate::diagnostic::Diagnostic::is_error);
+        if has_test_summary && has_compile_error {
+            // A build error beside a test report: an undecodable record ahead
+            // of `build-finished` is reported here, since the test renderer
+            // never sees cargo's records.
+            if let Some(rendered) = render_build_diagnostics("cargo test", &diagnostics, false) {
+                output::error(&rendered);
+            }
+        }
         if !has_test_summary && has_compile_error {
             if let Some(rendered) = render_build_diagnostics("cargo test", &diagnostics, false) {
                 output::error(&rendered);
@@ -1144,7 +1213,7 @@ fn run_one_test_sweep(
                 output::error(remaining_stderr.trim());
             }
         } else {
-            output::error(&crate::test_runner::filter_test(&stdout, &stderr));
+            output::error(&crate::test_runner::filter_test(&test_stdout, &stderr));
         }
         // A red test speaks for itself; a broken record does not, and cargo's
         // summary above can read all green while it fails the sweep.
