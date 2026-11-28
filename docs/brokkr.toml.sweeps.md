@@ -797,11 +797,13 @@ on its `l3 domain:` line.
 brokkr also caps the default budget by the cgroup v2 `cpu.max` quotas in the
 calling thread's group and its visible ancestors: quota divided by period,
 rounded down, with a minimum of one. Unlimited, unreadable or malformed
-quota files add no cap. brokkr can't probe ancestors hidden by a cgroup mount
-or namespace. An explicit `budget = N` bypasses the default and its quota
-cap.
+quota files add no cap. The `parallel:` line in `brokkr env` shows the
+effective default budget after any cap, including when brokkr falls back to
+logical parallelism or its fixed default. brokkr can't probe ancestors hidden
+by a cgroup mount or namespace. An explicit `budget = N` bypasses the
+default and its quota cap.
 
-Neither host-relative budget counts logical CPUs. Two tests on the SMT
+Both host-relative budgets prefer physical cores. Two tests on the SMT
 siblings of one core contend for that core's execution resources. On a
 chiplet part, two tests on separate dies pay fabric latency on every shared
 cache line. Both look like parallelism without delivering it, so a default

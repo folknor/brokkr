@@ -1,30 +1,28 @@
 //! A fixture's published Chrome reference: `chrome.png`, `chrome.json` and the
 //! `chrome.meta.json` sidecar in `fixtures/<id>/`.
 //!
-//! The sidecar is the reference's commit marker. Capture writes all three into
-//! a staging directory, and [`publish`] removes the published sidecar before it
-//! replaces either artifact and moves the new sidecar in only after both. So a
-//! sidecar that is present describes the PNG and JSON beside it, and a publish
-//! interrupted anywhere leaves no sidecar, which [`inspect`] reports as
-//! unusable rather than letting a later run score half of one capture against
-//! half of another. That holds for brokkr as the only writer, under the
-//! command lock; a hand edit of the files is not something it can detect.
+//! Capture prepares all three replacement files beside their destinations.
+//! Under the command lock, publication takes the old marker away before
+//! replacing either artifact and commits the new marker last. The fixed
+//! filenames require separate renames, so an interrupted publication fails
+//! closed if it stops after marker removal. Unlocked readers can see that
+//! interval as an unusable reference.
 //!
-//! The sidecar carries the viewport the capture ran at, so a reference taken
-//! at another width than the fixture now resolves to is unusable as well, and
-//! a `reference_id` that brokkr assigns. Each scored result records the id of
-//! the reference it was scored against, which is how `approve` tells that the
-//! reference has been replaced since. capture.js writes the sidecar without an
-//! id; brokkr adds one before publishing, and gives a published sidecar from
-//! before ids existed one on its next run ([`adopt`]).
+//! The marker records the capture viewport, a brokkr-assigned id and the
+//! artifact digests. Approvals compare ids and check that the current files
+//! still match their digests. Legacy markers can lack digests or an id.
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
+use crate::atomic_write::Staged;
 use crate::error::DevError;
 
 const PNG: &str = "chrome.png";
 const JSON: &str = "chrome.json";
 const META: &str = "chrome.meta.json";
+const PNG_DIGEST: &str = "png_xxh128";
+const JSON_DIGEST: &str = "json_xxh128";
 
 /// The three files of one reference generation in `dir`.
 pub(crate) struct ReferenceFiles {
@@ -55,45 +53,45 @@ pub(crate) enum Inspection {
     Unusable(String),
 }
 
-/// Judge the reference in `dir` for a comparison at `width`. A missing file,
-/// an unreadable or malformed sidecar, or a capture at another width is
-/// [`Inspection::Unusable`]; only I/O failures other than a missing file are
-/// errors.
+/// Check the reference at `width`. Missing files, invalid metadata and
+/// artifact mismatches are unusable. Legacy artifacts are decoded and parsed
+/// to establish whether they can be scored.
 pub(crate) fn inspect(dir: &Path, width: u32) -> Result<Inspection, DevError> {
     let files = ReferenceFiles::in_dir(dir);
-    for path in [&files.png, &files.json] {
-        if !path.try_exists()? {
-            return Ok(Inspection::Unusable(format!(
-                "{} is missing",
-                file_name(path)
-            )));
-        }
-    }
     let meta = match read_meta(&files.meta)? {
         Ok(meta) => meta,
         Err(reason) => return Ok(Inspection::Unusable(reason)),
     };
-    Ok(judge_meta(&meta, width))
+    let inspection = judge_meta(&meta, width);
+    if matches!(&inspection, Inspection::Unusable(_)) {
+        return Ok(inspection);
+    }
+    if let Err(reason) = check_artifacts(&files, &meta)? {
+        return Ok(Inspection::Unusable(reason));
+    }
+    Ok(inspection)
 }
 
 /// Give an unidentified published reference an id, rewriting its sidecar
 /// atomically, and return the id. Only for a reference [`inspect`] found
 /// [`Inspection::Unidentified`] at `width`.
 pub(crate) fn adopt(dir: &Path, width: u32) -> Result<String, DevError> {
-    let path = ReferenceFiles::in_dir(dir).meta;
-    let mut meta = match read_meta(&path)? {
+    let files = ReferenceFiles::in_dir(dir);
+    let mut meta = match read_meta(&files.meta)? {
         Ok(meta) => meta,
         Err(reason) => return Err(DevError::Verify(reason)),
     };
     if judge_meta(&meta, width) != Inspection::Unidentified {
         return Err(DevError::Internal(format!(
             "{} is not an unidentified reference at {width}px",
-            crate::output::path(&path)
+            crate::output::path(&files.meta)
         )));
     }
     let id = crate::db::generate_uuid()?;
+    validate_artifacts(&files.png, &files.json)?;
+    stamp_artifacts(&mut meta, &files.png, &files.json)?;
     stamp_id(&mut meta, &id);
-    write_meta(&path, &meta)?;
+    write_meta(&files.meta, &meta)?;
     Ok(id)
 }
 
@@ -106,27 +104,45 @@ pub(crate) fn adopt(dir: &Path, width: u32) -> Result<String, DevError> {
 /// and the sidecar last.
 pub(crate) fn publish(staging: &Path, dir: &Path, width: u32) -> Result<String, DevError> {
     let staged = ReferenceFiles::in_dir(staging);
-    let mut meta = match inspect(staging, width)? {
-        Inspection::Unidentified => match read_meta(&staged.meta)? {
-            Ok(meta) => meta,
-            Err(reason) => return Err(DevError::Verify(reason)),
-        },
+    let mut meta = read_meta(&staged.meta)?.map_err(DevError::Verify)?;
+    match judge_meta(&meta, width) {
+        Inspection::Unidentified => {}
         Inspection::Usable { .. } => {
             return Err(DevError::Verify(
                 "capture wrote a reference_id; brokkr assigns it".into(),
             ));
         }
-        Inspection::Unusable(reason) => {
-            return Err(DevError::Verify(format!(
-                "capture did not produce a complete reference: {reason}"
-            )));
-        }
-    };
-    let id = crate::db::generate_uuid()?;
-    stamp_id(&mut meta, &id);
-    write_meta(&staged.meta, &meta)?;
+        Inspection::Unusable(reason) => return Err(DevError::Verify(reason)),
+    }
 
     let published = ReferenceFiles::in_dir(dir);
+    for path in [&published.png, &published.json, &published.meta] {
+        match std::fs::symlink_metadata(path) {
+            Ok(info) if info.is_file() => {}
+            Ok(_) => {
+                return Err(DevError::Verify(format!(
+                    "cannot replace {}: expected a regular file",
+                    crate::output::path(path)
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+
+    // Copy before retiring the marker. Each partial file is beside its
+    // destination, so the capture cache can live on another filesystem.
+    let png = Staged::stable(&published.png)?;
+    let json = Staged::stable(&published.json)?;
+    let marker = Staged::stable(&published.meta)?;
+    std::fs::copy(&staged.png, png.tmp_path())?;
+    std::fs::copy(&staged.json, json.tmp_path())?;
+    validate_artifacts(png.tmp_path(), json.tmp_path())?;
+    let id = crate::db::generate_uuid()?;
+    stamp_id(&mut meta, &id);
+    stamp_artifacts(&mut meta, png.tmp_path(), json.tmp_path())?;
+    std::fs::write(marker.tmp_path(), meta_bytes(&meta)?)?;
+
     match std::fs::remove_file(&published.meta) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -137,17 +153,76 @@ pub(crate) fn publish(staging: &Path, dir: &Path, width: u32) -> Result<String, 
             )));
         }
     }
-    std::fs::rename(&staged.png, &published.png)?;
-    std::fs::rename(&staged.json, &published.json)?;
-    std::fs::rename(&staged.meta, &published.meta)?;
+    png.commit()?;
+    json.commit()?;
+    marker.commit()?;
     Ok(id)
 }
 
-fn file_name(path: &Path) -> String {
-    path.file_name().map_or_else(
-        || path.display().to_string(),
-        |name| name.to_string_lossy().into_owned(),
-    )
+fn validate_artifacts(png: &Path, json: &Path) -> Result<(), DevError> {
+    let input = std::io::BufReader::new(std::fs::File::open(png)?);
+    crate::visual::compare::decode_png_reader(input, png)?;
+    super::compare::validate_reference_layout(json)
+}
+
+fn check_artifacts(
+    files: &ReferenceFiles,
+    meta: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Result<(), String>, DevError> {
+    for (name, path, key) in [
+        (PNG, &files.png, PNG_DIGEST),
+        (JSON, &files.json, JSON_DIGEST),
+    ] {
+        // Legacy markers have no digests. Preserve their identities and
+        // validate their content until the next capture can stamp digests.
+        match std::fs::metadata(path) {
+            Ok(info) if info.is_file() => {}
+            Ok(_) => return Ok(Err(format!("{name} is not a regular file"))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Err(format!("{name} is missing")));
+            }
+            Err(e) => return Err(e.into()),
+        }
+        if let Some(expected) = meta.get(key) {
+            let digest = artifact_digest(path)?;
+            if expected.as_str() != Some(digest.as_str()) {
+                return Ok(Err(format!("{name} does not match {META}")));
+            }
+        }
+    }
+    if !meta.contains_key(PNG_DIGEST) || !meta.contains_key(JSON_DIGEST) {
+        if meta.contains_key(PNG_DIGEST) || meta.contains_key(JSON_DIGEST) {
+            return Ok(Err(format!("{META} has incomplete artifact digests")));
+        }
+        if let Err(e) = validate_artifacts(&files.png, &files.json) {
+            return Ok(Err(e.to_string()));
+        }
+    }
+    Ok(Ok(()))
+}
+
+fn stamp_artifacts(
+    meta: &mut serde_json::Map<String, serde_json::Value>,
+    png: &Path,
+    json: &Path,
+) -> Result<(), DevError> {
+    for (path, key) in [(png, PNG_DIGEST), (json, JSON_DIGEST)] {
+        meta.insert(key.into(), artifact_digest(path)?.into());
+    }
+    Ok(())
+}
+
+fn artifact_digest(path: &Path) -> std::io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let mut digest = xxhash_rust::xxh3::Xxh3::new();
+    let mut buf = [0; 8192];
+    loop {
+        let len = file.read(&mut buf)?;
+        if len == 0 {
+            return Ok(format!("{:032x}", digest.digest128()));
+        }
+        digest.update(&buf[..len]);
+    }
 }
 
 /// The sidecar as a JSON object, or the reason it is not one. Kept as a
@@ -204,11 +279,15 @@ fn write_meta(
     path: &Path,
     meta: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), DevError> {
-    let mut text = serde_json::to_string_pretty(meta)
-        .map_err(|e| DevError::Internal(format!("cannot serialize {META}: {e}")))?;
-    text.push('\n');
-    crate::atomic_write::replace(path, text.as_bytes())?;
+    crate::atomic_write::replace(path, &meta_bytes(meta)?)?;
     Ok(())
+}
+
+fn meta_bytes(meta: &serde_json::Map<String, serde_json::Value>) -> Result<Vec<u8>, DevError> {
+    let mut bytes = serde_json::to_vec_pretty(meta)
+        .map_err(|e| DevError::Internal(format!("cannot serialize {META}: {e}")))?;
+    bytes.push(b'\n');
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -219,8 +298,16 @@ mod tests {
 
     fn write_reference(dir: &Path, meta: &str) {
         std::fs::create_dir_all(dir).unwrap();
-        std::fs::write(dir.join(PNG), b"png").unwrap();
-        std::fs::write(dir.join(JSON), b"[]").unwrap();
+        let mut encoder = png::Encoder::new(std::fs::File::create(dir.join(PNG)).unwrap(), 1, 1);
+        encoder.set_color(png::ColorType::Rgb);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[0, 0, 0]).unwrap();
+        writer.finish().unwrap();
+        std::fs::write(
+            dir.join(JSON),
+            br#"[{"path":"html","x":0,"y":0,"w":1,"h":1}]"#,
+        )
+        .unwrap();
         std::fs::write(dir.join(META), meta).unwrap();
     }
 
@@ -292,14 +379,16 @@ mod tests {
         let old = adopt(&dir, 800).unwrap();
 
         write_reference(&staging, r#"{"viewport":{"width":720,"height":600}}"#);
-        std::fs::write(staging.join(PNG), b"new png").unwrap();
         let new = publish(&staging, &dir, 720).unwrap();
         assert_ne!(old, new);
         assert_eq!(
             inspect(&dir, 720).unwrap(),
             Inspection::Usable { reference_id: new }
         );
-        assert_eq!(std::fs::read(dir.join(PNG)).unwrap(), b"new png");
+        assert_eq!(
+            std::fs::read(dir.join(PNG)).unwrap(),
+            std::fs::read(staging.join(PNG)).unwrap()
+        );
     }
 
     #[test]
@@ -317,6 +406,42 @@ mod tests {
         assert_eq!(
             inspect(&dir, 800).unwrap(),
             Inspection::Usable { reference_id: old }
+        );
+    }
+
+    #[test]
+    fn corrupt_staged_artifacts_leave_the_published_reference_usable() {
+        let root = crate::test_scratch::scratch("litehtml_reference", "corrupt");
+        let dir = root.join("fixture");
+        let staging = root.join("staging");
+        write_reference(&dir, META_800);
+        let id = adopt(&dir, 800).unwrap();
+        for (name, bytes) in [(PNG, b"invalid PNG".as_slice()), (JSON, b"[]".as_slice())] {
+            write_reference(&staging, META_800);
+            std::fs::write(staging.join(name), bytes).unwrap();
+            assert!(publish(&staging, &dir, 800).is_err());
+            assert_eq!(
+                inspect(&dir, 800).unwrap(),
+                Inspection::Usable {
+                    reference_id: id.clone()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn an_artifact_edit_invalidates_the_same_reference_id() {
+        let dir = crate::test_scratch::scratch("litehtml_reference", "edit");
+        write_reference(&dir, META_800);
+        adopt(&dir, 800).unwrap();
+        std::fs::write(
+            dir.join(JSON),
+            br#"[{"path":"html","x":0,"y":0,"w":2,"h":1}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            inspect(&dir, 800).unwrap(),
+            Inspection::Unusable("chrome.json does not match chrome.meta.json".into())
         );
     }
 

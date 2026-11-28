@@ -156,35 +156,29 @@ An `ERROR` last run records no width and is shown as it is.
 
 ## Chrome reference
 
-In litehtml, a fixture's reference is three files in `fixtures/ID/`:
-`chrome.png`, `chrome.json` and the `chrome.meta.json` sidecar. It is usable
-for a run when all three are there, the sidecar parses, and the viewport
-width it records is the width the fixture renders at (`viewport_width`; see
-`brokkr man litehtml`).
+In litehtml, a fixture's reference consists of `chrome.png`, `chrome.json`
+and `chrome.meta.json` in `fixtures/ID/`. A run requires a usable reference
+whose recorded viewport width matches the fixture's `viewport_width`.
+See `brokkr man litehtml` for the width setting.
 
-brokkr renders the pipeline at that same width, so it never scores a
-reference captured at another width against it. The pixel diff pads the
-smaller image rather than failing, so a cross-width comparison would be a
-plausible, silent score.
+brokkr renders the pipeline at that same width. The pixel diff pads the
+smaller image, so mismatched viewports could otherwise produce a score.
 
-brokkr writes a capture to `.brokkr/litehtml-capture/ID/` first. Only once
-it is complete and at the requested width does brokkr give it a fresh
-reference id and publish it:
+brokkr captures in `.brokkr/litehtml-capture/ID/` and copies the replacement
+files beside their destinations. It checks the viewport width, decodes the
+PNG and validates the layout before removing the published sidecar. It then
+replaces the PNG and layout and installs the new sidecar last.
 
-1. Remove the old `chrome.meta.json`; a failure to remove it stops before
-   anything else is replaced.
-2. Move in the PNG and JSON.
-3. Move in the new sidecar last.
+The sidecar is the commit marker. It records a fresh reference id and
+digests of both artifacts, so editing either artifact invalidates the
+reference. If publication stops after removing the sidecar, you need to
+restore the reference or recapture it. `visual-status` can also observe this
+interval during an active publication.
 
-The sidecar is the commit marker: one that is present describes the PNG and
-JSON beside it. A capture interrupted at any point leaves either the old
-reference untouched or no sidecar at all, which is unusable. That holds with
-brokkr as the only writer under the command lock; brokkr doesn't detect
-hand-edited reference files.
-
-A sidecar from before reference ids existed gets one on the fixture's next
-run, by rewriting the sidecar in place. A sidecar whose id is present but not
-a non-empty string makes the reference unusable.
+Older sidecars without digests remain usable if their artifacts validate.
+Capturing again records digests. A usable sidecar without a reference id
+gets an id and digests on the fixture's next run. A sidecar with an id field
+requires a nonempty string.
 
 ## Approvals and width
 
@@ -250,9 +244,9 @@ rather than flattering:
   parent". Sizes (`size_tolerance`, default 5px) are always absolute.
 - **`head` is filtered from both sides**: the `head` element and its
   subtree, matched by whole path segment, so `thead` is scored.
-- **Both dumps are required**: a missing or unreadable `pipeline.json` or
-  `chrome.json` is an `ERROR`, never "no element score", which would enforce
-  neither the element threshold nor the ratchet.
+- **Both dumps are required**. Each needs unique, nonempty paths and numeric
+  `x`, `y`, `w` and `h` values. An invalid dump or a comparison with no
+  scorable boxes yields `ERROR`.
 - **`br` is filtered from both sides**: Chrome emits `br` boxes, and the
   pipeline folds line breaks into rich-text leaves and never will emit them.
 - **Chrome-only inline elements leave the denominator**: see the next
@@ -260,6 +254,9 @@ rather than flattering:
 - **Zero-height reference elements are skipped**: empty `tbody` and `tr`
   differ only in an invisible convention (Chrome: container width at h=0;
   pipeline: 0x0). They still anchor their children's frames.
+- **Pipeline-only boxes count against the score** when their height is
+  nonzero at the dump's precision. Missing non-inline Chrome boxes also
+  count against the score.
 
 The pipeline folds plain CSS-inline tags (`span`, `a`, `b` and so on) into
 rich-text leaves, so a Chrome-only inline element is a representation
@@ -273,9 +270,10 @@ does emit inline elements when they are `display:inline-block` (MJML nav
 links, buttons, social tables), and those path-matched comparisons catch real
 bugs, so they are always scored.
 
-Matched elements outside tolerance are offenders. brokkr writes the full list
-to `fixtures/ID/offenders.txt`, worst first, with deltas as pipeline minus
-reference. The highest-ranked offenders, up to
+brokkr writes every scored mismatch to `fixtures/ID/offenders.txt`. Missing
+boxes come first, then geometry mismatches by largest absolute delta. Ties
+sort by path. Geometry deltas are pipeline minus reference. The highest-ranked
+offenders, up to
 `[litehtml] offender_print_limit` (default 10), print below the fixture's row
 when its status is `FAIL_THRESHOLD` or `REGRESSION`.
 

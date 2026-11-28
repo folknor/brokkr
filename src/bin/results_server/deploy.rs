@@ -93,14 +93,15 @@ pub(crate) fn run() -> Result<(), String> {
         return Ok(());
     };
     let deadline = declaration.deadline(Instant::now())?;
-    let url = declaration.url.clone();
     let timeout = declaration.timeout_secs;
     let digest = watched(deadline, timeout, move || {
         let digest = identity::executable_digest()?;
         converge(&declaration, &digest, &home, deadline)?;
         Ok(digest)
     })?;
-    say(&format!("{url} answers with this build ({digest})"));
+    say(&format!(
+        "the declared endpoint answers with this build ({digest})"
+    ));
     Ok(())
 }
 
@@ -148,21 +149,20 @@ pub(crate) fn load(path: &Path) -> Result<Option<Declaration>, String> {
 
 impl Declaration {
     fn check(&self) -> Result<(), String> {
+        // The declaration may contain userinfo, even when its URL fails to
+        // parse. Name the setting in diagnostics without printing its value.
         if self.url.contains(['?', '#']) {
-            return Err(format!(
-                "url {} has a query or fragment; deploy adds its own probe",
-                self.url
-            ));
+            return Err("url has a query or fragment; deploy adds its own probe".to_owned());
         }
         let uri: ureq::http::Uri = self
             .url
             .parse()
-            .map_err(|e| format!("url {} does not parse: {e}", self.url))?;
+            .map_err(|e| format!("url does not parse: {e}"))?;
         if !matches!(uri.scheme_str(), Some("http" | "https")) {
-            return Err(format!("url {} is not http or https", self.url));
+            return Err("url is not http or https".to_owned());
         }
         if uri.host().is_none_or(str::is_empty) {
-            return Err(format!("url {} names no host", self.url));
+            return Err("url names no host".to_owned());
         }
         if self.restart.first().is_none_or(String::is_empty) {
             return Err("restart names no command".to_owned());
@@ -192,8 +192,8 @@ pub(crate) fn converge(
     restart(&declaration.restart, cwd, deadline)?;
     confirm(&declaration.url, digest, deadline).map_err(|last| {
         format!(
-            "{} did not answer with this build ({digest}) within {} s of deploy starting; last: {last}",
-            declaration.url, declaration.timeout_secs
+            "the declared endpoint did not answer with this build ({digest}) within {} s of deploy starting; last: {last}",
+            declaration.timeout_secs
         )
     })
 }
@@ -288,6 +288,7 @@ fn observe(agent: &ureq::Agent, url: &str, timeout: Duration) -> Result<String, 
     let probe = identity::fresh_probe()?;
     let mut response = agent
         .get(&format!("{url}?probe={probe}"))
+        .header(wire::PROTOCOL_HEADER, wire::PROTOCOL_VERSION.to_string())
         .config()
         .timeout_global(Some(timeout))
         .build()
@@ -328,8 +329,42 @@ pub(crate) fn judge(body: &[u8], probe: &str) -> Result<String, String> {
     }
     match field("build") {
         Some(build) if build.len() == 32 && build.bytes().all(|b| b.is_ascii_hexdigit()) => {
-            Ok(build.to_owned())
+            Ok(build.to_ascii_lowercase())
         }
         _ => Err("it reports no build".to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_refusal_omits_credentials() {
+        let declaration = Declaration {
+            url: "http://user:secret@host/bench?unexpected=1".to_owned(),
+            restart: vec!["true".to_owned()],
+            timeout_secs: 10,
+        };
+        let Err(error) = declaration.check() else {
+            panic!("deploy URL with a query accepted");
+        };
+        assert!(error.contains("query"), "{error}");
+        assert!(!error.contains("user:secret"), "{error}");
+    }
+
+    #[test]
+    fn an_uppercase_build_is_normalized_for_comparison() {
+        let build = "00112233445566778899aabbccddeeff";
+        let answer = serde_json::json!({
+            "server": SERVER,
+            "protocol": wire::PROTOCOL_VERSION,
+            "probe": "ab",
+            "build": build.to_ascii_uppercase(),
+        });
+        assert_eq!(
+            judge(answer.to_string().as_bytes(), "ab").as_deref(),
+            Ok(build)
+        );
     }
 }

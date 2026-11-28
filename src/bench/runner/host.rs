@@ -428,7 +428,9 @@ pub(super) fn run_iteration(
     let mut profile_failed = false;
     let outcome = match sample.outcome {
         _ if crate::shutdown::should_unwind() => store::IterationOutcome::Interrupted,
-        _ if reset_failed.is_some() => reset_failed.clone().unwrap_or(store::IterationOutcome::Interrupted),
+        _ if reset_failed.is_some() => reset_failed
+            .clone()
+            .unwrap_or(store::IterationOutcome::Interrupted),
         // A trimmed iteration that kept its directory leaves blocks the next
         // trim cannot free: it fails, so no trimmed run completes over it.
         lua::SampleOutcome::Completed(_) if reset.is_some() && !release_completed => {
@@ -492,17 +494,15 @@ impl TraceStart {
     /// After `bench()`: stop sampling, read the end, release the
     /// iteration's directory, read again and record this cell's end. Returns
     /// the trace, when it validates, and whether the release completed.
-    fn finish(
-        self,
-        host: &mut IterationHost,
-        index: usize,
-    ) -> (Option<store::HostTrace>, bool) {
+    fn finish(self, host: &mut IterationHost, index: usize) -> (Option<store::HostTrace>, bool) {
         let (readings, capped) = self.sampler.finish();
         let end = host_trace::read(self.device.as_ref());
         host.budget.host_readings = host.budget.host_readings.saturating_sub(readings.len());
         // Read on the boot clock when the block began, never converted from
         // its `Instant`, which a suspend in between would shift.
-        let block_start_us = host.block_start_boot.map(crate::boot_clock::BootInstant::as_us);
+        let block_start_us = host
+            .block_start_boot
+            .map(crate::boot_clock::BootInstant::as_us);
         let mut release_completed = true;
         if let Some(resources) = host.resources.take()
             && let Err(error) = resources.release()
@@ -528,9 +528,11 @@ impl TraceStart {
             }
             // No stamp to end on: the in-progress entry stays, so the next
             // cell reads this one's end as unknown, which it is.
-            None => crate::output::warn(
-                "bench cell cursor not ended: the boot clock could not be read",
-            ),
+            None => {
+                crate::output::warn(
+                    "bench cell cursor not ended: the boot clock could not be read",
+                );
+            }
         }
         let mut trace = store::HostTrace {
             boot_id: self.cell.boot_id,

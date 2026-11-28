@@ -1,5 +1,6 @@
 //! Command dispatch for sluggrs visual snapshot testing.
 
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 
 use crate::build;
@@ -8,6 +9,7 @@ use crate::config::project_config::sluggrs::{SluggrsConfig, SluggrsSnapshot};
 use crate::error::DevError;
 use crate::git;
 use crate::output;
+use crate::visual::db::{SnapshotBaseline, SnapshotRender};
 use crate::visual::engine::{self, Subject, SubjectItem, SummaryOptions};
 use crate::visual::{compare, status};
 
@@ -60,13 +62,16 @@ fn approved_baseline_path(project_root: &Path, id: impl AsRef<Path>) -> PathBuf 
     snapshot_dir(project_root, id).join("approved.png")
 }
 
-/// Recognise repository-relative approved images using the writer's layout.
-/// Keep path bytes intact: git can report non-UTF-8 snapshot directory names.
+/// Recognise approved images and their staging files for measurement
+/// cleanliness. Keep the path bytes intact for non-UTF-8 directory names.
 pub(crate) fn is_approved_baseline(path: &Path) -> bool {
     let Some(id) = path.parent().and_then(Path::file_name) else {
         return false;
     };
-    path == approved_baseline_path(Path::new(""), Path::new(id))
+    let approved = approved_baseline_path(Path::new(""), Path::new(id));
+    // Staged::stable leaves this sibling after a kill. Count it as generated
+    // so the cleanliness check allows the next approval to replace it.
+    path == approved || path == approved.with_file_name(".approved.png.partial")
 }
 
 fn resolve_snapshot<'a>(
@@ -79,20 +84,95 @@ fn resolve_snapshot<'a>(
     engine::resolve_prefix(&config.snapshots, id)
 }
 
-fn validate_approval_ready(
+fn read_image(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn image_digest(bytes: &[u8]) -> String {
+    format!("{:032x}", xxhash_rust::xxh3::xxh3_128(bytes))
+}
+
+// The PNG carries this record through Git without a copy of the local visual DB.
+const APPROVAL_TEXT: &str = "brokkr-sluggrs-approval-v1";
+
+fn approval_fingerprint(snapshot_id: &str, image: &compare::DecodedPng) -> String {
+    let mut hash = xxhash_rust::xxh3::Xxh3::new();
+    hash.update(&image.width.to_be_bytes());
+    hash.update(&image.height.to_be_bytes());
+    hash.update(&image.rgba);
+    hash.update(snapshot_id.as_bytes());
+    format!("{:032x}", hash.digest128())
+}
+
+fn encode_approval(
     snapshot_id: &str,
-    latest: Option<&super::db::ResultRow>,
-    output_exists: bool,
+    commit: &str,
+    image: &compare::DecodedPng,
+) -> Result<Vec<u8>, DevError> {
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, image.width, image.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let record = format!("{commit} {}", approval_fingerprint(snapshot_id, image));
+    let encode = || -> Result<(), png::EncodingError> {
+        encoder.add_text_chunk(APPROVAL_TEXT.into(), record)?;
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(&image.rgba)?;
+        writer.finish()
+    };
+    encode().map_err(|error| DevError::Verify(format!("cannot encode approved.png: {error}")))?;
+    Ok(bytes)
+}
+
+fn read_baseline(
+    db: &SnapshotDb,
+    snapshot_id: &str,
+    path: &Path,
+) -> Result<Option<(compare::DecodedPng, f64)>, DevError> {
+    let bytes = read_image(path)?;
+    if let Some(bytes) = bytes {
+        let digest = image_digest(&bytes);
+        let image = compare::decode_png_reader(Cursor::new(bytes), path)?;
+        if let Some(record) = image
+            .text
+            .iter()
+            .find(|chunk| chunk.keyword == APPROVAL_TEXT)
+        {
+            let expected = approval_fingerprint(snapshot_id, &image);
+            if record
+                .text
+                .split_once(' ')
+                .is_some_and(|(commit, fingerprint)| !commit.is_empty() && fingerprint == expected)
+            {
+                return Ok(Some((image, 0.0)));
+            }
+        } else if let SnapshotBaseline::Approved(score) = db.baseline(snapshot_id, Some(&digest))? {
+            return Ok(Some((image, score)));
+        }
+    } else if db.baseline(snapshot_id, None)? == SnapshotBaseline::Missing {
+        return Ok(None);
+    }
+    Err(DevError::Verify(format!(
+        "{snapshot_id} has unmatched approval metadata and approved.png. Restore the matching baseline."
+    )))
+}
+
+fn validate_output(
+    snapshot_id: &str,
+    render: Option<&SnapshotRender>,
+    bytes: &[u8],
 ) -> Result<(), DevError> {
-    match latest {
-        Some(result) if result.status == status::Status::Error => Err(DevError::Verify(format!(
-            "latest run of snapshot '{snapshot_id}' is ERROR - nothing to approve; fix it and \
+    if render.is_some_and(|render| render.output_digest == image_digest(bytes)) {
+        Ok(())
+    } else {
+        Err(DevError::Verify(format!(
+            "output.png does not match the latest completed render of '{snapshot_id}' - \
              rerun `brokkr visual {snapshot_id}`"
-        ))),
-        Some(_) if output_exists => Ok(()),
-        _ => Err(DevError::Verify(format!(
-            "no output.png for snapshot '{snapshot_id}' - run `brokkr visual {snapshot_id}` first"
-        ))),
+        )))
     }
 }
 
@@ -129,27 +209,39 @@ fn build_snapshot_binary(build_root: &Path) -> Result<PathBuf, DevError> {
     build::cargo_build(&config, build_root).map(|artifact| artifact.path)
 }
 
-/// Parse the JSON metadata line from snapshot binary stdout.
-///
-/// The binary emits a single JSON line: `{"adapter":"...","backend":"..."}`
+/// The renderer's current protocol is a JSON record on stdout. Ordinary log
+/// lines, including unrelated JSON, do not identify a renderer.
 fn parse_snapshot_metadata(stdout: &[u8]) -> Result<SnapshotMeta, DevError> {
-    let text = String::from_utf8_lossy(stdout);
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with('{') {
-            let meta: SnapshotMeta = serde_json::from_str(line)
-                .map_err(|e| DevError::Verify(format!("invalid snapshot JSON output: {e}")))?;
-            return Ok(meta);
+    let mut metadata = None;
+    for line in stdout.split(|&byte| byte == b'\n') {
+        if !line.trim_ascii_start().starts_with(b"{") {
+            continue;
+        }
+        let Ok(candidate) = serde_json::from_slice::<SnapshotMeta>(line) else {
+            continue;
+        };
+        if candidate.adapter.trim().is_empty() || candidate.backend.trim().is_empty() {
+            return Err(DevError::Verify(
+                "snapshot renderer emitted empty adapter or backend".into(),
+            ));
+        }
+        if metadata.replace(candidate).is_some() {
+            return Err(DevError::Verify(
+                "snapshot renderer emitted multiple metadata records".into(),
+            ));
         }
     }
-    Err(DevError::Verify(
-        "snapshot binary did not emit JSON metadata line".into(),
-    ))
+    // Repairing invalid JSON here would guess where an unescaped adapter
+    // name ends. The renderer is responsible for serializing the record.
+    metadata.ok_or_else(|| {
+        DevError::Verify("snapshot renderer did not emit valid adapter and backend metadata".into())
+    })
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Debug, PartialEq, Eq, serde::Deserialize)]
 struct SnapshotMeta {
     adapter: String,
+    backend: String,
 }
 
 fn print_render_diagnostics(snapshot_id: &str, stderr: &[u8], stdout: &[u8]) {
@@ -186,7 +278,7 @@ fn run_snapshot(
     project_root: &Path,
     db: &SnapshotDb,
     run_id: &str,
-) -> Result<(SnapshotOutcome, Option<String>), DevError> {
+) -> Result<SnapshotOutcome, DevError> {
     let snap_dir = snapshot_dir(project_root, &snapshot.id);
     std::fs::create_dir_all(&snap_dir)?;
 
@@ -234,9 +326,8 @@ fn run_snapshot(
         args.push(font);
     }
 
-    // Clear the previous run's output first: `output.png` existing is the
-    // only evidence the binary wrote it, so a leftover would be scored (and
-    // could be approved) as this run's render.
+    // Remove the previous output so a renderer that writes nothing cannot
+    // have its run record stamped with a leftover image.
     for stale in [&output_png, &diff_png] {
         match std::fs::remove_file(stale) {
             Ok(()) => {}
@@ -249,136 +340,104 @@ fn run_snapshot(
 
     let captured = output::run_captured(&binary_str, &args, project_root)?;
 
+    let error_outcome = || -> Result<SnapshotOutcome, DevError> {
+        db.insert_result(run_id, &snapshot.id, None, status::Status::Error)?;
+        Ok(SnapshotOutcome {
+            pixel_diff_pct: None,
+            status: status::Status::Error,
+        })
+    };
+
     if !captured.success() {
         print_render_diagnostics(&snapshot.id, &captured.stderr, &captured.stdout);
-        db.insert_result(run_id, &snapshot.id, None, status::Status::Error)?;
-        return Ok((
-            SnapshotOutcome {
-                pixel_diff_pct: None,
-                status: status::Status::Error,
-            },
-            None,
-        ));
+        return error_outcome();
     }
 
-    // Parse adapter name from stdout JSON. A binary that exits 0 without the
-    // metadata line is this one snapshot's problem, not the run's: degrade to
-    // an ERROR row like every other failure here, rather than propagating and
-    // taking the remaining snapshots down with a half-written run.
-    let adapter_name = match parse_snapshot_metadata(&captured.stdout) {
-        Ok(meta) => meta.adapter,
-        Err(e) => {
-            output::sluggrs_msg(&format!("  ERROR: {} ({e})", snapshot.id));
-            db.insert_result(run_id, &snapshot.id, None, status::Status::Error)?;
-            return Ok((
-                SnapshotOutcome {
-                    pixel_diff_pct: None,
-                    status: status::Status::Error,
-                },
-                None,
+    let meta = match parse_snapshot_metadata(&captured.stdout) {
+        Ok(meta) => meta,
+        Err(error) => {
+            output::sluggrs_msg(&format!("  ERROR: {} ({error})", snapshot.id));
+            return error_outcome();
+        }
+    };
+    let bytes = match std::fs::read(&output_png) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            output::sluggrs_msg(&format!(
+                "  ERROR: {} (cannot read output.png: {error})",
+                snapshot.id
             ));
+            return error_outcome();
+        }
+    };
+    let output_digest = image_digest(&bytes);
+    let image = match compare::decode_png_reader(Cursor::new(bytes), &output_png) {
+        Ok(image) => image,
+        Err(error) => {
+            output::sluggrs_msg(&format!("  ERROR: {} ({error})", snapshot.id));
+            return error_outcome();
         }
     };
 
-    if !output_png.exists() {
-        output::sluggrs_msg(&format!(
-            "  ERROR: renderer exited successfully for '{}' without writing output.png",
-            snapshot.id
-        ));
-        db.insert_result(run_id, &snapshot.id, None, status::Status::Error)?;
-        return Ok((
-            SnapshotOutcome {
-                pixel_diff_pct: None,
-                status: status::Status::Error,
-            },
-            Some(adapter_name),
-        ));
-    }
+    let comparison = (|| -> Result<_, DevError> {
+        let Some((baseline, approved)) = read_baseline(db, &snapshot.id, &approved_png)? else {
+            return Ok(None);
+        };
+        let pixels = compare::compare_decoded(
+            &image,
+            &baseline,
+            &diff_png,
+            config.effective_pixel_fuzz_percent(),
+        )?;
+        Ok(Some((pixels.diff_pct, approved)))
+    })();
 
-    // No approved baseline yet: NO_BASELINE, not a threshold failure. This is
-    // the expected state of every newly registered snapshot - see
-    // `status::Status::NoBaseline`.
-    let approval = db.get_approval(&snapshot.id)?;
-    if !approved_png.exists() {
-        // An approval record with no image means the baseline was deleted,
-        // not that it was never set; reporting NO_BASELINE would quietly
-        // reset the ratchet on the next `approve --all`.
-        if approval.is_some() {
-            output::sluggrs_msg(&format!(
-                "  ERROR: {} has an approval record but approved.png is missing - restore it",
-                snapshot.id
-            ));
-            db.insert_result(run_id, &snapshot.id, None, status::Status::Error)?;
-            return Ok((
-                SnapshotOutcome {
-                    pixel_diff_pct: None,
-                    status: status::Status::Error,
-                },
-                Some(adapter_name),
-            ));
-        }
-        db.insert_result(run_id, &snapshot.id, None, status::Status::NoBaseline)?;
-        output::sluggrs_msg(&format!(
-            "    no approved baseline for {} - run `brokkr approve {}`",
-            snapshot.id, snapshot.id
-        ));
-        return Ok((
-            SnapshotOutcome {
-                pixel_diff_pct: None,
-                status: status::Status::NoBaseline,
-            },
-            Some(adapter_name),
-        ));
-    }
-
-    // Pixel diff against approved baseline.
-    let pixel_threshold = config.pixel_diff_threshold;
-    let approved_pixel = approval.map(|a| a.pixel_diff_pct);
-
-    let pixel_result = compare::compare_pixels(
-        &output_png,
-        &approved_png,
-        &diff_png,
-        config.effective_pixel_fuzz_percent(),
-    );
-
-    let (pixel_diff_pct, status) = match pixel_result {
-        Ok(px) => {
-            let s = status::determine_status(&status::StatusInput {
-                pixel_diff_pct: px.diff_pct,
+    let (pixel_diff_pct, status) = match comparison {
+        Ok(Some((diff, approved))) => {
+            let status = status::determine_status(&status::StatusInput {
+                pixel_diff_pct: diff,
                 element_match_pct: None,
                 thresholds: status::ComparisonThresholds {
-                    pixel: pixel_threshold,
+                    pixel: config.pixel_diff_threshold,
                     element: None,
                     regression_tolerance: config.effective_regression_tolerance(),
                 },
                 expected_fail: false,
                 approved: status::ApprovedScores {
-                    pixel: approved_pixel,
-                    element: None, // sluggrs has no element comparison
+                    pixel: Some(approved),
+                    element: None,
                 },
             });
-            (Some(px.diff_pct), s)
+            (Some(diff), status)
         }
-        Err(e) => {
-            // Say why: a bare ERROR row left the decode failure unexplained.
+        Ok(None) => {
             output::sluggrs_msg(&format!(
-                "  ERROR: {} (pixel comparison failed: {e})",
-                snapshot.id
+                "    no approved baseline for {} - run `brokkr approve {}`",
+                snapshot.id, snapshot.id
             ));
+            (None, status::Status::NoBaseline)
+        }
+        Err(error) => {
+            output::sluggrs_msg(&format!("  ERROR: {} ({error})", snapshot.id));
             (None, status::Status::Error)
         }
     };
 
-    db.insert_result(run_id, &snapshot.id, pixel_diff_pct, status)?;
-
-    Ok((
-        SnapshotOutcome {
-            pixel_diff_pct,
-            status,
+    db.insert_render(
+        run_id,
+        &snapshot.id,
+        pixel_diff_pct,
+        status,
+        &SnapshotRender {
+            output_digest,
+            adapter: meta.adapter,
+            backend: meta.backend,
         },
-        Some(adapter_name),
-    ))
+    )?;
+    Ok(SnapshotOutcome {
+        pixel_diff_pct,
+        status,
+    })
 }
 
 struct SnapshotRunner<'a> {
@@ -387,7 +446,6 @@ struct SnapshotRunner<'a> {
     project_root: &'a Path,
     db: &'a SnapshotDb,
     run_id: &'a str,
-    first_adapter: Option<String>,
 }
 
 impl Subject for SnapshotRunner<'_> {
@@ -395,20 +453,14 @@ impl Subject for SnapshotRunner<'_> {
     type Outcome = SnapshotOutcome;
 
     fn run_item(&mut self, snapshot: &Self::Item) -> Result<Self::Outcome, DevError> {
-        let (outcome, adapter) = run_snapshot(
+        run_snapshot(
             self.binary,
             snapshot,
             self.config,
             self.project_root,
             self.db,
             self.run_id,
-        )?;
-        if self.first_adapter.is_none()
-            && let Some(adapter) = adapter
-        {
-            self.first_adapter = Some(adapter);
-        }
-        Ok(outcome)
+        )
     }
 
     fn status(outcome: &Self::Outcome) -> status::Status {
@@ -424,9 +476,7 @@ impl Subject for SnapshotRunner<'_> {
     }
 
     fn finish(&mut self, tally: &status::StatusTally) -> Result<(), DevError> {
-        if let Some(adapter) = &self.first_adapter {
-            self.db.update_run_adapter(self.run_id, adapter)?;
-        }
+        self.db.mark_run_complete(self.run_id)?;
         engine::print_run_summary(
             tally,
             &SummaryOptions {
@@ -463,7 +513,6 @@ pub(crate) fn test(
     let short_id = crate::db::short_uuid(&run_id);
     let dirty = !git_info.is_clean;
 
-    // We'll update adapter_name after the first snapshot runs.
     db.insert_run(&run_id, git_info.commit.as_str(), dirty, None)?;
 
     let dirty_label = if dirty { ", dirty" } else { "" };
@@ -480,7 +529,6 @@ pub(crate) fn test(
         project_root,
         db: &db,
         run_id: &run_id,
-        first_adapter: None,
     };
     engine::run(&mut runner, &snapshots)?;
     Ok(())
@@ -500,9 +548,11 @@ pub(crate) fn list(project_root: &Path, sluggrs_config: &SluggrsConfig) -> Resul
     output::sluggrs_msg(&format!("  {}", "\u{2500}".repeat(75)));
 
     for snapshot in &sluggrs_config.snapshots {
-        let approved = match db.get_approval(&snapshot.id)? {
-            Some(a) => format!("{:.1}%", a.pixel_diff_pct),
-            None => "\u{2014}".into(),
+        let path = approved_baseline_path(project_root, &snapshot.id);
+        let approved = match read_baseline(&db, &snapshot.id, &path) {
+            Ok(Some((_, score))) => format!("{score:.1}%"),
+            Ok(None) => "\u{2014}".into(),
+            Err(_) => "ERROR".into(),
         };
         output::sluggrs_msg(&format!(
             "  {:<25} {:<40} {}",
@@ -535,16 +585,20 @@ pub(crate) fn approve(
     let output_png = snap_dir.join("output.png");
     let approved_png = approved_baseline_path(project_root, &snapshot.id);
 
-    // Only approve an output the latest run actually produced and scored:
-    // an ERROR row means output.png is missing or untrustworthy.
-    let latest = db.latest_result_for_snapshot(&snapshot.id)?;
-    validate_approval_ready(&snapshot.id, latest.as_ref(), output_png.exists())?;
-    let result = latest.as_ref().ok_or_else(|| {
-        DevError::Verify(format!(
-            "no scored result for snapshot '{}'; rerun it before approval",
+    let result = db
+        .latest_result_for_snapshot(&snapshot.id)?
+        .ok_or_else(|| {
+            DevError::Verify(format!(
+                "no completed result for snapshot '{}'. Rerun it before approval.",
+                snapshot.id
+            ))
+        })?;
+    if result.status == status::Status::Error {
+        return Err(DevError::Verify(format!(
+            "latest completed result for '{}' is ERROR - fix it and rerun the snapshot",
             snapshot.id
-        ))
-    })?;
+        )));
+    }
     let run = db.run_summary(&result.run_id)?;
     engine::validate_approval_origin(
         "sluggrs",
@@ -553,22 +607,43 @@ pub(crate) fn approve(
         git_info.commit.as_str(),
     )?;
 
-    // Approving makes this output the image every later run is compared
-    // against, so the ratchet value that belongs with it is its diff against
-    // itself: 0. Recording the diff against the *old* baseline (as this
-    // used to) judged later runs, compared to the new image, against the
-    // old image's number - loosening the ratchet by exactly the change
-    // being approved - and a compare error recorded 0.0 by accident.
-    let pixel_pct = 0.0;
+    let bytes = read_image(&output_png)?.ok_or_else(|| {
+        DevError::Verify(format!(
+            "no output.png for snapshot '{}'. Rerun it before approval.",
+            snapshot.id
+        ))
+    })?;
+    let render = db.render(&result.run_id, &snapshot.id)?;
+    validate_output(&snapshot.id, render.as_ref(), &bytes)?;
+    let image = compare::decode_png_reader(Cursor::new(bytes), &output_png)?;
+    let bytes = encode_approval(&snapshot.id, git_info.commit.as_str(), &image)?;
+    let previous_digest = read_image(&approved_png)?.and_then(|bytes| {
+        let image = compare::decode_png_reader(Cursor::new(&bytes), &approved_png).ok()?;
+        // An embedded record supersedes the legacy row. Pin only the image
+        // that actually needed the legacy row for its approval.
+        (!image
+            .text
+            .iter()
+            .any(|chunk| chunk.keyword == APPROVAL_TEXT))
+        .then(|| image_digest(&bytes))
+    });
 
-    // Stage the image, record the approval, then swap the image in. A DB
-    // failure leaves the old baseline image and its record untouched; the
-    // remaining window is a same-directory rename, not a copy.
-    // Dropping `staged` on either error removes the staged copy.
     let staged = crate::atomic_write::Staged::stable(&approved_png)?;
-    std::fs::copy(&output_png, staged.tmp_path())?;
-    db.set_approval(&snapshot.id, git_info.commit.as_str(), pixel_pct)?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(staged.tmp_path())?
+        .write_all(&bytes)?;
+    // The rename publishes pixels and approval metadata together. SQLite
+    // tracks whether a missing file should be reported as a deleted baseline.
+    db.stage_approval(&snapshot.id, previous_digest.as_deref())?;
     staged.commit()?;
+    if let Err(error) = db.confirm_approval(&snapshot.id) {
+        output::warn(&format!(
+            "approved '{}' but could not record publication confirmation: {error}",
+            snapshot.id
+        ));
+    }
 
     output::sluggrs_msg(&format!(
         "approved '{}' (commit {})",
@@ -584,7 +659,6 @@ pub(crate) fn approve(
 
 pub(crate) fn status(project_root: &Path, sluggrs_config: &SluggrsConfig) -> Result<(), DevError> {
     let db = open_db_read_only(project_root)?;
-    let approvals = db.all_approvals()?;
 
     output::sluggrs_msg(&format!(
         "  {:<25} {:<11} {:<11} {:<9} {}",
@@ -596,7 +670,7 @@ pub(crate) fn status(project_root: &Path, sluggrs_config: &SluggrsConfig) -> Res
         print_snapshot_status(
             snapshot,
             sluggrs_config.effective_regression_tolerance(),
-            &approvals,
+            &approved_baseline_path(project_root, &snapshot.id),
             &db,
         )?;
     }
@@ -607,30 +681,39 @@ pub(crate) fn status(project_root: &Path, sluggrs_config: &SluggrsConfig) -> Res
 fn print_snapshot_status(
     snapshot: &SluggrsSnapshot,
     regression_tolerance: f64,
-    approvals: &[super::db::Approval],
+    approved_png: &Path,
     db: &SnapshotDb,
 ) -> Result<(), DevError> {
-    let approval = approvals.iter().find(|a| a.subject_id == snapshot.id);
+    let baseline = read_baseline(db, &snapshot.id, approved_png);
+    let score = baseline
+        .as_ref()
+        .ok()
+        .and_then(|value| value.as_ref().map(|(_, score)| *score));
     let latest = db.latest_result_for_snapshot(&snapshot.id)?;
 
-    let approved_str = approval
-        .map(|a| format!("{:.1}%", a.pixel_diff_pct))
+    let approved_str = score
+        .map(|score| format!("{score:.1}%"))
         .unwrap_or_else(|| "\u{2014}".into());
-
+    let last_status = if baseline.is_err() {
+        Some(status::Status::Error)
+    } else {
+        latest.as_ref().map(|row| row.status)
+    };
     let columns = status::status_columns(
-        latest.as_ref().map(|row| row.status),
+        last_status,
         latest.as_ref().and_then(|row| row.pixel_diff_pct),
-        approval.map(|entry| entry.pixel_diff_pct),
+        score,
         false,
         regression_tolerance,
     );
+    let issue = baseline.err().map(|error| format!(" ({error})"));
     output::sluggrs_msg(&engine::format_status_row(
         &snapshot.id,
         &approved_str,
         &columns.pixel,
         &columns.delta,
         &columns.status,
-        &columns.annotation,
+        issue.as_deref().unwrap_or(&columns.annotation),
     ));
 
     Ok(())
@@ -651,11 +734,15 @@ pub(crate) fn report(project_root: &Path, run_id: &str) -> Result<(), DevError> 
     }
 
     if let Some(summary) = db.run_summary(run_id)? {
-        let adapter = summary.adapter_name.as_deref().unwrap_or("unknown");
+        let adapter = summary
+            .adapter_name
+            .as_ref()
+            .map(|adapter| format!(", adapter: {adapter}"))
+            .unwrap_or_default();
         let dirty_label = if summary.dirty { ", dirty" } else { "" };
         let short_run_id = crate::db::short_uuid(&summary.run_id);
         output::sluggrs_msg(&format!(
-            "Run {} \u{2014} commit {}{dirty_label}, adapter: {adapter}",
+            "Run {} \u{2014} commit {}{dirty_label}{adapter}",
             short_run_id, summary.commit,
         ));
         output::sluggrs_msg("");
@@ -664,9 +751,18 @@ pub(crate) fn report(project_root: &Path, run_id: &str) -> Result<(), DevError> 
     print_table_header();
 
     for row in &results {
+        let device = db
+            .render(run_id, &row.subject_id)?
+            .map(|render| {
+                format!(
+                    " (adapter: {}, backend: {})",
+                    render.adapter, render.backend
+                )
+            })
+            .unwrap_or_default();
         let px = format_pct(row.pixel_diff_pct, 1);
         output::sluggrs_msg(&format!(
-            "  {:<25} {:<9} {}",
+            "  {:<25} {:<9} {}{device}",
             row.subject_id, px, row.status,
         ));
     }
@@ -700,18 +796,6 @@ mod tests {
         }
     }
 
-    fn result(status: status::Status) -> crate::sluggrs::db::ResultRow {
-        crate::sluggrs::db::ResultRow {
-            run_id: "run".into(),
-            subject_id: "snapshot".into(),
-            pixel_diff_pct: Some(1.0),
-            element_match_pct: None,
-            status,
-            viewport_width: None,
-            reference_id: None,
-        }
-    }
-
     #[test]
     fn snapshot_resolution_prefers_exact_ids_and_rejects_ambiguous_prefixes() {
         let cfg = config(vec![
@@ -736,13 +820,78 @@ mod tests {
     }
 
     #[test]
-    fn approval_requires_a_scored_run_and_the_current_output_image() {
-        let pass = result(status::Status::Pass);
-        assert!(validate_approval_ready("snapshot", Some(&pass), true).is_ok());
+    fn only_the_exact_approval_and_staging_paths_are_exempt() {
+        for path in [
+            "snapshots/id/approved.png",
+            "snapshots/id/.approved.png.partial",
+        ] {
+            assert!(is_approved_baseline(Path::new(path)));
+        }
+        for path in [
+            "other/id/.approved.png.partial",
+            "snapshots/id/approved.png.partial",
+        ] {
+            assert!(!is_approved_baseline(Path::new(path)));
+        }
+    }
 
-        let error = result(status::Status::Error);
-        assert!(validate_approval_ready("snapshot", Some(&error), true).is_err());
-        assert!(validate_approval_ready("snapshot", Some(&pass), false).is_err());
-        assert!(validate_approval_ready("snapshot", None, true).is_err());
+    #[test]
+    fn approval_checks_bytes_against_the_render_record() {
+        let render = SnapshotRender {
+            output_digest: image_digest(b"scored image"),
+            adapter: "GPU".into(),
+            backend: "Vulkan".into(),
+        };
+        assert!(validate_output("snapshot", Some(&render), b"scored image").is_ok());
+        assert!(validate_output("snapshot", Some(&render), b"replacement").is_err());
+        assert!(validate_output("snapshot", None, b"scored image").is_err());
+    }
+
+    #[test]
+    fn approved_png_carries_its_record_without_the_local_store() {
+        let dir = crate::test_scratch::scratch("sluggrs_cmd", "portable_approval");
+        let db = open_db_read_only(&dir).unwrap();
+        let path = dir.join("approved.png");
+        let image = compare::DecodedPng {
+            width: 1,
+            height: 1,
+            rgba: vec![1, 2, 3, 255],
+            text: Vec::new(),
+        };
+        let bytes = encode_approval("snapshot", "commit", &image).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+
+        let (decoded, score) = read_baseline(&db, "snapshot", &path).unwrap().unwrap();
+        assert_eq!(decoded.rgba, image.rgba);
+        assert_eq!(score, 0.0);
+        assert!(read_baseline(&db, "different-snapshot", &path).is_err());
+
+        // Removing IEND leaves enough data to decode the pixels. It still
+        // fails the full validation used before scoring or approval.
+        let truncated = &bytes[..bytes.len() - 12];
+        assert!(compare::decode_png_reader(Cursor::new(truncated), &path).is_err());
+    }
+
+    #[test]
+    fn metadata_ignores_logs_and_requires_one_complete_record() {
+        let meta = parse_snapshot_metadata(
+            br#"{broken log}
+{"message":"starting"}
+{"adapter":"GPU \"A\"","backend":"Vulkan"}
+done"#,
+        )
+        .unwrap();
+        assert_eq!(meta.adapter, "GPU \"A\"");
+        assert_eq!(meta.backend, "Vulkan");
+        assert!(parse_snapshot_metadata(br#"{"adapter":"GPU"}"#).is_err());
+        assert!(parse_snapshot_metadata(br#"["GPU","Vulkan"]"#).is_err());
+        assert!(parse_snapshot_metadata(br#"{"adapter":" ","backend":"Vulkan"}"#).is_err());
+        assert!(
+            parse_snapshot_metadata(
+                br#"{"adapter":"GPU","backend":"Vulkan"}
+{"adapter":"Other","backend":"Gl"}"#
+            )
+            .is_err()
+        );
     }
 }

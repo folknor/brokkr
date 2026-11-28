@@ -778,6 +778,9 @@ pub(crate) fn current_hold_tree_dirs() -> Option<Vec<PathBuf>> {
 
 /// Check the global lock status. Returns `None` if no lock is held.
 ///
+/// A record with PID zero has no readable holder identity. Its empty
+/// acquisition id is not evidence that a previous hold ended.
+///
 /// The flock is the sole authority on held/not-held: the non-blocking shared
 /// probe succeeds unless a live exclusive brokkr hold conflicts with it. Other
 /// observers can share the probe, and a dead process cannot retain a flock, so
@@ -791,7 +794,7 @@ pub(crate) fn current_hold_tree_dirs() -> Option<Vec<PathBuf>> {
 pub fn status() -> Result<Option<LockInfo>, DevError> {
     let path = lock_path()?;
 
-    if !path.exists() {
+    if !path.try_exists()? {
         return Ok(None);
     }
 
@@ -845,6 +848,18 @@ pub fn status() -> Result<Option<LockInfo>, DevError> {
     };
 
     Ok(Some(info))
+}
+
+/// Confirm release by an idle flock or a different, valid acquisition id.
+/// A held lock with incomplete metadata cannot confirm either outcome.
+pub(crate) fn confirms_release(info: Option<&LockInfo>, previous: Option<&AcqId>) -> bool {
+    match info {
+        None => true,
+        Some(info) if info.pid != 0 => AcqId::parse(&info.acq_id)
+            .zip(previous)
+            .is_some_and(|(current, previous)| &current != previous),
+        Some(_) => false,
+    }
 }
 
 /// Open (or create) the lock file, returning the raw fd.
@@ -940,6 +955,25 @@ mod tests {
         unsafe { OwnedFd::from_raw_fd(fd) }
     }
 
+    #[test]
+    fn release_needs_an_idle_lock_or_a_valid_replacement() {
+        let previous_id = "0123456789abcdef0123456789abcdef";
+        let previous = AcqId::parse(previous_id).unwrap();
+        assert!(confirms_release(None, Some(&previous)));
+
+        for (pid, acq, released) in [
+            (0, "", false),
+            (1, "", false),
+            (1, "partial", false),
+            (1, previous_id, false),
+            (1, "fedcba9876543210fedcba9876543210", true),
+        ] {
+            let info =
+                parse_lock_contents(&format!("pid={pid}\nproject=test\nacq={acq}\n")).unwrap();
+            assert_eq!(confirms_release(Some(&info), Some(&previous)), released);
+        }
+    }
+
     fn waiter_record() -> queue::WaiterRecord {
         queue::WaiterRecord {
             pid: std::process::id(),
@@ -975,7 +1009,6 @@ mod tests {
     fn the_global_locks_queue_is_the_one_beside_it() {
         assert_eq!(queue_dir_for(&lock_path().unwrap()), queue_dir());
     }
-
 
     // A waiter joins the queue before it announces itself, and a cancel
     // committed while it waits ends the wait as interrupted, without the lock.

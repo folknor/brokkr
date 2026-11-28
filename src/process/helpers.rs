@@ -29,22 +29,35 @@ pub fn signal_pid(pid: u32, signal: libc::c_int) -> std::io::Result<bool> {
 }
 
 /// Signal a process group by PGID. `Ok(false)` means the group has exited.
+/// PGIDs must be greater than one.
 ///
 /// This is for groups whose membership and lifetime the caller controls. A
 /// process group has no pidfd-equivalent handle, so callers that target a
 /// recorded group leader must verify its identity immediately before calling.
 pub fn signal_process_group(pgid: u32, signal: libc::c_int) -> std::io::Result<bool> {
     let pgid = checked_pid(pgid)?;
-    let ret = signal_process_group_raw(pgid, signal);
+    let ret = signal_process_group_raw(pgid, signal).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "process group ID must be greater than one",
+        )
+    })?;
     signal_result(ret)
 }
 
 /// The syscall-only process-group path used by the shutdown signal handler.
 /// It performs no allocation or error formatting, so it is safe to call from
-/// that handler. `pgid` must be positive and fit in `pid_t`.
-pub(crate) fn signal_process_group_raw(pgid: libc::pid_t, signal: libc::c_int) -> libc::c_int {
-    // SAFETY: caller supplies a positive PGID; libc::kill is async-signal-safe.
-    unsafe { libc::kill(-pgid, signal) }
+/// that handler. An invalid group ID returns `None` without a syscall.
+pub(crate) fn signal_process_group_raw(
+    pgid: libc::pid_t,
+    signal: libc::c_int,
+) -> Option<libc::c_int> {
+    // kill(0) targets our own group, and kill(-1) can reach unrelated processes.
+    if pgid <= 1 {
+        return None;
+    }
+    // SAFETY: pgid is greater than one; libc::kill is async-signal-safe.
+    Some(unsafe { libc::kill(-pgid, signal) })
 }
 
 fn checked_pid(pid: u32) -> std::io::Result<libc::pid_t> {
@@ -211,6 +224,17 @@ mod tests {
     fn signal_pid_reports_dead_pid() {
         let result = signal_pid(2_147_483_646, libc::SIGTERM).unwrap();
         assert!(!result);
+    }
+
+    #[test]
+    fn group_signals_reject_ids_with_special_kill_semantics() {
+        for pgid in [libc::pid_t::MIN, -1, 0, 1] {
+            assert_eq!(signal_process_group_raw(pgid, 0), None);
+        }
+        for pgid in [0, 1, u32::MAX] {
+            let error = signal_process_group(pgid, 0).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        }
     }
 
     #[test]

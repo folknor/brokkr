@@ -846,8 +846,11 @@ The keys:
 Each `[[manifest.version_align]]` entry lists `crates` whose version
 requirements must agree at `granularity`, `"minor"` (the default) or
 `"major"`. brokkr skips absent crates, so a group fires only when two or more
-are present. It reads both the bare-string and `{ version = "..." }`
-dependency forms. This example keeps `arrow` and `parquet` on one minor
+are present. brokkr reads bare strings, version fields and inherited
+workspace requirements. For inheritance, include the owning workspace's
+`Cargo.toml` in the scan. brokkr uses the manifest's own workspace, its
+explicit `package.workspace` within the scan, or the nearest scanned
+ancestor workspace. This example keeps `arrow` and `parquet` on one minor
 version:
 
 ```toml
@@ -856,12 +859,17 @@ crates = ["arrow", "parquet"]
 granularity = "minor"
 ```
 
-`[manifest.adapter_group]` names a comment-labelled group inside the
-workspace root's `[workspace.dependencies]`, found by `marker`, a substring
-of the group's header comment. The crates in `forbidden_in` must not depend on
-the group's members. brokkr reads the group from the root manifest and scans
-every member's package and target dependency tables. This example keeps
-adapter dependencies out of two core crates:
+`[manifest.adapter_group]` names a comment-labelled group inside each
+scanned workspace's `[workspace.dependencies]`. brokkr selects the first
+group whose header comment contains the `marker` substring. Full dependency
+subtables can provide a header comment above the table header. A matching
+group must contain at least one dependency declaration.
+
+For each package in `forbidden_in`, brokkr checks package and target
+dependencies against the group in the package's workspace. A workspace
+without a matching group contributes no restriction. The marker must match
+in at least one scanned workspace. This example keeps adapter dependencies
+out of two core crates:
 
 ```toml
 [manifest.adapter_group]

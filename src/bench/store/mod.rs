@@ -36,13 +36,12 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 pub use document::{
     BoundParam, Build, CACHE_PROCEDURE, CacheFile, CacheMode, CachePreparation, CaptureOutcome,
-    Cell, Child, ChildBootInterval, ChildEnding, Clock, Conditions, Cursor, DOCUMENT_FORMAT, Device, DeviceCounters,
-    DeviceLayer, Evidence, Executable, ExecutableIdentity, HostTrace, HotpathCapture, Iteration,
-    IterationOutcome, LfsPointer, LockSource, Lockfile, Loss, Measurement, PairingClass,
-    ParamValue, Placement, PreviousCommand, RESET_TRIM_V1, Reading, Record, Reset, ResetStage,
-    ResolvedBuild, RunDocument,
-    RunOutcome, Rustflags, STDERR_RUN_BYTES, STDERR_TAIL_BYTES, Sample, SinkEnd, StderrCapture,
-    StderrTail,
+    Cell, Child, ChildBootInterval, ChildEnding, Clock, Conditions, Cursor, DOCUMENT_FORMAT,
+    Device, DeviceCounters, DeviceLayer, Evidence, Executable, ExecutableIdentity, HostTrace,
+    HotpathCapture, Iteration, IterationOutcome, LfsPointer, LockSource, Lockfile, Loss,
+    Measurement, PairingClass, ParamValue, Placement, PreviousCommand, RESET_TRIM_V1, Reading,
+    Record, Reset, ResetStage, ResolvedBuild, RunDocument, RunOutcome, Rustflags, STDERR_RUN_BYTES,
+    STDERR_TAIL_BYTES, Sample, SinkEnd, StderrCapture, StderrTail,
 };
 pub use error::StoreError;
 pub use list::{RunFilter, Selection, StoredRun};

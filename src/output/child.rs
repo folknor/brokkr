@@ -541,7 +541,8 @@ where
                 Err(_) => truncated_t.store(true, Ordering::Release),
             }
             let now = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-            last_output_ms.store(now, Ordering::Relaxed);
+            // Either drain may publish after the other has sampled a later time.
+            last_output_ms.fetch_max(now, Ordering::Relaxed);
         }
     });
     Drain {

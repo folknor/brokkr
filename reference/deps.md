@@ -51,6 +51,12 @@ workspace membership and reverse Normal-kind adjacency. brokkr deserializes
 only the subset deps needs (packages, membership, declared dependencies and
 resolve edges), with no extra crate dependency.
 
+Focus enumerates simple reverse Normal paths with per-path ancestry so
+converging routes stay visible. Each route stops at its first member.
+Duplicate detection computes Normal reachability once before grouping
+packages by name and version. Its workspace-anchor walk visits each
+nonmember once because its output is a set of anchors.
+
 Host-filtered views are projected from the same resolving snapshot using
 its target selectors. A cfg selector the host evaluator can't decide is
 kept, so filtering errs toward showing an edge. `src/cargo/rustc.rs` owns the
@@ -66,14 +72,22 @@ use, because `cargo metadata` doesn't surface workspace inheritance.
 `src/deps/ccu.rs` runs `ccu --json` pinned at `schema_version=1`, killed
 past `CCU_DEADLINE`. The `stale` thresholds are the `STALE_DAYS` and
 `ABANDONED_DAYS` constants there; they are policy, not project config. One
-response feeds both `outdated` and `stale`, and a failure skips both with
-one `ToolMissing` event whose `phases` array lists them. deps has no network
-code of its own: a network check shells out to an existing tool.
+response feeds both phases. The `checks` array is required. An absent
+executable emits `ToolMissing`, while a failed invocation or invalid
+response emits `ToolFailed` with the cause. A decoded response can carry
+`CcuIncomplete` events alongside usable results. An unusable wall clock
+skips only `stale`. deps delegates network checks to ccu.
 
 The `OutdatedComplete` marker and the flat `rev`, `branch` and `tag` fields
 on a git-dependency event stay for NDJSON consumers that read them.
 
 ## Publish-cycle walk
+
+The graph uses the metadata path of each local declaration to identify its
+workspace target. Cargo encodes both an omitted requirement and an explicit
+wildcard as `req = "*"`. For an ambiguous dev edge, the phase reads the
+member's manifest and follows workspace inheritance before checking for a
+version.
 
 The walk reports one cycle per back edge and prunes on a visited set, so a
 back edge into an already-finished member is never examined and the list

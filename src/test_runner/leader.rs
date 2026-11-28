@@ -12,9 +12,11 @@
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::process::{Child, ExitStatus};
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use crate::process::pidfd::{self, PidfdWait};
 
 use super::evidence::{ProcDir, Root};
 
@@ -69,6 +71,9 @@ pub(crate) struct LeaderHandle {
     /// the target's. `None` when the open failed.
     dir: Option<Arc<ProcDir>>,
     pidfd: Option<OwnedFd>,
+    /// A failed poll disables exit waits through the pidfd. Group signalling
+    /// can still use it.
+    poll_failed: AtomicBool,
     /// Whether the leader has been reaped. Taken by the numeric signal path and
     /// by every reap; never by the group-pidfd path.
     reaped: Mutex<bool>,
@@ -83,7 +88,8 @@ impl LeaderHandle {
         Self {
             pgid,
             dir: ProcDir::open(pgid).ok().map(Arc::new),
-            pidfd: crate::process::pidfd::open_own(pgid).ok(),
+            pidfd: pidfd::open_own(pgid).ok(),
+            poll_failed: AtomicBool::new(false),
             reaped: Mutex::new(false),
         }
     }
@@ -176,12 +182,16 @@ impl LeaderHandle {
 
     /// Wait up to `wait` for the leader to exit, without reaping it.
     pub(crate) fn wait_exit(&self, wait: Duration) {
-        match &self.pidfd {
-            Some(fd) => {
-                crate::process::pidfd::wait(fd, wait);
+        if let Some(fd) = &self.pidfd
+            && !self.poll_failed.load(Ordering::Relaxed)
+        {
+            match pidfd::wait(fd, wait) {
+                // On interruption the caller checks its stop flags and reaps again.
+                PidfdWait::Exited | PidfdWait::TimedOut | PidfdWait::Interrupted => return,
+                PidfdWait::Failed(_) => self.poll_failed.store(true, Ordering::Relaxed),
             }
-            None => std::thread::sleep(wait),
         }
+        std::thread::sleep(wait);
     }
 }
 
@@ -194,5 +204,36 @@ impl Drop for LeaderHandle {
         if !*reaped {
             UNREAPED_LEADERS.fetch_sub(1, Ordering::Relaxed);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn failed_pidfd_poll_switches_to_timed_waits() -> io::Result<()> {
+        let (reader, writer) = io::pipe()?;
+        drop(reader);
+        // Linux reports POLLERR on the writer once all readers are closed.
+        let leader = LeaderHandle {
+            pgid: 0,
+            dir: None,
+            pidfd: Some(writer.into()),
+            poll_failed: AtomicBool::new(false),
+            reaped: Mutex::new(true), // There is no child to count or reap.
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !leader.poll_failed.load(Ordering::Relaxed) {
+            // A concurrent fork can briefly inherit the reader before exec.
+            assert!(Instant::now() < deadline, "pipe never reported POLLERR");
+            leader.wait_exit(Duration::from_millis(1));
+        }
+        let started = Instant::now();
+        let interval = Duration::from_millis(5);
+        leader.wait_exit(interval);
+        assert!(started.elapsed() >= interval);
+        Ok(())
     }
 }

@@ -59,9 +59,9 @@ pub struct Selection {
     pub marks: MarkView,
 }
 
-/// One stored run with what the store derived from it. A listing loads it
-/// without children (`children_loaded` false: every iteration's `children`
-/// is empty because it was not read, not because none ran).
+/// One stored run with what the store derived from it. A summary has
+/// `children_loaded` false and leaves every iteration's `children` empty
+/// regardless of which children ran.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StoredRun {

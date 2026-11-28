@@ -619,7 +619,9 @@ pub(super) fn wait_for_flock(
         if let Some(mine) = inherited
             && let Some(info) = ancestor_holder(fd, path, mine)
         {
-            return Err(DevError::Lock(LockError::acquisition(nested_refusal(&info))));
+            return Err(DevError::Lock(LockError::acquisition(nested_refusal(
+                &info,
+            ))));
         }
         // Best effort: a heartbeat that cannot be written risks only this
         // waiter's place, never another's.
@@ -627,11 +629,11 @@ pub(super) fn wait_for_flock(
         // This is acquisition, not observation: it must establish exclusive
         // ownership. The shared probe used by status and the rustc guard would
         // allow two brokkr commands to proceed together.
-        let admitted = ticket
-            .admit(&mut || exclusive_try(fd))
-            .map_err(|source| {
-                DevError::Lock(LockError::acquisition(AcquireRefusal::QueueAdmit { source }))
-            })?;
+        let admitted = ticket.admit(&mut || exclusive_try(fd)).map_err(|source| {
+            DevError::Lock(LockError::acquisition(AcquireRefusal::QueueAdmit {
+                source,
+            }))
+        })?;
         if admitted {
             return Ok((ticket, *waited));
         }
@@ -747,9 +749,13 @@ fn try_flock(fd: RawFd, path: &Path) -> Result<(), DevError> {
         Ok(Some(true)) => Ok(()),
         Ok(Some(false)) => {
             let holder = read_lock_contents(fd).map(|info| info.command);
-            Err(DevError::Lock(LockError::acquisition(AcquireRefusal::Busy { holder })))
+            Err(DevError::Lock(LockError::acquisition(
+                AcquireRefusal::Busy { holder },
+            )))
         }
-        Ok(None) => Err(DevError::Lock(LockError::acquisition(AcquireRefusal::QueueBusy))),
+        Ok(None) => Err(DevError::Lock(LockError::acquisition(
+            AcquireRefusal::QueueBusy,
+        ))),
         Err(source) => Err(DevError::Lock(LockError::acquisition(
             AcquireRefusal::LockFlock { source },
         ))),

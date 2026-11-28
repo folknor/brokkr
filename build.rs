@@ -101,9 +101,23 @@ fn launch_helper() {
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let target = std::env::var("TARGET").unwrap_or_default();
     let status = Command::new(rustc)
-        .args(["--edition", "2024", "--crate-type", "bin", "--crate-name", "brokkr_launch"])
+        .args([
+            "--edition",
+            "2024",
+            "--crate-type",
+            "bin",
+            "--crate-name",
+            "brokkr_launch",
+        ])
         .args(["--target", &target])
-        .args(["-C", "panic=abort", "-C", "opt-level=s", "-C", "debuginfo=0"])
+        .args([
+            "-C",
+            "panic=abort",
+            "-C",
+            "opt-level=s",
+            "-C",
+            "debuginfo=0",
+        ])
         .args(["-C", "relocation-model=static", "-C", "strip=symbols"])
         .args(["-C", "link-arg=-nostartfiles", "-C", "link-arg=-nostdlib"])
         .args(["-C", "link-arg=-static"])
@@ -115,7 +129,10 @@ fn launch_helper() {
     match status {
         Ok(s) if s.success() => {}
         Ok(s) => {
-            println!("cargo::error=compiling brokkr-launch ({}) failed: {s}", source.display());
+            println!(
+                "cargo::error=compiling brokkr-launch ({}) failed: {s}",
+                source.display()
+            );
             return;
         }
         Err(e) => {

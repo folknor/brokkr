@@ -1,6 +1,6 @@
 //! Comparison logic for litehtml visual reference testing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::error::DevError;
@@ -14,38 +14,38 @@ pub(crate) use crate::visual::status::{
 
 pub(crate) struct ElementMatchResult {
     pub(crate) match_pct: f64,
-    /// Scored elements: reference elements surviving the head/`br`/
-    /// zero-height filters, whether or not the pipeline produced them.
-    #[cfg(test)]
-    pub(crate) total_elements: usize,
-    /// Scored elements whose geometry was within tolerance.
+    total_elements: usize,
     #[cfg(test)]
     pub(crate) passing_elements: usize,
-    /// Path-matched elements whose geometry fell outside tolerance,
-    /// sorted worst-first by largest absolute delta.
+    /// Missing boxes and geometry mismatches, sorted worst first.
     pub(crate) offenders: Vec<Offender>,
 }
 
-/// A path-matched element whose geometry fell outside tolerance. Deltas
-/// are pipeline-minus-reference, in the same frame the comparison used:
-/// parent-relative x/y when the parent resolved on both sides, absolute
-/// otherwise. A coordinate present on only one side reports an infinite
-/// delta.
 pub(crate) struct Offender {
     pub(crate) path: String,
-    pub(crate) dx: f64,
-    pub(crate) dy: f64,
-    pub(crate) dw: f64,
-    pub(crate) dh: f64,
+    pub(crate) kind: OffenderKind,
+}
+
+pub(crate) enum OffenderKind {
+    MissingFromPipeline,
+    MissingFromReference,
+    Geometry(GeometryDeltas),
 }
 
 impl Offender {
-    pub(crate) fn max_delta(&self) -> f64 {
-        self.dx
-            .abs()
-            .max(self.dy.abs())
-            .max(self.dw.abs())
-            .max(self.dh.abs())
+    fn max_delta(&self) -> f64 {
+        match &self.kind {
+            OffenderKind::Geometry(d) => d.dx.abs().max(d.dy.abs()).max(d.dw.abs()).max(d.dh.abs()),
+            OffenderKind::MissingFromPipeline | OffenderKind::MissingFromReference => f64::INFINITY,
+        }
+    }
+
+    #[cfg(test)]
+    fn geometry(&self) -> &GeometryDeltas {
+        match &self.kind {
+            OffenderKind::Geometry(d) => d,
+            _ => panic!("expected a geometry offender"),
+        }
     }
 }
 
@@ -91,10 +91,10 @@ const DEFAULT_ELEMENT_POLICY: ElementComparisonPolicy = ElementComparisonPolicy 
 struct LayoutElement {
     path: String,
     tag: Option<String>,
-    x: Option<f64>,
-    y: Option<f64>,
-    w: Option<f64>,
-    h: Option<f64>,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
 }
 
 /// Whether `path` is `head` or sits under it. Matches whole path segments:
@@ -152,38 +152,47 @@ pub(crate) fn compare_elements(
     reference_json: &Path,
     policy: ElementComparisonPolicy,
 ) -> Result<ElementMatchResult, DevError> {
-    let pipeline_text = std::fs::read_to_string(pipeline_json).map_err(|e| {
-        DevError::Verify(format!(
-            "cannot read {}: {e}",
-            crate::output::path(pipeline_json)
-        ))
-    })?;
-    let reference_text = std::fs::read_to_string(reference_json).map_err(|e| {
-        DevError::Verify(format!(
-            "cannot read {}: {e}",
-            crate::output::path(reference_json)
-        ))
-    })?;
+    let pipeline_elems = read_layout(pipeline_json)?;
+    let reference_elems = read_layout(reference_json)?;
+    let result = compare_element_sets_with_policy(&pipeline_elems, &reference_elems, policy);
+    if result.total_elements == 0 {
+        return Err(DevError::Verify("no layout boxes to score".into()));
+    }
+    Ok(result)
+}
 
-    let pipeline_elems: Vec<LayoutElement> = serde_json::from_str(&pipeline_text).map_err(|e| {
-        DevError::Verify(format!(
-            "invalid JSON {}: {e}",
-            crate::output::path(pipeline_json)
-        ))
-    })?;
-    let reference_elems: Vec<LayoutElement> =
-        serde_json::from_str(&reference_text).map_err(|e| {
-            DevError::Verify(format!(
-                "invalid JSON {}: {e}",
-                crate::output::path(reference_json)
-            ))
+pub(crate) fn validate_reference_layout(path: &Path) -> Result<(), DevError> {
+    let elements = read_layout(path)?;
+    if !elements
+        .iter()
+        .any(|e| !is_head_path(&e.path) && !is_br(e) && e.h.abs() >= ZERO_HEIGHT_THRESHOLD)
+    {
+        return Err(DevError::Verify(format!(
+            "{} contains no scorable reference boxes",
+            crate::output::path(path)
+        )));
+    }
+    Ok(())
+}
+
+fn read_layout(path: &Path) -> Result<Vec<LayoutElement>, DevError> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| DevError::Verify(format!("cannot read {}: {e}", crate::output::path(path))))?;
+    let elements: Vec<LayoutElement> = serde_json::from_reader(std::io::BufReader::new(file))
+        .map_err(|e| {
+            DevError::Verify(format!("invalid layout {}: {e}", crate::output::path(path)))
         })?;
-
-    Ok(compare_element_sets_with_policy(
-        &pipeline_elems,
-        &reference_elems,
-        policy,
-    ))
+    let mut paths = HashSet::new();
+    for element in &elements {
+        if element.path.is_empty() || !paths.insert(element.path.as_str()) {
+            return Err(DevError::Verify(format!(
+                "{} has an empty or duplicate layout path: {:?}",
+                crate::output::path(path),
+                element.path
+            )));
+        }
+    }
+    Ok(elements)
 }
 
 /// The comparison core at the default policy, for tests that feed
@@ -223,21 +232,21 @@ fn compare_element_sets_with_policy(
         // an invisible convention: Chrome reports container width at
         // h=0, the pipeline reports 0x0. Skip them from scoring; they
         // stay in the map so they can still anchor a child's frame.
-        if ref_el
-            .h
-            .is_some_and(|h| h.abs() < policy.zero_height_threshold)
-        {
+        if ref_el.h.abs() < policy.zero_height_threshold {
             continue;
         }
 
         let Some(pipe_el) = pipeline_by_path.get(path) else {
             // Chrome-only. A plain inline element here was folded into a
             // rich-text leaf - a representation choice, not a defect -
-            // so it leaves the denominator. Anything else missing counts
-            // against the score (but cannot be an offender: there is no
-            // pipeline geometry to delta).
+            // so it leaves the denominator. Other missing boxes count
+            // against the score and are reported without geometry deltas.
             if !is_inline_tag(leaf_tag(ref_el)) {
                 scored += 1;
+                offenders.push(Offender {
+                    path: (*path).to_owned(),
+                    kind: OffenderKind::MissingFromPipeline,
+                });
             }
             continue;
         };
@@ -249,28 +258,33 @@ fn compare_element_sets_with_policy(
         } else {
             offenders.push(Offender {
                 path: (*path).to_owned(),
-                dx: d.dx,
-                dy: d.dy,
-                dw: d.dw,
-                dh: d.dh,
+                kind: OffenderKind::Geometry(d),
             });
         }
     }
 
-    offenders.sort_by(|a, b| b.max_delta().total_cmp(&a.max_delta()));
-
-    let match_pct = if scored == 0 {
-        100.0
-    } else {
-        #[allow(clippy::cast_precision_loss)]
+    for (path, pipe_el) in &pipeline_by_path {
+        if !reference_by_path.contains_key(path) && pipe_el.h.abs() >= policy.zero_height_threshold
         {
-            (passing as f64 / scored as f64) * 100.0
+            scored += 1;
+            offenders.push(Offender {
+                path: (*path).to_owned(),
+                kind: OffenderKind::MissingFromReference,
+            });
         }
-    };
+    }
+
+    offenders.sort_by(|a, b| {
+        b.max_delta()
+            .total_cmp(&a.max_delta())
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    #[allow(clippy::cast_precision_loss)]
+    let match_pct = (passing as f64 / scored.max(1) as f64) * 100.0;
 
     ElementMatchResult {
         match_pct,
-        #[cfg(test)]
         total_elements: scored,
         #[cfg(test)]
         passing_elements: passing,
@@ -278,11 +292,11 @@ fn compare_element_sets_with_policy(
     }
 }
 
-struct GeometryDeltas {
-    dx: f64,
-    dy: f64,
-    dw: f64,
-    dh: f64,
+pub(crate) struct GeometryDeltas {
+    pub(crate) dx: f64,
+    pub(crate) dy: f64,
+    pub(crate) dw: f64,
+    pub(crate) dh: f64,
 }
 
 impl GeometryDeltas {
@@ -313,32 +327,17 @@ fn geometry_deltas(
 
     let (dx, dy) = match frame {
         Some((ref_parent, pipe_parent)) => (
-            delta(rel(ref_el.x, ref_parent.x), rel(pipe_el.x, pipe_parent.x)),
-            delta(rel(ref_el.y, ref_parent.y), rel(pipe_el.y, pipe_parent.y)),
+            (pipe_el.x - pipe_parent.x) - (ref_el.x - ref_parent.x),
+            (pipe_el.y - pipe_parent.y) - (ref_el.y - ref_parent.y),
         ),
-        None => (delta(ref_el.x, pipe_el.x), delta(ref_el.y, pipe_el.y)),
+        None => (pipe_el.x - ref_el.x, pipe_el.y - ref_el.y),
     };
 
     GeometryDeltas {
         dx,
         dy,
-        dw: delta(ref_el.w, pipe_el.w),
-        dh: delta(ref_el.h, pipe_el.h),
-    }
-}
-
-/// Child coordinate relative to its parent; `None` if either is missing.
-fn rel(child: Option<f64>, parent: Option<f64>) -> Option<f64> {
-    Some(child? - parent?)
-}
-
-/// Pipeline minus reference. Both-missing is a vacuous match (0.0); a
-/// value on only one side is an unconditional mismatch (infinite).
-fn delta(reference: Option<f64>, pipeline: Option<f64>) -> f64 {
-    match (reference, pipeline) {
-        (Some(r), Some(p)) => p - r,
-        (None, None) => 0.0,
-        _ => f64::INFINITY,
+        dw: pipe_el.w - ref_el.w,
+        dh: pipe_el.h - ref_el.h,
     }
 }
 
@@ -408,27 +407,11 @@ mod tests {
         LayoutElement {
             path: path.into(),
             tag: None,
-            x: Some(x),
-            y: Some(y),
-            w: Some(w),
-            h: Some(h),
+            x,
+            y,
+            w,
+            h,
         }
-    }
-
-    #[test]
-    fn delta_both_present() {
-        assert_eq!(delta(Some(10.0), Some(12.0)), 2.0);
-    }
-
-    #[test]
-    fn delta_both_none_is_vacuous_match() {
-        assert_eq!(delta(None, None), 0.0);
-    }
-
-    #[test]
-    fn delta_one_sided_is_infinite() {
-        assert!(delta(Some(10.0), None).is_infinite());
-        assert!(delta(None, Some(10.0)).is_infinite());
     }
 
     #[test]
@@ -517,8 +500,8 @@ mod tests {
         );
         assert_eq!(strict.passing_elements, 0);
         assert_eq!(strict.offenders.len(), 1);
-        assert_eq!(strict.offenders[0].dx, 1.0);
-        assert_eq!(strict.offenders[0].dw, 3.0);
+        assert_eq!(strict.offenders[0].geometry().dx, 1.0);
+        assert_eq!(strict.offenders[0].geometry().dw, 3.0);
     }
 
     #[test]
@@ -576,7 +559,7 @@ mod tests {
         assert_eq!(r.passing_elements, 3);
         assert_eq!(r.offenders.len(), 1);
         assert_eq!(r.offenders[0].path, "html>body[0]>div[0]");
-        assert_eq!(r.offenders[0].dy, 6.0);
+        assert_eq!(r.offenders[0].geometry().dy, 6.0);
     }
 
     #[test]
@@ -585,7 +568,7 @@ mod tests {
         let pipeline = vec![el("html", 0.0, 10.0, 800.0, 100.0)];
         let r = compare_element_sets(&pipeline, &reference);
         assert_eq!(r.passing_elements, 0);
-        assert_eq!(r.offenders[0].dy, 10.0);
+        assert_eq!(r.offenders[0].geometry().dy, 10.0);
     }
 
     #[test]
@@ -605,9 +588,9 @@ mod tests {
         let r = compare_element_sets(&pipeline, &reference);
         assert_eq!(r.offenders.len(), 2);
         assert_eq!(r.offenders[0].path, "html>body[0]>b[0]");
-        assert_eq!(r.offenders[0].dw, 70.0);
+        assert_eq!(r.offenders[0].geometry().dw, 70.0);
         assert_eq!(r.offenders[1].path, "html>body[0]>a[0]");
-        assert_eq!(r.offenders[1].dy, 4.0);
+        assert_eq!(r.offenders[1].geometry().dy, 4.0);
     }
 
     #[test]
@@ -646,7 +629,7 @@ mod tests {
         assert_eq!(r.total_elements, 2);
         assert_eq!(r.offenders.len(), 1);
         assert_eq!(r.offenders[0].path, "html>body[0]>span[0]");
-        assert_eq!(r.offenders[0].dw, -50.0);
+        assert_eq!(r.offenders[0].geometry().dw, -50.0);
     }
 
     #[test]
@@ -672,8 +655,59 @@ mod tests {
         assert_eq!(r.total_elements, 2);
         assert_eq!(r.passing_elements, 1);
         assert_eq!(r.match_pct, 50.0);
-        // Not an offender - no pipeline geometry to report.
-        assert!(r.offenders.is_empty());
+        assert_eq!(r.offenders[0].path, "html>body[0]");
+        assert!(matches!(
+            r.offenders[0].kind,
+            OffenderKind::MissingFromPipeline
+        ));
+    }
+
+    #[test]
+    fn missing_boxes_count_on_both_sides_and_tie_break_by_path() {
+        let reference = [
+            el("html", 0.0, 0.0, 800.0, 100.0),
+            el("html>div[1]", 0.0, 0.0, 10.0, 10.0),
+        ];
+        let pipeline = [
+            el("html", 0.0, 0.0, 800.0, 100.0),
+            el("html>div[0]", 0.0, 0.0, 10.0, 10.0),
+            el("html>div[2]", 0.0, 0.0, 0.0, 0.0),
+        ];
+        let r = compare_element_sets(&pipeline, &reference);
+        assert_eq!(r.total_elements, 3);
+        assert_eq!(r.passing_elements, 1);
+        assert_eq!(r.offenders.len(), 2);
+        assert_eq!(r.offenders[0].path, "html>div[0]");
+        assert!(matches!(
+            r.offenders[0].kind,
+            OffenderKind::MissingFromReference
+        ));
+        assert_eq!(r.offenders[1].path, "html>div[1]");
+    }
+
+    #[test]
+    fn layout_requires_all_coordinates_and_unique_paths() {
+        let dir = crate::test_scratch::scratch("litehtml_compare", "layout_validation");
+        let path = dir.join("layout.json");
+        for json in [
+            r#"[{"path":"html","y":0,"w":1,"h":1}]"#,
+            r#"[{"path":"html","x":null,"y":0,"w":1,"h":1}]"#,
+            r#"[{"path":"html","x":0,"y":0,"w":1,"h":1},{"path":"html","x":0,"y":0,"w":1,"h":1}]"#,
+        ] {
+            std::fs::write(&path, json).unwrap();
+            assert!(read_layout(&path).is_err(), "{json}");
+        }
+    }
+
+    #[test]
+    fn no_scorable_boxes_is_an_error() {
+        let dir = crate::test_scratch::scratch("litehtml_compare", "empty_layout");
+        let path = dir.join("layout.json");
+        std::fs::write(&path, r#"[{"path":"html","x":0,"y":0,"w":1,"h":0}]"#).unwrap();
+        let error = compare_elements(&path, &path, DEFAULT_ELEMENT_POLICY)
+            .err()
+            .expect("empty comparison must fail");
+        assert!(error.to_string().contains("no layout boxes to score"));
     }
 
     #[test]

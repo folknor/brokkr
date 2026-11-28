@@ -221,8 +221,7 @@ fn plan_invocation<'a>(
         }
         let arms = params::bind(bench, &given, &view).map_err(shared)?;
         let frozen = freeze(bench)?;
-        let (this, labels, validated, trims) =
-            validate(&bench.name, bench, &view, &frozen, &arms)?;
+        let (this, labels, validated, trims) = validate(&bench.name, bench, &view, &frozen, &arms)?;
         config.get_or_insert(this);
         entries.push(Entry {
             bench,
@@ -293,10 +292,7 @@ fn plan_invocation<'a>(
 /// trimmed or none does, else the comparison measures the trim.
 fn trims_agree(grid: &plan::Grid, entries: &[Entry<'_>]) -> Result<(), DevError> {
     for (w, row) in grid.recipes.iter().enumerate() {
-        let answers: BTreeSet<bool> = row
-            .iter()
-            .map(|r| entries[r.bench].trims[r.arm])
-            .collect();
+        let answers: BTreeSet<bool> = row.iter().map(|r| entries[r.bench].trims[r.arm]).collect();
         if answers.len() > 1 {
             return Err(DevError::Refused(format!(
                 "--rounds: in workload {} ({}), fstrim() answers true for some competitors and \

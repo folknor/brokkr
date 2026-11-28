@@ -9,10 +9,9 @@ use std::time::{Duration, Instant};
 use super::harness_shim;
 use super::{
     BuildGate, Ceilings, Doorbell, ExecutionOutcome, HungTest, KillCause, LeaderHandle, ObsEvent,
-    Observation,
-    ObservationSink, RunContext, StreamSource, StreamTap, StrictPlan, TestTracker, WATCHDOG_POLL,
-    clone_buffer, clone_hung, drain_libtest_json, drain_stderr, drain_to_buffer, join_drains,
-    spawn_cargo_process_group, spawn_process_group, watchdog_loop,
+    Observation, ObservationSink, RunContext, StreamSource, StreamTap, StrictPlan, TestTracker,
+    WATCHDOG_POLL, clone_buffer, clone_hung, drain_libtest_json, drain_stderr, drain_to_buffer,
+    join_drains, spawn_cargo_process_group, spawn_process_group, watchdog_loop,
 };
 use crate::error::DevError;
 use crate::output::CapturedOutput;

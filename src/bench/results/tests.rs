@@ -216,6 +216,59 @@ fn a_read_only_open_creates_nothing_and_refuses_what_a_writer_refuses() {
 }
 
 #[test]
+fn the_table_shows_the_wall_used_to_pick_the_result() {
+    let path = scratch("table_result_wall");
+    let mut measured = run(1, "measured", 'a', 2_000, 3_000);
+    measured.iterations_requested = 2;
+    measured
+        .iterations
+        .push(iteration(5_000, None, &serde_json::json!({})));
+    for (iteration, wall) in measured.iterations.iter_mut().zip([900, 250]) {
+        iteration.children[0].measured = true;
+        iteration.children[0].wall_us = wall;
+    }
+    let plain = run(2, "plain", 'a', 1_000, 4_000);
+    publish(&path, &[measured, plain]);
+
+    let listing = reader(&path).table(&filter()).unwrap();
+    assert_eq!(listing.runs[0].best_iteration, Some(1));
+    assert!(!listing.runs[1].children_loaded);
+    let rendered = format_table(&listing.runs, &listing.marks);
+    assert!(rendered.contains("0.250 ms"), "{rendered}");
+    assert!(rendered.contains("4.000 ms"), "{rendered}");
+    assert!(!rendered.contains("5.000 ms"), "{rendered}");
+}
+
+#[test]
+fn the_table_finds_the_wall_kind_inside_a_reset_pairing_key() {
+    let wrapped = |key: &str| serde_json::json!(["bench-pair-v4", "trim-v1", key]).to_string();
+    assert!(super::block_wall_key(&wrapped(r#"["bench-pair-v2"]"#)));
+    assert!(!super::block_wall_key(&wrapped(r#"["bench-pair-v3"]"#)));
+}
+
+#[test]
+fn a_remote_run_answer_must_match_the_request_and_have_a_valid_result_index() {
+    let path = scratch("run_answer");
+    let doc = run(1, "cat", 'a', 1_000, 500);
+    let uuid = doc.uuid.clone();
+    publish(&path, &[doc]);
+    let mut stored = reader(&path).table(&filter()).unwrap().runs.remove(0);
+    let check = |run: &super::StoredRun| super::check_run_answer(run, &uuid, "pbfhogg", false);
+    check(&stored).unwrap();
+    stored.best_iteration = Some(stored.doc.iterations.len());
+    assert!(check(&stored).unwrap_err().contains("best iteration"));
+    stored.best_iteration = Some(0);
+    stored.children_loaded = true;
+    assert!(check(&stored).unwrap_err().contains("children_loaded"));
+    stored.children_loaded = false;
+    stored.doc.project = "dellingr".into();
+    assert!(check(&stored).unwrap_err().contains("project"));
+    stored.doc.project = "pbfhogg".into();
+    stored.doc.uuid = "00000000000000000000000000000002".into();
+    assert!(check(&stored).unwrap_err().contains("UUID"));
+}
+
+#[test]
 fn the_listing_is_one_project_newest_first_by_start_whatever_the_publication_order() {
     let path = scratch("listing");
     let mut other = run(9, "cat", 'a', 9_000, 100);
@@ -832,12 +885,12 @@ fn the_json_view_names_the_result_iteration_and_each_childs_peaks() {
     doc.iterations_requested = 2;
     let mut fast = iteration(200, None, &serde_json::json!({"nodes": 10}));
     let sample = |rss_kb, vm_hwm_kb| {
-        let zeros: serde_json::Map<String, serde_json::Value> = crate::bench::store::Sample::COLUMNS
-            .iter()
-            .map(|c| ((*c).to_owned(), serde_json::json!(0)))
-            .collect();
-        let mut s: crate::bench::store::Sample =
-            serde_json::from_value(zeros.into()).unwrap();
+        let zeros: serde_json::Map<String, serde_json::Value> =
+            crate::bench::store::Sample::COLUMNS
+                .iter()
+                .map(|c| ((*c).to_owned(), serde_json::json!(0)))
+                .collect();
+        let mut s: crate::bench::store::Sample = serde_json::from_value(zeros.into()).unwrap();
         s.rss_kb = rss_kb;
         s.vm_hwm_kb = vm_hwm_kb;
         s
@@ -848,9 +901,10 @@ fn the_json_view_names_the_result_iteration_and_each_childs_peaks() {
     publish(&path, &[doc, run(2, "cat", 'a', 2_000, 100)]);
     let reader = reader(&path);
 
-    let out: serde_json::Value =
-        serde_json::from_str(&super::run_json(&reader, "000000000000abcd0000000000000001").unwrap())
-            .unwrap();
+    let out: serde_json::Value = serde_json::from_str(
+        &super::run_json(&reader, "000000000000abcd0000000000000001").unwrap(),
+    )
+    .unwrap();
     assert_eq!(out["schema"], "brokkr-results-run");
     assert_eq!(out["version"], 1);
     assert_eq!(out["bench"], "cat");

@@ -81,7 +81,9 @@ pub(super) fn preflight_with_rustflags_config(
                 .iter()
                 .any(|(selector, table)| {
                     selector.starts_with("cfg(")
-                        && table.as_table().is_some_and(|t| t.contains_key("rustflags"))
+                        && table
+                            .as_table()
+                            .is_some_and(|t| t.contains_key("rustflags"))
                 })
                 .then_some(path)
         }) {
@@ -92,7 +94,9 @@ pub(super) fn preflight_with_rustflags_config(
             ));
         }
         let Some(flags) = rustflags::effective_rustflags(build_root, env).flags else {
-            return Err("the build's rustflags, which decide whether it matches, cannot be read".into());
+            return Err(
+                "the build's rustflags, which decide whether it matches, cannot be read".into(),
+            );
         };
         TargetFacts::host(&probe, &triple, &flags).map_err(|e| e.to_string())
     };
@@ -145,7 +149,10 @@ fn decide(
             if table.as_table().and_then(|t| t.get("runner")).is_none() {
                 continue;
             }
-            let Some(expr) = selector.strip_prefix("cfg(").and_then(|s| s.strip_suffix(')')) else {
+            let Some(expr) = selector
+                .strip_prefix("cfg(")
+                .and_then(|s| s.strip_suffix(')'))
+            else {
                 continue;
             };
             if matching.iter().any(|(s, _)| *s == selector) {
@@ -193,11 +200,19 @@ fn decide(
 }
 
 /// Every config layer's `target.SELECTOR.runner`, highest precedence first.
-fn runner_layers<'a>(files: &'a [(PathBuf, toml::Table)], selector: &str) -> Vec<(&'a Path, &'a toml::Value)> {
+fn runner_layers<'a>(
+    files: &'a [(PathBuf, toml::Table)],
+    selector: &str,
+) -> Vec<(&'a Path, &'a toml::Value)> {
     files
         .iter()
         .filter_map(|(path, doc)| {
-            let runner = doc.get("target")?.as_table()?.get(selector)?.as_table()?.get("runner")?;
+            let runner = doc
+                .get("target")?
+                .as_table()?
+                .get(selector)?
+                .as_table()?
+                .get("runner")?;
             Some((path.as_path(), runner))
         })
         .collect()
@@ -310,16 +325,30 @@ mod tests {
     #[test]
     fn an_exact_runner_is_replaced_by_the_override_and_run_after_it() {
         // The highest layer replaces the rest: runner lists do not merge.
-        let high = file("/p/.cargo/config.toml", &format!("[target.{HOST}]\nrunner = [\"wrap\", \"--project\"]\n"));
-        let low = file("/home/u/.cargo/config.toml", &format!("[target.{HOST}]\nrunner = [\"tools/w\", \"--user\"]\n"));
+        let high = file(
+            "/p/.cargo/config.toml",
+            &format!("[target.{HOST}]\nrunner = [\"wrap\", \"--project\"]\n"),
+        );
+        let low = file(
+            "/home/u/.cargo/config.toml",
+            &format!("[target.{HOST}]\nrunner = [\"tools/w\", \"--user\"]\n"),
+        );
         assert_eq!(run(&[high, low]), ready_with(&["wrap", "--project"], false));
         // A string stays a string, so the override can be written as one.
-        let string = file("/p/.cargo/config.toml", &format!("[target.{HOST}]\nrunner = \"tools/qemu -L /s\"\n"));
-        assert_eq!(run(&[string]), ready_with(&["/p/tools/qemu", "-L", "/s"], true));
+        let string = file(
+            "/p/.cargo/config.toml",
+            &format!("[target.{HOST}]\nrunner = \"tools/qemu -L /s\"\n"),
+        );
+        assert_eq!(
+            run(&[string]),
+            ready_with(&["/p/tools/qemu", "-L", "/s"], true)
+        );
         // It wins over a matching cfg() runner, as in cargo.
         let both = file(
             "/p/.cargo/config.toml",
-            &format!("[target.{HOST}]\nrunner = [\"exact\"]\n[target.'cfg(unix)']\nrunner = [\"cfg\"]\n"),
+            &format!(
+                "[target.{HOST}]\nrunner = [\"exact\"]\n[target.'cfg(unix)']\nrunner = [\"cfg\"]\n"
+            ),
         );
         assert_eq!(run(&[both]), ready_with(&["exact"], false));
     }
@@ -328,12 +357,20 @@ mod tests {
     fn what_defeats_the_override_blocks() {
         let var = rustflags::runner_env_var(HOST);
         let env = [(var.as_str(), "wrap")];
-        assert!(blocked(&decide(HOST, &[], EffectiveEnv::new(&env), &mut || Ok(host()))).contains(&var));
+        assert!(
+            blocked(&decide(HOST, &[], EffectiveEnv::new(&env), &mut || Ok(
+                host()
+            )))
+            .contains(&var)
+        );
 
         let host_cfg = file("/p/.cargo/config.toml", "target-applies-to-host = false\n");
         assert!(blocked(&run(&[host_cfg])).contains("target-applies-to-host"));
 
-        let target = file("/p/.cargo/config.toml", "[build]\ntarget = \"aarch64-unknown-linux-gnu\"\n");
+        let target = file(
+            "/p/.cargo/config.toml",
+            "[build]\ntarget = \"aarch64-unknown-linux-gnu\"\n",
+        );
         assert!(blocked(&run(&[target])).contains("build.target"));
 
         let two = file(
@@ -342,18 +379,31 @@ mod tests {
         );
         assert!(blocked(&run(&[two])).contains("two"));
 
-        let mixed_high = file("/p/.cargo/config.toml", "[target.'cfg(unix)']\nrunner = \"x\"\n");
-        let mixed_low = file("/h/.cargo/config.toml", "[target.'cfg(unix)']\nrunner = [\"y\"]\n");
+        let mixed_high = file(
+            "/p/.cargo/config.toml",
+            "[target.'cfg(unix)']\nrunner = \"x\"\n",
+        );
+        let mixed_low = file(
+            "/h/.cargo/config.toml",
+            "[target.'cfg(unix)']\nrunner = [\"y\"]\n",
+        );
         assert!(blocked(&run(&[mixed_high, mixed_low])).contains("mix"));
 
-        let cfg = file("/p/.cargo/config.toml", "[target.'cfg(unix)']\nrunner = \"x\"\n");
-        let unprobed = decide(HOST, &[cfg], EffectiveEnv::new(&[]), &mut || Err("rustflags unreadable".into()));
+        let cfg = file(
+            "/p/.cargo/config.toml",
+            "[target.'cfg(unix)']\nrunner = \"x\"\n",
+        );
+        let unprobed = decide(HOST, &[cfg], EffectiveEnv::new(&[]), &mut || {
+            Err("rustflags unreadable".into())
+        });
         assert!(blocked(&unprobed).contains("rustflags unreadable"));
 
         // No cfg() runner: the probe is never needed, so it never blocks.
         let plain = file("/p/.cargo/config.toml", "[build]\njobs = 2\n");
         assert_eq!(
-            decide(HOST, &[plain], EffectiveEnv::new(&[]), &mut || Err("must not run".into())),
+            decide(HOST, &[plain], EffectiveEnv::new(&[]), &mut || Err(
+                "must not run".into()
+            )),
             ready_with(&[], false)
         );
     }
@@ -361,19 +411,34 @@ mod tests {
     #[test]
     fn a_cfg_runner_matches_on_the_compilers_facts() {
         // target_feature comes from rustc's report, rustflags included.
-        let feature = file("/p/.cargo/config.toml", "[target.'cfg(target_feature = \"sse2\")']\nrunner = \"w\"\n");
+        let feature = file(
+            "/p/.cargo/config.toml",
+            "[target.'cfg(target_feature = \"sse2\")']\nrunner = \"w\"\n",
+        );
         assert_eq!(run(&[feature]), ready_with(&["w"], true));
-        let windows = file("/p/.cargo/config.toml", "[target.'cfg(windows)']\nrunner = \"wine\"\n");
+        let windows = file(
+            "/p/.cargo/config.toml",
+            "[target.'cfg(windows)']\nrunner = \"wine\"\n",
+        );
         assert_eq!(run(&[windows]), ready_with(&[], false));
         // `true` and `false` are literals in cargo's grammar, not flags.
-        let always = file("/p/.cargo/config.toml", "[target.'cfg(true)']\nrunner = \"always\"\n");
+        let always = file(
+            "/p/.cargo/config.toml",
+            "[target.'cfg(true)']\nrunner = \"always\"\n",
+        );
         assert_eq!(run(&[always]), ready_with(&["always"], true));
-        let never = file("/p/.cargo/config.toml", "[target.'cfg(not(true))']\nrunner = \"never\"\n");
+        let never = file(
+            "/p/.cargo/config.toml",
+            "[target.'cfg(not(true))']\nrunner = \"never\"\n",
+        );
         assert_eq!(run(&[never]), ready_with(&[], false));
         // A malformed selector is never read as a match: it blocks.
         for bad in ["any(windows unix)", "not(windows, unix)"] {
             let text = format!("[target.'cfg({bad})']\nrunner = \"r\"\n");
-            assert!(!blocked(&run(&[file("/p/.cargo/config.toml", &text)])).is_empty(), "{bad}");
+            assert!(
+                !blocked(&run(&[file("/p/.cargo/config.toml", &text)])).is_empty(),
+                "{bad}"
+            );
         }
     }
 }

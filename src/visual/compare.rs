@@ -44,16 +44,32 @@ pub(crate) fn validate_fuzz_percent(section: &str, value: i64) -> Result<(), Dev
     }
 }
 
-struct DecodedPng {
-    width: u32,
-    height: u32,
-    rgba: Vec<u8>,
+pub(crate) struct DecodedPng {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) rgba: Vec<u8>,
+    pub(crate) text: Vec<png::text_metadata::TEXtChunk>,
 }
 
 fn decode_png(path: &Path) -> Result<DecodedPng, DevError> {
     let file = std::fs::File::open(path)
         .map_err(|e| DevError::Verify(format!("cannot open {}: {e}", crate::output::path(path))))?;
-    let decoder = png::Decoder::new(std::io::BufReader::new(file));
+    decode_png_from(std::io::BufReader::new(file), path, false)
+}
+
+pub(crate) fn decode_png_reader(
+    input: impl std::io::BufRead + std::io::Seek,
+    path: &Path,
+) -> Result<DecodedPng, DevError> {
+    decode_png_from(input, path, true)
+}
+
+fn decode_png_from(
+    input: impl std::io::BufRead + std::io::Seek,
+    path: &Path,
+    read_to_end: bool,
+) -> Result<DecodedPng, DevError> {
+    let decoder = png::Decoder::new(input);
     let mut reader = decoder
         .read_info()
         .map_err(|e| DevError::Verify(format!("invalid PNG {}: {e}", crate::output::path(path))))?;
@@ -78,11 +94,23 @@ fn decode_png(path: &Path) -> Result<DecodedPng, DevError> {
         ))
     })?;
     buf.truncate(output_info.buffer_size());
+    let text = if read_to_end {
+        reader.finish().map_err(|e| {
+            DevError::Verify(format!(
+                "PNG decode error {}: {e}",
+                crate::output::path(path)
+            ))
+        })?;
+        reader.info().uncompressed_latin1_text.clone()
+    } else {
+        Vec::new()
+    };
 
     Ok(DecodedPng {
         width,
         height,
         rgba: to_rgba(&buf, color_type, bit_depth)?,
+        text,
     })
 }
 
@@ -178,13 +206,25 @@ pub(crate) fn compare_pixels(
     diff_output: &Path,
     fuzz_percent: u8,
 ) -> Result<PixelDiffResult, DevError> {
+    compare_decoded(
+        &decode_png(pipeline_png)?,
+        &decode_png(reference_png)?,
+        diff_output,
+        fuzz_percent,
+    )
+}
+
+pub(crate) fn compare_decoded(
+    pipeline: &DecodedPng,
+    reference: &DecodedPng,
+    diff_output: &Path,
+    fuzz_percent: u8,
+) -> Result<PixelDiffResult, DevError> {
     let fuzz = fuzz_threshold(fuzz_percent);
-    let pipeline = decode_png(pipeline_png)?;
-    let reference = decode_png(reference_png)?;
     let max_w = pipeline.width.max(reference.width);
     let max_h = pipeline.height.max(reference.height);
-    let pipe_rgba = pad_to_size(&pipeline, max_w, max_h);
-    let ref_rgba = pad_to_size(&reference, max_w, max_h);
+    let pipe_rgba = pad_to_size(pipeline, max_w, max_h);
+    let ref_rgba = pad_to_size(reference, max_w, max_h);
 
     let total_pixels = u64::from(max_w) * u64::from(max_h);
     let mut diff_pixels = 0u64;

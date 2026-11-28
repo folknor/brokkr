@@ -61,7 +61,7 @@ fn waiter_label(record: &lockfile::queue::WaiterRecord) -> String {
 }
 
 /// `brokkr lock`'s queue lines, oldest first. Reads only: a dead waiter's
-/// leftover is not listed, and is swept by the next waiter or kill.
+/// leftover is not listed. The next waiter sweeps it.
 fn queue_status() {
     let Some(dir) = lockfile::queue_dir() else {
         return;
@@ -90,6 +90,10 @@ fn holder_status() -> Result<(), DevError> {
         output::lock_msg("no active lock");
         return Ok(());
     };
+    if info.pid == 0 {
+        output::lock_msg("the lock is held, but its holder's record cannot be read");
+        return Ok(());
+    }
 
     let invocation = invocation_label(info.configured, &info.project, &info.command, &info.args);
 
@@ -169,7 +173,7 @@ fn holder_status() -> Result<(), DevError> {
         ));
         let stopped = verified_holder
             .and_then(|(identity, _)| crate::process::ProcStat::read(identity.pid()).ok())
-            .filter(|stat| matches!(stat.state(), 'T' | 't'))
+            .filter(|stat| is_stopped_state(stat.state()))
             .map_or("", |_| " - it is stopped (SIGSTOP or a debugger)");
         output::lock_msg(&format!(
             "no status from the holder's control socket ({unanswered}){stopped}; what follows is \
@@ -213,12 +217,9 @@ fn print_observed_processes(info: &lockfile::LockInfo, holder: crate::process::P
     });
     // The sample took a quarter second: the hold it describes must still be
     // the one that holds the lock, or the rows are another's.
-    let still = lockfile::status()
-        .ok()
-        .flatten()
-        .is_some_and(|now| now.acq_id == info.acq_id && now.pid == info.pid);
-    if !still {
-        output::lock_msg("the hold ended while its processes were being sampled");
+    let same_hold = matches!(lockfile::status(), Ok(Some(now)) if now.acq_id == info.acq_id && now.pid == info.pid);
+    if !same_hold {
+        output::lock_msg("could not confirm the same hold after sampling its processes");
         return;
     }
     let ext = lockfile::report::Extension {
@@ -419,8 +420,12 @@ const UNREADABLE_RETRY_GAP: std::time::Duration = std::time::Duration::from_mill
 /// other action was taken.
 pub(crate) fn cmd_kill(scope: &KillScope, hard: bool) -> Result<(), DevError> {
     let mut report = KillReport::default();
-    cancel_queued(scope, &mut report)?;
-    stop_scoped_holder(scope, hard, &mut report)?;
+    if let Err(e) = cancel_queued(scope, &mut report) {
+        report.record_failure(e);
+    }
+    if let Err(e) = stop_scoped_holder(scope, hard, &mut report) {
+        report.record_failure(e);
+    }
     let KillReport {
         acted,
         failures,
@@ -441,7 +446,7 @@ pub(crate) fn cmd_kill(scope: &KillScope, hard: bool) -> Result<(), DevError> {
     }) {
         output::lock_msg(&format!("serve: {line}"));
     }
-    if !acted {
+    if !acted && failures.is_empty() {
         output::lock_msg(&format!(
             "nothing of {} to stop: no queued command and not the lock holder",
             scope.describe()
@@ -462,6 +467,16 @@ struct KillReport {
     failures: Vec<String>,
     /// Queued commands outside the scope, left waiting.
     elsewhere: Vec<String>,
+}
+
+impl KillReport {
+    fn record_failure(&mut self, error: DevError) {
+        let message = match error {
+            DevError::Lock(detail) => detail.to_string(),
+            other => other.to_string(),
+        };
+        self.failures.push(message);
+    }
 }
 
 /// Cancel every in-scope queued command, then confirm them together under
@@ -562,7 +577,7 @@ fn stop_scoped_holder(
         Some(info) if scope.covers(info.configured, &info.project, &info.project_root) => {
             report.acted = true;
             if let Err(e) = stop_holder(&info, hard) {
-                report.failures.push(e.to_string());
+                report.record_failure(e);
             }
         }
         Some(info) => output::lock_msg(&format!(
@@ -691,13 +706,11 @@ const RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 /// holder already handling the first one, a second escalates to the default
 /// action. Watch the lock instead and report what it shows.
 fn stop_unconfirmed(info: &lockfile::LockInfo, why: &str) -> Result<(), DevError> {
+    let previous = lockfile::AcqId::parse(&info.acq_id);
     let deadline = std::time::Instant::now() + RELEASE_WAIT;
     loop {
-        let released = match lockfile::status() {
-            Ok(None) => true,
-            Ok(Some(now)) => now.acq_id != info.acq_id,
-            Err(_) => false,
-        };
+        let released = lockfile::status()
+            .is_ok_and(|now| lockfile::confirms_release(now.as_ref(), previous.as_ref()));
         if released {
             output::lock_msg(&format!(
                 "stop delivered; the holder released the lock without confirming ({why})"
@@ -706,8 +719,8 @@ fn stop_unconfirmed(info: &lockfile::LockInfo, why: &str) -> Result<(), DevError
         }
         if std::time::Instant::now() >= deadline {
             return Err(DevError::Lock(LockError::from(format!(
-                "stop delivered but not confirmed ({why}), and the holder still holds the lock \
-                 after {} - it may be stopping; check `brokkr lock`. No signal was sent from here",
+                "stop delivered but not confirmed ({why}). Could not confirm that the holder \
+                 released the lock within {}. Check `brokkr lock`. No signal was sent from here",
                 output::format_duration(RELEASE_WAIT)
             ))));
         }
@@ -726,6 +739,18 @@ fn hard_kill(info: &lockfile::LockInfo) -> Result<(), DevError> {
     // slot whose process has exited, and refusing on it would leave exactly
     // the holder `--hard` exists for unkillable.
     let holder = preflight_holder(info).map_err(|why| refuse_kill(&why))?;
+    let (targets, leaderless) = preflight_recorded(info)?;
+    hard_kill_signal(info, &holder, &targets, leaderless)
+}
+
+/// A recorded process (role, pid, start) whose group may outlive it.
+type Leaderless = (&'static str, u32, crate::process::StartTicks);
+
+/// Preflights every recorded child and mock, returning the live targets and
+/// the recorded processes whose group may still have members.
+fn preflight_recorded(
+    info: &lockfile::LockInfo,
+) -> Result<(Vec<KillTarget>, Vec<Leaderless>), DevError> {
     let recorded = info
         .children
         .iter()
@@ -755,30 +780,48 @@ fn hard_kill(info: &lockfile::LockInfo) -> Result<(), DevError> {
             "{role} PID {pid}: recorded process is gone (exited or PID reused); skipped"
         ));
     }
+    Ok((targets, leaderless))
+}
 
+fn hard_kill_signal(
+    info: &lockfile::LockInfo,
+    holder: &KillTarget,
+    targets: &[KillTarget],
+    mut leaderless: Vec<Leaderless>,
+) -> Result<(), DevError> {
     // Freeze brokkr first, so it cannot start anything new (the next sweep,
     // a respawned mock) while its tree is being taken down.
     // A failed delivery is reported as it happens and fails the command once
     // every other target has had its signal.
     let mut failed = Vec::new();
-    if let Err(e) = signal_target(&holder, libc::SIGSTOP) {
-        failed.push(format!("SIGSTOP brokkr PID {}: {e}", info.pid));
-        output::lock_msg(&format!("SIGSTOP brokkr PID {}: failed ({e})", info.pid));
-    } else {
-        await_stopped(&holder);
+    match signal_target(holder, libc::SIGSTOP) {
+        Err(e) => {
+            failed.push(format!("SIGSTOP brokkr PID {}: {e}", info.pid));
+            output::lock_msg(&format!("SIGSTOP brokkr PID {}: failed ({e})", info.pid));
+        }
+        Ok(true) if !await_stopped(holder) => {
+            let failure = format!(
+                "SIGSTOP brokkr PID {}: could not confirm all tasks stopped within {}",
+                info.pid,
+                output::format_duration(TASK_STOP_WAIT)
+            );
+            output::lock_msg(&format!("{failure}. Continuing with SIGKILL"));
+            failed.push(failure);
+        }
+        Ok(_) => {}
     }
     // Every descendant leading a group of its own, read before any signal:
     // a child spawned after the record was read, or between its spawn and
     // its stamp, is recorded nowhere, and the descendant sweep below kills
     // its leader alone. Its group's members that left the tree are then
     // swept like a recorded leader's.
-    let unrecorded_leaders = unrecorded_group_leaders(info.pid, &targets);
+    let unrecorded_leaders = unrecorded_group_leaders(info.pid, targets);
 
     // Kill children first, then brokkr - otherwise there's a brief window
     // where brokkr is dead but the tool it was measuring is still alive
     // (and anyone peeking at `brokkr lock` sees stale state pointing at a
     // live child with no owner).
-    for target in &targets {
+    for target in targets {
         let delivery = signal_target(target, libc::SIGKILL);
         let kind = if target.pg_leader { "PG" } else { "PID" };
         if let Err(e) = &delivery {
@@ -828,7 +871,7 @@ fn hard_kill(info: &lockfile::LockInfo) -> Result<(), DevError> {
             &mut failed,
         );
     }
-    let delivery = signal_target(&holder, libc::SIGKILL);
+    let delivery = signal_target(holder, libc::SIGKILL);
     if let Err(e) = &delivery {
         failed.push(format!("SIGKILL brokkr PID {}: {e}", info.pid));
     }
@@ -842,7 +885,7 @@ fn hard_kill(info: &lockfile::LockInfo) -> Result<(), DevError> {
         Ok(())
     } else {
         Err(DevError::Lock(LockError::from(format!(
-            "the hard kill could not deliver every signal: {}",
+            "the hard kill encountered errors: {}",
             failed.join("; ")
         ))))
     }
@@ -868,28 +911,30 @@ fn unrecorded_group_leaders(
         .collect()
 }
 
-/// Wait, for at most a second, until `/proc` shows every thread of the holder
+const TASK_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Wait until `/proc` shows every thread of the holder
 /// stopped, so the descendant reads that follow see a tree brokkr no longer
 /// adds to: the leader can show stopped before its other threads finish the
-/// group stop. Best effort: a holder that exits, changes identity or stays
-/// running past the bound is killed all the same, and its descendants run on
-/// until their own signal whatever the holder's state.
-fn await_stopped(holder: &KillTarget) {
+/// group stop. A different process identity means the holder exited.
+/// An unreadable scan can be retried until the deadline.
+fn await_stopped(holder: &KillTarget) -> bool {
     let identity = holder.process.identity();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    let deadline = std::time::Instant::now() + TASK_STOP_WAIT;
     loop {
         match crate::process::ProcStat::read(identity.pid()) {
-            Ok(stat) if stat.identity() == identity => {}
-            _ => return,
+            Ok(stat) if stat.identity() != identity => return true,
+            Ok(_) if all_tasks_stopped(identity.pid().get()) => return true,
+            _ => {}
         }
-        if all_tasks_stopped(identity.pid().get()) || std::time::Instant::now() >= deadline {
-            return;
+        if std::time::Instant::now() >= deadline {
+            return false;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
 
-/// Whether every task of `pid` reads as stopped (`T`). An empty scan, or a
+/// Whether every task of `pid` reads as stopped (`T` or `t`). An empty scan, or a
 /// task or directory entry that cannot be read, is not a confirmed stop.
 fn all_tasks_stopped(pid: u32) -> bool {
     let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
@@ -899,15 +944,16 @@ fn all_tasks_stopped(pid: u32) -> bool {
     let all = tasks.into_iter().all(|task| {
         seen = true;
         let Ok(task) = task else { return false };
-        std::fs::read_to_string(task.path().join("stat")).is_ok_and(|stat| {
-            // The state follows the parenthesized command name, which may
-            // itself hold parentheses: read after the last one.
-            stat.rfind(')')
-                .and_then(|end| stat[end + 1..].trim_start().chars().next())
-                == Some('T')
-        })
+        std::fs::read_to_string(task.path().join("stat"))
+            .ok()
+            .and_then(|stat| crate::process::ProcStat::parse(&stat))
+            .is_some_and(|stat| is_stopped_state(stat.state()))
     });
     seen && all
+}
+
+fn is_stopped_state(state: char) -> bool {
+    matches!(state, 'T' | 't')
 }
 
 /// The all-or-nothing refusal: name the unverifiable target and state that
@@ -1170,6 +1216,14 @@ fn describe_delivery(result: &std::io::Result<bool>) -> String {
 #[cfg(test)]
 mod tests {
     use super::KillScope;
+
+    #[test]
+    fn signal_and_trace_stops_both_count_as_stopped() {
+        assert!(super::is_stopped_state('T'));
+        assert!(super::is_stopped_state('t'));
+        assert!(!super::is_stopped_state('D'));
+        assert!(!super::is_stopped_state('R'));
+    }
 
     /// A project scope is the key alone, across roots; an unconfigured scope
     /// is its root alone; neither takes the other's commands, even where an

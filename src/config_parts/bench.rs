@@ -736,6 +736,8 @@ fn check_choices(at: &str, choices: &[String], many: bool, split: bool) -> Resul
             ));
         }
         if many && choice.contains("..") {
+            // Reject the choice before checking default membership, since a
+            // default goes through the same range parser as a CLI value.
             return Err(format!(
                 "{at}: choice {choice:?} holds '..', which a collection reads as a range, so it \
                  could never be given"
@@ -1813,7 +1815,7 @@ mod tests {
             ),
             (
                 "choices_many_range",
-                "{ choices = [\"a..b\"], many = true }",
+                "{ choices = [\"a..b\"], many = true, default = \"a..b\" }",
                 "a collection reads as a range",
             ),
         ] {

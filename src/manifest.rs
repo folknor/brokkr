@@ -10,7 +10,8 @@
 //! `ManifestDeps` is the shared `toml_edit` walker over package, target and
 //! workspace dependency tables.
 
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path, PathBuf};
 
 use toml_edit::{DocumentMut, Item, Table};
 
@@ -88,8 +89,11 @@ pub(crate) struct ManifestDeps<'a> {
 
 impl<'a> ManifestDeps<'a> {
     pub(crate) fn new(doc: &'a DocumentMut) -> Self {
+        Self::with_workspace(doc, Self::workspace_table(doc.as_table()))
+    }
+
+    fn with_workspace(doc: &'a DocumentMut, workspace_dependencies: Option<&'a Table>) -> Self {
         let root = doc.as_table();
-        let workspace_dependencies = Self::workspace_table(root);
         let mut tables = Vec::new();
 
         for (name, item) in root {
@@ -124,7 +128,7 @@ impl<'a> ManifestDeps<'a> {
                     }
                 }
             } else if name == "workspace"
-                && let Some(table) = workspace_dependencies
+                && let Some(table) = Self::workspace_table(root)
             {
                 tables.push(ManifestDepTable {
                     table_path: "workspace.dependencies".to_owned(),
@@ -294,10 +298,13 @@ pub(crate) fn scan_report(
         }
     }
 
-    let workspace_deps = manifests
-        .iter()
-        .find_map(|(_, doc)| workspace_dependencies(doc));
+    let workspaces = WorkspaceRoots::new(&manifests);
     for (rel, doc) in &manifests {
+        let workspace_deps = if cfg.version_align.is_empty() {
+            None
+        } else {
+            workspaces.find(rel, doc).and_then(workspace_dependencies)
+        };
         check_document(
             rel,
             doc,
@@ -307,10 +314,9 @@ pub(crate) fn scan_report(
             &mut out,
         )?;
     }
-    // A workspace-level check needs every manifest at once (the root defines the
-    // group, members are checked against it).
+    // Adapter groups are declared in workspace roots and checked in members.
     if let Some(ag) = &cfg.adapter_group {
-        check_adapter_group(&manifests, ag, &mut out)?;
+        check_adapter_group(&manifests, &workspaces, ag, &mut out)?;
     }
     Ok(ManifestScan {
         violations: out,
@@ -330,53 +336,111 @@ fn unparseable(file: PathBuf, why: &str) -> ManifestViolation {
     }
 }
 
+/// Index the scanned roots, including empty workspace tables. An empty
+/// nested workspace still stops ancestor lookup. This structural scan uses
+/// manifest paths and declarations without running Cargo membership discovery.
+struct WorkspaceRoots<'a> {
+    roots: BTreeMap<&'a Path, &'a DocumentMut>,
+}
+
+impl<'a> WorkspaceRoots<'a> {
+    fn new(manifests: &'a [(PathBuf, DocumentMut)]) -> Self {
+        let roots = manifests
+            .iter()
+            .filter(|(_, doc)| doc.get("workspace").and_then(Item::as_table).is_some())
+            .map(|(rel, doc)| (rel.as_path(), doc))
+            .collect();
+        Self { roots }
+    }
+
+    fn root_for(&self, rel: &Path, doc: &DocumentMut) -> Option<&'a Path> {
+        let dir = rel.parent()?;
+        if doc.get("workspace").and_then(Item::as_table).is_some() {
+            return self.roots.get_key_value(rel).map(|(&path, _)| path);
+        }
+        if let Some(explicit) = doc
+            .get("package")
+            .and_then(Item::as_table)
+            .and_then(|package| package.get("workspace"))
+            .and_then(Item::as_str)
+        {
+            let mut target = PathBuf::new();
+            for component in dir.join(explicit).components() {
+                match component {
+                    Component::Normal(name) => target.push(name),
+                    Component::CurDir => {}
+                    Component::ParentDir if target.pop() => {}
+                    _ => return None,
+                }
+            }
+            target.push("Cargo.toml");
+            return self
+                .roots
+                .get_key_value(target.as_path())
+                .map(|(&path, _)| path);
+        }
+        dir.ancestors().find_map(|ancestor| {
+            let candidate = ancestor.join("Cargo.toml");
+            self.roots
+                .get_key_value(candidate.as_path())
+                .map(|(&path, _)| path)
+        })
+    }
+
+    fn find(&self, rel: &Path, doc: &DocumentMut) -> Option<&'a DocumentMut> {
+        self.roots.get(self.root_for(rel, doc)?).copied()
+    }
+}
+
 /// Cargo-conv check 9: crates named in `forbidden_in` must not depend on any
-/// member of the comment-labelled `[workspace.dependencies]` group.
+/// member of their workspace's comment-labelled dependency group.
 fn check_adapter_group(
     manifests: &[(PathBuf, DocumentMut)],
+    workspaces: &WorkspaceRoots<'_>,
     ag: &AdapterGroup,
     out: &mut Vec<ManifestViolation>,
 ) -> Result<(), DevError> {
-    let workspace_deps = manifests
-        .iter()
-        .find_map(|(_, doc)| workspace_dependencies(doc))
-        .ok_or_else(|| {
-            DevError::Config(
-                "[manifest.adapter_group] has no scanned [workspace.dependencies] table".into(),
-            )
-        })?;
-    let group = labelled_group(workspace_deps, &ag.marker).ok_or_else(|| {
-        DevError::Config(format!(
-            "[manifest.adapter_group].marker {:?} matches no comment-labelled group in [workspace.dependencies]",
-            ag.marker
-        ))
-    })?;
-    let workspace_manifest = manifests
-        .iter()
-        .find(|(_, doc)| workspace_dependencies(doc).is_some())
-        .map(|(_, doc)| doc)
-        .ok_or_else(|| {
-            DevError::Internal("workspace dependencies came from a scanned manifest".into())
-        })?;
-    let workspace_walker = ManifestDeps::new(workspace_manifest);
-    let real_names: std::collections::BTreeMap<&str, String> = workspace_walker
-        .entries()
-        .filter(|dep| dep.scope == ManifestDependencyScope::Workspace)
-        .map(|dep| (dep.key, dep.real_name))
-        .collect();
-    let adapter_packages: std::collections::BTreeSet<String> = group
-        .keys
-        .iter()
-        .filter_map(|key| real_names.get(key.as_str()).cloned())
-        .collect();
-    if adapter_packages.is_empty() {
+    let mut groups = BTreeMap::new();
+    let mut has_workspace_deps = false;
+    for (&root, doc) in &workspaces.roots {
+        let Some(deps) = workspace_dependencies(doc) else {
+            continue;
+        };
+        has_workspace_deps = true;
+        if let Some(group) = labelled_group(deps, &ag.marker) {
+            let packages: BTreeSet<_> = group
+                .keys
+                .iter()
+                .filter_map(|key| {
+                    let spec = deps.get(key)?;
+                    if spec.as_table().is_some_and(Table::is_empty) {
+                        return None;
+                    }
+                    Some(effective_package_name(key, spec, None))
+                })
+                .collect();
+            if packages.is_empty() {
+                return Err(DevError::Config(format!(
+                    "[manifest.adapter_group].marker {:?} matched a group with no dependencies",
+                    ag.marker
+                )));
+            }
+            groups.insert(root, (deps, packages));
+        }
+    }
+    if !has_workspace_deps {
+        return Err(DevError::Config(
+            "[manifest.adapter_group] has no scanned [workspace.dependencies] table".into(),
+        ));
+    }
+    if groups.is_empty() {
         return Err(DevError::Config(format!(
-            "[manifest.adapter_group].marker {:?} matched a group with no dependencies",
+            "[manifest.adapter_group].marker {:?} matches no comment-labelled group in [workspace.dependencies]",
             ag.marker
         )));
     }
 
-    let package_names: std::collections::BTreeSet<&str> = manifests
+    let package_names: BTreeSet<&str> = manifests
         .iter()
         .filter_map(|(_, doc)| package_name(doc))
         .collect();
@@ -395,12 +459,18 @@ fn check_adapter_group(
         if !ag.forbidden_in.iter().any(|f| f == name) {
             continue;
         }
-        let declared: std::collections::BTreeSet<String> = ManifestDeps::new(doc)
+        let Some((workspace_deps, adapter_packages)) = workspaces
+            .root_for(rel, doc)
+            .and_then(|root| groups.get(root))
+        else {
+            continue;
+        };
+        let declared: BTreeSet<String> = ManifestDeps::with_workspace(doc, Some(workspace_deps))
             .entries()
             .filter(|dep| dep.scope == ManifestDependencyScope::Package)
             .map(|dep| dep.real_name)
             .collect();
-        for dep in declared.intersection(&adapter_packages) {
+        for dep in declared.intersection(adapter_packages) {
             out.push(ManifestViolation {
                 file: rel.clone(),
                 rule: "adapter-group",
@@ -451,7 +521,9 @@ fn effective_package_name(name: &str, item: &Item, workspace_deps: Option<&Table
 
 /// The dependency-table group whose header comment contains `marker`.
 fn labelled_group(table: &Table, marker: &str) -> Option<DepGroup> {
-    dependency_groups(table)
+    // The configured marker is a substring. Keep the first match so broad
+    // legacy markers still select the same group within a workspace.
+    dependency_groups(table, true)
         .into_iter()
         .find(|group| group.labels.iter().any(|label| label.contains(marker)))
 }
@@ -553,7 +625,8 @@ fn find_dep_version(
     name: &str,
     workspace_deps: Option<&Table>,
 ) -> Result<Option<String>, DevError> {
-    for dep in ManifestDeps::new(doc).entries() {
+    // Version groups refer to dependency keys, including renamed keys.
+    for dep in ManifestDeps::with_workspace(doc, workspace_deps).entries() {
         if dep.key != name {
             continue;
         }
@@ -570,7 +643,7 @@ fn find_dep_version(
             let deps = workspace_deps.ok_or_else(|| {
                 DevError::Config(format!(
                     "[[manifest.version_align]] cannot resolve inherited dependency {name:?}: \
-                     the scanned manifests omit [workspace.dependencies]"
+                     the owning workspace has no scanned [workspace.dependencies]"
                 ))
             })?;
             let inherited = deps.get(name).ok_or_else(|| {
@@ -806,7 +879,7 @@ fn check_sorted_dependencies(rel: &Path, doc: &DocumentMut, out: &mut Vec<Manife
 }
 
 fn check_sorted_table(rel: &Path, section: &str, table: &Table, out: &mut Vec<ManifestViolation>) {
-    for group in dependency_groups(table) {
+    for group in dependency_groups(table, false) {
         // Compare case-insensitively, but report the original spelling.
         let mut prev: Option<(String, &str)> = None;
         for key in &group.keys {
@@ -838,25 +911,30 @@ struct DepGroup {
 /// order and the comment/whitespace decorations `toml_edit` preserves. The one
 /// reader behind both `sort_dependencies` (order within a group) and
 /// `adapter_group` (find a group by its header comment).
-fn dependency_groups(table: &Table) -> Vec<DepGroup> {
+fn dependency_groups(table: &Table, include_subtables: bool) -> Vec<DepGroup> {
     let mut groups: Vec<DepGroup> = Vec::new();
     let mut cur = DepGroup::default();
     for (key, item) in table {
-        // A `[dependencies.<name>]` dotted sub-section is an `Item::Table`, not
-        // an inline entry. TOML grammar forces it physically after the whole
-        // inline table, so it can never sort into the inline sequence - it is
-        // its own single-entry group, never compared. Skip it (an inline-table
-        // value like `foo = { version = "1" }` is `Item::Value`, not a table,
-        // and stays in the sequence).
-        if item.is_table() {
-            continue;
-        }
-        let prefix = table
-            .key(key)
-            .and_then(|k| k.leaf_decor().prefix())
-            .and_then(|p| p.as_str())
-            .unwrap_or("");
-        if starts_new_group(prefix) && !cur.keys.is_empty() {
+        // Sorting compares the inline declaration sequence. The adapter
+        // group also reads comments attached to full dependency table headers.
+        let prefix = if let Some(subtable) = item.as_table() {
+            if !include_subtables {
+                continue;
+            }
+            if subtable.is_dotted() {
+                table.key(key).and_then(|key| key.dotted_decor().prefix())
+            } else {
+                subtable.decor().prefix()
+            }
+        } else {
+            table.key(key).and_then(|key| key.leaf_decor().prefix())
+        };
+        let prefix = prefix.and_then(|p| p.as_str()).unwrap_or("");
+        let labelled_subtable = item.is_table()
+            && prefix
+                .lines()
+                .any(|line| line.trim_start().starts_with('#'));
+        if (starts_new_group(prefix) || labelled_subtable) && !cur.keys.is_empty() {
             groups.push(std::mem::take(&mut cur));
         }
         if cur.keys.is_empty() {
@@ -1217,7 +1295,7 @@ mod tests {
             .unwrap()
             .as_table()
             .unwrap();
-        let groups = dependency_groups(t);
+        let groups = dependency_groups(t, false);
         assert_eq!(groups.len(), 2);
         assert!(groups[1].labels.iter().any(|l| l == "Adapter dependencies"));
         assert_eq!(groups[1].keys, vec!["dydx-proto", "foo"]);
@@ -1318,7 +1396,8 @@ not-a-cargo-dependency = \"1\"\n";
         ];
         let mut out = Vec::new();
         if let Some(ag) = &cfg.adapter_group {
-            check_adapter_group(&manifests, ag, &mut out).unwrap();
+            check_adapter_group(&manifests, &WorkspaceRoots::new(&manifests), ag, &mut out)
+                .unwrap();
         }
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].rule, "adapter-group");
@@ -1343,8 +1422,151 @@ not-a-cargo-dependency = \"1\"\n";
             ),
         ];
         let mut out2 = Vec::new();
-        check_adapter_group(&manifests2, cfg.adapter_group.as_ref().unwrap(), &mut out2).unwrap();
+        check_adapter_group(
+            &manifests2,
+            &WorkspaceRoots::new(&manifests2),
+            cfg.adapter_group.as_ref().unwrap(),
+            &mut out2,
+        )
+        .unwrap();
         assert!(out2.is_empty(), "{out2:?}");
+    }
+
+    #[test]
+    fn adapter_group_rejects_empty_dependency_group() {
+        let manifests = [(
+            PathBuf::from("Cargo.toml"),
+            "[workspace.dependencies]\nordinary = \"1\"\n\n# Adapter dependencies\n\
+             [workspace.dependencies.empty]\n"
+                .parse()
+                .unwrap(),
+        )];
+        let ag = AdapterGroup {
+            marker: "Adapter dependencies".into(),
+            forbidden_in: Vec::new(),
+        };
+        let err = check_adapter_group(
+            &manifests,
+            &WorkspaceRoots::new(&manifests),
+            &ag,
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            DevError::Config(message) if message.contains("matched a group with no dependencies")
+        ));
+    }
+
+    #[test]
+    fn scan_resolves_aliases_and_versions_in_each_member_workspace() {
+        let root = crate::scope::test_git_tree("manifest", "multiple_workspaces");
+        let root_manifest = r#"
+[workspace]
+members = ["main"]
+
+[workspace.dependencies]
+alias = { package = "main-ordinary", version = "2" }
+
+# Adapter dependencies
+main-adapter = "2"
+"#;
+        let nested_manifest = r#"
+[workspace]
+members = ["core", "../explicit"]
+
+[workspace.dependencies]
+ordinary = "1"
+
+# Adapter dependencies
+[workspace.dependencies.alias]
+package = "nested-adapter"
+version = "1"
+"#;
+        let member_deps = r#"
+[target.'cfg(unix)'.dependencies]
+alias = { workspace = true }
+peer = "1"
+"#;
+        for (rel, source) in [
+            ("Cargo.toml", root_manifest.to_owned()),
+            ("A/Cargo.toml", nested_manifest.to_owned()),
+            (
+                "A/core/Cargo.toml",
+                format!("[package]\nname = \"nested-core\"\n{member_deps}"),
+            ),
+            (
+                "main/Cargo.toml",
+                format!("[package]\nname = \"main-core\"\n{member_deps}"),
+            ),
+            (
+                "explicit/Cargo.toml",
+                format!("[package]\nname = \"explicit-core\"\nworkspace = \"../A\"\n{member_deps}"),
+            ),
+        ] {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, source).unwrap();
+        }
+
+        let cfg = ManifestConfig {
+            version_align: vec![VersionAlign {
+                crates: vec!["alias".into(), "peer".into()],
+                granularity: "major".into(),
+            }],
+            adapter_group: Some(AdapterGroup {
+                marker: "Adapter dep".into(),
+                forbidden_in: vec![
+                    "nested-core".into(),
+                    "main-core".into(),
+                    "explicit-core".into(),
+                ],
+            }),
+            ..ManifestConfig::default()
+        };
+        let tree = crate::scope::TreeSnapshot::load(&root).unwrap();
+        let out = scan(&tree, &cfg).unwrap();
+
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert!(out.iter().any(|v| {
+            v.file == Path::new("main/Cargo.toml")
+                && v.rule == "version-align"
+                && v.message.contains("alias=2, peer=1")
+        }));
+        for path in ["A/core/Cargo.toml", "explicit/Cargo.toml"] {
+            assert!(out.iter().any(|v| {
+                v.file == Path::new(path)
+                    && v.rule == "adapter-group"
+                    && v.message.contains("nested-adapter")
+            }));
+        }
+    }
+
+    #[test]
+    fn empty_nested_workspace_stops_inheritance_lookup() {
+        let manifests = [
+            (
+                PathBuf::from("Cargo.toml"),
+                "[workspace.dependencies]\nalias = \"2\"".parse().unwrap(),
+            ),
+            (
+                PathBuf::from("nested/Cargo.toml"),
+                "[workspace]".parse().unwrap(),
+            ),
+        ];
+        let member: DocumentMut = "[package]\nname = \"member\"".parse().unwrap();
+        let workspaces = WorkspaceRoots::new(&manifests);
+        let path = Path::new("nested/member/Cargo.toml");
+        assert_eq!(
+            workspaces.root_for(path, &member),
+            Some(Path::new("nested/Cargo.toml"))
+        );
+        assert!(
+            workspaces
+                .find(path, &member)
+                .and_then(workspace_dependencies)
+                .is_none()
+        );
     }
 
     #[test]
@@ -1370,7 +1592,13 @@ not-a-cargo-dependency = \"1\"\n";
             root.parse::<DocumentMut>().unwrap(),
         )];
         let mut out = Vec::new();
-        check_adapter_group(&manifests, cfg.adapter_group.as_ref().unwrap(), &mut out).unwrap();
+        check_adapter_group(
+            &manifests,
+            &WorkspaceRoots::new(&manifests),
+            cfg.adapter_group.as_ref().unwrap(),
+            &mut out,
+        )
+        .unwrap();
         assert!(out.is_empty(), "{out:?}");
     }
 

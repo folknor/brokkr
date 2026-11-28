@@ -448,7 +448,7 @@ fn write_offenders_file(
     }
 
     let mut body = String::from(
-        "# path-matched elements outside geometry tolerance, worst first\n\
+        "# missing layout boxes and geometry mismatches, worst first\n\
          # deltas are pipeline-minus-reference; x/y parent-relative where possible\n",
     );
     for o in offenders {
@@ -460,10 +460,16 @@ fn write_offenders_file(
 }
 
 fn format_offender(o: &compare::Offender) -> String {
-    format!(
-        "dx {:+7.1}  dy {:+7.1}  dw {:+7.1}  dh {:+7.1}  {}",
-        o.dx, o.dy, o.dw, o.dh, o.path,
-    )
+    match &o.kind {
+        compare::OffenderKind::MissingFromPipeline => format!("missing from pipeline  {}", o.path),
+        compare::OffenderKind::MissingFromReference => {
+            format!("missing from reference  {}", o.path)
+        }
+        compare::OffenderKind::Geometry(d) => format!(
+            "dx {:+7.1}  dy {:+7.1}  dw {:+7.1}  dh {:+7.1}  {}",
+            d.dx, d.dy, d.dw, d.dh, o.path,
+        ),
+    }
 }
 
 /// Print at most `limit` offenders under a failing row (`[litehtml]
@@ -843,10 +849,9 @@ fn capture_fixture(
 
     let reference_id = reference::publish(&staging, &fixture_dir, width)
         .map_err(|e| DevError::Verify(format!("Chrome capture for {}: {e}", fixture.id)))?;
-    // The staging directory is empty once published; a leftover is cleared
-    // by the next capture of this fixture, so failing to remove it is not
-    // this capture's failure.
-    drop(std::fs::remove_dir(&staging));
+    // Publication copies the staged capture. The next capture clears any
+    // leftover, so a cleanup failure cannot invalidate the published files.
+    drop(std::fs::remove_dir_all(&staging));
 
     output::litehtml_msg(&format!("    \u{2192} {}", output::path(&fixture_dir)));
     Ok(reference_id)
@@ -1648,17 +1653,21 @@ mod tests {
         let offenders = [
             compare::Offender {
                 path: "html>body[0]>a[0]".into(),
-                dx: 3.0,
-                dy: 0.0,
-                dw: 0.0,
-                dh: 0.0,
+                kind: compare::OffenderKind::Geometry(compare::GeometryDeltas {
+                    dx: 3.0,
+                    dy: 0.0,
+                    dw: 0.0,
+                    dh: 0.0,
+                }),
             },
             compare::Offender {
                 path: "html>body[0]>b[0]".into(),
-                dx: 0.0,
-                dy: 4.0,
-                dw: 0.0,
-                dh: 0.0,
+                kind: compare::OffenderKind::Geometry(compare::GeometryDeltas {
+                    dx: 0.0,
+                    dy: 4.0,
+                    dw: 0.0,
+                    dh: 0.0,
+                }),
             },
         ];
 

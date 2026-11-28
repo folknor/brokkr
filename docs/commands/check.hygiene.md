@@ -251,6 +251,11 @@ process that has provably exited, or whose pid now names another process: it
 is skipped with a line saying so. So a wedged holder whose child already died
 stays killable.
 
+Before scanning descendants, hard kill sends SIGSTOP to the holder and waits
+up to one second for its threads to stop. A debugger stop counts too. If
+hard kill can't confirm the stop by then, it reports the timeout, continues
+sending SIGKILL, and exits 1.
+
 Such a recorded process may have led a process group, or been killed without
 a group signal: it exited before the signal arrived, or was signalled through
 its pidfd alone. Either way, its group's surviving members are SIGKILLed one
@@ -454,9 +459,11 @@ checkout has a serve running and a `brokkr check` holding the lock. There,
 leaves the server running, saying so. Another project's queued commands keep
 their places.
 
-Kill exits 0 when everything in its scope was stopped or cancelled, including
-when there was nothing to stop. It exits 1 in either of these cases:
+Kill reports queue and holder errors after attempting both steps and listing
+serves. It exits 0 when everything in its scope was stopped or cancelled,
+including when there was nothing to stop. It exits 1 in these cases:
 
+- The queue or holder state couldn't be inspected.
 - A stop failed, a refused or failed signal included.
 - A holder or queued command couldn't be placed in or out of the scope,
   because its record can't be read. Under `--all` an unreadable holder record
@@ -554,7 +561,7 @@ fills in:
 | `lock: the holder runs in another PID or time namespace (a sandboxed command)` | `--hard` signals by PID, and the holder's PIDs mean nothing in your namespace. | Run `brokkr kill` without `--hard`, or stop the session that owns the holder. |
 | `lock: ROLE PID N: identity could not be verified from this namespace - ... no signals were sent` | `--hard` couldn't verify a recorded process by starttime, so it sent nothing (see "Interrupts"). The same suffix follows `could not open a pidfd` and `process changed identity during verification`. | Run `brokkr lock` to see the holder, then retry, or use `brokkr kill` without `--hard`. |
 | `lock: ..., and the holder runs in a PID or time namespace this process cannot verify` | The holder didn't answer its control socket, and the numeric SIGTERM fallback needs your namespace. | Stop the session that owns the holder, or run the kill from the holder's namespace. |
-| `lock: stop delivered but not confirmed` | The holder got the stop but didn't answer, and still held the lock a few seconds later. | Run `brokkr lock` to see whether it is stopping; use `brokkr kill --hard` if it is wedged. |
+| `lock: stop delivered but not confirmed` | The holder got the stop but didn't answer, and kill couldn't confirm that it released the lock. | Run `brokkr lock` to see whether it is stopping. Use `brokkr kill --hard` if it is wedged. |
 | `lock: the lock is held, but its holder's record cannot be read` | The holder record didn't parse after several re-reads, so kill couldn't place it in or out of the scope. | Wait a moment and rerun `brokkr kill`. |
 | `lock: cannot take the brokkr lock independently while the hold you were started under is active` | A locked brokkr was started beneath the command holding the lock (see "Descendant refusal"). | Run the inner command outside the outer one, or invoke `target/debug/brokkr` directly. |
 | `lock: refusing to take the brokkr lock from inside a compilation brokkr admitted` | A build script or proc macro ran brokkr inside a compile the guard admitted. | Run the brokkr command outside the build. |

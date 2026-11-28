@@ -7,10 +7,10 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use super::StoreError;
 use super::document::{
     BoundParam, Build, CacheFile, CacheMode, CachePreparation, CaptureOutcome, Child,
-    ChildBootInterval, ChildEnding,
-    Clock, Conditions, DeviceCounters, Evidence, Executable, ExecutableIdentity, HostTrace,
-    HotpathCapture, Iteration, IterationOutcome, Loss, Measurement, ParamValue, Reading, Record,
-    Reset, ResolvedBuild, RunDocument, RunOutcome, Sample, SinkEnd, StderrCapture, StderrTail,
+    ChildBootInterval, ChildEnding, Clock, Conditions, DeviceCounters, Evidence, Executable,
+    ExecutableIdentity, HostTrace, HotpathCapture, Iteration, IterationOutcome, Loss, Measurement,
+    ParamValue, Reading, Record, Reset, ResolvedBuild, RunDocument, RunOutcome, Sample, SinkEnd,
+    StderrCapture, StderrTail,
 };
 use super::list::StoredRun;
 
@@ -97,6 +97,8 @@ pub(super) fn load_run(
     doc.iterations = load_iterations(conn, run_id, children)?;
     let (config_digest, pairing_key, best) = derived;
     let best_iteration = best.map(index).transpose()?;
+    // Readers use this index to select evidence directly. The remote
+    // reader applies the same bound before handing a run to those callers.
     if best_iteration.is_some_and(|best| best >= doc.iterations.len()) {
         return Err(unreadable("best iteration"));
     }

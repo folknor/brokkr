@@ -694,8 +694,10 @@ HTTP in it. There's one route:
   `stamp`, its build stamp, when it has one.
 
 A client ignores fields it doesn't know, so adding `stamp` needed no
-protocol step. Every request sends the `brokkr-bench-protocol` header
-naming `PROTOCOL_VERSION`, and every answer the server writes sends it back.
+protocol step. Clients send the `brokkr-bench-protocol` header naming
+`PROTOCOL_VERSION` on both methods. Every service response names the
+server's version in that header. The identity route also accepts health
+checks without the header and reports its protocol in the JSON body.
 
 **Requests and answers** are externally tagged, so a large document decodes
 in place rather than being buffered to find its tag. The kinds:
@@ -722,8 +724,9 @@ body once it holds the store.
 fields and require every non-optional one, in both directions; there are no
 versioned adapters. Any change to how a request, an answer or a type inside
 them (the run document included) encodes or decodes is a new
-`PROTOCOL_VERSION`. A request naming another version is refused as
-`bad_request` naming both, so you upgrade client and server in step.
+`PROTOCOL_VERSION`. The server refuses a POST naming another version as
+`bad_request` and names both versions, so you upgrade client and server in
+step.
 
 `SHIPPED_PROTOCOLS` holds one fingerprint per version: the xxh3-128 of the
 canonical encoding of a frozen set of fixtures covering every request and

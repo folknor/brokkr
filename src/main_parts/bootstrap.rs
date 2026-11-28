@@ -8,7 +8,8 @@ use crate::fmt_cmd::cmd_fmt;
 use crate::passthrough_cmd::duration_ms;
 use crate::project::Project;
 use crate::{
-    check_cmd, cli, config, context, deps, history_cmd, man, output, project, runnables, shutdown, test_runner, wc,
+    check_cmd, cli, config, context, deps, history_cmd, man, output, project, runnables, shutdown,
+    test_runner, wc,
 };
 use std::time::Instant;
 

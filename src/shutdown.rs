@@ -572,11 +572,7 @@ fn reap_state() -> std::sync::MutexGuard<'static, ReapState> {
 fn kill_registered_groups() {
     for slot in &REAP_PGIDS {
         let pgid = slot.load(Ordering::SeqCst);
-        if pgid > 1 {
-            // `pgid > 1` keeps this from ever becoming kill(0) (our own group)
-            // or kill(-1) (every process we may signal).
-            let _ = crate::process::signal_process_group_raw(pgid, libc::SIGKILL);
-        }
+        let _ = crate::process::signal_process_group_raw(pgid, libc::SIGKILL);
     }
 }
 

@@ -48,7 +48,9 @@ enum DepsEvent {
     /// distinguishes a successful zero-result run from a skipped phase.
     OutdatedComplete,
     Stale(ccu::StaleEvent),
-    ToolMissing(ccu::ToolMissingEvent),
+    ToolMissing(ccu::ToolSkipEvent),
+    ToolFailed(ccu::ToolSkipEvent),
+    CcuIncomplete(ccu::IncompleteEvent),
     Summary(SummaryEvent),
 }
 
@@ -112,7 +114,7 @@ pub fn run(project_root: &Path, args: &DepsArgs) -> Result<(), DevError> {
     // the release even when this host doesn't build that edge.
     outcomes.push(PhaseOutcome::ran(
         Phase::PublishCycle,
-        publish_cycle::run(&metadata)
+        publish_cycle::run(&metadata)?
             .into_iter()
             .map(DepsEvent::PublishCycle)
             .collect(),
@@ -211,14 +213,15 @@ pub(crate) use publish_cycle::INVENTORY_CAVEAT as PUBLISH_CYCLE_CAVEAT;
 
 /// Run the `publish_cycle` phase on its own, for `brokkr check`.
 ///
-/// The phase reads declared manifests only, so this loads `--no-deps`
-/// metadata - the cheap call, no resolve graph, no lockfile update. It is
+/// This loads `--no-deps` metadata for declared edges and reads ambiguous
+/// wildcard declarations from disk. There is no resolve graph or lockfile
+/// update. This is
 /// deliberately the *same* `publish_cycle::run` the `deps` command drives:
 /// a cycle that fails `brokkr deps` must fail `brokkr check` identically,
 /// or `deps` and `check` could disagree about the same tree.
 pub(crate) fn publication_cycles(project_root: &Path) -> Result<Vec<PublishCycleEvent>, DevError> {
     let metadata = metadata::load(project_root, Query::workspace(), &[], None)?;
-    Ok(publish_cycle::run(&metadata))
+    publish_cycle::run(&metadata)
 }
 
 /// Project the shared resolving graph to the selected rustc host, dropping

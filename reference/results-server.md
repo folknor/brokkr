@@ -104,9 +104,10 @@ is served.
 - **The head** (10s, hyper's `header_read_timeout` with its tokio timer,
   64 KiB buffer). The server takes one request per connection (keep-alive
   off), so there's no idle connection to time out.
-- **Routing and checks from the head alone**: the path, the method, the
-  protocol header, a `Content-Length` (a chunked body without one is
-  refused), and the request cap (256 MiB).
+- **Routing and checks from the head alone**: the path and method for all
+  requests. For POST, the server also checks the protocol header,
+  `Content-Length` (required even for a chunked body), and the request cap
+  (256 MiB).
 - **Admission before the body**: an in-flight slot (64) and a reservation
   of the declared length against a byte budget (1 GiB), both taken before
   the body is polled. A refused request is answered `busy` without its body
@@ -189,8 +190,8 @@ the path is replaced or unlinked while it migrates. Deploy digests its own
 executable the same way, and accepts only an answer that:
 
 - echoes the fresh random probe it sent
-- comes from a server of its protocol
-- reports the same digest
+- names the server and the same protocol in the JSON body
+- reports the same 32-digit hexadecimal digest, with case ignored
 - arrives before its deadline
 
 The identity route exists only once the accept loop runs: after ownership,
@@ -244,6 +245,10 @@ One deadline on the monotonic clock, fixed before anything else, covers:
 - every probe, each capped by what remains, with no proxy, no redirects, a
   bounded answer, and a probe drawn without blocking on the kernel's
   generator
+
+Deploy sends the wire protocol header with every probe. Its own URL
+diagnostics name the setting or the declared endpoint without printing the
+configured URL.
 
 The work runs on a thread of its own (`deploy::watched`), which the caller
 waits for until the deadline plus a second's grace. So a spawn, a reap or a

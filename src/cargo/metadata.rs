@@ -598,39 +598,67 @@ impl CargoMetadata {
             .unwrap_or(PackageSourceKind::Path)
     }
 
-    /// Breadth-first paths from `target` to workspace members over Normal
-    /// edges. The path is tail-first (`target` to member). Focus passes false
-    /// to report a member target as the trivial chain; blame passes true to
-    /// continue through a member target and find workspace routes above it.
-    /// Non-member nodes are visited once, keeping converging and cyclic graphs
-    /// bounded while giving both callers one traversal policy.
+    /// Members and packages reachable from them using only Normal edges.
+    pub(crate) fn normal_reachable_from_members(&self) -> HashSet<&PackageId> {
+        let mut queue: VecDeque<_> = self.workspace_members.iter().collect();
+        let mut reachable = HashSet::new();
+        while let Some(id) = queue.pop_front() {
+            if reachable.insert(id) {
+                queue.extend(
+                    self.resolved_dependencies(id)
+                        .iter()
+                        .filter(|dep| dep.kind.is_normal())
+                        .map(|dep| &dep.package),
+                );
+            }
+        }
+        reachable
+    }
+
+    /// Workspace-direct anchors above a pin. A nonmember needs visiting
+    /// only once because blame records the anchor rather than each route.
+    pub(crate) fn normal_workspace_anchors(&self, target: &PackageId) -> BTreeSet<&PackageId> {
+        let mut queue: VecDeque<_> = self.normal_parents(target).iter().collect();
+        let mut visited = HashSet::from([target]);
+        let mut anchors = BTreeSet::new();
+        while let Some(id) = queue.pop_front() {
+            if self.is_member(id) || !visited.insert(id) {
+                continue;
+            }
+            for parent in self.normal_parents(id) {
+                if self.is_member(parent) {
+                    anchors.insert(id);
+                } else {
+                    queue.push_back(parent);
+                }
+            }
+        }
+        anchors
+    }
+
+    /// All simple Normal paths, tail first, ending at the first member.
+    /// Track ancestry per path so a shared intermediate can be reached
+    /// through more than one route. Skip branches with no member upstream.
     pub(crate) fn normal_paths_to_members(
         &self,
         target: &PackageId,
-        include_target_member: bool,
+        reachable: &HashSet<&PackageId>,
     ) -> Vec<Vec<PackageId>> {
-        if self.is_member(target) && !include_target_member {
-            return vec![vec![target.clone()]];
-        }
-
-        let mut queue = VecDeque::new();
-        queue.push_back(vec![target.clone()]);
-        let mut visited = HashSet::new();
-        visited.insert(target.clone());
+        let mut pending = vec![vec![target]];
         let mut paths = Vec::new();
-        while let Some(path) = queue.pop_front() {
+        while let Some(path) = pending.pop() {
             let Some(last) = path.last() else {
                 continue;
             };
+            if self.is_member(last) {
+                paths.push(path.into_iter().cloned().collect());
+                continue;
+            }
             for parent in self.normal_parents(last) {
-                if self.is_member(parent) {
-                    let mut found = path.clone();
-                    found.push(parent.clone());
-                    paths.push(found);
-                } else if visited.insert(parent.clone()) {
+                if reachable.contains(parent) && !path.contains(&parent) {
                     let mut next = path.clone();
-                    next.push(parent.clone());
-                    queue.push_back(next);
+                    next.push(parent);
+                    pending.push(next);
                 }
             }
         }
@@ -859,8 +887,10 @@ pub(crate) struct PackageDep {
     pub(crate) target: Option<String>,
     #[serde(default)]
     pub(crate) optional: bool,
-    /// Cargo renders "none specified" - the path-only form that publish strips
-    /// from a dev-dep - as `*`.
+    /// Absolute directory of a local path dependency.
+    #[serde(default)]
+    pub(crate) path: Option<PathBuf>,
+    /// Cargo uses `*` for both an implicit and an explicit wildcard.
     #[serde(default)]
     pub(crate) req: String,
 }
@@ -996,7 +1026,10 @@ mod tests {
             PackageSourceKind::Path
         );
         assert_eq!(
-            metadata.normal_paths_to_members(&PackageId::from("leaf"), false),
+            metadata.normal_paths_to_members(
+                &PackageId::from("leaf"),
+                &metadata.normal_reachable_from_members(),
+            ),
             vec![vec![
                 PackageId::from("leaf"),
                 PackageId::from("transitive"),

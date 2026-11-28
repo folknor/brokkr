@@ -2,10 +2,9 @@
 
 use crate::clean::layout::ProjectState;
 use crate::error::DevError;
-use crate::visual::db::{self, DbSubject, VisualDb};
+use crate::visual::db::{self, DbSubject, SnapshotBaseline, SnapshotRender, VisualDb};
 use crate::visual::status::Status;
 
-pub(crate) type Approval = db::Approval;
 pub(crate) type RunSummary = db::RunSummary;
 pub(crate) type ResultRow = db::ResultRow;
 
@@ -23,7 +22,7 @@ impl SnapshotDb {
     }
 
     /// Open sluggrs' visual store for queries (`list`, `visual-status`,
-    /// `report`). Never writes except to perform the one-time import.
+    /// `report`). Opens writable only for migration or legacy import.
     pub fn open_read_only(state: &ProjectState) -> Result<Self, DevError> {
         Ok(Self {
             inner: VisualDb::open_read_only(state, DbSubject::Sluggrs)?,
@@ -51,18 +50,49 @@ impl SnapshotDb {
             .insert_result(run_id, snapshot_id, pixel_diff_pct, None, status, None)
     }
 
-    pub fn get_approval(&self, snapshot_id: &str) -> Result<Option<Approval>, DevError> {
-        self.inner.get_approval(snapshot_id)
-    }
-
-    pub fn set_approval(
+    pub fn insert_render(
         &self,
+        run_id: &str,
         snapshot_id: &str,
-        commit: &str,
-        pixel_diff_pct: f64,
+        score: Option<f64>,
+        status: Status,
+        render: &SnapshotRender,
     ) -> Result<(), DevError> {
         self.inner
-            .set_approval(snapshot_id, commit, pixel_diff_pct, None, None)
+            .insert_snapshot_render(run_id, snapshot_id, score, status, render)
+    }
+
+    pub fn render(
+        &self,
+        run_id: &str,
+        snapshot_id: &str,
+    ) -> Result<Option<SnapshotRender>, DevError> {
+        self.inner.snapshot_render(run_id, snapshot_id)
+    }
+
+    pub fn baseline(
+        &self,
+        snapshot_id: &str,
+        digest: Option<&str>,
+    ) -> Result<SnapshotBaseline, DevError> {
+        self.inner.snapshot_baseline(snapshot_id, digest)
+    }
+
+    pub fn stage_approval(
+        &self,
+        snapshot_id: &str,
+        previous_digest: Option<&str>,
+    ) -> Result<(), DevError> {
+        self.inner
+            .stage_snapshot_approval(snapshot_id, previous_digest)
+    }
+
+    pub fn confirm_approval(&self, snapshot_id: &str) -> Result<(), DevError> {
+        self.inner.confirm_snapshot_approval(snapshot_id)
+    }
+
+    pub fn mark_run_complete(&self, run_id: &str) -> Result<(), DevError> {
+        self.inner.mark_run_complete(run_id)
     }
 
     pub fn run_results(&self, run_id: &str) -> Result<Vec<ResultRow>, DevError> {
@@ -71,14 +101,6 @@ impl SnapshotDb {
 
     pub fn run_summary(&self, run_id: &str) -> Result<Option<RunSummary>, DevError> {
         self.inner.run_summary(run_id)
-    }
-
-    pub fn all_approvals(&self) -> Result<Vec<Approval>, DevError> {
-        self.inner.all_approvals()
-    }
-
-    pub fn update_run_adapter(&self, run_id: &str, adapter_name: &str) -> Result<(), DevError> {
-        self.inner.update_run_adapter(run_id, adapter_name)
     }
 
     pub fn latest_result_for_snapshot(
@@ -96,6 +118,79 @@ mod tests {
     use super::*;
 
     #[test]
+    fn partial_snapshot_runs_do_not_replace_completed_results() {
+        let dir = crate::test_scratch::scratch("sluggrs_db", "snapshot_completion");
+        let db = SnapshotDb::open(&ProjectState::new(&dir)).unwrap();
+        for run in ["finished", "partial"] {
+            db.insert_run(run, "commit", false, None).unwrap();
+            db.insert_result(run, "snapshot", Some(0.0), Status::Pass)
+                .unwrap();
+        }
+        db.mark_run_complete("finished").unwrap();
+        assert_eq!(
+            db.latest_result_for_snapshot("snapshot")
+                .unwrap()
+                .unwrap()
+                .run_id,
+            "finished"
+        );
+        db.mark_run_complete("partial").unwrap();
+        assert_eq!(
+            db.latest_result_for_snapshot("snapshot")
+                .unwrap()
+                .unwrap()
+                .run_id,
+            "partial"
+        );
+    }
+
+    #[test]
+    fn render_identity_and_device_are_per_snapshot() {
+        let dir = crate::test_scratch::scratch("sluggrs_db", "render_identity");
+        let db = SnapshotDb::open(&ProjectState::new(&dir)).unwrap();
+        db.insert_run("run", "commit", false, None).unwrap();
+        for (id, adapter, backend) in [("a", "GPU A", "Vulkan"), ("b", "GPU B", "Gl")] {
+            db.insert_render(
+                "run",
+                id,
+                None,
+                Status::NoBaseline,
+                &SnapshotRender {
+                    output_digest: id.into(),
+                    adapter: adapter.into(),
+                    backend: backend.into(),
+                },
+            )
+            .unwrap();
+            let render = db.render("run", id).unwrap().unwrap();
+            assert_eq!(render.output_digest, id);
+            assert_eq!(render.adapter, adapter);
+            assert_eq!(render.backend, backend);
+        }
+    }
+
+    #[test]
+    fn first_publication_tracks_absence_only_after_confirmation() {
+        let dir = crate::test_scratch::scratch("sluggrs_db", "snapshot_publication");
+        let db = SnapshotDb::open(&ProjectState::new(&dir)).unwrap();
+        db.stage_approval("snapshot", None).unwrap();
+        assert_eq!(
+            db.baseline("snapshot", None).unwrap(),
+            SnapshotBaseline::Missing
+        );
+        assert_eq!(
+            db.baseline("snapshot", Some("orphan")).unwrap(),
+            SnapshotBaseline::Invalid
+        );
+        db.confirm_approval("snapshot").unwrap();
+        db.stage_approval("snapshot", None).unwrap();
+        assert_eq!(
+            db.baseline("snapshot", None).unwrap(),
+            SnapshotBaseline::Invalid
+        );
+    }
+
+    #[test]
     fn visual_stores_coexist_with_the_main_results_database() {
         let dir = crate::test_scratch::scratch("sluggrs_db", "separate_visual_stores");
         let state = ProjectState::new(&dir);
@@ -107,7 +202,7 @@ mod tests {
         snapshots
             .insert_result("sluggrs-run", "snapshot", Some(1.0), Status::Pass)
             .unwrap();
-        snapshots.set_approval("snapshot", "commit", 0.0).unwrap();
+        snapshots.mark_run_complete("sluggrs-run").unwrap();
         drop(snapshots);
 
         let mechanical = crate::litehtml::db::MechanicalDb::open(&state).unwrap();
@@ -148,14 +243,6 @@ mod tests {
                 .unwrap()
                 .run_id,
             "sluggrs-run"
-        );
-        assert_eq!(
-            snapshots
-                .get_approval("snapshot")
-                .unwrap()
-                .unwrap()
-                .subject_id,
-            "snapshot"
         );
         drop(snapshots);
 

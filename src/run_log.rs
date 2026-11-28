@@ -130,21 +130,22 @@ fn open_run_log_with(
         ));
         return;
     }
-    let (mut before, retention_ready): (Vec<PathBuf>, bool) = match std::fs::read_dir(&dir) {
-        Ok(entries) => (entries.flatten().map(|entry| entry.path()).collect(), true),
-        Err(error) => {
-            crate::output::warn(&format!(
-                "could not list existing run logs in {}: {error}; this run's name order and retention may be inaccurate",
-                crate::output::path(&dir)
-            ));
-            (Vec::new(), false)
-        }
-    };
+    let mut before = Vec::new();
+    let listing = std::fs::read_dir(&dir).and_then(|mut entries| {
+        entries.try_for_each(|entry| {
+            before.push(entry?.path());
+            Ok(())
+        })
+    });
+    if let Err(error) = &listing {
+        crate::output::warn(&format!(
+            "could not list existing run logs in {}: {error}; skipping pruning and using the visible stamps for naming",
+            crate::output::path(&dir)
+        ));
+    }
     let first_stamp = next_log_stamp(&before, kind, now());
-    // The epoch stamp is raised past the greatest existing stamp. That keeps
-    // lexicographic retention order chronological when the system clock moves
-    // backwards, and create_new protects against another writer at the same
-    // time without truncating its log.
+    // Raise the epoch stamp to preserve numeric order across clock rollback.
+    // create_new prevents another writer's log from being truncated.
     let mut opened = None;
     let mut open_error = None;
     for step in 0..tunables.name_attempts.max(1) {
@@ -173,10 +174,9 @@ fn open_run_log_with(
     }
     if let Some((current, file)) = opened {
         // Prune only after creating it: a failed open must not evict history.
-        let prune_failures = if retention_ready {
-            before.push(current.clone());
+        let prune_failures = if listing.is_ok() {
             remove_logs(logs_to_prune_with(
-                before,
+                &before,
                 kind,
                 &current,
                 tunables.retained,
@@ -221,8 +221,8 @@ fn remove_logs(paths: Vec<PathBuf>) -> Vec<String> {
         .collect()
 }
 
-/// Choose a millisecond-shaped name that sorts after every existing log of
-/// this kind, even when the wall clock has moved backwards.
+/// Choose a stamp at least as large as the wall time and greater than the
+/// greatest parseable prior stamp when the integer range allows it.
 fn next_log_stamp(existing: &[PathBuf], kind: &str, now: SystemTime) -> u128 {
     let wall_stamp = now
         .duration_since(UNIX_EPOCH)
@@ -237,48 +237,49 @@ fn next_log_stamp(existing: &[PathBuf], kind: &str, now: SystemTime) -> u128 {
 }
 
 fn run_log_stamp(path: &Path, kind: &str) -> Option<u128> {
-    if !is_run_log_name(path, kind) {
-        return None;
-    }
-    path.file_name()?
-        .to_str()?
-        .strip_prefix(kind)?
-        .strip_prefix('-')?
-        .strip_suffix(".log")?
-        .parse()
-        .ok()
+    run_log_digits(path, kind)?.parse().ok()
 }
 
 /// Reserve one retention slot for the current file, even after a clock
 /// rollback. Other kinds never enter this kind's retention budget.
 #[cfg(test)]
-fn logs_to_prune(existing: Vec<PathBuf>, kind: &str, current: &Path) -> Vec<PathBuf> {
+fn logs_to_prune(existing: &[PathBuf], kind: &str, current: &Path) -> Vec<PathBuf> {
     logs_to_prune_with(existing, kind, current, DEFAULT_RUN_LOG_TUNABLES.retained)
 }
 
 fn logs_to_prune_with(
-    mut existing: Vec<PathBuf>,
+    existing: &[PathBuf],
     kind: &str,
     current: &Path,
     retained: usize,
 ) -> Vec<PathBuf> {
-    existing.retain(|path| is_run_log_name(path, kind) && path != current);
-    existing.sort();
-    let count = existing.len().saturating_sub(retained.max(1) - 1);
-    existing.into_iter().take(count).collect()
+    let mut logs: Vec<_> = existing
+        .iter()
+        .filter(|path| path.as_path() != current)
+        .filter_map(|path| {
+            let digits = run_log_digits(path, kind)?.trim_start_matches('0');
+            Some((digits.len(), digits, path))
+        })
+        .collect();
+    // Compare decimal magnitude without a fixed-width integer limit.
+    // The path breaks ties between spellings of the same stamp.
+    logs.sort_unstable();
+    let count = logs.len().saturating_sub(retained.max(1) - 1);
+    logs.into_iter()
+        .take(count)
+        .map(|(_, _, path)| path.clone())
+        .collect()
 }
 
-/// `<kind>-<digits>.log`, the only name [`open_run_log`] constructs for `kind`
-/// - and the only one its pruning may delete.
-fn is_run_log_name(path: &Path, kind: &str) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| name.strip_prefix(kind))
-        .and_then(|name| name.strip_prefix('-'))
-        .and_then(|name| name.strip_suffix(".log"))
-        .is_some_and(|digits| {
-            !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
-        })
+/// Return the decimal stamp of a log of this kind, with any zero padding.
+fn run_log_digits<'a>(path: &'a Path, kind: &str) -> Option<&'a str> {
+    let digits = path
+        .file_name()?
+        .to_str()?
+        .strip_prefix(kind)?
+        .strip_prefix('-')?
+        .strip_suffix(".log")?;
+    (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())).then_some(digits)
 }
 
 #[cfg(test)]
@@ -294,7 +295,7 @@ mod tests {
             PathBuf::from("/x/check-000000000000002.log"),
         ];
         logs.extend((10..40).map(|stamp| PathBuf::from(format!("/x/test-{stamp:015}.log"))));
-        let pruned = logs_to_prune(logs.clone(), run_log_kind::TEST, &current);
+        let pruned = logs_to_prune(&logs, run_log_kind::TEST, &current);
         assert_eq!(pruned.len(), 21);
         assert_eq!(
             pruned.first(),
@@ -311,34 +312,47 @@ mod tests {
             .collect();
         assert_eq!(
             kept.iter()
-                .filter(|path| is_run_log_name(path, run_log_kind::TEST))
+                .filter(|path| run_log_digits(path, run_log_kind::TEST).is_some())
                 .count(),
             RUN_LOGS_KEPT
         );
         assert!(kept.contains(&PathBuf::from("/x/check-000000000000002.log")));
-        assert!(logs_to_prune(kept, run_log_kind::TEST, &current).is_empty());
+        assert!(logs_to_prune(&kept, run_log_kind::TEST, &current).is_empty());
+    }
+
+    #[test]
+    fn retention_orders_mixed_width_stamps_by_numeric_magnitude() {
+        let current = PathBuf::from("/x/test-000000000000100.log");
+        let older = PathBuf::from("/x/test-9.log");
+        let newer = PathBuf::from("/x/test-000000000000010.log");
+        let oversized = PathBuf::from("/x/test-1000000000000000000000000000000000000000.log");
+        let logs = vec![current.clone(), newer.clone(), oversized, older.clone()];
+        assert_eq!(
+            logs_to_prune_with(&logs, run_log_kind::TEST, &current, 2),
+            vec![older, newer]
+        );
     }
 
     #[test]
     fn run_log_names_are_recognised_exactly() {
         let check = run_log_kind::CHECK;
-        assert!(is_run_log_name(
-            Path::new("/x/check-000001727000000.log"),
-            check
-        ));
-        assert!(!is_run_log_name(Path::new("/x/check-.log"), check));
-        assert!(!is_run_log_name(Path::new("/x/check-12a.log"), check));
-        assert!(!is_run_log_name(Path::new("/x/notes.log"), check));
-        assert!(!is_run_log_name(Path::new("/x/check-12.log.bak"), check));
-        // Each kind prunes only its own: a test log is not a check log.
-        assert!(!is_run_log_name(
-            Path::new("/x/test-000001727000000.log"),
-            check
-        ));
-        assert!(is_run_log_name(
-            Path::new("/x/test-000001727000000.log"),
-            run_log_kind::TEST
-        ));
-        assert!(!is_run_log_name(Path::new("/x/checkx-12.log"), check));
+        assert_eq!(
+            run_log_digits(Path::new("/x/check-000001727000000.log"), check),
+            Some("000001727000000")
+        );
+        for name in [
+            "check-.log",
+            "check-12a.log",
+            "notes.log",
+            "check-12.log.bak",
+            "test-12.log",
+            "checkx-12.log",
+        ] {
+            assert_eq!(run_log_digits(Path::new(name), check), None);
+        }
+        assert_eq!(
+            run_log_digits(Path::new("/x/test-12.log"), run_log_kind::TEST),
+            Some("12")
+        );
     }
 }

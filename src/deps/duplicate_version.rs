@@ -3,7 +3,7 @@
 //! Finds crate names with >=2 resolved versions in `cargo metadata` and
 //! reports direct Normal-kind parents plus workspace routes that can be
 //! changed to influence each pin. The indexed metadata graph owns package
-//! identity, membership, and the shared breadth-first traversal.
+//! identity, membership, and Normal-kind reachability.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -52,32 +52,38 @@ impl Picker {
 }
 
 pub fn run(metadata: &CargoMetadata) -> Vec<DuplicateVersionEvent> {
-    // Group package IDs by crate name.
-    let mut by_name: BTreeMap<&str, Vec<&CargoPackage>> = BTreeMap::new();
+    let reachable = metadata.normal_reachable_from_members();
+    let mut by_name: BTreeMap<&str, BTreeMap<&str, Vec<&CargoPackage>>> = BTreeMap::new();
     for pkg in &metadata.packages {
-        by_name.entry(pkg.name.as_str()).or_default().push(pkg);
+        if reachable.contains(&pkg.id) {
+            by_name
+                .entry(&pkg.name)
+                .or_default()
+                .entry(&pkg.version)
+                .or_default()
+                .push(pkg);
+        }
     }
 
     let mut events = Vec::new();
-    for (name, pkgs) in by_name {
-        if pkgs.len() < 2 {
+    for (name, versions) in by_name {
+        if versions.len() < 2 {
             continue;
         }
-        let mut pins: Vec<VersionPin> = pkgs
-            .iter()
-            .map(|pkg| {
-                let picked_by = picked_by(metadata, &pkg.id);
-                let via_workspace = via_workspace(metadata, &pkg.id, name, &picked_by);
+        let pins = versions
+            .into_iter()
+            .map(|(version, packages)| {
+                let picked_by = picked_by(metadata, &packages, &reachable);
+                let via_workspace = via_workspace(metadata, &packages, name, &picked_by);
                 VersionPin {
-                    version: pkg.version.clone(),
+                    version: version.to_owned(),
                     picked_by,
                     via_workspace,
                 }
             })
             .collect();
-        pins.sort_by(|a, b| a.version.cmp(&b.version));
         events.push(DuplicateVersionEvent {
-            krate: name.to_string(),
+            krate: name.to_owned(),
             pins,
         });
     }
@@ -86,9 +92,17 @@ pub fn run(metadata: &CargoMetadata) -> Vec<DuplicateVersionEvent> {
 
 /// One reverse step over Normal-kind edges, sorted and deduplicated by the
 /// typed fields that the JSON event exposes.
-fn picked_by(metadata: &CargoMetadata, target_id: &PackageId) -> Vec<Picker> {
+fn picked_by(
+    metadata: &CargoMetadata,
+    packages: &[&CargoPackage],
+    reachable: &HashSet<&PackageId>,
+) -> Vec<Picker> {
     let mut blame: BTreeMap<(String, Option<String>, bool), Picker> = BTreeMap::new();
-    for parent in metadata.normal_parents(target_id) {
+    for parent in packages
+        .iter()
+        .flat_map(|pkg| metadata.normal_parents(&pkg.id))
+        .filter(|parent| reachable.contains(*parent))
+    {
         let direct = metadata.is_member(parent);
         let name = metadata
             .name(parent)
@@ -108,13 +122,11 @@ fn picked_by(metadata: &CargoMetadata, target_id: &PackageId) -> Vec<Picker> {
     blame.into_values().collect()
 }
 
-/// Workspace-direct dep names that lead to the pin. The graph walker returns
-/// tail-first paths from the pin to a member; the second-to-last package is
-/// the workspace's direct anchor. Names already present in `picked_by` and
-/// the duplicate's own name are omitted.
+/// Workspace-direct dependency names above the pin, omitting names already
+/// present in `picked_by` and the duplicate's own name.
 fn via_workspace(
     metadata: &CargoMetadata,
-    target_id: &PackageId,
+    packages: &[&CargoPackage],
     target_name: &str,
     picked_by: &[Picker],
 ) -> Vec<String> {
@@ -122,16 +134,66 @@ fn via_workspace(
         .iter()
         .map(|picker| picker.name.as_str())
         .collect();
-    let mut via = BTreeSet::new();
-    for path in metadata.normal_paths_to_members(target_id, true) {
-        if path.len() < 3 {
-            continue;
-        }
-        let anchor = &path[path.len() - 2];
-        let anchor_name = metadata.name(anchor).unwrap_or("");
-        if anchor_name != target_name && !picked_names.contains(anchor_name) {
-            via.insert(anchor_name.to_owned());
-        }
+    packages
+        .iter()
+        .flat_map(|pkg| metadata.normal_workspace_anchors(&pkg.id))
+        .filter_map(|anchor| metadata.name(anchor))
+        .filter(|name| *name != target_name && !picked_names.contains(name))
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn only_distinct_normal_reachable_versions_count() {
+        let metadata = |include_normal_v2: bool| {
+            let mut deps = vec![
+                serde_json::json!({"pkg": "v1-registry", "dep_kinds": [{}]}),
+                serde_json::json!({"pkg": "v1-git", "dep_kinds": [{}]}),
+                serde_json::json!({"pkg": "dev", "dep_kinds": [{"kind": "dev"}]}),
+                serde_json::json!({"pkg": "build", "dep_kinds": [{"kind": "build"}]}),
+            ];
+            if include_normal_v2 {
+                deps.push(serde_json::json!({"pkg": "v2", "dep_kinds": [{}]}));
+            }
+            serde_json::from_value(serde_json::json!({
+                "packages": [
+                    {"id": "member", "name": "member", "version": "1.0.0"},
+                    {"id": "v1-registry", "name": "sample", "version": "1.0.0",
+                     "source": "registry+https://example.invalid/index"},
+                    {"id": "v1-git", "name": "sample", "version": "1.0.0",
+                     "source": "git+https://example.invalid/sample"},
+                    {"id": "v2", "name": "sample", "version": "2.0.0"},
+                    {"id": "v3", "name": "sample", "version": "3.0.0"},
+                    {"id": "dev", "name": "dev", "version": "1.0.0"},
+                    {"id": "build", "name": "sample", "version": "4.0.0"}
+                ],
+                "workspace_members": ["member"],
+                "resolve": {"nodes": [
+                    {"id": "member", "deps": deps},
+                    {"id": "dev", "deps": [
+                        {"pkg": "v3", "dep_kinds": [{}]},
+                        {"pkg": "v1-registry", "dep_kinds": [{}]}
+                    ]}
+                ]}
+            }))
+            .unwrap()
+        };
+
+        assert!(run(&metadata(false)).is_empty());
+        let events = run(&metadata(true));
+        assert_eq!(events.len(), 1);
+        let pins = &events[0].pins;
+        assert_eq!(pins.len(), 2);
+        assert_eq!(pins[0].version, "1.0.0");
+        assert_eq!(pins[1].version, "2.0.0");
+        assert_eq!(pins[0].picked_by.len(), 1);
+        assert_eq!(pins[0].picked_by[0].name, "member");
     }
-    via.into_iter().collect()
 }

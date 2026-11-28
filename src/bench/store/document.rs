@@ -451,7 +451,9 @@ impl Reset {
             .and_then(|t| t.split_once(':'))
             .is_some_and(|(major, minor)| digits(major) && digits(minor));
         let fsid = self.fsid.as_deref().is_some_and(|f| {
-            f.len() == 16 && f.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            f.len() == 16
+                && f.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         });
         matches!(self.sync, ResetStage::Ok { .. })
             && matches!(self.trim, ResetStage::Ok { .. })
@@ -1458,7 +1460,8 @@ impl Iteration {
     }
 
     /// What the iteration is ranked on: its measured child's wall when it
-    /// marked one, else the block's wall.
+    /// marked one, else the block's wall. A store summary omits children,
+    /// so callers need the full iteration to use this for a child-ranked run.
     pub fn result_wall_us(&self) -> Option<i64> {
         match self.measured_child() {
             Some(child) => Some(child.wall_us),

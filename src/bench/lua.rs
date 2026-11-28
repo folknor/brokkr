@@ -1216,9 +1216,7 @@ impl Phase {
             Self::TopLevel => {
                 "at a chunk's top level (the script's, or a module's as require runs it)"
             }
-            Self::Validate => {
-                "inside validate() or fstrim(), which only judge the params"
-            }
+            Self::Validate => "inside validate() or fstrim(), which only judge the params",
             Self::Preflight => "inside preflight(), before anything is built",
             Self::Bench => "inside bench()",
         }

@@ -128,14 +128,16 @@ pub(crate) struct Compiled {
 /// bound shared by every rule, not a per-project matching option.
 const DISPLAY_CAP: usize = 200;
 
-fn cap(s: &str) -> String {
-    let mut chars = s.chars();
-    let prefix: String = chars.by_ref().take(DISPLAY_CAP - 1).collect();
+fn cap(mut chars: impl Iterator<Item = char>) -> String {
+    const ELLIPSIS: &str = "...";
+    let mut excerpt: String = chars.by_ref().take(DISPLAY_CAP).collect();
     if chars.next().is_some() {
-        format!("{prefix}…")
-    } else {
-        prefix
+        for _ in 0..ELLIPSIS.len() {
+            excerpt.pop();
+        }
+        excerpt.push_str(ELLIPSIS);
     }
+    excerpt
 }
 
 #[allow(clippy::too_many_lines)] // one pass compiling every optional pattern of a rule
@@ -1029,7 +1031,7 @@ fn scan_file(
                 line: i + 1,
                 rule: rule.name.clone(),
                 message: rule.message.clone(),
-                content: cap(trimmed),
+                content: cap(trimmed.chars()),
             });
         }
     }
@@ -1168,7 +1170,8 @@ impl View {
         let mut eligible = Vec::with_capacity(file.content.len());
         let mut line_starts = vec![0];
         let mut line = 0usize;
-        let keep = |b: usize, line: usize| !hidden.hides(b) && !cut.get(line).copied().unwrap_or(false);
+        let keep =
+            |b: usize, line: usize| !hidden.hides(b) && !cut.get(line).copied().unwrap_or(false);
         let mut chars = file.content.char_indices().peekable();
         while let Some((b, ch)) = chars.next() {
             if ch == '\r' && bytes.get(b + 1) == Some(&b'\n') {
@@ -1204,7 +1207,9 @@ impl View {
 
     /// The 0-based line holding byte `at` of `text`.
     fn line_of(&self, at: usize) -> usize {
-        self.line_starts.partition_point(|&start| start <= at).saturating_sub(1)
+        self.line_starts
+            .partition_point(|&start| start <= at)
+            .saturating_sub(1)
     }
 
     /// The maximal runs of eligible bytes, each a range a match may consume.
@@ -1283,7 +1288,10 @@ fn report_multiline(
         return;
     }
     let span = lines.get(start..=end).unwrap_or_default();
-    if span.iter().any(|l| rule.except.iter().any(|r| r.is_match(l))) {
+    if span
+        .iter()
+        .any(|l| rule.except.iter().any(|r| r.is_match(l)))
+    {
         return;
     }
     if context_suppresses(rule, lines, start, end) {
@@ -1301,22 +1309,12 @@ fn report_multiline(
 /// A span's lines, trimmed and joined by single spaces, built only as far as
 /// [`cap`] shows, so many matches on one long line copy no more than that.
 fn span_excerpt(span: &[&str]) -> String {
-    let mut joined = String::new();
-    let mut chars = 0usize;
-    for line in span {
-        if chars >= DISPLAY_CAP {
-            break;
-        }
-        if !joined.is_empty() {
-            joined.push(' ');
-            chars += 1;
-        }
-        for ch in line.trim().chars().take(DISPLAY_CAP.saturating_sub(chars)) {
-            joined.push(ch);
-            chars += 1;
-        }
-    }
-    cap(&joined)
+    cap(span
+        .iter()
+        .map(|line| line.trim())
+        .skip_while(|line| line.is_empty())
+        .enumerate()
+        .flat_map(|(index, line)| (index != 0).then_some(' ').into_iter().chain(line.chars())))
 }
 
 /// The whole-`use`-statement pass of `scan_file`: reconstruct each wrapped
@@ -1369,7 +1367,7 @@ fn scan_use_statements(
                 line: st.start_line + 1,
                 rule: rule.name.clone(),
                 message: rule.message.clone(),
-                content: cap(&st.joined),
+                content: cap(st.joined.chars()),
             });
         }
     }
@@ -2027,8 +2025,14 @@ mod tests {
         assert_eq!(lines_hit(multiline(RESTRING), "a.rs", lf), vec![2]);
         assert_eq!(lines_hit(multiline(RESTRING), "a.rs", &crlf), vec![2]);
         // An explicit \n and a $ anchor read the same in both.
-        assert_eq!(lines_hit(multiline(r"one$\ntwo"), "a.txt", "one\r\ntwo\r\n"), vec![1]);
-        assert_eq!(lines_hit(multiline(r"one$\ntwo"), "a.txt", "one\ntwo\n"), vec![1]);
+        assert_eq!(
+            lines_hit(multiline(r"one$\ntwo"), "a.txt", "one\r\ntwo\r\n"),
+            vec![1]
+        );
+        assert_eq!(
+            lines_hit(multiline(r"one$\ntwo"), "a.txt", "one\ntwo\n"),
+            vec![1]
+        );
     }
 
     #[test]
@@ -2041,7 +2045,10 @@ mod tests {
     #[test]
     fn multiline_reports_the_first_visible_line_and_drops_blank_matches() {
         // A leading \s* may start the match on a blank line above.
-        assert_eq!(lines_hit(multiline(r"^\s*bad\(\)"), "a.txt", "\n\n    bad()\n"), vec![3]);
+        assert_eq!(
+            lines_hit(multiline(r"^\s*bad\(\)"), "a.txt", "\n\n    bad()\n"),
+            vec![3]
+        );
         // An anchor-only or all-whitespace match has nothing to point at.
         assert!(lines_hit(multiline("^$"), "a.txt", "a\n\nb\n").is_empty());
         assert!(lines_hit(multiline(r"\n\s*\n"), "a.txt", "a\n\n\nb\n").is_empty());
@@ -2050,7 +2057,10 @@ mod tests {
     #[test]
     fn multiline_reports_every_match_once() {
         let src = "bad(\n)\nok\nbad(\n)\n";
-        assert_eq!(lines_hit(multiline(r"bad\(\s*\)"), "a.txt", src), vec![1, 4]);
+        assert_eq!(
+            lines_hit(multiline(r"bad\(\s*\)"), "a.txt", src),
+            vec![1, 4]
+        );
     }
 
     #[test]
@@ -2078,7 +2088,10 @@ mod tests {
         };
         // The boundary line stays in scope, the lines after it do not.
         assert!(lines_hit(r.clone(), "a.txt", "STOP first\nsecond\n").is_empty());
-        assert_eq!(lines_hit(r.clone(), "a.txt", "first\nsecond\nSTOP\n"), vec![1]);
+        assert_eq!(
+            lines_hit(r.clone(), "a.txt", "first\nsecond\nSTOP\n"),
+            vec![1]
+        );
         assert!(lines_hit(r, "a.txt", "STOP\nfirst\nsecond\n").is_empty());
     }
 
@@ -2087,14 +2100,19 @@ mod tests {
         let src = "first();\n#[cfg(test)]\nfn t() {}\nlast();\n";
         let hidden_start = src.find("#[cfg").unwrap();
         let hidden_end = src.find("last").unwrap();
-        let hidden: Vec<std::ops::Range<usize>> = std::iter::once(hidden_start..hidden_end).collect();
+        let hidden: Vec<std::ops::Range<usize>> =
+            std::iter::once(hidden_start..hidden_end).collect();
         let mask = crate::test_code::FileMask::Production(hidden);
         let skip = |pattern: &str| TextlintRule {
             test_code: TestCode::Skip,
             ..multiline(pattern)
         };
         // A match may not bridge the hidden test item.
-        assert!(run_masked(skip(r"first\(\);[\s\S]*last\(\);"), src, &mask).0.is_empty());
+        assert!(
+            run_masked(skip(r"first\(\);[\s\S]*last\(\);"), src, &mask)
+                .0
+                .is_empty()
+        );
         // Production text on either side still matches.
         assert_eq!(run_masked(skip(r"last\(\);"), src, &mask).0, vec![4]);
         // `^` after the hidden span sees the real line start.
@@ -2132,7 +2150,10 @@ mod tests {
             only_if_file_matches_above: true,
             ..multiline(r"bad\(\s*\)")
         };
-        assert_eq!(lines_hit(r.clone(), "a.txt", "bad(\n)\nuse x\nbad(\n)\n"), vec![4]);
+        assert_eq!(
+            lines_hit(r.clone(), "a.txt", "bad(\n)\nuse x\nbad(\n)\n"),
+            vec![4]
+        );
         assert!(lines_hit(r, "a.txt", "bad(\n)\n").is_empty());
     }
 
@@ -2183,7 +2204,10 @@ mod tests {
             ),
         ] {
             let error = compile(&[r]).unwrap_err().to_string();
-            assert!(error.contains(field) && error.contains("multiline"), "{error}");
+            assert!(
+                error.contains(field) && error.contains("multiline"),
+                "{error}"
+            );
         }
     }
 
@@ -2199,13 +2223,16 @@ mod tests {
 
     #[test]
     fn displayed_content_marks_truncation() {
-        let short = "x".repeat(DISPLAY_CAP - 1);
-        assert_eq!(cap(&short), short);
+        let exact = "\u{e9}".repeat(DISPLAY_CAP);
+        assert_eq!(cap(exact.chars()), exact);
+        assert_eq!(span_excerpt(&[&exact]), exact);
 
-        let long = "x".repeat(DISPLAY_CAP + 1);
-        let displayed = cap(&long);
-        assert_eq!(displayed.chars().count(), DISPLAY_CAP);
-        assert!(displayed.ends_with('…'));
+        let prefix = "\u{e9}".repeat(DISPLAY_CAP - 2);
+        assert_eq!(span_excerpt(&[&prefix, "x"]), format!("{prefix} x"));
+        let long = format!("{prefix} xy");
+        let expected = format!("{}...", "\u{e9}".repeat(DISPLAY_CAP - 3));
+        assert_eq!(cap(long.chars()), expected);
+        assert_eq!(span_excerpt(&[&prefix, "xy"]), expected);
     }
 
     fn win(lines: usize, pattern: &str) -> crate::config::ContextWindow {

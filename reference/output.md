@@ -73,10 +73,11 @@ child.
 Operator elapsed durations use `output::format_duration`, which prints:
 
 - milliseconds below one second
-- tenths of a second below one minute
+- rounded tenths of a second until rounding reaches one minute
 - whole minutes and seconds below one hour
 - hours and minutes above that
 
+At `59.95s`, rounding reaches one minute and brokkr prints `1m00s`.
 `format_duration_ms` adapts stored millisecond counts. Numeric measurement
 fields, data tables and the positive-integer frontmatter duration grammar are
 separate wire formats. `measure::ProfiledMode::print_note` emits the

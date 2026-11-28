@@ -21,9 +21,9 @@
 //!   core id is unique only within a package, collapses SMT siblings onto
 //!   their physical core.
 //!
-//! The count is the default in-flight budget of a `parallel` `[[check]]`
-//! sweep and `brokkr env`'s `l3 domain:` line; `domain_label` picks the
-//! vendor's word for the domain. `budget = "cores"` takes `all_cores_probe`
+//! The count supplies `brokkr env`'s `l3 domain:` line and the input to the
+//! default parallel test budget. The `parallel:` line reports the resolved
+//! budget, and `domain_label` picks the vendor's word for the domain. `budget = "cores"` takes `all_cores_probe`
 //! instead, every allowed physical core. Both probes return a `CoreProbe`
 //! for the plan line, whose budget `quota` caps by every visible cgroup v2
 //! `cpu.max`; the topology count and a numeric budget are left alone.
@@ -166,15 +166,6 @@ fn allowed_domain(allowed: &BTreeSet<u32>, cache: &BTreeSet<u32>) -> BTreeSet<u3
     allowed.intersection(cache).copied().collect()
 }
 
-/// Physical cores in one last-level cache domain available to this thread.
-///
-/// Returns `None` when sysfs says nothing usable, so callers can distinguish
-/// "not detected" from a plausible-looking number they would otherwise have
-/// to trust.
-pub(crate) fn cache_domain_cores() -> Option<usize> {
-    cache_domain_cores_at(Path::new(PROC_STATUS), Path::new(CPU_ROOT))
-}
-
 /// Discover a cache-domain count from explicit procfs and sysfs paths.
 ///
 /// This keeps the production probe testable without changing process-global
@@ -275,11 +266,20 @@ fn all_physical_cores_at(status_path: &Path, cpu_root: &Path) -> Option<usize> {
     if !online.is_empty() && allowed.is_disjoint(&online) {
         return None;
     }
-    sibling_groups(&allowed, |cpu| {
-        let topo = cpu_root.join(format!("cpu{cpu}/topology"));
-        read_trimmed(&topo.join("core_cpus_list"))
-            .or_else(|| read_trimmed(&topo.join("thread_siblings_list")))
-    })
+    sibling_groups(&allowed, |cpu| read_siblings(cpu_root, cpu))
+}
+
+/// Every online physical core, independent of the calling thread's affinity.
+pub(crate) fn online_physical_cores() -> Option<u32> {
+    let cpu_root = Path::new(CPU_ROOT);
+    let online = online_cpus_at(cpu_root);
+    u32::try_from(sibling_groups(&online, |cpu| read_siblings(cpu_root, cpu))?).ok()
+}
+
+fn read_siblings(cpu_root: &Path, cpu: u32) -> Option<String> {
+    let topo = cpu_root.join(format!("cpu{cpu}/topology"));
+    read_trimmed(&topo.join("core_cpus_list"))
+        .or_else(|| read_trimmed(&topo.join("thread_siblings_list")))
 }
 
 /// Distinct sibling groups holding an allowed CPU; `None` when any allowed

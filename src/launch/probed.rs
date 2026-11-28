@@ -532,7 +532,11 @@ mod tests {
         for key in crate::process::spawn::HOLD_BOUND_ENV {
             assert!(!env.contains_key(OsStr::new(key)), "{key} survived");
         }
-        assert_eq!(env.get(OsStr::new("CARGO_PKG_NAME")).map(OsString::as_os_str), Some(OsStr::new("app")));
+        assert_eq!(
+            env.get(OsStr::new("CARGO_PKG_NAME"))
+                .map(OsString::as_os_str),
+            Some(OsStr::new("app"))
+        );
     }
 
     #[test]
@@ -598,7 +602,9 @@ mod tests {
     fn the_peer_launcher_applies_the_callers_changes_over_the_record() {
         let dir = crate::test_scratch::scratch("launch", "peer-merge");
         let pairs = |list: &[(&str, &str)]| -> FullEnv {
-            list.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect()
+            list.iter()
+                .map(|(k, v)| ((*k).into(), (*v).into()))
+                .collect()
         };
         let program = Program {
             path: "/usr/bin/env".into(),
@@ -635,7 +641,11 @@ mod tests {
             .envs(&live)
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let mut got: Vec<String> = String::from_utf8(out.stdout)
             .unwrap()
             .lines()

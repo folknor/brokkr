@@ -8,9 +8,9 @@
 //! Each view reads runs against the marks they were selected under, held
 //! in a `Listing`, `Lookup` or `Comparison`. A hidden run is shown with what
 //! hid it, and every run under the name its rename chain resolves to, a
-//! differing stored name disclosed. A remote run answer must have read the
-//! children it was asked for. [`BenchReader::resolve`] is `brokkr sidecar`'s lookup, one
-//! run read whole.
+//! differing stored name disclosed. A remote run answer must match the
+//! requested identity and child loading, with an in-bounds result index.
+//! [`BenchReader::resolve`] is `brokkr sidecar`'s lookup, one run read whole.
 
 mod annotations;
 mod compare;
@@ -133,6 +133,55 @@ fn require_prefix(value: &str, what: &str) -> Result<(), DevError> {
     Ok(())
 }
 
+fn check_run_answer(
+    run: &StoredRun,
+    uuid: &str,
+    project: &str,
+    children: bool,
+) -> Result<(), String> {
+    if run.doc.uuid != uuid {
+        return Err(format!("came back with UUID {:?}", run.doc.uuid));
+    }
+    if run.doc.project != project {
+        return Err(format!(
+            "came back with project {:?}, asked {project:?}",
+            run.doc.project
+        ));
+    }
+    if run.children_loaded != children {
+        return Err(format!(
+            "came back with children_loaded {}, asked {children}",
+            run.children_loaded
+        ));
+    }
+    let count = run.doc.iterations.len();
+    if let Some(best) = run.best_iteration
+        && best >= count
+    {
+        return Err(format!(
+            "came back with best iteration {best} for {count} iterations"
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a stored pairing key leaves the result wall to the block.
+/// A managed reset wraps the original key. If the key is unfamiliar,
+/// read the children to find the wall from the iteration itself.
+fn block_wall_key(key: &str) -> bool {
+    let Ok(parts) = serde_json::from_str::<Vec<serde_json::Value>>(key) else {
+        return false;
+    };
+    match parts.first().and_then(serde_json::Value::as_str) {
+        Some("bench-pair-v1" | "bench-pair-v2") => true,
+        Some("bench-pair-v4") => parts
+            .get(2)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(block_wall_key),
+        _ => false,
+    }
+}
+
 impl BenchReader {
     /// Open the bench store for `project`: the results server `server`
     /// names when there is one, which is never probed here (a first query
@@ -219,9 +268,7 @@ impl BenchReader {
         }
     }
 
-    /// One run, children on request. A remote answer must say it read
-    /// exactly what was asked: a summary passed off as a whole run, or the
-    /// reverse, is refused.
+    /// One run, children on request, checked before rendering evidence.
     fn run(&self, uuid: &str, children: bool) -> Result<Option<StoredRun>, DevError> {
         match &self.backend {
             Backend::Local { store, path } => {
@@ -232,16 +279,19 @@ impl BenchReader {
                     uuid: uuid.to_owned(),
                     children,
                 })? {
-                    wire::Answer::Run(run) => match run {
-                        Some(run) if run.children_loaded != children => {
-                            Err(DevError::Database(format!(
-                                "results server {}: run {uuid} came back with children_loaded {}, asked {children}",
-                                client.shown(),
-                                run.children_loaded
-                            )))
+                    wire::Answer::Run(run) => {
+                        if let Some(run) = &run {
+                            check_run_answer(run, uuid, &self.project, children).map_err(
+                                |why| {
+                                    DevError::Database(format!(
+                                        "results server {}: run {uuid} {why}",
+                                        client.shown()
+                                    ))
+                                },
+                            )?;
                         }
-                        run => Ok(run.map(|run| *run)),
-                    },
+                        Ok(run.map(|run| *run))
+                    }
                     other => Err(mismatched(client, "run", &other)),
                 }
             }
@@ -288,17 +338,19 @@ impl BenchReader {
         }
     }
 
+    fn load_one(&self, uuid: &str, children: bool) -> Result<StoredRun, DevError> {
+        self.run(uuid, children)?.ok_or_else(|| {
+            DevError::Database(format!(
+                "{}: bench run {uuid} vanished while reading",
+                self.shown()
+            ))
+        })
+    }
+
     fn load(&self, uuids: &[String], children: bool) -> Result<Vec<StoredRun>, DevError> {
         uuids
             .iter()
-            .map(|uuid| {
-                self.run(uuid, children)?.ok_or_else(|| {
-                    DevError::Database(format!(
-                        "{}: bench run {uuid} vanished while reading",
-                        self.shown()
-                    ))
-                })
-            })
+            .map(|uuid| self.load_one(uuid, children))
             .collect()
     }
 
@@ -315,8 +367,16 @@ impl BenchReader {
         }
         let mut selection = self.select_at(&self.filter(filter), None)?;
         selection.uuids.truncate(filter.limit);
+        let mut runs = self.load(&selection.uuids, false)?;
+        for run in &mut runs {
+            // The summary preserves the result index and pairing key. A
+            // child-ranked result needs the full iteration for its wall.
+            if run.best_iteration.is_some() && !block_wall_key(&run.pairing_key) {
+                *run = self.load_one(&run.doc.uuid, true)?;
+            }
+        }
         Ok(Listing {
-            runs: self.load(&selection.uuids, false)?,
+            runs,
             marks: selection.marks,
         })
     }
@@ -410,20 +470,17 @@ impl BenchReader {
             0 => Ok(Resolved::Missing {
                 elsewhere: self.elsewhere(prefix)?,
             }),
-            1 => {
-                let uuid = uuids.remove(0);
-                let mut runs = self.load(std::slice::from_ref(&uuid), true)?;
-                Ok(Resolved::One(Box::new(runs.remove(0))))
-            }
+            1 => Ok(Resolved::One(Box::new(
+                self.load_one(&uuids.remove(0), true)?,
+            ))),
             _ => Ok(Resolved::Ambiguous(uuids)),
         }
     }
 
     /// Each side of a comparison: the completed runs of a clean tree whose
     /// commit starts with that side's prefix and pass the filters, newest
-    /// first and uncapped (pairs are formed before `--limit` applies). A run
-    /// under a profiled or incidental key is read with its children, where
-    /// its captures are; a timing run captured nothing, so it is not.
+    /// first and uncapped (pairs are formed before `--limit` applies).
+    /// All runs are read with their children for comparison evidence.
     pub(crate) fn compare_sides(
         &self,
         commit_a: &str,

@@ -287,9 +287,7 @@ struct RowData {
 /// A row's recorded answer exit code (`meta.exit_code`), when it has one.
 fn recorded_exit(kv: &[KvPair]) -> Option<String> {
     kv.iter()
-        .find(|p| {
-            p.class() == KvClass::Metadata && p.key.name() == EXIT_CODE_KEY
-        })
+        .find(|p| p.class() == KvClass::Metadata && p.key.name() == EXIT_CODE_KEY)
         .map(|p| p.value.to_string())
 }
 

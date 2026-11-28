@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, Row};
+use rusqlite::{Connection, OptionalExtension, Row};
 
 use crate::clean::layout::ProjectState;
 use crate::error::DevError;
@@ -58,7 +58,7 @@ impl Layout {
                 id: "snapshot_id",
                 element: false,
                 adapter: true,
-                completion: false,
+                completion: true,
                 reference: false,
             },
         }
@@ -129,8 +129,7 @@ pub(crate) struct RunSummary {
     pub(crate) adapter_name: Option<String>,
 }
 
-/// Whether a run reached the end of its fixture loop. Only stores that track
-/// it (litehtml) ever answer `Complete` or `Incomplete`.
+/// Whether a visual run reached the end of its subject loop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RunCompletion {
     /// Written before completion was tracked, or by a store that does not
@@ -151,6 +150,19 @@ pub(crate) struct ResultRow {
     /// row, a row written before the store recorded it, and every sluggrs row.
     pub(crate) viewport_width: Option<u32>,
     pub(crate) reference_id: Option<String>,
+}
+
+pub(crate) struct SnapshotRender {
+    pub(crate) output_digest: String,
+    pub(crate) adapter: String,
+    pub(crate) backend: String,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum SnapshotBaseline {
+    Missing,
+    Approved(f64),
+    Invalid,
 }
 
 pub(crate) struct VisualDb {
@@ -227,23 +239,20 @@ impl VisualDb {
         dirty: bool,
         adapter_name: Option<&str>,
     ) -> Result<(), DevError> {
-        if self.layout.completion {
+        if self.layout.adapter {
+            self.conn.execute(
+                "INSERT INTO snapshot_runs (run_id, [commit], dirty, adapter_name, completed)
+                 VALUES (?1, ?2, ?3, ?4, 0)",
+                rusqlite::params![run_id, commit, dirty as i32, adapter_name],
+            )?;
+        } else if self.layout.completion {
             self.conn.execute(
                 &format!(
-                    "INSERT INTO {} (run_id, [commit], dirty, completed) \
+                    "INSERT INTO {} (run_id, [commit], dirty, completed)
                      VALUES (?1, ?2, ?3, 0)",
                     self.layout.runs,
                 ),
                 rusqlite::params![run_id, commit, dirty as i32],
-            )?;
-        } else if self.layout.adapter {
-            self.conn.execute(
-                &format!(
-                    "INSERT INTO {} (run_id, [commit], dirty, adapter_name) \
-                     VALUES (?1, ?2, ?3, ?4)",
-                    self.layout.runs,
-                ),
-                rusqlite::params![run_id, commit, dirty as i32, adapter_name],
             )?;
         } else {
             self.conn.execute(
@@ -412,6 +421,106 @@ impl VisualDb {
         Ok(())
     }
 
+    pub(crate) fn insert_snapshot_render(
+        &self,
+        run_id: &str,
+        snapshot_id: &str,
+        pixel_diff_pct: Option<f64>,
+        status: Status,
+        render: &SnapshotRender,
+    ) -> Result<(), DevError> {
+        self.conn.execute(
+            "INSERT INTO snapshot_results
+             (run_id, snapshot_id, pixel_diff_pct, status, output_digest, adapter_name, backend)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![
+                run_id,
+                snapshot_id,
+                pixel_diff_pct,
+                status.as_str(),
+                render.output_digest,
+                render.adapter,
+                render.backend,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn snapshot_render(
+        &self,
+        run_id: &str,
+        snapshot_id: &str,
+    ) -> Result<Option<SnapshotRender>, DevError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT output_digest, adapter_name, backend FROM snapshot_results
+                 WHERE run_id = ?1 AND snapshot_id = ?2 AND output_digest IS NOT NULL",
+                [run_id, snapshot_id],
+                |row| {
+                    Ok(SnapshotRender {
+                        output_digest: row.get(0)?,
+                        adapter: row.get(1)?,
+                        backend: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn snapshot_baseline(
+        &self,
+        snapshot_id: &str,
+        digest: Option<&str>,
+    ) -> Result<SnapshotBaseline, DevError> {
+        let (legacy_score, expected): (Option<f64>, bool) = self.conn.query_row(
+            "SELECT
+                (SELECT pixel_diff_pct FROM snapshot_approvals WHERE snapshot_id = ?1
+                 AND ?2 IS NOT NULL AND (image_digest IS NULL OR image_digest = ?2)),
+                EXISTS(SELECT 1 FROM snapshot_approvals WHERE snapshot_id = ?1)
+                OR EXISTS(SELECT 1 FROM snapshot_publications
+                          WHERE snapshot_id = ?1 AND published = 1)",
+            rusqlite::params![snapshot_id, digest],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok(match legacy_score {
+            Some(score) => SnapshotBaseline::Approved(score),
+            None if expected || digest.is_some() => SnapshotBaseline::Invalid,
+            None => SnapshotBaseline::Missing,
+        })
+    }
+
+    pub(crate) fn stage_snapshot_approval(
+        &self,
+        snapshot_id: &str,
+        previous_digest: Option<&str>,
+    ) -> Result<(), DevError> {
+        let tx = self.conn.unchecked_transaction()?;
+        // Leave a legacy baseline usable if the rename fails. Remember its
+        // bytes so an edited PNG cannot later borrow its old approval.
+        tx.execute(
+            "UPDATE snapshot_approvals SET image_digest = ?2
+             WHERE snapshot_id = ?1 AND image_digest IS NULL",
+            rusqlite::params![snapshot_id, previous_digest],
+        )?;
+        // A pending first approval with no PNG still means no baseline.
+        // Keep a prior confirmation if a new publication is interrupted.
+        tx.execute(
+            "INSERT OR IGNORE INTO snapshot_publications (snapshot_id) VALUES (?1)",
+            [snapshot_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn confirm_snapshot_approval(&self, snapshot_id: &str) -> Result<(), DevError> {
+        self.conn.execute(
+            "UPDATE snapshot_publications SET published = 1 WHERE snapshot_id = ?1",
+            [snapshot_id],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn run_summary(&self, run_id: &str) -> Result<Option<RunSummary>, DevError> {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT run_id, [commit], dirty, {} FROM {} WHERE run_id = ?1",
@@ -453,23 +562,6 @@ impl VisualDb {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
-    pub(crate) fn update_run_adapter(
-        &self,
-        run_id: &str,
-        adapter_name: &str,
-    ) -> Result<(), DevError> {
-        if self.layout.adapter {
-            self.conn.execute(
-                &format!(
-                    "UPDATE {} SET adapter_name = ?1 WHERE run_id = ?2",
-                    self.layout.runs,
-                ),
-                rusqlite::params![adapter_name, run_id],
-            )?;
-        }
-        Ok(())
-    }
-
     pub(crate) fn latest_result_for_subject(
         &self,
         subject_id: &str,
@@ -507,8 +599,9 @@ impl VisualDb {
 /// 3 added `viewport_width` and `reference_id` to litehtml's results and
 /// `viewport_width` to its approvals; older rows keep NULL, which the litehtml
 /// adapter reads as the pipeline's default width (see `recorded_width` in
-/// `src/litehtml/db.rs`). The sluggrs store takes the stamp with no new column.
-const SCHEMA_VERSION: i64 = 3;
+/// `src/litehtml/db.rs`).
+/// 4 tracks sluggrs completion, render identity and baseline publication.
+const SCHEMA_VERSION: i64 = 4;
 const LEGACY_IMPORT: &str = "results-db-visual-v1";
 
 struct LegacyRun {
@@ -621,7 +714,11 @@ fn initialize(conn: &Connection, layout: &Layout) -> Result<(), DevError> {
         CREATE TABLE IF NOT EXISTS brokkr_imports (migration TEXT PRIMARY KEY);",
         layout.runs, layout.results, layout.runs, layout.id, layout.id, layout.approvals, layout.id,
     ))?;
+    add_missing_columns(conn, layout)
+}
 
+/// Adds every column and table a store created by an older layout lacks.
+fn add_missing_columns(conn: &Connection, layout: &Layout) -> Result<(), DevError> {
     if layout.adapter && !crate::db::store::column_exists(conn, layout.runs, "adapter_name")? {
         conn.execute_batch(&format!(
             "ALTER TABLE {} ADD COLUMN adapter_name TEXT",
@@ -660,6 +757,24 @@ fn initialize(conn: &Connection, layout: &Layout) -> Result<(), DevError> {
                 conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
             }
         }
+    }
+    if layout.adapter {
+        for (table, column) in [
+            (layout.results, "output_digest"),
+            (layout.results, "adapter_name"),
+            (layout.results, "backend"),
+            (layout.approvals, "image_digest"),
+        ] {
+            if !crate::db::store::column_exists(conn, table, column)? {
+                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"))?;
+            }
+        }
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS snapshot_publications (
+                snapshot_id TEXT PRIMARY KEY,
+                published INTEGER NOT NULL DEFAULT 0
+            );",
+        )?;
     }
     Ok(())
 }

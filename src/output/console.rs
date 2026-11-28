@@ -572,19 +572,36 @@ pub fn count(n: usize, noun: &str) -> String {
 }
 
 /// Human-facing elapsed duration: milliseconds below one second, tenths of a
-/// second below one minute, then whole minutes/seconds or hours/minutes.
+/// second until rounding reaches one minute, then whole minutes/seconds or
+/// hours/minutes.
 pub fn format_duration(duration: Duration) -> String {
     if duration < Duration::from_secs(1) {
         return format!("{}ms", duration.as_millis());
     }
-    if duration < Duration::from_secs(60) {
+    const ROUND_TO_MINUTE: Duration = Duration::from_millis(59_950);
+    if duration < ROUND_TO_MINUTE {
         return format!("{:.1}s", duration.as_secs_f64());
     }
-    let secs = duration.as_secs();
+    let secs = duration.as_secs().max(60);
     if secs >= 3600 {
         format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
     } else {
         format!("{}m{:02}s", secs / 60, secs % 60)
+    }
+}
+
+#[cfg(test)]
+mod duration_tests {
+    use super::*;
+
+    #[test]
+    fn rounded_minute_uses_minute_format() {
+        assert_eq!(
+            format_duration(Duration::from_nanos(59_949_999_999)),
+            "59.9s"
+        );
+        assert_eq!(format_duration(Duration::from_millis(59_950)), "1m00s");
+        assert_eq!(format_duration(Duration::from_secs(60)), "1m00s");
     }
 }
 

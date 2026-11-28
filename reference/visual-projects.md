@@ -79,3 +79,30 @@ The sluggrs code is split across these modules:
   store. Snapshot tables live in `.brokkr/sluggrs-visual.db`, and brokkr
   imports existing `snapshot_*` rows from `.brokkr/results.db` on first open,
   through the same one-time import in `src/visual/db.rs`.
+
+## sluggrs run and approval identity
+
+The sluggrs store tracks batch completion and the output bytes behind each
+decoded render. A new run starts with `completed = 0` and the runner sets it
+to 1 after the snapshot loop. Latest-result queries skip unfinished runs.
+Older runs retain NULL completion and remain visible in history and status.
+
+Brokkr decodes the same bytes it hashes before scoring, even when no baseline
+exists. Approval requires a matching output digest from the latest eligible
+row. It also checks the run's clean-tree provenance. Older rows lack that
+digest and require a fresh render before approval.
+
+The renderer sends an adapter and backend in a JSON object on stdout. Brokkr
+ignores unrelated lines and requires a single valid metadata object. It stores
+the two fields with each decoded render and displays them in the run report.
+
+New baseline PNGs contain a text chunk with the approving commit and a digest
+of the snapshot ID and decoded pixels. The 0% baseline takes effect when
+brokkr renames the staged PNG into place. The file can travel with the Git
+checkout independently of the local store.
+
+Legacy PNGs still use their stored scores. Brokkr pins a legacy record to
+the previous image's bytes before replacing that image. After a successful
+rename, brokkr confirms the publication in SQLite so readers can distinguish
+a deleted baseline from a first approval that never reached the rename.
+An unconfirmed first publication with no remaining PNG reads as absent.

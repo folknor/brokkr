@@ -134,11 +134,10 @@ pub(super) fn run_header(
         phase_inert(Phase::Header);
         return Ok(());
     };
-    let year = crate::header::current_utc_year()?;
-    let expected = crate::header::expand(&cfg.pattern, year);
+    let expected = crate::header::expected_text(&cfg.pattern)?;
 
     let tree = tree.get()?;
-    let scan = crate::header::scan_report(tree, cfg, year)?;
+    let scan = crate::header::scan_report(tree, cfg, &expected)?;
     let violations = scan.violations;
 
     if violations.is_empty() {

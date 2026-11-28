@@ -314,8 +314,8 @@ fn host_line(gathered: &Gathered) -> String {
             // Each counter's own two reads bound its interval.
             if let Some((_, was, was_at)) = before.pressure.iter().find(|(r, ..)| r == resource)
                 && let Some(grew) = total.checked_sub(*was)
-                && let Some(span) = (gathered.live.requested + *at)
-                    .checked_duration_since(base.requested + *was_at)
+                && let Some(span) =
+                    (gathered.live.requested + *at).checked_duration_since(base.requested + *was_at)
             {
                 host.push_str(&format!(
                     "; {resource} pressure (some) {} ms between reads {:.1}s apart",
@@ -335,11 +335,7 @@ fn evidence_lines(leader_pid: u32, gathered: &Gathered) -> Vec<String> {
     let mut lines = Vec::new();
     for candidate in &gathered.candidates {
         let pid = candidate.root.pid;
-        let wanted: Vec<&[u8]> = candidate
-            .names
-            .iter()
-            .map(|n| truncated_comm(n))
-            .collect();
+        let wanted: Vec<&[u8]> = candidate.names.iter().map(|n| truncated_comm(n)).collect();
         // The process the live pass read under this pid must be the one
         // brokkr verified, by start time.
         let same_process = candidate.root.start.is_none()

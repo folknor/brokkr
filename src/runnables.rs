@@ -351,7 +351,10 @@ fn prepare_launch(
 ) -> Result<Option<crate::launch::Prepared>, DevError> {
     use crate::launch::runner::Preflight;
     let env_refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    match crate::launch::runner::preflight(build_root, crate::rustflags::EffectiveEnv::new(&env_refs))? {
+    match crate::launch::runner::preflight(
+        build_root,
+        crate::rustflags::EffectiveEnv::new(&env_refs),
+    )? {
         Preflight::Ready {
             triple,
             runner,
@@ -381,7 +384,11 @@ fn prepare_launch(
 }
 
 /// What the receipt says about a launch that ended with `code`.
-fn check_receipt(prepared: &crate::launch::Prepared, name: &str, code: i32) -> Result<(), DevError> {
+fn check_receipt(
+    prepared: &crate::launch::Prepared,
+    name: &str,
+    code: i32,
+) -> Result<(), DevError> {
     match prepared.receipt() {
         crate::launch::Receipt::Started => Ok(()),
         // The helper said why on stderr; its 127 is not the program's.

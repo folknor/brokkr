@@ -879,8 +879,13 @@ impl Record {
 /// is on the boot clock the stamps count on, so a suspend during the run
 /// moves the bound with them.
 pub(crate) fn clock_outliers(records: &[Record], interval: BootElapsed) -> ClockOutliers {
-    let bound = i64::try_from(interval.as_duration().saturating_add(CLOCK_TOLERANCE).as_micros())
-        .unwrap_or(i64::MAX);
+    let bound = i64::try_from(
+        interval
+            .as_duration()
+            .saturating_add(CLOCK_TOLERANCE)
+            .as_micros(),
+    )
+    .unwrap_or(i64::MAX);
     let mut found = ClockOutliers::default();
     for ts in records.iter().map(Record::timestamp_us) {
         if ts < 0 || ts > bound {
@@ -924,7 +929,6 @@ impl SidecarData {
             },
         }
     }
-
 }
 
 /// One library call's boundaries, from its call document (`brokkr man
@@ -1180,7 +1184,9 @@ pub(crate) struct ProcSidecarSampler;
 
 impl SidecarSampler for ProcSidecarSampler {
     fn stamp(&mut self, origin: BootInstant) -> Option<ChildUs> {
-        BootInstant::now().ok().map(|now| now.on_child_clock(origin))
+        BootInstant::now()
+            .ok()
+            .map(|now| now.on_child_clock(origin))
     }
 
     fn sample(&mut self, pid: u32, sample_idx: i32, at: ChildUs) -> Option<Sample> {
@@ -1743,7 +1749,8 @@ impl OpenCapture {
         }
         let mut capture = self.capture;
         let samples = self.samples;
-        capture.loss.output_truncated = run.stdout_truncated || run.stderr_truncated || run.output_cut;
+        capture.loss.output_truncated =
+            run.stdout_truncated || run.stderr_truncated || run.output_cut;
         warn_if_truncated(&capture.loss);
         let (marker_total, counter_total) = capture.kept_counts();
         let label = format!("sidecar run {}", run_idx + 1);
@@ -1773,8 +1780,8 @@ impl OpenCapture {
 
         // Nearest, not floored: flooring reads every run as up to a whole
         // millisecond faster than it was.
-        let wall_time_ms = i64::try_from(run.elapsed.as_micros().saturating_add(500) / 1000)
-            .unwrap_or(i64::MAX);
+        let wall_time_ms =
+            i64::try_from(run.elapsed.as_micros().saturating_add(500) / 1000).unwrap_or(i64::MAX);
         console::detail(&run_summary_line(
             run_idx,
             [samples.len(), marker_total, counter_total],

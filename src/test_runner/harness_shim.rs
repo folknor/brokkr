@@ -361,7 +361,8 @@ impl Session {
                                 nearest = Some(nearest.map_or(d, |n| n.min(d)));
                             }
                             readings.push(
-                                super::DeadlineReading::from_tracker(&t, timeout).of(Some(h.root())),
+                                super::DeadlineReading::from_tracker(&t, timeout)
+                                    .of(Some(h.root())),
                             );
                             taps.push(h.tap.clone());
                         }

@@ -10,14 +10,16 @@ pub(crate) struct CpuInfo {
     pub frequency_range: Option<String>,
     pub boost: Option<String>,
     pub governor: Option<String>,
-    pub cache_domain_cores: Option<usize>,
 }
 
 impl CpuInfo {
     pub(crate) fn summary(&self) -> String {
         let mut details: Vec<String> = Vec::with_capacity(3);
-        if let Some((cores, threads)) = self.physical_cores.zip(self.threads) {
-            details.push(format!("{cores}c/{threads}t"));
+        match (self.physical_cores, self.threads) {
+            (Some(cores), Some(threads)) => details.push(format!("{cores}c/{threads}t")),
+            (Some(cores), None) => details.push(format!("{cores}c")),
+            (None, Some(threads)) => details.push(format!("{threads}t")),
+            (None, None) => {}
         }
         if let Some(range) = &self.frequency_range {
             details.push(range.clone());
@@ -36,21 +38,19 @@ impl CpuInfo {
 
 pub(crate) fn collect() -> CpuInfo {
     let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
-    let (model, physical_cores, threads) = parse_cpuinfo(&cpuinfo);
+    let (model, threads) = parse_cpuinfo(&cpuinfo);
     CpuInfo {
         model,
-        physical_cores,
+        physical_cores: crate::cpu_topology::online_physical_cores(),
         threads,
         frequency_range: read_freq_range(),
         boost: read_boost(),
         governor: read_trimmed("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"),
-        cache_domain_cores: crate::cpu_topology::cache_domain_cores(),
     }
 }
 
-pub(crate) fn parse_cpuinfo(content: &str) -> (Option<String>, Option<u32>, Option<u32>) {
+pub(crate) fn parse_cpuinfo(content: &str) -> (Option<String>, Option<u32>) {
     let mut model: Option<String> = None;
-    let mut cores: Option<u32> = None;
     let mut threads: u32 = 0;
     for line in content.lines() {
         let Some((key, value)) = line.split_once(':') else {
@@ -59,12 +59,11 @@ pub(crate) fn parse_cpuinfo(content: &str) -> (Option<String>, Option<u32>, Opti
         match key.trim() {
             "processor" => threads += 1,
             "model name" if model.is_none() => model = Some(value.trim().to_owned()),
-            "cpu cores" if cores.is_none() => cores = value.trim().parse().ok(),
             _ => {}
         }
     }
     let threads = (threads > 0).then_some(threads);
-    (model, cores, threads)
+    (model, threads)
 }
 
 fn read_freq_range() -> Option<String> {

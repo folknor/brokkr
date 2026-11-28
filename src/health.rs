@@ -261,7 +261,7 @@ pub(crate) fn describe(pressure: &Pressure<'_>) -> Vec<String> {
     let fs = &pressure.storage;
     let mut lines = vec![format!(
         "{} has {:.1}% free ({} of {}), under {PRESSURE_FREE_PERCENT}%; brokkr state there:",
-        fs.mount_point,
+        fs.mount_point.display(),
         crate::host::storage::percent(fs.free_bytes, fs.total_bytes),
         output::format_bytes(fs.free_bytes),
         output::format_bytes(fs.total_bytes),
@@ -318,7 +318,7 @@ pub(crate) fn print_env(state_root: &Path) {
         println!(
             "{:<12} {}  {} free / {} ({:.1}%)  {}",
             "",
-            fs.mount_point,
+            fs.mount_point.display(),
             output::format_bytes(fs.free_bytes),
             output::format_bytes(fs.total_bytes),
             crate::host::storage::percent(fs.free_bytes, fs.total_bytes),
@@ -413,7 +413,7 @@ mod tests {
         };
         let found = pressure(&probe);
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].storage.mount_point, "/full");
+        assert_eq!(found[0].storage.mount_point.as_path(), Path::new("/full"));
         let lines = describe(&found[0]);
         assert_eq!(lines.len(), 3, "{lines:?}");
     }

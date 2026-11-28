@@ -158,7 +158,11 @@ pub(crate) fn probe(helper: &Helper) -> Result<Probe, String> {
         .first()
         .and_then(|l| l.strip_prefix("brokkr-fstrim "))
         .and_then(|v| v.trim().parse().ok());
-    let detail = lines.get(1).copied().unwrap_or("no capability line").to_owned();
+    let detail = lines
+        .get(1)
+        .copied()
+        .unwrap_or("no capability line")
+        .to_owned();
     let capable = match (&out.ending, detail.as_str()) {
         (crate::output::child::Ending::Exited(0), "cap_sys_admin effective") => true,
         (crate::output::child::Ending::Exited(1), d) if d.starts_with("cap_sys_admin ") => false,
@@ -209,7 +213,8 @@ pub(crate) fn env_status() -> String {
         Err(why) => format!("unavailable: {why}"),
         Ok(p) if p.protocol != Some(PROTOCOL) => format!(
             "{HELPER_PATH} speaks protocol {}, this brokkr {PROTOCOL}",
-            p.protocol.map_or_else(|| "unknown".to_owned(), |v| v.to_string())
+            p.protocol
+                .map_or_else(|| "unknown".to_owned(), |v| v.to_string())
         ),
         Ok(p) if !p.capable => format!("{HELPER_PATH} without CAP_SYS_ADMIN ({})", p.detail),
         Ok(_) => format!("{HELPER_PATH} (protocol {PROTOCOL}, cap_sys_admin, ext4 only)"),
@@ -375,7 +380,11 @@ impl Trim {
             ),
             Stage::Unreported => format!("{name} unreported"),
         };
-        let mut text = format!("{}, {}", stage("sync", &self.sync), stage("trim", &self.trim));
+        let mut text = format!(
+            "{}, {}",
+            stage("sync", &self.sync),
+            stage("trim", &self.trim)
+        );
         if let Some(bytes) = self.reported_bytes {
             text.push_str(&format!(
                 ", FITRIM reported {}",
@@ -423,7 +432,10 @@ fn parse_dev(text: &str) -> Option<u64> {
 
 /// An `f_fsid` as the helper prints it: sixteen lowercase hex digits.
 fn is_fsid(text: &str) -> bool {
-    text.len() == 16 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    text.len() == 16
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Where the transcript stands: which line the helper prints next.
@@ -532,7 +544,9 @@ pub(crate) struct Target {
 
 /// Open `path` as a directory and check it is on ext4.
 pub(crate) fn open_target(path: &Path) -> Result<Target, String> {
-    let text = path.to_str().ok_or_else(|| format!("{} is not UTF-8", path.display()))?;
+    let text = path
+        .to_str()
+        .ok_or_else(|| format!("{} is not UTF-8", path.display()))?;
     let dir = openat(None, text, libc::O_RDONLY | libc::O_DIRECTORY)
         .map_err(|e| format!("{}: {e} (a trim target is a directory)", path.display()))?;
     check_target(dir, path)
@@ -599,7 +613,11 @@ pub(crate) fn trim(
     let run = match run {
         Ok(run) => run,
         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Err(DevError::Interrupted),
-        Err(e) => return Err(DevError::Refused(format!("{HELPER_PATH} could not start: {e}"))),
+        Err(e) => {
+            return Err(DevError::Refused(format!(
+                "{HELPER_PATH} could not start: {e}"
+            )));
+        }
     };
     Ok(parse(
         &String::from_utf8_lossy(&run.stdout),
@@ -634,7 +652,11 @@ pub(crate) fn cmd_fstrim(paths: &[PathBuf], default: Option<PathBuf>) -> Result<
     let mut failed = 0_usize;
     for target in &targets {
         let result = trim(&helper, &target.dir, &hold)?;
-        let line = format!("{}: {}", crate::output::path(&target.path), result.describe());
+        let line = format!(
+            "{}: {}",
+            crate::output::path(&target.path),
+            result.describe()
+        );
         if result.completed() {
             crate::output::run_msg(&line);
         } else {
@@ -653,7 +675,9 @@ pub(crate) fn cmd_fstrim(paths: &[PathBuf], default: Option<PathBuf>) -> Result<
         }
     }
     if failed > 0 {
-        return Err(DevError::Reported(format!("{failed} trim(s) did not complete")));
+        return Err(DevError::Reported(format!(
+            "{failed} trim(s) did not complete"
+        )));
     }
     Ok(())
 }
@@ -676,9 +700,19 @@ mod tests {
     #[test]
     fn the_target_line_is_validated() {
         let head = |target: &str| format!("brokkr-fstrim 1\nlock held\ntarget {target}\n{OK}");
-        let good = parse(&head("259:2 0123456789abcdef"), "exit 0".into(), false, None);
+        let good = parse(
+            &head("259:2 0123456789abcdef"),
+            "exit 0".into(),
+            false,
+            None,
+        );
         assert!(good.completed());
-        for target in ["bogus nope", "259:2 xyz", "259: 0123456789abcdef", "a:b 0123456789abcdef"] {
+        for target in [
+            "bogus nope",
+            "259:2 xyz",
+            "259: 0123456789abcdef",
+            "a:b 0123456789abcdef",
+        ] {
             let t = parse(&head(target), "exit 0".into(), false, None);
             assert!(t.malformed.is_some() && !t.completed(), "{target}");
         }

@@ -28,7 +28,6 @@ const INTERVAL: Duration = crate::sidecar::DEFAULT_MEASUREMENT_TUNABLES.sample_i
 /// The periodic readings one run may keep across its iterations.
 pub(crate) const RUN_READINGS: usize = 100_000;
 
-
 pub(crate) fn boot_id() -> Option<String> {
     std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .ok()

@@ -2358,6 +2358,13 @@ no test at all (a failed build) has its own report. `brokkr test` prints the
 record lines the same way, and reports an unsuccessful process with no red
 test as a harness failure in cargo's words, with its suspect.
 
+A serial sweep requires a typed `Pass` and a successful cargo exit before
+it checks the summary for a zero-test run. Active test streams must reach
+EOF even when all observed suites have reported their summaries. If drain
+grace expires first, the sweep reports the incomplete record and fails.
+Serial success totals for passed and ignored tests come from terminal
+observations. The filtered-out count still comes from the summary.
+
 ### The green invariant
 
 **The green invariant** holds when all of these do:

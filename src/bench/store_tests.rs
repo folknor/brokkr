@@ -1012,7 +1012,10 @@ fn a_reset_reads_back_and_pairs_apart() {
     assert_eq!(store.load(&doc.uuid).unwrap().as_ref(), Some(&doc));
     let key = doc.pairing_key();
     assert!(key.starts_with("[\"bench-pair-v4\",\"trim-v1\","), "{key}");
-    assert!(key.contains(&serde_json::to_string(&plain).unwrap()), "{key}");
+    assert!(
+        key.contains(&serde_json::to_string(&plain).unwrap()),
+        "{key}"
+    );
     assert_eq!(document(&doc.uuid).pairing_key(), plain);
 }
 

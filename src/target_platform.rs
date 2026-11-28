@@ -180,12 +180,21 @@ impl CargoProbe {
         config_env: &[crate::rustflags::ConfigEnvEntry],
     ) -> Self {
         let mut chain: Vec<String> = [
-            wrapper(root, env, files, &["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"], "rustc-wrapper"),
             wrapper(
                 root,
                 env,
                 files,
-                &["RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"],
+                &["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"],
+                "rustc-wrapper",
+            ),
+            wrapper(
+                root,
+                env,
+                files,
+                &[
+                    "RUSTC_WORKSPACE_WRAPPER",
+                    "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+                ],
                 "rustc-workspace-wrapper",
             ),
         ]
@@ -193,8 +202,11 @@ impl CargoProbe {
         .flatten()
         .collect();
         chain.push(compiler(root, env, files));
-        let mut pairs: Vec<(String, String)> =
-            env.pairs().iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+        let mut pairs: Vec<(String, String)> = env
+            .pairs()
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
         for entry in config_env {
             if entry.force || !env.contains(&entry.key) {
                 pairs.retain(|(k, _)| k != &entry.key);
@@ -220,7 +232,11 @@ impl CargoProbe {
         };
         let mut all: Vec<&str> = prefix.iter().map(String::as_str).collect();
         all.extend_from_slice(args);
-        let refs: Vec<(&str, &str)> = self.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let refs: Vec<(&str, &str)> = self
+            .env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
         let captured = match &self.full_env {
             Some(env) => capture_full(&self.root, program, &all, env)?,
             None => output::run_captured_with_env(program, &all, &self.root, &refs)?,
@@ -236,10 +252,16 @@ impl CargoProbe {
             })?;
             return Ok(info.host);
         }
-        let refs: Vec<(&str, &str)> = self.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        Ok(crate::cargo::rustc::load_chain(&self.root, &self.chain, &refs)?
-            .host
-            .clone())
+        let refs: Vec<(&str, &str)> = self
+            .env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        Ok(
+            crate::cargo::rustc::load_chain(&self.root, &self.chain, &refs)?
+                .host
+                .clone(),
+        )
     }
 }
 
@@ -354,7 +376,11 @@ impl TargetFacts {
     /// [`CargoProbe`]): `- --crate-name ___ --print=cfg` with the build's
     /// effective `rustflags`, since flags such as `-C target-cpu` change
     /// `target_feature`. Cargo then drops `proc_macro`.
-    pub(crate) fn host(probe: &CargoProbe, triple: &str, rustflags: &[String]) -> Result<Self, DevError> {
+    pub(crate) fn host(
+        probe: &CargoProbe,
+        triple: &str,
+        rustflags: &[String],
+    ) -> Result<Self, DevError> {
         let mut args = vec!["-", "--crate-name", "___", "--print=cfg"];
         args.extend(rustflags.iter().map(String::as_str));
         let mut cfg = TargetCfg::parse(&probe.run(&args)?);

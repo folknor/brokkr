@@ -228,10 +228,7 @@ pub(crate) fn collect_with_config_paths(
     let is_clean = TreeState::read_for_measurement(workspace_root, included_config_files)
         .is_some_and(|state| !state.for_measurement());
 
-    Ok(GitInfo {
-        commit,
-        is_clean,
-    })
+    Ok(GitInfo { commit, is_clean })
 }
 
 fn read_commit_hash(workspace_root: &Path) -> Result<Commit, DevError> {

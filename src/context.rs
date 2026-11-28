@@ -4,7 +4,6 @@
 //! alone; [`bootstrap`] is the cargo query a command that needs its target
 //! dir makes of the tree it acts on.
 
-
 use crate::build;
 use crate::config;
 use crate::error::DevError;

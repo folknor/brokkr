@@ -336,7 +336,8 @@ fn gate_parts(
         program: program.to_owned(),
         error: std::io::Error::other("cannot map the launch gate"),
     })?;
-    if parent_admission() && (!crate::shutdown::gate_open(gate) || !crate::shutdown::admits_new_work())
+    if parent_admission()
+        && (!crate::shutdown::gate_open(gate) || !crate::shutdown::admits_new_work())
     {
         return Err(DevError::Interrupted);
     }
@@ -815,7 +816,10 @@ mod exact_tests {
             ));
             assert!(!ran.exists(), "a refused child never runs its program");
             SKIP_PARENT_ADMISSION.store(false, std::sync::atomic::Ordering::SeqCst);
-            assert!(crate::shutdown::admits_new_work(), "only the gate is closed");
+            assert!(
+                crate::shutdown::admits_new_work(),
+                "only the gate is closed"
+            );
             crate::shutdown::commit_stop();
             let mut late = ChildPolicy::plain_command("/bin/sh");
             late.args(["-c", &script]);

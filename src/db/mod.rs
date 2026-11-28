@@ -27,13 +27,13 @@ pub use format::{
 };
 pub use hotpath::hotpath_data_from_json;
 pub(crate) use run_store::{Resolved, RunId, RunRef, RunSelector, RunStore};
-#[cfg(test)]
-pub(crate) use types::{RunRow, RunRowBuilder};
 pub use types::{
     Distribution, HotpathData, HotpathFunction, HotpathThread, KvKey, KvPair, KvValue, Percentile,
     Quantity, QueryFilter, RunInvocation, StoredRow, Wall,
 };
 pub(crate) use types::{KvClass, generate_uuid, short_uuid};
+#[cfg(test)]
+pub(crate) use types::{RunRow, RunRowBuilder};
 
 /// Handle to the results database.
 pub struct ResultsDb {

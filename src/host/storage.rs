@@ -1,5 +1,7 @@
 //! Filesystem and backing-device facts for paths brokkr may use.
 
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 /// Refuse a filesystem when less than this share of its size is available.
@@ -9,7 +11,8 @@ pub(crate) const MIN_FREE_PERCENT: u64 = 5;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StorageInfo {
     pub label: String,
-    pub mount_point: String,
+    /// Keep the kernel path bytes for matching and deduplication.
+    pub mount_point: PathBuf,
     pub device: String,
     pub fstype: String,
     pub options: String,
@@ -22,7 +25,7 @@ pub(crate) struct StorageInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MountEntry {
     device: String,
-    mount_point: String,
+    mount_point: PathBuf,
     fstype: String,
     options: String,
 }
@@ -91,16 +94,22 @@ fn existing_ancestor(path: &Path) -> Option<PathBuf> {
 }
 
 fn read_mounts() -> Vec<MountEntry> {
-    let content = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
-    content.lines().filter_map(parse_mount_line).collect()
+    let content = std::fs::read("/proc/mounts").unwrap_or_default();
+    content
+        .split(|&byte| byte == b'\n')
+        .filter_map(parse_mount_line)
+        .collect()
 }
 
-fn parse_mount_line(line: &str) -> Option<MountEntry> {
-    let mut parts = line.split_whitespace();
-    let device = parts.next()?.to_owned();
-    let mount_point = unescape_mount_field(parts.next()?);
-    let fstype = parts.next()?.to_owned();
-    let options = parts.next()?.to_owned();
+fn parse_mount_line(line: &[u8]) -> Option<MountEntry> {
+    let mut parts = line
+        .split(|&byte| matches!(byte, b' ' | b'\t'))
+        .filter(|part| !part.is_empty());
+    let device = String::from_utf8_lossy(parts.next()?).into_owned();
+    let mount_bytes = unescape_mount_field(parts.next()?);
+    let mount_point = PathBuf::from(OsStr::from_bytes(&mount_bytes));
+    let fstype = String::from_utf8_lossy(parts.next()?).into_owned();
+    let options = String::from_utf8_lossy(parts.next()?).into_owned();
     Some(MountEntry {
         device,
         mount_point,
@@ -111,24 +120,25 @@ fn parse_mount_line(line: &str) -> Option<MountEntry> {
 
 /// `/proc/mounts` encodes spaces, tabs, newlines and backslashes as octal
 /// escapes (for example `\040` for space).
-fn unescape_mount_field(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 3 < bytes.len() {
-            let a = bytes[i + 1];
-            let b = bytes[i + 2];
-            let c = bytes[i + 3];
-            if a.is_ascii_digit() && b.is_ascii_digit() && c.is_ascii_digit() {
-                let val = (a - b'0') * 64 + (b - b'0') * 8 + (c - b'0');
-                out.push(val as char);
-                i += 4;
-                continue;
+fn unescape_mount_field(mut bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    while let [first, rest @ ..] = bytes {
+        match bytes {
+            [
+                b'\\',
+                a @ b'0'..=b'3',
+                b @ b'0'..=b'7',
+                c @ b'0'..=b'7',
+                tail @ ..,
+            ] => {
+                out.push((a - b'0') * 64 + (b - b'0') * 8 + (c - b'0'));
+                bytes = tail;
+            }
+            _ => {
+                out.push(*first);
+                bytes = rest;
             }
         }
-        out.push(bytes[i] as char);
-        i += 1;
     }
     out
 }
@@ -137,12 +147,11 @@ fn find_mount_for<'a>(path: &Path, mounts: &'a [MountEntry]) -> Option<&'a Mount
     mounts
         .iter()
         .filter(|m| path.starts_with(&m.mount_point))
-        .max_by_key(|m| m.mount_point.len())
+        .max_by_key(|m| m.mount_point.as_os_str().len())
 }
 
 fn statvfs_bytes(path: &Path) -> Option<(u64, u64)> {
     use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
 
     let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut buf: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -188,5 +197,44 @@ fn whole_disk(name: &str) -> Option<PathBuf> {
         node.parent().map(Path::to_path_buf)
     } else {
         Some(node)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mount_lookup_preserves_raw_path_bytes() {
+        let mounts: Vec<_> = [
+            b"root / ext4 rw 0 0".as_slice(),
+            b"utf8 /caf\xc3\xa9\xc2\xa0name\\040disk ext4 rw 0 0",
+            b"raw /disk\xff ext4 rw 0 0",
+        ]
+        .into_iter()
+        .filter_map(parse_mount_line)
+        .collect();
+        for (path, device) in [
+            (b"/caf\xc3\xa9\xc2\xa0name disk/target".as_slice(), "utf8"),
+            (b"/disk\xff/target".as_slice(), "raw"),
+        ] {
+            let path = Path::new(OsStr::from_bytes(path));
+            assert_eq!(
+                find_mount_for(path, &mounts).map(|m| m.device.as_str()),
+                Some(device)
+            );
+        }
+    }
+
+    #[test]
+    fn mount_escapes_must_be_octal_bytes() {
+        assert_eq!(
+            unescape_mount_field(br"\040\011\012\134\377").as_slice(),
+            b" \t\n\\\xff"
+        );
+        assert_eq!(
+            unescape_mount_field(br"\089\400\77").as_slice(),
+            br"\089\400\77"
+        );
     }
 }

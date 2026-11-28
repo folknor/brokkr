@@ -44,6 +44,60 @@ mod serial_shim_tests {
 }
 
 #[cfg(test)]
+mod serial_record_tests {
+    #![allow(clippy::expect_used)]
+
+    use crate::test_runner::{
+        Ceilings, LaneVerdict, Launch, LibtestArgs, LibtestInvocation, Observe, RunContext,
+        StopSignal, lane_verdict, parse_test_output, run_libtest,
+    };
+
+    #[test]
+    fn green_summary_before_cancelled_drain_is_incomplete() {
+        let root = crate::test_scratch::scratch("serial_record", "cancelled_drain");
+        std::fs::write(
+            root.join("harness.sh"),
+            r#"printf '%s\n' \
+  '{"type":"suite","event":"started","test_count":1}' \
+  '{"type":"test","event":"started","name":"example"}' \
+  '{"type":"test","event":"ok","name":"example"}' \
+  '{"type":"suite","event":"ok","passed":1,"failed":0,"ignored":0,"filtered_out":0}'
+sleep 10 </dev/null 2>/dev/null &
+exit 0
+"#,
+        )
+        .expect("write harness fixture");
+        let launch = Launch::Direct { program: "/bin/sh" };
+        let run = run_libtest(
+            launch,
+            LibtestInvocation {
+                args: LibtestArgs::from_argv(launch, &["harness.sh"]).expect("fixture argv"),
+                cwd: &root,
+                state_root: &root,
+                env: &[],
+                context: RunContext::new(StopSignal::new(|| false), |_| {}),
+                abort: None,
+            },
+            Ceilings::shared_harness(),
+            &Observe::default(),
+            |_| {},
+            |_| {},
+            |_| {},
+        )
+        .expect("run harness fixture");
+        assert!(run.captured.success());
+        assert!(run.hung.is_none());
+        let stdout = String::from_utf8_lossy(&run.captured.stdout);
+        let parsed = parse_test_output(&stdout.lines().collect::<Vec<_>>());
+        assert!(parsed.is_complete());
+        assert_eq!(parsed.passed, 1);
+        assert!(!super::zero_test_run(&parsed));
+        assert_eq!(lane_verdict(&run.outcome), LaneVerdict::Incomplete);
+        assert!(run.outcome.incomplete_reason().contains("before it reached EOF"));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     #![allow(
         clippy::unwrap_used,

@@ -168,31 +168,53 @@ pub(crate) fn account_home() -> Option<PathBuf> {
         n if n > 0 => usize::try_from(n).unwrap_or(16384),
         _ => 16384,
     };
-    let mut buf: Vec<libc::c_char> = vec![0; size];
-    let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
-    let mut result: *mut libc::passwd = std::ptr::null_mut();
-    // SAFETY: every pointer refers to live storage of the stated size; the
-    // strings the entry points at live in `buf`, which outlives every read.
-    let status = unsafe {
-        libc::getpwuid_r(
-            libc::getuid(),
-            entry.as_mut_ptr(),
-            buf.as_mut_ptr(),
-            buf.len(),
-            &mut result,
-        )
-    };
-    if status != 0 || result.is_null() {
-        return None;
+    // SAFETY: getuid takes no pointers.
+    let uid = unsafe { libc::getuid() };
+    retry_passwd_lookup(size, |buf| {
+        let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: every pointer refers to live storage of the stated size.
+        let status = unsafe {
+            libc::getpwuid_r(
+                uid,
+                entry.as_mut_ptr(),
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if status != 0 {
+            return Err(status);
+        }
+        if result.is_null() {
+            return Ok(None);
+        }
+        // SAFETY: a non-null result points at the initialized entry.
+        let dir = unsafe { (*result).pw_dir };
+        if dir.is_null() {
+            return Ok(None);
+        }
+        // SAFETY: pw_dir is a NUL-terminated string inside the live buffer.
+        let bytes = unsafe { std::ffi::CStr::from_ptr(dir) }.to_bytes();
+        Ok((!bytes.is_empty()).then(|| PathBuf::from(OsString::from_vec(bytes.to_vec()))))
+    })
+}
+
+/// The sysconf size is a starting hint. NSS can need more space for a record.
+fn retry_passwd_lookup<T>(
+    mut size: usize,
+    mut lookup: impl FnMut(&mut [libc::c_char]) -> Result<Option<T>, libc::c_int>,
+) -> Option<T> {
+    let mut buf = Vec::new();
+    loop {
+        buf.try_reserve_exact(size - buf.len()).ok()?;
+        buf.resize(size, 0);
+        match lookup(&mut buf) {
+            Ok(value) => return value,
+            Err(libc::ERANGE) => size = size.checked_mul(2)?,
+            Err(_) => return None,
+        }
     }
-    // SAFETY: a non-null result points at the initialized `entry`.
-    let dir = unsafe { (*result).pw_dir };
-    if dir.is_null() {
-        return None;
-    }
-    // SAFETY: pw_dir is a NUL-terminated string inside `buf`.
-    let bytes = unsafe { std::ffi::CStr::from_ptr(dir) }.to_bytes().to_vec();
-    (!bytes.is_empty()).then(|| PathBuf::from(OsString::from_vec(bytes)))
 }
 
 #[cfg(test)]
@@ -202,7 +224,35 @@ mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
 
-    use super::resolve_xdg;
+    use super::{resolve_xdg, retry_passwd_lookup};
+
+    #[test]
+    fn passwd_lookup_grows_the_buffer_until_the_record_fits() {
+        let mut sizes = Vec::new();
+        let result = retry_passwd_lookup(4, |buf| {
+            sizes.push(buf.len());
+            if buf.len() < 16 {
+                Err(libc::ERANGE)
+            } else {
+                Ok(Some(PathBuf::from("/home/u")))
+            }
+        });
+        assert_eq!(sizes, [4, 8, 16]);
+        assert_eq!(result, Some(PathBuf::from("/home/u")));
+    }
+
+    #[test]
+    fn passwd_lookup_stops_on_absence_or_other_errors() {
+        for response in [Ok(None), Err(libc::EIO)] {
+            let mut calls = 0;
+            let result = retry_passwd_lookup::<()>(4, |_| {
+                calls += 1;
+                response
+            });
+            assert_eq!(result, None);
+            assert_eq!(calls, 1);
+        }
+    }
 
     #[test]
     fn xdg_empty_or_relative_value_falls_back_to_home() {

@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
-use hyper::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE};
+use hyper::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
@@ -37,6 +37,9 @@ use crate::worker::{self, Job, Queue, Waiting};
 /// A byte reservation's unit: the budget counts KiB, so a request cap fits a
 /// semaphore's per-call count.
 const BUDGET_UNIT: u64 = 1024;
+
+/// Validate the wire header name at compile time.
+const PROTOCOL_HEADER: HeaderName = HeaderName::from_static(wire::PROTOCOL_HEADER);
 
 /// What every connection shares.
 pub(crate) struct Shared {
@@ -134,15 +137,15 @@ fn status(kind: Kind) -> StatusCode {
 }
 
 fn respond(code: StatusCode, body: Vec<u8>) -> Response<Full<Bytes>> {
-    Response::builder()
-        .status(code)
-        .header(CONTENT_TYPE, "application/json")
-        // No answer is a fact to replay: a cached identity could report a
-        // build no live process runs.
-        .header(CACHE_CONTROL, "no-store")
-        .header(wire::PROTOCOL_HEADER, wire::PROTOCOL_VERSION.to_string())
-        .body(Full::new(Bytes::from(body)))
-        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
+    // Typed status and headers make response construction infallible.
+    let mut response = Response::new(Full::new(Bytes::from(body)));
+    *response.status_mut() = code;
+    let headers = response.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    // A cached identity could report a build no live process runs.
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(PROTOCOL_HEADER, HeaderValue::from(wire::PROTOCOL_VERSION));
+    response
 }
 
 fn reply(answer: Reply) -> Response<Full<Bytes>> {
@@ -197,6 +200,7 @@ async fn handle(request: Request<Incoming>, shared: &Shared) -> Response<Full<By
         return refuse(StatusCode::NOT_FOUND, Kind::BadRequest, "no such route");
     }
     match *request.method() {
+        // Health checks can discover the protocol without knowing it first.
         Method::GET => return identity(shared, request.uri().query()),
         Method::POST => {}
         _ => {
@@ -209,7 +213,7 @@ async fn handle(request: Request<Incoming>, shared: &Shared) -> Response<Full<By
     }
     let protocol = request
         .headers()
-        .get(wire::PROTOCOL_HEADER)
+        .get(PROTOCOL_HEADER)
         .and_then(|value| value.to_str().ok())
         .map(str::trim);
     if protocol != Some(wire::PROTOCOL_VERSION.to_string().as_str()) {

@@ -79,9 +79,11 @@ fn leftovers(state_root: Option<&Path>) -> Vec<PathBuf> {
                 // Directories only: a snapshot whose binary is itself named
                 // `.brokkr-launch` is a file, and is why `.brokkr-peer` exists.
                 found.extend(
-                    children(&snapshot.path(), |name| name == ".brokkr-launch" || name == ".brokkr-peer")
-                        .into_iter()
-                        .filter(|path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())),
+                    children(&snapshot.path(), |name| {
+                        name == ".brokkr-launch" || name == ".brokkr-peer"
+                    })
+                    .into_iter()
+                    .filter(|path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())),
                 );
             }
         }

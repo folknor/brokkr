@@ -27,9 +27,8 @@ brokkr deps --no-fail           # exit 0 even when findings exist
 
 The exit code is `1` if any finding exists and `0` otherwise. Findings are a
 duplicate version, a git or path dependency, a publish cycle, or an unused
-workspace dependency. Outdated, stale, native-code and tool-missing events
-are informational and don't drive the exit code. `--no-fail` always exits 0,
-for report-only CI runs.
+workspace dependency. Native-code and ccu events are informational and
+don't drive the exit code. `--no-fail` always exits 0, for report-only CI runs.
 
 ## Output
 
@@ -54,12 +53,11 @@ A shared-tool failure reports every phase that relies on `ccu` as skipped
 
 ## Data source
 
-The full audit loads unfiltered metadata and a host-filtered snapshot, using
-the host triple from `rustc -vV`. Focus mode starts with the host-filtered
-graph and loads unfiltered metadata only when it needs a fallback. brokkr
-reads a minimal subset of each metadata load: packages, workspace
-membership, declared dependencies and resolve edges. Network checks shell
-out to existing tools (`ccu`); `deps` has no network code of its own.
+The full audit loads unfiltered metadata and projects a host-filtered
+graph using the host triple from `rustc -vV` in the project directory.
+Focus mode searches that graph first and uses the original snapshot for
+fallbacks. The snapshot contains packages, workspace membership, declared
+dependencies and resolve edges. Network checks shell out to `ccu`.
 
 brokkr runs `cargo metadata` with `--locked`, which is what makes the
 command audit `Cargo.lock`. Without it, cargo re-resolves whenever the
@@ -85,8 +83,12 @@ brokkr deps mime              # substring fallback: mime, mime_guess, ...
 ```
 
 Focus mode suppresses the other phases. For each matched version it emits a
-one-line metadata header, then every distinct Normal-kind chain from a
-workspace member down to it:
+one-line metadata header, then every distinct Normal-kind chain down to it
+from the nearest workspace member on that route. A workspace member
+matches its own single-package chain. A focus spec requires a package name
+and, if it contains `@`, a version suffix.
+
+The report shows the package header followed by its chains.
 
 ```text
 [deps] hashbrown 0.17.1  source=crates.io
@@ -118,7 +120,7 @@ Resolution falls back in three steps:
    neither exact lookup matches. brokkr prints every match after a `no
    exact match for "SPEC"; showing N substring matches` note, so `brokkr
    deps mime` lists `mime`, `mime_guess` and the rest without your knowing
-   the exact name. It errors only when nothing matches.
+   the exact name. A valid spec with no matches returns an error.
 
 The false-positive risk is low: blame is deterministic, and the substring
 fallback runs only when exact lookup fails.
@@ -147,16 +149,15 @@ version pin has two fields:
   dependency, since `picked_by` then names what to bump. This answers "what
   in my `Cargo.toml` can I update?" without your running `cargo tree -i`.
 
-Two filters keep the blame honest:
+The phase filters packages and pickers before counting versions.
 
-- **Host target.** brokkr loads this phase's metadata with
-  `--filter-platform=HOST`, the host triple from `rustc -vV`. Transitive
-  crates that exist only for inactive targets (`wasmparser -> hashbrown
-  0.15.5` on a linux host) disappear from the graph, matching what `cargo
-  tree -i CRATE --target all` shows. Other phases keep the unfiltered
-  metadata.
-- **Normal kind.** Only `dep_kinds[*].kind == null` edges count. brokkr
-  drops dev and build dependencies, as `cargo tree -d` does by default.
+- **Host target.** brokkr projects the resolving snapshot to the host in
+  process. Edges confined to inactive targets are dropped. A target
+  expression brokkr can't evaluate stays in the graph.
+- **Normal kind.** Each package and picker must be reachable from a
+  workspace member through Normal edges alone.
+- **Version.** Packages with the same name and version contribute a single
+  pin, with pickers and workspace routes merged across sources.
 
 The text renderer prints each crate's versions and pickers:
 
@@ -201,11 +202,12 @@ the published manifest to exist on the registry already, so a cycle has no
 valid publication order. The failure appears at release time, long after the
 change that introduced it merged, which is why it is worth a phase.
 
-The phase reads the declared manifests (`packages[].dependencies`) rather
-than the resolve graph, because publication depends on what the manifest
-says, not on what the resolver picked. For the same reason it uses the
-unfiltered metadata: a cycle closed by a target-specific dependency blocks
-the release on every host.
+The phase identifies member edges by their declared local dependency paths.
+A same-name dependency from a different source doesn't establish a workspace
+edge. The phase uses unfiltered metadata so a target-specific dependency can
+close a cycle. For a dev-dependency with a wildcard requirement, brokkr reads
+the manifest, including the workspace declaration when inherited. An
+explicit `version = "*"` counts as a version.
 
 Two exclusions follow from how publication works:
 
@@ -323,29 +325,25 @@ The phase emits one outdated event per direct dependency that isn't up to
 date, with its name, installed and latest versions, severity (`patch`,
 `minor` or `major`), source file and line number.
 
-Severity is a closed set: an unrecognized value from `ccu` makes the
-response unparsable, and brokkr reports the `ccu` phases as skipped.
+The events are informational and don't count as findings. brokkr prints
+`ccu reported no upgrades.` when there are no upgrade candidates or reported
+gaps. A partial response keeps its usable results and emits
+`ccu_incomplete` events with a phase and reason. These include unanswered
+lookups, missing installed versions and unrecognized upgrade severities.
+If the latest version is known for an unclassified upgrade, the reason
+includes it. Upgrade classification gaps leave usable release dates
+available for `stale`.
 
-The events are informational and don't count as findings. A patch bump
-shouldn't fail your build; you read the report and decide.
+The summary reports whether each phase ran or was skipped. The
+`outdated_complete` marker ends the events from a decoded response for
+NDJSON consumers. Check for `ccu_incomplete` events to identify gaps.
 
-The section is an exhaustive answer about crates.io: a direct dependency
-that isn't listed has no newer version. The text header reads `N upgrades
-available on crates.io; no other candidates:` (`1 upgrade` for one). When
-`ccu` found nothing, brokkr prints `All direct deps are at latest on
-crates.io.` Someone who reads "duplicate hashbrown" and asks "should I bump
-`reqwest`?" can answer it from this section alone, without `cargo search`.
-The summary's `phase_outcomes` tells "0 upgrades, checked" from "didn't
-check". brokkr also emits an outdated-complete marker after the `ccu`
-events for NDJSON consumers.
-
-brokkr runs `ccu` under a wall-clock ceiling and kills it past that, so a
-stalled registry connection can't hang `deps`. If `ccu` is missing or fails
-for any reason (offline, timed out, schema mismatch, crash), brokkr emits
-one tool-missing event and reports the `ccu` phases as skipped. The event
-keeps its `phase: "outdated"` field, and its `phases` array lists every
-affected phase. The summary gives each skipped phase the same reason. A
-skip doesn't fail the run or print the "all at latest" line.
+brokkr kills `ccu` past a wall-clock deadline. A missing executable emits
+`tool_missing`. A launch failure, timeout, unsuccessful exit or invalid
+response emits `tool_failed` with the cause. Both events have a primary
+`phase` and a `phases` array with every phase skipped by the failure.
+A clock before the Unix epoch skips `stale` alone. These skips leave the
+audit's exit status to the gating phases.
 
 ### stale
 

@@ -29,9 +29,9 @@
 //! Members with `publish = false` are excluded entirely: they are never
 //! uploaded, so no edge into or out of them can block a release.
 //!
-//! This phase reads the declared manifests (`packages[].dependencies`)
-//! rather than the resolve graph, because publication is a property of
-//! what the manifest says, not of what the resolver picked.
+//! This phase uses declared dependency paths to identify workspace edges.
+//! It reads the manifests when Cargo metadata cannot distinguish a
+//! versionless dev-dependency from an explicit wildcard.
 //!
 //! The enumeration is **not exhaustive**, by choice - see
 //! [`INVENTORY_CAVEAT`], which every report prints. Exhaustiveness would
@@ -39,11 +39,16 @@
 //! Johnson's-algorithm implementation, and buys nothing for gating; the
 //! caveat covers the scoping case that the missing cycles would mislead.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::path::Path;
 
 use serde::Serialize;
+use toml_edit::{DocumentMut, Item};
 
 use super::CargoMetadata;
+use crate::cargo::metadata::PackageDep;
+use crate::error::DevError;
+use crate::manifest::{ManifestDeps, read_manifest};
 
 /// A dependency cycle among publishable workspace members. `members` is
 /// the loop in walk order, rotated to start at its lexicographically
@@ -94,7 +99,92 @@ impl PublishedEdge {
     }
 }
 
-pub fn run(metadata: &CargoMetadata) -> Vec<PublishCycleEvent> {
+pub(super) fn run(metadata: &CargoMetadata) -> Result<Vec<PublishCycleEvent>, DevError> {
+    let mut manifests = HashMap::new();
+    let mut workspace = None;
+    analyze(metadata, |pkg, dep| {
+        let manifest = match manifests.entry(pkg.manifest_path.as_str()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let doc = read_manifest(Path::new(&pkg.manifest_path)).map_err(DevError::Config)?;
+                entry.insert(doc)
+            }
+        };
+        let key = dep.rename.as_deref().unwrap_or(&dep.name);
+        let Some(spec) = dev_spec(manifest, dep.target.as_deref(), key) else {
+            return Err(DevError::ContractViolation(format!(
+                "cargo metadata dev-dependency {key:?} missing from {}",
+                crate::output::path(Path::new(&pkg.manifest_path))
+            )));
+        };
+        if spec
+            .as_table_like()
+            .and_then(|table| table.get("workspace"))
+            .and_then(Item::as_bool)
+            == Some(true)
+        {
+            if workspace.is_none() {
+                let path = Path::new(&metadata.workspace_root).join("Cargo.toml");
+                workspace = Some(read_manifest(&path).map_err(DevError::Config)?);
+            }
+            return Ok(workspace
+                .as_ref()
+                .and_then(|doc| ManifestDeps::workspace_table(doc.as_table()))
+                .and_then(|table| table.get(key))
+                .is_some_and(has_version));
+        }
+        Ok(has_version(spec))
+    })
+}
+
+fn dev_spec<'a>(manifest: &'a DocumentMut, target: Option<&str>, key: &str) -> Option<&'a Item> {
+    let table = match target {
+        Some(target) => {
+            let targets = manifest.as_item().get("target")?.as_table_like()?;
+            targets.get(target).or_else(|| {
+                // Cargo can serialize a cfg expression with normalized spacing.
+                let normalized = compact_cfg(target);
+                targets
+                    .iter()
+                    .find_map(|(key, value)| (compact_cfg(key) == normalized).then_some(value))
+            })?
+        }
+        None => manifest.as_item(),
+    };
+    ["dev-dependencies", "dev_dependencies"]
+        .iter()
+        .find_map(|name| table.get(*name)?.get(key))
+}
+
+fn compact_cfg(selector: &str) -> String {
+    // Spaces inside quoted cfg values are significant.
+    let mut compact = String::new();
+    let mut quoted = false;
+    for ch in selector.chars() {
+        if ch == '"' {
+            quoted = !quoted;
+        }
+        if !quoted && ch == ')' && compact.ends_with(',') {
+            let _trailing_comma = compact.pop();
+        }
+        if quoted || !ch.is_ascii_whitespace() {
+            compact.push(ch);
+        }
+    }
+    compact
+}
+
+fn has_version(spec: &Item) -> bool {
+    spec.as_str().is_some()
+        || spec
+            .as_table_like()
+            .is_some_and(|table| table.contains_key("version"))
+}
+
+fn analyze<'a>(
+    metadata: &'a CargoMetadata,
+    mut explicit_version: impl FnMut(&'a super::CargoPackage, &PackageDep) -> Result<bool, DevError>,
+) -> Result<Vec<PublishCycleEvent>, DevError> {
     // Publishable workspace members, by package name. `publish` is
     // `Some([])` for `publish = false`, `Some([registry, ...])` for an
     // allow-list, `None` for the unrestricted default.
@@ -114,25 +204,33 @@ pub fn run(metadata: &CargoMetadata) -> Vec<PublishCycleEvent> {
     // to the first one seen in kind order, so the report names the edge
     // that would actually have to change.
     let mut edges: HashMap<&str, Vec<(&str, PublishedEdge)>> = HashMap::new();
-    for (name, pkg) in &publishable {
+    for (&name, &pkg) in &publishable {
         let mut out: Vec<(&str, PublishedEdge)> = Vec::new();
         for dep in &pkg.dependencies {
+            let Some((target, member)) = publishable.get_key_value(dep.name.as_str()) else {
+                continue;
+            };
+            if *target == name {
+                continue;
+            }
+            // Registry and git declarations can name an unrelated crate.
+            // Require the local dependency directory to identify this member.
+            if !dep
+                .path
+                .as_deref()
+                .is_some_and(|path| Path::new(&member.manifest_path).parent() == Some(path))
+            {
+                continue;
+            }
             let kind = match dep.kind {
                 super::DependencyKind::Normal => PublishedEdge::Normal,
                 super::DependencyKind::Build => PublishedEdge::Build,
-                // A version-less dev-dep is stripped on publish and so
-                // cannot participate in a publication cycle. Cargo
-                // renders "no version requirement" as `*`.
-                super::DependencyKind::Dev if dep.req == "*" => continue,
+                super::DependencyKind::Dev if dep.req == "*" && !explicit_version(pkg, dep)? => {
+                    continue;
+                }
                 super::DependencyKind::Dev => PublishedEdge::DevVersioned,
                 super::DependencyKind::Unknown => continue,
             };
-            let Some((target, _)) = publishable.get_key_value(dep.name.as_str()) else {
-                continue;
-            };
-            if *target == *name {
-                continue;
-            }
             if let Some(slot) = out.iter_mut().find(|(t, _)| t == target) {
                 // Prefer the structural kind in the report: a normal edge
                 // can't be fixed by deleting a version key.
@@ -167,7 +265,7 @@ pub fn run(metadata: &CargoMetadata) -> Vec<PublishCycleEvent> {
         );
     }
     events.sort_by(|a, b| a.members.cmp(&b.members));
-    events
+    Ok(events)
 }
 
 /// Lower binds tighter when two edges join the same pair.
@@ -318,8 +416,9 @@ pub fn render_lines(c: &PublishCycleEvent) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::expect_used)]
     use super::*;
-    use crate::cargo::metadata::{CargoResolve, PackageDep};
+    use crate::cargo::metadata::CargoResolve;
     use crate::deps::{CargoMetadata, CargoPackage};
 
     fn pkg(name: &str, deps: Vec<PackageDep>) -> CargoPackage {
@@ -355,6 +454,7 @@ mod tests {
             kind,
             target: None,
             optional: false,
+            path: Some(format!("/ws/{name}").into()),
             req: req.to_string(),
         }
     }
@@ -370,6 +470,45 @@ mod tests {
             },
             "/ws".to_string(),
         )
+    }
+
+    fn run(metadata: &CargoMetadata) -> Vec<PublishCycleEvent> {
+        analyze(metadata, |_, _| Ok(false)).expect("fixture analysis")
+    }
+
+    #[test]
+    fn same_name_at_another_source_does_not_close_a_cycle() {
+        let mut external = dep("b", None, "0.1");
+        external.path = None;
+        let m = meta(vec![
+            pkg("a", vec![external]),
+            pkg("b", vec![dep("a", None, "0.1")]),
+        ]);
+        assert!(run(&m).is_empty());
+    }
+
+    #[test]
+    fn explicit_wildcard_on_a_renamed_target_dev_dep_closes_the_cycle() {
+        let mut wildcard = dep("b", Some("dev"), "*");
+        wildcard.rename = Some("alias".into());
+        wildcard.target = Some("cfg(any(unix, windows))".into());
+        let m = meta(vec![
+            pkg("a", vec![wildcard]),
+            pkg("b", vec![dep("a", None, "0.1")]),
+        ]);
+        let manifest: DocumentMut = r#"
+[target.'cfg(any(unix,windows,))'.dev-dependencies]
+alias = { package = "b", path = "../b", version = "*" }
+"#
+        .parse()
+        .expect("fixture manifest");
+        let events = analyze(&m, |_, dep| {
+            let key = dep.rename.as_deref().unwrap_or(&dep.name);
+            Ok(dev_spec(&manifest, dep.target.as_deref(), key).is_some_and(has_version))
+        })
+        .expect("fixture analysis");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].edges[0].kind, PublishedEdge::DevVersioned);
     }
 
     #[test]

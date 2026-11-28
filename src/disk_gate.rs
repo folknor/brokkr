@@ -57,7 +57,7 @@ pub(crate) fn check(
 /// checkout is written to ([`crate::worktree::Worktree::create`]) - a disk the
 /// per-hold check does not cover, since it is not the target's.
 pub(crate) fn check_paths(paths: &[(&str, PathBuf)]) -> Result<(), DevError> {
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: Vec<PathBuf> = Vec::new();
     let mut low: Vec<String> = Vec::new();
     for (label, path) in paths {
         let Some(fs) = crate::host::storage::probe_path(label, path) else {
@@ -71,7 +71,7 @@ pub(crate) fn check_paths(paths: &[(&str, PathBuf)]) -> Result<(), DevError> {
             low.push(format!(
                 "{label} ({}) is on {}, which has {} available of {} ({:.1}%)",
                 crate::output::path(path),
-                fs.mount_point,
+                fs.mount_point.display(),
                 crate::output::format_bytes(fs.free_bytes),
                 crate::output::format_bytes(fs.total_bytes),
                 percent(fs.free_bytes, fs.total_bytes),

@@ -38,8 +38,14 @@ fn helpers() -> Vec<(&'static str, Option<std::path::PathBuf>)> {
         .ok()
         .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf));
     vec![
-        ("brokkr-rustc-guard", dir.as_ref().map(|d| d.join("brokkr-rustc-guard"))),
-        ("brokkr-results-server", dir.as_ref().map(|d| d.join("brokkr-results-server"))),
+        (
+            "brokkr-rustc-guard",
+            dir.as_ref().map(|d| d.join("brokkr-rustc-guard")),
+        ),
+        (
+            "brokkr-results-server",
+            dir.as_ref().map(|d| d.join("brokkr-results-server")),
+        ),
         ("brokkr-fstrim", Some(crate::fstrim::HELPER_PATH.into())),
     ]
 }
@@ -49,7 +55,9 @@ fn helpers() -> Vec<(&'static str, Option<std::path::PathBuf>)> {
 fn helper_lines(local: Option<&str>) {
     for (name, path) in helpers() {
         let Some(path) = path else {
-            output::data_stdout(&format!("helper:  {name}: this brokkr's directory is unknown"));
+            output::data_stdout(&format!(
+                "helper:  {name}: this brokkr's directory is unknown"
+            ));
             continue;
         };
         let shown = path.display();
@@ -101,7 +109,10 @@ fn server_line(local: Option<&str>) {
     let mut line = format!(
         "server:  {} {}, protocol {}",
         server.shown,
-        stamp.map_or_else(|| "unstamped (or older than stamps)".to_owned(), short_stamp),
+        stamp.map_or_else(
+            || "unstamped (or older than stamps)".to_owned(),
+            short_stamp
+        ),
         protocol.map_or_else(|| "unknown".to_owned(), |p| p.to_string())
     );
     if protocol != Some(u64::from(wire::PROTOCOL_VERSION)) {

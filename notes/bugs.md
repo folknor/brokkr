@@ -23,17 +23,53 @@ Sites: `src/check_cmd/direct_runtime.rs`.
 The direct launch envelope splits the package version at `-` before removing `+` build metadata, so `1.2.3+linux-x86` yields `CARGO_PKG_VERSION_PRE=x86`.
 Reported by: check-orchestration.
 
+## BUG-102 - Typed reducer checks EOF only on streams with test activity
+
+Sites: `src/test_runner/outcome.rs`.
+Serial check now requires a typed `Pass`, and the reducer requires EOF on active test streams, but a cancelled stream that delivered no test records is not an active stream, so its missing EOF is not checked.
+Reported by: wave 1 fixer (lateral).
+
+## BUG-103 - Shared process snapshot can be silently partial
+
+Sites: `src/process/table.rs`, `src/serve/carriers.rs`.
+The snapshot skips individual directory-entry and stat errors, so a successful snapshot can be incomplete. The serve scanner rechecks identity after reading the environment, while the orphan reaper ties verification to signal delivery.
+Reported by: wave 1 fixer (lateral).
+
+## BUG-104 - Focus path enumeration can grow exponentially
+
+Sites: `src/cargo/metadata.rs` (`normal_paths_to_members`).
+Converging routes are now kept by enumerating every simple reverse path with per-path ancestry and no visited set. In a large converging graph (focusing `libc` or `cfg-if` in a big workspace) the path count can explode; the reachability prune removes only dead branches.
+Reported by: wave 1 reviewer (lateral).
+
+## BUG-105 - Litehtml scoring treats folded inline boxes asymmetrically
+
+Sites: `src/litehtml/compare.rs`.
+A reference-only inline element is excluded from scoring, while a pipeline-only inline element is scored as `MissingFromReference`.
+Reported by: wave 1 reviewer (lateral).
+
+## BUG-106 - Manifest workspace and publication edges miss inline and non-canonical spellings
+
+Sites: `src/manifest.rs` (`WorkspaceRoots::new`), `src/deps/publish_cycle.rs`.
+`WorkspaceRoots` indexes only a standard `[workspace]` table, so an inline `workspace = { ... }` root is silently skipped. Publication matches member edges by comparing `dep.path` with the member manifest parent byte for byte, so a symlinked or non-canonical path drops a real edge and can hide a cycle.
+Reported by: wave 1 reviewer (lateral).
+
+## BUG-107 - One unreadable run-log entry now skips all pruning
+
+Sites: `src/run_log.rs`.
+An incomplete directory listing now warns and skips pruning for the whole run, where the old code skipped only the bad entry. Retention is less robust to a single unreadable entry.
+Reported by: wave 1 reviewer (lateral).
+
+## BUG-108 - Results table re-reads child-ranked runs one round trip each
+
+Sites: `src/bench/results/mod.rs` (`table`).
+Child-ranked rows are reloaded with children to show child wall, which against a remote server costs one extra round trip per such row.
+Reported by: wave 1 reviewer (lateral).
+
 ## BUG-002 - Libtest listing tally adds child-supplied counts unchecked
 
 Sites: `src/check_cmd/isolate.rs`.
 The text listing tally sums `u64`s from the child with unchecked addition: a panic under overflow checks, a wrap otherwise.
 Reported by: check-orchestration.
-
-## BUG-003 - Serial check accepts complete-looking text when the typed stream is incomplete
-
-Sites: `src/check_cmd/test_execution.rs`, `src/test_runner/outcome.rs`, `reference/check-internals.md`.
-The typed reducer can return `Incomplete`, but serial `check` handles only `Stopped` and `Fail`, then takes counts and completeness from reconstructed `running` / `test result` lines. A clean exit with complete-looking text and a stream that never reached EOF passes, contrary to the documented fail-closed invariant. Suggested fixture: valid records, then exit while a descendant holds stdout open.
-Reported by: test-runner.
 
 ## BUG-004 - Focused test success compares counts, not identities
 
@@ -103,16 +139,10 @@ Sites: `src/gremlins.rs`, `src/config_parts/parser.rs`.
 Config load accepts `ban` entries for LF and CR, but the scanner skips both before the ban lookup.
 Reported by: convention-gates.
 
-## BUG-015 - Textlint excerpt cap drops the last character of a 200-character line
-
-Sites: `src/textlint.rs`.
-The 200-character cap clips an exactly-200-character line. The multiline excerpt applies the cap a second time over its own capped prefix.
-Reported by: convention-gates.
-
-## BUG-016 - Manifest checks inherit from whichever workspace table is scanned first
+## BUG-016 - Manifest workspace lookup depends on the scan including the owning root
 
 Sites: `src/manifest.rs`.
-Both the adapter-group check and version alignment use the first scanned `[workspace.dependencies]`. A nested or standalone workspace scanned first supplies the wrong aliases or versions. The adapter checker resolves a member's alias against that member's own table while version alignment uses the scan-wide first table, so the same edge has two identities. Also: the adapter marker takes the first substring match, and full `[workspace.dependencies.NAME]` subtables vanish from the adapter group.
+Both checks now resolve a member against its own scanned workspace, but only roots the manifest selector scans are known. If a nested workspace root is left out of the scan, the outer scanned workspace becomes the nearest match and supplies the wrong aliases or versions. Version alignment also still takes the first applicable declaration per dependency key, so differing versions under one key across target or kind tables escape comparison.
 Reported by: convention-gates.
 
 ## BUG-017 - Script check passes on a sentinel followed by a crash
@@ -144,12 +174,6 @@ Reported by: convention-gates.
 Sites: `src/check_cmd/fixture_lint/mod.rs`.
 Before/after lock reads use `.ok()`, so two failed reads compare equal. An operational error inside the variant loop skips the after-check, and a seeding failure leaves changed state behind.
 Reported by: convention-gates.
-
-## BUG-022 - Header check passes the time() failure sentinel through as a timestamp
-
-Sites: `src/header.rs`, `src/check_cmd/conventions.rs`.
-The entry point calls `libc::time` on every header run, even for a literal pattern, and `-1` reaches civil-date conversion as a 1969 timestamp.
-Reported by: convention-gates, host-fs-output.
 
 ## Cargo integration and launch
 
@@ -189,22 +213,10 @@ Sites: `src/crit_cmd/stamp.rs`.
 The config digest walk fingerprints root documents by depth and misses their includes, so an include edit can change compiler or linker behaviour without changing the stamp. A failed compiler probe is silently omitted.
 Reported by: cargo-integration.
 
-## BUG-029 - Guard install panics on a scalar build key
+## BUG-030 - Guard config edit can race between compare and rename
 
 Sites: `src/guard.rs`.
-A valid TOML document whose `build` is a scalar reaches `doc["build"][WRAPPER_KEY]`, where the locked `toml_edit` panics.
-Reported by: cargo-integration, lock.
-
-## BUG-030 - Guard remove reports success without removing
-
-Sites: `src/guard.rs`.
-An inline `build` table is recognised, but removal uses only `as_table_mut` and reports success when nothing was removed. A non-string wrapper is treated as absent and can be overwritten. Install and remove are read-modify-replace with no compare-before-commit, so an intervening edit is lost.
-Reported by: lock.
-
-## BUG-031 - Guard handshake accepts a probe that exited unsuccessfully
-
-Sites: `src/guard.rs`.
-The probe accepts a matching prefix and version on stdout without requiring a successful exit.
+Install and remove now compare the original file contents before replacing and refuse a detected change, but a writer can still land between that comparison and the rename.
 Reported by: lock.
 
 ## BUG-032 - Snapshot publication trusts whatever already sits at the destination
@@ -245,53 +257,17 @@ Reported by: launch-and-install, results-server-and-stores, config-cli-startup, 
 
 ## Lock, process and reservations
 
-## BUG-038 - An unreadable holder can be reported as released
-
-Sites: `src/lock/mod.rs`, `src/lock_cmd.rs`.
-`status()` represents held-but-unreadable as a synthetic `LockInfo` with PID zero and an empty acquisition id. `stop_unconfirmed()` treats any changed id as release, so it can report success while the flock is still held. Status can also show the synthetic identity as an unconfigured invocation.
-Reported by: lock.
-
 ## BUG-039 - Same-process lock re-entry races registration
 
 Sites: `src/lock/hold_protocol.rs`, `src/lock/mod.rs`, `src/main_parts/dispatch.rs`.
 `HELD` is checked early and populated after service startup, drain, authorisation and cgroup entry. A second thread can miss it, open another descriptor, and poll forever for a flock this process owns. A later re-entrant guard can take the one-shot maintenance token before dispatch does.
 Reported by: lock.
 
-## BUG-040 - Lock kill: a queue error prevents the holder stop
-
-Sites: `src/lock_cmd.rs`.
-A directory-level queue list error returns through `?` before the holder is examined. A holder-read error can discard the accumulated cancellation report and skip serve reporting.
-Reported by: lock.
-
 ## BUG-041 - Queue ticket sequence overflow and cleanup failures
 
 Sites: `src/lock/queue.rs`.
-An on-disk ticket sequence of `u64::MAX` makes `seq + 1` overflow. A successful flock followed by a failed ticket unlink can forfeit older tickets and abort the new acquisition. A comment claims kill sweeps dead waiters, but kill's path only lists.
+An on-disk ticket sequence of `u64::MAX` makes `seq + 1` overflow. A successful flock followed by a failed ticket unlink can forfeit older tickets and abort the new acquisition.
 Reported by: lock.
-
-## BUG-042 - Hard kill task-stop poll misses traced-stopped tasks
-
-Sites: `src/lock_cmd.rs`.
-The task-stop poll treats only `T` as stopped, while holder status detects `T` and `t`. It also proceeds silently after its timeout.
-Reported by: lock.
-
-## BUG-043 - Orphan reaper unlinks every registration when /proc can't be listed
-
-Sites: `src/test_orphans.rs`.
-`read_table` returns an empty table when `/proc` can't be listed, and `reap_in` then unlinks every claimed registration as carrier-free. Unreadable environments count as unmarked. The serve reaper already distinguishes total scan failure from an empty result.
-Reported by: test-runner, process-and-reservations.
-
-## BUG-044 - Group-signal helper accepts process group 1
-
-Sites: `src/process/helpers.rs`, `src/shutdown.rs`.
-The generic group helper accepts `1`, which becomes the special `kill(-1, ...)` case. The shutdown handler separately rejects it.
-Reported by: process-and-reservations.
-
-## BUG-045 - Test leader ignores poll failure
-
-Sites: `src/test_runner/leader.rs`.
-The leader ignores the pidfd poll outcome, so repeated poll failure can busy-loop.
-Reported by: process-and-reservations.
 
 ## BUG-046 - Exact spawn misreads marker bytes
 
@@ -367,49 +343,25 @@ Sites: `src/cli/schema.rs`, `src/serve/registry.rs`, `src/serve.rs`.
 `--grace` accepts any `u64` seconds. The intent writes `as_millis()` as a `u128` and the reader parses `u64`, so a large value survives parsing, build and publication, then leaves the supervisor unable to read its intent. `--ready ""` succeeds immediately.
 Reported by: config-cli-startup, worktree-clean-git-deps.
 
-## BUG-058 - Results-server URL refusal echoes the credentials it refuses
+## BUG-097 - TOML decode errors can quote credential-bearing source lines
 
 Sites: `src/config_parts/user.rs`, `src/bin/results_server/deploy.rs`.
-URL validation refuses userinfo but puts the original URL, credentials included, into the error. Deploy prints the configured URL.
-Reported by: launch-and-install, bench, results-server-and-stores, config-cli-startup, host-fs-output.
+URL validation no longer echoes the URL, but a TOML decoding error in either config loader quotes the offending source line before URL validation runs, so a malformed line holding a credentialed URL is printed.
+Reported by: wave 1 fixer (lateral).
 
 ## Host and output
 
-## BUG-059 - Mount parsing corrupts non-ASCII mount points
-
-Sites: `src/host/storage.rs`.
-Storage decodes `/proc/mounts` by turning each UTF-8 byte into a separate scalar, and accepts decimal digits in octal escapes. A failed match can pair a path's `statvfs` figures with the parent mount's label, and deduplication then skips the real mount.
-Reported by: host-fs-output.
-
-## BUG-060 - CPU inventory reports per-package cores as physical cores
-
-Sites: `src/host/cpu.rs`, `src/env.rs`.
-Inventory takes the first `cpu cores` in `/proc/cpuinfo` and labels it physical cores next to a machine-wide processor count, which is wrong on multisocket hosts. `env` reports the raw cache-domain count as the parallel budget even when execution caps it by `cpu.max`, and "not detected" when execution uses a fallback.
-Reported by: host-fs-output.
-
-## BUG-061 - Passwd lookup treats an undersized buffer as absence
-
-Sites: `src/user_dirs.rs`.
-`getpwuid_r` returning a too-small-buffer error is treated as no account, with no retry.
-Reported by: host-fs-output.
-
-## BUG-062 - Child drain idle timestamp can move backwards
-
-Sites: `src/output/child.rs`.
-Each drain thread reads elapsed time and stores it into a shared atomic. A thread delayed between the two can overwrite a later stamp, so the idle deadline measures from older activity.
-Reported by: host-fs-output.
-
-## BUG-063 - Run-log pruning orders names lexically
+## BUG-098 - Run-log stamp creation saturates at u128::MAX
 
 Sites: `src/run_log.rs`.
-Filename creation parses numeric stamps but pruning sorts names lexically, which differs for older unpadded names the recogniser accepts. Enumeration silently drops unreadable entries.
-Reported by: host-fs-output.
+Pruning now compares decimal magnitude of any accepted filename, but creation still uses `u128` stamps. A larger decimal filename takes part in pruning but cannot advance the next stamp, and an occupied `u128::MAX` stamp exhausts the naming retries because each increment saturates.
+Reported by: wave 1 fixer (lateral).
 
-## BUG-064 - Duration and location rendering edge cases
+## BUG-099 - env labels a physical-core fallback as an L3 domain, and mount device escapes block model lookup
 
-Sites: `src/output/console.rs`, `src/diagnostic.rs`.
-Near 60 seconds the common renderer can round tenths to `60.0s` before switching units. `Diagnostic::location` drops the line when the column is absent and bypasses `output::path`.
-Reported by: host-fs-output.
+Sites: `src/env.rs`, `src/cpu_topology.rs`, `src/host/storage.rs`.
+When L3 data is absent the budget probe falls back to all affinity-allowed physical cores, but the `l3 domain:` line can still label that count as a cache domain. Mount device fields keep their kernel escape spelling, so model lookup can fail for an escaped `/dev/` name.
+Reported by: wave 1 fixer (lateral).
 
 ## BUG-065 - env and bench dry run write the hash cache
 
@@ -419,23 +371,11 @@ Reported by: bench, host-fs-output.
 
 ## Bench, stores and results
 
-## BUG-066 - Results table shows block wall instead of child wall
+## BUG-100 - Remote Selected reply can name a UUID outside the requested prefix
 
-Sites: `src/bench/results/mod.rs`, `src/bench/store/read.rs`, `src/bench/store/document.rs`.
-The table loads runs with `children = false`. SQLite selects the best iteration by measured-child wall, then the renderer recomputes wall from that iteration, finds no children, and falls back to the whole block. The same run shows a different time in its publication line, UUID detail, comparison or rounds summary.
-Reported by: bench.
-
-## BUG-067 - A many-choices default with ".." loads and then fails to bind
-
-Sites: `src/config_parts/bench.rs`, `src/bench/params.rs`.
-A `many = true` param with `choices = ["a..b"]` and `default = "a..b"` passes the membership check at load. The binder reads `..` as range syntax and rejects it, contrary to the loader's promise that a default that loads will bind.
-Reported by: bench.
-
-## BUG-068 - Remote run reader trusts identity and indices
-
-Sites: `src/bench/results/mod.rs`, `src/sidecar_cmd/bench.rs`, `src/bench/store/read.rs`.
-The remote reader checks only the answer variant and `children_loaded`. It accepts a different run UUID or project, or a `best_iteration` outside the vector, which the default sidecar selection then indexes directly. The local DB reader bounds-checks it.
-Reported by: bench, results-server-and-stores.
+Sites: `src/bench/results/mod.rs`.
+The run reader now checks UUID, project and index against the selection, but a remote `Selected` reply is not itself checked against the requested prefix, so the check verifies against whatever the server selected.
+Reported by: wave 1 fixer (lateral).
 
 ## BUG-069 - Short-ID helpers slice bytes and panic on multibyte ids
 
@@ -497,18 +437,6 @@ Sites: `src/results_cmd.rs`, `src/sidecar_cmd/mod.rs`, `src/db/query.rs`, `src/d
 `--limit` applies separately to typed and script-bench lists with different recency and no global sort. The remote store is probed even for filters that exclude script benches. The early "no results yet" branch hides a sidecar-only UUID when `results.db` is absent. Typed rows load without children, so `captured_env` is empty although there is an env column and the SQL filter matches env. The grouped branch skips the documented library-versus-CLI comparison.
 Reported by: results-server-and-stores.
 
-## BUG-079 - Deploy identity check accepts uppercase and then compares case-sensitively
-
-Sites: `src/bin/results_server/deploy.rs`.
-The validator accepts an uppercase hex build, which then fails the case-sensitive comparison against the lowercase emitter. Deploy sends no protocol header, although the wire reference says every request does.
-Reported by: results-server-and-stores.
-
-## BUG-080 - HTTP response builder falls back to an empty 200
-
-Sites: `src/bin/results_server/http.rs`.
-The fallback silently replaces an invalid response with an empty default response, whose status is 200.
-Reported by: results-server-and-stores.
-
 ## BUG-081 - Marker producers disagree on the tag channel
 
 Sites: `../ratatoskr/crates/app/src/harness/mod.rs`, `src/sidecar.rs`.
@@ -517,11 +445,11 @@ Reported by: results-server-and-stores.
 
 ## Worktree, deps and crit
 
-## BUG-082 - ccu prints an all-clear on an incomplete response
+## BUG-101 - ccu severity and the displayed upgrade target can disagree
 
 Sites: `src/deps/ccu.rs`, `src/deps/render.rs`.
-A schema-1 response with no `checks` deserialises as an empty list and prints "All direct deps are at latest". Entries with no installed version or severity are omitted even when a latest version is known. An unknown severity discards both phases. Missing tool, malformed wire, timeout and crash all become `ToolMissing`. A pre-epoch clock suppresses the upgrade phase, which needs no clock.
-Reported by: worktree-clean-git-deps.
+`ccu` derives severity from its selected `target`, while brokkr shows the registry `latest` in the upgrade arrow, so the severity can describe a different version from the one displayed.
+Reported by: wave 1 fixer (lateral).
 
 ## BUG-083 - deps --json shares stdout with operator output
 
@@ -529,16 +457,10 @@ Sites: `src/main_parts/bootstrap.rs`, `src/deps/render.rs`, `src/deps/focus.rs`,
 Both renderers print NDJSON directly, but stdout isn't reserved, so lock waits, fresh-hold warnings and errors share the stream. `--no-fail` is documented as always exiting zero, yet metadata, config and render failures still error. Focus puts the display path spelling into JSON.
 Reported by: worktree-clean-git-deps.
 
-## BUG-084 - Duplicate-version detection miscounts
+## BUG-085 - Publication analysis skips registry-only edges to workspace members
 
-Sites: `src/deps/duplicate_version.rs`, `src/deps/mod.rs`, `docs/commands/deps.md`.
-Package ids are grouped by name and the count is checked before versions or normal-edge reachability. Two sources at the same version show as multiple versions, and dev/build-only nodes count despite the documented Normal filter. The docs say the phase calls Cargo with `--filter-platform`, but the code projects in-process with the triple of `rustc` on `PATH`.
-Reported by: worktree-clean-git-deps.
-
-## BUG-085 - Focus and publication analysis edge cases
-
-Sites: `src/deps/focus.rs`, `src/cargo/metadata.rs`, `src/deps/publish_cycle.rs`.
-An empty focus name falls through to substring matching every package. The shared BFS visits each nonmember once, so converging routes lose chains that focus promises. Publication analysis matches members by name only, and reads `req == "*"` as no `version` key, losing an explicit `version = "*"`.
+Sites: `src/deps/publish_cycle.rs`.
+Publication checks now need a declared local path to identify a member. A registry-only declaration naming a member (a future workspace release) cannot be proved to be that member from the declaration alone, so such edges stay outside the publication check.
 Reported by: worktree-clean-git-deps.
 
 ## BUG-086 - cargo clean -p reports the last stderr line as its summary
@@ -549,22 +471,16 @@ Reported by: worktree-clean-git-deps.
 
 ## Visual projects and datasets
 
-## BUG-087 - Sluggrs approval can pair one run's row with another render's image
-
-Sites: `src/sluggrs/cmd.rs`.
-The renderer writes a mutable `output.png`. Approval checks the file exists and that the latest row has acceptable provenance. If a later render writes the file and stops before its row, approval uses the earlier row with the later bytes. A manually replaced image also passes. A first-run `NO_BASELINE` row never decodes the image, so invalid PNG bytes can reach approval.
-Reported by: visual-projects.
-
-## BUG-088 - Sluggrs baseline publication has two commit points
+## BUG-088 - Sluggrs legacy approvals lack a digest
 
 Sites: `src/sluggrs/cmd.rs`, `src/visual/db.rs`.
-Approval updates SQLite before renaming `approved.png`, so a kill or rename failure leaves a new record with old or missing bytes. A PNG with no record still acts as the comparator. `visual-status` consults only the DB. Sluggrs has no completion marker, so rows from a partial batch qualify as latest.
+New approvals embed the record in the PNG and publish with one rename. Legacy approval pairs have no digest until brokkr replaces the image, older runs keep unknown completion, and a first approved image that disappears before brokkr confirms publication locally reads as absent.
 Reported by: visual-projects.
 
-## BUG-089 - Litehtml publish can retire a good reference for invalid bytes
+## BUG-089 - Litehtml publication still has a window after marker removal
 
-Sites: `src/litehtml/reference.rs`, `src/litehtml/cmd.rs`.
-`inspect` checks existence, width and a nonempty id, so `publish` can retire a good reference for an invalid PNG or layout dump, and a hand edit that keeps the id passes freshness. The three renames assume one filesystem, so `EXDEV` can arrive after the old marker is gone. The unlocked dashboard can show transient `STALE`. Publication removes current metadata before renaming, so an intermediate failure leaves no complete reference.
+Sites: `src/litehtml/reference.rs`, `src/cli/visibility.rs`.
+Publish now validates both artifacts, stages beside the destinations and records digests. It keeps the three `chrome.*` paths rather than generation directories behind one atomic pointer, so a failure after marker removal can still leave the reference unusable, and the unlocked `visual-status` can briefly show `STALE` during publication. A scoring error also returns before refreshing `offenders.txt`, leaving a prior run's list (`src/litehtml/cmd.rs`).
 Reported by: visual-projects, host-fs-output.
 
 ## BUG-090 - Printed visual run handle can't be passed to report
@@ -579,17 +495,6 @@ Sites: `src/visual/status.rs`, `src/visual/engine.rs`, `docs/commands/visual.md`
 The `NO_BASELINE` hint suggests bare `brokkr approve`, which the handler refuses without an id or `--all`. The docs list `NO_BASELINE` for an unapproved litehtml subject at a changed width, but the scorer returns pass, threshold failure or expected failure there. The docs call the ratchet the gate, but `determine_status` checks absolute thresholds first. Litehtml reports improvement from pixels alone. The summary emits `ExitCode(1)` instead of the shared failure constant.
 Reported by: visual-projects.
 
-## BUG-092 - Litehtml layout score reports perfect matches without evidence
-
-Sites: `src/litehtml/compare.rs`, `../litehtml-rs/src/lib.rs`.
-Missing coordinates are allowed, and when both relative coordinates vanish their delta is zero. Duplicate paths collapse to the last entry. A zero denominator returns 100%, pipeline-only boxes never enter it, and missing non-inline boxes lower the score without reaching `offenders.txt`. Equal-severity offenders take hash-map order. The sibling interpolates `id` and `classes` into JSON by hand, so a quote turns a valid fixture into a parse error (filed as litehtml-rs#2).
-Reported by: visual-projects.
-
-## BUG-093 - Sluggrs renderer metadata is parsed from log text
-
-Sites: `src/sluggrs/cmd.rs`, `../sluggrs/examples/snapshot.rs`.
-The reader takes the first line starting with `{`, parses only `adapter`, accepts an empty name and drops `backend`. The sibling interpolates JSON, so an adapter name with a quote turns a good render into `ERROR`. Only the first adapter is recorded. With no suitable GPU the sibling panics. The sibling side is filed as sluggrs#4.
-Reported by: visual-projects.
 
 ## BUG-094 - Prepare and extract alter the documents they process
 

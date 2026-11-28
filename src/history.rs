@@ -212,9 +212,9 @@ impl HistoryDb {
     /// Look up a single entry by row id. Returns `Ok(None)` when the id
     /// doesn't exist.
     pub fn get_by_id(&self, id: i64) -> Result<Option<HistoryEntry>, DevError> {
-        let mut stmt = self
-            .conn
-            .prepare(&format!("SELECT {SELECT_COLUMNS} FROM history WHERE id = ?1"))?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {SELECT_COLUMNS} FROM history WHERE id = ?1"
+        ))?;
         let mut rows = stmt.query([id])?;
         match rows.next()? {
             Some(row) => Ok(Some(entry_from_row(row)?)),
@@ -280,9 +280,8 @@ impl HistoryDb {
             format!(" LIMIT {}", filter.limit)
         };
 
-        let sql = format!(
-            "SELECT {SELECT_COLUMNS} FROM history{where_clause} ORDER BY id DESC{limit}"
-        );
+        let sql =
+            format!("SELECT {SELECT_COLUMNS} FROM history{where_clause} ORDER BY id DESC{limit}");
 
         let param_refs: Vec<&dyn rusqlite::types::ToSql> =
             params.iter().map(AsRef::as_ref).collect();
@@ -437,12 +436,14 @@ pub fn format_history(entries: &[HistoryEntry]) -> String {
     let mut lines = Vec::with_capacity(entries.len());
     for entry in entries {
         let project = entry.project.as_deref().unwrap_or("-");
-        let elapsed = entry.run_ms().map_or_else(|| "-".to_owned(), short_duration);
+        let elapsed = entry
+            .run_ms()
+            .map_or_else(|| "-".to_owned(), short_duration);
         // The queue time rides after the command's own, only when there was
         // one: it says how busy the lock was, not how long the command took.
-        let wait_tag = entry
-            .wait_ms()
-            .map_or_else(String::new, |ms| format!("  (+{} lock)", short_duration(ms)));
+        let wait_tag = entry.wait_ms().map_or_else(String::new, |ms| {
+            format!("  (+{} lock)", short_duration(ms))
+        });
 
         let fail_tag = if entry.exit_status != 0 {
             format!("  [FAIL:{}]", entry.exit_status)

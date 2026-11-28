@@ -38,6 +38,7 @@
 //! read with it. The file is removed only once a rescan finds no carrier left,
 //! so a process forked between the scan and the signal is caught next time
 //! rather than forgotten.
+//! If listing `/proc` fails, claimed files stay for the next reap.
 //!
 //! An environment that cannot be read reads as unmarked, so a token whose only
 //! carriers are unreadable reads as carrier-free and its file goes. That is a
@@ -277,11 +278,9 @@ fn marker_in_environ(environ: &[u8]) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn read_table() -> HashMap<u32, ProcRow> {
+fn read_table() -> std::io::Result<HashMap<u32, ProcRow>> {
     let mut table = HashMap::new();
-    let Ok(snapshot) = crate::process::ProcTable::snapshot() else {
-        return table;
-    };
+    let snapshot = crate::process::ProcTable::snapshot()?;
     for (pid, stat) in snapshot.iter() {
         let pid_num = pid.get();
         let token = std::fs::read(format!("/proc/{pid_num}/environ"))
@@ -297,7 +296,7 @@ fn read_table() -> HashMap<u32, ProcRow> {
             },
         );
     }
-    table
+    Ok(table)
 }
 
 /// Every process carrying a dead token, excluding `me`, its ancestors and its
@@ -354,6 +353,8 @@ struct ReapReport {
     killed: Vec<String>,
     /// Carriers still visible after the last pass; their files stay.
     survivors: usize,
+    /// A failed scan leaves all claimed registrations for the next hold.
+    scan_error: Option<std::io::Error>,
 }
 
 /// Whether `pid` is still running: present in `/proc` and neither a zombie nor
@@ -382,7 +383,11 @@ fn settle(pids: &[u32]) {
 /// each file whose token no longer has a carrier. `me` is the process whose
 /// ancestors and descendants are exempt (see the module header); `u32::MAX`
 /// exempts nothing.
-fn reap_in(dir: &Path, me: u32) -> ReapReport {
+fn reap_in(
+    dir: &Path,
+    me: u32,
+    mut scan: impl FnMut() -> std::io::Result<HashMap<u32, ProcRow>>,
+) -> ReapReport {
     let mut report = ReapReport::default();
     let dead = claim_dead(dir);
     if dead.is_empty() {
@@ -391,11 +396,18 @@ fn reap_in(dir: &Path, me: u32) -> ReapReport {
     let tokens: HashSet<RunToken> = dead.iter().map(|d| d.token.clone()).collect();
 
     let mut signalled: HashSet<u32> = HashSet::new();
-    let mut table = read_table();
-    let mut remaining = select(&table, &tokens, me);
-    for _ in 0..REAP_PASSES {
-        if remaining.is_empty() {
-            break;
+    let mut pass = 0;
+    let (table, remaining) = loop {
+        let table = match scan() {
+            Ok(table) => table,
+            Err(error) => {
+                report.scan_error = Some(error);
+                return report;
+            }
+        };
+        let remaining = select(&table, &tokens, me);
+        if remaining.is_empty() || pass == REAP_PASSES {
+            break (table, remaining);
         }
         let mut this_pass = Vec::new();
         for orphan in &remaining {
@@ -408,9 +420,8 @@ fn reap_in(dir: &Path, me: u32) -> ReapReport {
             }
         }
         settle(&this_pass);
-        table = read_table();
-        remaining = select(&table, &tokens, me);
-    }
+        pass += 1;
+    };
     // Any visible carrier keeps its token's file, including an exempt ancestor
     // or descendant. It may leave this process tree after the current command;
     // a later reap still needs the registration to find it. Only the reapable
@@ -476,7 +487,12 @@ pub fn reap_after_lock() {
         return;
     }
     let Some(dir) = runs_dir() else { return };
-    let report = reap_in(&dir, std::process::id());
+    let report = reap_in(&dir, std::process::id(), read_table);
+    if let Some(error) = &report.scan_error {
+        output::warn(&format!(
+            "could not list /proc for orphan cleanup ({error}); registrations kept for the next hold"
+        ));
+    }
     if report.killed.is_empty() && report.survivors == 0 {
         return;
     }
@@ -601,6 +617,45 @@ mod tests {
     }
 
     #[test]
+    fn failed_scan_keeps_registration_until_a_successful_empty_scan() {
+        let dir = crate::test_scratch::scratch("test_orphans", "failed_scan");
+        let path = dir.join(format!("{DEAD}.{LIVE_EXT}"));
+        std::fs::write(&path, "").unwrap();
+
+        let report = reap_in(&dir, u32::MAX, || {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        });
+        assert!(report.scan_error.is_some());
+        assert!(path.exists());
+
+        let report = reap_in(&dir, u32::MAX, || Ok(HashMap::new()));
+        assert!(report.scan_error.is_none());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn failed_rescan_keeps_registration_after_a_carrier_disappears() {
+        let dir = crate::test_scratch::scratch("test_orphans", "failed_rescan");
+        let path = dir.join(format!("{DEAD}.{LIVE_EXT}"));
+        std::fs::write(&path, "").unwrap();
+
+        // This PID is above the kernel's allocation limit, as if the carrier
+        // exited between the scan and the identity check.
+        let mut first = Some(HashMap::from([(
+            2_147_483_646,
+            row(0, "carrier", 1, Some(DEAD)),
+        )]));
+        let report = reap_in(&dir, u32::MAX, || {
+            first
+                .take()
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        });
+        assert!(report.scan_error.is_some());
+        assert!(report.killed.is_empty());
+        assert!(path.exists());
+    }
+
+    #[test]
     fn a_fresh_pending_file_survives_and_foreign_names_are_ignored() {
         let dir = crate::test_scratch::scratch("test_orphans", "pending");
         let pending = dir.join(format!("{DEAD}.{PENDING_EXT}"));
@@ -653,7 +708,7 @@ mod tests {
         // is not the dead run's relative.
         //
         // Alive: nothing is claimed and the child is untouched.
-        assert!(reap_in(&dir, u32::MAX).killed.is_empty());
+        assert!(reap_in(&dir, u32::MAX, read_table).killed.is_empty());
         assert!(child.try_wait().unwrap().is_none());
 
         drop(reg);
@@ -663,7 +718,7 @@ mod tests {
         // that window rather than flake on it.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let report = loop {
-            let report = reap_in(&dir, u32::MAX);
+            let report = reap_in(&dir, u32::MAX, read_table);
             if !report.killed.is_empty() || std::time::Instant::now() >= deadline {
                 break report;
             }
@@ -687,6 +742,7 @@ mod tests {
         let report = ReapReport {
             killed: vec!["my_crate-3f2a".into(), "sh".into(), "sh".into()],
             survivors: 1,
+            scan_error: None,
         };
         assert_eq!(
             reap_line(&report),

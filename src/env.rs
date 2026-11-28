@@ -17,6 +17,7 @@ pub struct EnvInfo {
     pub hostname: String,
     pub kernel: crate::host::kernel::KernelInfo,
     pub cpu: crate::host::cpu::CpuInfo,
+    default_parallel: crate::cpu_topology::CoreProbe,
     pub memory: crate::host::memory::MemoryInfo,
     pub drives: Vec<(String, String)>,
     /// One row per configured tree (data, scratch, target), in that order;
@@ -69,6 +70,7 @@ pub fn collect(
         hostname: paths.hostname.clone(),
         kernel: crate::host::kernel::collect(),
         cpu: crate::host::cpu::collect(),
+        default_parallel: crate::cpu_topology::cache_domain_probe(),
         memory: crate::host::memory::collect(),
         drives: collect_drives(paths),
         storage,
@@ -184,20 +186,18 @@ fn print_header(info: &EnvInfo) {
         info.kernel.version.as_deref().unwrap_or("unknown")
     );
     println!("{:<12} {}", "cpu:", info.cpu.summary());
-    // The label ("CCX/CCD" on AMD, "die" on Intel) is cosmetic - it names the
-    // number, never derives it - so a vendor miss costs a word and nothing else.
-    // The `cpu:` line above already carries total cores/threads, so this one
-    // adds only what it cannot: the cache-sharing boundary, and the fact that
-    // it is what an unset `parallel` budget resolves to.
-    match info.cpu.cache_domain_cores {
-        Some(cores) => println!(
-            "{:<12} {} cores per {} (parallel budget)",
+    let probe = info.default_parallel;
+    if probe.topology_fallback {
+        println!("{:<12} not detected", "l3 domain:");
+    } else {
+        println!(
+            "{:<12} {} cores per {}",
             "l3 domain:",
-            cores,
+            probe.counted,
             crate::cpu_topology::domain_label(info.cpu.model.as_deref().unwrap_or("unknown")),
-        ),
-        None => println!("{:<12} not detected", "l3 domain:"),
+        );
     }
+    println!("{:<12} {}", "parallel:", default_parallel_budget(probe));
     println!(
         "{:<12} {}",
         "governor:",
@@ -237,6 +237,20 @@ fn print_header(info: &EnvInfo) {
     }
 }
 
+fn default_parallel_budget(probe: crate::cpu_topology::CoreProbe) -> String {
+    let fallback = if probe.topology_fallback {
+        ", topology fallback"
+    } else {
+        ""
+    };
+    let quota = if probe.budget < probe.counted {
+        ", CPU quota cap"
+    } else {
+        ""
+    };
+    format!("{} (default budget{fallback}{quota})", probe.budget)
+}
+
 /// Format a MiB count as GiB with one decimal, e.g. 30968 -> "30.2 GiB".
 fn format_gib(mib: u64) -> String {
     format!("{:.1} GiB", mib as f64 / 1024.0)
@@ -269,7 +283,7 @@ fn storage_lines(storage: &[(String, Option<StorageInfo>)]) -> Vec<String> {
         .map(|(label, _)| label.len())
         .max()
         .unwrap_or(0);
-    let mut prev_key: Option<(String, String)> = None;
+    let mut prev_key: Option<(PathBuf, String)> = None;
     let mut lines = Vec::with_capacity(storage.len());
     for (i, (label, info)) in storage.iter().enumerate() {
         let header = if i == 0 { "storage:" } else { "" };
@@ -282,7 +296,8 @@ fn storage_lines(storage: &[(String, Option<StorageInfo>)]) -> Vec<String> {
                 prev_key = None;
                 format!(
                     "{}  {}  free space could not be read",
-                    s.mount_point, s.device
+                    s.mount_point.display(),
+                    s.device
                 )
             }
             Some(s) => {
@@ -318,7 +333,7 @@ fn format_storage_row(s: &StorageInfo) -> String {
     };
     format!(
         "{}  {}  {} {}  {}  {} free / {}{}",
-        s.mount_point,
+        s.mount_point.display(),
         s.device,
         s.fstype,
         s.options,
@@ -510,7 +525,7 @@ mod tests {
     fn mounted(label: &str, mount: &str, total: u64) -> (String, Option<StorageInfo>) {
         let info = StorageInfo {
             label: label.to_owned(),
-            mount_point: mount.to_owned(),
+            mount_point: mount.into(),
             device: "/dev/x".to_owned(),
             fstype: "ext4".to_owned(),
             options: "rw".to_owned(),
@@ -549,6 +564,23 @@ mod tests {
             "{lines:?}"
         );
         assert!(lines[2].contains("50B free / 100B"), "{lines:?}");
+    }
+
+    #[test]
+    fn storage_rows_keep_distinct_mounts_with_identical_lossy_display() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let row = |label, bytes: &[u8]| {
+            let (label, info) = mounted(label, "/m", 100);
+            let info = info.map(|mut info| {
+                info.mount_point = PathBuf::from(OsStr::from_bytes(bytes));
+                info
+            });
+            (label, info)
+        };
+        let lines = storage_lines(&[row("data", b"/m\xff"), row("scratch", b"/m\xfe")]);
+        assert!(lines[1].contains("50B free / 100B"), "{lines:?}");
     }
 
     // -----------------------------------------------------------------------
@@ -617,31 +649,55 @@ mod tests {
                        processor\t: 1\n\
                        model name\t: AMD Ryzen 9 5900X 12-Core Processor\n\
                        cpu cores\t: 12\n";
-        let (model, cores, threads) = parse_cpuinfo(content);
+        let (model, threads) = parse_cpuinfo(content);
         assert_eq!(
             model.as_deref(),
             Some("AMD Ryzen 9 5900X 12-Core Processor")
         );
-        assert_eq!(cores, Some(12));
         assert_eq!(threads, Some(2));
     }
 
     #[test]
     fn cpuinfo_empty() {
-        let (model, cores, threads) = parse_cpuinfo("");
+        let (model, threads) = parse_cpuinfo("");
         assert_eq!(model, None);
-        assert_eq!(cores, None);
         assert_eq!(threads, None);
     }
 
     #[test]
-    fn cpuinfo_missing_cores_field() {
-        // ARM cpuinfo often lacks "cpu cores" and "model name".
+    fn cpuinfo_missing_model() {
+        // ARM cpuinfo often lacks "model name".
         let content = "processor\t: 0\nBogoMIPS\t: 48.00\nprocessor\t: 1\n";
-        let (model, cores, threads) = parse_cpuinfo(content);
+        let (model, threads) = parse_cpuinfo(content);
         assert_eq!(model, None);
-        assert_eq!(cores, None);
         assert_eq!(threads, Some(2));
+    }
+
+    #[test]
+    fn parallel_budget_reports_the_effective_count_and_its_limits() {
+        use crate::cpu_topology::CoreProbe;
+
+        let probe = CoreProbe {
+            budget: 2,
+            counted: 8,
+            quota: Some(2),
+            topology_fallback: false,
+        };
+        assert_eq!(
+            default_parallel_budget(probe),
+            "2 (default budget, CPU quota cap)"
+        );
+
+        let probe = CoreProbe {
+            budget: 4,
+            counted: 4,
+            quota: None,
+            topology_fallback: true,
+        };
+        assert_eq!(
+            default_parallel_budget(probe),
+            "4 (default budget, topology fallback)"
+        );
     }
 
     #[test]

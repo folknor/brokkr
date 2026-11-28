@@ -177,10 +177,12 @@ impl Diagnostic {
 
     pub fn location(&self) -> Option<String> {
         let site = self.site.as_ref()?;
-        match (site.line, site.column) {
-            (Some(line), Some(column)) => Some(format!("{}:{line}:{column}", site.file.display())),
-            _ => Some(site.file.display().to_string()),
-        }
+        let path = crate::output::path(&site.file);
+        Some(match (site.line, site.column) {
+            (Some(line), Some(column)) => format!("{path}:{line}:{column}"),
+            (Some(line), None) => format!("{path}:{line}"),
+            (None, _) => path.to_string(),
+        })
     }
 
     pub fn manifest_path(&self) -> Option<PathBuf> {
@@ -274,4 +276,28 @@ fn lexical_normalize(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn location_renders_the_available_span() {
+        let mut diagnostic = Diagnostic::new(Level::Warning, None, "message".to_owned());
+        assert_eq!(diagnostic.location(), None);
+        for (line, column, expected) in [
+            (None, None, "src/lib.rs"),
+            (None, Some(3), "src/lib.rs"),
+            (Some(7), None, "src/lib.rs:7"),
+            (Some(7), Some(3), "src/lib.rs:7:3"),
+        ] {
+            diagnostic.site = Some(Site {
+                file: PathBuf::from("src/lib.rs"),
+                line,
+                column,
+            });
+            assert_eq!(diagnostic.location().as_deref(), Some(expected));
+        }
+    }
 }

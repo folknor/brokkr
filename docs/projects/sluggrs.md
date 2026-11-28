@@ -46,17 +46,23 @@ artifact directory, before a visual command runs.
 
 ## Snapshot outputs
 
-sluggrs records rendered output under `snapshots/ID/output.png` and compares
-it with `approved.png`. A snapshot without an approval is `NO_BASELINE`. An
-approval record whose PNG is missing is an `ERROR`, so brokkr never treats a
-deleted baseline as a new snapshot.
+sluggrs writes rendered output to `snapshots/ID/output.png` and compares it
+with `approved.png`. Approval requires the output bytes from the latest
+completed result for that snapshot. Rerun `visual` if the output changed or
+the result predates image identity tracking.
 
-The approved PNGs don't count against a clean tree: brokkr exempts them from
-brokkr's dirty-tree check, so an approval you haven't committed yet doesn't
-make the tree read as dirty.
+New approvals store the rendered pixels and their approval record in
+`approved.png`. Commit that image to share the baseline. Existing approved
+images can still use their stored approval records. `visual` and
+`visual-status` report an error for an invalid or unmatched baseline. A
+snapshot with neither an image nor a known approval starts at `NO_BASELINE`.
+
+Brokkr exempts the approved PNG and its staging file from the visual
+cleanliness check, so a pending commit or interrupted approval doesn't make
+the tree read as dirty for visual commands.
 
 ## Snapshot store
 
-brokkr keeps sluggrs snapshot runs, results and approvals in
+brokkr keeps sluggrs snapshot runs, results and local approval history in
 `.brokkr/sluggrs-visual.db`. On first open it imports any existing snapshot
 rows from `.brokkr/results.db`. `brokkr clean` never removes the store.

@@ -40,11 +40,20 @@ pub fn format_one(v: &HeaderViolation, expected: &str) -> String {
 
 /// The current year in UTC, using the shared civil-date conversion.
 ///
-/// Returns an error if the timestamp cannot be represented as a civil year.
-pub fn current_utc_year() -> Result<i32, DevError> {
+/// Returns an error if the clock fails or the timestamp is out of range.
+fn current_utc_year() -> Result<i32, DevError> {
     // SAFETY: `time` accepts a null pointer to skip writing the result and
     // returns the current epoch seconds.
     let seconds = unsafe { libc::time(std::ptr::null_mut()) };
+    clock_year(seconds)
+}
+
+fn clock_year(seconds: libc::time_t) -> Result<i32, DevError> {
+    if seconds == -1 {
+        return Err(DevError::Io(std::io::Error::other(
+            "time() failed while reading the current UTC year",
+        )));
+    }
     utc_year_at(seconds)
 }
 
@@ -65,9 +74,15 @@ fn utc_year_at(seconds: libc::time_t) -> Result<i32, DevError> {
         })
 }
 
-/// The header text with `{year}` expanded to `year`.
-pub fn expand(pattern: &str, year: i32) -> String {
-    pattern.replace("{year}", &year.to_string())
+pub(crate) fn expected_text(pattern: &str) -> Result<String, DevError> {
+    expand(pattern, current_utc_year)
+}
+
+fn expand(pattern: &str, year: impl FnOnce() -> Result<i32, DevError>) -> Result<String, DevError> {
+    if pattern.contains("{year}") {
+        return Ok(pattern.replace("{year}", &year()?.to_string()));
+    }
+    Ok(pattern.to_owned())
 }
 
 /// Scan snapshot files matching `cfg.paths` (minus `cfg.exempt`) for the
@@ -79,7 +94,8 @@ pub fn scan(
     cfg: &HeaderConfig,
     year: i32,
 ) -> Result<Vec<HeaderViolation>, DevError> {
-    Ok(scan_report(tree, cfg, year)?.violations)
+    let expected = expand(&cfg.pattern, || Ok(year))?;
+    Ok(scan_report(tree, cfg, &expected)?.violations)
 }
 
 /// Validate path patterns while config is loaded, before any phase runs.
@@ -97,7 +113,7 @@ pub(crate) fn validate_config(cfg: &HeaderConfig) -> Result<(), DevError> {
 pub(crate) fn scan_report(
     tree: &crate::scope::TreeSnapshot,
     cfg: &HeaderConfig,
-    year: i32,
+    expected: &str,
 ) -> Result<HeaderScan, DevError> {
     if cfg.paths.is_empty() {
         return Err(DevError::Config(
@@ -106,7 +122,6 @@ pub(crate) fn scan_report(
     }
     let paths = globs::build_set(&cfg.paths, "[header].paths")?;
     let exempt = globs::build_set(&cfg.exempt, "[header].exempt")?;
-    let expected = expand(&cfg.pattern, year);
 
     let files = tree.files();
     // Dead scope is an audit finding, not a refusal - see `globs::unmatched`.
@@ -155,12 +170,15 @@ mod tests {
     #[test]
     fn expands_year_placeholder() {
         assert_eq!(
-            expand("Copyright (C) 2015-{year}", 2026),
+            expand("Copyright (C) 2015-{year}", || Ok(2026)).unwrap(),
             "Copyright (C) 2015-2026"
         );
         // No placeholder is a valid (static) header requirement.
         assert_eq!(
-            expand("SPDX-License-Identifier: MIT", 2026),
+            expand("SPDX-License-Identifier: MIT", || panic!(
+                "literal header read the clock"
+            ))
+            .unwrap(),
             "SPDX-License-Identifier: MIT"
         );
     }
@@ -178,6 +196,15 @@ mod tests {
     fn utc_year_uses_the_supplied_epoch() {
         assert_eq!(utc_year_at(0).unwrap(), 1970);
         assert_eq!(utc_year_at(946_684_800).unwrap(), 2000);
+    }
+
+    #[test]
+    fn clock_failure_is_rejected_before_calendar_conversion() {
+        assert!(matches!(
+            expand("Copyright {year}", || clock_year(-1)),
+            Err(DevError::Io(_))
+        ));
+        assert_eq!(utc_year_at(-1).unwrap(), 1969);
     }
 
     #[test]

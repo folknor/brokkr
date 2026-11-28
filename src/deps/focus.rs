@@ -11,17 +11,18 @@
 //! enumerates `mime`, `mime_guess`, ... instead of erroring out -
 //! matches what people kept hand-rolling against `cargo metadata`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
 use super::{
-    CargoMetadata, CargoPackage, PackageSourceKind, load_metadata, load_metadata_host_filtered,
+    CargoMetadata, CargoPackage, PackageId, PackageSourceKind, load_metadata,
+    load_metadata_host_filtered,
 };
 use crate::error::DevError;
 use crate::output;
 
 pub(super) fn run_focus(project_root: &Path, spec: &str, json: bool) -> Result<(), DevError> {
-    let (name, version) = parse_spec(spec);
+    let (name, version) = parse_spec(spec)?;
     let host_md = load_metadata_host_filtered(project_root)?;
 
     if has_exact_match(&host_md, name, version) {
@@ -68,6 +69,7 @@ fn emit_traces(
     let mut targets: Vec<&CargoPackage> = md.packages.iter().filter(|p| predicate(p)).collect();
     targets.sort_by(|a, b| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
 
+    let reachable = md.normal_reachable_from_members();
     let traces: Vec<ChainTrace> = targets
         .iter()
         .map(|p| ChainTrace {
@@ -76,7 +78,7 @@ fn emit_traces(
             source: format_source(p, md.source_kind(&p.id)),
             manifest_path: tildify(&p.manifest_path),
             prefix_note: prefix_note.map(str::to_owned),
-            chains: chains_to_workspace(md, &p.id),
+            chains: chains_to_workspace(md, &p.id, &reachable),
         })
         .collect();
 
@@ -139,11 +141,16 @@ pub struct ChainTrace {
     pub chains: Vec<Vec<String>>,
 }
 
-fn parse_spec(spec: &str) -> (&str, Option<&str>) {
-    match spec.split_once('@') {
-        Some((n, v)) => (n, Some(v)),
-        None => (spec, None),
+fn parse_spec(spec: &str) -> Result<(&str, Option<&str>), DevError> {
+    let (name, version) = spec
+        .split_once('@')
+        .map_or((spec, None), |(name, version)| (name, Some(version)));
+    if name.is_empty() || version == Some("") {
+        return Err(DevError::Usage(
+            "expected a package name or NAME@VERSION".into(),
+        ));
     }
+    Ok((name, version))
 }
 
 fn has_exact_match(md: &CargoMetadata, name: &str, version: Option<&str>) -> bool {
@@ -208,9 +215,13 @@ fn tildify_with_home(path: &str, home: Option<&Path>) -> String {
 /// BFS upward from `target_id`. Each branch ends when it reaches a
 /// workspace member. Cycle prevention only applies to non-workspace
 /// nodes so distinct paths can converge on the same workspace root.
-fn chains_to_workspace(metadata: &CargoMetadata, target_id: &super::PackageId) -> Vec<Vec<String>> {
+fn chains_to_workspace(
+    metadata: &CargoMetadata,
+    target_id: &PackageId,
+    reachable: &HashSet<&PackageId>,
+) -> Vec<Vec<String>> {
     metadata
-        .normal_paths_to_members(target_id, false)
+        .normal_paths_to_members(target_id, reachable)
         .into_iter()
         .map(|path| path.iter().rev().map(|id| metadata.label(id)).collect())
         .collect::<BTreeSet<_>>()
@@ -243,6 +254,49 @@ mod tests {
             repository: None,
             rust_version: None,
         }
+    }
+
+    #[test]
+    fn focus_requires_a_nonempty_name_and_version_suffix() {
+        for spec in ["", "@1.0.0", "sample@"] {
+            assert!(matches!(parse_spec(spec), Err(DevError::Usage(_))));
+        }
+        assert_eq!(
+            parse_spec("sample@1.0.0").unwrap(),
+            ("sample", Some("1.0.0"))
+        );
+    }
+
+    #[test]
+    fn focus_reports_both_routes_after_a_shared_intermediate() {
+        let md: CargoMetadata = serde_json::from_value(serde_json::json!({
+            "packages": [
+                {"id": "member", "name": "member", "version": "1"},
+                {"id": "shared", "name": "shared", "version": "1"},
+                {"id": "left", "name": "left", "version": "1"},
+                {"id": "right", "name": "right", "version": "1"},
+                {"id": "leaf", "name": "leaf", "version": "1"}
+            ],
+            "workspace_members": ["member"],
+            "resolve": {"nodes": [
+                {"id": "member", "deps": [{"pkg": "shared", "dep_kinds": [{}]}]},
+                {"id": "shared", "deps": [
+                    {"pkg": "left", "dep_kinds": [{}]},
+                    {"pkg": "right", "dep_kinds": [{}]}
+                ]},
+                {"id": "left", "deps": [{"pkg": "leaf", "dep_kinds": [{}]}]},
+                {"id": "right", "deps": [{"pkg": "leaf", "dep_kinds": [{}]}]}
+            ]}
+        }))
+        .unwrap();
+        let reachable = md.normal_reachable_from_members();
+        assert_eq!(
+            chains_to_workspace(&md, &PackageId::from("leaf"), &reachable),
+            vec![
+                vec!["member 1", "shared 1", "left 1", "leaf 1"],
+                vec!["member 1", "shared 1", "right 1", "leaf 1"],
+            ]
+        );
     }
 
     #[test]

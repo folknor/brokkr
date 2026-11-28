@@ -27,15 +27,8 @@ pub(super) fn render_json(events: &[DepsEvent]) -> Result<(), DevError> {
     Ok(())
 }
 
-pub(super) fn render_text(events: &[DepsEvent]) {
-    let mut dups = Vec::new();
-    let mut gits = Vec::new();
-    let mut paths = Vec::new();
-    let mut cycles = Vec::new();
-    let mut ws = Vec::new();
-    let mut native = Vec::new();
-    let mut outdated = Vec::new();
-    let outdated_ran = events
+fn outdated_phase_ran(events: &[DepsEvent]) -> bool {
+    events
         .iter()
         .find_map(|event| match event {
             DepsEvent::Summary(summary) => summary
@@ -45,9 +38,21 @@ pub(super) fn render_text(events: &[DepsEvent]) {
                 .map(|outcome| matches!(&outcome.status, PhaseStatus::Ran)),
             _ => None,
         })
-        .unwrap_or(false);
+        .unwrap_or(false)
+}
+
+pub(super) fn render_text(events: &[DepsEvent]) {
+    let mut dups = Vec::new();
+    let mut gits = Vec::new();
+    let mut paths = Vec::new();
+    let mut cycles = Vec::new();
+    let mut ws = Vec::new();
+    let mut native = Vec::new();
+    let mut outdated = Vec::new();
+    let outdated_ran = outdated_phase_ran(events);
     let mut stale = Vec::new();
-    let mut missing = Vec::new();
+    let mut skipped = Vec::new();
+    let mut incomplete = Vec::new();
     for e in events {
         match e {
             DepsEvent::DuplicateVersion(d) => dups.push(d),
@@ -59,7 +64,8 @@ pub(super) fn render_text(events: &[DepsEvent]) {
             DepsEvent::Outdated(o) => outdated.push(o),
             DepsEvent::OutdatedComplete => {}
             DepsEvent::Stale(s) => stale.push(s),
-            DepsEvent::ToolMissing(t) => missing.push(t),
+            DepsEvent::ToolMissing(t) | DepsEvent::ToolFailed(t) => skipped.push(t),
+            DepsEvent::CcuIncomplete(gap) => incomplete.push(gap),
             DepsEvent::Summary(_) => {}
         }
     }
@@ -100,11 +106,19 @@ pub(super) fn render_text(events: &[DepsEvent]) {
         "dependencies with native code",
         "",
     );
-    render_outdated_section(&outdated, outdated_ran);
+    let outdated_incomplete = incomplete.iter().any(|gap| gap.phase == Phase::Outdated);
+    render_outdated_section(&outdated, outdated_ran, outdated_incomplete);
     render_section(&stale, "stale dependency", "stale dependencies", "");
 
-    for tool_missing in &missing {
-        let phases = tool_missing
+    for gap in incomplete {
+        output::deps_msg(&format!(
+            "{} incomplete (ccu): {}",
+            gap.phase.as_str(),
+            gap.reason
+        ));
+    }
+    for tool_skip in skipped {
+        let phases = tool_skip
             .phases
             .iter()
             .map(|phase| phase.as_str())
@@ -112,7 +126,7 @@ pub(super) fn render_text(events: &[DepsEvent]) {
             .join(" and ");
         output::deps_msg(&format!(
             "{} skipped ({}): {}",
-            phases, tool_missing.tool, tool_missing.reason,
+            phases, tool_skip.tool, tool_skip.reason,
         ));
     }
 
@@ -141,21 +155,18 @@ fn render_dup_section(items: &[&DuplicateVersionEvent]) {
     }
 }
 
-/// The outdated section communicates an exhaustive answer, not a
-/// partial finding: if a direct dep isn't here, it has no newer
-/// version on crates.io. Header phrasing and the explicit zero-case
-/// line both lean on that. When ccu didn't run at all, this prints
-/// nothing - the accompanying `ToolMissing` event covers it.
-fn render_outdated_section(items: &[&OutdatedEvent], outdated_ran: bool) {
-    if !outdated_ran {
+fn render_outdated_section(items: &[&OutdatedEvent], ran: bool, incomplete: bool) {
+    if !ran {
         return;
     }
     if items.is_empty() {
-        output::deps_msg("All direct deps are at latest on crates.io.");
+        if !incomplete {
+            output::deps_msg("ccu reported no upgrades.");
+        }
         return;
     }
     output::deps_msg(&format!(
-        "{} available on crates.io; no other candidates:",
+        "{} reported by ccu:",
         output::count(items.len(), "upgrade")
     ));
     for item in items {

@@ -66,6 +66,7 @@ fn iterations(run: &StoredRun, run_arg: Option<&str>) -> Result<(Vec<usize>, boo
             }
             Ok((vec![idx], false))
         }
+        // Both store readers check the stored result index before selection.
         None => Ok((
             run.best_iteration
                 .or_else(|| count.checked_sub(1))
@@ -350,9 +351,9 @@ impl BenchRun {
         // would shift.
         let child_zero = match child.boot {
             Some(boot) => BootInstant::decoded(boot.launch_us),
-            None => BootInstant::decoded(
-                trace.block_start_us?.saturating_add(child.origin_offset_us),
-            ),
+            None => {
+                BootInstant::decoded(trace.block_start_us?.saturating_add(child.origin_offset_us))
+            }
         };
         Some(crate::sidecar_fmt::HostProjection { trace, child_zero })
     }

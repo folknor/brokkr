@@ -159,7 +159,9 @@ fn encode(plan: &Plan) -> Result<Vec<u8>, DevError> {
     let mut seen = std::collections::HashSet::new();
     for (key, _) in &plan.sets {
         if !seen.insert(key) {
-            return Err(DevError::Internal(format!("launch variable {key:?} is set twice")));
+            return Err(DevError::Internal(format!(
+                "launch variable {key:?} is set twice"
+            )));
         }
     }
     let mut out = b"brokkr-launch-plan-v1\0".to_vec();
@@ -196,7 +198,9 @@ fn encode(plan: &Plan) -> Result<Vec<u8>, DevError> {
         }
         let mut seen = std::collections::HashSet::new();
         if !peer.base.iter().all(|(key, _)| seen.insert(key)) {
-            return Err(DevError::Internal("a peer plan's base repeats a key".into()));
+            return Err(DevError::Internal(
+                "a peer plan's base repeats a key".into(),
+            ));
         }
         push("exe", peer.exe.as_os_str())?;
         push("env", OsStr::new("merge"))?;
@@ -291,7 +295,10 @@ mod tests {
         };
         assert!(encode(&nul).is_err());
         let twice = Plan {
-            sets: vec![("BROKKR_X".into(), "1".into()), ("BROKKR_X".into(), "2".into())],
+            sets: vec![
+                ("BROKKR_X".into(), "1".into()),
+                ("BROKKR_X".into(), "2".into()),
+            ],
             ..Plan::default()
         };
         assert!(encode(&twice).is_err());

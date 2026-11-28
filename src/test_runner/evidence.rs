@@ -25,9 +25,9 @@ use std::ffi::CString;
 use std::fs;
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Most tasks one pass reads; a tree beyond this is recorded as truncated.
@@ -136,11 +136,7 @@ impl ProcDir {
         let mut tids: Vec<u32> = Vec::new();
         for entry in entries {
             match entry {
-                Ok(e) => tids.extend(
-                    e.file_name()
-                        .to_str()
-                        .and_then(|n| n.parse::<u32>().ok()),
-                ),
+                Ok(e) => tids.extend(e.file_name().to_str().and_then(|n| n.parse::<u32>().ok())),
                 Err(_) => gaps += 1,
             }
         }
@@ -262,7 +258,9 @@ impl Coverage {
                 format!("truncated at the task cap, {gaps} reads failed or were cut short")
             }
             Self::RootGone => "not read (the leader was already gone)".into(),
-            Self::NoRoot => "not read (the leader's /proc directory could not be opened at spawn)".into(),
+            Self::NoRoot => {
+                "not read (the leader's /proc directory could not be opened at spawn)".into()
+            }
             Self::CutOff => "cut off at its allowance".into(),
             Self::Unavailable => "unavailable (no collector could start)".into(),
             Self::Died => "collector ended early".into(),
@@ -602,7 +600,12 @@ impl Walk {
     /// by its own stat: the pid it was named by may have been reused before
     /// it was opened. An unread main thread or stat cannot show that, so the
     /// process is skipped whole.
-    fn process(&mut self, dir: &ProcDir, parent: Option<u32>, send: &impl Fn(Msg) -> bool) -> Visit {
+    fn process(
+        &mut self,
+        dir: &ProcDir,
+        parent: Option<u32>,
+        send: &impl Fn(Msg) -> bool,
+    ) -> Visit {
         let pid = dir.pid();
         if self.processes.contains(&pid) {
             return Visit::Done;
@@ -918,7 +921,11 @@ mod tests {
         );
         // SAFETY: gettid takes no arguments and cannot fail.
         let me = u32::try_from(unsafe { libc::gettid() }).unwrap();
-        let row = record.rows.iter().find(|r| r.tid == me).expect("own thread");
+        let row = record
+            .rows
+            .iter()
+            .find(|r| r.tid == me)
+            .expect("own thread");
         assert!(row.comm.is_some() && row.state.is_some() && row.start.is_some());
         assert!(row.on_cpu_ns.is_some() && row.sched_at.is_some() && row.status_at.is_some());
     }

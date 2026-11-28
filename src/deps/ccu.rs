@@ -13,13 +13,10 @@
 //! Schema version pinned at 1 - the JSON contract is the `ccu --json`
 //! protocol.
 //!
-//! All failure modes (tool missing, subprocess error, deadline kill,
-//! non-zero exit, schema mismatch, parse error) collapse into a shared
-//! `ToolMissing` event covering the ccu-driven phases. The check is
-//! informational - if it can't run, that shouldn't fail the whole
-//! `brokkr deps` invocation.
+//! Unusable responses skip the phases. Partial responses keep usable rows
+//! and report gaps in the relevant phase.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::io::ErrorKind;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -38,8 +35,7 @@ const PHASES: [Phase; 2] = [Phase::Outdated, Phase::Stale];
 /// Wall-clock ceiling on the `ccu` call. It is a network client, and a
 /// stalled registry connection otherwise hangs `brokkr deps` indefinitely.
 /// Generous on purpose: a large workspace issues one registry query per
-/// direct dep. Exceeding it degrades to the usual `ToolMissing` skip - the
-/// phases are informational, so a timeout must never fail the run.
+/// direct dep. A timeout skips these informational phases.
 const CCU_DEADLINE: Duration = Duration::from_secs(120);
 const INSTALL_HINT: &str = concat!(
     "not installed; install the check-updates `ccu` tool ",
@@ -54,8 +50,7 @@ const STALE_DAYS: i64 = 240;
 /// Fixed policy age at which a stale crate is labelled "abandoned".
 const ABANDONED_DAYS: i64 = 730;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum OutdatedSeverity {
     Major,
     Minor,
@@ -63,6 +58,15 @@ pub(super) enum OutdatedSeverity {
 }
 
 impl OutdatedSeverity {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "major" => Some(Self::Major),
+            "minor" => Some(Self::Minor),
+            "patch" => Some(Self::Patch),
+            _ => None,
+        }
+    }
+
     pub(super) const fn as_str(self) -> &'static str {
         match self {
             Self::Patch => "patch",
@@ -137,41 +141,45 @@ pub(super) struct StaleEvent {
     pub(super) severity: StaleSeverity,
 }
 
-/// Emitted when `ccu` cannot produce results for either network phase.
+/// Emitted when one or both network phases cannot run.
 /// `phase` remains the original primary label; `phases` is the additive
 /// list of every phase covered by this tool invocation.
 #[derive(Serialize)]
-pub(super) struct ToolMissingEvent {
+pub(super) struct ToolSkipEvent {
     pub(super) phase: Phase,
     pub(super) tool: &'static str,
     pub(super) reason: String,
     pub(super) phases: Vec<Phase>,
 }
 
+#[derive(Serialize)]
+pub(super) struct IncompleteEvent {
+    pub(super) phase: Phase,
+    pub(super) reason: String,
+}
+
 #[derive(Deserialize)]
 struct CcuOutput {
     schema_version: u32,
-    #[serde(default)]
     checks: Vec<CcuCheck>,
+    #[serde(default)]
+    errors: Vec<CcuError>,
+}
+
+#[derive(Deserialize)]
+struct CcuError {
+    package: String,
+    message: String,
 }
 
 #[derive(Deserialize)]
 struct CcuCheck {
     dependency: CcuDependency,
-    /// `null` when the dep is declared in Cargo.toml but not resolved
-    /// into Cargo.lock (workspace-only, platform-gated, or behind an
-    /// inactive feature). Such entries have nothing to upgrade so the
-    /// Outdated phase skips them; Stale still considers them since the
-    /// crate may be abandoned regardless of local use.
     installed: Option<String>,
-    latest: String,
-    /// `null` when up-to-date; otherwise `"patch"` / `"minor"` /
-    /// `"major"`.
-    severity: Option<OutdatedSeverity>,
-    /// When the newest version on the registry was published. Used
-    /// by the `stale` phase. ISO-8601 with timezone offset, verbatim
-    /// from crates.io.
+    latest: Option<String>,
+    severity: Option<String>,
     #[serde(default)]
+    check_failed: bool,
     latest_released_at: Option<String>,
 }
 
@@ -183,36 +191,43 @@ struct CcuDependency {
 }
 
 pub(super) fn run(project_root: &Path) -> Result<Vec<PhaseOutcome>, DevError> {
-    Ok(match try_run(project_root) {
-        Ok((outdated_events, stale_events)) => PHASES
-            .into_iter()
-            .zip([outdated_events, stale_events])
-            .map(|(phase, events)| PhaseOutcome::ran(phase, events))
-            .collect(),
-        // A stop request while ccu ran ended it as `Interrupted`, which the
-        // failure collapse below would otherwise report as a skipped phase and
-        // carry on to a normal verdict.
-        Err(_) if crate::shutdown::is_shutdown_requested() => return Err(DevError::Interrupted),
-        Err(reason) => PHASES
-            .into_iter()
-            .map(|phase| {
-                let events = if phase == Phase::Outdated {
-                    vec![DepsEvent::ToolMissing(ToolMissingEvent {
-                        phase: Phase::Outdated,
-                        tool: TOOL,
-                        reason: reason.clone(),
-                        phases: PHASES.to_vec(),
-                    })]
-                } else {
-                    Vec::new()
-                };
-                PhaseOutcome::skipped(phase, reason.clone(), events)
-            })
-            .collect(),
-    })
+    match try_run(project_root) {
+        Ok(parsed) => Ok(outcomes_from_output(parsed, SystemTime::now())),
+        Err(_) if crate::shutdown::is_shutdown_requested() => Err(DevError::Interrupted),
+        Err(failure) => {
+            let (missing, reason) = match failure {
+                CcuFailure::Missing => (true, INSTALL_HINT.to_owned()),
+                CcuFailure::Failed(reason) => (false, reason),
+            };
+            let event = tool_skip(&PHASES, &reason);
+            let event = if missing {
+                DepsEvent::ToolMissing(event)
+            } else {
+                DepsEvent::ToolFailed(event)
+            };
+            Ok(vec![
+                PhaseOutcome::skipped(Phase::Outdated, reason.clone(), vec![event]),
+                PhaseOutcome::skipped(Phase::Stale, reason, Vec::new()),
+            ])
+        }
+    }
 }
 
-fn try_run(project_root: &Path) -> Result<(Vec<DepsEvent>, Vec<DepsEvent>), String> {
+enum CcuFailure {
+    Missing,
+    Failed(String),
+}
+
+fn tool_skip(phases: &[Phase], reason: &str) -> ToolSkipEvent {
+    ToolSkipEvent {
+        phase: phases[0],
+        tool: TOOL,
+        reason: reason.to_owned(),
+        phases: phases.to_vec(),
+    }
+}
+
+fn try_run(project_root: &Path) -> Result<CcuOutput, CcuFailure> {
     let run = match output::run_captured_with_env_and_deadline(
         TOOL,
         &["--json"],
@@ -224,15 +239,15 @@ fn try_run(project_root: &Path) -> Result<(Vec<DepsEvent>, Vec<DepsEvent>), Stri
     ) {
         Ok(r) => r,
         Err(DevError::Spawn { error, .. }) if error.kind() == ErrorKind::NotFound => {
-            return Err(INSTALL_HINT.to_string());
+            return Err(CcuFailure::Missing);
         }
-        Err(err) => return Err(format!("failed to run {TOOL}: {err}")),
+        Err(err) => return Err(CcuFailure::Failed(format!("failed to run {TOOL}: {err}"))),
     };
     if run.killed_on_deadline() {
-        return Err(format!(
+        return Err(CcuFailure::Failed(format!(
             "killed after {}s with no answer (network trouble?)",
             CCU_DEADLINE.as_secs()
-        ));
+        )));
     }
     let output = run.captured;
     if !output.success() {
@@ -241,74 +256,161 @@ fn try_run(project_root: &Path) -> Result<(Vec<DepsEvent>, Vec<DepsEvent>), Stri
             .code()
             .map_or("signal".to_string(), |c| c.to_string());
         let stderr_trimmed = stderr.trim();
-        return Err(if stderr_trimmed.is_empty() {
+        return Err(CcuFailure::Failed(if stderr_trimmed.is_empty() {
             format!("exited with {code}")
         } else {
             format!("exited with {code}: {stderr_trimmed}")
-        });
+        }));
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let parsed: CcuOutput =
-        serde_json::from_str(&stdout).map_err(|e| format!("could not parse --json output: {e}"))?;
+    parse_output(&output.stdout).map_err(CcuFailure::Failed)
+}
+
+fn parse_output(stdout: &[u8]) -> Result<CcuOutput, String> {
+    let parsed: CcuOutput = serde_json::from_slice(stdout)
+        .map_err(|error| format!("could not parse --json output: {error}"))?;
     if parsed.schema_version != SUPPORTED_SCHEMA {
         return Err(format!(
             "schema_version={} but brokkr expects {SUPPORTED_SCHEMA}",
             parsed.schema_version
         ));
     }
-
-    let now_jdn = now_julian_day(SystemTime::now())?;
-    Ok(events_from_output(parsed, now_jdn))
+    Ok(parsed)
 }
 
-fn events_from_output(parsed: CcuOutput, now_jdn: i64) -> (Vec<DepsEvent>, Vec<DepsEvent>) {
-    let mut outdated_events = Vec::new();
-    let mut stale_events = Vec::new();
-    // In multi-workspace projects ccu reports the same crate once per
-    // workspace member that depends on it. The findings are identical
-    // (same Cargo.lock, same registry data) - we only want to surface
-    // each unique smell once.
-    let mut seen_outdated: HashSet<(String, String, String)> = HashSet::new();
-    let mut seen_stale: HashSet<(String, String)> = HashSet::new();
+fn outcomes_from_output(parsed: CcuOutput, now: SystemTime) -> Vec<PhaseOutcome> {
+    let clock = now_julian_day(now);
+    let (outdated, stale) = events_from_output(parsed, clock.as_ref().ok().copied());
+    let mut stale = match clock {
+        Ok(_) => PhaseOutcome::ran(Phase::Stale, stale),
+        Err(reason) => {
+            let event = DepsEvent::ToolFailed(tool_skip(&[Phase::Stale], &reason));
+            PhaseOutcome::skipped(Phase::Stale, reason, vec![event])
+        }
+    };
+    // Preserve the NDJSON marker after the upgrade results. Incomplete
+    // events describe coverage explicitly, including on successful calls.
+    stale.events.push(DepsEvent::OutdatedComplete);
+    vec![PhaseOutcome::ran(Phase::Outdated, outdated), stale]
+}
+
+fn events_from_output(parsed: CcuOutput, now_jdn: Option<i64>) -> (Vec<DepsEvent>, Vec<DepsEvent>) {
+    let mut outdated = Vec::new();
+    let mut stale = Vec::new();
+    let mut seen_outdated = HashSet::new();
+    let mut seen_stale = HashSet::new();
+    let mut outdated_gaps = BTreeSet::new();
+    let mut stale_gaps = BTreeSet::new();
+    for error in parsed.errors {
+        let reason = format!("{}: {}", error.package, error.message);
+        outdated_gaps.insert(reason.clone());
+        stale_gaps.insert(reason);
+    }
     for check in parsed.checks {
-        if let Some(severity) = check.severity
-            && let Some(installed) = check.installed.clone()
-        {
-            let key = (
-                check.dependency.name.clone(),
-                installed.clone(),
-                check.latest.clone(),
-            );
-            if seen_outdated.insert(key) {
-                outdated_events.push(DepsEvent::Outdated(OutdatedEvent {
-                    krate: check.dependency.name.clone(),
-                    installed,
-                    latest: check.latest.clone(),
-                    severity,
-                    source_file: check.dependency.source_file.clone(),
-                    line_number: check.dependency.line_number,
-                }));
+        let name = check.dependency.name.clone();
+        let Some(latest) = check.latest.filter(|_| !check.check_failed) else {
+            let reason = format!("{name}: no registry version returned");
+            outdated_gaps.insert(reason.clone());
+            stale_gaps.insert(reason);
+            continue;
+        };
+
+        match upgrade_event(
+            check.dependency,
+            &latest,
+            check.installed,
+            check.severity.as_deref(),
+        ) {
+            Ok(Some(event))
+                if seen_outdated.insert((
+                    event.krate.clone(),
+                    event.installed.clone(),
+                    event.latest.clone(),
+                )) =>
+            {
+                outdated.push(DepsEvent::Outdated(event));
+            }
+            Err(reason) => {
+                outdated_gaps.insert(reason);
+            }
+            Ok(_) => {}
+        }
+
+        if let Some(now_jdn) = now_jdn {
+            let dated_release = check
+                .latest_released_at
+                .and_then(|date| age_days_from(&date, now_jdn).map(|age_days| (date, age_days)));
+            match dated_release {
+                Some((released_at, age_days)) => {
+                    if let Some(severity) = classify_age(age_days)
+                        && seen_stale.insert((name.clone(), latest.clone()))
+                    {
+                        stale.push(DepsEvent::Stale(StaleEvent {
+                            krate: name,
+                            version: latest,
+                            released_at,
+                            age_days: u64::try_from(age_days).unwrap_or(0),
+                            severity,
+                        }));
+                    }
+                }
+                None => {
+                    stale_gaps.insert(format!("{name}: release date unavailable for {latest}"));
+                }
             }
         }
-        if let Some(released_at) = &check.latest_released_at
-            && let Some(age_days) = age_days_from(released_at, now_jdn)
-            && let Some(severity) = classify_age(age_days)
-            && seen_stale.insert((check.dependency.name.clone(), check.latest.clone()))
-        {
-            stale_events.push(DepsEvent::Stale(StaleEvent {
-                krate: check.dependency.name,
-                version: check.latest,
-                released_at: released_at.clone(),
-                age_days: u64::try_from(age_days).unwrap_or(0),
-                severity,
-            }));
-        }
     }
-    // Retain the marker at the end for existing NDJSON consumers. The
-    // summary now carries each successful phase's zero-result state too.
-    stale_events.push(DepsEvent::OutdatedComplete);
-    (outdated_events, stale_events)
+    for (phase, gaps, events) in [
+        (Phase::Outdated, outdated_gaps, &mut outdated),
+        (Phase::Stale, stale_gaps, &mut stale),
+    ] {
+        events.extend(
+            gaps.into_iter()
+                .map(|reason| DepsEvent::CcuIncomplete(IncompleteEvent { phase, reason })),
+        );
+    }
+    (outdated, stale)
+}
+
+fn upgrade_event(
+    dependency: CcuDependency,
+    latest: &str,
+    installed: Option<String>,
+    severity: Option<&str>,
+) -> Result<Option<OutdatedEvent>, String> {
+    let CcuDependency {
+        name,
+        source_file,
+        line_number,
+    } = dependency;
+    let Some(installed) = installed else {
+        // A declaration may be legitimate without a locked baseline.
+        return Err(format!(
+            "{name}: registry latest {latest}, installed version unavailable"
+        ));
+    };
+    let Some(severity) = severity else {
+        return if installed == latest {
+            Ok(None)
+        } else {
+            Err(format!(
+                "{name}: installed {installed}, registry latest {latest}, no upgrade classification"
+            ))
+        };
+    };
+    let Some(classification) = OutdatedSeverity::parse(severity) else {
+        return Err(format!(
+            "{name}: installed {installed}, registry latest {latest}, unknown severity {severity:?}"
+        ));
+    };
+    Ok(Some(OutdatedEvent {
+        krate: name,
+        installed,
+        latest: latest.to_owned(),
+        severity: classification,
+        source_file,
+        line_number,
+    }))
 }
 
 fn classify_age(age_days: i64) -> Option<StaleSeverity> {
@@ -368,6 +470,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn schema_one_requires_checks() {
+        assert!(parse_output(br#"{"schema_version":1}"#).is_err());
+        assert!(parse_output(br#"{"schema_version":1,"checks":[]}"#).is_ok());
+    }
+
+    #[test]
+    fn incomplete_upgrade_rows_do_not_hide_stale_or_known_upgrades() {
+        let parsed = parse_output(
+            br#"{
+            "schema_version": 1,
+            "checks": [
+                {"dependency": {"name": "unknown", "source_file": "Cargo.toml", "line_number": 1},
+                 "installed": "1.0.0", "latest": "2.0.0", "severity": "future_kind",
+                 "latest_released_at": "1970-01-01"},
+                {"dependency": {"name": "unlocked", "source_file": "Cargo.toml", "line_number": 2},
+                 "installed": null, "latest": "3.0.0"},
+                {"dependency": {"name": "failed", "source_file": "Cargo.toml", "line_number": 3},
+                 "latest": null, "check_failed": true},
+                {"dependency": {"name": "valid", "source_file": "Cargo.toml", "line_number": 4},
+                 "installed": "1.0.0", "latest": "2.0.0", "severity": "major"}
+            ]
+        }"#,
+        )
+        .unwrap();
+
+        let (outdated, stale) = events_from_output(parsed, Some(julian_day(2023, 1, 1)));
+        assert_eq!(outdated.len(), 4);
+        assert!(matches!(&outdated[0], DepsEvent::Outdated(event) if event.krate == "valid"));
+        assert!(outdated.iter().any(|event| {
+            matches!(event, DepsEvent::CcuIncomplete(gap) if gap.reason.contains("latest 3.0.0"))
+        }));
+        assert!(matches!(&stale[0], DepsEvent::Stale(event) if event.krate == "unknown"));
+    }
+
+    #[test]
+    fn pre_epoch_clock_skips_only_stale() {
+        let parsed = parse_output(br#"{"schema_version":1,"checks":[]}"#).unwrap();
+        let outcomes = outcomes_from_output(parsed, UNIX_EPOCH - Duration::from_secs(1));
+        assert!(outcomes[0].did_run());
+        assert!(!outcomes[1].did_run());
+        assert!(matches!(
+            outcomes[1].events.first(),
+            Some(DepsEvent::ToolFailed(_))
+        ));
+    }
+
+    #[test]
     fn parses_iso_with_offset() {
         assert_eq!(
             parse_iso_date("2024-11-12T18:34:21.123456+00:00"),
@@ -425,17 +574,23 @@ mod tests {
                 line_number: 7,
             },
             installed: Some("1.0.0".into()),
-            latest: "2.0.0".into(),
-            severity: Some(OutdatedSeverity::Major),
+            latest: Some("2.0.0".into()),
+            severity: Some("major".into()),
+            check_failed: false,
             latest_released_at: Some("2020-01-01T00:00:00Z".into()),
         };
         let parsed = CcuOutput {
             schema_version: SUPPORTED_SCHEMA,
             checks: vec![check(), check()],
+            errors: Vec::new(),
         };
-        let (outdated, stale) = events_from_output(parsed, julian_day(2023, 1, 1));
-        assert_eq!(outdated.len(), 1);
-        assert_eq!(stale.len(), 2);
-        assert!(matches!(stale.last(), Some(DepsEvent::OutdatedComplete)));
+        let outcomes =
+            outcomes_from_output(parsed, UNIX_EPOCH + Duration::from_secs(1_672_531_200));
+        assert_eq!(outcomes[0].events.len(), 1);
+        assert_eq!(outcomes[1].events.len(), 2);
+        assert!(matches!(
+            outcomes[1].events.last(),
+            Some(DepsEvent::OutdatedComplete)
+        ));
     }
 }

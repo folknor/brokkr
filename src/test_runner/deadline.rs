@@ -262,7 +262,10 @@ impl Ceilings {
 /// The processes whose threads the report may name for a verdict: the
 /// harness behind a charged expiry, else every reading's verified harness,
 /// each with its own in-flight names and the attributed name.
-pub(super) fn candidates(verdict: &DeadlineVerdict, readings: &[DeadlineReading]) -> Vec<Candidate> {
+pub(super) fn candidates(
+    verdict: &DeadlineVerdict,
+    readings: &[DeadlineReading],
+) -> Vec<Candidate> {
     let attributed = verdict.attribution.test_name();
     let of = |reading: &DeadlineReading| {
         let root = reading.harness?;
@@ -700,7 +703,10 @@ pub(super) fn watchdog_loop_with_timing(
             .min();
         // The baseline looks at the idle clock too, which the sleep leaves to
         // the poll cap.
-        presampler.tick(leader.dir(), until_deadline.into_iter().chain(idle_left).min());
+        presampler.tick(
+            leader.dir(),
+            until_deadline.into_iter().chain(idle_left).min(),
+        );
         if done.sleep(until_deadline.map_or(poll, |d| d.min(poll))) {
             return;
         }

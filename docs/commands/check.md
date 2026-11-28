@@ -739,8 +739,8 @@ no `use`-joining. Since the test is per line, write context patterns that
 tolerate fragments (match `madsim`, not a full single-line attribute), so a
 rustfmt-wrapped `#[cfg(...)]` still suppresses.
 
-brokkr caps reported source excerpts at 200 characters, with an ellipsis when
-the matched line is longer; matching still uses the full line.
+brokkr caps reported source excerpts at 200 characters, including the
+trailing `...` when an excerpt is longer. Matching uses the full text.
 
 ### Coverage line
 

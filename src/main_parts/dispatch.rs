@@ -17,7 +17,8 @@ use crate::project::Project;
 use crate::request::{ResultsQuery, SidecarQuery};
 use crate::visual_approve_cmd::cmd_approve;
 use crate::{
-    check_cmd, cli, context, crit_cmd, history_cmd, invalidate_cmd, litehtml, lockfile, output, project, results_cmd, runnables, sidecar_cmd, sluggrs, test_cmd,
+    check_cmd, cli, context, crit_cmd, history_cmd, invalidate_cmd, litehtml, lockfile, output,
+    project, results_cmd, runnables, sidecar_cmd, sluggrs, test_cmd,
 };
 
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
@@ -160,9 +161,9 @@ pub(super) fn run(
         }
         Command::Fstrim(cli::FstrimCmd { paths }) => {
             let default = match (paths.is_empty(), detection) {
-                (true, Some(d)) => Some(
-                    crate::context::bootstrap_config(&d.config, &d.project_root)?.scratch_dir,
-                ),
+                (true, Some(d)) => {
+                    Some(crate::context::bootstrap_config(&d.config, &d.project_root)?.scratch_dir)
+                }
                 _ => None,
             };
             crate::fstrim::cmd_fstrim(paths, default)
@@ -426,10 +427,7 @@ fn with_target(program: &cli::ProgramArgs) -> Option<WithTarget<'_>> {
 
 // The project command table: one arm per subcommand, so its size tracks the CLI's.
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
-fn run_project(
-    command: Command,
-    detection: &project::Detection,
-) -> Result<(), DevError> {
+fn run_project(command: Command, detection: &project::Detection) -> Result<(), DevError> {
     let project = &detection.project;
     let dev_config = &detection.config;
     // The section parsed for `project`. Load already refused a missing

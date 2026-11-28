@@ -160,6 +160,8 @@ fn items(param: &Param, raw: &[String]) -> Result<Vec<Item>, String> {
                 items.push(Item::All);
             } else if param.many && item.contains("..") {
                 if param.from().is_none() {
+                    // The config loader already excludes these strings from
+                    // collection choices, including choices used as defaults.
                     return Err(format!(
                         "holds the range {item:?}, which only a collection with a `from` path \
                          takes: a plain collection has no keys to range over"

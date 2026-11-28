@@ -62,13 +62,23 @@ struct CapData {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let code = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+    let code = match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
         ["--probe"] => probe(),
         ["--trim", protocol, ppid, dir, lock] => {
-            match (protocol.parse::<u32>(), ppid.parse(), dir.parse(), lock.parse()) {
-                (Ok(p), _, _, _) if p != PROTOCOL => {
-                    refuse(&format!("protocol {p} requested, this helper speaks {PROTOCOL}"))
-                }
+            match (
+                protocol.parse::<u32>(),
+                ppid.parse(),
+                dir.parse(),
+                lock.parse(),
+            ) {
+                (Ok(p), _, _, _) if p != PROTOCOL => refuse(&format!(
+                    "protocol {p} requested, this helper speaks {PROTOCOL}"
+                )),
                 (Ok(_), Ok(ppid), Ok(dir), Ok(lock)) => trim(ppid, dir, lock),
                 _ => refuse("arguments are a protocol, a parent pid and two descriptor numbers"),
             }
@@ -139,9 +149,10 @@ fn probe() -> i32 {
 /// file description; `None` when procfs could not tell.
 fn holds_flock(fd: i32) -> Option<bool> {
     let text = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).ok()?;
-    Some(text.lines().any(|l| {
-        l.starts_with("lock:") && l.contains("FLOCK") && l.contains("WRITE")
-    }))
+    Some(
+        text.lines()
+            .any(|l| l.starts_with("lock:") && l.contains("FLOCK") && l.contains("WRITE")),
+    )
 }
 
 fn trim(ppid: i32, dir: i32, lock: i32) -> i32 {

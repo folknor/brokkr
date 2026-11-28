@@ -987,15 +987,12 @@ fn run_one_test_sweep(
             move |elapsed| built_line(&unit, elapsed, built_suffix)
         },
     )?;
-    // The typed verdict: a stop is the run's, and a failure the observations
-    // record (a failed test, a protocol issue) fails the sweep even when
-    // cargo's own exit said otherwise.
+    // A typed pass is required even when cargo exits successfully.
     let verdict = test_runner::lane_verdict(&libtest_run.outcome);
     if verdict == test_runner::LaneVerdict::Stopped {
         return Err(DevError::Interrupted);
     }
-    let structural = libtest_run.outcome.structural_reasons();
-    let test_runner::LibtestRun { captured, hung, completed, .. } = libtest_run;
+    let test_runner::LibtestRun { captured, hung, completed, outcome, .. } = libtest_run;
 
     if let Some(out) = timings {
         for (name, elapsed) in completed {
@@ -1041,8 +1038,13 @@ fn run_one_test_sweep(
         gate_outcome(&gate.state(), strict, captured.success(), &unit, observe.tap, &full_command)?;
     }
 
+    if captured.success()
+        && matches!(verdict, test_runner::LaneVerdict::Pass | test_runner::LaneVerdict::Incomplete)
+    {
+        observe.missing_streams();
+    }
     let diagnostics = owned_build_diagnostics(&stdout, &stderr, owners);
-    if !captured.success() || verdict == test_runner::LaneVerdict::Fail {
+    if !captured.success() || verdict != test_runner::LaneVerdict::Pass {
         output::error(&full_command);
         let has_test_summary = stdout.lines().any(|line| line.starts_with("test result:"));
         let has_compile_error = diagnostics.iter().any(crate::diagnostic::Diagnostic::is_error);
@@ -1059,12 +1061,24 @@ fn run_one_test_sweep(
         }
         // A red test speaks for itself; a broken record does not, and cargo's
         // summary above can read all green while it fails the sweep.
-        for reason in &structural {
+        for reason in outcome.structural_reasons() {
             output::error(&format!("test record: {reason}"));
+        }
+        match verdict {
+            test_runner::LaneVerdict::Incomplete => {
+                output::error(&format!("test record: {}", outcome.incomplete_reason()));
+            }
+            test_runner::LaneVerdict::BudgetBlown => {
+                let message = format!("a test execution exceeded its deadline in sweep '{unit}'");
+                output::error(&message);
+                return Err(DevError::Reported(message));
+            }
+            test_runner::LaneVerdict::Pass
+            | test_runner::LaneVerdict::Fail
+            | test_runner::LaneVerdict::Stopped => {}
         }
         return Ok(false);
     }
-    observe.missing_streams();
 
     // A green sweep prints no test output. To watch one test run, run it:
     // `brokkr test <NAME>` streams its stdout/stderr live. A gate is not a
@@ -1100,11 +1114,8 @@ fn run_one_test_sweep(
         return Ok(false);
     }
 
-    // A stream that stopped describing itself cannot green a sweep. `zero_test_run`
-    // deliberately returns false for an incomplete stream - blaming the filter for
-    // a crash would be wrong - which left the incomplete case with no check of its
-    // own, so a run like `running 1 test` / `running 1 test` / one summary, exit 0,
-    // printed "1 passed" and returned green while a whole suite went unreported.
+    // The legacy summaries also need to agree before we use their
+    // filtered-out count.
     if let crate::test_runner::Completeness::Incomplete { reason } = &parsed.completeness {
         let label = if multi {
             format!(" (sweep: {})", sweep.label)
@@ -1129,22 +1140,26 @@ fn run_one_test_sweep(
     // the grouped line names it rather than letting it vanish into the total;
     // on an explicit `-p` spot-check it also earns a warning, since `--tests`
     // excludes doctests and an all-doctest crate greens on clippy alone.
-    note_tests(parsed.passed, parsed.ignored, parsed.filtered_out);
+    let (passed, _, ignored) = outcome.counts();
+    let passed = usize::try_from(passed)
+        .map_err(|_| DevError::Build("observed pass count exceeds usize".into()))?;
+    let ignored = usize::try_from(ignored)
+        .map_err(|_| DevError::Build("observed ignored count exceeds usize".into()))?;
+    note_tests(passed, ignored, parsed.filtered_out);
     output::detail(&format!(
-        "test {unit}: {} passed, {} ignored, {} filtered out",
-        parsed.passed, parsed.ignored, parsed.filtered_out
+        "test {unit}: {passed} passed, {ignored} ignored, {} filtered out",
+        parsed.filtered_out
     ));
-    if parsed.passed == 0 {
-        let why = if parsed.ignored > 0 {
-            format!("{unit} (all {} ignored)", parsed.ignored)
+    if passed == 0 {
+        let why = if ignored > 0 {
+            format!("{unit} (all {ignored} ignored)")
         } else {
             unit.clone()
         };
         note_empty_unit(why);
     }
-    let total = parsed.passed + parsed.failed + parsed.ignored;
     let spot_check = run.resolution.is_some() || matches!(run.selection, Selection::Override { .. });
-    if total == 0 && spot_check {
+    if passed == 0 && ignored == 0 && spot_check {
         let flags: Vec<String> =
             run.selection.packages().unwrap_or_default().iter().map(|p| format!("-p {p}")).collect();
         output::warn(&format!(

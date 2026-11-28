@@ -131,27 +131,73 @@ fn writable_destination(path: &std::path::Path) -> Result<(), DevError> {
     }
 }
 
-fn load_doc(path: &std::path::Path) -> Result<toml_edit::DocumentMut, DevError> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => {
-            return Err(DevError::Config(format!(
-                "cannot read {}: {e}",
-                crate::output::path(path)
-            )));
-        }
-    };
-    text.parse()
-        .map_err(|e| DevError::Config(format!("cannot parse {}: {e}", crate::output::path(path))))
+fn read_config(path: &Path) -> Result<Option<String>, DevError> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(DevError::Config(format!(
+            "cannot read {}: {e}",
+            crate::output::path(path)
+        ))),
+    }
 }
 
-/// The configured `build.rustc-wrapper`, if any.
-fn configured_wrapper(doc: &toml_edit::DocumentMut) -> Option<String> {
-    doc.get("build")?
-        .get(WRAPPER_KEY)?
-        .as_str()
-        .map(str::to_owned)
+fn load_doc(path: &Path) -> Result<(toml_edit::DocumentMut, Option<String>), DevError> {
+    let original = read_config(path)?;
+    let doc = original
+        .as_deref()
+        .unwrap_or_default()
+        .parse()
+        .map_err(|e| {
+            DevError::Config(format!("cannot parse {}: {e}", crate::output::path(path)))
+        })?;
+    Ok((doc, original))
+}
+
+fn save_doc(
+    path: &Path,
+    doc: &toml_edit::DocumentMut,
+    original: Option<&str>,
+) -> Result<(), DevError> {
+    let edited = doc.to_string();
+    writable_destination(path)?;
+    // Compare the original bytes, including comments, and distinguish a missing
+    // file from an empty one. An external writer can still race the replacement.
+    if read_config(path)?.as_deref() != original {
+        return Err(DevError::Refused(format!(
+            "{} changed while editing the rustc wrapper - retry the guard command",
+            crate::output::path(path)
+        )));
+    }
+    crate::atomic_write::replace(path, edited.as_bytes())?;
+    Ok(())
+}
+
+fn invalid_build(path: &Path) -> DevError {
+    DevError::Config(format!(
+        "{}: build must be a table",
+        crate::output::path(path)
+    ))
+}
+
+/// Read the wrapper without confusing malformed Cargo settings with absence.
+fn configured_wrapper<'a>(
+    doc: &'a toml_edit::DocumentMut,
+    path: &Path,
+) -> Result<Option<&'a str>, DevError> {
+    let Some(build) = doc.get("build") else {
+        return Ok(None);
+    };
+    let build = build.as_table_like().ok_or_else(|| invalid_build(path))?;
+    let Some(wrapper) = build.get(WRAPPER_KEY) else {
+        return Ok(None);
+    };
+    wrapper.as_str().map(Some).ok_or_else(|| {
+        DevError::Config(format!(
+            "{}: build.{WRAPPER_KEY} must be a string",
+            crate::output::path(path)
+        ))
+    })
 }
 
 /// How the configured wrapper relates to this brokkr installation.
@@ -188,8 +234,8 @@ fn do_install(config_path: &std::path::Path) -> Result<(), DevError> {
             crate::output::path(&guard)
         )));
     }
-    let mut doc = load_doc(config_path)?;
-    match classify_wrapper(configured_wrapper(&doc).as_deref(), Some(&guard)) {
+    let (mut doc, original) = load_doc(config_path)?;
+    match classify_wrapper(configured_wrapper(&doc, config_path)?, Some(&guard)) {
         Wrapper::ThisInstall => {
             // `status` reports "guard installed: ..." - one line, not two.
             status(config_path)?;
@@ -213,11 +259,14 @@ fn do_install(config_path: &std::path::Path) -> Result<(), DevError> {
     if doc.get("build").is_none() {
         doc["build"] = toml_edit::Item::Table(toml_edit::Table::new());
     }
-    doc["build"][WRAPPER_KEY] = toml_edit::value(guard.display().to_string());
+    let build = doc["build"]
+        .as_table_like_mut()
+        .ok_or_else(|| invalid_build(config_path))?;
+    build.insert(WRAPPER_KEY, toml_edit::value(guard.display().to_string()));
     if let Some(dir) = config_path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    crate::atomic_write::replace(config_path, doc.to_string().as_bytes())?;
+    save_doc(config_path, &doc, original.as_deref())?;
     output::guard_msg(&format!(
         "build.{WRAPPER_KEY} = \"{}\" written to {}",
         guard.display(),
@@ -230,8 +279,8 @@ fn do_install(config_path: &std::path::Path) -> Result<(), DevError> {
 }
 
 fn do_remove(config_path: &std::path::Path) -> Result<(), DevError> {
-    let mut doc = load_doc(config_path)?;
-    let Some(existing) = configured_wrapper(&doc) else {
+    let (mut doc, original) = load_doc(config_path)?;
+    let Some(existing) = configured_wrapper(&doc, config_path)? else {
         output::guard_msg(&format!(
             "no build.{WRAPPER_KEY} in {} - nothing to remove",
             crate::output::path(config_path)
@@ -239,7 +288,7 @@ fn do_remove(config_path: &std::path::Path) -> Result<(), DevError> {
         return Ok(());
     };
     let install_path = guard_bin_path()?;
-    match classify_wrapper(Some(&existing), Some(&install_path)) {
+    match classify_wrapper(Some(existing), Some(&install_path)) {
         Wrapper::ThisInstall => {}
         // Removing the Cargo setting does not modify the other install. An
         // exact `brokkr-rustc-guard` executable name is enough to recognize
@@ -257,13 +306,19 @@ fn do_remove(config_path: &std::path::Path) -> Result<(), DevError> {
             )));
         }
     }
-    if let Some(build) = doc.get_mut("build").and_then(toml_edit::Item::as_table_mut) {
-        build.remove(WRAPPER_KEY);
-        if build.is_empty() {
-            doc.as_table_mut().remove("build");
-        }
+    let build = doc
+        .get_mut("build")
+        .ok_or_else(|| invalid_build(config_path))?;
+    let standalone = build.is_table();
+    let build = build
+        .as_table_like_mut()
+        .ok_or_else(|| invalid_build(config_path))?;
+    build.remove(WRAPPER_KEY);
+    // Keep an empty inline table so a comment on its assignment survives.
+    if standalone && build.is_empty() {
+        doc.as_table_mut().remove("build");
     }
-    crate::atomic_write::replace(config_path, doc.to_string().as_bytes())?;
+    save_doc(config_path, &doc, original.as_deref())?;
     output::guard_msg(&format!(
         "build.{WRAPPER_KEY} removed from {}",
         crate::output::path(config_path)
@@ -277,9 +332,8 @@ enum GuardProbe {
     Current,
     /// Answered, but with a different protocol number.
     Mismatch(u32),
-    /// Did not answer the handshake at all - an old guard treats the flag as
-    /// the executable to wrap and dies at exec, a wedged one times out. Both
-    /// mean the enrolled binary is not the one this brokkr shipped with.
+    /// Failed to complete the handshake. An old guard treats the flag as
+    /// the executable to wrap and dies at exec. A wedged guard times out.
     Stale(String),
 }
 
@@ -306,7 +360,17 @@ fn probe_guard(wrapper: &str) -> GuardProbe {
             GUARD_PROBE_TIMEOUT.as_secs()
         ));
     }
-    let stdout = String::from_utf8_lossy(&capture.captured.stdout);
+    interpret_handshake(&capture.captured)
+}
+
+fn interpret_handshake(capture: &output::CapturedOutput) -> GuardProbe {
+    if !capture.success() {
+        return GuardProbe::Stale(match capture.code() {
+            Some(code) => format!("exited with status {code} during the handshake"),
+            None => "did not exit successfully during the handshake".into(),
+        });
+    }
+    let stdout = String::from_utf8_lossy(&capture.stdout);
     let Some(first) = stdout.lines().next() else {
         return GuardProbe::Stale("answered the handshake with no output".into());
     };
@@ -332,10 +396,10 @@ fn probe_guard(wrapper: &str) -> GuardProbe {
 /// per-command warning).
 fn stale_warning() -> Option<String> {
     let config_path = cargo_config_path().ok()?;
-    let doc = load_doc(&config_path).ok()?;
-    let wrapper = configured_wrapper(&doc)?;
+    let (doc, _) = load_doc(&config_path).ok()?;
+    let wrapper = configured_wrapper(&doc, &config_path).ok()??;
     let install_path = guard_bin_path().ok();
-    let ownership = classify_wrapper(Some(&wrapper), install_path.as_deref());
+    let ownership = classify_wrapper(Some(wrapper), install_path.as_deref());
     let belongs_to_brokkr = matches!(
         &ownership,
         Wrapper::ThisInstall | Wrapper::OtherBrokkrGuard(_)
@@ -349,14 +413,14 @@ fn stale_warning() -> Option<String> {
         "run `brokkr guard --remove` to clear the other install's path, then `brokkr guard --install` here"
             .to_owned()
     };
-    match probe_guard(&wrapper) {
+    match probe_guard(wrapper) {
         GuardProbe::Current => None,
         GuardProbe::Mismatch(proto) => Some(format!(
             "the enrolled rustc guard speaks protocol {proto}, this brokkr expects {GUARD_PROTOCOL} - \
              {update}"
         )),
         GuardProbe::Stale(why) => Some(format!(
-            "the enrolled rustc guard {wrapper} {why} - it predates this brokkr; {update}"
+            "the enrolled rustc guard {wrapper} {why} - {update}"
         )),
     }
 }
@@ -376,12 +440,12 @@ pub fn warn_if_guard_stale() {
 }
 
 fn status(config_path: &std::path::Path) -> Result<(), DevError> {
-    let doc = load_doc(config_path)?;
-    let configured = configured_wrapper(&doc);
+    let (doc, _) = load_doc(config_path)?;
+    let configured = configured_wrapper(&doc, config_path)?;
     let install_path = guard_bin_path().ok();
-    match classify_wrapper(configured.as_deref(), install_path.as_deref()) {
+    match classify_wrapper(configured, install_path.as_deref()) {
         Wrapper::ThisInstall => {
-            if let Some(wrapper) = configured.as_deref() {
+            if let Some(wrapper) = configured {
                 report_configured_guard(
                     config_path,
                     wrapper,
@@ -433,5 +497,93 @@ fn report_configured_guard(config_path: &Path, wrapper: &str, heading: &str, upd
             "guard speaks protocol {proto}, this brokkr expects {GUARD_PROTOCOL} - {update}"
         )),
         GuardProbe::Stale(why) => output::warn(&format!("guard {why} - {update}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn malformed_build_and_wrapper_are_config_errors() {
+        let path = Path::new("config.toml");
+        for text in [
+            "build = 1\n",
+            "[[build]]\n",
+            "build = { rustc-wrapper = false }\n",
+            "[build]\nrustc-wrapper = ['sccache']\n",
+        ] {
+            let doc = text.parse().unwrap();
+            assert!(matches!(
+                configured_wrapper(&doc, path),
+                Err(DevError::Config(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn remove_unsets_inline_wrapper_and_preserves_other_settings() {
+        let dir = crate::test_scratch::scratch("guard", "remove_inline");
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            "build = { rustc-wrapper = '/old/bin/brokkr-rustc-guard', jobs = 2 } # keep\n",
+        )
+        .unwrap();
+
+        do_remove(&path).unwrap();
+
+        let (doc, text) = load_doc(&path).unwrap();
+        assert_eq!(configured_wrapper(&doc, &path).unwrap(), None);
+        assert_eq!(doc["build"]["jobs"].as_integer(), Some(2));
+        assert!(text.unwrap().contains("# keep"));
+    }
+
+    #[test]
+    fn save_refuses_modified_or_newly_created_config() {
+        let dir = crate::test_scratch::scratch("guard", "concurrent_edit");
+        let path = dir.join("config.toml");
+        let edited = "[build]\nrustc-wrapper = '/bin/brokkr-rustc-guard'\n"
+            .parse()
+            .unwrap();
+
+        for original in [None, Some("# original\n")] {
+            if let Some(text) = original {
+                std::fs::write(&path, text).unwrap();
+            }
+            let (_, snapshot) = load_doc(&path).unwrap();
+            assert_eq!(snapshot.as_deref(), original);
+            let concurrent = if original.is_none() {
+                ""
+            } else {
+                "# concurrent comment\n"
+            };
+            std::fs::write(&path, concurrent).unwrap();
+
+            assert!(matches!(
+                save_doc(&path, &edited, snapshot.as_deref()),
+                Err(DevError::Refused(_))
+            ));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), concurrent);
+        }
+    }
+
+    #[test]
+    fn matching_handshake_requires_a_successful_exit() {
+        let mut capture = output::CapturedOutput {
+            ending: output::Ending::Exited(1),
+            stdout: format!("{GUARD_HANDSHAKE_PREFIX}{GUARD_PROTOCOL}\n").into_bytes(),
+            stderr: Vec::new(),
+            elapsed: std::time::Duration::ZERO,
+        };
+        assert!(matches!(
+            interpret_handshake(&capture),
+            GuardProbe::Stale(_)
+        ));
+
+        capture.ending = output::Ending::Exited(0);
+        assert!(matches!(interpret_handshake(&capture), GuardProbe::Current));
     }
 }
