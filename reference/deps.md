@@ -82,6 +82,11 @@ identify retained uncertain edges. Cargo resolves features before emitting
 its own target-filtered graph, so the in-process view can differ from a
 separate Cargo query.
 
+Cargo can emit inactive kinds for a package pair that has another active
+kind. The audit filters each kind independently. An active Dev declaration
+keeps the package in the projection, while an inactive Normal declaration
+for the same pair contributes no Normal reachability.
+
 `src/cargo/rustc.rs` caches successful version probes. The cache key samples
 the working directory, toolchain pin, and every regular `PATH` candidate for
 the compiler and wrappers. The metadata key uses the same candidate scan

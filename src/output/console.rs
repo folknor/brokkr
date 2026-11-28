@@ -55,7 +55,9 @@ pub fn reserve_stdout() {
     STATUS_ENABLED.store(false, Ordering::Relaxed);
 }
 
-/// A data line for callers whose output is best-effort.
+/// A data line for callers that retain their exit status on stdout failure
+/// (`--version` and `install --names`). Data callers that require delivery
+/// use `try_data_stdout`.
 pub fn data_stdout(line: &str) {
     if let Err(error) = try_data_stdout(line) {
         warn_forced(&format!("could not write stdout: {error}"));
@@ -254,8 +256,8 @@ enum Stream {
 }
 
 /// Write `text` (whole lines) to `stream` under the renderer: clear a drawn
-/// status line, write, redraw it. Write errors are ignored - a reader that
-/// closed the pipe must not turn into a panic that stops the run log.
+/// status line, write, redraw it. Operator notices are best-effort so a
+/// closed console pipe cannot interrupt the command or its run-log tee.
 fn render(r: &mut Renderer, stream: Stream, text: &[u8]) {
     use std::io::Write;
     let stream = if STDOUT_RESERVED.load(Ordering::Relaxed) {

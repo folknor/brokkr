@@ -297,6 +297,7 @@ impl VisualDb {
     }
 
     /// Stamp a run as having reached the end of its fixture loop.
+    #[cfg(test)]
     pub(crate) fn mark_run_complete(&self, run_id: &str) -> Result<(), DevError> {
         self.finish_run(run_id, false)
     }

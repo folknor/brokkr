@@ -301,7 +301,10 @@ fn run_one_isolated_test(
     let command = format!("{} {}", case.binary.executable, args.join(" "));
     cargo_line(commands, &command);
     let (cwd, env) = runtime.envelope(&case.binary, env_refs)?;
-    let env_pairs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let env_pairs: Vec<_> = env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_os_str()))
+        .collect();
     let origin = StreamOrigin::Binary {
         resolution: case.resolution.clone(),
         unit: case.unit.clone(),
@@ -325,7 +328,7 @@ fn run_one_isolated_test(
             )?,
             cwd: &cwd,
             state_root,
-            env: &env_pairs,
+            env: test_runner::LibtestEnv::Direct(&env_pairs),
             context: test_runner::RunContext::process(),
             abort: None,
         },

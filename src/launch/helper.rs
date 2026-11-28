@@ -40,6 +40,35 @@ fn is_digest_dir_name(name: &str) -> bool {
     name.len() == 32 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Exclusive publication authority for a single helper cache.
+pub(crate) struct Publication<'a> {
+    helpers: &'a Path,
+    _lock: std::fs::File,
+}
+
+impl<'a> Publication<'a> {
+    fn lock(helpers: &'a Path) -> std::io::Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(helpers.join(".publish.lock"))?;
+        lock.lock()?;
+        Ok(Self {
+            helpers,
+            _lock: lock,
+        })
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        self.helpers
+    }
+}
+
 /// Explicit clean prunes obsolete digests under its fresh global hold.
 pub(crate) fn scan_obsolete(scan: &mut Scan<'_>, launch: &Location) {
     if let Some(current) = current_digest() {
@@ -75,7 +104,7 @@ pub(crate) fn path() -> Result<PathBuf, DevError> {
 #[cfg_attr(not(launch_helper), allow(dead_code))]
 fn install_at(base: &Path, bytes: &[u8]) -> Result<PathBuf, DevError> {
     use std::io::{Read as _, Write as _};
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
 
     std::fs::create_dir_all(base)?;
     let helpers = base.join(HELPERS_DIR);
@@ -94,24 +123,13 @@ fn install_at(base: &Path, bytes: &[u8]) -> Result<PathBuf, DevError> {
             && installed.read_to_end(&mut on_disk).is_ok()
             && on_disk == bytes
     };
-    let lock = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(helpers.join(".publish.lock"))
-        .and_then(|file| {
-            file.lock()?;
-            Ok(file)
-        });
-    let _publication = match lock {
+    let publication = match Publication::lock(&helpers) {
         Ok(lock) => lock,
         // A valid copy can still be reused when the cache is read-only.
         Err(_) if matches() => return Ok(file),
         Err(e) => return Err(e.into()),
     };
-    remove_staging(&helpers);
+    remove_staging(&publication);
     if matches() {
         return Ok(file);
     }
@@ -129,8 +147,8 @@ fn install_at(base: &Path, bytes: &[u8]) -> Result<PathBuf, DevError> {
 /// Sweep only helper staging files, while the publication lock is held.
 /// The maintenance scanner reports partial listings and file-type errors.
 #[cfg_attr(not(launch_helper), allow(dead_code))]
-fn remove_staging(helpers: &Path) {
-    crate::maintenance::recover_files(helpers, |scan, root| {
+fn remove_staging(publication: &Publication<'_>) {
+    crate::maintenance::recover_files(publication, |scan, root| {
         scan.entries(
             root,
             |name, kind| kind.is_dir() && is_digest_dir_name(name),

@@ -269,12 +269,11 @@ fn direct_libtest_args(
 struct PlannedRun<'a> {
     resolution: &'a Option<String>,
     planned: &'a PreparedBinary,
+    request: &'a ResolutionRun,
 }
 
-/// The forwarded args every binary of a lane shares, and the lane's planned
-/// requests (a binary's repro line carries its resolution's features).
+/// The forwarded args every binary of a lane shares.
 struct DirectExtras<'a> {
-    attempt: &'a Attempt,
     libtest_extra: &'a [String],
     config_args: &'a [String],
     /// The forwarded cargo args the prebuild carried (target selectors
@@ -310,7 +309,7 @@ fn run_one_binary(
     let libtest = test_runner::LibtestArgs::from_argv(launch, &arg_refs)?;
     let repro_args = libtest.render(launch);
     let (cwd, env) = runtime.envelope(binary, env_refs)?;
-    let env_pairs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let env_pairs: Vec<_> = env.iter().map(|(k, v)| (k.as_str(), v.as_os_str())).collect();
     let sink_origin = origin.clone();
     let sink = tap.sink(move |_| sink_origin.clone(), false);
     let started = Instant::now();
@@ -325,7 +324,7 @@ fn run_one_binary(
             args: libtest,
             cwd: &cwd,
             state_root,
-            env: &env_pairs,
+            env: test_runner::LibtestEnv::Direct(&env_pairs),
             context: test_runner::RunContext::process(),
             // Shared with every concurrent binary: the first to blow its
             // budget cancels the rest mid-flight.
@@ -352,7 +351,7 @@ fn run_one_binary(
         command: ReproLine::parallel_binary(
             sweep,
             binary,
-            extras.attempt.run_for(run.resolution.as_deref()),
+            run.request,
             extras.config_args,
             extras.cargo_extra,
             &repro_args,
@@ -409,11 +408,20 @@ fn run_parallel_sweep(
         return Err(DevError::Build(format!("sweep '{}' reached the parallel lane unprepared", sweep.label)));
     };
     let env_refs = prepared.env.refs();
-    let binaries: Vec<PlannedRun<'_>> = prepared
-        .resolutions
-        .iter()
-        .flat_map(|r| r.binaries.iter().map(move |planned| PlannedRun { resolution: &r.resolution, planned }))
-        .collect();
+    let mut binaries = Vec::new();
+    for resolution in &prepared.resolutions {
+        let request = attempt.run_for(resolution.resolution.as_deref()).ok_or_else(|| {
+            DevError::Internal(format!(
+                "parallel sweep '{}' is missing the build request for resolution {:?}",
+                sweep.label, resolution.resolution
+            ))
+        })?;
+        binaries.extend(resolution.binaries.iter().map(|planned| PlannedRun {
+            resolution: &resolution.resolution,
+            planned,
+            request,
+        }));
+    }
     if binaries.is_empty() {
         return Err(DevError::Config(format!(
             "sweep '{}' has `parallel` but its selection matched no test \
@@ -496,7 +504,6 @@ fn run_parallel_sweep(
     // A timeout cancels both running siblings and work not yet dequeued.
     let aborted = std::sync::atomic::AtomicBool::new(false);
     let extras = DirectExtras {
-        attempt,
         libtest_extra: &prepared.libtest_extra,
         config_args: &prepared.env.config_args,
         cargo_extra: &prepared.cargo_extra,
@@ -907,23 +914,6 @@ mod parallel_lane_tests {
         assert_eq!(cargo_target_selector("something-cargo-added-later", "t"), vec!["--lib"]);
     }
 
-    // `--lib` alone is ambiguous across a workspace, so a reproduction line
-    // with no planned request names the owning package regardless of kind.
-    #[test]
-    fn every_unplanned_repro_names_its_package() {
-        for kind in ["test", "bin", "lib", "something-cargo-added-later"] {
-            let line = ReproLine::parallel_binary(
-                &bare_sweep(),
-                &binary("owner", kind, "t"),
-                None,
-                &[],
-                &[],
-                &[],
-            );
-            assert!(line.as_str().contains("-p owner"), "{kind}: {}", line.as_str());
-        }
-    }
-
     #[test]
     fn a_budget_permit_returns_its_whole_slice_on_unwind() {
         let pool = Budget::new(8);
@@ -1126,17 +1116,30 @@ mod parallel_lane_tests {
     #[test]
     fn the_repro_line_is_cargo_shaped_and_carries_the_pin() {
         let b = binary("pkg", "test", "t");
-        let promoted = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
+        let request_for = |sweep: &crate::profile::PlannedSweep| {
+            let selection = PhaseSelection::for_check(
+                SelectionPhase::Test,
+                std::slice::from_ref(sweep),
+                &[],
+                &FeatureOracle::unavailable(),
+            )
+            .unwrap();
+            selection.attempt(LaneIdx::new(0)).unwrap().runs()[0].clone()
+        };
+        let owner = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
             feature_unification: crate::config::FeatureUnification::Workspace,
-            ..bare_sweep().declaration().clone()
+            packages: vec!["pkg".into()],
+            ..bare_decl()
         });
-        let line = ReproLine::parallel_binary(&promoted, &b, None, &[], &[], &[]);
+        let request = request_for(&owner);
+        let line = ReproLine::parallel_binary(&owner, &b, &request, &[], &[], &[]);
         let line = line.as_str();
         assert!(line.starts_with("failing command: cargo test"), "{line}");
         assert!(line.contains("-Zfeature-unification"), "{line}");
         assert!(line.contains("-p pkg --test t"), "{line}");
-        // Unpinned `auto` reproduces without a pin - the pre-existing shape.
-        let plain = ReproLine::parallel_binary(&bare_sweep(), &b, None, &[], &[], &[]);
+        let bare = bare_sweep();
+        let request = request_for(&bare);
+        let plain = ReproLine::parallel_binary(&bare, &b, &request, &[], &[], &[]);
         assert!(!plain.as_str().contains("-Zfeature-unification"), "{}", plain.as_str());
     }
 
@@ -1158,10 +1161,10 @@ mod parallel_lane_tests {
         )
         .unwrap();
         let request = selection.attempt(LaneIdx::new(0)).unwrap().runs()[0].clone();
-        let line = ReproLine::parallel_binary(&sweep, &binary("a", "test", "t"), Some(&request), &[], &[], &[]);
+        let line = ReproLine::parallel_binary(&sweep, &binary("a", "test", "t"), &request, &[], &[], &[]);
         assert!(line.as_str().contains("-p a -p b"), "{}", line.as_str());
         assert!(line.as_str().contains("--test t"), "{}", line.as_str());
-        let lib = ReproLine::parallel_binary(&sweep, &binary("a", "lib", "a"), Some(&request), &[], &[], &[]);
+        let lib = ReproLine::parallel_binary(&sweep, &binary("a", "lib", "a"), &request, &[], &[], &[]);
         assert!(lib.as_str().contains("-p a -p b"), "{}", lib.as_str());
         assert!(lib.as_str().ends_with("--lib"), "{}", lib.as_str());
     }

@@ -442,7 +442,7 @@ pub(crate) fn prebuilt_harnesses(stdout: &str) -> Option<(Vec<TestBinary>, Build
 fn toolchain_libdir(
     project_root: &Path,
     env_refs: &[(&str, &str)],
-) -> Result<String, DevError> {
+) -> Result<PathBuf, DevError> {
     crate::target_platform::host_libdir(project_root, crate::rustflags::EffectiveEnv::new(env_refs))
 }
 
@@ -500,7 +500,10 @@ fn binary_list(
 ) -> Result<Option<Listing>, DevError> {
     let args = test_runner::LibtestArgs::listing_args(libtest_args);
     let (cwd, env_owned) = runtime.envelope(binary, env_refs)?;
-    let env: Vec<(&str, &str)> = env_owned.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let env: Vec<_> = env_owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_os_str()))
+        .collect();
     // Launched as a test run is (own process group, run token, hold
     // capability), with its output bounded after exit: see `run_listing`.
     let run = crate::test_runner::run_listing(

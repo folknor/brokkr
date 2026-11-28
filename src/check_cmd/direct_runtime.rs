@@ -44,6 +44,9 @@
 //   so the direct-execution lanes REFUSE at resolution time instead - see
 //   [`refuse_configured_runner_with_config`].
 
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+
 /// One workspace package's manifest facts, the source for the `CARGO_PKG_*`
 /// family. Parsed from `cargo metadata --no-deps`.
 #[derive(Debug, Clone, Default)]
@@ -109,11 +112,11 @@ pub(crate) struct DirectRuntime {
     /// binary against its output dir, the way cargo filters them.
     linked_paths: Vec<String>,
     /// The host toolchain's libdir.
-    libdir: String,
+    libdir: PathBuf,
     /// A target sweep's own platform, for binaries built for it.
     target: Option<TargetRoots>,
     /// What `CARGO` is set to: the cargo executable this brokkr runs.
-    cargo: String,
+    cargo: OsString,
     /// Validated launch settings from the cargo config chain. Retaining the
     /// snapshot keeps the reconstructed `[env]` values tied to one discovery.
     launch_config: rustflags::CargoLaunchConfig,
@@ -125,7 +128,7 @@ pub(crate) struct DirectRuntime {
 struct TargetRoots {
     triple: String,
     /// The triple's runtime library dir.
-    libdir: String,
+    libdir: PathBuf,
     /// The artifact bases cargo uses under the lane's env: the target dir,
     /// and the build dir when it reports a separate one. A host unit's output
     /// root is `<base>/<profile>`, a target unit's `<base>/<triple>/<profile>`.
@@ -136,7 +139,7 @@ impl TargetRoots {
     /// The libdir for an executable whose output root is `root`: the one
     /// platform whose roots contain it, or a refusal when none does or both
     /// do with different libdirs. Never a guess.
-    fn libdir_for<'a>(&'a self, root: &Path, host: &'a str) -> Result<&'a str, DevError> {
+    fn libdir_for<'a>(&'a self, root: &Path, host: &'a Path) -> Result<&'a Path, DevError> {
         let Some(profile) = root.file_name() else {
             return Err(self.unknown(root));
         };
@@ -148,7 +151,7 @@ impl TargetRoots {
         match (is_target, is_host) {
             (true, false) => Ok(&self.libdir),
             (false, true) => Ok(host),
-            (true, true) if self.libdir == host => Ok(host),
+            (true, true) if self.libdir.as_os_str() == host.as_os_str() => Ok(host),
             _ => Err(self.unknown(root)),
         }
     }
@@ -206,7 +209,7 @@ impl DirectRuntime {
         &self,
         binary: &TestBinary,
         env_refs: &[(&str, &str)],
-    ) -> Result<(PathBuf, Vec<(String, String)>), DevError> {
+    ) -> Result<(PathBuf, Vec<(String, OsString)>), DevError> {
         let cwd = if binary.manifest_dir.as_os_str().is_empty()
             || binary.manifest_dir == Path::new(".")
         {
@@ -223,11 +226,11 @@ impl DirectRuntime {
         env.push(("CARGO".into(), self.cargo.clone()));
         env.push((
             "CARGO_MANIFEST_DIR".into(),
-            cwd.display().to_string(),
+            cwd.as_os_str().to_owned(),
         ));
         if let Some(meta) = self.packages.get(&binary.package_id) {
-            env.push(("CARGO_MANIFEST_PATH".into(), meta.manifest_path.clone()));
-            env.extend(meta.pkg_env());
+            env.push(("CARGO_MANIFEST_PATH".into(), meta.manifest_path.as_str().into()));
+            env.extend(meta.pkg_env().into_iter().map(|(k, v)| (k, v.into())));
         }
         if let Some(runs) = self.index.build_scripts.get(&binary.package_id) {
             let first = runs.first().map(|r| &r.env);
@@ -242,7 +245,7 @@ impl DirectRuntime {
                 )));
             }
             for (k, v) in first.into_iter().flatten() {
-                env.push((k.clone(), v.clone()));
+                env.push((k.clone(), v.as_str().into()));
             }
         }
         if let Some(bins) = self.index.bin_exes.get(&binary.package_id) {
@@ -258,24 +261,23 @@ impl DirectRuntime {
                         )));
                     }
                     Some(_) => {}
-                    None => env.push((format!("CARGO_BIN_EXE_{name}"), exe.clone())),
+                    None => env.push((format!("CARGO_BIN_EXE_{name}"), exe.as_str().into())),
                 }
             }
         }
 
         // Brokkr's environment stops changing after startup. Read the inherited
-        // fallback once for all listings and runs. The overlay is UTF-8, so an
-        // inherited non-UTF-8 tail has always been omitted. Passing its bytes
-        // through could make the loader find different libraries.
-        static INHERITED_LOADER_PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        // fallback once for all listings and runs.
+        static INHERITED_LOADER_PATH: std::sync::OnceLock<Option<OsString>> =
+            std::sync::OnceLock::new();
         let existing = env
             .iter()
             .rev()
             .find(|(k, _)| k == "LD_LIBRARY_PATH")
-            .map(|(_, v)| v.as_str())
+            .map(|(_, v)| v.as_os_str())
             .or_else(|| {
                 INHERITED_LOADER_PATH
-                    .get_or_init(|| std::env::var("LD_LIBRARY_PATH").ok())
+                    .get_or_init(|| std::env::var_os("LD_LIBRARY_PATH"))
                     .as_deref()
             });
         let libdir = match &self.target {
@@ -283,7 +285,7 @@ impl DirectRuntime {
             None => &self.libdir,
         };
         let search = cargo_search_path(binary, &self.linked_paths, libdir);
-        let loader_path = join_dylib_path(search, existing);
+        let loader_path = join_dylib_path(&search, existing);
         env.push(("LD_LIBRARY_PATH".into(), loader_path));
 
         Ok((cwd, env))
@@ -334,38 +336,51 @@ fn root_output(executable: &Path) -> PathBuf {
 /// paths by their directory components. Canonicalizing here would change
 /// which paths tests receive, and a build script can report a directory
 /// that does not exist yet.
-fn cargo_search_path(binary: &TestBinary, linked_paths: &[String], libdir: &str) -> Vec<String> {
+fn cargo_search_path(binary: &TestBinary, linked_paths: &[String], libdir: &Path) -> Vec<OsString> {
     let exe = Path::new(&binary.executable);
     let root = root_output(exe);
-    let mut search: Vec<String> = linked_paths
+    let mut search: Vec<OsString> = linked_paths
         .iter()
         .filter(|p| Path::new(p.as_str()).starts_with(&root))
-        .cloned()
+        .map(|p| OsString::from(p.as_str()))
         .collect();
-    search.push(root.display().to_string());
-    let mut deps: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    deps.insert(root.join("deps").display().to_string());
+    search.push(root.as_os_str().to_owned());
+    let mut deps = std::collections::BTreeSet::new();
+    deps.insert(root.join("deps").into_os_string());
     if let Some(dir) = exe.parent() {
-        deps.insert(dir.display().to_string());
+        deps.insert(dir.as_os_str().to_owned());
     }
     search.extend(deps.into_iter().filter(|d| !search.contains(d)).collect::<Vec<_>>());
-    search.push(libdir.to_owned());
+    search.push(libdir.as_os_str().to_owned());
     search
 }
 
 /// Append the loader path tail. Like cargo, keep a value that already starts
 /// with the computed prefix as is, so nested runs preserve their search path.
-fn join_dylib_path(search: Vec<String>, existing: Option<&str>) -> String {
-    let existing: Vec<String> = existing
-        .filter(|e| !e.is_empty())
-        .map(|e| e.split(':').map(str::to_owned).collect())
-        .unwrap_or_default();
-    if !existing.is_empty() && existing.starts_with(&search) {
-        return existing.join(":");
+fn join_dylib_path(search: &[OsString], existing: Option<&OsStr>) -> OsString {
+    let existing = existing.filter(|value| !value.is_empty());
+    if let Some(value) = existing {
+        let mut parts = value.as_bytes().split(|&byte| byte == b':');
+        if search
+            .iter()
+            .all(|path| parts.next() == Some(path.as_os_str().as_bytes()))
+        {
+            return value.to_owned();
+        }
     }
-    let mut out = search;
-    out.extend(existing);
-    out.join(":")
+
+    // Keep the existing colon-delimited spelling, including empty tail
+    // components. join_paths would newly reject a colon in a reported path.
+    let mut bytes = search
+        .iter()
+        .map(|path| path.as_os_str().as_bytes())
+        .collect::<Vec<_>>()
+        .join(&b':');
+    if let Some(value) = existing {
+        bytes.push(b':');
+        bytes.extend_from_slice(value.as_bytes());
+    }
+    OsString::from_vec(bytes)
 }
 
 /// The cargo executable this brokkr run uses, for the child's `CARGO` var.
@@ -381,7 +396,7 @@ fn join_dylib_path(search: Vec<String>, existing: Option<&str>) -> String {
 /// hit (or bare `cargo`) is the fallback. Wrappers may select a different
 /// executable internally. Keep the fallback for callers that already use
 /// the current `CARGO` value.
-fn cargo_program(project_root: &Path, env: rustflags::EffectiveEnv<'_>) -> String {
+fn cargo_program(project_root: &Path, env: rustflags::EffectiveEnv<'_>) -> OsString {
     let path_var = env.get_os("PATH");
     // A candidate probe: the first executable `cargo`, a relative entry
     // taken against where cargo is launched (`project_root`), and the result
@@ -397,21 +412,16 @@ fn cargo_program(project_root: &Path, env: rustflags::EffectiveEnv<'_>) -> Strin
     // `rustup` PATH happens to reach first.
     let rustup = hit.with_file_name("rustup");
     if is_rustup_proxy(&hit)
-        && let Some(rustup) = rustup.to_str()
-        && let Ok(out) = output::run_captured_with_env(
-            rustup,
-            &["which", "cargo"],
+        && let Ok(resolved) = crate::target_platform::probe_path(
             project_root,
-            env.pairs(),
+            env,
+            rustup.as_os_str(),
+            &["which", "cargo"],
         )
-        && out.success()
     {
-        let resolved = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        if !resolved.is_empty() {
-            return resolved;
-        }
+        return resolved.into_os_string();
     }
-    hit.display().to_string()
+    hit.into_os_string()
 }
 
 /// Whether `cargo` is rustup's proxy: the same file (device and inode, through
@@ -611,7 +621,7 @@ mod direct_runtime_tests {
             libdir: "/sysroot/musl/lib".into(),
             bases: vec![PathBuf::from("/cache/x86_64-unknown-linux-musl")],
         };
-        let host = "/sysroot/host/lib";
+        let host = Path::new("/sysroot/host/lib");
         // A target dir named after the triple: its own debug dir is the
         // host's, the nested one the target's.
         assert_eq!(
@@ -627,7 +637,7 @@ mod direct_runtime_tests {
                     host
                 )
                 .unwrap(),
-            "/sysroot/musl/lib"
+            Path::new("/sysroot/musl/lib")
         );
         assert!(roots.libdir_for(Path::new("/elsewhere/debug"), host).is_err());
         // A build dir nested so one root is both a host and a target root.
@@ -709,7 +719,7 @@ mod direct_runtime_tests {
             env.iter()
                 .rev()
                 .find(|(key, _)| key == k)
-                .map(|(_, v)| v.as_str())
+                .and_then(|(_, v)| v.to_str())
         };
         assert_eq!(get("BROKKR_TEST_BIN_DIR"), Some("/t/debug"));
         assert_eq!(get("CARGO"), Some("/usr/bin/cargo"));
@@ -747,10 +757,16 @@ mod direct_runtime_tests {
     // a nested run, and is not doubled.
     #[test]
     fn an_inherited_loader_path_with_cargos_prefix_is_not_doubled() {
-        let search = vec!["/t/debug".to_owned(), "/lib".to_owned()];
-        assert_eq!(join_dylib_path(search.clone(), Some("/t/debug:/lib:/usr/x")), "/t/debug:/lib:/usr/x");
-        assert_eq!(join_dylib_path(search.clone(), Some("/usr/x")), "/t/debug:/lib:/usr/x");
-        assert_eq!(join_dylib_path(search, None), "/t/debug:/lib");
+        let search = vec![OsString::from("/t/debug"), OsString::from("/lib")];
+        assert_eq!(
+            join_dylib_path(&search, Some(OsStr::new("/t/debug:/lib:/usr/x"))),
+            "/t/debug:/lib:/usr/x"
+        );
+        assert_eq!(
+            join_dylib_path(&search, Some(OsStr::new("/usr/x"))),
+            "/t/debug:/lib:/usr/x"
+        );
+        assert_eq!(join_dylib_path(&search, None), "/t/debug:/lib");
     }
 
     // Two runs of one package's build script that disagree leave the
@@ -794,7 +810,7 @@ mod direct_runtime_tests {
             .iter()
             .rev()
             .find(|(k, _)| k == "CARGO_PKG_NAME")
-            .map(|(_, v)| v.as_str());
+            .and_then(|(_, v)| v.to_str());
         assert_eq!(last, Some("pkg-a"));
     }
 
@@ -822,7 +838,7 @@ mod direct_runtime_tests {
             env.iter()
                 .rev()
                 .find(|(key, _)| key == k)
-                .map(|(_, v)| v.as_str())
+                .and_then(|(_, v)| v.to_str())
         };
         // Plain entry: the existing value stands, no second entry appended.
         assert_eq!(last("FIXTURE_ROOT"), Some("/sweep/fixtures"));

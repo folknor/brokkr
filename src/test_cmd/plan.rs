@@ -366,7 +366,7 @@ pub(super) struct HarnessRun {
     pub(super) label: String,
     pub(super) program: String,
     pub(super) cwd: PathBuf,
-    pub(super) env: Vec<(String, String)>,
+    pub(super) env: Vec<(String, std::ffi::OsString)>,
     /// The matched test names: the executions this harness is expected to
     /// report, which the run's inventory records.
     pub(super) names: Vec<String>,

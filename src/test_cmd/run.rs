@@ -140,7 +140,7 @@ pub(super) fn run_sweeps(
     // project-wide default is what a sweep that doesn't care inherits, not
     // a decision imposed on one that does.
     let allow_flags = lint_allow_flags(dev_config);
-    let target_dir = build::project_info(Some(project_root))?.target_dir;
+    let target_dir = build::project_info(project_root)?.target_dir;
     let cx = SweepContext {
         project,
         project_root,
@@ -882,7 +882,7 @@ pub(super) fn run_iteration(
             &arg_refs,
             plan.project_root,
             plan.state_root,
-            plan.env,
+            test_runner::LibtestEnv::Cargo(plan.env),
             &OneRun {
                 tag: &tag(None, name),
                 test_tag: None,
@@ -933,10 +933,10 @@ pub(super) fn run_iteration(
             output::detail(&invocation);
         }
         let test_tag = |test: &str, wall: &str| lone_test_tag(plan, &run.label, n, test, wall);
-        let env: Vec<(&str, &str)> = run
+        let env: Vec<_> = run
             .env
             .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .map(|(k, v)| (k.as_str(), v.as_os_str()))
             .collect();
         // The harness's stream is this binary's, and under `--timeout` this
         // one test's: what lets a kill or a crash be charged to it.
@@ -958,7 +958,7 @@ pub(super) fn run_iteration(
             &arg_refs,
             &run.cwd,
             plan.state_root,
-            &env,
+            test_runner::LibtestEnv::Direct(&env),
             &OneRun {
                 // Under `--timeout` each process is one test: it names it.
                 tag: &tag(Some(&run.label), filter),

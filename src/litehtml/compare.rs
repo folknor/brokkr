@@ -292,7 +292,9 @@ fn compare_element_sets_with_policy(
         }
     }
 
-    offenders.sort_by(|a, b| {
+    // The full order is written to offenders.txt. Each path occurs once
+    // across the two indexes, so the path tie-break needs no stable sort.
+    offenders.sort_unstable_by(|a, b| {
         b.max_delta()
             .total_cmp(&a.max_delta())
             .then_with(|| a.path.cmp(&b.path))

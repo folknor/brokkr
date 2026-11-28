@@ -278,6 +278,16 @@ pub(crate) struct MaintenancePhase<'g> {
 }
 
 impl LockGuard {
+    /// Check for a committed stop before starting more work under this hold.
+    pub(crate) fn admit_new_work(&self) -> Result<(), DevError> {
+        if crate::shutdown::admits_new_work() {
+            Ok(())
+        } else {
+            announce_stopped();
+            Err(DevError::Interrupted)
+        }
+    }
+
     /// A close-on-exec duplicate of the descriptor holding the flock, numbered
     /// 10 or above so a spawn's own descriptors never collide with it. It
     /// shares the open file description, so whoever keeps it open keeps the
@@ -628,11 +638,8 @@ pub enum NoHold {
 /// admits no new work under it, with the reason, so a caller can tell a
 /// stopped command from a missing lock.
 ///
-/// The proof `build::cargo_build` demands before it runs cargo. Asking the
-/// registry rather than taking a `&LockGuard` parameter keeps the check at the
-/// one choke point every build passes through, including call paths several
-/// layers below the command that took the lock. The returned guard shares the
-/// hold (like a nested [`acquire`]), so it cannot outlive or split it.
+/// Used by entry points whose callers have yet to pass their guard down.
+/// The returned guard shares the hold like a nested [`acquire`].
 pub fn hold_for_new_work() -> Result<LockGuard, NoHold> {
     // A committed stop admits no further work under the hold it stopped.
     if !crate::shutdown::admits_new_work() {

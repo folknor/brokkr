@@ -717,9 +717,9 @@ pub struct RunInvocation {
     /// the arm key after redaction.
     #[cfg(test)]
     pub positional_tail: usize,
-    /// An empty string requests a fixture row with no stored arm key.
+    /// Whether the fixture writer should derive an arm key from redacted argv.
     #[cfg(test)]
-    pub arm_key: String,
+    pub store_arm_key: bool,
     /// Row-level identity beyond the argv, folded into the stored `arm_key`.
     #[cfg(test)]
     pub arm_qualifier: Option<String>,
@@ -732,7 +732,7 @@ impl RunInvocation {
             #[cfg(test)]
             positional_tail: 0,
             #[cfg(test)]
-            arm_key: String::new(),
+            store_arm_key: false,
             #[cfg(test)]
             arm_qualifier: None,
         }
@@ -890,7 +890,7 @@ impl RunRowBuilder {
                 invocation: RunInvocation {
                     argv: Vec::new(),
                     positional_tail: 0,
-                    arm_key: String::new(),
+                    store_arm_key: false,
                     arm_qualifier: None,
                 },
                 project: String::from("test"),

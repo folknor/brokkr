@@ -355,10 +355,9 @@ fn prepare_launch(
             // Only `--commit` changes directory: a plain run already runs
             // where cargo does, and changing nothing keeps the executable
             // path exactly as cargo hands it over.
-            let plan = crate::launch::Plan {
+            let plan = crate::launch::CargoPlan {
                 cwd: (build_root != run_dir).then(|| run_dir.to_path_buf()),
                 runner,
-                ..crate::launch::Plan::default()
             };
             Prepared::new(&plan, &triple, string).map(RunLaunch::ThroughHelper)
         }
@@ -837,6 +836,9 @@ pub fn cmd_install_names(build_root: &Path, cfg: Option<&BinConfig>) -> Result<(
     for package in selected {
         names.extend(package.bins?);
     }
+    // Best-effort, like the version banner: a reader that closes early
+    // (`| head`) has what it asked for, and failing the listing there would
+    // change a status scripts already rely on. Each failed record warns.
     for name in names {
         output::data_stdout(&name);
     }

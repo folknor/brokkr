@@ -74,7 +74,7 @@ fn run_test_phase(
     // profile guess (which silently lies when a workspace pins
     // `[profile.test]` overrides, and now also when a sweep opts into
     // release).
-    let info = build::project_info(Some(project_root))?;
+    let info = build::project_info(project_root)?;
     let owners = OwnerIndex::from_metadata_at(
         &info.workspace_root,
         project_root,
@@ -457,23 +457,20 @@ fn run_test_lane(
         }
     };
 
-    match (kind, prepared) {
-        (LaneKind::Nextest, Some(p)) => run_nextest_sweep(sweep, a.attempt, p, tap, a.commands),
-        (LaneKind::Parallel, Some(p)) => run_parallel_sweep(
+    match (sweep.lane_exec(), prepared) {
+        (LaneExec::Nextest { .. }, Some(p)) => run_nextest_sweep(sweep, a.attempt, p, tap, a.commands),
+        (LaneExec::Parallel { budget }, Some(p)) => run_parallel_sweep(
             a.project_root,
             a.state_root,
             sweep,
             a.attempt,
-            match sweep.lane_exec() {
-                LaneExec::Parallel { budget } => budget,
-                _ => crate::profile::LaneBudget::fixed(1),
-            },
+            budget,
             p,
             tap,
             a.commands,
             timings,
         ),
-        (LaneKind::Isolated, Some(p)) => run_isolated_sweep(
+        (LaneExec::Isolated, Some(p)) => run_isolated_sweep(
             a.project_root,
             a.state_root,
             sweep,

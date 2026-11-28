@@ -82,7 +82,7 @@ pub(crate) fn acquire_cmd_lock_opt(
 
 /// Resolve project info (target_dir) using cargo metadata.
 pub(crate) fn bootstrap(build_root: &BuildRoot) -> Result<build::ProjectInfo, DevError> {
-    build::project_info(Some(build_root.as_path()))
+    build::project_info(build_root.as_path())
 }
 
 /// Resolve paths for the current host from an already-loaded config: config

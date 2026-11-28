@@ -379,7 +379,8 @@ fn classify_refusal(status: u16, body: &[u8]) -> Failure {
 }
 
 /// A transport error. Proved unsent only when the connection never existed:
-/// the name did not resolve, connecting timed out, or it was refused. ureq
+/// the name did not resolve, connecting timed out, it was refused, or a
+/// proxy refused or abandoned the CONNECT that would carry the tunnel. ureq
 /// connects before it sends, makes one connection per attempt here (no
 /// redirects, no idle pool) and retries nothing itself; and on Linux a TCP
 /// socket reports `ECONNREFUSED` only from `SYN_SENT` (an established one
@@ -395,6 +396,12 @@ fn transport(error: &ureq::Error) -> Failure {
             matches!(timeout, ureq::Timeout::Resolve | ureq::Timeout::Connect)
         }
         ureq::Error::Io(io) => io.kind() == std::io::ErrorKind::ConnectionRefused,
+        // ureq raises this when the proxy stops answering before a complete
+        // CONNECT response or answers it with a status other than 200. Both
+        // come before the tunnel exists, so the origin request never left.
+        // The write's extra attempt exists to settle a request that may have
+        // committed; a refused tunnel earns none of its own.
+        ureq::Error::ConnectProxyFailed(_) => true,
         _ => false,
     };
     Failure {

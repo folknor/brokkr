@@ -332,7 +332,7 @@ fn validate_fixture(
     )))
 }
 
-/// Run the variants with the fixture lock held to its pre-lint bytes.
+/// Run the variants with the fixture lock held to its pre-lint entry and bytes.
 fn lint_variants(
     project_root: &Path,
     f: &FixtureLint,
@@ -342,7 +342,7 @@ fn lint_variants(
     commands: bool,
 ) -> Result<bool, DevError> {
     let fixture_lock_path = fixture.dir.join("Cargo.lock");
-    let lock_before = lock::read_lock_bytes(&fixture_lock_path).map_err(|e| {
+    let lock_before = lock::LockSnapshot::capture(&fixture_lock_path).map_err(|e| {
         std::io::Error::new(
             e.kind(),
             format!(
@@ -359,7 +359,7 @@ fn lint_variants(
         let outcome = lint_variant(&label, f, fixture, manifest, &invocation);
         // Check even on an operational error. Stop on drift so the next
         // variant cannot run against a different graph or undo the change.
-        let unchanged = lock::verify_unchanged(&fixture_lock_path, &lock_before);
+        let unchanged = lock_before.verify_unchanged(&fixture_lock_path);
         if let Err(e) = &unchanged {
             fail(&label, e);
         }

@@ -17,21 +17,9 @@ Defects turned up by the hygiene hunt. Each entry says what the hunter traced; n
 
 ## Check and test
 
-## BUG-103 - Process scans can miss churning or out-of-view carriers
-
-Sites: `src/process/table.rs`, `src/serve/carriers.rs`, `src/stray.rs`.
-Both stray censuses now check the snapshot's completeness: explicit `strays` warns once and makes no empty claim, automatic reaps log the gap and act only on verified candidates, and serve confirms an empty census with a second one. Procfs can still omit a process forked during a walk or living outside the caller's PID namespace view; strict serve containment would need a delegated per-generation cgroup.
-Reported by: wave 1 fixer (lateral).
-
 ## Convention gates
 
 ## Cargo integration and launch
-
-## BUG-037 - Some data and notice writes stay best-effort
-
-Sites: `src/output/console.rs`, `src/main_parts/bootstrap.rs`.
-Build, passthrough, history and results output now propagate write errors, and a failed run log closes and warns once. `--version` and `install --names` still use the best-effort writer and warn without changing exit status, and operator notices such as empty-result messages stay best-effort.
-Reported by: launch-and-install, results-server-and-stores, config-cli-startup, host-fs-output.
 
 ## Lock, process and reservations
 
@@ -43,50 +31,32 @@ Reported by: launch-and-install, results-server-and-stores, config-cli-startup, 
 
 ## Visual projects and datasets
 
-## BUG-179 - Small parsers accept empty or swallow errors
+## BUG-188 - The build gate publishes expiry before its hook runs
 
-Sites: `src/target_platform.rs`, `src/db/migrate.rs`, `src/litehtml/cmd.rs`.
-Both `--print target-libdir` paths accept whitespace-only output as an empty path. The v0 UUID backfill uses `filter_map(Result::ok)` and can swallow a stepping error. Litehtml validates native paths and then hands Node a `display()` spelling, so a non-UTF-8 path is checked under one name and opened under another.
-Reported by: wave 13 fixers (lateral).
+Sites: `src/test_runner/plan.rs`.
+`BuildGate::wait` publishes `Expired` and wakes waiters before it runs the expiry hook, so a second waiter can see the terminal state and admit a permissive child before the first waiter records supersession.
+Reported by: wave 15 fixer (lateral).
 
-## BUG-181 - Fixture lint reports and drift checks miss two cases
+## BUG-189 - Some readers still open by name before checking the file type
 
-Sites: `src/check_cmd/member_check.rs`, `src/check_cmd/fixture_lint/lock.rs`.
-Member-check's initial workspace metadata query is missing from `--commands` output, and the fixture lock drift check follows symlinks, so a replacement symlink whose target has identical bytes passes.
-Reported by: wave 14 fixer (lateral).
+Sites: `src/preflight/digest.rs`, `src/build_info/companion_targets.rs`, `src/runnables.rs`, `src/launch/probed.rs`, `src/litehtml/compare.rs`, `src/litehtml/reference.rs`, `src/sluggrs/cmd.rs`, `scripts/litehtml-prepare/prepare.js`.
+The digest cache read and its lock open, the companion manifest read in the build script, `snapshot_executable`'s build source and `Probe::finish`'s receipt read all open with a blocking open, so a FIFO swapped in can wait there. Litehtml and sluggrs open layout and PNG files before their size checks, so a FIFO can block the parent after the child limit expired, and the litehtml reference checks leave a stat-to-open race. `writeFixtureHtml` reads symlink targets as strings, so a UTF-8 output link can lead to a non-UTF-8 target.
+Reported by: wave 15 fixers (lateral).
 
-## BUG-182 - A rejected CONNECT handshake counts as an uncertain publication
+## BUG-190 - The test output fallback can replay malformed Cargo lines
 
-Sites: `src/bench/remote.rs`, `src/bench/publication.rs`.
-A proxy that refuses the CONNECT does so before the POST is sent, yet the transport classifier treats it as uncertain, which can grant the extra retry. Classifying it as proved unsent would remove that retry, a policy decision still open.
-Reported by: wave 14 fixer (lateral).
+Sites: `src/test_runner/output.rs`.
+`filter_test` replays the whole captured stdout when it sees a generic `FAILED` marker with no parsed failures or count, so the raw fallback can include Cargo-looking lines the JSON parser now declines to echo.
+Reported by: wave 15 fixer (lateral).
 
-## BUG-183 - Litehtml records checkout cleanliness only at run start
+## BUG-191 - An unknown publication outcome can hide the final refusal
 
-Sites: `src/litehtml/cmd.rs`.
-Sluggrs checks the checkout is clean again at completion; litehtml checks only at start, so an edit during a run can approve against a run recorded as clean.
-Reported by: wave 14 fixer (lateral).
+Sites: `src/bench/publication.rs`.
+For an unknown outcome the diagnostic uses the most recent uncertain message, even when a different final error stopped the attempts, so the reason that ended the retries can go unreported. Runs and marks share the selection.
+Reported by: wave 15 fixer (lateral).
 
-## BUG-184 - The lock activity snapshot treats poisoned mutexes as unavailable
+## BUG-192 - A large dirty listing fails capture before the dirty refusal
 
-Sites: `src/lock/observe.rs`.
-The descriptive snapshot reports poisoned activity, marker and narration mutexes as unavailable instead of recovering their values, unlike child status publication.
-Reported by: wave 14 fixer (lateral).
-
-## BUG-185 - Build verification hashes artifacts on Cargo's stdout drain
-
-Sites: `src/check_cmd/test_execution.rs`, `src/test_runner/run.rs`.
-The serial build verifier hashes artifacts synchronously on the drain thread, so a blocked hash can delay the later drain join past its grace.
-Reported by: wave 14 fixer (lateral).
-
-## BUG-186 - Some file opens can still wait on a FIFO, and the build script waits on rustc
-
-Sites: `src/scope.rs`, `src/rustflags.rs`, `src/preflight/digest.rs`, `build.rs`.
-The tree snapshot reader, the rustflags config reader and `compute_file_digest` open with a blocking open, so a FIFO swapped in can hang them; the shared `fs_probe::open_regular` covers the other readers. The root build script's launch-helper `rustc` invocation still waits synchronously with no deadline.
-Reported by: wave 14 fixer (lateral).
-
-## BUG-187 - Malformed Cargo JSON diagnostics echo the raw line
-
-Sites: `src/cargo_json.rs`.
-A diagnostic for an unparseable Cargo JSON line can echo the raw input, which can carry environment values or other unbounded text into the console.
-Reported by: wave 14 fixer (lateral).
+Sites: `src/worktree.rs`, `src/git/tree_state.rs`.
+Worktree admission reads Git status through the capped capture before either inventory, so a big enough dirty listing fails on the cap instead of reaching the usual dirty-tree refusal.
+Reported by: wave 15 fixer (lateral).

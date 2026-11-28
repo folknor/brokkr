@@ -472,7 +472,7 @@ key or flag sets these limits.
 
 When a check watchdog ceiling fires, the watchdog publishes the expired
 clock, requests shutdown and sweeps the descendants for killing. Separate
-workers attempt the journal append, the process snapshot and the console
+workers attempt the stop marker write, the process snapshot and the console
 output. The snapshot lists every blocked `/proc/locks` request it can
 attribute to a process, brokkr included. The request's parent row names the
 immediate blocker, either a grant or another queued request. The blocker's
@@ -495,12 +495,20 @@ restoration and history recording a shared 5s cleanup window. The procfs
 reads that estimate process age for the history row run on that cleanup
 worker, inside the window, so a stall there costs the row, not the exit. It
 then exits with status 124 through `_exit`, bypassing exit hooks and
-standard stream flushes. A blocked diagnostic can be lost at exit.
+standard stream flushes. A console or journal write still blocked at that
+point is abandoned, not awaited, and can be lost.
 
 Each phase owns its clock and the holder's activity for its span: leaving
 the phase closes both, and a failure between phases names no phase. The
 watchdog publishes an expired phase and its deadline atomically, without
 taking the reporting lock.
+
+`check` seals its verdict after phase work and reporting such as timings
+and status-line teardown. The seal checks for a due deadline and shares
+the watchdog's clock word. An expiry that wins this transition keeps its
+unwind backstop active while the verdict is written. A seal before expiry
+ends the whole-run clock before the verdict line and JSON trailer are
+written. Both outputs can expose the decision before a write returns.
 
 ### Cargo config recovery
 
@@ -1913,8 +1921,9 @@ sweep's environment, `[env]`, Cargo and package values, `rustc-env`, the bin
 paths, and the composed loader path. A build script's `rustc-env` can
 therefore replace `CARGO`, `CARGO_MANIFEST_*` or `CARGO_PKG_*`, as tests
 relying on it expect. The loader path composes over the last explicit
-`LD_LIBRARY_PATH` in the lane's environment, else over the inherited one,
-which is used only when it is UTF-8.
+`LD_LIBRARY_PATH` in the lane's environment, or over the inherited value when
+there is no explicit value. The direct launch keeps native bytes in both the
+loader path and the Cargo config `[env]` overlay.
 
 The prebuild's generated `OUT_DIR` and `CARGO_TARGET_TMPDIR` are compile-time
 inputs (`env!`), not launch variables. A value the caller or sweep supplies
@@ -1998,6 +2007,10 @@ compiler cargo would run by cargo's precedence (`RUSTC`, `CARGO_BUILD_RUSTC`,
 - the sysroot must hold the triple's standard library
 - `rustc --print cfg --target` gives the triple's cfg facts
 - `--print target-libdir --target` gives its libdir
+
+brokkr reads sysroot and libdir reports as Unix paths and rejects empty or
+whitespace-only reports. The embedded nextest engine takes UTF-8 libdirs, so
+its adapter retains replacement text for invalid bytes.
 
 `cargo --version` must be 1.89 or newer, since an older cargo builds a cross
 target's doctests and doesn't run them. The cfg facts decide only names the
@@ -2404,8 +2417,9 @@ time summed over readers.
 
 brokkr writes the plan to `.brokkr/accounting/RUN_ID/plan.json`, under the
 config dir, before the first test executes. An accounting ID uses a zero
-prefix when the wall clock is before the Unix epoch. One writer appends
-observations to `journal.jsonl` as they happen, one JSON line each. The journal keeps its
+prefix when the wall clock is before the Unix epoch. The run owns the
+writer, and each lane tap keeps a handle to that run. Observations append
+to `journal.jsonl` as they happen, one JSON line each. The journal keeps its
 first write failure and reports it at close. A journal without a closing
 line was cut short, and the audit says so.
 
@@ -2483,14 +2497,15 @@ connects.
 A connection that waits 30s with no `build-finished` read settles the gate as
 unverified, and no later verdict overwrites it. A non-certifying lane is
 superseded right then, before that connection is answered. A stop or a closing
-session ends every wait, a settled gate included. A hash that can't be taken
-is the lane's error in either mode.
+session ends every wait, a settled gate included. A reported hash error fails
+the lane in either mode.
 
 The barrier is per resolution: a package-mode lane's earlier resolutions have
-run, each against its own verified build, when a later one is refused. The
-comparison itself runs on the stdout drain, so the phase watchdog bounds it,
-not the connection wait. The prepare build of such a lane is the run's
-cargo-side argv exactly, `--tests` or not (`serial_target_args`), so the two
+run, each against its own verified build, when a later one is refused. A
+worker compares the artifacts. The stdout drain waits for the result while
+Cargo runs, under the phase watchdog. Drain cancellation abandons the wait.
+The drain records any drift before it settles the gate. The prepare build of
+such a lane is the run's cargo-side argv exactly, `--tests` or not (`serial_target_args`), so the two
 streams describe the same units.
 
 The `build_packages` support builds run again first only when the lane's
@@ -2697,11 +2712,10 @@ execution had already passed: a stopped run isn't a gate. A test phase that
 went green but violates the invariant is a hard failure of the check, with
 every execution that didn't pass listed.
 
-Exit codes are unchanged: a fired ceiling exits 124, an interrupt 130, any
-other failure non-zero. The verdict reads the stop flags themselves, not the
-phases' result. A ceiling that fires, or an interrupt that arrives, after the
-audit accepted the journal leaves every later phase returning success, and the
-run still ends `failed` with 124 (or 130), complete claim or not.
+A fired ceiling exits 124, an interrupt 130, and other failures exit
+non-zero. The verdict samples the stop state before it writes the result.
+A ceiling or interrupt after the audit can fail the run even when every
+phase returned success.
 
 ### Accounting status
 
@@ -2721,11 +2735,12 @@ in two passes so supersession applies even to observations recorded earlier.
 Legacy replay accepts records that predate the current byte limits. A failed
 lane finish vetoes certification even when its recorded tests pass.
 
-A fired phase or whole-run ceiling starts a worker to write a one-byte marker in
-`watchdog.stop`. The worker claims the open marker without taking the
-journal mutex. The foreground mirrors a published deadline before closing, and
-the audit uses a written marker to recover the run-wide `phase_deadline`
-termination when the foreground cannot finish the journal.
+A fired phase or whole-run ceiling starts a worker with that run's journal
+handle. It claims the open `watchdog.stop` file and writes a one-byte marker.
+Claim, close and write confirmation share a marker mutex held only for
+the state changes. The foreground mirrors a published deadline before
+closing, and the audit uses a written marker to recover the run-wide
+`phase_deadline` termination when the foreground cannot finish the journal.
 
 The worker retries on `EINTR` and reports a failed write on the forced error
 channel. A blocked marker write can miss the backstop exit. If the worker

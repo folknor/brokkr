@@ -37,7 +37,10 @@ use crate::host::storage::{MIN_FREE_PERCENT, is_low, percent};
 
 /// The host gate, run on every fresh lock hold. The command's spec decides
 /// whether it is gated at all (`clean` and `env` are not); the build root is
-/// the code tree whose `target` the build writes, never the config/state root.
+/// the code tree, which supplies the early target probe. The command has
+/// yet to resolve its Cargo recipe here. A recipe-level gate needs the final
+/// Cargo inputs so it can distinguish a live directory from a displaced
+/// default or a template whose expansion is still unknown.
 pub(crate) fn check(
     command: crate::cli::CommandId,
     build_root: &crate::project::BuildRoot,

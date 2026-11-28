@@ -201,7 +201,7 @@ fn run_one_diagnostic_cargo(
                 crate::build_purpose::environment::isolated_target_dir(sweep, dir)
                     .unwrap_or_else(|| dir.to_path_buf()),
             ),
-            None => build::project_info(Some(project_root)).map(|i| i.target_dir),
+            None => build::project_info(project_root).map(|i| i.target_dir),
         };
         match target_dir {
             Ok(dir) => crate::rustdoc_check::stamp_outputs(&stdout, &dir, sweep.target(), started),
@@ -255,7 +255,7 @@ fn run_clippy_phase(
     // A phase that attempts nothing says so before asking cargo anything: a
     // metadata failure must not replace a refusal already decided.
     selection.check_refusal()?;
-    let info = build::project_info(Some(project_root))?;
+    let info = build::project_info(project_root)?;
     let mut ran = run_per_build_shape(Phase::Clippy, project_root, reporter, &info, sweeps, selection, reach, serial_builds, |sweep, run, dir| {
         run_one_clippy(project_root, sweep, run, lints, dir, reporter)
     })?;
@@ -366,7 +366,7 @@ fn run_rustdoc_phase(
     let (allow, allow_exact) = (lints.allow.as_slice(), lints.allow_exact.as_slice());
     // As in clippy: the decided refusal before any cargo query.
     selection.check_refusal()?;
-    let info = build::project_info(Some(project_root))?;
+    let info = build::project_info(project_root)?;
     // A doc-only sweep is a doctest carrier: it names no compile shape of its
     // own, so documenting it re-reports another sweep's diagnostics under a
     // second label - and may not dedupe, when it inherits from config what the

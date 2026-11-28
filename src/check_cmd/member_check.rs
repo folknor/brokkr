@@ -286,7 +286,7 @@ fn scan_artifacts(stdout: &str, package_id: &str) -> ArtifactScan {
 ///
 /// Best-effort in every direction: a `cargo tree` failure degrades to
 /// nothing rather than masking the compile error it was meant to explain.
-fn explain_lost_features(project_root: &Path, package: &str, env: &[(&str, &str)]) {
+fn explain_lost_features(project_root: &Path, package: &str, env: &[(&str, &str)], commands: bool) {
     let base = [
         "tree",
         "--locked",
@@ -305,6 +305,7 @@ fn explain_lost_features(project_root: &Path, package: &str, env: &[(&str, &str)
     scoped.extend(unify.iter().map(String::as_str));
 
     let features_of = |args: &[&str]| -> Option<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>> {
+        cargo_line(commands, &format!("cargo {}", args.join(" ")));
         let captured = run_check_cargo(args, project_root, env).ok()?;
         if !captured.success() {
             return None;
@@ -556,7 +557,7 @@ fn check_one_member(
                 scan.multi_variant.join(", "),
             ));
         }
-        explain_lost_features(project_root, &member.name, env_refs);
+        explain_lost_features(project_root, &member.name, env_refs, commands);
         return Ok(false);
     }
 
@@ -635,9 +636,11 @@ fn run_member_check_phase(
         MemberSelection::Eligible { cfg, cli } => (cfg, cli),
     };
 
+    let query = crate::cargo::metadata::Query::workspace();
+    cargo_line(commands, &query.display());
     let metadata = crate::cargo::metadata::load(
         project_root,
-        crate::cargo::metadata::Query::workspace(),
+        query,
         &[],
         Some(Phase::MemberCheck),
     )?;
@@ -679,7 +682,7 @@ fn run_member_check_phase(
         rustflags::EffectiveEnv::new(&[]),
         allow_flags,
     )?;
-    let target_dir = member_target_dir(&build::project_info(Some(project_root))?.target_dir);
+    let target_dir = member_target_dir(&build::project_info(project_root)?.target_dir);
     let mut env_pairs = rustflags::RustflagsEnv::process()
         .compose(env_allows)?
         .into_iter()

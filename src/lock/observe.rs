@@ -18,7 +18,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::Instant;
 
 use super::{AcqId, RunToken};
@@ -250,23 +250,25 @@ impl Observed {
     /// A consistent copy of the descriptive state, or `None` for whichever part
     /// was contended at the instant of asking (the service never waits).
     pub(crate) fn snapshot(&self) -> ObservedSnapshot {
-        let (activities, activities_omitted) = self
-            .activities
-            .try_lock()
-            .ok()
+        let (activities, activities_omitted) = try_observe(&self.activities)
             .map_or((None, 0), |table| (Some(table.open.clone()), table.omitted));
-        let marker = self
-            .markers
-            .try_lock()
-            .ok()
-            .and_then(|m| m.values().max_by_key(|(_, at)| *at).cloned());
-        let narration = self.narration.try_lock().ok().and_then(|n| n.clone());
+        let marker =
+            try_observe(&self.markers).and_then(|m| m.values().max_by_key(|(_, at)| *at).cloned());
+        let narration = try_observe(&self.narration).and_then(|n| n.clone());
         ObservedSnapshot {
             activities,
             activities_omitted,
             marker,
             narration,
         }
+    }
+}
+
+fn try_observe<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(error)) => Some(error.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
     }
 }
 

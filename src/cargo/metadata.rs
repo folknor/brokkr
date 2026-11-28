@@ -854,7 +854,6 @@ impl CargoMetadata {
         )
     }
 
-    #[allow(dead_code)]
     pub(crate) fn raw_json(&self) -> Option<&str> {
         self.raw_json.as_deref()
     }
@@ -1287,25 +1286,18 @@ pub(crate) struct CargoPackage {
     #[serde(default)]
     pub(crate) features: HashMap<String, Vec<String>>,
     #[serde(default)]
-    #[allow(dead_code)]
     pub(crate) authors: Vec<String>,
     #[serde(default)]
-    #[allow(dead_code)]
     pub(crate) description: Option<String>,
     #[serde(default)]
-    #[allow(dead_code)]
     pub(crate) homepage: Option<String>,
     #[serde(default)]
-    #[allow(dead_code)]
     pub(crate) license: Option<String>,
     #[serde(default)]
-    #[allow(dead_code)]
     pub(crate) license_file: Option<String>,
     #[serde(default)]
-    #[allow(dead_code)]
     pub(crate) repository: Option<String>,
     #[serde(default)]
-    #[allow(dead_code)]
     pub(crate) rust_version: Option<String>,
 }
 
@@ -1331,11 +1323,7 @@ pub(crate) struct CargoTarget {
     #[serde(default)]
     pub(crate) crate_types: Vec<String>,
     #[serde(default)]
-    #[allow(dead_code)]
     pub(crate) doctest: Option<bool>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub(crate) harness: Option<bool>,
 }
 
 /// One entry of `packages[].dependencies`.
@@ -1537,24 +1525,28 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // one projection checked against every platform filter
     fn projection_matches_cargo_filter_platform() {
         use crate::rustflags::EffectiveEnv;
         use crate::target_platform::TargetFacts;
 
         let _serial = crate::test_scratch::process_global_lock();
         let root = crate::test_scratch::cargo_fixture("metadata-platform-projection");
-        // One workspace member with path dependencies outside its workspace.
-        // The fixture has no features or optional dependencies that could
-        // change resolution. Each package pair has one dependency declaration
-        // because Cargo can report inactive kinds alongside active ones.
+        // One workspace member with external path dependencies. Its default
+        // feature enables a Linux-only optional dependency. The test_support
+        // pair stays present on Windows through its unconditional Dev kind.
         let app_manifest = r#"
 [workspace]
+
+[features]
+default = ["dep:linux_dep"]
 
 [dev-dependencies]
 test_support = { path = "../test_support" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-linux_dep = { path = "../linux_dep" }
+linux_dep = { path = "../linux_dep", optional = true }
+test_support = { path = "../test_support" }
 
 [target.x86_64-pc-windows-msvc.dependencies]
 windows_dep = { path = "../windows_dep" }
@@ -1600,17 +1592,19 @@ windows_dep = { path = "../windows_dep" }
         };
         let effective_env = EffectiveEnv::new(&env);
         let files = rustflags::read_config_files_under(&app, effective_env).unwrap();
-        let cases: [(&str, &[&str]); 2] = [
+        let cases: [(&str, &[&str], &[&str]); 2] = [
             (
                 "x86_64-unknown-linux-gnu",
+                &["app", "leaf", "linux_dep", "test_support"],
                 &["app", "leaf", "linux_dep", "test_support"],
             ),
             (
                 "x86_64-pc-windows-msvc",
                 &["app", "test_support", "windows_dep"],
+                &["app", "windows_dep"],
             ),
         ];
-        for (triple, expected_packages) in cases {
+        for (triple, expected_packages, expected_normal) in cases {
             let query = Query {
                 platform: Some(triple.to_owned()),
                 locked: true,
@@ -1629,10 +1623,36 @@ windows_dep = { path = "../windows_dep" }
                 "{triple}"
             );
             assert_eq!(package_ids(&projected), package_ids(&cargo), "{triple}");
-            assert_eq!(resolve_edges(&projected), resolve_edges(&cargo), "{triple}");
+            let mut cargo_edges = resolve_edges(&cargo);
+            if triple == "x86_64-pc-windows-msvc" {
+                // Cargo can keep the inactive Normal kind because the Dev
+                // declaration keeps the pair. Only that exact kind can
+                // differ from the audit projection.
+                let package_id = |name: &str| {
+                    &cargo
+                        .packages
+                        .iter()
+                        .find(|pkg| pkg.name == name)
+                        .unwrap()
+                        .id
+                };
+                cargo_edges.get_mut(package_id("app")).unwrap().remove(&(
+                    package_id("test_support"),
+                    DependencyKind::Normal,
+                    Some("cfg(target_os = \"linux\")"),
+                ));
+            }
+            assert_eq!(resolve_edges(&projected), cargo_edges, "{triple}");
+            let reachable = projected.normal_reachable_from_members();
+            let normal_names: BTreeSet<_> = projected
+                .packages
+                .iter()
+                .filter(|pkg| reachable.contains(&pkg.id))
+                .map(|pkg| pkg.name.as_str())
+                .collect();
             assert_eq!(
-                projected.normal_reachable_from_members(),
-                cargo.normal_reachable_from_members(),
+                normal_names,
+                expected_normal.iter().copied().collect::<BTreeSet<_>>(),
                 "{triple}"
             );
         }

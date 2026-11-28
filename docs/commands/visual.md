@@ -59,6 +59,7 @@ fixture's first capture. `--recapture` installs them once before the run
 starts, and a failure there ends the command before any fixture runs.
 Litehtml checks that the configured HTML path exists before each fixture's
 capture. An absent or uninspectable path produces a fixture `ERROR`.
+Paths passed to litehtml's renderer and scripts must be valid UTF-8.
 
 A sluggrs renderer has a 30-minute wall limit per snapshot, and a timeout
 records one `ERROR` row. An incomplete capture of its stdout or stderr also
@@ -69,9 +70,11 @@ includes bounded tails of its available diagnostic streams.
 
 ### Completion
 
-Both projects record whether a visual run finished. Brokkr stamps a run
-complete once its subject loop reaches the end, regardless of the scores.
-An interrupted or aborted run never gets the stamp.
+Both projects record whether a visual run finished. At the end of the
+subject loop, brokkr rechecks any checkout that started clean. If the
+checkout has changed or brokkr cannot verify it, the completed run is
+recorded as dirty. Failed scores still allow completion. An interrupted
+or aborted run never gets the stamp.
 
 On an unstamped run, `report` prints an `INCOMPLETE RUN` line above the
 partial rows, which are kept for diagnosis. `visual-status` and `approve`
@@ -84,9 +87,10 @@ predate completion tracking, `report` shows unknown completion and
 Litehtml captures with a bundled Puppeteer script, which awaits
 `document.fonts.ready` after load. `networkidle0` doesn't cover data-URI
 `@font-face` decoding, and measuring before Ahem is active captures
-fallback-font geometry. The screenshot is `fullPage` at the measurement
-viewport, and the viewport is never resized between the JSON dump and the
-PNG. Layout and screenshot are separate browser operations.
+fallback-font geometry. Brokkr requests a full-page screenshot immediately
+after reading the layout at the same viewport. Layout and screenshot use
+separate browser operations, so a fixture can change between them.
+Brokkr closes Chrome before writing the capture files.
 
 Chrome runs the fixture's scripts and can request network resources, and
 capture runs it with sandboxing disabled, so capture fixtures only you
@@ -334,9 +338,10 @@ A litehtml `expected = "fail"` fixture that passes is reported as `PASS
 fail the run, since the render improved, but the stale expectation is named
 so you drop it.
 
-Sluggrs reports `ERROR` for a missing `approved.png` when the local store
-has a record of publication. A first approval can still show as missing a
-baseline if the PNG disappears before brokkr records its publication.
+Sluggrs retries a missing `approved.png` once when the local store expects a
+baseline. If it is still absent, sluggrs reports `ERROR`. If the first PNG
+disappears before brokkr records its publication, it can still show as
+missing a baseline.
 
 For scored comparisons, brokkr checks absolute thresholds before the
 approval ratchet. A score

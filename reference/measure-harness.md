@@ -64,7 +64,6 @@ precedence. Files that have passed v24 have no source for missing records.
 The results v25-to-v26 migration creates `library_documents`. Current
 readers use the digests on the runs and leave any stored documents intact.
 `brokkr env` reports the space occupied by retained sidecar backups.
-`brokkr check` includes their filesystem in its free-space probe.
 
 ## Command history and visual schemas
 

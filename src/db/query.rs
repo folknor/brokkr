@@ -1005,7 +1005,7 @@ mod tests {
         RunInvocation {
             argv: raw.split_whitespace().map(str::to_owned).collect(),
             positional_tail: 0,
-            arm_key: raw.to_owned(),
+            store_arm_key: !raw.is_empty(),
             arm_qualifier: None,
         }
     }

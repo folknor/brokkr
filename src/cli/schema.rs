@@ -371,7 +371,8 @@ The guarantee is conditional: it covers compilation that participates in
 the lease protocol. Overrides can select a different wrapper. A guard that
 cannot reach compile.lock can overlap measured work.
 
-Bare shows status. --install needs a UTF-8 path to the guard and refuses
+Bare shows enrollment and the wrappers cargo selects from the current
+directory and environment. --install needs a UTF-8 path to the guard and refuses
 to overwrite a foreign wrapper such as sccache. --remove unsets it.
 Enrollment invalidates cargo's compile fingerprint once per target dir.",
             guard = crate::build_info::companions::GUARD,

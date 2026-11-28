@@ -120,7 +120,7 @@ fn writable_destination(path: &std::path::Path) -> Result<(), DevError> {
 }
 
 fn read_config(path: &Path) -> Result<Option<String>, DevError> {
-    match std::fs::read_to_string(path) {
+    match crate::fs_probe::read_text_input(path) {
         Ok(text) => Ok(Some(text)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(DevError::Config(format!(
@@ -269,9 +269,8 @@ fn do_install(config_path: &std::path::Path) -> Result<(), DevError> {
         "build.{WRAPPER_KEY} = \"{wrapper}\" written to {}",
         crate::output::path(config_path)
     ));
-    output::guard_msg(
-        "cargo uses the enrolled guard when it selects this wrapper setting. +         A wrapper change invalidates cargo's fingerprint once per target dir",
-    );
+    output::guard_msg("a wrapper change invalidates cargo's fingerprint once per target dir");
+    report_effective_wrappers();
     Ok(())
 }
 
@@ -442,6 +441,7 @@ fn status(config_path: &std::path::Path) -> Result<(), DevError> {
     let (doc, _) = load_doc(config_path)?;
     let configured = configured_wrapper(&doc, config_path)?;
     let install_path = guard_bin_path().ok();
+    report_effective_wrappers();
     match classify_wrapper(configured, install_path.as_deref()) {
         Wrapper::ThisInstall => {
             if let Some(wrapper) = configured {
@@ -464,17 +464,73 @@ fn status(config_path: &std::path::Path) -> Result<(), DevError> {
         }
         Wrapper::Foreign(wrapper) => {
             output::guard_msg(&format!(
-                "a different wrapper is configured: build.{WRAPPER_KEY} = \"{wrapper}\" - the guard is NOT active"
+                "a different wrapper is enrolled: build.{WRAPPER_KEY} = \"{wrapper}\" in {}",
+                crate::output::path(config_path)
             ));
         }
         Wrapper::None => {
             output::guard_msg(&format!(
-                "guard not installed (no build.{WRAPPER_KEY} in {}) - `brokkr guard --install` enrolls it",
+                "guard not enrolled (no build.{WRAPPER_KEY} in {}) - `brokkr guard --install` enrolls it",
                 crate::output::path(config_path)
             ));
         }
     }
     Ok(())
+}
+
+/// Describe a Cargo launch from this directory with the current environment.
+/// An individual launch may add command-line config or change its environment.
+fn report_effective_wrappers() {
+    let env = crate::rustflags::EffectiveEnv::new(&[]);
+    let files = std::env::current_dir()
+        .map_err(DevError::from)
+        .and_then(|cwd| crate::rustflags::read_config_files_under(&cwd, env));
+    let files = match files {
+        Ok(files) => files,
+        Err(error) => {
+            output::guard_msg(&format!("effective Cargo wrappers unavailable: {error}"));
+            return;
+        }
+    };
+    for (key, env_keys) in [
+        (WRAPPER_KEY, ["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"]),
+        (
+            "rustc-workspace-wrapper",
+            [
+                "RUSTC_WORKSPACE_WRAPPER",
+                "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+            ],
+        ),
+    ] {
+        let setting = env_keys
+            .into_iter()
+            .find_map(|name| {
+                env.get_os(name)
+                    .and_then(|value| value.into_string().ok())
+                    .map(|value| (Some(value), name.to_owned()))
+            })
+            .or_else(|| {
+                files.iter().find_map(|(path, doc)| {
+                    let value = doc.get("build")?.as_table()?.get(key)?;
+                    let source = format!("build.{key} in {}", output::path(path));
+                    Some((value.as_str().map(str::to_owned), source))
+                })
+            });
+        match setting {
+            Some((Some(value), source)) if value.is_empty() => {
+                output::guard_msg(&format!("effective {key}: disabled by {source}"));
+            }
+            Some((Some(value), source)) => {
+                output::guard_msg(&format!("effective {key}: {value:?} from {source}"));
+            }
+            Some((None, source)) => {
+                output::guard_msg(&format!(
+                    "effective {key} unavailable: {source} must be a string"
+                ));
+            }
+            None => output::guard_msg(&format!("effective {key}: none selected")),
+        }
+    }
 }
 
 fn report_configured_guard(config_path: &Path, wrapper: &str, heading: &str, update: &str) {
@@ -484,7 +540,7 @@ fn report_configured_guard(config_path: &Path, wrapper: &str, heading: &str, upd
     ));
     if !PathBuf::from(wrapper).exists() {
         output::warn(
-            "the configured guard binary does not exist - cargo will fail until the owning install restores it or `brokkr guard --remove` unsets it",
+            "cargo invocations that select the missing enrolled guard will fail until the owning install restores it or `brokkr guard --remove` unsets it",
         );
         return;
     }

@@ -191,7 +191,16 @@ fn read_baseline(
     snapshot_id: &str,
     path: &Path,
 ) -> Result<Option<(compare::DecodedPng, f64)>, DevError> {
-    let bytes = read_image(path)?;
+    let mut bytes = read_image(path)?;
+    if bytes.is_none() {
+        if db.baseline(snapshot_id, None)? == SnapshotBaseline::Missing {
+            return Ok(None);
+        }
+        // A lock-free reader can miss the PNG just before the first rename
+        // and see SQLite's confirmation just after it. Retry the file read
+        // once after SQLite says a baseline is expected.
+        bytes = read_image(path)?;
+    }
     if let Some(bytes) = bytes {
         // Legacy scores have no historical fingerprint. Ordinary reads keep
         // their pairs usable. Approval only pins the old bytes for replacement.
@@ -204,8 +213,6 @@ fn read_baseline(
         } else if let SnapshotBaseline::Approved(score) = db.baseline(snapshot_id, Some(&digest))? {
             return Ok(Some((image, score)));
         }
-    } else if db.baseline(snapshot_id, None)? == SnapshotBaseline::Missing {
-        return Ok(None);
     }
     Err(DevError::Verify(format!(
         "{snapshot_id} has unmatched approval metadata and approved.png. Restore the matching baseline."
@@ -308,6 +315,8 @@ fn parse_snapshot_metadata(stdout: &[u8]) -> Result<SnapshotMeta, DevError> {
 
 #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
 struct SnapshotMeta {
+    // These labels describe the selected adapter. A device and driver
+    // receipt needs the renderer to emit the rest of its AdapterInfo.
     adapter: String,
     backend: String,
 }

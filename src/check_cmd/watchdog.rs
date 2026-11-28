@@ -23,7 +23,10 @@
 // the main thread unwinds through its normal exit path, which exits 124.
 // Journal, report and console I/O run on workers. If unwind or diagnostic
 // writes stall past [`UNWIND_GRACE`], the backstop gives tree restoration and
-// history a bounded cleanup window, then exits directly.
+// history a bounded cleanup window, then exits directly. A console or journal
+// write still blocked at that point is abandoned, not awaited. Discovering and
+// verifying descendants needs `/proc`; a kill path without it would need the
+// hold cgroup to survive teardown.
 
 /// How long a `brokkr check` run may hold the lock before the watchdog
 /// kills it. Measured from lock acquisition, so a wait behind another brokkr
@@ -74,16 +77,17 @@ impl PhaseClock {
     }
 }
 
-// The low byte indexes Phase::ALL, with zero for no phase. The next three
-// bits retain the expired clock through unwind while the active phase closes.
+// The low byte indexes Phase::ALL, with zero for no phase. The next bits
+// retain expiry through unwind and close the clock at the verdict boundary.
 // The high bits are monotonic microseconds since the run started. One atomic
-// update decides whether expiry or a phase transition happened first.
+// update orders expiry, phase transitions and the final verdict.
 const PHASE_MASK: u64 = 0xff;
 const PHASE_EXPIRED: u64 = 1 << 8;
 const RUN_EXPIRED: u64 = 1 << 9;
 const PHASE_CLOSED: u64 = 1 << 10;
+const VERDICT_SEALED: u64 = 1 << 11;
 const STOP_MASK: u64 = PHASE_EXPIRED | RUN_EXPIRED;
-const CLOCK_SHIFT: u32 = 11;
+const CLOCK_SHIFT: u32 = 12;
 const _: () = assert!(Phase::ALL.len() <= u8::MAX as usize);
 
 struct CheckRun {
@@ -91,6 +95,7 @@ struct CheckRun {
     limit: Option<Duration>,
     clock: AtomicU64,
     disarm: AtomicBool,
+    journal: RunJournal,
     report: Mutex<Option<Report>>,
     report_poison_reported: AtomicBool,
     rustdoc_guesses: Mutex<std::collections::HashSet<String>>,
@@ -114,6 +119,7 @@ impl CheckRun {
             limit,
             clock: AtomicU64::new(0),
             disarm: AtomicBool::new(false),
+            journal: RunJournal::default(),
             report: Mutex::default(),
             report_poison_reported: AtomicBool::new(false),
             rustdoc_guesses: Mutex::default(),
@@ -130,7 +136,7 @@ impl CheckRun {
 
     fn phase_clock(&self) -> Option<PhaseClock> {
         let state = self.clock.load(Ordering::Acquire);
-        if state & PHASE_CLOSED != 0 {
+        if state & (PHASE_CLOSED | VERDICT_SEALED) != 0 {
             return None;
         }
         self.decode_clock(state)
@@ -141,7 +147,7 @@ impl CheckRun {
             return;
         };
         // Round up so encoding the start cannot shorten the ceiling.
-        // The timestamp saturates after more than 280 years.
+        // The timestamp saturates after more than 140 years.
         let elapsed = self.started.elapsed().as_nanos().div_ceil(1_000);
         let micros = u64::try_from(elapsed)
             .unwrap_or(u64::MAX)
@@ -149,7 +155,7 @@ impl CheckRun {
         let word = (micros << CLOCK_SHIFT) | (index as u64 + 1);
         self.clock
             .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-                (state & STOP_MASK == 0).then_some(word)
+                (state & (STOP_MASK | VERDICT_SEALED) == 0).then_some(word)
             })
             .ok();
     }
@@ -158,7 +164,7 @@ impl CheckRun {
         self.clock
             .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
                 Some(if state & STOP_MASK == 0 {
-                    0
+                    state & VERDICT_SEALED
                 } else {
                     state | PHASE_CLOSED
                 })
@@ -186,19 +192,50 @@ impl CheckRun {
         self.watchdog_deadline(self.clock.load(Ordering::Acquire))
     }
 
-    fn expire(&self, now: Instant) -> Option<WatchdogDeadline> {
+    fn close_journal(&self) -> bool {
+        self.journal.close(|| self.fired().is_some())
+    }
+
+    fn seal_verdict(&self, now: Instant) -> Option<WatchdogDeadline> {
+        // An expiry already published wins and keeps its unwind backstop.
+        // Check the deadline here as well in case the worker is between polls.
+        // Once sealed, the result can be exposed to readers of either stream.
+        self.clock
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                let expiry = if state & (STOP_MASK | VERDICT_SEALED) == 0 {
+                    self.expiry_flag(state, now)
+                } else {
+                    0
+                };
+                Some(state | VERDICT_SEALED | expiry)
+            })
+            .ok();
+        self.fired()
+    }
+
+    fn expiry_flag(&self, state: u64, now: Instant) -> u64 {
+        if self.limit.is_some_and(|limit| now >= self.started + limit) {
+            RUN_EXPIRED
+        } else if self.decode_clock(state).is_some_and(|clock| now >= clock.deadline()) {
+            PHASE_EXPIRED
+        } else {
+            0
+        }
+    }
+
+    fn poll_deadline(&self, now: Instant) -> Option<WatchdogDeadline> {
         let mut state = self.clock.load(Ordering::Acquire);
         loop {
             if state & STOP_MASK != 0 {
+                return self.watchdog_deadline(state);
+            }
+            if state & VERDICT_SEALED != 0 {
                 return None;
             }
-            let flag = if self.limit.is_some_and(|limit| now >= self.started + limit) {
-                RUN_EXPIRED
-            } else if self.decode_clock(state).is_some_and(|clock| now >= clock.deadline()) {
-                PHASE_EXPIRED
-            } else {
+            let flag = self.expiry_flag(state, now);
+            if flag == 0 {
                 return None;
-            };
+            }
             let expired = state | flag;
             match self.clock.compare_exchange(state, expired, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => return self.watchdog_deadline(expired),
@@ -264,8 +301,16 @@ impl CheckWatchdog {
         let thread = std::thread::Builder::new()
             .name("check-watchdog".into())
             .spawn(move || {
-                while !worker.disarm.load(Ordering::Acquire) {
-                    if let Some(deadline) = worker.expire(Instant::now()) {
+                loop {
+                    let disarmed = worker.disarm.load(Ordering::Acquire);
+                    // Drop can follow a foreground expiry before the worker's
+                    // next poll. A published stop still belongs to this worker.
+                    let deadline = if disarmed {
+                        worker.fired()
+                    } else {
+                        worker.poll_deadline(Instant::now())
+                    };
+                    if let Some(deadline) = deadline {
                         let why = match deadline.phase {
                             None => format!(
                                 "{command} exceeded its {} whole-run ceiling",
@@ -277,7 +322,11 @@ impl CheckWatchdog {
                                 output::format_duration(phase.ceiling()),
                             ),
                         };
-                        fire(why, &worker.disarm);
+                        fire(why, &worker);
+                        return;
+                    }
+                    let clock = worker.clock.load(Ordering::Acquire);
+                    if disarmed || clock & (STOP_MASK | VERDICT_SEALED) == VERDICT_SEALED {
                         return;
                     }
                     // Retain the existing poll interval. Drop unparks the
@@ -324,7 +373,7 @@ impl Drop for CheckWatchdog {
 }
 
 /// Start best-effort diagnostics and stop the run after publishing expiry.
-fn fire(why: String, disarm: &AtomicBool) {
+fn fire(why: String, run: &Arc<CheckRun>) {
     let (unwind, finished) = std::sync::mpsc::channel();
     let started = std::time::Instant::now();
     // The sweep discovers and verifies process identities via /proc.
@@ -339,14 +388,15 @@ fn fire(why: String, disarm: &AtomicBool) {
             backstop_exit();
         }
     });
+    let journal_run = Arc::clone(run);
     let diagnostics = WatchdogDiagnostics::start(
         why,
-        journal_watchdog_fired,
+        move || journal_run.journal.write_watchdog_marker(),
         collect_in_flight,
         output::error_forced,
     );
     if let Some(backstop) = backstop {
-        if fire_with(disarm, UNWIND_GRACE, &diagnostics, &FireEffects {
+        if fire_with(&run.disarm, UNWIND_GRACE, &diagnostics, &FireEffects {
             backstop: &|| {
                 unwind.send(UnwindResult::Expired).ok();
             },
@@ -357,7 +407,7 @@ fn fire(why: String, disarm: &AtomicBool) {
         backstop.join().ok();
     } else {
         // Fall back to the timer on this thread if a worker cannot start.
-        fire_with(disarm, UNWIND_GRACE, &diagnostics, &FireEffects::REAL);
+        fire_with(&run.disarm, UNWIND_GRACE, &diagnostics, &FireEffects::REAL);
     }
 }
 
@@ -627,36 +677,44 @@ mod watchdog_tests {
     }
 
     #[test]
-    fn phase_expiry_survives_close_and_stays_with_its_run() {
+    fn expiry_and_verdict_keep_their_order() {
         let first = CheckRun::new(None);
         first.enter_phase(Phase::Gremlins);
         let at = first.phase_clock().expect("phase in flight").deadline();
         let stop = WatchdogDeadline { phase: Some(Phase::Gremlins), at };
-        assert_eq!(first.expire(at), Some(stop));
+        assert_eq!(first.poll_deadline(at), Some(stop));
         first.leave_phase();
         assert!(first.phase_clock().is_none());
-        assert_eq!(first.fired(), Some(stop));
+        assert_eq!(first.seal_verdict(at), Some(stop));
 
-        let second = CheckRun::new(None);
+        let limit = Duration::from_secs(1);
+        let second = CheckRun::new(Some(limit));
         assert!(second.fired().is_none());
         assert!(second.phase_clock().is_none());
         second.enter_phase(Phase::ScriptCheck);
         assert_eq!(second.phase_clock().expect("phase in flight").phase, Phase::ScriptCheck);
+        assert!(second.seal_verdict(second.started).is_none());
+        second.leave_phase();
+        assert!(second.poll_deadline(second.started + limit).is_none());
+
+        let third = CheckRun::new(Some(limit));
+        let at = third.started + limit;
+        let stop = WatchdogDeadline { phase: None, at };
+        assert_eq!(third.seal_verdict(at), Some(stop));
+        assert_eq!(third.poll_deadline(at), Some(stop));
     }
 
     /// The watchdog's append can record why the run stopped while an ordinary
     /// writer holds the journal mutex.
     #[test]
     fn watchdog_records_its_deadline_without_the_journal_lock() {
-        let _journal = JOURNAL_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let run = Arc::new(CheckRun::new(None));
         let root = crate::test_scratch::scratch("watchdog", "firing_journal");
         let unit = BinaryUnit::of(&test_binary_for_tests("core", "lib", "core"));
         let pair = PairId { shape: "s".into(), resolution: Resolution::Combined, unit, test: "queued".into() };
         let plan = AccountingPlan {
             run_id: new_run_id(),
             complete: true,
-            // A lane index no other test's tap uses: the journal is process-wide,
-            // and a concurrently running test's records may land in it too.
             lanes: vec![LaneRecord {
                 inventory: Inventory::Prepared {
                     executions: vec![pair],
@@ -665,24 +723,26 @@ mod watchdog_tests {
                     artifacts: Vec::new(),
                     unlisted: Vec::new(),
                 },
-                ..LaneRecord::empty(LaneIdx::new(7_777), "lane".into(), LaneKind::Parallel, "s".into())
+                ..LaneRecord::empty(LaneIdx::new(0), "lane".into(), LaneKind::Parallel, "s".into())
             }],
             ..AccountingPlan::default()
         };
-        let paths = accounting_open(&root, &plan).expect("open the journal");
+        let paths = run.journal.open(&root, &plan).expect("open the journal");
 
         let (locked_tx, locked_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let writer_run = Arc::clone(&run);
         let wedged = std::thread::spawn(move || {
-            with_journal_locked(|| {
+            writer_run.journal.with_writer_locked(|| {
                 locked_tx.send(()).expect("signal");
                 release_rx.recv().ok();
             });
         });
         locked_rx.recv().expect("the wedged thread holds the lock");
         let (written, completed) = std::sync::mpsc::channel();
+        let journal_run = Arc::clone(&run);
         let append = spawn_watchdog_worker("check-watchdog-journal", move || {
-            journal_watchdog_fired();
+            journal_run.journal.write_watchdog_marker();
             written.send(()).ok();
         });
         let result = completed.recv_timeout(TEST_WAIT);
@@ -693,7 +753,7 @@ mod watchdog_tests {
             .join()
             .expect("append worker");
         let (records, closed, errors) = read_journal(&paths.journal);
-        journal_close();
+        run.close_journal();
         result.expect("append completed while the journal mutex was held");
         assert!(!closed);
         let r = reconcile(&plan, &records, closed, errors);

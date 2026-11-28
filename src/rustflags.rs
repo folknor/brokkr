@@ -650,7 +650,8 @@ fn push_config_document(
         )));
     }
 
-    let text = std::fs::read_to_string(path).map_err(|error| config_read_error(path, &error))?;
+    let text =
+        crate::fs_probe::read_text_input(path).map_err(|error| config_read_error(path, &error))?;
     let doc = text.parse::<toml::Table>().map_err(|error| {
         crate::error::DevError::Config(format!(
             "could not parse Cargo config {}: {error}",

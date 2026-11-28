@@ -61,8 +61,16 @@ pub(crate) use plan::{
 pub(crate) use procgroup::{Chunk, read_chunk};
 pub(crate) use run::{
     Launch, Leader, LibtestInvocation, LibtestRun, Observe, ShimMode, effective_test_threads,
-    run_libtest, run_listing,
+    run_libtest, run_libtest_with_stdout_cancel, run_listing,
 };
+
+/// Environment supplied to libtest, with Cargo's text evaluator kept at
+/// the Cargo entry point and native values available for direct launches.
+#[derive(Clone, Copy)]
+pub(crate) enum LibtestEnv<'a> {
+    Cargo(&'a [(&'a str, &'a str)]),
+    Direct(&'a [(&'a str, &'a std::ffi::OsStr)]),
+}
 
 // Internal paths shared only among runner modules and the harness shim.
 use deadline::{
@@ -81,7 +89,7 @@ use procgroup::DRAIN_GRACE;
 use procgroup::direct_child_pids;
 use procgroup::{
     clone_buffer, clone_hung, drain_stderr, drain_to_buffer, join_drains,
-    spawn_cargo_process_group, spawn_process_group,
+    spawn_cargo_process_group, spawn_direct_process_group,
 };
 
 /// Run as the harness shim when this process was launched as one; `None`

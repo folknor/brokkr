@@ -469,7 +469,7 @@ fn furnish(git_root: &Path, slot: &Path, checkout: &Path) -> Result<(), DevError
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
-    let base = crate::build::project_info(Some(git_root))?.target_dir;
+    let base = crate::build::project_info(git_root)?.target_dir;
     let dir = target_destination(&base, slot, linked.as_deref())?.ok_or_else(|| {
         DevError::Refused(format!(
             "worktree target link {} does not point into Cargo's current target root; \
@@ -567,15 +567,54 @@ fn sibling_link_present(slot: &Path, link: &Path, destination: &Path) -> Result<
 /// `../pbfhogg/crates/x`). A dependency climbing further than one level is an
 /// error: the slot is the only level brokkr controls.
 fn outside_path_deps(checkout: &Path) -> Result<Vec<OsString>, DevError> {
+    // Restrict the capped Git capture to manifests. A repository with enough
+    // manifests can still exceed the cap until Git can stream records.
+    // Cargo config path overrides can come from outside the commit and use
+    // Cargo's config-relative paths. This scan supplies links for manifest
+    // declarations only.
+    let listing = crate::git::run_read(
+        checkout,
+        "ls-files Cargo.toml",
+        [
+            "ls-files",
+            "-z",
+            "--cached",
+            "--deduplicate",
+            "--",
+            ":(top,glob)**/Cargo.toml",
+        ],
+        &[
+            ("GIT_LITERAL_PATHSPECS", "0"),
+            ("GIT_GLOB_PATHSPECS", "0"),
+            ("GIT_NOGLOB_PATHSPECS", "0"),
+            ("GIT_ICASE_PATHSPECS", "0"),
+        ],
+        crate::git::ReadDeadline::Standard,
+    )?;
+    if listing.is_empty() {
+        return Ok(Vec::new());
+    }
+    let malformed = || {
+        DevError::ContractViolation(format!(
+            "git ls-files returned an invalid manifest listing in {}",
+            output::path(checkout)
+        ))
+    };
+    let records = listing.strip_suffix(b"\0").ok_or_else(malformed)?;
     let mut out = Vec::new();
-    for rel in crate::git::index_paths(checkout)? {
-        if rel.file_name() != Some(OsStr::new("Cargo.toml")) {
-            continue;
+    for record in records.split(|byte| *byte == 0) {
+        let rel = Path::new(OsStr::from_bytes(record));
+        if rel.file_name() != Some(OsStr::new("Cargo.toml"))
+            || !rel
+                .components()
+                .all(|part| matches!(part, Component::Normal(_)))
+        {
+            return Err(malformed());
         }
         // Cargo starts at the checkout root and applies source overrides
         // only from the workspace root.
         let root_manifest = rel == Path::new("Cargo.toml");
-        let path = checkout.join(&rel);
+        let path = checkout.join(rel);
         let manifest = match crate::manifest::read_manifest(&path) {
             Ok(manifest) => manifest,
             Err(error) if root_manifest && !path.is_symlink() => {
@@ -600,7 +639,7 @@ fn outside_path_deps(checkout: &Path) -> Result<Vec<OsString>, DevError> {
                         "{} has a path dependency '{dep}' reaching more than one level above \
                          the repository; a --commit worktree can only provide siblings of \
                          the checkout",
-                        crate::output::path(&rel)
+                        crate::output::path(rel)
                     )));
                 }
             }
@@ -873,7 +912,7 @@ pub fn remove_one(git_root: &Path, slot: &Path) -> Result<(), DevError> {
     let dest = std::fs::read_link(slot.join(TARGET_LINK))
         .ok()
         .and_then(|linked| {
-            let candidate = crate::build::project_info(Some(git_root))
+            let candidate = crate::build::project_info(git_root)
                 .and_then(|info| target_destination(&info.target_dir, slot, Some(&linked)));
             match candidate {
                 Ok(Some(dest)) => dest.is_dir().then_some(dest),

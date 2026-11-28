@@ -848,9 +848,12 @@ rules of its own:
   retry budget. Other bare statuses, including 502 and 503, are retryable
   and can grant the extra attempt described below.
 - **A transport error** is proved unapplied only when the connection never
-  existed: the name didn't resolve, connecting timed out, or the
-  connection was refused. Each attempt makes one fresh connection (no
-  redirects, no idle pool, no retry inside the HTTP client), and on Linux a
+  existed: the name didn't resolve, connecting timed out, the connection
+  was refused, or an HTTP proxy refused or abandoned the CONNECT before the
+  tunnel existed (ureq's `ConnectProxyFailed`). Such a failure retries under
+  the ordinary budget and grants no extra attempt. Each attempt makes one
+  fresh connection (no redirects, no idle pool, no retry inside the HTTP
+  client), and on Linux a
   TCP socket reports a refusal only before it connected. Every other
   transport error is uncertain.
 - **An attempt is never cut short of the server's deadline.** An attempt

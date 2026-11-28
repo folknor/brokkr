@@ -1071,8 +1071,10 @@ the fixture pulls in fails.
 
 That check is containment, not graph equivalence: where the main lock holds
 two versions of a crate, a fixture edge may resolve to either. Every lint run
-is then `--locked`. brokkr reads the lock's bytes before the first variant
-and compares them after each variant, even on an operational error.
+is then `--locked`. Before the first variant, brokkr records the lock bytes
+and identifies any existing symlink. After each variant, even on an
+operational error, brokkr checks the bytes and detects a change from a
+regular file to a symlink or a replacement of the original symlink.
 A changed or unreadable lock stops the fixture. A passing fixture keeps the
 resolved lock in its own directory. If seeding, validation or a lint
 variant fails, brokkr restores the previous file's contents and permissions,

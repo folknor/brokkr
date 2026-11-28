@@ -333,47 +333,88 @@ pub(super) fn with_seed<T>(
     result
 }
 
-pub(super) fn verify_unchanged(path: &Path, before: &[u8]) -> Result<(), String> {
-    let mut after = Vec::new();
-    // One extra byte distinguishes an appended lock without reading an
-    // arbitrarily larger replacement under the phase ceiling.
-    open_lock(path)
-        .and_then(|file| file.take(before.len() as u64 + 1).read_to_end(&mut after))
-        .map_err(|e| {
+/// Preserve a fixture's existing symlink layout while detecting a replacement
+/// link even if its referent has the original bytes.
+pub(super) struct LockSnapshot {
+    link: Option<LockLink>,
+    bytes: Vec<u8>,
+}
+
+impl LockSnapshot {
+    pub(super) fn capture(path: &Path) -> io::Result<Self> {
+        let link = lock_link(path)?;
+        let mut bytes = Vec::new();
+        open_lock(path, link.is_some())?.read_to_end(&mut bytes)?;
+        if lock_link(path)? != link {
+            return Err(io::Error::other(
+                "lockfile entry changed while taking its snapshot",
+            ));
+        }
+        Ok(Self { link, bytes })
+    }
+
+    pub(super) fn verify_unchanged(&self, path: &Path) -> Result<(), String> {
+        let unchanged = self.matches(path).map_err(|e| {
             format!(
                 "cannot read {} after linting: {e}",
                 crate::output::path(path)
             )
         })?;
-    if after.as_slice() != before {
-        return Err("the fixture's Cargo.lock changed during the variant".into());
+        if !unchanged {
+            return Err("the fixture's Cargo.lock changed during the variant".into());
+        }
+        Ok(())
     }
-    Ok(())
+
+    fn matches(&self, path: &Path) -> io::Result<bool> {
+        if lock_link(path)? != self.link {
+            return Ok(false);
+        }
+        let mut after = Vec::new();
+        // One extra byte detects an append without reading an arbitrarily
+        // larger replacement under the phase ceiling.
+        open_lock(path, self.link.is_some())?
+            .take(self.bytes.len() as u64 + 1)
+            .read_to_end(&mut after)?;
+        Ok(after == self.bytes && lock_link(path)? == self.link)
+    }
 }
 
-fn open_lock(path: &Path) -> io::Result<std::fs::File> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "expected a regular lockfile",
-        ));
-    }
-    Ok(file)
+#[derive(PartialEq, Eq)]
+struct LockLink {
+    device: u64,
+    inode: u64,
+    target: PathBuf,
 }
 
-pub(super) fn read_lock_bytes(path: &Path) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    open_lock(path)?.read_to_end(&mut bytes)?;
-    Ok(bytes)
+fn lock_link(path: &Path) -> io::Result<Option<LockLink>> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_symlink() {
+        return Ok(None);
+    }
+    Ok(Some(LockLink {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        target: fs::read_link(path)?,
+    }))
+}
+
+fn open_lock(path: &Path, follow_link: bool) -> io::Result<fs::File> {
+    use crate::fs_probe::{LeafSymlinks, open_regular};
+
+    let symlinks = if follow_link {
+        LeafSymlinks::Follow
+    } else {
+        LeafSymlinks::Reject
+    };
+    open_regular(path, symlinks)?
+        .map(|(file, _)| file)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "expected a regular lockfile"))
 }
 
 pub(super) fn read_lock(path: &Path) -> io::Result<String> {
     let mut text = String::new();
-    open_lock(path)?.read_to_string(&mut text)?;
+    open_lock(path, true)?.read_to_string(&mut text)?;
     Ok(text)
 }
 
@@ -610,17 +651,19 @@ mod tests {
         let dir = crate::test_scratch::scratch("fixture_lint", "lock_stability");
         let path = dir.join("Cargo.lock");
         std::fs::write(&path, "before").unwrap();
-        let before = std::fs::read(&path).unwrap();
-        assert!(verify_unchanged(&path, &before).is_ok());
+        let before = LockSnapshot::capture(&path).unwrap();
+        assert!(before.verify_unchanged(&path).is_ok());
         std::fs::write(&path, "after").unwrap();
         assert!(
-            verify_unchanged(&path, &before)
+            before
+                .verify_unchanged(&path)
                 .unwrap_err()
                 .contains("changed")
         );
         std::fs::remove_file(&path).unwrap();
         assert!(
-            verify_unchanged(&path, &before)
+            before
+                .verify_unchanged(&path)
                 .unwrap_err()
                 .contains("cannot read")
         );

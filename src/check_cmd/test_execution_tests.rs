@@ -74,7 +74,7 @@ exit 0
                 args: LibtestArgs::from_argv(launch, &["harness.sh"]).expect("fixture argv"),
                 cwd: &root,
                 state_root: &root,
-                env: &[],
+                env: crate::test_runner::LibtestEnv::Direct(&[]),
                 context: RunContext::new(StopSignal::new(|| false), |_| {}),
                 abort: None,
             },
@@ -675,7 +675,7 @@ error: could not compile `core` (lib) due to 1 previous error
         let root = crate::test_scratch::scratch("check-output", "deep_macro_diagnostic");
         let out = format_clippy_multi("cargo clippy", &[r], None, &root, 1, &|_| true);
         assert!(out.contains("malformed cargo JSON on stdout line 1: recursion limit exceeded"));
-        assert_eq!(out.lines().filter(|line| *line == deep).count(), 1);
+        assert!(!out.contains(&deep));
         assert!(out.contains("error another compiler error"));
         assert!(out.contains("failed to run custom build command for `x-sys"));
     }
@@ -2308,13 +2308,13 @@ mod build_gate_tests {
     fn verifier(artifact: PlannedArtifact, strict: bool) -> (BuildVerifier, Arc<BuildGate>) {
         let gate = Arc::new(BuildGate::default());
         let v = BuildVerifier {
-            check: GateCheck {
+            check: Some(GateCheck {
                 artifacts: vec![artifact],
                 target_filters: Vec::new(),
                 runtime_fingerprint: Some(Vec::new()),
                 support_fingerprint: Vec::new(),
                 support: Vec::new(),
-            },
+            }),
             resolution: None,
             gate: Arc::clone(&gate),
             tap: LaneTap::new(42_001),
@@ -2324,6 +2324,7 @@ mod build_gate_tests {
         (v, gate)
     }
 
+    static DRAIN_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     const FINISHED: &str = r#"{"reason":"build-finished","success":true}"#;
 
     /// The run's own build stream is what the gate judges: the planned file
@@ -2333,16 +2334,16 @@ mod build_gate_tests {
     fn the_gate_judges_the_runs_own_build() {
         let (_, artifact, line) = planned("clean");
         let (mut v, gate) = verifier(artifact, true);
-        v.line(&line);
+        v.line(&line, &DRAIN_ACTIVE);
         assert_eq!(gate.state(), GateState::Pending, "nothing is decided before build-finished");
-        v.line(FINISHED);
+        v.line(FINISHED, &DRAIN_ACTIVE);
         assert_eq!(gate.state(), GateState::Clean);
 
         let (exe, artifact, line) = planned("drift");
         std::fs::write(&exe, b"another shape's build").expect("rebuild");
         let (mut v, gate) = verifier(artifact, false);
-        v.line(&line);
-        v.line(FINISHED);
+        v.line(&line, &DRAIN_ACTIVE);
+        v.line(FINISHED, &DRAIN_ACTIVE);
         assert!(matches!(gate.state(), GateState::Drift(d) if d.iter().any(|l| l.contains("different content"))));
     }
 
@@ -2350,9 +2351,9 @@ mod build_gate_tests {
     fn malformed_artifacts_fail_the_gate_even_with_a_success_record() {
         let (_, artifact, line) = planned("malformed");
         let (mut verifier, gate) = verifier(artifact, false);
-        verifier.line(r#"{"reason":"compiler-artifact"}"#);
-        verifier.line(&line);
-        verifier.line(FINISHED);
+        verifier.line(r#"{"reason":"compiler-artifact"}"#, &DRAIN_ACTIVE);
+        verifier.line(&line, &DRAIN_ACTIVE);
+        verifier.line(FINISHED, &DRAIN_ACTIVE);
         assert!(matches!(gate.state(), GateState::Failed(detail) if detail.contains("malformed")));
     }
 
@@ -2362,9 +2363,9 @@ mod build_gate_tests {
     fn an_unplanned_executable_or_envelope_is_drift() {
         let (_, artifact, line) = planned("envelope");
         let (mut v, gate) = verifier(artifact, true);
-        v.check.runtime_fingerprint = Some(vec!["build-script core out_dir=None linked=[] env=0000000000000000".into()]);
-        v.line(&line);
-        v.line(FINISHED);
+        v.check.as_mut().expect("check").runtime_fingerprint = Some(vec!["build-script core out_dir=None linked=[] env=0000000000000000".into()]);
+        v.line(&line, &DRAIN_ACTIVE);
+        v.line(FINISHED, &DRAIN_ACTIVE);
         assert!(matches!(gate.state(), GateState::Drift(d) if d.iter().any(|l| l.contains("launch envelope"))));
     }
 
@@ -2374,10 +2375,10 @@ mod build_gate_tests {
     fn a_failed_build_compares_nothing_and_later_output_is_ignored() {
         let (_, artifact, line) = planned("failed");
         let (mut v, gate) = verifier(artifact, true);
-        v.line(&line);
-        v.line(r#"{"reason":"build-finished","success":false}"#);
+        v.line(&line, &DRAIN_ACTIVE);
+        v.line(r#"{"reason":"build-finished","success":false}"#, &DRAIN_ACTIVE);
         assert_eq!(gate.state(), GateState::BuildFailed);
-        v.line(FINISHED);
+        v.line(FINISHED, &DRAIN_ACTIVE);
         assert_eq!(gate.state(), GateState::BuildFailed);
     }
 

@@ -42,14 +42,13 @@ mod accounting {
 
     pub(crate) use journal::{
         ACCOUNTING_BYTES_KEPT, ACCOUNTING_RUNS_KEPT, AccountingPaths, ChargedTo, JOURNAL_BYTES,
-        JournalRecord, LaneTap, PLAN_BYTES, StreamOrigin, Termination, TerminationCause,
+        JournalRecord, LaneTap, PLAN_BYTES, RunJournal, StreamOrigin, Termination, TerminationCause,
         TerminationScope, accounting_open,
-        journal_append, journal_close,
-        journal_watchdog_fired, new_run_id, record_run_stop, stop_cause,
+        journal_append, new_run_id, record_run_stop, stop_cause,
     };
     #[cfg(test)]
     pub(crate) use journal::{
-        JOURNAL_TEST_LOCK, accounting_base, is_run_id, read_journal, with_journal_locked,
+        accounting_base, is_run_id, read_journal,
     };
     pub(crate) use plan::*;
     pub(crate) use reconcile::*;
@@ -952,7 +951,7 @@ mod accounting_tests {
     /// beyond retention, and leaves the journal readable back.
     #[test]
     fn opening_a_run_prunes_old_records_and_journals() {
-        let _journal = JOURNAL_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let journal = RunJournal::default();
         let dir = crate::test_scratch::scratch("accounting", "open_prunes");
         let u = unit("core", "lib", "core");
         let base = accounting_base(&dir);
@@ -961,9 +960,9 @@ mod accounting_tests {
         }
         let mut p = plan(vec![lane(31_001, vec![pair(&u, "a")])]);
         p.run_id = "2000000000100-9".into();
-        let paths = accounting_open(&dir, &p).unwrap();
-        journal_append(&JournalRecord::LaneStarted { lane: 31_001 });
-        journal_close();
+        let paths = journal.open(&dir, &p).unwrap();
+        journal.append(&JournalRecord::LaneStarted { lane: 31_001 });
+        journal.close(|| false);
         let kept = std::fs::read_dir(&base).unwrap().count();
         assert_eq!(kept, journal::ACCOUNTING_RUNS_KEPT, "the opening run counts among the newest");
         assert!(paths.plan.exists() && paths.journal.exists());

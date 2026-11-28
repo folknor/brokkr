@@ -174,11 +174,7 @@ pub(super) fn finish_check(input: FinishInput<'_>) -> Result<(), DevError> {
         started,
     } = input;
 
-    // Nothing is running any more; drop the status line before the verdict so
-    // it is not redrawn under it.
-    output::disable_status_line();
-    // A fired ceiling or an interrupt is how the RUN stopped, whatever a lane
-    // recorded on its way down: it outranks the lane-level account.
+    // A stop sampled at the verdict boundary outranks the lane-level account.
     let failing_phase = reported_failure_phase(stop, failing_phase);
     match stop {
         Some(RunStop::Watchdog(_)) => {

@@ -9,11 +9,11 @@ use std::time::{Duration, Instant};
 use super::harness_shim;
 use super::procgroup::Drain;
 use super::{
-    BuildGate, Ceilings, Doorbell, ExecutionOutcome, HungTest, KillCause, LeaderHandle, ObsEvent,
-    Observation, ObservationSink, RunContext, StderrCaptureLoss, StreamEnd, StreamSource,
+    BuildGate, Ceilings, Doorbell, ExecutionOutcome, HungTest, KillCause, LeaderHandle, LibtestEnv,
+    ObsEvent, Observation, ObservationSink, RunContext, StderrCaptureLoss, StreamEnd, StreamSource,
     StreamTap, StrictPlan, TestTracker, WATCHDOG_POLL, clone_buffer, clone_hung,
     drain_libtest_json, drain_stderr, drain_to_buffer, join_drains, spawn_cargo_process_group,
-    spawn_process_group, watchdog_loop,
+    spawn_direct_process_group, watchdog_loop,
 };
 use crate::error::DevError;
 use crate::output::{CapturedOutput, Ending};
@@ -62,7 +62,7 @@ pub(crate) struct LibtestInvocation<'a> {
     pub(crate) args: super::LibtestArgs,
     pub(crate) cwd: &'a Path,
     pub(crate) state_root: &'a Path,
-    pub(crate) env: &'a [(&'a str, &'a str)],
+    pub(crate) env: LibtestEnv<'a>,
     pub(crate) context: RunContext,
     /// Set by the parallel lane when a sibling exceeds its budget.
     pub(crate) abort: Option<&'a AtomicBool>,
@@ -101,18 +101,46 @@ fn cargo_target<'a>(args: &[&'a str]) -> Option<&'a str> {
 /// Run one libtest invocation. Cargo and direct launches share process
 /// lifecycle, JSON observation, the watchdog, drains, cancellation and
 /// outcome reduction. Reconstructed human text is captured for display only.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_libtest<Out, Err, Fin>(
     launch: Launch<'_>,
     invocation: LibtestInvocation<'_>,
     ceilings: Ceilings,
     observe: &Observe,
-    forward_stdout_line: Out,
+    mut forward_stdout_line: Out,
     forward_stderr_line: Err,
     on_build_finished: Fin,
 ) -> Result<LibtestRun, DevError>
 where
     Out: FnMut(&str) + Send + 'static,
+    Err: FnMut(&str) + Send + 'static,
+    Fin: FnOnce(Duration) + Send + 'static,
+{
+    run_libtest_with_stdout_cancel(
+        launch,
+        invocation,
+        ceilings,
+        observe,
+        move |line, _| forward_stdout_line(line),
+        forward_stderr_line,
+        on_build_finished,
+    )
+}
+
+/// Like `run_libtest`, with the drain's cancellation flag available to a
+/// stdout callback that waits for work on another thread.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) fn run_libtest_with_stdout_cancel<Out, Err, Fin>(
+    launch: Launch<'_>,
+    invocation: LibtestInvocation<'_>,
+    ceilings: Ceilings,
+    observe: &Observe,
+    mut forward_stdout_line: Out,
+    forward_stderr_line: Err,
+    on_build_finished: Fin,
+) -> Result<LibtestRun, DevError>
+where
+    Out: FnMut(&str, &AtomicBool) + Send + 'static,
     Err: FnMut(&str) + Send + 'static,
     Fin: FnOnce(Duration) + Send + 'static,
 {
@@ -178,7 +206,10 @@ where
     let target_runner_env;
     let socket_env;
     let rustdoc_env;
-    let mut cargo_env = env.to_vec();
+    let mut cargo_env: Vec<(&str, &str)> = match env {
+        LibtestEnv::Cargo(pairs) => pairs.to_vec(),
+        LibtestEnv::Direct(_) => Vec::new(),
+    };
     if strict.is_some() {
         cargo_env.push((harness_shim::STRICT_ENV, "1"));
     }
@@ -211,24 +242,22 @@ where
     // Command::spawn returns the PID only after exec. Catch a stop before
     // starting the fork, then check it as soon as the group is registered.
     let _signals = crate::shutdown::SigtermGuard::install();
-    let (mut child, leader, program) = match launch {
-        Launch::Cargo => (
+    let (mut child, leader, program) = match (launch, env) {
+        (Launch::Cargo, LibtestEnv::Cargo(_)) => (
             spawn_cargo_process_group(args, cwd, &cargo_env, &context)?,
             Leader::Cargo,
             "cargo",
         ),
-        Launch::Direct { program } => (
-            spawn_process_group(
-                program,
-                args,
-                cwd,
-                &cargo_env,
-                &context,
-                crate::cargo_env::SpawnProfile::Plain,
-            )?,
+        (Launch::Direct { program }, LibtestEnv::Direct(pairs)) => (
+            spawn_direct_process_group(program, args, cwd, pairs, &context)?,
             Leader::TestBinary,
             program,
         ),
+        _ => {
+            return Err(DevError::Internal(
+                "libtest launch and environment disagree".into(),
+            ));
+        }
     };
     let leader_pid = child.id();
     // Before any reap, so its pidfd names this leader.
@@ -269,7 +298,7 @@ where
             &tracker_t,
             &cancel_t,
             stdout_tap,
-            forward_stdout_line,
+            |line| forward_stdout_line(line, &cancel_t),
         );
     });
 
@@ -527,21 +556,14 @@ pub(crate) fn run_listing(
     program: &str,
     args: &[&str],
     cwd: &Path,
-    env: &[(&str, &str)],
+    env: &[(&str, &std::ffi::OsStr)],
     wall: Duration,
     context: &RunContext,
 ) -> Result<ListingRun, DevError> {
     let start = Instant::now();
     // As in run_libtest, keep a request that lands before registration.
     let _signals = crate::shutdown::SigtermGuard::install();
-    let mut child = spawn_process_group(
-        program,
-        args,
-        cwd,
-        env,
-        context,
-        crate::cargo_env::SpawnProfile::Plain,
-    )?;
+    let mut child = spawn_direct_process_group(program, args, cwd, env, context)?;
     let pgid = child.id();
     let pidfd = crate::process::pidfd::open_own(pgid).ok().map(Arc::new);
     let reaper = crate::shutdown::GroupReaper::register(pgid, pidfd.as_ref().map(Arc::clone));

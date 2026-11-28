@@ -136,7 +136,7 @@ pub(crate) fn cmd_check(
             // The audit judges the planning snapshot. A pre-clippy script
             // can change workspace defaults, so ask again here through the
             // usual metadata cache and its input invalidation.
-            let whole = build::project_info(Some(project_root))?.bare_selection_is_whole_workspace;
+            let whole = build::project_info(project_root)?.bare_selection_is_whole_workspace;
             verify_workspace_doc_carrier(sweeps.tested(), doctests, whole)?;
         }
         run_build_phases(
@@ -187,9 +187,11 @@ pub(crate) fn cmd_check(
     // `--json` `package` field stays a string.
     let package_label = (!packages.is_empty()).then(|| packages.join(","));
 
-    // The watchdog publishes its deadline before requesting shutdown.
+    // Finish the status-line write while the whole-run clock can still fire.
+    output::disable_status_line();
+    let deadline = run.seal_verdict(std::time::Instant::now());
     let shutdown = crate::shutdown::is_shutdown_requested();
-    let stop = run_stop(&outcome, run.fired(), shutdown);
+    let stop = run_stop(&outcome, deadline, shutdown);
     finish_check(FinishInput {
         outcome: &outcome,
         stop,
@@ -273,7 +275,7 @@ pub(crate) fn cmd_check_selected(
         run_script_checks(project_root, &checks, Stage::PreClippy)
     };
     let elapsed = output::format_duration(started.elapsed());
-    if watchdog_fired().is_some() {
+    if active_check_run().and_then(|run| run.seal_verdict(std::time::Instant::now())).is_some() {
         return Err(DevError::ExitCode(WATCHDOG_EXIT_CODE));
     }
     if crate::shutdown::is_shutdown_requested()
@@ -948,7 +950,7 @@ fn run_build_phases(
     }
     if !schedule.skips(Phase::Prepare) {
         let mut p = run.in_phase(Phase::Prepare, || {
-            run_prepare_phase(a, certifying).map_err(Into::into)
+            run_prepare_phase(a, run, certifying).map_err(Into::into)
         })?;
         let proceed = if certifying {
             p.prep.error.is_none() && p.prep.plan.complete && p.paths.is_some()
@@ -996,10 +998,10 @@ fn run_build_phases(
                 PhaseFailure::Findings(Phase::Prepare),
             ));
         }
-        // The test phase is over, however it ended. Reconciliation reads the
-        // marker status from this close and the records written to disk.
+        // Close before replay so reconciliation can verify the journal frame.
+        // Later phase deadlines are reported through the command verdict.
         if p.paths.is_some() {
-            p.journal_marker_unconfirmed = close_run_journal();
+            p.journal_marker_unconfirmed = run.close_journal();
         }
         prepared = Some(p);
     }
@@ -1014,8 +1016,8 @@ fn run_build_phases(
 /// the test phase does not run). Otherwise it is a lane without an inventory:
 /// the markers go to the run log, since a lane that is unavailable by design
 /// would otherwise warn on every run, and the lane still runs.
-fn run_prepare_phase(a: &BuildPhaseArgs<'_>, certifying: bool) -> Result<Prepared, DevError> {
-    let info = build::project_info(Some(a.project_root))?;
+fn run_prepare_phase(a: &BuildPhaseArgs<'_>, run: &CheckRun, certifying: bool) -> Result<Prepared, DevError> {
+    let info = build::project_info(a.project_root)?;
     let owners = OwnerIndex::from_metadata_at(
         &info.workspace_root,
         a.project_root,
@@ -1063,7 +1065,7 @@ fn run_prepare_phase(a: &BuildPhaseArgs<'_>, certifying: bool) -> Result<Prepare
             output::detail(&format!("prepare: {marker}"));
         }
     }
-    let paths = match accounting_open(a.state_root, &prep.plan) {
+    let paths = match run.journal.open(a.state_root, &prep.plan) {
         Ok(p) => {
             output::detail(&format!(
                 "prepare: run {}, plan {}, journal {}",

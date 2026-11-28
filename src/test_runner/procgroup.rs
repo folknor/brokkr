@@ -1,5 +1,6 @@
 //! Process-group setup, output drains, and low-level pipe/process mechanics.
 
+use std::ffi::OsStr;
 #[cfg(test)]
 use std::fs;
 use std::io::Read;
@@ -49,48 +50,47 @@ pub(super) fn spawn_cargo_process_group(
 ) -> Result<std::process::Child, DevError> {
     // The cargo spawn profile, naming the check phase in flight (if any) so a
     // `[cargo_env]` failure is attributed to it.
-    let profile = crate::cargo_env::SpawnProfile::Cargo {
-        phase: crate::cargo_env::current_phase(),
-    };
-    spawn_process_group("cargo", args, cwd, env, context, profile)
-}
-
-/// Spawn `program` in its own process group with piped output. The general
-/// form behind [`spawn_cargo_process_group`]: the parallel test lane executes
-/// prebuilt test binaries directly (no cargo re-entry), so the program is a
-/// parameter rather than a constant.
-pub(super) fn spawn_process_group(
-    program: &str,
-    args: &[&str],
-    cwd: &Path,
-    env: &[(&str, &str)],
-    context: &RunContext,
-    profile: crate::cargo_env::SpawnProfile,
-) -> Result<std::process::Child, DevError> {
-    use std::os::unix::process::CommandExt;
-
-    // A shutdown already requested means the run is unwinding: a queued
-    // parallel binary, or the next sweep, must not start a group the handler
-    // will never see registered in time.
-    if context.stop.is_requested() {
-        return Err(DevError::Interrupted);
-    }
-
-    let policy = match profile {
-        crate::cargo_env::SpawnProfile::Plain => crate::process::spawn::ChildPolicy::test_process(),
-        crate::cargo_env::SpawnProfile::Cargo { phase } => {
-            crate::process::spawn::ChildPolicy::cargo_test(phase)
-        }
-    };
-    // Both runners register and reap this group from the spawning thread.
-    // Parent death covers the direct child; the orphan token covers descendants.
-    let mut cmd = policy.command(
-        program,
+    ensure_group_can_start(context)?;
+    let policy = crate::process::spawn::ChildPolicy::cargo_test(crate::cargo_env::current_phase());
+    let cmd = policy.command(
+        "cargo",
         args,
         Some(cwd),
         env,
         crate::shutdown::ChildIsolation::Inherit,
     )?;
+    spawn_group(cmd)
+}
+
+/// Spawn a prebuilt harness with native environment values.
+pub(super) fn spawn_direct_process_group(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    env: &[(&str, &OsStr)],
+    context: &RunContext,
+) -> Result<std::process::Child, DevError> {
+    ensure_group_can_start(context)?;
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args).current_dir(cwd).envs(env.iter().copied());
+    crate::process::spawn::ChildPolicy::test_process().apply_runtime_policy(&mut cmd);
+    spawn_group(cmd.into())
+}
+
+fn ensure_group_can_start(context: &RunContext) -> Result<(), DevError> {
+    // A queued binary or sweep must not start a group after its stop request.
+    if context.stop.is_requested() {
+        return Err(DevError::Interrupted);
+    }
+    Ok(())
+}
+
+fn spawn_group(
+    mut cmd: crate::process::spawn::PreparedCommand,
+) -> Result<std::process::Child, DevError> {
+    use std::os::unix::process::CommandExt as _;
+
+    // Both runners register and reap this group from the spawning thread.
     crate::process::spawn::capture_stdio(&mut cmd);
     cmd.process_group(0);
     crate::process::spawn::spawn(cmd, None)

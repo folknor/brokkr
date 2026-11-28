@@ -8,6 +8,7 @@ const https = require("https");
 const http = require("http");
 const { Buffer } = require("buffer");
 const { once } = require("events");
+const { pipeline } = require("stream/promises");
 const { inflateSync } = require("zlib");
 
 const cheerio = require("cheerio");
@@ -1017,11 +1018,24 @@ function serializeAttributes(node) {
 	return parts.join(" ");
 }
 
-function loadFixtureHtml(input, sourceCodeLocationInfo = false) {
-	// Selectors, parent context and CSS rewrites need the full tree. Layout
-	// output can be streamed after parsing, while retaining that context.
-	const html = fs.readFileSync(input, "utf-8");
-	return cheerio.load(html, { decodeEntities: false, sourceCodeLocationInfo });
+async function loadFixtureHtml(input, sourceCodeLocationInfo = false) {
+	// Selectors, parent context and CSS rewrites still need the full tree.
+	// Feed the parser UTF-8 chunks to avoid buffering the source separately.
+	let parser;
+	const parsed = new Promise((resolve, reject) => {
+		parser = cheerio.stringStream(
+			{ decodeEntities: false, sourceCodeLocationInfo },
+			(error, $) => {
+				if (error) reject(error);
+				else resolve($);
+			},
+		);
+	});
+	const [$] = await Promise.all([
+		parsed,
+		pipeline(fs.createReadStream(input, { encoding: "utf-8" }), parser),
+	]);
+	return $;
 }
 
 function writeFixtureHtml(output, html) {
@@ -1070,7 +1084,7 @@ function writeFixtureHtml(output, html) {
 // ---------------------------------------------------------------------------
 
 async function cmdPrepare(input, output, opts) {
-	const $ = loadFixtureHtml(input);
+	const $ = await loadFixtureHtml(input);
 
 	const cacheDir = opts.cacheDir;
 	const ahemFont = opts.ahemFont;
@@ -1262,8 +1276,8 @@ function buildExtractedDoc($, targets) {
 	return prettyPrint($);
 }
 
-function cmdExtract(input, output, opts) {
-	const $ = loadFixtureHtml(input);
+async function cmdExtract(input, output, opts) {
+	const $ = await loadFixtureHtml(input);
 
 	if (opts.from && opts.to) {
 		// Range extraction: --from / --to
@@ -1485,7 +1499,7 @@ function buildSelectorForSection(el, $) {
 }
 
 async function cmdOutline(input, opts) {
-	const $ = loadFixtureHtml(input, true);
+	const $ = await loadFixtureHtml(input, true);
 
 	const maxDepth = opts.full ? Infinity : opts.depth;
 	const showSelectors = opts.selectors;
@@ -1598,7 +1612,7 @@ async function main() {
 	if (parsed.command === "prepare") {
 		await cmdPrepare(parsed.input, parsed.output, parsed.opts);
 	} else if (parsed.command === "extract") {
-		cmdExtract(parsed.input, parsed.output, parsed.opts);
+		await cmdExtract(parsed.input, parsed.output, parsed.opts);
 	} else if (parsed.command === "outline") {
 		await cmdOutline(parsed.input, parsed.opts);
 	}

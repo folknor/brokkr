@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 
 use crate::config::{InstallAction, InstallStep};
 use crate::error::DevError;
+use crate::lockfile::LockGuard;
 use crate::output;
 use registry::{Owner, Registry};
 use tree::Observed;
@@ -107,10 +108,24 @@ fn refused(step: &str, msg: &str) -> DevError {
 /// installed. `steps` is `None` in a tree with no `brokkr.toml`, which still
 /// recovers: the registry is per user, not per project.
 pub fn preflight<'a>(steps: Option<Steps<'a>>, build_root: &'a Path) -> Result<Plan<'a>, DevError> {
-    preflight_with(steps, build_root, Home::from_env())
+    // The runnable already holds this lock. Use the live hold so journal
+    // recovery can finish if a stop arrives before preflight.
+    let hold = crate::lockfile::live_hold().ok_or_else(|| {
+        DevError::Internal("install preflight reached without the brokkr lock".into())
+    })?;
+    preflight_on(&hold, steps, build_root)
+}
+
+pub(crate) fn preflight_on<'a>(
+    hold: &LockGuard,
+    steps: Option<Steps<'a>>,
+    build_root: &'a Path,
+) -> Result<Plan<'a>, DevError> {
+    preflight_with(hold, steps, build_root, Home::from_env())
 }
 
 fn preflight_with<'a>(
+    _hold: &LockGuard,
     steps: Option<Steps<'a>>,
     build_root: &'a Path,
     home: Option<Home>,
@@ -600,6 +615,11 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
 
+    fn hold() -> LockGuard {
+        let (project, build) = crate::project::detect_roots().unwrap();
+        crate::lockfile::test_hold(&project, &build)
+    }
+
     /// A project tree, a home directory and a registry, all under scratch.
     struct World {
         root: PathBuf,
@@ -638,7 +658,8 @@ mod tests {
                 project,
                 project_root: &self.project,
             };
-            preflight_with(Some(s), &self.project, Some(self.home()))?.execute(None)
+            let hold = hold();
+            preflight_with(&hold, Some(s), &self.project, Some(self.home()))?.execute(Some(&hold))
         }
     }
 
@@ -767,7 +788,7 @@ mod tests {
             project: "p",
             project_root: &w.project,
         };
-        preflight_with(Some(s), &w.project, Some(w.home())).unwrap();
+        preflight_with(&hold(), Some(s), &w.project, Some(w.home())).unwrap();
         let missing = [copy("pub", "gen", "~/gen")];
         assert!(message(w.install("p", &missing)).contains("does not exist"));
     }

@@ -410,12 +410,7 @@ impl Fixture {
         };
         let mut argv = vec!["brokkr".to_owned(), "bench".to_owned(), bench.to_owned()];
         argv.extend(args.params.iter().cloned());
-        let invocation = crate::db::RunInvocation {
-            argv,
-            positional_tail: 0,
-            arm_key: String::new(),
-            arm_qualifier: None,
-        };
+        let invocation = crate::db::RunInvocation::from_argv(argv);
         let result = args
             .request(&self.detection.config.benches)
             .and_then(|request| request.run(&self.detection, &invocation));

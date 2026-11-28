@@ -79,9 +79,12 @@ impl MechanicalDb {
         self.inner.insert_run(run_id, commit, dirty, None)
     }
 
-    /// Stamp the run as finished. Called once the fixture loop has run to the
-    /// end; a run without the stamp (interrupted, aborted, killed) stays
-    /// `Incomplete` and is hidden from `status` and `approve`.
+    /// Publish completion and the final checkout check in the same update.
+    pub fn finish_run(&self, run_id: &str, dirty: bool) -> Result<(), DevError> {
+        self.inner.finish_run(run_id, dirty)
+    }
+
+    #[cfg(test)]
     pub fn mark_run_complete(&self, run_id: &str) -> Result<(), DevError> {
         self.inner.mark_run_complete(run_id)
     }

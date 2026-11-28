@@ -441,7 +441,8 @@ fn build_platforms(
         crate::rustflags::EffectiveEnv::new(env_refs),
     )
     .ok()
-    .map(String::into_bytes);
+    .as_deref()
+    .map(nextest_libdir_bytes);
     let host = HostPlatform::detect(PlatformLibdir::from_rustc_stdout(host_libdir))
         .map_err(|e| DevError::Build(format!("nextest host platform detection failed: {e}")))?;
     let target = target
@@ -451,11 +452,17 @@ fn build_platforms(
                 .ok_or_else(|| DevError::Internal("a present triple deserialized to none".into()))?;
             Ok::<_, DevError>(nextest_runner::platform::TargetPlatform::new(
                 triple,
-                PlatformLibdir::from_rustc_stdout(Some(t.libdir().as_bytes().to_vec())),
+                PlatformLibdir::from_rustc_stdout(Some(nextest_libdir_bytes(t.libdir()))),
             ))
         })
         .transpose()?;
     Ok(BuildPlatforms { host, target })
+}
+
+// The engine represents libdirs as UTF-8 paths. Keep the historical
+// replacement spelling at that dependency boundary until it takes OS paths.
+fn nextest_libdir_bytes(path: &Path) -> Vec<u8> {
+    path.to_string_lossy().into_owned().into_bytes()
 }
 
 /// The engine lane's build products, read into the engine by

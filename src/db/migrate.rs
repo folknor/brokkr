@@ -447,8 +447,7 @@ fn migrate_uuid(conn: &rusqlite::Connection) -> Result<(), DevError> {
     let mut stmt = conn.prepare("SELECT id FROM runs WHERE uuid IS NULL")?;
     let ids: Vec<i64> = stmt
         .query_map([], |row| row.get(0))?
-        .filter_map(Result::ok)
-        .collect();
+        .collect::<rusqlite::Result<_>>()?;
 
     let mut update = conn.prepare("UPDATE runs SET uuid = ?1 WHERE id = ?2")?;
     for id in ids {

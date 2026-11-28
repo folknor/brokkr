@@ -1,12 +1,12 @@
 //! Cargo's recorded launch environment and the executable it identified.
-//! A direct launch uses the record only after checking freshness and comparing
-//! the opened executable with the build and snapshot.
+//! A direct launch uses the record only after checking freshness and matching
+//! the helper's executable identity and digest against the build and snapshot.
 //! The probe and saved serve files both decode into a map of unique OS
 //! assignments. Reject an entry that the map could only store by dropping
 //! it or choosing among duplicates. Each file has its own framing.
 
 use std::ffi::{OsStr, OsString};
-use std::io::{BufRead, BufReader, Write as _};
+use std::io::{Read as _, Write as _};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
@@ -100,6 +100,8 @@ impl FrozenEnv {
 }
 
 /// One verified snapshot and the environment cargo computed for it.
+/// The command hold serializes brokkr's snapshot writers. Execution uses
+/// the published path, which programs can observe in argv and procfs.
 #[derive(Debug, Clone)]
 pub(crate) struct Program {
     pub(crate) path: PathBuf,
@@ -117,6 +119,7 @@ const PROBES_DIR: &str = "probes";
 
 impl Probe {
     pub(crate) fn prepare(
+        _hold: &crate::lockfile::LockGuard,
         root: &Path,
         env: &FullEnv,
         inline_rustflags: bool,
@@ -166,7 +169,7 @@ impl Probe {
                 crate::output::path(&self.record)
             ))
         })?;
-        verify_executable(&record.cwd.join(record.exe), built, snapshot)?;
+        verify_executable(&record, built, snapshot)?;
         Ok(FrozenEnv::from_record(record.env))
     }
 }
@@ -196,6 +199,7 @@ fn direct_runner(preflight: Preflight) -> Result<(String, bool), DevError> {
 struct Record {
     cwd: PathBuf,
     exe: PathBuf,
+    identity: protocol::ProbeIdentity,
     env: FullEnv,
 }
 
@@ -224,8 +228,15 @@ impl Record {
             return Err("field 1: cwd must be absolute".into());
         }
         let exe = path(protocol::EXE, 2)?;
+        if tokens.next() != Some(protocol::PROBE_IDENTITY) {
+            return Err("field 3: expected identity".into());
+        }
+        let identity = tokens
+            .next()
+            .and_then(protocol::ProbeIdentity::decode)
+            .ok_or("field 3: invalid executable identity")?;
         let mut env = FullEnv::new();
-        let mut field = 3;
+        let mut field = 4;
         while let Some(tag) = tokens.next() {
             if tag != protocol::ENV {
                 return Err(format!(
@@ -240,7 +251,12 @@ impl Record {
                 .ok_or_else(|| format!("field {field}: invalid or repeated env assignment"))?;
             field += 1;
         }
-        Ok(Self { cwd, exe, env })
+        Ok(Self {
+            cwd,
+            exe,
+            identity,
+            env,
+        })
     }
 }
 
@@ -279,15 +295,14 @@ fn require_fresh(stdout: &[u8]) -> Result<(), DevError> {
     Ok(())
 }
 
-fn verify_executable(probed: &Path, built: &Path, snapshot: &Path) -> Result<(), DevError> {
-    // The helper records the path it receives, so this checks the file the
-    // parent opens after the probe. An inode saved at build time would reject
-    // a fresh Cargo run that recreates the uplifted executable before handoff.
-    // Compare identity and bytes on the same opened probe file instead.
+fn verify_executable(record: &Record, built: &Path, snapshot: &Path) -> Result<(), DevError> {
+    // Cargo may recreate the uplifted executable during a fresh run. Compare
+    // its identity at runner handoff with what the build path names now.
+    let probed = record.cwd.join(&record.exe);
     let refused = |why: &str| {
         DevError::Refused(format!(
             "cargo's launch probe {why} (probe {}, build {}, snapshot {})",
-            crate::output::path(probed),
+            crate::output::path(&probed),
             crate::output::path(built),
             crate::output::path(snapshot),
         ))
@@ -308,38 +323,45 @@ fn verify_executable(probed: &Path, built: &Path, snapshot: &Path) -> Result<(),
     // O_PATH keeps the build-side check metadata-only. Nonblocking reads
     // let a FIFO replacement fail the regular-file check without waiting.
     let (_built_file, built_meta) = open(built, libc::O_PATH)?;
-    let (probe_file, probe_meta) = open(probed, libc::O_NONBLOCK)?;
-    if !probe_meta.is_file()
-        || (probe_meta.dev(), probe_meta.ino()) != (built_meta.dev(), built_meta.ino())
+    if !built_meta.is_file()
+        || (record.identity.device, record.identity.inode) != (built_meta.dev(), built_meta.ino())
     {
         return Err(refused("selected a different file from the build"));
     }
-    let (snapshot_file, snapshot_meta) = open(snapshot, libc::O_NONBLOCK)?;
+    let (mut snapshot_file, snapshot_meta) = open(snapshot, libc::O_NONBLOCK)?;
     if !snapshot_meta.is_file() {
         return Err(refused("expected a regular snapshot file"));
     }
-    let same = same_bytes(BufReader::new(probe_file), BufReader::new(snapshot_file))
-        .map_err(|error| refused(&format!("could not compare executable bytes: {error}")))?;
-    if !same {
+    let mut hash = protocol::sha256::Sha256State::new();
+    let mut remaining = snapshot_meta.len();
+    let mut buf = [0; 8192];
+    let read_failed = |error| refused(&format!("could not read the snapshot: {error}"));
+    while remaining > 0 {
+        let count = usize::try_from(remaining)
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
+        snapshot_file
+            .read_exact(&mut buf[..count])
+            .map_err(read_failed)?;
+        hash.update(&buf[..count]);
+        remaining -= u64::try_from(count).unwrap_or(u64::MAX);
+    }
+    let stamp = |meta: &std::fs::Metadata| {
+        (
+            meta.len(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+        )
+    };
+    if stamp(&snapshot_meta) != stamp(&snapshot_file.metadata().map_err(read_failed)?) {
+        return Err(refused("found the snapshot changed while being read"));
+    }
+    if hash.finish() != record.identity.digest {
         return Err(refused("selected bytes different from the snapshot"));
     }
     Ok(())
-}
-
-fn same_bytes(mut left: impl BufRead, mut right: impl BufRead) -> std::io::Result<bool> {
-    loop {
-        let a = left.fill_buf()?;
-        let b = right.fill_buf()?;
-        if a.is_empty() || b.is_empty() {
-            return Ok(a.is_empty() && b.is_empty());
-        }
-        let n = a.len().min(b.len());
-        if a[..n] != b[..n] {
-            return Ok(false);
-        }
-        left.consume(n);
-        right.consume(n);
-    }
 }
 
 /// Save the composed server launch map privately before publishing a serve.
@@ -408,13 +430,10 @@ fn peer_plan(snapshot: &Path, env: &FrozenEnv, base: &FullEnv) -> Result<Vec<u8>
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect()
     };
-    super::encode(&super::Plan {
-        peer: Some(super::PeerPlan {
-            exe: std::path::absolute(snapshot)?,
-            base: pairs(base),
-        }),
+    super::encode(&super::PeerPlan {
+        exe: std::path::absolute(snapshot)?,
+        base: pairs(base),
         sets: pairs(&env.0),
-        ..super::Plan::default()
     })
 }
 
@@ -526,8 +545,18 @@ mod tests {
 
     #[test]
     fn probe_preserves_os_bytes_and_resolves_relative_exe() {
-        let bytes = b"brokkr-launch-probe-v1\0cwd\0/root/\xff\0exe\0target/a\0env\0K\xff=v\xff=2\0env\0EMPTY=\0";
-        let record = Record::parse(bytes).unwrap();
+        let identity = protocol::ProbeIdentity {
+            device: 9,
+            inode: 42,
+            digest: [23; 32],
+        };
+        let bytes = [
+            b"brokkr-launch-probe-v2\0cwd\0/root/\xff\0exe\0target/a\0identity\0".as_slice(),
+            &identity.encode(),
+            b"\0env\0K\xff=v\xff=2\0env\0EMPTY=\0",
+        ]
+        .concat();
+        let record = Record::parse(&bytes).unwrap();
         assert_eq!(
             record.cwd.join(record.exe).as_os_str().as_bytes(),
             b"/root/\xff/target/a"
@@ -536,6 +565,9 @@ mod tests {
             record.env[OsStr::from_bytes(b"K\xff")].as_bytes(),
             b"v\xff=2"
         );
+        assert_eq!(record.identity.device, identity.device);
+        assert_eq!(record.identity.inode, identity.inode);
+        assert_eq!(record.identity.digest, identity.digest);
         assert!(record.env[OsStr::new("EMPTY")].is_empty());
         assert_eq!(
             Record::parse(&bytes[..bytes.len() - 1]).err(),
@@ -556,17 +588,17 @@ mod tests {
         ] {
             assert_eq!(
                 Record::parse(&[bytes.as_slice(), invalid].concat()).err(),
-                Some(format!("field 5: {reason}"))
+                Some(format!("field 6: {reason}"))
             );
         }
         assert_eq!(
-            Record::parse(b"brokkr-launch-probe-v1\0cwd\0relative\0exe\0a\0")
+            Record::parse(b"brokkr-launch-probe-v2\0cwd\0relative\0exe\0a\0")
                 .err()
                 .as_deref(),
             Some("field 1: cwd must be absolute")
         );
         assert_eq!(
-            Record::parse(b"brokkr-launch-probe-v1\0cwd\0/root\0")
+            Record::parse(b"brokkr-launch-probe-v2\0cwd\0/root\0")
                 .err()
                 .as_deref(),
             Some("field 2: expected exe")
@@ -583,6 +615,8 @@ mod tests {
         super::super::write_test_helper(&helper).unwrap();
         let record = root.join("record.probe");
         let exe = OsStr::from_bytes(b"target/\xff");
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::write(root.join(exe), b"probe executable").unwrap();
         let key = OsStr::from_bytes(b"K\xff");
         let value = OsStr::from_bytes(b"a\xff=b");
         let output = std::process::Command::new(&helper)
@@ -599,6 +633,7 @@ mod tests {
         let record = Record::parse(&std::fs::read(record).unwrap()).unwrap();
         assert_eq!(record.cwd, root);
         assert_eq!(record.exe, Path::new(exe));
+        verify_executable(&record, &root.join(exe), &root.join(exe)).unwrap();
         assert_eq!(
             record.env,
             FullEnv::from([
@@ -632,12 +667,25 @@ mod tests {
         std::fs::write(&built, b"same").unwrap();
         std::fs::hard_link(&built, &alias).unwrap();
         std::fs::copy(&built, &snapshot).unwrap();
-        assert!(verify_executable(&alias, &built, &snapshot).is_ok());
-        assert!(verify_executable(&snapshot, &built, &snapshot).is_err());
+        let meta = std::fs::metadata(&alias).unwrap();
+        let mut hash = protocol::sha256::Sha256State::new();
+        hash.update(b"same");
+        let record = Record {
+            cwd: dir.clone(),
+            exe: alias,
+            identity: protocol::ProbeIdentity {
+                device: meta.dev(),
+                inode: meta.ino(),
+                digest: hash.finish(),
+            },
+            env: FullEnv::new(),
+        };
+        assert!(verify_executable(&record, &built, &snapshot).is_ok());
+        assert!(verify_executable(&record, &snapshot, &snapshot).is_err());
         std::fs::write(&snapshot, b"diff").unwrap();
-        assert!(verify_executable(&alias, &built, &snapshot).is_err());
+        assert!(verify_executable(&record, &built, &snapshot).is_err());
         std::fs::write(&snapshot, b"same plus").unwrap();
-        assert!(verify_executable(&alias, &built, &snapshot).is_err());
+        assert!(verify_executable(&record, &built, &snapshot).is_err());
     }
 
     #[test]
@@ -651,7 +699,7 @@ mod tests {
         let finish = || probe.finish(fresh, &dir.join("built"), &dir.join("snapshot"));
         assert!(matches!(finish(), Err(DevError::Refused(reason))
                 if reason.contains("probe record") && reason.contains("unwritten")));
-        std::fs::write(&probe.record, b"brokkr-launch-probe-v1\0cwd\0/root\0").unwrap();
+        std::fs::write(&probe.record, b"brokkr-launch-probe-v2\0cwd\0/root\0").unwrap();
         assert!(matches!(finish(), Err(DevError::Refused(reason))
             if reason.contains("unwritten") && reason.contains("field 2: expected exe")));
     }

@@ -155,6 +155,8 @@ pub(crate) fn main() {
     let raw_argv: Vec<_> = std::env::args_os().collect();
     // The version banner needs no project, no config beyond the user-wide
     // results server, and no history row: answered before any of them.
+    // Its documented exit status is zero. The banner writer warns on a
+    // stdout failure without changing that status.
     if matches!(raw_argv.as_slice(), [_, flag] if flag == "--version" || flag == "-V") {
         crate::version_cmd::print_version();
         std::process::exit(EXIT_SUCCESS);

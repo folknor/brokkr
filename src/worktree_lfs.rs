@@ -18,7 +18,7 @@ use std::ffi::OsStr;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::error::DevError;
 
@@ -35,9 +35,10 @@ const VERSIONS: [&str; 3] = [
 /// One tracked file left as an LFS pointer.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Pointer {
-    /// Repository-relative path, lossily decoded for display and storage.
-    /// Bench history and its wire format carry a string. Distinct non-UTF-8
-    /// paths can share this spelling until the format can carry raw bytes.
+    /// Native repository-relative path for admission diagnostics.
+    raw_path: PathBuf,
+    /// Legacy bench-history field. Its wire format carries a string, so
+    /// distinct non-UTF-8 paths can still share this stored spelling.
     pub path: String,
     /// The object the pointer names, `sha256:<hex>`.
     pub oid: String,
@@ -64,6 +65,7 @@ pub fn inspect(checkout: &Path) -> Result<Vec<Pointer>, DevError> {
             continue;
         };
         found.push(Pointer {
+            raw_path: rel.to_path_buf(),
             path: rel.to_string_lossy().into_owned(),
             oid,
         });
@@ -209,16 +211,32 @@ fn pointer_oid(value: &str) -> Option<&str> {
 
 /// A bounded, single-line preview of an operator path. Escape before
 /// counting bytes and keep each escape sequence whole.
-fn path_preview(path: &str, limit: usize) -> String {
+fn path_preview(path: &[u8], limit: usize) -> String {
     const TRUNCATED_END: &str = "...\"";
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut preview = String::from("\"");
-    for ch in path.chars() {
-        let escaped = ch.escape_default();
-        if preview.len() + escaped.clone().count() + TRUNCATED_END.len() > limit {
-            preview.push_str(TRUNCATED_END);
-            return preview;
+    let limit = limit.saturating_sub(TRUNCATED_END.len());
+    for chunk in path.utf8_chunks() {
+        for ch in chunk.valid().chars() {
+            let escaped = ch.escape_default();
+            if preview.len() + escaped.clone().count() > limit {
+                preview.push_str(TRUNCATED_END);
+                return preview;
+            }
+            preview.extend(escaped);
         }
-        preview.extend(escaped);
+        for &byte in chunk.invalid() {
+            if preview.len() + 4 > limit {
+                preview.push_str(TRUNCATED_END);
+                return preview;
+            }
+            preview.extend([
+                '\\',
+                'x',
+                char::from(HEX[usize::from(byte >> 4)]),
+                char::from(HEX[usize::from(byte & 0xf)]),
+            ]);
+        }
     }
     preview.push('"');
     preview
@@ -227,7 +245,7 @@ fn path_preview(path: &str, limit: usize) -> String {
 /// An escaped, bounded pointer path for an operator line, including one
 /// read from stored bench history.
 pub(crate) fn pointer_path_preview(path: &str) -> String {
-    path_preview(path, 72)
+    path_preview(path.as_bytes(), 72)
 }
 
 /// The operator line for a worktree admitted with pointer text, including
@@ -241,7 +259,7 @@ pub fn warning(checkout: &Path, commit: &str, pointers: &[Pointer]) -> Option<St
     let mut paths: Vec<String> = pointers
         .iter()
         .take(SHOWN)
-        .map(|p| pointer_path_preview(&p.path))
+        .map(|p| path_preview(p.raw_path.as_os_str().as_bytes(), 72))
         .collect();
     let rest = pointers.len().saturating_sub(SHOWN);
     if rest > 0 {
@@ -249,7 +267,10 @@ pub fn warning(checkout: &Path, commit: &str, pointers: &[Pointer]) -> Option<St
     }
     Some(format!(
         "worktree for {commit} at {} contains {} tracked file{} with Git LFS pointer text: {}",
-        path_preview(&crate::output::path(checkout).to_string(), CHECKOUT_LIMIT),
+        path_preview(
+            crate::output::path(checkout).to_string().as_bytes(),
+            CHECKOUT_LIMIT,
+        ),
         pointers.len(),
         if pointers.len() == 1 { "" } else { "s" },
         paths.join(", ")
@@ -293,6 +314,7 @@ mod tests {
         assert_eq!(
             inspect(&root).expect("inspect"),
             vec![Pointer {
+                raw_path: "data/feed.csv".into(),
                 path: "data/feed.csv".into(),
                 oid: OID.into()
             }]

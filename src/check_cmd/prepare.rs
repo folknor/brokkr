@@ -71,7 +71,7 @@ impl LaneEnv {
         let same_target = match (&self.target, &other.target) {
             (Some(a), Some(b)) => a.triple() == b.triple()
                 && a.facts().cfg() == b.facts().cfg()
-                && a.libdir() == b.libdir(),
+                && a.libdir().as_os_str() == b.libdir().as_os_str(),
             (None, None) => true,
             _ => false,
         };
@@ -1857,15 +1857,10 @@ pub(crate) trait Preparer {
         ForwardedArgs::parse(&[])
     }
 
-    /// Build the lane's declared support binaries (`build_packages`), each
-    /// under its own explicit single-package selection - never the lane's
-    /// test selection. Runs before the lane's listings: a binary whose static
-    /// constructor or custom harness reads a support binary must be listed
-    /// with the one the lane will run with, not a stale one or none. Returns
-    /// the executables they produced, which the plan hashes once the lane is
-    /// built.
-    fn support(&mut self, sweep: &PlannedSweep, attempt: &Attempt) -> Result<Vec<SupportArtifact>, DevError>;
-    fn lane(&mut self, sweep: &PlannedSweep, attempt: &Attempt) -> Result<PreparedLane, DevError>;
+    /// Build support before listing so the harness observes the executables
+    /// this lane will use. Keep the support artifacts for its fingerprint.
+    fn prepare(&mut self, sweep: &PlannedSweep, attempt: &Attempt) -> Result<PreparedLane, DevError>;
+
     /// Enumerate one shape resolution's universe from the lane's own planned
     /// request for it - its selection and projected features.
     fn universe(&mut self, sweep: &PlannedSweep, run: &ResolutionRun, env: &LaneEnv) -> Result<Universe, DevError>;
@@ -1961,7 +1956,7 @@ fn hash_all(paths: &[String], site: HashSite) -> Result<Vec<std::io::Result<Stri
 }
 
 /// Where a lane's preparation takes the content digests its inventory and
-/// runtime fingerprint record. On the checked route ([`CargoPreparer::lane`])
+/// runtime fingerprint record. On the checked route ([`CargoPreparer::prepare`])
 /// they come from the lane's snapshot, which was read just before listing
 /// and is checked again after it before the inventory is accepted, so a
 /// digest read between the two would be the same observation read twice. A
@@ -2164,13 +2159,11 @@ pub(crate) struct CargoPreparer<'a> {
     /// what it is expected to execute. Empty under a certifying claim.
     pub(crate) extra_args: &'a [String],
     pub(crate) builds: ProfileBuilds,
-    /// The build `support` handed over, for the `lane` call that follows it.
-    pending: Option<(String, LaneBuild)>,
 }
 
 impl<'a> CargoPreparer<'a> {
     pub(crate) fn new(inputs: LaneInputs<'a>, extra_args: &'a [String], builds: ProfileBuilds) -> Self {
-        Self { inputs, extra_args, builds, pending: None }
+        Self { inputs, extra_args, builds }
     }
 }
 
@@ -2187,14 +2180,9 @@ impl Preparer for CargoPreparer<'_> {
             .runs_ignored_with(libtest_extra.iter().map(String::as_str))
     }
 
-    /// Hand over the lane's authoritative build and its support executables:
-    /// built now, with nothing else running, and hashed straight after, so
-    /// its snapshot is both the lane's own-build record and the observation
-    /// just before listing. On what the build step left it is a no-op build
-    /// that re-uplifts whatever a later build in the target dir replaced.
-    /// Every fact of what `lane` then lists comes from this one build. A lane
-    /// whose warm-up build failed reports that failure and is not built again.
-    fn support(&mut self, sweep: &PlannedSweep, attempt: &Attempt) -> Result<Vec<SupportArtifact>, DevError> {
+    /// Build and snapshot the lane immediately before listing. A failed
+    /// warm-up is reported here without rebuilding the lane.
+    fn prepare(&mut self, sweep: &PlannedSweep, attempt: &Attempt) -> Result<PreparedLane, DevError> {
         if let Some((warmed, held)) = self.builds.lanes.remove(&sweep.label) {
             // What the build step's attempt would have printed, printed
             // now - where this lane's preparation is reported.
@@ -2208,21 +2196,6 @@ impl Preparer for CargoPreparer<'_> {
         // observation before those scripts could reject a working lane or
         // carry a superseded environment into its authoritative build.
         let built = build_lane(&self.inputs, sweep, attempt, self.extra_args, None)?;
-        let support = built.support.clone();
-        self.pending = Some((sweep.label.clone(), built));
-        Ok(support)
-    }
-
-    fn lane(&mut self, sweep: &PlannedSweep, attempt: &Attempt) -> Result<PreparedLane, DevError> {
-        let Some((label, built)) = self.pending.take() else {
-            return Err(DevError::Build(format!("sweep '{}': listed before it was built", sweep.label)));
-        };
-        if label != sweep.label {
-            return Err(DevError::Build(format!(
-                "sweep '{}': handed the build of sweep '{label}'",
-                sweep.label
-            )));
-        }
         // The inventory's digests are the snapshot's: it was read just
         // before listing and is checked again below before the inventory is
         // accepted, so reading the files in between would observe them twice.
@@ -2247,6 +2220,7 @@ impl Preparer for CargoPreparer<'_> {
             )));
         }
         prepared.snapshot = Some(built.snapshot);
+        prepared.support = built.support;
         Ok(prepared)
     }
 
@@ -2389,15 +2363,11 @@ pub(crate) fn prepare_profile(
         // snapshot where it has one, which was read after that build and
         // accepted after the listings, so the plan never records a later read.
         let attempt = |preparer: &mut dyn Preparer| {
-            preparer.support(sweep, lane_attempt).and_then(|support| {
-                let mut prepared = preparer.lane(sweep, lane_attempt)?;
-                let digests = prepared.snapshot.as_ref().map_or(Digests::READ, Digests::from_snapshot);
-                let fingerprint =
-                    support_fingerprint_with(&support, &mut |exe| digests.of(exe, HashSite::Support))?;
-                prepared.support_fingerprint = fingerprint;
-                prepared.support = support;
-                Ok(prepared)
-            })
+            let mut prepared = preparer.prepare(sweep, lane_attempt)?;
+            let digests = prepared.snapshot.as_ref().map_or(Digests::READ, Digests::from_snapshot);
+            prepared.support_fingerprint =
+                support_fingerprint_with(&prepared.support, &mut |exe| digests.of(exe, HashSite::Support))?;
+            Ok::<_, DevError>(prepared)
         };
         // On a non-certifying run, hold preparation output and let the lane
         // report its failure when it runs instead of listing twice.
@@ -2612,17 +2582,13 @@ mod prepare_tests {
             ForwardedArgs::parse(&self.extra_args)
         }
 
-        fn support(&mut self, sweep: &PlannedSweep, _: &Attempt) -> Result<Vec<SupportArtifact>, DevError> {
+        fn prepare(&mut self, sweep: &PlannedSweep, _: &Attempt) -> Result<PreparedLane, DevError> {
             if !sweep.build_packages.is_empty() {
                 self.lanes_prepared.push(format!("support:{}", sweep.label));
             }
             if self.support_fails {
                 return Err(DevError::Build(format!("support build failed for '{}'", sweep.label)));
             }
-            Ok(self.support_artifacts.clone())
-        }
-
-        fn lane(&mut self, sweep: &PlannedSweep, _: &Attempt) -> Result<PreparedLane, DevError> {
             if self.stop_at.as_deref() == Some(sweep.label.as_str()) {
                 return Err(DevError::Interrupted);
             }
@@ -2643,6 +2609,7 @@ mod prepare_tests {
                     existence: None,
                 }],
             });
+            p.support.clone_from(&self.support_artifacts);
             Ok(p)
         }
 
@@ -2738,11 +2705,8 @@ mod prepare_tests {
     fn a_lane_binary_outside_the_universe_is_a_marker() {
         struct Elsewhere;
         impl Preparer for Elsewhere {
-            fn support(&mut self, _: &PlannedSweep, _: &Attempt) -> Result<Vec<SupportArtifact>, DevError> {
-                Ok(Vec::new())
-            }
-            fn lane(&mut self, s: &PlannedSweep, a: &Attempt) -> Result<PreparedLane, DevError> {
-                Fake::new(None).lane(s, a)
+            fn prepare(&mut self, s: &PlannedSweep, a: &Attempt) -> Result<PreparedLane, DevError> {
+                Fake::new(None).prepare(s, a)
             }
             fn universe(&mut self, _: &PlannedSweep, _: &ResolutionRun, _: &LaneEnv) -> Result<Universe, DevError> {
                 Ok(Universe::default())
@@ -3131,10 +3095,7 @@ mod prepare_tests {
     fn a_failed_preparation_is_not_retried_when_the_lane_runs() {
         struct Failing(usize);
         impl Preparer for Failing {
-            fn support(&mut self, _: &PlannedSweep, _: &Attempt) -> Result<Vec<SupportArtifact>, DevError> {
-                Ok(Vec::new())
-            }
-            fn lane(&mut self, _: &PlannedSweep, _: &Attempt) -> Result<PreparedLane, DevError> {
+            fn prepare(&mut self, _: &PlannedSweep, _: &Attempt) -> Result<PreparedLane, DevError> {
                 self.0 += 1;
                 output::error("failing command: ./custom --list");
                 Err(DevError::Reported("sweep 'one' could not be prepared".into()))
@@ -3377,11 +3338,8 @@ mod prepare_tests {
     fn a_partial_run_keeps_a_dead_skip_outside_the_plan() {
         struct Listed(Fake);
         impl Preparer for Listed {
-            fn support(&mut self, s: &PlannedSweep, a: &Attempt) -> Result<Vec<SupportArtifact>, DevError> {
-                self.0.support(s, a)
-            }
-            fn lane(&mut self, s: &PlannedSweep, a: &Attempt) -> Result<PreparedLane, DevError> {
-                let mut p = self.0.lane(s, a)?;
+            fn prepare(&mut self, s: &PlannedSweep, a: &Attempt) -> Result<PreparedLane, DevError> {
+                let mut p = self.0.prepare(s, a)?;
                 for b in p.resolutions.iter_mut().flat_map(|r| r.binaries.iter_mut()) {
                     b.existence = Some(Ok(Existence {
                         all: vec!["a".into(), "slow".into()],
@@ -3416,10 +3374,7 @@ mod prepare_tests {
     /// A lane that cannot be attributed to binaries: inventory unavailable.
     struct Blind;
     impl Preparer for Blind {
-        fn support(&mut self, _: &PlannedSweep, _: &Attempt) -> Result<Vec<SupportArtifact>, DevError> {
-            Ok(Vec::new())
-        }
-        fn lane(&mut self, _: &PlannedSweep, _: &Attempt) -> Result<PreparedLane, DevError> {
+        fn prepare(&mut self, _: &PlannedSweep, _: &Attempt) -> Result<PreparedLane, DevError> {
             Ok(PreparedLane::without_inventory(
                 LaneEnv::default(),
                 UnavailableReason::CargoThreaded,
@@ -3438,11 +3393,8 @@ mod prepare_tests {
     fn a_partial_run_prepares_an_inventory_without_a_policy_universe() {
         struct NoUniverse(Fake);
         impl Preparer for NoUniverse {
-            fn support(&mut self, s: &PlannedSweep, a: &Attempt) -> Result<Vec<SupportArtifact>, DevError> {
-                self.0.support(s, a)
-            }
-            fn lane(&mut self, s: &PlannedSweep, a: &Attempt) -> Result<PreparedLane, DevError> {
-                self.0.lane(s, a)
+            fn prepare(&mut self, s: &PlannedSweep, a: &Attempt) -> Result<PreparedLane, DevError> {
+                self.0.prepare(s, a)
             }
             fn universe(&mut self, _: &PlannedSweep, _: &ResolutionRun, _: &LaneEnv) -> Result<Universe, DevError> {
                 Err(DevError::Build("asked for a universe".into()))
@@ -3488,10 +3440,7 @@ mod prepare_tests {
     fn a_preparation_failure_degrades_outside_a_claim_and_fails_inside_one() {
         struct Failing;
         impl Preparer for Failing {
-            fn support(&mut self, _: &PlannedSweep, _: &Attempt) -> Result<Vec<SupportArtifact>, DevError> {
-                Ok(Vec::new())
-            }
-            fn lane(&mut self, _: &PlannedSweep, _: &Attempt) -> Result<PreparedLane, DevError> {
+            fn prepare(&mut self, _: &PlannedSweep, _: &Attempt) -> Result<PreparedLane, DevError> {
                 output::error("failing command: cargo test --no-run");
                 Err(DevError::Reported("sweep 'one' could not be prepared".into()))
             }
@@ -3522,11 +3471,8 @@ mod prepare_tests {
     fn an_unlisted_binary_is_recorded_on_the_lane() {
         struct Custom;
         impl Preparer for Custom {
-            fn support(&mut self, _: &PlannedSweep, _: &Attempt) -> Result<Vec<SupportArtifact>, DevError> {
-                Ok(Vec::new())
-            }
-            fn lane(&mut self, s: &PlannedSweep, a: &Attempt) -> Result<PreparedLane, DevError> {
-                let mut p = Fake::new(None).lane(s, a)?;
+            fn prepare(&mut self, s: &PlannedSweep, a: &Attempt) -> Result<PreparedLane, DevError> {
+                let mut p = Fake::new(None).prepare(s, a)?;
                 let b = test_binary_for_tests("core", "test", "custom");
                 p.resolutions[0].binaries.push(PreparedBinary {
                     unit: BinaryUnit::of(&b),

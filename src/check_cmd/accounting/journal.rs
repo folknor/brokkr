@@ -3,15 +3,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read as _, Seek as _, Write as _};
-use std::os::fd::{FromRawFd as _, IntoRawFd as _};
+use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::error::DevError;
 use crate::lockfile::RunToken;
 use crate::output;
 use crate::test_runner::{KillCause, ObsEvent, Observation, ObservationSink, StreamSource};
-use super::super::{Resolution, watchdog_fired};
+use super::super::{CheckRun, Resolution, active_check_run};
 use super::plan::{AccountingPlan, BinaryUnit};
 
 // ----- the journal -----
@@ -177,49 +177,33 @@ pub(crate) enum JournalRecord {
     Closed,
 }
 
-/// The journal of the run in flight. One process-wide file: every lane
-/// appends through it, one JSON line per record, each written straight
-/// through to the kernel - so a backstop exit, or anything short of the box
-/// losing power, leaves every record up to the last one on disk.
-static JOURNAL: std::sync::Mutex<Option<JournalFile>> = std::sync::Mutex::new(None);
-
-/// Run `f` while holding the journal mutex, the way a wedged writer would.
-#[cfg(test)]
-pub(crate) fn with_journal_locked<R>(f: impl FnOnce() -> R) -> R {
-    let _guard = JOURNAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    f()
+/// Every lane of a run appends through its writer, one JSON line per record.
+/// The marker has its own lock, held only while transferring a file handle
+/// or publishing a write result. A wedged journal cannot block the marker.
+#[derive(Default)]
+pub(crate) struct RunJournal {
+    writer: Mutex<Option<JournalFile>>,
+    marker: Mutex<MarkerSlot>,
 }
 
-// The watchdog owns a separate one-byte file. Claiming its descriptor and
-// detaching at close are atomic, so a late writer keeps only its own run's
-// descriptor. Normal journal appends never share a file with it.
 const WATCHDOG_FILE: &str = "watchdog.stop";
 const WATCHDOG_MARKER: &[u8] = b"1";
-const WATCHDOG_INACTIVE: i32 = -1;
-const WATCHDOG_CLAIMED: i32 = -2;
-const WATCHDOG_WRITTEN: i32 = -3;
-const WATCHDOG_FAILED: i32 = -4;
-const WATCHDOG_FD_MASK: u64 = u32::MAX as u64;
-const WATCHDOG_GENERATION_STEP: u64 = 1 << 32;
-// The upper bits change on every open, so a watchdog paused before claiming
-// cannot take a recycled descriptor from a later run.
-static WATCHDOG_SLOT: AtomicU64 = AtomicU64::new(WATCHDOG_FD_MASK);
 
-fn watchdog_generation(state: u64) -> u64 {
-    state & !WATCHDOG_FD_MASK
+#[derive(Default)]
+enum MarkerSlot {
+    #[default]
+    Unopened,
+    Armed(File),
+    Claimed,
+    Written,
+    Failed,
+    Closed,
 }
 
-fn watchdog_slot_with(state: u64, fd: i32) -> u64 {
-    watchdog_generation(state) | u64::from(u32::from_ne_bytes(fd.to_ne_bytes()))
-}
-
-fn watchdog_slot_fd(state: u64) -> i32 {
-    let [a, b, c, d, ..] = state.to_le_bytes();
-    i32::from_le_bytes([a, b, c, d])
-}
-
-fn watchdog_claimed(fd: i32) -> bool {
-    matches!(fd, WATCHDOG_CLAIMED | WATCHDOG_WRITTEN | WATCHDOG_FAILED)
+impl MarkerSlot {
+    fn claimed(&self) -> bool {
+        matches!(self, Self::Claimed | Self::Written | Self::Failed)
+    }
 }
 
 fn watchdog_record() -> JournalRecord {
@@ -269,41 +253,40 @@ pub(super) fn write_whole(fd: i32, mut buf: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Record that the watchdog fired without waiting for the journal mutex.
-/// A completed marker write survives a backstop exit even if the main writer
-/// wedges. Waiting for a blocked marker write would defeat the backstop.
-pub(crate) fn journal_watchdog_fired() {
-    let available = WATCHDOG_SLOT.load(Ordering::Acquire);
-    let fd = watchdog_slot_fd(available);
-    let claimed = watchdog_slot_with(available, WATCHDOG_CLAIMED);
-    if fd < 0
-        || WATCHDOG_SLOT.compare_exchange(available, claimed, Ordering::AcqRel, Ordering::Acquire).is_err()
-    {
-        return;
+impl RunJournal {
+    /// A completed marker survives a backstop exit even if the main writer
+    /// wedges. The worker takes the file out before attempting the write.
+    /// If expiry precedes marker setup, the foreground mirrors it at close.
+    pub(crate) fn write_watchdog_marker(&self) {
+        let file = {
+            let mut slot = self.marker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match std::mem::replace(&mut *slot, MarkerSlot::Claimed) {
+                MarkerSlot::Armed(file) => file,
+                other => {
+                    *slot = other;
+                    return;
+                }
+            }
+        };
+        let result = write_whole(file.as_raw_fd(), WATCHDOG_MARKER);
+        {
+            let mut slot = self.marker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches!(*slot, MarkerSlot::Claimed) {
+                *slot = if result.is_ok() { MarkerSlot::Written } else { MarkerSlot::Failed };
+            }
+        }
+        if let Err(e) = result {
+            output::error_forced(&format!("the accounting watchdog marker could not be written: {e}"));
+        }
     }
-    // SAFETY: the successful claim transfers sole ownership of the open fd.
-    let file = unsafe { File::from_raw_fd(fd) };
-    use std::os::fd::AsRawFd as _;
-    let result = write_whole(file.as_raw_fd(), WATCHDOG_MARKER);
-    let state = if result.is_ok() { WATCHDOG_WRITTEN } else { WATCHDOG_FAILED };
-    // Close may already have detached this run. Leave subsequent runs alone.
-    WATCHDOG_SLOT
-        .compare_exchange(
-            claimed,
-            watchdog_slot_with(claimed, state),
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
-        .ok();
-    if let Err(e) = result {
-        output::error_forced(&format!("the accounting watchdog marker could not be written: {e}"));
+
+    /// Run `f` while holding the writer mutex, the way a wedged writer would.
+    #[cfg(test)]
+    pub(crate) fn with_writer_locked<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _guard = self.writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        f()
     }
 }
-
-/// The journal is one per process, so two tests that open one would write
-/// into each other's file. They take this first.
-#[cfg(test)]
-pub(crate) static JOURNAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub(crate) const PLAN_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const JOURNAL_BYTES: usize = 128 * 1024 * 1024;
@@ -314,7 +297,6 @@ const ACCOUNTING_RUN_BYTES: u64 = (PLAN_BYTES + JOURNAL_BYTES + WATCHDOG_MARKER.
 struct JournalFile {
     file: File,
     path: PathBuf,
-    generation: u64,
     bytes_left: usize,
     watchdog_recorded: bool,
     failed: Option<io::Error>,
@@ -437,86 +419,91 @@ pub(crate) fn is_run_id(name: &str) -> bool {
     digits(ms) && digits(pid) && token.is_none_or(|s| RunToken::parse(s).is_some())
 }
 
-/// Persist the plan and open the journal, before the first test runs.
+/// Bind the focused test entry point to its active run's journal.
 pub(crate) fn accounting_open(
     state_root: &Path,
     plan: &AccountingPlan,
 ) -> Result<AccountingPaths, DevError> {
-    if !is_run_id(&plan.run_id) {
-        return Err(DevError::Build(format!(
-            "invalid accounting run id {:?}",
-            plan.run_id
-        )));
-    }
-    let mut slot = JOURNAL.lock().map_err(|_| io::Error::other("accounting journal lock is poisoned"))?;
-    if slot.is_some() {
-        return Err(DevError::Build("an accounting journal is already open".into()));
-    }
+    let run = active_check_run()
+        .ok_or_else(|| DevError::Internal("accounting started without a run watchdog".into()))?;
+    run.journal.open(state_root, plan)
+}
 
-    let base = accounting_base(state_root);
-    let dir = base.join(&plan.run_id);
-    let plan_path = dir.join("plan.json");
-    let mut body = LimitedBuffer::new(PLAN_BYTES);
-    serde_json::to_writer(&mut body, plan)
-        .map_err(|e| DevError::Build(format!("could not serialize the accounting plan: {e}")))?;
-    std::fs::create_dir_all(&base)?;
-    // Claim the exact ID already assigned to the plan. A collision must
-    // leave both that plan's identity and the existing directory intact.
-    std::fs::create_dir(&dir).map_err(|e| {
-        io::Error::new(e.kind(), format!("cannot create {}: {e}", output::path(&dir)))
-    })?;
-    let journal_path = dir.join("journal.jsonl");
-    let generation = watchdog_generation(WATCHDOG_SLOT.load(Ordering::Relaxed))
-        .wrapping_add(WATCHDOG_GENERATION_STEP);
-    let prepared = (|| -> io::Result<_> {
-        crate::atomic_write::replace_no_follow_logged(&plan_path, &body.bytes)?;
-        let mut journal = JournalFile {
-            file: File::create_new(&journal_path)?,
-            path: journal_path.clone(),
-            generation,
-            bytes_left: JOURNAL_BYTES,
-            watchdog_recorded: false,
-            failed: None,
-        };
-        journal.append(&JournalRecord::Opened { run_id: plan.run_id.clone() })?;
-        let watchdog = File::create_new(dir.join(WATCHDOG_FILE))?;
-        Ok((journal, watchdog))
-    })();
-    let (journal, watchdog) = match prepared {
-        Ok(files) => files,
-        Err(e) => {
-            drop(slot);
-            if let Err(cleanup) = std::fs::remove_dir_all(&dir) {
-                output::detail(&format!(
-                    "could not remove incomplete accounting run {}: {cleanup}",
-                    output::path(&dir)
-                ));
-            }
-            return Err(e.into());
+impl RunJournal {
+    /// Persist the plan and open the journal, before the first test runs.
+    pub(crate) fn open(&self, state_root: &Path, plan: &AccountingPlan) -> Result<AccountingPaths, DevError> {
+        if !is_run_id(&plan.run_id) {
+            return Err(DevError::Build(format!(
+                "invalid accounting run id {:?}",
+                plan.run_id
+            )));
         }
-    };
-    *slot = Some(journal);
-    WATCHDOG_SLOT.store(
-        watchdog_slot_with(generation, watchdog.into_raw_fd()),
-        Ordering::Release,
-    );
-    drop(slot);
-    for failure in prune_accounting_runs(&base, &plan.run_id, ACCOUNTING_RUNS_KEPT) {
-        output::warn(&format!("accounting retention: {failure}"));
+        let mut writer = self.writer.lock()
+            .map_err(|_| io::Error::other("accounting journal lock is poisoned"))?;
+        let unopened = matches!(
+            *self.marker.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            MarkerSlot::Unopened
+        );
+        if !unopened {
+            return Err(DevError::Internal("this run already opened an accounting journal".into()));
+        }
+
+        let base = accounting_base(state_root);
+        let dir = base.join(&plan.run_id);
+        let plan_path = dir.join("plan.json");
+        let mut body = LimitedBuffer::new(PLAN_BYTES);
+        serde_json::to_writer(&mut body, plan)
+            .map_err(|e| DevError::Build(format!("could not serialize the accounting plan: {e}")))?;
+        std::fs::create_dir_all(&base)?;
+        // Claim the exact ID already assigned to the plan. A collision must
+        // leave both that plan's identity and the existing directory intact.
+        std::fs::create_dir(&dir).map_err(|e| {
+            io::Error::new(e.kind(), format!("cannot create {}: {e}", output::path(&dir)))
+        })?;
+        let journal_path = dir.join("journal.jsonl");
+        let prepared = (|| -> io::Result<_> {
+            crate::atomic_write::replace_no_follow_logged(&plan_path, &body.bytes)?;
+            let mut journal = JournalFile {
+                file: File::create_new(&journal_path)?,
+                path: journal_path.clone(),
+                bytes_left: JOURNAL_BYTES,
+                watchdog_recorded: false,
+                failed: None,
+            };
+            journal.append(&JournalRecord::Opened { run_id: plan.run_id.clone() })?;
+            let marker = File::create_new(dir.join(WATCHDOG_FILE))?;
+            Ok((journal, marker))
+        })();
+        let (journal, marker) = match prepared {
+            Ok(files) => files,
+            Err(e) => {
+                if let Err(cleanup) = std::fs::remove_dir_all(&dir) {
+                    output::detail(&format!(
+                        "could not remove incomplete accounting run {}: {cleanup}",
+                        output::path(&dir)
+                    ));
+                }
+                return Err(e.into());
+            }
+        };
+        *writer = Some(journal);
+        *self.marker.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = MarkerSlot::Armed(marker);
+        drop(writer);
+        for failure in prune_accounting_runs(&base, &plan.run_id, ACCOUNTING_RUNS_KEPT) {
+            output::warn(&format!("accounting retention: {failure}"));
+        }
+        Ok(AccountingPaths {
+            plan: plan_path,
+            journal: journal_path,
+        })
     }
-    Ok(AccountingPaths {
-        plan: plan_path,
-        journal: journal_path,
-    })
 }
 
 #[cfg(test)]
 #[test]
 #[allow(clippy::unwrap_used)]
 fn accounting_keeps_legacy_ids_and_refuses_to_overwrite_a_run() {
-    let _journal = JOURNAL_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let journal = RunJournal::default();
     let root = crate::test_scratch::scratch("accounting", "exclusive_run");
     let token = RunToken::parse("0123456789abcdef0123456789abcdef").unwrap();
     let current = run_id_at(Some(123), 42, Some(&token));
@@ -539,7 +526,7 @@ fn accounting_keeps_legacy_ids_and_refuses_to_overwrite_a_run() {
             ..AccountingPlan::default()
         };
         assert!(matches!(
-            accounting_open(&root, &plan),
+            journal.open(&root, &plan),
             Err(DevError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists
         ));
         assert_eq!(std::fs::read(&plan_path).unwrap(), b"old plan");
@@ -654,56 +641,52 @@ pub(super) fn prune_accounting_runs(base: &Path, opening: &str, keep: usize) -> 
 
 /// Append a record to the open journal. Preserve the first error until close.
 pub(crate) fn journal_append(rec: &JournalRecord) {
-    append_for_run(rec, None);
+    if let Some(run) = active_check_run() {
+        run.journal.append(rec);
+    }
 }
 
-fn append_for_run(rec: &JournalRecord, generation: Option<u64>) -> bool {
-    let mut slot = JOURNAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(journal) = slot.as_mut() else {
-        return false;
-    };
-    if generation.is_some_and(|generation| generation != journal.generation) {
-        return false;
+impl RunJournal {
+    pub(crate) fn append(&self, rec: &JournalRecord) -> bool {
+        let mut writer = self.writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(journal) = writer.as_mut() else {
+            return false;
+        };
+        let watchdog = is_watchdog_record(rec);
+        let claimed = self.marker.lock().unwrap_or_else(std::sync::PoisonError::into_inner).claimed();
+        if watchdog || claimed {
+            journal.record_watchdog();
+        }
+        if !watchdog {
+            journal.record(rec);
+        }
+        journal.failed.is_none()
     }
-    if watchdog_claimed(watchdog_slot_fd(WATCHDOG_SLOT.load(Ordering::Acquire))) {
-        journal.record_watchdog();
-    }
-    if is_watchdog_record(rec) {
-        journal.record_watchdog();
-    } else {
-        journal.record(rec);
-    }
-    journal.failed.is_none()
-}
 
-/// Detach the watchdog and write the main journal's closing record. A
-/// claimed watchdog record is mirrored even when its disk write is pending.
-/// Returns whether the watchdog had claimed its marker without confirming
-/// the marker reached disk; `false` when no journal was open.
-pub(crate) fn journal_close() -> bool {
-    let mut slot = JOURNAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(mut journal) = slot.take() else {
-        return false;
-    };
-    let state = WATCHDOG_SLOT.load(Ordering::Relaxed);
-    let detached = WATCHDOG_SLOT.swap(watchdog_slot_with(state, WATCHDOG_INACTIVE), Ordering::AcqRel);
-    let fd = watchdog_slot_fd(detached);
-    let unconfirmed = watchdog_claimed(fd) && fd != WATCHDOG_WRITTEN;
-    if !watchdog_claimed(fd) && fd >= 0 {
-        // SAFETY: detaching transfers ownership if it was unclaimed.
-        drop(unsafe { File::from_raw_fd(fd) });
+    /// Close the journal and report whether a marker claim was unconfirmed.
+    pub(crate) fn close(&self, watchdog_fired: impl FnOnce() -> bool) -> bool {
+        let mut writer = self.writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(mut journal) = writer.take() else {
+            return false;
+        };
+        let detached = {
+            let mut slot = self.marker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::replace(&mut *slot, MarkerSlot::Closed)
+        };
+        let claimed = detached.claimed();
+        let unconfirmed = claimed && !matches!(detached, MarkerSlot::Written);
+        drop(detached);
+        // Close can get here after expiry but before its worker takes the marker.
+        if claimed || watchdog_fired() {
+            journal.record_watchdog();
+        }
+        journal.record(&JournalRecord::Closed);
+        drop(writer);
+        if let Some(e) = journal.failed {
+            output::warn(&format!("could not finish accounting journal {}: {e}", output::path(&journal.path)));
+        }
+        unconfirmed
     }
-    // The timer publishes the stop before scheduling its writer. A foreground
-    // unwind can reach close before that worker gets to claim the marker.
-    if watchdog_claimed(fd) || watchdog_fired().is_some() {
-        journal.record_watchdog();
-    }
-    journal.record(&JournalRecord::Closed);
-    drop(slot);
-    if let Some(e) = journal.failed {
-        output::warn(&format!("could not finish accounting journal {}: {e}", output::path(&journal.path)));
-    }
-    unconfirmed
 }
 
 enum WatchdogMarker {
@@ -951,7 +934,11 @@ pub(crate) fn read_journal(path: &Path) -> (Vec<JournalRecord>, bool, Vec<String
 /// interrupt otherwise. Decided here, where the watchdog is known, so the
 /// runner never has to.
 pub(crate) fn stop_cause() -> TerminationCause {
-    if watchdog_fired().is_some() {
+    run_stop_cause(active_check_run().as_deref())
+}
+
+fn run_stop_cause(run: Option<&CheckRun>) -> TerminationCause {
+    if run.and_then(CheckRun::fired).is_some() {
         TerminationCause::PhaseDeadline
     } else {
         TerminationCause::Interrupt
@@ -966,30 +953,30 @@ pub(crate) fn stop_cause() -> TerminationCause {
 /// that timeout). Journaled run-wide, so every execution the run never
 /// reached reads as unobserved for a stated reason.
 pub(crate) fn record_run_stop(error: &DevError, decisive: Option<Termination>) -> Option<Termination> {
-    let run = |cause| {
+    let run = active_check_run();
+    let record = |cause| {
         let t = Termination { scope: TerminationScope::Run, lane: None, stream: None, cause, test: None, charged: None };
-        journal_append(&JournalRecord::Terminated(t.clone()));
+        if let Some(run) = &run {
+            run.journal.append(&JournalRecord::Terminated(t.clone()));
+        }
         t
     };
     let stop = match error {
-        DevError::Interrupted => run(stop_cause()),
-        _ if crate::shutdown::is_shutdown_requested() => run(stop_cause()),
-        _ => run(decisive.as_ref().map_or(TerminationCause::FailFast, |t| t.cause)),
+        DevError::Interrupted => record(run_stop_cause(run.as_deref())),
+        _ if crate::shutdown::is_shutdown_requested() => record(run_stop_cause(run.as_deref())),
+        _ => record(decisive.as_ref().map_or(TerminationCause::FailFast, |t| t.cause)),
     };
     decisive.or(Some(stop))
 }
 
-/// One lane's handle on the journal. Every record goes to the journal (a
-/// no-op when none is open); the tap itself keeps only the two facts the lane
-/// reads back - the first termination, which decided the lane, and which
-/// planned binaries presented a stream - so a run holds a bounded amount
-/// however many records its tests produce. The evidence is the journal, never
-/// this.
+/// One lane's handle on its run's journal. The tap keeps the first
+/// termination, failed builds, and the planned binaries that presented a
+/// stream so its memory use stays bounded as records arrive.
 #[derive(Clone)]
 pub(crate) struct LaneTap {
     lane: usize,
-    generation: u64,
-    state: std::sync::Arc<std::sync::Mutex<TapState>>,
+    run: Weak<CheckRun>,
+    state: Arc<Mutex<TapState>>,
 }
 
 #[derive(Default)]
@@ -1002,10 +989,16 @@ struct TapState {
 
 impl LaneTap {
     pub(crate) fn new(lane: usize) -> Self {
+        // Resolve the CLI's active run once. Runner workers and callbacks
+        // use that captured owner even if a later command becomes active.
+        Self::for_run(lane, active_check_run().as_ref())
+    }
+
+    fn for_run(lane: usize, run: Option<&Arc<CheckRun>>) -> Self {
         Self {
             lane,
-            generation: watchdog_generation(WATCHDOG_SLOT.load(Ordering::Acquire)),
-            state: std::sync::Arc::default(),
+            run: run.map(Arc::downgrade).unwrap_or_default(),
+            state: Arc::default(),
         }
     }
 
@@ -1018,7 +1011,7 @@ impl LaneTap {
     }
 
     fn record_acknowledged(&self, rec: JournalRecord) -> bool {
-        let appended = append_for_run(&rec, Some(self.generation));
+        let appended = self.run.upgrade().is_some_and(|run| run.journal.append(&rec));
         if let Ok(mut s) = self.state.lock() {
             match rec {
                 JournalRecord::Terminated(t) if s.first_termination.is_none() => {
@@ -1103,7 +1096,7 @@ impl LaneTap {
                             (TerminationCause::RunDeadline, None)
                         }
                         (KillCause::Cancelled, _) => (TerminationCause::SiblingTimeout, None),
-                        (KillCause::Stopped, _) => (stop_cause(), None),
+                        (KillCause::Stopped, _) => (run_stop_cause(tap.run.upgrade().as_deref()), None),
                     };
                     let lane_wide = shared && matches!(o.source, StreamSource::Process | StreamSource::Cargo);
                     // A kill on one binary's stream is that binary's: the
@@ -1164,12 +1157,12 @@ mod journal_tests {
 
     #[test]
     fn watchdog_uses_its_own_file_and_replays_once_even_after_close() {
-        let _journal = JOURNAL_TEST_LOCK.lock().unwrap();
+        let journal = RunJournal::default();
         let dir = crate::test_scratch::scratch("accounting", "separate_watchdog");
         let plan = plan("100-2");
-        let paths = accounting_open(&dir, &plan).unwrap();
+        let paths = journal.open(&dir, &plan).unwrap();
         let before = std::fs::read(&paths.journal).unwrap();
-        journal_watchdog_fired();
+        journal.write_watchdog_marker();
         assert_eq!(std::fs::read(&paths.journal).unwrap(), before);
         assert_eq!(std::fs::read(paths.journal.with_file_name(WATCHDOG_FILE)).unwrap(), b"1");
 
@@ -1177,8 +1170,8 @@ mod journal_tests {
         assert!(!closed && errors.is_empty(), "{errors:?}");
         assert_eq!(records.last(), Some(&watchdog_record()));
 
-        let unconfirmed = journal_close();
-        journal_watchdog_fired();
+        let unconfirmed = journal.close(|| false);
+        journal.write_watchdog_marker();
         let (records, closed, errors) = read_journal(&paths.journal);
         assert!(closed && errors.is_empty(), "{errors:?}");
         assert_eq!(records.iter().filter(|r| is_watchdog_record(r)).count(), 1);
@@ -1187,26 +1180,35 @@ mod journal_tests {
     }
 
     #[test]
-    fn a_tap_from_a_closed_run_cannot_append_to_the_next_run() {
-        let _journal = JOURNAL_TEST_LOCK.lock().unwrap();
+    fn a_tap_and_watchdog_keep_their_own_run() {
         let dir = crate::test_scratch::scratch("accounting", "stale_tap");
-        accounting_open(&dir, &plan("100-1")).unwrap();
-        let old = LaneTap::new(0);
-        journal_close();
+        let first = Arc::new(CheckRun::new(None));
+        let first_paths = first.journal.open(&dir, &plan("100-1")).unwrap();
+        let old = LaneTap::for_run(0, Some(&first));
+        let second = Arc::new(CheckRun::new(None));
+        let second_paths = second.journal.open(&dir, &plan("100-2")).unwrap();
+        let live = LaneTap::for_run(0, Some(&second));
 
-        let paths = accounting_open(&dir, &plan("100-2")).unwrap();
-        let live = LaneTap::new(0);
         old.record(JournalRecord::LaneStarted { lane: 0 });
         live.record(JournalRecord::LaneStarted { lane: 0 });
-        live.record(JournalRecord::LaneFinished { lane: 0, passed: true });
-        journal_close();
+        first.journal.write_watchdog_marker();
+        old.finish(false);
+        first.close_journal();
+        assert!(!old.record_acknowledged(JournalRecord::LaneStarted { lane: 0 }));
+        first.journal.write_watchdog_marker();
+        live.finish(true);
+        second.close_journal();
 
-        let (records, closed, errors) = read_journal(&paths.journal);
-        assert!(closed && errors.is_empty(), "{errors:?}");
-        assert_eq!(
-            records.iter().filter(|r| matches!(r, JournalRecord::LaneStarted { lane: 0 })).count(),
-            1
-        );
+        for (paths, passed) in [(first_paths, false), (second_paths, true)] {
+            let (records, closed, errors) = read_journal(&paths.journal);
+            assert!(closed && errors.is_empty(), "{errors:?}");
+            assert_eq!(
+                records.iter().filter(|r| matches!(r, JournalRecord::LaneStarted { lane: 0 })).count(),
+                1
+            );
+            assert!(records.contains(&JournalRecord::LaneFinished { lane: 0, passed }));
+            assert_eq!(records.iter().filter(|r| is_watchdog_record(r)).count(), usize::from(!passed));
+        }
     }
 
     #[test]
@@ -1270,7 +1272,6 @@ mod journal_tests {
         let mut journal = JournalFile {
             file: File::create_new(&path).unwrap(),
             path: path.clone(),
-            generation: 0,
             bytes_left: encoded.len() + 2,
             watchdog_recorded: false,
             failed: None,

@@ -192,7 +192,14 @@ impl TreeSnapshot {
         if let Some(cached) = contents.get(&key) {
             return Ok(cached.clone());
         }
-        let bytes = match std::fs::read(&key) {
+        let read = || -> io::Result<Vec<u8>> {
+            let mut file =
+                crate::fs_probe::open_text_input(&key, crate::fs_probe::LeafSymlinks::Follow)?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        };
+        let bytes = match read() {
             Ok(bytes) => Some(Arc::from(bytes)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => {
@@ -211,10 +218,8 @@ impl TreeSnapshot {
     pub(crate) fn read_for_edit(&self, rel: &Path) -> Result<Option<EditSource>, DevError> {
         let read = || -> io::Result<EditSource> {
             let key = std::fs::canonicalize(self.root.join(rel))?;
-            let mut file = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&key)?;
+            let mut file =
+                crate::fs_probe::open_text_input(&key, crate::fs_probe::LeafSymlinks::Reject)?;
             let mut bytes = Vec::new();
             file.read_to_end(&mut bytes)?;
             Ok(EditSource {
@@ -273,15 +278,10 @@ impl TreeSnapshot {
             return Err(changed());
         }
         let original = source.file.metadata()?;
-        // A regular file can be swapped for a FIFO before open.
-        let nonblock = if original.is_file() {
-            libc::O_NONBLOCK
-        } else {
-            0
-        };
+        // The path can be swapped for a FIFO before open.
         let mut target = OpenOptions::new()
             .write(true)
-            .custom_flags(libc::O_NOFOLLOW | nonblock)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&source.key)?;
         let opened = target.metadata()?;
         if (original.dev(), original.ino()) != (opened.dev(), opened.ino()) {

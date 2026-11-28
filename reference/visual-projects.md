@@ -32,11 +32,15 @@ known exit code or signal. It holds at most 8 KiB of text. Older rows still
 read without a reason. Live output and `report` render failures through
 `VisualConsole`.
 
-Visual runs store the full commit ID. Approval propagates Git status errors
-and checks `HEAD` on either side of the cleanliness read. The measurement
-policy exempts config files. Both backends check a fingerprint of the
-declared render and scoring inputs at approval time. Litehtml also checks
-reference identity. Existing run and approval records stay readable.
+Visual runs store the full commit ID. Both runners use
+`visual_checkout_changed` to repeat the measurement check for a clean start.
+`VisualDb::finish_run` records completion and any final dirt in one update.
+Approval propagates Git status errors and checks `HEAD` on either side of
+the cleanliness read. The measurement policy exempts config files.
+
+Both backends check a fingerprint of the declared render and scoring inputs
+at approval time. Litehtml also checks reference identity. Existing run
+and approval records stay readable.
 
 The common PNG decoder keeps one RGBA buffer per input and expands packed
 samples in place. It preserves the byte representation used for approval
@@ -78,15 +82,26 @@ An emitted pipeline box with no Chrome path still counts as a mismatch.
 The dumps lack the computed display styles needed to identify exactly which
 Chrome-only boxes can fold.
 
+The scorer keeps the complete offender list for `offenders.txt`. The
+path tie-break gives each entry a unique rank, so the scorer sorts in place
+without a stable sort's scratch allocation. The layout byte limit bounds
+the source data for the indexes and the list.
+
 The capture script reports its current phase on stderr, so a deadline
-diagnostic can name where it stopped. Chrome talks over the DevTools pipe
-and keeps its profile in capture staging, so the pipe closing when the
-supervisor stops Node asks Chrome to shut down. Capture enforces the layout
-byte limit before taking the dump from Chrome, and publication, digest
-verification and scoring all bound their reads. The litehtml store retains
-a bounded tail of successful capture stderr with the run and fixture.
-`report` displays that tail beneath the fixture row. Private phase markers
-are excluded from stream diagnostics.
+diagnostic can name where it stopped. Brokkr supervises the Node process
+group. Puppeteer starts Chrome in a separate group, with its profile in
+capture staging. If the supervisor stops Node, the DevTools pipe closes
+and requests Chrome shutdown. Chrome can outlive Node if it cannot process
+the disconnect.
+
+Capture enforces the layout byte limit before transferring the dump from
+Chrome. Publication, digest verification and scoring also bound their
+reads. The litehtml store retains a bounded tail of successful capture
+stderr with the run and fixture. `report` displays that tail beneath the
+fixture row. Private phase markers are excluded from stream diagnostics.
+
+The preprocessing commands stream UTF-8 chunks into Cheerio. They retain
+the parsed tree for selector matching, ancestor lookups and CSS rewrites.
 
 The `prepare` command lock serializes image cache writes. The script clears
 interrupted staging files by their cache filename pattern on startup.
@@ -161,8 +176,7 @@ Older runs retain NULL completion and remain visible in history and status.
 
 Brokkr checks fixed-size requests against the decoder budget before launch.
 It decodes the same bytes it hashes before scoring and verifies both PNG
-dimensions even when no baseline exists. When the run finishes, brokkr
-checks for checkout changes and can complete it with the dirty flag set.
+dimensions even when no baseline exists.
 
 Store version 5 records the declared input fingerprint if reads before and
 after the render agree. Approval requires matching inputs and output bytes
@@ -173,6 +187,7 @@ consumed would have to come from the renderer.
 The renderer sends an adapter and backend in a JSON object on stdout. Brokkr
 ignores unrelated lines and requires a single valid metadata object. It stores
 the two fields with each decoded render and displays them in the run report.
+Device and driver identity require additional fields from the renderer.
 
 New baseline PNGs contain a version 2 text chunk that binds the full commit,
 input fingerprint, snapshot ID and decoded pixels. Brokkr also reads version
@@ -189,6 +204,9 @@ record to the previous image's bytes before replacing that image.
 
 After a successful rename, brokkr confirms publication in SQLite. A visual
 run also confirms publication when it reads a PNG with a valid embedded
-approval. Interruption before the first rename and deletion before either
+approval. If a reader misses the PNG and SQLite expects a baseline, brokkr
+opens the path once more to cover a concurrent first publication.
+
+Interruption before the first rename and deletion before either
 confirmation can leave the same absent PNG and unconfirmed store. Brokkr
 reports an absent baseline in both cases.

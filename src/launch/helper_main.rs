@@ -27,8 +27,9 @@
 //!   exec phase. On failure the helper reports the phase over a local socket
 //!   as well as in the receipt.
 //! - `brokkr-launch --probe OUT EXE ARGS...`: cargo's runner for a probe.
-//!   Writes the working directory, the executable path and the raw envp
-//!   entries cargo gave it to `OUT`, then exits 0 without running anything.
+//!   Opens and hashes the executable cargo selected. Writes its identity and
+//!   digest, the working directory, the executable path and the raw envp
+//!   entries to `OUT`, then exits 0 without running anything.
 //!   The parent validates the entries before using them as a map.
 //! - any other name (a copy placed as a `--with` peer's `BROKKR_WITH_EXE`):
 //!   reads `SELF.brokkr-plan` beside its own path and execs the plan's `exe`,
@@ -69,6 +70,7 @@ mod helper {
         pub const READ: usize = 0;
         pub const WRITE: usize = 1;
         pub const CLOSE: usize = 3;
+        pub const FSTAT: usize = 5;
         pub const SOCKET: usize = 41;
         pub const CONNECT: usize = 42;
         pub const EXECVE: usize = 59;
@@ -89,6 +91,7 @@ mod helper {
         pub const CLOSE: usize = 57;
         pub const READ: usize = 63;
         pub const WRITE: usize = 64;
+        pub const FSTAT: usize = 80;
         pub const READLINKAT: usize = 78;
         pub const EXIT_GROUP: usize = 94;
         pub const SOCKET: usize = 198;
@@ -102,6 +105,7 @@ mod helper {
     const O_WRONLY: usize = 1;
     const O_CREAT: usize = 0o100;
     const O_EXCL: usize = 0o200;
+    const O_NONBLOCK: usize = 0o4000;
     const O_CLOEXEC: usize = 0o2_000_000;
     const EINTR: isize = -4;
     const ENOENT: isize = -2;
@@ -648,14 +652,105 @@ mod helper {
         }
     }
 
+    /// Linux's native fstat layout on the two helper architectures. The
+    /// unused regions include access time, which a read may change.
+    #[repr(C)]
+    struct ProbeStat {
+        device: u64,
+        inode: u64,
+        #[cfg(target_arch = "x86_64")]
+        _nlink: u64,
+        mode: u32,
+        #[cfg(target_arch = "x86_64")]
+        _to_size: [u8; 20],
+        #[cfg(target_arch = "aarch64")]
+        _to_size: [u8; 28],
+        size: i64,
+        _to_times: [u8; 32],
+        modified_and_changed: [u64; 4],
+        #[cfg(target_arch = "x86_64")]
+        _tail: [u8; 24],
+        #[cfg(target_arch = "aarch64")]
+        _tail: [u8; 8],
+    }
+
+    const _: () = {
+        #[cfg(target_arch = "x86_64")]
+        assert!(core::mem::size_of::<ProbeStat>() == 144);
+        #[cfg(target_arch = "aarch64")]
+        assert!(core::mem::size_of::<ProbeStat>() == 128);
+        assert!(core::mem::offset_of!(ProbeStat, size) == 48);
+        assert!(core::mem::offset_of!(ProbeStat, modified_and_changed) == 88);
+    };
+
+    fn probe_stat(fd: usize, path: &[u8]) -> ProbeStat {
+        let mut stat = core::mem::MaybeUninit::<ProbeStat>::zeroed();
+        // SAFETY: native fstat writes to a buffer with its exact layout.
+        let result = unsafe { syscall3(nr::FSTAT, fd, stat.as_mut_ptr() as usize, 0) };
+        if result < 0 {
+            die(b"cannot inspect the probe executable", path, result);
+        }
+        // SAFETY: fstat succeeded and all fields are integer types.
+        unsafe { stat.assume_init() }
+    }
+
+    fn probe_identity(exe: *const u8) -> protocol::ProbeIdentity {
+        // SAFETY: exe is a NUL-terminated argv string.
+        let path = unsafe { cstr(exe) };
+        let flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK;
+        // SAFETY: exe is a NUL-terminated path and flags require no mode.
+        let result = unsafe { syscall4(nr::OPENAT, AT_FDCWD, exe as usize, flags, 0) };
+        let Ok(fd) = usize::try_from(result) else {
+            die(b"cannot open the probe executable", path, result);
+        };
+        let before = probe_stat(fd, path);
+        if before.mode & 0o170000 != 0o100000 || before.size < 0 {
+            die(b"the probe executable is not a regular file", path, 0);
+        }
+        let mut remaining = before.size.cast_unsigned();
+        let mut hash = protocol::sha256::Sha256State::new();
+        let mut buf = [0; 65536];
+        while remaining > 0 {
+            let count = usize::try_from(remaining)
+                .unwrap_or(usize::MAX)
+                .min(buf.len());
+            // SAFETY: the buffer is writable for count bytes and fd is open.
+            let read = unsafe { syscall3(nr::READ, fd, buf.as_mut_ptr() as usize, count) };
+            if read == EINTR {
+                continue;
+            }
+            match usize::try_from(read) {
+                Ok(0) => die(b"the probe executable shrank while being read", path, 0),
+                Ok(read) => {
+                    hash.update(&buf[..read]);
+                    remaining -= u64::try_from(read).unwrap_or(u64::MAX);
+                }
+                Err(_) => die(b"cannot read the probe executable", path, read),
+            }
+        }
+        let after = probe_stat(fd, path);
+        if before.size != after.size || before.modified_and_changed != after.modified_and_changed {
+            die(b"the probe executable changed while being read", path, 0);
+        }
+        // SAFETY: fd is open and no code uses it again.
+        unsafe { syscall3(nr::CLOSE, fd, 0, 0) };
+        protocol::ProbeIdentity {
+            device: before.device,
+            inode: before.inode,
+            digest: hash.finish(),
+        }
+    }
+
     /// `--probe OUT EXE ARGS...`: record what cargo handed over, run nothing.
     fn probe(out: *const u8, exe: *const u8, envp: *const *const u8) -> ! {
-        let fd = create(out, b"cannot create the probe record");
         let cwd = getcwd(field!(start_cwd));
+        let identity = probe_identity(exe).encode();
+        let fd = create(out, b"cannot create the probe record");
         let mut ok = write_all(fd, protocol::PROBE_MAGIC)
             && write_field(fd, protocol::CWD, cwd)
             // SAFETY: argv strings are NUL-terminated.
-            && write_field(fd, protocol::EXE, unsafe { cstr(exe) });
+            && write_field(fd, protocol::EXE, unsafe { cstr(exe) })
+            && write_field(fd, protocol::PROBE_IDENTITY, &identity);
         let mut i = 0;
         loop {
             // SAFETY: envp is a NULL-terminated array of C strings.

@@ -22,20 +22,6 @@ The shared lock and state resolver (also compiled into the rustc guard) accepts 
 Enforcement: resolve an absolute account context once and give each intentional policy a name. Run the same environment matrix across all binaries. Changing the live lock path needs coordinating with the guard.
 Reported by: lock, process-and-reservations, results-server-and-stores, config-cli-startup, host-fs-output, worktree-clean-git-deps, visual-projects, launch-and-install.
 
-## HOST-004 - Hostname observation is hidden in the config parser
-
-Sites: `src/config_parts/parser.rs`, `src/env.rs`, `src/bench/view.rs`, `../elivagar/crates/devkit/src/config.rs`, `../pbfhogg/crates/devkit/src/datasets.rs`.
-brokkr has one cached hostname reader with three selection outcomes, and shared fixtures in `src/host/fixtures/selection.toml` pin them. Only sibling adoption is open: the elivagar and pbfhogg devkits do not yet run the fixtures, and elivagar's duplicate-spelling behaviour differs from brokkr's refusal.
-Enforcement: the shared fixtures run by the elivagar and pbfhogg devkits.
-Reported by: config-cli-startup, host-fs-output, visual-projects.
-
-## HOST-005 - Host data paths are resolved by three readers
-
-Sites: `src/config_parts/parser.rs`, `src/bench/view.rs`, `src/bench/runner/mod.rs`, `../elivagar/crates/devkit/src/config.rs`.
-`data`, `scratch` and `output` resolve through one owner, and `src/host/fixtures/data-paths.toml` pins defaults, absolute overrides, root-relative paths and a symlink-then-`..` case. Only sibling path parity is open: the elivagar and pbfhogg devkits do not yet run the fixtures.
-Enforcement: the shared fixtures run by the sibling devkits.
-Reported by: bench, config-cli-startup, visual-projects.
-
 ## HOST-006 - Startup OS inputs are captured in several places
 
 Sites: `src/main_parts/bootstrap.rs`, `src/project.rs`, `src/context.rs`, `src/check_cmd/watchdog.rs`, `src/run_log.rs`, `src/sidecar.rs`, `src/utf8_path.rs`.
@@ -46,8 +32,8 @@ Reported by: config-cli-startup, host-fs-output, lock.
 ## HOST-007 - Non-UTF-8 paths survive some paths and change meaning on others
 
 Sites: `src/runnables.rs`, `src/passthrough_cmd.rs`, `src/build_purpose.rs`, `src/build_purpose/environment.rs`, `src/main_parts/bootstrap.rs`, `src/target_platform.rs`, `src/rustflags.rs`, `src/launch/probed.rs`, `src/bench/view.rs`.
-Passthrough spawns the native executable path, install passes the original spelling and reports what Cargo's text parser cannot take, compiler and wrapper paths keep their bytes, and `build` writes exact path bytes plus one LF. The probe keeps Cargo's fallback for tool environment values that are not UTF-8 and the bench Lua projections keep their lossy values, both deliberate. Still open: sweep runtime environment paths, direct-test Cargo `[env]` overlays, and compiler `sysroot` and `target-libdir` output pass through lossy decoding.
-Enforcement: OS-native values through those remaining readers.
+Sweep runtime environment paths, direct-test Cargo `[env]` overlays, the loader path and the compiler `sysroot` and `target-libdir` reports now reach direct launches as native bytes. Still open: the embedded nextest engine's two platform libdirs keep replacement text, since `nextest-runner` stores them as UTF-8 paths and rejects invalid UTF-8. Cargo JSON artifact and metadata paths carry only what Cargo reports as text. `src/sluggrs/cmd.rs` passes its output and executable paths lossily, and `src/sluggrs/inputs.rs` fingerprints font paths by their lossy spelling, so a sibling whose name maps to the same replacement text can supply the bytes.
+Enforcement: native paths through the sluggrs runner, and native libdirs upstream in nextest.
 Reported by: cargo-integration, launch-and-install, bench.
 
 ## HOST-008 - CPU budgets are resolved independently by each consumer
@@ -105,13 +91,6 @@ Sites: `src/test_cmd/display.rs`, `src/test_cmd/verdict.rs`, `src/env.rs`, `src/
 Focused test live forwarders and the repeat buffer write directly to stdout and stderr, skipping teeing and status coordination, and repeats merge both streams into stdout. The repeat summary embeds its own `[test]` prefix. `env` and health tables use `println!` and `env` appends warnings to that stream. Results emits a notice through `println!` in its data renderer. Outline prints email previews via `print!` with no stdout reservation, so warnings interleave. Install and serve append notices outside the console policy. The results server logs with `eprintln!` and deploy with `writeln!`, each hand-spelling the process prefix with different write-error handling, and the logger can block an async request. The guard repeats its exec-failure renderer and code `127`, and its print exemption covers human stderr as well as handshake stdout. At top level, startup prints every `DevError`, including ones already printed, while check's selected mode suppresses the repeat. For stdout-reservation defects see `bugs.md` (sidecar, deps --json).
 Enforcement: a data-stream mode on the command spec before any startup output, fallible injected writers with a deliberate broken-pipe policy, one diagnostic adapter per executable, and a text or structural rule reserving direct writes for console and subprocess protocols.
 Reported by: test-runner, launch-and-install, lock, results-server-and-stores, config-cli-startup, host-fs-output, visual-projects.
-
-## HOST-024 - Bounded forced output can still block the watchdog
-
-Sites: `src/output/console.rs`, `src/check_cmd/watchdog.rs`, `src/check_cmd/accounting/journal.rs`.
-Poison recovery no longer warns, and the backstop now times its window on its own worker so a stalled `/proc` sweep cannot hold it. Descendant discovery and verification still depend on `/proc`, and a blocked journal marker or console write can be lost when the backstop exits.
-Enforcement: a kill path that does not need `/proc`, such as the hold cgroup once teardown can survive it.
-Reported by: check-orchestration, test-runner, host-fs-output.
 
 ## HOST-025 - Console and run-log state depend on call order
 

@@ -133,7 +133,7 @@ impl<'a> CompilerMessage<'a> {
 
 /// Parse cargo `--message-format=json` stdout into structured diagnostics.
 /// Other output and record kinds are ignored. Malformed compiler messages
-/// and undecodable cargo-shaped records retain the original line.
+/// and undecodable cargo-shaped records report their location and reason.
 pub fn parse_cargo_diagnostics(stdout: &str) -> Vec<Diagnostic> {
     cargo_lines(stdout)
         .filter_map(CargoLine::into_diagnostic)
@@ -143,9 +143,7 @@ pub fn parse_cargo_diagnostics(stdout: &str) -> Vec<Diagnostic> {
 impl CargoLine<'_> {
     pub(crate) fn into_diagnostic(self) -> Option<Diagnostic> {
         match self.event {
-            CargoEvent::CompilerMessage(record) => {
-                project_diagnostic(&record, self.number, self.text)
-            }
+            CargoEvent::CompilerMessage(record) => project_diagnostic(&record, self.number),
             CargoEvent::Malformed(error) => Some(Diagnostic::new(Level::Error, None, error)),
             _ => None,
         }
@@ -153,21 +151,16 @@ impl CargoLine<'_> {
 }
 
 #[allow(clippy::too_many_lines)] // Keep the compiler-message projection together.
-fn project_diagnostic(
-    record: &serde_json::Value,
-    line_number: usize,
-    line: &str,
-) -> Option<Diagnostic> {
+fn project_diagnostic(record: &serde_json::Value, line_number: usize) -> Option<Diagnostic> {
     let message_record = match CompilerMessage::parse(record) {
         Ok(message) if !message.text.is_empty() => message,
         Ok(_) => {
             return Some(malformed_compiler_message(
                 line_number,
                 "empty `message.message`",
-                line,
             ));
         }
-        Err(reason) => return Some(malformed_compiler_message(line_number, reason, line)),
+        Err(reason) => return Some(malformed_compiler_message(line_number, reason)),
     };
     let level_name = message_record.level;
     let level = match level_name {
@@ -293,9 +286,8 @@ fn project_diagnostic(
 /// and JSON that are not cargo's (libtest events, a test's own prints), so a
 /// line that does not parse as an object is ignored - unless it opens the way
 /// cargo serializes every record (`{"reason":`), in which case it is a cargo
-/// record we could not decode. Retain the original line in the error: even
-/// valid rustc diagnostics can exceed serde_json's nesting limit through a
-/// macro expansion backtrace, and the compiler's message is still in the line.
+/// record we could not decode. Report the parser failure and position without
+/// echoing the record, which can contain arbitrarily long or sensitive text.
 /// Keep the exact prefix check for broken JSON. A wider heuristic could turn
 /// unrelated stdout that happens to look like JSON into a build failure.
 pub(crate) fn parse_cargo_json_line(
@@ -310,17 +302,17 @@ pub(crate) fn parse_cargo_json_line(
         Ok(value) if value.is_object() => Ok(Some(value)),
         Ok(_) => Ok(None),
         Err(error) if trimmed.starts_with("{\"reason\":") => Err(format!(
-            "malformed cargo JSON on stdout line {line_number}: {error}\n{line}"
+            "malformed cargo JSON on stdout line {line_number}: {error}"
         )),
         Err(_) => Ok(None),
     }
 }
 
-fn malformed_compiler_message(line_number: usize, reason: &str, line: &str) -> Diagnostic {
+fn malformed_compiler_message(line_number: usize, reason: &str) -> Diagnostic {
     Diagnostic::new(
         Level::Error,
         None,
-        format!("malformed compiler-message on cargo stdout line {line_number}: {reason}\n{line}"),
+        format!("malformed compiler-message on cargo stdout line {line_number}: {reason}"),
     )
 }
 

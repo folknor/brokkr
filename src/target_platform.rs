@@ -185,20 +185,15 @@ impl TargetSpec {
 pub(crate) fn cargo_config_env(
     env: EffectiveEnv<'_>,
     config_env: &[ConfigEnvEntry],
-) -> Vec<(String, String)> {
+) -> Vec<(String, OsString)> {
     let mut pairs: Vec<_> = env
         .pairs()
         .iter()
-        .map(|&(key, value)| (key.to_owned(), value.to_owned()))
+        .map(|&(key, value)| (key.to_owned(), OsString::from(value)))
         .collect();
-    // Direct test envelopes still use text env pairs. Cargo's compiler
-    // probe applies the same entries as native environment values below.
-    pairs.extend(config_env_overrides(env, config_env).map(|entry| {
-        (
-            entry.key.clone(),
-            entry.value.to_string_lossy().into_owned(),
-        )
-    }));
+    pairs.extend(
+        config_env_overrides(env, config_env).map(|entry| (entry.key.clone(), entry.value.clone())),
+    );
     pairs
 }
 
@@ -282,7 +277,8 @@ impl CargoProbe {
         let mut all: Vec<&OsStr> = prefix.iter().map(OsString::as_os_str).collect();
         all.extend(args.iter().map(OsStr::new));
         let captured = self.capture(program, &all)?;
-        probe_output(program, &all, &captured)
+        check_probe_status(program, &all, &captured)?;
+        Ok(String::from_utf8_lossy(&captured.stdout).into_owned())
     }
 
     fn capture(
@@ -473,7 +469,7 @@ pub(crate) struct SweepTarget {
     facts: TargetFacts,
     /// `rustc --print target-libdir --target <triple>`: the runtime libraries
     /// a binary built for the triple loads from.
-    libdir: String,
+    libdir: PathBuf,
 }
 
 impl SweepTarget {
@@ -487,27 +483,22 @@ impl SweepTarget {
     ) -> Result<Self, DevError> {
         require_cargo_version(root, env)?;
         let rustc = compiler(root, env, files);
-        let sysroot = probe(root, env, &rustc, &["--print", "sysroot"])?;
-        let installed = Path::new(sysroot.trim())
-            .join("lib/rustlib")
-            .join(triple)
-            .join("lib");
+        let sysroot = probe_path(root, env, &rustc, &["--print", "sysroot"])?;
+        let installed = sysroot.join("lib/rustlib").join(triple).join("lib");
         if !installed.is_dir() {
             return Err(DevError::Config(format!(
                 "target `{triple}` is not installed for the toolchain at {} (`rustup target add \
                  {triple}`)",
-                sysroot.trim()
+                sysroot.display()
             )));
         }
         let facts = TargetFacts::query_with(root, triple, env, &rustc)?;
-        let libdir = probe(
+        let libdir = probe_path(
             root,
             env,
             &rustc,
             &["--print", "target-libdir", "--target", triple],
-        )?
-        .trim()
-        .to_owned();
+        )?;
         Ok(Self { facts, libdir })
     }
 
@@ -519,7 +510,7 @@ impl SweepTarget {
         &self.facts
     }
 
-    pub(crate) fn libdir(&self) -> &str {
+    pub(crate) fn libdir(&self) -> &Path {
         &self.libdir
     }
 }
@@ -527,12 +518,10 @@ impl SweepTarget {
 /// The host libdir of the compiler cargo runs in `root` under `env`: where a
 /// host unit (a proc-macro's test harness, which links `libstd` dynamically)
 /// loads its runtime from.
-pub(crate) fn host_libdir(root: &Path, env: EffectiveEnv<'_>) -> Result<String, DevError> {
+pub(crate) fn host_libdir(root: &Path, env: EffectiveEnv<'_>) -> Result<PathBuf, DevError> {
     let files = crate::rustflags::read_config_files_under(root, env)?;
     let rustc = compiler(root, env, &files);
-    Ok(probe(root, env, &rustc, &["--print", "target-libdir"])?
-        .trim()
-        .to_owned())
+    probe_path(root, env, &rustc, &["--print", "target-libdir"])
 }
 
 /// The first configured wrapper environment value, or `build.KEY`.
@@ -597,6 +586,36 @@ fn probe(
     program: &OsStr,
     args: &[&str],
 ) -> Result<String, DevError> {
+    Ok(String::from_utf8_lossy(&probe_bytes(root, env, program, args)?).into_owned())
+}
+
+/// Read a Unix path report, preserving the spelling supplied by the tool.
+pub(crate) fn probe_path(
+    root: &Path,
+    env: EffectiveEnv<'_>,
+    program: &OsStr,
+    args: &[&str],
+) -> Result<PathBuf, DevError> {
+    let stdout = probe_bytes(root, env, program, args)?;
+    // Unix tools terminate the report with LF. Retain whitespace in paths
+    // with a nonblank spelling, including when the path contains native bytes.
+    let path = stdout.strip_suffix(b"\n").unwrap_or(&stdout);
+    if std::str::from_utf8(path).is_ok_and(|text| text.trim().is_empty()) {
+        return Err(DevError::Build(format!(
+            "`{} {}` did not report a path",
+            program.to_string_lossy(),
+            args.join(" ")
+        )));
+    }
+    Ok(PathBuf::from(OsStr::from_bytes(path)))
+}
+
+fn probe_bytes(
+    root: &Path,
+    env: EffectiveEnv<'_>,
+    program: &OsStr,
+    args: &[&str],
+) -> Result<Vec<u8>, DevError> {
     let args: Vec<_> = args.iter().map(OsStr::new).collect();
     let pairs: Vec<_> = env
         .pairs()
@@ -604,14 +623,15 @@ fn probe(
         .map(|&(k, v)| (k, OsStr::new(v)))
         .collect();
     let captured = crate::cargo::rustc::capture(root, program, &args, &pairs, env.full_env())?;
-    probe_output(program, &args, &captured)
+    check_probe_status(program, &args, &captured)?;
+    Ok(captured.stdout)
 }
 
-fn probe_output(
+fn check_probe_status(
     program: &OsStr,
     args: &[&OsStr],
     captured: &output::CapturedOutput,
-) -> Result<String, DevError> {
+) -> Result<(), DevError> {
     if !captured.success() {
         return Err(DevError::Build(format!(
             "`{} {}` failed: {}",
@@ -620,7 +640,7 @@ fn probe_output(
             String::from_utf8_lossy(&captured.stderr).trim()
         )));
     }
-    Ok(String::from_utf8_lossy(&captured.stdout).into_owned())
+    Ok(())
 }
 
 /// Refuse a cargo older than [`MIN_CARGO_MINOR`]: it would build a target

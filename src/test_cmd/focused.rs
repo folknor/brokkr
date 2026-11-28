@@ -141,7 +141,7 @@ pub(crate) fn eligibility(binaries: &[TestBinary]) -> Result<Eligibility<'_>, De
 pub(super) struct Discovery {
     pub(super) names: Vec<String>,
     pub(super) cwd: PathBuf,
-    pub(super) env: Vec<(String, String)>,
+    pub(super) env: Vec<(String, std::ffi::OsString)>,
 }
 
 /// List one prebuilt harness through JSON discovery, under cargo's launch
@@ -162,9 +162,9 @@ pub(super) fn discover(
             DISCOVERY_ARGS.join(" ")
         ))
     })?;
-    let env_pairs: Vec<(&str, &str)> = envelope
+    let env_pairs: Vec<_> = envelope
         .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .map(|(k, v)| (k.as_str(), v.as_os_str()))
         .collect();
     let command = format!(
         "{} {} (cwd {})",

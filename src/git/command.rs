@@ -251,6 +251,7 @@ pub(crate) fn visible_paths(cwd: &Path) -> Result<Vec<PathBuf>, DevError> {
     listed_paths(cwd, &["--others", "--exclude-standard"])
 }
 
+#[cfg(test)]
 pub(crate) fn index_paths(cwd: &Path) -> Result<Vec<PathBuf>, DevError> {
     listed_paths(cwd, &[])
 }

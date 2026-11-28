@@ -1396,12 +1396,14 @@ Publishing retries what may succeed on a repeat:
 
 - Locally, brokkr retries a few times at once.
 - To a server, it retries with a growing pause. A retry starts only within
-  two minutes of the first attempt, and there are eight attempts at most.
+  two minutes of the first attempt, and there are eight ordinary attempts
+  at most.
   Each attempt waits as long as the server's own deadline, five minutes
   plus a proxy's allowance, before giving up on it.
 - An uncertain publication can start one extra retry past those limits
   after a retryable failure. A bare HTTP 4xx alone cannot grant that extra
-  retry.
+  retry, nor can a proxy that refuses the tunnel, since the request never
+  left.
 
 A Ctrl-C that stopped the run still leaves it one publication attempt. A
 Ctrl-C during the retries ends them once the attempt in flight returns. The

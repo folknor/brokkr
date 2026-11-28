@@ -38,13 +38,6 @@ Cfg extraction keeps an operand-taking list. Strip groups `-C` and `-Z` and keep
 Enforcement: a shared argument grammar where the boundary permits, an argv corpus test, and a text rule against new standalone option tables.
 Reported by: convention-gates, cargo-integration, lock.
 
-## CARGO-012 - Target and build-dir isolation pins only one directory on many paths
-
-Sites: `src/build.rs`, `src/runnables.rs`, `src/build_purpose.rs`, `src/build_purpose/environment.rs`, `src/check_cmd/fixture_lint/mod.rs`, `src/check_cmd/concurrency.rs`, `src/crit_cmd/mod.rs`.
-Every builder that pinned only the target directory now pins the build directory to the same path where Cargo can represent it. Explicit sweep and fixture overrides, forwarded Cargo overrides and unrepresentable paths keep their precedence; check still serialises conservatively on a configured build dir; the disk gate still probes its pre-recipe paths.
-Enforcement: one artifact and intermediate directory plan consumed by the gate.
-Reported by: convention-gates, cargo-integration, launch-and-install, worktree-clean-git-deps.
-
 ## CARGO-016 - Reserved target-directory names are weaker than ownership
 
 Sites: `src/target_namespace.rs`, `src/clean/layout.rs`, `src/clean.rs`, `src/check_cmd/fixture_lint/mod.rs`, `src/test_scratch.rs`.
@@ -62,8 +55,8 @@ Reported by: convention-gates, cargo-integration, lock, config-cli-startup, host
 ## CARGO-023 - Probe freshness and executable identity are checked at different times
 
 Sites: `src/launch/probed.rs`, `src/main_parts/bootstrap.rs`.
-The verifier compares build and probe files by open handle and names all three paths. Paired `run --with` and `serve --with` still build both sides before probing, the helper records no executable identity at runner handoff, and later snapshot execution and focused repeats open by path.
-Enforcement: the helper records identity and digest from the executable it opens, in a versioned receipt.
+The launch helper now opens the executable, and its v2 receipt records device, inode and SHA-256, which the parent checks against the open build file and the snapshot. Paired `run --with` and `serve --with` builds still precede both probes, deliberately: with Cargo's shared uplift path, the final-state check is the guarantee for a colliding pair. Snapshot launches exec by path, as the `Program` contract in `src/runnables.rs` records. Still open: focused `test` repeats reopen the stored executable path on each iteration with no verified descriptor.
+Enforcement: carry the verified executable through the focused repeat loop into `Launch::Direct`.
 Reported by: launch-and-install, test-runner.
 
 ## CARGO-025 - The launch helper implements host process policy by hand
@@ -101,13 +94,6 @@ Config rejects absolute, `.` and `..` sources, but an intermediate symlink can t
 Enforcement: typed relative grants, descriptor-relative containment, validated journal records, a structured recovery report, and filesystem fault fixtures.
 Reported by: launch-and-install.
 
-## CARGO-034 - Companion binary discovery has several owners
-
-Sites: `src/version_cmd.rs`, `src/guard.rs`, `src/fstrim.rs`, `src/cli/schema.rs`, Cargo targets.
-Companion names now come from one manifest reader at compile time (a root build.rs hook is pending), and guard enrolment refuses a path Cargo's TOML cannot represent. Guard enrolment still edits Cargo home config while the effective wrapper depends on each invocation.
-Enforcement: report effective wrapper selection.
-Reported by: launch-and-install, config-cli-startup, results-server-and-stores, process-and-reservations.
-
 ## CARGO-035 - Passthrough is a live parallel launch implementation
 
 Sites: `src/passthrough_cmd.rs`, `src/cli/schema.rs`, `src/main_parts/dispatch.rs`.
@@ -122,13 +108,6 @@ Worktree furnishing links live sibling checkouts and supports one-level-up depen
 Enforcement: declare historical inputs, resolve actual roots before admission, and use leases or immutable runtime bundles.
 Reported by: launch-and-install, worktree-clean-git-deps.
 
-## CARGO-037 - Removable shapes in the build and launch code
-
-Sites: `src/build.rs` (`project_info`), `src/runnables.rs`, `src/launch/mod.rs`, `src/run_invocation.rs`, `src/db/write.rs`, `src/cargo/metadata.rs`, `src/cargo_filter.rs`, `src/check_cmd/test_phase.rs`, `src/check_cmd/parallel.rs`, `src/check_cmd/selection.rs`, `src/check_cmd/prepare.rs`.
-Every caller of `project_info` passes `Some(root)`. Production plain-run plans leave `sets` empty, so the inherit-mode overlay is unused in production. `run_invocation::capture` computes a raw arm key that the writer uses only as a presence check, and bootstrap builds a `RunInvocation` for every command and can reject one on old arm-key assumptions (see `hygiene-stores.md`). `CargoTarget::harness` has no reader. The optional `OwnerIndex` is `Some` only in tests. Several `dead_code` attributes are stale the other way. Dispatch has a fallback to budget one for an impossible non-parallel `LaneKind::Parallel`. The optional resolution request in the parallel repro allows a reduced `-p` reconstruction. Preparation hands a build to `lane()` through a mutable `pending` slot checked by label at runtime.
-Enforcement: require an explicit root, typed plan modes, and owned handoff types (`ResolvedLane` to `BuiltLane` to `ListedLane`), and drop stale suppressions.
-Reported by: launch-and-install, cargo-integration, check-orchestration.
-
 ## CARGO-040 - Worktree link and container used as ownership records
 
 Sites: `src/worktree.rs`.
@@ -139,8 +118,8 @@ Reported by: worktree-clean-git-deps, cargo-integration.
 ## CARGO-041 - The worktree sibling-dependency resolver has its own manifest rules
 
 Sites: `src/worktree.rs`, `src/deps/workspace_dep.rs`.
-The shared manifest reader now opens without waiting for a FIFO and refuses a non-regular target, keeping symlinks to regular manifests. Still open: the sibling-manifest Git inventory uses the capped capture, so a large index can fail admission, and Cargo config path overrides bypass the scan. The `project` fallback for a non-UTF-8 checkout name is deliberate and commented in `src/worktree.rs`, since changing it needs a migration of slots, Git registrations and worktree records.
-Enforcement: a streaming inventory.
+The sibling-manifest scan now asks Git for manifests through an explicit recursive pathspec, isolated from operator pathspec defaults, and keeps native path bytes. Cargo config path overrides are outside the scan, deliberately, as `src/worktree.rs` and `docs/commands/run.md` say. Still open: the inventory still goes through the capped capture, so a large enough index can fail admission.
+Enforcement: NUL-framed records streamed through the supervised Git runner, with a reducer per caller.
 Reported by: worktree-clean-git-deps.
 
 ## CARGO-043 - Worktree retention and removal depend on call order
@@ -153,8 +132,8 @@ Reported by: worktree-clean-git-deps, process-and-reservations, config-cli-start
 ## CARGO-046 - LFS admission speaks with more certainty than it has
 
 Sites: `src/worktree_lfs.rs`.
-Stored comparisons now render the pointer path through the same escaped, bounded preview as admission. Still open: stored paths are kept as lossy text, so distinct non-UTF-8 names can collapse, and a large `ls-tree` response can hit the shared 16 MiB capture cap.
-Enforcement: a compatible raw-path representation in the store, and the NUL-framed inventory streamed through the supervised Git runner.
+The admission warning now previews native pointer path bytes and escapes malformed bytes as hex. Still open: the stored pointer path stays lossy text, since `deny_unknown_fields` on `Build` and `LfsPointer` rules out a new optional wire field, and the `ls-tree` inventory counts every record toward the 16 MiB capture cap.
+Enforcement: a nullable raw-path column in the local bench store, an opt-in wire version for raw paths, and the streamed Git inventory shared with the sibling-manifest scan.
 Reported by: worktree-clean-git-deps.
 
 ## CARGO-047 - Cleanup's ownership claims exceed its evidence
@@ -167,8 +146,8 @@ Reported by: worktree-clean-git-deps, cargo-integration, process-and-reservation
 ## CARGO-050 - Deps graph projection has its own view of the host
 
 Sites: `src/deps/mod.rs`, `src/cargo/metadata.rs`, `src/deps/duplicate_version.rs`, `src/deps/focus.rs`.
-A live differential test in `src/cargo/metadata.rs` now compares the projection with `cargo metadata --filter-platform` for Linux and Windows over a five-package fixture (ids, edges with kinds and selectors, Normal-edge reachability). Still open: there is no CLI target selection, feature resolution stays one snapshot, and the fixture has no optional dependencies or pairs that carry inactive kinds beside active ones.
-Enforcement: extend the differential fixture to optional dependencies and multi-kind pairs.
+The differential fixture now covers a Linux-only optional dependency and a pair with a Linux Normal and an unconditional Dev declaration. Feature resolution stays one unfiltered snapshot, as `CargoMetadata::filtered_for_platform` and `docs/commands/deps.md` record. Still open: `deps` has no target option, so audit and focus always project for the host.
+Enforcement: an opt-in `--target TRIPLE` on `deps` passed to `deps::run_for_target`, keeping the host default.
 Reported by: worktree-clean-git-deps, cargo-integration.
 
 ## CARGO-052 - Crit baselines can describe a different tree from the one measured
@@ -177,3 +156,10 @@ Sites: `src/crit_cmd/mod.rs`, `src/crit_cmd/discover.rs`, `src/crit_cmd/stamp.rs
 `crit` resolves the ref, or live HEAD and dirt, before locking, and the worktree path resolves it again. A ref moving in between labels one commit and measures another. Criterion writes each benchmark separately while brokkr replaces one global stamp per label, so a stamp can vouch for mixed data. Empty-run detection scans the whole store twice and treats a changed mtime as the only evidence of a rewrite. `stamps` and `.txt` are spelled in two places. The stamp captures ambient `RUSTFLAGS` and the rustc on PATH after the run, resolves a relative `CARGO_HOME` against brokkr's cwd, pairs ancestor configs by depth, and parses an empty or malformed stamp as valid. Crit echoes forwarded arguments and prints raw flags. Duplicate target names are pushed back to the operator, though the owning package is known. `artefacts::validate_test_id` is referenced with no implementation.
 Enforcement: resolve a full commit once, a package/target-keyed store of immutable completed measurements, and versioned typed provenance captured from the effective launch.
 Reported by: worktree-clean-git-deps, cargo-integration.
+
+## CARGO-058 - Wrapper selection is modelled twice
+
+Sites: `src/target_platform.rs`, `src/guard.rs`.
+`target_platform::wrapper` resolves an executable for compiler probes, while `guard::report_effective_wrappers` reports the selection with its source and tells an empty setting from an absent one. In `configured_program`, a non-string `build.rustc-wrapper` in a nearer file falls through to a farther file, where Cargo errors and the guard report names a type error. The compiler probes also run the selected rustc directly while `CargoProbe` applies wrappers and Cargo config `[env]`, so a wrapper that picks another sysroot can make build and runtime probes describe different toolchains.
+Enforcement: one structured selector returning value, source and the empty versus absent case, used by both callers.
+Reported by: wave 15 fixers (lateral).

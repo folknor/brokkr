@@ -73,12 +73,10 @@ fn insert_inner(conn: &rusqlite::Connection, row: &RunRow, uuid: &str) -> Result
     let brokkr_args = serde_json::to_string(&stored_argv).map_err(|error| {
         DevError::Database(format!("could not encode brokkr argv array: {error}"))
     })?;
-    // An empty key would pair every such row with every other; store none,
-    // which pairs by the stored argv like a historical row. Recompute from
-    // its redacted form so credentials cannot escape through the opaque key.
-    // A row qualifier (a configured selection the argv cannot show) is folded
-    // in; it cannot vanish with an empty key, which no qualified caller has.
-    if row.invocation.arm_key.is_empty() && row.invocation.arm_qualifier.is_some() {
+    // A fixture without a key pairs by stored argv, like a historical row.
+    // Derive any key from redacted argv so credentials stay out of it.
+    // A qualifier requires a key to hold it.
+    if !row.invocation.store_arm_key && row.invocation.arm_qualifier.is_some() {
         return Err(DevError::Internal(
             "a results row carries an arm qualifier but no arm key to qualify".into(),
         ));
@@ -92,7 +90,7 @@ fn insert_inner(conn: &rusqlite::Connection, row: &RunRow, uuid: &str) -> Result
             "a results row's positional tail does not fit its stored argv".into(),
         ));
     }
-    let stored_arm_key = (!row.invocation.arm_key.is_empty()).then(|| {
+    let stored_arm_key = row.invocation.store_arm_key.then(|| {
         crate::run_invocation::qualified_arm_key(
             &crate::run_invocation::arm_key(&stored_argv, row.invocation.positional_tail),
             row.invocation.arm_qualifier.as_deref(),
@@ -439,7 +437,7 @@ mod tests {
                         String::from("-v"),
                     ],
                     positional_tail: 1,
-                    arm_key: String::from("test/fast"),
+                    store_arm_key: true,
                     arm_qualifier: None,
                 };
             })
@@ -490,7 +488,7 @@ mod tests {
                     run.invocation = RunInvocation {
                         argv: argv.clone(),
                         positional_tail: 0,
-                        arm_key: String::from("x"),
+                        store_arm_key: true,
                         arm_qualifier: qualifier.map(str::to_owned),
                     };
                 })

@@ -9,17 +9,17 @@ shows about the holder and the queue, "kill" what `brokkr kill` stops,
 
 ## Time ceilings
 
-Time ceilings bound how long a `check` run, and each of its phases, may hold
-the lock. The per-test and idle bounds are applied by the test runner; the
-check watchdog applies the phase and whole-run bounds.
+Time ceilings bound `check` work under the lock. The test runner applies the
+per-test and idle bounds. The check watchdog applies the phase and whole-run
+bounds.
 
 Libtest lanes use brokkr's JSON event stream, and a forwarded `--format` value
 can't replace it. Raw passthrough also refuses `--format` and
 `--test-threads`; thread counts come from the lane policy.
 
-A whole `check` run may hold the lock for at most 25 minutes, measured from
-lock acquisition. A wait behind another brokkr command isn't charged. Each
-phase has its own ceiling on top of that:
+The `check` whole-run ceiling is 25 minutes from lock acquisition. A wait
+behind another brokkr command does not count. Each phase also has its own
+ceiling:
 
 | Phase | Ceiling |
 |---|---|
@@ -47,8 +47,11 @@ Clippy's five-minute ceiling covers hangs. One clippy invocation held the
 lock for 1h15m. Warm, the largest consuming workspace finishes in about 20s.
 
 Each phase has a fresh clock. The pre-clippy, pre-test and post-test
-`script_check` stages each get five minutes. The whole-run clock continues
-through final reporting. When the watchdog fires, the JSON summary uses the
+`script_check` stages each get five minutes. The whole-run clock covers work
+up to the final verdict decision. A deadline due at that point takes
+precedence and keeps the shutdown backstop active during output. A verdict
+decided before expiry ends the clock before brokkr writes the verdict line and
+any JSON trailer. When the watchdog fires, the JSON summary uses the
 expired clock for both `failed_phase` and `termination.scope`. A whole-run
 ceiling sets `failed_phase` to `null` and `termination.scope` to `"run"`.
 
@@ -393,6 +396,10 @@ When the holder reaches its activity tracking limit, the report gives the
 number of open activities left out. That count also includes omissions caused
 by the report's size and nesting limits.
 
+The sample can omit activities, the latest marker or the holder's status
+line while an update is in progress. If a writer panics, the sample can
+still read the values the writer left behind.
+
 ### Processes
 
 The `processes:` rows list observed descendants, launch token carriers and
@@ -650,9 +657,13 @@ The guard follows these rules:
   of cargo's fingerprint, which is also why brokkr never bypasses it for its
   own builds.
 
-Bare `brokkr guard` reports the wrapper in cargo's home config and warns
-about a missing or out-of-date guard binary. brokkr also warns at each
-locked command. `--install` refuses to overwrite a wrapper brokkr didn't
+Bare `brokkr guard` reports enrollment in cargo's home config and the
+general and workspace wrappers cargo selects from the current directory and
+environment. Each selection names its source. The report assumes cargo is
+invoked without command-line config overrides. `--install` also reports the
+selection after enrollment. Both report problems with the enrolled guard when
+they check its protocol. Locked commands warn about a stale enrolled guard.
+`--install` refuses to overwrite a wrapper brokkr didn't
 write (sccache, say), and `--remove` unsets brokkr's own. The command works
 with no `brokkr.toml`.
 

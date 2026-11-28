@@ -610,7 +610,7 @@ fn superseded_reason(drift: &[String]) -> String {
 /// Everything after the first `build-finished` is ignored: by then cargo is
 /// running tests, and nothing they print may amend the verdict.
 struct BuildVerifier {
-    check: GateCheck,
+    check: Option<GateCheck>,
     resolution: Option<String>,
     gate: std::sync::Arc<crate::test_runner::BuildGate>,
     tap: LaneTap,
@@ -619,17 +619,28 @@ struct BuildVerifier {
 }
 
 impl BuildVerifier {
-    fn line(&mut self, line: &str) {
+    fn line(&mut self, line: &str, cancel: &std::sync::atomic::AtomicBool) {
         let Some(stream) = &mut self.stream else { return };
         let Some(status) = stream.line(line) else { return };
         let Some(stream) = self.stream.take() else { return };
         self.gate.receive();
         use crate::test_runner::GateState;
+        if matches!(self.gate.state(), GateState::Expired) {
+            return;
+        }
         let verdict = match status {
             Ok(false) => GateState::BuildFailed,
             Err(()) => GateState::Failed("cargo reported a malformed build-finished record".into()),
             Ok(true) if stream.malformed => GateState::Failed("cargo reported malformed build artifacts".into()),
-            Ok(true) => self.compare(stream.binaries, &stream.index),
+            Ok(true) => {
+                let Some(check) = self.check.take() else { return };
+                let Some(verdict) =
+                    Self::compare_cancellable(check, self.resolution.take(), stream, cancel)
+                else {
+                    return;
+                };
+                verdict
+            }
         };
         // Recorded before the gate opens, so no harness of a superseded lane
         // runs ahead of the record that says so.
@@ -642,15 +653,57 @@ impl BuildVerifier {
         self.gate.settle(verdict);
     }
 
-    fn compare(&self, binaries: Vec<TestBinary>, index: &BuildRuntimeIndex) -> crate::test_runner::GateState {
-        let check = DriftCheck {
-            artifacts: self.check.artifacts.clone(),
-            target_filters: &self.check.target_filters,
+    fn compare_cancellable(
+        check: GateCheck,
+        resolution: Option<String>,
+        stream: ArtifactStream,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Option<crate::test_runner::GateState> {
+        use crate::test_runner::GateState;
+        use std::sync::atomic::Ordering;
+        use std::sync::mpsc::{self, RecvTimeoutError};
+
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        let (send, receive) = mpsc::sync_channel(1);
+        // The worker owns only comparison inputs. If a read stalls past
+        // drain cancellation, it cannot later settle the gate or journal drift.
+        if let Err(error) = std::thread::Builder::new()
+            .name("serial-build-verifier".into())
+            .spawn(move || {
+                let verdict = Self::compare(check, resolution, stream);
+                drop(send.send(verdict));
+            })
+        {
+            return Some(GateState::Failed(format!("cannot start artifact comparison: {error}")));
+        }
+
+        while !cancel.load(Ordering::Acquire) {
+            match receive.recv_timeout(std::time::Duration::from_millis(10)) {
+                Ok(verdict) => return (!cancel.load(Ordering::Acquire)).then_some(verdict),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Some(GateState::Failed("artifact comparison ended without a verdict".into()));
+                }
+            }
+        }
+        None
+    }
+
+    fn compare(
+        check: GateCheck,
+        resolution: Option<String>,
+        stream: ArtifactStream,
+    ) -> crate::test_runner::GateState {
+        let drift_check = DriftCheck {
+            artifacts: check.artifacts,
+            target_filters: &check.target_filters,
             target_exclusions: &[],
-            runtime_fingerprint: self.check.runtime_fingerprint.as_ref(),
-            support_fingerprint: &self.check.support_fingerprint,
+            runtime_fingerprint: check.runtime_fingerprint.as_ref(),
+            support_fingerprint: &check.support_fingerprint,
         };
-        match check.compare_built(&[(self.resolution.clone(), binaries)], index, &self.check.support) {
+        match drift_check.compare_built(&[(resolution, stream.binaries)], &stream.index, &check.support) {
             Ok(drift) if drift.is_empty() => crate::test_runner::GateState::Clean,
             Ok(drift) => crate::test_runner::GateState::Drift(drift),
             Err(e) => crate::test_runner::GateState::Failed(e.to_string()),
@@ -873,7 +926,7 @@ fn run_one_test_sweep(
         });
     }
     let mut verifier = gate_check.zip(gate.clone()).map(|(check, gate)| BuildVerifier {
-        check,
+        check: Some(check),
         resolution: run.resolution.clone(),
         gate,
         tap: observe.tap.clone(),
@@ -991,21 +1044,21 @@ fn run_one_test_sweep(
     // clock is what actually bounds the sweep. One cargo invocation, so there
     // are no siblings to cancel.
     let built_suffix = if parallel { " (parallel)" } else { "" };
-    let libtest_run = test_runner::run_libtest(
+    let libtest_run = test_runner::run_libtest_with_stdout_cancel(
         test_runner::Launch::Cargo,
         test_runner::LibtestInvocation {
             args: test_runner::LibtestArgs::from_argv(test_runner::Launch::Cargo, &arg_refs)?,
             cwd: project_root,
             state_root,
-            env: &env_refs,
+            env: test_runner::LibtestEnv::Cargo(&env_refs),
             context: test_runner::RunContext::process(),
             abort: None,
         },
         test_runner::Ceilings::shared_harness(),
         &obs,
-        move |line: &str| {
+        move |line, cancel| {
             if let Some(v) = verifier.as_mut() {
-                v.line(line);
+                v.line(line, cancel);
             }
         },
         |_| {},

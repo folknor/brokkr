@@ -90,12 +90,18 @@ struct TestContext<'a> {
     capture_script: Option<&'a Path>,
 }
 
-impl Subject for TestContext<'_> {
+struct FixtureRunner<'a> {
+    ctx: TestContext<'a>,
+    included_config_files: &'a [PathBuf],
+    git_info: &'a git::GitInfo,
+}
+
+impl Subject for FixtureRunner<'_> {
     type Item = LitehtmlFixture;
     type Outcome = FixtureOutcome;
 
     fn run_item(&mut self, fixture: &Self::Item) -> Result<Self::Outcome, DevError> {
-        run_fixture(self, fixture)
+        run_fixture(&self.ctx, fixture)
     }
 
     fn status(outcome: &Self::Outcome) -> compare::Status {
@@ -124,9 +130,9 @@ impl Subject for TestContext<'_> {
             compare::Status::FailThreshold | compare::Status::Regression
         ) {
             print_offenders(
-                &fixture_dir(self.project_root, &fixture.id),
+                &fixture_dir(self.ctx.project_root, &fixture.id),
                 &outcome.offenders,
-                self.config.effective_offender_print_limit(),
+                self.ctx.config.effective_offender_print_limit(),
             );
         }
     }
@@ -134,7 +140,13 @@ impl Subject for TestContext<'_> {
     fn finish(&mut self, tally: &compare::StatusTally) -> Result<(), DevError> {
         // Stamp before the summary: the summary errors when fixtures failed,
         // and a run whose every fixture ran is complete however it scored.
-        self.db.mark_run_complete(self.run_id)?;
+        let changed = engine::visual_checkout_changed(
+            self.git_info,
+            self.ctx.build_root,
+            self.included_config_files,
+            None,
+        )?;
+        self.ctx.db.finish_run(self.ctx.run_id, changed)?;
         print_run_summary(tally)
     }
 }
@@ -150,6 +162,17 @@ impl SubjectItem for LitehtmlFixture {
 // ---------------------------------------------------------------------------
 // Pipeline execution
 // ---------------------------------------------------------------------------
+
+fn child_path(path: &Path) -> Result<&str, DevError> {
+    // The subprocess interfaces here take strings. A lossy spelling could
+    // name a different file from the native path brokkr inspected.
+    path.to_str().ok_or_else(|| {
+        DevError::Config(format!(
+            "litehtml subprocess path is not UTF-8: {}",
+            output::path(path)
+        ))
+    })
+}
 
 /// The pipeline's argv for one fixture. The width is always passed, even when
 /// it is the pipeline's own default of 800: the Chrome reference is captured
@@ -176,20 +199,22 @@ fn run_pipeline(
     fixture_html: &Path,
     artifact_dir: &Path,
 ) -> Result<(), DevError> {
-    let binary_str = ctx.binary.display().to_string();
     let width = fixture.resolved_viewport_width(ctx.config);
-    let args = pipeline_args(
-        &fixture_html.display().to_string(),
-        &artifact_dir.display().to_string(),
-        width,
-        fixture.resolved_mode(ctx.config),
-    );
+    let (binary_str, args) = output::with_absolute_paths(|| -> Result<_, DevError> {
+        let args = pipeline_args(
+            child_path(fixture_html)?,
+            child_path(artifact_dir)?,
+            width,
+            fixture.resolved_mode(ctx.config),
+        );
+        Ok((child_path(ctx.binary)?, args))
+    })?;
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
 
     output::litehtml_msg(&format!("  rendering {} ({width}px)", fixture.id));
 
     let captured = output::child::run_captured_in_group(
-        &binary_str,
+        binary_str,
         &args,
         ctx.project_root,
         &[],
@@ -368,7 +393,8 @@ fn ensure_reference(
                         ),
                     )));
                 }
-                let script = match CaptureScript::write(ctx.project_root) {
+                let script = output::with_absolute_paths(|| CaptureScript::write(ctx.project_root));
+                let script = match script {
                     Ok(script) => script,
                     Err(error) => {
                         return Ok(Err(VisualFailure::from_error(
@@ -796,16 +822,20 @@ pub(crate) fn test(
     output::litehtml_msg("");
     print_table_header();
 
-    let mut ctx = TestContext {
-        binary: &binary,
-        config: litehtml_config,
-        project_root,
-        build_root,
-        db: &db,
-        run_id: &run_id,
-        capture_script: recapture_script.as_ref().map(|s| s.path.as_path()),
+    let mut runner = FixtureRunner {
+        ctx: TestContext {
+            binary: &binary,
+            config: litehtml_config,
+            project_root,
+            build_root,
+            db: &db,
+            run_id: &run_id,
+            capture_script: recapture_script.as_ref().map(|s| s.path.as_path()),
+        },
+        included_config_files,
+        git_info: &git_info,
     };
-    engine::run(&mut ctx, &fixtures)?;
+    engine::run(&mut runner, &fixtures)?;
 
     drop(recapture_script);
     Ok(())
@@ -905,11 +935,6 @@ fn capture_fixture(
     std::fs::create_dir_all(&staging)?;
     let staged = ReferenceFiles::in_dir(&staging);
 
-    let script_str = capture_script.display().to_string();
-    let html_str = fixture_html.display().to_string();
-    // capture.js writes chrome.meta.json beside the JSON path it is given.
-    let png_str = staged.png.display().to_string();
-    let json_str = staged.json.display().to_string();
     let vp_str = width.to_string();
     let layout_limit = compare::MAX_LAYOUT_BYTES.to_string();
     let Some(cache_dir) = capture_script.parent() else {
@@ -917,20 +942,25 @@ fn capture_fixture(
             "capture script has no parent directory".into(),
         ));
     };
-    let browser_cache = cache_dir.join("puppeteer").display().to_string();
+    let browser_cache = cache_dir.join("puppeteer");
+    let (args, browser_cache) = output::with_absolute_paths(|| -> Result<_, DevError> {
+        let args = [
+            child_path(capture_script)?,
+            child_path(&fixture_html)?,
+            child_path(&staged.png)?,
+            // capture.js writes chrome.meta.json beside the JSON path it is given.
+            child_path(&staged.json)?,
+            &vp_str,
+            &layout_limit,
+        ];
+        Ok((args, child_path(&browser_cache)?))
+    })?;
 
     let captured = output::child::run_captured_in_group(
         "node",
-        &[
-            &script_str,
-            &html_str,
-            &png_str,
-            &json_str,
-            &vp_str,
-            &layout_limit,
-        ],
+        &args,
         project_root,
-        &[("PUPPETEER_CACHE_DIR", &browser_cache)],
+        &[("PUPPETEER_CACHE_DIR", browser_cache)],
         VISUAL_CHILD_DEADLINE,
     )?;
 
@@ -1058,9 +1088,9 @@ fn prepare_approval(
     })?;
     approval_comparison(&fixture.id, &result, width, &current)?;
 
-    // A result scored before the digest existed approves as it always did,
-    // with no digest recorded: refusing it would strand every stored result
-    // until a fresh run. A recorded digest must still match the inputs now.
+    // A missing digest preserves approval of stored results. Old rows and
+    // new rows with unverifiable samples share that value. Enforcing
+    // receipts for future runs needs a distinct producer record.
     let input_digest = match result.input_digest {
         None => None,
         Some(recorded) => {
@@ -1320,6 +1350,7 @@ pub(crate) fn stale_script_cache_dirs() -> Vec<PathBuf> {
 /// Node entry points instead of reaching back into its source checkout.
 fn runtime_scripts_dir() -> Result<PathBuf, DevError> {
     let dir = script_cache_root()?.join(script_cache_key());
+    child_path(&dir)?;
     std::fs::create_dir_all(&dir)?;
     write_cached_file(&dir.join("package.json"), PREPARE_PACKAGE_JSON)?;
     write_cached_file(&dir.join("pnpm-lock.yaml"), PREPARE_PNPM_LOCK)?;
@@ -1362,10 +1393,10 @@ fn ensure_litehtml_scripts(project_root: &Path) -> Result<PathBuf, DevError> {
     }
 
     output::litehtml_msg("installing litehtml script dependencies...");
-    let dir_str = dir.display().to_string();
+    let dir_str = child_path(&dir)?;
     let install = output::run_captured_with_env_and_deadline(
         "pnpm",
-        &["install", "--frozen-lockfile", "--dir", &dir_str],
+        &["install", "--frozen-lockfile", "--dir", dir_str],
         project_root,
         &[("PUPPETEER_SKIP_DOWNLOAD", "true")],
         PNPM_INSTALL_DEADLINE,
@@ -1415,13 +1446,13 @@ fn ensure_pinned_chrome(project_root: &Path) -> Result<(), DevError> {
     }
 
     output::litehtml_msg("installing Puppeteer's pinned Chrome build...");
-    let dir_str = dir.display().to_string();
-    let browser_cache_str = browser_cache.display().to_string();
+    let dir_str = child_path(&dir)?;
+    let browser_cache_str = child_path(&browser_cache)?;
     let browser = output::run_captured_with_env_and_deadline(
         "pnpm",
         &[
             "--dir",
-            &dir_str,
+            dir_str,
             "exec",
             "puppeteer",
             "browsers",
@@ -1429,7 +1460,7 @@ fn ensure_pinned_chrome(project_root: &Path) -> Result<(), DevError> {
             "chrome",
         ],
         project_root,
-        &[("PUPPETEER_CACHE_DIR", &browser_cache_str)],
+        &[("PUPPETEER_CACHE_DIR", browser_cache_str)],
         PUPPETEER_INSTALL_DEADLINE,
         None,
         crate::shutdown::ChildIsolation::Inherit,
@@ -1475,38 +1506,37 @@ pub(crate) fn prepare(
 ) -> Result<(), DevError> {
     let input_path = project_root.join(input);
     check_script_input(&input_path, "input file")?;
+    let input_str = child_path(&input_path)?;
 
     // Prepare embeds fixtures/Ahem.ttf from the directory with brokkr.toml.
     // The sibling litehtml-rs owns renderer font lookup. Its fixture mode uses
     // the renderer's compile-time CARGO_MANIFEST_DIR, which can differ here.
     let ahem_path = project_root.join("fixtures").join("Ahem.ttf");
     check_script_input(&ahem_path, "Ahem font")?;
+    let ahem_str = child_path(&ahem_path)?;
 
-    let script = ensure_litehtml_scripts(project_root)?;
-    let script_str = script.display().to_string();
-    let input_str = input_path.display().to_string();
     let output_resolved = project_root.join(output_path);
-    let output_str = output_resolved.display().to_string();
+    let output_str = child_path(&output_resolved)?;
 
     let state = crate::clean::layout::ProjectState::new(project_root);
     let cache_dir = state.litehtml().prepare_cache().to_path_buf();
+    let cache_str = child_path(&cache_dir)?;
+    let script = ensure_litehtml_scripts(project_root)?;
     std::fs::create_dir_all(&cache_dir)?;
-    let cache_str = cache_dir.display().to_string();
 
-    let ahem_str = ahem_path.display().to_string();
     let ratio_str = litehtml_config
         .effective_fallback_aspect_ratio()
         .to_string();
 
     let args = vec![
-        script_str.as_str(),
+        child_path(&script)?,
         "prepare",
-        &input_str,
-        &output_str,
+        input_str,
+        output_str,
         "--cache-dir",
-        &cache_str,
+        cache_str,
         "--ahem-font",
-        &ahem_str,
+        ahem_str,
         "--fallback-aspect-ratio",
         &ratio_str,
     ];
@@ -1549,14 +1579,13 @@ pub(crate) fn extract(
 ) -> Result<(), DevError> {
     let input_path = project_root.join(input);
     check_script_input(&input_path, "input file")?;
+    let input_str = child_path(&input_path)?;
 
-    let script = ensure_litehtml_scripts(project_root)?;
-    let script_str = script.display().to_string();
-    let input_str = input_path.display().to_string();
     let output_resolved = project_root.join(output_path);
-    let output_str = output_resolved.display().to_string();
+    let output_str = child_path(&output_resolved)?;
+    let script = ensure_litehtml_scripts(project_root)?;
 
-    let mut args = vec![script_str.as_str(), "extract", &input_str, &output_str];
+    let mut args = vec![child_path(&script)?, "extract", input_str, output_str];
 
     let label: String;
     if let Some(sel) = selector {
@@ -1615,16 +1644,15 @@ pub(crate) fn outline(
 ) -> Result<(), DevError> {
     let input_path = project_root.join(input);
     check_script_input(&input_path, "input file")?;
+    let input_str = child_path(&input_path)?;
 
     let script = ensure_litehtml_scripts(project_root)?;
-    let script_str = script.display().to_string();
-    let input_str = input_path.display().to_string();
     let depth_str = depth.to_string();
 
     let mut args = vec![
-        script_str.as_str(),
+        child_path(&script)?,
         "outline",
-        &input_str,
+        input_str,
         "--depth",
         &depth_str,
     ];

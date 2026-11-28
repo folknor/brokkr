@@ -8,15 +8,13 @@
 //! This module only reads rustc-shaped text for commands that still receive
 //! rendered diagnostics.
 //!
-//! Both the cargo JSON reader and this text reader produce the shared
-//! [`Diagnostic`] model, and a caller with an `OwnerIndex` gets the same
-//! dependency-warning rule. Check's own test and support builds read cargo
-//! JSON instead.
+//! The JSON reader and this text reader share the diagnostic model.
+//! Check uses JSON to resolve ownership and filter dependency warnings.
 
 #[cfg(test)]
 use std::path::Path;
 
-use crate::diagnostic::{Diagnostic, OwnerIndex};
+use crate::diagnostic::Diagnostic;
 use crate::rustc_text::{self, BlockKind, Level};
 
 /// Parsed clippy output.
@@ -79,16 +77,10 @@ pub fn parse_clippy(output: &str) -> ClippyParse {
 /// Format diagnostics for a cargo command. `None` means there was no finding;
 /// parse failures retain the raw stream so the caller never loses an
 /// unexplained build failure.
-fn format_clippy_for(output: &str, tool: &str, owners: Option<&OwnerIndex>) -> Option<String> {
-    let mut parsed = parse_clippy(output);
+fn format_clippy_for(output: &str, tool: &str) -> Option<String> {
+    let parsed = parse_clippy(output);
     if parsed.parse_failed {
         return Some(output.to_string());
-    }
-    if let Some(owners) = owners {
-        for diagnostic in &mut parsed.diagnostics {
-            diagnostic.classify_owner(owners);
-        }
-        parsed.diagnostics.retain(|d| !d.is_dependency_warning());
     }
     if parsed.diagnostics.is_empty() {
         return None;
@@ -133,8 +125,7 @@ pub(crate) fn filter_cargo_build_failure(stderr: &str) -> String {
 }
 
 fn format_cargo_build_failure(stderr: &str, tool: &str, empty_message: &str) -> String {
-    let mut filtered =
-        format_clippy_for(stderr, tool, None).unwrap_or_else(|| empty_message.to_owned());
+    let mut filtered = format_clippy_for(stderr, tool).unwrap_or_else(|| empty_message.to_owned());
     if let Some(extra) = linker_failure_detail(stderr) {
         filtered.push('\n');
         filtered.push_str(&extra);
@@ -420,45 +411,15 @@ mod tests {
     use crate::test_runner::filter_test;
 
     fn formatted_clippy(output: &str) -> String {
-        format_clippy_for(output, "cargo clippy", None)
-            .unwrap_or_else(|| "cargo clippy: no issues".into())
-    }
-
-    /// Filter with ownership resolved against a workspace at `/home/me/proj`
-    /// whose one member is the root package.
-    fn formatted_clippy_in_tree(output: &str) -> String {
-        let root = Path::new("/home/me/proj");
-        let manifests = std::collections::HashMap::from([(
-            root.join("Cargo.toml"),
-            "path+file:///home/me/proj#proj@0.1.0".to_owned(),
-        )]);
-        let owners =
-            OwnerIndex::from_metadata_at(root, root, &std::collections::HashMap::new(), &manifests);
-        format_clippy_for(output, "cargo clippy", Some(&owners))
+        format_clippy_for(output, "cargo clippy")
             .unwrap_or_else(|| "cargo clippy: no issues".into())
     }
 
     #[test]
-    fn foreign_manifest_warnings_are_dropped() {
-        let output = "\
-warning: /elsewhere/iced/Cargo.toml: `lints.clippy.map-entry` is deprecated
-warning: /home/me/proj/Cargo.toml: `lints.clippy.map-entry` is deprecated
-warning: unused variable: `x`
- --> src/a.rs:1:9
-";
-        let filtered = formatted_clippy_in_tree(output);
-        assert!(!filtered.contains("/elsewhere/"));
-        assert!(filtered.contains("/home/me/proj/Cargo.toml"));
-        assert!(filtered.contains("unused variable"));
-        assert!(filtered.starts_with("cargo clippy: 0 errors, 2 warnings"));
-    }
-
-    #[test]
-    fn foreign_manifest_warnings_only_dropped_when_scoped() {
+    fn text_formatting_retains_manifest_warnings() {
         let output =
             "warning: /elsewhere/iced/Cargo.toml: `lints.clippy.map-entry` is deprecated\n";
         assert!(formatted_clippy(output).contains("/elsewhere/"));
-        assert_eq!(formatted_clippy_in_tree(output), "cargo clippy: no issues");
     }
 
     #[test]

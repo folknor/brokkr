@@ -290,7 +290,7 @@ pub(super) fn run_one(
     args: &[&str],
     cwd: &Path,
     state_root: &Path,
-    env: &[(&str, &str)],
+    env: test_runner::LibtestEnv<'_>,
     shape: &OneRun<'_>,
     repeat_state: &RepeatState,
     buffered: bool,

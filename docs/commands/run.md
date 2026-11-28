@@ -164,9 +164,8 @@ under the same process ID. So signals, process groups and the PID that
 `brokkr lock` reports all reach the program, or your runner, as they would
 under `cargo run`.
 
-The helper forwards inherited environment entries byte for byte, in order.
-For each key the launch plan sets, the helper replaces every entry for that
-key, including a bare entry with the same name.
+For these launches, the helper forwards inherited environment entries byte
+for byte, in order.
 
 The helper is a small static executable with no ELF interpreter, so an
 `LD_PRELOAD` or library path in the program's launch environment can't run
@@ -231,8 +230,9 @@ refuses, naming the configuration.
 checks the runner override before building a target for a launch probe.
 After building, it asks `cargo run` to invoke the helper in probe mode. The
 probe uses the build's directory, selection and environment, including the
-values already computed by `[cargo_env]`. The helper records the executable,
-working directory and every environment entry it receives under
+values already computed by `[cargo_env]`. The helper opens the executable and
+records its device, inode and SHA-256 digest. It writes that receipt with the
+executable path, working directory and environment entries under
 `~/.brokkr/launch/probes/`, then exits. brokkr removes the record after use.
 
 A direct launch uses a map of `KEY=VALUE` assignments. The first `=`
@@ -248,9 +248,9 @@ its probe override applies. A build that injects rustflags through
 to resolve. It also refuses if the record is missing,
 any compiler artifact reports a value other than `fresh: true`, or the
 recorded executable differs from the build's file or the snapshot's bytes.
-After the helper exits, brokkr compares the open probe and build files by
-identity. It compares the bytes from the same open probe file with the
-snapshot.
+After the helper exits, brokkr compares the recorded device and inode with
+the open build file. It compares the recorded digest with the open snapshot's
+SHA-256 digest.
 
 The program starts with the recorded environment. brokkr replaces
 `MAKEFLAGS`, `MFLAGS` and `CARGO_MAKEFLAGS` with its own live values where
@@ -283,7 +283,8 @@ manifests. For example, `../pbfhogg` resolves to the live sibling.
 Absolute paths keep their authored destinations. brokkr refuses a
 relative dependency that climbs more than one level outside the checkout.
 If an entry blocks a sibling link or points to a different location,
-move the entry out of the slot and rerun.
+move the entry out of the slot and rerun. Cargo config path overrides are
+outside the manifest scan.
 
 Worktrees share a pre-existing directory because a sandboxed agent needs
 that directory in its writable roots before it can create a slot there.
@@ -315,7 +316,8 @@ brokkr lets Git Large File Storage (Git LFS) finish the checkout with
 pointer files when a download fails. Skipped smudging and committed
 pointer files can also leave pointer text on disk. When brokkr finds
 pointer text in a new or reused worktree, it warns with the checkout path,
-the file count and a short sample of paths.
+the file count and a short sample of paths. The sample escapes non-UTF-8
+path bytes as hexadecimal.
 
 brokkr seeds an untracked lockfile from the live tree's. When the commit
 doesn't track its root `Cargo.lock`, as in a project that gitignores it,

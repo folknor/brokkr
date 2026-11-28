@@ -699,31 +699,21 @@ impl ReproLine {
     pub(crate) fn parallel_binary(
         sweep: &PlannedSweep,
         binary: &crate::check_cmd::TestBinary,
-        request: Option<&ResolutionRun>,
+        request: &ResolutionRun,
         config_args: &[String],
         forwarded_cargo: &[String],
         libtest: &[String],
     ) -> Self {
         let mut args = vec!["test".to_owned()];
         args.extend(config_args.iter().cloned());
-        if let Some(request) = request {
-            // The planned request through the one selection renderer;
-            // the binary narrows only the target.
-            args.extend(crate::check_cmd::cargo_selection_args(
-                sweep,
-                request,
-                sweep.cargo_profile(),
-                crate::check_cmd::CargoSelectionPurpose::Shape,
-            ));
-        } else {
-            args.extend(crate::build_purpose::sweep_args(
-                sweep,
-                vec!["-p".to_owned(), binary.package.clone()],
-                &[],
-                sweep.cargo_profile(),
-                Vec::new(),
-            ));
-        }
+        // The resolution keeps its package and feature selection. The
+        // binary narrows the target selector.
+        args.extend(crate::check_cmd::cargo_selection_args(
+            sweep,
+            request,
+            sweep.cargo_profile(),
+            crate::check_cmd::CargoSelectionPurpose::Shape,
+        ));
         args.extend(cargo_target_selector(
             binary.selector_kind(),
             &binary.target,

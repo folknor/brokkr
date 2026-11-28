@@ -104,7 +104,7 @@ pub(crate) fn preview(state_root: &Path) {
 /// The launch helper calls this while holding the helper cache's publication
 /// flock, which serializes the helper writers even without a command hold.
 pub(crate) fn recover_files(
-    root: &Path,
+    publication: &launch::helper::Publication<'_>,
     identify: impl FnOnce(&mut Scan<'_>, &Location),
 ) -> ScanErrors {
     let mut remove = |path: &Location, kind: FileType, _: Candidate| {
@@ -122,7 +122,7 @@ pub(crate) fn recover_files(
         candidate: &mut remove,
         errors: ScanErrors::default(),
     };
-    identify(&mut scan, &Location::new(root));
+    identify(&mut scan, &Location::new(publication.root()));
     scan.errors
 }
 

@@ -1,5 +1,8 @@
 //! Launch wire format and layout shared with the standalone no-std helper.
 
+#[path = "sha256.rs"]
+pub(crate) mod sha256;
+
 /// The helper uses this basename for plan and probe modes. A copy under
 /// another name is a peer launcher.
 pub(crate) const HELPER_NAME: &str = "brokkr-launch";
@@ -12,9 +15,10 @@ pub(crate) const PEER_PLAN_SUFFIX: &str = ".brokkr-plan";
 pub(crate) const RECEIPT_SUFFIX: &str = ".receipt";
 
 pub(crate) const PLAN_MAGIC: &[u8] = b"brokkr-launch-plan-v1\0";
-pub(crate) const PROBE_MAGIC: &[u8] = b"brokkr-launch-probe-v1\0";
+pub(crate) const PROBE_MAGIC: &[u8] = b"brokkr-launch-probe-v2\0";
 pub(crate) const CWD: &[u8] = b"cwd";
 pub(crate) const EXE: &[u8] = b"exe";
+pub(crate) const PROBE_IDENTITY: &[u8] = b"identity";
 pub(crate) const ENV: &[u8] = b"env";
 pub(crate) const SET: &[u8] = b"set";
 pub(crate) const BASE: &[u8] = b"base";
@@ -22,6 +26,54 @@ pub(crate) const KEEP: &[u8] = b"keep";
 pub(crate) const PIN: &[u8] = b"pin";
 pub(crate) const RUNNER: &[u8] = b"runner";
 pub(crate) const MERGE: &[u8] = b"merge";
+
+/// The device, inode and SHA-256 of the executable opened by the probe.
+pub(crate) struct ProbeIdentity {
+    pub(crate) device: u64,
+    pub(crate) inode: u64,
+    pub(crate) digest: [u8; 32],
+}
+
+impl ProbeIdentity {
+    // A single NUL-free field. Integers use big-endian byte order.
+    const SIZE: usize = 48;
+
+    #[allow(dead_code)] // The standalone helper writes these records.
+    pub(crate) fn encode(&self) -> [u8; Self::SIZE * 2] {
+        let mut bytes = [0; Self::SIZE];
+        bytes[..8].copy_from_slice(&self.device.to_be_bytes());
+        bytes[8..16].copy_from_slice(&self.inode.to_be_bytes());
+        bytes[16..].copy_from_slice(&self.digest);
+        let mut encoded = [0; Self::SIZE * 2];
+        let (pairs, _) = encoded.as_chunks_mut::<2>();
+        let hex = b"0123456789abcdef";
+        for (pair, byte) in pairs.iter_mut().zip(bytes) {
+            *pair = [hex[usize::from(byte >> 4)], hex[usize::from(byte & 15)]];
+        }
+        encoded
+    }
+
+    pub(crate) fn decode(encoded: &[u8]) -> Option<Self> {
+        if encoded.len() != Self::SIZE * 2 {
+            return None;
+        }
+        let digit = |byte| match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            _ => None,
+        };
+        let (pairs, _) = encoded.as_chunks::<2>();
+        let mut bytes = [0; Self::SIZE];
+        for (byte, &[hi, lo]) in bytes.iter_mut().zip(pairs) {
+            *byte = digit(hi)? << 4 | digit(lo)?;
+        }
+        Some(Self {
+            device: u64::from_be_bytes(bytes[..8].try_into().ok()?),
+            inode: u64::from_be_bytes(bytes[8..16].try_into().ok()?),
+            digest: bytes[16..].try_into().ok()?,
+        })
+    }
+}
 
 pub(crate) const RECEIPT_ARRIVED: &[u8] = b"arrived\n";
 pub(crate) const RECEIPT_EXEC: &[u8] = b"exec\n";

@@ -6,10 +6,10 @@
 //! Cargo builds the program's whole launch environment from what it actually
 //! receives (loader path, `[env]`, `CARGO_*`, build-script `rustc-env`, the
 //! rustup proxy's variables, a live jobserver) and execs the helper in its
-//! place. The helper changes to the plan's directory, adds the plan's
-//! `BROKKR_*` keys, writes a receipt and execs the user's runner, if any, then
-//! the program, under the same PID. Direct launches use cargo's recorded
-//! environment, with explicit additions (see [`probed`]).
+//! place. The helper changes to the plan's directory, writes a receipt and
+//! execs the user's runner, if any, then the program, under the same PID.
+//! Direct launches use cargo's recorded environment with explicit additions
+//! (see [`probed`]).
 //!
 //! - [`helper`]: the embedded static helper and its copy on disk.
 //! - [`runner`]: the preflight that proves the runner override wins.
@@ -48,18 +48,19 @@ pub(crate) fn scan_leftovers(scan: &mut Scan<'_>, launch: &Location) {
     probed::scan_leftovers(scan, launch);
 }
 
-/// What one launch through the helper does after cargo hands over.
-#[derive(Debug, Default)]
-pub(crate) struct Plan {
-    /// The directory the program runs in; `None` keeps cargo's.
+/// What the helper does after Cargo hands over.
+#[derive(Debug)]
+pub(crate) struct CargoPlan {
+    /// The directory the program runs in. `None` keeps Cargo's.
     pub(crate) cwd: Option<PathBuf>,
-    /// Keys added over cargo's environment, or all the peer's frozen keys
-    /// for a peer plan.
-    pub(crate) sets: Vec<(OsString, OsString)>,
-    /// The user's runner argv, program first; empty when none applies.
+    /// The user's runner argv, program first. Empty when none applies.
     pub(crate) runner: Vec<OsString>,
-    /// A `--with` peer launcher's plan.
-    pub(crate) peer: Option<PeerPlan>,
+}
+
+#[derive(Clone, Copy)]
+enum WirePlan<'a> {
+    Cargo(&'a CargoPlan),
+    Peer(&'a PeerPlan),
 }
 
 /// A peer launch merges: the peer's record (`sets`), overlaid with what its
@@ -71,6 +72,8 @@ pub(crate) struct PeerPlan {
     /// The peer's absolute snapshot.
     pub(crate) exe: PathBuf,
     pub(crate) base: Vec<(OsString, OsString)>,
+    /// The peer's recorded environment.
+    pub(crate) sets: Vec<(OsString, OsString)>,
 }
 
 /// One prepared launch: the plan on disk, where its receipt will appear, and
@@ -123,7 +126,7 @@ impl Prepared {
     /// Write `plan` for a cargo invocation whose runner key is
     /// `target.TRIPLE.runner`; `string` writes the override as a string, to
     /// replace a user's string-valued runner without cargo's merge error.
-    pub(crate) fn new(plan: &Plan, triple: &str, string: bool) -> Result<Self, DevError> {
+    pub(crate) fn new(plan: &CargoPlan, triple: &str, string: bool) -> Result<Self, DevError> {
         let helper = helper::path()?;
         let launch = crate::user_dirs::launch_dir().ok_or_else(|| {
             DevError::Config("cannot write a launch plan: $HOME is not set".into())
@@ -135,7 +138,7 @@ impl Prepared {
         let plan_path = base.join(format!("{stem}.plan"));
         let receipt = with_suffix(&plan_path, protocol::RECEIPT_SUFFIX);
         let config_arg = runner_config(triple, &helper, protocol::PLAN_MODE, &plan_path, string)?;
-        write_plan(&plan_path, &receipt, &encode(plan)?)?;
+        write_plan(&plan_path, &receipt, &encode_wire(WirePlan::Cargo(plan))?)?;
         Ok(Self {
             failures: FailureChannel::bind(&plan_path),
             plan: plan_path,
@@ -281,19 +284,13 @@ fn write_plan(plan: &Path, receipt: &Path, body: &[u8]) -> std::io::Result<()> {
     wrote
 }
 
-/// The plan in the helper's format: the magic, then `TAG VALUE` pairs, every
-/// token NUL-terminated (`helper_main.rs`). Values are OS bytes, so a
-/// non-UTF-8 path or value survives; a NUL inside one cannot be expressed and
-/// refuses.
-fn encode(plan: &Plan) -> Result<Vec<u8>, DevError> {
-    let mut seen = std::collections::HashSet::new();
-    for (key, _) in &plan.sets {
-        if !seen.insert(key) {
-            return Err(DevError::Internal(format!(
-                "launch variable {key:?} is set twice"
-            )));
-        }
-    }
+fn encode(peer: &PeerPlan) -> Result<Vec<u8>, DevError> {
+    encode_wire(WirePlan::Peer(peer))
+}
+
+/// The magic followed by NUL-terminated tag and value pairs. Values retain
+/// their OS bytes, including paths and environment values outside UTF-8.
+fn encode_wire(plan: WirePlan<'_>) -> Result<Vec<u8>, DevError> {
     let mut out = protocol::PLAN_MAGIC.to_vec();
     let mut push = |tag: &[u8], value: &OsStr| -> Result<(), DevError> {
         let bytes = value.as_bytes();
@@ -309,9 +306,6 @@ fn encode(plan: &Plan) -> Result<Vec<u8>, DevError> {
         out.push(0);
         Ok(())
     };
-    if let Some(cwd) = &plan.cwd {
-        push(protocol::CWD, cwd.as_os_str())?;
-    }
     let entry = |key: &OsStr, value: &OsStr| -> Result<OsString, DevError> {
         if !protocol::valid_env_key(key.as_bytes()) {
             return Err(DevError::Internal(format!(
@@ -323,33 +317,49 @@ fn encode(plan: &Plan) -> Result<Vec<u8>, DevError> {
         entry.push(value);
         Ok(entry)
     };
-    if let Some(peer) = &plan.peer {
-        if !peer.exe.is_absolute() || plan.cwd.is_some() || !plan.runner.is_empty() {
-            return Err(DevError::Internal("invalid peer launch plan".into()));
+    match plan {
+        WirePlan::Cargo(plan) => {
+            if let Some(cwd) = &plan.cwd {
+                push(protocol::CWD, cwd.as_os_str())?;
+            }
+            for arg in &plan.runner {
+                push(protocol::RUNNER, arg)?;
+            }
         }
-        let mut seen = std::collections::HashSet::new();
-        if !peer.base.iter().all(|(key, _)| seen.insert(key)) {
-            return Err(DevError::Internal(
-                "a peer plan's base repeats a key".into(),
-            ));
+        WirePlan::Peer(peer) => {
+            let sets = &peer.sets;
+            if !peer.exe.is_absolute() {
+                return Err(DevError::Internal("invalid peer launch plan".into()));
+            }
+            let mut seen = std::collections::HashSet::new();
+            for (key, _) in sets {
+                if !seen.insert(key) {
+                    return Err(DevError::Internal(format!(
+                        "launch variable {key:?} is set twice"
+                    )));
+                }
+            }
+            seen.clear();
+            if !peer.base.iter().all(|(key, _)| seen.insert(key)) {
+                return Err(DevError::Internal(
+                    "a peer plan's base repeats a key".into(),
+                ));
+            }
+            push(protocol::EXE, peer.exe.as_os_str())?;
+            push(protocol::ENV, OsStr::from_bytes(protocol::MERGE))?;
+            for key in probed::JOBSERVER_KEYS {
+                push(protocol::KEEP, OsStr::new(key))?;
+            }
+            for key in probed::pinned_keys() {
+                push(protocol::PIN, OsStr::new(key))?;
+            }
+            for (key, value) in &peer.base {
+                push(protocol::BASE, &entry(key, value)?)?;
+            }
+            for (key, value) in sets {
+                push(protocol::SET, &entry(key, value)?)?;
+            }
         }
-        push(protocol::EXE, peer.exe.as_os_str())?;
-        push(protocol::ENV, OsStr::from_bytes(protocol::MERGE))?;
-        for key in probed::JOBSERVER_KEYS {
-            push(protocol::KEEP, OsStr::new(key))?;
-        }
-        for key in probed::pinned_keys() {
-            push(protocol::PIN, OsStr::new(key))?;
-        }
-        for (key, value) in &peer.base {
-            push(protocol::BASE, &entry(key, value)?)?;
-        }
-    }
-    for (key, value) in &plan.sets {
-        push(protocol::SET, &entry(key, value)?)?;
-    }
-    for arg in &plan.runner {
-        push(protocol::RUNNER, arg)?;
     }
     if out.len() > PLAN_MAX {
         return Err(DevError::Refused(format!(
@@ -491,12 +501,13 @@ mod tests {
         std::fs::write(cwd.join("marker"), "present").unwrap();
         let helper = root.join("brokkr-launch");
         write_test_helper(&helper).unwrap();
-        let body = encode(&Plan {
+        let mut body = encode_wire(WirePlan::Cargo(&CargoPlan {
             cwd: Some(cwd),
-            sets: vec![("MARKER".into(), "from plan".into())],
-            ..Plan::default()
-        })
+            runner: Vec::new(),
+        }))
         .unwrap();
+        // Exercise the helper's existing wire support for an inherited key.
+        body.extend_from_slice(b"set\0MARKER=from plan\0");
 
         for (name, args, bytes, stdout) in [
             (
@@ -580,30 +591,28 @@ mod tests {
 
     #[test]
     fn a_plan_encodes_as_nul_terminated_pairs() {
-        let plan = Plan {
+        let plan = CargoPlan {
             cwd: Some("/live tree".into()),
-            sets: vec![("BROKKR_WITH_EXE".into(), "/a=b".into())],
             runner: vec!["/usr/bin/valgrind".into(), "-q".into()],
-            ..Plan::default()
         };
-        let bytes = encode(&plan).unwrap();
+        let bytes = encode_wire(WirePlan::Cargo(&plan)).unwrap();
         assert_eq!(
             bytes,
-            b"brokkr-launch-plan-v1\0cwd\0/live tree\0set\0BROKKR_WITH_EXE=/a=b\0\
-              runner\0/usr/bin/valgrind\0runner\0-q\0"
+            b"brokkr-launch-plan-v1\0cwd\0/live tree\0runner\0/usr/bin/valgrind\0runner\0-q\0"
                 .to_vec()
         );
-        let nul = Plan {
+        let nul = CargoPlan {
             cwd: Some(OsString::from_vec(b"a\0b".to_vec()).into()),
-            ..Plan::default()
+            runner: Vec::new(),
         };
-        assert!(encode(&nul).is_err());
-        let twice = Plan {
+        assert!(encode_wire(WirePlan::Cargo(&nul)).is_err());
+        let twice = PeerPlan {
+            exe: "/peer".into(),
+            base: Vec::new(),
             sets: vec![
                 ("BROKKR_X".into(), "1".into()),
                 ("BROKKR_X".into(), "2".into()),
             ],
-            ..Plan::default()
         };
         assert!(encode(&twice).is_err());
     }

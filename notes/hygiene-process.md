@@ -53,8 +53,8 @@ Reported by: test-runner, launch-and-install, lock, process-and-reservations, re
 ## PROC-005 - Publication and child tracking depend on call order
 
 Sites: `src/build.rs`, `src/output/child.rs`, `src/maintenance.rs`, `src/lock/mod.rs`, `src/lock/activity.rs`.
-Each supervised child now owns a registration tied to the hold, so two children on one thread keep separate entries, snapshot publication recovers from poison, and `Activity` stays on its opening thread with progress through `ActivityHandle`. Still open: `Probe::prepare`, `snapshot_executable` (through `cmd_build`, `cmd_build_probed` and the bench `Attempt::build`) and install recovery at `install_step::preflight` take no `&LockGuard`; build admission still resolves the ambient hold at entry; the helper staging sweep runs under its own flock with no typed publication guard passed to `recover_files`.
-Enforcement: lease-bound writer APIs at those remaining boundaries.
+`Probe::prepare` now takes a guard, install recovery takes one, and the helper staging sweep takes the helper cache's `Publication` flock authority. Guarded build entry points (`cargo_build_on`, `cargo_build_probed_on`, `cargo_captured_on`, `BuiltArtifact::probe_on`, `install_step::preflight_on`) exist. Still open: no caller uses them yet. `src/runnables.rs`, `src/main_parts/bootstrap.rs`, `src/main_parts/dispatch.rs`, the bench runner, `src/litehtml/cmd.rs`, `src/sluggrs/cmd.rs` and `src/passthrough_cmd.rs` still call the ambient adapters, and snapshot publication takes no guard.
+Enforcement: thread the command's guard to those callers, then delete the ambient adapters and `cargo_hold`.
 Reported by: launch-and-install, lock.
 
 ## Processes, signals and reaping
@@ -72,13 +72,6 @@ Sites: `src/shutdown.rs`.
 One controller now owns SIGINT and SIGTERM, hands off from guard to reaper without a default-disposition window, and restores inherited handlers. The documented second-signal escalation stays, since shutdown state cannot tell a stalled wait from cleanup. `is_shutdown_requested` (26 references) and `should_unwind` (23) are still two names for one poll.
 Enforcement: pick one poll name; decide the escalation policy with the CLI docs.
 Reported by: process-and-reservations, lock.
-
-## PROC-013 - Parent-death and OOM protection degrade silently
-
-Sites: `src/shutdown.rs`, `src/oom.rs`, `src/bin/fstrim_helper.rs`.
-Groups register before setup continues and a pending stop is checked at once; OOM adjustment failures reach the parent through the launch marker. The window from fork to PID publication remains, since `Command::spawn` returns after exec, and parent-death signalling still follows the spawning thread.
-Enforcement: a spawn API that hands back a verified handle before exec.
-Reported by: process-and-reservations.
 
 ## PROC-014 - Supervisor deadlines are deadlines to start termination
 
@@ -151,13 +144,6 @@ Reported by: process-and-reservations, bench.
 
 ## Check runner
 
-## PROC-042 - Phase time, failure and run lifetime have separate owners
-
-Sites: `src/check_cmd/watchdog.rs`, `src/check_cmd/phase.rs`, `src/check_cmd/verdict.rs`, `src/cargo_env.rs`, `src/check_cmd/report.rs`, `src/check_cmd/continuation.rs`, `src/build_purpose/environment.rs`, `src/test_cmd/run.rs`.
-Every `check` phase entry now scopes its clock and lock activity, the watchdog publishes the expired phase and deadline atomically, a run handle owns the clock, stop result, grouped report and rustdoc dedup, and journal close returns the marker result to reconciliation. Focused `test` deliberately keeps a fresh window at preparation, recheck, each iteration and re-preparation, as the manual now says. Still open: the journal writer and the watchdog marker slot are process-wide storage, and a whole-run expiry can land after `check` samples its stop state while the final verdict is written.
-Enforcement: a run-owned journal handle passed to the watchdog writer and lane taps, and a two-run test.
-Reported by: check-orchestration, test-runner.
-
 ## Test runner
 
 ## PROC-048 - Discovery and execution decode the same protocol differently
@@ -198,3 +184,10 @@ Sites: `src/serve.rs`, `src/serve/registry.rs`, `src/serve/carriers.rs`.
 Listing calls `outstanding`, which sweeps abandoned processes and retires entries, so an ordinary read can reconcile and kill. Stop reconciles every generation before selecting one, and lock reporting only looks. Fresh-hold warnings use raw entries, so they can warn about retired generations and skip errors. Readers take the same flock that establishes supervision, so a probe can be mistaken for a supervisor. A free record that parses badly is retired as an interrupted publication. Intent accepts arbitrary paths, a loosely parsed boolean and a token independent of the filename, and retirement removes files via the stored path. Publication and retirement hold the registry flock through `sync_data` or recursive removal, and publish discards its rollback error. Refusal hints give a bare name, which is ambiguous across roots, and a short id that can collide. `.lock` is repeated, and phase strings and record fields are hand-written and parsed. The persisted `with` field is written and parsed but unused by launch.
 Enforcement: one typed registry state machine with an atomic intent commit, an explicit corruption state, a separate ownership handle, and paths derived from verified roots.
 Reported by: worktree-clean-git-deps.
+
+## PROC-065 - The check journal closes before the run's last work
+
+Sites: `src/check_cmd/phase.rs`, `src/check_cmd/accounting/journal.rs`.
+The run journal closes before replay, coverage and post-test work, so a deadline after the close appears in the verdict but can leave an empty `watchdog.stop` in the accounting record. A watchdog marker written while the journal is still opening can be mirrored at close, or left empty by a backstop exit before close.
+Enforcement: keep the journal open until the verdict seal, and a test that expires each stage after the current close point.
+Reported by: wave 15 fixer (lateral).

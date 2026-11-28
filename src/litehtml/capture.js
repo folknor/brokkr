@@ -83,53 +83,49 @@ async function capture(browser) {
         stack.push({ next: node.firstElementChild, parentPath: nodePath, counts: new Map() });
       }
     }
-    return { json: `[${results.join(',')}]`, count: results.length };
+    return {
+      json: `[${results.join(',')}]`,
+      count: results.length,
+      bodyHeight: document.body.scrollHeight,
+    };
   }, maxLayoutBytes);
 
-  capturePhase('writing layout and metadata');
-  fs.mkdirSync(path.dirname(jsonPath), { recursive: true });
-  fs.writeFileSync(jsonPath, layout.json);
-  console.error(`Extracted ${layout.count} elements`);
+  // Request the pixels immediately after the layout. These browser
+  // operations still allow fixture animation or script work between them.
+  // A shared frame needs browser support that also preserves the full-page
+  // screenshot at the measurement viewport.
+  capturePhase('taking the screenshot');
+  const png = await page.screenshot({ type: 'png', fullPage: true });
 
   // Sidecar so a silent Chrome update changing fractional line heights
   // is attributable instead of looking like mysterious drift across
   // every fixture at once. Separate file: neither JSON parser changes.
+  capturePhase('reading browser metadata');
   const meta = {
     browser: await browser.version(),
     puppeteer: require('puppeteer/package.json').version,
     viewport: page.viewport(),
     timestamp: new Date().toISOString(),
   };
-  const metaPath = path.join(path.dirname(jsonPath), 'chrome.meta.json');
-  fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2) + '\n');
-
-  // fullPage captures the whole scrollable document; the viewport stays
-  // at its measurement-pass size so viewport-dependent layout cannot
-  // shift between the JSON dump and the screenshot. These are two browser
-  // operations, so fixture scripts can still change the DOM between them.
-  capturePhase('taking the screenshot');
-  const bodyHeight = await page.evaluate(() => document.body.scrollHeight);
-  fs.mkdirSync(path.dirname(pngPath), { recursive: true });
-  await page.screenshot({ path: pngPath, fullPage: true });
-  console.error(`Screenshot: ${bodyHeight}px`);
+  return { layout, png, meta };
 }
 
 async function main() {
   capturePhase('launching Chrome');
   const browser = await puppeteer.launch({
     headless: 'new',
-    // Chrome closes on DevTools pipe disconnect, including if brokkr has to
-    // kill Node at the deadline. Puppeteer launches Chrome in its own group.
+    // A DevTools pipe disconnect requests Chrome shutdown. Puppeteer's
+    // high-level launcher puts Chrome in a separate group, so a Chrome
+    // that cannot process the disconnect can outlive Node's deadline.
     pipe: true,
     userDataDir: path.resolve(path.dirname(jsonPath), 'chrome-profile'),
     // Preserve capture on hosts without a usable Chrome sandbox. Use only
     // trusted fixture HTML here, since page scripts and network stay enabled.
     args: ['--no-sandbox', '--disable-setuid-sandbox'],
   });
-  let captured = false;
+  let captured;
   try {
-    await capture(browser);
-    captured = true;
+    captured = await capture(browser);
   } finally {
     capturePhase('closing Chrome');
     try {
@@ -139,6 +135,19 @@ async function main() {
       console.error('Closing Chrome after capture failure:', error);
     }
   }
+
+  // Close Chrome before writing to disk, where Node could block past its
+  // deadline with the browser still in a separate group.
+  capturePhase('writing capture artifacts');
+  const { layout, png, meta } = captured;
+  fs.mkdirSync(path.dirname(jsonPath), { recursive: true });
+  fs.writeFileSync(jsonPath, layout.json);
+  fs.mkdirSync(path.dirname(pngPath), { recursive: true });
+  fs.writeFileSync(pngPath, png);
+  const metaPath = path.join(path.dirname(jsonPath), 'chrome.meta.json');
+  fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2) + '\n');
+  console.error(`Extracted ${layout.count} elements`);
+  console.error(`Screenshot: ${layout.bodyHeight}px`);
 }
 
 main().catch((error) => {

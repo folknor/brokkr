@@ -236,6 +236,7 @@ fn launch_helper() {
     println!("cargo::rustc-check-cfg=cfg(launch_helper)");
     println!("cargo:rerun-if-changed=src/launch/helper_main.rs");
     println!("cargo:rerun-if-changed=src/launch/protocol.rs");
+    println!("cargo:rerun-if-changed=src/launch/sha256.rs");
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     // The build script runs on the host, so it gates on Cargo's target.
@@ -248,6 +249,9 @@ fn launch_helper() {
         .join(launch_protocol::HELPER_NAME);
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let target = std::env::var("TARGET").unwrap_or_default();
+    // This required compilation can use a cross-linker or a caller-supplied
+    // RUSTC outside brokkr's supervision. A fixed deadline would introduce
+    // a build failure for slow toolchains that currently complete.
     let status = Command::new(rustc)
         .args([
             "--edition",
