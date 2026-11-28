@@ -1734,7 +1734,8 @@ Outside a complete profile the session stays permissive. brokkr warns when
 it sends a harness to the shared stream or when verdict delivery fails. On a
 lane that verifies its own build (see "Serial lane entry"), direct cargo
 children in either mode wait for that verdict. Strict sessions require a
-clean build.
+clean build. A closing or stopped session refuses a direct cargo child in
+either mode instead of sending it to the shared stream.
 
 ### Rustdoc handshake
 
@@ -2507,8 +2508,12 @@ connects.
 
 A connection that waits 30s with no `build-finished` read settles the gate as
 unverified, and no later verdict overwrites it. A non-certifying lane is
-superseded right then, before that connection is answered. A stop or a closing
-session ends every wait, a settled gate included. A reported hash error fails
+superseded right then, before any connection is answered: the gate publishes
+the expiry only once that record is written, so every other waiter is held
+until then, and a build stream or verdict arriving meanwhile loses to it. A
+stop or a closing session ends every wait, a settled gate included, and the
+connection is refused in either mode, since a permissive shim would otherwise
+run its program unverified. A reported hash error fails
 the lane in either mode.
 
 The barrier is per resolution: a package-mode lane's earlier resolutions have

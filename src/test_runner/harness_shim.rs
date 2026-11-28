@@ -44,7 +44,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -196,7 +196,8 @@ const UCRED_SIZE: libc::socklen_t = std::mem::size_of::<libc::ucred>() as libc::
 
 /// The one-byte verdict the listener sends: a pipe rides along with ACCEPT.
 /// PASSTHROUGH sanctions running unisolated (the doctest runtool, anything
-/// nested); REFUSE, sent only by a strict session, tells the shim to exit.
+/// nested); REFUSE tells the shim to exit - a strict session's refusal, or
+/// either session's answer once it is closing or stopped.
 const ACCEPT: u8 = 1;
 const PASSTHROUGH: u8 = 0;
 const REFUSE: u8 = 2;
@@ -227,7 +228,6 @@ struct SessionState {
     /// whatever the verdict, having only waited so no test can touch the
     /// compared files before they are hashed.
     gate: Option<Arc<BuildGate>>,
-    gate_verdict: OnceLock<Option<GateState>>,
 }
 
 #[derive(Default)]
@@ -371,7 +371,6 @@ impl Session {
                 context,
                 strict,
                 gate,
-                gate_verdict: OnceLock::new(),
             }),
         })
     }
@@ -752,11 +751,25 @@ impl Refusal {
 /// Answer a connection that gets no pipe. A permissive session lets it run on
 /// the shared stream, as it always has; a strict one refuses it (the shim then
 /// exits) and records why, because a harness that cannot be attributed cannot
-/// be accounted for.
+/// be accounted for. A closing or stopped session refuses in either mode.
 fn refuse(stream: &UnixStream, refusal: &Refusal, s: &SessionState) {
-    if matches!(refusal, Refusal::SessionClosing) && !s.accepting.load(Ordering::Acquire) {
-        // The lane has already entered teardown. Drop the connection without
-        // starting a diagnostic or journal write for a cancelled admission.
+    if matches!(refusal, Refusal::SessionClosing) {
+        // A closing session or a stop refuses in either mode: a permissive
+        // shim runs its program on a dropped connection or a PASSTHROUGH, and
+        // a stop can land while another connection's build-gate expiry hook
+        // is still recording the supersession that must precede any run.
+        send_verdict(stream, REFUSE, None).ok();
+        if !s.accepting.load(Ordering::Acquire) {
+            // The lane has already entered teardown: no diagnostic or journal
+            // write for a cancelled admission.
+            return;
+        }
+        if let Some(sink) = s.sink.as_ref()
+            && let Some(refusal) = refusal.observation()
+        {
+            StreamTap::new(sink, StreamSource::Process)
+                .emit(ObsEvent::AttributionRefused { refusal });
+        }
         return;
     }
     if matches!(refusal, Refusal::NotCargoChild) {
@@ -865,11 +878,10 @@ fn await_verified_build(s: &SessionState) -> Result<(), Refusal> {
         return Ok(());
     };
     let closed = || !s.accepting.load(Ordering::Acquire) || s.context.stop.is_requested();
-    // One waiter owns the expiry hook. Another connection must not observe
-    // expiry and run tests before that hook has recorded the supersession.
-    let verdict = s
-        .gate_verdict
-        .get_or_init(|| gate.wait(GATE_PENDING_BOUND, closed));
+    // The gate publishes an expiry only after its hook recorded the
+    // supersession, so every connection may wait on it directly. The closed
+    // check after the wait catches a stop that arrived while it ran.
+    let verdict = gate.wait(GATE_PENDING_BOUND, closed);
     if closed() {
         return Err(Refusal::SessionClosing);
     }
@@ -1546,8 +1558,8 @@ fn run_shim(role: u8, args: &[std::ffi::OsString], handshake: bool) -> ShimEnd {
         Ok(Verdict::Decline) => return ShimEnd::Declined,
         Ok(Verdict::Refuse) => {
             return ShimEnd::Failed(io::Error::other(format!(
-                "refused by the strict harness session: {} cannot be attributed to a planned \
-                 test binary or library, so it is not run",
+                "the harness session refused to run {}: it cannot be attributed to a planned \
+                 test binary or library, or the session is closing",
                 program.to_string_lossy()
             )));
         }
@@ -1757,7 +1769,6 @@ mod tests {
                 rustdoc_admission: None,
             }),
             gate: None,
-            gate_verdict: OnceLock::new(),
         })
     }
 
@@ -2075,6 +2086,26 @@ mod tests {
                     }
                 )));
             }
+        }
+    }
+
+    /// A closing session refuses in either mode, accepting or in teardown: a
+    /// permissive shim would run its program on a dropped connection or a
+    /// shared-stream verdict, possibly before the build gate's expiry record.
+    #[test]
+    fn a_closing_session_refuses_in_either_mode() {
+        for (strict, accepting) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut state = Arc::into_inner(strict_state(&[], false, None)).expect("sole owner");
+            if !strict {
+                state.strict = None;
+            }
+            state.accepting.store(accepting, Ordering::Release);
+            let (parent, shim) = UnixStream::pair().expect("socket pair");
+            refuse(&parent, &Refusal::SessionClosing, &state);
+            assert!(
+                matches!(recv_verdict(&shim).expect("verdict"), Verdict::Refuse),
+                "strict={strict} accepting={accepting}"
+            );
         }
     }
 

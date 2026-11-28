@@ -623,11 +623,13 @@ impl BuildVerifier {
         let Some(stream) = &mut self.stream else { return };
         let Some(status) = stream.line(line) else { return };
         let Some(stream) = self.stream.take() else { return };
-        self.gate.receive();
-        use crate::test_runner::GateState;
-        if matches!(self.gate.state(), GateState::Expired) {
+        // A waiter that already claimed expiry owns the verdict and its
+        // supersession record; once the comparison is ours, expiry cannot
+        // happen, so nothing below needs to look at the gate again.
+        if !self.gate.receive() {
             return;
         }
+        use crate::test_runner::GateState;
         let verdict = match status {
             Ok(false) => GateState::BuildFailed,
             Err(()) => GateState::Failed("cargo reported a malformed build-finished record".into()),
@@ -644,9 +646,8 @@ impl BuildVerifier {
         };
         // Recorded before the gate opens, so no harness of a superseded lane
         // runs ahead of the record that says so.
-        if let crate::test_runner::GateState::Drift(drift) = &verdict
+        if let GateState::Drift(drift) = &verdict
             && !self.strict
-            && !matches!(self.gate.state(), crate::test_runner::GateState::Expired)
         {
             self.tap.record(JournalRecord::LaneSuperseded { lane: self.tap.lane(), reason: superseded_reason(drift) });
         }

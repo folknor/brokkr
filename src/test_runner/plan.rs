@@ -260,9 +260,22 @@ pub(crate) const GATE_PENDING_BOUND: Duration = Duration::from_secs(30);
 /// What runs the moment a wait expires the gate.
 type ExpiryHook = Box<dyn FnOnce() + Send>;
 
-/// The verification barrier one cargo run's connections wait on.
+/// What the gate's mutex guards. `expiring` is the window between a waiter
+/// claiming expiry and its hook returning: the claim is made under the lock,
+/// so `receive` and `settle` lose to it at once, but the hook runs outside
+/// the lock (it writes the journal, which must not stall the stdout drain's
+/// `receive`), and `Expired` is published only once it has returned - so no
+/// waiter and no `state` reader sees expiry before the hook's record lands.
+struct Slot {
+    state: GateState,
+    expiring: bool,
+}
+
+/// The verification barrier one cargo run's connections wait on. The rule
+/// that expiry is published only after its hook ran lives here, once, so any
+/// number of connections may wait on the gate directly.
 pub(crate) struct BuildGate {
-    state: Mutex<GateState>,
+    slot: Mutex<Slot>,
     changed: Condvar,
     on_expiry: Mutex<Option<ExpiryHook>>,
 }
@@ -270,17 +283,39 @@ pub(crate) struct BuildGate {
 impl Default for BuildGate {
     fn default() -> Self {
         Self {
-            state: Mutex::new(GateState::Pending),
+            slot: Mutex::new(Slot {
+                state: GateState::Pending,
+                expiring: false,
+            }),
             changed: Condvar::new(),
             on_expiry: Mutex::new(None),
         }
     }
 }
 
+/// Publishes `Expired` when the expiring waiter is done with the hook, on
+/// unwind too, so a panicking hook cannot leave the other waiters parked on
+/// a claim nobody will finish.
+struct PublishExpiry<'a>(&'a BuildGate);
+
+impl Drop for PublishExpiry<'_> {
+    fn drop(&mut self) {
+        let mut slot = self.0.lock_slot();
+        slot.state = GateState::Expired;
+        slot.expiring = false;
+        self.0.changed.notify_all();
+    }
+}
+
 impl BuildGate {
+    fn lock_slot(&self) -> std::sync::MutexGuard<'_, Slot> {
+        self.slot.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Run `hook` when a wait expires the gate - in the waiting thread,
-    /// before that connection is answered, so whatever the caller records
-    /// about an unverified build lands before anything it built runs.
+    /// before any connection is answered on the expiry, so whatever the
+    /// caller records about an unverified build lands before anything it
+    /// built runs.
     pub(crate) fn on_expiry(&self, hook: impl FnOnce() + Send + 'static) {
         *self
             .on_expiry
@@ -288,58 +323,72 @@ impl BuildGate {
             .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
     }
 
-    /// `build-finished` was seen; the comparison starts.
-    pub(crate) fn receive(&self) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if *state == GateState::Pending {
-            *state = GateState::Received;
-            self.changed.notify_all();
-        }
-    }
-
-    /// Settle the gate, unless it already is: a terminal state is never
-    /// overwritten, so a comparison finishing after a waiter gave up does not
-    /// turn an expiry into a pass. Returns whether `to` took.
-    pub(crate) fn settle(&self, to: GateState) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.is_terminal() {
+    /// `build-finished` was seen; the comparison starts. Returns whether the
+    /// comparison is the caller's to make: `false` once a waiter has claimed
+    /// expiry, whose verdict nothing may then amend.
+    pub(crate) fn receive(&self) -> bool {
+        let mut slot = self.lock_slot();
+        if slot.expiring || slot.state != GateState::Pending {
             return false;
         }
-        *state = to;
+        slot.state = GateState::Received;
         self.changed.notify_all();
         true
     }
 
+    /// Settle the gate with the comparison's verdict, unless it already is
+    /// settled or expiring: a terminal state is never overwritten, so a
+    /// comparison finishing after a waiter gave up does not turn an expiry
+    /// into a pass. Only a verification verdict is taken - expiry belongs to
+    /// [`Self::wait`], which runs its hook first. Returns whether `to` took.
+    pub(crate) fn settle(&self, to: GateState) -> bool {
+        if !to.is_terminal() || to == GateState::Expired {
+            debug_assert!(false, "settle takes a verification verdict, not {to:?}");
+            return false;
+        }
+        let mut slot = self.lock_slot();
+        if slot.expiring || slot.state.is_terminal() {
+            return false;
+        }
+        slot.state = to;
+        self.changed.notify_all();
+        true
+    }
+
+    /// The published state. While a waiter's expiry hook is still running
+    /// this is still `Pending`: nothing has been published yet.
     pub(crate) fn state(&self) -> GateState {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.lock_slot().state.clone()
     }
 
     /// Block until the gate is settled. While nothing has been received the
-    /// wait is bounded by `pending_bound`, after which the gate settles as
-    /// [`GateState::Expired`] (and the expiry hook runs). `closed` is checked
-    /// first and throughout, a settled gate included; `None` when it says the
-    /// wait is over (the session is closing, a stop was requested).
+    /// wait is bounded by `pending_bound`, after which the first waiter to
+    /// reach it runs the expiry hook and then settles the gate as
+    /// [`GateState::Expired`]; every other waiter returns only once that is
+    /// published. `closed` is checked first and throughout, a settled gate
+    /// included; `None` when it says the wait is over (the session is
+    /// closing, a stop was requested).
     pub(crate) fn wait(
         &self,
         pending_bound: Duration,
         closed: impl Fn() -> bool,
     ) -> Option<GateState> {
         let started = Instant::now();
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut slot = self.lock_slot();
         loop {
             if closed() {
                 return None;
             }
-            if state.is_terminal() {
-                return Some(state.clone());
+            if slot.state.is_terminal() {
+                return Some(slot.state.clone());
             }
-            if *state == GateState::Pending && started.elapsed() >= pending_bound {
-                *state = GateState::Expired;
-                self.changed.notify_all();
-                drop(state);
+            if !slot.expiring
+                && slot.state == GateState::Pending
+                && started.elapsed() >= pending_bound
+            {
+                slot.expiring = true;
+                drop(slot);
+                let publish = PublishExpiry(self);
                 let hook = self
                     .on_expiry
                     .lock()
@@ -348,11 +397,12 @@ impl BuildGate {
                 if let Some(hook) = hook {
                     hook();
                 }
+                drop(publish);
                 return Some(GateState::Expired);
             }
-            state = self
+            slot = self
                 .changed
-                .wait_timeout(state, Duration::from_millis(50))
+                .wait_timeout(slot, Duration::from_millis(50))
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
@@ -427,5 +477,71 @@ mod gate_tests {
         });
         assert_eq!(seen, None);
         assert_eq!(gate.state(), GateState::Received);
+    }
+
+    /// While the expiry hook runs, nothing sees the expiry: a second waiter
+    /// stays parked, the published state is still pending, and a late build
+    /// stream or verdict loses to the claim. Both waiters see the expiry once
+    /// the hook returns, and the hook runs once.
+    #[test]
+    fn an_expiry_is_published_only_after_its_hook() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        let gate = Arc::new(BuildGate::default());
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel::<()>();
+        let counted = Arc::clone(&runs);
+        gate.on_expiry(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            entered_tx.send(()).expect("entered");
+            release_rx.recv().expect("release");
+        });
+        let first = {
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || gate.wait(Duration::ZERO, || false))
+        };
+        entered.recv().expect("hook entered");
+        let (second_tx, second) = mpsc::channel();
+        let waiter = {
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || {
+                second_tx
+                    .send(gate.wait(Duration::ZERO, || false))
+                    .expect("second");
+            })
+        };
+        assert!(
+            second.recv_timeout(Duration::from_millis(200)).is_err(),
+            "a second waiter is not answered while the hook runs"
+        );
+        assert_eq!(gate.state(), GateState::Pending);
+        assert!(!gate.receive());
+        assert!(!gate.settle(GateState::Clean));
+        release.send(()).expect("release");
+        assert_eq!(first.join().expect("first"), Some(GateState::Expired));
+        assert_eq!(
+            second.recv().expect("second answered"),
+            Some(GateState::Expired)
+        );
+        waiter.join().expect("waiter");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(gate.state(), GateState::Expired);
+    }
+
+    /// A panicking hook still publishes the expiry, so no waiter is stranded.
+    #[test]
+    fn a_panicking_hook_does_not_strand_the_gate() {
+        let gate = Arc::new(BuildGate::default());
+        gate.on_expiry(|| panic!("hook"));
+        let owner = {
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || gate.wait(Duration::ZERO, || false))
+        };
+        assert!(owner.join().is_err());
+        assert_eq!(
+            gate.wait(Duration::from_secs(5), || false),
+            Some(GateState::Expired)
+        );
     }
 }

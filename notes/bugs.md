@@ -31,12 +31,6 @@ Defects turned up by the hygiene hunt. Each entry says what the hunter traced; n
 
 ## Visual projects and datasets
 
-## BUG-188 - The build gate publishes expiry before its hook runs
-
-Sites: `src/test_runner/plan.rs`.
-`BuildGate::wait` publishes `Expired` and wakes waiters before it runs the expiry hook, so a second waiter can see the terminal state and admit a permissive child before the first waiter records supersession.
-Reported by: wave 15 fixer (lateral).
-
 ## BUG-190 - The test output fallback can replay malformed Cargo lines
 
 Sites: `src/test_runner/output.rs`.
@@ -60,3 +54,9 @@ Reported by: wave 15 fixer (lateral).
 Sites: `src/test_runner/plan.rs`, `src/launch/probed.rs`, `src/litehtml/cmd.rs`, `src/litehtml/reference.rs`, `src/visual/compare.rs`, `src/sluggrs/inputs.rs`.
 `FileHash::read` and `load_env` open by name with no regular-file check, so a FIFO swapped in stops focused test preparation or a saved serve environment read. `write_cached_file` reads its cache file with a blocking open. `read_meta` checks for a regular file but sets no size budget for the sidecar. `decode_png_reader` checks the encoded size before decoding, so a PNG growing in place can exceed it, and `font_digest` can read a growing font past the renderer's wall limit.
 Reported by: wave 18 fixers (lateral).
+
+## BUG-194 - A permissive shim runs its program when the verdict never arrives
+
+Sites: `src/test_runner/harness_shim.rs`.
+A closing session answers REFUSE in either mode, but a permissive `run_shim` treats any transport failure (EOF, a failed nonblocking `send_verdict`, a connect after the acceptor dropped the listener in teardown) as leave to exec unisolated. A direct cargo child can then still run unverified, ahead of a build-gate expiry record or during a stop, when the refusal is lost in transit. Closing it needs a shim-side policy for direct children that does not fall back on a missing verdict, which changes the deliberate permissive fallback for isolation failures.
+Reported by: build-gate expiry spar (lateral).
