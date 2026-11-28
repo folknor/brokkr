@@ -143,7 +143,7 @@ impl Client {
                 },
                 Exchange::Failed(failure) => failure,
             };
-            if !failure.retry || !admission.another(false) {
+            if !failure.retry || admission.another(false).is_err() {
                 let attempts = crate::output::count(
                     usize::try_from(admission.made()).unwrap_or(usize::MAX),
                     "attempt",

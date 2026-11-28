@@ -7,8 +7,10 @@
 //! proved unapplied and whether repeating it may succeed. Once an attempt is
 //! not proved unapplied the publication is uncertain, and stays so across
 //! later refusals and proved-unapplied attempts, since the uncertain one may
-//! still commit. A success settles it, and an uncertain error names the
-//! attempt whose outcome was unknown.
+//! still commit. A success settles it. An uncertain error names the latest
+//! attempt whose outcome was unknown, the final failure when a later attempt
+//! made it, and why the retries ended (a non-retryable failure, a stop, or
+//! the spent budget).
 
 use std::time::{Duration, Instant};
 
@@ -99,18 +101,18 @@ impl Admission {
     /// checked again after the pause. A pending stop ends the retries,
     /// during the pause too. `allow_extra_attempt` lets one attempt past the
     /// window or the cap so an uncertain publication can settle.
-    pub(crate) fn another(&mut self, allow_extra_attempt: bool) -> bool {
+    pub(crate) fn another(&mut self, allow_extra_attempt: bool) -> Result<(), Halt> {
         if crate::shutdown::should_unwind() {
-            return false;
+            return Err(Halt::Stopped);
         }
         if !self.ordinary() && !(allow_extra_attempt && !self.exception_spent) {
-            return false;
+            return Err(Halt::Exhausted);
         }
         let delay = self.policy.delay(self.made);
         let until = Instant::now() + delay;
         while Instant::now() < until {
             if crate::shutdown::should_unwind() {
-                return false;
+                return Err(Halt::Stopped);
             }
             std::thread::sleep(
                 until
@@ -119,16 +121,44 @@ impl Admission {
             );
         }
         if crate::shutdown::should_unwind() {
-            return false;
+            return Err(Halt::Stopped);
         }
         if self.ordinary() {
-            return true;
+            return Ok(());
         }
         if allow_extra_attempt && !self.exception_spent {
             self.exception_spent = true;
-            return true;
+            return Ok(());
         }
-        false
+        Err(Halt::Exhausted)
+    }
+}
+
+/// Why no further attempt starts after a retryable failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Halt {
+    /// A pending stop ended the retries.
+    Stopped,
+    /// Neither an ordinary retry nor the latched exception may start.
+    Exhausted,
+}
+
+/// Why a write's attempts ended without settling it, kept apart from the
+/// last failure's message: a retryable failure can be followed by a stop or
+/// by the end of the budget, and that failure did not end the retries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    NotRetryable,
+    Halted(Halt),
+}
+
+impl End {
+    fn phrase(self) -> &'static str {
+        match self {
+            Self::NotRetryable => "this failure is non-retryable",
+            Self::Halted(Halt::Stopped) => "a stop ended the retries",
+            Self::Halted(Halt::Exhausted) => "the retry budget is exhausted",
+        }
     }
 }
 
@@ -207,13 +237,16 @@ pub(crate) fn write(
 ) -> Result<(), DevError> {
     let named = subject.named;
     let mut admission = Admission::new(policy);
-    let mut uncertain: Option<String> = None;
-    let mut unverified_refusal: Option<String> = None;
-    let last = loop {
+    // The latest attempt of each kind, by number: the uncertain one is the
+    // evidence an error cites, and the number tells whether it is also the
+    // attempt that failed last.
+    let mut uncertain: Option<(u32, String)> = None;
+    let mut unverified_refusal: Option<(u32, String)> = None;
+    let (last, end) = loop {
         admission.attempt();
         match attempt() {
             Attempt::Settled => {
-                if let Some(why) = &uncertain {
+                if let Some((_, why)) = &uncertain {
                     crate::output::bench_msg(&format!(
                         "{named} stored at {place} on attempt {}, after an attempt whose outcome was unknown ({why})",
                         admission.made()
@@ -226,27 +259,42 @@ pub(crate) fn write(
                 retry,
                 message,
             } => {
+                let made = admission.made();
                 match application {
                     Application::ProvedUnapplied => {}
-                    Application::Uncertain => uncertain = Some(message.clone()),
-                    Application::UnverifiedRefusal => unverified_refusal = Some(message.clone()),
+                    Application::Uncertain => uncertain = Some((made, message.clone())),
+                    Application::UnverifiedRefusal => {
+                        unverified_refusal = Some((made, message.clone()));
+                    }
                 }
-                if !retry || !admission.another(uncertain.is_some()) {
-                    break message;
+                if !retry {
+                    break (message, End::NotRetryable);
+                }
+                if let Err(halt) = admission.another(uncertain.is_some()) {
+                    break (message, End::Halted(halt));
                 }
             }
         }
     };
-    let attempts = crate::output::count(
-        usize::try_from(admission.made()).unwrap_or(usize::MAX),
-        "attempt",
-    );
+    let made = admission.made();
+    let attempts = crate::output::count(usize::try_from(made).unwrap_or(usize::MAX), "attempt");
+    let reason = end.phrase();
     Err(DevError::Database(match uncertain.or(unverified_refusal) {
-        Some(why) => format!(
-            "{named} may or may not have been stored at {place} (outcome unknown after {attempts}): {why}; {}",
-            subject.uncertain_hint
-        ),
-        None => format!("{named} was not stored at {place} ({attempts}): {last}"),
+        Some((unknown_on, why)) => {
+            // The final failure is named too when another attempt made it,
+            // so the refusal that ended the retries is not hidden behind
+            // the uncertain one.
+            let final_failure = if unknown_on == made {
+                String::new()
+            } else {
+                format!("attempt {made} failed: {last}; ")
+            };
+            format!(
+                "{named} may or may not have been stored at {place} (outcome unknown on attempt {unknown_on}, after {attempts}): {why}; {final_failure}{reason}; {}",
+                subject.uncertain_hint
+            )
+        }
+        None => format!("{named} was not stored at {place} ({attempts}): {last}; {reason}"),
     }))
 }
 
@@ -330,10 +378,35 @@ mod tests {
         let error = result.unwrap_err();
         assert!(error.contains("may or may not have been stored"), "{error}");
         assert!(
-            error.contains("commit_uncertain: disk") && !error.contains("conflict"),
+            error.contains(
+                "outcome unknown on attempt 1, after 3 attempts): commit_uncertain: disk"
+            ),
+            "{error}"
+        );
+        assert!(
+            error.contains("attempt 3 failed: conflict; this failure is non-retryable"),
             "{error}"
         );
         assert_eq!(made, 3);
+    }
+
+    #[test]
+    fn an_uncertain_final_attempt_is_named_once_with_the_spent_budget() {
+        let (result, _) = script(
+            QUICK,
+            vec![
+                failed(false, true, "reset"),
+                failed(false, true, "reset"),
+                failed(false, true, "reset"),
+                failed(false, true, "reset a fourth time"),
+            ],
+        );
+        let error = result.unwrap_err();
+        assert!(
+            error.contains("on attempt 4, after 4 attempts): reset a fourth time; the retry budget is exhausted;"),
+            "{error}"
+        );
+        assert!(!error.contains("failed:"), "{error}");
     }
 
     #[test]

@@ -31,11 +31,11 @@ Defects turned up by the hygiene hunt. Each entry says what the hunter traced; n
 
 ## Visual projects and datasets
 
-## BUG-191 - An unknown publication outcome can hide the final refusal
+## BUG-198 - The uncertain-run hint says a lookup shows whether it landed
 
-Sites: `src/bench/publication.rs`.
-For an unknown outcome the diagnostic uses the most recent uncertain message, even when a different final error stopped the attempts, so the reason that ended the retries can go unreported. Runs and marks share the selection.
-Reported by: wave 15 fixer (lateral).
+Sites: `src/bench/publication.rs`, `docs/commands/bench.md`.
+`Subject::run` tells the operator `brokkr results UUID` "shows whether it landed", and the bench guide repeats it, but a lookup can find different content under the uuid (a final conflict) or run before an outstanding write commits, so it does not settle the question by itself.
+Reported by: unknown-outcome diagnostic spar (lateral).
 
 ## BUG-192 - A large dirty listing fails capture before the dirty refusal
 
@@ -54,3 +54,21 @@ Reported by: wave 18 fixers (lateral).
 Sites: `src/test_runner/harness_shim.rs`.
 A closing session answers REFUSE in either mode, but a permissive `run_shim` treats any transport failure (EOF, a failed nonblocking `send_verdict`, a connect after the acceptor dropped the listener in teardown) as leave to exec unisolated. A direct cargo child can then still run unverified, ahead of a build-gate expiry record or during a stop, when the refusal is lost in transit. Closing it needs a shim-side policy for direct children that does not fall back on a missing verdict, which changes the deliberate permissive fallback for isolation failures.
 Reported by: build-gate expiry spar (lateral).
+
+## BUG-195 - A serial build failure with no test summary drops build-side stdout
+
+Sites: `src/check_cmd/test_execution.rs`.
+When a failed serial `cargo test` run has a build error and no test summary, only the build diagnostics and stderr are printed, so non-record stdout a build tool printed before `build-finished` is lost.
+Reported by: serial stdout split fixer (lateral).
+
+## BUG-196 - Malformed Cargo records are recognised by one exact prefix
+
+Sites: `src/cargo_json.rs`.
+`parse_cargo_json_line` treats a line as a malformed Cargo record only when it starts with `{"reason":` exactly, so a malformed record with the key spaced or reordered is classed as ordinary output and can be replayed.
+Reported by: serial stdout split fixer (lateral).
+
+## BUG-197 - The serial failure dispatch has no test
+
+Sites: `src/check_cmd/test_execution.rs`, `src/check_cmd/test_execution_tests.rs`.
+The `SerialStdout` split is tested, but the failure-branch dispatch that routes its two sides to the build diagnostics and the test renderer is not.
+Reported by: serial stdout split fixer (lateral).

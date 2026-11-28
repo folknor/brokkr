@@ -1365,8 +1365,9 @@ A `--commit` worktree counts as clean.
 brokkr prints the run's uuid whatever `--verbose` says, since it is the one
 handle `brokkr results UUID` finds the run by, with where the run went. A
 run that can't be stored fails the command naming its uuid. One whose
-storing may or may not have succeeded says so, naming the attempt whose
-outcome is unknown, and `brokkr results UUID` then shows whether it did.
+storing may or may not have succeeded says so, naming the latest attempt
+whose outcome is unknown, the final failure when a later attempt made it,
+and why the retries ended, and `brokkr results UUID` then shows whether it did.
 
 ### Schedule
 

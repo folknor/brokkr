@@ -892,7 +892,9 @@ rules of its own:
 The same latch serves the local store. brokkr classifies a `StoreError` by
 the kind it would travel as (`Kind::of`), so a local `Failed` is retried,
 and a final error after an uncertain attempt ends the publication
-uncertain.
+uncertain. That error names the latest uncertain attempt by number, the
+final failure when it came from a later attempt, and why the retries ended:
+a non-retryable failure, a stop, or the spent retry budget.
 
 **Marks** (`src/bench/marking.rs`) are written under the same latch and the
 publication policy, as one request minted once per command. Every attempt

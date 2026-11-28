@@ -266,6 +266,11 @@ fn an_uncertain_publication_stays_uncertain_across_a_later_refusal() {
         .to_string();
     assert!(error.contains("may or may not have been stored"), "{error}");
     assert!(error.contains("perhaps after the request left"), "{error}");
+    // The refusal that ended the retries is named beside the lost exchange.
+    assert!(
+        error.contains("attempt 2 failed: ") && error.contains("this failure is non-retryable"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -332,7 +337,10 @@ fn writes_use_the_direct_connect_and_bypassed_routes() {
         .publish(&run(10, "cat", 'a', 1_000, 500))
         .unwrap_err()
         .to_string();
-    assert!(error.contains("outcome unknown after 1 attempt"), "{error}");
+    assert!(
+        error.contains("outcome unknown on attempt 1, after 1 attempt)"),
+        "{error}"
+    );
     assert!(
         error.contains("HTTP 403 without an error envelope"),
         "{error}"
@@ -361,7 +369,7 @@ fn a_bare_408_or_429_can_retry_but_cannot_extend_the_attempt_cap() {
             .unwrap_err()
             .to_string();
         assert!(
-            error.contains("outcome unknown after 4 attempts"),
+            error.contains("outcome unknown on attempt 4, after 4 attempts)"),
             "{error}"
         );
         let seen = seen.lock().unwrap();
