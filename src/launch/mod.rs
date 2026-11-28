@@ -24,6 +24,7 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 use crate::error::DevError;
+use crate::maintenance::{Candidate, Location, Scan};
 
 use self::protocol::PLAN_MAX;
 
@@ -31,6 +32,17 @@ pub(crate) mod helper;
 pub(crate) mod probed;
 pub(crate) mod protocol;
 pub(crate) mod runner;
+
+/// The launch plan and receipt namespace, also used for crash recovery.
+const PLANS_DIR: &str = "plans";
+
+/// Plans and receipts live for one locked launch.
+pub(crate) fn scan_leftovers(scan: &mut Scan<'_>, launch: &Location) {
+    scan.matching(&launch.join(PLANS_DIR), Candidate::Leftover, |_, kind| {
+        kind.is_file()
+    });
+    probed::scan_leftovers(scan, launch);
+}
 
 /// What one launch through the helper does after cargo hands over.
 #[derive(Debug, Default)]
@@ -108,9 +120,10 @@ impl Prepared {
     /// replace a user's string-valued runner without cargo's merge error.
     pub(crate) fn new(plan: &Plan, triple: &str, string: bool) -> Result<Self, DevError> {
         let helper = helper::path()?;
-        let base = crate::user_dirs::launch_dir()
-            .ok_or_else(|| DevError::Config("cannot write a launch plan: $HOME is not set".into()))?
-            .join(protocol::PLANS_DIR);
+        let launch = crate::user_dirs::launch_dir().ok_or_else(|| {
+            DevError::Config("cannot write a launch plan: $HOME is not set".into())
+        })?;
+        let base = launch.join(PLANS_DIR);
         std::fs::create_dir_all(&base)?;
         let id = crate::lockfile::RunToken::try_mint()?;
         let stem = id.as_str();

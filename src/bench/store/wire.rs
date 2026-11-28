@@ -6,9 +6,9 @@
 //! Requests and answers are strict in both directions, and compatibility is
 //! by one protocol version, upgraded in step: any change to how a request,
 //! an answer or a type inside them encodes or decodes is a new
-//! [`PROTOCOL_VERSION`]. The failure envelope is the one tolerant shape, and
-//! its meaning is stable across versions, since a client meeting a server
-//! of another version must still understand the refusal.
+//! [`PROTOCOL_VERSION`]. The identity and failure envelope are tolerant
+//! across versions, so a client can identify another version and understand
+//! its refusals.
 
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +34,99 @@ pub const PROTOCOL_VERSION: u32 = 13;
 /// The header carrying [`PROTOCOL_VERSION`], on every request and on every
 /// answer the server itself writes.
 pub const PROTOCOL_HEADER: &str = "brokkr-bench-protocol";
+
+/// The fixed server name on the wire, independent of the binary's filename.
+const SERVER: &str = "brokkr-results-server";
+
+/// The query pair deploy sends and the server echoes in an identity reply.
+pub const PROBE_QUERY_PREFIX: &str = "probe=";
+
+/// Identity on GET. A client only interprets the optional fields it needs
+/// and ignores extensions, so these fields can evolve outside the POST
+/// protocol. Deploy checks the build and probe, and the version banner
+/// distinguishes an absent stamp from a malformed one.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Identity {
+    server: String,
+    pub protocol: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    build: Option<serde_json::Value>,
+    #[serde(
+        default,
+        deserialize_with = "present_stamp",
+        skip_serializing_if = "Option::is_none"
+    )]
+    stamp: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    probe: Option<serde_json::Value>,
+}
+
+impl Identity {
+    #[allow(dead_code, reason = "the results server writes the identity")]
+    pub fn for_server(version: &str, build: Option<String>, stamp: Option<String>) -> Self {
+        Self {
+            server: SERVER.to_owned(),
+            protocol: u64::from(PROTOCOL_VERSION),
+            version: Some(version.into()),
+            build: build.map(Into::into),
+            stamp: stamp.map(Into::into),
+            probe: None,
+        }
+    }
+
+    pub fn decode(body: &[u8]) -> Result<Self, &'static str> {
+        let bad_identity = "its answer does not read as a brokkr results server's identity";
+        let value: serde_json::Value = serde_json::from_slice(body).map_err(|_| bad_identity)?;
+        if !value.is_object() {
+            return Err(bad_identity);
+        }
+        let identity: Self = serde_json::from_value(value).map_err(|_| bad_identity)?;
+        if identity.server != SERVER {
+            return Err("its answer is not a brokkr results server's");
+        }
+        Ok(identity)
+    }
+
+    pub fn matches_protocol(&self) -> bool {
+        self.protocol == u64::from(PROTOCOL_VERSION)
+    }
+
+    /// The banner can report a malformed stamp without losing the protocol.
+    pub fn stamp_line(&self) -> Result<Option<&str>, &'static str> {
+        self.stamp
+            .as_ref()
+            .map(|stamp| stamp.as_str().ok_or("expected a string"))
+            .transpose()
+    }
+
+    #[allow(dead_code, reason = "deploy verifies the probe and executable digest")]
+    pub fn build_for_probe(&self, probe: &str) -> Result<String, &'static str> {
+        if self.probe.as_ref().and_then(serde_json::Value::as_str) != Some(probe) {
+            return Err("its answer was not made for this probe");
+        }
+        self.build
+            .as_ref()
+            .and_then(serde_json::Value::as_str)
+            .filter(|build| build.len() == 32 && build.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_ascii_lowercase)
+            .ok_or("it reports no build")
+    }
+
+    #[allow(dead_code, reason = "the results server writes the identity")]
+    pub fn encode(&self, probe: Option<String>) -> Result<Vec<u8>, serde_json::Error> {
+        let mut answer = self.clone();
+        answer.probe = probe.map(Into::into);
+        serde_json::to_vec(&answer)
+    }
+}
+
+fn present_stamp<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(deserializer).map(Some)
+}
 
 /// How long the server keeps one connection, head to the last byte of its
 /// answer. A client attempt waits longer than this, so a server that is not

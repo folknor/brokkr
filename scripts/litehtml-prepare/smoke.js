@@ -56,9 +56,9 @@ const excessPixels = pngPrefix +
 	"iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAADElEQVR4nGNgGGQAAACRAAGGNex4AAAAAElFTkSuQmCC";
 const rawScript = "\n  const message = `first  \n\n    second`;\n\t";
 const rawStyle = '\n  .literal::after {\n    content: " keep  ";  \n\n  }\n  ';
-// The invalid port makes any accidental fetch fail before opening a socket.
-const cacheUrl = "http://127.0.0.1:65536/cached.png";
-const brokenCacheUrl = "http://127.0.0.1:65536/broken.png";
+const cacheOrigin = "http://prepare-smoke.invalid/";
+const cacheUrl = new URL("cached.png", cacheOrigin).href;
+const brokenCacheUrl = new URL("broken.png", cacheOrigin).href;
 
 const input = `<!DOCTYPE html>
 <html>
@@ -123,9 +123,22 @@ fs.writeFileSync(brokenCachePath, redBytes.subarray(0, -12));
 fs.writeFileSync(orphan, "unfinished");
 fs.writeFileSync(unrelated, "outside the cache naming scheme");
 
+// The broken cache entry triggers a refetch. Let prepare parse the URL, then
+// fail at the HTTP client without a DNS lookup or a socket.
+const offlinePrepare = `
+function refuseFetch() {
+	throw new Error("network unavailable in prepare smoke fixture");
+}
+require("node:http").get = refuseFetch;
+require("node:https").get = refuseFetch;
+require(process.argv[1]);
+`;
 execFileSync(
 	process.execPath,
 	[
+		"-e",
+		offlinePrepare,
+		"--",
 		path.join(__dirname, "prepare.js"),
 		"prepare",
 		inputPath,

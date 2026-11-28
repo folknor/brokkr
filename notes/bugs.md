@@ -35,17 +35,17 @@ Sites: `src/test_cmd/plan.rs`, `src/test_runner/procgroup.rs`, `src/test_runner/
 `check` now rejects malformed support-build artifact records, but the focused `brokkr test` caller still takes a plain vector. Losing stderr alone escapes typed completeness accounting, because the observation tap represents stdout and a separate capture status needs runner and accounting wiring (a comment at the drain says so). The serial `check` path detects a typed build failure but still writes a generic lane finish.
 Reported by: wave 4 and 5 fixers (lateral).
 
-## BUG-132 - Wave 5 review loose ends
+## BUG-132 - Collector's unreadable-process count can include older processes
 
-Sites: `src/check_cmd/accounting/reconcile.rs`, `src/lock/collector.rs`, `src/atomic_write.rs`, `src/sidecar_fmt.rs`, `scripts/litehtml-prepare/smoke.js`.
-`Detail::EngineSignal` would serialize as `{"engine_signal": N}` while `as_str` says `signal` (nothing emits it yet). With no tick rate, the collector's unreadable-process count loses its time cut where it used to assume 100 Hz. `replace_symlink` does not clear a leftover temp name before `symlinkat` and never cleans up after a failure. No test now covers `Timeline::segments()` for a lone `i64::MAX` sample. The prepare smoke test uses port 65536 in cache-hit URLs, which WHATWG `URL` rejects.
+Sites: `src/lock/collector.rs`.
+The holder-side sampler now cuts at the hold's start in raw ticks. When only the holder process's start is known, processes started between process start and hold start can count, and with neither start known, older processes can count too.
 Reported by: wave 5 reviewer (lateral).
 
-## BUG-133 - Wave 6 review loose ends
+## BUG-134 - Results-server tests clear a shared scratch path
 
-Sites: `src/git/command.rs`, `src/lock/cgroup.rs`, `src/deps/ccu.rs`.
-Git mutations run with no deadline, so a hung `git worktree add` or `worktree remove` (hooks, LFS) is bounded only by a signal. `select_parent` keeps only the last failure when several writable cgroup mounts fail. A release dated in the future is left out of the stale list silently rather than recorded as a gap.
-Reported by: wave 6 reviewer (lateral).
+Sites: `src/bin/results_server/tests.rs`.
+The standalone results-server tests have their own scratch allocator that recursively clears a shared `target/test-tmp/results-server`, so two concurrent test processes can delete each other's files. The main crate's allocator now claims a private per-process root.
+Reported by: wave 8 fixer (lateral).
 
 ## Convention gates
 
@@ -69,19 +69,31 @@ Sites: `src/output/console.rs`, `src/main_parts/bootstrap.rs`.
 Build, passthrough, history and results output now propagate write errors, and a failed run log closes and warns once. `--version` and `install --names` still use the best-effort writer and warn without changing exit status, and operator notices such as empty-result messages stay best-effort.
 Reported by: launch-and-install, results-server-and-stores, config-cli-startup, host-fs-output.
 
-## BUG-126 - Clean reference says env writes the hash cache, and kill doubles a failure line
-
-Sites: `reference/clean.md`, `src/lock_cmd.rs`.
-`reference/clean.md` still says a lockless `brokkr env` writes the hash cache, though `env` stopped writing it. In `stop_scoped_holder`, a failed stop adds both the error and a separate "stop target" line, so the target reads as a second failure.
-Reported by: wave 5 reconciler (lateral).
-
 ## Lock, process and reservations
 
-## BUG-041 - Sequence exhaustion refuses a new queue ticket
+## BUG-135 - Hard kill reports a signal failure twice
+
+Sites: `src/lock_cmd.rs`.
+Hard kill warns at once for each signal failure and then repeats the same details in its final aggregate.
+Reported by: wave 8 fixer (lateral).
+
+## BUG-136 - Queue tickets with an unpadded sequence escape cleanup
 
 Sites: `src/lock/queue.rs`.
-Gone waiters no longer hold a place or consume a sequence number, and removal retries after acquisition. Sequence exhaustion still refuses a new ticket, because wrapping would break FIFO order and interrupted renumbering could leave a partial order; this needs a comment at the site before the entry closes.
-Reported by: lock.
+The queue scanner accepts sequence numbers in spellings the remover cannot reconstruct, so a ticket with an unpadded sequence can be indexed while cleanup targets the zero-padded name.
+Reported by: wave 8 fixer (lateral).
+
+## BUG-137 - Cgroup mount selection and membership counts
+
+Sites: `src/lock/cgroup.rs`.
+Mount selection stops at the first verified parent even if creating or migrating into the group then fails, rather than trying the next candidate. The membership count can include duplicate PIDs during migration or PID reuse, which `cgroup.procs` permits.
+Reported by: wave 8 fixer (lateral).
+
+## BUG-138 - Lease store rename and record reader
+
+Sites: `src/reservations/store.rs`.
+The lease store's plain rename can replace a final lock on an exact token collision. Its JSON record reader follows links and reads with no size bound.
+Reported by: wave 8 fixer (lateral).
 
 ## BUG-127 - Lock activity and stray reaping edges
 
@@ -105,31 +117,25 @@ Sites: `src/sidecar_cmd/mod.rs`, `src/db/sidecar.rs`.
 `--run all` now names each flagged run within the declared session count. If no declared index accounts for the loss flag, brokkr warns for the session, and an understated count can omit flagged indices when another flagged run falls within it. A single query over stored indices would need a change to the run-store facade.
 Reported by: results-server-and-stores.
 
-## BUG-129 - Typed iteration reader drops indices, and old migrations build rows permissively
+## BUG-139 - Distribution migration zeroes malformed fields, and the hotpath reader skips summary-only reports
 
-Sites: `src/db/query.rs`, `src/db/migrate.rs`, `src/bench/results/mod.rs`, `src/env.rs`.
-The typed results reader sorts by `run_idx` and discards the indices, so a list with a gap of the expected length looks complete. The historical SQL migration has two permissive row builders of its own. The fallback for an entirely unreadable `record.hotpath` can print the whole JSON payload. The four `env` memory fields still fall back to a number when meminfo lacks them.
-Reported by: wave 5 fixers (lateral).
+Sites: `src/db/migrate.rs`, `src/db/query.rs`.
+The v2 distribution migration can substitute zero for any of five malformed numeric fields. The typed hotpath reader skips summary-only reports when both the function and thread tables are empty.
+Reported by: wave 8 fixer (lateral).
+
+## BUG-140 - Contract runs refreeze the bench, and standalone bench --test lacks the library path
+
+Sites: `src/bench/runner/contract/mod.rs`, `src/bench/runner/mod.rs`, `src/check_cmd/conventions.rs`.
+Each contract `run(spec)` freezes the bench and its library anew. With only `bench_tests` and `bench_lib` configured, standalone `bench --test` lacks the library path that the check phase uses for overlap diagnostics.
+Reported by: wave 8 fixer (lateral).
 
 ## Worktree, deps and crit
-
-## BUG-085 - Publication analysis skips registry-only edges to workspace members
-
-Sites: `src/deps/publish_cycle.rs`.
-Publication checks now need a declared local path to identify a member. A registry-only declaration naming a member (a future workspace release) cannot be proved to be that member from the declaration alone, so such edges stay outside the publication check; this needs a comment at the site before the entry closes.
-Reported by: worktree-clean-git-deps.
 
 ## BUG-130 - Focus merges routes through same-named packages from different sources
 
 Sites: `src/cargo/metadata.rs`, `src/deps/focus.rs`.
 Focus deduplicates by rendered name and version, so distinct package-id routes collapse into one displayed chain when packages from different sources share a name and version.
 Reported by: wave 5 fixer (lateral).
-
-## BUG-131 - Maintenance follows symlinked snapshot entries, and the clean guide overstates gating
-
-Sites: `src/maintenance.rs`, `src/clean.rs`, `docs/commands/clean.md`.
-The snapshot maintenance loop opens each artifact child as a directory before checking its type, so it can traverse a symlink. The clean guide describes isolated targets and artifact snapshots as reservation-gated, while their handlers remove directly. `clean --dry-run` still writes a command-history row at startup.
-Reported by: wave 5 fixers (lateral).
 
 ## Visual projects and datasets
 

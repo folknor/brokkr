@@ -3,8 +3,6 @@
 pub(crate) const HELPER_NAME: &str = "brokkr-launch";
 pub(crate) const PLAN_MODE: &str = "--plan";
 pub(crate) const PROBE_MODE: &str = "--probe";
-pub(crate) const PLANS_DIR: &str = "plans";
-pub(crate) const PROBES_DIR: &str = "probes";
 pub(crate) const PEER_DIR: &str = ".brokkr-launch";
 pub(crate) const PEER_ALTERNATE_DIR: &str = ".brokkr-peer";
 pub(crate) const PEER_NAME: &str = "peer";

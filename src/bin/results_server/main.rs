@@ -3,7 +3,7 @@
 //! `serve`: one process owns one SQLite file (`--db`): it takes an exclusive
 //! lock beside it, opens and migrates it through the store's own open, and
 //! serves the store's wire contract (`store::wire`) on `--listen` over
-//! HTTP/1.1. Every request runs on one worker thread that alone holds the
+//! HTTP/1.1. Store requests run on one worker thread that alone holds the
 //! connection, so every write is serial under `BEGIN IMMEDIATE`. Nothing
 //! deployment-specific is compiled in: the file and the address are always
 //! given, and who can reach the address is the network's business (no
@@ -25,6 +25,7 @@ mod store;
 mod elf_section;
 
 mod deploy;
+mod endpoint;
 mod http;
 mod identity;
 mod owner;
@@ -43,9 +44,11 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 
+use crate::store::wire;
+
 /// The bench store over HTTP.
 #[derive(Debug, Parser)]
-// The clap name follows the binary; `identity::SERVER` stays the fixed wire
+// The clap name follows the binary; the wire keeps a fixed server
 // identifier deploy compares.
 #[command(name = env!("CARGO_BIN_NAME"), version)]
 struct Cli {
@@ -72,6 +75,8 @@ struct ServeArgs {
     db: PathBuf,
     /// The address to listen on, such as a loopback port a TLS proxy
     /// forwards to.
+    // The operator chooses the bind address explicitly. It has to match
+    // the host's proxy and deploy declaration.
     #[arg(long, value_name = "ADDR")]
     listen: SocketAddr,
 }
@@ -183,13 +188,7 @@ fn main() -> ExitCode {
 fn serve(args: &ServeArgs) -> Result<(), String> {
     let limits = Limits::DEFAULT;
     let budget = limits.validate()?;
-    // Read before anything else, from the opened executable, so it names
-    // the file this process runs even if an install replaces the path while
-    // the store migrates. A digest that cannot be read is no reason not to
-    // serve: the identity route omits it, and a deploy then fails.
-    let build = identity::executable_digest()
-        .map_err(|e| log(&format!("no build digest on the identity route: {e}")))
-        .ok();
+    let identity = identity::for_serve(elf_section::own_stamp);
     let owned = owner::own(&args.db)?;
     // Tokio sizes its I/O pool. The store runs on one dedicated worker.
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -212,7 +211,7 @@ fn serve(args: &ServeArgs) -> Result<(), String> {
         log(&format!(
             "serve limits: {limits:?}; byte reservation permits: {budget}"
         ));
-        let shared = Arc::new(http::Shared::new(limits, budget, queue, build));
+        let shared = Arc::new(http::Shared::new(limits, budget, queue, identity));
         http::serve(listener, shared, worker_gone, std::future::pending()).await
     })
 }

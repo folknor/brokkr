@@ -24,7 +24,7 @@ const LOCK: &str = "Cargo.lock";
 /// The seed's staging file, in the slot beside the checkout: on the same
 /// filesystem, so the rename is atomic, and outside the checkout, so a
 /// killed copy cannot leave a file its pristine check would see.
-const STAGING: &str = ".brokkr-lock-seed";
+pub(super) const STAGING: &str = ".brokkr-lock-seed";
 
 /// Where a build root's `Cargo.lock` came from, observed before the build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

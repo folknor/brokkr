@@ -31,7 +31,7 @@
 //! The phase the State is in (top level, `validate()`, `preflight()`,
 //! `bench()`) decides which builtins a call may reach, so every host is
 //! held to the same gate before its own judgement. A module loaded through
-//! `require` lives in the same State and is held by [`check_module`] to
+//! `require` lives in the same State and is held by `check_module` to
 //! defining no global. [`Value`] is the dellingr-free form of
 //! `bench(params, keys)`'s arguments, `config()`'s table and JSON, and the
 //! one Lua-to-`Value` conversion reads `binary_with()`'s options, `record`
@@ -161,7 +161,13 @@ pub(crate) fn check(source: &[u8], lines: Option<&LineMap>) -> Result<NameCheck,
     })
 }
 
-/// Compile a library module without running it and check its globals. A
+#[cfg(test)]
+pub(crate) fn check_module(source: &[u8], chunk: &str) -> Result<Vec<CompileError>, CompileError> {
+    let script = load_script(source, Some(chunk), None)?;
+    check_compiled_module(&script)
+}
+
+/// Check the compiled module's globals without running it. A
 /// module shares the State of the script that requires it, so the one rule
 /// that keeps every file's name check sound on its own is that a module
 /// defines no global: it exports through what it returns. So any bare
@@ -169,8 +175,7 @@ pub(crate) fn check(source: &[u8], lines: Option<&LineMap>) -> Result<NameCheck,
 /// to defining a name without assigning it; every other bare read must be
 /// a builtin or a library global, since nothing else in the State is the
 /// module's to rely on. Returns every finding, in source order.
-pub(crate) fn check_module(source: &[u8], chunk: &str) -> Result<Vec<CompileError>, CompileError> {
-    let script = load_script(source, Some(chunk), None)?;
+pub(super) fn check_compiled_module(script: &Script) -> Result<Vec<CompileError>, CompileError> {
     let mut probe = match fresh_state::<Probe>(None) {
         Ok((state, _, _)) => state,
         Err(error) => {
@@ -319,6 +324,26 @@ impl Script {
     fn chunk(&self) -> Option<&[u8]> {
         self.program.source_name()
     }
+}
+
+/// The source limit dellingr applies to each compilation.
+pub(super) const MAX_SOURCE_BYTES: usize = ::dellingr::limits::MAX_SOURCE_BYTES;
+
+/// Bound the allocation at the reader, including for a file that grows
+/// during the read. Return only complete source suitable for evidence.
+pub(super) fn read_source(reader: impl std::io::Read) -> std::io::Result<Vec<u8>> {
+    use std::io::{self, Read as _};
+    let limit = u64::try_from(MAX_SOURCE_BYTES + 1)
+        .map_err(|e| io::Error::other(format!("the source size limit does not fit in u64: {e}")))?;
+    let mut bytes = Vec::new();
+    reader.take(limit).read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_SOURCE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            format!("Lua source exceeds dellingr's {MAX_SOURCE_BYTES}-byte limit"),
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Compile `source` under `chunk`, the name errors and tracebacks give it.
@@ -1359,6 +1384,13 @@ fn find_module<H: Host>(state: &mut State, name: &str) -> Result<Found, String> 
         ));
     };
     let Some(module) = library.modules.get(name) else {
+        if let Some(issue) = library.incomplete_for(name) {
+            return Err(format!(
+                "require({name:?}): could not finish reading bench_lib at {}: {}",
+                crate::output::path(&issue.path),
+                issue.problem
+            ));
+        }
         return Err(format!(
             "require({name:?}): bench_lib {} holds no module {name}",
             crate::output::path(&library.dir)

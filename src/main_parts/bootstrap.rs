@@ -227,7 +227,12 @@ pub(crate) fn main() {
     // common interactive-foreground case; see `shutdown::isolate_process_group`.
     shutdown::isolate_process_group();
 
-    let record_history = audit.is_none() && !matches!(cli.command, Command::History(_));
+    // The clean preview inventories state without creating or updating it.
+    let record_history = audit.is_none()
+        && !matches!(
+            cli.command,
+            Command::History(_) | Command::Clean(cli::CleanCmd { dry_run: true, .. })
+        );
 
     // Handlers return errors rather than exiting: all command-owned guards
     // (lock, disabled toolchain, scratch and streams) drop before we record

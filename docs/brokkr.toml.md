@@ -211,16 +211,12 @@ included it:
 - a cycle
 - a file reached twice, whose `[[array]]` entries would be counted twice
 
-**Where brokkr writes.** A write to `[HOST.datasets.NAME]` edits the file
-that defines it, located from the composed config's per-table provenance. A
-dataset not registered anywhere yet goes into the file that already holds
-that host's datasets, when that is one file, and into `brokkr.toml`
-otherwise. brokkr refuses a dataset table split across two files, since
-editing one half would leave a mixture.
+**Dataset registration.** brokkr reads dataset tables from the composed
+config. In pbfhogg, `pbfhogg-datasets` writes registrations as part of dataset
+download and snapshot promotion. See `brokkr man pbfhogg`.
 
 **Clean-tree checks.** Included files inside the checkout are exempt from the
-measured-run dirty check, exactly as `brokkr.toml` is, since brokkr writes
-registrations into them too.
+measured-run dirty check, as is `brokkr.toml`.
 
 ## Top-level shape
 

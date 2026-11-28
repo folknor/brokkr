@@ -1,0 +1,109 @@
+//! URL and GET construction shared by the bench client and the deploy probe.
+
+use ureq::http::Uri;
+use ureq::http::uri::{Authority, InvalidUri, PathAndQuery};
+
+use super::wire;
+
+enum UrlError {
+    Parse(InvalidUri),
+    Scheme,
+    Host,
+    Credentials,
+    Port,
+}
+
+fn http_uri(value: &str, allow_credentials: bool) -> Result<Uri, UrlError> {
+    let uri: Uri = value.parse().map_err(UrlError::Parse)?;
+    if !matches!(uri.scheme_str(), Some("http" | "https")) {
+        return Err(UrlError::Scheme);
+    }
+    let authority = uri
+        .authority()
+        .filter(|authority| !authority.host().is_empty())
+        .ok_or(UrlError::Host)?
+        .as_str();
+    if !allow_credentials && authority.contains('@') {
+        return Err(UrlError::Credentials);
+    }
+    // The HTTP parser reports an invalid port as absent, which can make
+    // the client fall back to a scheme's default and reach another service.
+    // A colon inside brackets belongs to the IPv6 host.
+    let explicit = authority
+        .rsplit_once(':')
+        .map(|(_, port)| port)
+        .filter(|port| !port.contains(']'));
+    if explicit.is_some_and(|port| port.parse::<u16>().is_err()) {
+        return Err(UrlError::Port);
+    }
+    Ok(uri)
+}
+
+/// The name shown to the user and the endpoint built from a configured base.
+#[allow(dead_code, reason = "brokkr's user-wide config supplies a base URL")]
+pub(crate) fn from_base(value: &str) -> Result<(String, Uri), String> {
+    let base = http_uri(value, false).map_err(|error| match error {
+        UrlError::Parse(error) => format!("not a URL: {error}"),
+        UrlError::Scheme => "must be an http:// or https:// URL".to_owned(),
+        UrlError::Host => "names no host".to_owned(),
+        UrlError::Credentials => {
+            "URL carries credentials; a results server has no authentication".to_owned()
+        }
+        UrlError::Port => "URL has a port that is not a number from 0 to 65535".to_owned(),
+    })?;
+    if base.query().is_some() || value.contains('#') {
+        return Err("URL must have no query or fragment".to_owned());
+    }
+    // The existing key accepts port 0 and treats every path as a prefix.
+    // Even a prefix ending in the route itself has that meaning.
+    let prefix = base.path().trim_end_matches('/');
+    let shown = format!(
+        "{}://{}{prefix}",
+        base.scheme_str().unwrap_or_default(),
+        base.authority().map_or("", Authority::as_str)
+    );
+    let path = format!("{prefix}{}", wire::PATH);
+    Ok((shown, with_path_and_query(base, path)?))
+}
+
+/// Parse deploy's complete identity URL before any restart can run.
+#[allow(dead_code, reason = "the results server's deploy takes a full URL")]
+pub(crate) fn from_identity_url(value: &str) -> Result<Uri, String> {
+    // The original value can contain userinfo even when parsing fails.
+    if value.contains(['?', '#']) {
+        return Err("url has a query or fragment; deploy adds its own probe".to_owned());
+    }
+    // Deploy accepted userinfo before; its diagnostics never print the URL.
+    let uri = http_uri(value, true).map_err(|error| match error {
+        UrlError::Parse(error) => format!("url does not parse: {error}"),
+        UrlError::Scheme => "url is not http or https".to_owned(),
+        UrlError::Host => "url names no host".to_owned(),
+        UrlError::Credentials => "url carries credentials".to_owned(),
+        UrlError::Port => "url has a port that is not a number from 0 to 65535".to_owned(),
+    })?;
+    // Any path a proxy routes to the identity route is acceptable. The
+    // probe answer, not the path's spelling, proves which server answered.
+    Ok(uri)
+}
+
+fn with_path_and_query(uri: Uri, value: String) -> Result<Uri, String> {
+    let mut parts = uri.into_parts();
+    parts.path_and_query =
+        Some(PathAndQuery::try_from(value).map_err(|e| format!("invalid endpoint path: {e}"))?);
+    Uri::from_parts(parts).map_err(|e| format!("invalid endpoint: {e}"))
+}
+
+#[allow(dead_code, reason = "the results server's deploy sends the nonce")]
+pub(crate) fn with_probe(uri: &Uri, probe: &str) -> Result<Uri, String> {
+    let path_and_query = format!("{}?{}{probe}", uri.path(), wire::PROBE_QUERY_PREFIX);
+    with_path_and_query(uri.clone(), path_and_query)
+}
+
+pub(crate) fn get(
+    agent: &ureq::Agent,
+    uri: Uri,
+) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
+    agent
+        .get(uri)
+        .header(wire::PROTOCOL_HEADER, wire::PROTOCOL_VERSION.to_string())
+}

@@ -29,7 +29,6 @@ mod stored_config;
 mod validate;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -171,8 +170,7 @@ fn run_tests(detection: &Detection) -> Result<(), DevError> {
                 .into(),
         ));
     };
-    let (files, mut findings) = super::discover_tests(dir);
-    findings.extend(contract::run_files(
+    let suite = contract::run_files(
         contract::Context {
             benches: detection.config.benches.clone(),
             composed: detection.config_sources.composed().clone(),
@@ -183,12 +181,14 @@ fn run_tests(detection: &Detection) -> Result<(), DevError> {
                 .as_ref()
                 .and_then(|registry| registry.library.clone()),
         },
-        &files,
-    )?);
+        dir,
+    )?;
+    let mut findings = suite.discovery;
+    findings.extend(suite.execution);
     if findings.is_empty() {
         output::bench_msg(&format!(
             "{} passed",
-            output::count(files.len(), "contract-test file")
+            output::count(suite.paths.len(), "contract-test file")
         ));
         return Ok(());
     }
@@ -1175,23 +1175,13 @@ pub(super) struct Frozen {
 }
 
 fn read_script_file(name: &str, path: &Path, declared_in: &Path) -> Result<Vec<u8>, DevError> {
-    let problem = |why: &str| {
+    super::read_script_file(path).map_err(|why| {
         DevError::Config(format!(
             "[bench.{name}] script_file {} (set in {}) cannot be read: {why}",
             output::path(path),
             output::path(declared_in)
         ))
-    };
-    let io_problem = |error: std::io::Error| problem(&error.to_string());
-    let mut file = std::fs::File::open(path).map_err(io_problem)?;
-    // Use the open descriptor so the check and read see the same file.
-    // A stream can supply valid Lua, so only refuse directories here.
-    if file.metadata().is_ok_and(|metadata| metadata.is_dir()) {
-        return Err(problem("it names a directory"));
-    }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(io_problem)?;
-    Ok(bytes)
+    })
 }
 
 fn freeze(bench: &Bench) -> Result<Frozen, DevError> {
@@ -1199,11 +1189,12 @@ fn freeze(bench: &Bench) -> Result<Frozen, DevError> {
         BenchScript::Inline {
             source,
             declared_in,
+            lines,
         } => (
             source.as_bytes().to_vec(),
             declared_in.clone(),
             None,
-            Some(super::InlineLines::of(&bench.name, source, declared_in)),
+            Some(super::InlineLines::of(&bench.name, declared_in, lines)),
         ),
         BenchScript::File { path, declared_in } => (
             read_script_file(&bench.name, path, declared_in)?,

@@ -102,10 +102,10 @@ features with host features folded in, and default features. It records
 what resolution produced (the bin and cargo's resolved features) and the
 artifact digest only as far as the build got. Three more fields follow.
 
-**`lfs_pointers`**, for a `--commit` run, lists by path and oid every
-tracked file of the worktree that was left as a Git LFS pointer when the
-worktree was admitted. Absent means not recorded (a live-tree run, or a
-document without the field); empty means scanned and none found.
+**`lfs_pointers`**, for a `--commit` run, lists the path and oid of each
+Git LFS pointer found in the worktree at admission. An empty list means
+none were found. Absent means the scan result is unavailable: a live-tree
+run, or an older document without the field.
 
 **`lockfile`** is the build root's `Cargo.lock` as `{source, digest}`:
 
@@ -697,11 +697,17 @@ HTTP in it. There's one route:
   `brokkr-results-server` it also has `build`, the executable digest, and
   `stamp`, its build stamp, when it has one.
 
-A client ignores fields it doesn't know, so adding `stamp` needed no
-protocol step. Clients send the `brokkr-bench-protocol` header naming
-`PROTOCOL_VERSION` on both methods. Every service response names the
-server's version in that header. The identity route also accepts health
-checks without the header and reports its protocol in the JSON body.
+`wire::Identity` checks the fixed server name and numeric protocol in the
+JSON object. Clients ignore extra fields and interpret optional fields
+according to their purpose. The version banner prints the reported
+protocol and interprets the stamp when present. Deploy checks the current
+protocol, its echoed probe and a 32-digit hexadecimal build.
+
+Clients send the `brokkr-bench-protocol` header naming `PROTOCOL_VERSION`
+on both methods. Every service response names its protocol in that
+header. The identity route also accepts health checks without the header.
+The client and deploy share GET construction. The user-wide base URL
+appends the route to its path prefix. Deploy takes the full endpoint.
 
 **Requests and answers** are externally tagged, so a large document decodes
 in place rather than being buffered to find its tag. The kinds:
@@ -841,10 +847,10 @@ rules of its own:
   pause before the last (at most 8s). A read's is its window plus one
   whole attempt plus a pause (at most 4s).
 - **Before a run is measured**, `brokkr bench` probes the server
-  (`GET /bench`, its protocol checked), as it opens the local store first.
-  A server that can't be reached, or speaks another protocol, fails the
-  command before anything is built. The probe proves reachability, not that
-  the publication will be stored.
+  (`GET /bench`, with the server name and protocol checked), as it opens
+  the local store first. An unreachable server, an invalid identity or a
+  different protocol fails the command before anything is built. A
+  successful probe proves reachability.
 - **Reads** are retried without a latch, since they're idempotent, and a
   200 whose body doesn't decode as the expected answer is final. For a
   `select` with a UUID prefix, brokkr refuses the reply if any UUID falls

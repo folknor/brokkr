@@ -19,6 +19,9 @@ use super::store::wire;
 use crate::config::ResultsServer;
 use crate::error::DevError;
 
+#[path = "../bin/results_server/endpoint.rs"]
+pub(crate) mod endpoint;
+
 /// One attempt's whole wait, connecting to the last byte of the answer. It
 /// outlasts the server's deadline by an allowance for a proxy in between.
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(wire::CONNECTION_DEADLINE.as_secs() + 30);
@@ -94,21 +97,11 @@ impl Client {
     fn post(&self, body: &[u8]) -> Exchange {
         let sent = self
             .agent
-            .post(&self.server.endpoint)
+            .post(self.server.endpoint.clone())
             .header(wire::PROTOCOL_HEADER, wire::PROTOCOL_VERSION.to_string())
             .header("content-type", "application/json")
             .send(body);
-        answer(sent)
-    }
-
-    /// One `GET` of the server's identity.
-    fn get(&self) -> Exchange {
-        let sent = self
-            .agent
-            .get(&self.server.endpoint)
-            .header(wire::PROTOCOL_HEADER, wire::PROTOCOL_VERSION.to_string())
-            .call();
-        answer(sent)
+        answer(sent, true)
     }
 
     /// Retry `exchange` under the read policy until it answers, a failure is
@@ -140,23 +133,22 @@ impl Client {
     /// and speaks this brokkr's protocol. It proves reachability, not that a
     /// publication will be stored.
     pub(crate) fn probe(&self) -> Result<(), DevError> {
-        let body = self.retried(|| self.get())?;
-        let identity: serde_json::Value = serde_json::from_slice(&body)
-            .map_err(|_| self.named("its identity does not read as a brokkr results server's"))?;
-        match identity.get("protocol").and_then(serde_json::Value::as_u64) {
-            Some(protocol) if protocol == u64::from(wire::PROTOCOL_VERSION) => Ok(()),
-            Some(protocol) => Err(self.named(&format!(
-                "it speaks protocol {protocol}, this brokkr protocol {}: upgrade them together",
+        let body = self.retried(|| get_identity(&self.agent, &self.server, true))?;
+        let identity = wire::Identity::decode(&body).map_err(|error| self.named(error))?;
+        if !identity.matches_protocol() {
+            return Err(self.named(&format!(
+                "it speaks protocol {}, this brokkr protocol {}: upgrade them together",
+                identity.protocol,
                 wire::PROTOCOL_VERSION
-            ))),
-            None => Err(self.named("its identity names no protocol")),
+            )));
         }
+        Ok(())
     }
 
     /// The server's identity answer from one quick attempt, for `brokkr
     /// --version`: a version banner must not sit through the read policy's
     /// retries against a server that is down.
-    pub(crate) fn identity_once(server: &ResultsServer) -> Result<serde_json::Value, String> {
+    pub(crate) fn identity_once(server: &ResultsServer) -> Result<Vec<u8>, String> {
         let config = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .max_redirects(0)
@@ -164,20 +156,11 @@ impl Client {
             .timeout_global(Some(Duration::from_secs(10)))
             .build();
         let agent = ureq::Agent::new_with_config(config);
-        let mut response = agent
-            .get(&server.endpoint)
-            .header(wire::PROTOCOL_HEADER, wire::PROTOCOL_VERSION.to_string())
-            .call()
-            .map_err(|e| e.to_string())?;
-        if response.status() != 200 {
-            return Err(format!("answered HTTP {}", response.status().as_u16()));
+        match get_identity(&agent, server, false) {
+            Exchange::Answered(body) => Ok(body),
+            Exchange::Unreadable(why) => Err(format!("its answer could not be read: {why}")),
+            Exchange::Failed(failure) => Err(failure.message),
         }
-        let body = response
-            .body_mut()
-            .read_to_vec()
-            .map_err(|e| format!("its answer could not be read: {e}"))?;
-        serde_json::from_slice(&body)
-            .map_err(|_| "its identity does not read as a brokkr results server's".to_owned())
     }
 
     /// One read request, retried, and its answer.
@@ -279,19 +262,41 @@ impl Client {
     }
 }
 
+fn get_identity(agent: &ureq::Agent, server: &ResultsServer, read_refusal: bool) -> Exchange {
+    let sent = endpoint::get(agent, server.endpoint.clone()).call();
+    answer(sent, read_refusal)
+}
+
 /// Read what one exchange came to.
-fn answer(sent: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Exchange {
+fn answer(
+    sent: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    read_refusal: bool,
+) -> Exchange {
     let mut response = match sent {
         Ok(response) => response,
         Err(error) => return Exchange::Failed(transport(&error)),
     };
     let status = response.status().as_u16();
-    // Answers are not capped by the server, so neither is their reading.
-    let body = response
-        .body_mut()
-        .with_config()
-        .limit(u64::MAX)
-        .read_to_vec();
+    // The version query reports the status immediately. It has no retry
+    // policy depending on an envelope and displays no remote error text.
+    if status != 200 && !read_refusal {
+        return Exchange::Failed(Failure {
+            unapplied: false,
+            retry: false,
+            message: format!("answered HTTP {status}"),
+        });
+    }
+    let body = if read_refusal {
+        // The server does not cap its answers, so the store client does not
+        // cap its reading.
+        response
+            .body_mut()
+            .with_config()
+            .limit(u64::MAX)
+            .read_to_vec()
+    } else {
+        response.body_mut().read_to_vec()
+    };
     if status == 200 {
         return match body {
             Ok(body) => Exchange::Answered(body),

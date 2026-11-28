@@ -623,7 +623,10 @@ mod tests {
         let stored = rows_for(&db, &full);
         assert_eq!(
             stored[0].iterations,
-            vec![Wall::LegacyMillis(1), Wall::from_micros(1_200)]
+            vec![
+                (Some(0), Wall::LegacyMillis(1)),
+                (Some(1), Wall::from_micros(1_200)),
+            ]
         );
     }
 

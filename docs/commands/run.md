@@ -255,10 +255,15 @@ removes them. brokkr then runs the binary from the directory you invoked
 Worktrees live in `~/.brokkr/worktrees/CHECKOUT_KEY/SLOT_ID/`. New slots use
 the full commit ID, and brokkr reuses an abbreviated slot only after
 checking its full commit ID. Each slot holds the checkout and a symlink
-for each path dependency that leaves the repo. For example, `../pbfhogg`
-resolves to the live sibling. One pre-existing directory is the only
-shape a sandboxed agent's writable roots can grant,
-which is why worktrees live there rather than beside the checkout.
+for each sibling named by a relative path dependency in the commit's
+manifests. For example, `../pbfhogg` resolves to the live sibling.
+Absolute paths keep their authored destinations. brokkr refuses a
+relative dependency that climbs more than one level outside the checkout.
+If an entry blocks a sibling link or points to a different location,
+move the entry out of the slot and rerun.
+
+Worktrees share a pre-existing directory because a sandboxed agent needs
+that directory in its writable roots before it can create a slot there.
 Their isolated target dirs live under the project's own effective target
 dir (`TARGET/brokkr-worktrees/...`), so a worktree build writes to the same
 disk as any other build of the project. The lock-time free-space gate
@@ -276,6 +281,12 @@ its working directory, resolve against the same directory as the plain
 default can change between the two builds, and a path the build embeds, one
 rooted on `CARGO_MANIFEST_DIR`, points into the worktree. A program that
 asks git about its working directory sees the live checkout, not `REF`.
+
+brokkr lets Git Large File Storage (Git LFS) finish the checkout with
+pointer files when a download fails. Skipped smudging and committed
+pointer files can also leave pointer text on disk. When brokkr finds
+pointer text in a new or reused worktree, it warns with the checkout path,
+the file count and a short sample of paths.
 
 brokkr seeds an untracked lockfile from the live tree's. When the commit
 doesn't track its root `Cargo.lock`, as in a project that gitignores it,
@@ -619,7 +630,8 @@ builds. A malformed or duplicate stamp is reported as unreadable.
 The `server:` line reports the stamp and protocol from the running server
 named by the user-wide `results_server` setting. brokkr makes one request
 with a 10s deadline. The output flags a different commit or protocol and
-reports an unconfigured or unreachable server. The command exits 0.
+reports an unconfigured server, a failed request or an invalid identity.
+The command exits 0.
 
 The stamp doesn't see:
 

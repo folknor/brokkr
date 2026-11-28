@@ -38,8 +38,14 @@ pub(crate) fn run_mutation(
         .current_dir(cwd)
         .args(args)
         .envs(env.iter().copied());
-    // A checkout can be downloading LFS objects or running hooks. Keep its
-    // existing shutdown behavior and reserve the read deadline for queries.
+    // Git gives this capture no progress contract. An add may spend an
+    // unbounded time in a checkout hook or processing LFS objects. Remove
+    // and prune can spend their time in filesystem operations, and the
+    // removal caller retries filesystem deletion when Git fails. A shared
+    // wall or output-idle deadline could interrupt healthy work, and a
+    // deadline here would leave that fallback unbounded. Keep mutations
+    // interruptible through the existing shutdown path. A stall deadline
+    // needs to be enforced by the operation that can identify the stall.
     capture(command, cwd, operation, ChildLimit::None)
 }
 

@@ -17,9 +17,9 @@ use crate::Limits;
 use crate::deploy::{self, Clock, Declaration, RestartChild, RestartPlan, WatchError};
 use crate::tests::{BUILD, scratch, server};
 
-fn declared(url: String, restart: &[&str], timeout_secs: u64) -> Declaration {
+fn declared(url: &str, restart: &[&str], timeout_secs: u64) -> Declaration {
     Declaration {
-        url,
+        url: crate::endpoint::from_identity_url(url).unwrap(),
         restart: restart.iter().map(|&s| s.to_owned()).collect(),
         timeout_secs,
     }
@@ -57,7 +57,7 @@ fn observe_response(answer: Vec<u8>) -> Result<String, String> {
     });
     let answer = deploy::observe(
         &deploy::probe_agent(),
-        &format!("http://{addr}/bench"),
+        &crate::endpoint::from_identity_url(&format!("http://{addr}/bench")).unwrap(),
         Duration::from_secs(5),
     );
     finished.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -70,7 +70,7 @@ fn a_server_answering_with_this_build_confirms_the_deploy() {
     let server = server("deploy-ok", Limits::DEFAULT);
     let cwd = scratch("deploy-ok-home");
     let declaration = declared(
-        format!("http://{}/bench", server.addr),
+        &format!("http://{}/bench", server.addr),
         &["touch", "ran"],
         10,
     );

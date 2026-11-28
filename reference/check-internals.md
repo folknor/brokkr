@@ -433,8 +433,11 @@ key or flag sets these limits.
 When a check watchdog ceiling fires, the watchdog publishes the expired
 clock, requests shutdown and sweeps the descendants for killing. Separate
 workers attempt the journal append, the process snapshot and the console
-output. The snapshot races the kill sweeps, so some processes or file-lock
-waits may already be gone. The console worker waits up to 2s for the snapshot.
+output. The snapshot lists every blocked `/proc/locks` request it can
+attribute to a process, brokkr included. The grant's PID is advisory, since
+a flock can outlive the process that took it. The snapshot races the kill
+sweeps, so some processes or file-lock waits may already be gone. The console
+worker waits up to 2s for the snapshot.
 Forced shutdown errors go to stderr and the run log, preserving the JSON
 trailer on stdout.
 
@@ -625,12 +628,17 @@ mean something else.
 
 The reap works in four steps:
 
-1. It takes each file's flock it can get, which means a dead owner's.
+1. It opens each `.lock` as a regular file, without following a final
+   symlink. A flock it can take marks a dead registration.
 2. It SIGKILLs every process whose `/proc/PID/environ` has that token, newest
    first, each checked against its starttime. A child starts after its
    parent, so newest first is leaves first.
 3. It rescans, and deletes the file once no carrier is left.
 4. A file whose carriers survive stays for the next reap.
+
+Registration and the sweep of abandoned `.pending` files follow the rule
+the lease store shares (`src/pending_lock.rs`, described in
+`reference/bench-resources.md`).
 
 A brokkr that exits normally leaves its file too. The next reap finds no
 carrier and deletes it, and a process a test leaked past a clean exit goes the

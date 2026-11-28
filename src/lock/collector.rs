@@ -56,10 +56,8 @@ pub(crate) struct SampleSpec<'a> {
     pub(crate) pids_meaningful: bool,
     /// The holder's observation table, for launch labels.
     pub(crate) observed: Option<&'a Observed>,
-    /// Start ticks no later than the hold began, for a sampler without
-    /// the observation table. The reader-side fallback passes the
-    /// holder process's own start, which no process carrying its token can
-    /// predate.
+    /// The holder's start in raw procfs ticks, a conservative cutoff when
+    /// the hold's start cannot be converted to ticks or is unknown.
     pub(crate) began_ticks: Option<u64>,
 }
 
@@ -94,6 +92,9 @@ impl CpuReading {
 struct Scan {
     members: HashMap<(u32, u64), (Seen, String)>,
     unreadable: usize,
+    /// The cgroup inventory this pass read, as (count, complete), when it
+    /// enumerated the group.
+    cgroup_members: Option<(usize, bool)>,
 }
 
 /// Two scans and the rows they describe.
@@ -166,25 +167,19 @@ pub(crate) fn sample(spec: &SampleSpec<'_>) -> SampleView {
             .then(a.pid.cmp(&b.pid))
     });
     let cgroup_row = cgroup.map(|c| {
-        let cpu_milli = match (cg_first, cg_second) {
-            (Some((a, ta)), Some((b, tb))) if b >= a => {
-                let dt = tb.saturating_duration_since(ta).as_secs_f64();
-                #[allow(
-                    clippy::cast_precision_loss,
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss
-                )]
-                (dt > 0.0).then(|| ((b - a) as f64 / 1000.0 / dt).round() as u64)
-            }
-            _ => None,
-        };
+        let cpu_milli = cgroup_cpu_milli(cg_first, cg_second);
+        let (members, complete) = second.cgroup_members.unwrap_or_else(|| {
+            let inventory = c.members();
+            (inventory.pids.len(), inventory.complete)
+        });
         CgroupRow {
             name: c.name.clone(),
             since_entry_ms: millis(c.entered.elapsed()),
             cpu_usec: cg_second.map(|(u, _)| u),
             cpu_milli,
             memory_bytes: c.memory_bytes(),
-            members: c.pids().len(),
+            members_complete: Some(complete),
+            members,
         }
     });
     let mut sample = SampleView {
@@ -204,7 +199,25 @@ pub(crate) fn sample(spec: &SampleSpec<'_>) -> SampleView {
     sample
 }
 
-fn cpu_ticks(stat: &crate::process::ProcStat) -> u64 {
+fn cgroup_cpu_milli(
+    first: Option<(u64, Instant)>,
+    second: Option<(u64, Instant)>,
+) -> Option<u64> {
+    match (first, second) {
+        (Some((a, ta)), Some((b, tb))) if b >= a => {
+            let dt = tb.saturating_duration_since(ta).as_secs_f64();
+            #[allow(
+                clippy::cast_precision_loss,
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss
+            )]
+            (dt > 0.0).then(|| ((b - a) as f64 / 1000.0 / dt).round() as u64)
+        }
+        _ => None,
+    }
+}
+
+fn cpu_ticks(stat:&crate::process::ProcStat) -> u64 {
     stat.user_ticks().saturating_add(stat.system_ticks())
 }
 
@@ -234,6 +247,7 @@ fn scan(
         return Scan {
             members: HashMap::new(),
             unreadable: 0,
+            cgroup_members: None,
         };
     };
     for entry in entries.flatten() {
@@ -295,10 +309,13 @@ fn scan(
             }
         }
     }
+    let mut cgroup_members = None;
     if spec.pids_meaningful
         && let Some(cg) = cgroup
     {
-        for pid in cg.pids() {
+        let inventory = cg.members();
+        cgroup_members = Some((inventory.pids.len(), inventory.complete));
+        for pid in inventory.pids {
             if stats.contains_key(&pid) {
                 via.entry(pid).or_default().push('C');
             }
@@ -316,6 +333,7 @@ fn scan(
     Scan {
         members,
         unreadable,
+        cgroup_members,
     }
 }
 
@@ -323,8 +341,8 @@ fn scan(
 /// the token could have been the proof for still matters: one that is already
 /// a member (descendant or cgroup) is counted as a row, the holder is not a
 /// member of itself, and one that started before the hold began cannot carry a
-/// token minted by it. The reader-side fallback has no table and cuts at the
-/// holder's own start.
+/// token minted by it. When the hold's start is unavailable in ticks, use
+/// the holder's own start if known.
 fn count_unreadable(
     root: u32,
     cutoff: Option<u64>,
@@ -477,15 +495,16 @@ fn uptime_ms() -> Option<u64> {
 
 /// The holder's PID as its own `/proc` numbers it, and whether that agrees
 /// with `getpid` - when it does not, `/proc` belongs to another PID namespace
-/// and its numbers are shown to nobody.
-pub(crate) fn holder_view() -> (u32, bool) {
+/// and its numbers are shown to nobody. The start from the same row gives the
+/// unreadable count a cutoff even when the tick rate or uptime is unknown.
+fn holder_view() -> (u32, bool, Option<u64>) {
     let own = std::process::id();
     match crate::process::ProcStat::read_self() {
         Ok(stat) => {
             let seen = stat.identity().pid().get();
-            (seen, seen == own)
+            (seen, seen == own, Some(stat_start(&stat)))
         }
-        Err(_) => (own, false),
+        Err(_) => (own, false, None),
     }
 }
 
@@ -528,14 +547,14 @@ impl Collector {
         let spawned = std::thread::Builder::new()
             .name("brokkr-lock-collector".into())
             .spawn(move || {
-                let (root, meaningful) = holder_view();
+                let (root, meaningful, began_ticks) = holder_view();
                 let acq = me.observed.acq().as_str().to_owned();
                 let view = sample(&SampleSpec {
                     acq: Some(&acq),
                     root,
                     pids_meaningful: meaningful,
                     observed: Some(&me.observed),
-                    began_ticks: None,
+                    began_ticks,
                 });
                 *me.cache
                     .lock()

@@ -33,7 +33,7 @@ pub(crate) mod remote;
 mod resources;
 pub(crate) mod results;
 pub(crate) mod runner;
-mod script_lines;
+pub(crate) mod script_lines;
 pub(crate) mod store;
 #[cfg(test)]
 mod store_tests;
@@ -42,6 +42,7 @@ mod view;
 mod wire_tests;
 
 use crate::config::bench::{Bench, BenchScript};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// What a static-check finding belongs to.
@@ -90,14 +91,9 @@ pub(crate) fn check_registry(
     registry: &crate::config::bench::Registry,
     benches: &std::collections::BTreeMap<String, Bench>,
     tests: &[PathBuf],
+    library_modules: Option<&BTreeSet<PathBuf>>,
 ) -> Vec<ScriptFinding> {
-    registry::check(registry, benches, tests)
-}
-
-/// The contract-test files under `bench_tests`, and every `.lua` entry
-/// there that cannot be one, as findings (`registry::discover_tests`).
-pub(crate) fn discover_tests(dir: &Path) -> (Vec<PathBuf>, Vec<ScriptFinding>) {
-    registry::discover_tests(dir)
+    registry::check(registry, benches, tests, library_modules)
 }
 
 /// Every contract-test file that is also a bench's `script_file` or a module
@@ -144,8 +140,9 @@ pub(crate) fn test_overlaps(
 
 /// Read the `bench_lib` directory `dir` and check every module in it: it
 /// compiles, defines no global, reads no `_G` and reads no name beyond the
-/// builtins and dellingr's library (`lua::check_module`). Runs none of it.
-pub(crate) fn check_library(dir: &Path) -> Vec<ScriptFinding> {
+/// builtins and dellingr's library. Runs none of it. The registry uses the
+/// same module locations when it can, including modules with compile errors.
+pub(crate) fn check_library(dir: &Path) -> (Option<BTreeSet<PathBuf>>, Vec<ScriptFinding>) {
     let finding = |file: &Path, problem: String| ScriptFinding {
         owner: FindingOwner::Library,
         file: file.to_path_buf(),
@@ -153,13 +150,17 @@ pub(crate) fn check_library(dir: &Path) -> Vec<ScriptFinding> {
     };
     let library = match library::Library::read(dir) {
         Ok(library) => library,
-        Err(error) => return vec![finding(dir, error.to_string())],
+        Err(error) => return (None, vec![finding(dir, error.to_string())]),
     };
-    let mut findings = Vec::new();
+    let mut findings: Vec<_> = library
+        .incomplete
+        .iter()
+        .map(|issue| finding(&issue.path, issue.problem.clone()))
+        .collect();
     for module in library.modules.values() {
         let checked = match &module.compiled {
             Err(error) => Err(error.clone()),
-            Ok(_) => lua::check_module(&module.source, &module.path.display().to_string()),
+            Ok(script) => lua::check_compiled_module(script),
         };
         match checked {
             Err(error) => findings.push(finding(&module.path, error.to_string())),
@@ -170,7 +171,31 @@ pub(crate) fn check_library(dir: &Path) -> Vec<ScriptFinding> {
             ),
         }
     }
-    findings
+    let root = match &library.location {
+        Ok(root) => root,
+        Err(e) => {
+            findings.push(finding(
+                dir,
+                format!("cannot resolve the directory that was read: {e}"),
+            ));
+            return (None, findings);
+        }
+    };
+    let modules = library
+        .modules
+        .values()
+        .map(|module| module.path.as_path())
+        .chain(
+            library
+                .incomplete
+                .iter()
+                .filter(|issue| issue.is_observed_module())
+                .map(|issue| issue.path.as_path()),
+        )
+        .filter_map(|path| path.strip_prefix(dir).ok())
+        .map(|relative| root.join(relative))
+        .collect();
+    (Some(modules), findings)
 }
 
 /// How an inline script's errors name it: by its config file and that file's
@@ -183,17 +208,21 @@ pub(crate) struct InlineLines {
 }
 
 impl InlineLines {
-    pub(crate) fn of(bench: &str, source: &str, declared_in: &Path) -> Self {
-        match script_lines::locate(declared_in, bench, source) {
+    pub(crate) fn of(
+        bench: &str,
+        declared_in: &Path,
+        lines: &Result<script_lines::LineMap, String>,
+    ) -> Self {
+        match lines {
             Ok(lines) => Self {
                 chunk: declared_in.display().to_string(),
-                lines: Some(lines),
+                lines: Some(lines.clone()),
                 why_not: None,
             },
             Err(why) => Self {
                 chunk: format!("[bench.{bench}] script"),
                 lines: None,
-                why_not: Some(why),
+                why_not: Some(why.clone()),
             },
         }
     }
@@ -212,6 +241,19 @@ impl InlineLines {
             }
         }
     }
+}
+
+/// Read an explicit script through one open descriptor. The configured
+/// path can be a symlink or supply Lua from a stream.
+fn read_script_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    if file.metadata()?.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::IsADirectory,
+            "it names a directory",
+        ));
+    }
+    lua::read_source(file)
 }
 
 /// What the static check found in one bench's script.
@@ -237,12 +279,13 @@ pub(crate) fn check_script(bench: &Bench) -> ScriptCheck {
         BenchScript::Inline {
             source,
             declared_in,
+            lines,
         } => {
-            let lines = InlineLines::of(&bench.name, source, declared_in);
+            let lines = InlineLines::of(&bench.name, declared_in, lines);
             let checked = lua::check(source.as_bytes(), lines.lines.as_ref());
             (declared_in, checked, Some(lines))
         }
-        BenchScript::File { path, declared_in } => match std::fs::read(path) {
+        BenchScript::File { path, declared_in } => match read_script_file(path) {
             Ok(source) => (path, lua::check(&source, None), None),
             Err(e) => {
                 return ScriptCheck {
@@ -348,6 +391,7 @@ mod tests {
         check_script(&bench(BenchScript::Inline {
             source: source.into(),
             declared_in: PathBuf::from("brokkr.toml"),
+            lines: Err("the declaring config has no saved line map".into()),
         }))
     }
 
@@ -359,7 +403,7 @@ mod tests {
         std::fs::write(dir.join("ok.lua"), "local M = {}\nreturn M\n").unwrap();
         std::fs::write(dir.join("leaky.lua"), "helper = 1\nreturn {}\n").unwrap();
         std::fs::write(dir.join("broken.lua"), "return (\n").unwrap();
-        let findings = check_library(&dir);
+        let (_, findings) = check_library(&dir);
         let shown: Vec<String> = findings.iter().map(ToString::to_string).collect();
         assert_eq!(shown.len(), 2, "{shown:?}");
         assert!(
@@ -370,7 +414,7 @@ mod tests {
             shown[1].contains("leaky.lua: line 1: assigns the global helper"),
             "{shown:?}"
         );
-        assert_eq!(check_library(&dir.join("absent")).len(), 1);
+        assert_eq!(check_library(&dir.join("absent")).1.len(), 1);
     }
 
     #[test]
@@ -383,31 +427,26 @@ mod tests {
         );
     }
 
-    /// When the declaring file still holds the script, the finding names the
-    /// file's own line; once it no longer does, the string's, saying why.
+    /// The finding names the line in the config text that supplied the script.
     #[test]
     fn an_inline_failure_names_the_config_files_line_when_it_can() {
         let dir = crate::test_scratch::scratch("bench_check", "mapped");
         let file = dir.join("brokkr.toml");
         let source = "x = 1\nfunction bench(\n";
-        std::fs::write(
-            &file,
-            format!("project = \"x\"\n\n[bench.cat]\nscript = \"\"\"\n{source}\"\"\"\n"),
-        )
-        .unwrap();
+        let text = format!("project = \"x\"\n\n[bench.cat]\nscript = \"\"\"\n{source}\"\"\"\n");
+        let table = toml::from_str(&text).unwrap();
+        let mut maps = script_lines::map_layer(&text, &table);
         let inline = BenchScript::Inline {
             source: source.into(),
             declared_in: file.clone(),
+            lines: maps.remove("cat").unwrap(),
         };
-        let shown = only(check_script(&bench(inline.clone()))).to_string();
+        std::fs::write(&file, "[bench.cat]\nscript = \"edited\"\n").unwrap();
+        let shown = only(check_script(&bench(inline))).to_string();
         assert!(
             shown.starts_with(&format!("[bench.cat] {}: line 7: ", file.display())),
             "{shown}"
         );
-        std::fs::write(&file, "[bench.cat]\nscript = \"edited\"\n").unwrap();
-        let shown = only(check_script(&bench(inline))).to_string();
-        assert!(shown.contains("inline script, line 3: "), "{shown}");
-        assert!(shown.contains("has changed since it was loaded"), "{shown}");
     }
 
     #[test]
@@ -474,8 +513,8 @@ mod tests {
     fn reading_the_global_table_leaves_names_unchecked_and_says_so() {
         let checked = inline("_G[\"bench\"] = function() undefined() end\n");
         assert!(checked.findings.is_empty(), "{:?}", checked.findings);
-        // brokkr.toml does not exist, so the lines are the string's, and the
-        // warning says so as a finding would.
+        // This fixture has no saved map. The warning explains the line
+        // numbers the same way as a finding.
         let why = checked.unchecked.unwrap();
         assert!(why.contains("inline script, line 1: reads _G"), "{why}");
         assert!(why.contains("lines count from the script string"), "{why}");

@@ -73,50 +73,14 @@ pub struct ResultsServer {
     /// The URL as messages name it: scheme, authority and path prefix.
     pub shown: String,
     /// `shown` with the wire's route appended, where every request goes.
-    pub endpoint: String,
+    pub endpoint: ureq::http::Uri,
 }
 
 impl ResultsServer {
     /// Validate a configured URL; the error says what is wrong with it.
     pub fn parse(value: &str) -> Result<Self, String> {
-        // Even a URL that fails to parse may contain credentials.
-        let uri: ureq::http::Uri = value
-            .parse()
-            .map_err(|e| format!("not a URL: {e}"))?;
-        let scheme = match uri.scheme_str() {
-            Some(s @ ("http" | "https")) => s,
-            _ => return Err("must be an http:// or https:// URL".to_owned()),
-        };
-        let parsed = uri
-            .authority()
-            .filter(|a| !a.host().is_empty())
-            .ok_or("names no host")?;
-        let authority = parsed.as_str();
-        if authority.contains('@') {
-            return Err(
-                "URL carries credentials; a results server has no authentication".to_owned(),
-            );
-        }
-        // An explicit port must be one: the HTTP client would otherwise fall
-        // back to the scheme's default and reach another service. Read from
-        // the text, since the parser reports an out-of-range port as no port
-        // at all; a colon inside brackets is an IPv6 host's.
-        let explicit = authority
-            .rsplit_once(':')
-            .map(|(_, port)| port)
-            .filter(|port| !port.contains(']'));
-        if explicit.is_some_and(|port| port.parse::<u16>().is_err()) {
-            return Err("URL has a port that is not a number from 0 to 65535".to_owned());
-        }
-        if uri.query().is_some() || value.contains('#') {
-            return Err("URL must have no query or fragment".to_owned());
-        }
-        let prefix = uri.path().trim_end_matches('/');
-        let shown = format!("{scheme}://{authority}{prefix}");
-        Ok(Self {
-            endpoint: format!("{shown}/bench"),
-            shown,
-        })
+        let (shown, endpoint) = crate::bench::remote::endpoint::from_base(value)?;
+        Ok(Self { shown, endpoint })
     }
 }
 

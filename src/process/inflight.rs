@@ -1,14 +1,14 @@
-//! What a process subtree is doing right now, for a report written just before
-//! it is killed: every live descendant with its age and command line, and for
-//! one blocked on a file lock, the lock's path and the process holding it.
+//! A process subtree snapshot for watchdog shutdown. It includes each live
+//! descendant's age and command line, and each identifiable file-lock wait
+//! with its path and reported holder PID when available.
 //!
 //! A time ceiling names the phase whose clock ran out, which is not always
 //! what the run was waiting on: a background script check runs beside the
 //! phases, and a cargo blocked on another cargo's lock (`Blocking waiting for
 //! file lock`, printed into a captured stream nobody sees) looks from outside
-//! like a phase that simply never finished. The kernel knows who waits on whom
-//! (`/proc/locks` lists a blocked request as `->` beside the granted lock it
-//! waits behind), so the report says it instead of leaving it to inference.
+//! like a phase that simply never finished. The kernel marks blocked requests
+//! with `->` under the corresponding grant in `/proc/locks`. The report uses
+//! those requests to show where the processes are blocked.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -28,7 +28,8 @@ pub(crate) struct InFlight {
     pub age_secs: Option<u64>,
     /// The command line, or `[comm]` when it cannot be read.
     pub command: String,
-    pub waits_on: Option<LockWait>,
+    /// Identified requests for this process, in `/proc/locks` order.
+    pub waits_on: Vec<LockWait>,
 }
 
 /// A file lock a process is blocked on.
@@ -36,20 +37,22 @@ pub(crate) struct InFlight {
 pub(crate) struct LockWait {
     /// The locked file, when one of the waiter's descriptors names it.
     pub path: Option<String>,
-    /// The PID recorded on the granted lock and its command line, when known.
+    /// The PID reported on the grant and a command line from the snapshot,
+    /// when known. A flock can outlive its original caller through inherited
+    /// descriptors. Procfs can keep the original PID after that caller exits.
     /// An open-file-description lock has no process owner to name.
     pub holder: Option<(u32, String)>,
 }
 
 /// The live descendants of `root`, parents before their children and
-/// siblings oldest first, and whether `root` itself is blocked on a lock.
-pub(crate) fn subtree(root: u32) -> (Vec<InFlight>, Option<LockWait>) {
+/// siblings oldest first, and the identified lock waits for `root` itself.
+pub(crate) fn subtree(root: u32) -> (Vec<InFlight>, Vec<LockWait>) {
     subtree_at(Path::new("/proc"), root)
 }
 
-fn subtree_at(procfs: &Path, root: u32) -> (Vec<InFlight>, Option<LockWait>) {
+fn subtree_at(procfs: &Path, root: u32) -> (Vec<InFlight>, Vec<LockWait>) {
     let Ok(table) = ProcTable::snapshot_at(procfs) else {
-        return (Vec::new(), None);
+        return (Vec::new(), Vec::new());
     };
     let locks = fs::read_to_string(procfs.join("locks"))
         .map(|text| parse_locks(&text))
@@ -58,6 +61,35 @@ fn subtree_at(procfs: &Path, root: u32) -> (Vec<InFlight>, Option<LockWait>) {
     let hz = super::clock_ticks_per_second();
 
     let stats: HashMap<_, _> = table.iter().map(|(&pid, stat)| (pid, stat)).collect();
+    let mut grant_pids = HashMap::new();
+    let mut requests_by_pid = HashMap::<_, Vec<_>>::new();
+    for row in &locks {
+        if row.blocked {
+            // A request without a PID cannot be attributed to a process.
+            if let Some(pid) = row.pid {
+                requests_by_pid.entry(pid).or_default().push(row);
+            }
+        } else {
+            grant_pids
+                .entry((row.id, row.dev, row.inode))
+                .or_insert(row.pid);
+        }
+    }
+    let lock_waits = |process: &ProcDirectory| {
+        requests_by_pid
+            .get(&process.pid)
+            .into_iter()
+            .flatten()
+            .map(|request| {
+                let holder_pid = grant_pids
+                    .get(&(request.id, request.dev, request.inode))
+                    .copied()
+                    .flatten();
+                lock_wait(procfs, process, request, holder_pid, &stats)
+            })
+            .collect::<Vec<_>>()
+    };
+
     let mut children: HashMap<u32, Vec<&ProcStat>> = HashMap::new();
     for (_, stat) in table.iter() {
         children
@@ -95,28 +127,27 @@ fn subtree_at(procfs: &Path, root: u32) -> (Vec<InFlight>, Option<LockWait>) {
             pid,
             age_secs,
             command,
-            waits_on: process
-                .as_ref()
-                .and_then(|process| lock_wait(procfs, process, &locks, &stats)),
+            waits_on: process.as_ref().map(lock_waits).unwrap_or_default(),
         });
         if let Some(kids) = children.get(&pid) {
             stack.extend(kids.iter().rev().map(|kid| (depth + 1, *kid)));
         }
     }
-    let own_wait = Pid::new(root)
+    let own_waits = Pid::new(root)
         .and_then(|pid| stats.get(&pid))
         .and_then(|stat| ProcDirectory::open(procfs, stat.identity()))
-        .and_then(|process| lock_wait(procfs, &process, &locks, &stats));
-    (out, own_wait)
+        .as_ref()
+        .map(lock_waits)
+        .unwrap_or_default();
+    (out, own_waits)
 }
 
 /// One row of `/proc/locks`.
 #[derive(Debug, PartialEq, Eq)]
 struct LockRow {
-    /// The row's lock id: a blocked request shares it with the granted lock it
-    /// waits behind.
+    /// The lock ID shared by a grant and its tree of blocked requests.
     id: u64,
-    /// A `->` row: a request blocked behind the lock with the same `id`.
+    /// A `->` row marks a blocked request in that tree.
     blocked: bool,
     /// Nonpositive values have no local process to identify. They include
     /// open-file-description locks, remote locks and invisible owners.
@@ -160,19 +191,11 @@ fn parse_locks(text: &str) -> Vec<LockRow> {
 fn lock_wait(
     procfs: &Path,
     process: &ProcDirectory,
-    locks: &[LockRow],
+    request: &LockRow,
+    holder_pid: Option<Pid>,
     stats: &HashMap<Pid, &ProcStat>,
-) -> Option<LockWait> {
-    // The watchdog renders one wait per process. Keep the first identified
-    // request in kernel order until the report can represent multiple waits.
-    // A request without a PID cannot be attributed to this process.
-    let request = locks
-        .iter()
-        .find(|row| row.blocked && row.pid == Some(process.pid))?;
-    let holder = locks.iter().find(|row| {
-        !row.blocked && row.id == request.id && row.dev == request.dev && row.inode == request.inode
-    });
-    let holder = holder.and_then(|row| row.pid).map(|pid| {
+) -> LockWait {
+    let holder = holder_pid.map(|pid| {
         let command = stats
             .get(&pid)
             .and_then(|stat| ProcDirectory::open(procfs, stat.identity()))
@@ -180,10 +203,10 @@ fn lock_wait(
             .unwrap_or_else(|| "?".to_owned());
         (pid.get(), command)
     });
-    Some(LockWait {
+    LockWait {
         path: process.locked_path(request.dev, request.inode),
         holder,
-    })
+    }
 }
 
 /// A process directory verified against the snapshot. Procfs lookups through
@@ -319,17 +342,15 @@ mod tests {
             ),
         )
         .unwrap();
-        let (rows, own_wait) = subtree_at(&procfs, 40);
-        assert!(own_wait.is_none());
+        let (rows, own_waits) = subtree_at(&procfs, 40);
+        assert!(own_waits.is_empty());
         assert_eq!(rows.len(), 1);
-        let wait = rows[0].waits_on.as_ref().unwrap();
+        let waits = &rows[0].waits_on;
+        assert_eq!(waits.len(), 2);
+        let wait = &waits[0];
         assert_eq!(wait.path.as_deref(), path.to_str());
         assert_eq!(wait.holder, None);
-
-        fs::write(procfs.join("locks"), named).unwrap();
-        let (rows, _) = subtree_at(&procfs, 40);
-        let wait = rows[0].waits_on.as_ref().unwrap();
-        assert_eq!(wait.holder, Some((41, "holder --arg".to_owned())));
+        assert_eq!(waits[1].holder, Some((41, "holder --arg".to_owned())));
     }
 
     #[test]
@@ -383,7 +404,7 @@ mod tests {
             let (rows, _) = subtree(me);
             if let Some(row) = rows
                 .into_iter()
-                .find(|r| r.pid == child.id() && r.waits_on.is_some())
+                .find(|r| r.pid == child.id() && !r.waits_on.is_empty())
             {
                 break row;
             }
@@ -395,7 +416,7 @@ mod tests {
         };
         drop(file);
         child.wait().unwrap();
-        let wait = row.waits_on.unwrap();
+        let wait = row.waits_on.into_iter().next().unwrap();
         // The kernel names the lock by its resolved path, so a scratch dir
         // reached through a symlinked target dir must be compared resolved.
         let resolved = std::fs::canonicalize(&path).unwrap();

@@ -59,6 +59,8 @@ pub struct ConfigSources {
     /// array of tables is not tracked, since its entries join across files,
     /// except one replaced whole (`is_whole_value`), which is one value.
     values: BTreeMap<Vec<String>, usize>,
+    /// Inline line maps keyed by the declaring file and bench name.
+    inline_lines: BTreeMap<PathBuf, InlineLineMaps>,
     /// The user layer's effective contribution after higher layers shadow
     /// named entries.
     user_layer: Option<UserLayerSources>,
@@ -67,6 +69,8 @@ pub struct ConfigSources {
     /// it as the configuration it ran under.
     composed: toml::Table,
 }
+
+type InlineLineMaps = BTreeMap<String, Result<crate::bench::script_lines::LineMap, String>>;
 
 /// The user-wide config file and the entries it contributed to the composed
 /// config after project layers shadow entries by name.
@@ -110,6 +114,18 @@ impl ConfigSources {
             file: self.files[idx].as_path(),
             base: self.bases[idx].as_path(),
         })
+    }
+
+    fn inline_script_lines(
+        &self,
+        file: &Path,
+        bench: &str,
+    ) -> Result<crate::bench::script_lines::LineMap, String> {
+        self.inline_lines
+            .get(file)
+            .and_then(|layer| layer.get(bench))
+            .cloned()
+            .unwrap_or_else(|| Err("the declaring config has no saved line map".into()))
     }
 
     /// Forget every table and value at or below `prefix`: a higher-precedence
@@ -171,12 +187,14 @@ fn compose_layers_with(
 
     let mut files = Vec::new();
     let mut bases = Vec::new();
+    let mut inline_lines = BTreeMap::new();
     {
         let mut walk = Walk {
             stack: Vec::new(),
             seen,
             out: &mut files,
             bases: &mut bases,
+            inline_lines: &mut inline_lines,
         };
         if let Some(root) = root {
             walk.visit(root, None)?;
@@ -210,6 +228,7 @@ fn compose_layers_with(
     let mut sources = ConfigSources {
         included_files,
         bases,
+        inline_lines,
         user_layer: user_sources,
         ..ConfigSources::default()
     };
@@ -307,6 +326,7 @@ struct Walk<'a> {
     out: &'a mut Vec<(PathBuf, toml::Table)>,
     /// Each collected file's canonical directory, aligned with `out`.
     bases: &'a mut Vec<PathBuf>,
+    inline_lines: &'a mut BTreeMap<PathBuf, InlineLineMaps>,
 }
 
 impl Walk<'_> {
@@ -367,6 +387,10 @@ impl Walk<'_> {
             self.visit(&dir.join(inc), Some(&shown))?;
         }
         self.stack.pop();
+        let lines = crate::bench::script_lines::map_layer(&text, &table);
+        if !lines.is_empty() {
+            self.inline_lines.insert(shown.clone(), lines);
+        }
         self.out.push((shown, table));
         self.bases.push(dir);
         Ok(())

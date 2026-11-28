@@ -33,7 +33,8 @@ The source files:
 - **`owner.rs`**: the file's ownership
 - **`worker.rs`**: the single worker and the job state machine
 - **`http.rs`**: the HTTP layer
-- **`identity.rs`**: the executable digest and the probe
+- **`identity.rs`**: startup identity, the executable digest and probe handling
+- **`endpoint.rs`**: shared URL validation and identity GET construction
 - **`deploy.rs`**: the deploy
 - **`tests.rs`**: the server against its contract over real loopback HTTP
 - **`deploy_tests.rs`**: deploy against such a server
@@ -63,11 +64,11 @@ requirement the docs state, not something the server can enforce.
 ## The worker
 
 One thread owns the `Store`, whose connection is opened
-`SQLITE_OPEN_NO_MUTEX` and never shared. Every request, reads included,
-becomes a job on one bounded queue (`Limits::queue`). The worker decodes
-the body, runs it through `wire::serve` and encodes the answer. So the
-async threads only move bytes, no unbounded synchronous work runs on them,
-and every write is serial under `BEGIN IMMEDIATE`.
+`SQLITE_OPEN_NO_MUTEX` and never shared. Each admitted store request,
+including reads, becomes a job on one bounded queue (`Limits::queue`).
+The worker decodes the body, runs it through `wire::serve` and encodes the
+answer. The async threads move the store request and reply bytes. The worker
+runs every write serially under `BEGIN IMMEDIATE`.
 
 A job is `Queued`, then `Running` or `Withdrawn`. A mutex serializes the
 worker's deadline check and claim with withdrawal by the handler. Both use
@@ -163,14 +164,14 @@ effort. There's no drain, so a peer still sending its body may see the
 connection reset instead. A client counts that as possibly sent and
 retries, which is idempotent by the run uuid.
 
-This layer answers `GET /bench`, never the worker. The answer has the
-server, its version and protocol, `build`, `stamp` and an echoed `probe`
-(Deploy, below). The server reads `.brokkr.build_info` once from
-`/proc/self/exe` using the shared codec and reader in `src/elf_section.rs`.
-It sends the validated stamp line without its final newline. It omits
-`stamp` when the section is absent or unreadable. Every answer has
-`Cache-Control: no-store`, since a replayed identity could report a build
-no live process runs.
+The HTTP handler answers `GET /bench` from the immutable startup identity
+held in `http::Shared`. Each answer can echo its request's probe (Deploy,
+below). Before binding, `identity::for_serve` reads `.brokkr.build_info`
+once through the injected reader from `src/elf_section.rs`. It reads
+`/proc/self/exe` and sends the validated stamp line without its final
+newline. The server omits `stamp` when the section is absent or unreadable.
+Every answer has `Cache-Control: no-store`, since a replayed identity could
+report a build no live process runs.
 
 The server logs failed replies on stderr with the request ID, status and
 kind. It also logs header and connection deadlines, store panics and store
@@ -257,13 +258,20 @@ declaration is known, the remaining time covers the following operations.
   bounded answer, and a probe drawn without blocking on the kernel's
   generator
 
-Deploy sends the wire protocol header with every probe. Its own URL
-diagnostics name the setting or the declared endpoint without printing the
-configured URL.
+During declaration loading, deploy validates the scheme, host and explicit
+port (userinfo is accepted, unlike the client's base URL) through the same parser as the client. Its full endpoint
+must have no query or fragment. Its path is not checked against the wire
+route: a proxy can map any path there, and the probe answer is what
+identifies the server. Validation happens before the restart. The shared GET
+builder sends the protocol header with every probe. URL diagnostics name
+the setting or the declared endpoint without printing the configured URL.
 
 If the declaration fails to decode, deploy names the file and includes the
 line number when the decoder supplies a location. It omits the decoder's
-message and source excerpt, which can quote credentials.
+message and source excerpt, which can quote credentials. Deploy reports the
+restart failure phase and outcome without printing any element of its argv.
+The restart command and its descendants control what they write to the
+inherited output streams.
 
 The declaration load and the remaining deploy work each run on a watched
 thread (`deploy::watched`). The second watchdog allows a second's grace

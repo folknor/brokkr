@@ -437,10 +437,10 @@ const UNREADABLE_RETRY_GAP: std::time::Duration = std::time::Duration::from_mill
 pub(crate) fn cmd_kill(scope: &KillScope, hard: bool) -> Result<(), DevError> {
     let mut report = KillReport::default();
     if let Err(e) = cancel_queued(scope, &mut report) {
-        report.record_failure(e);
+        report.record_failure(e, None);
     }
     if let Err(e) = stop_scoped_holder(scope, hard, &mut report) {
-        report.record_failure(e);
+        report.record_failure(e, None);
     }
     let KillReport {
         acted,
@@ -486,11 +486,21 @@ struct KillReport {
 }
 
 impl KillReport {
-    fn record_failure(&mut self, error: DevError) {
-        let message = match error {
+    fn record_failure(&mut self, error: DevError, holder: Option<&lockfile::LockInfo>) {
+        let mut message = match error {
             DevError::Lock(detail) => detail.to_string(),
             other => other.to_string(),
         };
+        if let Some(info) = holder {
+            // Keep the reason first and attach the target to the heading if
+            // the error includes per-process details on subsequent lines.
+            let line_end = message.find('\n').unwrap_or(message.len());
+            let heading_end = message[..line_end].trim_end_matches(':').len();
+            message.insert_str(
+                heading_end,
+                &format!(" [stop target: {}]", holder_stop_label(info)),
+            );
+        }
         self.failures.push(message);
     }
 }
@@ -593,10 +603,7 @@ fn stop_scoped_holder(
         Some(info) if scope.covers(info.configured, &info.project, &info.project_root) => {
             report.acted = true;
             if let Err(e) = stop_holder(&info, hard) {
-                report.record_failure(e);
-                report
-                    .failures
-                    .push(format!("stop target: {}", holder_stop_label(&info)));
+                report.record_failure(e, Some(&info));
             }
         }
         Some(info) => output::lock_msg(&format!(

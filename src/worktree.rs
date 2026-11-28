@@ -35,9 +35,9 @@
 //!
 //! **The checkout sits one level down in its slot** so relative path
 //! dependencies (`../pbfhogg`) keep resolving: `<slot>/<name>/../pbfhogg` is
-//! `<slot>/pbfhogg`, a symlink to the live sibling. The links are derived from
-//! the commit's own manifests ([`outside_path_deps`]); a dependency climbing
-//! more than one level out of the repo is refused rather than guessed at.
+//! `<slot>/pbfhogg`, a symlink to the live sibling. [`sibling_links`] derives
+//! and checks placements from the commit's own manifests on every admission.
+//! The slot can supply siblings up to one level outside the repo.
 //!
 //! **The target dir is not in the slot.** It lives under the live project's
 //! *effective* target dir (`cargo metadata`'s `target_directory`, which already
@@ -64,7 +64,7 @@
 //! last two refuse a dirty worktree first ([`is_dirty`]). [`list`] must be
 //! given the build root, since the checkout key derives from it.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Component, Path, PathBuf};
@@ -255,9 +255,7 @@ impl Worktree {
             // `detail_or_console`: `run`, `verify` and `sync` take `--commit`
             // without opening a run log.
             output::detail_or_console(&format!("reusing worktree for {short} ({subject})"));
-            // Idempotent: repairs a slot whose furnishing was interrupted.
-            furnish(git_root, &slot, &checkout)?;
-            let lfs_pointers = admit(&checkout, &short)?;
+            let lfs_pointers = admit(git_root, &slot, &checkout, &short)?;
             let lockfile = seed_lock(git_root, &slot, &checkout)?;
             return Ok(Self {
                 path: checkout,
@@ -302,9 +300,8 @@ impl Worktree {
 
         std::fs::create_dir_all(&slot)?;
         std::fs::write(slot.join(CUTTING_MARK), b"")?;
-        // An LFS object the server cannot serve stays a pointer rather than
-        // failing the checkout: a commit whose LFS history has rotted is still
-        // buildable, and `admit` names every file left that way.
+        // A suppressed LFS download error can leave pointer text in a
+        // usable checkout. `admit` reports the pointer text it finds.
         crate::git::run_mutation(
             git_root,
             "worktree add",
@@ -318,8 +315,7 @@ impl Worktree {
             ],
             &[("GIT_LFS_SKIP_DOWNLOAD_ERRORS", "1")],
         )?;
-        furnish(git_root, &slot, &checkout)?;
-        let lfs_pointers = admit(&checkout, &short)?;
+        let lfs_pointers = admit(git_root, &slot, &checkout, &short)?;
         let lockfile = seed_lock(git_root, &slot, &checkout)?;
         std::fs::remove_file(slot.join(CUTTING_MARK))?;
 
@@ -396,9 +392,11 @@ fn seed_lock(
 }
 
 /// The checks every admission of a checkout passes, cut or reused: it is
-/// pristine, and its LFS pointers are found and warned about. Returns the
-/// pointers for the caller to record.
+/// pristine, has working slot placement, and has its LFS pointers reported.
+/// Returns the pointers for the caller to record.
 fn admit(
+    git_root: &Path,
+    slot: &Path,
     checkout: &Path,
     short: &crate::git::ShortCommit,
 ) -> Result<Vec<crate::worktree_lfs::Pointer>, DevError> {
@@ -411,8 +409,10 @@ fn admit(
             crate::output::path(checkout)
         )));
     }
+    // Derive links only after checking that the manifests belong to this cut.
+    furnish(git_root, slot, checkout)?;
     let pointers = crate::worktree_lfs::inspect(checkout)?;
-    if let Some(line) = crate::worktree_lfs::warning(short.as_str(), &pointers) {
+    if let Some(line) = crate::worktree_lfs::warning(checkout, short.as_str(), &pointers) {
         output::warn(&line);
     }
     Ok(pointers)
@@ -454,6 +454,7 @@ fn target_destination(
 
 /// Create the slot's links and repair an owned dangling target link.
 fn furnish(git_root: &Path, slot: &Path, checkout: &Path) -> Result<(), DevError> {
+    let siblings = sibling_links(git_root, slot, checkout)?;
     let target_link = slot.join(TARGET_LINK);
     let linked = match std::fs::read_link(&target_link) {
         Ok(path) => Some(path),
@@ -472,22 +473,84 @@ fn furnish(git_root: &Path, slot: &Path, checkout: &Path) -> Result<(), DevError
     if linked.is_none() {
         std::os::unix::fs::symlink(&dir, &target_link)?;
     }
+    for (link, destination) in siblings {
+        // A resumed run rechecks each link. Exclusive creation also leaves
+        // alone an entry that appeared after inspection.
+        std::os::unix::fs::symlink(destination, &link).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot create worktree sibling link {}: {error}",
+                    output::path(&link)
+                ),
+            )
+        })?;
+    }
+    Ok(())
+}
 
+/// Plan missing link entries before writing any. The commit manifests and
+/// live parent determine placement on each admission. The links record the
+/// installed placements, so a separate record would duplicate that state.
+fn sibling_links(
+    git_root: &Path,
+    slot: &Path,
+    checkout: &Path,
+) -> Result<Vec<(PathBuf, PathBuf)>, DevError> {
     let live_parent = git_root
         .parent()
         .ok_or_else(|| DevError::Config("project root has no parent directory".into()))?;
-    let own_name = checkout_name(git_root);
+    let mut missing = Vec::new();
     for dep in outside_path_deps(checkout)? {
-        if dep == own_name || dep == TARGET_LINK {
+        if checkout.file_name() == Some(dep.as_os_str()) {
+            // Re-entering the checkout by its own name uses the requested cut.
             continue;
         }
         let link = slot.join(&dep);
-        if link.symlink_metadata().is_ok() {
-            continue;
+        if [TARGET_LINK, CUTTING_MARK, crate::worktree_lock::STAGING]
+            .into_iter()
+            .any(|name| dep == name)
+        {
+            return Err(DevError::Refused(format!(
+                "worktree sibling path {} conflicts with a brokkr slot entry",
+                output::path(&link)
+            )));
         }
-        std::os::unix::fs::symlink(live_parent.join(&dep), &link)?;
+        // A path declaration names a location. Even if the live sibling is
+        // absent today, Cargo owns the package checks and the link can await
+        // that sibling. A commit gives no revision to pin for this dependency.
+        let destination = live_parent.join(&dep);
+        if !sibling_link_present(slot, &link, &destination)? {
+            missing.push((link, destination));
+        }
     }
-    Ok(())
+    Ok(missing)
+}
+
+/// Accept an existing link to the expected path, including a relative link
+/// or an alternate spelling of the same reachable destination.
+fn sibling_link_present(slot: &Path, link: &Path, destination: &Path) -> Result<bool, DevError> {
+    match link.symlink_metadata() {
+        Ok(meta) if meta.is_symlink() => {
+            let linked = slot.join(std::fs::read_link(link)?);
+            if linked == destination
+                || matches!(
+                    (linked.canonicalize(), destination.canonicalize()),
+                    (Ok(actual), Ok(expected)) if actual == expected
+                )
+            {
+                return Ok(true);
+            }
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    }
+    Err(DevError::Refused(format!(
+        "worktree sibling entry {} must be a symlink to {}; move the entry and rerun",
+        output::path(link),
+        output::path(destination)
+    )))
 }
 
 /// The sibling directories the checkout's path dependencies point at: for
@@ -495,23 +558,29 @@ fn furnish(git_root: &Path, slot: &Path, checkout: &Path) -> Result<(), DevError
 /// one level above the repo root, the first component out there (`pbfhogg` for
 /// `../pbfhogg/crates/x`). A dependency climbing further than one level is an
 /// error: the slot is the only level brokkr controls.
-fn outside_path_deps(checkout: &Path) -> Result<Vec<String>, DevError> {
-    let mut out: Vec<String> = Vec::new();
+fn outside_path_deps(checkout: &Path) -> Result<Vec<OsString>, DevError> {
+    let mut out = Vec::new();
     for rel in crate::git::index_paths(checkout)? {
         if rel.file_name() != Some(OsStr::new("Cargo.toml")) {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(checkout.join(&rel)) else {
-            continue;
+        // Cargo starts at the checkout root and applies source overrides
+        // only from the workspace root.
+        let root_manifest = rel == Path::new("Cargo.toml");
+        let path = checkout.join(&rel);
+        let manifest = match crate::manifest::read_manifest(&path) {
+            Ok(manifest) => manifest,
+            Err(error) if root_manifest && !path.is_symlink() => {
+                return Err(DevError::Config(error));
+            }
+            // A tracked fixture can be invalid, and a symlinked root manifest
+            // can need a sibling link first. Cargo checks the manifests it
+            // loads after placement.
+            Err(_) => continue,
         };
-        let Ok(table) = text.parse::<toml::Table>() else {
-            continue;
-        };
-        let mut paths = Vec::new();
-        collect_dep_paths(&table, &mut paths);
         let manifest_dir = rel.parent().unwrap_or(Path::new(""));
-        for dep in paths {
-            match escape_of(manifest_dir, &dep) {
+        for dep in crate::manifest::dependency_paths(&manifest, root_manifest) {
+            match escape_of(manifest_dir, dep) {
                 Escape::Inside => {}
                 Escape::Sibling(name) => {
                     if !out.contains(&name) {
@@ -532,48 +601,13 @@ fn outside_path_deps(checkout: &Path) -> Result<Vec<String>, DevError> {
     Ok(out)
 }
 
-/// Every dependency `path` in a manifest: the `*dependencies` tables at any
-/// depth (`[target.'cfg(..)'.dependencies]`, `[workspace.dependencies]`) and
-/// `[patch.<registry>]`.
-fn collect_dep_paths(table: &toml::Table, out: &mut Vec<String>) {
-    const DEP_KEYS: [&str; 5] = [
-        "dependencies",
-        "dev-dependencies",
-        "dev_dependencies",
-        "build-dependencies",
-        "build_dependencies",
-    ];
-    for (key, value) in table {
-        let Some(sub) = value.as_table() else {
-            continue;
-        };
-        if DEP_KEYS.contains(&key.as_str()) {
-            push_entry_paths(sub, out);
-        } else if key == "patch" {
-            for registry in sub.values().filter_map(toml::Value::as_table) {
-                push_entry_paths(registry, out);
-            }
-        } else {
-            collect_dep_paths(sub, out);
-        }
-    }
-}
-
-fn push_entry_paths(deps: &toml::Table, out: &mut Vec<String>) {
-    for entry in deps.values() {
-        if let Some(path) = entry.get("path").and_then(toml::Value::as_str) {
-            out.push(path.to_owned());
-        }
-    }
-}
-
 /// Where a path dependency lands relative to the repo root.
 #[derive(Debug, PartialEq, Eq)]
 enum Escape {
     /// Inside the repo, or absolute - nothing for the slot to provide.
     Inside,
     /// One level above the root: this sibling directory.
-    Sibling(String),
+    Sibling(OsString),
     /// Further out than the slot reaches.
     TooFar,
 }
@@ -583,29 +617,29 @@ enum Escape {
 fn escape_of(manifest_dir: &Path, dep: &str) -> Escape {
     let dep = Path::new(dep);
     if dep.is_absolute() {
+        // Absolute dependencies name an explicit host path. Slot links can
+        // only affect relative paths. Cargo reads the manifest as authored.
         return Escape::Inside;
     }
     // Normal components, with any unmatched `..` kept at the front.
-    let mut parts: Vec<String> = Vec::new();
-    for c in manifest_dir.components().chain(dep.components()) {
-        match c {
-            Component::Normal(n) => parts.push(n.to_string_lossy().into_owned()),
+    let mut parts = Vec::new();
+    for part in manifest_dir.components().chain(dep.components()) {
+        match part {
+            Component::Normal(_) => parts.push(part),
             Component::ParentDir => {
-                if parts.last().is_some_and(|p| p != "..") {
+                if matches!(parts.last(), Some(Component::Normal(_))) {
                     parts.pop();
                 } else {
-                    parts.push("..".into());
+                    parts.push(part);
                 }
             }
             _ => {}
         }
     }
-    match parts.iter().take_while(|p| *p == "..").count() {
-        0 => Escape::Inside,
-        1 => parts
-            .get(1)
-            .map_or(Escape::TooFar, |name| Escape::Sibling(name.clone())),
-        _ => Escape::TooFar,
+    match parts.as_slice() {
+        [Component::ParentDir, Component::Normal(name), ..] => Escape::Sibling(name.to_os_string()),
+        [Component::ParentDir, ..] => Escape::TooFar,
+        _ => Escape::Inside,
     }
 }
 
@@ -951,8 +985,8 @@ pub fn is_dirty(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        Escape, checkout_dirs_at, collect_dep_paths, escape_of, is_slot_name, is_worktree_name,
-        legacy_prefix, list_at, reusable_legacy_slot, target_destination,
+        Escape, checkout_dirs_at, escape_of, is_slot_name, is_worktree_name, legacy_prefix,
+        list_at, reusable_legacy_slot, target_destination,
     };
     use std::path::Path;
 
@@ -1188,7 +1222,7 @@ mod tests {
 
     #[test]
     fn dep_paths_are_found_in_every_dependency_table() {
-        let manifest: toml::Table = r#"
+        let manifest: toml_edit::DocumentMut = r#"
             [dependencies]
             a = { path = "../a" }
             reg = "1"
@@ -1205,8 +1239,7 @@ mod tests {
         "#
         .parse()
         .expect("toml");
-        let mut paths = Vec::new();
-        collect_dep_paths(&manifest, &mut paths);
+        let mut paths: Vec<_> = crate::manifest::dependency_paths(&manifest, true).collect();
         paths.sort();
         assert_eq!(paths, vec!["../a", "../b", "../c", "../d", "../e"]);
     }

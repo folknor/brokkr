@@ -137,6 +137,10 @@ blank one is a load error:
   so `../benches/cat.lua` is shown and stored without its dot components. The
   file name stays as spelled, so a linked script is named as itself.
 
+dellingr limits each Lua source to 16 MiB. brokkr applies the same byte
+limit when it reads a `script_file`, a library module or a contract-test
+file. Lua source errors are reported when brokkr checks or runs the code.
+
 Under `include`, `script` and `script_file` are one setting: a layer giving
 either replaces whichever a layer beneath it gave, so an including file can
 swap an included inline script for a file. Every other bench field merges
@@ -628,15 +632,17 @@ directory itself when `brokkr bench` starts, and when `brokkr check` runs in
 a project that declares a bench or sets `bench_scripts`. A directory that
 can't be read refuses there.
 
-Every name in the directory is one file: no directory or stem with a dot is
-a module. brokkr never follows links, even one swapped in while it reads the
-directory. It never opens an entry whose name couldn't be a module (a
-`README`), so such an entry can't fail the read.
+Every module name is one regular file. Directory names and file stems with
+a dot cannot be part of a module name. brokkr follows the configured library
+root to its directory, then holds that directory open and follows no links
+inside it. It opens for reading only regular files with module names.
+`brokkr check` reports entries that vanish during the walk and directory
+listing errors. A run reports such a failure if `require` asks for a
+missing module the failure could explain.
 
-Keep the bench scripts themselves out of the directory. Every `.lua` file
-there is a module, and a script assigns `bench`, which `brokkr check`
-refuses in a module. A `[bench_lib]` table isn't this key but a hostname
-section.
+Keep bench scripts out of the library. At a module path, a script's global
+`bench` assignment fails the module check. A `[bench_lib]` table is a
+hostname section.
 
 ## bench_scripts
 
@@ -692,12 +698,13 @@ to. A link `alias.lua` to a registered script needs a bench of its own, and
 a link sitting outside an exempt directory isn't exempt for pointing into
 it.
 
-Only a regular file whose path makes a module name counts as a `bench_lib`
-module here: the files `require` can load. Anything else in the library
-ending `.lua` needs a bench or an exemption. brokkr doesn't descend a linked
-directory, so it doesn't discover a script reached only through one, and it
-opens nothing it finds. A directory that can't be resolved, listed or
-inspected is a finding rather than skipped.
+The registry uses the library check's inventory of regular module files,
+including modules with a source error. If the library check cannot provide
+an inventory, it reports a library finding and the registry judges module
+paths by name and type. Other entries in the library ending `.lua` need a
+bench or an exemption. brokkr doesn't descend linked directories. The
+registry reads no scripts as it walks. It reports failures to resolve, list
+or inspect a directory.
 
 A `[bench_scripts]` or `[bench_scripts_exempt]` table isn't this key but a
 hostname section.
@@ -723,8 +730,11 @@ uses:
 
 - untracked files are included
 - a linked directory isn't descended
-- a `.lua` entry that isn't a regular file (a link included), or that can't
-  be inspected, is a finding rather than a test
+- a `.lua` entry that isn't a directory or a regular file (a link included),
+  or that can't be inspected, is a finding rather than a test
+
+brokkr reads and compiles each test through the file it inspected during
+discovery. The registry accounts for those same paths.
 
 A test file that is also a bench's `script_file` or a `bench_lib` module is
 a finding: each runs in a different Lua state by different rules. A
@@ -748,18 +758,18 @@ trimmed first newline and a line-ending backslash move lines about.
 
 brokkr maps them back in these steps:
 
-1. It reads the file that set `script` again, per value, so under `include`
-   it reads the layer that gave the script, wherever its build settings came
-   from.
-2. It finds `bench.NAME.script` in any TOML spelling: a table, dotted keys,
-   an inline table, quoted keys.
+1. It uses the declaring layer's original text as it composes the config.
+   With `include`, the layer that gives the script supplies its line map,
+   wherever its build settings came from.
+2. It finds `bench.NAME.script` in any TOML spelling, including a table,
+   dotted keys, an inline table and quoted keys.
 3. It decodes the string itself, keeping each byte's file line.
 
-brokkr uses the map only when that decoding, the TOML parser's and the
-script brokkr loaded are the same bytes. Otherwise the lines count from the
-string's first, the chunk is named `[bench.NAME] script`, and brokkr says
-why (the file was edited since it was read, say). It says so in the check
-finding itself, and as a warning when `brokkr bench` reads the script.
+brokkr uses the map when its string decoder and both TOML parsers agree on
+the script bytes. An edit after config load leaves the map tied to the
+original text. If the map is unavailable, the lines count from the
+string's first and the chunk is named `[bench.NAME] script`. The reason
+appears in the check finding or as a warning when the bench loads the script.
 
 A Lua line is named by the file line its first byte came from. A line
 joined by a line-ending backslash is named by its first file line, and

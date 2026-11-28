@@ -348,8 +348,13 @@ fn events_from_output(parsed: CcuOutput, now_day: Option<i64>) -> (Vec<DepsEvent
                 .and_then(|date| release_unix_day(&date).map(|day| (date, now_day - day)));
             match dated_release {
                 Some((released_at, age_days)) => {
-                    if let Ok(age_days) = u64::try_from(age_days)
-                        && let Some(severity) = classify_age(age_days)
+                    let Ok(age_days) = u64::try_from(age_days) else {
+                        stale_gaps.insert(format!(
+                            "{name}: release date {released_at:?} is in the future for {latest}"
+                        ));
+                        continue;
+                    };
+                    if let Some(severity) = classify_age(age_days)
                         && seen_stale.insert((name.clone(), latest.clone()))
                     {
                         stale.push(DepsEvent::Stale(StaleEvent {

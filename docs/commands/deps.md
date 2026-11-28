@@ -367,5 +367,6 @@ hints that nobody is pushing fixes upstream, whichever version you are on.
 
 It is informational, like `outdated`. Age counts UTC calendar days. brokkr
 applies the offset in a timestamp such as `2024-11-12T18:34:21.123456+00:00`
-and reads a date alone as a UTC day. A missing or invalid release date
-emits a `ccu_incomplete` event for `stale`.
+and reads a date alone as a UTC day. A missing or invalid release date, or
+one on a later UTC day than the run, emits a `ccu_incomplete` event for
+`stale`.

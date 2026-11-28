@@ -712,12 +712,12 @@ The Arrows block (`U+2190..=21FF`) and the box-drawing and geometric shapes
 (`U+2500..=25FF`) are deliberately spared: comments, formatter output and
 tree or table rendering use them legitimately.
 
-`--fix-gremlins` repairs, in place and before the scan runs, each finding
-with a built-in replacement: an ASCII equivalent, or a deletion for
-zero-width, bidi and emoji characters. A ban with no known replacement (a
-codepoint `[gremlins].ban` adds) and invalid UTF-8 stay, and the scan still
-reports them. The failure hint recommends `--fix-gremlins` only when some
-finding has a replacement.
+`--fix-gremlins` applies built-in replacements in place before the scan.
+It leaves files with invalid UTF-8 untouched. The scan still reports
+violations in those files and codepoints with scan-only bans. The failure
+hint recommends `--fix-gremlins` only when some finding can be fixed
+automatically.
+
 `[gremlins]` can include further files (an extensionless `LICENSE`), exclude
 directories (vendored material) and adjust the banned set; see
 `brokkr man conventions gremlins`.
@@ -915,8 +915,9 @@ uploads one crate at a time and needs each dependency in the published
 manifest to already exist on the registry, so a cycle has no valid
 publication order and fails at release time.
 
-The phase needs no config. A publication cycle is derivable from the
-manifests alone, is never intentional, and no other phase sees it. It costs
+The phase needs no config. It derives cycles only from the local paths
+workspace members declare on one another. Such a cycle is never
+intentional, and no other phase sees it. It costs
 one `cargo metadata --format-version 1 --no-deps`, so it sits in the
 always-on tier rather than in a command someone has to remember.
 

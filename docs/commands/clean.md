@@ -1,8 +1,8 @@
 # brokkr clean
 
 `brokkr clean` removes the scratch and temporary files a brokkr project
-accumulates. It runs in any project; what it finds is project-shaped, but the
-rule it follows is not. This page states the ownership rule, then what clean
+accumulates. Run it from a project with `brokkr.toml`. What it finds depends
+on the project. This page states the ownership rule, then what clean
 never removes, what it leaves alone, what a routine clean removes, and the
 `--cargo`, `--worktrees`, `--all` and `--dry-run` flags.
 
@@ -69,7 +69,7 @@ anything does:
 | --- | --- |
 | `.brokkr/check-logs/` | see "Run log" in `brokkr man check` for the count and byte limits |
 | `.brokkr/accounting/` | each new accounting run prunes recognized runs to at most ten directories and 512 MiB, best effort. The budget reserves a directory and the full byte allowance for the current run |
-| `$XDG_DATA_HOME/brokkr/history.db` | nothing: every invocation, never pruned |
+| `$XDG_DATA_HOME/brokkr/history.db` | command history grows without pruning |
 | `$XDG_DATA_HOME/brokkr/bench.db` | nothing: every attempted run with its evidence, never pruned |
 | `SCRATCH/bench-iterations/` | each script-bench iteration's directory goes with its lease, at its end or, after a crash, once nothing holding its reservation runs; the empty container stays |
 | `$XDG_DATA_HOME/brokkr/sidecar-backups/` | nothing: up to three whole copies of each project root's sidecar.db, in a directory per root whose `origin` file names it, plus the kind-keyed `KIND-sidecar.db`, `.1` and `.2` at the top level; never written again, never pruned; delete by hand |
@@ -92,17 +92,20 @@ them:
 - `~/.brokkr/launch/plans/` and `~/.brokkr/launch/probes/` entries, a
   launch's plan, receipt and probe record (`brokkr man run`). A probe record
   holds the environment cargo recorded.
-- `.brokkr/artifacts/DIGEST/.brokkr-launch/`, the launcher `run --with`
-  places beside its peer's snapshot
+- `~/.brokkr/launch/peers/TOKEN/`, the foreground launcher for `run --with`
+- `.brokkr/artifacts/DIGEST/.brokkr-launch/` and `.brokkr-peer/`, the
+  earlier foreground launcher layout in the selected project
 
-Store maintenance removes these the next time dispatch takes a fresh hold
-for a command whose spec locks, before that command does anything. Those
-commands are `check`, `test`, `build`, `run`, `clean` and the measured
-commands; not `crit`, which locks inside its own handler, nor `fmt`, `env`
-or `install --names`, which take a hold only when the tree has a policy or
-interrupted edit to apply or recover.
-Maintenance prints one line saying how many went and the allocated bytes
-observed. See [dry-run](#dry-run) for the preview of these stores.
+Dispatch removes these entries when it next takes a fresh global hold,
+before it calls the command handler. The sweep skips symlinked snapshot
+directories and reports how many entries it removed. If a scan fails,
+brokkr records the first failed path in the run log and recovers
+reachable entries.
+
+On a fresh hold, an explicit clean also prunes obsolete digest directories
+from `~/.brokkr/launch/helper/`. It keeps the digest of the helper it embeds.
+Helper lookup removes interrupted staging copies in the writable helper
+cache. See [dry-run](#dry-run) for the preview of the maintenance sweep.
 
 Nothing sweeps these, and they can accumulate:
 
@@ -117,7 +120,7 @@ Nothing sweeps these, and they can accumulate:
 
 ## Routine clean
 
-Bare `brokkr clean` removes these, in order:
+Bare `brokkr clean` removes the following paths after store maintenance:
 
 - **Verify output**: `TARGET/verify`, the output a pbfhogg verify of an older
   brokkr left, under the current cargo-resolved target root, where it wrote.
@@ -128,7 +131,7 @@ Bare `brokkr clean` removes these, in order:
   (a `--commit` one's sit under its worktree target). They are reproducible
   caches nothing else reaches. Clean takes them from cargo's real resolved
   target dir, not a host `target` override, since that is where the check
-  phase built them.
+  phase built them. Clean removes them directly under the global lock.
 - **Leases**: in every project, first. Clean reclaims every free lease in
   the launch lease store with its private directory, wherever that sits,
   including a script-bench iteration's unless a borrow of it is still held.
@@ -183,27 +186,32 @@ Scratch removal differs per project:
   directory left empty goes with them. The brokkr lock clean holds is what
   protects a live run between its launches.
 
-The run-artefact trees clean removes, through the reservation gate, are:
+Clean removes these run-artefact trees directly under the global lock:
 
 - `.brokkr/test-hung/`
 - the isolated feature-unification and fixture-lint targets,
   `TARGET/unify-*` and `TARGET/fixture-*` under cargo's resolved target
   root, which nothing else removes
 - `.brokkr/artifacts/`, the `brokkr build` snapshots
-- the leftover `.brokkr/verify-reference/` cache
 - for litehtml, `.brokkr/prepare-cache/` and `.brokkr/litehtml-capture/`,
   the staging a Chrome capture is written to before it is published into
   `fixtures/ID/`; the published references are never cleaned
 
-When brokkr writes a new hung-test snapshot, it keeps it and prunes the
-oldest snapshot directories, best effort.
+For pbfhogg, clean also removes the leftover `.brokkr/verify-reference/`
+cache through the reservation gate.
+
+When brokkr writes a new hung-test snapshot, it keeps the newest 16
+completed snapshots, ranked by their `evidence.txt` modification time, and
+removes older ones, best effort. The new snapshot is always spared.
+Unrecognized and incomplete entries stay until a clean removes the tree.
 
 Clean also removes retired generations under `.brokkr/serve/`, including
 their logs. Starting a new serve sweeps retired generations of that name.
 
 If persistent worktrees exist, a routine clean names them and points at
 `--worktrees` rather than removing them. A routine clean that finds nothing
-prints `nothing to clean` unless a cargo sweep already reported its work.
+prints `nothing to clean` when neither maintenance nor a cargo sweep has
+reported removals.
 
 ## After an interrupt
 
@@ -276,11 +284,12 @@ dir: about 1.3 GB apiece on the nautilus workload.
 
 ## dry-run
 
-`--dry-run` lists cleanup candidates without taking the global lock or
-creating the project's `.brokkr/` directory.
+`--dry-run` lists cleanup candidates without taking the global lock,
+creating the project's `.brokkr/` directory, or recording command history.
 Brokkr reads the current filesystem and counts entries that match the
 maintenance sweep. Those entries can still have live writers. The preview
-includes only serve generations that are already retired.
+also counts obsolete helper digests and includes only retired serve
+generations.
 
 An actual clean resolves Cargo's target directory, checks for abandoned
 sidecar FIFOs, and decides which maintenance entries have no writers.

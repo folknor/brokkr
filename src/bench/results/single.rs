@@ -482,8 +482,8 @@ fn iterations(out: &mut String, run: &StoredRun) {
     }
 }
 
-/// One record's entries, `hotpath` aside, as compact JSON; a readable
-/// `record.hotpath` joins `reports`, an unreadable one is shown as it is.
+/// Show a record's entries as compact JSON. A readable `record.hotpath`
+/// joins `reports`. An unreadable one uses the JSON fallback.
 fn record(out: &mut String, label: &str, record: &Record, top: usize, reports: &mut Vec<String>) {
     let entries: Vec<String> = record
         .iter()

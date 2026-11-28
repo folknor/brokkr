@@ -43,13 +43,30 @@ next time dispatch takes a fresh hold for a command whose spec locks. It
 runs only there because only lock holders create those files, so a fresh
 hold proves their writers are gone.
 
-The preview uses the same name scan to count maintenance candidates. The
-scan alone cannot establish that a matching entry's writer has stopped.
-Only `maintenance::run` consumes the fresh hold's phase and removes entries.
+Each writing store owns the enumerator that recognizes its leftovers, such
+as the launch store's scan in `src/launch/`. Maintenance supplies the
+scanner: it pins each directory it opens, never follows a final symlink,
+and looks up every child relative to the pinned parent. A directory it
+cannot open and a partial listing are reported. Entries it did read are
+still recovered. Recursive removal stays under the hold, so no other
+writer can reuse a name while it runs.
+
+The foreground `run --with` launcher now lives in the per-user launch
+store. The older layout, beside a snapshot in the project's
+`.brokkr/artifacts/`, is still checked when that project takes a hold. An
+explicit clean also prunes helper digest directories other than the one
+the binary embeds.
+
+The preview uses the same scan to count maintenance candidates and
+obsolete helper digests. The scan alone cannot establish that a matching
+entry's writer has stopped. The preview removes nothing and records no
+command history. Only `maintenance::run` consumes the fresh hold's phase
+and removes entries.
 
 Atomic-replace temporaries (`.NAME.tmp-PID-N`) are outside maintenance on
-purpose. Their writers don't all share one exclusion, and a lockless
-`brokkr env` writes the hash cache, so no sweep can prove one dead.
+purpose. A fresh global hold can't establish that every writer is gone.
+For example, serve supervisors replace their state under their own
+liveness locks.
 
 Clean doesn't run after an interrupt either: the interrupted command has
 released the lock by then, and another brokkr may already be using the same

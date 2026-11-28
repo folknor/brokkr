@@ -13,10 +13,8 @@ use std::io::Read;
 
 use xxhash_rust::xxh3::Xxh3;
 
-use crate::elf_section::{self, RUNNING_EXE};
-
-/// The fixed wire identifier checked by deploy.
-pub(crate) const SERVER: &str = "brokkr-results-server";
+use crate::elf_section::{BuildStamp, RUNNING_EXE};
+use crate::wire;
 
 /// The longest probe the route echoes.
 const PROBE_MAX: usize = 64;
@@ -40,23 +38,21 @@ pub(crate) fn executable_digest() -> Result<String, String> {
     Ok(format!("{:032x}", hasher.digest128()))
 }
 
-/// The build stamp `brokkr install` wrote into this process's executable
-/// (`sha <commit> clean <y|n>`), read once from `/proc/self/exe`, which names
-/// the running file object even after an install replaced its path. `None`
-/// for an unstamped build; an unreadable stamp is logged once and is `None`.
-pub(crate) fn own_stamp() -> Option<&'static str> {
-    // The HTTP handler still calls this directly. Resolving it before admission
-    // needs startup to pass the resolved value into the HTTP connection state.
-    static STAMP: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    STAMP
-        .get_or_init(|| match elf_section::own_stamp() {
-            Ok(stamp) => stamp.map(|stamp| stamp.to_string()),
-            Err(e) => {
-                crate::log(&format!("no build stamp on the identity route: {e}"));
-                None
-            }
-        })
-        .as_deref()
+/// Resolve the identity before admission. The stamp reader and digest
+/// both open the running executable. Each unreadable field is logged and
+/// omitted, so the store remains available on a host without /proc.
+pub(crate) fn for_serve(
+    read_stamp: impl FnOnce() -> Result<Option<BuildStamp>, String>,
+) -> wire::Identity {
+    let build = executable_digest()
+        .map_err(|e| crate::log(&format!("no build digest on the identity route: {e}")))
+        .ok();
+    let stamp = read_stamp()
+        .map_err(|e| crate::log(&format!("no build stamp on the identity route: {e}")))
+        .ok()
+        .flatten()
+        .map(|stamp| stamp.to_string());
+    wire::Identity::for_server(env!("CARGO_PKG_VERSION"), build, stamp)
 }
 
 /// The probe a query names, if any: `probe=<1 to 64 lowercase hex>`, at
@@ -64,7 +60,7 @@ pub(crate) fn own_stamp() -> Option<&'static str> {
 pub(crate) fn probe_of(query: Option<&str>) -> Result<Option<String>, String> {
     let mut found = None;
     for pair in query.unwrap_or_default().split('&') {
-        let Some(value) = pair.strip_prefix("probe=") else {
+        let Some(value) = pair.strip_prefix(wire::PROBE_QUERY_PREFIX) else {
             continue;
         };
         if found.is_some() {

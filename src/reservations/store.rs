@@ -30,9 +30,11 @@ use std::io::{self, Write as _};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
+
+use crate::pending_lock::{self, LockAccess::ReadWrite, PENDING_EXT, open_lock, try_exclusive};
 
 use super::paths::Spelled;
 
@@ -85,18 +87,9 @@ impl Kind {
         }
     }
 }
-/// A lock file between its creation and its flock. Renamed to [`LOCK_EXT`]
-/// once locked, so no scan ever sees a final-named lock its creator does not
-/// hold yet (the scheme `test_orphans` uses for its registrations).
-const PENDING_EXT: &str = "pending";
 
 /// How long a critical section waits for another process's to end.
 const SERIAL_WAIT: Duration = Duration::from_secs(120);
-
-/// How old an unlocked pending lock must be before a scan removes it. Its
-/// window is a few syscalls long; a scan that removed one still in it would
-/// only make that creation fail at its rename, never succeed unprotected.
-const PENDING_GRACE: Duration = Duration::from_secs(60);
 
 /// How long a release waits for the lease to become free after the child was
 /// reaped: an unrelated child forked in that window holds the description
@@ -308,22 +301,20 @@ impl Store {
             .to_owned();
         let pending = self.path(&id, PENDING_EXT);
         let lock_path = self.path(&id, kind.lock());
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-            .open(&pending)?;
-        if !try_exclusive(&file)? {
-            return Err(io::Error::other(format!(
-                "a freshly created lease {} is locked by someone else",
-                crate::output::path(&pending)
-            )));
-        }
-        // A scan that removed the pending file meanwhile makes this fail, so
-        // a lease is never published on an inode no scan can open.
-        std::fs::rename(&pending, &lock_path)?;
+        // Keep the lease store's plain rename, which works on filesystems
+        // without the no-clobber rename used for orphan registrations.
+        let file =
+            pending_lock::publish(&pending, &lock_path, |from, to| std::fs::rename(from, to))
+                .map_err(|e| {
+                    if e.kind() == io::ErrorKind::WouldBlock {
+                        io::Error::other(format!(
+                            "a freshly created lease {} is locked by someone else",
+                            crate::output::path(&pending)
+                        ))
+                    } else {
+                        e
+                    }
+                })?;
         if kind == Kind::Durable {
             sync_dir(&self.root)?;
         }
@@ -440,7 +431,7 @@ impl Store {
             }
         }
         for id in pendings {
-            self.reclaim_pending(&id);
+            pending_lock::sweep_pending(&self.path(&id, PENDING_EXT), ReadWrite, SystemTime::now);
         }
         for id in &ids {
             self.classify_one(id, scan, &mut inventory);
@@ -477,27 +468,9 @@ impl Store {
         inventory
     }
 
-    /// Remove a pending lock abandoned by a creation that died before its
-    /// rename: past the grace period and lockable. Nothing ever held it under
-    /// its final name, so no record or directory can depend on it.
-    fn reclaim_pending(&self, id: &str) {
-        let path = self.path(id, PENDING_EXT);
-        let old = std::fs::symlink_metadata(&path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age >= PENDING_GRACE);
-        if old
-            && let Ok(file) = open_lock(&path)
-            && matches!(try_exclusive(&file), Ok(true))
-        {
-            drop(std::fs::remove_file(&path));
-        }
-    }
-
     fn classify_one(&self, id: &str, scan: &mut Scan, inventory: &mut Inventory) {
         let lock_path = self.path(id, LOCK_EXT);
-        let file = match open_lock(&lock_path) {
+        let file = match open_lock(&lock_path, ReadWrite) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return,
             Err(e) => {
@@ -555,7 +528,7 @@ impl Store {
     /// hold a valid borrow record, else it is unknown.
     fn classify_borrow(&self, id: &str, scan: &mut Scan, inventory: &mut Inventory) {
         let lock_path = self.path(id, BORROW_LOCK_EXT);
-        let file = match open_lock(&lock_path) {
+        let file = match open_lock(&lock_path, ReadWrite) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return,
             Err(e) => {
@@ -835,7 +808,7 @@ impl Lease {
         let lock_path = self.store.path(&self.id, kind.lock());
         let deadline = Instant::now() + RELEASE_WINDOW;
         loop {
-            let file = match open_lock(&lock_path) {
+            let file = match open_lock(&lock_path, ReadWrite) {
                 Ok(file) => file,
                 // Another process's scan found the lease free once this one
                 // gave up its hold, and reclaimed it: nothing is left to do.
@@ -867,36 +840,6 @@ impl Lease {
             wait();
             std::thread::sleep(Duration::from_millis(10));
         }
-    }
-}
-
-fn open_lock(path: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-        .open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::other(format!(
-            "{} is not a regular file",
-            crate::output::path(path)
-        )));
-    }
-    Ok(file)
-}
-
-/// `flock(LOCK_EX | LOCK_NB)` on `file`'s own description: `Ok(false)` when
-/// someone else holds it.
-fn try_exclusive(file: &File) -> io::Result<bool> {
-    // SAFETY: an owned open descriptor, no pointers.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        return Ok(true);
-    }
-    let e = io::Error::last_os_error();
-    if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
-        Ok(false)
-    } else {
-        Err(e)
     }
 }
 

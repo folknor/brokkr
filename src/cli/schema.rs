@@ -76,8 +76,8 @@ starts. Extra args after `--` go to the test phase: tokens before a second
 the other phases, use `brokkr test NAME`.
 
 Output (default text mode, no flags):
-  - Gremlins: one line per banned-Unicode hit. `--fix-gremlins`
-    rewrites them in place before the scan.
+  - Gremlins: one line per banned codepoint or invalid UTF-8 byte.
+    `--fix-gremlins` applies built-in replacements before the scan.
   - Clippy and rustdoc: one line per diagnostic in the form
     `error[CODE] file:line:col message`. Cargo runs with
     `--message-format=json` so every diagnostic carries its lint code,
@@ -95,7 +95,7 @@ Which diagnostics are shown (every diagnostic phase):
 
 Examples:
   brokkr check                                     # configured checks and test sweeps
-  brokkr check --fix-gremlins                      # rewrite banned chars before checking
+  brokkr check --fix-gremlins                      # apply built-in replacements
   brokkr check -- --test read_paths                # run one test file
   brokkr check -- -- --ignored                     # run ignored tests
   brokkr check -- --test read_paths -- --ignored   # one file, ignored only
@@ -617,10 +617,9 @@ pub(crate) struct CheckCmd {
     #[arg(long)]
     pub(crate) json: bool,
 
-    /// Before checking, rewrite banned Unicode in tracked source files
-    /// with their ASCII equivalents (em/en dash -> `-`, smart quotes ->
-    /// straight, NBSP -> space, zero-width/bidi deleted). Writes files
-    /// in place.
+    /// Apply built-in gremlins replacements in place before scanning.
+    /// The fixer uses the scan's file selection and rewrites only valid
+    /// UTF-8 files.
     #[arg(long)]
     pub(crate) fix_gremlins: bool,
 

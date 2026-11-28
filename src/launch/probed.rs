@@ -8,6 +8,7 @@ use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
 use crate::error::DevError;
+use crate::maintenance::{Candidate, Location, Scan};
 use crate::process::spawn::FullEnv;
 
 use super::{protocol, runner::Preflight};
@@ -107,6 +108,9 @@ pub(crate) struct Probe {
     config_arg: String,
 }
 
+/// The probe record namespace, also used for crash recovery.
+const PROBES_DIR: &str = "probes";
+
 impl Probe {
     pub(crate) fn prepare(
         root: &Path,
@@ -119,12 +123,10 @@ impl Probe {
             inline_rustflags,
         )?)?;
         let helper = std::path::absolute(super::helper::path()?)?;
-        let base = crate::user_dirs::launch_dir()
-            .ok_or_else(|| {
-                DevError::Config("cannot write a launch probe: $HOME is not set".into())
-            })?
-            .join(protocol::PROBES_DIR);
-        let base = std::path::absolute(base)?;
+        let launch = crate::user_dirs::launch_dir().ok_or_else(|| {
+            DevError::Config("cannot write a launch probe: $HOME is not set".into())
+        })?;
+        let base = std::path::absolute(launch.join(PROBES_DIR))?;
         std::fs::create_dir_all(&base)?;
         // A random name the helper creates exclusively. Drop unlinks it
         // unconditionally, so it must never name another probe's record.
@@ -417,6 +419,29 @@ pub(crate) fn peer_directory(snapshot: &Path) -> Result<PathBuf, DevError> {
     })
 }
 
+/// A fresh hold can recover foreground launchers here from any project.
+const FOREGROUND_PEERS_DIR: &str = "peers";
+
+pub(super) fn scan_leftovers(scan: &mut Scan<'_>, launch: &Location) {
+    scan.matching(&launch.join(PROBES_DIR), Candidate::Leftover, |_, kind| {
+        kind.is_file()
+    });
+    scan.matching(
+        &launch.join(FOREGROUND_PEERS_DIR),
+        Candidate::Leftover,
+        |name, kind| kind.is_dir() && crate::lockfile::RunToken::parse(name).is_some(),
+    );
+}
+
+/// Earlier foreground launches put their launcher beside the snapshot. A
+/// snapshot executable can have either of these names and remains in place.
+pub(crate) fn scan_snapshot_peers(scan: &mut Scan<'_>, snapshot: &Location) {
+    scan.named_directories(
+        snapshot,
+        &[protocol::PEER_DIR, protocol::PEER_ALTERNATE_DIR],
+    );
+}
+
 /// A foreground run's peer plan belongs to that run and is removed on exit.
 pub(crate) struct PeerLauncher {
     dir: PathBuf,
@@ -425,9 +450,12 @@ pub(crate) struct PeerLauncher {
 
 impl PeerLauncher {
     /// Reserve the launcher's private directory; [`Self::install`] writes it.
-    pub(crate) fn new(program: &Program) -> Result<Self, DevError> {
-        let base = peer_directory(&program.path)?;
-        std::fs::create_dir_all(&base)?;
+    pub(crate) fn new() -> Result<Self, DevError> {
+        let launch = crate::user_dirs::launch_dir().ok_or_else(|| {
+            DevError::Config("cannot write a peer launcher: $HOME is not set".into())
+        })?;
+        let base = std::path::absolute(launch.join(FOREGROUND_PEERS_DIR))?;
+        crate::runnables::ensure_cache_dir(&base)?;
         let id = crate::lockfile::RunToken::try_mint()?;
         let dir = base.join(id.as_str());
         std::fs::create_dir(&dir)?;

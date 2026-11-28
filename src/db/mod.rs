@@ -26,6 +26,7 @@ pub use format::{
     format_table,
 };
 pub use hotpath::hotpath_data_from_json;
+pub(crate) use query::iteration_walls_are_contiguous;
 pub(crate) use run_store::{Resolved, RunId, RunRef, RunSelector, RunStore};
 pub use types::{
     Distribution, HotpathData, HotpathFunction, HotpathThread, KvKey, KvPair, KvValue, Percentile,

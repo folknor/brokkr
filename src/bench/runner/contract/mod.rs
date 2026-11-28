@@ -24,12 +24,12 @@ mod host;
 mod spec;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::{Frozen, freeze};
 use crate::bench::lua::{self, Abort, Value};
-use crate::bench::{FindingOwner, ScriptFinding, json, params, view};
+use crate::bench::{FindingOwner, ScriptFinding, json, params, registry, view};
 use crate::config::bench::Bench;
 use crate::error::DevError;
 
@@ -83,67 +83,84 @@ impl lua::Driver for Driver {
     }
 }
 
-/// Run every test file `discover_tests` found, each finding a test file that
-/// is also a bench script or a `bench_lib` module, a failed case, a file that
-/// failed outside its cases, or one that declares none. A stop ends the run.
-pub(crate) fn run_files(
-    context: Context,
-    files: &[PathBuf],
-) -> Result<Vec<ScriptFinding>, DevError> {
+/// The files visited by a suite and the findings from discovery and execution.
+pub(crate) struct SuiteRun {
+    pub(crate) paths: Vec<PathBuf>,
+    pub(crate) discovery: Vec<ScriptFinding>,
+    pub(crate) execution: Vec<ScriptFinding>,
+}
+
+/// Run each test through the descriptor discovery inspected. A stop ends the run.
+pub(crate) fn run_files(context: Context, dir: &Path) -> Result<SuiteRun, DevError> {
+    let context = Arc::new(context);
     let libraries: std::collections::BTreeSet<&std::path::Path> = context
         .benches
         .values()
         .filter_map(|bench| bench.library.as_deref())
         .chain(context.library.as_deref())
         .collect();
-    let mut findings = crate::bench::test_overlaps(files, &context.benches, &libraries);
-    let context = Arc::new(context);
-    for file in files {
-        if crate::shutdown::should_unwind() {
-            return Err(DevError::Interrupted);
+    let mut cases = Vec::new();
+    let (paths, discovery) =
+        registry::discover_tests(dir, |file, held| run_file(&context, file, held, &mut cases))?;
+    let mut execution = crate::bench::test_overlaps(&paths, &context.benches, &libraries);
+    execution.extend(cases);
+    Ok(SuiteRun {
+        paths,
+        discovery,
+        execution,
+    })
+}
+
+fn run_file(
+    context: &Arc<Context>,
+    file: &Path,
+    held: &std::fs::File,
+    findings: &mut Vec<ScriptFinding>,
+) -> Result<(), DevError> {
+    if crate::shutdown::should_unwind() {
+        return Err(DevError::Interrupted);
+    }
+    let finding = |problem: String| ScriptFinding {
+        owner: FindingOwner::Test,
+        file: file.to_path_buf(),
+        problem,
+    };
+    let source = match registry::read_pinned(held) {
+        Ok(source) => source,
+        Err(e) => {
+            findings.push(finding(format!("cannot be read: {e}")));
+            return Ok(());
         }
-        let finding = |problem: String| ScriptFinding {
-            owner: FindingOwner::Test,
-            file: file.clone(),
-            problem,
-        };
-        let source = match std::fs::read(file) {
-            Ok(source) => source,
-            Err(e) => {
-                findings.push(finding(format!("cannot be read: {e}")));
-                continue;
-            }
-        };
-        let script = match lua::load_script(&source, Some(&file.display().to_string()), None) {
-            Ok(script) => script,
-            Err(error) => {
-                findings.push(finding(error.to_string()));
-                continue;
-            }
-        };
-        let root = context.project_root.display().to_string();
-        let ran = lua::run_suite(
-            &script,
-            &[("project_root", root)],
-            Driver {
-                context: Arc::clone(&context),
-            },
-        );
-        for case in &ran.cases {
-            if let Some(why) = &case.failure {
-                findings.push(finding(format!("test {:?}: {why}", case.name)));
-            }
+    };
+    let script = match lua::load_script(&source, Some(&file.display().to_string()), None) {
+        Ok(script) => script,
+        Err(error) => {
+            findings.push(finding(error.to_string()));
+            return Ok(());
         }
-        match ran.ended {
-            lua::SuiteEnd::Interrupted => return Err(DevError::Interrupted),
-            lua::SuiteEnd::Failed(why) => findings.push(finding(why)),
-            lua::SuiteEnd::Done if ran.cases.is_empty() => findings.push(finding(
-                "declares no test case: wrap each in test(name, function() ... end)".into(),
-            )),
-            lua::SuiteEnd::Done => {}
+    };
+    let root = context.project_root.display().to_string();
+    let ran = lua::run_suite(
+        &script,
+        &[("project_root", root)],
+        Driver {
+            context: Arc::clone(context),
+        },
+    );
+    for case in &ran.cases {
+        if let Some(why) = &case.failure {
+            findings.push(finding(format!("test {:?}: {why}", case.name)));
         }
     }
-    Ok(findings)
+    match ran.ended {
+        lua::SuiteEnd::Interrupted => return Err(DevError::Interrupted),
+        lua::SuiteEnd::Failed(why) => findings.push(finding(why)),
+        lua::SuiteEnd::Done if ran.cases.is_empty() => findings.push(finding(
+            "declares no test case: wrap each in test(name, function() ... end)".into(),
+        )),
+        lua::SuiteEnd::Done => {}
+    }
+    Ok(())
 }
 
 /// A fault of the test, never the script's: `run()` raises it in the test

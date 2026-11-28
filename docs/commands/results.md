@@ -74,7 +74,9 @@ it from `elapsed_ms * 1000`.
 The same rule applies to each statistic of a stored distribution row.
 Per-iteration walls keep their precision individually: exact samples print
 with three decimals and older samples as integers. The list stays in
-execution order.
+execution order. When the stored indices have gaps, start beyond zero or
+are invalid, brokkr labels the list incomplete and shows the stored index
+with each wall. An index that cannot be read as an integer appears as `?`.
 
 ## Filters
 
@@ -182,7 +184,8 @@ Rows stored by the retired `brokkr library` still read:
 - When a library-against-CLI group shows a call and its `/cli` counterpart,
   the comparison follows the rows. It gives each arm's minimum and median,
   the median of the paired CLI/library ratios, the builds and the declared
-  policy differences.
+  policy differences. If an arm's indices are incomplete, brokkr shows the
+  arm summaries and omits the paired ratio.
 - A profiled measurement is the scenario row alone, with its profile.
 
 A prefix matching several runs falls back to the table plus per-row
@@ -632,6 +635,7 @@ Each child of an iteration shows:
 A `--hotpath` run says `measured hotpath`, an `--alloc` run `measured
 alloc`. The block ends with the result's `record`, one entry per line as
 compact JSON; for a run without a result, each extracted iteration's record.
+See Hotpath reports for the display of `record.hotpath`.
 
 ### JSON
 
@@ -679,9 +683,10 @@ the result iteration's, or for a run without a result every iteration's. A
 report with nothing recognizable is named instead.
 
 A script may also put a report into `record.hotpath` itself, which brokkr
-never does. brokkr renders it the same way, and shows a value with nothing
-recognizable as a report as JSON with a note. A report only partly
-recognized renders what was recognized, as for a typed row.
+never does. brokkr renders it the same way. When nothing is recognizable,
+brokkr shows compact JSON with a note if it fits within 2048 bytes and
+names the size limit otherwise. `--json` still includes the full value.
+A partly recognized report renders what was recognized, as for a typed row.
 
 ### Compare
 

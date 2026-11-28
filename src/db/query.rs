@@ -579,24 +579,31 @@ fn load_distribution(
     }
 }
 
-/// Load per-iteration walls ordered by `run_idx`, i.e. back into the order the
-/// iterations actually ran. The ordering is the whole point of the table, so
-/// the ORDER BY is load-bearing rather than cosmetic.
-///
-/// Each historical iteration retains its own available precision.
-fn load_iterations(conn: &rusqlite::Connection, run_id: i64) -> Result<Vec<Wall>, DevError> {
+/// A positional list can represent the stored indices only if they start at
+/// zero and have no gaps.
+pub(crate) fn iteration_walls_are_contiguous(iterations: &[(Option<i64>, Wall)]) -> bool {
+    iterations
+        .iter()
+        .zip(0_i64..)
+        .all(|(&(index, _), position)| index == Some(position))
+}
+
+/// Read the stored indices in execution order. Preserve each wall's precision.
+fn load_iterations(
+    conn: &rusqlite::Connection,
+    run_id: i64,
+) -> Result<Vec<(Option<i64>, Wall)>, DevError> {
     let mut stmt = conn.prepare(
-        "SELECT elapsed_ms, elapsed_us FROM run_iterations WHERE run_id = ?1 ORDER BY run_idx",
+        "SELECT run_idx, elapsed_ms, elapsed_us FROM run_iterations
+         WHERE run_id = ?1 ORDER BY run_idx",
     )?;
     let rows = stmt.query_map(rusqlite::params![run_id], |row| {
-        Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))
+        // SQLite permits other storage classes in an INTEGER column. The
+        // wall still reads when the index cannot be used as a position.
+        let index = row.get_ref(0)?.as_i64().ok();
+        Ok((index, Wall::from_columns(row.get(1)?, row.get(2)?)))
     })?;
-    let mut walls = Vec::new();
-    for row in rows {
-        let (wall_ms, wall_us) = row?;
-        walls.push(Wall::from_columns(wall_ms, wall_us));
-    }
-    Ok(walls)
+    rows.collect::<Result<Vec<_>, _>>().map_err(DevError::from)
 }
 
 fn load_kv(conn: &rusqlite::Connection, run_id: i64) -> Result<Vec<KvPair>, DevError> {
@@ -1640,9 +1647,9 @@ mod tests {
         assert_eq!(
             r.iterations,
             vec![
-                Wall::from_micros(500_400),
-                Wall::from_micros(699_600),
-                Wall::from_micros(600_049),
+                (Some(0), Wall::from_micros(500_400)),
+                (Some(1), Wall::from_micros(699_600)),
+                (Some(2), Wall::from_micros(600_049)),
             ],
             "iterations must round-trip in execution order - sorting them \
              would erase the drift signal they exist to carry"

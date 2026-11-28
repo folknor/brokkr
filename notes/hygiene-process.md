@@ -122,11 +122,11 @@ The supervisor issues signals, discards delivery errors and can block in `Child:
 Enforcement: one cancellable drain primitive with EOF, error and stopped results, one lifecycle owner that reports incomplete reap, and presentation kept off reader threads.
 Reported by: test-runner, process-and-reservations, host-fs-output, convention-gates.
 
-## PROC-016 - Lock-wait diagnostics are another kernel parser
+## PROC-016 - Lock-wait diagnostics name the grant, not the immediate blocker
 
-Sites: `src/process/inflight.rs`, `src/fstrim.rs`.
-Device numbers now use `libc`, evidence is read through verified process directories, and an owner-less grant keeps its wait. The report still shows only the first identified wait per PID (the watchdog renderer would need changing), and a lock row's PID stays advisory since Linux can keep a flock owner's PID after it exits.
-Enforcement: render every wait per PID.
+Sites: `src/process/inflight.rs`.
+Every attributable wait is now rendered and grant PIDs are labelled advisory. Linux groups nested blocked requests under one grant id, so the report can name the grant's PID when another queued request is the immediate blocker. Resolved lock paths bypass `output::path`, so a lock inside the project prints absolute.
+Enforcement: walk the nested request chain, and render paths through `output::path`.
 Reported by: process-and-reservations.
 
 ## PROC-017 - Dead or redundant process and spawn APIs
@@ -183,8 +183,8 @@ Reported by: lock.
 ## PROC-024 - The workload cgroup works on a subset of hosts
 
 Sites: `src/lock/cgroup.rs`.
-Setup now reports why it skipped or what failed, accepts escaped and offset mounts after verifying containment, keeps errno on restore and enforces the member cap. Crash cleanup still identifies abandoned groups by the `brokkr-<id>` name, and the lock report has no cgroup-sampling completeness field.
-Enforcement: a durable ownership record for groups, and a completeness field.
+Crash cleanup now requires an ownership attribute on the group, and the report carries `x1.cgroup_members_complete`. A crash before the attribute is written, or a kernel or delegation that rejects it, leaves an unmarked group that no sweep removes.
+Enforcement: write the marker at creation, or report unmarked leftovers.
 Reported by: lock.
 
 ## PROC-025 - Guard enrolment and effective routing are different facts
@@ -259,12 +259,12 @@ It validates versions and some tie combinations, but doesn't check that resource
 Enforcement: a bounded versioned decoder over regular files under a pinned root, and typed writer handles.
 Reported by: process-and-reservations.
 
-## PROC-036 - Lease and orphan stores implement one disk protocol twice
+## PROC-064 - The lock queue keeps a third pending-file protocol
 
-Sites: `src/reservations/store.rs`, `src/test_orphans.rs`, `src/lock_tokens.rs`.
-Both mint tokens from `/dev/urandom`, publish `.pending` then `.lock` under flock, and use a 60 s mtime grace. Reservations check lock type and final symlinks, separate contention from flock errors and sync entries. Orphans follow links, treat all flock failures as unavailable and have their own unlink handling. A future mtime keeps pending residue indefinitely.
-Enforcement: shared publication, open and age primitives with injected filesystem, clock and entropy.
-Reported by: process-and-reservations.
+Sites: `src/lock/queue.rs`, `src/pending_lock.rs`.
+The lease and orphan stores now share `src/pending_lock.rs`. The queue still publishes, opens and sweeps on its own: its pending sweep keeps far-future timestamps, and its plain opens can follow links or block on a FIFO. Moving it needs a publication hook that writes the waiter record after the flock and before the rename, keeping the queue's retry on contention or a swept pending name.
+Enforcement: the queue on the shared primitives.
+Reported by: wave 8 fixers (lateral).
 
 ## PROC-037 - Iteration I/O has partial commits and copied policy
 
@@ -326,13 +326,6 @@ Accounting now keeps ten directories within a 512 MiB budget, plans and journals
 Enforcement: a byte cap on the live log writer.
 Reported by: check-orchestration, test-runner.
 
-## PROC-047 - Audit uses the writable command setup
-
-Sites: `src/main_parts/bootstrap.rs`, `src/tree_policy.rs`, `docs/commands/check.md`, `src/cli/schema.rs`, `src/check_cmd/check_plan.rs`.
-Audit now skips writable setup, history and the watchdog, inspects tree policy in memory, probes only selector paths and reports inspection failures per branch. Where the real check would hide a pin, rewrite Cargo config or recover an edit, audit reports incomplete evidence instead of simulating it. The `check --audit` help in `src/cli/schema.rs` still says it runs nothing; it should say it explains the plan and reports findings, runs no phases or builds, and may query Git, Cargo metadata and compiler targets.
-Enforcement: correct the help.
-Reported by: check-orchestration, config-cli-startup, convention-gates.
-
 ## Test runner
 
 ## PROC-048 - Discovery and execution decode the same protocol differently
@@ -356,13 +349,6 @@ Socket binding under `~/.brokkr/harness` doesn't pre-check address length, so a 
 Enforcement: probe capabilities before lane selection, a short private runtime dir, an absolute transaction deadline with no IPC or hashing under locks, preserved failure causes, and a state-root seam for tests.
 Reported by: test-runner.
 
-## PROC-051 - The scratch allocator and hang snapshots lack ownership proof
-
-Sites: `src/test_scratch.rs`, `src/test_runner/hung.rs`.
-`target/test-tmp` uniqueness covers `(module, name)` within one process, so two processes testing one checkout share and can delete each other's directory. Path components aren't constrained, and `scratch_path` discards removal errors. Hang snapshots can reuse a seconds/PID/name path and overwrite `evidence.txt`. The pruner deletes every directory under the root after an mtime sort, whoever made it, and discards errors. The process-wide snapshot mutex is held across enumeration, deletion and writing.
-Enforcement: per-invocation exclusive allocation under project scratch state, and a snapshot store that claims names exclusively and prunes only recognised entries.
-Reported by: test-runner.
-
 ## PROC-052 - The test-code classifier is a second module and cfg interpreter
 
 Sites: `src/test_code/graph.rs`, `src/test_code/cfg.rs`, `src/test_code/facts.rs`, `src/textlint.rs`.
@@ -384,13 +370,6 @@ Reported by: test-runner.
 Sites: `src/scope.rs`, `src/check_cmd/phase.rs`, `src/gremlins.rs`, `src/git/tree_state.rs`.
 Planning reads Git status, `TreeSnapshot` lists files and reads status again, presence is uncached and bytes are read lazily, with canonicalisation on each read or write. An editor or retargeted symlink can change what later gates see, and a changed tree can be scanned under an earlier prose-only decision. Canonical keys leave hard links as separate entries. The cache holds one mutex over blocking reads and writes, accepts absolute paths, follows symlinks and retains everything with no byte budget. Markdown can be compiled into rustdoc or man pages, which the prose shortcut ignores.
 Enforcement: one invocation inventory with a content-consistency contract, per-file loading with bounded storage, and blocking I/O outside the cache lock.
-Reported by: convention-gates, config-cli-startup.
-
-## PROC-055 - Gremlins scanner and fixer keep separate policy and write broadly
-
-Sites: `src/gremlins.rs`, `src/scope.rs`, `src/config_parts/parser.rs`, `src/check_cmd/conventions.rs`, `docs/brokkr.toml.conventions.md`.
-One classifier owns names and replacements, the fixer preserves trailing whitespace and CRLF, reports completed rewrites after a later failure, checks the opened destination against the file it read, and recommends itself only for repairable findings. Stable symlinks still lead to their targets outside the tree (documented; changing it needs approval), writes stay in place to keep hard-link aliases, an I/O failure can leave a partial write, and `docs/commands/check.md` still says the fixer rewrites every ban and guarantees a pass.
-Enforcement: correct check.md.
 Reported by: convention-gates, config-cli-startup.
 
 ## PROC-056 - Selector policy has several owners

@@ -64,12 +64,12 @@
 //! the orphaned test binary it is running under, or its own cargo.
 
 use std::collections::{HashMap, HashSet};
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
+use crate::pending_lock::{self, LockAccess::ReadOnly, PENDING_EXT, open_lock, try_exclusive};
 use crate::{lockfile::RunToken, output};
 
 /// The environment variable carrying the owning brokkr's token.
@@ -77,15 +77,6 @@ pub const MARKER_ENV: &str = "BROKKR_TEST_RUN";
 
 /// A registered, flocked liveness file.
 const LIVE_EXT: &str = "lock";
-
-/// A liveness file between creation and its flock. Renamed to [`LIVE_EXT`]
-/// once locked, so a reaper can never observe a live registration unlocked.
-const PENDING_EXT: &str = "pending";
-
-/// How old an unlocked `.pending` file must be before a reap deletes it. The
-/// window it covers is a few syscalls long; anything older was abandoned by a
-/// process that died mid-registration, and no process ever carried its token.
-const PENDING_GRACE: Duration = Duration::from_secs(60);
 
 /// Scan-and-kill rounds per reap. A parent forked a child after the first scan
 /// is caught by the second; beyond that the file stays for the next reap.
@@ -193,35 +184,18 @@ fn register_in(dir: &Path) -> std::io::Result<Registration> {
 }
 
 fn register_token(dir: &Path, token: RunToken) -> std::io::Result<Registration> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-
     let pending = dir.join(format!("{}.{PENDING_EXT}", token.as_str()));
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&pending)?;
-    if !try_flock(&file) {
-        let err = std::io::Error::last_os_error();
-        drop(std::fs::remove_file(&pending));
-        return Err(err);
-    }
     let live = dir.join(format!("{}.{LIVE_EXT}", token.as_str()));
-    if let Err(e) = crate::cargo_config_strip::transaction::rename_noreplace(&pending, &live) {
-        drop(std::fs::remove_file(&pending));
-        return Err(e);
-    }
+    // A collision must leave the earlier registration available to its reaper.
+    let file = pending_lock::publish(
+        &pending,
+        &live,
+        crate::cargo_config_strip::transaction::rename_noreplace,
+    )?;
     Ok(Registration {
         token,
         _flock: file,
     })
-}
-
-/// Non-blocking exclusive flock. `true` when taken.
-fn try_flock(file: &std::fs::File) -> bool {
-    // SAFETY: flock takes an fd we own for the duration of the call and no
-    // pointers.
-    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
 }
 
 /// A registration whose owner is dead: its flock is now held by the reaper,
@@ -232,8 +206,8 @@ struct DeadRun {
     _flock: std::fs::File,
 }
 
-/// Claim every dead registration under `dir`. Abandoned `.pending` files past
-/// their grace period are deleted on the way; nothing ever carried their token.
+/// Claim every dead registration under `dir` and sweep eligible `.pending`
+/// files on the way. No child ever carries a pending token.
 fn claim_dead(dir: &Path) -> Vec<DeadRun> {
     let mut dead = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -250,10 +224,10 @@ fn claim_dead(dir: &Path) -> Vec<DeadRun> {
         let path = entry.path();
         match ext {
             LIVE_EXT => {
-                let Ok(file) = std::fs::File::open(&path) else {
+                let Ok(file) = open_lock(&path, ReadOnly) else {
                     continue;
                 };
-                if try_flock(&file) {
+                if matches!(try_exclusive(&file), Ok(true)) {
                     dead.push(DeadRun {
                         token,
                         path,
@@ -261,20 +235,7 @@ fn claim_dead(dir: &Path) -> Vec<DeadRun> {
                     });
                 }
             }
-            PENDING_EXT => {
-                let old = entry
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.elapsed().ok())
-                    .is_some_and(|age| age >= PENDING_GRACE);
-                if old
-                    && let Ok(file) = std::fs::File::open(&path)
-                    && try_flock(&file)
-                {
-                    drop(std::fs::remove_file(&path));
-                }
-            }
+            PENDING_EXT => pending_lock::sweep_pending(&path, ReadOnly, SystemTime::now),
             _ => {}
         }
     }

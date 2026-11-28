@@ -261,14 +261,14 @@ fn print_header(info: &EnvInfo) {
     println!(
         "{:<12} {} ({} available)",
         "memory:",
-        format_gib(info.memory.total_mb),
-        format_gib(info.memory.available_mb),
+        format_optional_gib(info.memory.total_mb),
+        format_optional_gib(info.memory.available_mb),
     );
     println!(
         "{:<12} {} ({} free)",
         "swap:",
-        format_gib(info.memory.swap_total_mb),
-        format_gib(info.memory.swap_free_mb),
+        format_optional_gib(info.memory.swap_total_mb),
+        format_optional_gib(info.memory.swap_free_mb),
     );
     println!("{:<12} {}", "io_uring:", info.kernel.io_uring.status());
     if let Some(uc) = &info.user_config {
@@ -320,6 +320,10 @@ fn default_parallel_budget(probe: crate::cpu_topology::CoreProbe) -> String {
 /// Format a MiB count as GiB with one decimal, e.g. 30968 -> "30.2 GiB".
 fn format_gib(mib: u64) -> String {
     format!("{:.1} GiB", mib as f64 / 1024.0)
+}
+
+fn format_optional_gib(mib: Option<u64>) -> String {
+    mib.map_or_else(|| "unknown".to_owned(), format_gib)
 }
 
 #[allow(clippy::print_stdout)] // Data output; preserve its bytes and stdout stream.

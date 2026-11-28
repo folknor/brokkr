@@ -31,7 +31,8 @@
 //!   than the hold itself - those may or may not belong to it;
 //! - rows are a forest: a process precedes the ones it started, which are
 //!   indented beneath it; a row whose parent is not among the rows is a root;
-//! - the cgroup line is everything charged to the hold's cgroup since entry.
+//! - the cgroup line includes resources charged to the hold's cgroup since
+//!   entry and a bounded observation of its membership.
 
 use super::observe::{clip, sanitize};
 
@@ -139,6 +140,8 @@ pub(crate) struct CgroupRow {
     pub(crate) cpu_milli: Option<u64>,
     pub(crate) memory_bytes: Option<u64>,
     pub(crate) members: usize,
+    /// Absent when the holder predates membership completeness reporting.
+    pub(crate) members_complete: Option<bool>,
 }
 
 fn opt(value: Option<u64>) -> String {
@@ -288,6 +291,9 @@ impl Extension {
                 opt(c.memory_bytes),
                 c.members,
             );
+            if let Some(complete) = c.members_complete {
+                putln!(out, "x1.cgroup_members_complete={}", u8::from(complete));
+            }
         }
     }
 
@@ -301,6 +307,7 @@ impl Extension {
         let mut activities_busy = false;
         let mut rows = Vec::new();
         let mut cgroup = None;
+        let mut cgroup_members_complete = None;
         let mut sample_facts = None;
         for line in lines {
             let Some((key, value)) = line.split_once('=') else {
@@ -325,6 +332,7 @@ impl Extension {
                 "sample_facts" => sample_facts = Some(decode_sample_facts(&parts)?),
                 "proc" => rows.push(decode_proc(&parts)?),
                 "cgroup" => cgroup = Some(decode_cgroup(&parts)?),
+                "cgroup_members_complete" => cgroup_members_complete = Some(decode_flag(value)?),
                 _ => {}
             }
         }
@@ -332,6 +340,9 @@ impl Extension {
             return None;
         }
         ext.activities = (!activities_busy).then_some(activities);
+        if let Some(complete) = cgroup_members_complete {
+            cgroup.as_mut()?.members_complete = Some(complete);
+        }
         if let Some(sample) = ext.sample.as_mut() {
             if let Some((counts, cpu_known, age_known, cgroup_cpu_known)) = sample_facts {
                 sample.counts = Some(counts);
@@ -414,20 +425,23 @@ fn decode_sample_facts(p: &[&str]) -> Option<(SampleCounts, bool, bool, bool)> {
     let &[zombies, cpu_rated, cpu_known, age_known, cgroup_cpu_known] = p else {
         return None;
     };
-    let flag = |value| match value {
-        "0" => Some(false),
-        "1" => Some(true),
-        _ => None,
-    };
     Some((
         SampleCounts {
             zombies: num(zombies)?,
             cpu_rated: num(cpu_rated)?,
         },
-        flag(cpu_known)?,
-        flag(age_known)?,
-        flag(cgroup_cpu_known)?,
+        decode_flag(cpu_known)?,
+        decode_flag(age_known)?,
+        decode_flag(cgroup_cpu_known)?,
     ))
+}
+
+fn decode_flag(value: &str) -> Option<bool> {
+    match value {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    }
 }
 
 fn decode_proc(p: &[&str]) -> Option<ProcRow> {
@@ -461,6 +475,7 @@ fn decode_cgroup(p: &[&str]) -> Option<CgroupRow> {
         cpu_milli: opt_num(p[3])?,
         memory_bytes: opt_num(p[4])?,
         members: num(p[5])?,
+        members_complete: None,
     })
 }
 
@@ -696,6 +711,9 @@ fn render_sample(s: &SampleView, show_pids: bool, out: &mut Vec<String>) {
             put!(line, ", charged memory {}", bytes(mem));
         }
         put!(line, ", {} member process(es)", c.members);
+        if c.members_complete == Some(false) {
+            line.push_str(" (membership sample incomplete)");
+        }
         out.push(line);
     }
 }
@@ -762,6 +780,7 @@ mod tests {
                     cpu_milli: None,
                     memory_bytes: Some(1),
                     members: 3,
+                    members_complete: None,
                 }),
             }),
             collecting: true,

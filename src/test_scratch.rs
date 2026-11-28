@@ -3,75 +3,149 @@
 //! project a test builds with cargo, which `worktree::isolated_target_dir`
 //! pins to the fixture's own `target` under `cfg(test)`.
 //!
-//! Project rules forbid `/tmp`, so every test that needs a filesystem writes
-//! under the crate's gitignored `target/test-tmp/`. Many modules grew their
-//! own copy of that helper, each correct on its own and each carrying the same
-//! unwritten precondition: **the name must be unique**, because the allocator
-//! deletes the directory before handing it back.
+//! Each test process exclusively creates a private directory under the
+//! crate's gitignored `target/test-tmp/`. Within that directory, each
+//! `(module, name)` has one caller. A repeated claim fails at the call site,
+//! including when a shared fixture helper picks a fixed name for its callers.
 //!
-//! That precondition failed twice before this module existed, both times in
-//! the same way - not a test picking a duplicate name, but a *shared helper*
-//! calling the allocator with a name of its own. Any fixed name such a helper
-//! picks is shared by every one of its callers:
-//!
-//! - the since-retired dellingr driver's `config_with` used `tmpdir("cfg")`, so concurrent
-//!   tests deleted each other's `brokkr.toml` mid-run. Green serially, three
-//!   failures at `--test-threads=8`, and the symptom was a hash mismatch or a
-//!   missing file - a fixture race wearing the costume of a bug in the code
-//!   under test.
-//! - the since-retired mogwai command's `config_with` reached for
-//!   `tmpdir(format!("cfg-{:?}", thread::current().id()))`, which works only
-//!   because Rust guarantees a `ThreadId` is never reused. Correct, but by a
-//!   guarantee subtle enough that the next person to copy the line will not
-//!   know they depend on it.
-//!
-//! So uniqueness is asserted here rather than left to convention. A repeat
-//! `(module, name)` panics at the moment it is introduced, in the test that
-//! introduced it, instead of becoming an intermittent failure somewhere else
-//! that somebody has to reproduce under concurrency to explain.
-//!
-//! Why a shared module rather than a guard pasted into each copy: a
-//! precondition enforced in every copy is missing from the next copy somebody
-//! adds. The allocator is the only thing that knows about
-//! the deletion, so it is the only thing that can enforce the rule that
-//! deletion implies.
+//! The process holds a flock on `run-TOKEN.lock` beside its directory for
+//! its whole life, published through `pending_lock`. A later claim removes
+//! every run directory whose lock it can take, so an abrupt exit's scratch
+//! lasts only until the next test process starts.
 
 use std::collections::BTreeSet;
+use std::fs;
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+
+struct InvocationScratch {
+    path: PathBuf,
+    pid: u32,
+    /// The liveness flock that keeps other claims from sweeping `path`.
+    _owner: fs::File,
+}
+
+const RUN_PREFIX: &str = "run-";
+const OWNER_EXT: &str = "lock";
+
+static INVOCATION: OnceLock<InvocationScratch> = OnceLock::new();
 
 /// Every `(module, name)` handed out so far this process.
 static TAKEN: Mutex<BTreeSet<(String, String)>> = Mutex::new(BTreeSet::new());
 
-/// `<crate>/target/test-tmp/<module>`, created if absent.
-fn module_root(module: &str) -> PathBuf {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target/test-tmp")
-        .join(module);
-    std::fs::create_dir_all(&root)
-        .unwrap_or_else(|e| panic!("could not create scratch root {}: {e}", root.display()));
-    root
+/// Claim one private root for the test process. Name collisions fail before
+/// the allocator touches a directory owned by anyone else.
+fn invocation_root() -> &'static Path {
+    &INVOCATION
+        .get_or_init(|| {
+            let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-tmp");
+            fs::create_dir_all(&base).unwrap_or_else(|e| {
+                panic!("could not create scratch base {}: {e}", base.display())
+            });
+            sweep_dead_runs(&base);
+            let token = crate::lockfile::RunToken::try_mint()
+                .unwrap_or_else(|e| panic!("could not mint a scratch directory name: {e}"));
+            let name = format!("{RUN_PREFIX}{}", token.as_str());
+            let path = base.join(&name);
+            // Lock first, so no sweep ever sees this directory unowned.
+            let owner = crate::pending_lock::publish(
+                &base.join(format!("{name}.{}", crate::pending_lock::PENDING_EXT)),
+                &base.join(format!("{name}.{OWNER_EXT}")),
+                |from, to| fs::rename(from, to),
+            )
+            .unwrap_or_else(|e| panic!("could not lock scratch root {}: {e}", path.display()));
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .unwrap_or_else(|e| panic!("could not claim scratch root {}: {e}", path.display()));
+
+            // SAFETY: the callback has a C ABI and accesses only static state.
+            let registered = unsafe { libc::atexit(cleanup_invocation) };
+            if registered != 0 {
+                drop(fs::remove_dir(&path));
+                panic!("could not register scratch cleanup for {}", path.display());
+            }
+            InvocationScratch {
+                path,
+                pid: std::process::id(),
+                _owner: owner,
+            }
+        })
+        .path
 }
 
-/// Record `(module, name)` as claimed, panicking if it was already taken.
-///
-/// The message names both halves and says what the collision *does*, because
-/// the failure it prevents does not look like a naming problem when it
-/// finally shows up.
-fn claim(module: &str, name: &str) {
+/// Ordinary exits try to remove the invocation's scratch. An abrupt exit
+/// leaves the directory for inspection. Each later invocation gets its own.
+extern "C" fn cleanup_invocation() {
+    // A forked child inherits the exit callback. The test process owns the
+    // files and may still be running when the child exits.
+    if let Some(invocation) = INVOCATION.get()
+        && invocation.pid == std::process::id()
+    {
+        drop(fs::remove_dir_all(&invocation.path));
+        drop(fs::remove_file(invocation.path.with_extension(OWNER_EXT)));
+    }
+}
+
+/// Remove run directories whose owner's flock is free, then their locks.
+/// Best effort: a failure leaves the entry for a later claim.
+fn sweep_dead_runs(base: &Path) {
+    use crate::pending_lock::{LockAccess, PENDING_EXT, open_lock, sweep_pending, try_exclusive};
+    let Ok(entries) = fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(stem) = name.strip_prefix(RUN_PREFIX) else {
+            continue;
+        };
+        let path = entry.path();
+        if stem.ends_with(&format!(".{PENDING_EXT}")) {
+            sweep_pending(&path, LockAccess::ReadWrite, std::time::SystemTime::now);
+            continue;
+        }
+        if !stem.ends_with(&format!(".{OWNER_EXT}")) {
+            continue;
+        }
+        let Ok(lock) = open_lock(&path, LockAccess::ReadWrite) else {
+            continue;
+        };
+        if !matches!(try_exclusive(&lock), Ok(true)) {
+            continue;
+        }
+        let dir = path.with_extension("");
+        match fs::remove_dir_all(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => continue,
+        }
+        drop(fs::remove_file(&path));
+    }
+}
+
+fn plain_component(value: &str) -> bool {
+    !value.is_empty() && !value.contains(['/', '\0']) && !matches!(value, "." | "..")
+}
+
+/// Claim `(module, name)` and prepare the test's module directory.
+fn claimed_path(module: &str, name: &str) -> PathBuf {
+    assert!(plain_component(module), "invalid scratch module {module:?}");
+    assert!(plain_component(name), "invalid scratch name {name:?}");
     let fresh = TAKEN
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert((module.to_owned(), name.to_owned()));
     assert!(
         fresh,
-        "scratch name {name:?} is used twice in module {module:?}. The \
-         allocator deletes the path before returning it, so two tests sharing \
-         a name delete each other's files - invisible serially, an \
-         intermittent failure in whichever test loses the race once anything \
-         runs concurrently. Give each test its own name, and if the caller is \
-         a shared helper, have it take the caller's path instead of naming one."
+        "scratch name {name:?} is used twice in module {module:?}. Give each \
+         test its own name. Shared helpers can take a path from their caller."
     );
+    let root = invocation_root().join(module);
+    fs::create_dir_all(&root)
+        .unwrap_or_else(|e| panic!("could not create scratch module {}: {e}", root.display()));
+    root.join(name)
 }
 
 /// A fresh, empty scratch **directory** for one test.
@@ -79,29 +153,25 @@ fn claim(module: &str, name: &str) {
 /// `module` groups the directories on disk (pass the module's own name);
 /// `name` identifies the test and must be unique within that module.
 pub(crate) fn scratch(module: &str, name: &str) -> PathBuf {
-    claim(module, name);
-    let dir = module_root(module).join(name);
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir)
-            .unwrap_or_else(|e| panic!("could not clear scratch {}: {e}", dir.display()));
-    }
-    std::fs::create_dir_all(&dir)
+    let dir = claimed_path(module, name);
+    fs::create_dir(&dir)
         .unwrap_or_else(|e| panic!("could not create scratch {}: {e}", dir.display()));
     dir
 }
 
-/// A scratch **file path** for one test: the parent directory is created, and
-/// any stale file at the path is removed, but the file itself is not.
+/// A scratch **file path** for one test. The allocator creates only the
+/// parent directory and checks that the path is vacant.
 ///
 /// For tests that need a path to a not-yet-existing file rather than a
 /// directory to fill - `lockfile`'s per-test lock paths, where the point is
 /// that the file's own creation is what is under test.
 pub(crate) fn scratch_path(module: &str, name: &str) -> PathBuf {
-    claim(module, name);
-    let path = module_root(module).join(name);
-    // A stale file from a previous run is not a race - that process is gone -
-    // but it is removed so content assertions start from nothing.
-    drop(std::fs::remove_file(&path));
+    let path = claimed_path(module, name);
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => panic!("could not inspect scratch path {}: {e}", path.display()),
+        Ok(_) => panic!("scratch path {} already exists", path.display()),
+    }
     path
 }
 
@@ -122,10 +192,8 @@ pub(crate) fn cargo_fixture(name: &str) -> PathBuf {
 /// config the test process inherited: a fixture build never shares the outer
 /// test build's target or waits on its lock. Not created here.
 pub(crate) fn cargo_fixture_target(build_root: &Path) -> Option<PathBuf> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target/test-tmp")
-        .join(CARGO_FIXTURES);
-    let canonical = |path: &Path| std::fs::canonicalize(path).ok();
+    let root = INVOCATION.get()?.path.join(CARGO_FIXTURES);
+    let canonical = |path: &Path| fs::canonicalize(path).ok();
     let inside = build_root.starts_with(&root)
         || canonical(build_root)
             .zip(canonical(&root))
@@ -158,19 +226,6 @@ mod test_scratch_tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
     }
 
-    // The allocator's contract: it CLEARS. That is exactly why a repeated
-    // name is dangerous, so the clearing and the guard are tested together.
-    #[test]
-    fn a_directory_is_cleared_of_a_previous_run() {
-        let dir = scratch("test-scratch", "cleared");
-        std::fs::write(dir.join("leftover"), "x").unwrap();
-        // Simulate the next process: same path, allocator run again. Called
-        // through the inner steps because `scratch` would refuse the repeat.
-        std::fs::remove_dir_all(&dir).unwrap();
-        std::fs::create_dir_all(&dir).unwrap();
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
-    }
-
     #[test]
     fn a_path_is_not_created_but_its_parent_is() {
         let path = scratch_path("test-scratch", "not_yet");
@@ -178,8 +233,8 @@ mod test_scratch_tests {
         assert!(path.parent().unwrap().is_dir());
     }
 
-    // The guard itself. Without it this collision is silent, and shows up
-    // later as a flake in an unrelated-looking test.
+    // An occupied name fails at the claim, including for callers that use
+    // scratch_path without creating the file straight away.
     #[test]
     #[should_panic(expected = "used twice in module")]
     fn a_repeated_name_is_refused() {

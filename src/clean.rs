@@ -19,6 +19,8 @@ use crate::worktree;
 pub(crate) struct CleanOpts {
     /// The dispatch site already reported the cargo sweep.
     pub(crate) cargo_swept: bool,
+    /// The fresh-hold maintenance pass already reported removing entries.
+    pub(crate) maintenance_removed: bool,
     pub(crate) worktrees: bool,
     pub(crate) dry_run: bool,
 }
@@ -196,6 +198,7 @@ pub(crate) fn cmd_clean(
 ) -> Result<(), DevError> {
     let CleanOpts {
         cargo_swept,
+        maintenance_removed,
         worktrees,
         dry_run,
     } = opts;
@@ -272,7 +275,7 @@ pub(crate) fn cmd_clean(
 
     // An empty routine sweep says so once, instead of printing nothing (which
     // reads as "did it run?"). Cargo and the deep flags report their own work.
-    if !cargo_swept && !worktrees && !dry_run && c.hits.get() == 0 {
+    if !cargo_swept && !maintenance_removed && !worktrees && !dry_run && c.hits.get() == 0 {
         output::run_msg("nothing to clean");
     }
 
@@ -556,6 +559,7 @@ mod tests {
             &detected.build_root,
             CleanOpts {
                 cargo_swept: false,
+                maintenance_removed: false,
                 worktrees: false,
                 dry_run: true,
             },

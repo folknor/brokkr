@@ -2,18 +2,15 @@
 //!
 //! An inline `script` is a TOML string, so the Lua's line 1 is wherever the
 //! string starts, and escapes, a multi-line string's trimmed first newline and
-//! a line-ending backslash move lines around. The composition keeps no spans,
-//! so the declaring file (the one `ConfigSources` says set `script`) is read
-//! again and parsed with spans, the string's literal decoded here with the
-//! file line of every byte it produces, and the map is used only when this
-//! decoding, toml_edit's and the script that was loaded are the same bytes: a
-//! file edited since, or a literal this decoder reads differently, gives no
-//! map rather than a wrong one. A Lua line is counted as dellingr's lexer
-//! counts it (a CRLF or LFCR pair one break, a lone CR or LF one) and is
-//! named by the file line of its first byte; a line joined by a line-ending
-//! backslash is named by its first file line.
+//! a line-ending backslash move lines around. Use the declaring layer's text
+//! from composition. Parse it with spans and decode each script with the
+//! file line of every byte it produces. The map needs agreement between this
+//! decoder, toml_edit and the composed script. The map follows dellingr's
+//! lexer, which counts each CRLF or LFCR pair and each lone CR or LF as
+//! one break. A Lua line takes the file line of its first byte, including
+//! lines joined by a line-ending backslash.
 
-use std::path::Path;
+use std::collections::BTreeMap;
 
 /// Each Lua line's file line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,29 +28,55 @@ impl LineMap {
     }
 }
 
-/// The map for bench `bench`'s inline script, `loaded`, from the file `path`
-/// that set it.
-pub(crate) fn locate(path: &Path, bench: &str, loaded: &str) -> Result<LineMap, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("the config file cannot be read again: {e}"))?;
-    locate_in(&text, bench, loaded)
+/// Maps of the inline scripts a layer declares, using the unmerged table
+/// and the exact text it was parsed from.
+pub(crate) fn map_layer(
+    text: &str,
+    table: &toml::Table,
+) -> BTreeMap<String, Result<LineMap, String>> {
+    let mut scripts = table
+        .get("bench")
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, bench)| Some((name, bench.get("script")?.as_str()?)))
+        .peekable();
+    if scripts.peek().is_none() {
+        return BTreeMap::new();
+    }
+    let document = toml_edit::Document::parse(text)
+        .map_err(|_| "the line mapper cannot parse the declaring config".to_owned());
+    scripts
+        .map(|(name, source)| {
+            let lines = match &document {
+                Ok(document) => map_value(document.as_item(), text, name, source),
+                Err(error) => Err(error.clone()),
+            };
+            (name.clone(), lines)
+        })
+        .collect()
 }
 
-/// [`locate`] over the file's text; every refusal reads after "since".
-fn locate_in(text: &str, bench: &str, loaded: &str) -> Result<LineMap, String> {
-    let document = toml_edit::Document::parse(text)
-        .map_err(|e| format!("the config file no longer parses: {e}"))?;
+/// Map one inline value. Every refusal reads after "since".
+fn map_value(
+    document: &toml_edit::Item,
+    text: &str,
+    bench: &str,
+    loaded: &str,
+) -> Result<LineMap, String> {
+    if loaded.len() > super::lua::MAX_SOURCE_BYTES {
+        return Err("the source exceeds dellingr's size limit".into());
+    }
     let item = document
-        .as_item()
         .get("bench")
         .and_then(|b| b.get(bench))
         .and_then(|b| b.get("script"))
-        .ok_or_else(|| format!("the config file no longer sets bench.{bench}.script"))?;
+        .ok_or_else(|| format!("the line mapper cannot find bench.{bench}.script"))?;
     let decoded_by_toml = item
         .as_str()
         .ok_or_else(|| format!("the config file's bench.{bench}.script is not a string"))?;
     if decoded_by_toml != loaded {
-        return Err("the config file has changed since it was loaded".into());
+        return Err("the TOML parsers disagree on the script bytes".into());
     }
     let span = item
         .span()
@@ -69,6 +92,12 @@ fn locate_in(text: &str, bench: &str, loaded: &str) -> Result<LineMap, String> {
     Ok(LineMap {
         lines: lua_lines(&decoded),
     })
+}
+
+#[cfg(test)]
+fn locate_in(text: &str, bench: &str, loaded: &str) -> Result<LineMap, String> {
+    let document = toml_edit::Document::parse(text).map_err(|e| e.to_string())?;
+    map_value(document.as_item(), text, bench, loaded)
 }
 
 /// 1-based line of byte `offset`.
@@ -297,11 +326,15 @@ mod tests {
     #[test]
     fn a_changed_or_missing_script_gives_no_map() {
         let text = "[bench.cat]\nscript = \"a\"\n";
-        assert!(locate_in(text, "cat", "b").unwrap_err().contains("changed"));
+        assert!(
+            locate_in(text, "cat", "b")
+                .unwrap_err()
+                .contains("disagree")
+        );
         assert!(
             locate_in(text, "dog", "a")
                 .unwrap_err()
-                .contains("no longer sets")
+                .contains("cannot find")
         );
         assert!(locate_in("[bench.cat]\nscript = 3\n", "cat", "a").is_err());
     }

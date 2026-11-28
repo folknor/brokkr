@@ -276,15 +276,31 @@ pub(super) fn run_bench(set: super::Benches<'_>) -> Result<(), DevError> {
                 .and_then(|registry| registry.library.as_deref()),
         )
         .collect();
+    let mut registry_modules = None;
     for library in &libraries {
-        findings.extend(crate::bench::check_library(library));
+        let (modules, found) = crate::bench::check_library(library);
+        findings.extend(found);
+        if set
+            .registry
+            .and_then(|registry| registry.library.as_deref())
+            == Some(*library)
+        {
+            registry_modules = modules;
+        }
     }
-    // Discovered once: the registry excuses exactly the files that run.
-    let tests = match set.tests {
+    // Run through the discovery descriptors and reuse the visited paths
+    // for the registry. Findings retain discovery, registry, suite order.
+    let mut suite = match set.tests {
         Some(dir) => {
-            let (files, found) = crate::bench::discover_tests(dir);
-            findings.extend(found);
-            Some(files)
+            let context = crate::bench::runner::contract::Context {
+                benches: benches.clone(),
+                composed: set.composed.cloned().unwrap_or_default(),
+                project_root: set.project_root.to_path_buf(),
+                library: set.library.map(std::path::Path::to_path_buf),
+            };
+            let mut suite = crate::bench::runner::contract::run_files(context, dir)?;
+            findings.append(&mut suite.discovery);
+            Some(suite)
         }
         None => None,
     };
@@ -292,17 +308,12 @@ pub(super) fn run_bench(set: super::Benches<'_>) -> Result<(), DevError> {
         findings.extend(crate::bench::check_registry(
             registry,
             benches,
-            tests.as_deref().unwrap_or_default(),
+            suite.as_ref().map_or(&[], |suite| suite.paths.as_slice()),
+            registry_modules.as_ref(),
         ));
     }
-    if let Some(files) = &tests {
-        let context = crate::bench::runner::contract::Context {
-            benches: benches.clone(),
-            composed: set.composed.cloned().unwrap_or_default(),
-            project_root: set.project_root.to_path_buf(),
-            library: set.library.map(std::path::Path::to_path_buf),
-        };
-        findings.extend(crate::bench::runner::contract::run_files(context, files)?);
+    if let Some(suite) = &mut suite {
+        findings.append(&mut suite.execution);
     }
     if findings.is_empty() {
         let mut checked = output::count(benches.len(), "script");
@@ -312,10 +323,10 @@ pub(super) fn run_bench(set: super::Benches<'_>) -> Result<(), DevError> {
         if set.registry.is_some() {
             checked.push_str(", every bench script under bench_scripts and none unregistered");
         }
-        if let Some(files) = &tests {
+        if let Some(suite) = &suite {
             checked.push_str(&format!(
                 ", {} passed",
-                output::count(files.len(), "contract-test file")
+                output::count(suite.paths.len(), "contract-test file")
             ));
         }
         phase_ok(Phase::Bench.label(), Some(checked));

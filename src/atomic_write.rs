@@ -75,14 +75,20 @@ pub(crate) fn replace_no_follow(
 /// Atomically restore a symlink entry with its original link text.
 pub(crate) fn replace_symlink(path: &Path, link: &Path) -> std::io::Result<()> {
     let mut staged = Staged::with_suffix(path, &per_process_suffix(), false)?;
+    // Keep cleanup on this descriptor even if the directory is moved.
     staged.leave_tmp = true;
     let dir = open_dir(&staged.dir)?;
     let tmp_name = file_name(&staged.tmp)?;
     let target_name = file_name(&staged.target)?;
+    clear_at(&dir, &tmp_name)?;
+    // If another writer takes the name before creation, symlinkat fails
+    // and leaves that entry alone.
     symlink_at(link, &dir, &tmp_name)?;
-    staged.leave_tmp = false;
-    rename_at(&dir, &tmp_name, &target_name)?;
-    staged.committed = true;
+    let renamed = rename_at(&dir, &tmp_name, &target_name); // gate: brokkr's own file
+    if renamed.is_err() {
+        drop(clear_at(&dir, &tmp_name));
+    }
+    renamed?;
     DirSync::sync(&dir).warn_if_failed(&staged.target, &staged.dir);
     Ok(())
 }
@@ -213,8 +219,8 @@ pub(crate) struct Staged {
     tmp: PathBuf,
     mode: TargetMode,
     committed: bool,
-    /// The drop must leave the name at `tmp` alone: it holds another
-    /// writer's file.
+    /// Skip pathname cleanup when `tmp` belongs to another writer or cleanup
+    /// uses a directory descriptor.
     leave_tmp: bool,
 }
 
@@ -343,10 +349,7 @@ impl Staged {
     fn write_new(&mut self, contents: &[u8]) -> std::io::Result<File> {
         let dir = open_dir(&self.dir)?;
         let name = file_name(&self.tmp)?;
-        match unlink_at(&dir, &name) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
+        clear_at(&dir, &name)?;
         let created = open_at(
             &dir,
             &name,
@@ -534,12 +537,15 @@ fn mkdir_at(dir: &File, name: &OsStr) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Remove a non-directory `name` in `dir`, never following a link.
-fn unlink_at(dir: &File, name: &OsStr) -> std::io::Result<()> {
+/// Remove a non-directory `name` in `dir`, if present, without following links.
+fn clear_at(dir: &File, name: &OsStr) -> std::io::Result<()> {
     let name = c_name(name)?;
     // SAFETY: an open descriptor and a NUL-terminated name.
     if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } != 0 {
-        return Err(std::io::Error::last_os_error());
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(error);
+        }
     }
     Ok(())
 }

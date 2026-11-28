@@ -457,7 +457,7 @@ pub(crate) fn cmd_run_built(
     let name = outer.built.target.clone();
     let peer = peer.probe()?;
     let outer = outer.probe()?;
-    let launcher = PeerLauncher::new(&peer)?;
+    let launcher = PeerLauncher::new()?;
     let env = outer
         .env
         .with_additions(peer_additions(&launcher.path, &peer.path));
@@ -578,6 +578,12 @@ pub(crate) fn snapshot_executable(exe: &Path, store: &Path) -> Result<(PathBuf, 
     drop(copy);
     staging.publish(&dest)?;
     Ok((dest, digest_name))
+}
+
+/// The canonical directory name used by the snapshot writer.
+pub(crate) fn is_snapshot_dir_name(name: &str) -> bool {
+    name.parse::<crate::preflight::FileDigest>()
+        .is_ok_and(|digest| digest.to_string() == name)
 }
 
 /// Make a cache directory or reuse a real directory already at that path.

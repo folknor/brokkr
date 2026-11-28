@@ -46,19 +46,15 @@ fn findings(name: &str, source: &str) -> Vec<String> {
         config.bench_tests.as_deref(),
         Some(dir.join("tests").as_path())
     );
-    let (files, found) = crate::bench::discover_tests(&dir.join("tests"));
-    assert!(found.is_empty(), "{found:?}");
     let context = Context {
         benches: config.benches.clone(),
         composed: sources.composed().clone(),
         project_root: dir.clone(),
         library: None,
     };
-    run_files(context, &files)
-        .unwrap()
-        .iter()
-        .map(ToString::to_string)
-        .collect()
+    let suite = run_files(context, &dir.join("tests")).unwrap();
+    assert!(suite.discovery.is_empty(), "{:?}", suite.discovery);
+    suite.execution.iter().map(ToString::to_string).collect()
 }
 
 const SPEC: &str = r#"

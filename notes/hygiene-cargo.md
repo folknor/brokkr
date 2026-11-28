@@ -293,8 +293,8 @@ Reported by: worktree-clean-git-deps, cargo-integration.
 ## CARGO-041 - The worktree sibling-dependency resolver has its own manifest rules
 
 Sites: `src/worktree.rs`, `src/deps/workspace_dep.rs`.
-It uses line-oriented `git ls-files` and lossy text, so quoted or non-UTF-8 paths drop out, and read or parse failures vanish. It treats tables named `dependencies` under arbitrary metadata as real dependencies, unlike the Cargo-aware walker. It trusts a same-named live sibling, skips an existing slot entry without checking its destination, and leaves absolute dependencies in place.
-Enforcement: NUL-framed native paths, one manifest model, and a recorded placement plan.
+The resolver now uses the shared manifest walker and native paths and verifies existing slot links. Still open: Cargo configuration can supply path overrides outside the manifest scan; the shared manifest reader in `src/manifest.rs` follows symlinks, so a tracked manifest pointing at a FIFO can block the scan; a non-UTF-8 checkout basename falls back to `project` when naming the checkout inside the slot; unused links from earlier scans stay in the slot.
+Enforcement: read path overrides from Cargo's resolved config, and a no-follow regular-file manifest reader.
 Reported by: worktree-clean-git-deps.
 
 ## CARGO-042 - Worktree lockfile provenance is inferred apart from Cargo
@@ -328,8 +328,8 @@ Reported by: worktree-clean-git-deps, visual-projects.
 ## CARGO-046 - LFS admission speaks with more certainty than it has
 
 Sites: `src/worktree_lfs.rs`.
-It inspects blobs up to 1,024 bytes regardless of attributes, so a missing large tracked file never reaches the missing check. It owns three version URLs and its own grammar. Unknown keys reject silently and repeated fields overwrite. The warning says "unreachable" for what could equally be a skipped smudge or committed pointer text, and prints up to ten raw paths on one line with no checkout.
-Enforcement: separate pointer state from hydration provenance, use LFS contract fixtures, and a bounded escaped renderer.
+Pointer recognition, the warning wording and its bounded escaped preview are fixed, and the 1,024-byte gate is kept deliberately (commented at the site). Still open: stored comparisons print the first pointer path verbatim (`src/bench/results/compare.rs`), stored paths can collapse distinct non-UTF-8 names, and a large `ls-tree` response can hit the shared 16 MiB capture cap (`src/output/child.rs`).
+Enforcement: escape stored paths at render, and stream the NUL-framed inventory through the Git runner.
 Reported by: worktree-clean-git-deps.
 
 ## CARGO-047 - Cleanup's ownership claims exceed its evidence
@@ -339,11 +339,11 @@ Prefix matches claim any directory with a nonempty suffix. The retired library s
 Enforcement: a dedicated brokkr cache root, a typed cleanup plan with a read-only planning pass, module-level mutation access, and independent step results.
 Reported by: worktree-clean-git-deps, cargo-integration, process-and-reservations, visual-projects.
 
-## CARGO-048 - Maintenance repeats writer literals and hides scan failures
+## CARGO-048 - The helper staging sweep drops errors
 
-Sites: `src/maintenance.rs`, `src/launch/mod.rs`, `src/launch/probed.rs`, `reference/clean.md`.
-It repeats `plans`, `probes`, `.brokkr-launch` and `.brokkr-peer`, treats unreadable directories as empty, and can descend through a symlinked snapshot entry before checking type. Recursive byte accounting and deletion run under the global lock before the command. Old helper digests and failed helper staging aren't swept, and foreground peer leftovers are swept only under the selected project root.
-Enforcement: each writer owns its namespace and provides a recovery enumerator with absent, partial and inaccessible outcomes.
+Sites: `src/launch/helper.rs`.
+Maintenance now scans writer-owned recovery enumerators and reports partial and inaccessible directories; deletion under the hold and old-layout peer recovery are deliberate (commented in `src/maintenance.rs`). The helper's separate publication-time staging sweep still drops individual iterator and file-type errors.
+Enforcement: report them through the same scan diagnostics.
 Reported by: worktree-clean-git-deps, launch-and-install.
 
 ## CARGO-049 - fmt and wc leave runtime choices to callers

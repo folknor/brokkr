@@ -89,21 +89,24 @@ fn server_line(local: Option<&BuildStamp>) {
         output::data_stdout("server:  none configured (results_server in the user-wide config)");
         return;
     };
-    let identity = match crate::bench::remote::Client::identity_once(&server) {
-        Ok(identity) => identity,
+    let body = match crate::bench::remote::Client::identity_once(&server) {
+        Ok(body) => body,
         Err(e) => {
             output::data_stdout(&format!("server:  {} unreachable: {e}", server.shown));
             return;
         }
     };
-    let protocol = identity.get("protocol").and_then(serde_json::Value::as_u64);
-    let stamp = identity
-        .get("stamp")
-        .map(|value| {
-            let line = value.as_str().ok_or("expected a string")?;
-            BuildStamp::parse(line.as_bytes())
-        })
-        .transpose();
+    let identity = match wire::Identity::decode(&body) {
+        Ok(identity) => identity,
+        Err(e) => {
+            output::data_stdout(&format!("server:  {} invalid identity: {e}", server.shown));
+            return;
+        }
+    };
+    let stamp = identity.stamp_line().and_then(|line| {
+        line.map(|line| BuildStamp::parse(line.as_bytes()))
+            .transpose()
+    });
     let shown = match &stamp {
         Ok(Some(stamp)) => short_stamp(stamp),
         Ok(None) => "unstamped (or older than stamps)".to_owned(),
@@ -111,10 +114,9 @@ fn server_line(local: Option<&BuildStamp>) {
     };
     let mut line = format!(
         "server:  {} {shown}, protocol {}",
-        server.shown,
-        protocol.map_or_else(|| "unknown".to_owned(), |p| p.to_string())
+        server.shown, identity.protocol
     );
-    if protocol != Some(u64::from(wire::PROTOCOL_VERSION)) {
+    if !identity.matches_protocol() {
         line.push_str(" - protocol differs from this brokkr's: upgrade them together");
     } else if let Ok(Some(stamp)) = stamp
         && different_commit(local, &stamp)

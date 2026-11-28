@@ -3,8 +3,8 @@
 //! (`docs/brokkr.toml.bench.md`, `bench_scripts`). Every bench names a
 //! `script_file` under it, never an inline `script`; and every `.lua` entry
 //! under it must be a script some `[bench.NAME]` `script_file` names, a
-//! module `bench_lib` loads, or covered by `bench_scripts_exempt`, so a new
-//! script cannot exist unregistered. A contract-test file under
+//! module found by the library check, or covered by `bench_scripts_exempt`,
+//! so a new script cannot exist unregistered. A contract-test file under
 //! `bench_tests` needs no bench: the registry excuses exactly the files
 //! [`discover_tests`] found, the same walk deciding both. Exemptions, tests
 //! and the library excuse an entry from registration only, never a bench
@@ -25,15 +25,18 @@
 //! redirect it. A linked directory is not descended, so a script reached
 //! only through one is not discovered. Every failure to list or inspect an
 //! entry is a finding: nothing is skipped because it could not be read.
+//! Contract discovery hands each test's held descriptor directly to the
+//! runner.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::os::fd::{AsRawFd as _, FromRawFd as _};
-use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::{ffi::OsStrExt as _, fs::OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
-use super::{FindingOwner, ScriptFinding, library};
+use super::{FindingOwner, ScriptFinding, library, lua};
 use crate::config::bench::{Bench, BenchScript, Registry};
+use crate::error::DevError;
 
 /// What the walk found at one entry, by its no-follow type.
 enum Kind {
@@ -70,36 +73,20 @@ pub(super) fn location(path: &Path) -> Location {
     }
 }
 
-/// The contract-test files under `dir` (`bench_tests`): every regular
-/// `.lua` file below it, found by the walk the registry uses, and every
-/// `.lua` entry that is not a regular file, or that the walk could not
-/// judge, as a finding. The one discovery both running the tests and the
-/// registry's accounting of them use.
-pub(super) fn discover_tests(dir: &Path) -> (Vec<PathBuf>, Vec<ScriptFinding>) {
+/// Visit each contract test while its inspected entry is still held and
+/// return the paths the registry accounts for and the discovery findings.
+pub(super) fn discover_tests(
+    dir: &Path,
+    visit: impl FnMut(&Path, &std::fs::File) -> Result<(), DevError>,
+) -> Result<(Vec<PathBuf>, Vec<ScriptFinding>), DevError> {
     let Walk {
-        entries,
-        mut findings,
-        ..
-    } = walk(dir, &FindingOwner::Test);
-    let mut tests = Vec::new();
-    for (path, kind) in entries {
-        if !path.as_os_str().as_bytes().ends_with(b".lua") {
-            continue;
-        }
-        match kind {
-            Kind::Regular => tests.push(path),
-            _ => findings.push(ScriptFinding {
-                owner: FindingOwner::Test,
-                file: path,
-                problem: "is not a regular file: a test file is one, never a link".into(),
-            }),
-        }
-    }
-    tests.sort();
-    (tests, findings)
+        tests, findings, ..
+    } = walk(dir, &FindingOwner::Test, visit)?;
+    Ok((tests, findings))
 }
 
 /// What [`walk`] found below one directory.
+#[derive(Default)]
 struct Walk {
     /// The directory resolved fully, the prefix of every entry's path;
     /// `None` when it could not be resolved, which `findings` then says.
@@ -107,14 +94,18 @@ struct Walk {
     /// Every entry that is not a directory, by its location and no-follow
     /// type.
     entries: Vec<(PathBuf, Kind)>,
+    tests: Vec<PathBuf>,
     findings: Vec<ScriptFinding>,
 }
 
 /// Every entry below `dir` that is not a directory, and every failure to
 /// resolve, list or inspect one as a finding owned by `owner`.
-fn walk(dir: &Path, owner: &FindingOwner) -> Walk {
-    let mut findings = Vec::new();
-    let mut found = Vec::new();
+fn walk<E>(
+    dir: &Path,
+    owner: &FindingOwner,
+    mut visit: impl FnMut(&Path, &std::fs::File) -> Result<(), E>,
+) -> Result<Walk, E> {
+    let mut walk = Walk::default();
     let finding = |file: &Path, problem: String| ScriptFinding {
         owner: owner.clone(),
         file: file.to_path_buf(),
@@ -124,81 +115,116 @@ fn walk(dir: &Path, owner: &FindingOwner) -> Walk {
     let root = match std::fs::canonicalize(dir) {
         Ok(root) => root,
         Err(e) => {
-            return Walk {
-                root: None,
-                entries: found,
-                findings: vec![finding(dir, format!("cannot be resolved: {e}"))],
-            };
+            walk.findings
+                .push(finding(dir, format!("cannot be resolved: {e}")));
+            return Ok(walk);
         }
     };
+    walk.root = Some(root.clone());
     let held = match open_dir(None, root.as_os_str()) {
         Ok(Some(held)) => held,
         Ok(None) => {
-            let findings = vec![finding(&root, "is not a directory".into())];
-            return Walk {
-                root: Some(root),
-                entries: found,
-                findings,
-            };
+            walk.findings
+                .push(finding(&root, "is not a directory".into()));
+            return Ok(walk);
         }
         Err(e) => {
-            let findings = vec![finding(
+            walk.findings.push(finding(
                 &root,
                 format!("cannot be read as a directory: {e}"),
-            )];
-            return Walk {
-                root: Some(root),
-                entries: found,
-                findings,
-            };
+            ));
+            return Ok(walk);
         }
     };
-    let mut stack = vec![(held, root.clone())];
-    while let Some((dir, shown)) = stack.pop() {
-        let (names, failures) = list(&dir);
-        findings.extend(failures.into_iter().map(|problem| finding(&shown, problem)));
-        for name in names {
-            let path = shown.join(&name);
-            let kind = match kind_at(&dir, &name) {
-                Ok(Some(kind)) => kind,
-                // Gone since the listing: the walk saw something it cannot
-                // judge, so it says so rather than passing it.
-                Ok(None) => {
-                    findings.push(finding(
-                        &path,
-                        "vanished while the directory was read".into(),
-                    ));
-                    continue;
-                }
-                Err(e) => {
-                    findings.push(finding(&path, format!("cannot be inspected: {e}")));
-                    continue;
-                }
-            };
-            if matches!(kind, Kind::Directory) {
-                match open_dir(Some(&dir), &name) {
-                    Ok(Some(child)) => stack.push((child, path)),
-                    // Inspected as a directory, now a link, something else
-                    // or gone: replaced under the walk.
-                    Ok(None) => findings.push(finding(
-                        &path,
-                        "was replaced while the directory was read".into(),
-                    )),
-                    Err(e) => findings.push(finding(
-                        &path,
-                        format!("cannot be read as a directory: {e}"),
-                    )),
-                }
+    let read_tests = matches!(owner, FindingOwner::Test);
+    // Visit sorted entries depth-first. Contract execution keeps one test's
+    // bytes and the walk holds only the directories on the current branch.
+    let mut stack = vec![frame(held, root, &mut walk.findings, &finding)];
+    while let Some((dir, shown, names)) = stack.last_mut() {
+        let Some(name) = names.next() else {
+            stack.pop();
+            continue;
+        };
+        let path = shown.join(&name);
+        let inspected = if read_tests {
+            pin_at(dir, &name)
+                .and_then(|entry| entry.metadata().map(|meta| (Kind::of(&meta), Some(entry))))
+        } else {
+            kind_at(dir, &name).map(|kind| (kind, None))
+        };
+        let (kind, entry) = match inspected {
+            Ok(inspected) => inspected,
+            // An entry gone since the listing still needs a finding.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                walk.findings.push(finding(
+                    &path,
+                    "vanished while the directory was read".into(),
+                ));
                 continue;
             }
-            found.push((path, kind));
+            Err(e) => {
+                walk.findings
+                    .push(finding(&path, format!("cannot be inspected: {e}")));
+                continue;
+            }
+        };
+        if matches!(kind, Kind::Directory) {
+            let opened = match entry {
+                Some(entry) => Ok(Some(entry)),
+                None => open_dir(Some(dir), &name),
+            };
+            match opened {
+                Ok(Some(child)) => stack.push(frame(child, path, &mut walk.findings, &finding)),
+                Ok(None) => walk.findings.push(finding(
+                    &path,
+                    "was replaced while the directory was read".into(),
+                )),
+                Err(e) => walk.findings.push(finding(
+                    &path,
+                    format!("cannot be read as a directory: {e}"),
+                )),
+            }
+            continue;
+        }
+        if let Some(entry) = entry {
+            if !name.as_bytes().ends_with(b".lua") {
+                continue;
+            }
+            if matches!(kind, Kind::Regular) {
+                visit(&path, &entry)?;
+                walk.tests.push(path);
+            } else {
+                walk.findings.push(finding(
+                    &path,
+                    "is not a regular file: a test file is one, never a link".into(),
+                ));
+            }
+        } else {
+            walk.entries.push((path, kind));
         }
     }
-    Walk {
-        root: Some(root),
-        entries: found,
-        findings,
-    }
+    Ok(walk)
+}
+
+/// The listed names of one held directory. A listing failure leaves an
+/// empty frame and a finding.
+fn frame(
+    dir: std::fs::File,
+    path: PathBuf,
+    findings: &mut Vec<ScriptFinding>,
+    finding: &impl Fn(&Path, String) -> ScriptFinding,
+) -> (std::fs::File, PathBuf, std::vec::IntoIter<OsString>) {
+    let names = match list(&dir) {
+        Ok((names, failures)) => {
+            findings.extend(failures.into_iter().map(|error| finding(&path, error)));
+            names
+        }
+        Err(e) => {
+            findings.push(finding(&path, format!("cannot be listed: {e}")));
+            Vec::new()
+        }
+    };
+    (dir, path, names.into_iter())
 }
 
 /// `tests` are the contract-test files discovery found, which need no bench.
@@ -209,12 +235,19 @@ pub(super) fn check(
     registry: &Registry,
     benches: &BTreeMap<String, Bench>,
     tests: &[PathBuf],
+    library_modules: Option<&BTreeSet<PathBuf>>,
 ) -> Vec<ScriptFinding> {
     let Walk {
         root,
         entries,
         mut findings,
-    } = walk(&registry.dir, &FindingOwner::Registry);
+        ..
+    } = match walk(&registry.dir, &FindingOwner::Registry, |_, _| {
+        Ok::<(), std::convert::Infallible>(())
+    }) {
+        Ok(walk) => walk,
+        Err(never) => match never {},
+    };
     let shown_root = root.as_deref().unwrap_or(&registry.dir);
     let mut registered: BTreeSet<PathBuf> = BTreeSet::new();
     for bench in benches.values() {
@@ -255,10 +288,17 @@ pub(super) fn check(
             }
         }
     }
-    let library = registry
-        .library
-        .as_deref()
-        .and_then(|dir| std::fs::canonicalize(dir).ok());
+    // If the library check could not produce an inventory, it already has
+    // a finding. Preserve the placement exemption for recognizable module
+    // paths in that case so the check does not also ask to register them.
+    let library = if library_modules.is_none() {
+        registry
+            .library
+            .as_deref()
+            .and_then(|dir| std::fs::canonicalize(dir).ok())
+    } else {
+        None
+    };
     let excused = |path: &Path, kind: &Kind| {
         registered.contains(path)
             || tests.iter().any(|test| test == path)
@@ -267,10 +307,11 @@ pub(super) fn check(
                 .iter()
                 .any(|exempt| path.starts_with(exempt))
             || (matches!(kind, Kind::Regular)
-                && library.as_deref().is_some_and(|lib| {
-                    path.strip_prefix(lib)
-                        .is_ok_and(|relative| library::module_name(relative).is_some())
-                }))
+                && (library_modules.is_some_and(|modules| modules.contains(path))
+                    || library.as_deref().is_some_and(|lib| {
+                        path.strip_prefix(lib)
+                            .is_ok_and(|relative| library::module_name(relative).is_some())
+                    })))
     };
     for (path, kind) in entries {
         if !path.as_os_str().as_bytes().ends_with(b".lua") || excused(&path, &kind) {
@@ -290,12 +331,8 @@ pub(super) fn check(
 
 /// The sorted names in the directory `dir` holds, whatever its path names
 /// now, and every failure to list it or one of its entries.
-fn list(dir: &std::fs::File) -> (Vec<OsString>, Vec<String>) {
-    let listing = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
-    let entries = match std::fs::read_dir(&listing) {
-        Ok(entries) => entries,
-        Err(e) => return (Vec::new(), vec![format!("cannot be listed: {e}")]),
-    };
+pub(super) fn list(dir: &std::fs::File) -> std::io::Result<(Vec<OsString>, Vec<String>)> {
+    let entries = std::fs::read_dir(descriptor_path(dir))?;
     let mut names = Vec::new();
     let mut failures = Vec::new();
     for entry in entries {
@@ -305,7 +342,11 @@ fn list(dir: &std::fs::File) -> (Vec<OsString>, Vec<String>) {
         }
     }
     names.sort();
-    (names, failures)
+    Ok((names, failures))
+}
+
+pub(super) fn descriptor_path(file: &std::fs::File) -> String {
+    format!("/proc/self/fd/{}", file.as_raw_fd())
 }
 
 /// Open the directory `name` (inside `parent`, or as a path) following no
@@ -335,8 +376,20 @@ fn open_dir(
     Ok(Some(unsafe { std::fs::File::from_raw_fd(fd) }))
 }
 
-/// The type of `name` inside `dir`, not following a link: `None` when gone.
-fn kind_at(dir: &std::fs::File, name: &OsStr) -> std::io::Result<Option<Kind>> {
+impl Kind {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        if meta.is_file() {
+            Self::Regular
+        } else if meta.is_dir() {
+            Self::Directory
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// The type of `name` inside `dir`, without following a link.
+fn kind_at(dir: &std::fs::File, name: &OsStr) -> std::io::Result<Kind> {
     let c_name = std::ffi::CString::new(name.as_bytes()).map_err(std::io::Error::other)?;
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
     // SAFETY: a valid descriptor, C string and stat buffer for the call.
@@ -349,19 +402,42 @@ fn kind_at(dir: &std::fs::File, name: &OsStr) -> std::io::Result<Option<Kind>> {
         )
     };
     if rc != 0 {
-        let error = std::io::Error::last_os_error();
-        return match error.raw_os_error() {
-            Some(libc::ENOENT) => Ok(None),
-            _ => Err(error),
-        };
+        return Err(std::io::Error::last_os_error());
     }
     // SAFETY: fstatat succeeded, so it filled the buffer.
     let mode = unsafe { stat.assume_init() }.st_mode & libc::S_IFMT;
-    Ok(Some(match mode {
+    Ok(match mode {
         libc::S_IFDIR => Kind::Directory,
         libc::S_IFREG => Kind::Regular,
         _ => Kind::Other,
-    }))
+    })
+}
+
+/// Hold the entry for inspection without opening it for I/O.
+pub(super) fn pin_at(parent: &std::fs::File, name: &OsStr) -> std::io::Result<std::fs::File> {
+    let c_name = std::ffi::CString::new(name.as_bytes()).map_err(std::io::Error::other)?;
+    // SAFETY: a valid descriptor and C string for the call.
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: openat just returned this descriptor, owned by nobody else.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+/// Read the already inspected regular file, even if its name was replaced.
+pub(super) fn read_pinned(entry: &std::fs::File) -> std::io::Result<Vec<u8>> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(descriptor_path(entry))?;
+    lua::read_source(file)
 }
 
 #[cfg(test)]
@@ -421,10 +497,16 @@ mod tests {
             exempt: vec![root.join("scratch")],
             library: Some(root.join("lib")),
         };
-        let found: Vec<String> = check(&registry, &benches, &[root.join("scratch/try.lua")])
-            .iter()
-            .map(|f| f.file.strip_prefix(&root).unwrap().display().to_string())
-            .collect();
+        let modules = BTreeSet::from([root.join("lib/io/uring.lua"), root.join("lib/util.lua")]);
+        let found: Vec<String> = check(
+            &registry,
+            &benches,
+            &[root.join("scratch/try.lua")],
+            Some(&modules),
+        )
+        .iter()
+        .map(|f| f.file.strip_prefix(&root).unwrap().display().to_string())
+        .collect();
         assert_eq!(
             found,
             [
@@ -438,7 +520,7 @@ mod tests {
             "an entry is its location: links and loader-refused library files need a bench"
         );
         assert_eq!(
-            check(&registry, &benches, &[])[0].to_string(),
+            check(&registry, &benches, &[], Some(&modules))[0].to_string(),
             format!(
                 "bench_scripts {}: no [bench.NAME] script_file names it: register it as a bench, \
                  list it in bench_scripts_exempt, or put it under bench_tests as a contract test",
@@ -453,14 +535,14 @@ mod tests {
             library: None,
         };
         let shown = |tests: &[PathBuf]| -> Vec<PathBuf> {
-            check(&unexempt, &benches, tests)
+            check(&unexempt, &benches, tests, None)
                 .into_iter()
                 .map(|f| f.file)
                 .collect()
         };
         assert!(shown(&[]).contains(&root.join("scratch/try.lua")));
         assert!(!shown(&[root.join("scratch/try.lua")]).contains(&root.join("scratch/try.lua")));
-        let (tests, findings) = discover_tests(&root.join("fam"));
+        let (tests, findings) = discover_tests(&root.join("fam"), |_, _| Ok(())).unwrap();
         assert_eq!(
             tests,
             [root.join("fam/named.lua"), root.join("fam/new.lua")],
@@ -482,7 +564,7 @@ mod tests {
             library: None,
         };
         assert_eq!(
-            check(&absent, &benches, &[]).len(),
+            check(&absent, &benches, &[], None).len(),
             1,
             "a missing directory is a finding"
         );
@@ -490,7 +572,7 @@ mod tests {
 
     /// The registry's findings owned by a bench, as (bench, file).
     fn placed(registry: &Registry, benches: &BTreeMap<String, Bench>) -> Vec<(String, PathBuf)> {
-        check(registry, benches, &[])
+        check(registry, benches, &[], None)
             .into_iter()
             .filter_map(|f| match f.owner {
                 FindingOwner::Bench(name) => Some((name, f.file)),
@@ -519,6 +601,7 @@ mod tests {
         let mut inline = super::super::tests::bench(BenchScript::Inline {
             source: "function bench() end".into(),
             declared_in: scratch.join("brokkr.toml"),
+            lines: Err("the declaring config has no saved line map".into()),
         });
         inline.name = "inline".into();
         let benches: BTreeMap<String, Bench> = [
@@ -552,12 +635,12 @@ mod tests {
              an exemption excuses no bench, an unresolvable directory is left to the read"
         );
         assert!(
-            check(&registry, &benches, &[])
+            check(&registry, &benches, &[], None)
                 .iter()
                 .all(|f| f.owner != FindingOwner::Registry),
             "a script_file spelled through `..` registers the entry it resolves to now"
         );
-        let finding = check(&registry, &benches, &[])
+        let finding = check(&registry, &benches, &[], None)
             .into_iter()
             .find(|f| f.owner == FindingOwner::Bench("away".into()))
             .unwrap();

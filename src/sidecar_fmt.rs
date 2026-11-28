@@ -1636,6 +1636,12 @@ mod timeline_arg_tests {
         let compare = phase_stats(&samples, *start, *end);
         assert_eq!((summary.samples, summary.peak_anon_kb), (1, 20));
         assert_eq!((compare.samples, compare.peak_anon), (1, 20));
+
+        let lone = &samples[1..];
+        let phases = build_phases(&[], lone, Process::Sampled);
+        assert_eq!(phases, [("(all)".to_owned(), i64::MAX, i64::MAX)]);
+        let (name, start, end) = &phases[0];
+        assert_eq!(compute_phase_summary(name, *start, *end, lone).samples, 0);
     }
 
     #[test]

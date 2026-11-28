@@ -231,8 +231,11 @@ fn analyze<'a>(
             if *target == name {
                 continue;
             }
-            // Registry and git declarations can name an unrelated crate.
-            // Require the local dependency directory to identify this member.
+            // The local dependency directory identifies the workspace member.
+            // A registry-only declaration can also name a future release of
+            // this member. Tying it to this checkout requires information
+            // beyond its name and version requirement. Git declarations have
+            // the same ambiguity.
             let (Some(path), Some(member_dir)) = (
                 dep.path.as_deref(),
                 Path::new(&member.manifest_path).parent(),

@@ -48,15 +48,17 @@ pub(crate) struct Shared {
     next_request: AtomicU64,
     rejected_connections: AtomicU64,
     busy_replies: AtomicU64,
-    /// The digest of the executable this process runs
-    /// ([`crate::identity::executable_digest`]), none when it could not be
-    /// read: the identity route then omits it, and no deploy can confirm
-    /// this server.
-    build: Option<String>,
+    /// Identity resolved before serving, shared by every GET.
+    identity: wire::Identity,
 }
 
 impl Shared {
-    pub(crate) fn new(limits: Limits, budget: usize, queue: Queue, build: Option<String>) -> Self {
+    pub(crate) fn new(
+        limits: Limits,
+        budget: usize,
+        queue: Queue,
+        identity: wire::Identity,
+    ) -> Self {
         Self {
             limits,
             queue,
@@ -66,7 +68,7 @@ impl Shared {
             next_request: AtomicU64::new(1),
             rejected_connections: AtomicU64::new(0),
             busy_replies: AtomicU64::new(0),
-            build,
+            identity,
         }
     }
 
@@ -264,21 +266,16 @@ fn identity(shared: &Shared, id: u64, query: Option<&str>) -> Response<Full<Byte
             );
         }
     };
-    let mut body = serde_json::json!({
-        "server": crate::identity::SERVER,
-        "version": env!("CARGO_PKG_VERSION"),
-        "protocol": wire::PROTOCOL_VERSION,
-    });
-    if let Some(build) = &shared.build {
-        body["build"] = build.as_str().into();
+    match shared.identity.encode(probe) {
+        Ok(body) => respond(StatusCode::OK, body),
+        Err(_) => refuse(
+            shared,
+            id,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Kind::Internal,
+            "cannot encode the server identity",
+        ),
     }
-    if let Some(stamp) = crate::identity::own_stamp() {
-        body["stamp"] = stamp.into();
-    }
-    if let Some(probe) = probe {
-        body["probe"] = probe.into();
-    }
-    respond(StatusCode::OK, body.to_string().into_bytes())
 }
 
 async fn handle(request: Request<Incoming>, shared: &Shared, id: u64) -> Response<Full<Bytes>> {

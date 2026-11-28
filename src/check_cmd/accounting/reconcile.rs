@@ -42,11 +42,11 @@ impl Outcome {
 }
 
 /// Why an outcome is what it is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Detail {
     Assertion,
     Signal,
+    /// Replay retains the journal's signal number; the detail label is `signal`.
     EngineSignal(i32),
     SpawnError,
     BuildFailed,
@@ -96,6 +96,12 @@ impl Detail {
             TerminationCause::Interrupt => Self::Interrupt,
             TerminationCause::EngineError => Self::EngineError,
         }
+    }
+}
+
+impl serde::Serialize for Detail {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
     }
 }
 

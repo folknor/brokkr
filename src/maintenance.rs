@@ -1,148 +1,327 @@
 //! Store maintenance: removing what killed brokkr commands left, once per
-//! fresh hold, before the acquiring command does any work.
+//! fresh hold, before the acquiring command runs.
 //!
-//! Each target is named by construction by the store that makes it, and is
-//! made only by a command that holds the brokkr lock: a harness session
-//! directory (`check`, `test`), a nextest-lane generated config (`check`), an
-//! artifact staging copy (`build`, `run`). A fresh exclusive hold proves that no such command is
-//! live, and [`MaintenancePhase`], which only dispatch's own fresh
-//! acquisition carries, and only once, is consumed here before the command
-//! runs, so nothing this command makes can be swept. Removing a session's path
-//! closes nothing a surviving test still holds open.
+//! Each store names its own leftovers. Only locked commands write them, so a
+//! fresh exclusive hold proves that their writers have stopped. Dispatch
+//! consumes its [`MaintenancePhase`] here before it creates new entries.
+//! Removing a session's path closes nothing a surviving test holds open.
 //!
-//! What is out of scope, and why, is in `docs/commands/clean.md`: atomic-write
-//! temps, whose writers do not all share one exclusion, and anything a
-//! lockless command writes.
+//! `docs/commands/clean.md` lists the swept stores and their boundaries.
 
+use std::fs::{self, FileType, OpenOptions};
+use std::io;
+use std::os::fd::AsRawFd as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 use crate::clean::layout::ProjectState;
-use crate::launch::protocol;
+use crate::launch;
 use crate::lockfile::MaintenancePhase;
 use crate::output;
 
 /// Run every store's maintenance, consuming the phase. `state_root` is the
 /// project whose `.brokkr` is maintained; the per-user stores are maintained
-/// regardless.
-pub(crate) fn run(_phase: MaintenancePhase<'_>, state_root: Option<&Path>) {
-    apply(&store_candidates(state_root));
+/// regardless. Explicit clean also reclaims obsolete helper copies. Return
+/// whether anything was removed.
+pub(crate) fn run(_phase: MaintenancePhase<'_>, state_root: Option<&Path>, clean: bool) -> bool {
+    let mut removed = 0;
+    let mut obsolete_helpers = 0;
+    scan_stores(state_root, clean, &mut |path, kind, candidate| {
+        // Removing these paths after the hold drops would permit another
+        // writer to reuse a name. Moving deletion outside the hold needs a
+        // separate disposal namespace. Skip a second walk for byte accounting.
+        let result = if kind.is_dir() {
+            fs::remove_dir_all(&path.lookup) // gate: brokkr's own leftover, under a fresh hold
+        } else {
+            fs::remove_file(&path.lookup) // gate: brokkr's own leftover, under a fresh hold
+        };
+        match result {
+            Ok(()) => match candidate {
+                Candidate::Leftover => removed += 1,
+                Candidate::ObsoleteHelper => obsolete_helpers += 1,
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => output::warn(&format!(
+                "could not remove {}: {e}",
+                output::path(&path.report),
+            )),
+        }
+    })
+    // Run log only: an unreadable directory would repeat on every hold.
+    .report(output::detail);
+    if removed > 0 {
+        output::run_msg(&format!(
+            "removed {} a killed brokkr left",
+            output::count(removed, "leftover"),
+        ));
+    }
+    if obsolete_helpers > 0 {
+        output::run_msg(&format!(
+            "removed {}",
+            output::count(obsolete_helpers, "obsolete launch helper directory"),
+        ));
+    }
+    removed > 0 || obsolete_helpers > 0
 }
 
 /// Count entries maintenance would inspect. A fresh hold is what proves the
 /// writers have stopped, so a lockless preview cannot call them leftovers.
 pub(crate) fn preview(state_root: &Path) {
-    let found = store_candidates(Some(state_root));
-    if !found.is_empty() {
+    let mut found = 0;
+    let mut obsolete_helpers = 0;
+    scan_stores(
+        Some(state_root),
+        true,
+        &mut |_, _, candidate| match candidate {
+            Candidate::Leftover => found += 1,
+            Candidate::ObsoleteHelper => obsolete_helpers += 1,
+        },
+    )
+    .report(output::dry_run_msg);
+    if found > 0 {
         output::dry_run_msg(&format!(
             "found {} matching the maintenance sweep (a fresh hold establishes which are left over)",
-            output::count(found.len(), "entry"),
+            output::count(found, "entry"),
+        ));
+    }
+    if obsolete_helpers > 0 {
+        output::dry_run_msg(&format!(
+            "found {}",
+            output::count(obsolete_helpers, "obsolete launch helper directory"),
         ));
     }
 }
 
-/// Every entry the stores name, the per-user ones first.
-fn store_candidates(state_root: Option<&Path>) -> Vec<PathBuf> {
-    candidates_in(
+#[derive(Clone, Copy)]
+pub(crate) enum Candidate {
+    Leftover,
+    ObsoleteHelper,
+}
+
+type VisitCandidate<'a> = &'a mut dyn FnMut(&Location, FileType, Candidate);
+
+fn scan_stores(
+    state_root: Option<&Path>,
+    clean: bool,
+    candidate: VisitCandidate<'_>,
+) -> ScanErrors {
+    scan_in(
         crate::user_dirs::harness_dir().as_deref(),
         crate::user_dirs::launch_dir().as_deref(),
         state_root,
+        clean,
+        candidate,
     )
 }
 
-fn candidates_in(
+fn scan_in(
     harness: Option<&Path>,
     launch: Option<&Path>,
     state_root: Option<&Path>,
-) -> Vec<PathBuf> {
-    let mut found = Vec::new();
+    clean: bool,
+    candidate: VisitCandidate<'_>,
+) -> ScanErrors {
+    let mut scan = Scan {
+        candidate,
+        errors: ScanErrors::default(),
+    };
     if let Some(harness) = harness {
-        found.extend(children(harness, crate::test_runner::is_session_dir_name));
+        scan.entries(&Location::new(harness), |scan, path, name, kind| {
+            if crate::test_runner::is_session_dir_name(name) {
+                (scan.candidate)(path, kind, Candidate::Leftover);
+            }
+        });
     }
-    // A launch's plan, receipt and probe record live only while the locked
-    // command that wrote them runs; under a fresh hold every one is a killed
-    // command's, and a probe record holds a recorded environment.
     if let Some(launch) = launch {
-        for store in [protocol::PLANS_DIR, protocol::PROBES_DIR] {
-            found.extend(children(&launch.join(store), |_| true));
-        }
+        scan.open_dir(&Location::new(launch), |scan, launch| {
+            launch::scan_leftovers(scan, launch);
+            if clean {
+                launch::helper::scan_obsolete(scan, launch);
+            }
+        });
     }
     if let Some(root) = state_root {
         let state = ProjectState::new(root);
-        for base in [state.nextest_synth_file(), state.nextest_sweep_env_file()] {
-            found.extend(children(state.root(), |name| {
-                crate::check_cmd::is_generated_config_name(&base, name)
-            }));
-        }
-        found.extend(children(
-            &state.artifacts_dir(),
-            crate::runnables::is_staging_copy_name,
-        ));
-        // A foreground `run --with` peer launcher, beside its snapshot. A
-        // served peer's lives in its serve generation, never here.
-        if let Ok(snapshots) = std::fs::read_dir(state.artifacts_dir()) {
-            for snapshot in snapshots.flatten() {
-                // Directories only: a snapshot whose binary is itself named
-                // `.brokkr-launch` is a file, and is why `.brokkr-peer` exists.
-                found.extend(
-                    children(&snapshot.path(), |name| {
-                        name == protocol::PEER_DIR || name == protocol::PEER_ALTERNATE_DIR
-                    })
-                    .into_iter()
-                    .filter(|path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())),
-                );
+        let synth = state.nextest_synth_file();
+        let sweep = state.nextest_sweep_env_file();
+        let artifacts = state.artifacts_dir();
+        scan.entries(&Location::new(state.root()), |scan, path, name, kind| {
+            if [&synth, &sweep]
+                .iter()
+                .any(|base| crate::check_cmd::is_generated_config_name(base, name))
+            {
+                (scan.candidate)(path, kind, Candidate::Leftover);
+            } else if path.report == artifacts {
+                scan_artifacts(scan, path);
             }
+        });
+    }
+    scan.errors
+}
+
+fn scan_artifacts(scan: &mut Scan<'_>, artifacts: &Location) {
+    scan.entries(artifacts, |scan, path, name, kind| {
+        if crate::runnables::is_staging_copy_name(name) {
+            (scan.candidate)(path, kind, Candidate::Leftover);
+        } else if kind.is_dir() && crate::runnables::is_snapshot_dir_name(name) {
+            // Layouts that stored launchers beside each snapshot have no
+            // user-wide index. Recover them when this project takes a hold.
+            launch::probed::scan_snapshot_peers(scan, path);
+        }
+    });
+}
+
+/// A path below a pinned directory, with its original spelling for messages.
+pub(crate) struct Location {
+    lookup: PathBuf,
+    report: PathBuf,
+}
+
+impl Location {
+    fn new(path: &Path) -> Self {
+        Self {
+            lookup: path.to_path_buf(),
+            report: path.to_path_buf(),
         }
     }
-    found
-}
 
-/// The entries of `dir` whose names `matches` accepts; none when `dir` is
-/// absent or unreadable.
-fn children(dir: &Path, matches: impl Fn(&str) -> bool) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter(|entry| entry.file_name().to_str().is_some_and(&matches))
-        .map(|entry| entry.path())
-        .collect()
-}
-
-/// Remove each leftover, then say what went in one line: the count, and the
-/// allocated bytes observed before removal, which is not a claim about space
-/// released (another link or open descriptor can keep it). A measurement
-/// failure never stops a removal; a removal failure is warned.
-fn apply(found: &[PathBuf]) {
-    let mut removed = 0usize;
-    let mut bytes = 0u64;
-    let mut incomplete = false;
-    for path in found {
-        match crate::health::usage(path) {
-            crate::health::Measured::Found(usage) => {
-                bytes += usage.bytes;
-                incomplete |= usage.incomplete;
-            }
-            _ => incomplete = true,
+    pub(crate) fn join(&self, name: &str) -> Self {
+        Self {
+            lookup: self.lookup.join(name),
+            report: self.report.join(name),
         }
-        let result = if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
-            std::fs::remove_dir_all(path) // gate: brokkr's own leftover, under a fresh hold
-        } else {
-            std::fs::remove_file(path) // gate: brokkr's own leftover, under a fresh hold
+    }
+}
+
+pub(crate) struct Scan<'a> {
+    candidate: VisitCandidate<'a>,
+    errors: ScanErrors,
+}
+
+impl Scan<'_> {
+    pub(crate) fn matching(
+        &mut self,
+        dir: &Location,
+        candidate: Candidate,
+        matches: impl Fn(&str, FileType) -> bool,
+    ) {
+        self.entries(dir, |scan, path, name, kind| {
+            if matches(name, kind) {
+                (scan.candidate)(path, kind, candidate);
+            }
+        });
+    }
+
+    pub(crate) fn named_directories(&mut self, parent: &Location, names: &[&str]) {
+        self.open_dir(parent, |scan, parent| {
+            for name in names {
+                let path = parent.join(name);
+                match fs::symlink_metadata(&path.lookup) {
+                    Ok(meta) if meta.is_dir() => {
+                        (scan.candidate)(&path, meta.file_type(), Candidate::Leftover);
+                    }
+                    Ok(_) => {}
+                    Err(e) => scan.errors.entry(&path.report, e),
+                }
+            }
+        });
+    }
+
+    fn open_dir(&mut self, dir: &Location, visit: impl FnOnce(&mut Self, &Location)) {
+        let handle = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&dir.lookup)
+        {
+            Ok(handle) => handle,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+            Err(e) => {
+                self.errors.directory(&dir.report, e);
+                return;
+            }
         };
-        match result {
-            Ok(()) => removed += 1,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => output::warn(&format!("leftover {} not removed: {e}", output::path(path))),
+        let pinned = Location {
+            lookup: PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd())),
+            report: dir.report.clone(),
+        };
+        // Every descent opens without following the final component and uses
+        // the opened parent for all lookups, including subsequent removal.
+        visit(self, &pinned);
+    }
+
+    fn entries(
+        &mut self,
+        dir: &Location,
+        mut visit: impl FnMut(&mut Self, &Location, &str, FileType),
+    ) {
+        self.open_dir(dir, |scan, pinned| {
+            // Finish reading the listing before a recovery callback can unlink entries.
+            let entries = match fs::read_dir(&pinned.lookup) {
+                Ok(entries) => entries.collect::<Vec<_>>(),
+                Err(e) => {
+                    scan.errors.directory(&dir.report, e);
+                    return;
+                }
+            };
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(e) => {
+                        scan.errors.entry(&dir.report, e);
+                        continue;
+                    }
+                };
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                let path = pinned.join(name);
+                match entry.file_type() {
+                    Ok(kind) => visit(scan, &path, name, kind),
+                    Err(e) => scan.errors.entry(&path.report, e),
+                }
+            }
+        });
+    }
+}
+
+/// Missing directories are skipped. Keep successful observations when a
+/// directory cannot be opened or its listing is partial.
+#[derive(Default)]
+struct ScanErrors {
+    directories: usize,
+    entries: usize,
+    first: Option<(PathBuf, io::Error)>,
+}
+
+impl ScanErrors {
+    fn directory(&mut self, path: &Path, error: io::Error) {
+        self.directories += 1;
+        self.remember(path, error);
+    }
+
+    fn entry(&mut self, path: &Path, error: io::Error) {
+        if error.kind() != io::ErrorKind::NotFound {
+            self.entries += 1;
+            self.remember(path, error);
         }
     }
-    if removed > 0 {
-        output::run_msg(&format!(
-            "removed {} a killed brokkr left ({}{} allocated observed)",
-            output::count(removed, "leftover"),
-            if incomplete { "at least " } else { "" },
-            output::format_bytes(bytes),
-        ));
+
+    fn remember(&mut self, path: &Path, error: io::Error) {
+        if self.first.is_none() {
+            self.first = Some((path.to_owned(), error));
+        }
+    }
+
+    fn report(self, write: impl FnOnce(&str)) {
+        if let Some((path, error)) = self.first {
+            write(&format!(
+                "maintenance scan incomplete ({} and {}), first at {} ({error})",
+                output::count(self.directories, "directory failure"),
+                output::count(self.entries, "entry failure"),
+                output::path(&path),
+            ));
+        }
     }
 }
 
@@ -158,6 +337,18 @@ pub(crate) fn is_number_pair(text: &str) -> bool {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    fn candidates_in(
+        harness: Option<&Path>,
+        launch: Option<&Path>,
+        state_root: Option<&Path>,
+    ) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        scan_in(harness, launch, state_root, false, &mut |path, _, _| {
+            paths.push(path.report.clone());
+        });
+        paths
+    }
 
     /// Each store recognises exactly the names it makes.
     #[test]

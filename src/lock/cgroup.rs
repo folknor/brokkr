@@ -34,13 +34,15 @@
 //!
 //! After setup, enumeration and changes use the retained directory descriptors.
 //! The next setup in the same parent sweeps leftover `brokkr-*` groups
-//! bottom-up. The sweep matches brokkr's name pattern and leaves any group
-//! that `rmdir` can't remove.
+//! bottom-up. A group qualifies only when its ownership attribute matches
+//! the acquisition in its name, or by name alone where the filesystem
+//! refuses user xattrs. A group that `rmdir` cannot remove stays.
 //!
 //! The holder lives inside the group, so nothing may ever use the group's
 //! `cgroup.kill` or `cgroup.freeze` to stop a run - it would stop the holder
 //! before its cleanup.
 
+use std::borrow::Cow;
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
@@ -53,7 +55,9 @@ use super::AcqId;
 use crate::host::storage::mountinfo;
 
 const PREFIX: &str = "brokkr-";
+const OWNER_ATTR: &CStr = c"user.brokkr.acquisition-v1";
 const MAX_MEMBER_PIDS: usize = 65_536;
+const MAX_MEMBER_DEPTH: usize = 8;
 /// A failed restore makes the process ineligible for another migration.
 static STRANDED: AtomicBool = AtomicBool::new(false);
 
@@ -73,6 +77,13 @@ pub(crate) struct CgroupView {
     pub(crate) entered: Instant,
 }
 
+pub(crate) struct CgroupMembers {
+    pub(crate) pids: Vec<u32>,
+    /// All visited directories and PID lists were read within the scan limits.
+    /// Membership can change during enumeration.
+    pub(crate) complete: bool,
+}
+
 /// Create the group and move the holder into it, reporting an omitted layer.
 pub(crate) fn enter(acq: &AcqId) -> Option<(HoldCgroup, CgroupView)> {
     match setup(acq) {
@@ -90,7 +101,7 @@ pub(crate) fn enter(acq: &AcqId) -> Option<(HoldCgroup, CgroupView)> {
 
 #[derive(Debug)]
 enum SetupError {
-    Unavailable(&'static str),
+    Unavailable(Cow<'static, str>),
     Failed(String),
 }
 
@@ -109,20 +120,24 @@ fn setup(acq: &AcqId) -> Result<(HoldCgroup, CgroupView), SetupError> {
 
     if STRANDED.load(Ordering::Relaxed) {
         return Err(Unavailable(
-            "an earlier hold could not restore its parent cgroup",
+            "an earlier hold could not restore its parent cgroup".into(),
         ));
     }
     // Root ownership by itself cannot establish delegation.
     let uid = unsafe { libc::geteuid() };
     if uid == 0 {
-        return Err(Unavailable("root ownership cannot establish delegation"));
+        return Err(Unavailable(
+            "root ownership cannot establish delegation".into(),
+        ));
     }
     let group = own_cgroup_path()?;
     if group
         .file_name()
         .is_some_and(|base| base.as_encoded_bytes().starts_with(PREFIX.as_bytes()))
     {
-        return Err(Unavailable("the holder is already in a brokkr cgroup"));
+        return Err(Unavailable(
+            "the holder is already in a brokkr cgroup".into(),
+        ));
     }
     let mounts = std::fs::read("/proc/self/mountinfo")
         .map_err(|err| SetupError::io("could not read /proc/self/mountinfo", err))?;
@@ -138,7 +153,8 @@ fn select_parent<T>(
 ) -> Result<T, SetupError> {
     use SetupError::Unavailable;
 
-    let mut writable_failure = None;
+    let mut rejected = Vec::new();
+    let mut check_failed = false;
     let mut read_only_match = false;
     for mount in mountinfo::entries(mounts) {
         let Some(path) = mount.cgroup_dir(group) else {
@@ -148,24 +164,31 @@ fn select_parent<T>(
             read_only_match = true;
             continue;
         }
-        match check(&path) {
+        let reason = match check(&path) {
             Ok(parent) => return Ok(parent),
             Err(SetupError::Failed(error)) => {
-                let path = crate::output::path(&path).to_string();
-                writable_failure = Some(SetupError::Failed(format!("{path:?}: {error}")));
+                check_failed = true;
+                Cow::Owned(error)
             }
-            Err(unavailable) if writable_failure.is_none() => {
-                writable_failure = Some(unavailable);
-            }
-            Err(_) => {}
-        }
+            Err(Unavailable(reason)) => reason,
+        };
+        let path = crate::output::path(&path).to_string();
+        rejected.push(format!("{path:?}: {reason}"));
     }
-    let fallback = if read_only_match {
-        Unavailable("the holder's cgroup v2 mount is read-only")
+    if !rejected.is_empty() {
+        let reasons = rejected.join("; ");
+        return Err(if check_failed {
+            SetupError::Failed(reasons)
+        } else {
+            Unavailable(reasons.into())
+        });
+    }
+    let reason = if read_only_match {
+        "the holder's cgroup v2 mount is read-only"
     } else {
-        Unavailable("no cgroup v2 mount resolves the holder's membership")
+        "no cgroup v2 mount resolves the holder's membership"
     };
-    Err(writable_failure.unwrap_or(fallback))
+    Err(Unavailable(reason.into()))
 }
 
 fn check_parent(path: &Path, uid: libc::uid_t) -> Result<OwnedFd, SetupError> {
@@ -182,13 +205,13 @@ fn check_parent(path: &Path, uid: libc::uid_t) -> Result<OwnedFd, SetupError> {
         .map_err(|err| SetupError::io("could not read the cgroup.procs owner", err))?;
     if owner != uid || procs_owner != uid {
         return Err(Unavailable(
-            "the cgroup and cgroup.procs must both be owned by the holder's user",
+            "the cgroup and cgroup.procs must both be owned by the holder's user".into(),
         ));
     }
     let kind = read_at(dir, "cgroup.type")
         .map_err(|err| SetupError::io("could not read cgroup.type", err))?;
     if kind.trim() != "domain" {
-        return Err(Unavailable("the holder's cgroup is not a domain"));
+        return Err(Unavailable("the holder's cgroup is not a domain".into()));
     }
     // A mount alias or namespace offset can resolve to a different group.
     // Require the holder's PID before creating, sweeping or migrating anything.
@@ -196,7 +219,7 @@ fn check_parent(path: &Path, uid: libc::uid_t) -> Result<OwnedFd, SetupError> {
         contains_holder(dir).map_err(|err| SetupError::io("could not read cgroup.procs", err))?;
     if !contains {
         return Err(Unavailable(
-            "the resolved cgroup does not contain the holder",
+            "the resolved cgroup does not contain the holder".into(),
         ));
     }
     Ok(parent)
@@ -218,7 +241,7 @@ fn enter_at(
             io::Error::last_os_error(),
         ));
     }
-    let own = match open_and_enter_child(parent_fd, OsStr::new(&name_str)) {
+    let own = match open_and_enter_child(parent_fd, OsStr::new(&name_str), acq) {
         Ok(own) => own,
         Err(err) => {
             remove_group(parent_fd, &name);
@@ -246,7 +269,7 @@ fn enter_at(
     ))
 }
 
-fn open_and_enter_child(parent: RawFd, name: &OsStr) -> Result<OwnedFd, SetupError> {
+fn open_and_enter_child(parent: RawFd, name: &OsStr, acq: &AcqId) -> Result<OwnedFd, SetupError> {
     let own = open_dir(parent, name)
         .map_err(|err| SetupError::io("could not open the new cgroup", err))?;
     let dir = own.as_raw_fd();
@@ -255,10 +278,28 @@ fn open_and_enter_child(parent: RawFd, name: &OsStr) -> Result<OwnedFd, SetupErr
     let kind = read_at(dir, "cgroup.type")
         .map_err(|err| SetupError::io("could not read the new cgroup's type", err))?;
     if kind.trim() != "domain" {
-        return Err(SetupError::Unavailable("the new cgroup is not a domain"));
+        return Err(SetupError::Unavailable(
+            "the new cgroup is not a domain".into(),
+        ));
     }
     write_at(dir, "cgroup.procs", b"0")
         .map_err(|err| SetupError::io("could not move the holder into the new cgroup", err))?;
+    // Publish after moving in so another sweep cannot remove a marked but
+    // still empty group. The kernel keeps the attribute for the group's
+    // lifetime, including after holder death. If the kernel or delegation
+    // rejects it, accounting and normal release still work. A later sweep
+    // leaves groups that were never marked, including a crash during setup.
+    let id = acq.as_str().as_bytes();
+    // SAFETY: valid descriptor, C string and byte buffer for this call.
+    unsafe {
+        libc::fsetxattr(
+            dir,
+            OWNER_ATTR.as_ptr(),
+            id.as_ptr().cast(),
+            id.len(),
+            libc::XATTR_CREATE,
+        );
+    }
     Ok(own)
 }
 
@@ -313,67 +354,106 @@ impl CgroupView {
 
     /// Member PIDs of the group and its descendants, numbered in the holder's
     /// active PID namespace. Bounded.
-    pub(crate) fn pids(&self) -> Vec<u32> {
-        let mut out = Vec::new();
+    pub(crate) fn members(&self) -> CgroupMembers {
+        let mut out = CgroupMembers {
+            pids: Vec::new(),
+            complete: true,
+        };
         collect_pids(self.dir.as_raw_fd(), 0, &mut out);
         out
     }
 }
 
-fn collect_pids(dir: RawFd, depth: usize, out: &mut Vec<u32>) {
-    if out.len() >= MAX_MEMBER_PIDS {
+fn collect_pids(dir: RawFd, depth: usize, out: &mut CgroupMembers) {
+    match open_file_at(dir, "cgroup.procs", libc::O_RDONLY) {
+        Ok(file) => out.complete &= append_member_pids(BufReader::new(file), &mut out.pids),
+        Err(_) => out.complete = false,
+    }
+    if out.pids.len() == MAX_MEMBER_PIDS {
         return;
     }
-    if let Ok(file) = open_file_at(dir, "cgroup.procs", libc::O_RDONLY) {
-        append_member_pids(BufReader::new(file), out);
-    }
-    if depth == 8 || out.len() >= MAX_MEMBER_PIDS {
+    let Ok(children) = subdirs(dir) else {
+        out.complete = false;
         return;
-    }
-    for child in subdirs(dir) {
-        if out.len() >= MAX_MEMBER_PIDS {
-            break;
+    };
+    for child in children {
+        if depth == MAX_MEMBER_DEPTH {
+            out.complete = false;
+            return;
         }
-        if let Ok(fd) = open_dir(dir, &child) {
-            collect_pids(fd.as_raw_fd(), depth + 1, out);
+        match child.and_then(|name| open_dir(dir, &name)) {
+            Ok(fd) => collect_pids(fd.as_raw_fd(), depth + 1, out),
+            Err(_) => out.complete = false,
+        }
+        if out.pids.len() == MAX_MEMBER_PIDS {
+            return;
         }
     }
 }
 
-fn append_member_pids(reader: impl BufRead, out: &mut Vec<u32>) {
+fn append_member_pids(reader: impl BufRead, out: &mut Vec<u32>) -> bool {
     // Bound each read by the remaining budget, including the root group.
     let remaining = MAX_MEMBER_PIDS - out.len();
-    out.extend(
-        reader
-            .lines()
-            .map_while(Result::ok)
-            .take(remaining)
-            .filter_map(|line| line.parse::<u32>().ok()),
-    );
+    let mut complete = true;
+    for line in reader.lines().take(remaining) {
+        let Ok(line) = line else { return false };
+        match line.parse::<u32>() {
+            Ok(pid) => out.push(pid),
+            Err(_) => complete = false,
+        }
+    }
+    complete && out.len() < MAX_MEMBER_PIDS
 }
 
-/// Remove leftover `brokkr-<hex>` groups under `dir`, bottom-up. Only groups
-/// with brokkr's own name pattern are descended into or removed.
+/// Remove marked leftover groups under `dir`, bottom-up.
 fn sweep_leftovers(dir: RawFd, depth: usize) {
-    // The name is the crash-recovery convention. Stronger ownership evidence
-    // requires a dedicated subtree or a durable record of created groups.
     if depth > 4 {
         return;
     }
-    for child in subdirs(dir) {
+    let Ok(children) = subdirs(dir) else { return };
+    for child in children.flatten() {
         let Some(id) = child.to_str().and_then(|name| name.strip_prefix(PREFIX)) else {
             continue;
         };
         if AcqId::parse(id).is_none() {
             continue;
         }
-        if let Ok(fd) = open_dir(dir, &child) {
-            sweep_leftovers(fd.as_raw_fd(), depth + 1);
+        let Ok(child_dir) = open_dir(dir, &child) else {
+            continue;
+        };
+        let child_fd = child_dir.as_raw_fd();
+        if !has_owner_marker(child_fd, id.as_bytes()) {
+            continue;
         }
-        if let Ok(name) = CString::new(child.into_encoded_bytes()) {
+        sweep_leftovers(child_fd, depth + 1);
+        if let Ok(name) = CString::new(child.as_encoded_bytes()) {
             remove_group(dir, &name);
         }
     }
+}
+
+fn has_owner_marker(dir: RawFd, id: &[u8]) -> bool {
+    if require_cgroup2(dir).is_err() {
+        return false;
+    }
+    let mut marker = [0_u8; 32];
+    // SAFETY: valid descriptor, C string and writable byte buffer.
+    let len = unsafe {
+        libc::fgetxattr(
+            dir,
+            OWNER_ATTR.as_ptr(),
+            marker.as_mut_ptr().cast(),
+            marker.len(),
+        )
+    };
+    if len < 0 {
+        // Where cgroupfs refuses user xattrs no group can carry a marker,
+        // so fall back to the name-based sweep. `rmdir` still leaves any
+        // group with members.
+        let errno = io::Error::last_os_error().raw_os_error();
+        return matches!(errno, Some(libc::EOPNOTSUPP));
+    }
+    usize::try_from(len) == Ok(id.len()) && marker.get(..id.len()) == Some(id)
 }
 
 fn remove_group(parent: RawFd, name: &CStr) {
@@ -384,13 +464,14 @@ fn remove_group(parent: RawFd, name: &CStr) {
 
 /// Follow procfs's descriptor link directly, so a rename cannot redirect
 /// enumeration through a saved pathname. Open children relative to `dir`.
-fn subdirs(dir: RawFd) -> impl Iterator<Item = OsString> {
-    std::fs::read_dir(format!("/proc/self/fd/{dir}"))
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .map(|e| e.file_name())
+fn subdirs(dir: RawFd) -> io::Result<impl Iterator<Item = io::Result<OsString>>> {
+    Ok(
+        std::fs::read_dir(format!("/proc/self/fd/{dir}"))?.filter_map(|entry| {
+            entry
+                .and_then(|entry| Ok(entry.file_type()?.is_dir().then(|| entry.file_name())))
+                .transpose()
+        }),
+    )
 }
 
 /// The `0::` line of `/proc/self/cgroup`: this process's cgroup v2 path.
@@ -400,7 +481,7 @@ fn own_cgroup_path() -> Result<PathBuf, SetupError> {
     parse_own_path(&membership)
         .map(Path::to_path_buf)
         .ok_or(SetupError::Unavailable(
-            "/proc/self/cgroup has no usable cgroup v2 membership",
+            "/proc/self/cgroup has no usable cgroup v2 membership".into(),
         ))
 }
 
@@ -498,7 +579,7 @@ mod tests {
             let bytes = path.as_os_str().as_encoded_bytes();
             tried.push(bytes.to_vec());
             if bytes == b"/alias/user.slice/hold" {
-                return Err(SetupError::Unavailable("wrong group"));
+                return Err(SetupError::Unavailable("wrong group".into()));
             }
             Ok(path.to_path_buf())
         })

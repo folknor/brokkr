@@ -71,9 +71,14 @@ see the page cache. brokkr therefore creates, records and removes a borrow
 with no sync at all, which keeps each call's own bookkeeping, inside the
 measured block, to plain file operations.
 
-A borrow's files are named apart: `ID.borrow.lock` and `ID.borrow.record`,
-made under the same pending name and flocked before the rename as every
-lease. The name lets a scan clear what a power loss can leave:
+A borrow uses `ID.borrow.lock` and `ID.borrow.record`. As with any lease,
+brokkr takes the flock on `ID.pending` before renaming it to the lock name.
+The lease and orphan stores share lock publication and cleanup
+(`src/pending_lock.rs`). A scan can remove a pending file when its
+modification time is at least 60s from the current clock in either direction
+and the scan can take its flock.
+
+The borrow names let a scan clear what a power loss can leave:
 
 - A free borrow-named lease is removed without its record being read:
   temporary, record, then the lock. A removal that fails leaves the lock

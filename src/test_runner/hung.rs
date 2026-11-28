@@ -15,6 +15,9 @@ use super::{Attribution, HungTest, Leader, TimeoutReason};
 use crate::clean::layout::TEST_HUNG_SNAPSHOTS_KEPT;
 use crate::lockfile::RunToken;
 
+const EVIDENCE_FILE: &str = "evidence.txt";
+const WRITING_MARKER: &str = ".writing";
+
 /// A process whose threads may be the charged test's, with the test names
 /// its own stream had in flight. Only a process brokkr verified (a direct
 /// test binary, or a shim peer by its admitted identity) is a candidate, and
@@ -83,10 +86,6 @@ pub(super) fn record_hung_test(state_root: &Path, filed: Filed, gathered: &Gathe
     // config-dir `project_root` (`state_root`), not the code tree cargo runs
     // in - the two differ when brokkr.toml is one level above a foreign
     // checkout, and the foreign repo must stay clean.
-    static SNAPSHOTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _snapshots = SNAPSHOTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let snapshots = crate::clean::layout::ProjectState::new(state_root).test_hung_dir();
     let snapshot = RunToken::try_mint().and_then(|token| {
         let name = format!(
@@ -498,49 +497,118 @@ fn write_snapshot(root: &Path, name: &str, evidence: &str) -> io::Result<PathBuf
     fs::create_dir_all(root)?;
     let dir = root.join(name);
     fs::create_dir(&dir)?;
-    let path = dir.join("evidence.txt");
-    let mut file = match fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&path)
-    {
-        Ok(file) => file,
-        Err(e) => {
-            drop(fs::remove_dir(&dir));
-            return Err(e);
-        }
-    };
-    if let Err(e) = file.write_all(evidence.as_bytes()) {
-        drop(file);
-        drop(fs::remove_file(&path));
-        drop(fs::remove_dir(&dir));
+    let marker = dir.join(WRITING_MARKER);
+    // Publish the marker before exposing the evidence file. Its removal
+    // after the file closes makes this directory eligible for retention.
+    let written = fs::File::create_new(&marker)
+        .and_then(|_| fs::File::create_new(dir.join(EVIDENCE_FILE)))
+        .and_then(|mut file| file.write_all(evidence.as_bytes()));
+    if let Err(e) = written {
+        snapshot_cleanup_result(&dir, fs::remove_dir_all(&dir));
         return Err(e);
     }
-    drop(file);
+    fs::remove_file(marker)?;
     prune_snapshots(root, &dir);
     Ok(dir)
 }
 
-/// Keep the newest diagnostics alongside the one just written. Older names
-/// also participate, and directory symlinks are skipped.
-fn prune_snapshots(root: &Path, opening: &Path) {
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
+/// A snapshot's name is `<seconds>-<pid>-<token>-<label>`. Evidence under
+/// the original `<seconds>-<pid>-<label>` spelling also ages out.
+fn is_snapshot_name(name: &str) -> bool {
+    let Some((seconds, rest)) = name.split_once('-') else {
+        return false;
     };
-    let mut directories: Vec<_> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            if path == opening || !entry.file_type().ok()?.is_dir() {
-                return None;
-            }
-            let metadata = entry.metadata().ok()?;
-            Some((metadata.modified().unwrap_or(UNIX_EPOCH), path))
+    let Some((pid, rest)) = rest.split_once('-') else {
+        return false;
+    };
+    if !seconds
+        .parse::<u64>()
+        .is_ok_and(|value| value.to_string() == seconds)
+        || !pid
+            .parse::<u32>()
+            .is_ok_and(|value| value.to_string() == pid)
+    {
+        return false;
+    }
+    sanitize_path_component(rest) == rest
+        || rest.split_once('-').is_some_and(|(token, label)| {
+            RunToken::parse(token).is_some() && sanitize_path_component(label) == label
         })
-        .collect();
-    directories.sort_by(|a, b| b.cmp(a));
-    for (_, path) in directories.into_iter().skip(TEST_HUNG_SNAPSHOTS_KEPT - 1) {
-        drop(fs::remove_dir_all(path));
+}
+
+/// Only an ordinary directory with a known name and a single regular
+/// evidence file is a completed snapshot. Leave other contents alone.
+fn snapshot_modified(entry: &fs::DirEntry) -> io::Result<Option<SystemTime>> {
+    if !entry.file_name().to_str().is_some_and(is_snapshot_name) || !entry.file_type()?.is_dir() {
+        return Ok(None);
+    }
+    let path = entry.path();
+    let mut files = fs::read_dir(&path)?;
+    let Some(evidence) = files.next().transpose()? else {
+        return Ok(None);
+    };
+    if evidence.file_name() != EVIDENCE_FILE
+        || !evidence.file_type()?.is_file()
+        || files.next().transpose()?.is_some()
+    {
+        return Ok(None);
+    }
+    // A scan that overlaps file creation may miss a directory entry.
+    // Check the marker by name after observing evidence.
+    //
+    // Use the evidence mtime. Removing evidence changes the directory
+    // mtime and could make another pruner rank that same entry as newer.
+    match fs::symlink_metadata(path.join(WRITING_MARKER)) {
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => evidence.metadata()?.modified().map(Some),
+        Err(e) => Err(e),
+    }
+}
+
+/// Concurrent pruners use the same ordering. Each removes only entries
+/// for which it saw a full set of newer snapshots, and spares its own.
+fn prune_snapshots(root: &Path, opening: &Path) {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) => return snapshot_cleanup_result(root, Err(e)),
+    };
+    let mut directories = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                snapshot_cleanup_result(root, Err(e));
+                continue;
+            }
+        };
+        match snapshot_modified(&entry) {
+            Ok(Some(modified)) => directories.push((modified, entry.path())),
+            Ok(None) => {}
+            Err(e) => snapshot_cleanup_result(&entry.path(), Err(e)),
+        }
+    }
+    directories.sort_unstable();
+    for (_, path) in directories.into_iter().rev().skip(TEST_HUNG_SNAPSHOTS_KEPT) {
+        if path == opening {
+            continue;
+        }
+        let evidence = path.join(EVIDENCE_FILE);
+        if let Err(e) = fs::remove_file(&evidence) {
+            snapshot_cleanup_result(&evidence, Err(e));
+            continue;
+        }
+        snapshot_cleanup_result(&path, fs::remove_dir(&path));
+    }
+}
+
+fn snapshot_cleanup_result(path: &Path, result: io::Result<()>) {
+    if let Err(e) = result
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        crate::output::detail(&format!(
+            "hang snapshot cleanup at {}: {e}",
+            crate::output::path(path)
+        ));
     }
 }
 
@@ -763,10 +831,12 @@ mod retention_tests {
         let previous_count = TEST_HUNG_SNAPSHOTS_KEPT + 3;
         let first = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
         for n in 0..previous_count {
-            let dir = root.join(format!("snapshot-{n}"));
+            let dir = root.join(format!("123-42-test-{n}"));
             fs::create_dir(&dir).unwrap();
+            let evidence = dir.join(EVIDENCE_FILE);
+            fs::write(&evidence, "old evidence").unwrap();
             let modified = first + Duration::from_secs(60 * u64::try_from(n).unwrap());
-            fs::File::open(dir)
+            fs::File::open(evidence)
                 .unwrap()
                 .set_times(fs::FileTimes::new().set_modified(modified))
                 .unwrap();
@@ -774,10 +844,15 @@ mod retention_tests {
         let preserved = root.join("other-file");
         fs::write(&preserved, "untouched").unwrap();
         let link = root.join("other-link");
-        std::os::unix::fs::symlink(root.join("snapshot-0"), &link).unwrap();
-        let fresh = write_snapshot(&root, "snapshot-new", "new evidence").unwrap();
+        std::os::unix::fs::symlink(root.join("123-42-test-0"), &link).unwrap();
+        let fresh = write_snapshot(
+            &root,
+            "124-43-0123456789abcdef0123456789abcdef-new",
+            "new evidence",
+        )
+        .unwrap();
         for n in 0..previous_count {
-            assert_eq!(root.join(format!("snapshot-{n}")).exists(), n >= 4);
+            assert_eq!(root.join(format!("123-42-test-{n}")).exists(), n >= 4);
         }
         assert_eq!(
             fs::read_to_string(fresh.join("evidence.txt")).unwrap(),

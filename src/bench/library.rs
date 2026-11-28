@@ -9,21 +9,43 @@
 //! is `io.uring`), every segment letters, digits and `_`, never a dot, so a
 //! name names one file; a file whose path makes no such name, and every
 //! symbolic link, is not a module; [`module_name`] is that rule, and the
-//! registry check judges `bench_lib` entries by it too. The scan holds each directory open and
-//! opens what is inside it following no link, so nothing outside the
-//! directory is ever read, even if a path is swapped while it runs.
+//! registry check judges `bench_lib` entries by it too. The scan holds
+//! each directory open and reads modules through the inspected entries.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
-use super::lua;
+use super::{lua, registry};
 use crate::error::DevError;
 
 /// The library as one run sees it.
 pub(crate) struct Library {
     pub(crate) dir: PathBuf,
+    pub(super) location: std::io::Result<PathBuf>,
     pub(crate) modules: BTreeMap<String, Module>,
+    pub(super) incomplete: Vec<Incomplete>,
+}
+
+/// A source or listing failure. A directory problem can hide any
+/// module below that directory.
+pub(super) struct Incomplete {
+    pub(super) path: PathBuf,
+    pub(super) problem: String,
+    scope: IssueScope,
+}
+
+enum IssueScope {
+    Directory,
+    VanishedFile,
+    ObservedModule,
+}
+
+impl Incomplete {
+    pub(super) fn is_observed_module(&self) -> bool {
+        matches!(self.scope, IssueScope::ObservedModule)
+    }
 }
 
 /// One module: its file, its exact source and what compiling it gave.
@@ -89,99 +111,111 @@ impl Library {
                     crate::output::path(dir)
                 ))
             })?;
-        let mut modules = BTreeMap::new();
-        collect(&root, dir, &mut Vec::new(), &mut modules)?;
-        Ok(Self {
+        let mut library = Self {
             dir: dir.to_path_buf(),
-            modules,
-        })
-    }
-}
-
-/// Open `name` inside the directory `parent` holds, following no link and
-/// never blocking: `None` when it is a link or gone.
-fn open_at(parent: &std::fs::File, name: &str) -> std::io::Result<Option<std::fs::File>> {
-    use std::os::fd::{AsRawFd as _, FromRawFd as _};
-    let c_name = std::ffi::CString::new(name).map_err(std::io::Error::other)?;
-    // SAFETY: a valid descriptor and C string for the call's duration.
-    let fd = unsafe {
-        libc::openat(
-            parent.as_raw_fd(),
-            c_name.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        let error = std::io::Error::last_os_error();
-        return match error.raw_os_error() {
-            Some(libc::ELOOP | libc::ENOENT) => Ok(None),
-            _ => Err(error),
+            location: std::fs::canonicalize(registry::descriptor_path(&root)),
+            modules: BTreeMap::new(),
+            incomplete: Vec::new(),
         };
+        // Freeze even modules reached only by a late require. Reading on
+        // demand would let an edit change what later iterations see.
+        // Compile before timing, since the first require can be in bench().
+        // The compiler limits each source without a library-wide cap.
+        collect(&root, dir, Path::new(""), &mut library)?;
+        Ok(library)
     }
-    // SAFETY: openat just returned this descriptor, owned by nobody else.
-    Ok(Some(unsafe { std::fs::File::from_raw_fd(fd) }))
+
+    pub(super) fn incomplete_for(&self, name: &str) -> Option<&Incomplete> {
+        let mut path = self.dir.clone();
+        let mut segments = name.split('.');
+        let stem = segments.next_back()?;
+        path.extend(segments);
+        path.push(format!("{stem}.lua"));
+        self.incomplete
+            .iter()
+            .find(|issue| path == issue.path)
+            .or_else(|| {
+                self.incomplete.iter().rev().find(|issue| {
+                    matches!(issue.scope, IssueScope::Directory) && path.starts_with(&issue.path)
+                })
+            })
+    }
 }
 
 fn collect(
     dir: &std::fs::File,
     shown: &Path,
-    prefix: &mut Vec<String>,
-    modules: &mut BTreeMap<String, Module>,
+    prefix: &Path,
+    library: &mut Library,
 ) -> Result<(), DevError> {
-    use std::io::Read as _;
-    use std::os::fd::AsRawFd as _;
     let unreadable = |path: &Path, e: std::io::Error| {
         DevError::Config(format!(
             "bench_lib: {} cannot be read: {e}",
             crate::output::path(path)
         ))
     };
-    // The names of the directory held open, whatever its path names now.
-    let listing = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
-    let mut names: Vec<String> = std::fs::read_dir(&listing)
-        .map_err(|e| unreadable(shown, e))?
-        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-        .collect();
-    names.sort();
-    for name in names {
+    let (names, failures) = registry::list(dir).map_err(|e| unreadable(shown, e))?;
+    library
+        .incomplete
+        .extend(failures.into_iter().map(|problem| Incomplete {
+            path: shown.to_path_buf(),
+            problem,
+            scope: IssueScope::Directory,
+        }));
+    for name in names.iter().filter_map(|name| name.to_str()) {
         // Judged by name before anything is opened: an entry that could be
         // neither a module nor a directory of them (a README, a socket) is
         // never touched, so it cannot fail the scan.
-        let stem = name.strip_suffix(".lua").filter(|stem| is_segment(stem));
-        if stem.is_none() && !is_segment(&name) {
+        let possible_module = name.strip_suffix(".lua").is_some_and(is_segment);
+        let directory = is_segment(name);
+        if !possible_module && !directory {
             continue;
         }
-        let path = shown.join(&name);
-        let Some(file) = open_at(dir, &name).map_err(|e| unreadable(&path, e))? else {
-            continue;
-        };
-        let meta = file.metadata().map_err(|e| unreadable(&path, e))?;
-        if meta.is_dir() {
-            if is_segment(&name) {
-                prefix.push(name);
-                collect(&file, &path, prefix, modules)?;
-                prefix.pop();
+        let path = shown.join(name);
+        let entry = match registry::pin_at(dir, OsStr::new(name)) {
+            Ok(entry) => entry,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                library.incomplete.push(Incomplete {
+                    path,
+                    problem: "vanished while the directory was read".into(),
+                    scope: if directory {
+                        IssueScope::Directory
+                    } else {
+                        IssueScope::VanishedFile
+                    },
+                });
+                continue;
             }
+            Err(e) => return Err(unreadable(&path, e)),
+        };
+        let relative = prefix.join(name);
+        let meta = entry.metadata().map_err(|e| unreadable(&path, e))?;
+        if meta.is_dir() && directory {
+            collect(&entry, &path, &relative, library)?;
             continue;
         }
-        if stem.is_none() || !meta.is_file() {
+        if !meta.is_file() {
             continue;
         }
-        let relative: PathBuf = prefix
-            .iter()
-            .map(String::as_str)
-            .chain([name.as_str()])
-            .collect();
-        // The one name rule `check_registry` also excuses a module by.
         let Some(module) = module_name(&relative) else {
             continue;
         };
-        let mut source = Vec::new();
-        (&file)
-            .read_to_end(&mut source)
-            .map_err(|e| unreadable(&path, e))?;
+        let source = match registry::read_pinned(&entry) {
+            Ok(source) => source,
+            Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => {
+                // The compiler already refuses this source size. Keep the
+                // error demand-scoped without reading or storing a prefix.
+                library.incomplete.push(Incomplete {
+                    path,
+                    problem: e.to_string(),
+                    scope: IssueScope::ObservedModule,
+                });
+                continue;
+            }
+            Err(e) => return Err(unreadable(&path, e)),
+        };
         let compiled = lua::load_script(&source, Some(&path.display().to_string()), None);
-        modules.insert(
+        library.modules.insert(
             module,
             Module {
                 path,

@@ -99,12 +99,16 @@ pub(super) fn run(
     // A fresh hold's maintenance phase, before the command does anything:
     // what killed brokkr commands left goes now, and nothing this one makes
     // can be swept.
-    if let Some(phase) = _lock
+    let maintenance_removed = _lock
         .as_mut()
         .and_then(lockfile::LockGuard::take_maintenance)
-    {
-        crate::maintenance::run(phase, state_root.map(project::ProjectRoot::as_path));
-    }
+        .is_some_and(|phase| {
+            crate::maintenance::run(
+                phase,
+                state_root.map(project::ProjectRoot::as_path),
+                matches!(&cli.command, Command::Clean(_)),
+            )
+        });
     // Carry the detected tree even with an inactive policy so activation can
     // recover interrupted edits. Read-only modes only carry it when a Cargo
     // query needs a conditional hold.
@@ -378,7 +382,11 @@ pub(super) fn run(
             lib,
             detection,
         ),
-        _ => run_project(cli.command, require_detection(detection)?),
+        _ => run_project(
+            cli.command,
+            require_detection(detection)?,
+            maintenance_removed,
+        ),
     }
 }
 
@@ -478,7 +486,11 @@ fn with_target(program: &cli::ProgramArgs) -> Option<WithTarget<'_>> {
 
 // The project command table: one arm per subcommand, so its size tracks the CLI's.
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
-fn run_project(command: Command, detection: &project::Detection) -> Result<(), DevError> {
+fn run_project(
+    command: Command,
+    detection: &project::Detection,
+    maintenance_removed: bool,
+) -> Result<(), DevError> {
     let project = &detection.project;
     let dev_config = &detection.config;
     // The section parsed for `project`. Load already refused a missing
@@ -759,6 +771,7 @@ fn run_project(command: Command, detection: &project::Detection) -> Result<(), D
                 &detection.build_root,
                 CleanOpts {
                     cargo_swept,
+                    maintenance_removed,
                     worktrees: worktrees || all,
                     dry_run,
                 },

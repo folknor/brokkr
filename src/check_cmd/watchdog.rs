@@ -368,20 +368,20 @@ fn spawn_watchdog_worker(
 /// Collect a best-effort snapshot alongside shutdown. Killing can race this
 /// scan, so some descendants or file-lock waits may already be gone.
 fn collect_in_flight() -> String {
-    let (rows, own_wait) = crate::process::inflight::subtree(std::process::id());
-    render_in_flight(&rows, own_wait.as_ref())
+    let (rows, own_waits) = crate::process::inflight::subtree(std::process::id());
+    render_in_flight(&rows, &own_waits)
 }
 
 fn render_in_flight(
     rows: &[crate::process::inflight::InFlight],
-    own_wait: Option<&crate::process::inflight::LockWait>,
+    own_waits: &[crate::process::inflight::LockWait],
 ) -> String {
     let mut out = if rows.is_empty() {
         "in flight during watchdog shutdown: no child process found".to_owned()
     } else {
         format!("in flight during watchdog shutdown, {}:", output::count(rows.len(), "process"))
     };
-    if let Some(wait) = own_wait {
+    for wait in own_waits {
         out.push_str(&format!("\n  brokkr itself {}", render_wait(wait)));
     }
     for row in rows {
@@ -391,7 +391,7 @@ fn render_in_flight(
             .map(|secs| format!(" {}", output::format_duration(std::time::Duration::from_secs(secs))))
             .unwrap_or_default();
         out.push_str(&format!("\n{indent}{}{age} {}", row.pid, row.command));
-        if let Some(wait) = &row.waits_on {
+        for wait in &row.waits_on {
             out.push_str(&format!("\n{indent}  {}", render_wait(wait)));
         }
     }
@@ -401,7 +401,9 @@ fn render_in_flight(
 fn render_wait(wait: &crate::process::inflight::LockWait) -> String {
     let path = wait.path.as_deref().unwrap_or("an unnamed file");
     match &wait.holder {
-        Some((pid, command)) => format!("waits on a file lock on {path}, held by {pid} {command}"),
+        Some((pid, command)) => {
+            format!("waits on a file lock on {path}, reported holder PID {pid} ({command})")
+        }
         None => format!("waits on a file lock on {path}"),
     }
 }
@@ -658,19 +660,22 @@ mod watchdog_tests {
         use crate::process::inflight::{InFlight, LockWait};
         let rows = vec![
             InFlight { depth: 0, pid: 10, age_secs: Some(120), command: "cargo metadata --no-deps".into(),
-                waits_on: Some(LockWait { path: Some("/c/.package-cache".into()), holder: Some((20, "cargo miri test".into())) }) },
-            InFlight { depth: 0, pid: 11, age_secs: None, command: "sh -c cargo miri test".into(), waits_on: None },
-            InFlight { depth: 1, pid: 20, age_secs: Some(119), command: "cargo miri test".into(), waits_on: None },
+                waits_on: vec![LockWait { path: Some("/c/.package-cache".into()), holder: Some((20, "cargo miri test".into())) }] },
+            InFlight { depth: 0, pid: 11, age_secs: None, command: "sh -c cargo miri test".into(), waits_on: Vec::new() },
+            InFlight { depth: 1, pid: 20, age_secs: Some(119), command: "cargo miri test".into(), waits_on: Vec::new() },
         ];
-        let text = render_in_flight(&rows, None);
+        let text = render_in_flight(&rows, &[]);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[0], "in flight during watchdog shutdown, 3 processes:");
         assert!(lines[1].starts_with("  10 ") && lines[1].ends_with(" cargo metadata --no-deps"), "{text}");
-        assert_eq!(lines[2], "    waits on a file lock on /c/.package-cache, held by 20 cargo miri test");
+        assert_eq!(
+            lines[2],
+            "    waits on a file lock on /c/.package-cache, reported holder PID 20 (cargo miri test)"
+        );
         assert_eq!(lines[3], "  11 sh -c cargo miri test");
         assert!(lines[4].starts_with("    20 "), "{text}");
         assert_eq!(
-            render_in_flight(&[], None),
+            render_in_flight(&[], &[]),
             "in flight during watchdog shutdown: no child process found"
         );
     }

@@ -47,12 +47,11 @@ collide with a param. brokkr's options are:
 - **`--commit REF`**: build REF in a persistent worktree, as `brokkr build
   --commit` does, and run it. The benches are always the working tree's:
   HEAD's scripts serve every commit, and branch on `since()` (see
-  Builtins). A Git LFS object the server can no longer serve is left as its
-  pointer file rather than failing the worktree; brokkr warns about every
-  such file and stores it in the run's `build.lfs_pointers`. A root
-  `Cargo.lock` the commit doesn't track is seeded from the live tree's
-  (`brokkr man run commit`). Given more than once, only with `--rounds`,
-  the commits are the competitors (see Rounds).
+  Builtins). The run's `build.lfs_pointers` records the path and object ID
+  of each Git LFS pointer brokkr finds in the checkout. brokkr seeds an
+  untracked root `Cargo.lock` from the live tree's. See `brokkr man run commit`
+  for the worktree warning and lockfile rules. Given more than once, only
+  with `--rounds`, the commits are the competitors (see Rounds).
 - **`--iterations N`**: how many iterations, overriding the bench table's
   `iterations` setting (default 3 when absent). Any positive u32 count is
   accepted, including one larger than the bench default. The result is the
@@ -365,10 +364,10 @@ These rules apply to modules:
   its directories joined by dots, every segment letters, digits and `_`, so
   `io/uring.lua` is `io.uring`. A file whose path makes no such name, and a
   symbolic link, isn't a module.
-- brokkr reads the whole directory once when the run starts and compiles
-  every module then, so an edit during a run changes nothing, as for the
-  script. A module that doesn't compile fails only the `require` that names
-  it.
+- brokkr reads the whole library at startup and compiles its modules then.
+  Later edits leave the run's scripts and modules as loaded. A module that
+  doesn't compile or exceeds dellingr's source-size limit fails only the
+  `require` that names it.
 - A module runs on its first `require` in a Lua state, the state the script
   runs in. Its chunk runs at top level whatever phase asked for it, so
   loading it launches nothing and makes no handle even inside `bench()`
@@ -384,10 +383,10 @@ These rules apply to modules:
   bench-config`, Validating a script). What it shares is what it returns.
   Mutating a shared table (`record`, `string`) is still possible, and is
   the module's own business.
-- brokkr stores every module a run's validate, preflight or iteration asked
-  for, loaded or not, with the run, with its file and exact source (see
-  Stored runs). `brokkr results --compare` then names a changed helper as
-  `modules.NAME.source`. A library module never required isn't stored.
+- For each module a run's validate, preflight or iteration asks for, brokkr
+  stores the file and exact source when it read the complete source within
+  dellingr's limit (see Stored runs). `brokkr results --compare` then names
+  a changed helper as `modules.NAME.source`.
 
 ## Dry run
 
@@ -419,9 +418,10 @@ A contract test runs a bench's real script against scripted fixtures and
 asserts what it did: the argv it built, which config key it read, that it
 honours a stop marker, what record and verdict it leaves, why it fails.
 There is no build, no data, no child process and no store. The test files
-are Lua: every regular `.lua` file under the directory `bench_tests` names
-(`brokkr man bench-config`, `bench_tests`). `brokkr check`'s `bench` phase
-runs them all, and so does `brokkr bench --test`, which takes no lock.
+are Lua. brokkr runs each regular `.lua` file it discovers under the
+directory `bench_tests` names (`brokkr man bench-config`, `bench_tests`).
+The `bench` phase of `brokkr check` and `brokkr bench --test` both run them.
+The latter takes no lock.
 
 This test runs one arm and asserts its outcome, reason and argv:
 
@@ -1109,7 +1109,9 @@ can't tell which process wrote it. Marking is per call, so a pipeline marks
 only its instrumented stage.
 
 `record.hotpath` is the script's own, and brokkr never fills it. A script
-that sets it, to `r.hotpath` say, gets it rendered beside the record.
+can set it to `r.hotpath` to render the report beside the record. See
+`brokkr man results script-benches-hotpath-reports` for how brokkr shows
+an unreadable report.
 
 ## Files
 
@@ -1409,8 +1411,9 @@ The stored config is one TOML document with these tables:
 - **`[run]`**: the live project root and build root, under `--commit` too.
 - **`[script]`**: the bench, the file its script came from, and the exact
   source as `source`, or `source_hex` when it isn't UTF-8.
-- **`[modules.NAME]`**: each `bench_lib` module the run asked for, its file
-  as `origin` and its exact source the same way; absent when there was none.
+- **`[modules.NAME]`**: each module the run asked for whose source brokkr
+  read in full. It has the module's file as `origin` and its exact source
+  in the same format as the script.
 - **`[config]`**: brokkr.toml as composed, includes folded and the
   user-wide layer beneath, every table's keys sorted.
 

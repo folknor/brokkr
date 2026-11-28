@@ -115,7 +115,7 @@ pub(crate) fn server(name: &str, limits: Limits) -> Server {
         limits,
         limits.validate().unwrap(),
         queue,
-        Some(BUILD.into()),
+        wire::Identity::for_server("test", Some(BUILD.into()), None),
     ));
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     runtime.spawn(async move {
@@ -587,7 +587,7 @@ impl Pending {
                 limits,
                 limits.validate().unwrap(),
                 queue,
-                None,
+                wire::Identity::for_server("test", None, None),
             )),
             jobs,
         }
@@ -709,7 +709,12 @@ fn a_withdrawn_entry_still_counts_toward_the_queue_bound() {
     };
     let budget = limits.validate().unwrap();
     let (queue, jobs) = std::sync::mpsc::sync_channel(limits.queue);
-    let shared = crate::http::Shared::new(limits, budget, queue.clone(), None);
+    let shared = crate::http::Shared::new(
+        limits,
+        budget,
+        queue.clone(),
+        wire::Identity::for_server("test", None, None),
+    );
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .start_paused(true)

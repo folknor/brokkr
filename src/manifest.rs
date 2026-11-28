@@ -8,7 +8,8 @@
 //! unless a project opts a check in.
 //!
 //! `ManifestDeps` is the shared `toml_edit` walker over package, target and
-//! workspace dependency tables.
+//! workspace dependency tables. Worktree placement also reads the root's
+//! source overrides through `dependency_paths`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
@@ -174,16 +175,44 @@ impl<'a> ManifestDeps<'a> {
     }
 }
 
+/// Paths declared in Cargo dependency tables, plus `[patch.<source>]` and
+/// `[replace]` when this is the workspace root. Source overrides do not count
+/// as dependency declarations for the structural or inheritance checks.
+pub(crate) fn dependency_paths(
+    doc: &DocumentMut,
+    is_workspace_root: bool,
+) -> impl Iterator<Item = &str> {
+    let dependency_tables = ManifestDeps::new(doc)
+        .tables
+        .into_iter()
+        .map(|dep| dep.table);
+    let patches = doc
+        .get("patch")
+        .filter(|_| is_workspace_root)
+        .and_then(Item::as_table_like)
+        .into_iter()
+        .flat_map(TableLike::iter)
+        .filter_map(|(_, source)| source.as_table_like());
+    let replacements = doc
+        .get("replace")
+        .filter(|_| is_workspace_root)
+        .and_then(Item::as_table_like);
+    dependency_tables
+        .chain(patches)
+        .chain(replacements)
+        .flat_map(TableLike::iter)
+        .filter_map(|(_, spec)| spec.as_table_like()?.get("path")?.as_str())
+}
+
 fn dependency_table_kind(name: &str) -> Option<DependencyKind> {
     DEPENDENCY_TABLES
         .iter()
         .find_map(|(table, kind)| (*table == name).then_some(*kind))
 }
 
-/// Parse the exact manifest bytes shared by the structural checker and the
-/// workspace-dependency phase. `toml_edit` preserves the decorations needed
-/// for grouping and ordering checks while exposing the same table values to
-/// the inheritance walker.
+/// Parse the manifest bytes for structural checks, dependency inheritance
+/// and worktree placement. `toml_edit` preserves the decorations needed for
+/// grouping and ordering checks alongside the table values.
 pub(crate) fn parse_manifest_bytes(bytes: &[u8]) -> Result<DocumentMut, String> {
     let text = std::str::from_utf8(bytes).map_err(|e| format!("not valid UTF-8 ({e})"))?;
     text.parse::<DocumentMut>().map_err(|e| e.to_string())

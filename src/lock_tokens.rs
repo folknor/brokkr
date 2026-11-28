@@ -48,7 +48,7 @@ impl std::fmt::Debug for AcqId {
     }
 }
 
-/// Public identity for a registered test-run liveness file.
+/// Public token for runs and token-named entries such as leases and queue records.
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub struct RunToken(Hex128);
 

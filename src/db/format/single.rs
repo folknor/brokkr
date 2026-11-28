@@ -1,5 +1,5 @@
 use super::super::types::{KvClass, short_uuid};
-use super::super::{Distribution, KvPair, StoredRow};
+use super::super::{Distribution, KvPair, StoredRow, iteration_walls_are_contiguous};
 use super::table::{format_wall, format_wall_value};
 
 /// Format a single result row as a standalone labelled block.
@@ -137,14 +137,24 @@ fn identity_fields(row: &StoredRow) -> Vec<(String, String)> {
 /// legacy and microsecond samples.
 fn format_elapsed_with_iterations(row: &StoredRow) -> String {
     let best = format_wall(row.elapsed);
+    if !iteration_walls_are_contiguous(&row.iterations) {
+        let walls: Vec<String> = row
+            .iterations
+            .iter()
+            .map(|&(index, wall)| {
+                let index = index.map_or_else(|| "?".to_owned(), |index| index.to_string());
+                format!("{index}: {}", format_wall(wall))
+            })
+            .collect();
+        return format!("{best} (incomplete iteration walls: {})", walls.join(" / "));
+    }
     if row.iterations.len() < 2 {
         return best;
     }
     let walls: Vec<String> = row
         .iterations
         .iter()
-        .copied()
-        .map(format_wall_value)
+        .map(|&(_, wall)| format_wall_value(wall))
         .collect();
     format!(
         "{best} (best of {}: {} ms)",

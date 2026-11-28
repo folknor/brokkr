@@ -100,6 +100,8 @@ pub enum BenchScript {
     Inline {
         source: String,
         declared_in: PathBuf,
+        /// The map in the text that supplied `source`, or why it is unavailable.
+        lines: Result<crate::bench::script_lines::LineMap, String>,
     },
     /// `script_file = "..."`, resolved against the directory of the config
     /// file that set it (`declared_in`) to the absolute `path`.
@@ -1056,6 +1058,7 @@ fn bench_script(
             Ok(BenchScript::Inline {
                 source,
                 declared_in: origin.file.to_path_buf(),
+                lines: sources.inline_script_lines(origin.file, name),
             })
         }
         (None, Some(file)) => {
@@ -1263,7 +1266,7 @@ mod tests {
         let cat = &benches["cat"];
         assert!(matches!(
             &cat.script,
-            BenchScript::Inline { source, declared_in }
+            BenchScript::Inline { source, declared_in, .. }
                 if source == "function bench() end" && declared_in.ends_with("brokkr.toml")
         ));
         assert_eq!(cat.target.as_deref(), Some("pbfhogg"));

@@ -80,9 +80,11 @@ lines and the in-flight listing each run on their own worker thread beside
 the kill, so a write or `/proc` read that blocks can't delay it. Between the
 two lines, a third lists what was in flight. It shows the descendants still
 live when it was read as a tree, with PID, age and command line; since the
-kill races the scan, some may already be gone. Under any process blocked on a
-file lock (brokkr included), it shows the locked file and the process holding
-it, read from `/proc/locks`.
+kill races the scan, some may already be gone. Under each process, brokkr
+included, it lists every file-lock wait `/proc/locks` attributes to it, with
+the locked file and the PID the kernel reports on the grant. That PID is
+advisory: a flock can outlive the process that took it, through an inherited
+descriptor.
 
 The ceiling names only the phase whose clock ran out. The listing names what
 the run was waiting on, which can be something else:
@@ -198,8 +200,11 @@ then attempts the kill whether or not they finished. On a kernel before
 Linux 6.9, a group whose leader brokkr has already reaped is not
 signalled, since its number may belong to another group by then.
 
-A snapshot outlives the run, a later interrupt included. Only `brokkr clean`
-and the retention bound (the newest 16) remove it.
+A snapshot outlives the run, a later interrupt included. Each new capture
+keeps the newest 16 completed snapshots, ranked by their `evidence.txt`
+modification time, and removes older ones, best effort. The capture that
+triggered the prune is always spared. Entries it doesn't recognize, and
+snapshots still being written, stay until `brokkr clean`.
 
 The three clocks mean:
 
@@ -322,7 +327,9 @@ line. The lines mean:
   processes".
 - **`cgroup`** shows everything Linux charged to the hold's
   `brokkr-ACQUISITION_ID` cgroup since entry. This includes the holder and
-  work by processes that have since exited or reparented.
+  work by processes that have since exited or reparented. The member count
+  is a bounded sample. When enumeration hits a limit or can't read part of
+  the group, the line adds `(membership sample incomplete)`.
 - **`last marker`** is the latest sidecar phase marker the holder has seen in
   this hold, with how long ago. It's a marker observed, not proof of the
   child's current step.
@@ -333,9 +340,16 @@ its `cgroup.procs`. Root skips accounting because root ownership alone can't
 establish delegation.
 
 If brokkr skips cgroup accounting, it records the reason in the run log, or
-prints it when no log is open and quiet mode is off. Setup failures warn
-with the failed operation and its reason. The command continues with
-process sampling.
+prints it when no log is open and quiet mode is off. When several writable
+mounts resolve the holder's group, the reason lists each one rejected, with
+its reason. Setup failures warn with the failed operation and its reason.
+The command continues with process sampling.
+
+Setup also sweeps leftover `brokkr-*` groups in the parent, but only those
+carrying brokkr's ownership attribute for the acquisition in their name.
+Where the cgroup filesystem refuses user xattrs, it sweeps by name alone.
+Otherwise an unmarked group, such as one a crash during setup left, can
+remain.
 
 The holder never waits on `brokkr lock`: the socket serves the latest sample
 and starts a fresh one. `brokkr lock` asks once more half a second later when
@@ -366,9 +380,11 @@ Treat the list as observed, not complete. A process that cleared its
 environment, or work a daemon does on the hold's behalf, isn't in it. The
 "environment(s) not inspectable" count covers processes whose membership
 couldn't be checked and could still be the hold's. They aren't already
-listed, and they started after the hold began, since an older process can't
-have its token. So the same user's long-lived unrelated processes don't show
-up there.
+listed, and they started after the cutoff, since an older process can't have
+its token. The cutoff is the hold's estimated start in clock ticks, or the
+holder process's own start when that estimate is unavailable. So the same
+user's long-lived unrelated processes don't show up there. With neither
+cutoff known, older processes can count too.
 
 Rows form a tree. A process comes before the processes it started, indented
 beneath it. A process whose parent isn't in the sample, or was cut by the

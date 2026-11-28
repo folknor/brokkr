@@ -1057,7 +1057,10 @@ fn migrate_extra_object(
                     insert_kv_from_json(conn, run_id, &prefixed, v)?;
                 }
             }
-            // Thread data rows.
+            // v2 stored thread state and display strings without requiring
+            // an OS thread id or a numeric metric. Keep that evidence. A
+            // missing name leaves a row with an empty name for the reader
+            // to count as unusable alongside the rest of the report.
             if let Some(data) = threads_obj.get("data").and_then(|v| v.as_array()) {
                 for entry in data {
                     let s = |k: &str| entry.get(k).and_then(|v| v.as_str()).map(String::from);
@@ -1089,6 +1092,11 @@ fn migrate_extra_object(
 }
 
 /// Migrate a hotpath functions section (timing or alloc) from JSON to the child table.
+///
+/// v3's columns hold the original display strings. The current capture
+/// decoder requires numeric evidence to admit a function and would drop
+/// display-only legacy rows here. Preserve those values and the ordinals,
+/// including unreadable entries that count toward the typed view's loss.
 fn migrate_hotpath_section(
     conn: &rusqlite::Connection,
     run_id: i64,
@@ -2378,9 +2386,9 @@ mod tests {
         assert_eq!(
             rows[0].iterations,
             vec![
-                crate::db::Wall::LegacyMillis(0),
-                crate::db::Wall::LegacyMillis(2),
-                crate::db::Wall::LegacyMillis(1),
+                (Some(0), crate::db::Wall::LegacyMillis(0)),
+                (Some(1), crate::db::Wall::LegacyMillis(2)),
+                (Some(2), crate::db::Wall::LegacyMillis(1)),
             ]
         );
         assert_eq!(rows[0].elapsed, crate::db::Wall::LegacyMillis(0));

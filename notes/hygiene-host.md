@@ -78,13 +78,6 @@ Sites: `src/host/storage.rs`, `src/disk_gate.rs`, `src/health.rs`, `src/bench/ho
 Enforcement: a typed mount identity and probe result, one disk-policy owner with named thresholds, and an explicit decision on unknown.
 Reported by: host-fs-output.
 
-## HOST-011 - Memory absence becomes a factual zero
-
-Sites: `src/host/memory.rs`, `src/bench/runner/mod.rs`, `src/bench/host_trace.rs`, `src/history_cmd.rs`.
-One meminfo decoder now keeps presence, and bench, history and host trace record absence. The four `env` memory fields still fall back to a number, and the stored metric is host-wide `MemAvailable`, which ignores a tighter container ceiling (cgroup headroom would need its own field).
-Enforcement: give `env` the same absent rendering.
-Reported by: host-fs-output, results-server-and-stores.
-
 ## HOST-013 - Procfs facts are re-derived by every consumer
 
 Sites: `src/process/mod.rs`, `src/process/table.rs`, `src/process/inflight.rs`, `src/lock/collector.rs`, `src/lock/presentation.rs`, `src/check_cmd/watchdog.rs`, `src/sidecar.rs`, `src/sidecar_fmt.rs`, `src/bench/host_trace.rs`, `src/serve/registry.rs`, `src/lock/hold_protocol.rs`.
@@ -247,3 +240,10 @@ Sites: `src/env.rs`, `src/output/child.rs`, `src/git.rs`, `src/cli/visibility.rs
 Probes now have deadlines and report each failure mode, and Cargo metadata affects only the target row. `env` still has its own 3 s HEAD probe because `git::head` has a fixed 120 s budget; it should call `git::head` once that accepts a deadline. The tool catalogue omits pnpm for litehtml (`src/cli/visibility.rs`). Command history, recorded after `env` prints, still reads Git with the 120 s HEAD budget and five unbounded tree-state captures (`src/history_cmd.rs`, `src/git/tree_state.rs`).
 Enforcement: a caller deadline on `git::head`, and pnpm in the catalogue.
 Reported by: host-fs-output, visual-projects.
+
+## HOST-034 - The atomic-write module header names retired callers
+
+Sites: `src/atomic_write.rs`.
+The module header still gives `brokkr.toml` edits and dataset downloads as callers. Current callers are hash-cache and Cargo-config updates for `replace`, and visual baseline artifacts for `Staged`.
+Enforcement: reword the header around what the tiers guarantee rather than naming callers.
+Reported by: wave 8 fixer (lateral).

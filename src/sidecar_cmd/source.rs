@@ -162,14 +162,14 @@ fn typed_wall_us(
     best: usize,
     total: usize,
     elapsed: db::Wall,
-    iterations: &[db::Wall],
+    iterations: &[(Option<i64>, db::Wall)],
 ) -> Option<i64> {
     let wall = if run >= total {
         return None;
     } else if run == best {
         elapsed
-    } else if iterations.len() == total {
-        *iterations.get(run)?
+    } else if iterations.len() == total && db::iteration_walls_are_contiguous(iterations) {
+        iterations.get(run)?.1
     } else {
         return None;
     };
@@ -185,9 +185,10 @@ mod tests {
         let best = db::Wall::from_micros(1_234);
         let other = db::Wall::from_legacy_millis(7);
         assert_eq!(typed_wall_us(1, 1, 2, best, &[]), Some(1_234));
-        assert_eq!(typed_wall_us(0, 1, 2, best, &[other, best]), Some(7_000));
-        assert_eq!(typed_wall_us(0, 1, 2, best, &[best]), None);
-        assert_eq!(typed_wall_us(2, 1, 2, best, &[other, best]), None);
+        let iterations = [(Some(0), other), (Some(1), best)];
+        assert_eq!(typed_wall_us(0, 1, 2, best, &iterations), Some(7_000));
+        assert_eq!(typed_wall_us(0, 1, 2, best, &[(Some(0), best)]), None);
+        assert_eq!(typed_wall_us(2, 1, 2, best, &iterations), None);
     }
 
     #[test]

@@ -9,6 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::error::DevError;
+use crate::maintenance::{Candidate, Location, Scan};
 use crate::runnables::{Staging, ensure_cache_dir};
 
 #[cfg(launch_helper)]
@@ -17,6 +18,40 @@ static BYTES: &[u8] = include_bytes!(env!("BROKKR_LAUNCH_HELPER"));
 /// The helper's file name. It switches mode on it: under this name it takes
 /// `--plan` and `--probe`; a copy under any other name is a peer launcher.
 pub(crate) const NAME: &str = "brokkr-launch";
+
+const HELPERS_DIR: &str = "helper";
+
+/// The digest an explicit clean must keep. With no embedded helper there
+/// is no current digest to use as the basis for pruning the cache.
+fn current_digest() -> Option<String> {
+    #[cfg(launch_helper)]
+    {
+        Some(digest_name(BYTES))
+    }
+    #[cfg(not(launch_helper))]
+    {
+        None
+    }
+}
+
+fn digest_name(bytes: &[u8]) -> String {
+    format!("{:032x}", xxhash_rust::xxh3::xxh3_128(bytes))
+}
+
+fn is_digest_dir_name(name: &str) -> bool {
+    name.len() == 32 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Explicit clean prunes obsolete digests under its fresh global hold.
+pub(crate) fn scan_obsolete(scan: &mut Scan<'_>, launch: &Location) {
+    if let Some(current) = current_digest() {
+        scan.matching(
+            &launch.join(HELPERS_DIR),
+            Candidate::ObsoleteHelper,
+            |name, kind| kind.is_dir() && name != current.as_str() && is_digest_dir_name(name),
+        );
+    }
+}
 
 /// The path of this brokkr's helper, written there first if absent.
 pub(crate) fn path() -> Result<PathBuf, DevError> {
@@ -44,11 +79,10 @@ fn install_at(base: &Path, bytes: &[u8]) -> Result<PathBuf, DevError> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-    let digest = format!("{:032x}", xxhash_rust::xxh3::xxh3_128(bytes));
     std::fs::create_dir_all(base)?;
-    let helpers = base.join("helper");
+    let helpers = base.join(HELPERS_DIR);
     ensure_cache_dir(&helpers)?;
-    let dir = helpers.join(digest);
+    let dir = helpers.join(digest_name(bytes));
     // The publication lock serializes helper writers. Reuse and launch by
     // path assume other processes leave this per-user cache alone.
     ensure_cache_dir(&dir)?;
@@ -96,9 +130,7 @@ fn install_at(base: &Path, bytes: &[u8]) -> Result<PathBuf, DevError> {
 #[cfg_attr(not(launch_helper), allow(dead_code))]
 fn remove_staging(helpers: &Path) -> std::io::Result<()> {
     for dir in std::fs::read_dir(helpers)?.flatten() {
-        let is_digest = dir.file_name().to_str().is_some_and(|name| {
-            name.len() == 32 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        });
+        let is_digest = dir.file_name().to_str().is_some_and(is_digest_dir_name);
         if !is_digest || !dir.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }

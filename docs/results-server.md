@@ -27,11 +27,11 @@ stay there. Without the key, nothing changes: brokkr keeps its own local
 store.
 
 A configured server that can't be reached fails the command after retrying
-for a bounded time; there is no offline spool. `brokkr bench` checks that
-the server answers, with this brokkr's protocol, before it builds anything,
-so an unreachable server costs no measurement. A server lost during the run
-fails the publication, and the error says whether the run may still have
-been stored; `brokkr results UUID` then shows whether it was.
+for a bounded time; there is no offline spool. Before building anything,
+`brokkr bench` checks that the endpoint identifies itself as a
+`brokkr-results-server` speaking this brokkr's protocol. A server lost during
+the run fails the publication, and the error says whether the run may still
+have been stored. Run `brokkr results UUID` to see whether it was.
 
 ## Running
 
@@ -87,8 +87,8 @@ fields are these:
 - **`build`**: a digest of the executable the process runs, read when it
   started; absent if the server couldn't read its own executable.
 - **`stamp`**: the build stamp `brokkr install` wrote into that executable
-  (`brokkr man run`, Build stamp). The server omits the field when the stamp
-  is missing or unreadable.
+  (`brokkr man run`, Build stamp). The server reads it at startup and omits
+  the field when the stamp is missing or unreadable.
 
 `brokkr --version` asks this route and prints the server's stamp and
 protocol under its own. `GET /bench?probe=HEX` also echoes the probe, 1 to
@@ -102,8 +102,12 @@ refuse each other: upgrade them together.
 ## Deployment example
 
 One way to run the server is a systemd user service on a host that stays
-up, published to a tailnet with Tailscale Serve. Adapt the paths, port and
-names to your setup. This unit runs the server:
+up, published to a tailnet with Tailscale Serve. Match the unit's
+`--listen` address to the proxy upstream and the deploy URL. Match the
+client URL's port to the proxy's HTTPS listener. Adapt the addresses and
+paths to your setup.
+
+This unit runs the server:
 
 ```ini
 # ~/.config/systemd/user/brokkr-results-server.service
@@ -176,12 +180,16 @@ timeout_secs = 300
 
 The declaration has three keys:
 
-- **`url`**: the server's own endpoint on this host, normally its loopback
-  listen address, not a proxy in front of it. No query or fragment.
+- **`url`**: the full HTTP or HTTPS identity URL, normally the loopback
+  listen address followed by `/bench`. Another path works when a proxy
+  routes it to `/bench`, since deploy checks the answer, not the path.
+  Give a host and a numeric port if you specify one. Omit the
+  query and fragment. Deploy validates the URL before running the restart.
 - **`restart`**: the command that restarts the server, run directly (no
   shell) from the home directory with deploy's own environment. A hook that
   strips `XDG_RUNTIME_DIR`, which `systemctl --user` needs, gets it back
-  here, as above, with your uid.
+  here, as above, with your uid. Deploy reports restart failures without
+  displaying the command or its arguments.
 - **`timeout_secs`** (default 300): counts from deploy startup and covers
   the declaration, executable digest, restart command and probes. It uses
   the monotonic clock, so time asleep doesn't count. Once the declaration is

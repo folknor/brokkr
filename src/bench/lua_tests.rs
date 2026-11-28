@@ -242,16 +242,14 @@ fn a_misspelt_builtin_is_a_problem_at_its_line() {
 }
 
 /// The config file's lines: TOML whose script starts on line 3.
-fn mapped_lines(name: &str) -> crate::bench::script_lines::LineMap {
-    let dir = crate::test_scratch::scratch("bench_lua", name);
-    let file = dir.join("brokkr.toml");
+fn mapped_lines() -> crate::bench::script_lines::LineMap {
     let source = "function bench()\n  local x = nil\n  x()\nend\n";
-    std::fs::write(
-        &file,
-        format!("[bench.cat]\nscript = \"\"\"\n{source}\"\"\"\n"),
-    )
-    .unwrap();
-    crate::bench::script_lines::locate(&file, "cat", source).unwrap()
+    let text = format!("[bench.cat]\nscript = \"\"\"\n{source}\"\"\"\n");
+    let table: toml::Table = toml::from_str(&text).unwrap();
+    crate::bench::script_lines::map_layer(&text, &table)
+        .remove("cat")
+        .unwrap()
+        .unwrap()
 }
 
 /// A library of `modules` (name with `/`, source) in its own directory.
@@ -391,7 +389,7 @@ fn require_refuses_what_is_not_one_clean_export() {
     let (sample, _) = run("function bench() require('a') end", Fake::default());
     assert!(reason(&sample).contains("no bench_lib is configured"));
 
-    let lines = mapped_lines("module-lines");
+    let lines = mapped_lines();
     let source = "function bench()\n  local x = nil\n  require('raises')\nend\n";
     let script = load_script(source.as_bytes(), Some("brokkr.toml"), Some(lines))
         .unwrap()
@@ -440,7 +438,7 @@ fn a_module_is_checked_against_the_builtins_alone() {
 /// failure all name the config file's lines.
 #[test]
 fn errors_name_the_config_files_lines() {
-    let lines = mapped_lines("lines");
+    let lines = mapped_lines();
     let err = check(b"function bench()\n  return (\nend\n", Some(&lines)).unwrap_err();
     assert_eq!(err.line, 5, "{err}");
 

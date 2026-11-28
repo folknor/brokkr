@@ -39,10 +39,10 @@ elapsed  592200.412 ms (best of 3: 592200.412 / 611400.090 / 634100.733 ms)
 
 The walls are never sorted, because the order is the signal: iteration 1
 fastest and 3 slowest is drift under the run, iteration 1 slowest is a cold
-page cache on the first pass. `elapsed_us` is NULL unless every iteration
-had a microsecond reading, and rows without microseconds render the integer
-milliseconds. Rows recorded before schema v16 have no iteration data, and
-rows before schema v19 no per-iteration microseconds.
+page cache on the first pass. Rows recorded before schema v16 have no
+iteration data, and rows before schema v19 have no per-iteration
+microseconds. See `brokkr man results precision` for how stored precision
+and incomplete lists appear.
 
 ### prev fields
 
@@ -531,9 +531,9 @@ reports:
 
 - for the process stream, ms and `% of wall` when the selected run has a
   usable recorded wall. In a typed session, the best run uses its results
-  row, and other runs use the iteration walls when the list covers the
-  session. Without a usable wall, the view reports totals alone and JSONL
-  omits `wall_us` and `wall_fraction`.
+  row. Other runs use the iteration walls when their stored indices cover
+  every run in the session. Without a usable wall, the view reports totals
+  alone and JSONL omits `wall_us` and `wall_fraction`.
 - for a call with boundaries, ms and `%` of the call's own wall (return minus
   entry)
 - for any other call stream, ms alone, since the process wall would

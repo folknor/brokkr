@@ -700,9 +700,10 @@ pub(crate) fn timestamp(unix_ms: i64) -> String {
     }
 }
 
-/// `record.hotpath` rendered by the typed rows' printer: the hotpath JSON
-/// report as the profiled program wrote it. `Err` with the value as compact
-/// JSON when nothing in it is a recognizable report.
+const MAX_HOTPATH_FALLBACK_BYTES: usize = 2048;
+
+/// Render `record.hotpath` with the typed rows' printer. When it holds no
+/// recognizable report, return the compact JSON if it fits the display limit.
 fn hotpath_report(
     record: &serde_json::Map<String, serde_json::Value>,
     top: usize,
@@ -711,7 +712,16 @@ fn hotpath_report(
     Some(
         crate::db::hotpath_data_from_json(value)
             .and_then(|data| crate::hotpath_fmt::format_hotpath_report(&data, top))
-            .ok_or_else(|| value.to_string()),
+            .ok_or_else(|| {
+                let mut json = [0; MAX_HOTPATH_FALLBACK_BYTES];
+                let mut remaining = json.as_mut_slice();
+                // A slice writer makes serialization stop at the limit.
+                if serde_json::to_writer(&mut remaining, value).is_err() {
+                    return format!("<JSON exceeds {MAX_HOTPATH_FALLBACK_BYTES} bytes>");
+                }
+                let len = MAX_HOTPATH_FALLBACK_BYTES - remaining.len();
+                String::from_utf8_lossy(&json[..len]).into_owned()
+            }),
     )
 }
 

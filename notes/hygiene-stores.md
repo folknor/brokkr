@@ -59,13 +59,6 @@ It's optional and starts at launch, after resolution, digesting, admission and c
 Enforcement: run and stage budgets, VM fuel, an unwind-safe watcher guard, and an injected scheduler.
 Reported by: bench.
 
-## STORE-007 - Script loading and registry read different evidence
-
-Sites: `src/bench/library.rs`, `src/bench/registry.rs`, `src/bench/runner/contract/mod.rs`, `src/bench/script_lines.rs`.
-The registry reports entry errors and checks no-follow types. The library drops failed entries, skips ones that vanish on open, and later calls a demanded module missing, and it reads and compiles the whole tree. Contract discovery checks regular files through descriptors, then the runner reopens pathnames with `fs::read` (a FIFO blocks). Static checking and running each build inline source maps by rereading the declaring TOML.
-Enforcement: a shared bounded source loader with identity, bytes, provenance and a line map.
-Reported by: bench.
-
 ## STORE-008 - Pairing keys and document validity have several decoders
 
 Sites: `src/bench/store/document.rs`, `src/bench/store/marks.rs`, `src/bench/results/compare.rs`, `src/bench/results/rounds.rs`, `src/bench/store/read.rs`, `src/bench/store/write.rs`, `src/bench/runner/stored_config.rs`, `src/bench/results/config_diff.rs`, `src/bench/results/annotations.rs`.
@@ -92,8 +85,8 @@ Reported by: bench.
 ## STORE-013 - Endpoint and identity have several definitions
 
 Sites: `src/bench/store/wire.rs`, `src/config_parts/user.rs`, `src/bin/results_server/identity.rs`, `src/bin/results_server/deploy.rs`, `src/bench/remote.rs`, `src/version_cmd.rs`, `src/bin/results_server/http.rs`, `docs/results-server.md`, `reference/bench-store.md`.
-`wire::PATH` owns `/bench`, but `ResultsServer::parse` appends a literal `/bench`. Deploy takes the full route and appends a literal `?probe=`, also spelled in the server's parser. The client refuses credentials and bad explicit ports. Deploy separately checks scheme, host, query and fragment, without credential or port checks or a check that the URL names the identity route, and finds a wrong route only after running the restart command. The client accepts explicit port `0` and arbitrary prefixes. Bench startup accepts JSON with the expected `protocol` alone. The version banner accepts any JSON, can print it as an unstamped server, and drops the local protocol line on a stamp read error. Deploy requires `server`, protocol, nonce and a 32-character hex build. The version request duplicates the client's headers, status handling and JSON parsing with its own timeouts. The deployment example repeats backend and public ports across `ExecStart`, the proxy and the configs. The listen address is a required CLI value with no default. The identity defect is in `bugs.md`.
-Enforcement: a parsed URL type with base and identity-endpoint constructors, one identity codec with purpose-specific policies, and tests run against the real handler.
+Config and deploy now share URL parsing, the `/bench` constant and the probe query, one identity codec serves bench, version and deploy, and the GET exchange is shared. Still open: the user-wide `results_server` key accepts port `0` and arbitrary prefixes (stricter validation would reject configs that load today); a bad deploy prefix can still surface only after restart; the deployment examples repeat backend and public port literals across consumers.
+Enforcement: config-contract approval for stricter key validation.
 Reported by: launch-and-install, bench, results-server-and-stores, config-cli-startup, host-fs-output, worktree-clean-git-deps.
 
 ## STORE-014 - Proxy policy is ambient
@@ -130,20 +123,6 @@ Sites: `src/bin/results_server/owner.rs`, `src/bench/store/schema.rs`, `src/bin/
 The server checks the DB and its link count before opening the side lock, then opens SQLite by path. The lock open follows symlinks with no type or link check. Local publishers and the reader's migration path ignore the lock, and a server can be pointed at the user's local DB and migrate it. `open_read_only` can migrate and create side files. `open_existing` opens and drops a connection to prove existence, then opens again. Serve creates the parent, `FILE.lock`, enables WAL and migrates before binding, so a port conflict leaves a migrated store. The CLI accepts any absolute DB path with ordinary permissions. A `wal` answer doesn't prove the mount gives the locking semantics needed.
 Enforcement: explicit store-opening roles with one migration owner, a service-owned data directory, and mutations ordered after bind.
 Reported by: bench, results-server-and-stores.
-
-## STORE-019 - Deploy hands process policy to the host
-
-Sites: `src/bin/results_server/deploy.rs`, `src/bin/results_server/deploy_tests.rs`, `docs/results-server.md`.
-Declarations are bounded regular files read under a deadline, the watchdog tells timeout from disconnect, termination reports kill and reap errors, and restart and identity polling share an injectable clock. Inherited PATH, environment and streams stay as documented, so a descendant can still hold the caller's pipe open, and restart failure diagnostics can expose secrets passed in argv.
-Enforcement: redact restart argv in diagnostics.
-Reported by: results-server-and-stores.
-
-## STORE-020 - The server reads its stamp lazily
-
-Sites: `src/bin/results_server/identity.rs`, `src/bin/results_server/http.rs`.
-A process-wide `OnceLock` does synchronous file I/O on a Tokio thread at the first GET, so concurrent first requests wait together and readiness is advertised before the stamp is known. Without `/proc/self/exe` the server runs but can't confirm a deploy. Reading the stamp before admission needs `main.rs` and `http.rs` to call the identity module at startup; priming inside the digest reader would add stamp I/O to deploy. See also `hygiene-cargo.md` (build stamp format).
-Enforcement: resolve identity before admission through an injected reader.
-Reported by: results-server-and-stores.
 
 ## Typed stores and history
 
@@ -291,13 +270,6 @@ Reported by: visual-projects.
 Sites: `src/datasets/status.rs`, `src/bench/view.rs`, `src/clean/layout.rs`, `src/config_parts/parser.rs`, `src/config_parts/schema.rs`, `src/bench/params.rs`, `../pbfhogg/crates/devkit/src/registry.rs`, `../pbfhogg/crates/devkit/src/selection.rs`, `docs/brokkr.toml.datasets.md`.
 Inventory enumerates file kinds, the bench view walks raw TOML, and cleanup reconstructs PBF and OSC paths itself, including the `base` sentinel and an old OSC fallback. Brokkr accepts a whitespace-only file name and arbitrary OSC keys, while pbfhogg trims and needs canonical sequences. The `Bbox` invariant is split between a public parser and `FromStr`, and pbfhogg has its own with a different range policy. `path` and `xxh128` are independently optional, so a pin with no path loads and does nothing. "Under data" is only documentation. Inventory rehashes aliases, has no work budget, conflates unreadable with absent, and keeps only the first line of errors. Validation defects are in `bugs.md`.
 Enforcement: one typed registry (file, tree, sequence, bounds and pin types) used by inventory, binding, cleanup and standalone consumers, with shared config fixtures. The devkit parser divergence is filed as pbfhogg#86.
-Reported by: visual-projects.
-
-## STORE-046 - Dataset registration now has a different writer
-
-Sites: `docs/brokkr.toml.md`, `docs/projects/pbfhogg.md`, `../pbfhogg/crates/devkit/src/registry.rs`.
-The in-tree commands are gone, and the writer is `pbfhogg-devkit`. It reads an editable document and later atomically replaces it, without comparing the current bytes or holding a transaction, so manual edits can be lost, and a directory-sync failure after rename can report failure after the edit took effect.
-Enforcement: version-checked updates with a published or unconfirmed outcome. Cross-repo, filed as pbfhogg#86. The brokkr side is the stale writer claim in `docs/brokkr.toml.md`.
 Reported by: visual-projects.
 
 ## STORE-047 - Retired project and dataset config paths

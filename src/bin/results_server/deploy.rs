@@ -24,9 +24,9 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
+use ureq::http::Uri;
 
-use crate::identity::{self, SERVER};
-use crate::store::wire;
+use crate::{endpoint, identity, wire};
 
 /// Where the declaration lives, relative to the home directory.
 pub(crate) const DECLARATION: &str = ".config/brokkr-results-server/deploy.toml";
@@ -51,18 +51,21 @@ const BACKOFF_MAX: Duration = Duration::from_secs(2);
 /// How often a running restart command is checked on.
 const RESTART_POLL: Duration = Duration::from_millis(50);
 
-/// This host's results server, as its operator declared it.
-#[derive(Debug, Deserialize)]
+/// The declaration as read from TOML.
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Declaration {
-    /// The endpoint probed: the server on this host directly, normally its
-    /// loopback listen address, `http://127.0.0.1:8650/bench`.
-    pub(crate) url: String,
-    /// The command that restarts it, run directly (no shell) from the home
-    /// directory with the environment deploy was given.
-    pub(crate) restart: Vec<String>,
-    /// Seconds from deploy startup on the monotonic clock.
+struct DeclarationFile {
+    url: String,
+    restart: Vec<String>,
     #[serde(default = "default_timeout")]
+    timeout_secs: u64,
+}
+
+/// This host's results server, with the probe URL already validated.
+#[cfg_attr(test, derive(Debug))]
+pub(crate) struct Declaration {
+    pub(crate) url: Uri,
+    pub(crate) restart: Vec<String>,
     pub(crate) timeout_secs: u64,
 }
 
@@ -222,7 +225,7 @@ pub(crate) fn load(path: &Path) -> Result<Option<Declaration>, String> {
     }
     let text =
         std::str::from_utf8(&bytes).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let declaration: Declaration = toml::from_str(text).map_err(|e| {
+    let declaration: DeclarationFile = toml::from_str(text).map_err(|e| {
         // The source excerpt and the decoder's message can expose values or keys.
         let location = e
             .span()
@@ -235,34 +238,26 @@ pub(crate) fn load(path: &Path) -> Result<Option<Declaration>, String> {
     })?;
     declaration
         .check()
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(Some(declaration))
+        .map(Some)
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-impl Declaration {
-    fn check(&self) -> Result<(), String> {
-        // The declaration may contain userinfo, even when its URL fails to
-        // parse. Name the setting in diagnostics without printing its value.
-        if self.url.contains(['?', '#']) {
-            return Err("url has a query or fragment; deploy adds its own probe".to_owned());
-        }
-        let uri: ureq::http::Uri = self
-            .url
-            .parse()
-            .map_err(|e| format!("url does not parse: {e}"))?;
-        if !matches!(uri.scheme_str(), Some("http" | "https")) {
-            return Err("url is not http or https".to_owned());
-        }
-        if uri.host().is_none_or(str::is_empty) {
-            return Err("url names no host".to_owned());
-        }
+impl DeclarationFile {
+    fn check(self) -> Result<Declaration, String> {
+        let url = endpoint::from_identity_url(&self.url)?;
         RestartPlan::new(&self.restart)?;
         if self.timeout_secs == 0 {
             return Err("timeout_secs is 0".to_owned());
         }
-        Ok(())
+        Ok(Declaration {
+            url,
+            restart: self.restart,
+            timeout_secs: self.timeout_secs,
+        })
     }
+}
 
+impl Declaration {
     /// The instant the deploy must be done by, counted from `start`.
     pub(crate) fn deadline(&self, start: Instant) -> Result<Instant, String> {
         start
@@ -306,7 +301,6 @@ impl Clock for Monotonic {
 }
 
 pub(crate) struct RestartPlan<'a> {
-    argv: &'a [String],
     program: &'a str,
     args: &'a [String],
 }
@@ -320,11 +314,7 @@ impl<'a> RestartPlan<'a> {
         if argv.iter().any(|arg| arg.contains('\0')) {
             return Err("restart contains a NUL byte".into());
         }
-        Ok(Self {
-            argv,
-            program,
-            args,
-        })
+        Ok(Self { program, args })
     }
 
     pub(crate) fn run<C: RestartChild>(
@@ -334,47 +324,39 @@ impl<'a> RestartPlan<'a> {
         clock: &impl Clock,
         launch: impl FnOnce(&mut Command) -> io::Result<C>,
     ) -> Result<(), String> {
-        let shown = || self.argv.join(" ");
+        // Any element of the declaration, including argv[0], can hold a
+        // secret. Report the phase and outcome without displaying argv.
         let mut command = Command::new(self.program);
         // The declaration controls PATH lookup and the environment. Output
         // remains the restart command's direct connection to the caller.
+        // Descendants can keep those descriptors open after deploy exits.
         command
             .args(self.args)
             .current_dir(cwd)
             .stdin(Stdio::null());
         // Reading the executable may have used the entire deploy budget.
         if clock.now() >= deadline {
-            return Err(format!(
-                "the deadline passed before the restart command `{}` was run",
-                shown()
-            ));
+            return Err("the deadline passed before the restart command was run".into());
         }
-        let mut child = launch(&mut command)
-            .map_err(|e| format!("cannot run the restart command `{}`: {e}", shown()))?;
+        let mut child =
+            launch(&mut command).map_err(|e| format!("cannot run the restart command: {e}"))?;
         loop {
             match child.try_wait() {
                 Ok(Some(status)) if status.success() => return Ok(()),
                 Ok(Some(status)) => {
-                    return Err(format!(
-                        "the restart command `{}` failed: {status}",
-                        shown()
-                    ));
+                    return Err(format!("the restart command failed: {status}"));
                 }
                 Ok(None) => {}
                 Err(e) => {
                     let ended = stop(&mut child);
-                    return Err(format!(
-                        "cannot wait for the restart command `{}`: {e}; {ended}",
-                        shown()
-                    ));
+                    return Err(format!("cannot wait for the restart command: {e}; {ended}"));
                 }
             }
             let remaining = deadline.saturating_duration_since(clock.now());
             if remaining.is_zero() {
                 let ended = stop(&mut child);
                 return Err(format!(
-                    "the restart command `{}` did not finish within the deadline; {ended}; what it started may still complete",
-                    shown()
+                    "the restart command did not finish within the deadline; {ended}; what it started may still complete"
                 ));
             }
             clock.sleep(RESTART_POLL.min(remaining));
@@ -434,7 +416,7 @@ fn stop(child: &mut impl RestartChild) -> Termination {
 
 /// Probe `url` until an answer reports `digest`. The error is the last
 /// thing seen when the deadline passed.
-fn confirm(url: &str, digest: &str, deadline: Instant) -> Result<(), String> {
+fn confirm(url: &Uri, digest: &str, deadline: Instant) -> Result<(), String> {
     let agent = probe_agent();
     probe_until(digest, deadline, &Monotonic, |timeout| {
         observe(&agent, url, timeout)
@@ -489,11 +471,10 @@ pub(crate) fn probe_until(
 }
 
 /// One probe: the build a valid answer made for it reports.
-pub(crate) fn observe(agent: &ureq::Agent, url: &str, timeout: Duration) -> Result<String, String> {
+pub(crate) fn observe(agent: &ureq::Agent, url: &Uri, timeout: Duration) -> Result<String, String> {
     let probe = identity::fresh_probe()?;
-    let mut response = agent
-        .get(&format!("{url}?probe={probe}"))
-        .header(wire::PROTOCOL_HEADER, wire::PROTOCOL_VERSION.to_string())
+    let uri = endpoint::with_probe(url, &probe)?;
+    let mut response = endpoint::get(agent, uri)
         .config()
         .timeout_global(Some(timeout))
         .build()
@@ -515,29 +496,15 @@ pub(crate) fn observe(agent: &ureq::Agent, url: &str, timeout: Duration) -> Resu
 /// The build an identity answer reports, if it is one made for `probe` by a
 /// server of this protocol.
 pub(crate) fn judge(body: &[u8], probe: &str) -> Result<String, String> {
-    let answer: serde_json::Value =
-        serde_json::from_slice(body).map_err(|_| "its answer is not JSON".to_owned())?;
-    let field = |name: &str| answer.get(name).and_then(serde_json::Value::as_str);
-    if field("server") != Some(SERVER) {
-        return Err("its answer is not a brokkr results server's".to_owned());
-    }
-    let protocol = answer.get("protocol").and_then(serde_json::Value::as_u64);
-    if protocol != Some(u64::from(wire::PROTOCOL_VERSION)) {
+    let answer = wire::Identity::decode(body)?;
+    if !answer.matches_protocol() {
         return Err(format!(
             "it speaks protocol {}, this build {}",
-            protocol.map_or_else(|| "none".to_owned(), |p| p.to_string()),
+            answer.protocol,
             wire::PROTOCOL_VERSION
         ));
     }
-    if field("probe") != Some(probe) {
-        return Err("its answer was not made for this probe".to_owned());
-    }
-    match field("build") {
-        Some(build) if build.len() == 32 && build.bytes().all(|b| b.is_ascii_hexdigit()) => {
-            Ok(build.to_ascii_lowercase())
-        }
-        _ => Err("it reports no build".to_owned()),
-    }
+    answer.build_for_probe(probe).map_err(str::to_owned)
 }
 
 #[cfg(test)]
@@ -546,7 +513,7 @@ mod tests {
 
     #[test]
     fn url_refusal_omits_credentials() {
-        let declaration = Declaration {
+        let declaration = DeclarationFile {
             url: "http://user:secret@host/bench?unexpected=1".to_owned(),
             restart: vec!["true".to_owned()],
             timeout_secs: 10,
@@ -562,7 +529,7 @@ mod tests {
     fn an_uppercase_build_is_normalized_for_comparison() {
         let build = "00112233445566778899aabbccddeeff";
         let answer = serde_json::json!({
-            "server": SERVER,
+            "server": "brokkr-results-server",
             "protocol": wire::PROTOCOL_VERSION,
             "probe": "ab",
             "build": build.to_ascii_uppercase(),

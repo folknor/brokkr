@@ -58,24 +58,22 @@ pub(crate) fn host_available_mib() -> Option<i64> {
         .and_then(|mib| i64::try_from(mib).ok())
 }
 
-/// The `env` report's existing whole-MiB fields, with its zero fallback.
+/// The `env` report's host-wide readings, in whole MiB.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct MemoryInfo {
-    pub total_mb: u64,
-    pub available_mb: u64,
-    pub swap_total_mb: u64,
-    pub swap_free_mb: u64,
+    pub total_mb: Option<u64>,
+    pub available_mb: Option<u64>,
+    pub swap_total_mb: Option<u64>,
+    pub swap_free_mb: Option<u64>,
 }
 
 pub(crate) fn collect() -> MemoryInfo {
-    // Keep the env report's numeric interface at this boundary. New stored
-    // evidence uses the optional procfs readings above.
     let memory = ProcMeminfo::read();
     MemoryInfo {
-        total_mb: memory.total_kib.unwrap_or_default() / KIB_PER_MIB,
-        available_mb: memory.available_mib().unwrap_or_default(),
-        swap_total_mb: memory.swap_total_kib.unwrap_or_default() / KIB_PER_MIB,
-        swap_free_mb: memory.swap_free_kib.unwrap_or_default() / KIB_PER_MIB,
+        total_mb: memory.total_kib.map(|kib| kib / KIB_PER_MIB),
+        available_mb: memory.available_mib(),
+        swap_total_mb: memory.swap_total_kib.map(|kib| kib / KIB_PER_MIB),
+        swap_free_mb: memory.swap_free_kib.map(|kib| kib / KIB_PER_MIB),
     }
 }
 

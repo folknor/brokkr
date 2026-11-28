@@ -105,24 +105,31 @@ fn format_library_cli_comparison(rows: &[db::StoredRow]) -> Option<String> {
     let walls_us = |row: &db::StoredRow| {
         row.iterations
             .iter()
-            .map(|w| w.micros().unwrap_or_else(|| w.ms().saturating_mul(1_000)))
+            .map(|&(_, w)| w.micros().unwrap_or_else(|| w.ms().saturating_mul(1_000)))
             .collect::<Vec<_>>()
     };
     let library_us = walls_us(call);
     let cli_us = walls_us(cli);
-    let call = command.rsplit('/').next().unwrap_or(command);
+    let call_name = command.rsplit('/').next().unwrap_or(command);
     let meta = |key| library_metadata(cli, key).map(ToString::to_string);
     let prep = meta("library.prep").unwrap_or_else(|| "dataset-page-cache-v1".to_owned());
     let mut lines = vec![
         format!(
-            "library vs CLI, call {call}: library first, each after {prep} preparation; \
+            "library vs CLI, call {call_name}: library first, each after {prep} preparation; \
              the CLI interval ({interval}) includes option handling, output and scratch setup, \
              process policy, publication and the printed summary"
         ),
         library_arm("library", &library_us),
         library_arm("CLI", &cli_us),
     ];
-    let ratio = match library_paired_ratio(&library_us, &cli_us) {
+    let paired_ratio = if db::iteration_walls_are_contiguous(&cli.iterations)
+        && db::iteration_walls_are_contiguous(&call.iterations)
+    {
+        library_paired_ratio(&library_us, &cli_us)
+    } else {
+        Err("an arm has incomplete iteration walls".to_owned())
+    };
+    let ratio = match paired_ratio {
         Ok(ratio) => format!("{ratio:.3}"),
         Err(reason) => format!("unavailable, {reason}"),
     };
@@ -670,7 +677,7 @@ mod tests {
         assert!(report.contains("library vs CLI, call read"));
         assert!(report.contains("median of the paired ratios: 1.500"));
         assert!(report.contains("adjusted NOFILE"));
-        rows[0].iterations[0] = db::Wall::from_micros(0);
+        rows[0].iterations[0].1 = db::Wall::from_micros(0);
         let report = format_library_cli_comparison(&rows).unwrap();
         assert!(report.contains("unavailable, pair 0 has a non-positive reading"));
         rows[0].kv.clear();

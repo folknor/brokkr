@@ -776,9 +776,9 @@ pub struct StoredRow {
     /// change *what* ran, not just metadata. Empty for the vast majority
     /// of historical rows predating the capture feature.
     pub captured_env: BTreeMap<String, String>,
-    /// Per-iteration walls in execution order (index = `run_idx`). A legacy
-    /// entry retains millisecond-only precision independently of its peers.
-    pub iterations: Vec<Wall>,
+    /// Walls paired with their stored `run_idx`, in execution order. A
+    /// noninteger index is absent. Each wall retains its measured precision.
+    pub iterations: Vec<(Option<i64>, Wall)>,
     pub distribution: Option<Distribution>,
     pub hotpath: Option<HotpathData>,
 }

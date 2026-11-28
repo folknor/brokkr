@@ -1,18 +1,14 @@
 //! Git LFS pointers left in a `--commit` worktree.
 //!
-//! A worktree is cut with `GIT_LFS_SKIP_DOWNLOAD_ERRORS=1`, so an LFS object
-//! the server no longer has (or cannot serve right now) is left as its pointer
-//! file instead of failing the checkout. Commits whose LFS history has rotted
-//! stay buildable; the cost is that some tracked files may hold pointer text
-//! rather than their content. [`inspect`] finds those files on every admission
-//! of a worktree, cut or reused, so the caller can say so.
+//! A worktree is cut with `GIT_LFS_SKIP_DOWNLOAD_ERRORS=1`, so a suppressed
+//! download error can leave pointer text on disk. Skipped smudging and
+//! committed pointer text can leave the same bytes. [`inspect`] reports the
+//! bytes a build would see at admission, including when the worktree is reused.
 //!
-//! Found by content, not by attribute: a candidate is a regular-file blob of at
-//! most [`POINTER_MAX`] bytes in the commit's tree, and it is unresolved when
-//! the file on disk parses as an LFS pointer. An attribute is a routing rule
-//! that can change after the checkout (an `info/attributes` edit) or differ
-//! from the one the blob was committed under; the bytes on disk are what a
-//! build or a script reads.
+//! A candidate is a regular-file blob of at most [`POINTER_LIMIT`] bytes in
+//! the commit's tree. The scan reads each candidate's worktree bytes. Git
+//! attributes route filters and can change after checkout or differ from the
+//! attributes in effect when the blob was committed.
 //!
 //! The scope is the snapshot at admission: tracked files of this repository,
 //! not the contents of submodules, not the integrity of hydrated payloads, and
@@ -26,8 +22,8 @@ use std::path::Path;
 
 use crate::error::DevError;
 
-/// Git LFS never treats a blob over this size as a pointer.
-const POINTER_MAX: u64 = 1024;
+/// The exclusive size limit for pointer text in the Git LFS v1 spec.
+const POINTER_LIMIT: u64 = 1024;
 
 /// The version URLs git-lfs accepts on a pointer's first line.
 const VERSIONS: [&str; 3] = [
@@ -45,9 +41,8 @@ pub struct Pointer {
     pub oid: String,
 }
 
-/// The tracked files of the checkout at `checkout` whose content is an LFS
-/// pointer, sorted by path. A tracked file missing from the checkout is an
-/// error: `--commit` worktrees are full checkouts.
+/// Files containing pointer text among the tracked candidates, sorted by path.
+/// A missing candidate still refuses admission.
 pub fn inspect(checkout: &Path) -> Result<Vec<Pointer>, DevError> {
     let listing = ls_tree(checkout)?;
     let mut found = Vec::new();
@@ -55,7 +50,11 @@ pub fn inspect(checkout: &Path) -> Result<Vec<Pointer>, DevError> {
         let Some((path, size)) = candidate(entry)? else {
             continue;
         };
-        if size > POINTER_MAX {
+        // Keep the existing absence check even for a blob exactly at the
+        // cutoff. Git status handles ordinary deletions before this scan.
+        // Checking every larger path here would also turn intentionally
+        // omitted non-LFS paths in sparse checkouts into new LFS refusals.
+        if size > POINTER_LIMIT {
             continue;
         }
         let rel = Path::new(OsStr::from_bytes(path));
@@ -109,13 +108,13 @@ fn candidate(entry: &[u8]) -> Result<Option<(&[u8], u64)>, DevError> {
     Ok(Some((path, size)))
 }
 
-/// The oid of the pointer at `file`, `None` when its content is anything
-/// else. Opened without following a symlink and read no further than a
-/// pointer can reach, so a hydrated payload of any size costs one short read.
+/// Return the oid when the regular file at `file` contains pointer text.
+/// The open rejects a final symlink and skips waiting on a FIFO before the
+/// file type check. Reads stop at the pointer size limit.
 fn read_pointer(file: &Path, rel: &Path) -> Result<Option<String>, DevError> {
     let opened = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(file);
     let handle = match opened {
         Ok(handle) => handle,
@@ -143,67 +142,107 @@ fn read_pointer(file: &Path, rel: &Path) -> Result<Option<String>, DevError> {
         return Ok(None);
     }
     let mut head = Vec::new();
-    handle.take(POINTER_MAX + 1).read_to_end(&mut head)?;
-    if head.len() as u64 > POINTER_MAX {
+    handle.take(POINTER_LIMIT).read_to_end(&mut head)?;
+    if head.len() as u64 == POINTER_LIMIT {
         return Ok(None);
     }
     Ok(parse(&head))
 }
 
-/// The oid of a git-lfs pointer, `None` for any other content. A pointer is
-/// `key value` lines: `version` first with a known URL, a `sha256` `oid`, a
-/// decimal `size`, and any `ext-*` extension lines.
+/// Recognize nonempty v1 pointer text from the on-disk snapshot. The Git LFS
+/// v3.8.0 `lfs/pointer_test.go` fixtures cover legacy URLs, CRLF, trailing
+/// whitespace, extension records and invalid keys. `git lfs pointer --check`
+/// takes one file and returns a verdict without the decoded oid. The local
+/// recognizer keeps the scan independent of the optional executable.
 fn parse(text: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(text).ok()?;
-    let mut lines = text.lines();
+    let mut lines = std::str::from_utf8(text)
+        .ok()?
+        .trim()
+        .lines()
+        .filter(|line| !line.is_empty());
     let version = lines.next()?.strip_prefix("version ")?;
-    if !VERSIONS.contains(&version.trim_end()) {
+    if !VERSIONS.contains(&version) {
         return None;
     }
-    let (mut oid, mut size) = (None, None);
-    for line in lines.filter(|l| !l.is_empty()) {
-        let (key, value) = line.split_once(' ')?;
-        match key {
-            "oid" => {
-                let hex = value.strip_prefix("sha256:")?;
-                if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return None;
-                }
-                oid = Some(value.to_owned());
-            }
-            "size" => size = Some(value.parse::<u64>().ok()?),
-            k if k.starts_with("ext-") => {}
-            _ => return None,
-        }
+    let size = lines
+        .next_back()?
+        .strip_prefix("size ")?
+        .parse::<i64>()
+        .ok()?;
+    if size < 0 {
+        return None;
     }
-    size?;
-    oid
+    let mut oid = None;
+    let mut extension_priorities = [false; 10];
+    for line in lines {
+        let (key, value) = line.split_once(' ')?;
+        if key == "oid" && oid.is_none() {
+            oid = Some(pointer_oid(value)?);
+            continue;
+        }
+        // Git LFS rejects unknown keys. Treat them and duplicate fields as
+        // unrecognized content so ambiguous text never drives an LFS warning.
+        let [digit @ b'0'..=b'9', b'-', first, ..] = key.strip_prefix("ext-")?.as_bytes() else {
+            return None;
+        };
+        if !first.is_ascii_alphanumeric() && *first != b'_' {
+            return None;
+        }
+        let priority = usize::from(*digit - b'0');
+        if std::mem::replace(&mut extension_priorities[priority], true) {
+            return None;
+        }
+        pointer_oid(value)?;
+    }
+    oid.map(str::to_owned)
 }
 
-/// The operator line for a worktree admitted with pointers: how many, and the
-/// first few by path. `None` when there are none.
-pub fn warning(commit: &str, pointers: &[Pointer]) -> Option<String> {
-    const SHOWN: usize = 10;
+fn pointer_oid(value: &str) -> Option<&str> {
+    let hex = value.strip_prefix("sha256:")?;
+    (hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .then_some(value)
+}
+
+/// A bounded, single-line preview of an operator path. Escape before
+/// counting bytes and keep each escape sequence whole.
+fn path_preview(path: &str, limit: usize) -> String {
+    const TRUNCATED_END: &str = "...\"";
+    let mut preview = String::from("\"");
+    for ch in path.chars() {
+        let escaped = ch.escape_default();
+        if preview.len() + escaped.clone().count() + TRUNCATED_END.len() > limit {
+            preview.push_str(TRUNCATED_END);
+            return preview;
+        }
+        preview.extend(escaped);
+    }
+    preview.push('"');
+    preview
+}
+
+/// The operator line for a worktree admitted with pointer text, including
+/// its checkout and a sample of paths. `None` when there are no pointers.
+pub fn warning(checkout: &Path, commit: &str, pointers: &[Pointer]) -> Option<String> {
+    const SHOWN: usize = 3;
+    const CHECKOUT_LIMIT: usize = 160;
+    const PATH_LIMIT: usize = 72;
     if pointers.is_empty() {
         return None;
     }
-    let mut paths: Vec<&str> = pointers
+    let mut paths: Vec<String> = pointers
         .iter()
         .take(SHOWN)
-        .map(|p| p.path.as_str())
+        .map(|p| path_preview(&p.path, PATH_LIMIT))
         .collect();
     let rest = pointers.len().saturating_sub(SHOWN);
-    let more = format!("{rest} more");
     if rest > 0 {
-        paths.push(&more);
+        paths.push(format!("{rest} more"));
     }
     Some(format!(
-        "worktree for {commit}: {} tracked file{} left as Git LFS pointer{} (object unreachable \
-         when the worktree was cut), a build or script reading {} sees pointer text: {}",
+        "worktree for {commit} at {} contains {} tracked file{} with Git LFS pointer text: {}",
+        path_preview(&crate::output::path(checkout).to_string(), CHECKOUT_LIMIT),
         pointers.len(),
         if pointers.len() == 1 { "" } else { "s" },
-        if pointers.len() == 1 { "" } else { "s" },
-        if pointers.len() == 1 { "it" } else { "them" },
         paths.join(", ")
     ))
 }
