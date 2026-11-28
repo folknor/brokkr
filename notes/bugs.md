@@ -37,12 +37,6 @@ Sites: `src/bench/publication.rs`, `docs/commands/bench.md`.
 `Subject::run` tells the operator `brokkr results UUID` "shows whether it landed", and the bench guide repeats it, but a lookup can find different content under the uuid (a final conflict) or run before an outstanding write commits, so it does not settle the question by itself.
 Reported by: unknown-outcome diagnostic spar (lateral).
 
-## BUG-192 - A large dirty listing fails capture before the dirty refusal
-
-Sites: `src/worktree.rs`, `src/git/tree_state.rs`.
-Worktree admission reads Git status through the capped capture before either inventory, so a big enough dirty listing fails on the cap instead of reaching the usual dirty-tree refusal.
-Reported by: wave 15 fixer (lateral).
-
 ## BUG-193 - More readers still open by name or read past their size check
 
 Sites: `src/test_runner/plan.rs`, `src/launch/probed.rs`, `src/litehtml/cmd.rs`, `src/litehtml/reference.rs`, `src/visual/compare.rs`, `src/sluggrs/inputs.rs`.

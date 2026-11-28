@@ -67,12 +67,15 @@ pub(crate) fn run_read(
 }
 
 /// Reduce NUL-terminated stdout records in order. Publish the accumulator
-/// only after Git exits successfully and both pipes have drained.
+/// only after Git exits successfully and both pipes have drained. The reducer
+/// runs on the stdout reader, so it must stay in-memory: time it spends is
+/// taken from the drain, not from Git.
 pub(crate) fn fold_nul_records<T: Send + 'static>(
     cwd: &Path,
     operation: &str,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     env: &[(&str, &str)],
+    deadline: ReadDeadline,
     initial: T,
     mut reduce: impl FnMut(&mut T, &[u8]) -> Result<(), DevError> + Send + 'static,
 ) -> Result<T, DevError> {
@@ -123,7 +126,7 @@ pub(crate) fn fold_nul_records<T: Send + 'static>(
             chunk = &chunk[end + 1..];
         }
     });
-    capture(command, cwd, operation, ReadDeadline::Standard, Some(sink))?;
+    capture(command, cwd, operation, deadline, Some(sink))?;
     let (result, pending) = Arc::into_inner(state)
         .ok_or_else(|| DevError::Internal(format!("{label}: stdout reader still owns its result")))?
         .into_inner()

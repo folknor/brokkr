@@ -588,6 +588,7 @@ fn outside_path_deps(checkout: &Path) -> Result<Vec<OsString>, DevError> {
             ("GIT_NOGLOB_PATHSPECS", "0"),
             ("GIT_ICASE_PATHSPECS", "0"),
         ],
+        crate::git::ReadDeadline::Standard,
         Vec::new(),
         move |manifests, record| {
             manifests.push(manifest_path(&root, record)?);

@@ -49,9 +49,7 @@ pub(crate) fn test_git_tree(module: &str, name: &str) -> PathBuf {
 /// `None` when git cannot be asked (not a repository); callers then treat
 /// every error as a candidate.
 pub fn unstaged_files(project_root: &Path) -> Option<HashSet<PathBuf>> {
-    crate::git::TreeState::read_for_check(project_root)
-        .and_then(|state| state.unstaged_files(project_root))
-        .ok()
+    crate::git::TreeState::read_unstaged(project_root).ok()
 }
 
 /// What kind of work is uncommitted in the working tree.
@@ -113,9 +111,7 @@ pub(crate) struct EditSource {
 impl TreeSnapshot {
     pub(crate) fn load(project_root: &Path) -> Result<Self, crate::error::DevError> {
         let files = crate::gremlins::tracked_files(project_root)?;
-        let unstaged = match crate::git::TreeState::read_for_check(project_root)
-            .and_then(|state| state.unstaged_files(project_root))
-        {
+        let unstaged = match crate::git::TreeState::read_unstaged(project_root) {
             Ok(paths) => Some(paths),
             Err(crate::error::DevError::Interrupted) => {
                 return Err(crate::error::DevError::Interrupted);

@@ -832,8 +832,11 @@ Cargo captures keep up to 128 MiB. The `[cargo_env]` evaluator and
 `script_check` set smaller limits. The supervisor keeps draining a pipe
 after it reaches its limit and reports a capture error to the caller.
 
-Worktree admission streams the Git manifest and tree listings with a
-16 MiB limit per stdout record. Git's standard stderr capture limit applies.
+Git status and worktree admission's manifest and tree listings are
+streamed with a 16 MiB limit per stdout record, so a dirty listing of any
+size still gets its answer. Check's diagnostic priority keeps at most
+16 MiB of unstaged paths; past that it falls back to no priority. Git's
+standard stderr capture limit applies.
 
 ## Hotpath JSON
 

@@ -8,33 +8,24 @@
 //! `toolchain::moved_paths`, and a filtered cargo config is exempt only when
 //! its v1 marker verifies it as brokkr's untouched install over an original
 //! equal to `HEAD`.
+//!
+//! Status is streamed record by record and reduced as it arrives, so a dirty
+//! listing of any size reaches its policy answer rather than a capture limit.
+//! The reduction keeps a fixed amount: a few bits per policy, plus one slot
+//! for each name whose exemption needs a filesystem or Git verdict after the
+//! read. Only the priority read retains paths, under its own byte budget.
 
 use std::collections::HashSet;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use super::command::{checkout_root_with_deadline, relative_path};
-use super::{ReadDeadline, checkout_root, is_ignored, run_read};
-use crate::error::DevError;
+use super::{ReadDeadline, checkout_root, fold_nul_records, is_ignored, run_read};
+use crate::error::{ChildFailureKind, DevError};
 
-#[derive(Debug)]
-struct Entry {
-    index: u8,
-    worktree: u8,
-    paths: Vec<ClassifiedPath>,
-}
-
-impl Entry {
-    fn is_untracked(&self) -> bool {
-        (self.index, self.worktree) == (b'?', b'?')
-    }
-}
-
-#[derive(Debug)]
-struct ClassifiedPath {
-    path: PathBuf,
-    class: PathClass,
-}
+/// Charged per retained priority path on top of its name, so the budget also
+/// covers the set's own storage.
+const PRIORITY_PATH_OVERHEAD: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PathClass {
@@ -55,15 +46,207 @@ enum Submodules {
     AllChanges,
 }
 
-/// The parsed status for one repository root. Each read runs porcelain once.
+/// The policies whose dirt a verified brokkr edit can exempt.
+#[derive(Clone, Copy)]
+enum Policy {
+    Measurement,
+    Install,
+    Reuse,
+}
+
+const POLICIES: [Policy; 3] = [Policy::Measurement, Policy::Install, Policy::Reuse];
+
+impl Policy {
+    /// Whether one status occurrence of `path` is dirt for this policy, before
+    /// any path-keyed exemption is applied.
+    fn counts(self, path: &Path, class: PathClass, untracked: bool) -> bool {
+        match self {
+            Self::Measurement => {
+                !(untracked && class == PathClass::BrokkrStore)
+                    && !matches!(
+                        class,
+                        PathClass::Prose
+                            | PathClass::RootConfig
+                            | PathClass::IncludedConfig
+                            | PathClass::ApprovedBaseline
+                    )
+            }
+            Self::Install => !(untracked && is_brokkr_store(path)),
+            Self::Reuse => !(untracked && class == PathClass::CargoLock),
+        }
+    }
+}
+
+/// A name whose exemption is decided after the read. Porcelain can list one
+/// path more than once (a staged deletion beside an untracked file of the
+/// same name), so the slot keeps the first status, which the exemption shape
+/// checks, and every occurrence's dirt.
+struct Deferred {
+    path: PathBuf,
+    first: Option<(u8, u8)>,
+    dirt: [bool; POLICIES.len()],
+}
+
+/// The reduced status for one repository root. Each read runs porcelain once.
 pub(crate) struct TreeState {
     root: PathBuf,
-    entries: Vec<Entry>,
+    any: bool,
+    all_prose: bool,
+    /// Dirt from every path outside `deferred`, per policy.
+    other: [bool; POLICIES.len()],
+    deferred: Vec<Deferred>,
+}
+
+/// Paths with worktree changes below the scan scope, relative to it.
+struct Unstaged {
+    prefix: PathBuf,
+    paths: HashSet<PathBuf>,
+    retained: usize,
+    overflowed: bool,
+}
+
+impl Unstaged {
+    fn retain(&mut self, path: &Path) {
+        let Ok(relative) = path.strip_prefix(&self.prefix) else {
+            return;
+        };
+        if self.overflowed || self.paths.contains(relative) {
+            return;
+        }
+        let cost = relative.as_os_str().len() + PRIORITY_PATH_OVERHEAD;
+        if self.retained + cost
+            > crate::output::child::ChildOptions::DEFAULT
+                .capture_cap
+                .stdout
+        {
+            // Keep parsing so a malformed listing or a Git failure still wins.
+            self.overflowed = true;
+            self.paths = HashSet::new();
+            return;
+        }
+        self.retained += cost;
+        self.paths.insert(relative.to_owned());
+    }
+}
+
+/// The incremental porcelain parser every status read folds records through.
+struct Parser {
+    state: TreeState,
+    included_configs: HashSet<PathBuf>,
+    baseline_prefix: Option<PathBuf>,
+    /// The status of an R or C record whose origin path is the next record.
+    origin_of: Option<(u8, u8)>,
+    unstaged: Option<Unstaged>,
+}
+
+impl Parser {
+    fn new(
+        root: &Path,
+        included_configs: HashSet<PathBuf>,
+        baseline_prefix: Option<PathBuf>,
+        unstaged_prefix: Option<PathBuf>,
+    ) -> Self {
+        let deferred = crate::toolchain::moved_paths()
+            .flat_map(|(original, sidecar)| [PathBuf::from(original), sidecar])
+            .chain(
+                crate::cargo_config_strip::transaction::BASES
+                    .into_iter()
+                    .flat_map(|base| {
+                        let names = crate::cargo_config_strip::transaction::Names::new(
+                            Path::new(".cargo"),
+                            base,
+                        );
+                        [names.live, names.original]
+                    }),
+            )
+            .map(|path| Deferred {
+                path,
+                first: None,
+                dirt: [false; POLICIES.len()],
+            })
+            .collect();
+        Self {
+            state: TreeState {
+                root: root.to_owned(),
+                any: false,
+                all_prose: true,
+                other: [false; POLICIES.len()],
+                deferred,
+            },
+            included_configs,
+            baseline_prefix,
+            origin_of: None,
+            unstaged: unstaged_prefix.map(|prefix| Unstaged {
+                prefix,
+                paths: HashSet::new(),
+                retained: 0,
+                overflowed: false,
+            }),
+        }
+    }
+
+    /// Feed one NUL-terminated record. `None` means invalid porcelain.
+    fn record(&mut self, field: &[u8]) -> Option<()> {
+        if let Some((index, worktree)) = self.origin_of.take() {
+            self.observe(index, worktree, &relative_path(field)?);
+            return Some(());
+        }
+        let [index, worktree, b' ', raw_path @ ..] = field else {
+            return None;
+        };
+        let (index, worktree) = (*index, *worktree);
+        if ![index, worktree]
+            .into_iter()
+            .all(|code| b" MTADRCU?!".contains(&code))
+            || (index, worktree) == (b' ', b' ')
+        {
+            return None;
+        }
+        self.observe(index, worktree, &relative_path(raw_path)?);
+        if index == b'R' || index == b'C' || worktree == b'R' || worktree == b'C' {
+            self.origin_of = Some((index, worktree));
+        }
+        Some(())
+    }
+
+    fn observe(&mut self, index: u8, worktree: u8, path: &Path) {
+        let class = classify_path(
+            path,
+            &self.included_configs,
+            self.baseline_prefix.as_deref(),
+        );
+        let untracked = (index, worktree) == (b'?', b'?');
+        let dirt = POLICIES.map(|policy| policy.counts(path, class, untracked));
+        let state = &mut self.state;
+        state.any = true;
+        state.all_prose &= crate::globs::is_prose_path(path);
+        let target = match state.deferred.iter_mut().find(|slot| slot.path == path) {
+            Some(slot) => {
+                slot.first.get_or_insert((index, worktree));
+                &mut slot.dirt
+            }
+            None => &mut state.other,
+        };
+        for (seen, now) in target.iter_mut().zip(dirt) {
+            *seen |= now;
+        }
+        if worktree != b' '
+            && let Some(unstaged) = &mut self.unstaged
+        {
+            unstaged.retain(path);
+        }
+    }
+
+    fn finish(self) -> Option<(TreeState, Option<Unstaged>)> {
+        self.origin_of
+            .is_none()
+            .then_some((self.state, self.unstaged))
+    }
 }
 
 impl TreeState {
     /// Read check's status using Git's configured submodule policy. Dirt is
-    /// checkout-wide, while priority can be projected into the scan scope.
+    /// checkout-wide; diagnostic priority is [`Self::read_unstaged`].
     pub(crate) fn read_for_check(cwd: &Path) -> Result<Self, DevError> {
         Self::read_at_root(
             &checkout_root(cwd)?,
@@ -71,7 +254,34 @@ impl TreeState {
             &HashSet::new(),
             None,
             ReadDeadline::Standard,
+            None,
         )
+        .map(|(state, _)| state)
+    }
+
+    /// Worktree edits and untracked files below `scope`, relative to it, under
+    /// check's submodule policy: diagnostic priority. Staged-only entries do
+    /// not get edit priority. A set past the retained-bytes budget is a
+    /// capture-limit error, which callers treat as no priority.
+    pub(crate) fn read_unstaged(scope: &Path) -> Result<HashSet<PathBuf>, DevError> {
+        let root = checkout_root(scope)?;
+        let scope = scope.canonicalize()?;
+        let prefix = scope.strip_prefix(&root).map_err(|_| {
+            DevError::ContractViolation(format!(
+                "Git scan directory {} is outside its checkout {}",
+                crate::output::path(&scope),
+                crate::output::path(&root)
+            ))
+        })?;
+        let (_, unstaged) = Self::read_at_root(
+            &root,
+            Submodules::Configured,
+            &HashSet::new(),
+            None,
+            ReadDeadline::Standard,
+            Some(prefix.to_owned()),
+        )?;
+        unstaged_paths(&root, unstaged)
     }
 
     /// Read the status snapshot with the composed config paths needed by the
@@ -113,7 +323,9 @@ impl TreeState {
             &included_configs,
             baseline_prefix.as_deref(),
             deadline,
+            None,
         )
+        .map(|(state, _)| state)
     }
 
     /// Read the status snapshot an install's build stamp judges: submodule
@@ -126,7 +338,9 @@ impl TreeState {
             &HashSet::new(),
             None,
             ReadDeadline::Standard,
+            None,
         )
+        .map(|(state, _)| state)
     }
 
     /// A worktree decision requires status for that checkout itself. A stale
@@ -145,7 +359,9 @@ impl TreeState {
             &HashSet::new(),
             None,
             ReadDeadline::Standard,
+            None,
         )
+        .map(|(state, _)| state)
     }
 
     fn read_at_root(
@@ -154,8 +370,14 @@ impl TreeState {
         included_configs: &HashSet<PathBuf>,
         baseline_prefix: Option<&Path>,
         deadline: ReadDeadline,
-    ) -> Result<Self, DevError> {
-        let bytes = run_read(
+        unstaged_prefix: Option<PathBuf>,
+    ) -> Result<(Self, Option<Unstaged>), DevError> {
+        let message = format!(
+            "git status returned invalid porcelain in {}",
+            crate::output::path(root)
+        );
+        let reducer_message = message.clone();
+        let parser = fold_nul_records(
             root,
             "status",
             [
@@ -171,73 +393,77 @@ impl TreeState {
             ),
             &[],
             deadline,
-        )?;
-        Self::from_porcelain(root, &bytes, included_configs, baseline_prefix).ok_or_else(|| {
-            DevError::ContractViolation(format!(
-                "git status returned invalid porcelain in {}",
-                crate::output::path(root)
-            ))
-        })
+            Parser::new(
+                root,
+                included_configs.clone(),
+                baseline_prefix.map(Path::to_owned),
+                unstaged_prefix,
+            ),
+            move |parser: &mut Parser, record| {
+                parser
+                    .record(record)
+                    .ok_or_else(|| DevError::ContractViolation(reducer_message.clone()))
+            },
+        )
+        .map_err(|error| match error {
+            // The fold reports a listing cut inside a record the same way.
+            DevError::ContractViolation(_) => DevError::ContractViolation(message.clone()),
+            error => error,
+        })?;
+        parser
+            .finish()
+            .ok_or(DevError::ContractViolation(message))
     }
 
+    #[cfg(test)]
     fn from_porcelain(
         root: &Path,
         bytes: &[u8],
         included_configs: &HashSet<PathBuf>,
         baseline_prefix: Option<&Path>,
     ) -> Option<Self> {
-        Some(Self {
-            root: root.to_owned(),
-            entries: parse_porcelain_z(bytes, included_configs, baseline_prefix)?,
-        })
+        parse_porcelain_z(root, bytes, included_configs, baseline_prefix, None)
+            .map(|(state, _)| state)
     }
 
     /// Check's shortcut considers every path, including brokkr state and
     /// config. Measurement and record exemptions do not certify a prose edit.
     pub(crate) fn for_check(&self) -> crate::scope::Dirt {
-        if self.entries.is_empty() {
+        if !self.any {
             crate::scope::Dirt::Clean
-        } else if self
-            .entries
-            .iter()
-            .flat_map(|entry| &entry.paths)
-            .all(|path| crate::globs::is_prose_path(&path.path))
-        {
+        } else if self.all_prose {
             crate::scope::Dirt::ProseOnly
         } else {
             crate::scope::Dirt::Code
         }
     }
 
-    /// Worktree edits and untracked files are diagnostic priority. Staged-only
-    /// entries remain visible to dirt policies but do not get edit priority.
-    pub(crate) fn unstaged_files(&self, scope: &Path) -> Result<HashSet<PathBuf>, DevError> {
-        let scope = scope.canonicalize()?;
-        let prefix = scope.strip_prefix(&self.root).map_err(|_| {
-            DevError::ContractViolation(format!(
-                "Git scan directory {} is outside its checkout {}",
-                crate::output::path(&scope),
-                crate::output::path(&self.root)
-            ))
-        })?;
-        Ok(self.unstaged_below(prefix))
-    }
-
-    fn unstaged_below(&self, prefix: &Path) -> HashSet<PathBuf> {
-        self.entries
-            .iter()
-            .filter(|entry| entry.worktree != b' ')
-            .flat_map(|entry| &entry.paths)
-            .filter_map(|path| path.path.strip_prefix(prefix).ok())
-            .map(Path::to_owned)
-            .collect()
-    }
-
     #[cfg(test)]
     pub(crate) fn check_status(bytes: &[u8]) -> (crate::scope::Dirt, Option<HashSet<PathBuf>>) {
-        Self::from_porcelain(Path::new("."), bytes, &HashSet::new(), None)
-            .map(|state| (state.for_check(), Some(state.unstaged_below(Path::new("")))))
-            .unwrap_or((crate::scope::Dirt::Unknown, None))
+        parse_porcelain_z(
+            Path::new("."),
+            bytes,
+            &HashSet::new(),
+            None,
+            Some(PathBuf::new()),
+        )
+        .map(|(state, unstaged)| {
+            (
+                state.for_check(),
+                unstaged_paths(Path::new("."), unstaged).ok(),
+            )
+        })
+        .unwrap_or((crate::scope::Dirt::Unknown, None))
+    }
+
+    /// Whether this policy has dirt outside the paths `exempt` names.
+    fn dirty(&self, policy: Policy, exempt: &HashSet<PathBuf>) -> bool {
+        let at = policy as usize;
+        self.other[at]
+            || self
+                .deferred
+                .iter()
+                .any(|slot| slot.dirt[at] && !exempt.contains(&slot.path))
     }
 
     /// Whether a source or build-input change would make a commit hash
@@ -250,20 +476,8 @@ impl TreeState {
     }
 
     pub(crate) fn for_measurement_with_deadline(&self, deadline: ReadDeadline) -> bool {
-        let tree_edits = brokkr_tree_edits(&self.root, &self.entries, deadline);
-        self.entries.iter().any(|entry| {
-            entry.paths.iter().any(|path| {
-                !tree_edits.contains(&path.path)
-                    && !(entry.is_untracked() && path.class == PathClass::BrokkrStore)
-                    && !matches!(
-                        path.class,
-                        PathClass::Prose
-                            | PathClass::RootConfig
-                            | PathClass::IncludedConfig
-                            | PathClass::ApprovedBaseline
-                    )
-            })
-        })
+        let tree_edits = brokkr_tree_edits(&self.root, &self.deferred, deadline);
+        self.dirty(Policy::Measurement, &tree_edits)
     }
 
     /// Whether an installed binary's build stamp must say the tree was dirty.
@@ -272,30 +486,20 @@ impl TreeState {
     /// verified locked-window edits stay exempt, since they are the
     /// project's configured install policy at this commit.
     pub(crate) fn for_install(&self) -> bool {
-        let tree_edits = brokkr_tree_edits(&self.root, &self.entries, ReadDeadline::Standard);
-        self.entries.iter().any(|entry| {
-            entry.paths.iter().any(|path| {
-                !tree_edits.contains(&path.path)
-                    && !(entry.is_untracked() && is_brokkr_store(&path.path))
-            })
-        })
+        let tree_edits = brokkr_tree_edits(&self.root, &self.deferred, ReadDeadline::Standard);
+        self.dirty(Policy::Install, &tree_edits)
     }
 
     /// Whether a persistent worktree contains anything that makes reusing it
     /// under its commit unsafe. An unchanged moved pin can be restored. An
     /// untracked root lockfile can be regenerated or overwritten by the seeder.
+    /// Existing slots have no ownership marker for Cargo.lock. Reuse can
+    /// accept a generated file here, then let the seeder check its type.
+    /// That acceptance grants no authority to discard the file.
     pub(crate) fn for_reuse(&self) -> bool {
         let toolchain_moves =
-            unchanged_toolchain_moves(&self.root, &self.entries, ReadDeadline::Standard);
-        // Existing slots have no ownership marker for Cargo.lock. Reuse can
-        // accept a generated file here, then let the seeder check its type.
-        // That acceptance grants no authority to discard the file.
-        self.entries.iter().any(|entry| {
-            entry.paths.iter().any(|path| {
-                !toolchain_moves.contains(&path.path)
-                    && !(entry.is_untracked() && path.class == PathClass::CargoLock)
-            })
-        })
+            unchanged_toolchain_moves(&self.root, &self.deferred, ReadDeadline::Standard);
+        self.dirty(Policy::Reuse, &toolchain_moves)
     }
 
     /// Whether deleting the checkout could destroy uncommitted work. This is
@@ -303,51 +507,49 @@ impl TreeState {
     /// Status cannot distinguish a seed since rewritten by Cargo from a
     /// hand-edited untracked lockfile, so neither is exempt from retention.
     pub(crate) fn for_deletion(&self) -> bool {
-        !self.entries.is_empty()
+        self.any
     }
 }
 
+fn unstaged_paths(root: &Path, unstaged: Option<Unstaged>) -> Result<HashSet<PathBuf>, DevError> {
+    let unstaged = unstaged.ok_or_else(|| {
+        DevError::Internal("a priority status read kept no unstaged set".to_owned())
+    })?;
+    if unstaged.overflowed {
+        return Err(DevError::ChildFailure {
+            program: format!("git status in {}", crate::output::path(root)),
+            failure: ChildFailureKind::CaptureLimit {
+                stream: "unstaged path",
+                limit: crate::output::child::ChildOptions::DEFAULT
+                    .capture_cap
+                    .stdout,
+            },
+        });
+    }
+    Ok(unstaged.paths)
+}
+
+/// Drive the record parser over a whole listing held in memory.
+#[cfg(test)]
 fn parse_porcelain_z(
+    root: &Path,
     bytes: &[u8],
     included_configs: &HashSet<PathBuf>,
     baseline_prefix: Option<&Path>,
-) -> Option<Vec<Entry>> {
-    if bytes.is_empty() {
-        return Some(Vec::new());
-    }
-    let mut fields = bytes.strip_suffix(b"\0")?.split(|byte| *byte == 0);
-    let mut entries = Vec::new();
-    while let Some(field) = fields.next() {
-        let [index, worktree, b' ', raw_path @ ..] = field else {
-            return None;
-        };
-        let (index, worktree) = (*index, *worktree);
-        if ![index, worktree]
-            .into_iter()
-            .all(|code| b" MTADRCU?!".contains(&code))
-            || (index, worktree) == (b' ', b' ')
-        {
-            return None;
+    unstaged_prefix: Option<PathBuf>,
+) -> Option<(TreeState, Option<Unstaged>)> {
+    let mut parser = Parser::new(
+        root,
+        included_configs.clone(),
+        baseline_prefix.map(Path::to_owned),
+        unstaged_prefix,
+    );
+    if !bytes.is_empty() {
+        for field in bytes.strip_suffix(b"\0")?.split(|byte| *byte == 0) {
+            parser.record(field)?;
         }
-        let path = relative_path(raw_path)?;
-        let mut paths = vec![ClassifiedPath {
-            class: classify_path(&path, included_configs, baseline_prefix),
-            path,
-        }];
-        if index == b'R' || index == b'C' || worktree == b'R' || worktree == b'C' {
-            let path = relative_path(fields.next()?)?;
-            paths.push(ClassifiedPath {
-                class: classify_path(&path, included_configs, baseline_prefix),
-                path,
-            });
-        }
-        entries.push(Entry {
-            index,
-            worktree,
-            paths,
-        });
     }
-    Some(entries)
+    parser.finish()
 }
 
 fn is_brokkr_store(path: &Path) -> bool {
@@ -394,9 +596,13 @@ fn is_toolchain_sidecar(path: &Path) -> bool {
 }
 
 /// Every path brokkr's locked-window tree edits account for.
-fn brokkr_tree_edits(root: &Path, entries: &[Entry], deadline: ReadDeadline) -> HashSet<PathBuf> {
-    let mut paths = unchanged_toolchain_moves(root, entries, deadline);
-    paths.extend(unchanged_cargo_config_strips(root, entries, deadline));
+fn brokkr_tree_edits(
+    root: &Path,
+    deferred: &[Deferred],
+    deadline: ReadDeadline,
+) -> HashSet<PathBuf> {
+    let mut paths = unchanged_toolchain_moves(root, deferred, deadline);
+    paths.extend(unchanged_cargo_config_strips(root, deferred, deadline));
     paths
 }
 
@@ -473,15 +679,22 @@ fn matches_head_bytes(
     .is_ok_and(|head| head == actual)
 }
 
-fn entry_status(entries: &[Entry], path: &Path) -> Option<(u8, u8)> {
-    entries
+/// The first status porcelain gave a deferred name. Every name an exemption
+/// shape looks up is deferred.
+fn entry_status(deferred: &[Deferred], path: &Path) -> Option<(u8, u8)> {
+    deferred
         .iter()
-        .find(|entry| entry.paths.iter().any(|candidate| candidate.path == path))
-        .map(|entry| (entry.index, entry.worktree))
+        .find(|slot| slot.path == path)
+        .and_then(|slot| slot.first)
 }
 
-fn untracked_sidecar(root: &Path, entries: &[Entry], path: &Path, deadline: ReadDeadline) -> bool {
-    match entry_status(entries, path) {
+fn untracked_sidecar(
+    root: &Path,
+    deferred: &[Deferred],
+    path: &Path,
+    deadline: ReadDeadline,
+) -> bool {
+    match entry_status(deferred, path) {
         Some(status) => status == (b'?', b'?'),
         // An ignored sidecar may be absent from porcelain. `check-ignore`
         // excludes tracked paths even if they match an ignore rule.
@@ -501,7 +714,7 @@ fn untracked_sidecar(root: &Path, entries: &[Entry], path: &Path, deadline: Read
 /// bytes and its mode). Any edit to either file stays dirty.
 fn unchanged_cargo_config_strips(
     root: &Path,
-    entries: &[Entry],
+    deferred: &[Deferred],
     deadline: ReadDeadline,
 ) -> HashSet<PathBuf> {
     use crate::cargo_config_strip::transaction::{BASES, Names, verified_original};
@@ -509,8 +722,8 @@ fn unchanged_cargo_config_strips(
     let cargo_dir = root.join(".cargo");
     for base in BASES {
         let relative = Names::new(Path::new(".cargo"), base);
-        if entry_status(entries, &relative.live) != Some((b' ', b'M'))
-            || !untracked_sidecar(root, entries, &relative.original, deadline)
+        if entry_status(deferred, &relative.live) != Some((b' ', b'M'))
+            || !untracked_sidecar(root, deferred, &relative.original, deadline)
         {
             continue;
         }
@@ -535,14 +748,14 @@ fn unchanged_cargo_config_strips(
 /// window must remain visible as dirty.
 fn unchanged_toolchain_moves(
     root: &Path,
-    entries: &[Entry],
+    deferred: &[Deferred],
     deadline: ReadDeadline,
 ) -> HashSet<PathBuf> {
     let mut unchanged = HashSet::new();
     for (name, sidecar) in crate::toolchain::moved_paths() {
         let original = PathBuf::from(name);
-        if entry_status(entries, &original) == Some((b' ', b'D'))
-            && untracked_sidecar(root, entries, &sidecar, deadline)
+        if entry_status(deferred, &original) == Some((b' ', b'D'))
+            && untracked_sidecar(root, deferred, &sidecar, deadline)
             && matches_head_blob(root, &original, &sidecar, deadline)
         {
             unchanged.insert(original);
@@ -570,7 +783,9 @@ mod tests {
             b"XX unknown-status.rs\0",
             b"\0",
         ] {
-            assert!(parse_porcelain_z(invalid, &HashSet::new(), None).is_none());
+            assert!(
+                TreeState::from_porcelain(Path::new("."), invalid, &HashSet::new(), None).is_none()
+            );
         }
     }
 
@@ -627,6 +842,15 @@ mod tests {
             ),
             (b"?? Cargo.lock\0", Dirt::Code, true, true, false, true),
             (b" M Cargo.lock\0", Dirt::Code, true, true, true, true),
+            // A staged deletion beside a recreated file keeps reuse unsafe.
+            (
+                b"D  Cargo.lock\0?? Cargo.lock\0",
+                Dirt::Code,
+                true,
+                true,
+                true,
+                true,
+            ),
             (b"UU src/lib.rs\0", Dirt::Code, true, true, true, true),
         ];
         for (bytes, check, measure, install, reuse, delete) in cases {
@@ -645,6 +869,50 @@ mod tests {
                 "{bytes:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_deferred_name_listed_twice_keeps_its_first_status() {
+        // The toolchain exemption shape checks the first status, so a later
+        // untracked listing of the same original cannot mask the deletion.
+        let state = TreeState::from_porcelain(
+            Path::new("."),
+            b"?? rust-toolchain.toml\0 D rust-toolchain.toml\0",
+            &HashSet::new(),
+            None,
+        )
+        .expect("valid porcelain fixture");
+        assert_eq!(
+            entry_status(&state.deferred, Path::new("rust-toolchain.toml")),
+            Some((b'?', b'?'))
+        );
+        assert!(state.for_reuse());
+    }
+
+    #[test]
+    fn a_priority_set_past_its_budget_is_a_capture_limit() {
+        let mut listing = Vec::new();
+        let name = "x".repeat(4000);
+        for at in 0..5000 {
+            listing.extend_from_slice(format!("?? {name}{at}.rs\0").as_bytes());
+        }
+        let (state, unstaged) = parse_porcelain_z(
+            Path::new("."),
+            &listing,
+            &HashSet::new(),
+            None,
+            Some(PathBuf::new()),
+        )
+        .expect("valid porcelain fixture");
+        assert_eq!(state.for_check(), Dirt::Code);
+        assert!(state.for_deletion());
+        assert!(matches!(
+            unstaged_paths(Path::new("."), unstaged),
+            Err(DevError::ChildFailure {
+                failure: ChildFailureKind::CaptureLimit { .. },
+                ..
+            })
+        ));
     }
 
     fn commit(root: &Path) {
@@ -667,6 +935,28 @@ mod tests {
             ],
         )
         .expect("commit fixture");
+    }
+
+    #[test]
+    fn a_dirty_listing_past_the_capture_limit_reaches_its_verdict() {
+        let root = test_git_tree("git_tree_state", "large_listing");
+        std::fs::write(root.join("kept.rs"), b"fn main() {}\n").expect("tracked file");
+        commit(&root);
+        let dir = root.join("untracked");
+        std::fs::create_dir(&dir).expect("untracked directory");
+        // Long names keep the file count low while the listing passes the
+        // capture limit: every record is longer than the stem alone.
+        let stem = "n".repeat(240);
+        let cap = crate::output::child::ChildOptions::DEFAULT
+            .capture_cap
+            .stdout;
+        let count = cap / stem.len() + 1;
+        for at in 0..count {
+            std::fs::write(dir.join(format!("{stem}{at}")), b"").expect("untracked file");
+        }
+        let state = TreeState::read_worktree(&root).expect("worktree status");
+        assert!(state.for_reuse());
+        assert!(state.for_deletion());
     }
 
     #[test]

@@ -55,6 +55,7 @@ pub fn inspect(checkout: &Path) -> Result<Vec<Pointer>, DevError> {
         "ls-tree HEAD",
         ["ls-tree", "-r", "-l", "-z", "--full-tree", "HEAD"],
         &[],
+        crate::git::ReadDeadline::Standard,
         Vec::new(),
         collect_candidate,
     )?;
