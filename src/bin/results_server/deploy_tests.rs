@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 
 use crate::Limits;
 use crate::deploy::{self, Clock, Declaration, RestartChild, RestartPlan, WatchError};
-use crate::tests::{BUILD, scratch, server};
+use crate::test_scratch::scratch;
+use crate::tests::{BUILD, server};
 
 fn declared(url: &str, restart: &[&str], timeout_secs: u64) -> Declaration {
     Declaration {

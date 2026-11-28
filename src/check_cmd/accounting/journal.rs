@@ -249,7 +249,7 @@ fn is_watchdog_record(record: &JournalRecord) -> bool {
 /// Write all of `buf` to `fd`: retried on `EINTR`, continued after a short
 /// write, an error on anything else (a zero-length write included). A
 /// failure part-way leaves a partial line at the end of the file, which the
-/// reader reports rather than parses ([`read_journal`]).
+/// reader reports rather than parses.
 pub(super) fn write_whole(fd: i32, mut buf: &[u8]) -> std::io::Result<()> {
     while !buf.is_empty() {
         // SAFETY: the caller hands an open descriptor; the buffer is valid
@@ -271,8 +271,9 @@ pub(super) fn write_whole(fd: i32, mut buf: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Record that the phase watchdog fired without waiting for the journal
-/// mutex. The marker survives a backstop exit even if the main writer wedges.
+/// Record that the watchdog fired without waiting for the journal mutex.
+/// A completed marker write survives a backstop exit even if the main writer
+/// wedges. Waiting for a blocked marker write would defeat the backstop.
 pub(crate) fn journal_watchdog_fired() {
     let available = WATCHDOG_SLOT.load(Ordering::Acquire);
     let fd = watchdog_slot_fd(available);
@@ -742,7 +743,7 @@ impl<'a> JournalReader<'a> {
         })
     }
 
-    pub(super) fn is_legacy(&self) -> bool {
+    fn is_legacy(&self) -> bool {
         matches!(&self.marker, Ok(WatchdogMarker::Legacy))
     }
 
@@ -863,7 +864,7 @@ impl<'a> JournalReader<'a> {
     }
 }
 
-pub(super) fn validate_lane(
+fn validate_lane(
     record: &JournalRecord,
     known: &BTreeSet<usize>,
     active: Option<&mut BTreeMap<usize, bool>>,
@@ -927,7 +928,8 @@ pub(super) fn validate_lane(
     Ok(())
 }
 
-/// Collect a journal for legacy replay and tests that inspect record order.
+/// Collect a journal for tests that inspect record order.
+#[cfg(test)]
 pub(crate) fn read_journal(path: &Path) -> (Vec<JournalRecord>, bool, Vec<String>) {
     let mut reader = match JournalReader::open(path, None) {
         Ok(reader) => reader,

@@ -1,11 +1,11 @@
 # Measure harness
 
-This file covers how brokkr's measurement plumbing is built: child capture,
-the sidecar's moving parts, and the read-only typed history. Script benches
-are the only measuring path; their runner is in `src/bench/runner/` and
-`reference/bench-resources.md`. What a user sees and acts on is in
-`docs/commands/measure.md` (`brokkr man measure`); this file names the types
-and functions behind it. "Key files" maps the modules.
+This file covers brokkr's child capture, sidecar sampling and typed history.
+Script benches are the only measuring path. Their runner is in
+`src/bench/runner/` and its resource contract is in
+`reference/bench-resources.md`. For command usage, see
+`docs/commands/measure.md` (`brokkr man measure`). "Key files" maps the
+modules.
 
 ## Key files
 
@@ -35,10 +35,21 @@ and the embedded writer kept the best-run index only in its console output.
 For rows from before UUIDs, both paths derive the same IDs from the stored
 run identity so a preview can select them for deletion.
 
+After a preview finds matching rows, `brokkr invalidate --force` opens the
+existing typed files for writing. It applies any pending migrations to
+those files and deletes the selected results and sidecar sessions.
+
 `ResultsDb::insert`, `SidecarDb::store_session` and `SidecarDb::set_latest`
 compile under `cfg(test)` to seed reader fixtures. A field only a fixture
 writer reads carries `cfg_attr(not(test), allow(dead_code))`. Script benches
 write through the bench store (`reference/bench-store.md`).
+
+Before results v24 drops `runs.extra`, `preserve_malformed_distributions`
+checks whether a millisecond-only distribution matches the v3 zero fallback.
+When the source JSON proves the substitution, it replaces the distribution
+with the five source fields in `run_kv` under `distribution.legacy_json`, if
+that key is free. A file that already dropped the source keeps its
+distribution, because a stored zero can be a rounded wall.
 
 The results v25-to-v26 migration creates `library_documents`. Current
 readers use the digests on the runs and leave any stored documents intact.
@@ -105,15 +116,23 @@ Typed sidecar views validate an explicit run index against the session
 count before printing provenance. The header uses session metadata and
 shows a sample span only for a single selected run with a positive span.
 Script-bench provenance reads the recorded wall from the selected child.
+Typed `--run all` capture-loss warnings read flagged indices from
+`sidecar_summary` independently of `sidecar_meta.total_runs`. An invalid
+stored index contributes to one session-wide warning.
 
 The prefixed console printers live in `src/output/console.rs` and share one
 renderer (see `reference/output.md`).
 
 ## Hotpath reports
 
-The script-bench runner gives every launch a hotpath report name of its own,
-declares it to the launch's reservation where there is one, and removes it
-after the launch.
+A script-bench call marked `hotpath` gets its own report file in the
+iteration's private `profile/` area. The call's borrow declares the file as
+a write. The runner reads it once the borrow has drained and the iteration
+owns cleanup. See "Hotpath reports" in `reference/bench-resources.md`.
+
+The typed reader loads a stored `threads.*` summary even when the report has
+no function or thread rows. Typed function diffs still require function or
+thread rows on each side.
 
 ## Control socket and guards
 

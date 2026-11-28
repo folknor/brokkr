@@ -180,8 +180,8 @@ brokkr streams these per phase rather than rendering them at the end, so a run
 the watchdog kills still shows which phases finished. A pre-test or post-test
 script-check stage keeps its own line.
 
-A green run moves the rest to the run log (see "Run log"); nothing is
-dropped. That covers:
+A green run moves the rest to the run log; "Run log" says what the log
+retains. That covers:
 
 - each sweep's shape and cargo argv
 - per-sweep counts and build and fan-out times
@@ -274,11 +274,15 @@ still emits its trailer, with verdict `"failed"`. `brokkr test` and
 ### Run log
 
 Each run tries to write `.brokkr/check-logs/check-MS.log` under the config
-dir. `brokkr test`, measured runs and `brokkr crit` write `test-`,
-`measure-` and `crit-` logs beside them. When brokkr opens a log, it
-keeps that log and up to nine older regular logs of its kind. The older
-logs share a 256 MiB budget. The current log can grow throughout the run.
+dir. Other kinds write `test-`, `measure-`, `crit-` and `script-bench-`
+logs beside them. When brokkr opens a log, it keeps that log and up to nine
+older regular logs of its kind. The older logs share a 256 MiB budget.
 Legacy `bench-` logs stay outside retention.
+
+The live log caps at 64 MiB. When output exceeds that, brokkr marks the
+omission in the file and keeps the opening context, the start of the first
+explicit error, and recent output. For a single oversized event, it keeps
+the beginning and end. Console and JSON output are unaffected.
 
 brokkr reserves the log before taking the lock and opens it under the lock,
 before the compile-lease drain and toolchain narration. Waiting commands
@@ -290,8 +294,8 @@ directory, it warns and prunes using the entries it could read. Unseen logs
 can leave a kind above its retention limit. brokkr also warns when it can't
 size a log or remove a log it selected for pruning.
 
-The log keeps every line printed after it opened, plus the narration a green
-run doesn't print:
+Within that cap, the log keeps every line printed after it opened, plus the
+narration a green run doesn't print:
 
 - shapes and full cargo argv
 - the `phase NAME: started` line of every phase, followed by
@@ -302,12 +306,14 @@ run doesn't print:
 - the parallel plan and each sweep's slowest binary
 - the roll-call
 
-brokkr writes and flushes each event as it happens, so a watchdog-killed or
-panicked run keeps everything up to the point it stopped. The watchdog's own
+brokkr writes each event to the file as it happens, so a watchdog-killed or
+panicked run keeps what it wrote up to the point it stopped. At the cap,
+brokkr compacts the file in place; an exit during that rewrite can leave a
+partial or duplicated region after an omission marker. The watchdog's own
 kill lines go in too, best effort: they are written on worker threads, so a
 write still blocked when the backstop exits the process is lost (see
-`brokkr man hygiene`). Use the logs
-to compare runs across hosts or investigate a slow build.
+`brokkr man hygiene`). Use the logs to compare runs across hosts or
+investigate a slow build.
 
 ### Status line
 
@@ -1199,10 +1205,8 @@ lints are warn-by-default, so a gate failing only on `error` would pass every
 broken link. Suppression happens at ingestion:
 
 - `[lints] allow` drops a diagnostic whose lint code equals an entry exactly
-  (`rustdoc::private_intra_doc_links`; group names match nothing). Prefer
-  `Cargo.toml`'s `[lints.rustdoc]` for a rustdoc lint: brokkr's list also
-  reaches the test phase's rustflags, and a new entry costs a full test
-  rebuild.
+  (for example, `rustdoc::private_intra_doc_links`). Group names match
+  nothing. The test phase excludes `rustdoc::` entries from its rustflags.
 - `[lints] allow_exact` drops `lint@path` sites. This phase judges the
   `rustdoc::` entries for staleness; clippy judges the rest.
 
@@ -1300,7 +1304,7 @@ The shape is `PACKAGE-SCOPE[, FEATURES][, rustflags ...][, TEST-BITS]`:
   passes. A fragment that merely restates the sweep's name is dropped; the
   legacy no-`[[check]]` path names its synthesized sweep `all-features`.
 - **`rustflags FLAGS (isolated target)`**: always part of the shape, because
-  `rustflags` silently redirects the sweep to `target/rustflags-HASH`, and the
+  `rustflags` silently redirects the sweep to `target/rustflags-v1-sweep-HASH`, and the
   log is where an unexplained full recompile gets explained.
 - **Test-phase bits**: `N skips`, `include-ignored`, any `--test NAME`
   filters, and the lane (`serial` under the per-test watchdog, `parallel`

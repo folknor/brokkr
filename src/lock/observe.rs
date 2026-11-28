@@ -28,7 +28,7 @@ use super::AcqId;
 pub(crate) const EXEC_ENV: &str = "BROKKR_EXEC";
 
 /// The most activities kept open at once. A runaway would otherwise grow the
-/// table without bound; past it a new activity is simply not recorded.
+/// table without bound. Past it the holder counts open guards without metadata.
 const MAX_ACTIVITIES: usize = 512;
 /// The most launch records kept. Older cohorts lose their label (rendered as
 /// "older launch, label not kept"), never their membership.
@@ -59,6 +59,7 @@ pub(crate) struct LaunchRecord {
 struct Activities {
     next_id: u64,
     open: Vec<ActivityRecord>,
+    omitted: usize,
 }
 
 /// The per-acquisition observation state.
@@ -97,13 +98,14 @@ impl Observed {
         &self.acq
     }
 
-    /// Open an activity. `None` when the table is full.
+    /// Open an activity. `None` records an omission for the guard to close.
     pub(crate) fn open(&self, parent: Option<u64>, label: &str) -> Option<u64> {
         let mut table = self
             .activities
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if table.open.len() >= MAX_ACTIVITIES {
+            table.omitted += 1;
             return None;
         }
         table.next_id += 1;
@@ -125,6 +127,14 @@ impl Observed {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         table.open.retain(|a| a.id != id);
+    }
+
+    pub(crate) fn close_omitted(&self) {
+        let mut table = self
+            .activities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        table.omitted -= 1;
     }
 
     pub(crate) fn set_progress(&self, id: u64, done: u64, total: u64) {
@@ -226,11 +236,16 @@ impl Observed {
     /// A consistent copy of the descriptive state, or `None` for whichever part
     /// was contended at the instant of asking (the service never waits).
     pub(crate) fn snapshot(&self) -> ObservedSnapshot {
-        let activities = self.activities.try_lock().ok().map(|t| t.open.clone());
+        let (activities, activities_omitted) = self
+            .activities
+            .try_lock()
+            .ok()
+            .map_or((None, 0), |table| (Some(table.open.clone()), table.omitted));
         let marker = self.marker.try_lock().ok().and_then(|m| m.clone());
         let narration = self.narration.try_lock().ok().and_then(|n| n.clone());
         ObservedSnapshot {
             activities,
+            activities_omitted,
             marker,
             narration,
         }
@@ -239,6 +254,7 @@ impl Observed {
 
 pub(crate) struct ObservedSnapshot {
     pub(crate) activities: Option<Vec<ActivityRecord>>,
+    pub(crate) activities_omitted: usize,
     pub(crate) marker: Option<(String, Instant)>,
     pub(crate) narration: Option<(String, Instant)>,
 }

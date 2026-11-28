@@ -124,8 +124,8 @@ fn parse_dev_config(table: &toml::Table, sources: &ConfigSources) -> Result<DevC
     let disable_toolchain = parse_disable_toolchain(table)?;
     let strip_rustflags = parse_strip_rustflags(table)?;
     let cargo_env = parse_cargo_env(table, &capture_env)?;
-    let benches = bench::parse(table, sources)?;
-    let bench_registry = bench::parse_registry(table, sources)?;
+    let (benches, bench_lib) = bench::parse(table, sources)?;
+    let bench_registry = bench::parse_registry(table, sources, bench_lib.as_deref())?;
     let bench_tests = bench::parse_tests(table, sources)?;
     refuse_retired_sha256(table)?;
     let hosts = parse_hosts(table)?;
@@ -155,6 +155,7 @@ fn parse_dev_config(table: &toml::Table, sources: &ConfigSources) -> Result<DevC
         strip_rustflags,
         cargo_env,
         benches,
+        bench_lib,
         bench_registry,
         bench_tests,
         included_config_files: Vec::new(),

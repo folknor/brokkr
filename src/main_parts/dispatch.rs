@@ -4,6 +4,7 @@ use super::bootstrap::{
     ServeRequest, WithTarget, require_detection, run_build, run_check, run_clippy, run_deps,
     run_install, run_man, run_program, run_serve, run_wc,
 };
+use crate::bench::runner::{BenchArgs, Request as BenchRequest};
 use crate::clean::CleanOpts;
 use crate::clean::{cargo_clean_package, cmd_clean};
 use crate::cli::{Cli, Command};
@@ -36,8 +37,18 @@ pub(super) fn run(
     }
     validate_before_dispatch(&cli.command)?;
     // Resolve the mode before any project state or lock is created.
-    let reads_only =
-        cli::CommandSpec::reads_only(&cli.command, detection.map(|d| &d.config.benches));
+    let bench_args = match &cli.command {
+        Command::Bench(command) => Some(BenchArgs::from(command)),
+        _ => None,
+    };
+    let bench = bench_args
+        .as_ref()
+        .map(|args| args.request(&require_detection(detection)?.config.benches))
+        .transpose()?;
+    let reads_only = bench.as_ref().map_or_else(
+        || cli::CommandSpec::reads_only(&cli.command),
+        BenchRequest::reads_only,
+    );
     let fallback_roots = if detection.is_none() && spec.config != cli::ConfigNeed::None {
         Some(project::detect_roots()?)
     } else {
@@ -322,11 +333,11 @@ pub(super) fn run(
             },
             detection,
         ),
-        Command::Bench(command) => crate::bench::runner::run(
-            &crate::bench::runner::BenchArgs::from(command),
-            require_detection(detection)?,
-            invocation,
-        ),
+        Command::Bench(_) => bench
+            .ok_or_else(|| {
+                DevError::Internal("bench request was not parsed before dispatch".into())
+            })?
+            .run(require_detection(detection)?, invocation),
         Command::Deps(cli::DepsCmd {
             json,
             no_fail,
@@ -929,7 +940,13 @@ mod tests {
         ] {
             let command =
                 Cli::try_parse_from(["brokkr"].into_iter().chain(args.iter().copied()))?.command;
-            let reads_only = cli::CommandSpec::reads_only(&command, None);
+            let reads_only = match &command {
+                Command::Bench(bench) => BenchArgs::from(bench)
+                    .request(&std::collections::BTreeMap::new())
+                    .as_ref()
+                    .is_ok_and(BenchRequest::reads_only),
+                _ => cli::CommandSpec::reads_only(&command),
+            };
             init_project_state(&command, id.spec().config, reads_only, Some(&root));
             assert!(
                 matches!(
@@ -941,7 +958,7 @@ mod tests {
         }
 
         let command = Cli::try_parse_from(["brokkr", "clean"])?.command;
-        let reads_only = cli::CommandSpec::reads_only(&command, None);
+        let reads_only = cli::CommandSpec::reads_only(&command);
         init_project_state(
             &command,
             cli::CommandId::Clean.spec().config,
@@ -962,7 +979,7 @@ mod tests {
             let command =
                 Cli::try_parse_from(["brokkr"].into_iter().chain(args.iter().copied()))?.command;
             let spec = id.spec();
-            let actual_reads_only = cli::CommandSpec::reads_only(&command, None);
+            let actual_reads_only = cli::CommandSpec::reads_only(&command);
             assert_eq!(actual_reads_only, reads_only, "{args:?}");
             assert!(
                 cli::CommandSpec::uses_conditional_tree_lock(&command),
@@ -981,7 +998,7 @@ mod tests {
 
         let install = Cli::try_parse_from(["brokkr", "install"])?.command;
         let spec = cli::CommandId::Install.spec();
-        let reads_only = cli::CommandSpec::reads_only(&install, None);
+        let reads_only = cli::CommandSpec::reads_only(&install);
         assert!(!cli::CommandSpec::uses_conditional_tree_lock(&install));
         assert!(spec.lock_for(reads_only) == cli::LockPolicy::Blocking);
         Ok(())
@@ -1043,7 +1060,7 @@ mod tests {
         };
         let command = Command::Clean(preview);
         let spec = cli::CommandId::Clean.spec();
-        let reads_only = cli::CommandSpec::reads_only(&command, None);
+        let reads_only = cli::CommandSpec::reads_only(&command);
         assert!(validate_before_dispatch(&command).is_ok());
         assert!(matches!(spec.lock_for(reads_only), cli::LockPolicy::None));
         assert!(spec.run_log_for(reads_only).is_none());

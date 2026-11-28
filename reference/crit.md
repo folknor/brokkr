@@ -52,10 +52,9 @@ The stamp's comparison rules each prevent a specific false answer:
 
 ## Baseline location
 
-`CRITERION_HOME` points at `.brokkr/bench/`. That name predates the command's
-rename from `brokkr bench` to `brokkr crit` and was kept so the baselines
-recorded before the rename keep reading; renaming the directory would orphan
-them.
+`CRITERION_HOME` points at `.brokkr/bench/criterion`. brokkr keeps its
+environment stamps in the same `.brokkr/bench/` store. Keep these paths
+stable so comparisons can find existing baselines and stamps.
 
 `.brokkr/` is anchored to the project root, not the build root, so driving a
 checkout from a config one level up leaves the foreign repo with no

@@ -244,31 +244,11 @@ impl SweepProfile {
     }
 }
 
-/// Stable short hex digest (FNV-1a, 64-bit) of a rustflags token list, used to
-/// name a sweep's isolated target dir. Deterministic across runs and machines
-/// so the isolated `target/rustflags-<key>` cache persists between invocations
-/// and is shared by every sweep carrying identical flags. Returns `None` for an
-/// empty flag list (no isolation).
-///
-/// KNOWN GAP, deliberately left: `join(" ")` is ambiguous at the token level -
-/// `["--cfg", "a b"]` and `["--cfg a", "b"]` hash alike. Fixing it means a
-/// length-tagged encoding, which renames every existing isolated dir and costs
-/// one cold rebuild per rustflags sweep in every consuming repo. The collision
-/// needs a flag list carrying an embedded space to bite, so the rename is not
-/// worth forcing on a config nobody has written; it is recorded here rather
-/// than fixed silently. Any change here must keep the digest stable for a given
-/// flag list or the dirs churn.
+/// Stable key suffix for sweeps with the same configured rustflags tokens.
+/// An empty list adds no rustflags isolation.
 pub fn rustflags_target_key(rustflags: &[String]) -> Option<String> {
-    if rustflags.is_empty() {
-        return None;
-    }
-    let joined = rustflags.join(" ");
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in joined.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    Some(format!("{hash:016x}"))
+    (!rustflags.is_empty())
+        .then(|| crate::target_namespace::RustflagsKeyDomain::Sweep.key(rustflags))
 }
 
 impl ParallelBinaries {

@@ -362,14 +362,10 @@ fn preflight(project_root: &Path, dir: &Path, f: &FixtureLint) -> Result<(), Str
         // The seeded lock is a build product; committed, it would dirty the
         // tree on every run.
         let lock = f.path.join("Cargo.lock");
-        let lock_str = lock.to_string_lossy();
-        let ignored = output::run_captured(
-            "git",
-            &["check-ignore", "-q", lock_str.as_ref()],
-            project_root,
-        )
-        .map_err(|e| format!("git check-ignore: {e}"))?;
-        if !ignored.success() {
+        let ignored =
+            crate::git::is_ignored(project_root, &lock, crate::git::ReadDeadline::Unbounded)
+                .map_err(|e| e.to_string())?;
+        if !ignored {
             return Err(format!(
                 "seed_lock rewrites {} on every run, so it must be gitignored - add it to .gitignore",
                 output::path(&lock)

@@ -121,8 +121,8 @@ The gate has these limits:
 
 ## Baseline store
 
-brokkr keeps baselines under `.brokkr/bench/`, through criterion's
-`CRITERION_HOME`, rather than criterion's default `target/criterion`.
+brokkr sets `CRITERION_HOME` to `.brokkr/bench/criterion` and Criterion
+stores baselines there.
 
 `.brokkr/` is anchored to the project root, the directory holding
 `brokkr.toml`, like every other brokkr state directory, not to the build

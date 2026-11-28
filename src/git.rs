@@ -11,7 +11,10 @@ use crate::error::DevError;
 mod command;
 mod tree_state;
 
-pub(crate) use command::{checkout_root, index_paths, run, run_mutation, visible_paths};
+pub(crate) use command::{
+    ReadDeadline, checkout_root, index_paths, is_ignored, run, run_mutation, run_read,
+    visible_paths,
+};
 pub(crate) use tree_state::TreeState;
 
 /// Width of the abbreviated commit shown in messages and stored in results.
@@ -127,8 +130,16 @@ impl fmt::Display for ShortCommit {
 /// for turning a user-typed revision into brokkr's commit identity, so a hash
 /// pasted at any width names the same worktree and baseline.
 pub fn resolve_commit(repo: &Path, rev: &str) -> Result<Commit, DevError> {
+    resolve_commit_with_deadline(repo, rev, ReadDeadline::Standard)
+}
+
+fn resolve_commit_with_deadline(
+    repo: &Path,
+    rev: &str,
+    deadline: ReadDeadline,
+) -> Result<Commit, DevError> {
     let spec = format!("{rev}^{{commit}}");
-    let bytes = match run(
+    let bytes = match run_read(
         repo,
         "rev-parse --verify",
         [
@@ -138,6 +149,8 @@ pub fn resolve_commit(repo: &Path, rev: &str) -> Result<Commit, DevError> {
             "--end-of-options",
             &spec,
         ],
+        &[],
+        deadline,
     ) {
         Err(DevError::Subprocess {
             ending: crate::error::ProcessEnding::Code(1),
@@ -161,8 +174,8 @@ pub fn resolve_commit(repo: &Path, rev: &str) -> Result<Commit, DevError> {
 }
 
 /// The current commit, with the same identity and error handling as any revision.
-pub(crate) fn head(repo: &Path) -> Result<Commit, DevError> {
-    resolve_commit(repo, "HEAD")
+pub(crate) fn head(repo: &Path, deadline: ReadDeadline) -> Result<Commit, DevError> {
+    resolve_commit_with_deadline(repo, "HEAD", deadline)
 }
 
 /// Check an old abbreviated label against Git's object namespace. Looking
@@ -218,7 +231,7 @@ pub(crate) fn collect_with_config_paths(
     workspace_root: &Path,
     included_config_files: &[std::path::PathBuf],
 ) -> Result<GitInfo, DevError> {
-    let commit = head(workspace_root)?.short();
+    let commit = head(workspace_root, ReadDeadline::Standard)?.short();
     let is_clean = match TreeState::read_measurement(workspace_root, included_config_files) {
         Ok(state) => !state.for_measurement(),
         Err(DevError::Interrupted) => return Err(DevError::Interrupted),

@@ -6,6 +6,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use crate::run_log::LiveRunLog;
+
 // --- Quiet mode ---
 
 static QUIET: AtomicBool = AtomicBool::new(false);
@@ -59,7 +61,7 @@ static RENDER: Mutex<Renderer> = Mutex::new(Renderer {
     status: None,
     drawn: false,
 });
-static RUN_LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
+static RUN_LOG: Mutex<Option<LiveRunLog>> = Mutex::new(None);
 static STATUS_ENABLED: AtomicBool = AtomicBool::new(false);
 /// Set by [`reserve_stdout`]: every console line goes to stderr, and stdout
 /// carries only command data or inherited program output.
@@ -103,13 +105,12 @@ pub fn write_stdout(text: &str) -> std::io::Result<()> {
 /// ordinary terminal (a wrapped line cannot be cleared with one `\r`).
 const STATUS_WIDTH: usize = 100;
 
-/// Start teeing output into `file`. Every line printed from here on, and every
-/// [`detail`] line, is appended and flushed as it happens, so a run the
-/// watchdog kills still leaves everything up to the kill on disk.
+/// Start teeing output into a newly created read/write log file. Writes go
+/// straight to the file, with retention applied by the live writer.
 pub fn open_run_log(file: std::fs::File) {
     *RUN_LOG
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(file);
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(LiveRunLog::new(file));
 }
 
 pub fn close_run_log() {
@@ -204,11 +205,10 @@ fn prefixed(prefix: &str, msg: &str) -> String {
 /// Append to the run log, if one is open. `forced` bounds the wait for the
 /// mutex. The write itself can still block.
 fn log_write(text: &str, forced: bool) {
-    log_write_bytes(text.as_bytes(), forced);
+    log_write_bytes(text.as_bytes(), forced, false);
 }
 
-fn log_write_bytes(text: &[u8], forced: bool) {
-    use std::io::Write;
+fn log_write_bytes(text: &[u8], forced: bool, error: bool) {
     let guard = if forced {
         lock_patiently(&RUN_LOG)
     } else {
@@ -219,8 +219,8 @@ fn log_write_bytes(text: &[u8], forced: bool) {
         )
     };
     if let Some(mut guard) = guard
-        && let Some(file) = guard.as_mut()
-        && let Err(error) = file.write_all(text)
+        && let Some(log) = guard.as_mut()
+        && let Err(error) = log.append(text, error)
     {
         guard.take();
         drop(guard);
@@ -308,7 +308,11 @@ fn render_stderr(text: &[u8]) {
 /// Print an already-prefixed block to `stream` and tee it to the run log.
 /// The whole block goes out under one renderer hold, so nothing can split it.
 fn emit_text(stream: Stream, text: &str) {
-    log_write(text, false);
+    emit_text_with_priority(stream, text, false);
+}
+
+fn emit_text_with_priority(stream: Stream, text: &str, error: bool) {
+    log_write_bytes(text.as_bytes(), false, error);
     let mut r = RENDER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -346,7 +350,7 @@ fn emit_tag(tag: &str, msg: &str) {
 /// writes can still block. Skip a busy renderer.
 pub fn error_forced(msg: &str) {
     let text = prefixed("[error]   ", msg);
-    log_write(&text, true);
+    log_write_bytes(text.as_bytes(), true, true);
     if let Some(mut r) = lock_patiently(&RENDER) {
         render(&mut r, Stream::Err, text.as_bytes());
     }
@@ -372,7 +376,7 @@ pub fn raw_stdout_bytes(bytes: &[u8]) {
 
 #[cfg(test)]
 fn emit_bytes(stream: Stream, bytes: &[u8]) {
-    log_write_bytes(bytes, false);
+    log_write_bytes(bytes, false, false);
     let mut r = RENDER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -476,7 +480,7 @@ pub fn sidecar_warn(msg: &str) {
 
 /// An error in sidecar provenance, kept off the query data stream.
 pub fn sidecar_error(msg: &str) {
-    emit_text(Stream::Err, &prefixed("[error]   ", msg));
+    emit_text_with_priority(Stream::Err, &prefixed("[error]   ", msg), true);
 }
 
 pub fn litehtml_msg(msg: &str) {
@@ -539,7 +543,7 @@ pub fn error(msg: &str) {
             .is_some()
     });
     if !held {
-        emit("[error]   ", msg);
+        emit_text_with_priority(Stream::Out, &prefixed("[error]   ", msg), true);
     }
 }
 

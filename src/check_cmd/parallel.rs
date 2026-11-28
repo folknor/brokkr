@@ -177,7 +177,8 @@ impl Budget {
                 *free -= n;
                 return Ok(BudgetPermit { budget: self, slots: n });
             }
-            // Shutdown never takes this mutex or signals this condvar.
+            // A permit return wakes waiters. Poll as well because shutdown
+            // and sibling abort can arrive with no permit about to return.
             (free, _) = self.released
                 .wait_timeout(free, Duration::from_millis(100))
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -185,6 +186,8 @@ impl Budget {
     }
 }
 
+/// The holder owns the slots until drop, including when a worker unwinds.
+/// Returning them on unwind lets the other workers drain the queue.
 struct BudgetPermit<'a> {
     budget: &'a Budget,
     slots: u32,
@@ -573,8 +576,12 @@ fn run_parallel_sweep(
     report_runs(project_root, sweep, runs, fanout_started, build_elapsed, timings)
 }
 
-/// Every worker drains the same queue. A failed start reduces the fan-out,
-/// with the caller running the queue if no worker could start.
+/// Every worker drains the same queue, so a failed start leaves its work
+/// available to the workers that started. The caller drains it if none start.
+/// Each binary claims at least one slot, so the budget already bounds the
+/// number of workers that can hold permits. Background scripts can wait for
+/// a specific peer to start, so they start one worker per entry in
+/// `concurrency.rs`, where grouped builds also start one worker per chain.
 fn run_parallel_workers(
     workers: usize,
     work: &(impl Fn() -> Vec<Result<BinaryRun, DevError>> + Sync),

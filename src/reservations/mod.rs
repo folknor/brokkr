@@ -11,10 +11,10 @@
 //! - **Ownership is a durable record.** The record names every resource the
 //!   launch declared - inputs read, outputs written, the private directory -
 //!   and is synced before the private directory exists, so after any crash a
-//!   private directory has a record naming it. Only private resources are ever
-//!   removed by reclamation: one whose recorded identity matches, or, when a
-//!   crash came between its creation and the record of its identity (and for
-//!   a disposable file, which has none), the one at its 128-bit random name.
+//!   private directory has a record naming it. brokkr records a new private
+//!   directory's identity before moving it to the reserved path. Reclamation
+//!   verifies that identity before deleting the directory. Legacy records
+//!   may also name private resources by path alone.
 //!   A script-bench call's borrow, which holds nothing private, is the one
 //!   lease left unsynced (`store`).
 //! - **Every mutation is gated.** Deletions, renames and replacements that can
@@ -71,8 +71,8 @@ pub(crate) use store::Access;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-/// Reclaim every free lease with its private directories; one line for each
-/// lease kept, saying why (`brokkr clean` prints them).
+/// Reclaim free leases with their private directories. Return one line for
+/// each lease kept, saying why (`brokkr clean` prints them).
 pub(crate) fn reclaim() -> Vec<String> {
     let Some(store) = store() else {
         return Vec::new();
@@ -98,11 +98,13 @@ pub(crate) fn reclaim() -> Vec<String> {
             ),
         })
         .collect();
-    lines.extend(
-        scan.unknown
-            .iter()
-            .map(|(id, why)| unknown_lease_message(root, id, why)),
-    );
+    lines.extend(scan.unknown.iter().map(|(id, reason)| match reason {
+        store::Unknown::PossiblyHeld(why) => unknown_lease_message(root, id, why),
+        store::Unknown::Free(why) => format!(
+            "launch lease {id} is free but could not be reclaimed ({why}); {}",
+            lease_removal(root, id)
+        ),
+    }));
     lines
 }
 

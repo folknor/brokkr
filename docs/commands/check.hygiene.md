@@ -71,9 +71,9 @@ The watchdog thread SIGKILLs every descendant of the brokkr process found in
 `/proc`, each checked against its starttime first. Test children are spawned
 into their own process groups, and not all of them are published to the
 lockfile. So neither a group signal nor the lockfile's published children
-would reach them all. `[error]` lines on stderr say which ceiling fired and
-how many processes were killed, so a `--json` trailer stays the last line of
-stdout.
+would reach them all. The watchdog keeps sweeping while the run unwinds.
+`[error]` lines on stderr say which ceiling fired and how many processes the
+initial sweeps killed, so a `--json` trailer stays the last line of stdout.
 
 The kill doesn't wait for diagnostics. The journal's stop marker, the console
 lines and the in-flight listing each run on their own worker thread beside
@@ -107,11 +107,14 @@ run log and status line are closed, and the lock's drop restores a
 The main thread may be blocked somewhere no kill releases, or a diagnostic
 worker may still hold a log or console lock the unwind needs. If the main
 thread hasn't unwound and the workers haven't finished 20 seconds after the
-kill, the watchdog takes the backstop. It gives restoring the toolchain pin
-and recording the history row a shared five-second window on a worker, then
-calls `_exit(124)` without joining it, so stdio isn't flushed and exit hooks
-don't run. The kernel then releases the flock, and lockfile readers fail
-closed on the stale metadata exactly as after a hard kill.
+kill, the watchdog takes the backstop. A separate worker times that window,
+so a `/proc` sweep that stalls can't hold the backstop off. If that worker
+can't start, the watchdog checks the window between sweeps. The backstop
+gives restoring the toolchain pin and recording the history row a shared
+five-second window on a worker, then calls `_exit(124)` without joining it,
+so stdio isn't flushed and exit hooks don't run. Pending journal, log and
+console writes can be lost. The kernel then releases the flock, and lockfile
+readers fail closed on the stale metadata exactly as after a hard kill.
 
 ### Idle ceiling
 
@@ -328,7 +331,8 @@ line. The lines mean:
 - **`cgroup`** shows everything Linux charged to the hold's
   `brokkr-ACQUISITION_ID` cgroup since entry. This includes the holder and
   work by processes that have since exited or reparented. The member count
-  is a bounded sample. When enumeration hits a limit or can't read part of
+  is a bounded sample of distinct PIDs across the group and its
+  descendants. When enumeration hits a limit or can't read part of
   the group, the line adds `(membership sample incomplete)`.
 - **`last marker`** is the latest sidecar phase marker the holder has seen in
   this hold, with how long ago. It's a marker observed, not proof of the
@@ -339,13 +343,18 @@ to the holder's current domain. The holder's user must own that directory and
 its `cgroup.procs`. Root skips accounting because root ownership alone can't
 establish delegation.
 
-If brokkr skips cgroup accounting, it records the reason in the run log, or
-prints it when no log is open and quiet mode is off. When several writable
-mounts resolve the holder's group, the reason lists each one rejected, with
-its reason. Setup failures warn with the failed operation and its reason.
-The command continues with process sampling.
+brokkr searches the matching writable mounts in mount-table order. After it
+verifies a parent, an access or path error before migration lets it try
+another mount of that parent. Other entry errors end the search, as does a
+failure to verify membership after migration.
 
-Setup also sweeps leftover `brokkr-*` groups in the parent, but only those
+If brokkr skips cgroup accounting, it records the reason in the run log, or
+prints it when no log is open and quiet mode is off. If the search exhausts
+the matching writable mounts, the reason lists each one rejected, with its
+reason. Setup failures warn with the failed operation and its reason. The
+command continues with process sampling.
+
+Setup sweeps once, through the first verified parent, for leftover `brokkr-*` groups in the parent, but only those
 carrying brokkr's ownership attribute for the acquisition in their name.
 Where the cgroup filesystem refuses user xattrs, it sweeps by name alone.
 Otherwise an unmarked group, such as one a crash during setup left, can
@@ -355,8 +364,9 @@ The holder never waits on `brokkr lock`: the socket serves the latest sample
 and starts a fresh one. `brokkr lock` asks once more half a second later when
 the first answer had no sample, said a fresh one was being collected, or
 reported a sample over two seconds old. The report gives the sample's age.
-When the report reaches its activity size or nesting limit, it gives the
-number of activities it left out.
+When the holder reaches its activity tracking limit, the report gives the
+number of open activities left out. That count also includes omissions caused
+by the report's size and nesting limits.
 
 ### Processes
 
@@ -421,13 +431,14 @@ side knows. A holder in another PID namespace can't be sampled from here, and
 
 ### Queue
 
-Waiters take the lock in the order they joined the queue. A command passes an
-older waiter only when that waiter has stopped polling for a second (stopped,
-or starved of CPU). The passed waiter loses its place and rejoins at the back
-when it resumes. If brokkr can't remove a passed waiter's ticket, it reports
-the error and that waiter keeps its place. A command that doesn't wait for
-the lock refuses while a waiter is ahead of it, even in the moment after a
-release.
+Waiters take the lock in ticket creation order. A command can pass a live
+older waiter once its heartbeat is at least one second old. The passed
+waiter gets a new ticket at the back of the queue when it resumes. If brokkr
+can't remove the older ticket, it reports the error and the waiter keeps its
+place. A command that doesn't wait for the lock refuses while a waiter is
+ahead of it, even in the moment after a release. brokkr compares ticket
+sequence numbers numerically, including ones another brokkr wrote without
+zero padding.
 
 A small mutex beside the queue serializes admission. A command stopped while
 it holds that mutex stops admission until it resumes or dies, though
@@ -441,7 +452,8 @@ with no `brokkr.toml` shows as `(no brokkr.toml)` in place of a project, the
 holder too. A waiter whose cancel committed but which hasn't yet let go shows
 as `queued, cancelled`.
 
-An unreadable waiter record shows its token in a warning. A queue read error
+Waiter records must be regular files. An unreadable waiter record shows its
+token in a warning. A queue read error
 also appears as a warning.
 
 Then `brokkr lock` prints one `serve:` line per live `brokkr serve` server,
@@ -501,7 +513,8 @@ their places.
 
 Kill reports queue and holder errors after attempting both steps and listing
 serves. It gives each failure its own line and names the stop target by project
-and acquisition ID when available. It exits 0 when everything in its scope
+and acquisition ID when available. Hard kill reports each failed signal
+attempt or stop-confirmation timeout once, in that final report. It exits 0 when everything in its scope
 was stopped or cancelled, including when there was nothing to stop. It exits
 1 in these cases:
 
@@ -522,18 +535,32 @@ takes cargo's build-directory lock, on which brokkr's own cargo then blocks
 with nothing to time out (a rust-analyzer `cargo check` once held it for over
 an hour).
 
-So every locked command, once it holds the lock, reaps cargo-family processes
-that have no verified brokkr owner: cargo, rustc, rustdoc, clippy-driver and
-build scripts. It kills leaves first, and prints one `[strays]` line naming
-what it killed and who started it. The reap follows these rules:
+brokkr reaps such strays only on positive evidence that they block it, at two
+points:
 
-- A rust-analyzer starter is killed too, since it would only restart the
-  cargo. A shell or editor starter never is.
-- This brokkr, its ancestors and its descendants are always spared.
-- Every signal is checked against the process's starttime, so a reused pid is
+- During a stalled compile-lease drain, it reaps Cargo-family processes with
+  a visible share of the host-wide compile lease.
+- After a fresh hold, it reaps Cargo-family processes holding a Cargo
+  directory lock, and running build scripts, in the command's known build
+  directories. That is the isolated worktree target when there is one,
+  otherwise the first of `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR` and
+  `<build root>/target`, plus `CARGO_BUILD_BUILD_DIR` when set. A Cargo
+  configuration file's target directory isn't consulted.
+
+A cargo elsewhere on the host, or a rustc left running by a dead cargo, is
+not reaped automatically. Use `brokkr strays --kill` for those.
+
+brokkr kills leaves first, and prints one `[strays]` line naming what it
+killed, who started it, and how many descendants went with it. The reap
+follows these rules:
+
+- This brokkr, its ancestors and its descendants are always spared, as is
+  work owned by a verified lock holder.
+- rust-analyzer itself is never killed, nor are the process trees of `cargo
+  metadata` and formatters (`cargo fmt`, `cargo-fmt`): they take no build
+  lock and compile nothing.
+- Every signal goes through a verified process handle, so a reused pid is
   never hit.
-- Formatters (`cargo fmt`, `cargo-fmt`) are never strays: they take no build
-  lock and compile nothing, and `brokkr fmt` usually runs without the lock.
 
 A second reap at the same point kills orphaned test processes. These are
 tests left running by a brokkr that died without a handler (the OOM killer).
@@ -542,8 +569,12 @@ If procfs uses a different PID namespace, the scan fails, or a relevant
 parent chain has a gap, the reap keeps the run registrations for the next
 hold.
 
-`brokkr strays` is the by-hand form. Bare, it lists; with `--kill`, it lists
-then kills. It doesn't list orphans, and it works with no `brokkr.toml`.
+`brokkr strays` is the by-hand form, host-wide: it lists every eligible
+same-user Cargo-family process in its visible PID namespace. With `--kill`,
+it lists then kills. It exits 1 if a selected process couldn't be verified
+or signalled; an empty list, or targets already gone, count as success. It
+doesn't list orphans, and it works with no `brokkr.toml`.
+
 ## guard
 
 The rustc guard enforces compile admission when cargo uses it.
@@ -553,10 +584,10 @@ environment or other config can select a different wrapper.
 
 While a brokkr holds the lock, the guard admits a compile only if it
 descends from that hold, which means it has the hold's capability in its
-environment. Anything else is refused at its first real compile. With no
-hold, everything compiles. Compiler-information queries (`rustc -vV`,
-`--print`) are always admitted, because cargo caches a refused probe and
-replays it to later, legitimate cargos.
+environment. With no hold, everything compiles. The guard always admits pure
+compiler-information queries, such as `rustc -vV`, because cargo caches a
+refused probe. A `--print` request that requires compilation still needs
+compile admission.
 
 The guard follows these rules:
 
@@ -600,7 +631,7 @@ built `target/debug/brokkr` directly. A brokkr started from inside an
 admitted compile (a proc macro shelling out to cargo) refuses the same way.
 ## Refusals
 
-The table lists what the lock, `kill` and `guard` refuse, with the text
+The table lists what the lock, `kill`, `strays` and `guard` refuse, with the text
 brokkr prints after `[error]`. Words in capitals stand for values brokkr
 fills in:
 
@@ -620,6 +651,9 @@ fills in:
 | `lock: cannot record this command in the brokkr lock queue` | The queue directory couldn't be written. `cannot claim this command's place` and `cannot read or update the brokkr lock queue's admission order` are the same failure later in the wait. | Fix the cause in the parenthesized error, then rerun. |
 | `cancelled by brokkr kill while waiting for the brokkr lock; this command did not run` | A `brokkr kill` in this command's scope cancelled it while it was queued (see "kill"). | Rerun the command. |
 | `stopped by brokkr kill; this command starts no new work` | A `brokkr kill` stopped this command, and it then tried to take the lock or start work under it. It exits 130, as an interrupt does. | Rerun the command. |
+| `strays: cannot verify the local PID namespace` | `brokkr strays` couldn't verify that procfs numbers its own PID namespace. | Rerun from a shell with procfs mounted for its own PID namespace. |
+| `strays: cannot scan processes (REASON)` | The process scan failed or couldn't trace this command's parent chain. | Fix the reported cause and rerun. |
+| `strays: cannot verify the brokkr lock holder` | The holder couldn't be verified, or changed during the scan. | Run `brokkr lock` to inspect the holder, then rerun. |
 | `stopped by its time ceiling` | A `check` run or phase overran its ceiling (see "Time ceilings"). | Read the in-flight listing above it to find what was waiting, and fix that. |
 | `config: PATH already sets build.rustc-wrapper = "WRAPPER" - refusing to overwrite a wrapper brokkr did not write` | `guard --install` found another tool's wrapper, sccache say. | Remove that wrapper from the cargo config yourself, then rerun `brokkr guard --install`. |
 | `config: PATH already sets build.rustc-wrapper to a brokkr guard from another install` | Another brokkr install's guard is enrolled. | Run `brokkr guard --remove`, then `brokkr guard --install`. |

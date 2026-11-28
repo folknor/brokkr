@@ -27,6 +27,15 @@ knew it. A row's trajectory in sidecar.db shares its id. A run that filed no
 row (a dirty tree, a failed insert, an interrupt) kept its trajectory under
 a random id, and the `dirty` alias resolves to the most recent such one.
 
+When an older database still holds the original distribution JSON, brokkr
+can identify zeros that the earlier upgrade substituted for malformed
+fields. If the millisecond-only statistics match that substitution, brokkr
+replaces the summary with the five original fields under
+`distribution.legacy_json`. An existing entry under that key takes
+precedence. Files that already dropped the JSON keep their stored
+distributions because a zero can also be a measured wall rounded to
+milliseconds.
+
 ### Iteration walls
 
 A `--bench N` row kept every iteration's wall in the `run_iterations` table
@@ -788,8 +797,9 @@ When anything is omitted, the run warns naming each cause:
 It also stores a truncation flag with that iteration's sidecar data.
 `brokkr sidecar` warns when a selected trajectory is incomplete. For typed
 sessions, it names the UUID and each affected run index in the selection.
-If the session has a loss flag and none of its declared run indices account
-for it, brokkr warns for the session under `--run all`.
+With `--run all`, it uses the stored flags even if the session's run count
+is missing or too low. A flag with an invalid index produces a warning for
+the session as a whole.
 
 ### Child output
 
@@ -820,6 +830,8 @@ report that hotpath-instrumented binaries write to `HOTPATH_OUTPUT_PATH`:
   percentage.
 - The results database keeps the old display-text columns and parses them
   when a typed metric is missing. Existing rows aren't rewritten.
+- Typed result details show a stored thread summary on its own when a
+  report has no function or thread rows.
 
 brokkr sets these env vars on hotpath child processes:
 

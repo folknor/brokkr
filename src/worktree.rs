@@ -61,7 +61,7 @@
 //!
 //! [`remove_one`] is the one slot removal (target dir, worktree, links), used
 //! by [`purge_all`], retention eviction and `create`'s stale replacement; the
-//! last two refuse a dirty worktree first ([`is_dirty`]). [`list`] must be
+//! last two require a readable, clean worktree first. [`list`] must be
 //! given the build root, since the checkout key derives from it.
 
 use std::ffi::{OsStr, OsString};
@@ -362,7 +362,8 @@ fn complete_at(slot: &Path, checkout: &Path, commit: &crate::git::Commit) -> boo
             std::fs::symlink_metadata(slot.join(CUTTING_MARK)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound
         )
-        && crate::git::head(checkout).is_ok_and(|head| &head == commit)
+        && crate::git::head(checkout, crate::git::ReadDeadline::Standard)
+            .is_ok_and(|head| &head == commit)
 }
 
 /// Permit a missing directory or a real one without following its final link.
@@ -938,6 +939,12 @@ fn remove_checkout(git_root: &Path, path: &Path) -> Result<(), DevError> {
     if matches!(git, Err(DevError::Interrupted)) {
         return Err(DevError::Interrupted);
     }
+    // A partially cut or unregistered slot still needs filesystem cleanup.
+    // Git's remove exit code alone does not distinguish that case from a
+    // refusal to remove a registered worktree, such as one locked in Git.
+    // Narrowing the fallback requires checking registration and handling
+    // partial removal under the same gate. A missing .git link is not
+    // proof that Git has no registration for this path.
     if path.exists()
         && let Err(e) = std::fs::remove_dir_all(path)
     {
@@ -953,33 +960,26 @@ fn remove_checkout(git_root: &Path, path: &Path) -> Result<(), DevError> {
             ),
         )));
     }
-    drop(crate::git::run_mutation(
-        git_root,
-        "worktree prune",
-        ["worktree", "prune"],
-        &[],
-    ));
+    if let Err(error) =
+        crate::git::run_mutation(git_root, "worktree prune", ["worktree", "prune"], &[])
+    {
+        // The checkout is gone. Record the bookkeeping failure without
+        // turning a completed removal into a failed eviction.
+        output::detail(&format!(
+            "could not prune Git metadata after removing {}: {error}",
+            output::path(path)
+        ));
+    }
     Ok(())
 }
 
-/// True when deleting the worktree could destroy uncommitted or untracked work.
-/// A git failure is treated as dirty.
-pub fn is_dirty(path: &Path) -> bool {
+/// Whether deletion would lose changes. Unreadable checkouts return their
+/// error so retention can distinguish them from checkouts with changes.
+pub(crate) fn is_dirty(path: &Path) -> Result<bool, DevError> {
     // The answer gates a removal, itself cleanup, so the read must also run
     // while a stop unwinds the command.
     let _cleanup = crate::shutdown::CleanupScope::enter();
-    match crate::git::TreeState::read_worktree(path) {
-        Ok(state) => state.for_deletion(),
-        Err(error) => {
-            // Retention still takes a boolean. Report why an unreadable
-            // checkout was kept before returning its conservative answer.
-            output::warn(&format!(
-                "keeping unreadable worktree {}: {error}",
-                output::path(path)
-            ));
-            true
-        }
-    }
+    crate::git::TreeState::read_worktree(path).map(|state| state.for_deletion())
 }
 
 #[cfg(test)]

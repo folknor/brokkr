@@ -53,10 +53,15 @@ It takes two flags:
 - **`--listen ADDR`**: the address and port to serve on. Nothing is
   compiled in: there is no default path, host or port.
 
-At startup the server locks the file, migrates it to the current schema, and
-refuses one written by a newer brokkr. A second server on the same file,
-under any name, exits at once naming the lock. On startup stderr shows the
-bound address, protocol and effective admission limits. Failure logs carry a
+Keep the database and its adjacent `.lock` file in a directory you control.
+Leave both paths in place while the service runs. Another process can bypass
+the server's lock by replacing the lock file or opening the database directly.
+
+The server binds its listen address before it creates the database directory
+or opens the store. It takes the file lock and migrates before answering
+requests. It refuses a schema newer than it knows. A second server on the
+same file exits at once naming the lock. On startup stderr shows the bound
+address, protocol and effective admission limits. Failure logs carry a
 server-local request ID where a connection was accepted. Busy replies and
 connection-cap refusals have separate cumulative counts. There is no access
 log.

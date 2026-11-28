@@ -77,9 +77,13 @@ pub fn format_compare_with_limit(
         append_pair_annotations(&mut out, pair);
     }
 
-    // Append hotpath diff tables for pairs that have hotpath data on both sides.
+    // Summary-only reports are displayable and have no function capture to
+    // compare. Keep the typed diff gated on the stored function or thread rows.
     for pair in &pairs {
         if let (Some(ha), Some(hb)) = (&pair.a_hotpath, &pair.b_hotpath)
+            && [ha, hb]
+                .into_iter()
+                .all(|report| !report.functions.is_empty() || !report.threads.is_empty())
             && let Some(diff) = crate::hotpath_fmt::format_hotpath_diff(ha, hb, top)
         {
             let cmd = &pair.key.command;

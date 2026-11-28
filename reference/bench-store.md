@@ -57,6 +57,12 @@ attribute and serves its wire contract (On the wire, below). The client and
 server share types in `wire.rs`. The request dispatcher and reply encoder
 are in `wire/server.rs`.
 
+The server takes its side lock before it opens and migrates its database.
+Local opens coordinate through SQLite, including migrations from local
+readers. Use a separate file for the server so it owns the schema for the
+lifetime of its connection. See Owning the file in
+`reference/results-server.md`.
+
 In the `brokkr` binary, the bench runner (`src/bench/runner/`) is the one
 publisher of runs and `src/bench/marking.rs` the one writer of marks. Each
 writes to the local store or, when the user-wide `results_server` names
@@ -874,8 +880,8 @@ its body. Running a command again makes a new request with a new uuid. So
 brokkr answers an uncertain end by reading the current state, which proves
 nothing about whether the uncertain attempt may still commit. A local mark
 needs an existing store (`Store::open_existing`, which never creates the
-file). With none, nothing has been published to mark, and the command
-fails.
+file). It prepares the same writable connection it opened. With no file,
+nothing has been published to mark and the command fails.
 
 ## The migration chain
 

@@ -117,10 +117,10 @@ pub(super) fn refuse(targets: &[&Path], trees: &[&Path]) -> io::Result<()> {
     Ok(())
 }
 
-/// Refuse when the scan has an unknown lease or a reservation overlapping a
-/// target, or a target cannot be resolved.
+/// Refuse for an unknown lease that may still be in use, a reservation
+/// overlapping a target, or a target that cannot be resolved.
 pub(crate) fn refuse_overlaps(scan: &super::store::Scan, targets: &[&Path]) -> io::Result<()> {
-    if let Some((id, why)) = scan.unknown.first() {
+    if let Some((id, why)) = scan.blocking_unknown() {
         return Err(busy(format!(
             "lease {id} in the launch lease store cannot be established ({why}); nothing it might \
              protect can be changed until it is resolved"

@@ -199,7 +199,7 @@ In depth: `brokkr man clippy`."
     /// In depth: `brokkr man run`.
     #[command(display_order = 0)]
     Install(InstallCmd),
-    /// List rust source files above a line-count threshold (default 800).
+    /// List Rust source files above a line-count threshold.
     ///
     /// Scans tracked and untracked-not-ignored `.rs` files and prints those
     /// with more than THRESHOLD lines, largest first.
@@ -337,17 +337,19 @@ In depth: `brokkr man measure`.",
     /// Show lock status (who holds the benchmark lock)
     #[command(display_order = 6)]
     Lock,
-    /// List cargo/rustc/build-script processes running outside brokkr (--kill reaps them)
+    /// List eligible cargo-family processes running outside brokkr (--kill reaps them)
     #[command(
         display_order = 6,
         long_about = "\
-List every cargo-family process (cargo, rustc, rustdoc, clippy-driver,
-build scripts) with no brokkr ancestor, attributed to whatever started it.
+List eligible same-user cargo-family processes (cargo, rustc, rustdoc,
+clippy-driver, build scripts) across the visible PID namespace, with the
+process that started each one.
 
---kill: SIGKILL them, leaves first, plus rust-analyzer when it is the
-starter (it would only re-run the cargo). A shell or editor starter is
-never signalled. Every locked brokkr command does this reap on its own
-once it holds the lock; this is the by-hand form."
+--kill sends SIGKILL to the listed processes and eligible descendants,
+leaves first, and exits 1 if one could not be signalled. rust-analyzer,
+cargo metadata and formatters are spared. A locked brokkr command reaps
+on its own only strays that hold its build directories or the compile
+lease; this host-wide form is by hand."
     )]
     Strays(StraysCmd),
     /// Manage the rustc-wrapper fence that blocks cargo outside brokkr while the lock is held
@@ -362,7 +364,7 @@ check: BROKKR_CARGO=1 passes, and so does a capability the current hold
 handed out; otherwise a held brokkr lock refuses the compile with exit 1,
 before anything builds. Admitted compilation holds a shared lease on
 ~/.brokkr/compile.lock, which a new hold drains before it measures.
-The stray reap removes offenders after the fact - this prevents them.
+The stray reap removes blocking offenders after the fact - this prevents them.
 
 The guarantee is conditional: it covers compilation that participates in
 the lease protocol. Overrides, and guards that cannot reach compile.lock
@@ -776,14 +778,28 @@ pub(crate) struct ServeCmd {
         value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub(crate) ready: Option<String>,
 
-    /// How long `--ready` waits, in seconds (default 60)
-    #[arg(long, value_name = "SECS", requires = "ready")]
+    #[arg(
+        long,
+        value_name = "SECS",
+        requires = "ready",
+        help = format!(
+            "How long --ready waits, in seconds (default {})",
+            crate::serve::DEFAULT_READY_TIMEOUT.as_secs()
+        )
+    )]
     pub(crate) ready_timeout: Option<u64>,
 
-    /// Seconds the server gets to exit after SIGTERM before its process
-    /// group is SIGKILLed, on a stop or a replacement (default 5)
-    #[arg(long, value_name = "SECS", requires = "target",
-        value_parser = clap::value_parser!(u64).range(..=crate::serve::MAX_GRACE_SECS))]
+    #[arg(
+        long,
+        value_name = "SECS",
+        requires = "target",
+        value_parser = clap::value_parser!(u64).range(..=crate::serve::MAX_GRACE_SECS),
+        help = format!(
+            "Seconds the server gets to exit after SIGTERM before its process \
+             group is SIGKILLed on a stop or replacement (default {})",
+            crate::serve::DEFAULT_GRACE.as_secs()
+        )
+    )]
     pub(crate) grace: Option<u64>,
 
     /// Stop a live serve: bare, this project's only one; or the one
@@ -1226,9 +1242,9 @@ pub(crate) struct SidecarCmd {
           conflicts_with_all = ["query", "samples", "markers", "durations", "counters", "stat"])]
     pub(crate) compare: Option<Vec<String>>,
 
-    /// Render as a fixed-width table instead of JSONL. Applies to the
-    /// default view, --durations, --counters, and --compare. No-op for
-    /// --samples / --markers / --stat (always JSONL).
+    /// Render the default view, --durations, --counters, --stalls and
+    /// --compare as fixed-width tables. --samples and --markers use JSONL.
+    /// --stat always prints a text summary.
     #[arg(long)]
     pub(crate) human: bool,
 
@@ -1396,8 +1412,8 @@ mod sidecar_args_tests {
 // `brokkr clean`'s arguments; see `Command::Clean`.
 #[derive(Args)]
 pub(crate) struct CleanCmd {
-    /// Also remove all persistent benchmark worktrees
-    /// (sibling `.brokkr-worktree-<project>-*` dirs created by --commit).
+    /// Also remove this project's persistent worktrees and their isolated
+    /// build artifacts.
     #[arg(long)]
     pub(crate) worktrees: bool,
 

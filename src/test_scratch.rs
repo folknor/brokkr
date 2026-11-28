@@ -1,4 +1,6 @@
-//! The one scratch-directory allocator for unit tests: `scratch` for a
+//! The scratch-directory allocator for this crate's unit tests (the
+//! results server, its own binary, has `src/bin/results_server/test_scratch.rs`
+//! under `target/test-tmp/results-server`): `scratch` for a
 //! directory, `scratch_path` for a file path, and `cargo_fixture` for a
 //! project a test builds with cargo, which `worktree::isolated_target_dir`
 //! pins to the fixture's own `target` under `cfg(test)`.

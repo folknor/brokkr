@@ -41,11 +41,17 @@ Sites: `src/lock/collector.rs`.
 The holder-side sampler now cuts at the hold's start in raw ticks. When only the holder process's start is known, processes started between process start and hold start can count, and with neither start known, older processes can count too.
 Reported by: wave 5 reviewer (lateral).
 
-## BUG-134 - Results-server tests clear a shared scratch path
+## BUG-141 - Parallel check reporting is not in plan order
 
-Sites: `src/bin/results_server/tests.rs`.
-The standalone results-server tests have their own scratch allocator that recursively clears a shared `target/test-tmp/results-server`, so two concurrent test processes can delete each other's files. The main crate's allocator now claims a private per-process root.
-Reported by: wave 8 fixer (lateral).
+Sites: `src/check_cmd/parallel.rs`.
+Parallel reporting claims plan order, but the join concatenates per-worker batches, and a worker panic discards the results already buffered in that worker's batch.
+Reported by: wave 9 fixer (lateral).
+
+## BUG-142 - A dangling symlink at the bench scratch path escapes the preview warning
+
+Sites: `src/bench/runner/host.rs`.
+The scratch probe follows symlinks and treats `NotFound` as clear, so a dangling symlink at the container path passes the preview.
+Reported by: wave 9 fixer (lateral).
 
 ## Convention gates
 
@@ -71,35 +77,23 @@ Reported by: launch-and-install, results-server-and-stores, config-cli-startup, 
 
 ## Lock, process and reservations
 
-## BUG-135 - Hard kill reports a signal failure twice
-
-Sites: `src/lock_cmd.rs`.
-Hard kill warns at once for each signal failure and then repeats the same details in its final aggregate.
-Reported by: wave 8 fixer (lateral).
-
-## BUG-136 - Queue tickets with an unpadded sequence escape cleanup
+## BUG-143 - Queue listing reads a waiter record unbounded
 
 Sites: `src/lock/queue.rs`.
-The queue scanner accepts sequence numbers in spellings the remover cannot reconstruct, so a ticket with an unpadded sequence can be indexed while cleanup targets the zero-padded name.
-Reported by: wave 8 fixer (lateral).
+Queue listing reads a contended regular waiter record to EOF with no size limit.
+Reported by: wave 9 fixer (lateral).
 
-## BUG-137 - Cgroup mount selection and membership counts
+## BUG-137 - Cgroup setup ends its mount search on some errors
 
 Sites: `src/lock/cgroup.rs`.
-Mount selection stops at the first verified parent even if creating or migrating into the group then fails, rather than trying the next candidate. The membership count can include duplicate PIDs during migration or PID reuse, which `cgroup.procs` permits.
+Setup now tries other mounts of a verified parent after access and path errors, and counts distinct PIDs. Other entry errors and post-migration verification failures still end the search, and the alias probes are synchronous with unmeasured cost.
 Reported by: wave 8 fixer (lateral).
 
-## BUG-138 - Lease store rename and record reader
+## BUG-144 - Descendant signal errors and wide cgroup trees
 
-Sites: `src/reservations/store.rs`.
-The lease store's plain rename can replace a final lock on an exact token collision. Its JSON record reader follows links and reads with no size bound.
-Reported by: wave 8 fixer (lateral).
-
-## BUG-127 - Lock activity and stray reaping edges
-
-Sites: `src/lock/observe.rs`, `src/stray.rs`.
-The activity table silently drops opens above 512. A concurrent stray reap can select a lock-free reader's Cargo metadata call outside its protected process tree.
-Reported by: wave 5 fixers (lateral).
+Sites: `src/shutdown.rs`, `src/lock/cgroup.rs`.
+The descendant sweep discards signal errors while counting deliveries, so they never reach hard kill's aggregate, and a child that reparents outside brokkr's tree before the second walk escapes both. The cgroup membership walk caps PID rows and depth but has no directory-count cap for a wide tree of empty groups.
+Reported by: wave 9 fixers (lateral).
 
 ## Host and output
 
@@ -111,23 +105,29 @@ Reported by: wave 5 fixer (lateral).
 
 ## Bench, stores and results
 
-## BUG-077 - Sidecar --run all can miss flagged runs on an understated count
+## BUG-139 - Distribution repair cannot reach files that already dropped the source
 
-Sites: `src/sidecar_cmd/mod.rs`, `src/db/sidecar.rs`.
-`--run all` now names each flagged run within the declared session count. If no declared index accounts for the loss flag, brokkr warns for the session, and an understated count can omit flagged indices when another flagged run falls within it. A single query over stored indices would need a change to the run-store facade.
-Reported by: results-server-and-stores.
-
-## BUG-139 - Distribution migration zeroes malformed fields, and the hotpath reader skips summary-only reports
-
-Sites: `src/db/migrate.rs`, `src/db/query.rs`.
-The v2 distribution migration can substitute zero for any of five malformed numeric fields. The typed hotpath reader skips summary-only reports when both the function and thread tables are empty.
+Sites: `src/db/migrate.rs`.
+The v24 upgrade now restores the original fields when the stored values match the old zero fallback. A file that already dropped `runs.extra` keeps the zeros, since a stored zero can be a rounded wall; rows whose statistics differ from the fallback or whose preservation key is taken are left alone too.
 Reported by: wave 8 fixer (lateral).
 
-## BUG-140 - Contract runs refreeze the bench, and standalone bench --test lacks the library path
+## BUG-145 - Old migrations and the sidecar index decoder lose rows quietly
 
-Sites: `src/bench/runner/contract/mod.rs`, `src/bench/runner/mod.rs`, `src/check_cmd/conventions.rs`.
-Each contract `run(spec)` freezes the bench and its library anew. With only `bench_tests` and `bench_lib` configured, standalone `bench --test` lacks the library path that the check phase uses for overlap diagnostics.
-Reported by: wave 8 fixer (lateral).
+Sites: `src/db/migrate.rs`, `src/db/sidecar.rs`.
+The v2 hotpath importer recognises only reports with a `functions_timing` or `functions_alloc` key, so a threads-only report loses its summary. The v2 JSON migration drops row-decoding errors with `filter_map(Result::ok)`, skipping both `extra` and `metadata` for that row. The shared sidecar index decoder maps negative indices to zero in the clock-outlier and other evidence readers.
+Reported by: wave 9 fixer (lateral).
+
+## BUG-146 - Bench overlap validation runs after the suite
+
+Sites: `src/bench/mod.rs`.
+Overlap validation runs after suite execution, so a dual-purpose file can already have run as a test when the overlap is reported, and the check compares paths, missing hard-link aliases.
+Reported by: wave 9 fixer (lateral).
+
+## BUG-147 - Worktree completion collapses a HEAD read failure
+
+Sites: `src/worktree.rs`, `build.rs`.
+`complete_at` collapses any HEAD read failure into an incomplete slot, so a later clean status read can lead to stale replacement. The root `build.rs` has five Git reads outside the runtime supervisor.
+Reported by: wave 9 fixer (lateral).
 
 ## Worktree, deps and crit
 

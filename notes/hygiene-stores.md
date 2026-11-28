@@ -17,25 +17,11 @@ Findings from the hygiene hunt: values with more than one owner, and assumptions
 
 ## Bench
 
-## STORE-001 - Bench CLI intent has several owners
-
-Sites: `src/cli/schema.rs`, `src/cli/visibility.rs`, `src/bench/runner/mod.rs`, `src/bench/runner/rounds/mod.rs`.
-One classifier now refuses the silently ignored combinations and catches invalid rounds axes before the lock or run log. Executable requests still classify twice because carrying the parsed intent across lock setup needs `src/main_parts/dispatch.rs`, and checks that need bound values or resolved refs stay in preparation.
-Enforcement: carry the parsed intent through dispatch.
-Reported by: bench.
-
 ## STORE-002 - Bench preparation is reconstructed per mode
 
 Sites: `src/bench/runner/mod.rs`, `src/bench/runner/rounds/mod.rs`, `src/bench/runner/host.rs`, `src/bench/runner/contract/mod.rs`, `src/bench/params.rs`, `src/bench/store/document.rs`.
 Arms and rounds each arrange destination opening, input holds, serve refusal, preflight, digesting and the live-HEAD check. Arms drops the preflight `Since` cache and starts another, while rounds passes it on, and `since()` caches raw revision spellings, so a moving ref gives mode-dependent answers. The contract driver sequences the steps again. A `rustflags` splice is checked in arm validation, resolved again for planning, and again for the document, where `.ok().flatten()` turns an error into absent flags. The flag grammar also lives in store validation, which decodes Cargo's flag names separately. Free and `from` defaults are only partly checked at load, and a malformed pin survives until bound, then hashes the file before parsing the pin. The many-choices bind defect is in `bugs.md`.
 Enforcement: one prepared invocation with real and virtual effects, parsed pins and resolved flags kept on the arm, revision identity resolved where the invocation freezes it, and one flags codec.
-Reported by: bench.
-
-## STORE-003 - Predictable bench failures surface late
-
-Sites: `docs/commands/bench.md`, `src/bench/runner/mod.rs`, `src/bench/runner/host.rs`.
-Dry runs now refuse invalid lexical scratch placement, both preview and execution warn about visible obstacles, and the script reader checks for a directory on the opened descriptor. Scratch creation and lease admission stay at iteration time (early creation could interfere with a build that prepares scratch), and the reader still accepts symlinks and readable streams.
-Enforcement: none beyond documenting the iteration-time admission.
 Reported by: bench.
 
 ## STORE-004 - Measured children have two environment models
@@ -110,17 +96,10 @@ Client reads set the body limit to `u64::MAX`, error replies included. The serve
 Enforcement: row, byte and execution budgets on server operations, revision-pinned pagination, typed identifiers and prefixes in both backends, and a structured param filter.
 Reported by: bench, results-server-and-stores, host-fs-output.
 
-## STORE-017 - Server admission, jobs and shutdown
-
-Sites: `src/bin/results_server/main.rs`, `src/bin/results_server/http.rs`, `src/bin/results_server/worker.rs`, `src/bench/store/wire.rs`, `src/bin/results_server/tests.rs`.
-Limits are validated and logged at startup, accept retries only transient errors, the worker holds the lock through SQLite close, queued cancellation frees body and permits at once, and failure logs carry request ids. A withdrawn job still counts toward the 64-entry queue until the worker receives it. The failure-kind decoder stays in the shared wire module with the HTTP status map in the adapter. Startup still opens and migrates SQLite before binding, so a bind failure can leave a migrated store (see STORE-018).
-Enforcement: release the queue slot on withdrawal.
-Reported by: results-server-and-stores, host-fs-output, bench.
-
 ## STORE-018 - Store file ownership is cooperative
 
 Sites: `src/bin/results_server/owner.rs`, `src/bench/store/schema.rs`, `src/bin/results_server/main.rs`, `reference/results-server.md`, `docs/results-server.md`.
-The server checks the DB and its link count before opening the side lock, then opens SQLite by path. The lock open follows symlinks with no type or link check. Local publishers and the reader's migration path ignore the lock, and a server can be pointed at the user's local DB and migrate it. `open_read_only` can migrate and create side files. `open_existing` opens and drops a connection to prove existence, then opens again. Serve creates the parent, `FILE.lock`, enables WAL and migrates before binding, so a port conflict leaves a migrated store. The CLI accepts any absolute DB path with ordinary permissions. A `wal` answer doesn't prove the mount gives the locking semantics needed.
+Startup now binds before touching the store, and `open_existing` reuses its connection. Still cooperative: the DB check and SQLite open resolve the path separately; the lock open follows links, and a FIFO there can stall startup; replacing `FILE.lock` lets a second server flock a different inode; local publication, marking and results bypass the side lock, and results can migrate older local history and create WAL side files; WAL is attempted before an unstamped foreign schema is rejected, and a `wal` answer doesn't prove the locking semantics.
 Enforcement: explicit store-opening roles with one migration owner, a service-owned data directory, and mutations ordered after bind.
 Reported by: bench, results-server-and-stores.
 

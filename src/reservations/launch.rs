@@ -8,7 +8,6 @@
 use std::cell::RefCell;
 use std::io;
 use std::os::fd::RawFd;
-use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use super::paths::Spelled;
@@ -20,8 +19,7 @@ use crate::error::DevError;
 pub(crate) const PRIVATE_DIR_PLACEHOLDER: &str = "@brokkr-private-dir@";
 
 /// The private directory's name prefix; a 128-bit random token follows.
-#[cfg(test)]
-const PRIVATE_DIR_PREFIX: &str = ".brokkr-launch-";
+pub(super) const PRIVATE_DIR_PREFIX: &str = ".brokkr-launch-";
 
 /// Admission for preflight children. The resource declarations are fixtures
 /// for conflict checks and recovery of leases with private resources.
@@ -121,11 +119,12 @@ impl LaunchSpec {
         {
             resources.push(Resource::new(&spell(path)?, access, Disposition::Reserve));
         }
+        let first_disposable = resources.len();
         for path in disposable {
             resources.push(Resource::new(
                 &spell(path)?,
                 Access::Write,
-                Disposition::Private,
+                Disposition::Reserve,
             ));
         }
         let private = match &self.private_in {
@@ -138,11 +137,7 @@ impl LaunchSpec {
                 // Its argv spelling first: nothing after the lease exists may
                 // fail without releasing it.
                 let spelled = crate::utf8_path::path_string(&dir)?;
-                resources.push(Resource::new(
-                    &spell(&dir)?,
-                    Access::Write,
-                    Disposition::Private,
-                ));
+                resources.push(Resource::private_directory(&spell(&dir)?));
                 Some((dir, spelled))
             }
             None => None,
@@ -151,9 +146,20 @@ impl LaunchSpec {
         let mut lease = store
             .create(resources)
             .map_err(|e| io_error("cannot create a launch lease", e))?;
+        for (offset, path) in disposable.iter().enumerate() {
+            if let Err(e) = lease.claim_disposable(first_disposable + offset) {
+                let released = lease.release();
+                return Err(io_error(
+                    &format!(
+                        "cannot create the disposable file {}",
+                        crate::output::path(path)
+                    ),
+                    released.err().unwrap_or(e),
+                ));
+            }
+        }
         if let Some((dir, _)) = &private {
-            let index = lease.resources().len() - 1;
-            lease = make_private_dir(lease, index, dir)?.0;
+            lease = make_private_dir(lease, dir)?.0;
         }
         let args = match &private {
             Some((_, dir)) => args
@@ -226,45 +232,24 @@ impl Drop for Launched {
     }
 }
 
-/// Create the private directory `dir`, which the published `lease` names as
-/// its resource at `index`, and record its identity durably; the lease and
-/// the identity on success. On failure the lease is released: a directory
-/// that already existed is forgotten first, so the release never removes
-/// what this lease did not create.
+/// Establish ownership of the proposed directory, then advertise it. On
+/// failure, release the lease using the last ownership state it reached.
 pub(super) fn make_private_dir(
     mut lease: Lease,
-    index: usize,
     dir: &Path,
 ) -> Result<(Lease, (u64, u64)), DevError> {
-    match std::fs::create_dir(dir) {
+    match lease.create_private_directory(dir) {
+        Ok(identity) => Ok((lease, identity)),
         Err(e) => {
-            // Never created by this launch (an existing path among them):
-            // `forget` first, so the release cannot remove it.
-            let forgotten = lease.forget(index);
             let released = lease.release();
             Err(io_error(
                 &format!(
                     "cannot create the private directory {}",
                     crate::output::path(dir)
                 ),
-                forgotten.and(released).err().unwrap_or(e),
+                released.err().unwrap_or(e),
             ))
         }
-        Ok(()) => match record_private(&mut lease, index, dir) {
-            Ok(identity) => Ok((lease, identity)),
-            Err(e) => {
-                // Created by this launch and named by its record: the release
-                // removes it with the lease, or a later scan does.
-                let released = lease.release();
-                Err(io_error(
-                    &format!(
-                        "cannot record the private directory {}",
-                        crate::output::path(dir)
-                    ),
-                    released.err().unwrap_or(e),
-                ))
-            }
-        },
     }
 }
 
@@ -283,7 +268,7 @@ fn refuse_conflicts(scan: &super::store::Scan, ours: &[Resource]) -> Result<(), 
 }
 
 pub(super) fn conflict(scan: &super::store::Scan, ours: &[Resource]) -> Option<String> {
-    if let Some((id, why)) = scan.unknown.first() {
+    if let Some((id, why)) = scan.blocking_unknown() {
         return Some(format!(
             "lease {id} in the launch lease store cannot be established ({why}); nothing is \
              admitted until it is resolved"
@@ -407,17 +392,6 @@ fn check_placement(location: &Path, writes: &[PathBuf], cwd: &Path) -> Result<()
     Ok(())
 }
 
-/// Make the just-created private directory durable and record its identity.
-fn record_private(lease: &mut Lease, index: usize, dir: &Path) -> io::Result<(u64, u64)> {
-    if let Some(parent) = dir.parent() {
-        std::fs::File::open(parent)?.sync_all()?;
-    }
-    let meta = std::fs::symlink_metadata(dir)?;
-    let identity = (meta.dev(), meta.ino());
-    lease.set_identity(index, identity)?;
-    Ok(identity)
-}
-
 #[cfg(test)]
 struct MountIdentity {
     dev: u64,
@@ -436,6 +410,7 @@ impl MountIdentity {
 #[cfg(test)]
 fn mount_identity(path: &Path) -> io::Result<MountIdentity> {
     use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::MetadataExt as _;
     let meta = std::fs::metadata(path)?;
     if !meta.is_dir() {
         return Err(io::Error::other(format!(

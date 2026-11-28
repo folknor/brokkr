@@ -437,14 +437,16 @@ output. The snapshot lists every blocked `/proc/locks` request it can
 attribute to a process, brokkr included. The grant's PID is advisory, since
 a flock can outlive the process that took it. The snapshot races the kill
 sweeps, so some processes or file-lock waits may already be gone. The console
-worker waits up to 2s for the snapshot.
-Forced shutdown errors go to stderr and the run log, preserving the JSON
-trailer on stdout.
+worker waits up to 2s for the snapshot. Forced shutdown errors attempt the
+run log and stderr, preserving any JSON trailer on stdout.
 
 The watchdog continues the kill sweeps during the 20s unwind window.
 Cooperative exit requires the foreground to disarm and both diagnostic
 writers to finish. This keeps the backstop armed while either writer could
-still block foreground teardown.
+still block foreground teardown. The `check-watchdog-backstop` worker times
+the window independently of the `/proc` sweep, so a stalled sweep can't hold
+the backstop off. If that worker can't start, the watchdog checks the
+deadline between sweeps.
 
 At expiry, the backstop sends its final notice on a worker and gives tree
 restoration and history recording a shared 5s cleanup window. It then
@@ -464,33 +466,46 @@ Both hangs the idle ceiling and the reap answer have been seen in practice. A
 rust-analyzer `cargo check` (a nightly regression) held the target lock for
 over an hour, and four of its build scripts later spun at 100% CPU under it.
 
-A fresh locked hold reaps unowned cargo-family processes after acquisition:
+Automatic reaping needs positive evidence that a process blocks this hold.
+Selecting by name alone killed unrelated same-user Cargo jobs and the editor.
+`src/stray.rs` has three `ReapScope`s:
 
-1. `src/stray.rs::is_cargo_family` classifies the executable.
-2. The reaper applies its process-identity and ownership checks.
-3. It kills leaves first.
-4. It reports comm counts plus deduplicated starters on one `[strays]` line.
+- **The fresh-hold reap.** The hook passes its `BuildRoot` to
+  `stray::reap_after_lock`. Selection requires a granted Cargo directory
+  flock, or a verified build-script executable, inside a known target or
+  build directory. The hook doesn't start Cargo to resolve config, since
+  that Cargo could itself wait on the lock being cleared.
+- **The drain reap.** Selection requires a shared flock on the compile
+  lease's device and inode.
+- **`brokkr strays --kill`.** It selects every eligible same-user process
+  across its visible PID namespace.
 
-The live per-process detail is `brokkr strays`' job. The starter is the
-nearest ancestor outside the family. When the starter is rust-analyzer, the
-reaper kills it too, because it would only restart the cargo. A shell or
-editor starter (a hand-typed `cargo`) is never signalled. A failure to read
-`/proc` reads as nothing found: the reap is on the way to the real work,
-never a gate on it.
+Both automatic scopes read grants from the process's own `fdinfo`, which
+also names flocks inherited from an exited parent, where `/proc/locks`'
+recorded PID can be stale. The reaper kills leaves first and reports on one
+`[strays]` line the roots and descendants signalled, targets already gone,
+and failed deliveries. The live per-process detail is `brokkr strays`' job.
+The starter is the nearest ancestor outside the Cargo family, an attribution
+label only. A failed automatic scan sends nothing: the reap is on the way to
+the real work, never a gate on it.
 
-Formatters are exempt: `cargo-fmt`, and a `cargo` whose first positional
-argument is `fmt`. `brokkr fmt` holds the lock only when the configured tree
-has an active policy or an interrupted edit to recover, so its cargo usually
-has no verified owner; without the exemption, every locked
-command elsewhere on the host would SIGKILL it. `cargo fmt` takes no
-build-directory lock and compiles nothing, so it is outside what the reap
-exists to stop.
+The reaper spares rust-analyzer and the branches rooted at `cargo metadata`
+and formatters (`cargo-fmt`, and a `cargo` whose first positional argument
+is `fmt`). `brokkr fmt` holds the lock only when the configured tree has an
+active policy or an interrupted edit to recover, so its cargo usually has no
+verified owner. Neither takes a build-directory lock or compiles anything.
+
+The residue: automatic cleanup misses a blocker whose lock or executable is
+unreadable, a detached lease carrier outside the Cargo family, a build
+directory known only to Cargo configuration, a Cargo elsewhere on the host
+that only competes for CPU, and a rustc left by a dead Cargo that holds no
+lease.
 
 ### Process-tree boundary
 
 **Both reapers spare the same process-tree boundary: this brokkr, its visible
 ancestors, and its visible descendants.** `ReaperExemptions` in
-`src/stray.rs` defines it, and the orphan selector uses it too. A
+`src/process/reap.rs` defines it, and the orphan selector uses it too. A
 token-bearing ancestor of a live brokkr, and a cargo process that launched it,
 survive either reap.
 
@@ -524,13 +539,16 @@ not protect the holder's subtree.
 
 A holder in **another PID namespace** (a sandboxed command, seen from the
 host) can't be verified by PID at all, so its namespace stands in for it.
-While it holds, every process in that namespace or nested below it is treated
-as its own (an `NS_GET_PARENT` walk; a process that can't be inspected is
-exempted). This applies only when the holder's namespace differs from the
-reaper's, since for a holder sharing it the rule would exempt every process
-on the host. It guards every target the reap would signal, descendants and
-starters included. Without it, a hand-run `brokkr strays` on the host would
-kill a sandboxed holder's own cargo.
+The reaper recognizes a foreign holder namespace only when procfs shows it
+below the caller's namespace. While it holds, every process in that namespace
+or nested below it is treated as its own: an `NS_GET_PARENT` walk goes from
+each candidate toward the caller's namespace, and only reaching the caller's
+own inode proves a process outside it. An unreadable holder, an unverified
+namespace or an interrupted walk withholds the affected signals. This applies
+only when the holder's namespace differs from the reaper's, since for a holder
+sharing it the rule would exempt every process on the host. It guards every
+target the reap would signal, descendants included. Without it, a hand-run
+`brokkr strays` on the host would kill a sandboxed holder's own cargo.
 
 There is no name fallback. The case that argued for one, never SIGKILLing
 brokkr's own build, is covered by the shared boundary, and the reaper can
@@ -550,11 +568,18 @@ stops expansion at brokkr's descendants. A hand-run reap can still meet
 another verified holder below a stray cargo; the reap skips that holder and
 its subtree and doesn't recurse through them.
 
+The reaper builds a child index from a refreshed snapshot. It checks each
+root's recorded generation before expansion, rechecks each parent before
+following its child rows, and cuts off branches protected by ownership,
+formatters or `cargo metadata`. A process can still fork after the census.
+
 ### Identity-checked signals
 
-**Every signal is identity-checked.** A `Stray` keeps the `/proc` starttime
-recorded at classification, and brokkr sends the SIGKILL only if that PID
-still has that starttime. A bare PID isn't an identity: between the scan and
+**Every signal is identity-checked.** The reaper first verifies that procfs
+numbers the caller's own PID namespace, and refuses otherwise. A `Stray`
+records the PID and start ticks from the same row as its parent. The reaper
+rechecks that generation before selection and signals through a verified
+pidfd. A bare PID isn't an identity: between the scan and
 the signal the process can exit and the number be reused, and the reaper
 would then kill something it never classified. The lock file pairs every
 recorded PID with its starttime and the holder's boot id for the same reason.
@@ -582,11 +607,6 @@ since a group has no pidfd. The kernel keeps a PID number allocated while any
 task uses it as a pgid. The residual sliver needs the whole group gone and a
 recycled PID that became a group leader in between, and we accept it.
 
-Containment is narrowed, not closed. A process can fork again between the
-`/proc` read and the signal, and a lease holder can be a detached process
-with a name no cargo-family scan matches. Closing that needs a cgroup, which
-is a larger change than this reaper.
-
 ### Where the reap runs
 
 The reap, and the stale-guard check below, run inside `lockfile::acquire`
@@ -600,14 +620,15 @@ so it can't rescue an acquisition that is itself blocked. That is why the
 drain has its own reap on stall (see "The compile lease").
 
 `brokkr strays` is the by-hand form: bare, it lists; with `--kill`, it lists
-then kills. It works with no `brokkr.toml`. A legitimate run that needs longer
-is a run whose sweeps want splitting, not a run that wants a longer rope.
+then kills. It works with no `brokkr.toml`. It exits 1 for an incomplete
+delivery and succeeds when every selected process is already gone or the
+selection is empty.
 
 ### Orphaned test processes
 
-The stray reap matches by name, and a test binary is named after its crate. So
-a second reap (`src/test_orphans.rs`) runs beside it at every fresh hold, for
-the one shape a name can't find: test processes left by a brokkr that died
+The stray reap handles Cargo-family work, and a test binary is named after its
+crate. So a second reap (`src/test_orphans.rs`) runs beside it at every fresh
+hold, for the one shape Cargo-family selection can't find: test processes left by a brokkr that died
 without running a handler, SIGKILLed by the OOM killer for instance. The
 runners' parent-death signal takes their direct child with brokkr. On the
 serial lanes that child is cargo, though, and the test binary beneath it (or a
@@ -659,9 +680,10 @@ spares itself, its ancestors and its descendants whatever token they carry.
 
 The mark is inherited, so a brokkr started from inside a test has the outer
 run's token, as does every non-test child it starts. Killing happens after
-the fact, not when brokkr dies. An orphan runs until the next locked brokkr
-command, which is also when the stray reap clears the rustc and rustdoc left
-under the dead cargo. `brokkr strays` doesn't list orphans; any locked brokkr
+the fact, not when brokkr dies. An orphan can run until the next locked
+brokkr command. A rustc or rustdoc left under the dead cargo is reaped then
+only if it holds a share of the compile lease during a stalled drain;
+otherwise `brokkr strays --kill` clears it. `brokkr strays` doesn't list orphans; any locked brokkr
 command reaps them. Unit tests never register a token or run the host reap;
 they exercise the mechanism against a scratch directory and a child the test
 owns.
@@ -762,9 +784,9 @@ Acquisition does this before the hold is usable:
    belong to compilers admitted under an earlier hold, and to compilers
    started while no hold existed (an IDE check, a hand-typed `cargo`). After
    a short initial window the stray reap runs once, then the wait resumes
-   under the configured drain budget. The window is short because every
-   compiler still holding a lease at that point is a stray the post-hold reap
-   would kill anyway; waiting longer only stalls the acquisition.
+   under the configured drain budget. The reap targets Cargo-family processes
+   with visible shared flocks on `compile.lock`. Only the exclusive flock
+   proves the drain completed.
 3. Mint the nonce and publish its hash *while still holding the exclusive
    lease*. A guard paused before taking its share then resumes, reads the new
    hash under its share, and can't turn an earlier hold's nonce into an
@@ -823,8 +845,10 @@ So the guarantee is **conditional**, and it is stated precisely:
 A sandboxed guard denied access to `compile.lock` fails open and compiles
 straight through a measurement, with no race required. brokkr can't even
 reliably report that the guarantee degraded, since the failing guard may be
-elsewhere. The reap stays the backstop for non-participating cargo, and for
-non-compiling cargo (`cargo metadata` isn't fenced and doesn't need to be).
+elsewhere. After acquisition, the scoped reap can clear visible Cargo locks
+and running build scripts in the hold's known build directories; a
+non-participating cargo elsewhere keeps running. `cargo metadata` stays
+outside compile admission and stray cleanup.
 
 ### Query admission
 
@@ -965,10 +989,9 @@ per target dir, once.
 
 `[[script_check]]` children need no special treatment. A script check is
 arbitrary shell that may run cargo (`cargo doc --no-deps` is the usual one),
-and brokkr doesn't own the process tree below `sh -c`. That is exactly where
-an ancestor walk fails: a `cargo doc` script check would be refused at its
-`rustc -vV` probe. The inherited capability survives detaching, re-execing
-and reparenting, so no hand-granted override is needed.
+and its descendants can detach or reparent below `sh -c`. The guard admits
+compiler-information probes under "Query admission". The inherited capability
+admits compilation even after detaching, re-execing or reparenting.
 
 brokkr never grants `BROKKR_CARGO` to its own children. That would let a
 script descendant keep compiling into later holds it was never authorized
@@ -1057,14 +1080,25 @@ record holds:
 - its state root
 - its command line
 
-The record is published as `~/.brokkr/queue/TOKEN.queued` under an exclusive
-flock, which is its liveness proof, as for the test-run tokens. A join that
-can't complete refuses the acquisition: a waiter never waits unrecorded, since
-a kill could neither see nor cancel it.
+The queue uses `src/pending_lock.rs` to take an exclusive flock on
+`~/.brokkr/queue/TOKEN.pending`, write the waiter record, and rename it to
+`TOKEN.queued`. The flock is its liveness proof, as for the test-run tokens.
+If a sweep takes the pending flock or removes the pending name first, the
+join retries with a fresh token, up to three attempts. A join that can't
+complete refuses the acquisition: a waiter never waits unrecorded, since a
+kill could neither see nor cancel it.
+
+The queue opens waiter records and `admit.lock` as regular files, without
+following final symlinks or waiting on FIFOs. A sweep checks that the name
+still refers to the file it locked before removing it. A pending file is
+eligible when its modification time differs from the current time by at
+least 60s in either direction.
 
 The queue also decides admission order: waiters take the lock in arrival
 order, through ordered tickets decided under `admit.lock`, with a heartbeat
-that lets a stale place be passed. The module docs under `src/lock/` state
+that lets a stale place be passed. The index orders tickets by numeric
+sequence and then token. Retirement removes the exact filename the index
+read, including unpadded sequence spellings. The module docs under `src/lock/` state
 that protocol.
 
 ### Cancellation
@@ -1124,7 +1158,7 @@ values aren't copied here:
 
 | Area | Tunable owners |
 | --- | --- |
-| Child output and supervision | `STATUS_WIDTH` in `src/output/console.rs`; deadline polling, output-drain settling, capture limits, the stdout-to-file runner, and forwarded-SIGTERM budget in `src/output/child.rs` |
+| Child output and supervision | `STATUS_WIDTH` in `src/output/console.rs`. Deadline polling, output-drain settling, capture limits and the forwarded SIGTERM budget are in `src/output/child.rs`. |
 | Lock acquisition and status service | lock polling and compile-lease drain policy in `src/lock/hold_protocol.rs`; request size, service polling, and request/reply budgets in `src/lock/service.rs`; stable lock-record read retries in `src/lock/record.rs` |
 | Guard protocol | handshake probe budget in `src/guard.rs`; protocol fields shared with `src/bin/rustc_guard.rs` |
 | Process cleanup | ancestry and descendant depth limits in `src/stray.rs`; orphan grace and reap policy in `src/test_orphans.rs`; child OOM adjustment in `src/oom.rs` |
@@ -1267,9 +1301,8 @@ For the same reason, suppression happens at ingestion, not on argv:
 
 - **`[lints] allow`** drops a diagnostic whose lint code equals an entry
   exactly (`rustdoc::private_intra_doc_links`). A group name matches nothing
-  here, since a diagnostic has its member lint's code. Prefer `Cargo.toml`'s
-  `[lints.rustdoc]` for a rustdoc lint: brokkr's list also reaches the test
-  phase's rustflags, and a new entry there costs a full test rebuild.
+  here, since a diagnostic has its member lint's code.
+  `test_phase_allow_flags` leaves `rustdoc::` entries out of test rustflags.
 - **`[lints] allow_exact`** drops `lint@path` sites, as for clippy. The
   stale-entry notice splits by lint namespace. This phase judges the
   `rustdoc::` entries (`rustdoc: allow_exact ... suppressed nothing`) and
@@ -1368,7 +1401,7 @@ one, and the first match wins:
 That's why brokkr doesn't export `RUSTFLAGS`. Doing so promotes its own flags
 to source 2 and discards the project's `-Dwarnings`, its `-fuse-ld=lld` and
 its `relocation-model=pic`, all at once. It's also why `[[check]] rustflags`
-isolates a sweep into `target/rustflags-HASH` and shouldn't be used for a
+isolates a sweep into `target/rustflags-v1-sweep-HASH` and shouldn't be used for a
 lint allow.
 
 Instead, brokkr adds flags at the live layer. A `--config` array appends
@@ -1645,7 +1678,8 @@ it.
 
 A global cfg such as `--cfg madsim` reshapes every fingerprint in the build
 graph. A sweep with non-empty `rustflags` therefore **auto-isolates** into its
-own target dir, `target/rustflags-HASH`, the hash keyed on the flag content.
+own target dir, `target/rustflags-v1-sweep-HASH`, keyed by the ordered flag
+tokens.
 Sharing the default `target/` would force a full recompile in both directions
 every time the sweep alternated with the plain sweeps. Isolation keeps the two
 caches apart, and brokkr recomputes `BROKKR_TEST_BIN_DIR` and
@@ -2453,11 +2487,12 @@ The accounting status is one of three values:
 
 The audit checks the journal's run ID against the plan. It rejects evidence
 outside the run frame and checks lane lifetimes in current journals. Legacy
-journals can lack lane start records. The audit streams current journals in
-two passes so supersession applies even to observations recorded earlier.
-A failed lane finish vetoes certification even when its recorded tests pass.
+journals can lack lane start records. The audit streams both journal formats
+in two passes so supersession applies even to observations recorded earlier.
+Legacy replay accepts records that predate the current byte limits. A failed
+lane finish vetoes certification even when its recorded tests pass.
 
-A fired phase ceiling starts a worker to write a one-byte marker in
+A fired phase or whole-run ceiling starts a worker to write a one-byte marker in
 `watchdog.stop`. The worker claims the open marker without taking the
 journal mutex. The foreground mirrors a published deadline before closing, and
 the audit uses a written marker to recover the run-wide `phase_deadline`

@@ -115,8 +115,6 @@ static REGISTRY: Mutex<Vec<(String, Entry)>> = Mutex::new(Vec::new());
 /// this context to tag Cargo environment failures, so the shared clock lives
 /// with the lower-level Cargo launch policy rather than in the check command.
 static PHASE_CLOCK: Mutex<Option<(Phase, Instant)>> = Mutex::new(None);
-static PHASE_CLOCK_POISON_REPORTED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
 
 /// The first Cargo environment failure of this process, with its `check` phase.
 static FAILED: FailureState = FailureState(Mutex::new(None));
@@ -149,20 +147,15 @@ fn snapshot() -> Vec<(String, Entry)> {
         .clone()
 }
 
-/// Recover a poisoned phase clock instead of treating poison as no active
-/// phase, which would silently lose Cargo failure attribution and disable the
-/// check watchdog's phase deadline.
+/// Recover the copied clock on poison to preserve Cargo failure attribution
+/// and phase expiry. The watchdog polls this lock, so recovery must be free
+/// of output, including forced output whose writes can still block.
 fn phase_clock_lock() -> std::sync::MutexGuard<'static, Option<(Phase, Instant)>> {
     match PHASE_CLOCK.lock() {
         Ok(clock) => clock,
         Err(poisoned) => {
             let clock = poisoned.into_inner();
             PHASE_CLOCK.clear_poison();
-            if !PHASE_CLOCK_POISON_REPORTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                crate::output::warn_forced(
-                    "phase clock mutex was poisoned; recovered its recorded state and will continue enforcing phase deadlines",
-                );
-            }
             clock
         }
     }

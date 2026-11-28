@@ -5,10 +5,11 @@
 //! an existing file is resolved fully, a missing one by its canonical parent
 //! and its name. A file with another hard link is refused, since the other
 //! name would get its own lock. The lock is an exclusive, non-blocking
-//! `flock` on `<file>.lock` beside it, a file never removed, so a second
-//! server fails at once rather than waiting, and a replacement lock file
-//! cannot let one in. The lock coordinates servers only: a brokkr pointed at
-//! the same file as its local store is outside it, and unsupported.
+//! `flock` on `<file>.lock` beside it. The server keeps that pathname in
+//! place, so a second server fails at once. An operator who replaces the
+//! lock gives another server a new inode to lock. The directory must let
+//! the server rely on both names staying in place. The flock coordinates
+//! servers only. Local brokkr opens take their locks through SQLite.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::os::unix::fs::MetadataExt;
@@ -70,6 +71,9 @@ pub(crate) fn own(db: &Path) -> Result<Owned, String> {
     let mut lock_name = path.file_name().unwrap_or_default().to_owned();
     lock_name.push(".lock");
     let lock_path = path.with_file_name(lock_name);
+    // A deployed lock pathname may be a symlink or hard link. Forbidding
+    // either would change which deployments start and still leave the
+    // database path and SQLite's side-file names under operator control.
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)

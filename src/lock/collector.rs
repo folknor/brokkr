@@ -199,10 +199,7 @@ pub(crate) fn sample(spec: &SampleSpec<'_>) -> SampleView {
     sample
 }
 
-fn cgroup_cpu_milli(
-    first: Option<(u64, Instant)>,
-    second: Option<(u64, Instant)>,
-) -> Option<u64> {
+fn cgroup_cpu_milli(first: Option<(u64, Instant)>, second: Option<(u64, Instant)>) -> Option<u64> {
     match (first, second) {
         (Some((a, ta)), Some((b, tb))) if b >= a => {
             let dt = tb.saturating_duration_since(ta).as_secs_f64();
@@ -217,7 +214,7 @@ fn cgroup_cpu_milli(
     }
 }
 
-fn cpu_ticks(stat:&crate::process::ProcStat) -> u64 {
+fn cpu_ticks(stat: &crate::process::ProcStat) -> u64 {
     stat.user_ticks().saturating_add(stat.system_ticks())
 }
 

@@ -8,7 +8,8 @@ use std::time::Duration;
 use crate::config::ResolvedPaths;
 use crate::context::bootstrap_config;
 use crate::datasets::status::DatasetStatus;
-use crate::error::DevError;
+use crate::error::{ChildFailureKind, DevError, ProcessEnding};
+use crate::git::{self, ReadDeadline};
 use crate::host::storage::StorageInfo;
 use crate::output;
 use crate::output::child::{CaptureCap, ProbeFailure, run_probe};
@@ -498,6 +499,8 @@ fn push_drive(out: &mut Vec<(String, String)>, label: &str, value: Option<&str>)
 // Tools
 // ---------------------------------------------------------------------------
 
+const TOOL_PROBE_LIMIT: Duration = Duration::from_secs(3);
+
 /// One version row per tool the project's applicable commands use (their
 /// command specs name them, `crate::cli::tools_in`), then the project's own
 /// git revision.
@@ -506,11 +509,10 @@ fn collect_tools(
     project_root: &Path,
     invocation_dir: &Path,
 ) -> Vec<(String, String)> {
-    // Tool dependencies such as litehtml's pnpm belong in the command catalogue.
     let mut tools: Vec<(String, String)> = crate::cli::tools_in(project)
         .into_iter()
         .map(|name| {
-            let probe = run_short_probe(name, &["--version"], invocation_dir);
+            let probe = run_version_probe(name, invocation_dir);
             (name.to_owned(), format_tool_version(probe))
         })
         .collect();
@@ -518,18 +520,14 @@ fn collect_tools(
     tools
 }
 
-fn run_short_probe(
-    name: &str,
-    args: &[&str],
-    cwd: &Path,
-) -> Result<output::CapturedOutput, ProbeFailure> {
+fn run_version_probe(name: &str, cwd: &Path) -> Result<output::CapturedOutput, ProbeFailure> {
     run_probe(
         name,
-        args,
+        &["--version"],
         cwd,
         &[],
         output::SpawnProfile::Plain,
-        Duration::from_secs(3),
+        TOOL_PROBE_LIMIT,
         CaptureCap {
             stdout: 16 * 1024,
             stderr: 16 * 1024,
@@ -572,17 +570,31 @@ fn extract_version(bytes: &[u8]) -> Option<String> {
 
 /// Get the current fixed-width git short rev for the project.
 fn read_git_rev(project_root: &Path) -> String {
-    // The shared Git reader has its own checkout-wide read budget. Reuse
-    // the commit parser here and run HEAD under the short probe deadline.
-    let output = match run_short_probe("git", &["rev-parse", "HEAD"], project_root) {
-        Ok(output) => output,
-        Err(error) => return error.to_string(),
-    };
-    let full = String::from_utf8_lossy(&output.stdout);
-    full.trim()
-        .parse::<crate::git::Commit>()
-        .map(|commit| commit.short().to_string())
-        .unwrap_or_else(|_| "unrecognised revision output".to_owned())
+    match git::head(project_root, ReadDeadline::after(TOOL_PROBE_LIMIT)) {
+        Ok(commit) => commit.short().to_string(),
+        Err(DevError::Config(_)) => "no commit".to_owned(),
+        Err(DevError::ContractViolation(_)) => "unrecognised revision output".to_owned(),
+        Err(DevError::Spawn { error, .. }) if error.kind() == std::io::ErrorKind::NotFound => {
+            ProbeFailure::Missing.to_string()
+        }
+        Err(DevError::Subprocess {
+            ending: ProcessEnding::Code(code),
+            ..
+        }) => ProbeFailure::Exit(code).to_string(),
+        Err(DevError::Subprocess {
+            ending: ProcessEnding::Signal(signal),
+            ..
+        }) => ProbeFailure::Signal(signal).to_string(),
+        Err(DevError::ChildFailure {
+            failure: ChildFailureKind::Deadline(_),
+            ..
+        }) => ProbeFailure::TimedOut.to_string(),
+        Err(DevError::ChildFailure { .. } | DevError::Io(_)) => {
+            ProbeFailure::IncompleteCapture.to_string()
+        }
+        Err(DevError::Interrupted) => ProbeFailure::Interrupted.to_string(),
+        Err(error) => error.to_string(),
+    }
 }
 
 #[cfg(test)]

@@ -7,8 +7,8 @@
 //! death signal reaches only the direct child. On the serial lanes that child
 //! is cargo, so the test binary cargo runs (and a doctest under rustdoc, and
 //! anything a test spawned) outlives it, reparented away from anything brokkr
-//! would ever walk. The stray reaper does not see it either: it matches the
-//! cargo family by name, and a test binary has the name of its crate.
+//! would ever walk. The stray reaper does not see it either: it selects
+//! Cargo-family executables, and a test binary is named after its crate.
 //!
 //! # The mark and the liveness proof
 //!

@@ -20,8 +20,9 @@
 //! The holder needs a writable cgroup v2 mount that resolves to its current
 //! domain, with both the directory and `cgroup.procs` owned by its effective
 //! user. Systemd can delegate a subtree with that ownership. Root skips setup
-//! because root ownership does not establish delegation. The command reports
-//! why setup could not proceed and continues with process sampling.
+//! because root ownership does not establish delegation. Setup can try another
+//! mount after a mount access or path error before migration. The command
+//! reports why setup could not proceed and continues with process sampling.
 //!
 //! # Restoring
 //!
@@ -92,7 +93,7 @@ pub(crate) fn enter(acq: &AcqId) -> Option<(HoldCgroup, CgroupView)> {
             crate::output::detail_or_console(&format!("accounting cgroup skipped: {reason}"));
             None
         }
-        Err(SetupError::Failed(reason)) => {
+        Err(SetupError::Failed(reason) | SetupError::TryNextMount(reason)) => {
             crate::output::warn(&format!("accounting cgroup setup failed: {reason}"));
             None
         }
@@ -103,6 +104,7 @@ pub(crate) fn enter(acq: &AcqId) -> Option<(HoldCgroup, CgroupView)> {
 enum SetupError {
     Unavailable(Cow<'static, str>),
     Failed(String),
+    TryNextMount(String),
 }
 
 impl SetupError {
@@ -113,7 +115,27 @@ impl SetupError {
     fn io(action: &str, err: io::Error) -> Self {
         Self::Failed(format!("{action}: {err}"))
     }
+
+    fn entry_io(action: &str, err: &io::Error) -> Self {
+        let reason = format!("{action}: {err}");
+        // Another alias can have different mount flags, path permissions or
+        // coverage. Cgroup-wide failures such as ENOSPC or EBUSY are terminal:
+        // another view of the hierarchy cannot change the group's limits.
+        match err.raw_os_error() {
+            Some(
+                libc::EROFS
+                | libc::EACCES
+                | libc::EPERM
+                | libc::ENOENT
+                | libc::ENOTDIR
+                | libc::ELOOP,
+            ) => Self::TryNextMount(reason),
+            _ => Self::Failed(reason),
+        }
+    }
 }
+
+type ParentId = (libc::dev_t, libc::ino_t);
 
 fn setup(acq: &AcqId) -> Result<(HoldCgroup, CgroupView), SetupError> {
     use SetupError::Unavailable;
@@ -141,9 +163,32 @@ fn setup(acq: &AcqId) -> Result<(HoldCgroup, CgroupView), SetupError> {
     }
     let mounts = std::fs::read("/proc/self/mountinfo")
         .map_err(|err| SetupError::io("could not read /proc/self/mountinfo", err))?;
-    let parent = select_parent(&mounts, &group, |path| check_parent(path, uid))?;
-    sweep_leftovers(parent.as_raw_fd(), 0);
-    enter_at(parent, &group, acq)
+    let mut original = None;
+    select_parent(&mounts, &group, |path| {
+        let (parent, identity) = check_parent(path, uid, original)?;
+        if original.is_none() {
+            sweep_leftovers(parent.as_raw_fd(), 0);
+            original = Some(identity);
+        } else {
+            // The alias identifies the verified parent. Read our own
+            // membership instead of scanning its entire PID list again.
+            match own_cgroup_path() {
+                Ok(now) if now == group => {}
+                Ok(_) => {
+                    return Ok(Err(Unavailable(
+                        "the holder changed cgroup during setup".into(),
+                    )));
+                }
+                Err(error) => return Ok(Err(error)),
+            }
+        }
+        // Finish setup on success or a terminal error. Only an error another
+        // mount might avoid goes back through the selection loop.
+        match enter_at(parent, &group, acq) {
+            Err(error @ SetupError::TryNextMount(_)) => Err(error),
+            result => Ok(result),
+        }
+    })?
 }
 
 fn select_parent<T>(
@@ -166,7 +211,7 @@ fn select_parent<T>(
         }
         let reason = match check(&path) {
             Ok(parent) => return Ok(parent),
-            Err(SetupError::Failed(error)) => {
+            Err(SetupError::Failed(error) | SetupError::TryNextMount(error)) => {
                 check_failed = true;
                 Cow::Owned(error)
             }
@@ -191,7 +236,11 @@ fn select_parent<T>(
     Err(Unavailable(reason.into()))
 }
 
-fn check_parent(path: &Path, uid: libc::uid_t) -> Result<OwnedFd, SetupError> {
+fn check_parent(
+    path: &Path,
+    uid: libc::uid_t,
+    original: Option<ParentId>,
+) -> Result<(OwnedFd, ParentId), SetupError> {
     use SetupError::Unavailable;
 
     let parent = open_dir(libc::AT_FDCWD, path.as_os_str())
@@ -199,11 +248,17 @@ fn check_parent(path: &Path, uid: libc::uid_t) -> Result<OwnedFd, SetupError> {
     let dir = parent.as_raw_fd();
     require_cgroup2(dir)
         .map_err(|err| SetupError::io("could not verify the cgroup filesystem", err))?;
-    let owner = owner_at(dir, c"", libc::AT_EMPTY_PATH)
+    let stat = stat_at(dir, c"", libc::AT_EMPTY_PATH)
         .map_err(|err| SetupError::io("could not read the cgroup owner", err))?;
-    let procs_owner = owner_at(dir, c"cgroup.procs", libc::AT_SYMLINK_NOFOLLOW)
+    let identity = (stat.st_dev, stat.st_ino);
+    if original.is_some_and(|expected| expected != identity) {
+        return Err(Unavailable(
+            "the mount does not expose the original parent cgroup".into(),
+        ));
+    }
+    let procs = stat_at(dir, c"cgroup.procs", libc::AT_SYMLINK_NOFOLLOW)
         .map_err(|err| SetupError::io("could not read the cgroup.procs owner", err))?;
-    if owner != uid || procs_owner != uid {
+    if stat.st_uid != uid || procs.st_uid != uid {
         return Err(Unavailable(
             "the cgroup and cgroup.procs must both be owned by the holder's user".into(),
         ));
@@ -214,15 +269,17 @@ fn check_parent(path: &Path, uid: libc::uid_t) -> Result<OwnedFd, SetupError> {
         return Err(Unavailable("the holder's cgroup is not a domain".into()));
     }
     // A mount alias or namespace offset can resolve to a different group.
-    // Require the holder's PID before creating, sweeping or migrating anything.
-    let contains =
-        contains_holder(dir).map_err(|err| SetupError::io("could not read cgroup.procs", err))?;
-    if !contains {
+    // The first parent needs proof that it contains the holder. Later mounts
+    // must match that directory's identity and the holder's original path.
+    if original.is_none()
+        && !contains_holder(dir)
+            .map_err(|err| SetupError::io("could not read cgroup.procs", err))?
+    {
         return Err(Unavailable(
             "the resolved cgroup does not contain the holder".into(),
         ));
     }
-    Ok(parent)
+    Ok((parent, identity))
 }
 
 fn enter_at(
@@ -236,9 +293,9 @@ fn enter_at(
     let parent_fd = parent.as_raw_fd();
     // SAFETY: valid dirfd and NUL-terminated name.
     if unsafe { libc::mkdirat(parent_fd, name.as_ptr(), 0o755) } != 0 {
-        return Err(SetupError::io(
+        return Err(SetupError::entry_io(
             "could not create the accounting cgroup",
-            io::Error::last_os_error(),
+            &io::Error::last_os_error(),
         ));
     }
     let own = match open_and_enter_child(parent_fd, OsStr::new(&name_str), acq) {
@@ -253,7 +310,8 @@ fn enter_at(
         name,
         inside: group.join(&name_str),
     };
-    // After migration, `hold` handles restoration even when verification fails.
+    // After migration, `hold` handles restoration if verification fails.
+    // Such a failure is terminal for this hold, even with other mounts.
     if own_cgroup_path()? != hold.inside {
         return Err(SetupError::Failed(
             "the holder's cgroup membership did not match the new group".into(),
@@ -271,19 +329,20 @@ fn enter_at(
 
 fn open_and_enter_child(parent: RawFd, name: &OsStr, acq: &AcqId) -> Result<OwnedFd, SetupError> {
     let own = open_dir(parent, name)
-        .map_err(|err| SetupError::io("could not open the new cgroup", err))?;
+        .map_err(|err| SetupError::entry_io("could not open the new cgroup", &err))?;
     let dir = own.as_raw_fd();
     require_cgroup2(dir)
-        .map_err(|err| SetupError::io("could not verify the new cgroup filesystem", err))?;
+        .map_err(|err| SetupError::entry_io("could not verify the new cgroup filesystem", &err))?;
     let kind = read_at(dir, "cgroup.type")
-        .map_err(|err| SetupError::io("could not read the new cgroup's type", err))?;
+        .map_err(|err| SetupError::entry_io("could not read the new cgroup's type", &err))?;
     if kind.trim() != "domain" {
         return Err(SetupError::Unavailable(
             "the new cgroup is not a domain".into(),
         ));
     }
-    write_at(dir, "cgroup.procs", b"0")
-        .map_err(|err| SetupError::io("could not move the holder into the new cgroup", err))?;
+    write_at(dir, "cgroup.procs", b"0").map_err(|err| {
+        SetupError::entry_io("could not move the holder into the new cgroup", &err)
+    })?;
     // Publish after moving in so another sweep cannot remove a marked but
     // still empty group. The kernel keeps the attribute for the group's
     // lifetime, including after holder death. If the kernel or delegation
@@ -352,14 +411,19 @@ impl CgroupView {
             .ok()
     }
 
-    /// Member PIDs of the group and its descendants, numbered in the holder's
-    /// active PID namespace. Bounded.
+    /// Distinct member PIDs of the group and its descendants, numbered in the
+    /// holder's active PID namespace. Bounded.
     pub(crate) fn members(&self) -> CgroupMembers {
         let mut out = CgroupMembers {
             pids: Vec::new(),
             complete: true,
         };
         collect_pids(self.dir.as_raw_fd(), 0, &mut out);
+        // A PID can recur within one cgroup.procs read or across groups as
+        // processes move. Count it once, while charging every occurrence to
+        // the scan limit.
+        out.pids.sort_unstable();
+        out.pids.dedup();
         out
     }
 }
@@ -530,13 +594,13 @@ fn open_at(at: RawFd, path: &OsStr, access: libc::c_int) -> io::Result<OwnedFd> 
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-fn owner_at(dir: RawFd, name: &CStr, flags: libc::c_int) -> io::Result<libc::uid_t> {
+fn stat_at(dir: RawFd, name: &CStr, flags: libc::c_int) -> io::Result<libc::stat> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: valid dirfd, NUL-terminated name, zeroed out-parameter.
     if unsafe { libc::fstatat(dir, name.as_ptr(), &raw mut st, flags) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(st.st_uid)
+    Ok(st)
 }
 
 fn open_file_at(dir: RawFd, name: &str, access: libc::c_int) -> io::Result<File> {

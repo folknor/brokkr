@@ -395,10 +395,12 @@ pub fn format_detail(entry: &HistoryEntry) -> String {
     }
     fields.push(("exit_status", entry.exit_status.to_string()));
     if let Some(ref c) = entry.commit_hash {
-        let dirty = if entry.dirty == Some(true) {
-            " (dirty)"
-        } else {
-            ""
+        // A commit whose status read failed or ran out of budget is not
+        // known to be clean.
+        let dirty = match entry.dirty {
+            Some(true) => " (dirty)",
+            Some(false) => "",
+            None => " (dirtiness unknown)",
         };
         fields.push(("commit", format!("{c}{dirty}")));
     }
@@ -450,7 +452,11 @@ pub fn format_history(entries: &[HistoryEntry]) -> String {
             String::new()
         };
 
-        let dirty_tag = if entry.dirty == Some(true) { "*" } else { "" };
+        let dirty_tag = match entry.dirty {
+            Some(true) => "*",
+            Some(false) => "",
+            None => "?",
+        };
         let commit = entry.commit_hash.as_deref().unwrap_or("");
         let commit_display = if commit.is_empty() {
             String::new()

@@ -8,16 +8,18 @@
 //! Winning the withdrawal proves the job
 //! never ran; losing it to `Running` leaves its outcome unknown. A job whose
 //! deadline passed before the worker reached it is withdrawn by the worker.
-//! Withdrawal releases the body and its admission. A running job keeps
-//! both through completion, even after its handler stops waiting.
+//! Withdrawal removes the queue entry and releases the body and admission.
+//! A running job keeps its admission through completion, even after its
+//! handler stops waiting.
 //!
 //! The worker ends the process, through its `Gone` guard, whenever it stops:
 //! a panic outside a job, the queue closing, or a job that left the
 //! connection inside a transaction, which would poison every later request.
 
+use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use hyper::body::Bytes;
@@ -38,96 +40,164 @@ struct Payload {
     _admission: Admission,
 }
 
-enum State {
-    Queued(Payload),
-    Running,
-    Withdrawn,
-}
-
 struct Request {
     deadline: Instant,
-    state: Mutex<State>,
+    // The queue mutex serializes the transition with withdrawal.
+    started: AtomicBool,
 }
 
-impl Request {
-    fn withdraw(&self) -> bool {
-        let saved = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if matches!(*state, State::Running) {
-                return false;
-            }
-            std::mem::replace(&mut *state, State::Withdrawn)
-        };
-        drop(saved);
-        true
-    }
-}
-
-/// One request handed to the worker.
-pub(crate) struct Job {
+struct Job {
     id: u64,
     request: Arc<Request>,
+    payload: Payload,
     reply: oneshot::Sender<Reply>,
 }
 
-impl Job {
-    pub(crate) fn new(
+#[derive(Default)]
+struct Pending {
+    jobs: VecDeque<Job>,
+    closed: bool,
+}
+
+struct Jobs {
+    pending: Mutex<Pending>,
+    ready: Condvar,
+}
+
+impl Jobs {
+    fn lock(&self) -> MutexGuard<'_, Pending> {
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The HTTP side of the bounded FIFO.
+pub(crate) struct Queue {
+    jobs: Arc<Jobs>,
+    capacity: usize,
+}
+
+#[derive(Debug)]
+pub(crate) enum EnqueueError {
+    Full,
+    Closed,
+}
+
+/// The single worker's end. Dropping it wakes waiters by dropping unsent replies.
+pub(crate) struct Receiver {
+    jobs: Arc<Jobs>,
+}
+
+pub(crate) fn channel(capacity: usize) -> (Queue, Receiver) {
+    let jobs = Arc::new(Jobs {
+        pending: Mutex::new(Pending::default()),
+        ready: Condvar::new(),
+    });
+    (
+        Queue {
+            jobs: Arc::clone(&jobs),
+            capacity,
+        },
+        Receiver { jobs },
+    )
+}
+
+impl Queue {
+    pub(crate) fn enqueue(
+        &self,
         id: u64,
         body: Bytes,
         admission: Admission,
         wait: Duration,
-    ) -> (Self, Waiting) {
+    ) -> Result<Waiting, EnqueueError> {
+        let deadline = Instant::now() + wait;
+        let mut pending = self.jobs.lock();
+        if pending.closed {
+            return Err(EnqueueError::Closed);
+        }
+        if pending.jobs.len() >= self.capacity {
+            return Err(EnqueueError::Full);
+        }
         let request = Arc::new(Request {
-            deadline: Instant::now() + wait,
-            state: Mutex::new(State::Queued(Payload {
-                body,
-                _admission: admission,
-            })),
+            deadline,
+            started: AtomicBool::new(false),
         });
         let (reply, receiver) = oneshot::channel();
-        (
-            Self {
-                id,
-                request: Arc::clone(&request),
-                reply,
+        pending.jobs.push_back(Job {
+            id,
+            request: Arc::clone(&request),
+            payload: Payload {
+                body,
+                _admission: admission,
             },
-            Waiting { request, receiver },
-        )
-    }
-
-    pub(crate) fn claim(self) -> Option<Claimed> {
-        let previous = {
-            let mut state = self
-                .request
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if !matches!(*state, State::Queued(_)) {
-                return None;
-            }
-            // Read the clock while holding the same lock as withdrawal.
-            let running = Instant::now() < self.request.deadline;
-            let next = if running {
-                State::Running
-            } else {
-                State::Withdrawn
-            };
-            (std::mem::replace(&mut *state, next), running)
-        };
-        match previous {
-            (State::Queued(payload), true) => Some(Claimed {
-                id: self.id,
-                reply: self.reply,
-                payload,
-            }),
-            _ => None,
-        }
+            reply,
+        });
+        drop(pending);
+        self.jobs.ready.notify_one();
+        Ok(Waiting {
+            jobs: Arc::clone(&self.jobs),
+            request,
+            receiver,
+        })
     }
 }
 
-// A withdrawn job still occupies a queue entry until the receiver reads it.
-// The bounded channel keeps enqueue nonblocking and bounds cancellation churn.
-pub(crate) type Queue = SyncSender<Job>;
+impl Drop for Queue {
+    fn drop(&mut self) {
+        self.jobs.lock().closed = true;
+        self.jobs.ready.notify_one();
+    }
+}
+
+impl Receiver {
+    fn claim(&self, wait: bool) -> Option<Claimed> {
+        loop {
+            let mut pending = self.jobs.lock();
+            if wait {
+                pending = self
+                    .jobs
+                    .ready
+                    .wait_while(pending, |p| !p.closed && p.jobs.is_empty())
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            let job = pending.jobs.pop_front()?;
+            // Check the deadline and mark the job started under the same
+            // lock as withdrawal. A timeout can only prove it unrun if it
+            // removed the job or the worker discarded it before this mark.
+            let started = Instant::now() < job.request.deadline;
+            if started {
+                job.request.started.store(true, Ordering::Relaxed);
+            }
+            drop(pending);
+            if started {
+                return Some(Claimed {
+                    id: job.id,
+                    reply: job.reply,
+                    payload: job.payload,
+                });
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_claim(&self) -> Option<Claimed> {
+        self.claim(false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.jobs.lock().jobs.is_empty()
+    }
+}
+
+impl Drop for Receiver {
+    fn drop(&mut self) {
+        let mut pending = self.jobs.lock();
+        pending.closed = true;
+        let jobs = std::mem::take(&mut pending.jobs);
+        drop(pending);
+        drop(jobs);
+    }
+}
 
 /// Fires when the worker stops, however it stops.
 struct Gone(Option<oneshot::Sender<()>>);
@@ -148,7 +218,7 @@ pub(crate) fn start(
     owned: Owned,
     capacity: usize,
 ) -> Result<(Queue, oneshot::Receiver<()>), String> {
-    let (queue, jobs) = sync_channel(capacity);
+    let (queue, jobs) = channel(capacity);
     let (gone, worker_gone) = oneshot::channel();
     let runtime = tokio::runtime::Handle::current();
     std::thread::Builder::new()
@@ -156,28 +226,24 @@ pub(crate) fn start(
         .spawn(move || {
             let _gone = Gone(Some(gone));
             let _runtime = runtime.enter();
-            run(owned, &jobs);
+            // Close admission before announcing that the worker is gone.
+            let receiver = jobs;
+            run(owned, &receiver);
         })
         .map_err(|e| format!("cannot start the store worker: {e}"))?;
     Ok((queue, worker_gone))
 }
 
-fn run(owned: Owned, jobs: &Receiver<Job>) {
+fn run(owned: Owned, jobs: &Receiver) {
     // SQLite closes first on return or unwind. Its busy timeout belongs to
     // the shared store opener, where other store connections get it too.
     let _lock = owned.lock;
     let mut store = owned.store;
-    while let Ok(job) = jobs.recv() {
-        if !process(&mut store, job) {
+    while let Some(claimed) = jobs.claim(true) {
+        if !claimed.run(&mut store) {
             return;
         }
     }
-}
-
-/// Run one job. False when it left the connection inside a transaction:
-/// its answer is not delivered, and the worker must stop.
-pub(crate) fn process(store: &mut Store, job: Job) -> bool {
-    job.claim().is_none_or(|claimed| claimed.run(store))
 }
 
 pub(crate) struct Claimed {
@@ -211,17 +277,33 @@ impl Claimed {
 }
 
 pub(crate) struct Waiting {
+    jobs: Arc<Jobs>,
     request: Arc<Request>,
     receiver: oneshot::Receiver<Reply>,
 }
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        self.request.withdraw();
+        self.withdraw();
     }
 }
 
 impl Waiting {
+    fn withdraw(&self) -> bool {
+        let mut pending = self.jobs.lock();
+        if self.request.started.load(Ordering::Relaxed) {
+            return false;
+        }
+        let job = pending
+            .jobs
+            .iter()
+            .position(|job| Arc::ptr_eq(&job.request, &self.request))
+            .and_then(|index| pending.jobs.remove(index));
+        drop(pending);
+        drop(job);
+        true
+    }
+
     pub(crate) async fn answer(mut self) -> Reply {
         let outcome = tokio::time::timeout_at(self.request.deadline, &mut self.receiver).await;
         let expired = match outcome {
@@ -229,7 +311,7 @@ impl Waiting {
             Ok(Err(_)) => false,
             Err(_) => true,
         };
-        if self.request.withdraw() {
+        if self.withdraw() {
             Reply::failure(
                 Kind::WaitExpired { withdrawn: true },
                 "the store did not reach the request in time; it was withdrawn unrun",

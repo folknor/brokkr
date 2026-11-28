@@ -137,13 +137,13 @@ impl RunStore {
         self.sidecar_required()?.query_meta_for(id)
     }
 
-    pub(crate) fn query_sidecar_capture_truncated(
+    pub(crate) fn query_sidecar_truncated_runs(
         &self,
         id: &RunId,
         run_idx: Option<usize>,
-    ) -> Result<bool, DevError> {
+    ) -> Result<Vec<Option<i64>>, DevError> {
         self.sidecar_required()?
-            .query_capture_truncated_for(id, run_idx)
+            .query_truncated_runs_for(id, run_idx)
     }
 
     pub(crate) fn query_sidecar_clock_outliers(

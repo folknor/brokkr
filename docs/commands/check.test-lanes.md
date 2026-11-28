@@ -829,7 +829,7 @@ are different questions, and only the first could be derived.
   same measured reason as the member_check phase (see "member_check"). This
   applies to clippy, the prebuild, the test run, the parallel fan-out and the
   `prepare` phase's enumeration alike.
-- **Its own target dir** (`TARGET/unify-package[-RUSTFLAGS-HASH]`). A
+- **Its own target dir** (`TARGET/unify-package[-v1-sweep-HASH]`). A
   different resolution re-fingerprints units and would otherwise rebuild
   against every ordinary sweep on every run, in both directions. The lane's
   per-package resolutions share the dir: cargo fingerprints independent

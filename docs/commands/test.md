@@ -245,9 +245,9 @@ count toward "multi-sweep".
 Like `check`, `test` opens a run log under `.brokkr/check-logs/`, named
 `test-MS.log`. brokkr prunes these on their own, keeping only the newest, so a burst
 of `test` runs never prunes the `check` log you are investigating. brokkr
-reserves the log before the lock, opens it once the lock is held, and
-closes it after the watchdog's join, so a run ending 124 or 130 keeps
-everything up to the stop.
+reserves the log before the lock and opens it once the lock is held. It
+closes the log after the watchdog joins on a normal unwind. See "Run log"
+in `brokkr man check` for the byte limit and what survives a watchdog exit.
 
 The cargo commands (the support builds, the test prebuild) and each
 harness's invocation line (`BINARY ARGS (cwd DIR)`) go to the run log. The

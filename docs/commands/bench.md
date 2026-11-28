@@ -125,6 +125,9 @@ brokkr refuses the invocation and stores nothing for any of these reasons.
 From there on brokkr stores every attempt, a worktree that couldn't be set
 up included.
 
+A `script_file` is not refused for leading through a symlink or for naming a
+stream, such as a FIFO, that supplies the Lua.
+
 ## Validate
 
 A script that assigns the global `validate` anywhere (`function
@@ -364,7 +367,8 @@ These rules apply to modules:
   its directories joined by dots, every segment letters, digits and `_`, so
   `io/uring.lua` is `io.uring`. A file whose path makes no such name, and a
   symbolic link, isn't a module.
-- brokkr reads the whole library at startup and compiles its modules then.
+- When preparing a bench run or dry run, brokkr reads the whole library and
+  compiles its modules.
   Later edits leave the run's scripts and modules as loaded. A module that
   doesn't compile or exceeds dellingr's source-size limit fails only the
   `require` that names it.
@@ -421,7 +425,10 @@ There is no build, no data, no child process and no store. The test files
 are Lua. brokkr runs each regular `.lua` file it discovers under the
 directory `bench_tests` names (`brokkr man bench-config`, `bench_tests`).
 The `bench` phase of `brokkr check` and `brokkr bench --test` both run them.
-The latter takes no lock.
+The latter takes no lock. A suite loads each bench script and the library
+on first use. Later calls, across test files too, reuse the compiled sources
+or the same load failure. Each hook and sample still runs in a fresh Lua
+state.
 
 This test runs one arm and asserts its outcome, reason and argv:
 
@@ -718,7 +725,7 @@ or build table. When the config chain holds a target table brokkr can't
 judge, the build fails rather than risk flags that never reach rustc.
 
 A bench that sets `rustflags` builds with `CARGO_TARGET_DIR` and
-`CARGO_BUILD_BUILD_DIR` both at `BASE/rustflags-HASH`. `BASE` is the
+`CARGO_BUILD_BUILD_DIR` both at `BASE/rustflags-v1-bench-HASH`. `BASE` is the
 worktree's target dir under `--commit` and cargo's target dir otherwise,
 and the hash is keyed by the resolved tokens. Each recipe, the empty one
 too, keeps its own cache, and none disturbs the plain build. `--hotpath`
@@ -1272,8 +1279,13 @@ is a misplacement the protections don't cover.
 
 Before the build, and during `--dry-run`, brokkr warns if it sees a file or
 another filesystem obstacle at the iteration container path. A preflight or
-build can prepare scratch. brokkr creates the directory and checks lease
-admission when the iteration starts.
+build can prepare scratch, and lease conflicts can change before an iteration
+starts. brokkr creates the container and checks lease admission at the start
+of each iteration. Both steps must succeed before `bench()` runs. If either
+fails, brokkr records a failed iteration. The scratch filesystem must
+support a no-clobber directory rename, as ext4, XFS, Btrfs and tmpfs do. A
+crash during allocation can leave an empty `.brokkr-private-ID` staging
+directory.
 
 ## Stored runs
 

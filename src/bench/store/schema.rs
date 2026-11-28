@@ -400,6 +400,9 @@ pub(super) const MIGRATIONS: &[&str] = &[
 ];
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const EXISTING_WRITE: OpenFlags = OpenFlags::SQLITE_OPEN_READ_WRITE
+    .union(OpenFlags::SQLITE_OPEN_URI)
+    .union(OpenFlags::SQLITE_OPEN_NO_MUTEX);
 
 /// The schema version this code writes.
 pub(super) fn schema_version() -> i64 {
@@ -412,7 +415,8 @@ pub(super) fn schema_version() -> i64 {
 /// with tables but no version stamp (not this store's), and a filesystem
 /// where WAL does not take.
 pub(super) fn open(path: &Path) -> Result<Connection, StoreError> {
-    open_writable(path, true)
+    let conn = Connection::open_with_flags(path, EXISTING_WRITE | OpenFlags::SQLITE_OPEN_CREATE)?;
+    prepare_writable(conn, path)
 }
 
 /// Open an existing store for writing, never creating its file: `None` only
@@ -420,33 +424,30 @@ pub(super) fn open(path: &Path) -> Result<Connection, StoreError> {
 /// the file opened (a newer stamp, a migration) is that failure, whatever
 /// became of the file since.
 pub(super) fn open_existing(path: &Path) -> Result<Option<Connection>, StoreError> {
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-        | OpenFlags::SQLITE_OPEN_URI
-        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    if let Err(error) = Connection::open_with_flags(path, flags) {
-        return match std::fs::metadata(path) {
+    connect_existing(path, EXISTING_WRITE)?
+        .map(|conn| prepare_writable(conn, path))
+        .transpose()
+}
+
+/// Open without CREATE and distinguish an absent file from an open failure.
+fn connect_existing(path: &Path, flags: OpenFlags) -> Result<Option<Connection>, StoreError> {
+    match Connection::open_with_flags(path, flags) {
+        Ok(conn) => Ok(Some(conn)),
+        Err(error) => match std::fs::metadata(path) {
             Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(other) => Err(StoreError::Failed(format!(
                 "{} cannot be read: {other}",
                 path.display()
             ))),
             Ok(_) => Err(error.into()),
-        };
+        },
     }
-    open_writable(path, false).map(Some)
 }
 
-/// [`open`], creating the file only when `create` is set: a reader's
-/// migration opens without it, so a file removed since the reader found it
-/// is an error rather than a fresh store.
-fn open_writable(path: &Path, create: bool) -> Result<Connection, StoreError> {
-    let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-        | OpenFlags::SQLITE_OPEN_URI
-        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    if create {
-        flags |= OpenFlags::SQLITE_OPEN_CREATE;
-    }
-    let conn = Connection::open_with_flags(path, flags)?;
+/// Prepare the connection the caller already opened. The caller owns any
+/// file-level coordination. Local readers and writers can open the same
+/// file concurrently and serialize schema changes through SQLite.
+fn prepare_writable(conn: Connection, path: &Path) -> Result<Connection, StoreError> {
     conn.busy_timeout(BUSY_TIMEOUT)?;
     conn.pragma_update(None, "foreign_keys", true)?;
     refuse_newer(&conn)?;
@@ -473,23 +474,12 @@ pub(super) fn open_read_only(path: &Path) -> Result<Option<Connection>, StoreErr
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_URI
             | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        match Connection::open_with_flags(path, flags) {
-            Ok(conn) => {
-                conn.busy_timeout(BUSY_TIMEOUT)?;
-                conn.pragma_update(None, "query_only", true)?;
-                Ok(Some(conn))
-            }
-            // Absent only when the file is confirmed missing: a path the
-            // user cannot search is an error, not an empty history.
-            Err(error) => match std::fs::metadata(path) {
-                Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(other) => Err(StoreError::Failed(format!(
-                    "{} cannot be read: {other}",
-                    path.display()
-                ))),
-                Ok(_) => Err(error.into()),
-            },
-        }
+        let Some(conn) = connect_existing(path, flags)? else {
+            return Ok(None);
+        };
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        conn.pragma_update(None, "query_only", true)?;
+        Ok(Some(conn))
     };
     let Some(conn) = read_only()? else {
         return Ok(None);
@@ -498,7 +488,11 @@ pub(super) fn open_read_only(path: &Path) -> Result<Option<Connection>, StoreErr
         return Ok(Some(conn));
     }
     drop(conn);
-    drop(open_writable(path, false)?);
+    // A first results command can upgrade local history before any publisher
+    // runs. Keep that behavior, with a no-create open so a vanished file is
+    // an error here.
+    let writable = Connection::open_with_flags(path, EXISTING_WRITE)?;
+    drop(prepare_writable(writable, path)?);
     read_only()?
         .ok_or_else(|| StoreError::Failed(format!("{} vanished after migration", path.display())))
         .map(Some)

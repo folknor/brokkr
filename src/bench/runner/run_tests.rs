@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use super::{BenchArgs, run};
+use super::BenchArgs;
 use crate::bench::remote::tests::{identity_body, read_request};
 use crate::bench::store::{self, wire};
 use crate::error::DevError;
@@ -416,7 +416,9 @@ impl Fixture {
             arm_key: String::new(),
             arm_qualifier: None,
         };
-        let result = run(&args, &self.detection, &invocation);
+        let result = args
+            .request(&self.detection.config.benches)
+            .and_then(|request| request.run(&self.detection, &invocation));
         assert!(
             !crate::shutdown::should_unwind(),
             "a stop outlived the invocation that caught it"

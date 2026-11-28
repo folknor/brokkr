@@ -12,6 +12,120 @@ pub(crate) struct RunLogTunables {
 }
 
 const RUN_LOGS_KEPT: usize = 10;
+pub(crate) const LIVE_RUN_LOG_BYTES: usize = 64 * 1024 * 1024;
+const LIVE_LOG_HEAD_BYTES: usize = 1024 * 1024;
+const LIVE_LOG_TAIL_BYTES: usize = 8 * 1024 * 1024;
+const LOG_GAP: &[u8] = b"\n[run log] Output omitted to stay within the run log byte limit.\n";
+
+/// One open log. Everything fits verbatim until the first overflow. Once
+/// full, keep the opening context, the start of the first explicit error,
+/// and recent output. Compact in batches to leave room for subsequent writes.
+pub(crate) struct LiveRunLog {
+    file: std::fs::File,
+    len: usize,
+    head_end: usize,
+    first_error: Option<(usize, usize)>,
+}
+
+impl LiveRunLog {
+    pub(crate) fn new(file: std::fs::File) -> Self {
+        Self {
+            file,
+            len: 0,
+            head_end: 0,
+            first_error: None,
+        }
+    }
+
+    pub(crate) fn append(&mut self, text: &[u8], error: bool) -> std::io::Result<()> {
+        // A single large event can overflow even an almost empty log. Keep
+        // the existing output when at least half the file is still free.
+        if text.len() > LIVE_RUN_LOG_BYTES - self.len && self.len > LIVE_RUN_LOG_BYTES / 2 {
+            self.compact()?;
+        }
+        let start = self.len;
+        let room = LIVE_RUN_LOG_BYTES - start;
+        let first_part = if text.len() > room {
+            // At least half the file is free here. Keep both ends of an
+            // oversized event to preserve its heading and final diagnosis.
+            let front = log_boundary(text, LIVE_LOG_HEAD_BYTES);
+            let back = log_boundary(text, text.len() - (room - front - LOG_GAP.len()));
+            self.write(&text[..front])?;
+            self.write(LOG_GAP)?;
+            self.write(&text[back..])?;
+            front
+        } else {
+            self.write(text)?;
+            if start == self.head_end && self.len <= LIVE_LOG_HEAD_BYTES {
+                self.head_end = self.len;
+            }
+            text.len()
+        };
+        if error && self.first_error.is_none() && first_part != 0 {
+            self.first_error = Some((
+                start,
+                log_boundary(text, first_part.min(LIVE_LOG_HEAD_BYTES)),
+            ));
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        use std::io::Write as _;
+        self.file.write_all(bytes)?;
+        self.len += bytes.len();
+        Ok(())
+    }
+
+    fn compact(&mut self) -> std::io::Result<()> {
+        use std::io::{Seek as _, SeekFrom};
+        use std::os::unix::fs::FileExt as _;
+
+        let mut keep_from = self.len.saturating_sub(LIVE_LOG_TAIL_BYTES);
+        let mut pinned = Vec::new();
+        if let Some((offset, len)) = self.first_error
+            && offset >= self.head_end
+            && offset < keep_from
+        {
+            if offset + len > keep_from {
+                keep_from = offset;
+            } else {
+                pinned = vec![0; len];
+                self.file.read_exact_at(&mut pinned, offset as u64)?;
+            }
+        }
+        let mut recent = vec![0; self.len - keep_from];
+        self.file.read_exact_at(&mut recent, keep_from as u64)?;
+        let skip = log_boundary(&recent, 0);
+        // Copy the retained bytes before shortening the file. The old tail
+        // remains readable if the process exits during this rewrite.
+        self.file.seek(SeekFrom::Start(self.head_end as u64))?;
+        self.len = self.head_end;
+        self.write(LOG_GAP)?;
+        if !pinned.is_empty() {
+            self.first_error = Some((self.len, pinned.len()));
+            self.write(&pinned)?;
+            self.head_end = self.len;
+            self.write(LOG_GAP)?;
+        } else if let Some((offset, len)) = self.first_error
+            && offset >= keep_from + skip
+        {
+            self.first_error = Some((self.len + offset - keep_from - skip, len));
+        }
+        self.write(&recent[skip..])?;
+        self.file.set_len(self.len as u64)
+    }
+}
+
+/// Advance over UTF-8 continuation bytes at a retention boundary. Logs
+/// below the cap preserve their original bytes, including raw replay.
+fn log_boundary(bytes: &[u8], mut offset: usize) -> usize {
+    let end = offset.saturating_add(3);
+    while offset < end && bytes.get(offset).is_some_and(|byte| *byte & 0xc0 == 0x80) {
+        offset += 1;
+    }
+    offset
+}
 
 pub(crate) const DEFAULT_RUN_LOG_TUNABLES: RunLogTunables = RunLogTunables {
     retained: RUN_LOGS_KEPT,
@@ -23,11 +137,12 @@ pub(crate) const DEFAULT_RUN_LOG_TUNABLES: RunLogTunables = RunLogTunables {
 pub(crate) mod run_log_kind {
     pub(crate) const CHECK: &str = "check";
     pub(crate) const TEST: &str = "test";
-    /// Measured runs (`--bench`/`--hotpath`/`--alloc` and plain runs through
-    /// the measurement harness, `sync --bench`).
+    /// Commands that share one log kind outside check, test, crit and bench.
     pub(crate) const MEASURE: &str = "measure";
-    /// `brokkr crit`, the criterion runner. Its logs were `bench-<ms>.log`
-    /// while the verb was `bench`; those stay where they are, unpruned.
+    /// `brokkr crit`, the criterion runner. Its old `bench-<ms>.log` logs
+    /// have no writer, and their writer already retained at most ten per
+    /// checkout. Criterion's benchmark output was inherited, so it did not
+    /// go into those logs. Preserve them as historical records.
     pub(crate) const CRIT: &str = "crit";
     /// `brokkr bench`, a script-bench run. Not `bench`: that prefix names
     /// the logs crit wrote under its old verb.
@@ -147,8 +262,6 @@ fn open_run_log_with(
             return;
         }
     };
-    // The renderer owns the live descriptor. Retention limits closed logs
-    // without truncating the live diagnostic record during a run.
     let mut failures = Vec::new();
     let prune = select_logs_to_prune(&before, kind, &current, tunables, |path| {
         match std::fs::symlink_metadata(path) {
@@ -218,6 +331,7 @@ fn create_unique_log(
     loop {
         let path = dir.join(format!("{kind}-{stamp:0>15}.log"));
         let opened = std::fs::OpenOptions::new()
+            .read(true)
             .write(true)
             .create_new(true)
             .open(&path);

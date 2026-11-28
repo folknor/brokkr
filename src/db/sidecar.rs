@@ -674,30 +674,25 @@ impl SidecarDb {
         Ok(found.unwrap_or((0, 1)))
     }
 
-    /// Whether any selected sidecar run was stored after a trajectory limit
-    /// omitted data. `None` selects every run in the session.
-    pub(crate) fn query_capture_truncated_for(
+    /// Stored indices of selected runs with incomplete capture, in run
+    /// order. A malformed or negative index leaves an unattributed flag.
+    /// With no filter, use every flag regardless of the session metadata.
+    pub(crate) fn query_truncated_runs_for(
         &self,
         id: &RunId,
         run_idx: Option<usize>,
-    ) -> Result<bool, DevError> {
-        // All-run warnings reuse the indexed point query for each declared run.
-        Ok(match run_idx {
-            Some(idx) => self
-                .conn
-                .prepare_cached(
-                    "SELECT 1 FROM sidecar_summary
-                     WHERE result_uuid = ?1 AND run_idx = ?2 AND capture_truncated != 0",
-                )?
-                .exists(rusqlite::params![id.as_str(), sql_run_index(idx)?])?,
-            None => self
-                .conn
-                .prepare_cached(
-                    "SELECT 1 FROM sidecar_summary
-                     WHERE result_uuid = ?1 AND capture_truncated != 0",
-                )?
-                .exists([id.as_str()])?,
-        })
+    ) -> Result<Vec<Option<i64>>, DevError> {
+        let selected = run_idx.map(sql_run_index).transpose()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT run_idx FROM sidecar_summary
+             WHERE result_uuid = ?1 AND (?2 IS NULL OR run_idx = ?2)
+               AND capture_truncated != 0
+             ORDER BY run_idx",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![id.as_str(), selected], |row| {
+            Ok(row.get_ref(0)?.as_i64().ok().filter(|&index| index >= 0))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Each selected run with a clock finding, as `(run_idx, outliers)`, in
@@ -1351,7 +1346,7 @@ mod tests {
             Err(DevError::Usage(_))
         ));
         assert!(matches!(
-            db.query_capture_truncated_for(&id, run),
+            db.query_truncated_runs_for(&id, run),
             Err(DevError::Usage(_))
         ));
         assert!(matches!(
@@ -1468,7 +1463,7 @@ mod tests {
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[1].run_idx, 1);
         assert_eq!(calls[0].stream_drops, u64::MAX);
-        assert!(!db.query_capture_truncated_for(&id, None).unwrap());
+        assert!(db.query_truncated_runs_for(&id, None).unwrap().is_empty());
         assert_eq!(db.delete_by_run_id(&id).unwrap(), 2);
         assert!(db.query_calls_for(&id, None).unwrap().is_empty());
         assert!(db.query_sink_ends_for(&id, None).unwrap().is_empty());

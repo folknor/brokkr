@@ -22,8 +22,9 @@
 //! Patterns are compiled with the `regex` engine, which never backtracks:
 //! one search is linear in its haystack. Iterating matches can rescan, so the
 //! worst case is quadratic in the haystack, one line for a line rule and the
-//! whole file for a `multiline` rule. Gates reuse per-file precomputation
-//! (`first_precondition`) so they add no per-match rescan of the file.
+//! whole file for a `multiline` rule. The positional precondition uses a
+//! precomputed first matching line for admission and multiline reporting.
+//! The line and joined `use` passes still scan the prefix up to each match.
 //!
 //! `test_code` scoping goes through `lex::mask_line_by` per rule, composing
 //! with `region`: `skip` blanks test-only bytes, `only` blanks everything
@@ -944,10 +945,9 @@ fn scan_file(
     let views = Views::of(class, rules, content, original_len - content.len());
     let lines: Vec<&str> = content.lines().collect();
     // File-scope precondition: a rule with `only_if_file_matches` fires only in
-    // files where some line matches it. Computed once per file per rule. When
-    // `only_if_file_matches_above` is set the precondition is position-sensitive
-    // (at-or-above each candidate) so it cannot be precomputed - it passes the
-    // file gate here and is re-checked per match below.
+    // files where some line matches it. Compute that gate once per file and
+    // rule. A rule with `only_if_file_matches_above` passes this file gate.
+    // Its positional check runs in the individual passes below.
     let file_ok: Vec<bool> = rules
         .iter()
         .map(|r| match &r.only_if_file_matches {
@@ -1280,8 +1280,8 @@ fn report_multiline(
     let start = view.line_of(matched.start + first);
     let end = view.line_of(matched.start + last);
     let lines = file.lines;
-    // The positional precondition's first line, computed once per file, so a
-    // match never rescans the prefix above it.
+    // The multiline pass checks the precomputed first line of the positional
+    // precondition.
     if first_precondition.is_some_and(|first| start < first)
         || marker_suppresses(rule, lines, start, end)
     {

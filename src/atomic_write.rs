@@ -1,9 +1,7 @@
-//! Atomic replacement of a file: small hand-curated ones (`brokkr.toml`,
-//! the hash cache and the
-//! cargo config edited by `brokkr guard`) through [`replace`], and streamed
-//! ones too large to hold in memory (tool and dataset downloads) through
-//! [`Staged`]; plus a durable tier for the few records crash recovery reads
-//! ([`replace_durable`], [`create_dir_all_durable`]).
+//! Atomic file replacement for buffered writes ([`replace`]) and writers
+//! that fill a staging file themselves ([`Staged`]). The durable tier
+//! ([`replace_durable`], [`create_dir_all_durable`]) also confirms the
+//! publication survives a crash when the parent directory is durable.
 //!
 //! A plain `std::fs::write` truncates first and fills second, so a kill (or a
 //! full disk) between the two leaves a truncated file no later run can load.
@@ -204,15 +202,15 @@ pub(crate) fn create_dir_all_durable(anchor: &Path, dir: &Path) -> std::io::Resu
 }
 
 /// A sibling temp file that becomes the target on [`Staged::commit`], for a
-/// writer that produces the bytes itself (a `curl -o`, say) rather than
-/// handing [`replace`] a buffer. Dropped uncommitted, it removes the temp file.
+/// caller that writes directly to the staging path. Dropped uncommitted, it
+/// removes the temp file.
 ///
 /// Target resolution, permission carry-over and the fsync/rename/dir-fsync
 /// sequence are the ones [`replace`] documents - `replace` is built on this -
 /// and so is its atomic tier.
 ///
-/// These writes own brokkr state, config and downloaded tools, outside the
-/// reservation layer, so a lease store problem never stops them.
+/// The staging sequence operates on files the caller owns outside the
+/// reservation layer, so it can complete independently of the lease store.
 pub(crate) struct Staged {
     target: PathBuf,
     dir: PathBuf,
@@ -271,11 +269,9 @@ impl Staged {
         Self::with_suffix(path, &per_process_suffix(), true)
     }
 
-    /// Temp file `.<name>.partial`: the same name on every attempt, so an
-    /// interrupted multi-gigabyte download is overwritten by the retry rather
-    /// than leaking one partial per killed process. Only for writers already
-    /// serialised by something else (the global brokkr lock, for downloads) -
-    /// two concurrent writers would share the file.
+    /// Temp file `.<name>.partial`: every retry reuses the same name so killed
+    /// writes leave at most one partial per target. The caller must serialise
+    /// writers to that target because they share the staging path.
     ///
     /// Every streamed constructor removes a leftover at the temp name before
     /// handing the name out, so the writer creates a fresh file rather than
@@ -373,8 +369,7 @@ impl Staged {
     /// still be the inode at the temp name and have no other link, or nothing
     /// is published. An `Err` means nothing was published; once the rename
     /// succeeds the write is committed, and the directory fsync's outcome is
-    /// returned for the tier to judge, after the reservation section has
-    /// ended.
+    /// returned for the tier to judge.
     fn publish(mut self, file: Option<File>) -> std::io::Result<DirSync> {
         let dir = open_dir(&self.dir)?;
         let tmp_name = file_name(&self.tmp)?;
@@ -424,8 +419,8 @@ impl Staged {
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        // A temp name left alone is not this write's to remove; a
-        // reservation still held is released by its own drop.
+        // A temp name left alone belongs to another writer or uses
+        // descriptor-based cleanup.
         if self.committed || self.leave_tmp {
             return;
         }

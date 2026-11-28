@@ -34,10 +34,8 @@ pub(crate) use crate::test_runner::ceilings::CHECK_CEILING;
 pub(crate) const WATCHDOG_EXIT_CODE: i32 = 124;
 
 /// How long the main thread gets to unwind after a ceiling fired before the
-/// watchdog exits the process itself. Everything the run started is dead by
-/// then (and anything it starts meanwhile is killed within a poll), so a
-/// healthy unwind takes well under a second; this only matters for a main
-/// thread blocked somewhere no kill releases.
+/// watchdog exits the process itself. Descendant sweeps continue while the
+/// foreground unwinds and the diagnostic workers finish.
 use crate::test_runner::ceilings::UNWIND_GRACE;
 
 // The per-phase ceilings are `Phase::ceiling` (`phase_type.rs`), the one
@@ -243,13 +241,45 @@ fn fire(deadline: WatchdogDeadline, why: String, disarm: &std::sync::atomic::Ato
     *WATCHDOG_FIRED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(deadline);
+    let (unwind, finished) = std::sync::mpsc::channel();
+    let started = std::time::Instant::now();
+    // The sweep discovers and verifies process identities via /proc.
+    // A slow or stuck procfs read must not prevent the parent from exiting.
+    // The hold's optional cgroup includes the parent and cannot replace the
+    // sweep without also killing brokkr during cleanup.
+    let backstop = spawn_watchdog_worker("check-watchdog-backstop", move || {
+        if !matches!(
+            finished.recv_timeout(UNWIND_GRACE.saturating_sub(started.elapsed())),
+            Ok(UnwindResult::Complete)
+        ) {
+            backstop_exit();
+        }
+    });
     let diagnostics = WatchdogDiagnostics::start(
         why,
         journal_watchdog_fired,
         collect_in_flight,
         output::error_forced,
     );
-    fire_with(disarm, UNWIND_GRACE, &diagnostics, &FireEffects::REAL);
+    if let Some(backstop) = backstop {
+        if fire_with(disarm, UNWIND_GRACE, &diagnostics, &FireEffects {
+            backstop: &|| {
+                unwind.send(UnwindResult::Expired).ok();
+            },
+            ..FireEffects::REAL
+        }) {
+            unwind.send(UnwindResult::Complete).ok();
+        }
+        backstop.join().ok();
+    } else {
+        // Fall back to the timer on this thread if a worker cannot start.
+        fire_with(disarm, UNWIND_GRACE, &diagnostics, &FireEffects::REAL);
+    }
+}
+
+enum UnwindResult {
+    Complete,
+    Expired,
 }
 
 /// The process-wide effects of the timer path, injectable in tests.
@@ -274,7 +304,7 @@ fn fire_with(
     unwind_grace: std::time::Duration,
     diagnostics: &WatchdogDiagnostics,
     fx: &FireEffects<'_>,
-) {
+) -> bool {
     let grace = std::time::Instant::now();
     // Runners polling the flag unwind with the published deadline and exit 124.
     (fx.shutdown)();
@@ -287,7 +317,7 @@ fn fire_with(
         // A worker may hold a log or renderer lock that foreground teardown
         // still needs. Keep the backstop armed until those writes finish.
         if disarm.load(std::sync::atomic::Ordering::SeqCst) && diagnostics.is_finished() {
-            return;
+            return true;
         }
         if grace.elapsed() >= unwind_grace {
             break;
@@ -298,6 +328,7 @@ fn fire_with(
         std::thread::park_timeout(remaining.min(std::time::Duration::from_millis(100)));
     }
     (fx.backstop)();
+    false
 }
 
 /// How long the console worker waits for the separate process report.
@@ -325,9 +356,7 @@ impl WatchdogDiagnostics {
         }));
         let (kill_count, killed) = std::sync::mpsc::channel();
         let console = spawn_watchdog_worker("check-watchdog-output", move || {
-            emit(&format!(
-                "{why} - killing every process it started (as `brokkr kill --hard` would)"
-            ));
+            emit(&format!("{why} - stopping the run and signalling its live descendants"));
             match report_rx.recv_timeout(REPORT_BUDGET) {
                 Ok(report) => emit(&report),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => emit(&format!(
@@ -338,7 +367,7 @@ impl WatchdogDiagnostics {
             }
             if let Ok(killed) = killed.recv() {
                 emit(&format!(
-                    "SIGKILL sent to {}; brokkr exits {WATCHDOG_EXIT_CODE}",
+                    "SIGKILL sent to {} in the initial sweeps; brokkr exits {WATCHDOG_EXIT_CODE}",
                     output::count(killed, "process"),
                 ));
             }

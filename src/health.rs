@@ -128,9 +128,10 @@ pub(crate) fn state_stores(state_root: &Path) -> Vec<Store> {
             name: "check-logs",
             path: state.check_logs_dir(),
             remedy: format!(
-                "retains {} logs per active kind within {} of closed history, best effort. The open log has no byte cap. Legacy bench- logs stay.",
+                "retains {} logs per active kind within {} of closed history, best effort. The open log caps at {}. Legacy bench- logs stay.",
                 crate::run_log::DEFAULT_RUN_LOG_TUNABLES.retained,
-                mib(crate::run_log::DEFAULT_RUN_LOG_TUNABLES.history_bytes)
+                mib(crate::run_log::DEFAULT_RUN_LOG_TUNABLES.history_bytes),
+                mib(crate::run_log::LIVE_RUN_LOG_BYTES as u64),
             )
             .into(),
         },
@@ -164,8 +165,10 @@ pub(crate) fn state_stores(state_root: &Path) -> Vec<Store> {
         Store {
             name: "hash_cache",
             path: state.hash_cache_file(),
-            // Atomic staging files are outside the store's own retention.
             // The lockless env writer does not share maintenance's hold.
+            // Its staging suffix has a PID and counter, but no process start
+            // identity or lease. A store registry would not establish when
+            // removing the staging file is safe.
             remedy: "saves drop records for missing files".into(),
         },
         Store {

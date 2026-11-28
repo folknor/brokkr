@@ -68,20 +68,19 @@ impl Activity {
     }
 
     fn open(observed: &Arc<Observed>, parent: Option<u64>, label: &str) -> Self {
-        let Some(id) = observed.open(parent, label) else {
-            return Self::inert();
-        };
+        let id = observed.open(parent, label);
         let weak = Arc::downgrade(observed);
-        STACK.with(|stack| stack.borrow_mut().push((Weak::clone(&weak), id)));
-        Self {
-            observed: weak,
-            id: Some(id),
+        if let Some(id) = id {
+            STACK.with(|stack| stack.borrow_mut().push((Weak::clone(&weak), id)));
         }
+        Self { observed: weak, id }
     }
 
     pub(crate) fn handle(&self) -> ActivityHandle {
         ActivityHandle {
-            observed: Weak::clone(&self.observed),
+            observed: self
+                .id
+                .map_or_else(Weak::new, |_| Weak::clone(&self.observed)),
             id: self.id,
         }
     }
@@ -96,7 +95,13 @@ impl Activity {
 
 impl Drop for Activity {
     fn drop(&mut self) {
-        let Some(id) = self.id else { return };
+        let Some(id) = self.id else {
+            // An omitted activity keeps its hold's weak pointer until drop.
+            if let Some(observed) = self.observed.upgrade() {
+                observed.close_omitted();
+            }
+            return;
+        };
         // `try_with`: an activity held in another thread-local can be dropped
         // after this thread's stack was torn down at thread exit.
         let _torn_down = STACK.try_with(|stack| {

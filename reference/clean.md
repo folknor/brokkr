@@ -7,16 +7,18 @@ store maintenance and the worktree purge. What clean removes is in
 
 ## Ownership by construction
 
-`src/clean.rs` removes only what brokkr created, identified by a
-brokkr-designated directory or by a name brokkr can construct from
-configured values. It never parses a filename to decide ownership.
+`src/clean.rs` identifies candidates by designated directories, reserved
+target prefixes, and exact names constructed from configuration.
 
-That is the safety property, and every new removal must keep it. Names are
-matched forward from configured values and never split back: dataset names
-contain hyphens, so a filename can't be parsed into its parts unambiguously,
-and a prefix test alone would let one name claim a dash-extending sibling's
-files (`foo` claiming `foo-bar`'s). Anything the constructed matcher doesn't
-claim is kept unconditionally.
+Dataset names contain hyphens, so clean constructs and compares the full
+filename. Exact comparison keeps a configured dataset `foo` from claiming
+files for `foo-bar`.
+
+For isolated Cargo targets, `PrefixedTargets` matches directories under
+Cargo's resolved target root by reserved prefix and a non-empty suffix.
+Keeping the `rustflags-` prefix lets clean reclaim caches after a flag list
+or key format changes. The same matcher covers the `unify-` and `fixture-`
+namespaces.
 
 ## Results are not artifacts
 

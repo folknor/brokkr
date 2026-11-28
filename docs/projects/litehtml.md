@@ -124,7 +124,8 @@ installs them under `$XDG_CACHE_HOME/brokkr/litehtml-prepare/KEY`. `KEY` is a
 hash of the package, the lockfile and the script contents.
 
 pnpm installs the dependencies there with `--frozen-lockfile`, once per key.
-The install runs under an exclusive lock on a file in that directory, because
+In a litehtml project, `brokkr env` reports the pnpm version or the probe
+failure. The install runs under an exclusive lock on a file in that directory, because
 the cache is per user and runs in two trees can race. It has a 10-minute wall
 bound. A failed or timed-out install removes the partial `node_modules` and
 reports pnpm's stderr.

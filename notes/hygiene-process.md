@@ -80,11 +80,11 @@ Sites: `src/process/reap.rs`, `src/process/mod.rs`, `src/stray.rs`, `src/test_or
 Enforcement: require a verified local PID view before building a signalable identity, and make termination an acquisition-scoped operation. Namespace fixtures.
 Reported by: process-and-reservations, lock.
 
-## PROC-007 - The stray reaper's selection is weaker than its delivery
+## PROC-007 - Scoped stray reaping can miss blockers it cannot see
 
-Sites: `src/stray.rs`, `docs/commands/check.hygiene.md`.
-Between `find` and `kill` a stray can exit and its PID be reused. Descendant expansion starts from the old PID in a fresh table, and rust-analyzer starters are signalled using the fresh row's identity without checking generation or name. Selection uses broad, kernel-truncated `comm` prefixes, so a locked command can kill same-user Cargo jobs in other repos and the editor's rust-analyzer. The formatter exemption mistakes option values for the subcommand, and expansion ignores it under a selected root. `current_ownership` collapses unreadable lock status into no holder, and `EPERM` from `NS_GET_PARENT` is read as outside the namespace. The summary counts only root signals, and `strays --kill` succeeds even when nothing was signalled. Reaping runs from both the drain and the post-hold path.
-Enforcement: destructive cleanup only on positive containment or an operator-selected scope, a typed `Unknown`, and a typed reap report.
+Sites: `src/stray.rs`, `src/lock/hold_protocol.rs`.
+Automatic reaping now needs positive evidence (a compile-lease flock in the drain, a Cargo directory flock or verified build script in a known build directory after a fresh hold), rechecks generations and reports typed results. It can miss a blocker whose lock or executable is unreadable, a detached lease carrier outside the recognised executable family, or a build directory known only to Cargo configuration. A child can fork after the census and the holder can change after the last ownership check.
+Enforcement: pass resolved Cargo lock identities from the build plan or an observed lock wait, and acquisition-scoped containment.
 Reported by: process-and-reservations, lock.
 
 ## PROC-009 - Reapers repeat traversal and retry policy
@@ -127,13 +127,6 @@ Reported by: test-runner, process-and-reservations, host-fs-output, convention-g
 Sites: `src/process/inflight.rs`.
 Every attributable wait is now rendered and grant PIDs are labelled advisory. Linux groups nested blocked requests under one grant id, so the report can name the grant's PID when another queued request is the immediate blocker. Resolved lock paths bypass `output::path`, so a lock inside the project prints absolute.
 Enforcement: walk the nested request chain, and render paths through `output::path`.
-Reported by: process-and-reservations.
-
-## PROC-017 - Dead or redundant process and spawn APIs
-
-Sites: `src/reservations/launch.rs`, `src/bench/runner/preflight.rs`, `src/db/historical_qualifier.rs`, `src/output/child.rs`, `src/clean.rs`, `src/clean/layout.rs`.
-Preflight now takes an empty child lease directly and the general launch path compiles only for tests. The `src/process/spawn.rs` module doc still presents the test-only `command_status` as a general helper. The retired nidhogg ingest, pbfhogg `TARGET/verify` and `.brokkr/verify-reference` cleanup operands stay deliberately, so clean can still reclaim artifacts it names exactly.
-Enforcement: correct the spawn module doc; leave the cleanup operands with a comment saying why.
 Reported by: process-and-reservations.
 
 ## Lock and guard
@@ -211,7 +204,7 @@ Reported by: convention-gates, lock.
 ## PROC-028 - Retired lock fields still travel
 
 Sites: `src/lock/mod.rs`, `src/lock_record_codec.rs`, `src/lock/service.rs`, `src/lock_protocol.rs`, `src/guard.rs`.
-The in-memory mock list and `codex_session` and `threads` collection are gone, but the socket keys `mocks`, `codex_session` and `threads` and the lockfile's empty `mock_pids` and `codex_session` stay, because brokkr snapshots vendored in elivagar, nidhogg, pbfhogg and piners require them, and hard kill still verifies mock identities from older records. `docs/commands/check.hygiene.md` still mentions live progress for the retired `verify` command.
+The in-memory mock list and `codex_session` and `threads` collection are gone, but the socket keys `mocks`, `codex_session` and `threads` and the lockfile's empty `mock_pids` and `codex_session` stay, because brokkr snapshots vendored in elivagar, nidhogg, pbfhogg and piners require them, and hard kill still verifies mock identities from older records.
 Enforcement: drop the wire keys once those sibling snapshots no longer decode them.
 Reported by: lock.
 
@@ -248,23 +241,16 @@ Reported by: process-and-reservations.
 ## PROC-034 - Private cleanup can delete a path it never owned
 
 Sites: `src/reservations/launch.rs`, `src/reservations/store.rs`.
-A private path is published before `mkdir`, and `identity: None` permits reclamation by path alone. If `mkdir` hits an existing name, `forget` tries to clear the record, and a failed rewrite followed by failed reclamation leaves a record that authorises deleting that path next scan. `remove_private` checks and removes through separate pathname operations.
-Enforcement: a pinned parent owned by the allocator, with proposed, created and reclaimable as separate states.
+New leases now stage the directory, record directory and parent identities before publishing, and verify what they move back before deleting. A crash before the identity is durable can leave an empty `.brokkr-private-ID` staging directory that nothing sweeps, and legacy path-only records keep path-based cleanup.
+Enforcement: a sweep for staging directories that can prove ownership.
 Reported by: process-and-reservations.
 
 ## PROC-035 - The lease record reader accepts shapes the writer excludes
 
 Sites: `src/reservations/store.rs`.
-It validates versions and some tie combinations, but doesn't check that resource paths are absolute, private paths are under an owned root, borrows name a real owner, or identity matches disposition. It reads an unrestricted `String`, follows record symlinks and can block on a FIFO. `set_identity` and `forget` accept bad indices. A corrupt record can block all work or authorise removal of an arbitrary stored path.
-Enforcement: a bounded versioned decoder over regular files under a pinned root, and typed writer handles.
+Records are now read as capped regular files through a pinned store directory, with paths, ownership and borrows validated. Versions 1 and 2 keep path-based reclamation, a possibly live lease with unknown resources still blocks admission, and the serial lock resolves the store separately from the scan and opens `.serial` without a regular-file check.
+Enforcement: the serial lock on the same pinned root.
 Reported by: process-and-reservations.
-
-## PROC-064 - The lock queue keeps a third pending-file protocol
-
-Sites: `src/lock/queue.rs`, `src/pending_lock.rs`.
-The lease and orphan stores now share `src/pending_lock.rs`. The queue still publishes, opens and sweeps on its own: its pending sweep keeps far-future timestamps, and its plain opens can follow links or block on a FIFO. Moving it needs a publication hook that writes the waiter record after the flock and before the rename, keeping the queue's retry on contention or a swept pending name.
-Enforcement: the queue on the shared primitives.
-Reported by: wave 8 fixers (lateral).
 
 ## PROC-037 - Iteration I/O has partial commits and copied policy
 
@@ -298,13 +284,6 @@ The active clock is global, the failure phase is a mutable local, lock activity 
 Enforcement: phase identity and deadline in the stop itself, a run handle for per-run state, and a two-run test.
 Reported by: check-orchestration, test-runner.
 
-## PROC-043 - Permits and threads depend on the happy path
-
-Sites: `src/check_cmd/parallel.rs`, `src/check_cmd/prepare.rs`, `src/check_cmd/concurrency.rs`.
-Permits now return on unwind, waits observe shutdown, thread-start failures are handled (grouped builds fall back inline) and background joins hold no state lock. One worker per background entry and per target-directory chain stays, since a fixed cap would change documented concurrency and could strand entries waiting on a peer.
-Enforcement: none beyond the documented concurrency.
-Reported by: check-orchestration, convention-gates.
-
 ## PROC-044 - Deadline semantics hide different policies behind equal numbers
 
 Sites: `src/check_cmd/binaries.rs`, `src/check_cmd/nextest_lane.rs`, `src/output/child.rs`, `src/test_runner/procgroup.rs`, `src/test_cmd/plan.rs`, `src/test_runner/deadline.rs`, `src/check_cmd/conventions.rs`, `docs/commands/check.hygiene.md`.
@@ -317,13 +296,6 @@ Reported by: check-orchestration, test-runner, convention-gates.
 Sites: `src/check_cmd/binary_timings.rs`, `src/check_cmd/prepare.rs`, `src/check_cmd/coverage.rs`, `src/check_cmd/phase.rs`, `src/test_cmd/run.rs`, `src/test_runner/procgroup.rs`, `src/test_cmd/focused.rs`, `src/check_cmd/diagnostics.rs`.
 Timing-store reads collapse missing, unreadable and invalid TOML into an empty history, and writes and cleanup can be silent. The fixed `.partial` name depends on external serialisation. An auxiliary existence listing discards failures and marks liveness unknown. Advisory liveness skips nextest, unattributable lanes and lanes with libtest flags, and a green run doesn't say which filters went unjudged. Plan persistence failure prints as an error even on a passing run. Focused accounting-open failure errors and continues. Drain cutoff warns without harness, stream or iteration. Discovery can print a second generic failure before the real one. Grouped diagnostic errors lose sweep and resolution identity.
 Enforcement: typed evidence states with lane, reason and effect, and level chosen by effect.
-Reported by: check-orchestration, test-runner.
-
-## PROC-046 - Accounting storage has count limits and no byte limits
-
-Sites: `src/check_cmd/accounting/journal.rs`, `src/check_cmd/continuation.rs`, `src/check_cmd/nextest_lane.rs`, `src/run_log.rs`.
-Accounting now keeps ten directories within a 512 MiB budget, plans and journals have caps, current journals stream through reconciliation, and closed log history gets 256 MiB per kind. Legacy journal replay still collects records in memory, the full nextest inventory and continuation output are kept (truncating would change selection), and a live run log is uncapped because its writer is in `src/output/console.rs`.
-Enforcement: a byte cap on the live log writer.
 Reported by: check-orchestration, test-runner.
 
 ## Test runner

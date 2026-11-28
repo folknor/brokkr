@@ -158,8 +158,8 @@ Reported by: test-runner, launch-and-install, lock, results-server-and-stores, c
 ## HOST-024 - Bounded forced output can still block the watchdog
 
 Sites: `src/output/console.rs`, `src/check_cmd/watchdog.rs`, `src/check_cmd/accounting/journal.rs`.
-After a deadline the watchdog now kills first, runs journal, console and process-report work on workers, and has a bounded backstop ending in `_exit(124)`. The phase clock's poison-recovery path can still block on a warning before expiry is detected, the kill sweep depends on `/proc`, the watchdog marker can be lost if I/O stalls through the backstop, and `docs/commands/check.hygiene.md` and `check.md` still state the old snapshot and logging guarantees.
-Enforcement: correct the operator docs; take the poison path off the warning.
+Poison recovery no longer warns, and the backstop now times its window on its own worker so a stalled `/proc` sweep cannot hold it. Descendant discovery and verification still depend on `/proc`, and a blocked journal marker or console write can be lost when the backstop exits.
+Enforcement: a kill path that does not need `/proc`, such as the hold cgroup once teardown can survive it.
 Reported by: check-orchestration, test-runner, host-fs-output.
 
 ## HOST-025 - Console and run-log state depend on call order
@@ -203,22 +203,12 @@ Some couplings are unchecked: the client's 330 s attempt against a 20 s read win
 Enforcement: typed policy catalogues per owner (purpose, unit, default, override) that generate the index and expose effective values. Inject clocks and sleepers. A source rule against new policy literals at call sites. Assert the relationships between coupled values.
 Reported by: all thirteen scopes.
 
-## HOST-030 - Durable references and help text have drifted
+## HOST-030 - Two stale source paths in the docs
 
-Sites, each one claim:
-- `docs/brokkr.toml.conventions.md`: says an overlapping gremlins `allow` and `ban` is a load error, but the parser accepts the overlap and `allow` wins. The check guide says emoji are removed, but the fixer transliterates some. The rustdoc lint cost note (forces a test rebuild) is obsolete.
-- `docs/brokkr.toml.md`: says an invalid `results_server` fails every command, but config-independent verbs ignore it and `--version` exits 0. Says any set `CARGO_INSTALL_ROOT` counts, but the code ignores an empty one. Names brokkr as the dataset registration writer, but `pbfhogg-devkit` is.
-- `docs/commands/run.md`: says preflight precedes Cargo and the receipt comes first, but the foreground source builds first. Says all three commands resolve profile through one owner, but there are two implementations plus passthrough's own policy.
-- `notes/bin-redesign.md`: claims one `BuildRecipe` across launch forms and mixes three implementation generations.
-- `reference/check-internals.md`: calls `BROKKR_EXEC` reporting-only, but hard kill uses it to pick members of leaderless groups. Its tunables index points to a stdout-to-file runner that no longer exists. The guard docs describe refusal at `-vV` in some places and query admission in others.
-- `reference/measure-harness.md`: describes hotpath reports as launch-owned files, but they now live under the iteration's `profile/`. Says neither typed file is written, but migrations and deletes write them.
-- `reference/output.md`: names `raw_stderr`, which has no implementation.
-- `docs/commands/crit.md`: gives `.brokkr/bench/` as `CRITERION_HOME`, but the child gets `.brokkr/bench/criterion`.
-- `docs/commands/check.hygiene.md`: says join order where the reference defines arrival as ticket creation.
-- `src/cli/schema.rs` help: clean calls worktrees sibling directories, serve mentions `sync --bench`, `--human` says `--stat` is always JSONL, and typed-history help describes retired `--bench`, `--hotpath`, `--alloc` and `--force`. wc 800 and serve 60/5 are repeated beside constants.
-- `src/target_platform.rs` module doc overstates which probes use the configured compiler. The `src/launch/runner.rs` header points to a `TargetFacts::host` account. The `src/stray.rs` comment still says only selected PIDs are signalled. The `src/target_namespace.rs` comment calls retired `verify` output current. `src/textlint.rs` claims no per-match prefix rescan, but one exists. `src/test_runner/libtest_json.rs` says lifecycle events no longer decide kills, but the watchdog uses them.
-Enforcement: generate defaults and status tables from their owners. Script checks for command examples and externally visible sequencing.
-Reported by: convention-gates, test-runner, cargo-integration, launch-and-install, lock, process-and-reservations, results-server-and-stores, config-cli-startup, host-fs-output, worktree-clean-git-deps, visual-projects.
+Sites: `reference/measure-harness.md`, `src/build_purpose.rs`.
+The listed drift is corrected. `reference/measure-harness.md` still points to the retired `src/lock_service.rs` in two places, and `src/build_purpose.rs` says foreground `run --commit` builds through `cargo_build` while `src/runnables.rs` calls `cargo_captured`.
+Enforcement: a script check that cited source paths exist.
+Reported by: wave 9 fixer (lateral).
 
 ## HOST-031 - Production-dead output and config paths
 
@@ -227,23 +217,3 @@ Sites: `src/output/console.rs`, `reference/output.md`, `src/config_parts/schema.
 Enforcement: reachability checks for internal variants, and accepted compatibility spellings marked in one schema layer. Removing any accepted key needs config-contract approval.
 Reported by: host-fs-output, config-cli-startup, worktree-clean-git-deps.
 
-## HOST-032 - The state inventory owns its own copy of retention
-
-Sites: `src/health.rs`, `src/clean/layout.rs`, `src/check_cmd/accounting/journal.rs`, `src/test_runner/hung.rs`, `src/run_log.rs`, `docs/commands/clean.md`.
-Health now lists the hash cache, bench iterations and serve, and reads the run-log and hung-snapshot limits from their writers. The accounting count still needs `journal::ACCOUNTING_RUNS_KEPT` exported to health. Legacy `bench-` logs stay outside every current kind, and per-process atomic temps are not swept because their writers share no lock.
-Enforcement: export the accounting limit; a store registry for the rest.
-Reported by: host-fs-output.
-
-## HOST-033 - env tool probes conflate failure modes
-
-Sites: `src/env.rs`, `src/output/child.rs`, `src/git.rs`, `src/cli/visibility.rs`.
-Probes now have deadlines and report each failure mode, and Cargo metadata affects only the target row. `env` still has its own 3 s HEAD probe because `git::head` has a fixed 120 s budget; it should call `git::head` once that accepts a deadline. The tool catalogue omits pnpm for litehtml (`src/cli/visibility.rs`). Command history, recorded after `env` prints, still reads Git with the 120 s HEAD budget and five unbounded tree-state captures (`src/history_cmd.rs`, `src/git/tree_state.rs`).
-Enforcement: a caller deadline on `git::head`, and pnpm in the catalogue.
-Reported by: host-fs-output, visual-projects.
-
-## HOST-034 - The atomic-write module header names retired callers
-
-Sites: `src/atomic_write.rs`.
-The module header still gives `brokkr.toml` edits and dataset downloads as callers. Current callers are hash-cache and Cargo-config updates for `replace`, and visual baseline artifacts for `Staged`.
-Enforcement: reword the header around what the tiers guarantee rather than naming callers.
-Reported by: wave 8 fixer (lateral).

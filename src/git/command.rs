@@ -17,14 +17,52 @@ use crate::shutdown::{ChildIsolation, SigtermGuard};
 
 const READ_LIMIT: Duration = Duration::from_secs(120);
 
+#[derive(Clone, Copy)]
+pub(crate) enum ReadDeadline {
+    Standard,
+    /// One wall budget shared by every Git subprocess of a diagnostic read.
+    Budget {
+        start: Instant,
+        duration: Duration,
+    },
+    /// A reader migrated from an unbounded command, on a required path.
+    Unbounded,
+}
+
+impl ReadDeadline {
+    pub(crate) fn after(duration: Duration) -> Self {
+        Self::Budget {
+            start: Instant::now(),
+            duration,
+        }
+    }
+
+    pub(crate) fn expired(self) -> bool {
+        matches!(self, Self::Budget { start, duration } if start.elapsed() >= duration)
+    }
+}
+
 pub(crate) fn run(
     cwd: &Path,
     operation: &str,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
 ) -> Result<Vec<u8>, DevError> {
+    run_read(cwd, operation, args, &[], ReadDeadline::Standard)
+}
+
+pub(crate) fn run_read(
+    cwd: &Path,
+    operation: &str,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    env: &[(&str, &str)],
+    deadline: ReadDeadline,
+) -> Result<Vec<u8>, DevError> {
     let mut command = ChildPolicy::plain_command("git");
-    command.current_dir(cwd).args(args);
-    capture(command, cwd, operation, ChildLimit::Wall(READ_LIMIT))
+    command
+        .current_dir(cwd)
+        .args(args)
+        .envs(env.iter().copied());
+    capture(command, cwd, operation, deadline)
 }
 
 pub(crate) fn run_mutation(
@@ -46,18 +84,30 @@ pub(crate) fn run_mutation(
     // deadline here would leave that fallback unbounded. Keep mutations
     // interruptible through the existing shutdown path. A stall deadline
     // needs to be enforced by the operation that can identify the stall.
-    capture(command, cwd, operation, ChildLimit::None)
+    capture(command, cwd, operation, ReadDeadline::Unbounded)
 }
 
 fn capture(
     mut command: Command,
     cwd: &Path,
     operation: &str,
-    limit: ChildLimit,
+    deadline: ReadDeadline,
 ) -> Result<Vec<u8>, DevError> {
     let label = format!("git {operation} in {}", crate::output::path(cwd));
+    let (start, limit) = match deadline {
+        ReadDeadline::Standard => (Instant::now(), ChildLimit::Wall(READ_LIMIT)),
+        ReadDeadline::Budget { start, duration } => {
+            if deadline.expired() {
+                return Err(DevError::ChildFailure {
+                    program: label,
+                    failure: ChildFailureKind::Deadline(duration),
+                });
+            }
+            (start, ChildLimit::Wall(duration))
+        }
+        ReadDeadline::Unbounded => (Instant::now(), ChildLimit::None),
+    };
     let guard = SigtermGuard::install();
-    let start = Instant::now();
     let isolation = if matches!(limit, ChildLimit::None) {
         ChildIsolation::Inherit
     } else {
@@ -76,6 +126,11 @@ fn capture(
     })?;
     let options = ChildOptions {
         poll_interval: Duration::from_millis(1),
+        drain_grace: if matches!(deadline, ReadDeadline::Budget { .. }) {
+            Duration::from_millis(250)
+        } else {
+            ChildOptions::DEFAULT.drain_grace
+        },
         ..ChildOptions::DEFAULT
     };
     let child = crate::output::child::supervise_child(
@@ -87,11 +142,14 @@ fn capture(
         options,
         |_| None,
     );
-    match verdict(&child.ending, &label, &child.stderr, Exits::SUCCESS) {
-        IterationVerdict::Counted => {}
+    let failure = match verdict(&child.ending, &label, &child.stderr, Exits::SUCCESS) {
+        IterationVerdict::Counted => None,
+        // Some readers interpret a nonzero exit as an answer. Require complete
+        // capture before they can classify its status and stderr.
+        IterationVerdict::Failed(error @ DevError::Subprocess { .. }) => Some(error),
         IterationVerdict::Failed(error) => return Err(error),
         IterationVerdict::Interrupted => return Err(DevError::Interrupted),
-    }
+    };
     for (stream, truncated, bound, issue) in [
         (
             "stdout",
@@ -130,15 +188,24 @@ fn capture(
             },
         });
     }
-    Ok(child.stdout)
+    failure.map_or(Ok(child.stdout), Err)
 }
 
 /// Anchor porcelain and committed-blob lookups at Git's actual top level.
 pub(crate) fn checkout_root(cwd: &Path) -> Result<PathBuf, DevError> {
-    let bytes = run(
+    checkout_root_with_deadline(cwd, ReadDeadline::Standard)
+}
+
+pub(super) fn checkout_root_with_deadline(
+    cwd: &Path,
+    deadline: ReadDeadline,
+) -> Result<PathBuf, DevError> {
+    let bytes = run_read(
         cwd,
         "rev-parse --show-toplevel",
         ["rev-parse", "--path-format=absolute", "--show-toplevel"],
+        &[],
+        deadline,
     )?;
     let root = bytes
         .strip_suffix(b"\n")
@@ -151,6 +218,31 @@ pub(crate) fn checkout_root(cwd: &Path) -> Result<PathBuf, DevError> {
         ))
     })?;
     Ok(root.canonicalize()?)
+}
+
+/// Exit 1 is an ordinary negative answer from `git check-ignore -q`.
+pub(crate) fn is_ignored(
+    cwd: &Path,
+    path: &Path,
+    deadline: ReadDeadline,
+) -> Result<bool, DevError> {
+    match run_read(
+        cwd,
+        "check-ignore",
+        ["check-ignore", "-q", "--"]
+            .map(OsStr::new)
+            .into_iter()
+            .chain([path.as_os_str()]),
+        &[],
+        deadline,
+    ) {
+        Ok(_) => Ok(true),
+        Err(DevError::Subprocess {
+            ending: crate::error::ProcessEnding::Code(1),
+            ..
+        }) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// Inventory paths relative to the caller's directory. With no pathspec,
@@ -209,7 +301,7 @@ mod tests {
         let root = crate::test_scratch::scratch("git_command", "missing_git");
         let mut command = ChildPolicy::plain_command(root.join("missing-git"));
         command.current_dir(&root).args(["status", "-z"]);
-        let result = capture(command, &root, "status", ChildLimit::Wall(READ_LIMIT));
+        let result = capture(command, &root, "status", ReadDeadline::Standard);
         assert!(matches!(
             result,
             Err(DevError::Spawn { program, error })

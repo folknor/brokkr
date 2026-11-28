@@ -61,8 +61,8 @@ The run then finds every unit fresh and compiles nothing, as a rule. Cargo
 revalidates its inputs, so a file saved during the build makes it rebuild,
 and that rebuild prints cargo's quiet output, uncaptured.
 
-When the run ends with a code, `run` checks any expected receipt before
-printing `[run] NAME finished after X (exit CODE)`, in quiet mode too.
+When the launch returns an exit code, `run` reads any expected receipt
+before printing `[run] NAME finished after X (exit CODE)`, in quiet mode too.
 See How a program is launched for receipt failures. On the plain path and
 under `--commit`, the time covers the quiet `cargo run`, including its
 freshness check and any rebuild that check starts. Under `--with` the time
@@ -198,8 +198,9 @@ reports for the host. brokkr asks it as cargo does: with the build's
 rustflags, through any configured rustc wrappers, and with cargo config
 `[env]` applied. It asks only when a `cfg()` runner exists.
 
-Before cargo starts, brokkr checks that its runner override is the one cargo
-will use. These configurations would defeat it, or make cargo refuse:
+For plain `run` and `run --commit`, brokkr checks the runner override after
+the captured build and before the launching `cargo run`. These configurations
+would defeat the override or make cargo refuse:
 
 - `CARGO_TARGET_TRIPLE_RUNNER` set for the host
 - `target-applies-to-host` in a cargo config file
@@ -215,13 +216,13 @@ With one of them, plain `run` says so and launches with plain `cargo run`,
 which still gives the program cargo's full launch setup. `run --commit`
 refuses, naming the configuration.
 
-`run --with`, script benches and `serve` launch snapshots directly. After
-building, brokkr asks `cargo run` to invoke the helper in probe mode. The
-probe uses the build's directory, selection and environment, including
-the values already computed by `[cargo_env]`. The helper records the
-executable, working directory and full launch environment under
-`~/.brokkr/launch/probes/`, then exits. brokkr removes the record after
-use.
+`run --with`, script benches and `serve` launch snapshots directly. brokkr
+checks the runner override before building a target for a launch probe.
+After building, it asks `cargo run` to invoke the helper in probe mode. The
+probe uses the build's directory, selection and environment, including the
+values already computed by `[cargo_env]`. The helper records the executable,
+working directory and full launch environment under
+`~/.brokkr/launch/probes/`, then exits. brokkr removes the record after use.
 
 A direct launch refuses if cargo selects a runner or if brokkr can't prove
 its probe override applies. A build that injects rustflags through
@@ -494,9 +495,9 @@ brokkr build [NAME] [--debug|--release|--profile NAME] [--features LIST]
 Use it from a script that runs a workspace binary itself, such as a
 differential test or a comparison against another implementation, and so
 needs its path rather than a `brokkr run`. A script that runs `cargo build`
-on its own is foreign to the host. The stray reaper kills a cargo with no
-brokkr owner, and the rustc guard refuses a compile while a hold exists, so
-the script dies beside any `brokkr check`. A script that runs
+on its own is foreign to the host. The rustc guard refuses its compiles
+while a hold exists, and a fresh hold reaps a cargo holding a lock in that
+command's build directories (`brokkr man hygiene strays`). A script that runs
 `target/PROFILE/NAME` without building gets whatever the last build of
 anything sharing that path left there, possibly another commit's or another
 feature set's.
@@ -606,14 +607,16 @@ a moved checkout can't pair one commit's stamp with another's plan.
 
 To know where the bins land, brokkr passes `--root` itself: the cargo home
 (`CARGO_HOME`, else `.cargo` under the home directory, as cargo resolves
-it), where cargo would install anyway. When `CARGO_INSTALL_ROOT` is set, or
-a cargo config `install` reads (from the package directory or the directory
-install runs in) sets `install.root`, brokkr leaves the root to cargo and
-warns that the bins have no stamp. Outside a git checkout or before its
-first commit, brokkr reports that the bins have no stamp. If Git fails to
-run or reports an error reading the checkout, brokkr fails before installing
-any package. If brokkr cannot write a stamp after installing a bin, it fails
-the command and names the bin.
+it), where cargo would install anyway. When `CARGO_INSTALL_ROOT` is nonempty,
+or a cargo config that `install` reads sets `install.root`, brokkr leaves the
+root to cargo and warns that the bins have no stamp. brokkr checks config
+from both the package directory and the directory where install runs.
+Outside a git checkout or before its first commit, brokkr reports that the
+bins have no stamp. The Git reads that locate the checkout and resolve HEAD
+are interruptible and have no wall deadline. If Git fails to run or reports
+an error reading the
+checkout, brokkr fails before installing any package. If brokkr cannot write
+a stamp after installing a bin, it fails the command and names the bin.
 
 `brokkr --version` prints brokkr's own stamp and protocol. If the build
 finds its commit but cannot read Git status, it adds `-unknown` to the
@@ -844,8 +847,7 @@ replace. A gone destination holds no claim, so the record blocks nothing.
 
 ## Profile
 
-`run`, `build` and `install` resolve the profile through the same
-build-purpose resolver, in this order, first match wins:
+`run`, `build` and `install` choose the profile by the following precedence:
 
 1. `--debug`, `--release` or `--profile NAME`, mutually exclusive, which
    clap rejects together
@@ -856,13 +858,11 @@ build-purpose resolver, in this order, first match wins:
 If you set both `[bin]` keys, brokkr warns once about the conflict, even
 when a command-line flag chooses the profile.
 
-Release by default matches `brokkr test`. `run` expresses the choice as
-`cargo run --release` and `install` as `cargo install --debug`, since cargo's
-two commands disagree about which profile needs naming; `[bin] debug =
-true` means the same to both. A custom profile is `--profile NAME` to both,
-building into `TARGET/NAME/`, and `--profile dev` and `--profile release`
-are the built-ins under their own names. Cargo, not brokkr, checks that a
-custom profile exists.
+`run` and `build` pass `--release` for release. `install` passes `--debug`
+for dev because cargo install already defaults to release. All three pass
+`--profile NAME` for a custom profile, which builds into `TARGET/NAME/`.
+`--profile dev` and `--profile release` select the built-in profiles. Cargo
+checks that a custom profile exists.
 
 ## Lock and toolchain
 

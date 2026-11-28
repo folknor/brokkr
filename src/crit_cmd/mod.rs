@@ -19,14 +19,9 @@
 //!
 //! ## Where baselines live
 //!
-//! Under `.brokkr/bench/`, via criterion's `CRITERION_HOME`, rather than the
-//! default `target/criterion`. The directory keeps the name it had while this
-//! command was `brokkr bench`, so baselines recorded then keep reading.
-//! Baselines are results, not build artifacts: they cost minutes each to produce and are not reconstructible from the source
-//! tree, so they must not sit in a directory whose entire purpose is being safe
-//! to delete. Putting them in a brokkr-designated directory also means `clean`
-//! spares them by the existing rule rather than by a special case, and a user's
-//! own `cargo clean` cannot reach them at all.
+//! `CRITERION_HOME` points at `.brokkr/bench/criterion`. The baseline store
+//! lives outside the Cargo target directory, so it survives both brokkr and
+//! cargo clean. See `reference/crit.md` for the storage contract.
 //!
 //! ## The invocation brokkr constructs
 //!
@@ -112,12 +107,9 @@ pub fn run(args: &CritArgs, detection: Option<&crate::project::Detection>) -> Re
                 ));
             }
         };
-    // `.brokkr/bench` under the project root - the criterion home and the
-    // stamp store both live here. The project root (the directory holding
-    // `brokkr.toml`) anchors every other `.brokkr/` store, so baselines
-    // measured at different commits land in one store rather than following
-    // each `--commit` worktree, and a config one level above a foreign
-    // checkout keeps them out of a repo that isn't ours.
+    // The project root anchors `.brokkr/bench`, which contains the criterion
+    // directory and the stamp store. Baselines from different worktrees
+    // share that store, even when the config sits above a foreign checkout.
     let home = project_root.crit_home();
 
     // Listing what we recorded needs neither cargo nor the lock.

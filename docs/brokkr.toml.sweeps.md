@@ -124,12 +124,12 @@ environment already has the encoded form, brokkr composes with
 `CARGO_ENCODED_RUSTFLAGS` instead.
 
 A non-empty value auto-isolates the sweep into its own target dir,
-`target/rustflags-HASH`, keyed by the flag content. A global cfg like
-`--cfg madsim` reshapes every fingerprint in the build graph, so sharing the
-default `target/` would force a full recompile in both directions each time
-the sweep alternates with a plain one. Sweeps with identical flags share one
-dir, so several madsim legs compile the simulator once. There is no key to
-set: isolation is automatic and derived from the flags.
+`target/rustflags-v1-sweep-HASH`, keyed by the ordered flag tokens. A global
+cfg like `--cfg madsim` reshapes every fingerprint in the build graph, so
+sharing the default `target/` would force a full recompile in both directions
+each time the sweep alternates with a plain one. Sweeps with identical flags
+share one dir, so several madsim legs compile the simulator once. Isolation
+is automatic and derived from the flags.
 
 Setting `RUSTFLAGS` or `CARGO_TARGET_DIR` in `env` alongside `rustflags` is a
 parse error, so each has one unambiguous source. An argument holding a space,
@@ -176,9 +176,9 @@ eligible whole-workspace fan-out to `workspace`.
 `"package"` is the `cargo install` boundary and the only mode that catches a
 crate depending on features a sibling member donates. It requires a
 non-empty `packages` and resolves one cargo invocation per package. It
-auto-isolates the sweep into `target/unify-package` (with a `-HASH` suffix
-for a sweep with `rustflags`), for the same fingerprint reason as
-`rustflags`.
+auto-isolates the sweep into `target/unify-package` (with a
+`-v1-sweep-HASH` suffix for a sweep with `rustflags`), for the same
+fingerprint reason as `rustflags`.
 
 brokkr honours an explicit `"selected"` everywhere, parallel whole-workspace
 sweeps included. The fan-out executes the prebuilt binaries directly, so the

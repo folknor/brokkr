@@ -160,8 +160,8 @@ impl ProjectState {
         self.root.join("sluggrs-visual.db")
     }
 
-    /// The reference cache the retired `brokkr verify` left under the state
-    /// root. Nothing writes it now; `brokkr clean` still sweeps it.
+    /// The retired verify reference cache. Keep its exact name so clean can
+    /// reclaim the data the harness left under the state root.
     pub(crate) fn verify_reference_dir(&self) -> PathBuf {
         self.root.join("verify-reference")
     }
@@ -269,8 +269,8 @@ impl<'a> PbfhoggLayout<'a> {
         Self { paths }
     }
 
-    /// Where clean looks for the output the retired pbfhogg verify left: under `target_dir`,
-    /// cargo's resolved target dir, where it wrote; a host `target` never applied to it.
+    /// The retired verify harness's exact output path under Cargo's resolved
+    /// target directory. Clean still reclaims it from there.
     pub(crate) fn verify_output(target_dir: &Path) -> PathBuf {
         target_dir.join(crate::target_namespace::VERIFY)
     }
@@ -512,7 +512,7 @@ impl<'a> PrefixedTargets<'a> {
         }
     }
 
-    /// The isolated per-RUSTFLAGS sweep targets.
+    /// Sweep and live-tree bench caches, including earlier key formats.
     pub(crate) fn rustflags(target_root: &'a Path) -> Self {
         Self::new(target_root, RUSTFLAGS_TARGET_PREFIX)
     }

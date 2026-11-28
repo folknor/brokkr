@@ -45,6 +45,9 @@ A child with inherited streams still writes where it likes.
 Late bookkeeping warnings use `output::warn_forced` on stderr, so a final
 JSON trailer on stdout stays intact. Shutdown warnings and errors try the log
 and the renderer with bounded mutex waits rather than waiting indefinitely.
+File and stream I/O can still block after the mutex is taken. The check
+watchdog runs its output on workers, so a blocked write can be lost when the
+backstop exits.
 
 When one of those mutexes is busy:
 
@@ -71,10 +74,8 @@ fail if a data write or flush fails. `man` also fails on these errors, except
 when a downstream reader such as a pager closes the pipe early. In that
 case `man` stops writing and exits successfully.
 
-Raw captured replay uses `output::raw_stdout` or `output::raw_stderr`, which
-add no newline and use the renderer and the log. No captured stream is
-replayed while its child runs. Inherited child streams stay owned by the
-child.
+Inherited child streams stay owned by the child. A caller that replays a
+captured stream does so after the child exits.
 
 ## Durations
 

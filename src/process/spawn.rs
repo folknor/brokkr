@@ -7,9 +7,10 @@
 //! `BROKKR_EXEC` cohort per lane.
 //!
 //! The hold capability is stamped last, after caller env, so nothing
-//! displaces it. Probes and downloads with their own command builders go
-//! through `output::child::command_output` and `command_status`, which apply
-//! the policy after caller configuration. Process-group isolation
+//! displaces it. `output::child::command_output` applies the policy after
+//! caller configuration for probes and downloads with their own command
+//! builders. The test-only `command_status` does the same for the scope
+//! fixture's `git init` with inherited streams. Process-group isolation
 //! (`ChildIsolation::ProcessGroup`) can be chosen only while a `SigtermGuard`
 //! is borrowed.
 //!
@@ -215,8 +216,8 @@ impl ChildPolicy {
     }
 
     /// Construct a plain command for callers needing non-text arguments or
-    /// custom streams. `output::child::command_output` / `command_status`
-    /// apply the policy after all caller configuration.
+    /// custom streams. `output::child::command_output` and the test-only
+    /// `command_status` apply the policy after all caller configuration.
     pub(crate) fn plain_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
         Command::new(program)
     }

@@ -200,11 +200,9 @@ impl Store {
 /// read-modify-write of `worktrees.toml` both race a concurrent brokkr
 /// otherwise.
 ///
-/// Never evicts a worktree in the active hold or one with uncommitted work. That is a correctness rule,
-/// not a courtesy: a dirty worktree is the one place where removal destroys
-/// something unrecoverable, so it is skipped regardless of whether git would
-/// have succeeded. Any other failure is skipped too, and reported - the
-/// benchmark you actually asked for is not worth failing over housekeeping.
+/// Keeps worktrees in the active hold and requires a readable, clean
+/// checkout before eviction. Other failures skip the affected worktree so
+/// the benchmark can proceed. The overage report names the reasons.
 ///
 /// Because skips can hold the count above `keep`, this reports the overage
 /// **every** run it persists, not once when a removal fails. A damper that has
@@ -259,9 +257,16 @@ pub fn enforce(
             skipped.push(format!("{name} (in use)"));
             continue;
         }
-        if crate::worktree::is_dirty(&checkout) {
-            skipped.push(format!("{name} (uncommitted work)"));
-            continue;
+        match crate::worktree::is_dirty(&checkout) {
+            Ok(false) => {}
+            Ok(true) => {
+                skipped.push(format!("{name} (uncommitted work)"));
+                continue;
+            }
+            Err(error) => {
+                skipped.push(format!("{name} (unreadable checkout: {error})"));
+                continue;
+            }
         }
         match crate::worktree::remove_one(git_root, slot) {
             Ok(()) => {

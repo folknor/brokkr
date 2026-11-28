@@ -1135,7 +1135,7 @@ mod tests {
     #[test]
     fn fresh_hold_hook_runs_once_and_not_on_reentry() {
         static RUNS: AtomicUsize = AtomicUsize::new(0);
-        fn count() {
+        fn count(_: &crate::project::BuildRoot) {
             RUNS.fetch_add(1, Ordering::SeqCst);
         }
         let counting = HoldEffects {

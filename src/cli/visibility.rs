@@ -114,7 +114,7 @@ List => ("list", Visibility::Only(&[Project::Litehtml, Project::Sluggrs]), Requi
 Approve => ("approve", Visibility::Only(&[Project::Litehtml, Project::Sluggrs]), Required, Blocking, true, Some(crate::run_log::run_log_kind::MEASURE), &["cargo"]),
 Report => ("report", Visibility::Only(&[Project::Litehtml, Project::Sluggrs]), Required, None, true, None, &[]),
 VisualStatus => ("visual-status", Visibility::Only(&[Project::Litehtml, Project::Sluggrs]), Required, None, true, None, &[]),
-Prepare => ("prepare", Visibility::Only(&[Project::Litehtml]), Required, Blocking, true, Some(crate::run_log::run_log_kind::MEASURE), &["cargo", "node"]),
+Prepare => ("prepare", Visibility::Only(&[Project::Litehtml]), Required, Blocking, true, Some(crate::run_log::run_log_kind::MEASURE), &["cargo", "node", "pnpm"]),
 HtmlExtract => ("html-extract", Visibility::Only(&[Project::Litehtml]), Required, None, true, None, &[]),
 Outline => ("outline", Visibility::Only(&[Project::Litehtml]), Required, None, true, None, &[]),}
 
@@ -143,7 +143,7 @@ pub(crate) fn visible_to(vis: &Visibility, project: &Project) -> bool {
 }
 impl CommandSpec {
     /// Whether dispatch takes the standard command hold. Modes that only
-    /// read config and inputs skip it ([`Self::reads_only`] decides). A
+    /// read config and inputs skip it. A
     /// `brokkr bench --dry-run` builds and stores nothing, so a queue of them
     /// can be checked while a bench holds the lock, and listing or describing
     /// the benches never waits behind a running check.
@@ -164,24 +164,14 @@ impl CommandSpec {
         self.run_log
     }
 
-    /// Whether the invocation reads config and inputs alone, never building,
-    /// launching or storing: `brokkr bench --dry-run`, `brokkr bench --test`
-    /// (whose hosts are virtual), and any `brokkr bench` that only lists,
-    /// describes or refuses, decided against the declared
-    /// `benches` (`None` before a config is detected, when a bench is
-    /// refused anyway). Bare `brokkr serve` and `serve --stop` count too:
-    /// they list or signal a serve generation, which the serve registry's
-    /// flocks govern and no hold protects, and they build nothing.
-    /// A clean preview inventories candidates without a hold.
-    pub(crate) fn reads_only(
-        command: &super::Command,
-        benches: Option<&std::collections::BTreeMap<String, crate::config::bench::Bench>>,
-    ) -> bool {
+    /// Whether a listing, preview or serve stop skips the standard hold.
+    /// Bare `brokkr serve` and `serve --stop` list or signal a serve
+    /// generation, which the serve registry's flocks govern, and build
+    /// nothing. A clean preview inventories candidates without a hold.
+    /// Dispatch asks the parsed request for bench modes.
+    pub(crate) fn reads_only(command: &super::Command) -> bool {
         match command {
             super::Command::Clean(super::CleanCmd { dry_run: true, .. }) => true,
-            super::Command::Bench(command) => benches.is_none_or(|benches| {
-                !crate::bench::runner::BenchArgs::from(command).runs(benches)
-            }),
             // Listing and stopping serves: the registry's own flocks govern
             // them, never the global lock (`crate::serve`).
             super::Command::Serve(super::ServeCmd { target, stop, .. }) => {

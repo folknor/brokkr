@@ -773,11 +773,7 @@ pub(super) fn run_check(
                 tests: d.config.bench_tests.as_deref(),
                 composed: Some(d.config_sources.composed()),
                 project_root: d.project_root.as_path(),
-                library: d
-                    .config
-                    .bench_registry
-                    .as_ref()
-                    .and_then(|registry| registry.library.as_deref()),
+                library: d.config.bench_lib.as_deref(),
             },
             d.config.rustdoc.as_ref(),
             d.config.lints.as_ref(),

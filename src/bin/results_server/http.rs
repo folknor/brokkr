@@ -18,7 +18,6 @@ use std::convert::Infallible;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::TrySendError;
 use std::time::Duration;
 
 use http_body_util::{BodyExt, Full, Limited};
@@ -33,7 +32,7 @@ use tokio::sync::{Semaphore, oneshot};
 
 use crate::Limits;
 use crate::store::wire::{self, Kind, Reply};
-use crate::worker::{Admission, Job, Queue};
+use crate::worker::{Admission, EnqueueError, Queue};
 
 /// Validate the wire header name at compile time.
 const PROTOCOL_HEADER: HeaderName = HeaderName::from_static(wire::PROTOCOL_HEADER);
@@ -395,15 +394,12 @@ async fn read_body(body: Incoming, length: u64, timeout: Duration) -> Result<Byt
 /// deadline. However this future ends, its `Waiting` withdraws a job that has
 /// not started.
 pub(crate) async fn submit(shared: &Shared, id: u64, body: Bytes, admission: Admission) -> Reply {
-    let (job, waiting) = Job::new(id, body, admission, shared.limits.wait);
-    match shared.queue.try_send(job) {
-        Ok(()) => {}
-        Err(TrySendError::Full(_)) => {
-            return Reply::failure(Kind::Busy, "the store's queue is full");
-        }
-        Err(TrySendError::Disconnected(_)) => {
-            return Reply::failure(Kind::Busy, "the store worker has stopped");
-        }
+    match shared
+        .queue
+        .enqueue(id, body, admission, shared.limits.wait)
+    {
+        Ok(waiting) => waiting.answer().await,
+        Err(EnqueueError::Full) => Reply::failure(Kind::Busy, "the store's queue is full"),
+        Err(EnqueueError::Closed) => Reply::failure(Kind::Busy, "the store worker has stopped"),
     }
-    waiting.answer().await
 }

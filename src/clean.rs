@@ -247,8 +247,9 @@ pub(crate) fn cmd_clean(
         reclaim_launch_leases();
     }
     if let Some(target_dir) = target_dir.as_deref() {
-        // The retired verify harness wrote only under Cargo's resolved
-        // target. The host `target` key gives no evidence of that location.
+        // Keep reclaiming the retired verify harness's output at its exact
+        // path under Cargo's resolved target. The host `target` key gives
+        // no evidence of that location.
         if *project == Project::Pbfhogg {
             let verify_dir = layout::PbfhoggLayout::verify_output(target_dir);
             if c.guarded_dir(&verify_dir)? {
@@ -450,7 +451,7 @@ fn clean_snapshots(
             output::count(ended, "ended serve generation")
         ));
     }
-    // The fixed state path still names the retired verify reference cache.
+    // The exact state path lets clean reclaim the retired verify cache.
     if *project == Project::Pbfhogg && c.guarded_dir(&state.verify_reference_dir())? {
         output::run_msg(&format!("{} verify reference cache", c.verb()));
     }
@@ -513,12 +514,9 @@ fn clean_library_runs(paths: &config::ResolvedPaths, c: &Cleaner) -> Result<(), 
     Ok(())
 }
 
-/// Remove the per-sweep isolated target dirs (`<target>/rustflags-<hash>`) that
-/// a `rustflags` `[[check]]` entry mints (see `check_cmd::sweep_env`'s
-/// `isolated_target_dir`). They are reproducible build scratch - a full rebuild
-/// recreates them - and nothing else reclaims them: `cargo clean -p` only
-/// touches the default target dir, and editing a sweep's `rustflags` orphans the
-/// old hash's tree permanently. A routine `brokkr clean` sweeps them.
+/// Remove reproducible rustflags caches for sweeps and live-tree benches.
+/// Match the reserved prefix so clean can reclaim caches after a flag list
+/// changes or a key format retires.
 fn clean_rustflags_target_dirs(target_dir: &Path, c: &Cleaner) -> Result<(), DevError> {
     let mut removed = 0usize;
     for path in layout::PrefixedTargets::rustflags(target_dir).existing_dirs() {

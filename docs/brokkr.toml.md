@@ -164,7 +164,9 @@ The URL must satisfy all of these:
 
 A path is a prefix for a proxy that routes by path. brokkr drops trailing
 slashes and sends every request to the path with `/bench` appended. An
-invalid value fails every command, naming the file.
+invalid user value fails config loading and names the file. Commands that
+can ignore config errors, such as `brokkr man`, still run. `brokkr --version`
+reports the user config error in its server line and exits successfully.
 
 The key belongs to you, not to a project. Composition takes it out of the
 user layer before any merge, so it never appears in the composed config or in
@@ -212,8 +214,9 @@ included it:
 - a file reached twice, whose `[[array]]` entries would be counted twice
 
 **Dataset registration.** brokkr reads dataset tables from the composed
-config. In pbfhogg, `pbfhogg-datasets` writes registrations as part of dataset
-download and snapshot promotion. See `brokkr man pbfhogg`.
+config. In pbfhogg, `pbfhogg-datasets` uses `pbfhogg-devkit` to write
+registrations during dataset download and snapshot promotion. See
+`brokkr man pbfhogg`.
 
 **Clean-tree checks.** Included files inside the checkout are exempt from the
 measured-run dirty check, as is `brokkr.toml`.
@@ -364,8 +367,9 @@ Eviction obeys two rules:
 
 - **A worktree with uncommitted work is never evicted**, whether or not git
   would have managed to remove it. A dirty worktree is the one place where
-  removal destroys something unrecoverable. If brokkr can't consult git at
-  all, it assumes the worktree is dirty and keeps it. The same rule guards
+  removal destroys something unrecoverable. If brokkr can't read the
+  checkout's Git status, it keeps the worktree and includes the read error
+  in the retention overage report. The same rule guards
   replacement: brokkr replaces a directory at the name `--commit` wants, not
   checked out at the requested commit, only if it is clean. A dirty or
   unreadable one fails the run with its path rather than being force-removed.
@@ -715,8 +719,9 @@ since `include` composition can leave both set from different layers.
 `"release"` or `"dev"` here overrides an inherited custom one. brokkr refuses
 at load names cargo or brokkr owns under the target directory: `debug`,
 `test`, `bench`, `doc`, `tmp`, `verify`, `brokkr-worktrees`, and anything
-starting `rustflags-`, `unify-` or `fixture-`. cargo checks that the profile
-exists when it builds.
+starting `rustflags-`, `unify-` or `fixture-`. The reserved `rustflags-`
+prefix covers the versioned sweep and bench cache names. cargo checks that
+the profile exists when it builds.
 
 **install_feature_check.** The values are `"off"`, `"gate"` (the default)
 and `"always"`; `"gate"` means only under a `certifies = "complete"`

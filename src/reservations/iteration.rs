@@ -190,19 +190,14 @@ impl Iteration {
         let token = crate::lockfile::RunToken::mint()
             .ok_or_else(|| DevError::Internal("no entropy for an iteration name".into()))?;
         let dir = location.join(format!("{ITERATION_DIR_PREFIX}{}", token.as_str()));
-        resources.push(Resource::new(
-            &spell(&dir)?,
-            Access::Write,
-            Disposition::Private,
-        ));
+        resources.push(Resource::private_directory(&spell(&dir)?));
         if let Some(why) = conflict(&scan, &resources) {
             return Err(DevError::Config(why));
         }
         let lease = store
             .create_tied(resources, Tie::Owner)
             .map_err(|e| io_error("cannot create an iteration lease", e))?;
-        let index = lease.resources().len() - 1;
-        let (lease, identity) = make_private_dir(lease, index, &dir)?;
+        let (lease, identity) = make_private_dir(lease, &dir)?;
         match lay_out(&dir, identity) {
             Ok(areas) => Ok(Self {
                 lease: Some(lease),
@@ -292,12 +287,6 @@ impl Iteration {
         let store = super::store().ok_or_else(|| {
             DevError::Config("$HOME is not set: the launch lease store has nowhere to live".into())
         })?;
-        let owner = self
-            .lease
-            .as_ref()
-            .ok_or_else(|| DevError::Internal("a call on a released iteration".into()))?
-            .id()
-            .to_owned();
         let _serial = super::serialize().map_err(|e| io_error("cannot admit a call", e))?;
         let name = self.calls.to_string();
         let spool_path = self.dir.join(Area::Stdout.name()).join(&name);
@@ -372,8 +361,12 @@ impl Iteration {
             })?;
             names_inode(path, &made)?;
         }
+        let owner = self
+            .lease
+            .as_ref()
+            .ok_or_else(|| DevError::Internal("a call on a released iteration".into()))?;
         let borrow = store
-            .create_tied(declared, Tie::Borrow(owner))
+            .create_borrow(declared, owner)
             .map_err(|e| io_error("cannot create a borrow lease", e))?;
         if let Some(fd) = borrow.fd() {
             arm(fd, program);

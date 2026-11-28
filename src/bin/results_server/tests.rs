@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,20 +17,8 @@ use crate::store::wire::{self, Failure, Kind};
 use crate::store::{
     Build, Conditions, DOCUMENT_FORMAT, Measurement, RunDocument, RunOutcome, Store,
 };
-use crate::worker::{self, Job};
-
-/// A fresh directory under the crate's gitignored `target/test-tmp/`; each
-/// test names its own.
-pub(crate) fn scratch(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target/test-tmp/results-server")
-        .join(name);
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
+use crate::test_scratch::scratch;
+use crate::worker;
 
 fn document(uuid: &str, project: &str) -> RunDocument {
     RunDocument {
@@ -563,14 +551,15 @@ fn store(name: &str) -> Store {
 struct Pending {
     runtime: tokio::runtime::Runtime,
     shared: Arc<crate::http::Shared>,
-    jobs: std::sync::mpsc::Receiver<Job>,
+    jobs: worker::Receiver,
 }
 
 impl Pending {
-    fn new(wait: Duration) -> Self {
-        let (queue, jobs) = std::sync::mpsc::sync_channel(4);
+    fn new(wait: Duration, capacity: usize) -> Self {
+        let (queue, jobs) = worker::channel(capacity);
         let limits = Limits {
             wait,
+            queue: capacity,
             in_flight: 2,
             reservation_unit: 1 << 20,
             budget_bytes: 2 << 20,
@@ -594,8 +583,8 @@ impl Pending {
     }
 
     /// Submit a publication holding one in-flight slot, as `handle` does,
-    /// and take its job off the queue.
-    fn submit(&self) -> (tokio::task::JoinHandle<wire::Reply>, Job) {
+    /// and leave it queued for the test to claim or withdraw.
+    fn submit(&self) -> tokio::task::JoinHandle<wire::Reply> {
         let body = serde_json::to_vec(&publish(&document(UUID, "demo"))).unwrap();
         let admission = self
             .shared
@@ -607,8 +596,8 @@ impl Pending {
             .spawn(async move { crate::http::submit(&shared, 1, body.into(), admission).await });
         // Let the handler run until it has queued its job and waits.
         for _ in 0..100 {
-            if let Ok(job) = self.jobs.try_recv() {
-                return (handler, job);
+            if self.jobs.has_pending() {
+                return handler;
             }
             self.runtime.block_on(tokio::task::yield_now());
         }
@@ -621,12 +610,12 @@ impl Pending {
 }
 
 /// A handler dropped (its connection gone) before the worker reached its
-/// job releases admission while the withdrawn job still waits to be read.
+/// job releases admission and removes the entry.
 #[test]
 fn a_job_whose_handler_is_dropped_before_its_claim_never_runs() {
-    let mut store = store("withdrawn");
-    let pending = Pending::new(Duration::from_secs(60));
-    let (handler, job) = pending.submit();
+    let store = store("withdrawn");
+    let pending = Pending::new(Duration::from_secs(60), 4);
+    let handler = pending.submit();
     assert_eq!(pending.available_admission(), (1, 1));
     handler.abort();
     assert!(pending.runtime.block_on(handler).is_err());
@@ -635,23 +624,23 @@ fn a_job_whose_handler_is_dropped_before_its_claim_never_runs() {
         (2, 2),
         "withdrawal releases admission"
     );
-    assert!(worker::process(&mut store, job));
+    assert!(!pending.jobs.has_pending());
     assert!(!store.has_runs("demo").unwrap());
     assert_eq!(pending.available_admission(), (2, 2));
 }
 
 /// The handler's wait expires before the worker reaches the job: withdrawn
-/// and proved unapplied, and the worker then drops it unrun.
+/// and proved unapplied, with the queue entry removed.
 #[test]
 fn a_wait_expiring_before_the_claim_is_proved_unapplied() {
-    let mut store = store("expired");
-    let pending = Pending::new(Duration::from_secs(60));
-    let (handler, job) = pending.submit();
+    let store = store("expired");
+    let pending = Pending::new(Duration::from_secs(60), 4);
+    let handler = pending.submit();
     let reply = pending.runtime.block_on(handler).unwrap();
     assert_eq!(reply.failure, Some(Kind::WaitExpired { withdrawn: true }));
     assert_eq!(Failure::decode(&reply.body).unwrap().applied, Some(false));
     assert_eq!(pending.available_admission(), (2, 2));
-    assert!(worker::process(&mut store, job));
+    assert!(!pending.jobs.has_pending());
     assert!(!store.has_runs("demo").unwrap());
 }
 
@@ -661,9 +650,12 @@ fn a_wait_expiring_before_the_claim_is_proved_unapplied() {
 #[test]
 fn a_wait_expiring_after_the_claim_is_uncertain_and_the_job_still_lands() {
     let mut store = store("started");
-    let pending = Pending::new(Duration::from_secs(60));
-    let (handler, job) = pending.submit();
-    let claimed = pending.runtime.block_on(async { job.claim() }).unwrap();
+    let pending = Pending::new(Duration::from_secs(60), 4);
+    let handler = pending.submit();
+    let claimed = pending
+        .runtime
+        .block_on(async { pending.jobs.try_claim() })
+        .unwrap();
     let reply = pending.runtime.block_on(handler).unwrap();
     assert_eq!(reply.failure, Some(Kind::WaitExpired { withdrawn: false }));
     let failure = Failure::decode(&reply.body).unwrap();
@@ -682,8 +674,9 @@ fn a_wait_expiring_after_the_claim_is_uncertain_and_the_job_still_lands() {
 
 #[test]
 fn the_worker_withdraws_an_expired_job_before_the_waiter_is_polled() {
-    let pending = Pending::new(Duration::from_secs(60));
-    let mut store = store("worker-expired");
+    let pending = Pending::new(Duration::from_secs(60), 4);
+    let (queue, jobs) = worker::channel(1);
+    let store = store("worker-expired");
     pending.runtime.block_on(async {
         let body = serde_json::to_vec(&publish(&document(UUID, "demo"))).unwrap();
         let admission = pending
@@ -691,9 +684,9 @@ fn the_worker_withdraws_an_expired_job_before_the_waiter_is_polled() {
             .admit(u64::try_from(body.len()).unwrap())
             .unwrap();
         let wait = Duration::from_secs(60);
-        let (job, waiting) = Job::new(1, body.into(), admission, wait);
+        let waiting = queue.enqueue(1, body.into(), admission, wait).unwrap();
         tokio::time::advance(wait).await;
-        assert!(worker::process(&mut store, job));
+        assert!(jobs.try_claim().is_none());
         assert_eq!(pending.available_admission(), (2, 2));
         assert!(!store.has_runs("demo").unwrap());
         let reply = waiting.answer().await;
@@ -702,38 +695,23 @@ fn the_worker_withdraws_an_expired_job_before_the_waiter_is_polled() {
 }
 
 #[test]
-fn a_withdrawn_entry_still_counts_toward_the_queue_bound() {
-    let limits = Limits {
-        queue: 1,
-        ..Limits::DEFAULT
-    };
-    let budget = limits.validate().unwrap();
-    let (queue, jobs) = std::sync::mpsc::sync_channel(limits.queue);
-    let shared = crate::http::Shared::new(
-        limits,
-        budget,
-        queue.clone(),
-        wire::Identity::for_server("test", None, None),
-    );
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .start_paused(true)
-        .build()
-        .unwrap();
-    runtime.block_on(async {
-        let admission = shared.admit(2).unwrap();
+fn a_withdrawal_frees_a_full_queue_before_the_worker_claims() {
+    let pending = Pending::new(Duration::from_secs(60), 1);
+    let first = pending.submit();
+    pending.runtime.block_on(async {
+        let admission = pending.shared.admit(2).unwrap();
         let body = hyper::body::Bytes::from_static(b"{}");
-        let (job, waiting) = Job::new(1, body.clone(), admission, limits.wait);
-        assert!(queue.try_send(job).is_ok());
-        drop(waiting);
-        assert_eq!(shared.available_admission(), (limits.in_flight, budget));
-
-        let admission = shared.admit(2).unwrap();
-        let answer = crate::http::submit(&shared, 2, body, admission).await;
+        let answer = crate::http::submit(&pending.shared, 2, body, admission).await;
         assert_eq!(answer.failure, Some(Kind::Busy));
-        assert!(jobs.try_recv().unwrap().claim().is_none());
-        assert_eq!(shared.available_admission(), (limits.in_flight, budget));
     });
+    first.abort();
+    assert!(pending.runtime.block_on(first).is_err());
+    assert_eq!(pending.available_admission(), (2, 2));
+
+    let next = pending.submit();
+    assert!(pending.jobs.has_pending());
+    next.abort();
+    assert!(pending.runtime.block_on(next).is_err());
 }
 
 #[test]

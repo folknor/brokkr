@@ -6,9 +6,9 @@
 //! selection. `cargo_build_probed` applies a script bench's
 //! `rustflags`: [`RustflagsInjection::place`] puts them through
 //! [`crate::rustflags::place`], refuses an uncertain placement, and builds
-//! with target and build dir both in a per-recipe `rustflags-HASH` under the
-//! checkout's target base. `project_info` reads the shared metadata snapshot
-//! ([`crate::cargo::metadata`]).
+//! with target and build dir both in a per-recipe `rustflags-v1-bench-HASH`
+//! under the checkout's target base. `project_info` reads the shared metadata
+//! snapshot ([`crate::cargo::metadata`]).
 //!
 //! The profile types:
 //!
@@ -443,8 +443,8 @@ fn with_published_cargo<T>(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RustflagsInjection {
     pub placement: Injected,
-    /// `<base>/rustflags-<hash>`: `base` the worktree's isolated target for a
-    /// `--commit` build, else cargo's target directory.
+    /// `<base>/rustflags-v1-bench-<hash>`, under the worktree's isolated target
+    /// for a `--commit` build, or under Cargo's target directory otherwise.
     pub target_dir: PathBuf,
 }
 
@@ -493,35 +493,19 @@ impl RustflagsInjection {
             Some(dir) => dir,
             None => project_info(Some(build_root))?.target_dir,
         };
+        // Isolate the recipe's resolved additions, including an empty recipe.
+        // Cargo fingerprints the compiler and effective flags for each unit
+        // inside this cache. The placement probe identifies an injection layer
+        // and can succeed with several configured compilation targets.
+        let key = crate::target_namespace::RustflagsKeyDomain::Bench.key(additions);
         Ok(Self {
             placement,
             target_dir: base.join(format!(
-                "{}{}",
-                crate::target_namespace::RUSTFLAGS_PREFIX,
-                recipe_key(additions)
+                "{}{key}",
+                crate::target_namespace::RUSTFLAGS_PREFIX
             )),
         })
     }
-}
-
-/// The target dir key of a bench's resolved `rustflags`: FNV-1a over a
-/// domain tag and each token length-prefixed, so no two token vectors share
-/// a key by concatenation, and a `[[check]]` sweep of the same flags (which
-/// exports them as `RUSTFLAGS`, a different build) never shares the dir.
-fn recipe_key(additions: &[String]) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut eat = |bytes: &[u8]| {
-        for byte in bytes {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    };
-    eat(b"brokkr bench rustflags\0");
-    for token in additions {
-        eat(&(token.len() as u64).to_le_bytes());
-        eat(token.as_bytes());
-    }
-    format!("{hash:016x}")
 }
 
 /// Build a target that will be snapshotted and launched with a cargo probe.

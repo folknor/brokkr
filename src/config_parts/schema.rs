@@ -155,6 +155,9 @@ pub struct DevConfig {
     /// `[bench_params]` sets they use. Empty when none are declared. See
     /// [`bench`](mod@bench).
     pub benches: BTreeMap<String, bench::Bench>,
+    /// `bench_lib`, resolved beside the file that set it, including when
+    /// only the contract tests need to check whether a file is a module.
+    pub bench_lib: Option<PathBuf>,
     /// `bench_scripts` and `bench_scripts_exempt`: the directory every bench
     /// script lives under and every `.lua` under which a bench must name,
     /// `None` when unset. See [`bench::Registry`].

@@ -14,9 +14,9 @@
 //! requested test verdicts and user-facing lock/guard/stray actions stay visible.
 //! `[result]` framing belongs to console, including unretrievable quiet results.
 //! Data printers keep their exact streams and bytes with function-scoped Clippy
-//! exceptions; raw captured streams can use `raw_stdout` / `raw_stderr` without
-//! newline conversion. `paths` renders a project path for an operator line
-//! (`output::path`), relative to the invocation directory. See `reference/output.md` for the channel contract.
+//! exceptions. `paths` renders a project path for an operator line
+//! (`output::path`), relative to the invocation directory. See
+//! `reference/output.md` for the channel contract.
 
 pub(crate) mod child;
 pub(crate) mod console;

@@ -828,22 +828,18 @@ fn hard_kill_signal(
     output::lock_msg(&format!("hard stop target: {}", holder_stop_label(info)));
     // Freeze brokkr first, so it cannot start anything new (the next sweep,
     // a respawned mock) while its tree is being taken down.
-    // A failed delivery is reported as it happens and fails the command once
-    // every other target has had its signal.
+    // Keep failures for the final report after every target has been tried.
     let mut failed = Vec::new();
     match signal_target(holder, libc::SIGSTOP) {
         Err(e) => {
             failed.push(format!("SIGSTOP brokkr PID {}: {e}", info.pid));
-            output::warn(&format!("SIGSTOP brokkr PID {} failed ({e})", info.pid));
         }
         Ok(true) if !await_stopped(holder) => {
-            let failure = format!(
+            failed.push(format!(
                 "SIGSTOP brokkr PID {}: could not confirm all tasks stopped within {}",
                 info.pid,
                 output::format_duration(TASK_STOP_WAIT)
-            );
-            output::warn(&format!("{failure}. Continuing with SIGKILL"));
-            failed.push(failure);
+            ));
         }
         Ok(_) => {}
     }
@@ -861,12 +857,6 @@ fn hard_kill_signal(
     for target in targets {
         let delivery = signal_target(target, libc::SIGKILL);
         let kind = if target.pg_leader { "PG" } else { "PID" };
-        if let Err(e) = &delivery {
-            failed.push(format!(
-                "SIGKILL {} {kind} {}: {e}",
-                target.role, target.pid
-            ));
-        }
         // Undelivered, or delivered to the leader alone (its pgid lookup was
         // lost, or it leads no group): either way no group signal went out,
         // so the member sweep covers its group once it is gone. A process
@@ -874,17 +864,11 @@ fn hard_kill_signal(
         if matches!(delivery, Ok(false)) || (matches!(delivery, Ok(true)) && !target.pg_leader) {
             leaderless.push((target.role, target.pid, target.process.identity().start()));
         }
-        let line = format!(
-            "SIGKILL {} {kind} {}: {}",
-            target.role,
-            target.pid,
-            describe_delivery(&delivery),
+        report_kill_delivery(
+            &format!("SIGKILL {} {kind} {}", target.role, target.pid),
+            &delivery,
+            &mut failed,
         );
-        if delivery.is_err() {
-            output::warn(&line);
-        } else {
-            output::lock_msg(&line);
-        }
     }
     for &(role, pgid, leader_start) in &leaderless {
         kill_leaderless_group(info, role, pgid, leader_start, &mut failed);
@@ -913,20 +897,11 @@ fn hard_kill_signal(
             &mut failed,
         );
     }
-    let delivery = signal_target(holder, libc::SIGKILL);
-    if let Err(e) = &delivery {
-        failed.push(format!("SIGKILL brokkr PID {}: {e}", info.pid));
-    }
-    let line = format!(
-        "SIGKILL brokkr PID {}: {}",
-        info.pid,
-        describe_delivery(&delivery),
+    report_kill_delivery(
+        &format!("SIGKILL brokkr PID {}", info.pid),
+        &signal_target(holder, libc::SIGKILL),
+        &mut failed,
     );
-    if delivery.is_err() {
-        output::warn(&line);
-    } else {
-        output::lock_msg(&line);
-    }
     output::lock_msg("follow up with `brokkr clean` to wipe scratch");
     if failed.is_empty() {
         Ok(())
@@ -1159,16 +1134,10 @@ fn kill_leaderless_group(
             match member.send_signal(libc::SIGKILL) {
                 Ok(true) => killed += 1,
                 Ok(false) => {}
-                Err(e) => {
-                    failed.push(format!(
-                        "SIGKILL {role} PG {pgid} member PID {}: {e}",
-                        pid.get()
-                    ));
-                    output::warn(&format!(
-                        "SIGKILL {role} PG {pgid} member PID {} failed ({e})",
-                        pid.get()
-                    ));
-                }
+                Err(e) => failed.push(format!(
+                    "SIGKILL {role} PG {pgid} member PID {}: {e}",
+                    pid.get()
+                )),
             }
         }
     }
@@ -1261,11 +1230,11 @@ fn signal_target(target: &KillTarget, signal: libc::c_int) -> std::io::Result<bo
     target.process.send_signal(signal)
 }
 
-fn describe_delivery(result: &std::io::Result<bool>) -> String {
+fn report_kill_delivery(label: &str, result: &std::io::Result<bool>, failed: &mut Vec<String>) {
     match result {
-        Ok(true) => "sent".into(),
-        Ok(false) => "not running".into(),
-        Err(e) => format!("FAILED ({e})"),
+        Ok(true) => output::lock_msg(&format!("{label}: sent")),
+        Ok(false) => output::lock_msg(&format!("{label}: not running")),
+        Err(e) => failed.push(format!("{label}: {e}")),
     }
 }
 

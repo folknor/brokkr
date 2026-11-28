@@ -13,8 +13,8 @@ use std::collections::HashSet;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use super::command::relative_path;
-use super::{checkout_root, run};
+use super::command::{checkout_root_with_deadline, relative_path};
+use super::{ReadDeadline, checkout_root, is_ignored, run_read};
 use crate::error::DevError;
 
 #[derive(Debug)]
@@ -69,6 +69,7 @@ impl TreeState {
             &checkout_root(cwd)?,
             Submodules::Configured,
             &HashSet::new(),
+            ReadDeadline::Standard,
         )
     }
 
@@ -86,19 +87,33 @@ impl TreeState {
         cwd: &Path,
         included_config_files: &[PathBuf],
     ) -> Result<Self, DevError> {
-        let root = checkout_root(cwd)?;
+        Self::read_measurement_with_deadline(cwd, included_config_files, ReadDeadline::Standard)
+    }
+
+    pub(crate) fn read_measurement_with_deadline(
+        cwd: &Path,
+        included_config_files: &[PathBuf],
+        deadline: ReadDeadline,
+    ) -> Result<Self, DevError> {
+        let root = checkout_root_with_deadline(cwd, deadline)?;
         let included_configs: HashSet<PathBuf> = included_config_files
             .iter()
             .filter_map(|path| path.strip_prefix(&root).ok().map(Path::to_owned))
             .collect();
-        Self::read_at_root(&root, Submodules::AllChanges, &included_configs)
+        Self::read_at_root(&root, Submodules::AllChanges, &included_configs, deadline)
     }
 
     /// Read the status snapshot an install's build stamp judges: submodule
     /// changes always shown, whatever git config says about them. `root` must
     /// be the checkout's top level, where porcelain paths are anchored.
     pub(crate) fn read_for_install(root: &Path) -> Option<Self> {
-        Self::read_at_root(root, Submodules::AllChanges, &HashSet::new()).ok()
+        Self::read_at_root(
+            root,
+            Submodules::AllChanges,
+            &HashSet::new(),
+            ReadDeadline::Standard,
+        )
+        .ok()
     }
 
     /// A worktree decision requires status for that checkout itself. A stale
@@ -111,15 +126,21 @@ impl TreeState {
                 crate::output::path(path)
             )));
         }
-        Self::read_at_root(&root, Submodules::AllChanges, &HashSet::new())
+        Self::read_at_root(
+            &root,
+            Submodules::AllChanges,
+            &HashSet::new(),
+            ReadDeadline::Standard,
+        )
     }
 
     fn read_at_root(
         root: &Path,
         submodules: Submodules,
         included_configs: &HashSet<PathBuf>,
+        deadline: ReadDeadline,
     ) -> Result<Self, DevError> {
-        let bytes = run(
+        let bytes = run_read(
             root,
             "status",
             [
@@ -133,6 +154,8 @@ impl TreeState {
             .chain(
                 matches!(submodules, Submodules::AllChanges).then_some("--ignore-submodules=none"),
             ),
+            &[],
+            deadline,
         )?;
         Self::from_porcelain(root, &bytes, included_configs).ok_or_else(|| {
             DevError::ContractViolation(format!(
@@ -207,7 +230,11 @@ impl TreeState {
     /// locked-window tree edits over unchanged committed files (a moved
     /// toolchain pin, a filtered cargo config) are exempt.
     pub(crate) fn for_measurement(&self) -> bool {
-        let tree_edits = brokkr_tree_edits(&self.root, &self.entries);
+        self.for_measurement_with_deadline(ReadDeadline::Standard)
+    }
+
+    pub(crate) fn for_measurement_with_deadline(&self, deadline: ReadDeadline) -> bool {
+        let tree_edits = brokkr_tree_edits(&self.root, &self.entries, deadline);
         self.entries.iter().any(|entry| {
             entry.paths.iter().any(|path| {
                 !tree_edits.contains(&path.path)
@@ -229,7 +256,7 @@ impl TreeState {
     /// verified locked-window edits stay exempt, since they are the
     /// project's configured install policy at this commit.
     pub(crate) fn for_install(&self) -> bool {
-        let tree_edits = brokkr_tree_edits(&self.root, &self.entries);
+        let tree_edits = brokkr_tree_edits(&self.root, &self.entries, ReadDeadline::Standard);
         self.entries.iter().any(|entry| {
             entry.paths.iter().any(|path| {
                 !tree_edits.contains(&path.path)
@@ -242,7 +269,8 @@ impl TreeState {
     /// under its commit unsafe. An unchanged moved pin can be restored. An
     /// untracked root lockfile can be regenerated or overwritten by the seeder.
     pub(crate) fn for_reuse(&self) -> bool {
-        let toolchain_moves = unchanged_toolchain_moves(&self.root, &self.entries);
+        let toolchain_moves =
+            unchanged_toolchain_moves(&self.root, &self.entries, ReadDeadline::Standard);
         // Old slots have no ownership marker for Cargo.lock. Admission must
         // accept an untracked lockfile before the existing seeder can run.
         self.entries.iter().any(|entry| {
@@ -339,16 +367,16 @@ fn is_toolchain_sidecar(path: &Path) -> bool {
 }
 
 /// Every path brokkr's locked-window tree edits account for.
-fn brokkr_tree_edits(root: &Path, entries: &[Entry]) -> HashSet<PathBuf> {
-    let mut paths = unchanged_toolchain_moves(root, entries);
-    paths.extend(unchanged_cargo_config_strips(root, entries));
+fn brokkr_tree_edits(root: &Path, entries: &[Entry], deadline: ReadDeadline) -> HashSet<PathBuf> {
+    let mut paths = unchanged_toolchain_moves(root, entries, deadline);
+    paths.extend(unchanged_cargo_config_strips(root, entries, deadline));
     paths
 }
 
 /// Compare a moved file with the original's committed bytes and Git mode.
 /// Read the blob by object id so a concurrent HEAD change cannot pair one
 /// commit's mode with another commit's contents.
-fn matches_head_blob(root: &Path, original: &Path, moved: &Path) -> bool {
+fn matches_head_blob(root: &Path, original: &Path, moved: &Path, deadline: ReadDeadline) -> bool {
     let moved = root.join(moved);
     let Ok(meta) = moved.symlink_metadata() else {
         return false;
@@ -370,13 +398,15 @@ fn matches_head_blob(root: &Path, original: &Path, moved: &Path) -> bool {
     let Ok(actual) = actual else {
         return false;
     };
-    let Ok(tree) = run(
+    let Ok(tree) = run_read(
         root,
         "ls-tree HEAD",
         ["--literal-pathspecs", "ls-tree", "-z", "HEAD", "--"]
             .map(std::ffi::OsStr::new)
             .into_iter()
             .chain([original.as_os_str()]),
+        &[],
+        deadline,
     ) else {
         return false;
     };
@@ -396,7 +426,14 @@ fn matches_head_blob(root: &Path, original: &Path, moved: &Path) -> bool {
     let Some(oid) = metadata.strip_prefix(&prefix) else {
         return false;
     };
-    run(root, "cat-file blob", ["cat-file", "blob", oid]).is_ok_and(|head| head == actual)
+    run_read(
+        root,
+        "cat-file blob",
+        ["cat-file", "blob", oid],
+        &[],
+        deadline,
+    )
+    .is_ok_and(|head| head == actual)
 }
 
 fn entry_status(entries: &[Entry], path: &Path) -> Option<(u8, u8)> {
@@ -406,22 +443,14 @@ fn entry_status(entries: &[Entry], path: &Path) -> Option<(u8, u8)> {
         .map(|entry| (entry.index, entry.worktree))
 }
 
-fn untracked_sidecar(root: &Path, entries: &[Entry], path: &Path) -> bool {
+fn untracked_sidecar(root: &Path, entries: &[Entry], path: &Path, deadline: ReadDeadline) -> bool {
     match entry_status(entries, path) {
         Some(status) => status == (b'?', b'?'),
         // An ignored sidecar may be absent from porcelain. `check-ignore`
         // excludes tracked paths even if they match an ignore rule.
         None => {
             root.join(path).symlink_metadata().is_ok()
-                && run(
-                    root,
-                    "check-ignore",
-                    ["check-ignore", "-q", "--"]
-                        .map(std::ffi::OsStr::new)
-                        .into_iter()
-                        .chain([path.as_os_str()]),
-                )
-                .is_ok()
+                && is_ignored(root, path, deadline).unwrap_or(false)
         }
     }
 }
@@ -433,14 +462,18 @@ fn untracked_sidecar(root: &Path, entries: &[Entry], path: &Path) -> bool {
 /// them, the original's bytes and executable bit equal to HEAD's, and the
 /// live file verifying as brokkr's untouched install over that original (its
 /// bytes and its mode). Any edit to either file stays dirty.
-fn unchanged_cargo_config_strips(root: &Path, entries: &[Entry]) -> HashSet<PathBuf> {
+fn unchanged_cargo_config_strips(
+    root: &Path,
+    entries: &[Entry],
+    deadline: ReadDeadline,
+) -> HashSet<PathBuf> {
     use crate::cargo_config_strip::transaction::{BASES, DISPLACED, INSTALLING, ORIGINAL};
     let mut unchanged = HashSet::new();
     for base in BASES {
         let live = PathBuf::from(".cargo").join(base);
         let original = PathBuf::from(".cargo").join(format!("{base}{ORIGINAL}"));
         if entry_status(entries, &live) != Some((b' ', b'M'))
-            || !untracked_sidecar(root, entries, &original)
+            || !untracked_sidecar(root, entries, &original, deadline)
         {
             continue;
         }
@@ -450,7 +483,7 @@ fn unchanged_cargo_config_strips(root: &Path, entries: &[Entry]) -> HashSet<Path
         {
             continue;
         }
-        if matches_head_blob(root, &live, &original)
+        if matches_head_blob(root, &live, &original, deadline)
             && crate::cargo_config_strip::verifies(&root.join(&live), &root.join(&original))
         {
             unchanged.insert(live);
@@ -463,13 +496,17 @@ fn unchanged_cargo_config_strips(root: &Path, entries: &[Entry]) -> HashSet<Path
 /// Paths from a toolchain pin and its sidecar are exempt only when the sidecar
 /// still contains the committed bytes. A hand edit made during the locked
 /// window must remain visible as dirty.
-fn unchanged_toolchain_moves(root: &Path, entries: &[Entry]) -> HashSet<PathBuf> {
+fn unchanged_toolchain_moves(
+    root: &Path,
+    entries: &[Entry],
+    deadline: ReadDeadline,
+) -> HashSet<PathBuf> {
     let mut unchanged = HashSet::new();
     for (name, sidecar) in crate::toolchain::moved_paths() {
         let original = PathBuf::from(name);
         if entry_status(entries, &original) == Some((b' ', b'D'))
-            && untracked_sidecar(root, entries, &sidecar)
-            && matches_head_blob(root, &original, &sidecar)
+            && untracked_sidecar(root, entries, &sidecar, deadline)
+            && matches_head_blob(root, &original, &sidecar, deadline)
         {
             unchanged.insert(original);
             unchanged.insert(sidecar);
@@ -483,6 +520,7 @@ mod tests {
     #![allow(clippy::expect_used)]
 
     use super::*;
+    use crate::git::run;
     use crate::scope::{Dirt, test_git_tree};
 
     #[test]

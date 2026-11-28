@@ -60,7 +60,7 @@ pub(super) struct HoldEffects {
     pub(super) capability: fn(Nonce) -> Option<Nonce>,
     /// Runs once the fresh hold is registered: the stray reap and the stale
     /// guard warning.
-    pub(super) after_fresh_hold: fn(),
+    pub(super) after_fresh_hold: fn(&crate::project::BuildRoot),
     /// Enter the per-acquisition accounting cgroup where delegation allows
     /// (`super::cgroup`), before the hold goes live and spawns anything.
     pub(super) cgroup: CgroupEntry,
@@ -123,7 +123,7 @@ pub(super) const INERT: HoldEffects = HoldEffects {
     drain: || Ok(None),
     tree: no_tree,
     capability: |_| None,
-    after_fresh_hold: || {},
+    after_fresh_hold: |_| {},
     cgroup: |_| None,
     maintenance: false,
 };
@@ -161,23 +161,21 @@ fn host_drain() -> Result<Option<OwnedFd>, DevError> {
     drain_compile_leases().map(Some)
 }
 
-/// Under the lock, so the scan cannot mistake another brokkr's cargo for a
-/// stray: any cargo alive now with no brokkr ancestor is one nothing
-/// brokkr-shaped started, and it holds (or will take) the build-directory lock
-/// this command's cargo needs. A stale enrolled guard fails in shapes that read
+/// Under the lock, clear strays tied to this command's build directories.
+/// A stale enrolled guard fails in shapes that read
 /// as anything but staleness (a refused probe even poisons cargo's rustc-info
 /// cache), so say it plainly, once, while a build may be about to run.
 ///
-/// The orphan reap is the stray reap's complement for what a name cannot
-/// match: test processes left behind by a brokkr that died by SIGKILL
+/// The orphan reap is the stray reap's complement for what Cargo-family
+/// selection cannot match: test processes left behind by a brokkr that died by SIGKILL
 /// (`crate::test_orphans`). Its liveness proof is a per-process flock, not
 /// this hold, so it is only placed here, not dependent on it.
 ///
 /// A `brokkr serve` generation does not hold the lock, so the hold proceeds
 /// beside one; the warning says so once, and a measurement refuses at its own
 /// start (`crate::serve::refuse_measurement`).
-fn host_after_fresh_hold() {
-    crate::stray::reap_after_lock();
+fn host_after_fresh_hold(build_root: &crate::project::BuildRoot) {
+    crate::stray::reap_after_lock(build_root);
     crate::test_orphans::reap_after_lock();
     crate::guard::warn_if_guard_stale();
     crate::serve::warn_if_live();
@@ -326,7 +324,7 @@ pub(super) fn acquire_at_with(
     let guard = authorized.into_live(effects.capability, effects.cgroup, effects.maintenance);
     // Hooks can consult or re-enter the now-registered hold.
     drop(pending);
-    (effects.after_fresh_hold)();
+    (effects.after_fresh_hold)(ctx.build_root);
     Ok(guard)
 }
 
@@ -811,12 +809,9 @@ fn nested_refusal(holder: &LockInfo) -> AcquireRefusal {
 /// The first window is short on purpose. Compilers admitted while no hold
 /// existed (rust-analyzer's checks, a hand-typed `cargo build`) carry their
 /// lease through exec too (`src/bin/rustc_guard.rs`, `Decision::Idle`), so any
-/// IDE build in flight when a hold starts now blocks this drain. Every such
-/// compiler is a stray by construction - no brokkr is its ancestor, and the
-/// previous holder waited for its own cargo before releasing - and the
-/// post-hold reap (`stray::reap_after_lock`) would SIGKILL it moments after
-/// the drain anyway. Waiting longer only stalls the acquisition; the few
-/// seconds let a nearly-finished check end on its own rather than be killed.
+/// IDE build in flight when a hold starts can block this drain. The reap
+/// looks for Cargo-family processes carrying those leases. The few seconds
+/// let a nearly-finished check end on its own before the reap runs.
 const DRAIN_BUDGET: Duration = Duration::from_secs(120);
 const DRAIN_REAP_AFTER: Duration = Duration::from_secs(3);
 const DRAIN_POLL: Duration = Duration::from_millis(100);

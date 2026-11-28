@@ -41,7 +41,7 @@ use crate::error::DevError;
 use crate::output;
 use crate::project::Detection;
 
-/// A parsed `brokkr bench` invocation.
+/// The CLI flags and unparsed params of a `brokkr bench` invocation.
 pub(crate) struct BenchArgs {
     /// The bench to run, or with `--rounds` a comma list of benches; `None`
     /// lists the benches.
@@ -71,14 +71,15 @@ pub(crate) struct BenchArgs {
 }
 
 impl BenchArgs {
-    /// Dispatch asks before setting up the hold and log. The handler uses
-    /// the same classifier again because dispatch hands it raw arguments.
-    pub(crate) fn runs(&self, benches: &BTreeMap<String, Bench>) -> bool {
-        !self.dry_run
-            && matches!(
-                self.intent(benches),
-                Ok(Intent::Arms(..) | Intent::Rounds(_))
-            )
+    /// Resolve the mode and parse params before dispatch sets up state.
+    pub(crate) fn request<'a>(
+        &'a self,
+        benches: &'a BTreeMap<String, Bench>,
+    ) -> Result<Request<'a>, DevError> {
+        Ok(Request {
+            args: self,
+            intent: self.intent(benches)?,
+        })
     }
 
     fn intent<'a>(&'a self, benches: &'a BTreeMap<String, Bench>) -> Result<Intent<'a>, DevError> {
@@ -145,6 +146,13 @@ impl BenchArgs {
     }
 }
 
+/// The same parsed request decides whether dispatch takes a hold and what
+/// the runner does after dispatch sets up the invocation.
+pub(crate) struct Request<'a> {
+    args: &'a BenchArgs,
+    intent: Intent<'a>,
+}
+
 /// Command intent from the command line and the declared bench tables.
 /// Binding against the resolved view and running hooks belong to preparation.
 enum Intent<'a> {
@@ -175,11 +183,7 @@ fn run_tests(detection: &Detection) -> Result<(), DevError> {
             benches: detection.config.benches.clone(),
             composed: detection.config_sources.composed().clone(),
             project_root: detection.project_root.as_path().to_path_buf(),
-            library: detection
-                .config
-                .bench_registry
-                .as_ref()
-                .and_then(|registry| registry.library.clone()),
+            library: detection.config.bench_lib.clone(),
         },
         dir,
     )?;
@@ -204,32 +208,37 @@ fn run_tests(detection: &Detection) -> Result<(), DevError> {
 /// The stdout and stderr preview a script sees of each child, in bytes.
 pub(crate) const PREVIEW_BYTES: usize = 1024 * 1024;
 
-pub(crate) fn run(
-    args: &BenchArgs,
-    detection: &Detection,
-    invocation: &crate::db::RunInvocation,
-) -> Result<(), DevError> {
-    let benches = &detection.config.benches;
-    match args.intent(benches)? {
-        Intent::List => {
-            list(benches);
-            Ok(())
+impl Request<'_> {
+    pub(crate) fn reads_only(&self) -> bool {
+        self.args.dry_run || !matches!(self.intent, Intent::Arms(..) | Intent::Rounds(_))
+    }
+
+    pub(crate) fn run(
+        self,
+        detection: &Detection,
+        invocation: &crate::db::RunInvocation,
+    ) -> Result<(), DevError> {
+        match self.intent {
+            Intent::List => {
+                list(&detection.config.benches);
+                Ok(())
+            }
+            Intent::Test => run_tests(detection),
+            Intent::Describe(Target { bench, given }) => {
+                let hostname = crate::config::hostname()?;
+                let view = view::build(
+                    detection.config_sources.composed(),
+                    &hostname,
+                    detection.project_root.as_path(),
+                );
+                describe(bench, detection, &given, &view);
+                Ok(())
+            }
+            Intent::Arms(target, measurement) => {
+                run_arms(self.args, target, measurement, detection, invocation)
+            }
+            Intent::Rounds(intent) => rounds::run(self.args, intent, detection, invocation),
         }
-        Intent::Test => run_tests(detection),
-        Intent::Describe(Target { bench, given }) => {
-            let hostname = crate::config::hostname()?;
-            let view = view::build(
-                detection.config_sources.composed(),
-                &hostname,
-                detection.project_root.as_path(),
-            );
-            describe(bench, detection, &given, &view);
-            Ok(())
-        }
-        Intent::Arms(target, measurement) => {
-            run_arms(args, target, measurement, detection, invocation)
-        }
-        Intent::Rounds(intent) => rounds::run(args, intent, detection, invocation),
     }
 }
 
@@ -1185,6 +1194,20 @@ fn read_script_file(name: &str, path: &Path, declared_in: &Path) -> Result<Vec<u
 }
 
 fn freeze(bench: &Bench) -> Result<Frozen, DevError> {
+    freeze_with_library(bench, |dir| {
+        super::library::Library::read(dir).map(std::sync::Arc::new)
+    })
+}
+
+/// Compile the bench before asking for its library. Real runs read the
+/// library here, and contract suites can reuse the library's first result.
+fn freeze_with_library<E>(
+    bench: &Bench,
+    read_library: impl FnOnce(&Path) -> Result<std::sync::Arc<super::library::Library>, E>,
+) -> Result<Frozen, E>
+where
+    E: From<DevError>,
+{
     let (bytes, origin, chunk, lines) = match &bench.script {
         BenchScript::Inline {
             source,
@@ -1228,12 +1251,7 @@ fn freeze(bench: &Bench) -> Result<Frozen, DevError> {
             bench.name
         ));
     }
-    let library = bench
-        .library
-        .as_deref()
-        .map(super::library::Library::read)
-        .transpose()?
-        .map(std::sync::Arc::new);
+    let library = bench.library.as_deref().map(read_library).transpose()?;
     let script = match &library {
         Some(library) => script.with_library(std::sync::Arc::clone(library)),
         None => script,
@@ -1888,7 +1906,7 @@ fn report(document: &store::RunDocument, shown: &str, place: &str, started: Inst
 #[cfg(test)]
 mod intent_tests {
     use super::*;
-    use crate::cli::{Cli, Command, CommandId, CommandSpec, LockPolicy};
+    use crate::cli::{Cli, Command, CommandId, LockPolicy};
     use clap::Parser as _;
 
     #[test]
@@ -1993,7 +2011,9 @@ script = "function bench() end"
                 return Err(DevError::Internal("expected bench command".into()).into());
             };
             let args = BenchArgs::from(bench);
-            let intent = match args.intent(&config.benches) {
+            let request = args.request(&config.benches);
+            let reads_only = request.as_ref().map_or(true, Request::reads_only);
+            let intent = match request.map(|request| request.intent) {
                 Ok(Intent::List) => "list".to_owned(),
                 Ok(Intent::Test) => "test".to_owned(),
                 Ok(Intent::Describe(_)) => "describe".to_owned(),
@@ -2005,7 +2025,6 @@ script = "function bench() end"
                 }
             };
             assert_eq!(intent, expected, "{words:?}");
-            let reads_only = CommandSpec::reads_only(&command, Some(&config.benches));
             assert_eq!(reads_only, !runs, "{words:?}");
             assert_eq!(
                 spec.lock_for(reads_only) == LockPolicy::Blocking,

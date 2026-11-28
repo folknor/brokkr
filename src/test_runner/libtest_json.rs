@@ -129,12 +129,9 @@ pub(super) struct JsonReconstructor {
 /// event merely because it has a `type` field, and cargo's own
 /// `--message-format=json` records (`reason`, no `type`) pass through untouched.
 ///
-/// This cannot be made exact. A test can print a byte-for-byte valid libtest
-/// record on its own line, and no amount of scanning distinguishes that from the
-/// real thing - the limitation is in sharing one stream between a protocol and
-/// arbitrary output, not in this function. It is tolerable precisely because
-/// these events no longer decide when anything is killed: being wrong costs a
-/// wrong name in a report, not a terminated run.
+/// A test can print a byte-for-byte valid libtest record on the shared stream.
+/// The parser will treat it as a lifecycle event. That can change the
+/// watchdog's in-flight deadlines as well as the reported test activity.
 pub(super) fn split_trailing_event(line: &str) -> Option<(&str, Value)> {
     if !line.contains('{') {
         return None;

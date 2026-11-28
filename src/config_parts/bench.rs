@@ -62,7 +62,7 @@ pub struct Bench {
     /// replace a set's param of the same name whole.
     pub params: BTreeMap<String, Param>,
     /// The top-level `bench_lib` directory every bench's `require` loads
-    /// modules from, `None` when unset ([`parse_lib`]).
+    /// modules from, `None` when unset.
     pub library: Option<PathBuf>,
     /// The devs' notes on the bench: description, version, date and
     /// changelog, every one valid when the config loaded.
@@ -409,13 +409,13 @@ struct RawBench {
     params: BTreeMap<String, toml::Value>,
 }
 
-/// Parse `[bench.*]`, `[bench_params.*]` and `[data]` from the composed
-/// table. `sources` locates the file that set each `script` and
-/// `script_file`.
+/// Parse the benches and their shared library from the composed table.
+/// Return the library path even when no bench is declared, for contract
+/// tests and the registry. `sources` locates the file that set each path.
 pub(crate) fn parse(
     table: &toml::Table,
     sources: &ConfigSources,
-) -> Result<BTreeMap<String, Bench>, DevError> {
+) -> Result<(BTreeMap<String, Bench>, Option<PathBuf>), DevError> {
     if let Some(data) = table.get("data")
         && !data.is_table()
     {
@@ -426,7 +426,7 @@ pub(crate) fn parse(
     let sets = parse_sets(table)?;
     let library = parse_lib(table, sources)?;
     let Some(value) = table.get("bench") else {
-        return Ok(BTreeMap::new());
+        return Ok((BTreeMap::new(), library));
     };
     let benches = value
         .as_table()
@@ -437,7 +437,7 @@ pub(crate) fn parse(
         bench.library.clone_from(&library);
         out.insert(name.clone(), bench);
     }
-    Ok(out)
+    Ok((out, library))
 }
 
 fn parse_sets(table: &toml::Table) -> Result<BTreeMap<String, BTreeMap<String, Param>>, DevError> {
@@ -878,10 +878,7 @@ fn parse_rustflags(
 /// directory of the config file that set it, as `script_file` is. Claimed
 /// only as a string: a `[bench_lib]` table is a hostname section, as it
 /// always was (`parser::VALUE_KEYS`).
-pub(crate) fn parse_lib(
-    table: &toml::Table,
-    sources: &ConfigSources,
-) -> Result<Option<PathBuf>, DevError> {
+fn parse_lib(table: &toml::Table, sources: &ConfigSources) -> Result<Option<PathBuf>, DevError> {
     let Some(value) = table.get("bench_lib").filter(|value| !value.is_table()) else {
         return Ok(None);
     };
@@ -939,8 +936,7 @@ pub(crate) struct Registry {
     /// beside the file that set the list. Matched by the location of the
     /// entry, never what a link names.
     pub(crate) exempt: Vec<PathBuf>,
-    /// `bench_lib`, carried here because a config with no bench has none
-    /// on any [`Bench`].
+    /// `bench_lib`, whose modules the registry excuses.
     pub(crate) library: Option<PathBuf>,
 }
 
@@ -949,6 +945,7 @@ pub(crate) struct Registry {
 pub(crate) fn parse_registry(
     table: &toml::Table,
     sources: &ConfigSources,
+    library: Option<&std::path::Path>,
 ) -> Result<Option<Registry>, DevError> {
     let value_of = |key: &str| table.get(key).filter(|value| !value.is_table());
     let base_of = |key: &str| {
@@ -1012,7 +1009,7 @@ pub(crate) fn parse_registry(
     Ok(Some(Registry {
         dir: resolved_beside(&base_of("bench_scripts")?.join(dir)),
         exempt: exempt.unwrap_or_default(),
-        library: parse_lib(table, sources)?,
+        library: library.map(std::path::Path::to_path_buf),
     }))
 }
 

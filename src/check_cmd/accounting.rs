@@ -45,10 +45,12 @@ mod accounting {
         JournalRecord, LaneTap, PLAN_BYTES, StreamOrigin, Termination, TerminationCause,
         TerminationScope, accounting_open,
         journal_append, journal_close, journal_unlocked_write_failed,
-        journal_watchdog_fired, new_run_id, read_journal, record_run_stop, stop_cause,
+        journal_watchdog_fired, new_run_id, record_run_stop, stop_cause,
     };
     #[cfg(test)]
-    pub(crate) use journal::{JOURNAL_TEST_LOCK, accounting_base, is_run_id, with_journal_locked};
+    pub(crate) use journal::{
+        JOURNAL_TEST_LOCK, accounting_base, is_run_id, read_journal, with_journal_locked,
+    };
     pub(crate) use plan::*;
     pub(crate) use reconcile::*;
     pub(crate) use report_json::*;

@@ -195,10 +195,72 @@ fn migrate_v22_to_v23(conn: &rusqlite::Connection) -> Result<(), DevError> {
 /// Remove legacy JSON columns after v2→v3 migrated their contents into the
 /// normalized child tables. Current writers and readers use those tables.
 fn migrate_v23_to_v24(conn: &rusqlite::Connection) -> Result<(), DevError> {
+    if column_exists(conn, "runs", "extra")?
+        && table_exists(conn, "run_distribution")?
+        && table_exists(conn, "run_kv")?
+    {
+        preserve_malformed_distributions(conn)?;
+    }
     for column in ["extra", "metadata"] {
         if column_exists(conn, "runs", column)? {
             conn.execute_batch(&format!("ALTER TABLE runs DROP COLUMN {column}"))?;
         }
+    }
+    Ok(())
+}
+
+const DISTRIBUTION_KEYS: [&str; 5] = ["samples", "min_ms", "p50_ms", "p95_ms", "max_ms"];
+
+/// Replace a v3 fallback distribution while the original JSON still proves
+/// which zeros were substituted. After v24, a stored zero can also be a
+/// genuine rounded wall, so those databases keep their distributions.
+fn preserve_malformed_distributions(conn: &rusqlite::Connection) -> Result<(), DevError> {
+    const LEGACY_KEY: &str = "distribution.legacy_json";
+    let mut select = conn.prepare(
+        "SELECT r.id, r.extra FROM runs AS r JOIN run_distribution AS d ON d.run_id = r.id
+         WHERE typeof(r.extra) = 'text' AND 0 IN (d.samples, d.min_ms, d.p50_ms, d.p95_ms, d.max_ms)
+           AND d.min_us IS NULL AND d.p50_us IS NULL AND d.p95_us IS NULL AND d.max_us IS NULL",
+    )?;
+    let candidates = select
+        .query_map([], |row| {
+            let extra = row.get_ref(1)?.as_str().ok().map(str::to_owned);
+            Ok((row.get::<_, i64>(0)?, extra))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    // Match all five old values before removing a row. A result may have
+    // later statistics or may already use the preservation key.
+    let mut remove = conn.prepare(
+        "DELETE FROM run_distribution
+         WHERE run_id = ?1 AND samples = ?2 AND min_ms = ?3 AND p50_ms = ?4
+           AND p95_ms = ?5 AND max_ms = ?6
+           AND NOT EXISTS (SELECT 1 FROM run_kv WHERE run_id = ?1 AND key = ?7)",
+    )?;
+    for (id, extra) in candidates {
+        let Some(extra) = extra else {
+            continue;
+        };
+        let Ok(serde_json::Value::Object(mut obj)) = serde_json::from_str(&extra) else {
+            continue;
+        };
+        if !DISTRIBUTION_KEYS.iter().all(|key| obj.contains_key(*key)) {
+            continue;
+        }
+        let fields = DISTRIBUTION_KEYS.map(|key| obj[key].as_i64());
+        if !fields.contains(&None) {
+            continue;
+        }
+        let [samples, min, p50, p95, max] = fields.map(|value| value.unwrap_or(0));
+        if remove.execute(rusqlite::params![
+            id, samples, min, p50, p95, max, LEGACY_KEY
+        ])? == 0
+        {
+            continue;
+        }
+        obj.retain(|key, _| DISTRIBUTION_KEYS.contains(&key.as_str()));
+        conn.execute(
+            "INSERT INTO run_kv (run_id, key, value_text) VALUES (?1, ?2, ?3)",
+            rusqlite::params![id, LEGACY_KEY, serde_json::Value::Object(obj).to_string()],
+        )?;
     }
     Ok(())
 }
@@ -1012,23 +1074,21 @@ fn migrate_extra_object(
     obj: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), DevError> {
     // Case 1: Distribution stats.
-    let is_distribution = obj.contains_key("min_ms")
-        && obj.contains_key("p50_ms")
-        && obj.contains_key("p95_ms")
-        && obj.contains_key("max_ms")
-        && obj.contains_key("samples");
+    let is_distribution = DISTRIBUTION_KEYS.iter().all(|key| obj.contains_key(*key));
 
     if is_distribution {
-        let get_i64 = |k: &str| obj.get(k).and_then(serde_json::Value::as_i64).unwrap_or(0);
+        // Keep the v3 representation consistent until v24 checks it
+        // against the source JSON, including rows already migrated to v3.
+        let [samples, min, p50, p95, max] =
+            DISTRIBUTION_KEYS.map(|key| obj[key].as_i64().unwrap_or(0));
         conn.execute(
             "INSERT OR IGNORE INTO run_distribution (run_id, samples, min_ms, p50_ms, p95_ms, max_ms) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            rusqlite::params![run_id, get_i64("samples"), get_i64("min_ms"), get_i64("p50_ms"), get_i64("p95_ms"), get_i64("max_ms")],
+            rusqlite::params![run_id, samples, min, p50, p95, max],
         )?;
         // Remaining keys (beyond the 5 distribution keys) go to run_kv.
-        let dist_keys = ["min_ms", "p50_ms", "p95_ms", "max_ms", "samples"];
         for (key, value) in obj {
-            if !dist_keys.contains(&key.as_str()) {
+            if !DISTRIBUTION_KEYS.contains(&key.as_str()) {
                 insert_kv_from_json(conn, run_id, key, value)?;
             }
         }

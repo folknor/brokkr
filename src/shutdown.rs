@@ -603,8 +603,8 @@ impl ChildIsolation<'_> {
 // terminal Ctrl-C (delivered to brokkr's foreground group only) and `brokkr
 // kill` (SIGTERM to brokkr's pid only) never reach those groups. Brokkr dying
 // on the default action left the cargo and test processes running,
-// unreapable by the stray reaper, which knows only cargo-family names and so
-// never matches a directly executed test binary.
+// unreapable by the stray reaper, which selects only Cargo-family executables
+// and so never matches a directly executed test binary.
 //
 // So the runners REGISTER each test group, and the registration is what makes
 // an interrupt reach it whatever else is going on. Under a `SigtermGuard` -

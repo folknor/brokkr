@@ -20,8 +20,8 @@ use std::path::{Path, PathBuf};
 
 use crate::cargo::metadata::CargoPackage;
 use crate::elf_section::{BuildStamp, SECTION, read_stamp_section};
-use crate::error::DevError;
-use crate::git::TreeState;
+use crate::error::{DevError, ProcessEnding};
+use crate::git::{ReadDeadline, TreeState};
 use crate::rustflags::{self, EffectiveEnv};
 
 /// The serialized stamp the installer verifies and logs.
@@ -61,9 +61,14 @@ pub(crate) mod companions {
 /// Sample the checkout holding `package_dir`: its HEAD and whether it is
 /// clean. `None` outside a git checkout or when Git has no commit to name.
 pub(crate) fn sample(package_dir: &Path) -> Result<Option<Stamp>, DevError> {
-    let Some(toplevel) = git_line(package_dir, &["rev-parse", "--show-toplevel"], |out| {
-        out.status.code() == Some(128) && out.stderr.starts_with(b"fatal: not a git repository (")
-    })?
+    let Some(toplevel) = git_line(
+        package_dir,
+        &["rev-parse", "--show-toplevel"],
+        |ending, stderr| {
+            ending == ProcessEnding::Code(128)
+                && stderr.starts_with("fatal: not a git repository (")
+        },
+    )?
     else {
         return Ok(None);
     };
@@ -73,7 +78,7 @@ pub(crate) fn sample(package_dir: &Path) -> Result<Option<Stamp>, DevError> {
         &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
         // Git's quiet exit 1 covers both unborn and other unresolvable HEADs.
         // Leave the install unstamped because Git supplies no commit to name.
-        |out| out.status.code() == Some(1) && out.stderr.is_empty(),
+        |ending, stderr| ending == ProcessEnding::Code(1) && stderr.is_empty(),
     )?
     else {
         return Ok(None);
@@ -100,34 +105,36 @@ pub(crate) fn sample(package_dir: &Path) -> Result<Option<Stamp>, DevError> {
 fn git_line(
     dir: &Path,
     args: &[&str],
-    absent: impl FnOnce(&std::process::Output) -> bool,
+    absent: impl Fn(ProcessEnding, &str) -> bool,
 ) -> Result<Option<Vec<u8>>, DevError> {
-    let out = crate::output::child::command_output(
-        crate::process::spawn::ChildPolicy::plain_command("git")
-            .args(args)
-            .env("LC_ALL", "C")
-            .current_dir(dir),
-    )
-    .map_err(|e| {
-        DevError::Build(format!(
-            "cannot run git {} in {} for the build stamp: {e}",
-            args.join(" "),
-            crate::output::path(dir)
-        ))
-    })?;
-    if !out.status.success() {
-        if absent(&out) {
-            return Ok(None);
+    let operation = args.join(" ");
+    // The outside-checkout case matches Git's C-locale diagnostic. These
+    // required install reads previously waited for Git however long it took.
+    let mut line = match crate::git::run_read(
+        dir,
+        &operation,
+        args,
+        &[("LC_ALL", "C")],
+        ReadDeadline::Unbounded,
+    ) {
+        Ok(bytes) => bytes,
+        Err(DevError::Subprocess { ending, stderr, .. }) => {
+            if absent(ending, &stderr) {
+                return Ok(None);
+            }
+            return Err(DevError::Build(format!(
+                "git {operation} failed in {} for the build stamp ({ending}): {}",
+                crate::output::path(dir),
+                stderr.trim()
+            )));
         }
-        return Err(DevError::Build(format!(
-            "git {} failed in {} for the build stamp ({}): {}",
-            args.join(" "),
-            crate::output::path(dir),
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
-    let mut line = out.stdout;
+        Err(error) => {
+            return Err(DevError::Build(format!(
+                "cannot run git {operation} in {} for the build stamp: {error}",
+                crate::output::path(dir)
+            )));
+        }
+    };
     if line.pop() == Some(b'\n') && !line.is_empty() {
         return Ok(Some(line));
     }
@@ -382,7 +389,7 @@ mod tests {
         std::fs::create_dir(&moved).unwrap();
         std::fs::rename(original.join(".git"), moved.join(".git")).unwrap();
         let expected = moved.canonicalize().unwrap();
-        let top = git_line(&moved, &["rev-parse", "--show-toplevel"], |_| false)
+        let top = git_line(&moved, &["rev-parse", "--show-toplevel"], |_, _| false)
             .unwrap()
             .unwrap();
         assert_eq!(top.as_slice(), expected.as_os_str().as_bytes());

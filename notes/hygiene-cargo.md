@@ -115,13 +115,6 @@ Preparation resolves `lane_env` to build, then again when listing. Test-lint ann
 Enforcement: resolve and validate facts for every attempted lane before any phase starts, under a planning deadline, and make changes an explicit invalidation.
 Reported by: check-orchestration, test-runner.
 
-## CARGO-015 - Rustflags cache keys share a namespace with two hash implementations
-
-Sites: `src/build.rs`, `src/config_parts/check.rs`, `src/target_namespace.rs`, `src/clean.rs`.
-Sweep and bench keys each implement FNV-1a. Bench keys length-prefix tokens and are domain-separated. Sweep keys join tokens with a space, so `["--cfg", "a b"]` and `["--cfg a", "b"]` share a directory (the code documents this). Bench keys hash requested additions, not the resolved compiler or inherited flags. Cleanup claims the common prefix in the current target root.
-Enforcement: one versioned, framed, domain-separated key codec with golden vectors. This costs a cold build, with no TOML change.
-Reported by: launch-and-install, config-cli-startup.
-
 ## CARGO-016 - Reserved target-directory names are weaker than ownership
 
 Sites: `src/target_namespace.rs`, `src/clean/layout.rs`, `src/clean.rs`, `src/check_cmd/fixture_lint/mod.rs`, `src/test_scratch.rs`.
@@ -311,13 +304,6 @@ Sites: `src/context.rs`, `src/worktree_record.rs`, `src/worktree.rs`, `src/reser
 Enforcement: a worktree manager with typed hold and use leases, a journalled removal, and bounded subprocesses outside the reservation lock.
 Reported by: worktree-clean-git-deps, process-and-reservations, config-cli-startup.
 
-## CARGO-044 - Git has one supervisor and several command contracts
-
-Sites: `src/git.rs`, `src/git/tree_state.rs`, `src/worktree.rs`, `src/worktree_lfs.rs`, `src/env.rs`, `src/scope.rs`, `src/gremlins.rs`.
-The Git operations in `git.rs`, `git/`, `worktree.rs`, `worktree_lfs.rs`, `scope.rs` and `gremlins.rs` now share one native-argument runner with typed errors and a 120 s read deadline; inventory keeps non-UTF-8 names and lists conflicts once. Still open: retention's summary still says "uncommitted work" when Git failed; `build_info.rs` `git_line` is not on the runner because it sets `LC_ALL=C` and the runner's read takes no env, and `scope.rs` still spawns Git directly (`env.rs` keeps its own 3 s probe by design); worktree removal falls back to filesystem deletion after a Git failure and discards the prune result.
-Enforcement: move the remaining readers onto the runner.
-Reported by: worktree-clean-git-deps, convention-gates, host-fs-output.
-
 ## CARGO-045 - Tree-state policies differ between consumers
 
 Sites: `src/globs.rs`, `src/git/tree_state.rs`.
@@ -394,3 +380,10 @@ Sites: `src/check_cmd/fixture_lint/mod.rs`, `src/check_cmd/fixture_lint/walk.rs`
 The expectation manifest is read after seeding and lock resolution, so a typo surfaces late and after changing the fixture checkout. Preflight checks that `[workspace]` keys exist, not that the table is empty. A default `when = "gate"` fixture can be stranded without a complete profile. Preflight never checks the lock target, and the atomic writer follows an existing symlink, so the seeded `Cargo.lock` can escape the fixture. Variants can change PATH or `CARGO_HOME` while fixture shape is resolved once under the base env, and the shared Cargo hook can override supplied values before `unset` applies. The disk walk drops `read_dir` errors and follows directory symlinks with no visited set. The module walk can reach files outside via `#[path]`, and the final comparison checks only one direction. The lib kinds are enumerated here and in member checks. The project also has two external scripts checking `clippy.toml` equality and nested-config shadowing.
 Enforcement: validate static fixture inputs before expensive work, a brokkr-owned fixture workspace under project state, one typed invocation per variant, and a bounded rooted inventory compared in both directions.
 Reported by: convention-gates, cargo-integration, host-fs-output.
+
+## CARGO-057 - The profile selector reaches the rustflags prefix through clean
+
+Sites: `src/profile.rs`, `src/clean/layout.rs`, `src/target_namespace.rs`.
+The rustflags key codec and prefix now live in `src/target_namespace.rs`, but the profile selector still reaches the prefix through `clean::layout`.
+Enforcement: take the prefix from its owner.
+Reported by: wave 9 fixer (lateral).

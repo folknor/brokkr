@@ -8,10 +8,10 @@
 //! libraries live (for the loader path), and that cargo runs its doctests at
 //! all. The cfg facts alone are [`TargetFacts`], read without refusing
 //! anything; a tested lane's [`SweepTarget`] adds the refusals and the libdir.
-//! Every probe goes through the compiler cargo itself would pick, under
-//! the sweep's environment, so preflight never inspects one toolchain while
-//! cargo builds with another. The same compiler's host triple is what a
-//! `{host_arch}` [`TargetSpec`] resolves against.
+//! Sweep probes of the target cfg, sysroot and libdir call the selected
+//! rustc directly, as does the host triple query for `{host_arch}`. The
+//! doctest version gate asks `cargo --version`. Launch runner selection
+//! uses [`CargoProbe`], which applies wrappers and cargo config `[env]`.
 //!
 //! The cfg facts are deliberately partial. Only names the triple alone fixes
 //! are decided ([`DECIDED_KEYS`], `unix`, `windows`); anything flags can move

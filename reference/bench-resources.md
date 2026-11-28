@@ -51,30 +51,30 @@ owns and pins nothing: the scan removes it as it meets it. A free lease
 never becomes held again, so a borrow seen held that exits during the scan
 only delays its owner's reclamation.
 
-A lease whose record can't be read, other than a free borrow-named one, may
-be a borrow of any owner. While one exists, the scan reclaims no free
-owner: it keeps the owner, with that reason, and the owner blocks what
-overlaps it. Untied leases are reclaimed once their last holder exits.
+A possibly held lease with an unreadable record may be a borrow of any
+owner. The scan keeps free owners while such a lease exists. If the scan
+can take an ordinary lease's lock but cannot read its record, it keeps the
+lease files for inspection and reclaims no paths from them. The free lease
+does not block admission on its own. A held borrow whose owner record
+cannot be established still blocks admission.
 
-The record says which kind a lease is. Version 2 adds `owner` and
-`borrows_from`, and a version 1 record reads as untied. A record is
-unreadable, an unknown reservation, when it has both fields, is a borrow
-holding a private resource, or has a `borrows_from` that is no lease id.
+The scan reads records through an open descriptor for the store directory.
+It accepts regular files up to 64 MiB and requires absolute resource paths.
+Version 1 reads as untied. Version 2 records the owner and borrow ties, and
+version 3 records private directory allocation. A held borrow must name an
+owner in the scan and may reserve paths without owning them.
 
-**A borrow isn't durable.** Every other lease's lock and record are synced
-(file and directory) before anything they describe exists, so that after a
-power loss no private directory is left without a record naming it. A
-borrow holds no private resource, and pins its owner only while held, which
-no lease is after a power loss. So no reader needs a borrow's record across
-one: it matters only to the admissions and scans running beside it, which
-see the page cache. brokkr therefore creates, records and removes a borrow
-with no sync at all, which keeps each call's own bookkeeping, inside the
-measured block, to plain file operations.
+**A borrow isn't durable.** A borrow owns no private resource and pins its
+owner only while held. Power loss releases every hold, so the record only
+matters to the admissions and scans running beside it. brokkr creates,
+records and removes a borrow without syncing. For other leases, it syncs
+the lock and records before creating the private resources they name.
 
 A borrow uses `ID.borrow.lock` and `ID.borrow.record`. As with any lease,
 brokkr takes the flock on `ID.pending` before renaming it to the lock name.
 The lease and orphan stores share lock publication and cleanup
-(`src/pending_lock.rs`). A scan can remove a pending file when its
+(`src/pending_lock.rs`). Publication preserves an existing lock at the
+final name. A scan can remove a pending file when its
 modification time is at least 60s from the current clock in either direction
 and the scan can take its flock.
 
@@ -348,6 +348,23 @@ configured scratch drive. Only its lease removes the iteration directory,
 at the owner's release or in a later scan. `brokkr clean` has no name for
 it, and reclaims free leases in every project by the path each lease
 recorded.
+
+brokkr records the proposed directory path before creating an empty sibling
+`.brokkr-private-ID`, where `ID` is the lease token. It pins the parent
+and records the device and inode of both directories before moving the
+empty directory to the proposed path with a no-clobber rename. It syncs
+the parent and records the directory as reclaimable before laying it out.
+A crash before the identity is durable can leave an empty staging
+directory. A proposal alone gives brokkr no authority to remove either name.
+
+To reclaim a recorded directory, brokkr checks the parent identity and
+moves the directory back to the staging name. It checks the identity of
+what moved before removing the tree. Retries can resume at either name.
+If another process replaces the public name during the move, brokkr tries
+to restore the replacement and keeps it for inspection if restoration
+fails. The staging name is reserved for brokkr. Private paths in version 1
+and version 2 records retain their original reclamation rules, including
+path-based cleanup when the record has no inode identity.
 
 Before any attempt, the runner refuses a container strictly inside the
 project state root (`.brokkr/`) other than `STATE_ROOT/bench-iterations`,

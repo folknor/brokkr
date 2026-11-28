@@ -26,8 +26,9 @@
 //!   `cfg()` runner when the build's rustflags cannot be read, since they can
 //!   change which selector matches.
 //!
-//! The host and its cfg come from the compiler cargo would use, with the
-//! build's effective rustflags (`target_platform::TargetFacts::host`).
+//! `CargoProbe` queries the host triple through cargo's compiler chain.
+//! When a `cfg()` runner needs evaluation, `TargetFacts::host` queries the
+//! host cfg through that chain with the build's effective rustflags.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

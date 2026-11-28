@@ -76,7 +76,7 @@ fn resolve_run_filter(
     if total > 1 {
         let showing = match run_filter {
             Some(idx) => format!("run {idx}/{total}"),
-            None => format!("all {total} runs"),
+            None => "all runs".to_owned(),
         };
         output::sidecar_msg(&format!("showing {showing} (use --run to override)"));
     }
@@ -117,25 +117,12 @@ fn warn_about_stored_capture(
     id: &db::RunId,
     run_idx: Option<usize>,
 ) -> Result<(), DevError> {
-    if store.query_sidecar_capture_truncated(id, run_idx)? {
-        if let Some(idx) = run_idx {
-            warn_capture_loss(id, &idx.to_string());
-        } else {
-            // RunStore exposes point lookups and a session flag. Use the
-            // declared indices and keep the session warning if none accounts
-            // for that flag, as may happen with missing historical metadata.
-            let (_, total) = store.query_sidecar_meta(id)?;
-            let mut attributed = false;
-            for idx in 0..total {
-                if store.query_sidecar_capture_truncated(id, Some(idx))? {
-                    warn_capture_loss(id, &idx.to_string());
-                    attributed = true;
-                }
-            }
-            if !attributed {
-                warn_capture_loss(id, "all");
-            }
-        }
+    let truncated = store.query_sidecar_truncated_runs(id, run_idx)?;
+    if truncated.contains(&None) {
+        warn_capture_loss(id, "all");
+    }
+    for idx in truncated.into_iter().flatten() {
+        warn_capture_loss(id, &idx.to_string());
     }
     // A separate fact from truncation: every record may have arrived intact
     // and still sit off the sample clock. One line per run, so `--run all`
@@ -605,7 +592,7 @@ mod tests {
             .collect();
         assert_eq!(affected, ["1", "1", "3"]);
         assert!(stderr.contains(&format!(
-            "sidecar {MISSING_META} --run all: stored sidecar trajectory is incomplete",
+            "sidecar {MISSING_META} --run 1: stored sidecar trajectory is incomplete",
         )));
         assert!(!stdout.contains("stored sidecar trajectory"));
     }

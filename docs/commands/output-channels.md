@@ -41,10 +41,10 @@ tracked file whatever an ignore rule says, and the first add is `git add -f`.
 
 The prefixed printers (`[build]`, `[run]`, `[lock]`, `[strays]`, `[guard]`,
 `[bench]`, `[verify]`, `[sidecar]`, `[dry-run]`, ...) all go through one
-renderer, and none writes to the console directly. The renderer tees each
-line into the run log when the command keeps one, and keeps a drawn status
-line intact. The commands that keep a run log are `check`, `test`,
-`brokkr bench` and `crit`, writing `.brokkr/check-logs/KIND-MS.log`.
+renderer, which keeps a drawn status line intact. Commands such as `check`,
+`test`, `brokkr bench` and `crit` also tee output to
+`.brokkr/check-logs/KIND-MS.log`. See "Run log" in `brokkr man check` for
+what the live log keeps when it reaches its byte limit.
 
 Each prefix is padded to ten columns, and a tag of ten or more
 (`[download]`) is followed by one space instead of being cut. The prefixes mean:
@@ -66,7 +66,7 @@ Lines go to stdout, with these exceptions on stderr:
   including `build`, `run`, `install --names`, `man`, `sidecar`, `deps --json`
   and `results UUID --json`
 
-Quiet mode hides progress on the console but keeps it in the run log.
+Quiet mode hides progress on the console and sends it to the open run log.
 Warnings, errors, requested test verdicts and lock, guard and stray actions
 stay visible. Non-fatal bookkeeping failures are warnings.
 

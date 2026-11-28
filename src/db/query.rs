@@ -643,15 +643,15 @@ fn load_hotpath(
 ) -> Result<Option<HotpathData>, DevError> {
     let functions = load_hotpath_functions(conn, run_id)?;
     let threads = load_hotpath_threads(conn, run_id)?;
-    if functions.is_empty() && threads.is_empty() {
-        return Ok(None);
-    }
     // Thread summary stats are stored in run_kv with "threads." prefix.
     let thread_summary: Vec<KvPair> = kv
         .iter()
         .filter(|p| p.class() == KvClass::ThreadSummary)
         .cloned()
         .collect();
+    if functions.is_empty() && threads.is_empty() && thread_summary.is_empty() {
+        return Ok(None);
+    }
     Ok(Some(HotpathData {
         functions,
         threads,

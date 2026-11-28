@@ -941,11 +941,9 @@ that lint.
 
 To accept private links, allow the lint in `Cargo.toml`, with
 `[lints.rustdoc] private_intra_doc_links = "allow"` or the
-`[workspace.lints.rustdoc]` form. That is where cargo hands rustdoc its lint
-levels, and it costs nothing elsewhere. brokkr's `[lints] allow` also works,
-since the phase drops the lint by exact code. But the same list reaches the
-test phase's rustflags, so adding a rustdoc lint there forces a full test
-rebuild. `allow_exact` suppresses single sites.
+`[workspace.lints.rustdoc]` form. You can also suppress the diagnostic in
+brokkr with `[lints] allow` by exact code or `allow_exact` by site. See
+`brokkr man check rustdoc` for how the phase applies these settings.
 
 ## fixture_lint
 

@@ -1,9 +1,9 @@
 //! `brokkr-results-server`: the bench store with a network layer in front.
 //!
-//! `serve`: one process owns one SQLite file (`--db`): it takes an exclusive
-//! lock beside it, opens and migrates it through the store's own open, and
-//! serves the store's wire contract (`store::wire`) on `--listen` over
-//! HTTP/1.1. Store requests run on one worker thread that alone holds the
+//! `serve`: one process owns one SQLite file (`--db`). It binds `--listen`,
+//! takes an exclusive lock beside the file, opens and migrates it through
+//! the store's own open, and serves `store::wire` over HTTP/1.1. Store
+//! requests run on one worker thread that alone holds the
 //! connection, so every write is serial under `BEGIN IMMEDIATE`. Nothing
 //! deployment-specific is compiled in: the file and the address are always
 //! given, and who can reach the address is the network's business (no
@@ -33,6 +33,8 @@ mod worker;
 
 #[cfg(test)]
 mod deploy_tests;
+#[cfg(test)]
+mod test_scratch;
 #[cfg(test)]
 mod tests;
 
@@ -189,7 +191,6 @@ fn serve(args: &ServeArgs) -> Result<(), String> {
     let limits = Limits::DEFAULT;
     let budget = limits.validate()?;
     let identity = identity::for_serve(elf_section::own_stamp);
-    let owned = owner::own(&args.db)?;
     // Tokio sizes its I/O pool. The store runs on one dedicated worker.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -202,6 +203,9 @@ fn serve(args: &ServeArgs) -> Result<(), String> {
         let bound = listener
             .local_addr()
             .map_err(|e| format!("cannot read the listening address: {e}"))?;
+        // A bind failure must leave the database, its directory and lock
+        // untouched. Start answering only after the store is ready.
+        let owned = owner::own(&args.db)?;
         let path = owned.path.display().to_string();
         let (queue, worker_gone) = worker::start(owned, limits.queue)?;
         log(&format!(

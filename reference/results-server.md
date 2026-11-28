@@ -38,28 +38,33 @@ The source files:
 - **`deploy.rs`**: the deploy
 - **`tests.rs`**: the server against its contract over real loopback HTTP
 - **`deploy_tests.rs`**: deploy against such a server
+- **`test_scratch.rs`**: the private test process's scratch directory
 
 ## Owning the file
 
-Before SQLite opens anything, the server resolves the file to one canonical
-path. An existing file, a symlink included, resolves fully; a missing one
-resolves by its canonical parent and its name, the directory created first.
-The server refuses a dangling symlink, and a file with more than one hard
-link, since the other name would take its own lock.
+The server binds the listener before touching the database directory, lock
+or file. It starts accepting only after the store opens and the worker
+starts. Before SQLite opens anything, the server resolves the file to one
+canonical path. An existing file, including a symlink, resolves fully. A
+missing file resolves by its canonical parent and name after the server
+creates its directory. The server refuses a dangling symlink or a file
+with more than one hard link, since another name would take its own lock.
 
 It then takes an exclusive, non-blocking `flock` on `FILE.lock` beside it
-(`std::fs::File::try_lock`), a file never removed. So a second server on
-the same file fails at once rather than waiting, and a replaced lock file
-can't let one in. Only then does the server call `Store::open`, which
-requires WAL, migrates through the frozen chain and refuses a store newer
-than itself, so a server migrates at startup and never later. It never uses
-`Store::open_read_only`, whose migration is a reader's.
+(`std::fs::File::try_lock`). The server leaves that lock path in place, so
+a second server on the same file fails at once. Only then does it call
+`Store::open`, which requires WAL, applies the frozen migration chain, and
+refuses a newer schema. The server migrates only at startup.
 
 The store worker keeps the lock and closes SQLite before dropping it. The
-lock coordinates servers only. A brokkr whose local store is the same
-file is outside it: a newer brokkr would migrate the file under a running
-older server. That the file belongs to its server alone is an operational
-requirement the docs state, not something the server can enforce.
+flock protects the inode the server opened. Replacing or redirecting the
+lock path can let another server lock a different inode. The server checks
+the database path and opens SQLite by name, so its directory must keep
+the database, lock and SQLite side-file names stable. Keep that directory
+under operator control. Local brokkr readers and writers use SQLite's locks
+without the side lock, and could migrate the live server's store if pointed
+at it. WAL mode confirms that SQLite selected WAL. The deployment must
+provide a local filesystem with working locks.
 
 ## The worker
 
@@ -70,14 +75,14 @@ The worker decodes the body, runs it through `wire::serve` and encodes the
 answer. The async threads move the store request and reply bytes. The worker
 runs every write serially under `BEGIN IMMEDIATE`.
 
-A job is `Queued`, then `Running` or `Withdrawn`. A mutex serializes the
-worker's deadline check and claim with withdrawal by the handler. Both use
-the runtime's monotonic clock. A drop guard withdraws the job when the
-handler stops waiting, when a connection times out, or when it closes.
+A job starts in the FIFO in `worker.rs`. The queue mutex serializes removal
+by the handler with the worker's deadline check and claim. Both use the
+runtime's monotonic clock. A drop guard withdraws the job when the handler
+stops waiting, when a connection times out, or when it closes.
 
 - Winning the withdrawal proves the job never ran: `wait_expired` with
   `applied: false`.
-- Losing it to `Running` leaves the outcome unknown: `wait_expired` without
+- Losing it to a claim leaves the outcome unknown: `wait_expired` without
   `applied`, and the job runs to its end.
 - A worker that drops a running job unanswered is `internal`, uncertain.
 
@@ -125,10 +130,9 @@ them and prints their effective values. The server has no tuning flags.
   exhaustion. The server logs the first error in each retry sequence. Other
   accept errors stop the server.
 
-The job takes ownership of its admission. A withdrawal drops the body,
-in-flight slot and byte reservation. A running job keeps them through
-completion. The bounded queue still holds an entry for a withdrawn job
-until the worker receives it, so a long job can leave the queue full.
+The job takes ownership of its admission. A withdrawal frees the queue
+slot, body, in-flight slot and byte reservation without waiting on the
+worker. A claim frees the queue slot and keeps the rest through completion.
 
 Some things aren't bounded, and this page states them rather than hiding
 them:
@@ -201,9 +205,9 @@ executable the same way, and accepts only an answer that:
 - reports the same 32-digit hexadecimal digest, with case ignored
 - arrives before its deadline
 
-The identity route exists only once the accept loop runs: after ownership,
-migration, the bind and a spawned worker (`worker::start` fails startup
-when the thread can't spawn). A digest the server can't read is logged and
+The identity route exists only once the accept loop runs, after the bind,
+ownership, migration and worker start. `worker::start` fails startup when
+the thread can't spawn. A digest the server can't read is logged and
 omitted, so the server still serves and deploy fails. xxh3 detects
 accidental mismatches, not forgery, and the digest covers the executable's
 bytes, not libraries or configuration.
@@ -299,11 +303,11 @@ It covers:
   link, and a relative path
 - the job races
 
-The job races use a paused clock and a queue the test drains by hand. They
-exercise cancellation on the handler's submission path and expiry on the
-worker's claim path.
+The job races use a paused clock and claim jobs by hand. They exercise
+cancellation through the handler and expiry through the worker's claim.
 
-- A handler dropped before the claim withdraws its job and releases admission.
+- A handler dropped before the claim releases admission and frees the queue
+  slot, so a new handler can submit while the worker remains idle.
 - Expiry before the claim proves the job unapplied and releases admission.
 - A wait expiring after the claim is uncertain, while the job still runs
   to completion and holds admission.
@@ -320,3 +324,10 @@ HTTP responses, and an injected clock and launcher.
 
 The wire without HTTP is tested in `src/bench/wire_tests.rs`, in the main
 crate.
+
+The loopback and deploy tests share `test_scratch.rs`. Each process flocks
+its own `run-TOKEN` directory under `target/test-tmp/results-server/` for
+its lifetime. The allocator flocks the parent during sweeps and creation so
+another allocator can't sweep a root before its owner locks it. An ordinary
+exit cleans that process's root, and later allocations sweep unlocked run
+directories left by abrupt exits.

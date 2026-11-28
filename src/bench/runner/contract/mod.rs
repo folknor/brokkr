@@ -4,7 +4,7 @@
 //! process, no store.
 //!
 //! A test file runs in a State of its own (`lua::run_suite`) whose `run(spec)`
-//! reaches [`Context::run`]: one arm of a declared bench, through the real
+//! reaches [`Session::run`]: one arm of a declared bench, through the real
 //! lifecycle up to the build. The params bind with the real binder against
 //! the real resolved view of the project's composed config, every host
 //! section replaced by the one the spec gives (held to the host schema a
@@ -25,9 +25,10 @@ mod spec;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use super::{Frozen, freeze};
+use super::freeze_with_library;
+use crate::bench::library::Library;
 use crate::bench::lua::{self, Abort, Value};
 use crate::bench::{FindingOwner, ScriptFinding, json, params, registry, view};
 use crate::config::bench::Bench;
@@ -44,6 +45,39 @@ pub(crate) struct Context {
     pub(crate) project_root: PathBuf,
     /// `bench_lib`, which no test file may be a module of.
     pub(crate) library: Option<PathBuf>,
+}
+
+struct Session {
+    context: Context,
+    sources: Mutex<Sources>,
+}
+
+// Freeze on first use so a bind refusal or an unused bench needs no source.
+// Keep failures too, so later cases see the same snapshot across test files.
+#[derive(Default)]
+struct Sources {
+    scripts: BTreeMap<String, Result<Arc<lua::Script>, Arc<DevError>>>,
+    libraries: BTreeMap<PathBuf, Result<Arc<Library>, Arc<DevError>>>,
+}
+
+impl Sources {
+    fn script(&mut self, bench: &Bench) -> Result<Arc<lua::Script>, Abort> {
+        let libraries = &mut self.libraries;
+        self.scripts
+            .entry(bench.name.clone())
+            .or_insert_with(|| {
+                freeze_with_library(bench, |dir| {
+                    libraries
+                        .entry(dir.to_path_buf())
+                        .or_insert_with(|| Library::read(dir).map(Arc::new).map_err(Arc::new))
+                        .clone()
+                })
+                .map(|frozen| Arc::new(frozen.script))
+            })
+            .as_ref()
+            .map(Arc::clone)
+            .map_err(|error| fixture_fault(format!("run(): {error}")))
+    }
 }
 
 /// The file name a `binary()` result names the build by: the spec's
@@ -68,7 +102,7 @@ fn program(spec: &spec::Spec, bench: &Bench) -> Result<String, String> {
 
 /// A test file's driver: `run(spec)` against the context.
 struct Driver {
-    context: Arc<Context>,
+    session: Arc<Session>,
 }
 
 impl lua::Driver for Driver {
@@ -79,7 +113,7 @@ impl lua::Driver for Driver {
         super::host::stop_pending()
     }
     fn run(&mut self, spec: Value) -> Result<Value, Abort> {
-        self.context.run(spec)
+        self.session.run(spec)
     }
 }
 
@@ -92,7 +126,11 @@ pub(crate) struct SuiteRun {
 
 /// Run each test through the descriptor discovery inspected. A stop ends the run.
 pub(crate) fn run_files(context: Context, dir: &Path) -> Result<SuiteRun, DevError> {
-    let context = Arc::new(context);
+    let session = Arc::new(Session {
+        context,
+        sources: Mutex::default(),
+    });
+    let context = &session.context;
     let libraries: std::collections::BTreeSet<&std::path::Path> = context
         .benches
         .values()
@@ -101,7 +139,7 @@ pub(crate) fn run_files(context: Context, dir: &Path) -> Result<SuiteRun, DevErr
         .collect();
     let mut cases = Vec::new();
     let (paths, discovery) =
-        registry::discover_tests(dir, |file, held| run_file(&context, file, held, &mut cases))?;
+        registry::discover_tests(dir, |file, held| run_file(&session, file, held, &mut cases))?;
     let mut execution = crate::bench::test_overlaps(&paths, &context.benches, &libraries);
     execution.extend(cases);
     Ok(SuiteRun {
@@ -112,7 +150,7 @@ pub(crate) fn run_files(context: Context, dir: &Path) -> Result<SuiteRun, DevErr
 }
 
 fn run_file(
-    context: &Arc<Context>,
+    session: &Arc<Session>,
     file: &Path,
     held: &std::fs::File,
     findings: &mut Vec<ScriptFinding>,
@@ -139,12 +177,12 @@ fn run_file(
             return Ok(());
         }
     };
-    let root = context.project_root.display().to_string();
+    let root = session.context.project_root.display().to_string();
     let ran = lua::run_suite(
         &script,
         &[("project_root", root)],
         Driver {
-            context: Arc::clone(context),
+            session: Arc::clone(session),
         },
     );
     for case in &ran.cases {
@@ -190,17 +228,18 @@ impl Ended {
     }
 }
 
-impl Context {
+impl Session {
     /// One arm of the spec's bench, through bind, `validate()`,
     /// `preflight()` and `bench()`, as far as it gets: the result table,
     /// or the fault that fails the test.
     fn run(&self, spec: Value) -> Result<Value, Abort> {
         let spec = spec::parse(spec).map_err(|why| fixture_fault(format!("run(): {why}")))?;
-        let bench = self.benches.get(&spec.bench).ok_or_else(|| {
+        let benches = &self.context.benches;
+        let bench = benches.get(&spec.bench).ok_or_else(|| {
             fixture_fault(format!(
                 "run(): no bench named {}; declared: {}",
                 spec.bench,
-                self.benches.keys().cloned().collect::<Vec<_>>().join(", ")
+                benches.keys().cloned().collect::<Vec<_>>().join(", ")
             ))
         })?;
         let view = self.view(spec.host.as_ref())?;
@@ -250,6 +289,7 @@ impl Context {
     /// load judges one, as the selected host.
     fn view(&self, host: Option<&toml::Table>) -> Result<view::View, Abort> {
         let mut composed: toml::Table = self
+            .context
             .composed
             .iter()
             .filter(|(key, value)| *key != "host" && !crate::config::is_host_key(key, value))
@@ -263,7 +303,11 @@ impl Context {
             hosts.insert(TEST_HOST.into(), section);
             composed.insert("host".into(), toml::Value::Table(hosts));
         }
-        Ok(view::build(&composed, TEST_HOST, &self.project_root))
+        Ok(view::build(
+            &composed,
+            TEST_HOST,
+            &self.context.project_root,
+        ))
     }
 
     #[allow(clippy::too_many_lines)] // The lifecycle in its order, each stage's ending beside it.
@@ -341,9 +385,13 @@ impl Context {
                  holds the inputs' contents, and the iteration makes everything else"
             )));
         }
-        let frozen: Frozen = freeze(bench).map_err(|e| fixture_fault(format!("run(): {e}")))?;
+        let script = self
+            .sources
+            .lock()
+            .map_err(|_| fixture_fault("run(): the suite's source cache is poisoned"))?
+            .script(bench)?;
         let config = Arc::new(view.lua());
-        if let Some(why) = crate::bench::unvalidated(bench, frozen.script.has_validate()) {
+        if let Some(why) = crate::bench::unvalidated(bench, script.has_validate()) {
             unconsumed(spec, 0, 0)?;
             return Ok(Ended::at(
                 "validate",
@@ -351,16 +399,12 @@ impl Context {
                 Some(format!("[bench.{}] {why}", bench.name)),
             ));
         }
-        if frozen.script.has_validate() {
+        if script.has_validate() {
             let host = super::validate::ValidateHost {
                 config: Arc::clone(&config),
             };
-            let (ran, _) = lua::run_hook(
-                lua::Hook::Validate,
-                &frozen.script,
-                &bound.preflight_args(),
-                host,
-            );
+            let (ran, _) =
+                lua::run_hook(lua::Hook::Validate, &script, &bound.preflight_args(), host);
             modules.extend(ran.modules);
             if let Some(ended) = hook_ended("validate", ran.outcome, None)? {
                 unconsumed(spec, 0, 0)?;
@@ -369,16 +413,11 @@ impl Context {
         }
         // The pure decision runs as a real one does; the trim itself is
         // the host's and never runs here.
-        if frozen.script.has_fstrim() {
+        if script.has_fstrim() {
             let host = super::validate::ValidateHost {
                 config: Arc::clone(&config),
             };
-            let (ran, _) = lua::run_hook(
-                lua::Hook::Fstrim,
-                &frozen.script,
-                &bound.preflight_args(),
-                host,
-            );
+            let (ran, _) = lua::run_hook(lua::Hook::Fstrim, &script, &bound.preflight_args(), host);
             modules.extend(ran.modules);
             if let Some(ended) = hook_ended("fstrim", ran.outcome, None)? {
                 unconsumed(spec, 0, 0)?;
@@ -390,7 +429,7 @@ impl Context {
             fault: None,
         };
         let mut preflight_used = 0;
-        if frozen.script.has_preflight() {
+        if script.has_preflight() {
             let host = host::VirtualPreflight {
                 config: Arc::clone(&config),
                 inputs: inputs.clone(),
@@ -399,12 +438,8 @@ impl Context {
                 shared,
                 observed: Vec::new(),
             };
-            let (ran, host) = lua::run_hook(
-                lua::Hook::Preflight,
-                &frozen.script,
-                &bound.preflight_args(),
-                host,
-            );
+            let (ran, host) =
+                lua::run_hook(lua::Hook::Preflight, &script, &bound.preflight_args(), host);
             modules.extend(ran.modules);
             preflight_calls.extend(host.observed);
             preflight_used = spec.preflight_calls.len() - host.responses.len();
@@ -422,7 +457,7 @@ impl Context {
             spec.files.clone(),
             shared,
         );
-        let (sample, iteration) = lua::run_sample(&frozen.script, &bound.args(), iteration);
+        let (sample, iteration) = lua::run_sample(&script, &bound.args(), iteration);
         modules.extend(sample.modules);
         bench_calls.extend(iteration.observed);
         if let Some(fault) = iteration.shared.fault {

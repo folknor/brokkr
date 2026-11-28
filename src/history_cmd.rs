@@ -1,10 +1,14 @@
 //! Implementation of the `history` command and best-effort history recording.
 
+use std::time::Duration;
+
 use crate::error::DevError;
 use crate::git;
 use crate::history;
 use crate::host;
 use crate::project;
+
+const HISTORY_GIT_BUDGET: Duration = Duration::from_secs(3);
 
 pub(crate) struct HistoryQuery {
     pub id: Option<i64>,
@@ -71,16 +75,7 @@ pub(crate) fn record_history(
         // roots and include provenance for this best-effort metadata; the
         // watchdog backstop has no Detection and leaves these fields absent.
         let project_name = detection.map(|d| d.project.name().to_owned());
-        let (commit_hash, dirty) = match detection {
-            Some(d) => match git::collect_with_config_paths(
-                d.build_root.as_path(),
-                d.config_sources.included(),
-            ) {
-                Ok(gi) => (Some(gi.commit), Some(!gi.is_clean)),
-                Err(_) => (None, None),
-            },
-            None => (None, None),
-        };
+        let (commit_hash, dirty) = detection.map_or((None, None), git_provenance);
 
         let kernel = host::kernel::kernel_version();
         let avail_memory_mb = host::memory::host_available_mib();
@@ -114,4 +109,27 @@ pub(crate) fn record_history(
         // Keep late bookkeeping off stdout, which may end in a JSON trailer.
         Err(e) => crate::output::warn_forced(&format!("history: failed to write history: {e}")),
     }
+}
+
+fn git_provenance(detection: &project::Detection) -> (Option<git::ShortCommit>, Option<bool>) {
+    // History runs after the handler has returned. A slow repository may
+    // leave optional history fields empty; it must not extend the command
+    // by a fresh full read budget for every status or blob lookup.
+    let deadline = git::ReadDeadline::after(HISTORY_GIT_BUDGET);
+    let root = detection.build_root.as_path();
+    let Ok(commit) = git::head(root, deadline) else {
+        return (None, None);
+    };
+    let dirty = git::TreeState::read_measurement_with_deadline(
+        root,
+        detection.config_sources.included(),
+        deadline,
+    )
+    .ok()
+    .filter(|_| !deadline.expired() && !crate::shutdown::is_shutdown_requested())
+    .and_then(|state| {
+        let dirty = state.for_measurement_with_deadline(deadline);
+        (!deadline.expired() && !crate::shutdown::is_shutdown_requested()).then_some(dirty)
+    });
+    (Some(commit.short()), dirty)
 }

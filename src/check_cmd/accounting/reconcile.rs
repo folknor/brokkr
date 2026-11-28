@@ -10,7 +10,6 @@ use crate::test_runner::{
 };
 use super::journal::{
     JournalReader, JournalRecord, StreamOrigin, Termination, TerminationCause, TerminationScope,
-    validate_lane,
 };
 use super::plan::{AccountingPlan, BinaryUnit, ExecutionId, Inventory, LaneIdx, PairId};
 use super::super::Resolution;
@@ -545,12 +544,6 @@ pub(crate) fn reconcile_journal(
         ),
     };
 
-    if reader.is_legacy()
-        && let Some(path) = path
-    {
-        return reconcile_legacy_journal(plan, path);
-    }
-
     let mut superseded = BTreeMap::new();
     reader.replay(|record| {
         if let JournalRecord::LaneSuperseded { lane, reason } = record {
@@ -567,35 +560,7 @@ pub(crate) fn reconcile_journal(
     (suspects, reconciliation)
 }
 
-/// The legacy reader still accepts journals with no lane lifecycle markers.
-/// Check the run and its lane identities before accepting any of that evidence.
-fn reconcile_legacy_journal(plan: &AccountingPlan, path: &Path) -> (Vec<JournalRecord>, Reconciliation) {
-    let (mut records, mut closed, mut errors) = super::read_journal(path);
-    if let Some(JournalRecord::Opened { run_id }) = records.first()
-        && run_id != &plan.run_id
-    {
-        errors.push(format!("journal opening record names unexpected run {run_id:?}"));
-        closed = false;
-        records.clear();
-    }
-    let known = plan.lanes.iter().map(|lane| lane.lane.get()).collect();
-    records.retain(|record| match validate_lane(record, &known, None) {
-        Ok(()) => true,
-        Err(error) => {
-            if errors.len() < 32 {
-                errors.push(error);
-            }
-            false
-        }
-    });
-    let reconciliation = reconcile_records(plan, superseded_lanes(records.iter()), |visit| {
-        records.iter().for_each(visit);
-        (closed, errors)
-    });
-    records.retain(is_named_termination);
-    (records, reconciliation)
-}
-
+#[cfg(test)]
 fn superseded_lanes<'a>(records: impl Iterator<Item = &'a JournalRecord>) -> BTreeMap<usize, String> {
     records.filter_map(|record| match record {
         JournalRecord::LaneSuperseded { lane, reason } => Some((*lane, reason.clone())),

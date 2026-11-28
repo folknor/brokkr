@@ -378,7 +378,7 @@ fn extension(shared: &Shared) -> Extension {
     shared.collector.kick();
     Extension {
         activities,
-        activities_omitted: 0,
+        activities_omitted: snap.activities_omitted,
         narration: snap.narration.map(|(text, at)| (text, ms(at))),
         marker: snap.marker.map(|(name, at)| (name, ms(at))),
         sample: shared.collector.cached(),

@@ -71,10 +71,9 @@ With `bench_scripts` set, the phase also refuses:
 These findings name the bench or the file, with no line: they're about where
 a script is, not what it says.
 
-With `bench_lib` set, the phase also checks every module in it, once, each
-finding naming the module's file. This needs a bench declared or
-`bench_scripts` set; without either the phase is inert, library and all. A
-module must pass four checks:
+The phase checks every `bench_lib` module once if you declare a bench or
+set `bench_scripts`. Each finding names the module's file. A module must
+pass four checks:
 
 - it compiles
 - it assigns no global: a module exports through what it returns, so it uses
@@ -627,10 +626,10 @@ against the directory of the config file that set it, as `script_file` is,
 so a shared include can keep its library beside it. Every bench of the
 project shares it.
 
-brokkr refuses a blank value or one that isn't a string. It reads the
-directory itself when `brokkr bench` starts, and when `brokkr check` runs in
-a project that declares a bench or sets `bench_scripts`. A directory that
-can't be read refuses there.
+brokkr refuses a blank value or one that isn't a string. A bench run or dry
+run reads the directory when it prepares the script. `brokkr check` reads
+it for the static module check if you declare a bench or set
+`bench_scripts`. A directory that can't be read fails those checks.
 
 Every module name is one regular file. Directory names and file stems with
 a dot cannot be part of a module name. brokkr follows the configured library
@@ -736,9 +735,10 @@ uses:
 brokkr reads and compiles each test through the file it inspected during
 discovery. The registry accounts for those same paths.
 
-A test file that is also a bench's `script_file` or a `bench_lib` module is
-a finding: each runs in a different Lua state by different rules. A
-`[bench_tests]` table isn't this key but a hostname section.
+Both commands report a test file whose path is a bench's `script_file` or
+a `bench_lib` module. They check for module paths even if you declare no
+benches or `bench_scripts` directory.
+A `[bench_tests]` table is a hostname section.
 
 ## Reserved names
 

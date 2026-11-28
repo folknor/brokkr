@@ -30,14 +30,9 @@ The gate doesn't resolve cargo-config target overrides.
 
 ## Ownership
 
-`clean` removes only what brokkr created, identified either by a
-brokkr-designated directory or by a name brokkr can construct. It never
-parses a filename to decide whether it owns it.
-
-brokkr builds the names it owns from configured values and matches them
-exactly, so a dataset `foo` never claims dataset `foo-bar`'s files. Anything
-it can't name that way is kept unconditionally, whatever its name looks
-like.
+`clean` identifies candidates by designated directories, reserved target
+prefixes, and exact names constructed from configuration. For example,
+the exact match for dataset `foo` leaves dataset `foo-bar`'s files alone.
 
 ## Kept stores
 
@@ -125,17 +120,17 @@ Bare `brokkr clean` removes the following paths after store maintenance:
 - **Verify output**: `TARGET/verify`, the output a pbfhogg verify of an older
   brokkr left, under the current cargo-resolved target root, where it wrote.
   A host `target` plays no part.
-- **Rustflags targets**: `TARGET/rustflags-*`, the per-sweep isolated target
-  dirs a `rustflags`-carrying `[[check]]` entry builds into, and the
-  per-recipe ones a script bench with `rustflags` builds the live tree into
-  (a `--commit` one's sit under its worktree target). They are reproducible
-  caches nothing else reaches. Clean takes them from cargo's real resolved
-  target dir, not a host `target` override, since that is where the check
-  phase built them. Clean removes them directly under the global lock.
-- **Leases**: in every project, first. Clean reclaims every free lease in
-  the launch lease store with its private directory, wherever that sits,
-  including a script-bench iteration's unless a borrow of it is still held.
-  It names each lease it keeps and why. Script-bench iterations live under
+- **Rustflags targets**: `TARGET/rustflags-*`, including
+  `rustflags-v1-sweep-HASH`, `rustflags-v1-bench-HASH`, and earlier key
+  formats. Clean takes these reproducible caches from Cargo's resolved
+  target directory and removes them under the global lock. A `--commit`
+  bench's cache sits under its worktree target directory, which
+  `--worktrees` can purge.
+- **Leases**: in every project, first. Clean reclaims free leases in the
+  launch lease store with the private resources their records establish. A
+  held borrow keeps its script-bench iteration. Clean names each lease it
+  keeps and why, including a free lease with an unreadable record.
+  Script-bench iterations live under
   `bench-iterations/` under the host's scratch, which clean never removes by
   name.
 - **Scratch**: its shape differs per project, as described after this list.

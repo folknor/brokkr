@@ -11,10 +11,10 @@
 //! as in `crate::test_orphans`: the kernel drops it however the waiter dies,
 //! and it answers the same from every PID namespace that shares the
 //! filesystem. A `.queued` or `.cancel` file whose flock can be taken belongs
-//! to a dead waiter and is swept; a `.pending` one only once it is also past
-//! [`PENDING_GRACE`]. A join that loses its own pending file to such a sweep
-//! starts again under a fresh token. A join that cannot complete refuses the
-//! acquisition: a waiter never waits unrecorded.
+//! to a dead waiter and is swept. A `.pending` file also has to meet the age
+//! check in [`pending_lock::sweep_pending`]. A join that loses its own pending
+//! file to such a sweep starts again under a fresh token. A join that cannot
+//! complete refuses the acquisition: a waiter never waits unrecorded.
 //!
 //! # Cancelling
 //!
@@ -71,7 +71,11 @@ use std::io::{self, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::os::unix::io::AsRawFd as _;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
+
+use crate::pending_lock::{
+    self, LockAccess, PENDING_EXT, PublishError, open_lock, try_exclusive, try_shared,
+};
 
 use super::RunToken;
 use super::lock_record::{escape_value, fields, unescape_value};
@@ -80,9 +84,6 @@ use super::lock_record::{escape_value, fields, unescape_value};
 const QUEUED_EXT: &str = "queued";
 /// A waiter whose cancel committed and that has not yet let go of its record.
 const CANCEL_EXT: &str = "cancel";
-/// A record between creation and its flock; renamed to [`QUEUED_EXT`] once
-/// complete and locked.
-const PENDING_EXT: &str = "pending";
 
 /// A waiter's place in the admission order (see the module doc).
 const TICKET_EXT: &str = "ticket";
@@ -92,9 +93,6 @@ const ADMIT_LOCK: &str = "admit.lock";
 /// How long a waiter's heartbeat may go unrefreshed before a waiter behind it
 /// may take the lock past it. Waiters refresh it every poll round.
 pub(super) const HEARTBEAT_GRACE: Duration = Duration::from_secs(1);
-
-/// How old an unlocked `.pending` file must be before a sweep deletes it.
-const PENDING_GRACE: Duration = Duration::from_secs(60);
 
 /// Join attempts before a waiter gives up and refuses.
 const JOIN_ATTEMPTS: usize = 3;
@@ -184,23 +182,6 @@ fn entry_path(dir: &Path, token: &RunToken, ext: &str) -> PathBuf {
     dir.join(format!("{}.{ext}", token.as_str()))
 }
 
-/// One non-blocking flock attempt: `Ok(true)` taken, `Ok(false)` held by
-/// another open file description.
-fn try_flock(file: &File, op: libc::c_int) -> io::Result<bool> {
-    loop {
-        // SAFETY: flock takes an fd we own for the duration of the call.
-        if unsafe { libc::flock(file.as_raw_fd(), op | libc::LOCK_NB) } == 0 {
-            return Ok(true);
-        }
-        let err = io::Error::last_os_error();
-        match err.raw_os_error() {
-            Some(libc::EINTR) => {}
-            Some(libc::EWOULDBLOCK) => return Ok(false),
-            _ => return Err(err),
-        }
-    }
-}
-
 /// This waiter's place in the queue. Dropping it leaves the queue: both of
 /// its names are removed, whichever one it holds by then.
 pub(super) struct Ticket {
@@ -208,13 +189,6 @@ pub(super) struct Ticket {
     token: RunToken,
     /// Holds the exclusive flock that proves this waiter is alive.
     file: File,
-}
-
-/// Why one join attempt failed.
-enum JoinFailure {
-    /// A sweep took this attempt's pending file; start again.
-    Raced,
-    Fatal(io::Error),
 }
 
 impl Ticket {
@@ -229,8 +203,8 @@ impl Ticket {
         for _ in 0..JOIN_ATTEMPTS {
             match Self::try_join(dir, &bytes) {
                 Ok(ticket) => return Ok(ticket),
-                Err(JoinFailure::Raced) => {}
-                Err(JoinFailure::Fatal(e)) => return Err(e),
+                Err(PublishError::Raced(_)) => {}
+                Err(PublishError::Failed(e)) => return Err(e),
             }
         }
         Err(io::Error::other(format!(
@@ -238,42 +212,21 @@ impl Ticket {
         )))
     }
 
-    fn try_join(dir: &Path, bytes: &[u8]) -> Result<Self, JoinFailure> {
-        let token = RunToken::mint()
-            .ok_or_else(|| JoinFailure::Fatal(io::Error::other("no entropy for a queue token")))?;
-        let pending = entry_path(dir, &token, PENDING_EXT);
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&pending)
-            .map_err(JoinFailure::Fatal)?;
-        match try_flock(&file, libc::LOCK_EX) {
-            Ok(true) => {}
-            // A sweep holds it and is about to remove it.
-            Ok(false) => return Err(JoinFailure::Raced),
-            Err(e) => {
-                drop(std::fs::remove_file(&pending));
-                return Err(JoinFailure::Fatal(e));
-            }
-        }
-        if let Err(e) = file.write_all(bytes) {
-            drop(std::fs::remove_file(&pending));
-            return Err(JoinFailure::Fatal(e));
-        }
-        match std::fs::rename(&pending, entry_path(dir, &token, QUEUED_EXT)) {
-            Ok(()) => Ok(Self {
-                dir: dir.to_owned(),
-                token,
-                file,
-            }),
-            // A sweep removed the pending name before this attempt locked it.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(JoinFailure::Raced),
-            Err(e) => {
-                drop(std::fs::remove_file(&pending));
-                Err(JoinFailure::Fatal(e))
-            }
-        }
+    fn try_join(dir: &Path, bytes: &[u8]) -> Result<Self, PublishError> {
+        let token = RunToken::mint().ok_or_else(|| {
+            PublishError::Failed(io::Error::other("no entropy for a queue token"))
+        })?;
+        let file = pending_lock::publish_with(
+            &entry_path(dir, &token, PENDING_EXT),
+            &entry_path(dir, &token, QUEUED_EXT),
+            |file| file.write_all(bytes),
+            |from, to| std::fs::rename(from, to),
+        )?;
+        Ok(Self {
+            dir: dir.to_owned(),
+            token,
+            file,
+        })
     }
 
     /// Whether a `brokkr kill` has cancelled this waiter: its `.queued` name
@@ -315,9 +268,12 @@ impl Ticket {
     pub(super) fn admit(&self, try_lock: &mut dyn FnMut() -> io::Result<bool>) -> io::Result<bool> {
         // The lockless look: only a waiter that may be next takes the mutex.
         let lookahead = index(&self.dir)?;
-        if let Some(mine) = lookahead.iter().position(|(_, token)| token == &self.token) {
-            for (_, token) in &lookahead[..mine] {
-                if place(&self.dir, token)? == Place::Fresh {
+        if let Some(mine) = lookahead
+            .iter()
+            .position(|ticket| ticket.token == self.token)
+        {
+            for ticket in &lookahead[..mine] {
+                if place(&self.dir, &ticket.token)? == Place::Fresh {
                     return Ok(false);
                 }
             }
@@ -327,7 +283,7 @@ impl Ticket {
         };
         let mut gone = Vec::new();
         let mut index = settled_index(&self.dir, &mut gone)?;
-        let mine = match index.iter().position(|(_, token)| token == &self.token) {
+        let mine = match index.iter().position(|ticket| ticket.token == self.token) {
             Some(mine) => mine,
             None => {
                 // First round under the mutex, or a forfeit: take the tail.
@@ -337,25 +293,24 @@ impl Ticket {
                 // order if interrupted. Refuse while the live tail is at MAX.
                 let seq = match index.last() {
                     None => 0,
-                    Some((seq, _)) => seq.checked_add(1).ok_or_else(|| {
+                    Some(tail) => tail.seq.checked_add(1).ok_or_else(|| {
                         io::Error::other("the queue ticket sequence is exhausted")
                     })?,
                 };
-                create_ticket(&self.dir, seq, &self.token)?;
-                index.push((seq, self.token.clone()));
+                index.push(create_ticket(&self.dir, seq, &self.token)?);
                 index.len() - 1
             }
         };
         let ahead = &index[..mine];
-        for (_, token) in ahead {
-            if place(&self.dir, token)? == Place::Fresh {
+        for ticket in ahead {
+            if place(&self.dir, &ticket.token)? == Place::Fresh {
                 return Ok(false);
             }
         }
         if !try_lock()? {
             return Ok(false);
         }
-        retire_tickets(&self.dir, gone.iter().chain(&index[..=mine]), admit);
+        retire_tickets(gone.iter().chain(&index[..=mine]), admit);
         Ok(true)
     }
 }
@@ -379,15 +334,15 @@ pub(super) fn admit_nonblocking(
     };
     let mut gone = Vec::new();
     let index = settled_index(dir, &mut gone)?;
-    for (_, token) in &index {
-        if place(dir, token)? == Place::Fresh {
+    for ticket in &index {
+        if place(dir, &ticket.token)? == Place::Fresh {
             return Ok(None);
         }
     }
     if !try_lock()? {
         return Ok(Some(false));
     }
-    retire_tickets(dir, gone.iter().chain(&index), admit);
+    retire_tickets(gone.iter().chain(&index), admit);
     Ok(Some(true))
 }
 
@@ -398,62 +353,60 @@ struct Admit {
 
 impl Admit {
     fn try_take(dir: &Path) -> io::Result<Option<Self>> {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(dir.join(ADMIT_LOCK))?;
-        Ok(try_flock(&file, libc::LOCK_EX)?.then_some(Self { _file: file }))
+        let file = open_lock(&dir.join(ADMIT_LOCK), LockAccess::ReadWriteCreate)?;
+        Ok(try_exclusive(&file)?.then_some(Self { _file: file }))
     }
+}
+
+struct IndexedTicket {
+    seq: u64,
+    token: RunToken,
+    // The numeric sequence can have several spellings. Retire the exact
+    // name we placed or scanned, including tickets from other binaries.
+    path: PathBuf,
 }
 
 fn ticket_path(dir: &Path, seq: u64, token: &RunToken) -> PathBuf {
     dir.join(format!("{seq:020}-{}.{TICKET_EXT}", token.as_str()))
 }
 
-fn create_ticket(dir: &Path, seq: u64, token: &RunToken) -> io::Result<()> {
+fn create_ticket(dir: &Path, seq: u64, token: &RunToken) -> io::Result<IndexedTicket> {
+    let path = ticket_path(dir, seq, token);
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(ticket_path(dir, seq, token))
-        .map(drop)
-}
-
-fn remove_ticket(dir: &Path, seq: u64, token: &RunToken) -> io::Result<()> {
-    match std::fs::remove_file(ticket_path(dir, seq, token)) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
+        .open(&path)
+        .map(drop)?;
+    Ok(IndexedTicket {
+        seq,
+        token: token.clone(),
+        path,
+    })
 }
 
 /// The exclusive try already succeeded. Keep it even if only some of the
 /// ticket deletions succeed, and release the admission mutex before printing.
-fn retire_tickets<'a>(
-    dir: &Path,
-    tickets: impl IntoIterator<Item = &'a (u64, RunToken)>,
-    admit: Admit,
-) {
+fn retire_tickets<'a>(tickets: impl IntoIterator<Item = &'a IndexedTicket>, admit: Admit) {
     let mut failures = Vec::new();
-    for (seq, token) in tickets {
-        if let Err(error) = remove_ticket(dir, *seq, token) {
-            failures.push((ticket_path(dir, *seq, token), error));
+    for ticket in tickets {
+        if let Err(error) = std::fs::remove_file(&ticket.path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            failures.push((&ticket.path, error));
         }
     }
     drop(admit);
     for (path, error) in failures {
         crate::output::warn(&format!(
             "cannot remove lock queue ticket {}: {error}",
-            crate::output::path(&path)
+            crate::output::path(path)
         ));
     }
 }
 
 /// Every ticket under `dir`, in seq order.
-fn index(dir: &Path) -> io::Result<Vec<(u64, RunToken)>> {
+fn index(dir: &Path) -> io::Result<Vec<IndexedTicket>> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -461,7 +414,8 @@ fn index(dir: &Path) -> io::Result<Vec<(u64, RunToken)>> {
     };
     let mut out = Vec::new();
     for entry in entries {
-        let name = entry?.file_name();
+        let entry = entry?;
+        let name = entry.file_name();
         let Some(stem) = name
             .to_str()
             .and_then(|n| n.strip_suffix(TICKET_EXT))
@@ -473,23 +427,27 @@ fn index(dir: &Path) -> io::Result<Vec<(u64, RunToken)>> {
             continue;
         };
         if let (Ok(seq), Some(token)) = (seq.parse::<u64>(), RunToken::parse(token)) {
-            out.push((seq, token));
+            out.push(IndexedTicket {
+                seq,
+                token,
+                path: entry.path(),
+            });
         }
     }
-    out.sort_by(|a, b| (a.0, a.1.as_str()).cmp(&(b.0, b.1.as_str())));
+    out.sort_by(|a, b| (a.seq, a.token.as_str()).cmp(&(b.seq, b.token.as_str())));
     Ok(out)
 }
 
 /// The admission index, with gone tickets saved for cleanup after a taken
 /// lock. Liveness decides whether a ticket holds a place. Deferring unlink
 /// failures keeps them out of admission and avoids warning every poll round.
-fn settled_index(dir: &Path, gone: &mut Vec<(u64, RunToken)>) -> io::Result<Vec<(u64, RunToken)>> {
+fn settled_index(dir: &Path, gone: &mut Vec<IndexedTicket>) -> io::Result<Vec<IndexedTicket>> {
     let mut out = Vec::new();
-    for (seq, token) in index(dir)? {
-        if place(dir, &token)? == Place::Gone {
-            gone.push((seq, token));
+    for ticket in index(dir)? {
+        if place(dir, &ticket.token)? == Place::Gone {
+            gone.push(ticket);
         } else {
-            out.push((seq, token));
+            out.push(ticket);
         }
     }
     Ok(out)
@@ -507,12 +465,12 @@ enum Place {
 }
 
 fn place(dir: &Path, token: &RunToken) -> io::Result<Place> {
-    let file = match File::open(entry_path(dir, token, QUEUED_EXT)) {
+    let file = match open_lock(&entry_path(dir, token, QUEUED_EXT), LockAccess::ReadOnly) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Place::Gone),
         Err(e) => return Err(e),
     };
-    if try_flock(&file, libc::LOCK_SH)? {
+    if try_shared(&file)? {
         return Ok(Place::Gone);
     }
     let age = file
@@ -561,23 +519,12 @@ fn sweep(dir: &Path) {
             continue;
         }
         let path = entry.path();
-        let eligible = match ext {
-            QUEUED_EXT | CANCEL_EXT => true,
-            PENDING_EXT => entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.elapsed().ok())
-                .is_some_and(|age| age >= PENDING_GRACE),
-            _ => false,
-        };
-        if !eligible {
-            continue;
-        }
-        if let Ok(file) = File::open(&path)
-            && matches!(try_flock(&file, libc::LOCK_EX), Ok(true))
-        {
-            drop(std::fs::remove_file(&path));
+        match ext {
+            QUEUED_EXT | CANCEL_EXT => pending_lock::sweep_unlocked(&path, LockAccess::ReadOnly),
+            PENDING_EXT => {
+                pending_lock::sweep_pending(&path, LockAccess::ReadOnly, SystemTime::now);
+            }
+            _ => {}
         }
     }
 }
@@ -625,7 +572,7 @@ pub fn list(dir: &Path) -> io::Result<Vec<Entry>> {
             CANCEL_EXT => Standing::Cancelling,
             _ => continue,
         };
-        let file = match File::open(entry.path()) {
+        let file = match open_lock(&entry.path(), LockAccess::ReadOnly) {
             Ok(file) => file,
             // Left the queue since the directory was read.
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -639,7 +586,7 @@ pub fn list(dir: &Path) -> io::Result<Vec<Entry>> {
             }
         };
         // A shared probe conflicts only with the waiter's exclusive flock.
-        let record = match try_flock(&file, libc::LOCK_SH) {
+        let record = match try_shared(&file) {
             // Nobody holds it: a dead waiter's leftover.
             Ok(true) => continue,
             // Through the descriptor already open: the record is immutable,
@@ -662,13 +609,13 @@ pub fn list(dir: &Path) -> io::Result<Vec<Entry>> {
     // one (joining, forfeited, or just admitted) by when they joined. Best
     // effort: `brokkr kill` cancels from this list, and needs only the
     // records, so an unreadable index costs the order and nothing else.
-    let seqs: std::collections::HashMap<String, u64> = index(dir)
+    let seqs: std::collections::HashMap<RunToken, u64> = index(dir)
         .unwrap_or_default()
         .into_iter()
-        .map(|(seq, token)| (token.as_str().to_owned(), seq))
+        .map(|ticket| (ticket.token, ticket.seq))
         .collect();
     out.sort_by_key(|e| {
-        let seq = seqs.get(e.token.as_str()).copied();
+        let seq = seqs.get(&e.token).copied();
         (
             seq.is_none(),
             seq,
@@ -723,7 +670,7 @@ pub fn cancel(dir: &Path, token: &RunToken) -> io::Result<Cancel> {
             Cancel::Left
         })
     };
-    let file = match File::open(&queued) {
+    let file = match open_lock(&queued, LockAccess::ReadOnly) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return gone(),
         Err(e) => return Err(e),
@@ -745,7 +692,7 @@ pub fn confirm(committed: &[&Committed], budget: Duration) -> Vec<io::Result<boo
     loop {
         for (state, one) in released.iter_mut().zip(committed) {
             if matches!(state, Ok(false)) {
-                *state = try_flock(&one.file, libc::LOCK_SH);
+                *state = try_shared(&one.file);
             }
         }
         let settled = released.iter().all(|s| !matches!(s, Ok(false)));
@@ -849,7 +796,11 @@ mod tests {
     }
 
     fn tokens(dir: &Path) -> Vec<RunToken> {
-        index(dir).unwrap().into_iter().map(|(_, t)| t).collect()
+        index(dir)
+            .unwrap()
+            .into_iter()
+            .map(|ticket| ticket.token)
+            .collect()
     }
 
     /// Set a ticket's heartbeat back past the grace, as a stopped waiter's.
