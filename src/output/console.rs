@@ -389,10 +389,12 @@ pub fn sidecar_msg(msg: &str) {
 /// Sidecar narration for requested provenance.
 pub use sidecar_msg as sidecar_info;
 
-/// A warning in sidecar provenance, kept off the query data stream.
-pub fn sidecar_warn(msg: &str) {
+/// A warning about a query's data, kept off the query's stdout stream.
+pub fn query_warn(msg: &str) {
     emit_text(Stream::Err, &prefixed("[warn]    ", msg));
 }
+
+pub use query_warn as sidecar_warn;
 
 /// An error in sidecar provenance, kept off the query data stream.
 pub fn sidecar_error(msg: &str) {

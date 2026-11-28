@@ -6,7 +6,7 @@
 //! A uuid prefix resolves across the typed stores (results.db and
 //! sidecar.db) and the project's script-bench runs at once; a prefix naming
 //! runs in both is ambiguous, and the typed aliases resolve first. This file
-//! also parses `--compare`'s operands (`UUID/ITER/CHILD` for a bench side).
+//! resolves the validated `--compare` operands into their selected runs.
 //! A typed run is read as it always was; a bench
 //! run is read one child of each selected iteration at a time (`bench.rs`),
 //! and the views (`views.rs`) are written once over either (`source.rs`).
@@ -25,7 +25,7 @@ use crate::db;
 use crate::db::paths::{results_db_path, sidecar_db_path};
 use crate::error::DevError;
 use crate::output;
-use crate::request::{SidecarQuery, SidecarView};
+use crate::request::{CompareOperand, SidecarQuery, SidecarView};
 use crate::sidecar_fmt::{CompareSide, Process, print_compare_timeline};
 use source::Source;
 
@@ -178,7 +178,7 @@ pub(crate) fn cmd_sidecar(
     }
     let stores = Stores { typed, bench };
     let uuid = match &q.view {
-        SidecarView::Compare { uuids: (a, b) } => return run_compare(&stores, a, b, q.human),
+        SidecarView::Compare { operands: (a, b) } => return run_compare(&stores, a, b, q.human),
         SidecarView::Summary { uuid }
         | SidecarView::Samples { uuid }
         | SidecarView::Markers { uuid }
@@ -331,34 +331,6 @@ fn with_resolved(
     }
 }
 
-/// A `--compare` operand: a uuid prefix, and for a script-bench run
-/// optionally `/ITER` and `/ITER/CHILD`.
-fn operand(value: &str) -> Result<(&str, Option<usize>, Option<usize>), DevError> {
-    let mut parts = value.split('/');
-    let prefix = parts.next().unwrap_or_default();
-    let mut number = |what: &str| -> Result<Option<usize>, DevError> {
-        parts
-            .next()
-            .map(|n| {
-                n.parse::<usize>().map_err(|_| {
-                    DevError::Usage(format!(
-                        "--compare: '{value}': {what} '{n}' is not a number (UUID, UUID/ITER or \
-                         UUID/ITER/CHILD)"
-                    ))
-                })
-            })
-            .transpose()
-    };
-    let iteration = number("iteration")?;
-    let child = number("child")?;
-    if parts.next().is_some() {
-        return Err(DevError::Usage(format!(
-            "--compare: '{value}' has more than UUID/ITER/CHILD"
-        )));
-    }
-    Ok((prefix, iteration, child))
-}
-
 /// One resolved `--compare` side, before its evidence is read.
 enum Side {
     Typed { id: db::RunId, best: usize },
@@ -369,11 +341,11 @@ enum Side {
 /// its best run; a bench side its result iteration unless `/ITER` names
 /// another, and the iteration's sole child unless `/CHILD` names one. A
 /// bench run without a result never compares, whatever the operand says.
-fn compare_side(stores: &Stores, value: &str) -> Result<Option<Side>, DevError> {
-    let (prefix, iteration, child) = operand(value)?;
+fn compare_side(stores: &Stores, operand: &CompareOperand) -> Result<Option<Side>, DevError> {
+    let CompareOperand { value, prefix, .. } = operand;
     match resolve(stores, prefix)? {
         Found::Typed(id) => {
-            if iteration.is_some() {
+            if operand.iteration.is_some() {
                 return Err(DevError::Usage(format!(
                     "--compare: '{value}': /ITER and /CHILD select a script-bench run's child; \
                      {prefix} is a typed run, compared at its best run"
@@ -389,8 +361,8 @@ fn compare_side(stores: &Stores, value: &str) -> Result<Option<Side>, DevError> 
                     db::short_uuid(&run.doc.uuid)
                 )));
             };
-            let iteration = iteration.unwrap_or(best).to_string();
-            let run = bench::select(*run, Some(&iteration), child)?;
+            let iteration = operand.iteration.unwrap_or(best).to_string();
+            let run = bench::select(*run, Some(&iteration), operand.child)?;
             if !run.has_child() {
                 return Err(DevError::Config(format!(
                     "--compare: '{value}': {}",
@@ -442,12 +414,18 @@ fn side_data(stores: &Stores, side: &Side) -> Result<SideData, DevError> {
 /// Two sessions' process streams, phase-aligned. Call streams, their
 /// boundaries and sink ends are not compared here, deliberately: the view is
 /// process-only (`docs/commands/measure.md`, Marker and counter rules).
-fn run_compare(stores: &Stores, uuid_a: &str, uuid_b: &str, human: bool) -> Result<(), DevError> {
-    // Each side must name exactly one run across every store.
-    let Some(a) = compare_side(stores, uuid_a)? else {
+fn run_compare(
+    stores: &Stores,
+    a: &CompareOperand,
+    b: &CompareOperand,
+    human: bool,
+) -> Result<(), DevError> {
+    // The request checked both operands' syntax. If A is missing, skip B's
+    // history lookup since there can be no timeline to compare.
+    let Some(a) = compare_side(stores, a)? else {
         return Ok(());
     };
-    let Some(b) = compare_side(stores, uuid_b)? else {
+    let Some(b) = compare_side(stores, b)? else {
         return Ok(());
     };
     for side in [&a, &b] {

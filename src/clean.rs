@@ -8,6 +8,7 @@ use crate::config;
 use crate::context::{bootstrap, bootstrap_config};
 use crate::error::DevError;
 use crate::litehtml;
+use crate::maintenance::ScanErrors;
 use crate::output;
 use crate::project::Project;
 use crate::worktree;
@@ -32,6 +33,7 @@ pub(crate) struct CleanOpts {
 struct Cleaner {
     dry_run: bool,
     hits: std::cell::Cell<usize>,
+    scans: std::cell::RefCell<ScanErrors>,
 }
 
 impl Cleaner {
@@ -39,6 +41,7 @@ impl Cleaner {
         Self {
             dry_run,
             hits: std::cell::Cell::new(0),
+            scans: std::cell::RefCell::default(),
         }
     }
 
@@ -274,9 +277,26 @@ pub(crate) fn cmd_clean(
         clean_litehtml(&state, &c)?;
     }
 
-    // An empty routine sweep says so once, instead of printing nothing (which
-    // reads as "did it run?"). Cargo and the deep flags report their own work.
-    if !cargo_swept && !maintenance_removed && !worktrees && !dry_run && c.hits.get() == 0 {
+    let worktree_inventory = if worktrees || !dry_run {
+        worktree::list_for_clean(worktree_root, &mut c.scans.borrow_mut())
+    } else {
+        Ok((Vec::new(), Vec::new()))
+    };
+    let scans = c.scans.borrow();
+    if dry_run {
+        scans.report("cleanup scan", output::dry_run_msg);
+    } else {
+        scans.report("cleanup scan", output::warn);
+    }
+    let (slots, legacy) = worktree_inventory?;
+    let found = slots.len() + legacy.len();
+    if !cargo_swept
+        && !maintenance_removed
+        && !worktrees
+        && !dry_run
+        && c.hits.get() == 0
+        && !scans.incomplete()
+    {
         output::run_msg("nothing to clean");
     }
 
@@ -284,39 +304,32 @@ pub(crate) fn cmd_clean(
         // Deep clean: `--worktrees` reclaims the expensive *persistent* state.
         // Legacy sibling worktrees (from before the `~/.brokkr/worktrees`
         // container) count and go too, or the move would orphan them.
-        let found =
-            worktree::list(worktree_root)?.len() + worktree::list_legacy(worktree_root)?.len();
         if dry_run {
             output::run_msg(&format!(
                 "would remove {}",
                 output::count(found, "worktree")
             ));
         } else {
-            let existing = found;
-            let removed = worktree::purge_all(worktree_root)?;
+            let removed = worktree::purge_all(worktree_root, &slots, &legacy)?;
             // Report found as well as removed. A bare "removed 0" reads as
             // "nothing to do", which is indistinguishable from "looked in the
             // wrong place" - and these worktrees carry an isolated target dir
             // each, so a cleanup that silently reclaims nothing is how the
             // cargo volume fills up. A worktree's target dir goes with it.
-            if removed == existing {
+            if removed == found {
                 output::run_msg(&format!("removed {}", output::count(removed, "worktree")));
             } else {
                 output::run_msg(&format!(
                     "removed {removed} of {} found",
-                    output::count(existing, "worktree")
+                    output::count(found, "worktree")
                 ));
             }
         }
-    } else if !dry_run {
-        let existing =
-            worktree::list(worktree_root)?.len() + worktree::list_legacy(worktree_root)?.len();
-        if existing > 0 {
-            output::run_msg(&format!(
-                "{} persistent; run `brokkr clean --worktrees` to remove",
-                output::count(existing, "worktree"),
-            ));
-        }
+    } else if found > 0 {
+        output::run_msg(&format!(
+            "{} persistent; run `brokkr clean --worktrees` to remove",
+            output::count(found, "worktree"),
+        ));
     }
 
     Ok(())
@@ -411,7 +424,9 @@ fn clean_isolated_targets(target_dir: &Path, c: &Cleaner) -> Result<(), DevError
         crate::target_namespace::UNIFY_PREFIX,
         crate::target_namespace::FIXTURE_PREFIX,
     ] {
-        for path in layout::PrefixedTargets::new(target_dir, prefix).existing_dirs() {
+        for path in layout::PrefixedTargets::new(target_dir, prefix)
+            .existing_dirs(&mut c.scans.borrow_mut())
+        {
             if c.dir(&path)? {
                 isolated += 1;
             }
@@ -509,13 +524,21 @@ fn clean_sidecar_fifos(state: &layout::ProjectState, c: &Cleaner) -> Result<(), 
 fn clean_library_runs(paths: &config::ResolvedPaths, c: &Cleaner) -> Result<(), DevError> {
     let layout = layout::PbfhoggLayout::new(paths);
     let mut removed = 0usize;
-    for (scenario, runs) in layout.library_run_dirs() {
-        for run in &runs {
-            removed += usize::from(c.guarded_dir(run)?);
+    let mut scan = c.scans.borrow_mut();
+    for scenario in layout.library_scenarios(&mut scan) {
+        for run in layout::PbfhoggLayout::library_dirs(&scenario, &mut scan) {
+            removed += usize::from(c.guarded_dir(&run)?);
         }
-        let empty = std::fs::read_dir(&scenario).is_ok_and(|mut e| e.next().is_none());
-        if empty && !c.dry_run {
-            c.guarded_dir(&scenario)?;
+        if !c.dry_run
+            && let Some(mut entries) = scan.read_dir(&scenario, &scenario)
+        {
+            match entries.next() {
+                None => {
+                    c.guarded_dir(&scenario)?;
+                }
+                Some(Err(e)) => scan.entry(&scenario, e),
+                Some(Ok(_)) => {}
+            }
         }
     }
     if removed > 0 {
@@ -533,7 +556,9 @@ fn clean_library_runs(paths: &config::ResolvedPaths, c: &Cleaner) -> Result<(), 
 /// changes or a key format retires.
 fn clean_rustflags_target_dirs(target_dir: &Path, c: &Cleaner) -> Result<(), DevError> {
     let mut removed = 0usize;
-    for path in layout::PrefixedTargets::rustflags(target_dir).existing_dirs() {
+    for path in
+        layout::PrefixedTargets::rustflags(target_dir).existing_dirs(&mut c.scans.borrow_mut())
+    {
         if c.dir(&path)? {
             removed += 1;
         }

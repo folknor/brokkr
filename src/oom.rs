@@ -2,7 +2,7 @@
 //! preferred target.
 
 use std::io;
-use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // The largest oom_score_adj the kernel accepts.
 const PREFERRED_OOM_SCORE_ADJ: &[u8] = b"1000";
@@ -11,25 +11,9 @@ const PREFERRED_OOM_SCORE_ADJ: &[u8] = b"1000";
 ///
 /// Writes `1000` to `/proc/self/oom_score_adj` in the child process before
 /// exec, so the Linux OOM killer targets the benchmark rather than the desktop.
-/// Uses raw libc syscalls (async-signal-safe between fork and exec).
-/// This is best effort for children on hosts or in sandboxes without writable
-/// procfs. A score adjustment failure cannot refuse the launch.
-pub fn protect_child(cmd: &mut Command) {
-    use std::os::unix::process::CommandExt;
-
-    // SAFETY: Between fork and exec only async-signal-safe functions are allowed.
-    // libc::open, libc::write, libc::close are all async-signal-safe per POSIX.
-    unsafe {
-        cmd.pre_exec(|| {
-            // This hook has no parent diagnostics channel. Keep optional
-            // procfs failures out of both the launch result and child stderr.
-            drop(set_preferred_score());
-            Ok(())
-        });
-    }
-}
-
-fn set_preferred_score() -> io::Result<()> {
+/// Uses raw libc syscalls so it can run between fork and exec. The spawn
+/// owner reports an error in the parent and still lets the child exec.
+pub(crate) fn protect_child() -> io::Result<()> {
     // SAFETY: the path and score are static and the descriptor is ours to
     // write and close. All errors retain their errno and require no allocation.
     unsafe {
@@ -53,6 +37,19 @@ fn set_preferred_score() -> io::Result<()> {
                 }
             },
         )
+    }
+}
+
+/// Report the first failure in this process, to the run log only. An
+/// unwritable procfs (a container without permission) fails for every child
+/// of every command, so a console line would repeat on each invocation.
+pub(crate) fn report_failure(program: &str, errno: libc::c_int) {
+    static REPORTED: AtomicBool = AtomicBool::new(false);
+    if !REPORTED.swap(true, Ordering::Relaxed) {
+        let error = io::Error::from_raw_os_error(errno);
+        crate::output::detail(&format!(
+            "could not set the OOM score for {program}: {error}"
+        ));
     }
 }
 

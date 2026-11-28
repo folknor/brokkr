@@ -277,11 +277,6 @@ fn mark_historical_clock_outliers(conn: &rusqlite::Connection) -> Result<(), Dev
     Ok(())
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn stored_run_idx(raw: i64) -> usize {
-    raw.max(0) as usize
-}
-
 fn drop_summary_payload(conn: &rusqlite::Connection) -> Result<(), DevError> {
     for column in ["vm_hwm_kb", "sample_count", "marker_count", "wall_time_ms"] {
         if super::store::column_exists(conn, "sidecar_summary", column)? {
@@ -331,6 +326,18 @@ fn invalid_stored_text(column: usize, message: &'static str) -> rusqlite::Error 
         rusqlite::types::Type::Text,
         std::io::Error::new(std::io::ErrorKind::InvalidData, message).into(),
     )
+}
+
+/// Decode a stored index as usize; a negative value is a conversion failure.
+fn decode_index(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<usize> {
+    let value: i64 = row.get(column)?;
+    usize::try_from(value).map_err(|_| {
+        rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Integer,
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "negative stored index").into(),
+        )
+    })
 }
 
 fn decode_drops(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<u64> {
@@ -659,7 +666,8 @@ fn sql_run_index(idx: usize) -> Result<i64, DevError> {
 impl SidecarDb {
     /// Query metadata for one identity already resolved by `RunStore`.
     /// Missing metadata keeps the historical default, while database errors
-    /// remain visible to the caller.
+    /// remain visible to the caller. Counts and run indices decode as usize,
+    /// so a malformed stored index cannot acquire run zero's identity.
     pub(crate) fn query_meta_for(&self, id: &RunId) -> Result<(usize, usize), DevError> {
         let found = self
             .conn
@@ -667,12 +675,7 @@ impl SidecarDb {
                 "SELECT best_run_idx, total_runs FROM sidecar_meta
                  WHERE result_uuid = ?1",
                 rusqlite::params![id.as_str()],
-                |row| {
-                    let best: i64 = row.get(0)?;
-                    let total: i64 = row.get(1)?;
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                    Ok((best.max(0) as usize, total.max(0) as usize))
-                },
+                |row| Ok((decode_index(row, 0)?, decode_index(row, 1)?)),
             )
             .optional()?;
         Ok(found.unwrap_or((0, 1)))
@@ -715,10 +718,10 @@ impl SidecarDb {
         )?;
         let selected = run_idx.map(sql_run_index).transpose()?;
         let rows = stmt.query_map(rusqlite::params![id.as_str(), selected], |row| {
-            let run: i64 = row.get(0)?;
             let count: i64 = row.get(1)?;
             Ok((
-                stored_run_idx(run),
+                // Decode as usize so a corrupt index cannot name run zero.
+                decode_index(row, 0)?,
                 crate::sidecar::ClockOutliers {
                     count: usize::try_from(count).unwrap_or(usize::MAX),
                     min_us: row.get(2)?,
@@ -799,6 +802,8 @@ impl SidecarDb {
     // -------------------------------------------------------------------
 
     /// Query samples for an identity already resolved by `RunStore`.
+    /// The typed all-run sample stream historically has no per-sample run
+    /// identity. Only the selected-run query uses the run index as a filter.
     pub(crate) fn query_samples_for(
         &self,
         id: &RunId,
@@ -861,7 +866,7 @@ impl SidecarDb {
                 marker_idx: row.get(0)?,
                 timestamp_us: row.get(1)?,
                 name: row.get(2)?,
-                run_idx: stored_run_idx(row.get(3)?),
+                run_idx: decode_index(row, 3)?,
                 call: row.get(4)?,
             })
         };
@@ -901,7 +906,7 @@ impl SidecarDb {
                 timestamp_us: row.get(0)?,
                 name: row.get(1)?,
                 value: row.get(2)?,
-                run_idx: stored_run_idx(row.get(3)?),
+                run_idx: decode_index(row, 3)?,
                 call: row.get(4)?,
             })
         };
@@ -934,7 +939,7 @@ impl SidecarDb {
                 seal_us: row.get(3)?,
                 stream_state: row.get(4)?,
                 stream_drops: decode_drops(row, 5)?,
-                run_idx: stored_run_idx(row.get(6)?),
+                run_idx: decode_index(row, 6)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(DevError::from)
@@ -976,7 +981,7 @@ impl SidecarDb {
                 _ => return Err(invalid_stored_text(4, "unknown sidecar sink record kind")),
             };
             Ok(crate::sidecar::StoredSinkEnd {
-                run_idx: stored_run_idx(row.get(0)?),
+                run_idx: decode_index(row, 0)?,
                 record_idx: row.get(1)?,
                 timestamp_us: row.get(2)?,
                 call: row.get(3)?,

@@ -813,7 +813,7 @@ fn compute_tree_digest(
 ) -> Result<TreeDigest, DevError> {
     let mut entries: Vec<(String, Xxh128)> = Vec::new();
     let mut cache = HashCache::load(project_root);
-    let walked = collect_tree_entries(root, root, &mut cache, &mut entries);
+    let walked = collect_tree_entries(root, &mut cache, &mut entries);
     // Saved even when the walk failed part-way: the digests it did compute
     // are correct and cost a full read each.
     if save_cache {
@@ -830,7 +830,10 @@ fn compute_tree_digest(
         )]));
     }
 
-    entries.sort();
+    // The existing digest format sorts whole relative path strings and then
+    // digest values, including when lossy names compare equal. Keep that
+    // ordering and cover every entry so existing dataset pins still verify.
+    entries.sort_unstable();
 
     let mut hasher = Xxh3::new();
     for (rel, digest) in &entries {
@@ -846,46 +849,64 @@ fn compute_tree_digest(
 /// Walk `dir`, pushing `(path relative to root, digest)` for every entry.
 fn collect_tree_entries(
     root: &Path,
-    dir: &Path,
     cache: &mut HashCache,
     out: &mut Vec<(String, Xxh128)>,
 ) -> Result<(), DevError> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        // `symlink_metadata`, not `metadata`: the distinction between a symlink
-        // and what it points at is the whole reason links are not followed.
-        let meta = std::fs::symlink_metadata(&path)?;
-
-        let rel = path
-            .strip_prefix(root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .into_owned();
-
-        if meta.is_dir() {
-            collect_tree_entries(root, &path, cache, out)?;
-        } else if meta.is_symlink() {
-            let target = std::fs::read_link(&path)?;
-            let mut hasher = Xxh3::new();
-            hasher.update(b"symlink\0");
-            hasher.update(target.as_os_str().as_encoded_bytes());
-            out.push((rel, Xxh128(hasher.digest128().to_be_bytes())));
-        } else if meta.is_file() {
-            // A regular file: its `symlink_metadata` is its metadata.
-            out.push((rel, hash_file_cached(&path, &meta, cache)?));
-        } else {
-            // A FIFO would block the walk, a device would hash whatever it
-            // yields (forever, for `/dev/zero`), and a socket cannot be read:
-            // none is content a pin can describe.
-            return Err(DevError::Preflight(vec![format!(
-                "{} is neither a regular file, a directory nor a link: a tree digest cannot \
-                 cover it",
-                crate::output::path(&path)
-            )]));
+    // The final sort determines the digest order. Visit each directory with
+    // one open reader, regardless of depth. An entry or time limit could
+    // refuse a previously valid dataset pin, so finish the full walk.
+    let mut pending = vec![root.to_owned()];
+    while let Some(dir) = pending.pop() {
+        let entries =
+            std::fs::read_dir(&dir).map_err(|e| tree_io("cannot open directory", &dir, e))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| tree_io("cannot read directory entry in", &dir, e))?;
+            let path = entry.path();
+            // Inspect links as entries, so the digest records their text.
+            let meta = entry
+                .metadata()
+                .map_err(|e| tree_io("cannot inspect", &path, e))?;
+            if meta.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .into_owned();
+            let digest = if meta.is_symlink() {
+                let target =
+                    std::fs::read_link(&path).map_err(|e| tree_io("cannot read link", &path, e))?;
+                let mut hasher = Xxh3::new();
+                hasher.update(b"symlink\0");
+                hasher.update(target.as_os_str().as_encoded_bytes());
+                Xxh128(hasher.digest128().to_be_bytes())
+            } else if meta.is_file() {
+                hash_file_cached(&path, &meta, cache).map_err(|error| match error {
+                    DevError::Io(source) => tree_io("cannot hash", &path, source),
+                    other => other,
+                })?
+            } else {
+                // Special files have no finite content a pin can describe.
+                return Err(DevError::Preflight(vec![format!(
+                    "{} is neither a regular file, a directory nor a link: a tree digest cannot \
+                     cover it",
+                    crate::output::path(&path)
+                )]));
+            };
+            out.push((rel, digest));
         }
     }
     Ok(())
+}
+
+#[allow(clippy::needless_pass_by_value)] // Called with the error a `map_err` hands over.
+fn tree_io(action: &str, path: &Path, source: std::io::Error) -> DevError {
+    DevError::Io(std::io::Error::new(
+        source.kind(),
+        format!("{action} {}: {source}", crate::output::path(path)),
+    ))
 }
 
 // ---------------------------------------------------------------------------

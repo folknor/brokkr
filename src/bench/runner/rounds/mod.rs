@@ -621,6 +621,8 @@ fn execute(
     let made = build_all(&run, &tree, keep, &mut destination, &mut failed)?;
     run_cells(&run, &made, &mut sinces, &mut destination, &mut failed)?;
     let id = crate::db::short_uuid(&run.invocation);
+    // The bench tag uses the persistent console renderer, as do per-run
+    // receipts. Both retrieval hints are visible at every verbosity.
     output::bench_msg(&format!(
         "invocation {id}: `brokkr results --invocation {id}` summarizes it"
     ));

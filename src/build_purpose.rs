@@ -65,7 +65,7 @@ impl From<RustProfile> for Profile {
 
 struct Policy {
     features: bool,
-    worktree_target: bool,
+    worktree_dirs: bool,
     dev_flag: Option<&'static str>,
     release_flag: Option<&'static str>,
 }
@@ -77,35 +77,33 @@ impl Purpose {
         match self {
             Self::Run | Self::Build => Policy {
                 features: true,
-                // `build::cargo_build` sets the worktree target override for
-                // its build, metadata query and executable lookup. Foreground
-                // `run --commit` sets it in `runnables::cmd_run` for the
-                // `cargo_captured` build and the `cargo run` that launches it.
-                worktree_target: false,
+                // BuildRecipe can use a more specific bench rustflags dir.
+                // Foreground run prepares its worktree env before discovery.
+                worktree_dirs: false,
                 dev_flag: None,
                 release_flag: Some("--release"),
             },
             Self::Install => Policy {
                 features: false,
-                worktree_target: false,
+                worktree_dirs: false,
                 dev_flag: Some("--debug"),
                 release_flag: None,
             },
             Self::MemberCheck => Policy {
                 features: false,
-                worktree_target: false,
+                worktree_dirs: false,
                 dev_flag: None,
                 release_flag: Some("--release"),
             },
             Self::Check => Policy {
                 features: true,
-                worktree_target: false,
+                worktree_dirs: false,
                 dev_flag: None,
                 release_flag: Some("--release"),
             },
             Self::Crit => Policy {
                 features: false,
-                worktree_target: true,
+                worktree_dirs: true,
                 dev_flag: None,
                 release_flag: None,
             },
@@ -267,10 +265,6 @@ pub(crate) struct Shape {
     pub(crate) env: Vec<(String, String)>,
 }
 
-pub(crate) fn target_dir_override(build_root: &Path) -> Option<String> {
-    crate::worktree::isolated_target_dir(build_root).map(|path| path.display().to_string())
-}
-
 pub(crate) fn profile_args(purpose: Purpose, profile: &Profile) -> Vec<String> {
     let policy = purpose.policy();
     let flag = match profile {
@@ -293,13 +287,11 @@ pub(crate) fn resolve(request: Request<'_>) -> Shape {
     }
     args.extend(request.targets);
     let mut env = request.env;
-    if let Some(dir) = request
-        .build_root
-        .filter(|_| policy.worktree_target)
-        .and_then(target_dir_override)
-    {
-        env.retain(|(key, _)| key != "CARGO_TARGET_DIR");
-        env.push(("CARGO_TARGET_DIR".into(), dir));
+    if let Some(root) = request.build_root.filter(|_| policy.worktree_dirs) {
+        for (key, value) in environment::worktree_env(root) {
+            env.retain(|(existing, _)| *existing != key);
+            env.push((key, value));
+        }
     }
     Shape { args, env }
 }

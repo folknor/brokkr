@@ -12,6 +12,7 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 use crate::config;
+use crate::maintenance::ScanErrors;
 
 /// The project-local state directory's name, relative to the project root.
 pub(crate) const PROJECT_STATE_DIR: &str = ".brokkr";
@@ -304,28 +305,19 @@ impl<'a> PbfhoggLayout<'a> {
         scratch_dir.join("library")
     }
 
-    /// Every directory under [`library_runs`](Self::library_runs) that
-    /// holds runs, and the run directories in each, in name order.
-    pub(crate) fn library_run_dirs(&self) -> Vec<(PathBuf, Vec<PathBuf>)> {
-        let list = |dir: &Path| -> Vec<PathBuf> {
-            let Ok(entries) = std::fs::read_dir(dir) else {
-                return Vec::new();
-            };
-            let mut dirs: Vec<PathBuf> = entries
-                .flatten()
-                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-                .map(|e| e.path())
-                .collect();
-            dirs.sort();
-            dirs
+    /// Scenario directories under the retired library root, in name order.
+    pub(crate) fn library_scenarios(&self, scan: &mut ScanErrors) -> Vec<PathBuf> {
+        Self::library_dirs(&Self::library_runs(self.scratch()), scan)
+    }
+
+    /// Run directories for one scenario, in name order.
+    pub(crate) fn library_dirs(dir: &Path, scan: &mut ScanErrors) -> Vec<PathBuf> {
+        let Some(entries) = scan.read_dir(dir, dir) else {
+            return Vec::new();
         };
-        list(&Self::library_runs(self.scratch()))
-            .into_iter()
-            .map(|scenario| {
-                let runs = list(&scenario);
-                (scenario, runs)
-            })
-            .collect()
+        let mut found = scan.matching_dirs(dir, entries, |_| true);
+        found.sort();
+        found
     }
 
     pub(crate) fn multi_extract_dir(scratch_dir: &Path) -> PathBuf {
@@ -517,21 +509,15 @@ impl<'a> PrefixedTargets<'a> {
         Self::new(target_root, crate::target_namespace::RUSTFLAGS_PREFIX)
     }
 
-    pub(crate) fn existing_dirs(&self) -> Vec<PathBuf> {
-        let Ok(entries) = std::fs::read_dir(self.target_root) else {
+    pub(crate) fn existing_dirs(&self, scan: &mut ScanErrors) -> Vec<PathBuf> {
+        let Some(entries) = scan.read_dir(self.target_root, self.target_root) else {
             return Vec::new();
         };
-        entries
-            .flatten()
-            .filter_map(|entry| {
-                let is_reserved = entry
-                    .file_name()
-                    .to_string_lossy()
-                    .strip_prefix(self.prefix)
-                    .is_some_and(|rest| !rest.is_empty());
-                (is_reserved && entry.file_type().ok()?.is_dir()).then(|| entry.path())
-            })
-            .collect()
+        scan.matching_dirs(self.target_root, entries, |name| {
+            name.to_string_lossy()
+                .strip_prefix(self.prefix)
+                .is_some_and(|rest| !rest.is_empty())
+        })
     }
 }
 

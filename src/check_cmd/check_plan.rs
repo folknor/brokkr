@@ -4,8 +4,8 @@
 // the profile and its claim, the tested sweeps and lint lanes, the doctest
 // carriers a complete claim derives, the skipped phases, the serial-build
 // answers and every phase's lane selection. `cmd_check` executes the plan;
-// `cmd_check_audit` renders it. Neither re-derives any of it, so the audit
-// cannot describe a run the check would not make.
+// `cmd_check_audit` renders it, including the doctest rules it can judge
+// against the planning snapshot.
 //
 // Planning builds nothing, but it is not pure: it may read `cargo metadata`
 // (parallel promotion, feature projection, a complete claim's doc facts), git
@@ -89,13 +89,14 @@ pub(crate) struct CheckPlan<'a> {
     claim: Claim,
     /// The profile's `skip_phases`.
     skip_phases: &'a [String],
-    /// The phases the markdown-only shortcut skips; empty when it does not apply.
-    prose_skips: Vec<Phase>,
+    schedule: PhaseSchedule,
     /// The `[[script_check]]` entries the claim owes.
     owed_scripts: Vec<ScriptCheck>,
     sweeps: RunSweeps,
-    /// Workspace doctest facts for the structural coverage guard.
-    doc_facts: Option<DocFacts>,
+    doc_only_rules: Result<(), DevError>,
+    /// The ambient planning snapshot the audit uses for Cargo's bare
+    /// selection when workspace doctests are owed. The run checks the live tree.
+    workspace_doctests: Option<std::sync::Arc<crate::cargo::metadata::CargoMetadata>>,
     /// Serial lanes run doctests inline.
     doctests: bool,
     serial_builds: bool,
@@ -103,11 +104,63 @@ pub(crate) struct CheckPlan<'a> {
     selections: CheckSelections,
 }
 
-impl CheckPlan<'_> {
-    /// Whether the run skips `phase`: the profile's `skip_phases` or the
-    /// markdown-only shortcut.
+#[derive(Clone, Copy)]
+enum PhaseSkip {
+    Profile,
+    ProseOnly,
+    TestSkipped,
+    TestRefused,
+    NoCompleteClaim,
+}
+
+impl PhaseSkip {
+    fn description(self) -> &'static str {
+        match self {
+            Self::Profile => "skipped (profile skip_phases)",
+            Self::ProseOnly => "skipped (markdown-only tree)",
+            Self::TestSkipped => "not run (test skipped)",
+            Self::TestRefused => "not run (test selection refuses)",
+            Self::NoCompleteClaim => "not run (no complete claim)",
+        }
+    }
+}
+
+/// The phase skips and their causes, indexed by the existing phase identity.
+/// Lane dispositions and refusals live on their selections. An inert phase
+/// can still run its reporting hook (for example, unconfigured rustdoc).
+struct PhaseSchedule {
+    skips: [Option<PhaseSkip>; Phase::ALL.len()],
+    prose_only: bool,
+}
+
+impl PhaseSchedule {
+    fn new(profile: &[String], prose: &[Phase], claim: Claim) -> Self {
+        let mut skips = [None; Phase::ALL.len()];
+        for phase in Phase::ALL {
+            skips[phase as usize] = if profile.iter().any(|name| name == phase.as_str()) {
+                Some(PhaseSkip::Profile)
+            } else if prose.contains(&phase) {
+                Some(PhaseSkip::ProseOnly)
+            } else {
+                None
+            };
+        }
+        let test_skipped = skips[Phase::Test as usize].is_some().then_some(PhaseSkip::TestSkipped);
+        skips[Phase::Prepare as usize] = test_skipped;
+        skips[Phase::Coverage as usize] = if claim.enumerates_universe() {
+            test_skipped
+        } else {
+            Some(PhaseSkip::NoCompleteClaim)
+        };
+        Self { skips, prose_only: !prose.is_empty() }
+    }
+
     fn skips(&self, phase: Phase) -> bool {
-        self.skip_phases.iter().any(|name| name == phase.as_str()) || self.prose_skips.contains(&phase)
+        self.skip_reason(phase).is_some()
+    }
+
+    fn skip_reason(&self, phase: Phase) -> Option<PhaseSkip> {
+        self.skips[phase as usize]
     }
 }
 
@@ -153,11 +206,10 @@ pub(crate) fn plan_check<'a>(i: &PlanInputs<'a>, narrate: &Narrator) -> Result<C
     // before anything is selected, so every phase, the plan and the journal
     // see them as lanes like any other.
     let doctests_quarantined = i.quarantine.iter().any(|q| q.category.as_deref() == Some("doctests"));
-    let mut doc_facts = if claim.enumerates_universe() {
-        Some(workspace_doc_facts(i.project_root, &[])?)
-    } else {
-        None
-    };
+    let ambient_doc_metadata = claim.enumerates_universe()
+        .then(|| workspace_doc_metadata(i.project_root, &[]))
+        .transpose()?;
+    let mut doc_facts = ambient_doc_metadata.as_deref().map(DocFacts::from_metadata);
     if let Some(ambient_facts) = &doc_facts {
         let mut lane_workspace_facts = None;
         let reserved: Vec<&str> = lint_lanes.iter().map(|l| l.label.as_str()).collect();
@@ -194,7 +246,8 @@ pub(crate) fn plan_check<'a>(i: &PlanInputs<'a>, narrate: &Narrator) -> Result<C
             active_sweeps.extend(derived);
         }
     }
-    let doc_facts = doc_facts.filter(|_| !doctests_quarantined);
+    let workspace_doctests = ambient_doc_metadata
+        .filter(|_| !doctests_quarantined && doc_facts.as_ref().is_some_and(DocFacts::any_doctestable));
     let sweeps = RunSweeps::new(active_sweeps, lint_lanes)?;
 
     announce_profile_header(sweeps.tested(), &profile_label, narrate);
@@ -229,16 +282,25 @@ pub(crate) fn plan_check<'a>(i: &PlanInputs<'a>, narrate: &Narrator) -> Result<C
     let shaped = adhoc || !i.packages.is_empty() || !i.extra_args.is_empty();
     let waived = i.force_rust || shaped || profile_label.is_some();
     let prose_skips = prose_only_skips(i.project_root, waived, narrate);
-    let skip = |phase: Phase| skip_phases.iter().any(|name| name == phase.as_str()) || prose_skips.contains(&phase);
+    let mut schedule = PhaseSchedule::new(skip_phases, &prose_skips, claim);
 
     // Which lanes each phase is eligible to attempt, with which packages:
     // decided once, here, and read by every phase. A structural error (package
     // mode over a selection naming no packages) fails before anything runs,
     // with no trailer; a "nothing reached" refusal is stored and reported at
     // its phase's boundary.
-    let selections =
-        CheckSelections::build(&sweeps, i.packages, &skip, i.rustdoc_configured, i.gated, certifies, &oracle)?;
+    let selections = CheckSelections::build(
+        &sweeps, i.packages, &|phase| schedule.skips(phase), i.rustdoc_configured, i.gated, certifies, &oracle,
+    )?;
+    if selections.test.refusal().is_some() {
+        schedule.skips[Phase::Prepare as usize] = Some(PhaseSkip::TestRefused);
+    }
+    // Keep the refusal for the existing boundary after the convention phases.
+    let doc_only_rules = verify_doc_only_rules(sweeps.tested(), &selections.test, i.extra_args, claim);
     announce_package_rules(sweeps.linted(), &selections, narrate);
+    // The host note is advisory. Lane preflight observes Cargo inputs after
+    // script stages that can write them. Support and harness evidence comes
+    // from the lane's own build, so probing it here would add a compile.
     announce_target_hosts(i.project_root, sweeps.tested(), selections.test.entries().iter(), |line| {
         narrate.run_msg(line);
     });
@@ -256,10 +318,11 @@ pub(crate) fn plan_check<'a>(i: &PlanInputs<'a>, narrate: &Narrator) -> Result<C
         certifies,
         claim,
         skip_phases,
-        prose_skips,
+        schedule,
         owed_scripts,
         sweeps,
-        doc_facts,
+        doc_only_rules,
+        workspace_doctests,
         doctests,
         serial_builds,
         diagnostic_serial_builds,
@@ -310,6 +373,22 @@ pub(crate) fn cmd_check_audit(plan_inputs: &PlanInputs<'_>, a: &AuditInputs<'_>)
             output::run_msg(&format!("check plan: {}", plan_header(&plan, plan_inputs)));
             for line in narration.iter().chain(&plan_lines(&plan, plan_inputs, a)) {
                 output::run_msg(&format!("  {line}"));
+            }
+            let doctests = match (&plan.doc_only_rules, &plan.workspace_doctests) {
+                (Err(error), _) => Some(error.to_string()),
+                (Ok(()), Some(metadata)) => {
+                    verify_workspace_doc_carrier(
+                        plan.sweeps.tested(),
+                        plan.doctests,
+                        metadata.members_are_all_default(),
+                    )
+                        .err()
+                        .map(|error| error.to_string())
+                }
+                (Ok(()), None) => None,
+            };
+            if let Some(error) = doctests {
+                findings.push(format!("check refuses before the build phases: {error}"));
             }
         }
         Err(e) if is_stop(&e) => return Err(e),
@@ -526,23 +605,20 @@ fn lane_shape(sweep: &PlannedSweep) -> String {
     format!("configured {}", parts.join("; "))
 }
 
-/// What the plan decided for one phase, and why.
+/// Render the phase's planned skip or selection. Convention hooks still
+/// run to report inert phases, which this view describes from their inputs.
 fn phase_disposition(phase: Phase, plan: &CheckPlan<'_>, i: &PlanInputs<'_>, a: &AuditInputs<'_>) -> String {
-    if plan.skip_phases.iter().any(|name| name == phase.as_str()) {
-        return "skipped (profile skip_phases)".to_owned();
-    }
-    if plan.prose_skips.contains(&phase) {
-        return "skipped (markdown-only tree)".to_owned();
+    if let Some(skip) = plan.schedule.skip_reason(phase) {
+        return skip.description().to_owned();
     }
     let planned = |what: String| if what.is_empty() { "planned".to_owned() } else { format!("planned ({what})") };
-    let selection = |s: &PhaseSelection, lanes: usize| match s.refusal() {
+    let selection = |s: &PhaseSelection| match s.refusal() {
         Some(r) => format!("refuses: {r}"),
         None => planned(output::count(
-            (0..lanes).filter(|&k| s.attempt(LaneIdx::new(k)).is_some()).count(),
+            s.entries().iter().filter(|entry| entry.attempt().is_some()).count(),
             "eligible lane",
         )),
     };
-    let linted = plan.sweeps.linted().len();
     match phase {
         Phase::Gremlins if a.gremlins_cfg.is_some_and(|c| c.disable) => "disabled by config".to_owned(),
         Phase::Header if a.header_cfg.is_none() => "not configured".to_owned(),
@@ -565,7 +641,7 @@ fn phase_disposition(phase: Phase, plan: &CheckPlan<'_>, i: &PlanInputs<'_>, a: 
         Phase::ScriptCheck => {
             // Post-test checks judge a test phase; with none they are skipped.
             let post_test = plan.owed_scripts.iter().filter(|c| c.stage == Stage::PostTest).count();
-            let skipped = if plan.skips(Phase::Test) && post_test > 0 {
+            let skipped = if plan.schedule.skips(Phase::Test) && post_test > 0 {
                 format!(", {post_test} post-test skipped with the test phase")
             } else {
                 String::new()
@@ -578,14 +654,11 @@ fn phase_disposition(phase: Phase, plan: &CheckPlan<'_>, i: &PlanInputs<'_>, a: 
         }
         Phase::DependencyRules if a.dependency_rules.is_empty() => "not configured".to_owned(),
         Phase::DependencyRules => planned(output::count(a.dependency_rules.len(), "rule")),
-        Phase::Clippy => selection(&plan.selections.clippy, linted),
-        Phase::Rustdoc if !i.rustdoc_configured => "not configured".to_owned(),
-        Phase::Rustdoc => selection(&plan.selections.rustdoc, linted),
-        Phase::Test => selection(&plan.selections.test, plan.sweeps.tested().len()),
-        Phase::Prepare if plan.skips(Phase::Test) => "not run (test skipped)".to_owned(),
+        Phase::Clippy => selection(&plan.selections.clippy),
+        Phase::Rustdoc if !plan.selections.rustdoc.is_enabled() => "not configured".to_owned(),
+        Phase::Rustdoc => selection(&plan.selections.rustdoc),
+        Phase::Test => selection(&plan.selections.test),
         Phase::Prepare => "planned (with the test phase)".to_owned(),
-        Phase::Coverage if !plan.claim.enumerates_universe() => "not run (no complete claim)".to_owned(),
-        Phase::Coverage if plan.skips(Phase::Test) => "not run (test skipped)".to_owned(),
         Phase::Coverage => "planned (complete claim)".to_owned(),
         Phase::MemberCheck => match &plan.selections.members {
             MemberSelection::NotApplicable(why) => format!("not run ({why})"),

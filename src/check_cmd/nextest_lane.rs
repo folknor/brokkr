@@ -420,6 +420,9 @@ pub(crate) fn build_nextest(
         CargoSelectionPurpose::TestLane,
     ));
     selection.extend(cargo_extra.iter().cloned());
+    if sweep.lane_filters().targets.is_empty() && !forwarded.has_target_selector() {
+        selection.push("--tests".into());
+    }
     build_nextest_shape(inputs, sweep, selection, env)
         .inspect_err(|e| report_certifying_failure(inputs, sweep, attempt, e))
 }
@@ -529,9 +532,6 @@ fn build_nextest_shape(
     // ids, build meta, dylib paths) are nextest's own reading of it.
     let mut args: Vec<String> = vec!["test".into(), "--no-run".into(), "--message-format=json".into()];
     args.extend(selection.iter().cloned());
-    if !ForwardedArgs::parse(&args).has_target_selector() {
-        args.push("--tests".into());
-    }
     cargo_line(inputs.commands, &format!("cargo {}", args.join(" ")));
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let build = run_check_cargo(&arg_refs, project_root, &env_refs)
@@ -891,6 +891,8 @@ fn run_nextest_engine(
         max_fail: 1,
         terminate: nextest_runner::config::elements::TerminateMode::Immediate,
     });
+    // Configured zero leaves the engine's own default in effect. Never
+    // construct Count(0), which represents a literal count in the engine.
     if let Some(n) = threads
         && n >= 1
     {

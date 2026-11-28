@@ -92,13 +92,6 @@ The gate probes `<build root>/target` plus a nonempty ambient `CARGO_TARGET_DIR`
 Enforcement: give one admission check the planned write destinations from the build plan, and report unknown probes. See also `hygiene-cargo.md` (target and build dir isolation).
 Reported by: cargo-integration, lock, config-cli-startup, host-fs-output, worktree-clean-git-deps, launch-and-install.
 
-## HOST-017 - Project state is initialised before the read-only decision
-
-Sites: `src/main_parts/dispatch.rs`, `src/clean/layout.rs`.
-Command exceptions now live in `CommandSpec::initializes_project_state`, the output guide is corrected, and setup stays best-effort on purpose (commented). Visual `list`, `report` and `visual-status` can still finish a legacy import (`src/visual/db.rs`), and `outline` can populate the per-user Node cache (`src/litehtml/cmd.rs`).
-Enforcement: read-only visual queries that refuse rather than import.
-Reported by: config-cli-startup, host-fs-output, visual-projects, worktree-clean-git-deps.
-
 ## HOST-018 - Atomic replacement's ownership and metadata policy is implicit
 
 Sites: `src/atomic_write.rs`.
@@ -106,26 +99,12 @@ Sites: `src/atomic_write.rs`.
 Enforcement: keep the directory and staged-file capability through the transaction, make destination authority, temp permissions and durability explicit, and default to private staging.
 Reported by: host-fs-output, convention-gates, visual-projects.
 
-## HOST-019 - Single-file publication is hand-rolled in several stores
-
-Sites: `src/bench/host_trace.rs` (cursor), `src/serve/registry.rs` (state), `src/check_cmd/binary_timings.rs`, `src/launch/helper.rs`, `src/runnables.rs` (snapshots), `src/worktree_lock.rs`.
-Bench cursor, serve state and binary timings now use the shared atomic writer. Worktree lock seeding keeps its own rename (staging beside `Cargo.lock` could leave an untracked file that blocks reuse), and launcher extraction and snapshots share one staging implementation that still calls `rename` directly.
-Enforcement: a shared publish API that accepts a staging directory outside the checkout, then a structural rule against open-coded publication.
-Reported by: host-fs-output, bench.
-
 ## HOST-020 - The digest cache trusts host metadata
 
 Sites: `src/preflight/digest.rs`, `src/datasets/status.rs`.
 A two-second wall-clock window gates recording, and a cache hit compares mtime, ctime, inode and size, but not device. Remounts, network metadata and coarse timestamps break the identity assumption. The stable reader checks type before opening through a different operation and checks inode only after the read, so a special file can block it. The uncached reader accepts any openable file and repeats the 64 KiB hash loop, which the results server reimplements as well. Tree hashing converts names lossily, ignores empty directories, crosses mounts, and hashes internal symlink target text rather than content. The cache loads and rewrites the whole file under a blocking flock that also covers existence probes of every entry. It prunes only missing files and keys on canonical absolute paths, which carry personal home or delivery names.
 Enforcement: one descriptor-based regular-file reader, a versioned byte-path tree codec, filesystem-aware cache eligibility, and an entry and byte budget.
 Reported by: bench, host-fs-output, visual-projects, results-server-and-stores.
-
-## HOST-021 - Directory walks have no resource envelope
-
-Sites: `src/health.rs`, `src/preflight/digest.rs`, `src/maintenance.rs`, `src/clean.rs`, `src/litehtml/cmd.rs`.
-`health::usage` keeps an inode set and a work stack, follows the root symlink, and can't detect a same-device bind mount. The tree walk keeps every entry for sorting. Maintenance, cleanup's prefixed targets, the litehtml cache, library dirs, serve generations and worktree walks treat unreadable directories and entries as empty.
-Enforcement: per-scan depth, work and time budgets, and an incomplete result that names the affected path.
-Reported by: host-fs-output, worktree-clean-git-deps.
 
 ## HOST-022 - Output presentation has many small owners
 
@@ -188,11 +167,3 @@ Sites: `src/sidecar.rs`, `src/process/inflight.rs`, `src/check_cmd/`, `src/cargo
 `ProcDirectory` exists in both the sidecar (namespace check, `openat` with `O_NOFOLLOW`) and the lock-wait snapshot (`ProcStat` identity, reads through `/proc/self/fd`). Separately, `check_cmd::PackageSource` and `cargo::metadata::PackageSource` are unrelated types with one name.
 Enforcement: one `process::ProcDirectory` with both checks, and rename the check-side type.
 Reported by: wave 10 reconciler (lateral).
-
-## HOST-031 - Production-dead output and config paths
-
-Sites: `src/output/console.rs`, `reference/output.md`, `src/config_parts/schema.rs`, `src/config_parts/parser.rs`, `src/cli/visibility.rs`, `src/main_parts/dispatch.rs`.
-The quiet switch, test-only output helpers and `LockPolicy::NonBlocking` are gone, and the two dead config fields are marked in the schema. The lower-level lock API still takes a nonblocking flag dispatch always passes `false` for, and the nonblocking error variants remain. Accepted compatibility keys (`ProfileDef.description`, `verify_reference_budget`, `[clippy]`, `skip_test`, the retired clean flags and project tables) stay, since removing any needs config-contract approval.
-Enforcement: drop the nonblocking flag and gate its variants to tests.
-Reported by: host-fs-output, config-cli-startup, worktree-clean-git-deps.
-

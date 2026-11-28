@@ -64,6 +64,7 @@ Lines go to stdout, with these exceptions on stderr:
   last stdout line
 - the warning that a failed write closed the run log
 - sidecar provenance errors and warnings
+- the `wc` warning about unreadable files
 - operator messages from commands that reserve stdout for data or a program,
   including `build`, `run`, `install --names`, `man`, `sidecar`, `deps --json`
   and `results UUID --json`

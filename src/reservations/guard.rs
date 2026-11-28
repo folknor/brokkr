@@ -129,9 +129,8 @@ pub(crate) fn refuse_overlaps(scan: &super::store::Scan, targets: &[&Path]) -> i
              protect can be changed until it is resolved"
         )));
     }
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
     for target in targets {
-        let target = Spelled::of(target, &cwd).map_err(|e| {
+        let target = Spelled::in_current_dir(target).map_err(|e| {
             busy(format!(
                 "refusing to change {}: its identity cannot be resolved: {e}",
                 crate::output::path(target)

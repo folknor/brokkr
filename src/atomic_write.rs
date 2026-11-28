@@ -592,13 +592,53 @@ fn symlink_at(link: &Path, dir: &File, name: &OsStr) -> std::io::Result<()> {
 }
 
 fn rename_at(dir: &File, from: &OsStr, to: &OsStr) -> std::io::Result<()> {
+    rename_between(dir, from, dir, to)
+}
+
+fn rename_between(from_dir: &File, from: &OsStr, to_dir: &File, to: &OsStr) -> std::io::Result<()> {
     let (from, to) = (c_name(from)?, c_name(to)?);
-    let fd = dir.as_raw_fd();
-    // SAFETY: one open descriptor and two NUL-terminated names.
-    if unsafe { libc::renameat(fd, from.as_ptr(), fd, to.as_ptr()) } != 0 {
+    // SAFETY: two open descriptors and two NUL-terminated names.
+    if unsafe {
+        libc::renameat(
+            from_dir.as_raw_fd(),
+            from.as_ptr(),
+            to_dir.as_raw_fd(),
+            to.as_ptr(),
+        )
+    } != 0
+    {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Publish a file the caller staged and prepared: rename `from` in
+/// `from_dir` to `to` in `to_dir`, which may be another directory on the same
+/// filesystem. `from` must still name `staged`, a regular file with no other
+/// link, or nothing is published. Permissions and syncing stay with the
+/// caller, whose stage may need a mode or durability this writer's own
+/// stages do not give.
+pub(crate) fn publish_prepared(
+    from_dir: &File,
+    from: &OsStr,
+    staged: &File,
+    to_dir: &File,
+    to: &OsStr,
+) -> std::io::Result<()> {
+    let meta = staged.metadata()?;
+    let at_name = stat_at(from_dir, from, false)?;
+    let shown = Path::new(from).display();
+    if !meta.is_file() || (at_name.st_dev, at_name.st_ino) != (meta.dev(), meta.ino()) {
+        return Err(std::io::Error::other(format!(
+            "staged file {shown} is no longer the file this write filled"
+        )));
+    }
+    if meta.nlink() != 1 {
+        return Err(std::io::Error::other(format!(
+            "staged file {shown} has another link, so publishing it would change another file"
+        )));
+    }
+    rename_between(from_dir, from, to_dir, to)
 }
 
 #[cfg(test)]

@@ -29,12 +29,12 @@ use crate::output;
 pub(crate) const PRESSURE_FREE_PERCENT: u64 = 10;
 
 /// What one walk of a store found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Usage {
     /// Allocated bytes (`st_blocks`), each inode counted once in the walk.
     pub bytes: u64,
-    /// Some entry could not be read, so `bytes` is a lower bound.
-    pub incomplete: bool,
+    /// The first unreadable path, if `bytes` is a lower bound.
+    first_unreadable: Option<PathBuf>,
 }
 
 /// What measuring a store's root found.
@@ -60,30 +60,40 @@ pub(crate) fn usage(path: &Path) -> Measured {
         Err(e) => return Measured::Unreadable(e.to_string()),
     };
     let device = root.dev();
-    let mut seen = HashSet::new();
     let mut usage = Usage {
-        bytes: 0,
-        incomplete: false,
+        bytes: root.blocks().saturating_mul(512),
+        first_unreadable: None,
     };
-    let mut stack = vec![(path.to_path_buf(), root)];
-    while let Some((path, meta)) = stack.pop() {
-        if meta.dev() != device || !seen.insert((meta.dev(), meta.ino())) {
-            continue;
-        }
-        usage.bytes = usage
-            .bytes
-            .saturating_add(meta.blocks().saturating_mul(512));
-        if !meta.is_dir() {
-            continue;
-        }
+    if !root.is_dir() {
+        return Measured::Found(usage);
+    }
+    // Keep inode identities for an exact count of hard links and bind aliases.
+    // A fixed entry or time cutoff would truncate healthy stores. Keep one
+    // directory reader open and retain paths only for pending directories.
+    let mut seen = HashSet::from([root.ino()]);
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(path) = pending.pop() {
         let Ok(entries) = std::fs::read_dir(&path) else {
-            usage.incomplete = true;
+            usage.first_unreadable.get_or_insert(path);
             continue;
         };
         for entry in entries {
-            match entry.and_then(|e| Ok((e.path(), e.metadata()?))) {
-                Ok(next) => stack.push(next),
-                Err(_) => usage.incomplete = true,
+            let Ok(entry) = entry else {
+                usage.first_unreadable.get_or_insert_with(|| path.clone());
+                continue;
+            };
+            let Ok(meta) = entry.metadata() else {
+                usage.first_unreadable.get_or_insert_with(|| entry.path());
+                continue;
+            };
+            if meta.dev() != device || !seen.insert(meta.ino()) {
+                continue;
+            }
+            usage.bytes = usage
+                .bytes
+                .saturating_add(meta.blocks().saturating_mul(512));
+            if meta.is_dir() {
+                pending.push(entry.path());
             }
         }
     }
@@ -350,10 +360,14 @@ pub(crate) fn print_env(state_root: &Path) {
                 continue;
             }
             Measured::Unreadable(e) => format!("unreadable: {e}"),
-            Measured::Found(u) if u.incomplete => {
-                format!("at least {}", output::format_bytes(u.bytes))
-            }
-            Measured::Found(u) => output::format_bytes(u.bytes),
+            Measured::Found(u) => match u.first_unreadable {
+                Some(path) => format!(
+                    "at least {} (could not read {})",
+                    output::format_bytes(u.bytes),
+                    output::path(&path)
+                ),
+                None => output::format_bytes(u.bytes),
+            },
         };
         println!(
             "{:<12} {:<width$}  {size:>12}  {}",
@@ -442,7 +456,7 @@ mod tests {
         std::fs::hard_link(root.join("a"), root.join("b")).unwrap();
         let linked = found(usage(&root));
         assert!(single.bytes >= 64 * 1024, "{single:?}");
-        assert!(!single.incomplete);
+        assert!(single.first_unreadable.is_none());
         // The link adds a directory entry, not a second copy of the blocks.
         assert!(
             linked.bytes < single.bytes + 64 * 1024,

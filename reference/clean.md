@@ -20,6 +20,12 @@ Keeping the `rustflags-` prefix lets clean reclaim caches after a flag list
 or key format changes. The same matcher covers the `unify-` and `fixture-`
 namespaces.
 
+Cleanup inventories read every entry in their designated directories. A
+fixed entry or time limit could strand a candidate on every invocation.
+Target and library scans retain matching directories, and clean lists one
+library scenario's runs at a time. Partial listings record failure counts
+and the first path while preserving the candidates already found.
+
 ## Results are not artifacts
 
 A store whose contents cost real time to produce and can't be rebuilt from
@@ -50,14 +56,17 @@ as the launch store's scan in `src/launch/`. Maintenance supplies the
 scanner: it pins each directory it opens, never follows a final symlink,
 and looks up every child relative to the pinned parent. A directory it
 cannot open and a partial listing are reported. Entries it did read are
-still recovered. Recursive removal stays under the hold, so no other
-writer can reuse a name while it runs.
+still recovered. The scanner finishes each listing before recovery changes
+it and retains only matching entries and directories it will descend into.
+Recursive removal stays under the hold, so no other writer can reuse a name
+while it runs.
 
 The foreground `run --with` launcher now lives in the per-user launch
 store. The older layout, beside a snapshot in the project's
 `.brokkr/artifacts/`, is still checked when that project takes a hold. An
 explicit clean also prunes helper digest directories other than the one
-the binary embeds.
+the binary embeds. The helper writer also uses the pinned scanner for
+interrupted executable copies while holding its own publication lock.
 
 The preview uses the same scan to count maintenance candidates and
 obsolete helper digests. The scan alone cannot establish that a matching
@@ -88,14 +97,12 @@ creators and can create the namespace lock file.
 
 ## Worktree purge
 
-`cmd_clean` receives the build root from dispatch and hands it to
-`worktree::purge_all` (`src/worktree.rs`); it never recomputes a root from
-cwd. Worktrees are keyed by the build root, the repo they're cut from and
-the checkout whose path names their directory, and dispatch and clean must
-agree on it. A function that recomputes a root it wasn't given states an
-invariant it can't enforce. Under the config-one-level-up layout the project
-root gives the wrong key, which is why the purge reports `removed N of M
-worktrees found` whenever the two counts differ.
+`cmd_clean` receives the build root from dispatch and passes it to
+`worktree::list_for_clean` and `worktree::purge_all` (`src/worktree.rs`). The
+purge uses the same inventory as its count. The build root identifies the
+repository and the checkout whose path names the worktree directory. When
+the config sits one level up, the project root gives the wrong key. The
+purge reports `removed N of M worktrees found` when the counts differ.
 
 New slots use a 128-bit hash of the canonical build root in their checkout
 key. `worktree::list` looks under that key and the earlier 32-bit key for

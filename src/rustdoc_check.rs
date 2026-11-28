@@ -27,10 +27,10 @@
 
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::SystemTime;
 
@@ -122,18 +122,18 @@ fn help_lists_check(help: &str) -> bool {
 /// `--check` writes no output, so without this every run re-documents every
 /// member, changed or not - on a large workspace, slower than rendering.
 ///
-/// Each non-fresh doc artifact cargo reported gets its `index.html` created
-/// (a placeholder, only if absent) and its mtime set to `started`, the moment
-/// before cargo was launched - not now, so a source edited while rustdoc ran
-/// stays newer and the next run re-documents it. A placeholder never passes
-/// for real docs: a plain `cargo doc` carries different rustdocflags, so its
-/// fingerprint differs and it renders over it.
+/// A stamp sets the mtime to `started`, the moment before cargo launched, so
+/// a source edited during the run stays newer and triggers another pass.
+/// A plain `cargo doc` carries different rustdocflags, so its fingerprint
+/// differs and it renders over the placeholder.
 ///
 /// Cargo reports the artifact of a doc unit without its effective rustdoc
-/// mode or expected path. With `--target`, a host proc-macro doc unit runs
+/// mode and lists only outputs already on disk. If the artifact lists an
+/// `index.html` below the target root, refresh only a page containing the
+/// exact placeholder. With `--target`, a host proc-macro doc unit runs
 /// without rustdocflags and writes to the host doc directory. A unit whose
-/// injected flags were shadowed can render too. A stamp preserves the
-/// contents of a rendered page it finds, but still changes its mtime.
+/// injected flags were shadowed can render too. The empty-list fallback
+/// preserves the contents of a rendered page it finds and can set its mtime.
 /// Keep the shared target to reuse the sweep's builds under the phase deadline.
 /// Cargo would need to report each unit's lint-only mode and output path,
 /// or own freshness for lint-only doc units, to give us exact evidence.
@@ -145,35 +145,65 @@ fn help_lists_check(help: &str) -> bool {
 /// Such a guess can leave a stray placeholder or touch another page of the
 /// same name, and does not make the intended unit fresh.
 pub fn stamp_outputs(stdout: &str, target_dir: &Path, triple: Option<&str>, started: SystemTime) {
-    let names = documented_targets(stdout);
-    if names.is_empty() {
+    let mut outputs = documented_outputs(stdout).peekable();
+    if outputs.peek().is_none() {
         return;
     }
     let shown = target_dir.join(triple.unwrap_or("")).join("doc");
-    let docs = (|| {
-        // Honor a configured target root on a symlink. Pin that root and
-        // refuse symlinks in the output paths reconstructed below it.
-        let mut dir = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
-            .open(target_dir)?;
-        for name in triple.into_iter().chain(["doc"]) {
-            dir = open_child_dir(&dir, name)?;
-        }
-        Ok::<_, io::Error>(dir)
-    })();
-    let docs = match docs {
-        Ok(dir) => dir,
+    // Honor a configured target root on a symlink. Pin that root and
+    // refuse symlinks in the output paths below it.
+    let root = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+        .open(target_dir)
+    {
+        Ok(root) => root,
         Err(error) => {
-            warn_stamp(&shown, &error);
+            if outputs.any(|output| matches!(output, DocOutput::Inferred(_))) {
+                warn_stamp(&shown, &error);
+            }
             return;
         }
     };
-    for name in names {
-        let crate_dir = name.replace('-', "_");
-        let result = open_child_dir(&docs, &crate_dir).and_then(|dir| stamp_index(&dir, started));
-        if let Err(error) = result {
-            warn_stamp(&shown.join(crate_dir).join("index.html"), &error);
+    let resolved_root = fs::read_link(descriptor_path(&root)).ok();
+    // Open the inferred doc directory only when an empty list needs it.
+    let mut docs = None;
+    for output in outputs {
+        match output {
+            DocOutput::Inferred(name) => {
+                let dir = docs.get_or_insert_with(|| {
+                    let result = match triple {
+                        Some(triple) => open_child_dir(&root, triple)
+                            .and_then(|target| open_child_dir(&target, "doc")),
+                        None => open_child_dir(&root, "doc"),
+                    };
+                    match result {
+                        Ok(dir) => Some(dir),
+                        Err(error) => {
+                            warn_stamp(&shown, &error);
+                            None
+                        }
+                    }
+                });
+                let Some(dir) = dir else {
+                    continue;
+                };
+                let crate_dir = name.replace('-', "_");
+                let result =
+                    open_child_dir(dir, &crate_dir).and_then(|dir| stamp_index(&dir, started));
+                if let Err(error) = result {
+                    warn_stamp(&shown.join(crate_dir).join("index.html"), &error);
+                }
+            }
+            DocOutput::Reported(path) => {
+                let relative = path
+                    .strip_prefix(target_dir)
+                    .ok()
+                    .or_else(|| path.strip_prefix(resolved_root.as_deref()?).ok());
+                if let Some(relative) = relative {
+                    refresh_placeholder(&root, relative, started);
+                }
+            }
         }
     }
 }
@@ -215,6 +245,55 @@ fn descriptor_path(dir: &File) -> PathBuf {
     format!("/proc/self/fd/{}", dir.as_raw_fd()).into()
 }
 
+fn refresh_placeholder(root: &File, relative: &Path, started: SystemTime) {
+    // A reported index may be a rendered page. Only regular, single-link
+    // files with the complete marker are eligible, and inspection must not
+    // create paths or follow symlinks. The descriptor pins the inspected
+    // inode. An independent in-place writer can still race the mtime update.
+    let open = || -> io::Result<File> {
+        let mut dir = root.try_clone()?;
+        let parent = relative.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        for component in parent.components() {
+            let Component::Normal(name) = component else {
+                return Err(io::ErrorKind::InvalidInput.into());
+            };
+            dir = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(descriptor_path(&dir).join(name))?;
+        }
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(descriptor_path(&dir).join("index.html"))
+    };
+    let is_placeholder = |mut file: &File| -> io::Result<bool> {
+        let metadata = file.metadata()?;
+        let modified = metadata.modified()?;
+        if !metadata.is_file()
+            || metadata.nlink() != 1
+            || metadata.len() != PLACEHOLDER.len() as u64
+            || modified > started
+        {
+            return Ok(false);
+        }
+        let mut bytes = [0; PLACEHOLDER.len()];
+        file.read_exact(&mut bytes)?;
+        if bytes.as_slice() != PLACEHOLDER.as_bytes() || file.read(&mut [0])? != 0 {
+            return Ok(false);
+        }
+        let current = file.metadata()?;
+        Ok(current.nlink() == 1 && current.modified()? == modified)
+    };
+    if let Ok(file) = open()
+        && matches!(is_placeholder(&file), Ok(true))
+        && let Err(error) = file.set_modified(started)
+    {
+        // Keep diagnostics for existing-output inspection out of the console.
+        output::detail(&format!("could not refresh rustdoc placeholder ({error})"));
+    }
+}
+
 fn stamp_index(dir: &File, started: SystemTime) -> io::Result<()> {
     let path = descriptor_path(dir).join("index.html");
     let mut options = OpenOptions::new();
@@ -248,13 +327,16 @@ fn stamp_index(dir: &File, started: SystemTime) -> io::Result<()> {
 const PLACEHOLDER: &str = "<!-- placeholder written by brokkr's rustdoc lint run (rustdoc --check \
 renders nothing); run cargo doc to render this crate's documentation -->\n";
 
-/// The target names of doc units that ran. Under `cargo doc --no-deps`,
-/// require the doc-unit artifact shape with an explicitly empty file list.
-fn documented_targets(stdout: &str) -> Vec<String> {
+enum DocOutput {
+    Inferred(String),
+    Reported(PathBuf),
+}
+
+/// The index candidates of doc units that ran under `cargo doc --no-deps`.
+fn documented_outputs(stdout: &str) -> impl Iterator<Item = DocOutput> + '_ {
     use crate::cargo_json::{CargoEvent, cargo_lines};
 
-    let mut out = Vec::new();
-    for line in cargo_lines(stdout) {
+    cargo_lines(stdout).filter_map(|line| {
         // A stamp writes to disk. Keep the original JSON whitespace rule
         // even though diagnostic ingestion accepts other leading whitespace.
         if !line
@@ -262,31 +344,45 @@ fn documented_targets(stdout: &str) -> Vec<String> {
             .trim_start_matches([' ', '\t', '\r'])
             .starts_with('{')
         {
-            continue;
+            return None;
         }
         let CargoEvent::CompilerArtifact(record) = line.event else {
-            continue;
+            return None;
         };
         if record.get("fresh").and_then(serde_json::Value::as_bool) != Some(false) {
-            continue;
+            return None;
         }
-        let doc = record
-            .get("target")
-            .and_then(|t| t.get("doc"))
-            .and_then(serde_json::Value::as_bool);
-        let name = record
-            .get("target")
-            .and_then(|t| t.get("name"))
-            .and_then(serde_json::Value::as_str);
-        let no_outputs = record
-            .get("filenames")
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(Vec::is_empty);
-        if let (Some(true), Some(name), true) = (doc, name, no_outputs) {
-            out.push(name.to_owned());
+        let target = record.get("target")?;
+        if target.get("doc")?.as_bool() != Some(true) {
+            return None;
         }
-    }
-    out
+        let name = target.get("name")?.as_str()?;
+        let files = record.get("filenames")?.as_array()?;
+        if files.is_empty() {
+            return Some(DocOutput::Inferred(name.to_owned()));
+        }
+        let crate_dir = name.replace('-', "_");
+        if Path::new(&crate_dir).file_name() != Some(OsStr::new(&crate_dir)) {
+            return None;
+        }
+        let suffix = Path::new("doc").join(crate_dir).join("index.html");
+        files
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(Path::new)
+            .find(|path| path.ends_with(&suffix))
+            .map(|path| DocOutput::Reported(path.to_path_buf()))
+    })
+}
+
+#[cfg(test)]
+fn documented_targets(stdout: &str) -> Vec<String> {
+    documented_outputs(stdout)
+        .filter_map(|output| match output {
+            DocOutput::Inferred(name) => Some(name),
+            DocOutput::Reported(_) => None,
+        })
+        .collect()
 }
 
 #[cfg(test)]

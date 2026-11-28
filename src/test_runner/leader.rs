@@ -136,6 +136,14 @@ impl LeaderHandle {
         }
     }
 
+    /// A wait failure leaves no safe numeric fallback. The caller must have
+    /// observed this child through a successful wait since opening the fd.
+    pub(crate) fn signal_group_after_wait_error(&self, signal: libc::c_int) {
+        if let Some(fd) = &self.pidfd {
+            pidfd::signal_group(fd, signal).ok();
+        }
+    }
+
     /// A nonblocking reap, under the lifecycle lock so the numeric fallback
     /// never signals a reaped leader's number.
     pub(crate) fn try_reap(&self, child: &mut Child) -> io::Result<Option<ExitStatus>> {
@@ -146,12 +154,18 @@ impl LeaderHandle {
         if *reaped {
             return Err(io::Error::other("leader already reaped"));
         }
-        let status = child.try_wait()?;
-        if status.is_some() {
+        let status = child.try_wait();
+        if status.as_ref().is_ok_and(Option::is_some)
+            || status
+                .as_ref()
+                .is_err_and(|error| error.raw_os_error() == Some(libc::ECHILD))
+        {
+            // ECHILD also releases ownership of the numeric group. Publish
+            // that before unlocking so a watchdog cannot use it as a fallback.
             *reaped = true;
             UNREAPED_LEADERS.fetch_sub(1, Ordering::Relaxed);
         }
-        Ok(status)
+        status
     }
 
     /// Reap, waiting for the exit outside the lock.

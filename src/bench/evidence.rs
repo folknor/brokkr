@@ -50,9 +50,37 @@ pub(crate) fn user_store_path() -> Result<PathBuf, DevError> {
 /// directory.
 pub(crate) fn open_store(path: &Path) -> Result<store::Store, DevError> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        std::fs::create_dir_all(parent).map_err(|error| {
+            DevError::Database(format!(
+                "cannot create bench store directory {}: {error}",
+                crate::output::path(parent)
+            ))
+        })?;
     }
-    Ok(store::Store::open(path)?)
+    store::Store::open(path).map_err(|error| {
+        DevError::Database(format!(
+            "cannot open bench store {}: {error}",
+            crate::output::path(path)
+        ))
+    })
+}
+
+/// The displayed stderr budget, including escapes and omission markers.
+pub(super) const STDERR_DISPLAY_CHARS: usize = 2000;
+
+/// Escape a diagnostic line and truncate it to the remaining display budget.
+/// Omit a truncated line if even the omission marker would exceed the budget.
+pub(super) fn stderr_diagnostic_line(line: &str, budget: usize) -> Option<String> {
+    let escaped: Vec<char> = line
+        .chars()
+        .flat_map(char::escape_debug)
+        .take(budget.saturating_add(1))
+        .collect();
+    if escaped.len() <= budget {
+        return Some(escaped.into_iter().collect());
+    }
+    let keep = budget.checked_sub(3)?;
+    Some(escaped.into_iter().take(keep).chain(['.'; 3]).collect())
 }
 
 /// A child's environment additions as a document stores them: credential

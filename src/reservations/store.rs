@@ -1065,12 +1065,20 @@ impl Lease {
         let name = path
             .file_name()
             .ok_or_else(|| io::Error::other("a private directory has no name"))?;
-        if advertised.file_name() != Some(name)
-            || !advertised
-                .parent()
-                .and_then(|p| std::fs::metadata(p).ok())
-                .is_some_and(|meta| identity_of(&meta) == parent_id)
-        {
+        let advertised_parent = advertised
+            .parent()
+            .ok_or_else(|| io::Error::other("the advertised private directory has no parent"))?;
+        let advertised_parent_id =
+            identity_of(&std::fs::metadata(advertised_parent).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "cannot inspect the advertised private directory's parent {}: {error}",
+                        crate::output::path(advertised_parent)
+                    ),
+                )
+            })?);
+        if advertised.file_name() != Some(name) || advertised_parent_id != parent_id {
             return Err(io::Error::other(
                 "the advertised private directory's parent changed",
             ));

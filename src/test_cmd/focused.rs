@@ -44,7 +44,7 @@ pub(super) struct Listed {
 }
 
 /// The libtest flags a discovery listing runs with.
-const DISCOVERY_ARGS: [&str; 5] = ["--list", "-Z", "unstable-options", "--format", "json"];
+const DISCOVERY_ARGS: [&str; 5] = test_runner::LibtestArgs::discovery_argv();
 
 /// What one package manifest says about harness generation, per target.
 #[derive(Debug, Default)]

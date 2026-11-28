@@ -24,26 +24,12 @@ The cached plain `rustc -vV` runs `rustc` from the project dir. Target templates
 Enforcement: pass the selected compiler command and environment as a value, with a separately named ambient query where that's really the question. A wrapper fixture that changes the answer, and strict protocol decoders.
 Reported by: check-orchestration, test-runner, cargo-integration, launch-and-install, worktree-clean-git-deps.
 
-## CARGO-002 - CARGO_BUILD_TARGET has several resolution rules
-
-Sites: `src/rustflags.rs`, `src/build.rs`, `src/launch/runner.rs`, `src/test_runner/run.rs`.
-Rustflags and launch preflight share the target variable and config lookup. Placement still splits the env value by commas ahead of config arrays, takes lexical JSON stems and expands `host-tuple` through rustc; moving to Cargo's rules can move injections for configs that combine `CARGO_BUILD_TARGET` with a `build.target` array (none found in local configs). The test runner's first `--target` argv scan stays.
-Enforcement: Cargo's resolution with a parity matrix, after config-contract review.
-Reported by: test-runner, cargo-integration.
-
 ## CARGO-003 - Cargo config is read through several views
 
 Sites: `src/rustflags.rs`, `src/cargo_config_strip/transaction.rs`, `src/cargo_config_strip/mod.rs`, `src/cargo_env.rs`, `src/guard.rs`, `src/crit_cmd/mod.rs`, `src/launch/runner.rs`, `src/git/tree_state.rs`.
 Launch reconstruction walks ancestors, home and includes. Guard enrolment edits one home file. `[cargo_env]` parses `--config` arguments itself. The two config basenames are spelled in discovery, strip recovery, guard and crit. Launch preflight reads the files, calls `CargoLaunchConfig::discover` to read them again, and may read a third time for rustflags, so a concurrent edit gives one decision from several versions. The reader models Cargo 1.97 include normalisation and 1.98 `[env] relative` provenance, and its own comments note divergence on 1.94-1.96. The legacy probe opens `config` before checking it's a regular file (a FIFO blocks), modern selection uses `.exists()`, and includes have no byte, count or depth bound.
 Enforcement: one immutable config snapshot per invocation, a bounded discovery interface with typed inspection failures, and supported-version fixtures.
 Reported by: cargo-integration, launch-and-install, lock, config-cli-startup, convention-gates.
-
-## CARGO-004 - Rustflags resolver, injector and explanation are separate
-
-Sites: `src/rustflags.rs`, `src/config_parts/check.rs`.
-One placement plan serves injection, lint allows and the plain-sweep notice. An unknown matching selector still proves the target layer live while preventing a complete recorded argv, and the check notice stays a plain-sweep advisory.
-Enforcement: report actual placements per distinct sweep configuration.
-Reported by: cargo-integration.
 
 ## CARGO-005 - Rustc argument grammar is implemented three times
 
@@ -52,46 +38,18 @@ Cfg extraction keeps an operand-taking list. Strip groups `-C` and `-Z` and keep
 Enforcement: a shared argument grammar where the boundary permits, an argv corpus test, and a text rule against new standalone option tables.
 Reported by: convention-gates, cargo-integration, lock.
 
-## CARGO-007 - The direct launch envelope reimplements Cargo's
-
-Sites: `src/check_cmd/direct_runtime.rs`, `src/check_cmd/test_phase.rs`.
-Serial execution uses the lane's prepared config snapshot and `CARGO` shares the executable lookup. Package metadata, build-script assignments, runtime bin paths and loader paths are still reconstructed, kept so current test environments stay the same (commented).
-Enforcement: a Cargo-owned launch record from `cargo test --no-run`; that change belongs in Cargo.
-Reported by: check-orchestration, test-runner, cargo-integration.
-
-## CARGO-008 - Nextest is a second Cargo config interpreter
-
-Sites: `src/check_cmd/nextest_lane.rs`.
-Generated config files are bounded and removed after use, and timeouts name the test. Nextest itself canonicalises config paths, needs `value` before merging split `[env]` entries, reads runner variables from the process environment, has no per-listing deadline and drops live progress in writer mode (commented at the sites).
-Enforcement: upstream nextest changes.
-Reported by: check-orchestration, test-runner.
-
-## CARGO-009 - Metadata and rustc caches block and key on partial context
-
-Sites: `src/cargo/metadata.rs`, `src/cargo/rustc.rs`, `src/build.rs`, `src/test_code/graph.rs`, `src/runnables.rs`.
-Probe and metadata keys include cheap file identities and the feature oracle caches successes only. Cargo config includes, off-ancestor manifests, auto-discovered targets, unlocked lockfile edits and executables behind proxies or wrappers stay outside the key (documented at the cache sites).
-Enforcement: identity from the launch and worktree owners.
-Reported by: convention-gates, cargo-integration, launch-and-install, test-runner, worktree-clean-git-deps.
-
 ## CARGO-012 - Target and build-dir isolation pins only one directory on many paths
 
 Sites: `src/build.rs`, `src/runnables.rs`, `src/build_purpose.rs`, `src/build_purpose/environment.rs`, `src/check_cmd/fixture_lint/mod.rs`, `src/check_cmd/concurrency.rs`, `src/crit_cmd/mod.rs`.
-Plain `run --commit` and bench rustflags recipes pin both `CARGO_TARGET_DIR` and `CARGO_BUILD_BUILD_DIR`. Ordinary `build --commit`, `run --with`, serve, bench worktree builds, isolated sweeps, fixture lint and crit pin only the target dir, so a configured build dir stays shared. Metadata and no-build lookup have another target-only override, and runnable discovery passes none. Check's concurrency detector can serialise its own chains on an env or config setting. See also `hygiene-host.md` (disk gate).
-Enforcement: one artifact and intermediate directory plan per invocation, consumed by gate, grouping, child env, discovery and cleanup. Tests with independently redirected target and build dirs.
+Every builder that pinned only the target directory now pins the build directory to the same path where Cargo can represent it. Explicit sweep and fixture overrides, forwarded Cargo overrides and unrepresentable paths keep their precedence; check still serialises conservatively on a configured build dir; the disk gate still probes its pre-recipe paths.
+Enforcement: one artifact and intermediate directory plan consumed by the gate.
 Reported by: convention-gates, cargo-integration, launch-and-install, worktree-clean-git-deps.
-
-## CARGO-013 - The check scheduler's target dir can differ from Cargo's
-
-Sites: `src/check_cmd/concurrency.rs`, `src/check_cmd/phase.rs`, `src/build_purpose/environment.rs`, `src/check_cmd/selection.rs`.
-The scheduler resolves aliased and missing target dirs and serialises on unknown identity or forwarded write-directory overrides. Forwarded `--config` and `--manifest-path` still change only the test command's scope, because the metadata wrapper cannot resolve those contexts.
-Enforcement: ordered `--config` and `--manifest-path` inputs in the metadata query.
-Reported by: check-orchestration.
 
 ## CARGO-014 - Plan, build, listing and execution observe configuration separately
 
 Sites: `src/check_cmd/prepare.rs`, `src/check_cmd/test_phase.rs`, `src/check_cmd/diagnostics.rs`, `src/check_cmd/selection.rs`, `src/test_cmd/plan.rs`, `src/test_cmd/run.rs`.
-Preparation resolves `lane_env` to build, then again when listing. Test-lint announcements compute a sink from ambient config while placement uses the sweep env. Focused `test` runs support builds before refusing `--timeout` on a doc-only sweep, and builds direct-lane binaries before validating runner, target and launch config. Later sweeps can refuse after earlier ones built. It arms a phase-only watchdog before selection and metadata work, which then runs without an active phase clock.
-Enforcement: resolve and validate facts for every attempted lane before any phase starts, under a planning deadline, and make changes an explicit invalidation.
+Lanes without a build reuse their environment observation, the test phase reports actual lint placement, and focused `test` now runs selection under the prepare clock and checks `--timeout` on doc-only lanes before support builds. Eager validation stays partial, since scripts and Cargo children can write inputs later steps need, and direct launch is still validated after prebuild.
+Enforcement: none beyond the documented ordering.
 Reported by: check-orchestration, test-runner.
 
 ## CARGO-016 - Reserved target-directory names are weaker than ownership
@@ -104,8 +62,8 @@ Reported by: convention-gates, cargo-integration, test-runner, worktree-clean-gi
 ## CARGO-017 - Cargo config stripping has gaps at its boundary
 
 Sites: `src/cargo_config_strip/transaction.rs`, `src/cargo_config_strip/mod.rs`, `src/rustflags.rs`, `src/git/tree_state.rs`.
-The transaction now pins the `.cargo` directory, reads bytes and mode from one verified inode, shares names with Git cleanliness, reports both config names on recovery and counts the bytes actually installed. Still open, all deliberate and commented: after a crash, recovery still recognises scratch by its reserved name, since a marker would strand valid v1 leftovers; the temporary copy keeps mode bits only; the first no-clobber move is the filesystem-support check; watchdog and next-run recovery reopen `.cargo` by checkout path. The read-only audit in `src/tree_policy.rs` still checks by pathname, then reads.
-Enforcement: anonymous staging where supported.
+The transaction gaps are closed and documented. The read-only audit in `src/tree_policy.rs` still checks the leaf by pathname and reopens it, so a replacement can cause a symlink read or a FIFO wait.
+Enforcement: a nonblocking no-follow open validated on the descriptor.
 Reported by: convention-gates, cargo-integration, config-cli-startup.
 
 ## CARGO-018 - Tree policy edits the user's checkout under a lifetime set by convention
@@ -115,32 +73,11 @@ Sites: `src/tree_policy.rs`, `src/context.rs`, `src/lock/hold_protocol.rs`, `src
 Enforcement: prefer explicit toolchain selection and generated Cargo overrides under project state. For unavoidable edits, one transaction owner holding registration, restore and no-clobber authority, with fault tests.
 Reported by: convention-gates, cargo-integration, lock, config-cli-startup, host-fs-output.
 
-## CARGO-019 - [cargo_env] admission is process-global and timing-dependent
-
-Sites: `src/project.rs`, `src/cargo_env.rs`, `docs/brokkr.toml.md`.
-The invocation now owns the entries and first failure, records it before printing outside the mutex, and admission is checked at spawn. The process-wide lookup is a weak reference and the phase clock stays global, used by the watchdog and process-group runner. A missing `if_exists` path stays a per-invocation skip (refusing at load would need config-contract approval).
-Enforcement: pass command and phase state explicitly through callers.
-Reported by: cargo-integration, launch-and-install, config-cli-startup, check-orchestration.
-
-## CARGO-020 - Cargo rereads its config after preflight
-
-Sites: `src/runnables.rs`.
-Plain run now evaluates once and checks its runner before compiling. Cargo still rereads its config after preflight, so a config edit during compilation can invalidate the runner decision.
-Enforcement: a Cargo-owned launch record naming the selected runner.
-Reported by: wave 11 fixer (lateral).
-
-## CARGO-022 - Artifact selection reinterprets Cargo after it builds
-
-Sites: `src/executable_artifact.rs`, `src/build.rs`, `src/check_cmd/binaries.rs`.
-Lookup now matches Cargo's opaque package ids and exact target kind and name, and bin plus example refuses before Cargo runs. An artifact dependency can still be the sole matching record when Cargo skips the requested bin for disabled required features, since Cargo does not mark root units in `compiler-artifact` records. Passthrough `--no-build` keeps its host-layout lookup (commented as deliberate) and can run stale bytes.
-Enforcement: root-unit provenance from Cargo; it is a Cargo-side change.
-Reported by: launch-and-install, check-orchestration.
-
 ## CARGO-023 - Probe freshness and executable identity are checked at different times
 
 Sites: `src/launch/probed.rs`, `src/main_parts/bootstrap.rs`.
-Every `compiler-artifact` must be `fresh: true`, but no digest is bound at handoff. The parent stats the probed and built paths, then opens them separately. Failure messages don't name the pair. `--with` builds both sides before probing, and recipes sharing an uplift path can refuse after both builds. Focused `test` similarly opens executables by path after verification and reuses paths across repeats.
-Enforcement: capture identity at handoff, compare opened files, and isolate same-output recipes.
+The verifier compares build and probe files by open handle and names all three paths. Paired `run --with` and `serve --with` still build both sides before probing, the helper records no executable identity at runner handoff, and later snapshot execution and focused repeats open by path.
+Enforcement: the helper records identity and digest from the executable it opens, in a versioned receipt.
 Reported by: launch-and-install, test-runner.
 
 ## CARGO-025 - The launch helper implements host process policy by hand
@@ -149,13 +86,6 @@ Sites: `src/launch/helper_main.rs`, `src/launch/helper.rs`, `build.rs`.
 It assumes Linux x86_64 or aarch64 ABIs, readable `/proc/self/exe`, bounded paths and cwd (4096 bytes), an executable filesystem under `HOME`, `/bin/sh`, and a glibc-style default `PATH` (`/bin:/usr/bin` when unset, cwd when empty). It has its own PATH search, `ENOEXEC` fallback and errno policy. It calls `getcwd` even when keeping cwd. The fixed arrays reserve about 66 MiB of address space. The platform gate and ELF check live apart, and the ELF test reads little-endian headers. Raw global scratch references rely on single-threaded call order. Helper write failures are ignored. `build.rs` compiles it with Cargo's `RUSTC` (or literal `rustc`) and fixed flags, bypassing wrappers, the target linker and encoded rustflags.
 Enforcement: one supported-platform declaration, a host capability check before building, build-time ELF validation, cross-architecture process fixtures, and a declared helper toolchain contract.
 Reported by: launch-and-install, cargo-integration, config-cli-startup, host-fs-output.
-
-## CARGO-026 - The launch receipt conflates arrival, exec and exit
-
-Sites: `src/launch/helper_main.rs`, `src/runnables.rs`.
-The helper now also reports setup and exec failure over a local socket that the parent prefers to the file, and the exit-101 fallback stays. A failure before the helper identifies plan mode, or a stale exec marker when both receipt writes and socket delivery fail, still reads as before.
-Enforcement: none short of a Cargo-owned launch record.
-Reported by: launch-and-install.
 
 ## CARGO-028 - Jobserver and ownership variables share string-level handling
 
@@ -188,8 +118,8 @@ Reported by: launch-and-install.
 ## CARGO-034 - Companion binary discovery has several owners
 
 Sites: `src/version_cmd.rs`, `src/guard.rs`, `src/fstrim.rs`, `src/cli/schema.rs`, Cargo targets.
-The CLI now shares companion names, the fstrim path and `companions::sibling_bin_dir`, and `--version` separates shipped from running server identity. Cargo target declarations remain a separate spelling (generating constants from `Cargo.toml` needs a build-script change), guard enrolment still edits Cargo's home config while the effective wrapper depends on each invocation, and enrolment serialises a non-UTF-8 executable path lossily.
-Enforcement: generate the companion constants from `Cargo.toml`.
+Companion names now come from one manifest reader at compile time (a root build.rs hook is pending), and guard enrolment refuses a path Cargo's TOML cannot represent. Guard enrolment still edits Cargo home config while the effective wrapper depends on each invocation.
+Enforcement: report effective wrapper selection.
 Reported by: launch-and-install, config-cli-startup, results-server-and-stores, process-and-reservations.
 
 ## CARGO-035 - Passthrough is a live parallel launch implementation
@@ -213,18 +143,11 @@ Every caller of `project_info` passes `Some(root)`. Production plain-run plans l
 Enforcement: require an explicit root, typed plan modes, and owned handoff types (`ResolvedLane` to `BuiltLane` to `ListedLane`), and drop stale suppressions.
 Reported by: launch-and-install, cargo-integration, check-orchestration.
 
-## CARGO-038 - Forwarded arguments and listings are reinterpreted
-
-Sites: `src/check_cmd/selection.rs`, `src/check_cmd/binaries.rs`, `src/check_cmd/prepare.rs`, `src/check_cmd/isolate.rs`, `src/test_runner/invocation.rs`, `src/test_cmd/focused.rs`, `src/test_cmd/plan.rs`.
-`ForwardedArgs` publishes a classification, but the binary selector path parses target flags again. Isolated execution strips positionals with its own option-arity list. The ignored-only listing strips flag-looking tokens without knowing option values. Thread-count argv scanning is duplicated, and `u32` allows zero where nextest treats zero as default. `--timeout` is range-checked separately in clap and the handler. Discovery and execution spell the nightly JSON options separately. The parallel repro drops forwarded libtest flags and the effective env.
-Enforcement: typed options, one listing result with checked counts, and table and property tests.
-Reported by: check-orchestration, test-runner.
-
 ## CARGO-039 - Phase and shape identity have parallel definitions
 
 Sites: `src/check_cmd/check_plan.rs`, `src/check_cmd/phase.rs`, `src/check_cmd/selection.rs`, `src/test_runner/plan.rs`.
-The same skip predicate is written in planning, execution and the plan accessor, and audit has its own disposition match. Execution-only doctest checks run after planning, so audit can show a lane the run would refuse. `SelectionPhase` spells three phase names. Declared and effective build identities each enumerate shared fields with their own encoding. Hash-site cardinality lives in both the enum and a nine-slot stats array.
-Enforcement: one typed phase plan with disposition and cause, and enum-indexed storage.
+Planning, execution and audit share one phase schedule and the shape identities share compile fields. Audit presentation for unconfigured or inert hooks still differs from execution, which enters them for their log lines.
+Enforcement: none beyond that presentation.
 Reported by: check-orchestration, test-runner.
 
 ## CARGO-040 - Worktree link and container used as ownership records
@@ -237,15 +160,8 @@ Reported by: worktree-clean-git-deps, cargo-integration.
 ## CARGO-041 - The worktree sibling-dependency resolver has its own manifest rules
 
 Sites: `src/worktree.rs`, `src/deps/workspace_dep.rs`.
-The resolver now uses the shared manifest walker and native paths and verifies existing slot links. Still open: Cargo configuration can supply path overrides outside the manifest scan; the shared manifest reader in `src/manifest.rs` follows symlinks, so a tracked manifest pointing at a FIFO can block the scan; a non-UTF-8 checkout basename falls back to `project` when naming the checkout inside the slot; unused links from earlier scans stay in the slot.
-Enforcement: read path overrides from Cargo's resolved config, and a no-follow regular-file manifest reader.
-Reported by: worktree-clean-git-deps.
-
-## CARGO-042 - Worktree lockfile provenance is inferred apart from Cargo
-
-Sites: `src/worktree_lock.rs`, `src/git/tree_state.rs`, `docs/commands/run.md`.
-Unreadable ancestor manifests leave resolution to Cargo and lock reads refuse symlinks. Cargo metadata omits the effective lockfile path, and retention still counts a status-visible untracked lock as dirt.
-Enforcement: an effective lockfile path from Cargo.
+Path placement and link verification are in. The shared manifest reader in `src/manifest.rs` can block on a FIFO, the sibling-manifest Git inventory uses the capped capture so a large index can fail admission, Cargo config path overrides bypass the scan and a non-UTF-8 checkout name becomes `project`.
+Enforcement: a nonblocking regular-file manifest reader and a streaming inventory.
 Reported by: worktree-clean-git-deps.
 
 ## CARGO-043 - Worktree retention and removal depend on call order
@@ -279,8 +195,8 @@ Reported by: worktree-clean-git-deps, launch-and-install.
 ## CARGO-049 - fmt and wc leave runtime choices to callers
 
 Sites: `src/main_parts/bootstrap.rs`, `src/runnables.rs`, `src/wc.rs`, `src/gremlins.rs`.
-Ordinary `fmt` can rewrite source while a locked build is reading it. `wc` skips every read failure, reads each file fully as UTF-8, can then report "no rust files", and one non-UTF-8 Git path refuses the whole inventory. The lock-policy defect is in `bugs.md`.
-Enforcement: a typed formatting request that tells a check from a writer and requires a source-write lease, and a native-path streaming counter.
+fmt keeps its conditional hold by design (commented), and wc streams and reports unreadable files once. wc follows symlinks, so a `.rs` link to a FIFO can block it, and non-UTF-8 names render with replacement characters.
+Enforcement: a nonblocking regular-file open in wc.
 Reported by: worktree-clean-git-deps.
 
 ## CARGO-050 - Deps graph projection has its own view of the host
@@ -289,13 +205,6 @@ Sites: `src/deps/mod.rs`, `src/cargo/metadata.rs`, `src/deps/duplicate_version.r
 Full deps and focus share a target input defaulting to Cargo's configured compiler, and projection keeps undecided edges. There is no CLI target selection, no live Cargo differential coverage, and feature resolution stays one snapshot.
 Enforcement: differential fixtures against Cargo.
 Reported by: worktree-clean-git-deps, cargo-integration.
-
-## CARGO-051 - Deps source classification is split among renderers
-
-Sites: `src/cargo/metadata.rs`, `src/deps/git_dependency.rs`, `src/deps/focus.rs`, `src/deps/render.rs`, `src/deps/phase.rs`, `src/deps/workspace_dep.rs`, `src/deps/mod.rs`, `reference/deps.md`, `scripts/publish-cycle-fixture.py`.
-One parsed source model with an unknown case now serves Git audit, path audit and focus, phases come from one catalogue and metadata owns the `--locked` hint. `workspace_dep_ignore` is still validated only during a full audit, and the publication fixture has no live script check because a script check holds the lock that `brokkr deps` needs.
-Enforcement: a supervised check stage after lock release that can run the binary under test.
-Reported by: worktree-clean-git-deps.
 
 ## CARGO-052 - Crit baselines can describe a different tree from the one measured
 
@@ -307,6 +216,6 @@ Reported by: worktree-clean-git-deps, cargo-integration.
 ## CARGO-056 - Fixture lint state and isolation
 
 Sites: `src/check_cmd/fixture_lint/mod.rs`, `src/check_cmd/fixture_lint/walk.rs`, `src/config_parts/parser.rs`, `src/check_cmd/phase.rs`, `src/atomic_write.rs`, `docs/brokkr.toml.conventions.md`.
-Expectations and inventory are now checked before Cargo work, the walks are bounded and compared both ways, and each variant gets one typed invocation. Still open: seeding stays in the checkout, with rollback state in memory, so a hard exit can leave the seed; metadata resolves once under the base environment and `[cargo_env]` keeps precedence over variant values; a gate-only fixture can still load without a complete profile; fixture lint pins `CARGO_TARGET_DIR` but a configured `CARGO_BUILD_BUILD_DIR` stays shared; `--commands` omits the locked fixture metadata launch.
-Enforcement: a brokkr-owned fixture workspace under project state.
+Expectations, inventory and per-variant invocations are in and the rest is documented. Rollback state lives in memory, so a hard exit can strand an in-checkout seed, and `--commands` omits both the locked fixture and main-workspace metadata queries.
+Enforcement: durable seed recovery and complete `--commands` output.
 Reported by: convention-gates, cargo-integration, host-fs-output.

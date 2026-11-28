@@ -66,27 +66,6 @@ Sites: `src/process/reap.rs`, `src/process/mod.rs`, `src/stray.rs`, `src/test_or
 Enforcement: require a verified local PID view before building a signalable identity, and make termination an acquisition-scoped operation. Namespace fixtures.
 Reported by: process-and-reservations, lock.
 
-## PROC-007 - Scoped stray reaping can miss blockers it cannot see
-
-Sites: `src/stray.rs`, `src/lock/hold_protocol.rs`.
-Automatic reaping now needs positive evidence (a compile-lease flock in the drain, a Cargo directory flock or verified build script in a known build directory after a fresh hold), rechecks generations and reports typed results. It can miss a blocker whose lock or executable is unreadable, a detached lease carrier outside the recognised executable family, or a build directory known only to Cargo configuration. A child can fork after the census and the holder can change after the last ownership check.
-Enforcement: pass resolved Cargo lock identities from the build plan or an observed lock wait, and acquisition-scoped containment.
-Reported by: process-and-reservations, lock.
-
-## PROC-009 - Reapers repeat traversal and retry policy
-
-Sites: `src/stray.rs`, `src/shutdown.rs`, `src/process/inflight.rs`, `src/test_orphans.rs`, `src/serve/carriers.rs`, `src/check_cmd/watchdog.rs`, `src/lock/hold_protocol.rs`.
-Shutdown and the in-flight report share one bounded descendant walk, orphan ordering no longer ties and reap summaries keep samples. A free flock proves owner death while an empty local census can miss an out-of-namespace carrier and retire its token-only registration.
-Enforcement: a namespace-aware carrier census.
-Reported by: process-and-reservations, test-runner.
-
-## PROC-010 - Group signalling and pidfd wrappers have diverged
-
-Sites: `src/lock_cmd.rs`, `src/test_runner/leader.rs`, `src/process/pidfd.rs`, `src/process/reap.rs`, `src/output/child.rs`, `src/shutdown.rs`.
-One syscall site per pidfd operation, a capped-free registry of owned group registrations, verified group pidfds in hard kill and reported errno are in. The supervisor now signals groups through `pidfd::signal_owned_group` and labels its pidfd warning. The numeric group fallback keeps its reuse race on older kernels and under syscall filters, by design, and the `AcquireRefusal::Busy` and `QueueBusy` variants are still built outside tests through the metadata refusal mapping.
-Enforcement: none beyond the documented fallback.
-Reported by: lock, process-and-reservations, test-runner.
-
 ## PROC-011 - Signal dispositions have two writers
 
 Sites: `src/shutdown.rs`.
@@ -97,8 +76,8 @@ Reported by: process-and-reservations, lock.
 ## PROC-013 - Parent-death and OOM protection degrade silently
 
 Sites: `src/shutdown.rs`, `src/oom.rs`, `src/bin/fstrim_helper.rs`.
-Ordinary parent-death setup now refuses on `prctl` failure, and the OOM hook checks its I/O. The kernel still ties parent-death to the spawning thread and the direct child, both OOM sites stay best-effort, and the parent gets no report of a failed OOM write. Test-runner group registration happens after spawn, leaving a pre-registration interval (`src/test_runner/run.rs`).
-Enforcement: a child-side outcome channel for OOM setup, and registration before spawn.
+Groups register before setup continues and a pending stop is checked at once; OOM adjustment failures reach the parent through the launch marker. The window from fork to PID publication remains, since `Command::spawn` returns after exec, and parent-death signalling still follows the spawning thread.
+Enforcement: a spawn API that hands back a verified handle before exec.
 Reported by: process-and-reservations.
 
 ## PROC-014 - Supervisor deadlines are deadlines to start termination
@@ -138,40 +117,12 @@ Each represents project scope, root and identity. Queue decoding requires `confi
 Enforcement: typed `Scope`, `AcquisitionId`, `ProcessIdentity` and native paths in one versioned schema, with codec tests.
 Reported by: lock.
 
-## PROC-023 - The socket protocol is stringly typed with incomplete bounds
-
-Sites: `src/lock/service.rs`, `src/lock/report.rs`, `src/shutdown.rs`.
-Requests are typed and bounded, stop commits once and replays its outcome, and client errors are distinguished. Pathname resolution during `connect` and the fixed 64 KiB receive ceiling in the vendored clients remain.
-Enforcement: a short runtime socket, once the sibling clients move.
-Reported by: lock.
-
-## PROC-024 - The workload cgroup works on a subset of hosts
-
-Sites: `src/lock/cgroup.rs`.
-Crash cleanup now requires an ownership attribute on the group, and the report carries `x1.cgroup_members_complete`. A crash before the attribute is written, or a kernel or delegation that rejects it, leaves an unmarked group that no sweep removes.
-Enforcement: write the marker at creation, or report unmarked leftovers.
-Reported by: lock.
-
 ## PROC-025 - Guard enrolment and effective routing are different facts
 
 Sites: `src/guard.rs`, `src/target_platform.rs`, `src/rustflags.rs`, `src/bin/rustc_guard.rs`, `src/build.rs`, `docs/commands/check.hygiene.md`.
 Status reads one Cargo-home document, but Cargo's wrapper chain also consults project config, includes, `RUSTC_WRAPPER`, `CARGO_BUILD_RUSTC_WRAPPER` and workspace wrappers, and an empty higher-priority wrapper disables it. The report still says every invocation routes through the guard. The handshake probes the configured spelling from `/` while status checks existence from cwd. The guard derives its lock from its inherited `HOME`, so a different home admits compiles independently of the live hold. With the nested wrapper chain, the outer guard can see the real compiler as a positional argument and send a genuine probe down the compile path, where refusal can poison Cargo's probe cache. The cache hint recognises `--print` but misses a nested version probe. The guard advice hardcodes `target/.rustc_info.json`. The capability-list text is emitted but only the version is read. Probe failures on locked runs suppress config errors and run once per process. Enrolment defects are in `bugs.md`.
 Enforcement: report enrolment and effective selection from Cargo's resolved context, a stable per-user lock identity, and real-toolchain fixtures for the wrapper composition.
 Reported by: lock, cargo-integration.
-
-## PROC-027 - The Python guard probe has drifted from the protocol
-
-Sites: `scripts/guard-decision-probe.py`, `src/lock_probe.rs`, `src/bin/rustc_guard.rs`, `src/target_namespace.rs`.
-Replaced by 14 Rust-generated cases with exact exit and flock checks and a checkout-local cache. The runner still needs Python and `fcntl` and a pre-test host build with no separate deadline when run directly.
-Enforcement: a script-check host-bin prerequisite built under the hold.
-Reported by: convention-gates, lock.
-
-## PROC-028 - Retired lock fields still travel
-
-Sites: `src/lock/mod.rs`, `src/lock_record_codec.rs`, `src/lock/service.rs`, `src/lock_protocol.rs`, `src/guard.rs`.
-The in-memory mock list and `codex_session` and `threads` collection are gone, but the socket keys `mocks`, `codex_session` and `threads` and the lockfile's empty `mock_pids` and `codex_session` stay, because brokkr snapshots vendored in elivagar, nidhogg, pbfhogg and piners require them, and hard kill still verifies mock identities from older records.
-Enforcement: drop the wire keys once those sibling snapshots no longer decode them.
-Reported by: lock.
 
 ## Reservations
 
@@ -187,20 +138,6 @@ Reported by: process-and-reservations, bench.
 Sites: `src/reservations/guard.rs`, `src/reservations/paths.rs`, `src/reservations/launch.rs`, `src/bench/runner/mod.rs`, `src/reservations/iteration.rs`, `reference/bench-resources.md`.
 Guard and read-hold fall back to `/` when `current_dir` fails. `Spelled::resolve` stops at the first missing component even if a later `..` backs out. There's no identity check for hard links, bind mounts or case folding, and a `statx` mount-id failure falls back to device equality. The run-level hold records spellings at admission, and later iterations resolve names again, so a veto can stop a write and still allow a read of different bytes under the old digest.
 Enforcement: one resolver with explicit bases, pinned parent descriptors and identity for existing operands, with digest and read bound to one pinned input.
-Reported by: process-and-reservations.
-
-## PROC-034 - Private cleanup can delete a path it never owned
-
-Sites: `src/reservations/launch.rs`, `src/reservations/store.rs`.
-New leases now stage the directory, record directory and parent identities before publishing, and verify what they move back before deleting. A crash before the identity is durable can leave an empty `.brokkr-private-ID` staging directory that nothing sweeps, and legacy path-only records keep path-based cleanup.
-Enforcement: a sweep for staging directories that can prove ownership.
-Reported by: process-and-reservations.
-
-## PROC-035 - The lease record reader accepts shapes the writer excludes
-
-Sites: `src/reservations/store.rs`.
-Records are now read as capped regular files through a pinned store directory, with paths, ownership and borrows validated. Versions 1 and 2 keep path-based reclamation, a possibly live lease with unknown resources still blocks admission, and the serial lock resolves the store separately from the scan and opens `.serial` without a regular-file check.
-Enforcement: the serial lock on the same pinned root.
 Reported by: process-and-reservations.
 
 ## PROC-039 - Writes can escape the reservation boundary
@@ -221,13 +158,6 @@ The active clock is global, the failure phase is a mutable local, lock activity 
 Enforcement: phase identity and deadline in the stop itself, a run handle for per-run state, and a two-run test.
 Reported by: check-orchestration, test-runner.
 
-## PROC-044 - Deadline semantics hide different policies behind equal numbers
-
-Sites: `src/check_cmd/binaries.rs`, `src/check_cmd/nextest_lane.rs`, `src/output/child.rs`, `src/test_runner/procgroup.rs`, `src/test_cmd/plan.rs`, `src/test_runner/deadline.rs`, `src/check_cmd/conventions.rs`, `docs/commands/check.hygiene.md`.
-Listings and Cargo preparation now have their own named constants, the supervisor uses absolute monotonic cutoffs, and one launcher applies the script budgets. Nextest launches its listing children with no per-child deadline, so the phase watchdog is the only bound, and a libtest suite summary deliberately leaves the no-completion clock armed, since a running test can print the same record.
-Enforcement: an opt-in per-listing wall deadline in nextest; that change belongs in nextest.
-Reported by: check-orchestration, test-runner, convention-gates.
-
 ## Test runner
 
 ## PROC-048 - Discovery and execution decode the same protocol differently
@@ -237,18 +167,11 @@ Focused discovery requires JSON open and close records, UTF-8 and agreed counts,
 Enforcement: one typed discovery decoder and one validated event stream driving a single state machine, with a version-tested text adapter for the remaining phrases.
 Reported by: test-runner.
 
-## PROC-049 - Focused rechecks leave execution ownership split
-
-Sites: `src/test_cmd/plan.rs`, `src/test_cmd/run.rs`, `reference/check-internals.md`.
-Rechecks compare build inputs and each harness's cwd and environment. Executable paths and loader directories stay mutable during an iteration.
-Enforcement: an immutable launch closure, if worth its cost.
-Reported by: test-runner.
-
 ## PROC-050 - The harness shim has host and locking assumptions
 
 Sites: `src/test_runner/harness_shim.rs`, `src/maintenance.rs`.
-Long and non-UTF-8 session paths, the pidfd capability probe, bounded admission workers with a hello deadline, preserved failure causes and a writer-owned recovery scan are in. Strict attribution of a harness with a non-UTF-8 executable path still needs a lossless executable identity from Cargo through accounting, and shutdown can still wait for a worker blocked in a filesystem read.
-Enforcement: a byte-preserving artifact identity through binaries, plan and events.
+The UTF-8 attribution boundary is documented. A blocked executable hash during admission can still hold shutdown through the worker join after the lane watchdog stops Cargo.
+Enforcement: a bounded shutdown path for admission filesystem work.
 Reported by: test-runner.
 
 ## PROC-052 - The test-code classifier is a second module and cfg interpreter
@@ -267,33 +190,12 @@ Planning reads Git status, `TreeSnapshot` lists files and reads status again, pr
 Enforcement: one invocation inventory with a content-consistency contract, per-file loading with bounded storage, and blocking I/O outside the cache lock.
 Reported by: convention-gates, config-cli-startup.
 
-## PROC-056 - Selector policy has several owners
-
-Sites: `src/manifest.rs`, `src/check_cmd/conventions.rs`, `src/header.rs`, `src/globs.rs`, `src/check_cmd/check_plan.rs`.
-The audit now reuses compiled selectors and `present_files` is gone. Header and manifest selectors still compile at config validation and again once when a scan or audit uses them.
-Enforcement: owned matcher fields in the schemas, filled at validation.
-Reported by: convention-gates.
-
 ## PROC-057 - Textlint has three matching paths with overlapping policy
 
 Sites: `src/textlint.rs`, `src/lex.rs`, `src/config_parts/schema.rs`, `src/config_parts/parser.rs`, `docs/commands/check.md`.
 Line and joined-import matches rescan a prefix for positional preconditions, though the module says they don't. Joined imports apply `except` to reconstructed text and can consume lines past `skip_after`, while multiline stops at the cut. The test-code path checks a lowercase `.rs`, but masking and import reconstruction run on any selected text, Markdown included. The lexer sees `use` inside macro input, and `in_toml_section` cuts at the first `#`. Import validation uses one sample (`use a::b;`) as proof that a rule can never fire, and an empty `allow_marker` suppresses every match. `scanned` counts files before any rule admits a position. `must_scan` can admit a region line with no text and says "not a tracked file" for untracked ones. `TextlintRule` carries authored fields plus an optional compiled copy that runtime trusts. Preset and mergeable field lists are kept apart from the schema, and a malformed later preset list can be discarded. Coordinate maps are built three times. Findings, admission sets, bytes and masks are all retained, the regex iterator is quadratic in the worst case, and context windows can rescan large spans. The `dataset-defaults-have-one-owner` rule matches quoted literals in `region = "code"`, where textlint blanks literals, and points to defaults `cli/schema.rs` no longer declares. `skip_test` aliases `test_code`, `except_above` and `require_above` (and the below pair) mean the same thing, and the local config doesn't use `require_live_paths` or `must_scan`.
 Enforcement: typed source spans adjudicated by one policy, language classification for files, immutable executable rules built from the authored schema, scan budgets with an incomplete verdict, and a violating fixture for every ownership rule.
 Reported by: convention-gates, config-cli-startup, visual-projects.
-
-## PROC-058 - Manifest and dependency rules use local heuristics
-
-Sites: `src/manifest.rs`, `src/dependency_rules.rs`, `src/config_parts/parser.rs`, `src/cargo/metadata.rs`, `src/deps/publish_cycle.rs`, `docs/brokkr.toml.conventions.md`.
-Requirement parsing is Cargo-compatible, an empty `[manifest]` skips the scan, malformed machete values are reported, and rules resolve selectors first, deduplicate, label errors and keep violations from rules that resolved. Kept on purpose, since changing them changes what configs accept: alignment keys on the authored dependency key and first comparator, target checks read authored tables rather than Cargo-discovered targets, and mixed wildcards and fully excepted selections stay valid. Polarity is still stored as two optional fields.
-Enforcement: config-contract approval for target-fact rules and typed polarity in the schema.
-Reported by: convention-gates.
-
-## PROC-060 - Repo-local gate scripts are unwired or heuristic
-
-Sites: `scripts/check-man-citations.py`, `scripts/check-docs-source-paths.py`, `brokkr.toml`, `src/man.rs`.
-Both checkers share one Git-visible inventory and the source-path gate is wired. The man-citation checker stays opt-in: against the installed binary it reports project-visibility refusals and an unknown `library` topic.
-Enforcement: citation checks through the in-tree resolver with the citing project's visibility.
-Reported by: convention-gates.
 
 ## Serve
 
@@ -307,6 +209,6 @@ Reported by: worktree-clean-git-deps.
 ## PROC-063 - Serve lifecycle budgets and its log
 
 Sites: `src/main_parts/bootstrap.rs`, `src/serve.rs`, `src/serve/supervisor.rs`, `src/serve/registry.rs`, `docs/commands/serve.md`.
-Readiness now matches as output arrives, retained output is capped at 24 MiB per generation, stop waits share one monotonic budget, the failure tail is bounded bytes and the supervisor writes a typed exit record. Still open: registry publication, supervisor setup and spawn follow the stop of an old instance, so a failure there can leave it stopped; orphaned `.state.tmp-PID-N` stages from the atomic writer are not reclaimed; generations under renamed or abandoned roots have no global budget; the saved environment still points library paths at Cargo targets that later builds can change.
-Enforcement: an atomic-writer cleanup by target, a rename-safe ownership index, and frozen runtime files or leases.
+Replacement order, retention and loader paths are documented. Crash stages from the atomic writer are not reclaimed: retirement removes only the legacy `.state.tmp` spelling.
+Enforcement: reclaim current stages by target under registry exclusion.
 Reported by: worktree-clean-git-deps, launch-and-install, config-cli-startup.

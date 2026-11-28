@@ -90,21 +90,7 @@ pub(crate) fn run(
     result
 }
 
-/// The per-test wall ceiling for a run: the default, or `--timeout` when it
-/// lies within the hard limit.
-fn test_ceiling(timeout: Option<u64>) -> Result<Duration, DevError> {
-    if let Some(timeout) = timeout
-        && (timeout == 0 || timeout > test_runner::ceilings::MAX_TEST_TIMEOUT.as_secs())
-    {
-        return Err(DevError::Config(format!(
-            "--timeout must be between 1 and {} seconds",
-            test_runner::ceilings::MAX_TEST_TIMEOUT.as_secs()
-        )));
-    }
-    Ok(timeout.map_or(test_runner::TEST_TIMEOUT, Duration::from_secs))
-}
-
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) fn run_sweeps(
     dev_config: &DevConfig,
     project: Project,
@@ -120,7 +106,12 @@ pub(super) fn run_sweeps(
     timings: Option<&std::cell::RefCell<Vec<check_cmd::TestTiming>>>,
 ) -> Result<(), DevError> {
     let repeat = repeat.get();
-    let ceiling = test_ceiling(timeout)?;
+    // The CLI parser bounds `--timeout` before dispatch. Keep the option
+    // here because an explicit timeout also selects process-per-test runs.
+    let ceiling = timeout.map_or(test_runner::TEST_TIMEOUT, Duration::from_secs);
+    // Selection reads metadata and can run Cargo, so it runs under the
+    // prepare phase's ceiling. Each sweep's preparation resets the clock.
+    check_cmd::enter_phase(check_cmd::Phase::Prepare);
     let test_cfg = dev_config.test.as_ref();
     let sweeps = resolve_sweeps(test_cfg, &dev_config.check, sweep_filter, project_root)?;
 
@@ -181,6 +172,18 @@ pub(super) fn run_sweeps(
     // sweep is reported against, so the tests of the sweeps after it can be
     // named. (A sweep's discovery used to wait for the sweeps before it to
     // finish running.)
+    // Refuse `--timeout` in a doc-only sweep before any sweep builds.
+    if timeout.is_some()
+        && let Some(sweep) = sweeps
+            .iter()
+            .zip(selection.entries().iter())
+            .find(|(sweep, entry)| {
+                matches!(entry, LaneEntry::Attempt(_)) && sweep.lane_exec.is_doc_only()
+            })
+            .map(|(sweep, _)| sweep)
+    {
+        return Err(super::plan::doc_only_timeout_refusal(sweep));
+    }
     let mut ready: Vec<ReadySweep<'_>> = Vec::new();
     for (sweep, entry) in sweeps.iter().zip(selection.entries().iter()) {
         let attempt = match entry {

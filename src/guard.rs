@@ -18,6 +18,7 @@
 //! different wrapper already configured (sccache, say) is reported, never
 //! overwritten - chaining wrappers is a decision for a human.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use crate::build_info::companions::{GUARD, sibling_bin_dir};
@@ -205,10 +206,10 @@ fn classify_wrapper(wrapper: Option<&str>, install_path: Option<&Path>) -> Wrapp
         return Wrapper::None;
     };
     let path = PathBuf::from(wrapper);
-    if install_path.is_some_and(|installed| installed.to_string_lossy().as_ref() == wrapper) {
+    if install_path.is_some_and(|installed| installed.as_os_str() == OsStr::new(wrapper)) {
         return Wrapper::ThisInstall;
     }
-    if install_path.is_some() && path.file_name() == Some(std::ffi::OsStr::new(GUARD)) {
+    if install_path.is_some() && path.file_name() == Some(OsStr::new(GUARD)) {
         Wrapper::OtherBrokkrGuard(path)
     } else {
         Wrapper::Foreign(wrapper.to_owned())
@@ -245,20 +246,27 @@ fn do_install(config_path: &std::path::Path) -> Result<(), DevError> {
         }
         Wrapper::None => {}
     }
+    // Cargo's TOML setting accepts a Unicode string. A replacement character
+    // here would enroll a different executable path.
+    let wrapper = guard.to_str().ok_or_else(|| {
+        DevError::Config(format!(
+            "cannot enroll {}: Cargo's build.{WRAPPER_KEY} requires a UTF-8 path",
+            crate::output::path(&guard)
+        ))
+    })?;
     if doc.get("build").is_none() {
         doc["build"] = toml_edit::Item::Table(toml_edit::Table::new());
     }
     let build = doc["build"]
         .as_table_like_mut()
         .ok_or_else(|| invalid_build(config_path))?;
-    build.insert(WRAPPER_KEY, toml_edit::value(guard.display().to_string()));
+    build.insert(WRAPPER_KEY, toml_edit::value(wrapper));
     if let Some(dir) = config_path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     save_doc(config_path, &doc, original.as_deref())?;
     output::guard_msg(&format!(
-        "build.{WRAPPER_KEY} = \"{}\" written to {}",
-        guard.display(),
+        "build.{WRAPPER_KEY} = \"{wrapper}\" written to {}",
         crate::output::path(config_path)
     ));
     output::guard_msg(

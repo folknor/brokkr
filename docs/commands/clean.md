@@ -33,6 +33,10 @@ The gate doesn't resolve cargo-config target overrides.
 `clean` identifies candidates by designated directories, reserved target
 prefixes, and exact names constructed from configuration. For example,
 the exact match for dataset `foo` leaves dataset `foo-bar`'s files alone.
+If an isolated target, library run, worktree, serve generation or litehtml
+script cache listing is partial, clean names the first failure and uses the
+entries it can confirm. A serve generation whose registry entry can't be read
+is never confirmed retired, so it stays. A missing directory is normal.
 
 ## Kept stores
 

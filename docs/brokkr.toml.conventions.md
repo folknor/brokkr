@@ -1006,8 +1006,10 @@ and brokkr refuses any other shape.
 **The run, per variant.** brokkr first runs `cargo clean -p FIXTURE`, then
 `cargo clippy --no-deps --locked TARGET --message-format=json -- LINT_ARGS`.
 Both run under the variant's environment and the persistent target dir
-`TARGET_DIR/fixture-NAME`, whose size the ok line reports. brokkr resolves
-the fixture under the base environment. For clippy, `[cargo_env]` can
+`TARGET_DIR/fixture-NAME`, whose size the ok line reports. The same
+directory holds intermediate files by default. A variant can set or unset
+`CARGO_BUILD_BUILD_DIR`. brokkr resolves the fixture under the base
+environment. For clippy, `[cargo_env]` can
 override values from a variant's `env`. brokkr applies `unset` last to
 remove variables from the child's environment.
 

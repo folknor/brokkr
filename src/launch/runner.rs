@@ -64,7 +64,9 @@ pub(super) fn preflight_with_rustflags_config(
     inline_rustflags: bool,
 ) -> Result<Preflight, DevError> {
     let files = rustflags::read_config_files_under(build_root, env)?;
-    let config_env = rustflags::CargoLaunchConfig::discover(build_root, env)?.env;
+    // All parts of this decision use the same config read. Cargo loads the
+    // files again when it launches, so later edits are outside this preflight.
+    let config_env = rustflags::merged_config_env(&files)?;
     let probe = crate::target_platform::CargoProbe::new(build_root, env, &files, &config_env);
     let triple = probe.host_triple()?;
     // The cfg probe runs only when a cfg() runner needs it: it costs a
@@ -94,7 +96,7 @@ pub(super) fn preflight_with_rustflags_config(
                 crate::output::path(path)
             ));
         }
-        let Some(flags) = rustflags::effective_rustflags(build_root, env).flags else {
+        let Some(flags) = rustflags::effective_host_rustflags(&files, &triple, env).flags else {
             return Err(
                 "the build's rustflags, which decide whether it matches, cannot be read".into(),
             );

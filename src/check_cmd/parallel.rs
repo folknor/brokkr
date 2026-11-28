@@ -273,7 +273,7 @@ struct DirectExtras<'a> {
     config_args: &'a [String],
     /// The forwarded cargo args the prebuild carried (target selectors
     /// already applied to the plan), for each binary's reproduction line.
-    forwarded: ForwardedArgs,
+    cargo_extra: &'a [String],
 }
 
 /// Run one binary to completion, having already claimed `slots` of the
@@ -300,6 +300,9 @@ fn run_one_binary(
     };
     let args = direct_libtest_args(sweep, slots, extras.libtest_extra)?;
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let launch = test_runner::Launch::Direct { program: &binary.executable };
+    let libtest = test_runner::LibtestArgs::from_argv(launch, &arg_refs)?;
+    let repro_args = libtest.render(launch);
     let (cwd, env) = runtime.envelope(binary, env_refs)?;
     let env_pairs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let sink_origin = origin.clone();
@@ -311,11 +314,9 @@ fn run_one_binary(
         gate: None,
     };
     let run_result = test_runner::run_libtest(
-        test_runner::Launch::Direct {
-            program: &binary.executable,
-        },
+        launch,
         test_runner::LibtestInvocation {
-            args: test_runner::LibtestArgs::from_argv(test_runner::Launch::Direct { program: &binary.executable }, &arg_refs)?,
+            args: libtest,
             cwd: &cwd,
             state_root,
             env: &env_pairs,
@@ -339,12 +340,16 @@ fn run_one_binary(
     Ok(BinaryRun {
         label: format!("{}/{}", binary.package, binary.target),
         timing_key: binary_timing_key(run.resolution, binary),
+        // Keep the effective environment out of the console and run log.
+        // A sweep and its build scripts can supply credentials under any
+        // name, so a diagnostic cannot safely serialize the launch envelope.
         command: ReproLine::parallel_binary(
             sweep,
             binary,
             extras.attempt.run_for(run.resolution.as_deref()),
             extras.config_args,
-            &extras.forwarded,
+            extras.cargo_extra,
+            &repro_args,
         )
         .as_str()
         .to_owned(),
@@ -488,7 +493,7 @@ fn run_parallel_sweep(
         attempt,
         libtest_extra: &prepared.libtest_extra,
         config_args: &prepared.env.config_args,
-        forwarded: ForwardedArgs::parse(&prepared.cargo_extra),
+        cargo_extra: &prepared.cargo_extra,
     };
 
     // A claim is fixed for the binary's whole run, so freed slots admit only
@@ -906,7 +911,8 @@ mod parallel_lane_tests {
                 &binary("owner", kind, "t"),
                 None,
                 &[],
-                &ForwardedArgs::parse(&[]),
+                &[],
+                &[],
             );
             assert!(line.as_str().contains("-p owner"), "{kind}: {}", line.as_str());
         }
@@ -1118,14 +1124,13 @@ mod parallel_lane_tests {
             feature_unification: crate::config::FeatureUnification::Workspace,
             ..bare_sweep().declaration().clone()
         });
-        let none = ForwardedArgs::parse(&[]);
-        let line = ReproLine::parallel_binary(&promoted, &b, None, &[], &none);
+        let line = ReproLine::parallel_binary(&promoted, &b, None, &[], &[], &[]);
         let line = line.as_str();
         assert!(line.starts_with("failing command: cargo test"), "{line}");
         assert!(line.contains("-Zfeature-unification"), "{line}");
         assert!(line.contains("-p pkg --test t"), "{line}");
         // Unpinned `auto` reproduces without a pin - the pre-existing shape.
-        let plain = ReproLine::parallel_binary(&bare_sweep(), &b, None, &[], &none);
+        let plain = ReproLine::parallel_binary(&bare_sweep(), &b, None, &[], &[], &[]);
         assert!(!plain.as_str().contains("-Zfeature-unification"), "{}", plain.as_str());
     }
 
@@ -1147,11 +1152,10 @@ mod parallel_lane_tests {
         )
         .unwrap();
         let request = selection.attempt(LaneIdx::new(0)).unwrap().runs()[0].clone();
-        let none = ForwardedArgs::parse(&[]);
-        let line = ReproLine::parallel_binary(&sweep, &binary("a", "test", "t"), Some(&request), &[], &none);
+        let line = ReproLine::parallel_binary(&sweep, &binary("a", "test", "t"), Some(&request), &[], &[], &[]);
         assert!(line.as_str().contains("-p a -p b"), "{}", line.as_str());
         assert!(line.as_str().contains("--test t"), "{}", line.as_str());
-        let lib = ReproLine::parallel_binary(&sweep, &binary("a", "lib", "a"), Some(&request), &[], &none);
+        let lib = ReproLine::parallel_binary(&sweep, &binary("a", "lib", "a"), Some(&request), &[], &[], &[]);
         assert!(lib.as_str().contains("-p a -p b"), "{}", lib.as_str());
         assert!(lib.as_str().ends_with("--lib"), "{}", lib.as_str());
     }

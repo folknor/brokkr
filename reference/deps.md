@@ -83,11 +83,12 @@ its own target-filtered graph, so the in-process view can differ from a
 separate Cargo query.
 
 `src/cargo/rustc.rs` caches successful version probes. The cache key samples
-the working directory, visible compiler and wrapper executables, and
-toolchain pin. The metadata key also samples ancestor manifests and Cargo
-config entry points, plus ancestor lockfiles for locked queries. These
-stat-only checks avoid resolving config includes or walking package trees
-on a cache hit. Use fresh queries where an operation changes inputs during
+the working directory, toolchain pin, and every regular `PATH` candidate for
+the compiler and wrappers. The metadata key uses the same candidate scan
+for Cargo. It also samples ancestor manifests, Cargo config entry points,
+and ancestor lockfiles for locked queries. These stat checks leave program
+selection to the child spawn. Interpreter, mount and toolchain changes can
+escape the stamp. Use fresh queries where an operation changes inputs during
 one invocation.
 
 `workspace_dep` reads manifests with the `toml_edit`-based `ManifestDeps`

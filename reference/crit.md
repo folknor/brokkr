@@ -20,6 +20,12 @@ and cause saves to overwrite another commit's data. `--compare` takes exact
 stored names and can find an old abbreviated label by revision when its
 prefix uniquely identifies the commit in the repository.
 
+Live automatic naming compares full HEAD IDs around the status and policy
+blob reads. It checks HEAD again after the lock wait and bench discovery.
+The lock coordinates brokkr commands. External changes after the latest
+read, edits under the same HEAD and a checkout that moves away and back can
+still race the measurement.
+
 A dirty tree is refused rather than named `HASH-dirty`. Edit, measure, edit,
 measure is the most common way to use the command, and a dirty-suffixed name
 would let each iteration silently overwrite the last. A `--name` label must
@@ -91,14 +97,14 @@ root's pin alone and moves the worktree's pin once the checkout exists.
 
 ## Worktree target isolation
 
-A `--commit` run pins `CARGO_TARGET_DIR` to
-`TARGET/brokkr-worktrees/CHECKOUT_KEY/SLOT_ID`. On a host that points
-every checkout at one shared target dir, the artifact path doesn't encode
-the worktree, cargo's freshness check is mtime-based, and a reused
-worktree's sources are older than an artifact a later commit built. Cargo
-would then skip the rebuild and the run would measure another commit's code
-under the requested name, with nothing visibly wrong. The isolation costs a
-full build per worktree; removing it reopens that misattribution.
+A `--commit` run pins `CARGO_TARGET_DIR` and, where Cargo can represent the
+path, `CARGO_BUILD_BUILD_DIR` to `TARGET/brokkr-worktrees/CHECKOUT_KEY/SLOT_ID`.
+On a host that points every checkout at one shared target dir, the artifact
+path doesn't encode the worktree. Cargo's freshness check uses mtimes, and
+a reused worktree's sources can be older than an artifact a later commit
+built. Cargo would then skip the rebuild and the run would measure another
+commit's code under the requested name. The isolation costs a full build
+per worktree.
 
 ## Criterion and iai targets
 

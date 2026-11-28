@@ -693,75 +693,63 @@ impl PhaseRuns {
     }
 }
 
-/// Log the test phase's lint suppressions and the result of the plain-sweep
-/// destination probe. Warn on the console when the chosen destination may
-/// be inert.
-///
-/// The clippy phase can say "allowing X" and leave it there - it passes `-A` on
-/// its own argv. The test phase cannot: it has no rustc passthrough, so the
-/// flags go into cargo's rustflags at whichever layer [`rustflags::plumbing`] found
-/// live, and injecting at the `build.rustflags` layer while some
-/// `target.<cfg>` table actually wins is inert. That case is not an error - it
-/// is the deliberately safe direction, since the alternative silently discards
-/// the project's own flags - but it must be visible, or a suppression that
-/// quietly does nothing reads as a brokkr bug.
-fn announce_test_allows(
-    project_root: &Path,
-    sweeps: &[PlannedSweep],
-    allow_flags: &[String],
-    allow_exact: &[SitedAllow],
-) {
-    if allow_flags.is_empty() {
-        return;
+/// The lint destination chosen while constructing a lane's Cargo inputs.
+#[derive(Debug, Clone)]
+struct TestAllowPlacement {
+    destination: String,
+    may_be_inert: bool,
+}
+
+/// Report the placements of lanes the test phase reaches. The actual
+/// placement decides the notice, including for a serial fallback that had
+/// no prepared inventory. Each destination is logged once and the inert
+/// fallback gets at most one console warning.
+struct TestAllowNotes<'a> {
+    flags: &'a [String],
+    widened: &'static str,
+    destinations: Vec<String>,
+    warned: bool,
+}
+
+impl<'a> TestAllowNotes<'a> {
+    fn new(flags: &'a [String], allow_exact: &[SitedAllow]) -> Self {
+        let widened = if allow_exact.iter().any(|s| crate::config::check::reaches_test_build(&s.lint)) {
+            "; allow_exact applies build-wide here"
+        } else {
+            ""
+        };
+        Self { flags, widened, destinations: Vec::new(), warned: false }
     }
-    let lints: Vec<&str> = allow_flags
-        .iter()
-        .filter(|f| *f != "-A")
-        .map(String::as_str)
-        .collect();
-    // The sink can differ per sweep (a `rustflags` sweep exports an env var and
-    // so always lands in the env layer); report the plain-sweep shape explicitly.
-    // One config snapshot answers both the destination and whether it may
-    // be inert.
-    let placement = rustflags::plain_allow_placement(project_root, allow_flags);
-    let may_be_inert = placement.as_ref().is_ok_and(|(_, inert)| *inert);
-    let destination = placement.map(|(destination, _)| destination);
-    // One clause, not a second line: that a sited entry widens here is a
-    // property of the phase, not news about any particular entry, so it does
-    // not earn a line of its own - let alone one per entry.
-    // Only rustc's own lints reach the build (`test_phase_allow_flags`).
-    let widened = if !allow_exact.iter().any(|s| crate::config::check::reaches_test_build(&s.lint)) {
-        ""
-    } else {
-        "; allow_exact applies build-wide here"
-    };
-    // The plain-sweep probe is advisory. The actual build resolves its own
-    // destination with the sweep's target and environment.
-    if let Some(note) = test_allow_destination_note(&destination, &lints.join(", "), widened) {
-        output::detail(&note);
-    }
-    if destination.is_err() {
-        return;
-    }
-    let plain: Vec<&str> = sweeps
-        .iter()
-        .filter(|s| s.rustflags.is_empty())
-        .map(|s| s.label.as_str())
-        .collect();
-    if !plain.is_empty() && may_be_inert {
-        output::warn(&format!(
-            "[lints] allows ride `{}` for the test, coverage and install builds of {}, but a \
-             `target.*.rustflags` table in the cargo config has a selector brokkr cannot \
-             evaluate. If it matches this host, cargo reads that table instead and the allows \
-             do nothing there.",
-            rustflags::Sink::BuildConfig.describe(),
-            plain.join(", ")
-        ));
+
+    fn report(&mut self, sweep: &PlannedSweep, placement: Option<&TestAllowPlacement>) {
+        let Some(placement) = placement else { return };
+        if !self.destinations.contains(&placement.destination) {
+            let lints = self.flags
+                .iter()
+                .filter(|f| *f != "-A")
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let destination = Ok(Some(placement.destination.as_str()));
+            if let Some(note) = test_allow_destination_note(&destination, &lints, self.widened) {
+                output::detail(&note);
+            }
+            self.destinations.push(placement.destination.clone());
+        }
+        if placement.may_be_inert && !self.warned {
+            self.warned = true;
+            output::warn(&format!(
+                "[lints] allows ride `{}` for sweep '{}', but Cargo may use a matching \
+                 `target.*.rustflags` table instead. If it does, those allows have no effect.",
+                placement.destination,
+                sweep.label
+            ));
+        }
     }
 }
 
 fn test_allow_destination_note(
-    destination: &Result<Option<String>, DevError>,
+    destination: &Result<Option<&str>, DevError>,
     lints: &str,
     widened: &str,
 ) -> Option<String> {

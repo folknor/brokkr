@@ -329,14 +329,10 @@ impl BuildConfig {
     }
 }
 
-/// Target directory override shared by Cargo build, metadata, binary lookup,
-/// and benchmark paths for a brokkr-created worktree.
+/// The target-only override for probes that report a worktree's target.
+/// Build callers also set the intermediate directory where Cargo accepts it.
 pub(crate) fn cargo_target_dir_override(build_root: &Path) -> Option<String> {
-    crate::build_purpose::target_dir_override(build_root)
-}
-
-fn target_dir_env(target_dir: Option<&str>) -> Vec<(&'static str, &str)> {
-    target_dir.map_or_else(Vec::new, |dir| vec![("CARGO_TARGET_DIR", dir)])
+    crate::worktree::isolated_target_dir(build_root).map(|path| path.display().to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -622,15 +618,27 @@ impl BuildRecipe {
         let mut selection = build_selection(config, target);
         let mut overrides = crate::process::spawn::FullEnv::new();
         let mut inline_rustflags = false;
+        let worktree_target = if injection.is_none() {
+            crate::worktree::isolated_target_dir(root)
+        } else {
+            None
+        };
+        let isolated_target = injection
+            .map(|injection| injection.target_dir.as_path())
+            .or(worktree_target.as_deref());
+        if let Some(dir) = isolated_target {
+            overrides.extend(
+                crate::build_purpose::environment::isolated_dir_env(dir.as_os_str(), |key| {
+                    std::env::var_os(key)
+                })
+                .map(|(key, value)| (key.into(), value.to_owned())),
+            );
+        }
         if let Some(injection) = injection {
-            let dir = &injection.target_dir;
             output::detail_or_console(&format!(
                 "bench rustflags build target dir -> {}",
-                output::path(dir)
+                output::path(&injection.target_dir)
             ));
-            for key in ["CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"] {
-                overrides.insert(key.into(), dir.as_os_str().to_owned());
-            }
             match &injection.placement {
                 Injected::Config { args } => {
                     inline_rustflags = !args.is_empty();
@@ -641,12 +649,11 @@ impl BuildRecipe {
                 }
                 Injected::None => {}
             }
-        } else if let Some(dir) = crate::worktree::isolated_target_dir(root) {
+        } else if let Some(dir) = worktree_target {
             output::detail_or_console(&format!(
                 "isolating worktree build target dir -> {}",
                 output::path(&dir)
             ));
-            overrides.insert("CARGO_TARGET_DIR".into(), dir.into_os_string());
         }
         Self {
             root: root.to_owned(),
@@ -1022,8 +1029,11 @@ pub fn resolve_existing_binary(
     profile: &RustProfile,
     project_root: &Path,
 ) -> Result<PathBuf, DevError> {
-    let target_override = cargo_target_dir_override(project_root);
-    let env = target_dir_env(target_override.as_deref());
+    let worktree_env = crate::build_purpose::environment::worktree_env(project_root);
+    let env: Vec<_> = worktree_env
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
     let launch = crate::rustflags::CargoLaunchConfig::discover(
         project_root,
         crate::rustflags::EffectiveEnv::new(&env),

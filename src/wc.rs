@@ -4,6 +4,9 @@
 //! files (via `git ls-files`, so `target/` and other gitignored output is
 //! excluded) and prints those over the threshold, largest first.
 
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 
 use crate::error::DevError;
@@ -20,17 +23,46 @@ struct Entry {
 #[allow(clippy::print_stdout)] // Data output; preserve its bytes and stdout stream.
 pub fn run(project_root: &Path, threshold: usize) -> Result<(), DevError> {
     let mut entries: Vec<Entry> = Vec::new();
-    for rel in rust_files(project_root)? {
+    let mut unreadable = 0;
+    let mut first_error = None;
+    let paths = crate::git::visible_paths(project_root)?;
+    for rel in paths
+        .into_iter()
+        .filter(|path| path.extension() == Some(OsStr::new("rs")))
+    {
         let abs = project_root.join(&rel);
-        let Ok(content) = std::fs::read_to_string(&abs) else {
-            continue;
+        let lines = match count_lines(&abs) {
+            Ok(lines) => lines,
+            // Git can list an index path that is absent from the working tree
+            // or whose working-tree file was replaced by a directory.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::NotADirectory
+                        | io::ErrorKind::IsADirectory
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => {
+                unreadable += 1;
+                first_error.get_or_insert((abs, error));
+                continue;
+            }
         };
-        let lines = content.lines().count();
         if lines > threshold {
             entries.push(Entry { path: rel, lines });
         }
     }
 
+    if let Some((path, error)) = first_error {
+        output::query_warn(&format!(
+            "wc: skipped {} it could not read (first: {}: {error})",
+            output::count(unreadable, "file"),
+            output::path(&path),
+        ));
+    }
     if entries.is_empty() {
         output::wc_msg(&format!("no rust files over {threshold} lines"));
         return Ok(());
@@ -48,6 +80,7 @@ pub fn run(project_root: &Path, threshold: usize) -> Result<(), DevError> {
 
     println!("{:>width$}  file", "lines");
     for e in &entries {
+        // Keep the table as UTF-8 text. Lookup and sorting use the native path.
         println!("{:>width$}  {}", e.lines, e.path.display());
     }
     output::wc_msg(&format!(
@@ -71,12 +104,27 @@ fn count_digits(n: usize) -> usize {
     digits
 }
 
-/// Tracked + untracked-not-ignored `.rs` files, via `git ls-files`.
-fn rust_files(project_root: &Path) -> Result<Vec<PathBuf>, DevError> {
-    Ok(crate::gremlins::tracked_files(project_root)?
-        .into_iter()
-        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("rs"))
-        .collect())
+/// Count LF-delimited lines with the same final-line rule as `str::lines()`.
+/// File contents need no text decoding, and long lines use the same buffer.
+fn count_lines(path: &Path) -> io::Result<usize> {
+    let mut file = File::open(path)?;
+    let mut buffer = [0; 8192];
+    let mut lines = 0;
+    let mut last = b'\n';
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => return Ok(lines + usize::from(last != b'\n')),
+            Ok(bytes_read) => {
+                lines += buffer[..bytes_read]
+                    .iter()
+                    .filter(|&&byte| byte == b'\n')
+                    .count();
+                last = buffer[bytes_read - 1];
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 #[cfg(test)]

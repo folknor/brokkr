@@ -8,6 +8,7 @@
 //!
 //! `docs/commands/clean.md` lists the swept stores and their boundaries.
 
+use std::ffi::OsStr;
 use std::fs::{self, FileType, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd as _;
@@ -48,7 +49,7 @@ pub(crate) fn run(_phase: MaintenancePhase<'_>, state_root: Option<&Path>, clean
         }
     })
     // Run log only: an unreadable directory would repeat on every hold.
-    .report(output::detail);
+    .report("maintenance scan", output::detail);
     if removed > 0 {
         output::run_msg(&format!(
             "removed {} a killed brokkr left",
@@ -77,7 +78,7 @@ pub(crate) fn preview(state_root: &Path) {
             Candidate::ObsoleteHelper => obsolete_helpers += 1,
         },
     )
-    .report(output::dry_run_msg);
+    .report("maintenance scan", output::dry_run_msg);
     if found > 0 {
         output::dry_run_msg(&format!(
             "found {} matching the maintenance sweep (a fresh hold establishes which are left over)",
@@ -90,6 +91,31 @@ pub(crate) fn preview(state_root: &Path) {
             output::count(obsolete_helpers, "obsolete launch helper directory"),
         ));
     }
+}
+
+/// A writer with its own exclusion can recover its staged regular files
+/// through the same pinned scanner while that exclusion is held.
+pub(crate) fn recover_files(
+    root: &Path,
+    identify: impl FnOnce(&mut Scan<'_>, &Location),
+) -> ScanErrors {
+    let mut remove = |path: &Location, kind: FileType, _: Candidate| {
+        if kind.is_file()
+            && let Err(e) = fs::remove_file(&path.lookup) // gate: writer's own staging file
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            output::warn(&format!(
+                "could not remove {}: {e}",
+                output::path(&path.report)
+            ));
+        }
+    };
+    let mut scan = Scan {
+        candidate: &mut remove,
+        errors: ScanErrors::default(),
+    };
+    identify(&mut scan, &Location::new(root));
+    scan.errors
 }
 
 #[derive(Clone, Copy)]
@@ -141,30 +167,43 @@ fn scan_in(
         let synth = state.nextest_synth_file();
         let sweep = state.nextest_sweep_env_file();
         let artifacts = state.artifacts_dir();
-        scan.entries(&Location::new(state.root()), |scan, path, name, kind| {
-            if [&synth, &sweep]
-                .iter()
-                .any(|base| crate::check_cmd::is_generated_config_name(base, name))
-            {
-                (scan.candidate)(path, kind, Candidate::Leftover);
-            } else if path.report == artifacts {
-                scan_artifacts(scan, path);
-            }
-        });
+        scan.entries(
+            &Location::new(state.root()),
+            |name, _| {
+                artifacts.file_name() == Some(std::ffi::OsStr::new(name))
+                    || [&synth, &sweep]
+                        .iter()
+                        .any(|base| crate::check_cmd::is_generated_config_name(base, name))
+            },
+            |scan, path, _, kind| {
+                if path.report == artifacts {
+                    scan_artifacts(scan, path);
+                } else {
+                    (scan.candidate)(path, kind, Candidate::Leftover);
+                }
+            },
+        );
     }
     scan.errors
 }
 
 fn scan_artifacts(scan: &mut Scan<'_>, artifacts: &Location) {
-    scan.entries(artifacts, |scan, path, name, kind| {
-        if crate::runnables::is_staging_copy_name(name) {
-            (scan.candidate)(path, kind, Candidate::Leftover);
-        } else if kind.is_dir() && crate::runnables::is_snapshot_dir_name(name) {
-            // Layouts that stored launchers beside each snapshot have no
-            // user-wide index. Recover them when this project takes a hold.
-            launch::probed::scan_snapshot_peers(scan, path);
-        }
-    });
+    scan.entries(
+        artifacts,
+        |name, kind| {
+            crate::runnables::is_staging_copy_name(name)
+                || (kind.is_dir() && crate::runnables::is_snapshot_dir_name(name))
+        },
+        |scan, path, name, kind| {
+            if crate::runnables::is_staging_copy_name(name) {
+                (scan.candidate)(path, kind, Candidate::Leftover);
+            } else {
+                // Earlier launchers have no user-wide index. Recover them
+                // beside each snapshot when this project takes a hold.
+                launch::probed::scan_snapshot_peers(scan, path);
+            }
+        },
+    );
 }
 
 /// A path below a pinned directory, with its original spelling for messages.
@@ -201,10 +240,8 @@ impl Scan<'_> {
         candidate: Candidate,
         matches: impl Fn(&str, FileType) -> bool,
     ) {
-        self.entries(dir, |scan, path, name, kind| {
-            if matches(name, kind) {
-                (scan.candidate)(path, kind, candidate);
-            }
+        self.entries(dir, matches, |scan, path, _, kind| {
+            (scan.candidate)(path, kind, candidate);
         });
     }
 
@@ -245,20 +282,20 @@ impl Scan<'_> {
         visit(self, &pinned);
     }
 
-    fn entries(
+    pub(crate) fn entries(
         &mut self,
         dir: &Location,
+        matches: impl Fn(&str, FileType) -> bool,
         mut visit: impl FnMut(&mut Self, &Location, &str, FileType),
     ) {
         self.open_dir(dir, |scan, pinned| {
-            // Finish reading the listing before a recovery callback can unlink entries.
-            let entries = match fs::read_dir(&pinned.lookup) {
-                Ok(entries) => entries.collect::<Vec<_>>(),
-                Err(e) => {
-                    scan.errors.directory(&dir.report, e);
-                    return;
-                }
+            let Some(entries) = scan.errors.read_dir(&pinned.lookup, &dir.report) else {
+                return;
             };
+            // Finish the listing before recovery changes the directory. Keep
+            // only candidates and descent points. A cutoff could strand a
+            // matching entry on every run, depending on directory order.
+            let mut found = Vec::new();
             for entry in entries {
                 let entry = match entry {
                     Ok(entry) => entry,
@@ -271,11 +308,14 @@ impl Scan<'_> {
                 let Some(name) = name.to_str() else {
                     continue;
                 };
-                let path = pinned.join(name);
                 match entry.file_type() {
-                    Ok(kind) => visit(scan, &path, name, kind),
-                    Err(e) => scan.errors.entry(&path.report, e),
+                    Ok(kind) if matches(name, kind) => found.push((name.to_owned(), kind)),
+                    Ok(_) => {}
+                    Err(e) => scan.errors.entry(&dir.report.join(name), e),
                 }
+            }
+            for (name, kind) in found {
+                visit(scan, &pinned.join(&name), &name, kind);
             }
         });
     }
@@ -284,23 +324,62 @@ impl Scan<'_> {
 /// Missing directories are skipped. Keep successful observations when a
 /// directory cannot be opened or its listing is partial.
 #[derive(Default)]
-struct ScanErrors {
+pub(crate) struct ScanErrors {
     directories: usize,
     entries: usize,
     first: Option<(PathBuf, io::Error)>,
 }
 
 impl ScanErrors {
-    fn directory(&mut self, path: &Path, error: io::Error) {
+    pub(crate) fn read_dir(&mut self, lookup: &Path, report: &Path) -> Option<fs::ReadDir> {
+        match fs::read_dir(lookup) {
+            Ok(entries) => Some(entries),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => {
+                self.directory(report, e);
+                None
+            }
+        }
+    }
+
+    pub(crate) fn directory(&mut self, path: &Path, error: io::Error) {
         self.directories += 1;
         self.remember(path, error);
     }
 
-    fn entry(&mut self, path: &Path, error: io::Error) {
+    pub(crate) fn entry(&mut self, path: &Path, error: io::Error) {
         if error.kind() != io::ErrorKind::NotFound {
             self.entries += 1;
             self.remember(path, error);
         }
+    }
+
+    /// Finish reading a shallow listing before the caller can remove entries.
+    /// Retain only directories whose names belong to the caller's namespace.
+    pub(crate) fn matching_dirs(
+        &mut self,
+        dir: &Path,
+        entries: fs::ReadDir,
+        matches: impl Fn(&OsStr) -> bool,
+    ) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    self.entry(dir, e);
+                    continue;
+                }
+            };
+            if matches(&entry.file_name()) {
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => found.push(entry.path()),
+                    Ok(_) => {}
+                    Err(e) => self.entry(&entry.path(), e),
+                }
+            }
+        }
+        found
     }
 
     fn remember(&mut self, path: &Path, error: io::Error) {
@@ -309,13 +388,17 @@ impl ScanErrors {
         }
     }
 
-    fn report(self, write: impl FnOnce(&str)) {
-        if let Some((path, error)) = self.first {
+    pub(crate) fn incomplete(&self) -> bool {
+        self.first.is_some()
+    }
+
+    pub(crate) fn report(&self, subject: &str, write: impl FnOnce(&str)) {
+        if let Some((path, error)) = &self.first {
             write(&format!(
-                "maintenance scan incomplete ({} and {}), first at {} ({error})",
+                "{subject} incomplete ({} and {}), first at {} ({error})",
                 output::count(self.directories, "directory failure"),
                 output::count(self.entries, "entry failure"),
-                output::path(&path),
+                output::path(path),
             ));
         }
     }

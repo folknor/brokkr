@@ -131,6 +131,12 @@ each time the sweep alternates with a plain one. Sweeps with identical flags
 share one dir, so several madsim legs compile the simulator once. Isolation
 is automatic and derived from the flags.
 
+For an isolated sweep, brokkr puts Cargo's intermediate build files in the
+same directory. A `CARGO_BUILD_BUILD_DIR` value in the sweep's or profile's
+`env` still wins. When you explicitly override the target directory, Cargo
+chooses the intermediate directory. See `brokkr man config worktree_keep`
+for Cargo's path limits.
+
 Setting `RUSTFLAGS` or `CARGO_TARGET_DIR` in `env` alongside `rustflags` is a
 parse error, so each has one unambiguous source. An argument holding a space,
 such as `--check-cfg=cfg(mode, values("a"))`, is kept whole: brokkr moves the
@@ -471,7 +477,8 @@ the same goes for a sweep's `rustflags`, the `[lints] allow` flags, and the
 cfg entries placed in rustdocflags.
 
 brokkr matches `[target.'cfg(...)']` tables against the triple's facts from
-`rustc --print cfg --target`, for the names the triple alone fixes:
+`rustc --print cfg --target`. The report must include a target architecture.
+brokkr uses the names the triple alone fixes:
 `target_arch`, `target_os`, `target_family`, `target_env`, `target_vendor`,
 `target_abi`, `target_pointer_width`, `target_endian`, `unix` and `windows`.
 Any other name leaves the selector undecided. An undecided selector refuses a
@@ -625,8 +632,8 @@ A run treats lint sweeps this way:
 - A missing standard library for the triple fails in clippy and rustdoc with
   rustc's own error (`can't find crate for core`, naming `rustup target add`)
   wherever a crate needs it. There is no separate preflight. The rustdoc
-  phase reads the triple's cfg facts (`rustc --print cfg --target`), which
-  needs no installed library, and refuses nothing about the toolchain.
+  phase reads the triple's cfg facts (`rustc --print cfg --target`). rustc
+  can report them without an installed standard library.
 - Lint sweeps are skipped with the phases that run them: a profile's
   `skip_phases` naming `clippy` and `rustdoc`, and the markdown-only
   shortcut. An ad-hoc `--features` or `--no-default-features` run replaces
@@ -1166,13 +1173,12 @@ of `brokkr check`'s clippy, rustdoc and prepare-build steps one after
 another. By default they run as one chain per target directory, the chains
 concurrent: the shared dir, and each isolated `unify-*` or `rustflags-*` dir.
 
-A target dir separates everything cargo writes, but not what a build script
-writes outside its `OUT_DIR`, into the source tree or a shared directory. A
-project whose build scripts do that sets this key.
+A build script can write outside its `OUT_DIR`, into the source tree or a
+shared directory. Set this key if your build scripts do that.
 
-A cargo build dir configured anywhere (`CARGO_BUILD_BUILD_DIR`,
-`build.build-dir`) holds intermediate artifacts across target dirs, and
-forces one chain on its own:
+A configured cargo build dir (`CARGO_BUILD_BUILD_DIR`, `build.build-dir`)
+can hold intermediates for several target dirs. Check schedules one chain
+when it sees that setting, including when an isolated lane replaces it:
 
 - for clippy and rustdoc, when any lane they run sees one
 - for the prepare builds, when a tested lane does

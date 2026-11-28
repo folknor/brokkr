@@ -26,6 +26,7 @@ can render it through the same channel.
 
 Operator messages default to stdout. Sidecar query provenance, including its
 errors and warnings, goes to stderr so query data on stdout stays parseable.
+The `wc` warning about unreadable files also goes to stderr.
 
 Some commands reserve stdout for data or for a program's inherited output.
 Examples include `brokkr build`, `brokkr man`, `brokkr outline`,

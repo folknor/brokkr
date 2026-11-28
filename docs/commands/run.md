@@ -248,6 +248,9 @@ its probe override applies. A build that injects rustflags through
 to resolve. It also refuses if the record is missing,
 any compiler artifact reports a value other than `fresh: true`, or the
 recorded executable differs from the build's file or the snapshot's bytes.
+After the helper exits, brokkr compares the open probe and build files by
+identity. It compares the bytes from the same open probe file with the
+snapshot.
 
 The program starts with the recorded environment. brokkr replaces
 `MAKEFLAGS`, `MFLAGS` and `CARGO_MAKEFLAGS` with its own live values where
@@ -291,6 +294,12 @@ probes the live working directory's target and the environment override;
 it doesn't resolve cargo-config target overrides. If a reused slot's
 target link points outside the current target root, brokkr refuses reuse.
 Remove the link to let brokkr recreate it under the current root.
+
+For a historical build, brokkr uses the worktree's target directory for
+both final artifacts and intermediate files. This applies to `build`,
+`run` and a historical arm selected with `run --with-commit`. The
+directory stays with the slot across invocations. See
+`brokkr man config worktree_keep` for cache reuse and Cargo's path limits.
 
 The split between the two trees is the point. The build happens in the
 worktree, so the commit's own manifests, tracked lockfile and `.cargo`

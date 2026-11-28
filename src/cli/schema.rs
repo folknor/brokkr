@@ -202,7 +202,8 @@ In depth: `brokkr man clippy`."
     /// List Rust source files above a line-count threshold.
     ///
     /// Scans tracked and untracked-not-ignored `.rs` files and prints those
-    /// with more than THRESHOLD lines, largest first.
+    /// with more than THRESHOLD lines, largest first. Counts lines by LF and
+    /// includes a final unterminated line. Reports incomplete reads once.
     #[command(display_order = 0)]
     Wc(WcCmd),
     /// Read the bundled documentation (`brokkr man` lists the topics).
@@ -358,20 +359,20 @@ lease; this host-wide form is by hand."
         long_about = format!("\
 Manage the rustc-wrapper fence (`{guard}`).
 
-Enrolled as `build.rustc-wrapper` in $CARGO_HOME/config.toml, the guard
-routes every rustc invocation this user's cargos make through a runtime
-check: BROKKR_CARGO=1 passes, and so does a capability the current hold
-handed out; otherwise a held brokkr lock refuses the compile with exit 1,
-before anything builds. Admitted compilation holds a shared lease on
-~/.brokkr/compile.lock, which a new hold drains before it measures.
+When cargo selects the enrolled `build.rustc-wrapper` in its home config,
+the guard checks each rustc invocation. BROKKR_CARGO=1 passes, and so does
+a capability from the current hold. Otherwise a held brokkr lock refuses
+the compile with exit 1, before anything builds. Admitted compilation holds
+a shared lease on ~/.brokkr/compile.lock, which a new hold drains before
+it measures.
 The stray reap removes blocking offenders after the fact - this prevents them.
 
 The guarantee is conditional: it covers compilation that participates in
-the lease protocol. Overrides, and guards that cannot reach compile.lock
-at all, fail open and can overlap measured work.
+the lease protocol. Overrides can select a different wrapper. A guard that
+cannot reach compile.lock can overlap measured work.
 
-Bare shows status. --install writes the config line (refusing to
-overwrite a foreign wrapper such as sccache); --remove unsets it.
+Bare shows status. --install needs a UTF-8 path to the guard and refuses
+to overwrite a foreign wrapper such as sccache. --remove unsets it.
 Enrollment invalidates cargo's compile fingerprint once per target dir.",
             guard = crate::build_info::companions::GUARD,
         )

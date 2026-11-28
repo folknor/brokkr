@@ -117,9 +117,9 @@ pub(super) struct ResetTarget<'a> {
     dir: &'a Path,
     /// `(st_dev, st_ino)` of `dir` as the lease recorded it.
     identity: (u64, u64),
-    /// Whether this iteration's in-progress cursor was written, which is
-    /// what names a reset that is killed.
-    cursor_written: bool,
+    /// Why this iteration's in-progress cursor, which is what names a reset
+    /// that is killed, was not written; `None` when it was.
+    cursor_error: Option<&'a host_trace::CursorStartError>,
 }
 
 /// The first other `.brokkr-iteration-` entry in the container, read
@@ -186,11 +186,13 @@ fn reset_iteration(helper: &crate::fstrim::Helper, at: &ResetTarget<'_>) -> (sto
         ended_us: boot("end"),
     };
     let refuse = |why: String| (refused(why), false);
-    if !at.cursor_written {
-        return refuse(
-            "the cell cursor could not be written, so a trim killed now would go unnamed"
-                .to_owned(),
-        );
+    if let Some(error) = at.cursor_error {
+        // Stored text: absolute paths, whatever the console's mode.
+        let cause = crate::output::with_absolute_paths(|| error.to_string());
+        return refuse(format!(
+            "the cell cursor could not be written, so a trim killed now would go unnamed \
+             ({cause})"
+        ));
     }
     let container = match crate::fstrim::open_target(at.container) {
         Ok(container) => container,
@@ -383,18 +385,27 @@ pub(super) const RUN_REPORT_BYTES: usize = 128 * 1024 * 1024;
 
 /// Observe an existing obstacle without creating or reserving anything.
 pub(super) fn container_obstacle(container: &Path) -> Option<String> {
-    let why = match std::fs::metadata(container) {
-        Ok(metadata) if metadata.is_dir() => return None,
-        Ok(_) => "the path names a non-directory".to_owned(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            // A link to a directory works. If following the path found
-            // nothing, check whether the container name itself is a link.
-            if !std::fs::symlink_metadata(container).is_ok_and(|meta| meta.is_symlink()) {
-                return None;
+    use std::io::ErrorKind::NotFound;
+
+    let mut path = container;
+    let why = loop {
+        match path.metadata() {
+            Ok(metadata) if metadata.is_dir() => return None,
+            Ok(_) => break "the path names a non-directory".to_owned(),
+            Err(error) if error.kind() == NotFound => {
+                // A missing component can be created. A dangling link at
+                // that component blocks creation, even above the container.
+                match path.symlink_metadata() {
+                    Ok(meta) if meta.is_symlink() => {
+                        break format!("{} is a dangling symlink", crate::output::path(path));
+                    }
+                    Ok(_) => return None,
+                    Err(error) if error.kind() == NotFound => path = path.parent()?,
+                    Err(error) => break error.to_string(),
+                }
             }
-            "the path names a dangling symlink".to_owned()
+            Err(error) => break error.to_string(),
         }
-        Err(error) => error.to_string(),
     };
     Some(format!(
         "bench iteration container {} is blocked in the current filesystem: {why}",
@@ -440,6 +451,7 @@ fn unadmitted_result(
 /// Run one iteration: its owner lease, a fresh Lua state, the sample, the
 /// release. Returns the document's iteration, the `since` answers, the
 /// budget left and the library modules the sample asked for.
+#[allow(clippy::too_many_lines)] // One iteration in its order: admit, reset, sample, release.
 pub(super) fn run_iteration(
     setup: IterationSetup<'_>,
 ) -> (store::Iteration, Since, Budget, BTreeSet<String>) {
@@ -462,18 +474,29 @@ pub(super) fn run_iteration(
             setup.index,
         ),
         budget.host_readings,
-        |cursor_written| {
-            setup.fstrim.map(|helper| {
-                reset_iteration(
-                    helper,
-                    &ResetTarget {
-                        container: setup.container,
-                        dir: &dir,
-                        identity,
-                        cursor_written,
-                    },
-                )
-            })
+        |cursor_error| match setup.fstrim {
+            // A reset's refusal carries the cursor error into its record.
+            Some(helper) => Some(reset_iteration(
+                helper,
+                &ResetTarget {
+                    container: setup.container,
+                    dir: &dir,
+                    identity,
+                    cursor_error,
+                },
+            )),
+            None => {
+                if let Some(error) = cursor_error {
+                    crate::output::warn(&format!(
+                        "{}/{} run {} iteration {}: {error}",
+                        setup.run.project,
+                        setup.run.bench,
+                        setup.run.uuid,
+                        setup.index + 1
+                    ));
+                }
+                None
+            }
         },
     );
     let (reset, reset_interrupted) = reset.map_or((None, false), |(r, i)| (Some(r), i));
@@ -608,7 +631,7 @@ impl TraceStart {
         // No stamp to end on: the in-progress entry stays, so the next cell
         // reads this one's end as unknown, which it is.
         if let Some(cursor) = &self.cursor {
-            cursor.end(ended);
+            cursor.end(&self.cell, ended);
         }
         let mut trace = store::HostTrace {
             boot_id: self.cell.boot_id,
@@ -649,13 +672,14 @@ impl TraceStart {
         container: &Path,
         cell: store::Cell,
         budget: usize,
-        between: impl FnOnce(bool) -> R,
+        between: impl FnOnce(Option<&host_trace::CursorStartError>) -> R,
     ) -> (Self, R) {
         let device = host_trace::resolve_device(container);
         // A failed write clears the older entry, which must not outlive this
         // cell unseen: a later one would take it as its predecessor.
-        let (cursor, previous, cursor_written) = host_trace::CellCursor::begin(&cell);
-        let ran = between(cursor_written);
+        let (cursor, previous, started) = host_trace::CellCursor::begin(&cell);
+        let cursor_written = started.is_ok();
+        let ran = between(started.as_ref().err());
         let start = host_trace::read(device.as_ref());
         let sampler = host_trace::Sampler::start(device.clone(), budget);
         (
@@ -869,7 +893,9 @@ impl IterationHost {
         let env = CallEnvironment::new(&call.env, &fifo_path, report_str);
         // Both clocks, just before the spawn: the wall's start and the child
         // clock's zero. An unreadable boot clock refuses the launch rather
-        // than stamping the child on the wrong clock.
+        // than stamping the child on the wrong clock. The child supervisor
+        // owns `deadline` from here; preparation and borrow release have
+        // their own failure and stop rules, outside that deadline.
         let start = match crate::boot_clock::RunStart::now() {
             Ok(start) => start,
             Err(error) => {
@@ -1433,7 +1459,10 @@ fn utf8_report(path: &Path) -> Result<&str, Abort> {
 
 /// The variables a marked call's child gets, whatever the build: an
 /// instrumented one never starts the metrics server or prints its table,
-/// and writes its report to `report`.
+/// and writes its report to `report`. Descendants inherit the report path
+/// through the environment. Keep this launch contract for existing benches.
+/// Giving each process its own report requires support in the instrumented
+/// producer.
 fn hotpath_env(report: &str) -> [(&'static str, &str); 3] {
     [
         ("HOTPATH_METRICS_SERVER_OFF", "true"),

@@ -36,9 +36,8 @@
 // run, through the same code.
 
 /// The env a lane builds and runs under, and the `--config` flags its cargo
-/// invocations carry. Decided once per lane: every cargo run of a lane - the
-/// pre-build, the prebuild, the listing, the run - must see the same, or one
-/// of them re-fingerprints the shape and rebuilds it.
+/// invocations carry. One observation serves each build boundary. Listing
+/// and execution share the observation after the authoritative build.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LaneEnv {
     /// `--config` flags carrying `[lints] allow` when the rustflags config
@@ -59,11 +58,27 @@ pub(crate) struct LaneEnv {
     pub(crate) launch_config: rustflags::CargoLaunchConfig,
     /// The sweep's `target`, resolved against the toolchain cargo uses.
     pub(crate) target: Option<crate::target_platform::SweepTarget>,
+    /// The lint placement for this environment, from the build's own decision.
+    allow_placement: Option<TestAllowPlacement>,
 }
 
 impl LaneEnv {
     pub(crate) fn refs(&self) -> Vec<(&str, &str)> {
         self.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()
+    }
+
+    fn same_resolved_inputs(&self, other: &Self) -> bool {
+        let same_target = match (&self.target, &other.target) {
+            (Some(a), Some(b)) => a.triple() == b.triple()
+                && a.facts().cfg() == b.facts().cfg()
+                && a.libdir() == b.libdir(),
+            (None, None) => true,
+            _ => false,
+        };
+        self.config_args == other.config_args
+            && self.env == other.env
+            && self.launch_config == other.launch_config
+            && same_target
     }
 }
 
@@ -130,7 +145,7 @@ pub(crate) fn lane_env(
     let sweep_env = merged_env(&sweep.env, &[]);
     let sweep_env_refs: Vec<(&str, &str)> =
         sweep_env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let (env_allows, allow_args) = rustflags::plumbing(
+    let allows = rustflags::lint_allow_plumbing(
         inputs.project_root,
         !sweep.rustflags.is_empty(),
         facts,
@@ -148,11 +163,22 @@ pub(crate) fn lane_env(
         inputs.project.as_ref(),
         inputs.target_dir,
         profile_dir,
-        env_allows,
+        allows.env_flags,
         forwarded.support_target_dir(sweep),
     )?;
+    let allow_destination = if !allows.env_flags.is_empty() {
+        project_env.iter()
+            .find(|(key, _)| matches!(key.as_str(), "RUSTFLAGS" | "CARGO_ENCODED_RUSTFLAGS"))
+            .map(|(key, _)| key.clone())
+    } else {
+        allows.config_key.map(|key| format!("--config {key}"))
+    };
+    let allow_placement = allow_destination.map(|destination| TestAllowPlacement {
+        destination,
+        may_be_inert: !allows.certain,
+    });
     let mut env = merged_env(&sweep.env, &project_env);
-    let mut config_args = allow_args;
+    let mut config_args = allows.config_args;
     // The sweep's cfg rustflags reach rustdoc too, so every doctest the lane
     // runs - inline, doc-only, a derived carrier - is collected and compiled
     // under the cfg its library was built with. Placed for every invocation
@@ -174,7 +200,7 @@ pub(crate) fn lane_env(
         facts,
     )?;
     refuse_target_runner(sweep, &launch_config)?;
-    Ok(LaneEnv { config_args, env, launch_config, target })
+    Ok(LaneEnv { config_args, env, launch_config, target, allow_placement })
 }
 
 /// The sweep's `target`, resolved through a tested lane's preflight against
@@ -395,7 +421,7 @@ pub(crate) struct PreparedLane {
     pub(crate) pkg_skipped: usize,
     pub(crate) resolutions: Vec<PreparedResolution>,
     /// Target selectors the binaries were narrowed with after the prebuild.
-    pub(crate) target_filters: Vec<String>,
+    pub(crate) target_filters: Vec<CargoTargetSelector>,
     /// The sweep's `exclude_tests`, removed after `target_filters` narrowed:
     /// the re-verification must hold the same binaries out.
     pub(crate) target_exclusions: Vec<crate::profile::TargetName>,
@@ -555,26 +581,32 @@ impl PreparedLane {
 /// `test = false` - one an explicit `--lib` / `--test` selects. A package with
 /// none of the selected targets builds its default set, which the selectors
 /// then narrow to nothing. `packages` is the workspace metadata, loaded when
-/// a package-mode lane selects targets.
+/// a package-mode lane selects targets. The boolean says whether the
+/// returned argv carries a target selector, so the caller knows whether
+/// `--tests` is needed to build the test harnesses.
 fn resolution_selection(
     sweep: &PlannedSweep,
     run: &ResolutionRun,
     packages: Option<&crate::cargo::metadata::CargoMetadata>,
-) -> Vec<String> {
+) -> (Vec<String>, bool) {
     let Some(package) = run.resolution.as_deref() else {
-        return cargo_selection_args(
+        let args = cargo_selection_args(
             sweep,
             run,
             sweep.cargo_profile(),
             CargoSelectionPurpose::TestLane,
         );
+        return (args, !sweep.lane_filters().cargo_args().is_empty());
     };
     let mut args =
         cargo_selection_args(sweep, run, sweep.cargo_profile(), CargoSelectionPurpose::Shape);
+    let mut selects = false;
     if let Some(pkg) = packages.and_then(|m| m.packages.iter().find(|p| p.name == package)) {
-        args.extend(package_selectors(sweep, pkg));
+        let selectors = package_selectors(sweep, pkg);
+        selects = !selectors.is_empty();
+        args.extend(selectors);
     }
-    args
+    (args, selects)
 }
 
 /// The sweep's target selectors one package has, as cargo argv.
@@ -622,15 +654,10 @@ fn lane_runs_ignored(sweep: &PlannedSweep, libtest_extra: &[String]) -> bool {
 /// `--ignored` beside `--include-ignored` outright, so a lane that lifts
 /// `#[ignore]` would fail this listing, and with it its preparation. An
 /// `--ignored` the lane already carries is replaced, not doubled: getopts
-/// refuses a repeated flag.
+/// refuses a repeated flag. A flag-shaped operand such as `--skip --ignored`
+/// stays with its option.
 fn ignored_listing_args<'a>(filter_args: &[&'a str]) -> Vec<&'a str> {
-    let mut out: Vec<&str> = filter_args
-        .iter()
-        .copied()
-        .filter(|a| !matches!(*a, "--include-ignored" | "--ignored"))
-        .collect();
-    out.push("--ignored");
-    out
+    test_runner::LibtestArgs::ignored_listing_args(filter_args)
 }
 
 /// Whether a lane's binaries get the auxiliary unfiltered listing
@@ -817,7 +844,7 @@ pub(crate) fn prepare_lane(
     attempt: &Attempt,
     extra_args: &[String],
 ) -> Result<PreparedLane, DevError> {
-    prepare_lane_from(inputs, sweep, attempt, extra_args, None, Digests::READ)
+    prepare_lane_from(inputs, sweep, attempt, extra_args, None, None, Digests::READ)
 }
 
 /// [`prepare_lane`], listing `prebuilt` when the lane's shape was already
@@ -828,12 +855,29 @@ fn prepare_lane_from(
     sweep: &PlannedSweep,
     attempt: &Attempt,
     extra_args: &[String],
+    build_env: Option<&LaneEnv>,
     prebuilt: Option<ShapeBuild>,
     digests: Digests<'_>,
 ) -> Result<PreparedLane, DevError> {
     let forwarded = ForwardedArgs::parse(extra_args);
-    refuse_target_sweep_args(sweep, &forwarded)?;
-    let env = lane_env(inputs, sweep, &forwarded)?;
+    let refreshed;
+    let env = match build_env {
+        Some(env) if prebuilt.is_none() && attempt.support().is_empty() => env,
+        prior => {
+            refuse_target_sweep_args(sweep, &forwarded)?;
+            // A Cargo build can run scripts and wrappers that write config.
+            // Keep the post-build read in that case, and when preparing anew
+            // after the caller may have rebuilt support binaries.
+            refreshed = lane_env(inputs, sweep, &forwarded)?;
+            if prior.is_some_and(|env| !env.same_resolved_inputs(&refreshed)) {
+                output::detail(&format!(
+                    "prepare: sweep '{}': resolved Cargo inputs changed after the build. Using refreshed launch inputs.",
+                    sweep.label
+                ));
+            }
+            &refreshed
+        }
+    };
     let kind = if lane_selects_only_doctests(sweep, &forwarded) {
         LaneKind::DocOnly
     } else {
@@ -841,15 +885,15 @@ fn prepare_lane_from(
     };
     let mut prepared = match (kind, prebuilt) {
         (LaneKind::Nextest, Some(ShapeBuild::Nextest(built))) => {
-            assemble_nextest_lane(inputs, sweep, built.selection.clone(), &env, &built.as_build(), digests)
+            assemble_nextest_lane(inputs, sweep, built.selection.clone(), env, &built.as_build(), digests)
                 .inspect_err(|e| report_certifying_failure(inputs, sweep, attempt, e))?
         }
-        (LaneKind::Nextest, _) => prepare_nextest(inputs, sweep, attempt, extra_args, &env)?,
+        (LaneKind::Nextest, _) => prepare_nextest(inputs, sweep, attempt, extra_args, env)?,
         (LaneKind::DocOnly, _) => {
             if inputs.certifying {
-                refuse_unattributable_serial(sweep, &env, extra_args)?;
+                refuse_unattributable_serial(sweep, env, extra_args)?;
             }
-            let mut prepared = PreparedLane::bare(env);
+            let mut prepared = PreparedLane::bare(env.clone());
             if sweep.origin.is_derived_carrier() {
                 // Derived only where some resolution owes doctests; it owes
                 // them exactly there, and declines what a manifest opts out.
@@ -874,7 +918,7 @@ fn prepare_lane_from(
                 sweep,
                 attempt,
                 extra_args,
-                &env,
+                env,
                 prebuilt.and_then(ShapeBuild::cargo),
                 digests,
             )?
@@ -884,7 +928,7 @@ fn prepare_lane_from(
             sweep,
             attempt,
             extra_args,
-            &env,
+            env,
             prebuilt.and_then(ShapeBuild::cargo),
             digests,
         )?,
@@ -947,15 +991,13 @@ impl CargoBuilt {
 }
 
 /// Build every resolution of a libtest lane. `selection_of` spells one
-/// resolution's cargo selection; `as_selected` builds exactly it (the serial
-/// lane, whose selection already carries its target args) rather than adding
-/// `--tests` to a selection that names no target. `Ok(None)` is a build
-/// failure already reported.
+/// resolution's complete cargo selection, target args included, and the
+/// build runs exactly it, so the saved selection is the argv every rebuild
+/// uses. `Ok(None)` is a build failure already reported.
 fn build_resolutions(
     inputs: &LaneInputs<'_>,
     attempt: &Attempt,
     env_refs: &[(&str, &str)],
-    as_selected: bool,
     selection_of: &dyn Fn(&ResolutionRun) -> Vec<String>,
 ) -> Result<Option<CargoBuilt>, DevError> {
     let mut built: BuiltResolutions = Vec::new();
@@ -966,8 +1008,9 @@ fn build_resolutions(
     // mode exists for, so it would enumerate binaries no run uses.
     for run in attempt.runs() {
         let selection = selection_of(run);
-        let build = if as_selected { test_binaries_as_selected } else { test_binaries_with_runtime };
-        let Some((binaries, idx)) = build(inputs.project_root, &selection, env_refs, inputs.commands)? else {
+        let Some((binaries, idx)) =
+            test_binaries_as_selected(inputs.project_root, &selection, env_refs, inputs.commands)?
+        else {
             return Ok(None);
         };
         by_resolution.push((run.resolution.clone(), idx.clone()));
@@ -1186,15 +1229,22 @@ impl DocFacts {
 }
 
 pub(crate) fn workspace_doc_facts(project_root: &Path, env_refs: &[(&str, &str)]) -> Result<DocFacts, DevError> {
+    let metadata = workspace_doc_metadata(project_root, env_refs)?;
+    Ok(DocFacts::from_metadata(&metadata))
+}
+
+fn workspace_doc_metadata(
+    project_root: &Path,
+    env_refs: &[(&str, &str)],
+) -> Result<std::sync::Arc<crate::cargo::metadata::CargoMetadata>, DevError> {
     // The shared workspace snapshot, keyed on the lane's env, so preparing
     // several serial lanes under one env runs `cargo metadata` once.
-    let metadata = crate::cargo::metadata::load(
+    crate::cargo::metadata::load(
         project_root,
         crate::cargo::metadata::Query::workspace(),
         env_refs,
         current_phase(),
-    )?;
-    Ok(DocFacts::from_metadata(&metadata))
+    )
 }
 
 /// The source and its derived carrier share the declared environment. For
@@ -1287,8 +1337,9 @@ fn prepare_serial(
     // The sweep's selectors and the forwarded ones: `cargo test` builds and
     // runs both, so the plan lists both, and a harness it does not list is
     // one this build did not produce.
-    prepared.target_filters = sweep.lane_filters().cargo_args();
-    prepared.target_filters.extend(forwarded.partition_targets().0);
+    prepared.target_filters =
+        sweep.lane_filters().targets.iter().map(CargoTargetSelector::from).collect();
+    prepared.target_filters.extend(forwarded.target_selectors().cloned());
     // A lane that also carries doctests applies its filters to them too, and
     // doctests are not listed, so its filters can never be judged dead here.
     let existence = wants_existence(inputs.certifying, sweep, libtest_extra) && !runs_doctests;
@@ -1329,7 +1380,7 @@ fn build_serial(
     let forwarded = ForwardedArgs::parse(extra_args);
     let cargo_extra = forwarded.cargo();
     let target_args = serial_target_args(sweep, inputs.doctests, &forwarded);
-    build_resolutions(inputs, attempt, &env.refs(), true, &|run| {
+    build_resolutions(inputs, attempt, &env.refs(), &|run| {
         let mut selection = env.config_args.clone();
         selection.extend(cargo_selection_args(
             sweep,
@@ -1345,8 +1396,10 @@ fn build_serial(
 
 /// A direct lane's forwarded `-- …` args, split the way they ride.
 struct Forwarded {
-    /// Target selectors: they narrow the plan.
+    /// Target selectors as raw argv: they ride the prebuild.
     selectors: Vec<String>,
+    /// The same selectors' typed projection: they narrow the plan.
+    typed: Vec<CargoTargetSelector>,
     /// Everything else cargo-side: it rides the prebuild.
     cargo: Vec<String>,
     /// Appended to every direct execution.
@@ -1373,6 +1426,7 @@ fn direct_preflight(
     refuse_configured_runner_with_config(&env.launch_config)?;
     Ok(Forwarded {
         selectors: extra_selectors,
+        typed: forwarded.target_selectors().cloned().collect(),
         cargo: cargo_extra,
         libtest: forwarded.libtest().to_vec(),
     })
@@ -1399,11 +1453,18 @@ fn build_direct(
     } else {
         None
     };
-    build_resolutions(inputs, attempt, &env.refs(), false, &|run| {
+    build_resolutions(inputs, attempt, &env.refs(), &|run| {
         let mut selection = env.config_args.clone();
-        selection.extend(resolution_selection(sweep, run, metadata.as_deref()));
+        let (resolved, selects) = resolution_selection(sweep, run, metadata.as_deref());
+        selection.extend(resolved);
         selection.extend(forwarded.selectors.iter().cloned());
         selection.extend(forwarded.cargo.iter().cloned());
+        // `--tests` builds lib, bins and integration harnesses. A selection
+        // that already names a target must not be broadened: Cargo unions
+        // selection flags.
+        if !selects && forwarded.selectors.is_empty() {
+            selection.push("--tests".into());
+        }
         selection
     })
 }
@@ -1421,7 +1482,7 @@ fn prepare_direct(
     prebuilt: Option<CargoBuilt>,
     digests: Digests<'_>,
 ) -> Result<PreparedLane, DevError> {
-    let Forwarded { selectors: extra_selectors, cargo: cargo_extra, libtest: libtest_extra } =
+    let Forwarded { typed: extra_selectors, cargo: cargo_extra, libtest: libtest_extra, .. } =
         direct_preflight(sweep, extra_args, env)?;
     let env_refs = env.refs();
     let (built, digests) = match prebuilt {
@@ -1449,8 +1510,9 @@ fn prepare_direct(
     // matching cargo's semantics for repeated selection flags. Under package
     // mode each per-package prebuild carried only the selectors its package
     // has (`resolution_selection`), so this is where the rest narrow.
-    prepared.target_filters = sweep.lane_filters().cargo_args();
-    prepared.target_filters.extend(extra_selectors.iter().cloned());
+    prepared.target_filters =
+        sweep.lane_filters().targets.iter().map(CargoTargetSelector::from).collect();
+    prepared.target_filters.extend(extra_selectors);
     prepared.cargo_extra = cargo_extra;
     prepared.libtest_extra = libtest_extra.clone();
     let existence = wants_existence(inputs.certifying, sweep, &libtest_extra);
@@ -1539,12 +1601,11 @@ pub(crate) fn lane_drift_of(
     support: &[SupportArtifact],
 ) -> Result<Vec<String>, DevError> {
     let env_refs = prepared.env.refs();
-    // A serial lane's recorded selection already carries its target args.
-    let build = if lane_kind(sweep) == LaneKind::Serial { test_binaries_as_selected } else { test_binaries_with_runtime };
+    // Every lane's recorded selection is the complete argv its build used.
     lane_drift_with(
         sweep,
         prepared,
-        |r| build(inputs.project_root, &r.selection, &env_refs, inputs.commands),
+        |r| test_binaries_as_selected(inputs.project_root, &r.selection, &env_refs, inputs.commands),
         support,
     )
 }
@@ -1598,7 +1659,7 @@ fn lane_drift_with(
 /// one definition of "the same artifacts" a lane's pre-run verification uses.
 pub(crate) struct DriftCheck<'a> {
     pub(crate) artifacts: Vec<PlannedArtifact>,
-    pub(crate) target_filters: &'a [String],
+    pub(crate) target_filters: &'a [CargoTargetSelector],
     pub(crate) target_exclusions: &'a [crate::profile::TargetName],
     pub(crate) runtime_fingerprint: Option<&'a Vec<String>>,
     pub(crate) support_fingerprint: &'a [String],
@@ -1721,10 +1782,10 @@ fn build_universe(
         .universe_selectors
         .get(&shape_id(sweep))
         .filter(|selectors| !selectors.is_empty());
+    // Explicit `--tests` first, so the build is exactly this argv; with a
+    // selector beside it, cargo unions the two.
+    bare.push("--tests".into());
     if let Some(selectors) = union {
-        // Explicit `--tests` first: with a selector beside it nothing else
-        // adds it, and cargo unions the two.
-        bare.push("--tests".into());
         match run.resolution.as_deref() {
             None => bare.extend(selectors.iter().flat_map(crate::profile::TargetSelector::cargo_args)),
             // A package-mode resolution takes only the selectors its package
@@ -1747,7 +1808,7 @@ fn build_universe(
             }
         }
     }
-    match test_binaries_with_runtime(inputs.project_root, &bare, &env.refs(), inputs.commands)? {
+    match test_binaries_as_selected(inputs.project_root, &bare, &env.refs(), inputs.commands)? {
         Some((binaries, index)) => Ok(UniverseBuilt { binaries, index }),
         None => Err(DevError::Reported(format!("the universe of sweep '{}' could not be enumerated", sweep.label))),
     }
@@ -1951,6 +2012,7 @@ impl<'a> Digests<'a> {
 /// One lane's build: the build step's warm-up, or the authoritative build the
 /// listing step makes just before it lists.
 pub(crate) struct LaneBuild {
+    env: LaneEnv,
     support: Vec<SupportArtifact>,
     /// `None` for a lane with nothing to compile here (a doc-only lane, a
     /// serial lane whose harnesses cannot be attributed).
@@ -1968,9 +2030,9 @@ type UniverseWarmed = std::collections::HashSet<(ShapeId, Resolution)>;
 /// What the build step produced, consumed by the listing step's preparer.
 #[derive(Default)]
 pub(crate) struct ProfileBuilds {
-    /// By sweep label: the warm-up build, or why it failed, with the errors
-    /// its attempt held back (replayed when the lane is prepared).
-    lanes: HashMap<String, (Result<LaneBuild, DevError>, Vec<String>)>,
+    /// By sweep label: the warm-up verdict, with the errors its attempt held
+    /// back (replayed when the lane is prepared).
+    lanes: HashMap<String, (Result<(), DevError>, Vec<String>)>,
 }
 
 /// The prepare phase's build step, a warm-up: every attempted lane's
@@ -2022,7 +2084,7 @@ pub(crate) fn build_profile(
         if matches!(built, Err(DevError::Interrupted)) || crate::shutdown::is_shutdown_requested() {
             return Err(DevError::Interrupted);
         }
-        Ok((built, held))
+        Ok((built.map(drop), held))
     });
     let mut out = ProfileBuilds::default();
     for (i, outcome) in outcomes {
@@ -2108,7 +2170,7 @@ fn build_lane(
         }
         take_snapshot(paths)?
     };
-    Ok(LaneBuild { support, shape, snapshot })
+    Ok(LaneBuild { env, support, shape, snapshot })
 }
 
 /// The real preparer: cargo, listings, hashes. Builds each lane again right
@@ -2158,6 +2220,10 @@ impl Preparer for CargoPreparer<'_> {
             }
             warmed?;
         }
+        // Resolve again at the authoritative build boundary. Warm-up may
+        // overlap background scripts that write Cargo inputs. Moving this
+        // observation before those scripts could reject a working lane or
+        // carry a superseded environment into its authoritative build.
         let built = build_lane(&self.inputs, sweep, attempt, self.extra_args, None)?;
         let support = built.support.clone();
         self.pending = Some((sweep.label.clone(), built));
@@ -2182,6 +2248,7 @@ impl Preparer for CargoPreparer<'_> {
             sweep,
             attempt,
             self.extra_args,
+            Some(&built.env),
             built.shape,
             Digests::from_snapshot(&built.snapshot),
         )?;
@@ -2644,7 +2711,7 @@ mod prepare_tests {
         let s = sweep("one");
         assert!(empty_harness_notes(&s, &lane(&["--skip", "x"])).is_empty(), "a skip narrows the listing");
         let mut selected = lane(&[]);
-        selected.target_filters = vec!["--lib".into()];
+        selected.target_filters = vec![CargoTargetSelector::Kind("lib")];
         assert!(empty_harness_notes(&s, &selected).is_empty(), "an explicit selector builds it regardless");
         let notes = empty_harness_notes(&s, &lane(&[]));
         assert_eq!(notes.len(), 1, "{notes:?}");
@@ -3122,6 +3189,7 @@ mod prepare_tests {
             no_owners(),
             &tap,
             None,
+            &mut TestAllowNotes::new(&[], &[]),
         )
         .unwrap_err();
         // Preparing again would have gone to cargo in the empty scratch dir and

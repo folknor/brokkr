@@ -34,13 +34,18 @@ them on a second literal `--`:
 
 - Tokens before it go to `cargo test`: `brokkr check -- --test cli_sort`
   scopes the run to one test crate.
-- Tokens after it go to libtest, after the default `--test-threads=1`:
-  `brokkr check -- -- --ignored`.
+- Tokens after it go to the libtest lanes. For example,
+  `brokkr check -- -- --ignored` selects ignored tests.
 
 With no second separator, every token is cargo-level. The leading `--` is
 required: `check` doesn't collect trailing arguments, so an unrecognised
 brokkr flag is a parse error rather than a token silently forwarded to
 `cargo test`.
+
+A libtest option operand stays with its option even if it starts with a dash.
+For example, `brokkr check -- -- --skip --ignored` skips names containing
+`--ignored`. See [Process isolation](check.test-lanes.md#process-isolation)
+for how the isolated lane applies name filters.
 
 The test phase fails when a successful `cargo test` ran zero tests (no
 suites, or filters excluded everything), so a too-narrow profile and filter
@@ -302,7 +307,7 @@ narration a green run doesn't print:
 - the `phase NAME: started` line of every phase, followed by
   `phase NAME: not configured` when the phase had nothing to run, so an inert
   phase never reads as one that checked something
-- the `[lints]` sink or why the plain-sweep destination probe refused it
+- each distinct `[lints]` destination used by a reached test lane
 - per-unit counts, and build and fan-out times
 - the parallel plan and each sweep's slowest binary
 - the reason for estimated test costs when the timing history can't be read,
@@ -562,7 +567,8 @@ one: `--json`, `--fix-gremlins`, `--timings`, `--commands`, `--textlint` and
 ### Plan
 
 The run and the audit share one planner. The audit observes inputs as they
-exist when read, so concurrent edits can affect what it sees.
+exist when read, so concurrent edits can affect what it sees. The audit
+reports doc-only refusals against the planning snapshot.
 `check plan: profile NAME (certifies ...)` heads the plan, followed by
 these lines.
 
@@ -1459,8 +1465,9 @@ with lane-qualified labels (`tier1/default`, `serial/default`). The test phase
 runs each lane's entry separately, since contradictory filter sets are the
 point. The clippy and rustdoc phases dedupe sweeps that compile the same
 thing and log `clippy LABEL: deduped`. The same thing means the same requests
-(selections, projected features, support builds) and the same rustflags,
-env, profile and effective unification (see "Invocation selection").
+(package selections, resolution boundaries and projected features) and the
+same rustflags, env, target, profile and effective unification (see
+"Invocation selection").
 `profile` is in the key because `cfg(debug_assertions)` decides which code
 exists: a dev and a release sweep of the same features present different lint
 surfaces, so brokkr lints them separately.

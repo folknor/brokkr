@@ -412,6 +412,13 @@ submodule changes even when Git is configured to hide them. An edited
 worktree fails admission with its path. Save any edits you want to keep
 before clearing the slot with `brokkr clean --worktrees`.
 
+The worktree's target directory also holds Cargo's intermediate build
+files. brokkr uses the same directory each time it reuses the slot. If an
+earlier build used a separate build directory, expect a cold build the first
+time the slot uses this layout. Cargo's build-directory setting interprets
+braces as template syntax and requires UTF-8 paths. When brokkr can't pin
+the intermediate directory through that setting, Cargo chooses it.
+
 ## disable_toolchain
 
 The top-level boolean `disable_toolchain` (default `false`) moves the
@@ -801,6 +808,10 @@ skip = [{ package = "xtask", reason = "tooling, never installed" }]
 to `["lib", "bins"]` and takes any non-empty subset of `lib` and `bins`.
 `profile` is `"dev"` (the default) or `"release"`.
 
+The member builds and eligibility probes share the package-mode target
+directory with package-mode sweeps that add no rustflags. Cargo's
+intermediate files also go there by default.
+
 Without the table, a non-empty `[bin] install` implies the narrower install
 gate (`brokkr man config bin`). With it, every member is checked and
 `[bin] install_feature_check` is a conflict. The semantics, refusals and
@@ -882,8 +893,8 @@ fixes the build failure it was written for.
 changes every unit's fingerprint, so a lint the project can allow in its
 manifest's `[lints]` is better allowed there. brokkr adds the `-A` flags to
 whichever rustflags source cargo already uses. Starting an environment
-source would discard the project's config flags. The run log gives the
-plain-sweep destination. With target flags, Cargo reads matching cfg keys in
+source would discard the project's config flags. The run log gives each
+distinct lint destination as the test phase reaches lanes. With target flags, Cargo reads matching cfg keys in
 table-name order. Brokkr appends to the final matching cfg key when every
 target shares it and the key accepts an array. A later matching cfg key can
 override an allow added at the fallback `cfg(all())` key.
@@ -891,7 +902,7 @@ override an allow added at the fallback `cfg(all())` key.
 A run using the fallback key might log:
 
 ```text
-test: allowing deprecated via --config target."cfg(all())".rustflags ([lints] allow)
+test: allowing deprecated via --config target."cfg(all())".rustflags ([lints])
 ```
 
 Don't use `[[check]] rustflags` to carry a lint allow; it isolates the sweep

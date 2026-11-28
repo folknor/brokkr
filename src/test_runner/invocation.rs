@@ -4,6 +4,8 @@
 use super::Launch;
 use crate::error::DevError;
 
+const JSON_OPTIONS: [&str; 4] = ["-Z", "unstable-options", "--format", "json"];
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum TestThreads {
     #[default]
@@ -22,6 +24,86 @@ pub(crate) struct LibtestArgs {
     nocapture: bool,
     threads: TestThreads,
     passthrough: Vec<String>,
+    after_separator: Option<Vec<String>>,
+}
+
+#[derive(Clone, Copy)]
+enum LibtestArg<'a> {
+    Filter(&'a str),
+    Option(&'a str, Option<&'a str>),
+    Separator,
+}
+
+impl<'a> LibtestArg<'a> {
+    /// The option name and argument, allowing both long-option spellings.
+    fn option(self) -> Option<(&'a str, Option<&'a str>)> {
+        let Self::Option(token, operand) = self else {
+            return None;
+        };
+        Some(
+            token
+                .split_once('=')
+                .map_or((token, operand), |(head, value)| (head, Some(value))),
+        )
+    }
+
+    fn ignored_mode(self) -> bool {
+        matches!(self, Self::Option("--ignored" | "--include-ignored", _))
+    }
+
+    fn tokens(self) -> impl Iterator<Item = &'a str> {
+        match self {
+            Self::Filter(token) => [Some(token), None],
+            Self::Option(token, operand) => [Some(token), operand],
+            Self::Separator => [Some("--"), None],
+        }
+        .into_iter()
+        .flatten()
+    }
+}
+
+/// Group the operands of libtest's value-taking options before interpreting
+/// flags or filters. Keep unknown option tokens for the harness to diagnose.
+fn libtest_args<'a>(
+    args: impl IntoIterator<Item = &'a str>,
+) -> impl Iterator<Item = LibtestArg<'a>> {
+    let mut args = args.into_iter();
+    let mut after_separator = false;
+    std::iter::from_fn(move || {
+        let token = args.next()?;
+        if after_separator || token == "-" || !token.starts_with('-') {
+            return Some(LibtestArg::Filter(token));
+        }
+        if token == "--" {
+            after_separator = true;
+            return Some(LibtestArg::Separator);
+        }
+        let operand = if takes_separate_operand(token) {
+            args.next()
+        } else {
+            None
+        };
+        Some(LibtestArg::Option(token, operand))
+    })
+}
+
+fn takes_separate_operand(token: &str) -> bool {
+    // Libtest uses getopts. A required operand can look like a flag. Its
+    // only value-taking short option is -Z, which can follow -h or -q in
+    // the same token. Getopts also accepts the long spelling --Z.
+    matches!(
+        token,
+        "--skip"
+            | "--color"
+            | "--logfile"
+            | "--shuffle-seed"
+            | "--format"
+            | "--test-threads"
+            | "--Z"
+    ) || token
+        .strip_prefix('-')
+        .and_then(|tail| tail.strip_suffix('Z'))
+        .is_some_and(|prefix| prefix.chars().all(|ch| matches!(ch, 'h' | 'q')))
 }
 
 impl LibtestArgs {
@@ -34,29 +116,31 @@ impl LibtestArgs {
         } else {
             args
         };
-        let mut args = libtest.iter().copied();
-        while let Some(arg) = args.next() {
+        for arg in libtest_args(libtest.iter().copied()) {
             match arg {
-                "--exact" => invocation.exact = true,
-                "--include-ignored" => invocation.include_ignored = true,
-                "--nocapture" => invocation.nocapture = true,
-                "--format" => return Err(Self::reserved(arg)),
-                "--test-threads" => {
-                    let value = args.next().ok_or_else(|| Self::reserved(arg))?;
-                    invocation.set_threads(value)?;
-                }
-                "--skip" | "-Z" | "--color" | "--logfile" | "--shuffle-seed" => {
-                    invocation.passthrough.push(arg.into());
-                    invocation.passthrough.push(
-                        args.next()
-                            .ok_or_else(|| DevError::Config(format!("{arg} requires a value")))?
-                            .into(),
-                    );
-                }
-                _ if arg.starts_with("--format=") => return Err(Self::reserved(arg)),
-                _ if arg.starts_with("--test-threads=") => invocation.set_threads(&arg[15..])?,
-                _ if arg.starts_with('-') => invocation.passthrough.push(arg.into()),
-                _ => invocation.filters.push(arg.into()),
+                LibtestArg::Filter(name) => invocation
+                    .after_separator
+                    .as_mut()
+                    .unwrap_or(&mut invocation.filters)
+                    .push(name.into()),
+                LibtestArg::Separator => invocation.after_separator = Some(Vec::new()),
+                LibtestArg::Option("--exact", _) => invocation.exact = true,
+                LibtestArg::Option("--include-ignored", _) => invocation.include_ignored = true,
+                LibtestArg::Option("--nocapture", _) => invocation.nocapture = true,
+                LibtestArg::Option(token, operand) => match arg.option() {
+                    Some(("--format", _)) => return Err(Self::reserved(token)),
+                    Some(("--test-threads", value)) => {
+                        invocation.set_threads(value.ok_or_else(|| Self::reserved(token))?)?;
+                    }
+                    _ => {
+                        if operand.is_none() && takes_separate_operand(token) {
+                            return Err(DevError::Config(format!("{token} requires a value")));
+                        }
+                        invocation
+                            .passthrough
+                            .extend(arg.tokens().map(str::to_owned));
+                    }
+                },
             }
         }
         Ok(invocation)
@@ -64,13 +148,76 @@ impl LibtestArgs {
 
     /// Raw user passthrough cannot change runner-owned framing or scheduling.
     pub(crate) fn validate_passthrough(args: &[String]) -> Result<(), DevError> {
-        for arg in args {
-            let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
-            if matches!(flag, "--format" | "--test-threads") {
-                return Err(Self::reserved(arg));
-            }
+        libtest_args(args.iter().map(String::as_str)).try_for_each(Self::validate_option)
+    }
+
+    fn validate_option(arg: LibtestArg<'_>) -> Result<(), DevError> {
+        if let LibtestArg::Option(token, _) = arg
+            && matches!(arg.option(), Some(("--format" | "--test-threads", _)))
+        {
+            return Err(Self::reserved(token));
         }
         Ok(())
+    }
+
+    pub(crate) fn runs_ignored<'a>(args: impl IntoIterator<Item = &'a str>) -> bool {
+        libtest_args(args).any(LibtestArg::ignored_mode)
+    }
+
+    /// The prepared test name replaces the positional filters for an exact
+    /// isolated run. Keep whole options, including their original operands.
+    pub(crate) fn isolated_options(args: &[String]) -> Result<(Vec<&str>, bool), DevError> {
+        let mut options = Vec::new();
+        let mut runs_ignored = false;
+        for arg in libtest_args(args.iter().map(String::as_str)) {
+            if matches!(arg, LibtestArg::Option(..)) {
+                Self::validate_option(arg)?;
+                runs_ignored |= arg.ignored_mode();
+                options.extend(arg.tokens());
+            }
+        }
+        Ok((options, runs_ignored))
+    }
+
+    /// Replace the ignore mode for the auxiliary listing. A flag-shaped
+    /// operand such as `--skip --ignored` stays part of its option.
+    pub(crate) fn ignored_listing_args<'a>(args: &[&'a str]) -> Vec<&'a str> {
+        Self::with_flag(
+            libtest_args(args.iter().copied()).filter(|arg| !arg.ignored_mode()),
+            "--ignored",
+        )
+    }
+
+    pub(crate) fn listing_args<'a>(args: &[&'a str]) -> Vec<&'a str> {
+        Self::with_flag(libtest_args(args.iter().copied()), "--list")
+    }
+
+    fn with_flag<'a>(
+        mut args: impl Iterator<Item = LibtestArg<'a>>,
+        flag: &'a str,
+    ) -> Vec<&'a str> {
+        let mut out = Vec::new();
+        while let Some(arg) = args.next() {
+            // Insert before the option boundary or a dangling option.
+            // In the latter case the harness must see the missing operand
+            // instead of consuming an injected `--list` as its value.
+            if matches!(arg, LibtestArg::Separator)
+                || matches!(arg, LibtestArg::Option(token, None) if takes_separate_operand(token))
+            {
+                out.push(flag);
+                out.extend(arg.tokens());
+                out.extend(args.by_ref().flat_map(LibtestArg::tokens));
+                return out;
+            }
+            out.extend(arg.tokens());
+        }
+        out.push(flag);
+        out
+    }
+
+    pub(crate) const fn discovery_argv() -> [&'static str; 5] {
+        let [unstable_flag, unstable_value, format_flag, format] = JSON_OPTIONS;
+        ["--list", unstable_flag, unstable_value, format_flag, format]
     }
 
     fn reserved(arg: &str) -> DevError {
@@ -110,17 +257,39 @@ impl LibtestArgs {
             TestThreads::One => args.push("--test-threads=1".into()),
             TestThreads::Count(count) => args.push(format!("--test-threads={count}")),
         }
-        args.extend(["-Z", "unstable-options", "--format", "json"].map(str::to_owned));
+        args.extend(JSON_OPTIONS.map(str::to_owned));
+        if let Some(filters) = &self.after_separator {
+            args.push("--".into());
+            args.extend(filters.iter().cloned());
+        }
         args
     }
 }
 
-pub(super) fn parse_thread_count(value: &str) -> Result<u32, DevError> {
+fn parse_thread_count(value: &str) -> Result<u32, DevError> {
+    // Keep the explicit argv count distinct from the configured zero
+    // sentinel (which omits the flag). Leave count validation to libtest
+    // after preserving the runner's established last-option behavior.
     value.parse::<u32>().map_err(|_| {
         DevError::Config(format!(
             "--test-threads requires a numeric value, got {value:?}"
         ))
     })
+}
+
+pub(super) fn effective_test_threads(args: &[String]) -> Result<Option<u32>, DevError> {
+    let mut current = None;
+    for (flag, value) in
+        libtest_args(args.iter().map(String::as_str)).filter_map(LibtestArg::option)
+    {
+        if flag == "--test-threads" {
+            let value = value.ok_or_else(|| {
+                DevError::Config("--test-threads requires a numeric value".into())
+            })?;
+            current = Some(parse_thread_count(value)?);
+        }
+    }
+    Ok(current)
 }
 
 #[cfg(test)]

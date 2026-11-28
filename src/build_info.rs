@@ -36,11 +36,12 @@ pub(crate) mod companions {
 
     use crate::error::DevError;
 
-    // Cargo.toml declares the shipped target names. Cargo supplies
-    // CARGO_BIN_NAME only for the target being compiled.
-    pub(crate) const GUARD: &str = "brokkr-rustc-guard";
-    pub(crate) const RESULTS_SERVER: &str = "brokkr-results-server";
-    pub(crate) const FSTRIM: &str = "brokkr-fstrim";
+    // The build script looks up these shipped names by source path in Cargo.toml.
+    pub(crate) const GUARD: &str = env!("BROKKR_BIN_GUARD");
+    pub(crate) const RESULTS_SERVER: &str = env!("BROKKR_BIN_RESULTS_SERVER");
+    pub(crate) const FSTRIM: &str = env!("BROKKR_BIN_FSTRIM");
+    // The root-owned deployment path is an operator contract independent of
+    // the name of the copy shipped by Cargo.
     pub(crate) const FSTRIM_PATH: &str = "/usr/local/libexec/brokkr-fstrim";
 
     /// The directory containing the running brokkr and its shipped companions.

@@ -34,6 +34,9 @@ fn resolve_serial_builds(
     phases: &str,
     narrate: &Narrator,
 ) -> bool {
+    // Use the configured environment here. Shared lanes and explicit
+    // overrides can still share intermediates, and a lane can fall back to
+    // Cargo's choice if the automatic directory pin is unrepresentable.
     let sweep_probes: Vec<(bool, bool)> = sweeps.iter().map(|sweep| {
         let env: Vec<(&str, &str)> = sweep
             .env

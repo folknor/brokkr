@@ -933,11 +933,10 @@ impl SidecarData {
     }
 }
 
-/// One library call's boundaries, from its call document (`brokkr man
-/// library`, The artefacts): `MarkerFifo::now_us()` readings on the clock its
-/// records carry, and how its sink ended by its own account. A call stream
-/// with one closes its last phase at `return_us`; markers stamped after it
-/// are the call's tail, not timed work.
+/// A stored library call's boundaries and sink outcome come from its call
+/// document. The times are `MarkerFifo::now_us()` readings on the same clock
+/// as the call's records. The call stream closes its last phase at
+/// `return_us`. Later markers belong to the call's tail.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CallSpan {
     pub call: String,

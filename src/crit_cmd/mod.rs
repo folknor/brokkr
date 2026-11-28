@@ -128,8 +128,8 @@ pub fn run(args: &CritArgs, detection: Option<&crate::project::Detection>) -> Re
     // user's uncommitted work and refuses every run in such a project.
     //
     // The guard exists to catch changes that make a commit hash a lie about
-    // what was measured. It therefore has to be asked at a moment when the only
-    // thing that could have made the tree dirty is the user.
+    // what was measured. Check before activation also for untracked local
+    // pins that Git cannot verify against HEAD once brokkr moves them.
     // A moving ref must name the same commit for the label and the checkout.
     let pinned_commit = match (
         args.commit.as_deref(),
@@ -218,6 +218,15 @@ fn measure(
 ) -> Result<(), DevError> {
     // Under the hold `lock` is a guard of, before anything is sampled.
     crate::serve::refuse_measurement("a criterion sampling run")?;
+
+    // The lock wait and target discovery can outlast the status sample.
+    // Recheck the live automatic label before building. The hold coordinates
+    // brokkr runs; Git and editors can still change the tree after a read,
+    // edit files under the same HEAD, or move HEAD away and back.
+    if args.name.is_none() && args.commit.is_none() {
+        check_baseline_head(build_root, baseline)?;
+    }
+
     let mut criterion_args = vec!["--save-baseline".to_owned(), baseline.to_owned()];
     criterion_args.extend(args.args.iter().cloned());
 
@@ -473,7 +482,11 @@ fn resolve_baseline_name(
         return Ok(commit.as_str().to_owned());
     }
     let commit = crate::git::resolve_commit(build_root, "HEAD")?;
-    if is_dirty(build_root, included_config_files, approved_baseline_root)? {
+    let dirty = is_dirty(build_root, included_config_files, approved_baseline_root)?;
+    // Status can read additional HEAD blobs to account for policy edits.
+    // Compare full IDs after all of those reads, before trusting the sample.
+    check_baseline_head(build_root, commit.as_str())?;
+    if dirty {
         return Err(DevError::Preflight(vec![
             format!(
                 "the tree has uncommitted changes, so '{}' would not \
@@ -485,6 +498,16 @@ fn resolve_baseline_name(
         ]));
     }
     Ok(commit.as_str().to_owned())
+}
+
+fn check_baseline_head(build_root: &Path, expected: &str) -> Result<(), DevError> {
+    let head = crate::git::resolve_commit(build_root, "HEAD")?;
+    if head.as_str() != expected {
+        return Err(DevError::Preflight(vec![format!(
+            "HEAD changed from {expected} to {head} while preparing the baseline. Retry the run."
+        )]));
+    }
+    Ok(())
 }
 
 /// True when a source or build-input change keeps a commit from naming the

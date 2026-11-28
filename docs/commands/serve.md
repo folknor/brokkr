@@ -50,7 +50,10 @@ The detached supervisor starts the server directly with the saved
 environment. The saved file follows the assignment rules in How a program
 is launched in `brokkr man run`. It carries none of the probe's ties to the lock: no compile
 capability, no launch cohort and no harness artefact directory, since the
-server outlives the hold it was started under. The peer launcher's merge
+server outlives the hold it was started under. The saved environment also
+omits jobserver variables (`MAKEFLAGS`, `MFLAGS` and `CARGO_MAKEFLAGS`),
+because the detached supervisor cannot inherit the jobserver descriptors.
+The peer launcher's merge
 works against this saved environment (see `--with` in `brokkr man run`). brokkr adds the generation's `BROKKR_SERVE` token to both the
 server and the peer, plus the peer paths to the server when given.
 Everything after `--` goes to the server. It runs from the live build root
@@ -132,8 +135,9 @@ listing them, when the project has none or several. `--stop WHICH` stops the
 serve named WHICH in the current project, or the one in any project whose
 listed id starts with WHICH (four characters at least). A full token that
 matches a live serve takes precedence over a name. Other ambiguous matches
-list the full tokens. `--stop id:TOKEN` selects that exact generation, even
-when its token is also a serve name. An expired `id:TOKEN` matches no serve.
+list the full tokens. `--stop id:TOKEN` looks up that generation directly,
+even when its token is also a serve name. An expired `id:TOKEN` reports no
+match and skips the registry listing.
 
 A stop takes no lock. It resolves WHICH once, to one generation, and acts on
 that generation only, so a stop racing a replacement never stops the

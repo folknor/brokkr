@@ -205,11 +205,13 @@ fn migrate_v22_to_v23(conn: &rusqlite::Connection) -> Result<(), DevError> {
 /// Remove legacy JSON columns after v2→v3 migrated their contents into the
 /// normalized child tables. Typed readers and fixture writers use those tables.
 fn migrate_v23_to_v24(conn: &rusqlite::Connection) -> Result<(), DevError> {
-    if column_exists(conn, "runs", "extra")?
-        && table_exists(conn, "run_distribution")?
-        && table_exists(conn, "run_kv")?
-    {
-        preserve_malformed_distributions(conn)?;
+    if column_exists(conn, "runs", "extra")? && table_exists(conn, "run_kv")? {
+        if table_exists(conn, "run_distribution")? {
+            preserve_malformed_distributions(conn)?;
+        }
+        if table_exists(conn, "hotpath_threads")? {
+            preserve_threads_only_reports(conn)?;
+        }
     }
     for column in ["extra", "metadata"] {
         if column_exists(conn, "runs", column)? {
@@ -220,6 +222,60 @@ fn migrate_v23_to_v24(conn: &rusqlite::Connection) -> Result<(), DevError> {
 }
 
 const DISTRIBUTION_KEYS: [&str; 5] = ["samples", "min_ms", "p50_ms", "p95_ms", "max_ms"];
+
+/// Import threads-only reports while the original JSON is still available.
+/// Doing this before v24 drops it also covers files that previously ran v3.
+/// A file already at v24 or later has no source for these missing rows.
+fn preserve_threads_only_reports(conn: &rusqlite::Connection) -> Result<(), DevError> {
+    let mut select = conn.prepare("SELECT id, extra FROM runs WHERE typeof(extra) = 'text'")?;
+    let mut rows = select.query([])?;
+    while let Some(row) = rows.next()? {
+        let Some(obj) = legacy_json_object(row.get_ref(1)?) else {
+            continue;
+        };
+        if has_hotpath_functions(&obj) || DISTRIBUTION_KEYS.iter().all(|key| obj.contains_key(*key))
+        {
+            continue;
+        }
+        let Some(threads) = obj.get("threads").and_then(serde_json::Value::as_object) else {
+            continue;
+        };
+        let run_id = row.get(0)?;
+        migrate_thread_summary(conn, run_id, threads)?;
+        let Some(data) = threads.get("data").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        // Rows written by a later producer take precedence over the v2 JSON.
+        let has_rows: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM hotpath_threads WHERE run_id = ?1)",
+            [run_id],
+            |row| row.get(0),
+        )?;
+        if has_rows {
+            continue;
+        }
+        // Use the columns left by v7. v2's CPU-time columns do not survive it.
+        for entry in data {
+            let s = |key: &str| entry.get(key).and_then(serde_json::Value::as_str);
+            conn.execute(
+                "INSERT INTO hotpath_threads
+                 (run_id, name, status, cpu_percent, cpu_percent_max, alloc_bytes, dealloc_bytes,
+                  mem_diff) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                rusqlite::params![
+                    run_id,
+                    s("name").unwrap_or_default(),
+                    s("status"),
+                    s("cpu_percent"),
+                    s("cpu_percent_max"),
+                    s("alloc_bytes"),
+                    s("dealloc_bytes"),
+                    s("mem_diff"),
+                ],
+            )?;
+        }
+    }
+    Ok(())
+}
 
 /// Replace a v3 fallback distribution while the original JSON still proves
 /// which zeros were substituted. After v24, a stored zero can also be a
@@ -1046,36 +1102,38 @@ fn migrate_v20_to_v21(conn: &rusqlite::Connection) -> Result<(), DevError> {
 }
 
 /// Parse existing extra/metadata JSON and insert into child tables.
+/// Files that already ran v3 retain their existing normalized payloads.
+/// Replaying this import later would reintroduce keys subsequent steps
+/// renamed or removed. The v24 step can recover threads-only reports before
+/// dropping the source, since those rows have no such key transforms.
 fn migrate_json_to_children(conn: &rusqlite::Connection) -> Result<(), DevError> {
     let mut stmt = conn.prepare(
         "SELECT id, extra, metadata FROM runs WHERE extra IS NOT NULL OR metadata IS NOT NULL",
     )?;
-    let rows: Vec<(i64, Option<String>, Option<String>)> = stmt
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-        .filter_map(Result::ok)
-        .collect();
-
-    for (run_id, extra_json, metadata_json) in &rows {
-        // Migrate extra JSON.
-        if let Some(json_str) = extra_json
-            && let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str)
-            && let Some(obj) = val.as_object()
-        {
-            migrate_extra_object(conn, *run_id, obj)?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let run_id = row.get(0)?;
+        // Decode each payload independently. An unreadable or non-object
+        // payload has no entries to import, and its sibling can still be valid.
+        if let Some(obj) = legacy_json_object(row.get_ref(1)?) {
+            migrate_extra_object(conn, run_id, &obj)?;
         }
         // Migrate metadata JSON -> run_kv with meta. prefix.
-        if let Some(json_str) = metadata_json
-            && let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str)
-            && let Some(obj) = val.as_object()
-        {
-            for (key, value) in obj {
+        if let Some(obj) = legacy_json_object(row.get_ref(2)?) {
+            for (key, value) in &obj {
                 let prefixed = KvClass::Metadata.qualify(key);
-                insert_kv_from_json(conn, *run_id, &prefixed, value)?;
+                insert_kv_from_json(conn, run_id, &prefixed, value)?;
             }
         }
     }
 
     Ok(())
+}
+
+fn legacy_json_object(
+    value: rusqlite::types::ValueRef<'_>,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    serde_json::from_str(value.as_str().ok()?).ok()
 }
 
 /// Migrate a single extra JSON object into the appropriate child tables.
@@ -1106,28 +1164,16 @@ fn migrate_extra_object(
         return Ok(());
     }
 
-    // Case 2: Hotpath data.
-    let is_hotpath = obj.contains_key("functions_timing") || obj.contains_key("functions_alloc");
-
-    if is_hotpath {
+    // Case 2: Hotpath data with function sections. The v24 step imports
+    // threads-only reports, including from files that already ran this step.
+    if has_hotpath_functions(obj) {
         migrate_hotpath_section(conn, run_id, obj, "functions_timing", "timing")?;
         migrate_hotpath_section(conn, run_id, obj, "functions_alloc", "alloc")?;
 
         if let Some(threads_val) = obj.get("threads")
             && let Some(threads_obj) = threads_val.as_object()
         {
-            // Thread summary stats -> run_kv with threads. prefix.
-            for key in &[
-                "rss_bytes",
-                "total_alloc_bytes",
-                "total_dealloc_bytes",
-                "alloc_dealloc_diff",
-            ] {
-                if let Some(v) = threads_obj.get(*key) {
-                    let prefixed = format!("threads.{key}");
-                    insert_kv_from_json(conn, run_id, &prefixed, v)?;
-                }
-            }
+            migrate_thread_summary(conn, run_id, threads_obj)?;
             // v2 stored thread state and display strings without requiring
             // an OS thread id or a numeric metric. Keep that evidence. A
             // missing name leaves a row with an empty name for the reader
@@ -1159,6 +1205,28 @@ fn migrate_extra_object(
         insert_kv_from_json(conn, run_id, key, value)?;
     }
 
+    Ok(())
+}
+
+fn has_hotpath_functions(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
+    obj.contains_key("functions_timing") || obj.contains_key("functions_alloc")
+}
+
+fn migrate_thread_summary(
+    conn: &rusqlite::Connection,
+    run_id: i64,
+    threads: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), DevError> {
+    for key in [
+        "rss_bytes",
+        "total_alloc_bytes",
+        "total_dealloc_bytes",
+        "alloc_dealloc_diff",
+    ] {
+        if let Some(value) = threads.get(key) {
+            insert_kv_from_json(conn, run_id, &format!("threads.{key}"), value)?;
+        }
+    }
     Ok(())
 }
 

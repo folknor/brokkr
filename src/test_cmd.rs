@@ -1401,19 +1401,15 @@ include_ignored = false
         );
     }
 
-    /// Wiring: `run_ready` itself rebuilds and re-verifies each sweep BEFORE
-    /// it executes anything, through the real `settle_sweep` and
-    /// `recheck_sweep`. The sweep here is doc-only (so the recheck builds
-    /// nothing) with a recorded support fingerprint the rebuild no longer
-    /// produces - drift - and runs under `--timeout`, so the re-preparation it
-    /// triggers ends in the doc-only refusal without cargo. (Only an attempted
-    /// sweep is ever prepared, so the refusal is the cargo-free end of a
-    /// re-preparation; the excluded-sweep skip it used to end in now happens
-    /// before preparation.) If `run_ready` stopped calling `settle_sweep`, the
-    /// sweep would go straight to `run_iteration` (a `cargo test --doc` in a
-    /// directory with no project) and the error would not be the refusal.
+    /// `settle_sweep`, which `run_ready` calls before it executes each sweep,
+    /// re-verifies the build through `recheck_sweep`. The sweep here is
+    /// doc-only (so the recheck builds nothing) with a recorded support
+    /// fingerprint the rebuild no longer produces - drift - so the sweep is
+    /// prepared again and comes back rebuilt, without cargo. (`run_sweeps`
+    /// refuses `--timeout` for a doc-only sweep before any preparation, so
+    /// the refusal is no longer a cargo-free end of a re-preparation.)
     #[test]
-    fn run_ready_rechecks_a_sweep_before_it_runs() {
+    fn a_drifted_sweep_is_rebuilt_before_it_runs() {
         let dir = crate::test_scratch::scratch("test_cmd", "run_ready_recheck");
         let server = dir.join("server");
         std::fs::write(&server, b"the planned server").unwrap();
@@ -1446,24 +1442,11 @@ include_ignored = false
             timeout: Some(30),
             timings: None,
         };
-        let mut reports = Vec::new();
-        let mut notes = Vec::new();
-        let err = run_ready(
-            std::slice::from_ref(&prepared),
-            &cx,
-            1,
-            Duration::from_secs(20),
-            None,
-            &mut reports,
-            &mut notes,
-        )
-        .unwrap_err()
-        .to_string();
+        let settled = settle_sweep(&prepared, &cx, None, 0, 1).unwrap();
         assert!(
-            err.contains("doc-only sweep 'docs'"),
-            "the drifted sweep was re-prepared, not run: {err}"
+            matches!(settled, Settled::Rebuilt(_)),
+            "the drifted sweep was re-prepared before it ran"
         );
-        assert!(reports.is_empty());
     }
 
     #[test]

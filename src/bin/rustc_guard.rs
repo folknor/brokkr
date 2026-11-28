@@ -34,8 +34,10 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::io;
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -201,22 +203,49 @@ fn exec_compiler(mut cmd: Command) -> ! {
     std::process::exit(127);
 }
 
+// The only variable-length field before auth from the holder is the escaped
+// CODEX_THREAD_ID. Allow room for a Linux exec environment entry even on
+// hosts with 64 KiB pages. The reader stops at auth in ordinary records.
+const MAX_AUTH_PREFIX_BYTES: u64 = 8 * 1024 * 1024;
+
 /// The published capability hash, or `None` for an explicitly empty field.
 ///
 /// Read while holding the shared compile lease, which blocks publication of a
 /// new capability. Parse first-occurrence-wins, matching the writer's format.
 /// A holder emits identity and `auth` first and keeps them byte-identical
 /// across its rewrites after capability publication.
-fn read_auth(path: &Path) -> Result<Option<AuthHash>, AuthReadError> {
-    let bytes = std::fs::read(path)
-        .map_err(|source| AuthReadError::Io(ProtocolIo::at(Operation::ReadAuth, path, source)))?;
-    let fields = lock_record::fields(&bytes).ok_or(AuthReadError::Encoding)?;
-    match fields.get(lock_record::AUTH) {
-        Some(&"") => Ok(None),
-        Some(value) => AuthHash::parse(value)
-            .map(Some)
-            .ok_or(AuthReadError::InvalidHash),
-        None => Err(AuthReadError::MissingField),
+fn read_auth(file: &File, path: &Path) -> Result<Option<AuthHash>, AuthReadError> {
+    let mut reader = BufReader::with_capacity(1024, file.take(MAX_AUTH_PREFIX_BYTES));
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        reader.read_until(b'\n', &mut line).map_err(|source| {
+            AuthReadError::Io(ProtocolIo::at(Operation::ReadAuth, path, source))
+        })?;
+        if !line.ends_with(b"\n") && reader.get_ref().limit() == 0 {
+            let source =
+                io::Error::other("the brokkr lock authorization prefix exceeds its read limit");
+            return Err(AuthReadError::PrefixLimit(ProtocolIo::at(
+                Operation::ReadAuth,
+                path,
+                source,
+            )));
+        }
+        if line.is_empty() {
+            return Err(AuthReadError::MissingField);
+        }
+        let text = std::str::from_utf8(&line).map_err(|_| AuthReadError::Encoding)?;
+        if let Some((key, value)) = text.lines().next().and_then(|line| line.split_once('='))
+            && key == lock_record::AUTH
+        {
+            return if value.is_empty() {
+                Ok(None)
+            } else {
+                AuthHash::parse(value)
+                    .map(Some)
+                    .ok_or(AuthReadError::InvalidHash)
+            };
+        }
     }
 }
 
@@ -355,12 +384,13 @@ enum AuthReadError {
     Encoding,
     MissingField,
     InvalidHash,
+    PrefixLimit(ProtocolIo),
 }
 
 impl fmt::Display for AuthReadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(error) => fmt::Display::fmt(error, f),
+            Self::Io(error) | Self::PrefixLimit(error) => fmt::Display::fmt(error, f),
             Self::Encoding => f.write_str("the brokkr lock record is not UTF-8"),
             Self::MissingField => f.write_str("the brokkr lock record has no auth field"),
             Self::InvalidHash => f.write_str("the brokkr lock record has an invalid auth hash"),
@@ -637,7 +667,11 @@ where
         Err(error) => return Decision::Unleased(LeaseFailure::Io(error)),
     };
 
-    let published = read_auth(&paths.lock_file);
+    let file = match open_hold(&paths.lock_file) {
+        Ok(file) => file,
+        Err(cause) => return Decision::Unverified { lease, cause },
+    };
+    let published = read_auth(&file, &paths.lock_file);
 
     // The flock is the sole authority on whether a hold exists, and it is
     // consulted *last* so it has the final word - the window between reading the
@@ -649,7 +683,7 @@ where
     // perfectly well-formed capability that matches nobody. Deciding on the
     // record alone refused every compile on the machine until something
     // rewrote the file. A leftover record is inert; only a live flock is a hold.
-    match probe_hold(&paths.lock_file) {
+    match probe_hold(&file, &paths.lock_file) {
         Ok(false) => return Decision::Idle(lease),
         Err(cause) => return Decision::Unverified { lease, cause },
         Ok(true) => {}
@@ -664,6 +698,11 @@ where
                 lease,
                 why: Refusal::Starting,
             };
+        }
+        Err(AuthReadError::PrefixLimit(cause)) => {
+            // A read cut short by our own limit cannot establish whether a
+            // capability matches. Keep the lease and fail open silently.
+            return Decision::Unverified { lease, cause };
         }
         Err(error) => {
             return Decision::Refused {
@@ -684,6 +723,21 @@ where
     Decision::Refused { lease, why }
 }
 
+fn open_hold(path: &Path) -> Result<File, ProtocolIo> {
+    let open_error = |source| ProtocolIo::at(Operation::OpenHold, path, source);
+    // A FIFO can block in open itself. Check the type on the opened
+    // descriptor and use that same descriptor for the auth read and flock.
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(open_error)?;
+    if !file.metadata().map_err(open_error)?.is_file() {
+        return Err(open_error(io::Error::other("expected a regular lock file")));
+    }
+    Ok(file)
+}
+
 // The `/proc` ancestry walk that used to admit "anything under a process named
 // brokkr" lived here. It is gone rather than kept as a fallback, for two
 // reasons. It is spoofable - a shell copied to a file named `brokkr` admitted
@@ -698,11 +752,9 @@ where
 /// `$HOME/.brokkr/brokkr.lock`. Shared, so concurrent guard probes never
 /// conflict with each other, only with brokkr's exclusive hold; non-blocking,
 /// so the probe conflicts rather than queues. The fd drops (and any
-/// momentary shared hold releases) before the caller execs. A missing file
-/// or syscall failure leaves the hold unverified.
-fn probe_hold(path: &Path) -> Result<bool, ProtocolIo> {
-    let file = std::fs::File::open(path)
-        .map_err(|source| ProtocolIo::at(Operation::OpenHold, path, source))?;
+/// momentary shared hold releases) before the caller execs. A syscall
+/// failure leaves the hold unverified.
+fn probe_hold(file: &File, path: &Path) -> Result<bool, ProtocolIo> {
     // The same shared probe as `lockfile::status`: a status query can hold a
     // compatible shared lock but can never make this guard mistake an idle
     // interval for a live brokkr hold.

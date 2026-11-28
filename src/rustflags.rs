@@ -407,19 +407,19 @@ impl<'a> EffectiveEnv<'a> {
 }
 
 /// Where a cargo setting came from, kept with the key for a precise refusal.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Source {
     pub(crate) origin: SourceOrigin,
     pub(crate) key: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SourceOrigin {
     Environment(std::ffi::OsString),
     Config(PathBuf),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ConfigEnvEntry {
     pub(crate) key: String,
     pub(crate) value: String,
@@ -431,7 +431,7 @@ pub(crate) struct ConfigEnvEntry {
 /// The cargo config facts shared by check's direct lanes, serial shim, and
 /// build concurrency decision. Paths are ordered from highest to lowest
 /// precedence, and each file is parsed once for this discovery.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CargoLaunchConfig {
     /// The host's runner: what cargo runs host binaries (a proc-macro's test
     /// harness, or every test of a host sweep) through.
@@ -868,7 +868,7 @@ fn merge_config_value(
 /// `force` keeps a lower `value`, then decoded. A `relative` value anchors at
 /// the document that supplied `value` (cargo 1.98 and later; 1.97 anchored at
 /// the entry's table).
-fn merged_config_env(
+pub(crate) fn merged_config_env(
     files: &[(PathBuf, toml::Table)],
 ) -> Result<Vec<ConfigEnvEntry>, crate::error::DevError> {
     let mut merged = toml::Table::new();
@@ -993,18 +993,6 @@ pub enum Sink {
 }
 
 impl Sink {
-    /// Human fragment for the notice line, so a run that suppressed a lint says
-    /// *how* it did it - an inert `BuildConfig` injection is otherwise a silent
-    /// no-op that looks like a brokkr bug.
-    pub fn describe(self) -> &'static str {
-        match self {
-            Self::EncodedEnv => "CARGO_ENCODED_RUSTFLAGS",
-            Self::Env => "RUSTFLAGS",
-            Self::TargetConfig => "--config target.\"cfg(all())\".rustflags",
-            Self::BuildConfig => "--config build.rustflags",
-        }
-    }
-
     /// Whether this sink is carried by the environment rather than by cargo's
     /// command line. The two are plumbed differently at the call site.
     pub fn is_env(self) -> bool {
@@ -1018,34 +1006,6 @@ impl Sink {
             Self::EncodedEnv | Self::Env => unreachable!("environment sink has no config key"),
         }
     }
-}
-
-/// The plain-sweep destination and whether it may be inert, from one config
-/// snapshot. It may be inert when the plan fell through to `build.rustflags`
-/// on a guess: if an undecided target table matches, cargo reads it instead
-/// and the injected flags do nothing.
-pub(crate) fn plain_allow_placement(
-    build_root: &Path,
-    flags: &[String],
-) -> Result<(Option<String>, bool), crate::error::DevError> {
-    let cargo_env = EffectiveEnv::new(&[]);
-    let plan = PlacementPlan::resolve(
-        FlagKind::Rustc,
-        build_root,
-        None,
-        cargo_env,
-        flags,
-        PlacementPolicy::LintAllows {
-            sweep_sets_rustflags: false,
-        },
-    )?;
-    let destination = match plan.destination {
-        FlagDestination::Env(env) => env.compose(plan.additions)?.map(|(key, _)| key),
-        FlagDestination::Config(key) => {
-            (!plan.additions.is_empty()).then(|| format!("--config {key}"))
-        }
-    };
-    Ok((destination, !plan.certain))
 }
 
 /// Where brokkr's flags of one kind go, and whether that answer is proven.
@@ -1491,50 +1451,69 @@ pub(crate) struct EffectiveRustflags {
     pub(crate) flags: Option<Vec<String>>,
 }
 
+const UNDECIDED_RUSTFLAGS: EffectiveRustflags = EffectiveRustflags {
+    source: "undecided",
+    flags: None,
+};
+
 pub(crate) fn effective_rustflags(build_root: &Path, env: EffectiveEnv<'_>) -> EffectiveRustflags {
-    let undecided = EffectiveRustflags {
-        source: "undecided",
-        flags: None,
-    };
-    let rustflags_env = RustflagsEnv::from(env);
-    if let Some((key, value)) = rustflags_env.active() {
-        let Some(value) = value.to_str() else {
-            return undecided;
-        };
-        let flags = if key == "CARGO_ENCODED_RUSTFLAGS" {
-            decode_encoded_flags(value)
-        } else {
-            decode_plain_flags(value)
-        };
-        let source = if key == "CARGO_ENCODED_RUSTFLAGS" {
-            "env:CARGO_ENCODED_RUSTFLAGS"
-        } else {
-            "env:RUSTFLAGS"
-        };
-        return EffectiveRustflags {
-            source,
-            flags: Some(flags),
-        };
+    if let Some(flags) = effective_env_rustflags(env) {
+        return flags;
     }
     let Ok(files) = read_config_files_under(build_root, env) else {
-        return undecided;
+        return UNDECIDED_RUSTFLAGS;
     };
     let host = host_triple_for(build_root);
     let Some(triples) = target_triples_for_sink(build_root, &files, env) else {
-        return undecided;
+        return UNDECIDED_RUSTFLAGS;
     };
     let [triple] = triples.as_slice() else {
         // Several configured targets build several ways; no one answer.
-        return undecided;
+        return UNDECIDED_RUSTFLAGS;
     };
     // The cfg evaluator answers for the host; a configured cross target's
     // `cfg(...)` tables are not the host's to judge.
     if host.as_deref() != Some(triple.as_str()) {
-        return undecided;
+        return UNDECIDED_RUSTFLAGS;
     }
-    let platform = Platform::Host(host.as_deref());
-    match target_table_flags(&files, triple, platform, env) {
-        None => return undecided,
+    effective_config_rustflags(&files, triple, env)
+}
+
+/// Resolve flags from the same config and compiler host as runner preflight.
+/// The caller has already ruled out a configured build target.
+pub(crate) fn effective_host_rustflags(
+    files: &[(PathBuf, toml::Table)],
+    triple: &str,
+    env: EffectiveEnv<'_>,
+) -> EffectiveRustflags {
+    effective_env_rustflags(env).unwrap_or_else(|| effective_config_rustflags(files, triple, env))
+}
+
+fn effective_env_rustflags(env: EffectiveEnv<'_>) -> Option<EffectiveRustflags> {
+    let rustflags_env = RustflagsEnv::from(env);
+    let (key, value) = rustflags_env.active()?;
+    let Some(value) = value.to_str() else {
+        return Some(UNDECIDED_RUSTFLAGS);
+    };
+    let (source, flags) = if key == "CARGO_ENCODED_RUSTFLAGS" {
+        ("env:CARGO_ENCODED_RUSTFLAGS", decode_encoded_flags(value))
+    } else {
+        ("env:RUSTFLAGS", decode_plain_flags(value))
+    };
+    Some(EffectiveRustflags {
+        source,
+        flags: Some(flags),
+    })
+}
+
+fn effective_config_rustflags(
+    files: &[(PathBuf, toml::Table)],
+    triple: &str,
+    env: EffectiveEnv<'_>,
+) -> EffectiveRustflags {
+    let platform = Platform::Host(Some(triple));
+    match target_table_flags(files, triple, platform, env) {
+        None => return UNDECIDED_RUSTFLAGS,
         Some(Some(flags)) => {
             return EffectiveRustflags {
                 source: "target",
@@ -1543,8 +1522,8 @@ pub(crate) fn effective_rustflags(build_root: &Path, env: EffectiveEnv<'_>) -> E
         }
         Some(None) => {}
     }
-    match build_table_flags(&files, env) {
-        None => undecided,
+    match build_table_flags(files, env) {
+        None => UNDECIDED_RUSTFLAGS,
         Some(Some(flags)) => EffectiveRustflags {
             source: "build",
             flags: Some(flags),
@@ -1641,6 +1620,33 @@ pub(crate) fn plumbing<'a>(
     cargo_env: EffectiveEnv<'_>,
     allow_flags: &'a [String],
 ) -> Result<(&'a [String], Vec<String>), crate::error::DevError> {
+    let placement = lint_allow_plumbing(
+        build_root,
+        sweep_sets_rustflags,
+        target,
+        cargo_env,
+        allow_flags,
+    )?;
+    Ok((placement.env_flags, placement.config_args))
+}
+
+/// The actual lint placement, including the Cargo config key the run can
+/// report. For environment placement, report the key after composing the
+/// full flags: composition can promote the value to the encoded variable.
+pub(crate) struct LintAllowPlumbing<'a> {
+    pub(crate) env_flags: &'a [String],
+    pub(crate) config_args: Vec<String>,
+    pub(crate) config_key: Option<String>,
+    pub(crate) certain: bool,
+}
+
+pub(crate) fn lint_allow_plumbing<'a>(
+    build_root: &Path,
+    sweep_sets_rustflags: bool,
+    target: Option<&crate::target_platform::TargetFacts>,
+    cargo_env: EffectiveEnv<'_>,
+    allow_flags: &'a [String],
+) -> Result<LintAllowPlumbing<'a>, crate::error::DevError> {
     let plan = PlacementPlan::resolve(
         FlagKind::Rustc,
         build_root,
@@ -1651,9 +1657,18 @@ pub(crate) fn plumbing<'a>(
             sweep_sets_rustflags,
         },
     )?;
-    Ok(match plan.destination {
-        FlagDestination::Env(_) => (plan.additions, Vec::new()),
-        FlagDestination::Config(key) => (&[], config_args_at(&key, plan.additions)),
+    let (env_flags, config_args, config_key) = match plan.destination {
+        FlagDestination::Env(_) => (plan.additions, Vec::new(), None),
+        FlagDestination::Config(key) => {
+            let args = config_args_at(&key, plan.additions);
+            (&[][..], args, (!plan.additions.is_empty()).then_some(key))
+        }
+    };
+    Ok(LintAllowPlumbing {
+        env_flags,
+        config_args,
+        config_key,
+        certain: plan.certain,
     })
 }
 

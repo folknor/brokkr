@@ -772,33 +772,28 @@ fn evaluate(
     let script = format!("unset {}; exec sh -c \"$1\" </dev/null", names.join(" "));
     let args = ["-c", script.as_str(), "brokkr-cargo-env", command];
     let signal_guard = crate::shutdown::SigtermGuard::install();
-    let pgid = std::cell::Cell::new(None::<u32>);
-    let observe_spawn = |pid: u32| pgid.set(Some(pid));
     // Capture one byte past each limit: enough to tell "too long" from "at
     // the limit", and no more held in memory however much the command prints.
-    let capture_result = crate::output::child::run_captured_bounded_unsetting(
-        "sh",
+    let captured = crate::output::child::capture_cargo_env(
         &args,
         cwd,
         env,
         unset,
         EVAL_DEADLINE,
-        Some(&observe_spawn),
-        crate::shutdown::ChildIsolation::ProcessGroup(&signal_guard),
+        &signal_guard,
         crate::output::child::CaptureCap {
             stdout: STDOUT_LIMIT + 1,
             stderr: STDERR_LIMIT + 1,
         },
     );
-    // The evaluator's shell must not leave grandchildren behind, even when it
-    // exits successfully and those grandchildren closed the captured pipes.
-    if let Some(pgid) = pgid.get() {
-        crate::process::signal_process_group(pgid, libc::SIGKILL).ok();
-    }
-    let capture = capture_result.map_err(|error| match error {
+    let stopped = signal_guard.leave();
+    let capture = captured.map_err(|error| match error {
         DevError::Interrupted => Failure::Interrupted,
         other => Failure::Failed(format!("could not be started or waited on: {other}")),
     })?;
+    if stopped {
+        return Err(Failure::Interrupted);
+    }
     let mut stderr = capture.captured.stderr;
     let stderr_was_cut = stderr.len() > STDERR_LIMIT;
     stderr.truncate(STDERR_LIMIT);

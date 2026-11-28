@@ -53,6 +53,12 @@ with the five source fields in `run_kv` under `distribution.legacy_json`, if
 that key is free. A file that already dropped the source keeps its
 distribution, because a stored zero can be a rounded wall.
 
+The v2-to-v3 import decodes `runs.extra` and `runs.metadata` independently,
+so a malformed value does not discard a readable sibling. Before v24 drops
+those columns, it imports the summary and thread rows of threads-only
+reports from the source JSON. Existing summary keys and thread rows take
+precedence. Files that have passed v24 have no source for missing records.
+
 The results v25-to-v26 migration creates `library_documents`. Current
 readers use the digests on the runs and leave any stored documents intact.
 `brokkr env` reports the space occupied by retained sidecar backups.
@@ -70,19 +76,22 @@ into a new visual store or finish a pending import on a current schema.
 
 The shared supervisor in `src/output/child.rs` waits on the child, through a
 pidfd between ticks. It handles stop markers, deadlines and interrupts, and
-drains stdout and stderr with a bounded settle period. It records one typed
-ending before waiting for the drains: `Exited`, `Signalled`, `StopMarker`,
-`Deadline`, `Interrupted` or `WaitFailed`. It runs every captured and
-passthrough subprocess, and never replays a captured stream while the child
-runs; a caller that wants the stream shown replays the captured bytes
-afterwards.
+drains stdout and stderr with a bounded settle period. It reports one typed
+ending, `Exited`, `Signalled`, `StopMarker`, `Deadline`, `Interrupted` or
+`WaitFailed`. It normally reaps the child before settling the drains. The
+cargo environment evaluator keeps its exited leader unreaped through the
+settle period so it can signal the group before releasing the leader's PID.
+If a syscall filter disallows that wait, it reaps normally and attempts
+group delivery through the retained pidfd.
+A caller that wants the stream shown replays the captured bytes afterwards.
 
 The sidecar supplies only the per-tick `/proc` sampler and the FIFO observer.
 The sampler pins the unreaped child's procfs directory once, after checking
 that procfs shows brokkr's own PID namespace, and reads every tick through
 that handle. A tick whose clock or metrics cannot be read is skipped, and the
-run log counts the skipped samples. A stop marker SIGKILLs the child's process group through
-`process::signal_process_group`.
+run log counts the skipped samples. A stop marker SIGKILLs the child's
+process group. The supervisor prefers the group pidfd and uses a group
+number while the leader is still unreaped.
 
 ## Sidecar FIFO
 
@@ -132,6 +141,10 @@ Typed `--run all` capture-loss warnings read flagged indices from
 `sidecar_summary` independently of `sidecar_meta.total_runs`. An invalid
 stored index contributes to one session-wide warning.
 
+Metadata and evidence queries that identify a run decode its stored index
+as an unsigned integer. An index outside the supported range makes that
+query return a database error.
+
 The prefixed console printers live in `src/output/console.rs` and share one
 renderer (see `reference/output.md`).
 
@@ -152,4 +165,6 @@ Every fresh hold binds `~/.brokkr/lock/ACQUISITION_ID.sock` in
 `src/lock/service.rs`, which serves `stop` and status requests. Every
 tracked-child window installs a `SigtermGuard` from `src/shutdown.rs`; guards
 nest, and the outermost installs and restores the handlers. `src/oom.rs`
-writes `1000` to the child's `oom_score_adj` before exec, ignoring errors.
+writes `1000` to an ordinary child's `oom_score_adj` before exec. A failed
+adjustment sends its errno over the launch marker pipe. The parent reports
+the first adjustment failure per process and lets the launch proceed.

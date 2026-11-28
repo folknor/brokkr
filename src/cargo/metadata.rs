@@ -76,7 +76,7 @@ pub(super) struct ProbeContext {
     directory: Option<(u64, u64)>,
     env: BTreeMap<OsString, OsString>,
     toolchain_file: Option<(PathBuf, FileStamp)>,
-    programs: Vec<Option<(PathBuf, FileStamp)>>,
+    programs: Vec<Vec<(PathBuf, FileStamp)>>,
 }
 
 impl ProbeContext {
@@ -104,7 +104,7 @@ impl ProbeContext {
         let path = effective.get(OsStr::new("PATH")).map(OsString::as_os_str);
         let programs = programs
             .into_iter()
-            .map(|program| executable_stamp(cwd, program, path))
+            .map(|program| executable_stamps(cwd, program, path))
             .collect();
         Self {
             root: root.to_owned(),
@@ -164,25 +164,26 @@ impl FileStamp {
     }
 }
 
-fn executable_stamp(
-    cwd: &Path,
-    program: &str,
-    path: Option<&OsStr>,
-) -> Option<(PathBuf, FileStamp)> {
+fn executable_stamps(cwd: &Path, program: &str, path: Option<&OsStr>) -> Vec<(PathBuf, FileStamp)> {
     if program.contains('/') {
         let path = cwd.join(program);
-        return FileStamp::at(&path).map(|stamp| (path, stamp));
+        return FileStamp::at(&path)
+            .map(|stamp| (path, stamp))
+            .into_iter()
+            .collect();
     }
-    // PATH can select a different file while its spelling stays fixed. Scan
-    // candidates without launching another process. Mode bits are a hint:
-    // exec can skip a candidate because of permissions or a mount policy.
+    // Stamp every regular candidate. Exec can skip an earlier one because
+    // of permissions, mount policy or a missing interpreter. A stat snapshot
+    // cannot tell which file exec used or detect changes outside these files.
     let path = path.unwrap_or_else(|| OsStr::new("/bin:/usr/bin"));
-    std::env::split_paths(path).find_map(|dir| {
-        let candidate = cwd.join(dir).join(program);
-        let info = fs::metadata(&candidate).ok()?;
-        (info.is_file() && info.mode() & 0o111 != 0)
-            .then(|| (candidate, FileStamp::from_stat(&info)))
-    })
+    std::env::split_paths(path)
+        .filter_map(|dir| {
+            let candidate = cwd.join(dir).join(program);
+            let info = fs::metadata(&candidate).ok()?;
+            info.is_file()
+                .then(|| (candidate, FileStamp::from_stat(&info)))
+        })
+        .collect()
 }
 
 type ProbeSlot<V> = Arc<Mutex<Option<Arc<V>>>>;
@@ -278,17 +279,23 @@ fn with_workspace_target<T>(
     env: &[(&str, &str)],
     run: impl FnOnce(&[(&str, &str)]) -> T,
 ) -> T {
-    // Workspace discovery should report the build's worktree target dir.
-    // A caller can already have pinned a more specific target dir.
-    if query.no_deps
-        && !env.iter().any(|&(key, _)| key == "CARGO_TARGET_DIR")
-        && let Some(target) = crate::build::cargo_target_dir_override(root)
-    {
-        let mut env = env.to_vec();
-        env.push(("CARGO_TARGET_DIR", &target));
-        return run(&env);
+    // Workspace discovery should report the build's worktree directories,
+    // the same pair the builds pin. A caller can already have pinned a more
+    // specific target dir; any key the caller supplied keeps its value.
+    if !query.no_deps || env.iter().any(|&(key, _)| key == "CARGO_TARGET_DIR") {
+        return run(env);
     }
-    run(env)
+    let pins = crate::build_purpose::environment::worktree_env(root);
+    if pins.is_empty() {
+        return run(env);
+    }
+    let mut merged = env.to_vec();
+    for (key, value) in &pins {
+        if !env.iter().any(|&(supplied, _)| supplied == key.as_str()) {
+            merged.push((key.as_str(), value.as_str()));
+        }
+    }
+    run(&merged)
 }
 
 pub(crate) fn clone_error(error: &DevError) -> DevError {
@@ -1505,7 +1512,11 @@ mod tests {
         let root = crate::test_scratch::cargo_fixture("metadata-workspace-target");
         let expected = root.join("target");
         with_workspace_target(&root, &Query::workspace(), &[], |env| {
-            assert_eq!(env, &[("CARGO_TARGET_DIR", expected.to_str().unwrap())]);
+            let dir = expected.to_str().unwrap();
+            assert_eq!(
+                env,
+                &[("CARGO_TARGET_DIR", dir), ("CARGO_BUILD_BUILD_DIR", dir)]
+            );
         });
         let explicit = [("CARGO_TARGET_DIR", "/explicit-target")];
         with_workspace_target(&root, &Query::workspace(), &explicit, |env| {

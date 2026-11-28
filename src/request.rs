@@ -41,14 +41,73 @@ pub(crate) struct ResultsQuery {
 /// One selected sidecar view. Selectors are resolved before the command
 /// handler receives the request, and compare operands are always a pair.
 pub(crate) enum SidecarView {
-    Summary { uuid: String },
-    Samples { uuid: String },
-    Markers { uuid: String },
-    Durations { uuid: String },
-    Counters { uuid: String },
-    Stalls { uuid: String },
-    Stat { uuid: String, field: &'static str },
-    Compare { uuids: (String, String) },
+    Summary {
+        uuid: String,
+    },
+    Samples {
+        uuid: String,
+    },
+    Markers {
+        uuid: String,
+    },
+    Durations {
+        uuid: String,
+    },
+    Counters {
+        uuid: String,
+    },
+    Stalls {
+        uuid: String,
+    },
+    Stat {
+        uuid: String,
+        field: &'static str,
+    },
+    Compare {
+        operands: (CompareOperand, CompareOperand),
+    },
+}
+
+/// A `--compare` operand with a validated prefix and optional bench selection.
+pub(crate) struct CompareOperand {
+    pub(crate) value: String,
+    pub(crate) prefix: String,
+    pub(crate) iteration: Option<usize>,
+    pub(crate) child: Option<usize>,
+}
+
+impl CompareOperand {
+    fn parse(value: String) -> Result<Self, DevError> {
+        let mut parts = value.split('/');
+        let prefix = parts.next().unwrap_or_default();
+        require_prefix(prefix, "uuid")?;
+        let mut number = |what: &str| -> Result<Option<usize>, DevError> {
+            parts
+                .next()
+                .map(|n| {
+                    n.parse::<usize>().map_err(|_| {
+                        DevError::Usage(format!(
+                            "--compare: '{value}': {what} '{n}' is not a number (UUID, UUID/ITER or \
+                             UUID/ITER/CHILD)"
+                        ))
+                    })
+                })
+                .transpose()
+        };
+        let iteration = number("iteration")?;
+        let child = number("child")?;
+        if parts.next().is_some() {
+            return Err(DevError::Usage(format!(
+                "--compare: '{value}' has more than UUID/ITER/CHILD"
+            )));
+        }
+        Ok(Self {
+            prefix: prefix.to_owned(),
+            value,
+            iteration,
+            child,
+        })
+    }
 }
 
 /// The validated request for the `sidecar` command.
@@ -86,11 +145,11 @@ impl TryFrom<SidecarCmd> for SidecarQuery {
             .map(|field| sample_field("--stat", field))
             .transpose()?;
         let view = if let Some(values) = args.compare {
-            let uuids = compare_pair(values, "--compare")?;
-            for value in [&uuids.0, &uuids.1] {
-                require_prefix(value.split('/').next().unwrap_or_default(), "uuid")?;
+            let (a, b) = compare_pair(values, "--compare")?;
+            // Validate both sides even when neither store can supply a timeline.
+            SidecarView::Compare {
+                operands: (CompareOperand::parse(a)?, CompareOperand::parse(b)?),
             }
-            SidecarView::Compare { uuids }
         } else {
             let uuid = args.query.ok_or_else(|| {
                 DevError::Usage("sidecar requires a UUID unless --compare is used".into())

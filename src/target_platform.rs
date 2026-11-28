@@ -6,8 +6,8 @@
 //! the triple that only the toolchain has: which `cfg` it sets (for cargo's
 //! `[target.'cfg(...)']` runner and rustflags tables), where its runtime
 //! libraries live (for the loader path), and that cargo runs its doctests at
-//! all. The cfg facts alone are [`TargetFacts`], read without refusing
-//! anything; a tested lane's [`SweepTarget`] adds the refusals and the libdir.
+//! all. [`TargetFacts`] checks the cfg report. A tested lane's [`SweepTarget`]
+//! also checks the toolchain and resolves the libdir.
 //! Sweep probes of the target cfg, sysroot and libdir call the selected
 //! rustc directly, as does the host triple query for `{host_arch}`. The
 //! doctest version gate asks `cargo --version`. Launch runner selection
@@ -77,6 +77,22 @@ impl TargetCfg {
             }
         }
         out
+    }
+
+    fn parse_report(text: &str) -> Result<Self, DevError> {
+        let cfg = Self::parse(text);
+        // Every target reports an architecture. Optional cfgs can be absent
+        // from a valid report, so their absence still means no match.
+        if !cfg
+            .values
+            .get("target_arch")
+            .is_some_and(|values| values.iter().any(|arch| !arch.is_empty()))
+        {
+            return Err(DevError::Build(
+                "`rustc --print cfg` did not report a target architecture".into(),
+            ));
+        }
+        Ok(cfg)
     }
 
     /// Whether `key = "value"` holds, or `None` when the triple does not
@@ -317,9 +333,12 @@ pub(crate) fn differing_host(
     files: &[(PathBuf, toml::Table)],
 ) -> Option<String> {
     let rustc = compiler(root, env, files);
-    let host = TargetCfg::parse(&probe(root, env, &rustc, &["--print", "cfg"]).ok()?);
-    let target =
-        TargetCfg::parse(&probe(root, env, &rustc, &["--print", "cfg", "--target", triple]).ok()?);
+    let host =
+        TargetCfg::parse_report(&probe(root, env, &rustc, &["--print", "cfg"]).ok()?).ok()?;
+    let target = TargetCfg::parse_report(
+        &probe(root, env, &rustc, &["--print", "cfg", "--target", triple]).ok()?,
+    )
+    .ok()?;
     let differs = EXECUTION_KEYS
         .iter()
         .any(|key| host.values.get(*key) != target.values.get(*key));
@@ -332,9 +351,10 @@ pub(crate) fn differing_host(
 /// A triple with the cfg facts the compiler cargo would use reports for it:
 /// what matching cargo's `[target.*]` tables needs, and nothing more.
 ///
-/// Reading them refuses nothing. `rustc --print cfg --target` answers for a
-/// built-in triple whether or not its standard library is installed, so a
-/// missing library is left to rustc, which reports it where a crate needs one.
+/// Reading them checks that the probe reports an architecture. `rustc
+/// --print cfg --target` answers for a built-in triple whether or not its
+/// standard library is installed. rustc reports a missing library where a
+/// crate needs one.
 /// The rustdoc phase holds these alone: it runs no doctest and links no
 /// binary, so the test lanes' preflight ([`SweepTarget::resolve`]) has nothing
 /// to protect there, which is how a `[[lint_sweep]]` keeps having none.
@@ -363,12 +383,12 @@ impl TargetFacts {
         env: EffectiveEnv<'_>,
         rustc: &str,
     ) -> Result<Self, DevError> {
-        let cfg = TargetCfg::parse(&probe(
+        let cfg = TargetCfg::parse_report(&probe(
             root,
             env,
             rustc,
             &["--print", "cfg", "--target", triple],
-        )?);
+        )?)?;
         Ok(Self {
             triple: triple.to_owned(),
             cfg,
@@ -395,7 +415,7 @@ impl TargetFacts {
     ) -> Result<Self, DevError> {
         let mut args = vec!["-", "--crate-name", "___", "--print=cfg"];
         args.extend(rustflags.iter().map(String::as_str));
-        let mut cfg = TargetCfg::parse(&probe.run(&args)?);
+        let mut cfg = TargetCfg::parse_report(&probe.run(&args)?)?;
         cfg.flags.remove("proc_macro");
         cfg.complete = true;
         Ok(Self {

@@ -33,14 +33,30 @@ pub(crate) struct Spelled {
 impl Spelled {
     /// Spell `path`, relative paths against `cwd`.
     pub(crate) fn of(path: &Path, cwd: &Path) -> io::Result<Self> {
-        let absolute = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            cwd.join(path)
-        };
-        let (resolved, via) = resolve(&absolute)?;
+        if path.is_absolute() {
+            return Self::of_absolute(path);
+        }
+        Self::of_absolute(&cwd.join(path))
+    }
+
+    /// An absolute operand can still resolve when the current directory is gone.
+    pub(super) fn in_current_dir(path: &Path) -> io::Result<Self> {
+        if path.is_absolute() {
+            return Self::of_absolute(path);
+        }
+        let cwd = std::env::current_dir().map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("cannot read the current directory: {error}"),
+            )
+        })?;
+        Self::of_absolute(&cwd.join(path))
+    }
+
+    fn of_absolute(path: &Path) -> io::Result<Self> {
+        let (resolved, via) = resolve(path)?;
         Ok(Self {
-            lexical: lexical(&absolute),
+            lexical: lexical(path),
             resolved,
             via,
         })

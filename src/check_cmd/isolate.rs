@@ -72,6 +72,9 @@ fn run_isolated_sweep(
         return Ok(false);
     };
 
+    let (options, forwarded_ignored_mode) =
+        test_runner::LibtestArgs::isolated_options(&prepared.libtest_extra)?;
+    let add_include_ignored = plan.include_ignored && !forwarded_ignored_mode;
     let runnable_count = runnable.len();
     let mut failed = 0usize;
     let mut ignored = 0usize;
@@ -91,8 +94,8 @@ fn run_isolated_sweep(
             state_root,
             case,
             runtime,
-            plan.include_ignored,
-            &prepared.libtest_extra,
+            add_include_ignored,
+            &options,
             &env_refs,
             tap,
             commands,
@@ -284,23 +287,16 @@ fn run_one_isolated_test(
     state_root: &Path,
     case: &IsolatedCase,
     runtime: &DirectRuntime,
-    include_ignored: bool,
-    libtest_extra: &[String],
+    add_include_ignored: bool,
+    options: &[&str],
     env_refs: &[(&str, &str)],
     tap: &LaneTap,
     commands: bool,
     sweep_label: &str,
 ) -> Result<IsolatedOutcome, DevError> {
     let name = &case.name;
-    let extra_has_ignored_mode = libtest_extra
-        .iter()
-        .any(|arg| matches!(arg.as_str(), "--ignored" | "--include-ignored"));
-    let mut args: Vec<String> = isolated_args(name, include_ignored && !extra_has_ignored_mode)
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    args.extend(isolated_forwarded_flags(libtest_extra)?);
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut args = isolated_args(name, add_include_ignored);
+    args.extend_from_slice(options);
 
     let command = format!("{} {}", case.binary.executable, args.join(" "));
     cargo_line(commands, &command);
@@ -325,7 +321,7 @@ fn run_one_isolated_test(
         test_runner::LibtestInvocation {
             args: test_runner::LibtestArgs::from_argv(
                 test_runner::Launch::Direct { program: &case.binary.executable },
-                &arg_refs,
+                &args,
             )?,
             cwd: &cwd,
             state_root,
@@ -404,120 +400,13 @@ fn run_one_isolated_test(
     Ok(IsolatedOutcome::Passed(elapsed))
 }
 
-/// Forward option arguments to each exact test invocation. Positional filters
-/// already shaped the prepared plan, so repeating them would add another
-/// libtest filter beside the exact case name. Keep option values with their
-/// flags; the runner owns `--format` and `--test-threads`.
-fn isolated_forwarded_flags(args: &[String]) -> Result<Vec<String>, DevError> {
-    test_runner::LibtestArgs::validate_passthrough(args)?;
-    let mut forwarded = Vec::new();
-    let mut index = 0;
-    while let Some(arg) = args.get(index) {
-        if arg.starts_with('-') {
-            forwarded.push(arg.clone());
-            if matches!(
-                arg.as_str(),
-                "--skip" | "-Z" | "--color" | "--logfile" | "--shuffle-seed"
-            )
-                && let Some(value) = args.get(index + 1)
-            {
-                forwarded.push(value.clone());
-                index += 1;
-            }
-        }
-        index += 1;
-    }
-    Ok(forwarded)
-}
-
-/// Parse libtest `--list` output: one `module::name: test` line per test
-/// (interleaved with cargo status lines and per-binary summaries, which
-/// don't match the suffix). Sorted + deduped within this binary only.
-///
-/// `None` means the output is **not a libtest listing at all**, which is a
-/// different fact from "a libtest listing containing no tests" and must not be
-/// confused with it. Every libtest listing ends with a `N tests, M benchmarks`
-/// tally, even when both are zero; a binary built with `harness = false`, a
-/// custom harness, or anything else that ignores `--list` and exits 0 produces
-/// no such line. Returning an empty vec for those silently shrank the universe
-/// the coverage audit certifies - the audit would pass while attesting to
-/// nothing, which is worse than failing, because a green audit is taken as
-/// evidence.
-///
-/// A tally is also checked against what was listed: the tallies' tests and
-/// benchmarks must equal the `: test` and `: benchmark` entries counted. A
-/// listing cut short keeps a valid-looking tally only if the tally itself
-/// survived, and then it disagrees with the entries above it - which, unchecked,
-/// certified a partial universe.
-///
-/// This is the only text parser for libtest's `--list` tally format. Focused
-/// discovery in `brokkr test` consumes libtest's JSON discovery protocol
-/// instead, so there is no second parser for this text/tally format.
-fn parse_list_output(stdout: &str) -> Option<Vec<String>> {
-    let mut tallied = (0_u64, 0_u64);
-    let mut saw_tally = false;
-    let mut listed = (0_u64, 0_u64);
-    let mut out: Vec<String> = Vec::new();
-    for line in stdout.lines().map(str::trim) {
-        if let Some((tests, benches)) = list_tally(line) {
-            saw_tally = true;
-            tallied.0 = tallied.0.checked_add(tests)?;
-            tallied.1 = tallied.1.checked_add(benches)?;
-        } else if let Some(name) = line.strip_suffix(": test") {
-            listed.0 += 1;
-            if !name.is_empty() {
-                out.push(name.to_owned());
-            }
-        } else if line.ends_with(": benchmark") {
-            listed.1 += 1;
-        }
-    }
-    if !saw_tally || tallied != listed {
-        return None;
-    }
-    out.sort();
-    out.dedup();
-    Some(out)
-}
-
-/// The `#[bench]` names in a libtest `--list` output. Outside the coverage
-/// claim (they are not tests), but a `cargo test` run still executes each once
-/// in test mode and reports it like a test - so the plan must know them, or
-/// their records would read as tests nobody planned.
-fn parse_list_benchmarks(stdout: &str) -> Vec<String> {
-    let mut out: Vec<String> = stdout
-        .lines()
-        .map(str::trim)
-        .filter_map(|l| l.strip_suffix(": benchmark"))
-        .filter(|n| !n.is_empty())
-        .map(str::to_owned)
-        .collect();
-    out.sort();
-    out.dedup();
-    out
-}
-
-/// The tally line libtest closes a `--list` with: `N tests, M benchmarks`,
-/// singularised at 1. Its presence is what distinguishes a real (possibly empty)
-/// listing from a binary that never understood `--list`. Returns the
-/// `(tests, benchmarks)` it states, or `None` for any other line.
-fn list_tally(line: &str) -> Option<(u64, u64)> {
-    let (tests, benches) = line.split_once(", ")?;
-    let counted = |part: &str, noun: &str| {
-        let (n, word) = part.split_once(' ')?;
-        let n = n.parse::<u64>().ok()?;
-        (word == noun || word == format!("{noun}s")).then_some(n)
-    };
-    Some((counted(tests, "test")?, counted(benches, "benchmark")?))
-}
-
 #[cfg(test)]
 mod isolate_tests {
     #![allow(clippy::unwrap_used)]
 
     use super::{
         BinaryUnit, IsolatedCase, IsolatedPlan, TestBinary, isolated_args, list_tally,
-        parse_list_output, plan_runnable,
+        Listing, plan_runnable,
     };
     use std::path::PathBuf;
 
@@ -636,7 +525,7 @@ serial_tests::test_logging_to_file: test
 some_bench: benchmark
 2 tests, 1 benchmark
 ";
-        let names = parse_list_output(stdout).expect("a real libtest listing");
+        let names = Listing::parse(stdout).expect("a real libtest listing").tests;
         assert_eq!(
             names,
             vec![
@@ -651,22 +540,25 @@ some_bench: benchmark
     #[test]
     fn list_output_empty_on_no_matches() {
         assert_eq!(
-            parse_list_output("0 tests, 0 benchmarks\n"),
+            Listing::parse("0 tests, 0 benchmarks\n").map(|listing| listing.tests),
             Some(Vec::new()),
             "an empty libtest listing is still a listing"
         );
         // Benchmarks are counted but are not test names.
-        assert_eq!(parse_list_output("b: benchmark\n0 tests, 1 benchmark\n"), Some(Vec::new()));
+        assert_eq!(
+            Listing::parse("b: benchmark\n0 tests, 1 benchmark\n").map(|listing| listing.tests),
+            Some(Vec::new())
+        );
     }
 
     /// A tally that disagrees with the entries above it is a listing cut
     /// short, not a smaller one - accepting it certified a partial universe.
     #[test]
     fn a_tally_that_disagrees_with_the_entries_is_not_a_listing() {
-        assert_eq!(parse_list_output("a: test\n2 tests, 0 benchmarks\n"), None);
-        assert_eq!(parse_list_output("1 test, 1 benchmark\n"), None);
+        assert_eq!(Listing::parse("a: test\n2 tests, 0 benchmarks\n"), None);
+        assert_eq!(Listing::parse("1 test, 1 benchmark\n"), None);
         assert_eq!(
-            parse_list_output("a: test\nb: test\n2 tests, 0 benchmarks\n"),
+            Listing::parse("a: test\nb: test\n2 tests, 0 benchmarks\n").map(|listing| listing.tests),
             Some(vec!["a".to_owned(), "b".to_owned()])
         );
     }
@@ -675,8 +567,8 @@ some_bench: benchmark
     fn overflowing_tallies_are_rejected() {
         let too_many_tests = format!("{} tests, 0 benchmarks\n1 test, 0 benchmarks", u64::MAX);
         let too_many_benchmarks = format!("0 tests, {} benchmarks\n0 tests, 1 benchmark", u64::MAX);
-        assert_eq!(parse_list_output(&too_many_tests), None);
-        assert_eq!(parse_list_output(&too_many_benchmarks), None);
+        assert_eq!(Listing::parse(&too_many_tests), None);
+        assert_eq!(Listing::parse(&too_many_benchmarks), None);
     }
 
     /// Output that is not a libtest listing at all must be distinguishable from
@@ -685,21 +577,22 @@ some_bench: benchmark
     /// the coverage audit would then certify a universe it never saw.
     #[test]
     fn non_libtest_output_is_not_an_empty_listing() {
-        assert_eq!(parse_list_output(""), None, "silence is not a listing");
+        assert_eq!(Listing::parse(""), None, "silence is not a listing");
         assert_eq!(
-            parse_list_output("running my own harness\nall good\n"),
+            Listing::parse("running my own harness\nall good\n"),
             None,
             "a custom harness that ignores --list is not an empty listing"
         );
         // Names but no tally: a truncated listing, not a complete empty one.
-        assert_eq!(parse_list_output("a::b: test\n"), None);
+        assert_eq!(Listing::parse("a::b: test\n"), None);
     }
 
     #[test]
     fn benchmarks_are_listed_apart_from_tests() {
         let stdout = "a::t: test\nb::parse: benchmark\n1 test, 1 benchmark\n";
-        assert_eq!(parse_list_output(stdout), Some(vec!["a::t".to_owned()]));
-        assert_eq!(super::parse_list_benchmarks(stdout), vec!["b::parse".to_owned()]);
+        let listing = Listing::parse(stdout).expect("a real libtest listing");
+        assert_eq!(listing.tests, vec!["a::t".to_owned()]);
+        assert_eq!(listing.benchmarks, vec!["b::parse".to_owned()]);
     }
 
     #[test]

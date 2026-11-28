@@ -262,6 +262,11 @@ interrupted. Outside a guard, it re-raises the signal and brokkr dies,
 taking its tests with it. The nextest engine handles SIGINT and SIGTERM
 itself while it runs, and the orphan reap covers its test processes too.
 
+Each libtest runner starts catching signals before spawning. It can register
+the group once spawn returns its PID. If a stop arrives during spawn, the
+runner checks for it at registration and stops the group before setup
+continues.
+
 A SIGKILLed brokkr runs no handler. So `brokkr kill --hard` stops brokkr and
 SIGKILLs every process beneath it itself, which reaches a test binary under
 cargo. It first verifies every recorded child by starttime, including any
@@ -291,17 +296,22 @@ It includes those identities in the first of two fresh sweeps, even if they
 reparent. It reports descendant signalling errors after attempting the
 remaining targets.
 
-A cooperative stop admits no new launch. Once the holder accepts it, every
-launch is refused, before its fork or by the child itself as its last step
-before the exec, and the command unwinds as interrupted. A child that passed
-that last step before the stop may still start its program just after it.
-It is an ordinary child, which the unwind stops.
+A cooperative stop refuses new work before its fork or just before exec.
+A child that passed the last check may start just after the stop, and the
+runner stops it during unwind. Cleanup commands such as Git worktree removal
+can still start during unwind.
 
-Against any other SIGKILL (the OOM killer), the runners' direct child has a
-parent-death SIGKILL. That reaches the test binary on the parallel lane but
-only cargo on the others. Whatever survives below cargo is killed by the
-orphan reap at the next brokkr command that takes the lock (see "Strays"):
-the test binary, a doctest, anything a test spawned.
+The libtest runners require a parent-death SIGKILL for their direct child.
+Linux sends it when the spawning thread dies, including when the kernel's
+out-of-memory (OOM) killer kills brokkr. That reaches the test binary on the
+parallel lane and cargo on the others. The orphan reap at the next brokkr
+command that takes the lock finds surviving processes by the test run token
+(see "Strays").
+
+brokkr raises the OOM score of an ordinary child before exec. If the
+adjustment fails, the child can still start. brokkr records the first
+failure per process in the run log, and prints nothing on the console, so a
+host whose procfs refuses the write stays quiet.
 
 ## lock
 
@@ -666,7 +676,7 @@ fills in:
 | `lock: ROLE PID N: identity could not be verified from this namespace - ... no signals were sent` | `--hard` couldn't verify a recorded process by starttime, so it sent nothing (see "Interrupts"). The same suffix follows `could not open a pidfd` and `process changed identity during verification`. | Run `brokkr lock` to see the holder, then retry, or use `brokkr kill` without `--hard`. |
 | `lock: ..., and the holder runs in a PID or time namespace this process cannot verify` | The holder didn't answer its control socket, and the numeric SIGTERM fallback needs your namespace. | Stop the session that owns the holder, or run the kill from the holder's namespace. |
 | `lock: stop delivered but not confirmed` | The holder got the stop but didn't answer, and kill couldn't confirm that it released the lock. | Run `brokkr lock` to see whether it is stopping. Use `brokkr kill --hard` if it is wedged. |
-| `lock: the lock is held, but its holder's record cannot be read` | The holder record didn't parse after several re-reads, so kill couldn't place it in or out of the scope. | Wait a moment and rerun `brokkr kill`. |
+| `lock: the lock is held, but its holder's record cannot be read` | brokkr couldn't read a stable, parseable holder record within the 32 MiB limit, so kill couldn't determine its scope. | Wait a moment and rerun `brokkr kill`. |
 | `lock: cannot take the brokkr lock independently while the hold you were started under is active` | A locked brokkr was started beneath the command holding the lock (see "Descendant refusal"). | Run the inner command outside the outer one, or invoke `target/debug/brokkr` directly. |
 | `lock: refusing to take the brokkr lock from inside a compilation brokkr admitted` | A build script or proc macro ran brokkr inside a compile the guard admitted. | Run the brokkr command outside the build. |
 | `lock: the brokkr lock is held ... and this command does not wait for it` | A command that doesn't wait found the lock held. | Rerun once `brokkr lock` shows no holder. |
@@ -681,6 +691,7 @@ fills in:
 | `stopped by its time ceiling` | A `check` run or phase overran its ceiling (see "Time ceilings"). | Read the in-flight listing above it to find what was waiting, and fix that. |
 | `config: PATH already sets build.rustc-wrapper = "WRAPPER" - refusing to overwrite a wrapper brokkr did not write` | `guard --install` found another tool's wrapper, sccache say. | Remove that wrapper from the cargo config yourself, then rerun `brokkr guard --install`. |
 | `config: PATH already sets build.rustc-wrapper to a brokkr guard from another install` | Another brokkr install's guard is enrolled. | Run `brokkr guard --remove`, then `brokkr guard --install`. |
+| `config: cannot enroll GUARD: Cargo's build.rustc-wrapper requires a UTF-8 path` | Cargo's config cannot represent the guard's path. | Install `brokkr` and its guard at a UTF-8 path, then retry. |
 | `config: GUARD not found next to the running brokkr` | `brokkr-rustc-guard` isn't installed beside `brokkr`. | Run `brokkr install` in the brokkr repository. |
 | `config: build.rustc-wrapper = "WRAPPER" is not a brokkr guard - refusing to remove a wrapper brokkr did not write` | `guard --remove` found another tool's wrapper. | Leave it, or remove it from the cargo config yourself. |
 | `PATH exists but cannot be read; cargo would read it instead of CONFIG once it can` | A legacy `config` file in `$CARGO_HOME` exists but can't be read. | Fix or remove the legacy file, then rerun. |

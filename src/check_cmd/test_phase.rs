@@ -65,7 +65,7 @@ fn run_test_phase(
     let project = t.project.clone();
     let multi = sweeps.len() > 1;
     let allow_flags = crate::config::check::test_phase_allow_flags(lints);
-    announce_test_allows(project_root, sweeps, &allow_flags, &lints.allow_exact);
+    let mut allow_notes = TestAllowNotes::new(&allow_flags, &lints.allow_exact);
     // `brokkr check`'s test phase runs `cargo test` in the dev profile
     // unless the sweep's `[[check]] profile` says otherwise, so each
     // sweep's `build_packages` artefacts land in that profile's
@@ -138,6 +138,7 @@ fn run_test_phase(
             &owners,
             &tap,
             timings.as_deref_mut(),
+            &mut allow_notes,
         );
         // A failed finish vetoes accounting even if the observation stream
         // happened to contain passing terminals for all planned tests.
@@ -300,6 +301,7 @@ fn run_test_lane(
     owners: &OwnerIndex,
     tap: &LaneTap,
     timings: Option<&mut Vec<TestTiming>>,
+    allow_notes: &mut TestAllowNotes<'_>,
 ) -> Result<bool, DevError> {
     let sweep = a.sweep;
     let forwarded = ForwardedArgs::parse(a.extra_args);
@@ -346,6 +348,7 @@ fn run_test_lane(
         Some(p) => p.env.clone(),
         None => lane_env(&inputs, sweep, &forwarded)?,
     };
+    allow_notes.report(sweep, env.allow_placement.as_ref());
     let kind = lane_kind(sweep);
     let needs_selection = matches!(kind, LaneKind::Parallel | LaneKind::Isolated | LaneKind::Nextest);
     // Preparation used this Cargo config snapshot for its shim decision.

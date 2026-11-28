@@ -174,6 +174,8 @@ pub fn mint_id() -> Option<AcqId> {
     AcqId::mint()
 }
 
+// Vendored clients derive this path from HOME and the acquisition ID.
+// Moving it to a shorter runtime directory requires updating those clients.
 fn socket_path(dir: &Path, id: &AcqId) -> PathBuf {
     dir.join(format!("{}.sock", id.as_str()))
 }
@@ -450,6 +452,8 @@ fn write_signal_error(stream: &UnixStream, error: Option<&str>, deadline: Instan
     }
 }
 
+// Vendored clients require mocks, codex_session and threads in status replies.
+// Keep emitting these keys until those clients accept their absence.
 fn write_status(shared: &Shared, out: &mut impl Write) -> io::Result<()> {
     let Ok(snapshot) = shared.snapshot.try_lock().map(|s| *s) else {
         return writeln!(out, "{BUSY}");

@@ -70,6 +70,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Component, Path, PathBuf};
 
 use crate::error::DevError;
+use crate::maintenance::ScanErrors;
 use crate::output;
 
 /// The slot entry linking to the worktree's isolated target dir.
@@ -656,9 +657,30 @@ pub fn list(git_root: &Path) -> Result<Vec<PathBuf>, DevError> {
 }
 
 fn list_at(git_root: &Path, [current, legacy]: &[PathBuf; 2]) -> Result<Vec<PathBuf>, DevError> {
-    let mut found = list_slots(current)?;
+    let mut scan = ScanErrors::default();
+    let found = list_at_with_scan(git_root, [current, legacy], &mut scan);
+    scan.report("worktree scan", output::detail);
+    found
+}
+
+/// Collect clean's container slots and legacy siblings before removing any.
+pub(crate) fn list_for_clean(
+    git_root: &Path,
+    scan: &mut ScanErrors,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>), DevError> {
+    let [current, legacy] = checkout_dirs(git_root)?;
+    let slots = list_at_with_scan(git_root, [&current, &legacy], scan)?;
+    Ok((slots, list_legacy(git_root, scan)?))
+}
+
+fn list_at_with_scan(
+    git_root: &Path,
+    [current, legacy]: [&Path; 2],
+    scan: &mut ScanErrors,
+) -> Result<Vec<PathBuf>, DevError> {
+    let mut found = list_slots(current, scan)?;
     let mut common_dir = None;
-    for slot in list_slots(legacy)? {
+    for slot in list_slots(legacy, scan)? {
         if let Some(repo) = legacy_git_dir(&checkout_in(git_root, &slot))? {
             if common_dir.is_none() {
                 common_dir = Some(git_common_dir(git_root)?);
@@ -675,26 +697,20 @@ fn list_at(git_root: &Path, [current, legacy]: &[PathBuf; 2]) -> Result<Vec<Path
     Ok(found)
 }
 
-fn list_slots(dir: &Path) -> Result<Vec<PathBuf>, DevError> {
-    if !directory_present(dir)? {
+fn list_slots(dir: &Path, scan: &mut ScanErrors) -> Result<Vec<PathBuf>, DevError> {
+    let present = directory_present(dir).map_err(|error| match error {
+        DevError::Io(source) => worktree_scan_error(dir, source),
+        other => other,
+    })?;
+    if !present {
         return Ok(Vec::new());
     }
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(worktree_scan_error(dir, e)),
     };
-    let mut found = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if entry.file_type().is_ok_and(|kind| kind.is_dir()) && is_slot_name(name) {
-            found.push(path);
-        }
-    }
-    Ok(found)
+    Ok(scan.matching_dirs(dir, entries, |name| name.to_str().is_some_and(is_slot_name)))
 }
 
 /// A linked checkout's `.git` file points into its repository's `worktrees`
@@ -739,7 +755,7 @@ fn git_common_dir(git_root: &Path) -> Result<PathBuf, DevError> {
 
 /// Legacy sibling worktrees of `git_root`
 /// (`<parent>/.brokkr-worktree-<name>-<short>`), from before the container.
-pub fn list_legacy(git_root: &Path) -> Result<Vec<PathBuf>, DevError> {
+fn list_legacy(git_root: &Path, scan: &mut ScanErrors) -> Result<Vec<PathBuf>, DevError> {
     let Some(parent) = git_root.parent() else {
         return Ok(Vec::new());
     };
@@ -747,19 +763,20 @@ pub fn list_legacy(git_root: &Path) -> Result<Vec<PathBuf>, DevError> {
     let entries = match std::fs::read_dir(parent) {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(worktree_scan_error(parent, e)),
     };
-    let mut found = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if entry.file_type().is_ok_and(|kind| kind.is_dir()) && is_worktree_name(&prefix, name) {
-            found.push(path);
-        }
-    }
-    Ok(found)
+    Ok(scan.matching_dirs(parent, entries, |name| {
+        name.to_str()
+            .is_some_and(|name| is_worktree_name(&prefix, name))
+    }))
+}
+
+#[allow(clippy::needless_pass_by_value)] // Called with the error a `map_err` hands over.
+fn worktree_scan_error(dir: &Path, source: io::Error) -> DevError {
+    DevError::Io(io::Error::new(
+        source.kind(),
+        format!("cannot scan worktrees in {}: {source}", output::path(dir)),
+    ))
 }
 
 /// The legacy sibling-name prefix for `root`: `.brokkr-worktree-<root name>-`.
@@ -797,26 +814,30 @@ pub fn is_worktree_name(prefix: &str, name: &str) -> bool {
 /// Unlike retention eviction this does **not** skip dirty worktrees: it is the
 /// explicit hammer (`brokkr clean --worktrees`), asked for by name, and a purge
 /// that quietly kept some would leave the user believing the disk was clear.
-pub fn purge_all(git_root: &Path) -> Result<usize, DevError> {
+pub(crate) fn purge_all(
+    git_root: &Path,
+    slots: &[PathBuf],
+    legacy: &[PathBuf],
+) -> Result<usize, DevError> {
     let mut removed = 0usize;
-    for slot in list(git_root)? {
+    for slot in slots {
         output::run_msg(&format!(
             "removing worktree {}",
-            record_name(&slot).unwrap_or_else(|| crate::output::path(&slot).to_string())
+            record_name(slot).unwrap_or_else(|| crate::output::path(slot).to_string())
         ));
-        if kept_if_reserved(remove_one(git_root, &slot), &slot)? {
+        if kept_if_reserved(remove_one(git_root, slot), slot)? {
             removed += 1;
         }
     }
-    for path in list_legacy(git_root)? {
+    for path in legacy {
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("(unnamed)");
         output::run_msg(&format!("removing legacy worktree {name}"));
         // Overlap only: a legacy checkout predates `verify --commit` outputs.
-        let gated = crate::reservations::mutate(&[&path], &[], || remove_checkout(git_root, &path));
-        if kept_if_reserved(gated, &path)? {
+        let gated = crate::reservations::mutate(&[path], &[], || remove_checkout(git_root, path));
+        if kept_if_reserved(gated, path)? {
             removed += 1;
         }
     }

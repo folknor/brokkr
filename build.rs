@@ -8,6 +8,9 @@
 //! makes a stale installed `brokkr` self-evident: `brokkr --version` names the
 //! abbreviated commit observed when the build script ran.
 //!
+//! Also exports the shipped companion binary names, read from `Cargo.toml`'s
+//! bin targets by source path, for `build_info::companions`.
+//!
 //! Kept dependency-light: shells `git` directly rather than pulling crates, and
 //! falls back to `unknown` outside a checkout (e.g. a `cargo install` tarball
 //! with no `.git`, or no `git` on PATH) so a release never fails to build for
@@ -38,18 +41,24 @@ mod provenance;
 #[path = "src/launch/protocol.rs"]
 mod launch_protocol;
 
+#[path = "src/build_info/companion_targets.rs"]
+mod companion_targets;
+
 use civil_date::{SECONDS_PER_DAY, unix_date_parts};
 use provenance::{Cleanliness, short_commit, valid_object_id};
 
-/// Run `cmd args`, returning trimmed stdout, or `None` on failure / empty
-/// output (so a missing `git` or a non-repo build degrades cleanly).
-fn capture(cmd: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(cmd).args(args).output().ok()?;
+/// Read one Git value for the build stamp or Cargo's text protocol. Strip
+/// Git's terminator only: whitespace can belong to the path itself.
+fn git_value(args: &[&str]) -> Option<String> {
+    let out = Command::new("git").args(args).output().ok()?;
     if !out.status.success() {
         return None;
     }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    if s.is_empty() { None } else { Some(s) }
+    let value = out.stdout.strip_suffix(b"\n")?;
+    #[cfg(windows)]
+    let value = value.strip_suffix(b"\r").unwrap_or(value);
+    let value = std::str::from_utf8(value).ok()?;
+    (!value.is_empty() && !value.contains('\0')).then(|| value.to_owned())
 }
 
 /// The build time as `YYYY-MM-DD HH:MM:SS UTC`: `SOURCE_DATE_EPOCH` when set
@@ -80,8 +89,20 @@ fn build_time_at(epoch: Option<&OsStr>, now: impl FnOnce() -> SystemTime) -> Opt
 /// Emit `rerun-if-changed` for `path` only when it exists: cargo treats a
 /// missing path as permanently stale and would rerun this script every build.
 fn rerun_if_exists(path: &Path) {
-    if path.exists() {
-        println!("cargo:rerun-if-changed={}", path.display());
+    // Cargo reads UTF-8 lines and trims the value's end. Leave a hint out
+    // when it would name a different path or create another directive.
+    if let Some(text) = path.to_str()
+        && text == text.trim_end()
+        && !text.contains('\n')
+        && path.exists()
+    {
+        println!("cargo:rerun-if-changed={text}");
+    }
+}
+
+fn rerun_git_path(name: &str) {
+    if let Some(path) = git_value(&["rev-parse", "--git-path", name]) {
+        rerun_if_exists(Path::new(&path));
     }
 }
 
@@ -183,10 +204,14 @@ fn build_status_dirty(commit: &str, status: &[u8]) -> Result<bool, &'static str>
 }
 
 fn main() {
+    if let Err(error) = companion_targets::emit() {
+        println!("cargo::error={error}");
+        return;
+    }
     launch_helper();
     // `--version` can still name the release when Git cannot resolve HEAD.
     // Keep the hash unknown so source archives and unborn checkouts build.
-    let commit = capture("git", &["rev-parse", "--verify", "HEAD^{commit}"])
+    let commit = git_value(&["rev-parse", "--verify", "HEAD^{commit}"])
         .filter(|id| valid_object_id(id.as_bytes()));
     let hash = commit.as_deref().map_or_else(
         || "unknown".to_owned(),
@@ -230,10 +255,9 @@ fn main() {
         build_time()
     );
 
-    // Rerun triggers. The git files are located by asking git rather than
-    // assuming `.git/` is a directory beside this script: in a linked worktree
-    // `.git` is a file, HEAD and the index live in the per-worktree git dir,
-    // and branch refs live in the common dir.
+    // Ask Git for each path so linked worktrees and a relocated index are
+    // resolved by Git. Relative answers are relative to this script's cwd,
+    // the same package directory Cargo uses for rerun hints.
     //
     // - HEAD changes on checkout/switch, but NOT when a commit advances the
     //   branch it points at - that writes the ref file (or, once packed,
@@ -247,29 +271,15 @@ fn main() {
     //
     // Declaring any rerun-if-changed replaces cargo's default of rerunning on
     // every package file change, which is why the source inputs are listed.
-    // These hints cover Git's ordinary files backend. Cargo receives no ref
-    // dependency from Git, and Git discovery continues to use the build's PATH
-    // so a source archive can build with no Git installation at all.
-    if let Some(git_dir) = capture("git", &["rev-parse", "--absolute-git-dir"]) {
-        let git_dir = PathBuf::from(git_dir);
-        rerun_if_exists(&git_dir.join("HEAD"));
-        rerun_if_exists(&git_dir.join("index"));
-        // A relative `--git-common-dir` is relative to the cwd (this script
-        // runs in the manifest dir), so joining it onto the cwd is exact.
-        let common = capture("git", &["rev-parse", "--git-common-dir"])
-            .map(PathBuf::from)
-            .and_then(|p| {
-                if p.is_absolute() {
-                    Some(p)
-                } else {
-                    std::env::current_dir().ok().map(|cwd| cwd.join(p))
-                }
-            })
-            .unwrap_or_else(|| git_dir.clone());
-        if let Some(head_ref) = capture("git", &["symbolic-ref", "-q", "HEAD"]) {
-            rerun_if_exists(&common.join(head_ref));
-        }
-        rerun_if_exists(&common.join("packed-refs"));
+    // These hints cover existing paths from Git's ordinary files backend.
+    // Cargo has no ref dependency from Git, and a missing path would keep
+    // every build stale. Git can change refs between these reads, so the
+    // hints are best effort. Source archives also build without Git on PATH.
+    for name in ["HEAD", "index", "packed-refs"] {
+        rerun_git_path(name);
+    }
+    if let Some(head_ref) = git_value(&["symbolic-ref", "-q", "HEAD"]) {
+        rerun_git_path(&head_ref);
     }
     for input in [
         "src",

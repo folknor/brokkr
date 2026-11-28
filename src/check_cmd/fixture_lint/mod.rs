@@ -142,7 +142,10 @@ fn lint_fixture(
             f.name
         ));
     let target_env = target_dir.to_string_lossy().into_owned();
-    let env = [("CARGO_TARGET_DIR", target_env.as_str())];
+    let env = crate::build_purpose::environment::isolated_dir_env(target_env.as_str(), |key| {
+        std::env::var_os(key)
+    })
+    .collect::<Vec<_>>();
 
     let main_meta = crate::cargo::metadata::load(
         project_root,
@@ -157,6 +160,7 @@ fn lint_fixture(
         project_root,
         preflight: &preflight,
         target_dir: &target_dir,
+        target_env: &target_env,
         env: &env,
         main_meta: &main_meta,
         commands,
@@ -210,6 +214,7 @@ struct FixtureInputs<'a> {
     project_root: &'a Path,
     preflight: &'a FixturePreflight,
     target_dir: &'a Path,
+    target_env: &'a str,
     env: &'a [(&'a str, &'a str)],
     main_meta: &'a crate::cargo::metadata::CargoMetadata,
     commands: bool,
@@ -225,6 +230,7 @@ fn validate_fixture(
         project_root,
         preflight,
         target_dir,
+        target_env,
         env,
         main_meta,
         commands,
@@ -282,7 +288,7 @@ fn validate_fixture(
         }
         return Ok(None);
     }
-    if !lint_variants(project_root, f, &fixture, manifest, env, commands)? {
+    if !lint_variants(project_root, f, &fixture, manifest, target_env, commands)? {
         return Ok(None);
     }
     let expectations: usize = manifest.files.values().map(Vec::len).sum();
@@ -302,7 +308,7 @@ fn lint_variants(
     f: &FixtureLint,
     fixture: &Fixture,
     manifest: &manifest::Manifest,
-    env: &[(&str, &str)],
+    target_env: &str,
     commands: bool,
 ) -> Result<bool, DevError> {
     let fixture_lock_path = fixture.dir.join("Cargo.lock");
@@ -318,7 +324,8 @@ fn lint_variants(
     let mut ok = true;
     for variant in &f.variants {
         let label = format!("{}/{}", f.name, variant.name);
-        let invocation = FixtureInvocation::new(project_root, fixture, variant, env, commands);
+        let invocation =
+            FixtureInvocation::new(project_root, fixture, variant, target_env, commands);
         let outcome = lint_variant(&label, f, fixture, manifest, &invocation);
         // Check even on an operational error. Stop on drift so the next
         // variant cannot run against a different graph or undo the change.
@@ -572,7 +579,7 @@ fn module_findings(fixture: &Fixture, manifest: &manifest::Manifest) -> Vec<Stri
 /// Both commands in a variant use the same cwd, additions and removals.
 struct FixtureInvocation<'a> {
     cwd: &'a Path,
-    base_env: &'a [(&'a str, &'a str)],
+    target_env: &'a str,
     values: Vec<(&'a str, String)>,
     unset: Vec<&'a str>,
     commands: bool,
@@ -583,13 +590,13 @@ impl<'a> FixtureInvocation<'a> {
         project_root: &Path,
         fixture: &'a Fixture,
         variant: &'a crate::config::FixtureVariant,
-        base_env: &'a [(&'a str, &'a str)],
+        target_env: &'a str,
         commands: bool,
     ) -> Self {
         let root = project_root.to_string_lossy();
         Self {
             cwd: &fixture.dir,
-            base_env,
+            target_env,
             values: variant
                 .env
                 .iter()
@@ -607,12 +614,19 @@ impl<'a> FixtureInvocation<'a> {
             .collect();
         cargo_line(self.commands, &format!("cargo {}", shown.join(" ")));
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let mut env = self.base_env.to_vec();
-        env.extend(
-            self.values
-                .iter()
-                .map(|(name, value)| (*name, value.as_str())),
-        );
+        let mut values: Vec<(&str, &str)> = Vec::with_capacity(self.values.len());
+        for (name, value) in &self.values {
+            values.push((name, value.as_str()));
+        }
+        let effective = crate::rustflags::EffectiveEnv::unsetting(&values, &self.unset);
+        // A variant's explicit build dir or removal keeps its old meaning.
+        let target_env: &str = self.target_env;
+        let mut env: Vec<(&str, &str)> =
+            crate::build_purpose::environment::isolated_dir_env(target_env, |key| {
+                effective.get_os(key)
+            })
+            .collect();
+        env.extend(values.iter().copied());
         // Keep the shared Cargo hook on clippy for dependency build scripts.
         // Its computed values can override additions, and removals apply last.
         output::run_cargo_unsetting(&refs, self.cwd, &env, &self.unset, Some(Phase::FixtureLint))

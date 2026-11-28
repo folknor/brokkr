@@ -115,6 +115,8 @@ in sidecar.db but marks `best_run_idx`, the run whose wall clock matched the
 reported `elapsed_ms`. The default view and `--stat` and `--phase` read that
 best run by default. Use `--run N` to select a zero-based run index below
 the session's run count, or `--run all` for views that read multiple runs.
+A typed query returns a database error if a stored index it uses to identify
+a run is out of range.
 
 The UUID argument is a prefix, matched literally (`_` and `%` aren't
 wildcards), and it must name one session. A prefix shared by several sessions
@@ -193,7 +195,8 @@ unknown one under an overflowed census is said to be possibly unrecorded.
 ### Child compare
 
 `--compare` takes `UUID`, `UUID/ITER` or `UUID/ITER/CHILD` per side and
-refuses `--run`. A bench side is its result's iteration and that iteration's
+refuses `--run`. brokkr checks both operands' syntax before looking up
+either run. A bench side is its result's iteration and that iteration's
 only child, unless the operand names others. A run without a result never
 compares, as `brokkr results --compare` holds. A typed side takes no
 qualifier and is its best run. Typed and bench sides mix, both being one
@@ -884,4 +887,5 @@ a brokkr started beneath the lock holder included, are under "Refusals" in
 | `config: --range: start exceeds end in 'RANGE'` | The range runs backward. | Put the earlier time first. |
 | `config: --range: ENDPOINT 'VALUE' must be finite and fit in signed microseconds` | An endpoint is infinite, NaN or out of bounds. | Pass finite times that fit in signed microseconds. |
 | `config: --compare: bench run ID has no result; only a run with a result compares` | A bench side has no result iteration (see "Child compare"). | Compare a run that recorded a result. |
-| `usage: --compare: 'OPERAND' has more than UUID/ITER/CHILD` | The operand has too many parts, or a non-number part. | Write `UUID`, `UUID/ITER` or `UUID/ITER/CHILD`. |
+| `usage: --compare: 'OPERAND' has more than UUID/ITER/CHILD` | The operand has too many parts. | Write `UUID`, `UUID/ITER` or `UUID/ITER/CHILD`. |
+| `usage: --compare: 'OPERAND': iteration 'VALUE' is not a number (UUID, UUID/ITER or UUID/ITER/CHILD)` | The iteration is missing or invalid. The child check uses `child` in place of `iteration`. | Use a nonnegative integer for each qualifier you include. |

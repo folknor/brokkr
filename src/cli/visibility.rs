@@ -215,6 +215,8 @@ impl CommandSpec {
     /// Cargo invocations outside the standard command hold that need a
     /// conditional hold for tree policy or recovery.
     pub(crate) fn uses_conditional_tree_lock(command: &super::Command) -> bool {
+        // Fmt forwards Cargo's arguments verbatim. Source formatting by
+        // itself takes no hold, and check mode can still need tree recovery.
         matches!(
             command,
             super::Command::Fmt(_)

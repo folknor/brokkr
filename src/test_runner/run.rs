@@ -81,7 +81,8 @@ pub(crate) struct LibtestRun {
 }
 
 /// The `--target` triple on a cargo argv, before the `--` that hands the rest
-/// to libtest.
+/// to libtest. A forwarded `--target` disables the shim, so only the sweep's
+/// single generated target reaches this scan.
 fn cargo_target<'a>(args: &[&'a str]) -> Option<&'a str> {
     let cargo_side = args
         .iter()
@@ -207,6 +208,9 @@ where
         cargo_env.push(("RUSTDOC", &rustdoc_env));
     }
 
+    // Command::spawn returns the PID only after exec. Catch a stop before
+    // starting the fork, then check it as soon as the group is registered.
+    let _signals = crate::shutdown::SigtermGuard::install();
     let (mut child, leader, program) = match launch {
         Launch::Cargo => (
             spawn_cargo_process_group(args, cwd, &cargo_env, &context)?,
@@ -229,16 +233,20 @@ where
     let leader_pid = child.id();
     // Before any reap, so its pidfd names this leader.
     let handle = Arc::new(LeaderHandle::new(&child));
-    if let Some(session) = &session {
-        session.set_cargo_pid(leader_pid);
-    }
+    let reaper = handle.register_reaper();
     // A setup failure from here on kills and reaps the spawned group
     // through its handle before returning, so nothing is left running.
     let abandon = |child: &mut std::process::Child| {
         handle.signal_group(libc::SIGKILL);
         handle.reap(child).ok();
     };
-    let reaper = handle.register_reaper();
+    if crate::shutdown::is_shutdown_requested() || context.stop.is_requested() {
+        abandon(&mut child);
+        return Err(DevError::Interrupted);
+    }
+    if let Some(session) = &session {
+        session.set_cargo_pid(leader_pid);
+    }
     let (Some(stdout_pipe), Some(stderr_pipe)) = (child.stdout.take(), child.stderr.take()) else {
         abandon(&mut child);
         return Err(DevError::Build(format!("{program} output was not piped")));
@@ -316,10 +324,13 @@ where
     };
 
     let waited = wait_child(&mut child, &handle, program, abort, &context);
+    drop(reaper);
+    if waited.is_err() {
+        cancel.store(true, Ordering::Release);
+    }
     if let Some(session) = &session {
         session.stop_watchdog();
     }
-    drop(reaper);
     if let Some(session) = &session {
         session.settle();
     }
@@ -429,28 +440,68 @@ fn wait_child(
     abort: Option<&AtomicBool>,
     context: &RunContext,
 ) -> Result<(std::process::ExitStatus, bool, bool), DevError> {
-    let spawn_err = |error| DevError::Spawn {
-        program: program.into(),
-        error,
-    };
     // Exit wakes the wait through the leader's pidfd; the poll interval only
     // bounds how late a stop or a sibling's abort is noticed. Without a pidfd
     // (an old kernel) the wait falls back to sleeping the interval.
+    let mut observed_child = false;
     loop {
         match handle.try_reap(child) {
             Ok(Some(status)) => return Ok((status, context.stop.is_requested(), false)),
             Ok(None) => {
+                observed_child = true;
                 let stopped = context.stop.is_requested();
                 let cancelled = abort.is_some_and(|flag| flag.load(Ordering::SeqCst));
                 if stopped || cancelled {
                     handle.signal_group(libc::SIGKILL);
-                    let status = handle.reap(child).map_err(spawn_err)?;
-                    return Ok((status, stopped, cancelled && !stopped));
+                    return handle
+                        .reap(child)
+                        .map(|status| (status, stopped, cancelled && !stopped))
+                        .map_err(|error| {
+                            cleanup_failed_wait(child, handle, program, observed_child, error)
+                        });
                 }
                 handle.wait_exit(WATCHDOG_POLL);
             }
-            Err(error) => return Err(spawn_err(error)),
+            Err(error) => {
+                return Err(cleanup_failed_wait(
+                    child,
+                    handle,
+                    program,
+                    observed_child,
+                    error,
+                ));
+            }
         }
+    }
+}
+
+fn cleanup_failed_wait(
+    child: &mut std::process::Child,
+    handle: &LeaderHandle,
+    program: &str,
+    observed_child: bool,
+    error: std::io::Error,
+) -> DevError {
+    // ECHILD ends ownership of the number. For other faults, get a fresh
+    // ownership observation before using the handle's numeric fallback.
+    let retried = (error.raw_os_error() != Some(libc::ECHILD)).then(|| handle.try_reap(child));
+    match retried {
+        Some(Ok(None)) => {
+            handle.signal_group(libc::SIGKILL);
+            if child.kill().is_ok() {
+                handle.reap(child).ok();
+            }
+        }
+        Some(Ok(Some(_))) => handle.signal_group_after_wait_error(libc::SIGKILL),
+        _ if observed_child => handle.signal_group_after_wait_error(libc::SIGKILL),
+        _ => {
+            // No wait established ownership after pidfd_open. The orphan
+            // sweep can still find any survivors through the run token.
+        }
+    }
+    DevError::Spawn {
+        program: program.into(),
+        error,
     }
 }
 
@@ -471,6 +522,7 @@ impl ListingRun {
 }
 
 /// Run a prebuilt test binary to list its tests, under a wall deadline.
+#[allow(clippy::too_many_lines)] // One listing run: spawn, drain, deadline, ending.
 pub(crate) fn run_listing(
     program: &str,
     args: &[&str],
@@ -480,6 +532,8 @@ pub(crate) fn run_listing(
     context: &RunContext,
 ) -> Result<ListingRun, DevError> {
     let start = Instant::now();
+    // As in run_libtest, keep a request that lands before registration.
+    let _signals = crate::shutdown::SigtermGuard::install();
     let mut child = spawn_process_group(
         program,
         args,
@@ -494,6 +548,11 @@ pub(crate) fn run_listing(
     let kill_group = || {
         crate::process::pidfd::signal_owned_group(pgid, pidfd.as_deref(), libc::SIGKILL).ok();
     };
+    if crate::shutdown::is_shutdown_requested() || context.stop.is_requested() {
+        kill_group();
+        child.wait().ok();
+        return Err(DevError::Interrupted);
+    }
     let (Some(stdout_pipe), Some(stderr_pipe)) = (child.stdout.take(), child.stderr.take()) else {
         kill_group();
         child.wait().ok();
@@ -581,24 +640,7 @@ pub(crate) fn run_listing(
 }
 
 pub(crate) fn effective_test_threads(args: &[String]) -> Result<Option<u32>, DevError> {
-    let mut current = None;
-    let mut idx = 0usize;
-    while idx < args.len() {
-        let arg = args[idx].as_str();
-        if let Some(value) = arg.strip_prefix("--test-threads=") {
-            current = Some(super::invocation::parse_thread_count(value)?);
-        } else if arg == "--test-threads" {
-            let Some(value) = args.get(idx + 1) else {
-                return Err(DevError::Config(
-                    "--test-threads requires a numeric value".into(),
-                ));
-            };
-            current = Some(super::invocation::parse_thread_count(value.as_str())?);
-            idx += 1;
-        }
-        idx += 1;
-    }
-    Ok(current)
+    super::invocation::effective_test_threads(args)
 }
 
 #[cfg(test)]

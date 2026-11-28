@@ -387,22 +387,19 @@ fn publish_arm(
     shown: &str,
     started: Instant,
 ) -> Result<(), DevError> {
-    if let Err(error) = destination.publish(document) {
-        // The cause may then be stored nowhere: say it here.
-        if let store::RunOutcome::Failed { reason } = &document.outcome {
-            output::error(&format!("bench {shown} failed: {reason}"));
-        }
-        return Err(error);
+    // Report the cause once, even if publishing later fails or has to wait.
+    if let store::RunOutcome::Failed { reason } = &document.outcome {
+        output::error(&format!(
+            "bench {shown} failed: {reason} (run {})",
+            document.uuid
+        ));
     }
+    destination.publish(document)?;
     report(document, shown, &destination.shown(), started);
-    match &document.outcome {
-        store::RunOutcome::Completed => Ok(()),
-        store::RunOutcome::Interrupted => Err(DevError::Interrupted),
-        store::RunOutcome::Failed { reason } => {
-            output::error(&format!("bench {shown} failed: {reason}"));
-            Ok(())
-        }
+    if matches!(document.outcome, store::RunOutcome::Interrupted) {
+        return Err(DevError::Interrupted);
     }
+    Ok(())
 }
 
 /// Where this host's iterations make their directories:
@@ -1283,13 +1280,14 @@ fn profile_of(detection: &Detection, bench: &Bench) -> crate::build::RustProfile
         .unwrap_or_else(|| crate::runnables::build_profile(detection.config.bin.as_ref(), None))
 }
 
-/// One iteration's console line: its wall and verdict, or why it ended.
+/// An iteration's timing and verdict, or its interruption. The run reports
+/// any failure with its iteration label when it reaches publication.
 fn report_iteration(label: &str, iteration: &store::Iteration) {
     match (&iteration.outcome, iteration.wall_us) {
         (store::IterationOutcome::Completed { verdict }, Some(wall)) => {
             let wall = std::time::Duration::from_micros(u64::try_from(wall).unwrap_or(0));
             output::bench_msg(&format!(
-                "{label}: {}{}",
+                "{label}: {} (bench block){}",
                 output::format_duration(wall),
                 verdict
                     .as_ref()
@@ -1297,10 +1295,8 @@ fn report_iteration(label: &str, iteration: &store::Iteration) {
                     .unwrap_or_default()
             ));
         }
-        (store::IterationOutcome::Failed { reason }, _) => {
-            output::warn(&format!("{label} failed: {reason}"));
-        }
-        _ => output::warn(&format!("{label} interrupted")),
+        (store::IterationOutcome::Interrupted, _) => output::warn(&format!("{label} interrupted")),
+        _ => {}
     }
 }
 
@@ -1862,7 +1858,7 @@ impl Destination {
         })?;
         match self {
             Self::Local { store, path } => {
-                let place = path.display().to_string();
+                let place = output::path(path).to_string();
                 super::publication::publish(
                     &document.uuid,
                     &place,

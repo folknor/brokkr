@@ -428,17 +428,26 @@ pub(crate) struct Entry {
     pub(crate) state: Option<State>,
 }
 
+/// The same error, kind kept, naming the registry path it happened at.
+#[allow(clippy::needless_pass_by_value)] // Called with the error a `map_err` hands over.
+fn at_path(path: &Path, error: std::io::Error) -> std::io::Error {
+    std::io::Error::new(
+        error.kind(),
+        format!("{}: {error}", crate::output::path(path)),
+    )
+}
+
 /// Every entry in the registry. A missing directory is an empty registry;
 /// any other failure to read it is an error, never an empty answer.
 pub(crate) fn entries(dir: &Path) -> std::io::Result<Vec<Entry>> {
     let listing = match std::fs::read_dir(dir) {
         Ok(listing) => listing,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e),
+        Err(e) => return Err(at_path(dir, e)),
     };
     let mut out = Vec::new();
     for item in listing {
-        let item = item?;
+        let item = item.map_err(|e| at_path(dir, e))?;
         let name = item.file_name();
         let Some((stem, ext)) = name.to_str().and_then(|n| n.split_once('.')) else {
             continue;
@@ -459,24 +468,27 @@ pub(crate) fn entries(dir: &Path) -> std::io::Result<Vec<Entry>> {
 
 /// Read one entry; `None` when it was retired between the listing and here.
 pub(crate) fn read_entry(dir: &Path, token: &RunToken) -> std::io::Result<Option<Entry>> {
-    let mut file = match std::fs::File::open(lock_path(dir, token)) {
+    let lock = lock_path(dir, token);
+    let mut file = match std::fs::File::open(&lock) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
+        Err(e) => return Err(at_path(&lock, e)),
     };
     // The probe's own flock goes with `file` at the end of this function;
     // a free entry stays free, since nothing ever locks an existing entry.
-    let held = !try_lock(&file)?;
+    let held = !try_lock(&file).map_err(|e| at_path(&lock, e))?;
     // A record that cannot be read is an error, never an absent record: only
     // one that reads but does not parse is the incomplete publication of a
     // launcher that died mid-write, before any supervisor existed.
     let mut text = String::new();
-    file.read_to_string(&mut text)?;
+    file.read_to_string(&mut text)
+        .map_err(|e| at_path(&lock, e))?;
     let intent = Intent::parse(&text);
-    let state = match std::fs::read_to_string(state_path(dir, token)) {
+    let state_file = state_path(dir, token);
+    let state = match std::fs::read_to_string(&state_file) {
         Ok(text) => State::parse(&text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e),
+        Err(e) => return Err(at_path(&state_file, e)),
     };
     Ok(Some(Entry {
         token: token.clone(),

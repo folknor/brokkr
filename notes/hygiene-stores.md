@@ -24,13 +24,6 @@ Arms and rounds each arrange destination opening, input holds, serve refusal, pr
 Enforcement: one prepared invocation with real and virtual effects, parsed pins and resolved flags kept on the arm, revision identity resolved where the invocation freezes it, and one flags codec.
 Reported by: bench.
 
-## STORE-004 - Measured children have two environment models
-
-Sites: `src/bench/runner/host.rs`, `src/bench/lua.rs`, `src/serve.rs`, `src/launch/probed.rs`.
-One builder now owns call additions and their redacted evidence, with no reachable collision between Lua overrides and the generated keys. Kept, because changing them changes what existing benches measure: snapshots use Cargo's recorded base and external programs the live one; external launch forces `CARGO_CACHE_RUSTC_INFO=0` while snapshots honour an explicit value; unmarked calls still see inherited or frozen `HOTPATH_*`; marked calls pass the report destination through the environment, so descendants share it. Evidence records requested additions, not the effective environment.
-Enforcement: an effective-provenance allowlist, and a per-process hotpath destination on the producer side.
-Reported by: bench, results-server-and-stores.
-
 ## STORE-005 - Real and virtual hosts diverge on completion and capture
 
 Sites: `src/bench/runner/preflight.rs`, `src/bench/runner/host.rs`, `src/bench/runner/contract/host.rs`, `src/bench/store/document.rs`, `src/bench/json.rs`, `src/bench/view.rs`, `src/bench/lua.rs`.
@@ -41,8 +34,8 @@ Reported by: bench.
 ## STORE-006 - The child deadline leaves the operation open-ended
 
 Sites: `src/bench/lua.rs`, `src/bench/runner/host.rs`.
-It's optional and starts at launch, after resolution, digesting, admission and cache prep. It can't bound a pure Lua loop, a succession of children, a blocked syscall or publication. The Lua state installs an interrupt watcher and leaves dellingr's cost budget unset. `watched()` uses a scoped spawn that panics on thread-creation failure, and if the guarded work panics the flag is never set and the scope joins a watcher that waits for a stop.
-Enforcement: run and stage budgets, VM fuel, an unwind-safe watcher guard, and an injected scheduler.
+The watcher reports startup failure and wakes before join on unwind. Preparation, successive calls, a blocked host syscall and publication share no elapsed-time cap, and a pure Lua loop is bounded only by operator interruption, since dellingr charges it no cost.
+Enforcement: opt-in VM fuel in dellingr.
 Reported by: bench.
 
 ## STORE-008 - Pairing keys and document validity have several decoders
@@ -59,27 +52,13 @@ The cursor has a lock-holding owner with typed outcomes, sampler failures reach 
 Enforcement: investigate stacked-filesystem warm evidence.
 Reported by: bench, results-server-and-stores.
 
-## STORE-011 - Bench diagnostics lose context or disagree on level
-
-Sites: `src/bench/evidence.rs`, `src/bench/host_trace.rs`, `src/bench/runner/host.rs`, `src/bench/runner/mod.rs`, `src/bench/runner/rounds/mod.rs`, `src/bench/lua.rs`, `src/bench/results/single.rs`.
-Destination open can flatten a SQLite error without the path. Cursor write errors become bare strings. A failed iteration is a warning, then the arm reports the same reason as an error. The rounds retrieval hint is quiet-suppressible while run receipts are forced. The per-iteration wall line doesn't say it's block time when the result uses child time. Local publication errors use `Path::display` while success uses `output::path`. `r:ok()` quotes up to 2,000 raw stderr characters plus an ellipsis, while the single-result view counts escaped characters with the ellipsis inside its cap. Script `print` drops source and line metadata.
-Enforcement: typed errors and events rendered once with project, run, iteration and child.
-Reported by: bench.
-
 ## Results server and wire
-
-## STORE-013 - Endpoint and identity have several definitions
-
-Sites: `src/bench/store/wire.rs`, `src/config_parts/user.rs`, `src/bin/results_server/identity.rs`, `src/bin/results_server/deploy.rs`, `src/bench/remote.rs`, `src/version_cmd.rs`, `src/bin/results_server/http.rs`, `docs/results-server.md`, `reference/bench-store.md`.
-Config and deploy now share URL parsing, the `/bench` constant and the probe query, one identity codec serves bench, version and deploy, and the GET exchange is shared. Still open: the user-wide `results_server` key accepts port `0` and arbitrary prefixes (stricter validation would reject configs that load today); a bad deploy prefix can still surface only after restart; the deployment examples repeat backend and public port literals across consumers.
-Enforcement: config-contract approval for stricter key validation.
-Reported by: launch-and-install, bench, results-server-and-stores, config-cli-startup, host-fs-output, worktree-clean-git-deps.
 
 ## STORE-014 - Proxy policy is ambient
 
 Sites: `src/bench/remote.rs`, `src/bin/results_server/deploy.rs`.
-Both client builders now take one proxy snapshot with ureq's precedence and the probe logs the selected route without credentials; deploy still verifies directly by design. The snapshot is not yet taken at startup, ureq reparses the environment before the snapshot applies, a bare 4xx is still read as proof a write was unapplied (now commented), and the direct, proxied and bypassed cases have no runtime test.
-Enforcement: startup capture and route tests.
+Proxy policy is snapshotted and documented. A bare 4xx still counts as proof a forwarded write was unapplied, and direct, proxied and bypassed routes have no runtime coverage.
+Enforcement: a typed transport proof and route tests.
 Reported by: bench, results-server-and-stores.
 
 ## STORE-015 - Publication certainty rests on transport assumptions
@@ -99,8 +78,8 @@ Reported by: bench, results-server-and-stores, host-fs-output.
 ## STORE-018 - Store file ownership is cooperative
 
 Sites: `src/bin/results_server/owner.rs`, `src/bench/store/schema.rs`, `src/bin/results_server/main.rs`, `reference/results-server.md`, `docs/results-server.md`.
-Startup now binds before touching the store, and `open_existing` reuses its connection. Still cooperative: the DB check and SQLite open resolve the path separately; the lock open follows links, and a FIFO there can stall startup; replacing `FILE.lock` lets a second server flock a different inode; local publication, marking and results bypass the side lock, and results can migrate older local history and create WAL side files; WAL is attempted before an unstamped foreign schema is rejected, and a `wal` answer doesn't prove the locking semantics.
-Enforcement: explicit store-opening roles with one migration owner, a service-owned data directory, and mutations ordered after bind.
+Bind-first startup and the cooperative model are documented. The lock open can still block on a FIFO, and writable setup switches an unstamped foreign database to WAL before checking its tables.
+Enforcement: a nonblocking regular-file lock open, and schema checks before WAL.
 Reported by: bench, results-server-and-stores.
 
 ## Typed stores and history
@@ -119,13 +98,6 @@ A delete can commit results, fail on sidecar, stop partway through a set and nev
 Enforcement: import typed history into one owned store, or a durable recovery record with defined reader snapshots. Schema coverage tests from the foreign-key graph.
 Reported by: results-server-and-stores, worktree-clean-git-deps.
 
-## STORE-026 - History embeds ambient facts
-
-Sites: `src/history.rs`, `src/bench/runner/mod.rs`, `src/main_parts/bootstrap.rs`.
-Writers now supply the completion clock, bench takes a history snapshot before its start and picks the latest eligible completion, and one SQL expression drives both `--slow` and own time. Read-only invocations are still logged, on purpose, so the global log keeps the sequence of commands between measurements.
-Enforcement: none beyond that decision.
-Reported by: results-server-and-stores.
-
 ## STORE-028 - Results write roots can escape their owner
 
 Sites: `src/clean/layout.rs`, `src/user_dirs.rs`, `src/db/run_store.rs`, `src/bin/results_server/owner.rs`.
@@ -140,13 +112,6 @@ Reported by: results-server-and-stores.
 Sites: `src/sidecar.rs`, `../pbfhogg/crates/library/src/sidecar.rs`, `../pbfhogg/crates/lib/src/debug.rs`, `../elivagar/crates/lib/src/telemetry/fifo.rs`, `../ratatoskr/crates/app/src/harness/mod.rs`, `docs/commands/measure.md`, `src/db/sidecar.rs`.
 Pbfhogg's reader and brokkr each implement the 64-byte call id, 400-byte sealing name, terminal strings, drop count and record grammar. Pbfhogg's writer has its own copy of the limits, including the 512-byte atomic write. Elivagar uses `write_all` with per-OS `O_NONBLOCK` numbers. Ratatoskr uses `writeln!` with no line budget. Brokkr samples against boot time from before spawn, while elivagar stamps `Instant` since its first successful open and ratatoskr since harness start, so startup delay and suspend shift markers, and an early shift can sit wholly inside the legal range. The 10^15 us historical heuristic is an implicit migration assumption. The tag-channel defect is in `bugs.md`.
 Enforcement: a small shared codec owning framing, names and single-write emission, shared byte fixtures, and a producer-reported clock identity. Producer sides filed as pbfhogg#85, elivagar#14 and ratatoskr#5.
-Reported by: results-server-and-stores.
-
-## STORE-031 - The measurement-wide capture cap is per child
-
-Sites: `docs/commands/measure.md`, `src/sidecar.rs`, `src/bench/runner/host.rs`, `src/bench/store/document.rs`.
-The bench runner now shares the caps across every child and iteration, warns when they drop evidence, and validates new documents against them before publication. General store validation still accepts format-1 documents captured under per-child limits, exact retries included.
-Enforcement: a capture-policy discriminator in the document, so direct store requests can be checked too.
 Reported by: results-server-and-stores.
 
 ## STORE-032 - Sidecar sampling and FIFO lifetime

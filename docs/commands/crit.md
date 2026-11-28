@@ -51,6 +51,9 @@ makes it cheap, not instant.
 
 A clean tree names its baseline after its full Git commit ID. A `--commit`
 run uses the resolved commit ID for both the name and the checkout.
+For an automatic name in the live tree, brokkr checks HEAD again after
+reading status and before it starts the build. A different commit ID
+requires a retry.
 
 `--compare` accepts an exact stored label or a Git revision. For a revision,
 brokkr looks for the full ID first. It can also find a baseline saved under
@@ -185,11 +188,11 @@ and moves the worktree's pin instead.
 
 ## Worktree isolation
 
-A `--commit` run builds in a persistent worktree, and `brokkr crit` pins its
-cargo invocation to a per-worktree `CARGO_TARGET_DIR`. brokkr's cargo build
-and workspace metadata helpers use the same target dir. It sits under the
-project's own target, at `TARGET/brokkr-worktrees/CHECKOUT_KEY/SLOT_ID`,
-reached through the worktree slot's `.brokkr-target` link.
+A `--commit` run builds in a persistent worktree. `brokkr crit` uses its
+target directory for final artifacts and intermediate work, as described in
+`brokkr man config worktree_keep`. It sits under the project's own target
+at `TARGET/brokkr-worktrees/CHECKOUT_KEY/SLOT_ID`, reached through the
+worktree slot's `.brokkr-target` link.
 
 The isolation applies even on a host that points every checkout at one
 shared target dir. It stops cargo from reusing another commit's bench binary

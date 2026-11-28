@@ -11,10 +11,11 @@
 use std::fmt::{self, Display, Formatter};
 use std::path::Path;
 
+use super::CargoTargetSelector;
 use crate::build_purpose::ProfileConflict;
 use crate::build_purpose::features::{DroppedToken, FeatureOracle};
 use crate::build_purpose::requests::SupportRequest;
-use crate::check_cmd::{LaneIdx, Lanes};
+use crate::check_cmd::{LaneIdx, Lanes, Phase};
 use crate::config::check::{CargoUnification, EffectiveUnification};
 use crate::config::{Certifies, FeatureUnification, SweepProfile};
 use crate::error::DevError;
@@ -161,7 +162,13 @@ pub(crate) struct ForwardedArgs {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ForwardedCargoArg {
-    Target(Vec<String>),
+    /// A target selector's raw tokens and its typed projection. `selector`
+    /// is `None` when a valued selector lost its operand; Cargo diagnoses
+    /// that on the original argv.
+    Target {
+        tokens: Vec<String>,
+        selector: Option<CargoTargetSelector>,
+    },
     Package(Vec<String>),
     Workspace(Vec<String>),
     Unsupported(Vec<String>),
@@ -194,7 +201,7 @@ impl ForwardedArgs {
         let mut rest = Vec::new();
         for arg in &self.classified {
             let (tokens, is_target) = match arg {
-                ForwardedCargoArg::Target(tokens) => (tokens, true),
+                ForwardedCargoArg::Target { tokens, .. } => (tokens, true),
                 ForwardedCargoArg::Package(tokens)
                 | ForwardedCargoArg::Workspace(tokens)
                 | ForwardedCargoArg::Unsupported(tokens)
@@ -212,13 +219,22 @@ impl ForwardedArgs {
     pub(crate) fn has_target_selector(&self) -> bool {
         self.classified
             .iter()
-            .any(|arg| matches!(arg, ForwardedCargoArg::Target(_)))
+            .any(|arg| matches!(arg, ForwardedCargoArg::Target { .. }))
+    }
+
+    /// The typed projection of every forwarded target selector that kept
+    /// its operand, in argv order.
+    pub(crate) fn target_selectors(&self) -> impl Iterator<Item = &CargoTargetSelector> {
+        self.classified.iter().filter_map(|arg| match arg {
+            ForwardedCargoArg::Target { selector, .. } => selector.as_ref(),
+            _ => None,
+        })
     }
 
     pub(crate) fn selects_doctests(&self) -> bool {
-        self.classified
-            .iter()
-            .any(|arg| matches!(arg, ForwardedCargoArg::Target(tokens) if tokens[0] == "--doc"))
+        self.classified.iter().any(
+            |arg| matches!(arg, ForwardedCargoArg::Target { tokens, .. } if tokens[0] == "--doc"),
+        )
     }
 
     pub(crate) fn positional_test_name(&self) -> Option<&str> {
@@ -364,14 +380,9 @@ impl ForwardedArgs {
             (head == name).then_some(tokens.as_slice())
         })
     }
-
-    /// Cargo argv that rides the prebuild or reproduction command after
-    /// target selectors have already narrowed the plan.
-    pub(crate) fn cargo_without_targets(&self) -> Vec<String> {
-        self.partition_targets().1
-    }
 }
 
+#[allow(clippy::too_many_lines)] // One table of cargo flags and the class each belongs to.
 fn classify_cargo_args(args: &[String]) -> Vec<ForwardedCargoArg> {
     const VALUED_TARGETS: [&str; 4] = ["--test", "--bin", "--example", "--bench"];
     const BARE_TARGETS: [&str; 8] = [
@@ -390,17 +401,35 @@ fn classify_cargo_args(args: &[String]) -> Vec<ForwardedCargoArg> {
         let arg = &args[i];
         let head = arg.split_once('=').map_or(arg.as_str(), |(head, _)| head);
         if VALUED_TARGETS.contains(&head) {
-            let tokens = if arg.contains('=') {
-                vec![arg.clone()]
+            let kind = match head {
+                "--test" => "test",
+                "--bin" => "bin",
+                "--example" => "example",
+                _ => "bench",
+            };
+            let (tokens, operand) = if let Some((_, value)) = arg.split_once('=') {
+                (vec![arg.clone()], Some(value.to_owned()))
             } else if let Some(value) = args.get(i + 1) {
                 i += 1;
-                vec![arg.clone(), value.clone()]
+                (vec![arg.clone(), value.clone()], Some(value.clone()))
             } else {
-                vec![arg.clone()]
+                (vec![arg.clone()], None)
             };
-            classified.push(ForwardedCargoArg::Target(tokens));
+            let selector = operand.map(|name| CargoTargetSelector::Named { kind, name });
+            classified.push(ForwardedCargoArg::Target { tokens, selector });
         } else if BARE_TARGETS.contains(&arg.as_str()) {
-            classified.push(ForwardedCargoArg::Target(vec![arg.clone()]));
+            let selector = match arg.as_str() {
+                "--lib" => CargoTargetSelector::Kind("lib"),
+                "--bins" => CargoTargetSelector::Kind("bin"),
+                "--examples" => CargoTargetSelector::Kind("example"),
+                "--benches" => CargoTargetSelector::Kind("bench"),
+                "--tests" | "--all-targets" => CargoTargetSelector::Everything,
+                _ => CargoTargetSelector::Nothing,
+            };
+            classified.push(ForwardedCargoArg::Target {
+                tokens: vec![arg.clone()],
+                selector: Some(selector),
+            });
         } else if ["-p", "--package", "--exclude"].contains(&head) {
             let tokens = if arg.contains('=') {
                 vec![arg.clone()]
@@ -644,7 +673,8 @@ impl ReproLine {
         binary: &crate::check_cmd::TestBinary,
         request: Option<&ResolutionRun>,
         config_args: &[String],
-        forwarded: &ForwardedArgs,
+        forwarded_cargo: &[String],
+        libtest: &[String],
     ) -> Self {
         let mut args = vec!["test".to_owned()];
         args.extend(config_args.iter().cloned());
@@ -670,14 +700,16 @@ impl ReproLine {
             binary.selector_kind(),
             &binary.target,
         ));
-        args.extend(forwarded.cargo_without_targets());
-        let mut libtest = sweep.lane_filters().libtest_args();
-        libtest.extend(sweep.lane_filters().name_filters());
+        args.extend(forwarded_cargo.iter().cloned());
         if !libtest.is_empty() {
             args.push("--".into());
-            args.extend(libtest);
+            args.extend(libtest.iter().cloned());
         }
-        Self(format!("failing command: cargo {}", args.join(" ")))
+        let rendered: Vec<String> = args
+            .iter()
+            .map(|arg| crate::lockfile::shell_quote(std::ffi::OsStr::new(arg)))
+            .collect();
+        Self(format!("failing command: cargo {}", rendered.join(" ")))
     }
 
     pub(crate) fn as_str(&self) -> &str {
@@ -753,20 +785,42 @@ impl StableEncoder {
     }
 }
 
-/// The configured package/feature shape used to group policy universes.
-/// The test package exclusions are included because they change the
-/// enumerated universe. Support binaries are omitted: they are execution
-/// inputs, not part of the set of test pairs a shape can contain.
+/// Compile inputs shared by declared policy shapes and effective build
+/// comparisons. The caller supplies the profile each identity accounts for.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DeclaredShape {
-    packages: Vec<String>,
-    test_exclude_packages: Vec<String>,
-    features: Vec<String>,
+struct CompileInputs {
     rustflags: Vec<String>,
     env: Vec<(String, String)>,
     profile: Option<SweepProfile>,
     unification: EffectiveUnification,
     target: Option<String>,
+}
+
+impl CompileInputs {
+    fn of(sweep: &PlannedSweep, profile: Option<SweepProfile>) -> Self {
+        Self {
+            rustflags: sweep.rustflags.clone(),
+            env: sweep
+                .env
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+            profile,
+            unification: sweep.effective_unification(),
+            target: sweep.target().map(str::to_owned),
+        }
+    }
+}
+
+/// The configured package/feature shape used to group policy universes.
+/// Test exclusions change the universe. Support binaries are execution
+/// inputs and have no effect on the set of test pairs it contains.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeclaredShape {
+    packages: Vec<String>,
+    test_exclude_packages: Vec<String>,
+    features: Vec<String>,
+    compile: CompileInputs,
 }
 
 impl DeclaredShape {
@@ -775,15 +829,7 @@ impl DeclaredShape {
             packages: sweep.packages.clone(),
             test_exclude_packages: sweep.test_exclude_packages.clone(),
             features: sweep.features.configured_key(),
-            rustflags: sweep.rustflags.clone(),
-            env: sweep
-                .env
-                .iter()
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect(),
-            profile: sweep.profile(),
-            unification: sweep.effective_unification(),
-            target: sweep.target().map(str::to_owned),
+            compile: CompileInputs::of(sweep, sweep.profile()),
         }
     }
 
@@ -793,11 +839,13 @@ impl DeclaredShape {
         out.strings(&self.packages);
         out.strings(&self.test_exclude_packages);
         out.strings(&self.features);
-        out.strings(&self.rustflags);
-        out.pairs(&self.env);
-        out.profile(self.profile);
-        out.unification(self.unification);
-        out.target(self.target.as_deref());
+        // Keep the persisted v1 field order even if CompileInputs changes
+        // for the in-memory effective comparison.
+        out.strings(&self.compile.rustflags);
+        out.pairs(&self.compile.env);
+        out.profile(self.compile.profile);
+        out.unification(self.compile.unification);
+        out.target(self.compile.target.as_deref());
         out.finish()
     }
 
@@ -843,10 +891,15 @@ pub(crate) enum SelectionPhase {
 
 impl SelectionPhase {
     pub(crate) fn name(self) -> &'static str {
+        self.phase().as_str()
+    }
+
+    // This subset makes other phases unrepresentable in lane selection.
+    fn phase(self) -> Phase {
         match self {
-            Self::Clippy => "clippy",
-            Self::Rustdoc => "rustdoc",
-            Self::Test => "test",
+            Self::Clippy => Phase::Clippy,
+            Self::Rustdoc => Phase::Rustdoc,
+            Self::Test => Phase::Test,
         }
     }
 
@@ -925,20 +978,6 @@ impl ProjectedSelection {
             Selection::Bare => Self::Bare,
         }
     }
-
-    fn encode(&self, out: &mut StableEncoder) {
-        match self {
-            Self::Packages(packages) => {
-                out.tag(1);
-                out.strings(packages);
-            }
-            Self::WorkspaceExcluding(packages) => {
-                out.tag(2);
-                out.strings(packages);
-            }
-            Self::Bare => out.tag(3),
-        }
-    }
 }
 
 /// A package name inside a build-identity key, where its type must not be
@@ -947,10 +986,6 @@ impl ProjectedSelection {
 pub(crate) struct PkgName(String);
 
 impl PkgName {
-    fn encode(&self, out: &mut StableEncoder) {
-        out.string(&self.0);
-    }
-
     fn as_str(&self) -> &str {
         &self.0
     }
@@ -999,16 +1034,6 @@ impl Resolution {
             Self::Package(package) => Some(package.as_str()),
         }
     }
-
-    fn encode(&self, out: &mut StableEncoder) {
-        match self {
-            Self::Combined => out.tag(0),
-            Self::Package(package) => {
-                out.tag(1);
-                package.encode(out);
-            }
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1024,53 +1049,14 @@ struct SupportBuild {
     features: Vec<String>,
 }
 
-/// What a lane effectively builds: compile settings plus every concrete
-/// cargo request, with selection provenance removed. The named request
-/// types and versioned encoding keep field roles and identity explicit.
-#[derive(Debug, Clone)]
+/// What a lane effectively builds. In-memory dedupe uses field equality
+/// over the compile inputs and concrete requests with provenance removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct EffectiveBuild {
-    profile: Option<SweepProfile>,
-    target: Option<String>,
-    rustflags: Vec<String>,
-    env: Vec<(String, String)>,
-    unification: EffectiveUnification,
+    compile: CompileInputs,
     runs: Vec<EffectiveBuildRequest>,
     support: Vec<SupportBuild>,
 }
-
-impl EffectiveBuild {
-    fn stable_encoding(&self) -> Vec<u8> {
-        let mut out = StableEncoder::default();
-        out.string("brokkr.effective-build.v1");
-        out.profile(self.profile);
-        out.strings(&self.rustflags);
-        out.pairs(&self.env);
-        out.unification(self.unification);
-        out.count(self.runs.len());
-        for run in &self.runs {
-            run.selection.encode(&mut out);
-            run.resolution.encode(&mut out);
-            out.strings(&run.features);
-        }
-        out.count(self.support.len());
-        for support in &self.support {
-            support.package.encode(&mut out);
-            out.strings(&support.features);
-        }
-        out.target(self.target.as_deref());
-        out.finish()
-    }
-}
-
-impl PartialEq for EffectiveBuild {
-    fn eq(&self, other: &Self) -> bool {
-        // The stable encoding is the identity contract: new fields that
-        // affect compilation must be added to `stable_encoding`.
-        self.stable_encoding() == other.stable_encoding()
-    }
-}
-
-impl Eq for EffectiveBuild {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SupportIdentity {
@@ -1288,15 +1274,7 @@ impl Attempt {
         support_identity: SupportIdentity,
     ) -> EffectiveBuild {
         EffectiveBuild {
-            profile,
-            target: sweep.target().map(str::to_owned),
-            rustflags: sweep.rustflags.clone(),
-            env: sweep
-                .env
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
-            unification: sweep.effective_unification(),
+            compile: CompileInputs::of(sweep, profile),
             runs: self
                 .runs
                 .iter()
@@ -2154,7 +2132,7 @@ impl CheckSelections {
                 None => PhaseSelection::for_check(p, lanes, cli, oracle),
             }
         };
-        let rustdoc_off = if skip(crate::check_cmd::Phase::Rustdoc) {
+        let rustdoc_off = if skip(SelectionPhase::Rustdoc.phase()) {
             Some(PHASE_SKIPPED)
         } else if !rustdoc_configured {
             Some("no [rustdoc] table")
@@ -2164,12 +2142,12 @@ impl CheckSelections {
         Ok(Self {
             clippy: phase(
                 SelectionPhase::Clippy,
-                skip(crate::check_cmd::Phase::Clippy).then_some(PHASE_SKIPPED),
+                skip(SelectionPhase::Clippy.phase()).then_some(PHASE_SKIPPED),
             )?,
             rustdoc: phase(SelectionPhase::Rustdoc, rustdoc_off)?,
             test: phase(
                 SelectionPhase::Test,
-                skip(crate::check_cmd::Phase::Test).then_some(PHASE_SKIPPED),
+                skip(SelectionPhase::Test.phase()).then_some(PHASE_SKIPPED),
             )?,
             members: MemberSelection::build(
                 gated.member_check,
@@ -2526,7 +2504,7 @@ mod tests {
         for flag in ["--workspace", "--all"] {
             let forwarded = ForwardedArgs::parse(&s(&[flag, "--lib"]));
             assert!(!forwarded.narrows_package_selection());
-            assert_eq!(forwarded.cargo_without_targets(), s(&[flag]));
+            assert_eq!(forwarded.partition_targets().1, s(&[flag]));
             let error = reject_forwarded_package_selectors(&sweep, &forwarded).unwrap_err();
             assert!(error.to_string().contains(&format!("({flag})")), "{error}");
         }

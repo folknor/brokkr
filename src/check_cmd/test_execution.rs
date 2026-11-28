@@ -588,7 +588,7 @@ pub(crate) struct SerialPlan {
 #[derive(Clone)]
 pub(crate) struct GateCheck {
     pub(crate) artifacts: Vec<PlannedArtifact>,
-    pub(crate) target_filters: Vec<String>,
+    pub(crate) target_filters: Vec<CargoTargetSelector>,
     /// This resolution's runtime-index fingerprint; `None` where the plan
     /// holds none (a doc-only lane builds no shape in preparation).
     pub(crate) runtime_fingerprint: Option<Vec<String>>,

@@ -1,13 +1,45 @@
-//! Sweep environment composition: the env every cargo run of a sweep sees,
-//! the isolated target dir a sweep with `rustflags` gets, and
+//! Cargo directory pins and sweep environment composition: the env every
+//! cargo run of a sweep sees, the isolated directory it gets, and
 //! `place_sweep_rustdocflags`, which puts a sweep's cfg rustflags into
 //! rustdocflags for the rustdoc phase and every test-lane invocation.
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use crate::error::DevError;
 use crate::profile::PlannedSweep;
 use crate::project::Project;
+
+/// Put artifacts and intermediates in the same persistent isolation directory.
+/// Cargo expands templates in its build-dir setting, with no literal spelling
+/// for braces. It also requires UTF-8 for the template and Cargo home. Keep the
+/// target pin and let Cargo choose its build dir when these limits apply.
+pub(crate) fn isolated_dir_env<S: AsRef<OsStr> + ?Sized>(
+    dir: &S,
+    env: impl FnMut(&str) -> Option<OsString>,
+) -> impl Iterator<Item = (&'static str, &S)> {
+    let can_pin_build_dir = dir
+        .as_ref()
+        .to_str()
+        .is_some_and(|dir| !dir.contains(['{', '}']))
+        && crate::user_dirs::cargo_home(Path::new(""), env)
+            .is_ok_and(|home| home.to_str().is_some());
+    [
+        Some(("CARGO_TARGET_DIR", dir)),
+        can_pin_build_dir.then_some(("CARGO_BUILD_BUILD_DIR", dir)),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+/// The worktree's directory pins for Cargo callers using string pairs.
+pub(crate) fn worktree_env(build_root: &Path) -> Vec<(String, String)> {
+    crate::worktree::isolated_target_dir(build_root).map_or_else(Vec::new, |dir| {
+        isolated_dir_env(dir.as_os_str(), |key| std::env::var_os(key))
+            .map(|(key, value)| (key.to_owned(), value.to_string_lossy().into_owned()))
+            .collect()
+    })
+}
 
 /// Project + profile-aware env vars set on every cargo test/build
 /// subprocess. Owned `String`s (a `Vec<(&str, &str)>` invites
@@ -138,8 +170,8 @@ fn composed_rustflags_env(
     crate::rustflags::RustflagsEnv::process().compose(&additions)
 }
 
-/// The `CARGO_TARGET_DIR` + `RUSTFLAGS` pair a sweep's `rustflags` imply, or an
-/// empty vec when it sets none. Composition can return a config error when it
+/// The directory pins and rustflags of an isolated sweep.
+/// Composition can return a config error when it
 /// cannot safely append to an inherited rustflags source. Used by clippy (which needs no
 /// `BROKKR_TEST_BIN_DIR`); the test phase gets the same knobs plus the bin dir
 /// through [`sweep_runtime_env`].
@@ -168,7 +200,7 @@ pub(crate) fn sweep_cargo_env(
 /// The full base env for one sweep's test/pre-build cargo runs: `build_test_env`
 /// computed against the sweep's *effective* target dir (its isolated
 /// `target/rustflags-<hash>` when it carries `rustflags`, else cargo's own
-/// `meta_target_dir`), plus the `CARGO_TARGET_DIR` / `RUSTFLAGS` overlay. The
+/// `meta_target_dir`), plus the directory and rustflags overlay. The
 /// sweep's own `env` still overlays this via `merged_env`.
 /// `allow_flags` is whatever share of the `[lints] allow` flags belongs in the
 /// environment ([`crate::rustflags::plumbing`]); empty when they ride cargo's
@@ -256,10 +288,21 @@ fn resolve_sweep_env(
         Vec::new()
     };
     if let Some(dir) = isolated {
-        out.push((
-            "CARGO_TARGET_DIR".into(),
-            dir.to_string_lossy().into_owned(),
-        ));
+        // An explicit target override keeps Cargo's own build-dir choice.
+        // An explicit sweep build dir still wins when merged with these pins.
+        let pin_build_dir =
+            target_override.is_none() && !sweep.env.contains_key("CARGO_TARGET_DIR");
+        out.extend(
+            isolated_dir_env(dir.as_os_str(), |key| {
+                sweep
+                    .env
+                    .get(key)
+                    .map(|value| OsString::from(value.as_str()))
+                    .or_else(|| std::env::var_os(key))
+            })
+            .filter(|(key, _)| pin_build_dir || *key == "CARGO_TARGET_DIR")
+            .map(|(key, value)| (key.to_owned(), value.to_string_lossy().into_owned())),
+        );
     }
     out.extend(composed_rustflags_env(&sweep.rustflags, allow_flags)?);
     Ok(out)

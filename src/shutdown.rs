@@ -542,7 +542,7 @@ impl SigtermGuard {
     /// request that landed inside it is never lost to the drop clearing it.
     /// A later signal follows the reaper or saved disposition. An inner
     /// guard leaves the window to the outer one and answers what
-    /// `should_unwind` does.
+    /// `should_unwind` does. Cleanup scopes suppress the unwind result.
     pub fn leave(self) -> bool {
         let stopped = Self::release();
         std::mem::forget(self);
@@ -564,7 +564,7 @@ impl SigtermGuard {
         let before = STATE.transition(ShutdownState::leave_guard);
         // `leave_guard` cleared a scoped request so a captured subprocess
         // invoked after this window does not spuriously receive SIGTERM.
-        before.should_unwind()
+        !in_cleanup() && before.should_unwind()
     }
 }
 
@@ -815,6 +815,12 @@ pub struct GroupReaper {
 impl GroupReaper {
     /// Register a child spawned with `process_group(0)` while it is unreaped.
     /// Pass the supervisor's pidfd when it already opened one.
+    ///
+    /// Command::spawn supplies neither PID nor pidfd before exec, so the
+    /// caller must guard the fork and check for a pending stop on handoff.
+    /// Parent-death signalling and the orphan token cover parent loss before
+    /// handoff. Publishing a guessed or unverified group could kill unrelated
+    /// processes.
     pub(crate) fn register(pgid: u32, pidfd: Option<Arc<OwnedFd>>) -> Self {
         let Some(group) = ProcessGroup::new(pgid) else {
             return Self {
@@ -885,6 +891,8 @@ impl Drop for GroupReaper {
 /// child does. The getppid check can detect a lost process, while only the
 /// kernel tracks loss of the spawning thread after the signal is armed.
 /// The ordinary launch refuses if it cannot arm this protection.
+/// A separate process-lifetime monitor would need its own launch and reap
+/// protocol. The run token is the backstop for descendants that outlive it.
 pub fn die_with_parent(cmd: &mut std::process::Command) {
     use std::os::unix::process::CommandExt;
 

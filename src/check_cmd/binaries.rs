@@ -180,31 +180,10 @@ impl BuildRuntimeIndex {
     }
 }
 
-/// Build (or no-op re-check) the selection's test binaries and return them
-/// with package attribution, plus the [`BuildRuntimeIndex`] the same stream
-/// carries - every listing and direct execution runs under the launch
-/// envelope built from it. `Ok(None)` means the build failed and was already
-/// reported.
-pub(crate) fn test_binaries_with_runtime(
-    project_root: &Path,
-    selection: &[String],
-    env_refs: &[(&str, &str)],
-    commands: bool,
-) -> Result<Option<(Vec<TestBinary>, BuildRuntimeIndex)>, DevError> {
-    let mut selection = selection.to_vec();
-    // `--tests` builds lib+bins+integration harnesses. A selection that
-    // already names a target (`--test <name>`) must not be broadened -
-    // cargo unions selection flags, so `--test foo --tests` would build
-    // every harness and enumerate tests the lane meant to exclude.
-    if !ForwardedArgs::parse(&selection).has_target_selector() {
-        selection.push("--tests".into());
-    }
-    test_binaries_as_selected(project_root, &selection, env_refs, commands)
-}
-
-/// [`test_binaries_with_runtime`] over exactly `selection`, target args
-/// included: the serial lane's preparation, whose build must be the very
-/// argv its `cargo test` run builds ([`serial_target_args`]).
+/// Build the selection's test binaries with package attribution and the
+/// [`BuildRuntimeIndex`] used to launch them. The caller supplies the complete
+/// target selection because appending `--tests` here could broaden it.
+/// `Ok(None)` means the build failed and was already reported.
 pub(crate) fn test_binaries_as_selected(
     project_root: &Path,
     selection: &[String],
@@ -492,8 +471,7 @@ fn binary_list(
     env_refs: &[(&str, &str)],
     runtime: &DirectRuntime,
 ) -> Result<Option<Listing>, DevError> {
-    let mut args: Vec<&str> = libtest_args.to_vec();
-    args.push("--list");
+    let args = test_runner::LibtestArgs::listing_args(libtest_args);
     let (cwd, env_owned) = runtime.envelope(binary, env_refs)?;
     let env: Vec<(&str, &str)> = env_owned.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     // Launched as a test run is (own process group, run token, hold
@@ -551,7 +529,7 @@ fn binary_list(
     // --list" as "this binary has no tests" is how a coverage audit certifies a
     // universe it never saw - and a green audit is taken as evidence.
     let stdout = String::from_utf8_lossy(&captured.stdout);
-    let Some(names) = parse_list_output(&stdout) else {
+    let Some(listing) = Listing::parse(&stdout) else {
         output::error(&format!(
             "{} did not produce a complete libtest listing (no `N tests, M benchmarks` tally, or \
              one that disagrees with the entries listed above it). A target \
@@ -562,26 +540,76 @@ fn binary_list(
         ));
         return Ok(None);
     };
-    Ok(Some(Listing { tests: names, benchmarks: parse_list_benchmarks(&stdout) }))
+    Ok(Some(listing))
 }
 
 /// One binary's `--list` answer: its tests, and its `#[bench]` functions -
 /// not tests, but executed once in test mode by a `cargo test` run.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Listing {
     pub(crate) tests: Vec<String>,
     pub(crate) benchmarks: Vec<String>,
 }
 
-/// One cargo target selector, as [`filter_binaries`] evaluates it.
-enum TargetSelector {
+impl Listing {
+    /// Read the names and verify the text tally from the same listing.
+    /// Require a tally even for an empty listing so a custom harness that
+    /// ignores `--list` cannot silently shrink a coverage universe. Keep
+    /// checking raw row counts before sorting and deduplicating the names.
+    /// Focused discovery has a separate, framed libtest JSON protocol.
+    fn parse(stdout: &str) -> Option<Self> {
+        let mut tallied = None::<(u64, u64)>;
+        let mut listed = (0_u64, 0_u64);
+        let mut listing = Self::default();
+        for line in stdout.lines().map(str::trim) {
+            if let Some((tests, benchmarks)) = list_tally(line) {
+                let (total_tests, total_benchmarks) = tallied.unwrap_or_default();
+                tallied = Some((
+                    total_tests.checked_add(tests)?,
+                    total_benchmarks.checked_add(benchmarks)?,
+                ));
+            } else if let Some(name) = line.strip_suffix(": test") {
+                listed.0 = listed.0.checked_add(1)?;
+                if !name.is_empty() {
+                    listing.tests.push(name.to_owned());
+                }
+            } else if let Some(name) = line.strip_suffix(": benchmark") {
+                listed.1 = listed.1.checked_add(1)?;
+                if !name.is_empty() {
+                    listing.benchmarks.push(name.to_owned());
+                }
+            }
+        }
+        if tallied != Some(listed) {
+            return None;
+        }
+        for names in [&mut listing.tests, &mut listing.benchmarks] {
+            names.sort();
+            names.dedup();
+        }
+        Some(listing)
+    }
+}
+
+/// The closing `N tests, M benchmarks` tally, with either noun inflection.
+fn list_tally(line: &str) -> Option<(u64, u64)> {
+    let (tests, benches) = line.split_once(", ")?;
+    let counted = |part: &str, noun: &str, plural: &str| {
+        let (n, word) = part.split_once(' ')?;
+        let n = n.parse::<u64>().ok()?;
+        (word == noun || word == plural).then_some(n)
+    };
+    Some((counted(tests, "test", "tests")?, counted(benches, "benchmark", "benchmarks")?))
+}
+
+/// One classified Cargo target selector, as [`filter_binaries`] evaluates it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CargoTargetSelector {
     /// `--test NAME` / `--bin NAME` / `--example NAME` / `--bench NAME`, or
     /// the `=`-attached spelling: the named targets of that kind. `NAME` may
     /// be a glob, as cargo allows.
     Named { kind: &'static str, name: String },
-    /// `--lib`: the library unit-test harness.
-    Lib,
-    /// `--bins` / `--examples` / `--benches`: every target of that kind.
+    /// `--lib` / `--bins` / `--examples` / `--benches`.
     Kind(&'static str),
     /// `--tests` / `--all-targets`: everything the enumeration built. `--tests`
     /// depends on per-target `test = true` manifest flags this struct does not
@@ -593,6 +621,18 @@ enum TargetSelector {
     Nothing,
 }
 
+impl From<&crate::profile::TargetSelector> for CargoTargetSelector {
+    fn from(selector: &crate::profile::TargetSelector) -> Self {
+        match selector {
+            crate::profile::TargetSelector::Lib => Self::Kind("lib"),
+            crate::profile::TargetSelector::Test(name) => Self::Named {
+                kind: "test",
+                name: name.as_str().to_owned(),
+            },
+        }
+    }
+}
+
 /// [`selector_kind_of`] for an enumerated binary.
 fn selector_kind(binary: &TestBinary) -> &str {
     selector_kind_of(&binary.kind)
@@ -602,48 +642,6 @@ fn selector_kind(binary: &TestBinary) -> &str {
 /// A name that is not a valid glob is compared literally.
 fn target_name_matches(name: &str, target: &str) -> bool {
     crate::profile::target_glob_matches(name, target)
-}
-
-/// Parse a selector list (`["--test", "a", "--lib", "--bin=x"]`). Tokens
-/// that are not target selectors are ignored; a value-taking selector with
-/// no value selects nothing.
-fn parse_target_selectors(args: &[String]) -> Vec<TargetSelector> {
-    const VALUED: [(&str, &str); 4] = [
-        ("--test", "test"),
-        ("--bin", "bin"),
-        ("--example", "example"),
-        ("--bench", "bench"),
-    ];
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].as_str();
-        let (head, inline) = a.split_once('=').map_or((a, None), |(h, v)| (h, Some(v)));
-        if let Some((_, kind)) = VALUED.iter().find(|(flag, _)| *flag == head) {
-            let value = match inline {
-                Some(v) => Some(v.to_owned()),
-                None => {
-                    i += 1;
-                    args.get(i).cloned()
-                }
-            };
-            if let Some(name) = value {
-                out.push(TargetSelector::Named { kind, name });
-            }
-        } else {
-            match a {
-                "--lib" => out.push(TargetSelector::Lib),
-                "--bins" => out.push(TargetSelector::Kind("bin")),
-                "--examples" => out.push(TargetSelector::Kind("example")),
-                "--benches" => out.push(TargetSelector::Kind("bench")),
-                "--tests" | "--all-targets" => out.push(TargetSelector::Everything),
-                "--doc" | "--doctests" => out.push(TargetSelector::Nothing),
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-    out
 }
 
 /// Restrict the binary set to a lane's target selectors, with cargo's
@@ -662,22 +660,23 @@ fn parse_target_selectors(args: &[String]) -> Vec<TargetSelector> {
 /// the selectors its package has (cargo refuses a target a package lacks),
 /// and a package with none builds its default set, so this is where they
 /// narrow.
-fn filter_binaries<'a>(binaries: &'a [TestBinary], selectors: &[String]) -> Vec<&'a TestBinary> {
-    let parsed = parse_target_selectors(selectors);
-    if parsed.is_empty() {
+fn filter_binaries<'a>(
+    binaries: &'a [TestBinary],
+    selectors: &[CargoTargetSelector],
+) -> Vec<&'a TestBinary> {
+    if selectors.is_empty() {
         return binaries.iter().collect();
     }
     binaries
         .iter()
         .filter(|b| {
-            parsed.iter().any(|s| match s {
-                TargetSelector::Named { kind, name } => {
+            selectors.iter().any(|s| match s {
+                CargoTargetSelector::Named { kind, name } => {
                     selector_kind(b) == *kind && target_name_matches(name, &b.target)
                 }
-                TargetSelector::Lib => selector_kind(b) == "lib",
-                TargetSelector::Kind(kind) => selector_kind(b) == *kind,
-                TargetSelector::Everything => true,
-                TargetSelector::Nothing => false,
+                CargoTargetSelector::Kind(kind) => selector_kind(b) == *kind,
+                CargoTargetSelector::Everything => true,
+                CargoTargetSelector::Nothing => false,
             })
         })
         .collect()
@@ -734,7 +733,7 @@ pub(crate) fn refuse_stale_exclusions<'a>(
 mod binaries_tests {
     #![allow(clippy::unwrap_used)]
 
-    use super::{filter_binaries, package_name_from_id, parse_test_binaries, TestBinary};
+    use super::{ForwardedArgs, TestBinary, filter_binaries, package_name_from_id, parse_test_binaries};
 
     #[test]
     fn only_cargo_option_rejections_identify_unsupported_unification() {
@@ -895,7 +894,9 @@ mod binaries_tests {
         assert_eq!(filter_binaries(&bins, &[]).len(), 2);
         // `--test cli_sort`: only the named integration target; the lib
         // unit tests are dropped, mirroring cargo.
-        let filtered = filter_binaries(&bins, &["--test".into(), "cli_sort".into()]);
+        let forwarded = ForwardedArgs::parse(&["--test".into(), "cli_sort".into()]);
+        let selectors: Vec<_> = forwarded.target_selectors().cloned().collect();
+        let filtered = filter_binaries(&bins, &selectors);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].target, "cli_sort");
     }
@@ -1010,7 +1011,9 @@ mod binaries_tests {
         ];
         let names = |sel: &[&str]| -> Vec<String> {
             let sel: Vec<String> = sel.iter().map(|s| (*s).to_owned()).collect();
-            filter_binaries(&bins, &sel).iter().map(|b| b.target.clone()).collect()
+            let forwarded = ForwardedArgs::parse(&sel);
+            let selectors: Vec<_> = forwarded.target_selectors().cloned().collect();
+            filter_binaries(&bins, &selectors).iter().map(|b| b.target.clone()).collect()
         };
         assert_eq!(names(&["--lib"]), vec!["a", "m"]);
         assert_eq!(names(&["--test=cli"]), vec!["cli"]);

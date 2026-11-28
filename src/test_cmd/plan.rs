@@ -204,10 +204,8 @@ pub(super) fn prepare_sweep<'s>(
     };
     // Hash after the last build, which may have re-uplifted support binaries,
     // and before starting a harness's listing code.
+    // `run_sweeps` refused `--timeout` for a doc-only sweep before any build.
     let (focused, runtime_fingerprint, support_fingerprint) = if sweep.lane_exec.is_doc_only() {
-        if timeout.is_some() {
-            return Err(doc_only_timeout_refusal(sweep));
-        }
         (None, Vec::new(), check_cmd::support_fingerprint(&support)?)
     } else {
         // Lines that belong to one sweep say which, when several run.

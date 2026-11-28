@@ -11,7 +11,7 @@
 //! The snapshots are linked into the generation directory
 //! `.brokkr/serve/NAME.TOKEN/` under the state root.
 //!
-//! Every reader that acts on the registry reconciles it first: a free entry
+//! A reader reconciles each generation it considers: a free entry
 //! is SIGKILLed down by carrier scan and retired once none is left, an entry
 //! from a positively earlier boot retires unscanned, and another namespace's
 //! entry, or one whose scope can't be read, is unknown and blocks
@@ -193,9 +193,19 @@ enum Reconcile {
 }
 
 fn collect(dir: &Path, mode: Reconcile) -> Result<Vec<Outstanding>, DevError> {
+    collect_matching(dir, mode, |_| true)
+}
+
+fn collect_matching(
+    dir: &Path,
+    mode: Reconcile,
+    matches: impl Fn(&Entry) -> bool,
+) -> Result<Vec<Outstanding>, DevError> {
     let mut out = Vec::new();
     for entry in registry::entries(dir).map_err(io("cannot read the serve registry"))? {
-        if let Some(found) = reconcile(dir, entry, mode)? {
+        if matches(&entry)
+            && let Some(found) = reconcile(dir, entry, mode)?
+        {
             out.push(found);
         }
     }
@@ -416,60 +426,69 @@ fn unix_now() -> u64 {
 pub(crate) fn cmd_stop(which: Option<&str>, root: Option<&Path>) -> Result<(), DevError> {
     let started = Instant::now();
     let dir = registry_dir()?;
-    // Resolve without sweeping unrelated generations or waiting for their
-    // retirement. Only the selected generation owns this stop's budget.
-    let live = collect(&dir, Reconcile::Look)?;
-    let in_project =
-        |o: &&Outstanding| root.is_some_and(|r| o.intent.as_ref().is_some_and(|i| i.root == r));
-    let chosen: Vec<&Outstanding> = match which {
-        None => live.iter().filter(in_project).collect(),
-        Some(w) => {
-            // An exact token takes precedence over a name. Keep accepting
-            // hex-shaped names when no such token is live. The explicit ID
-            // form cannot fall back to a name after a generation has gone.
-            if let Some(id) = w.strip_prefix("id:") {
-                live.iter().filter(|o| o.token.as_str() == id).collect()
-            } else if let Some(exact) = live.iter().find(|o| o.token.as_str() == w) {
-                vec![exact]
-            } else {
-                live.iter()
-                    .filter(|o| {
-                        (in_project(o) && o.intent.as_ref().is_some_and(|i| i.name == w))
-                            || (w.len() >= 4 && o.token.as_str().starts_with(w))
-                    })
-                    .collect()
-            }
+    if let Some(which) = which {
+        // An exact token takes precedence over a name. The explicit form
+        // never consults unrelated entries, even for an expired token.
+        let explicit = which.strip_prefix("id:");
+        if let Some(token) = RunToken::parse(explicit.unwrap_or(which))
+            && let Some(one) = lookup_stop_id(&dir, &token)?
+        {
+            return stop_selected(&dir, &one, started);
         }
-    };
-    let one = match chosen.as_slice() {
-        [one] => *one,
+        if explicit.is_some() {
+            return Err(DevError::Refused(format!(
+                "no live serve matches '{which}'"
+            )));
+        }
+    }
+    // A bare token can also be a name. Read the registry for names and
+    // prefixes, but only run carrier scans on candidates.
+    let chosen = collect_matching(&dir, Reconcile::Look, |entry| {
+        let in_project = entry
+            .intent
+            .as_ref()
+            .is_some_and(|i| root == Some(i.root.as_path()) && which.is_none_or(|w| i.name == w));
+        in_project || which.is_some_and(|w| w.len() >= 4 && entry.token.as_str().starts_with(w))
+    })?;
+    if let Some(one) = chosen.iter().find(|one| which == Some(one.token.as_str())) {
+        return stop_selected(&dir, one, started);
+    }
+    match chosen.as_slice() {
+        [one] => stop_selected(&dir, one, started),
         [] => {
             let what = which.map_or_else(
                 || "no live serve in this project".to_owned(),
                 |w| format!("no live serve matches '{w}'"),
             );
-            return Err(DevError::Refused(with_listing(what, &live)));
+            // A name or prefix miss still lists live alternatives. An exact
+            // id miss returned above and never needs that census.
+            let live = collect(&dir, Reconcile::Look)?;
+            Err(DevError::Refused(with_listing(what, &live)))
         }
         many => {
             let what = format!(
                 "{} match; name one by its id",
                 output::count(many.len(), "serve")
             );
-            let listed: Vec<&Outstanding> = many.to_vec();
-            return Err(DevError::Refused(with_listing_refs(what, &listed)));
+            Err(DevError::Refused(with_listing(what, many)))
         }
-    };
-    stop_from(&dir, &one.token, started)?;
+    }
+}
+
+fn lookup_stop_id(dir: &Path, token: &RunToken) -> Result<Option<Outstanding>, DevError> {
+    match registry::read_entry(dir, token).map_err(io("cannot read a serve entry"))? {
+        Some(entry) => reconcile(dir, entry, Reconcile::Look),
+        None => Ok(None),
+    }
+}
+
+fn stop_selected(dir: &Path, one: &Outstanding, started: Instant) -> Result<(), DevError> {
+    stop_from(dir, &one.token, started)?;
     output::serve_msg(&format!("stopped {} [{}]", one.name(), one.short_id()));
     Ok(())
 }
 
-fn with_listing(what: String, live: &[Outstanding]) -> String {
-    let refs: Vec<&Outstanding> = live.iter().collect();
-    with_listing_refs(what, &refs)
-}
-
-fn with_listing_refs(mut what: String, live: &[&Outstanding]) -> String {
+fn with_listing(mut what: String, live: &[Outstanding]) -> String {
     if live.is_empty() {
         what.push_str("; no serves are live");
         return what;
@@ -888,18 +907,18 @@ pub(crate) fn start(mut req: StartRequest<'_>) -> Result<(), DevError> {
 }
 
 fn stop_replaced(dir: &Path, root: &Path, name: &str) -> Result<(), DevError> {
-    for old in collect(dir, Reconcile::Look)? {
-        if old
+    let replaced = collect_matching(dir, Reconcile::Look, |entry| {
+        entry
             .intent
             .as_ref()
             .is_some_and(|i| i.root == root && i.name == name)
-        {
-            if crate::shutdown::is_shutdown_requested() {
-                return Err(DevError::Interrupted);
-            }
-            output::serve_msg(&format!("replacing {}", old.describe()));
-            stop(dir, &old.token)?;
+    })?;
+    for old in replaced {
+        if crate::shutdown::is_shutdown_requested() {
+            return Err(DevError::Interrupted);
         }
+        output::serve_msg(&format!("replacing {}", old.describe()));
+        stop(dir, &old.token)?;
     }
     Ok(())
 }
@@ -958,7 +977,12 @@ fn prepare_generation(
     } else {
         None
     };
-    let env = req.program.env.with_additions(additions);
+    let mut env = req.program.env.with_additions(additions);
+    // The detached supervisor cannot inherit the jobserver descriptors these
+    // name, so neither the saved server environment nor the peer base keeps them.
+    for key in ["MAKEFLAGS", "MFLAGS", "CARGO_MAKEFLAGS"] {
+        env.remove(std::ffi::OsStr::new(key));
+    }
     // Freezing the runtime would require a file manifest beyond the
     // environment probe. Rewriting Cargo's library paths changes loader
     // behavior, and leasing shared target directories blocks other builds.
@@ -1126,7 +1150,7 @@ fn with_failure_tail(intent: &Intent, error: DevError) -> DevError {
 /// name; returns what it removed. A generation still outstanding is never
 /// touched, whatever its standing.
 fn sweep_retired_generations(serve_dir: &Path, name: &str, keep: &Path) {
-    for dir in retired_generations(serve_dir, Some(name)) {
+    for dir in retired_generations(serve_dir, Some(name), output::detail) {
         if dir == keep {
             continue;
         }
@@ -1154,23 +1178,38 @@ pub(crate) fn ended_generations(serve_dir: &Path, dry_run: bool) -> Vec<PathBuf>
              are removed"
         ));
     }
-    retired_generations(serve_dir, None)
+    let report: fn(&str) = if dry_run {
+        output::dry_run_msg
+    } else {
+        output::warn
+    };
+    retired_generations(serve_dir, None, report)
 }
 
 /// The generation directories under `serve_dir` whose generation is retired,
-/// optionally only those of one name.
-fn retired_generations(serve_dir: &Path, name: Option<&str>) -> Vec<PathBuf> {
+/// optionally only those of one name. A partial scan is reported once
+/// through `report` and still returns only generations proved retired.
+fn retired_generations(serve_dir: &Path, name: Option<&str>, report: fn(&str)) -> Vec<PathBuf> {
     // A retired record no longer establishes ownership of a root. Discover
     // old generation directories through the current project layout only.
     // A global policy would need a durable, rename-safe ownership index.
     let Some(registry) = registry::dir() else {
         return Vec::new();
     };
-    let Ok(listing) = std::fs::read_dir(serve_dir) else {
+    let mut scan = crate::maintenance::ScanErrors::default();
+    let Some(listing) = scan.read_dir(serve_dir, serve_dir) else {
+        scan.report("serve generation scan", report);
         return Vec::new();
     };
     let mut out = Vec::new();
-    for item in listing.flatten() {
+    for item in listing {
+        let item = match item {
+            Ok(item) => item,
+            Err(e) => {
+                scan.entry(serve_dir, e);
+                continue;
+            }
+        };
         let file = item.file_name();
         let Some((stem, token)) = file.to_str().and_then(|n| n.rsplit_once('.')) else {
             continue;
@@ -1182,10 +1221,13 @@ fn retired_generations(serve_dir: &Path, name: Option<&str>) -> Vec<PathBuf> {
             continue;
         }
         // An entry that cannot be read is not proved retired.
-        if matches!(registry::read_entry(&registry, &token), Ok(None)) {
-            out.push(item.path());
+        match registry::read_entry(&registry, &token) {
+            Ok(None) => out.push(item.path()),
+            Ok(Some(_)) => {}
+            Err(e) => scan.entry(&registry::lock_path(&registry, &token), e),
         }
     }
+    scan.report("serve generation scan", report);
     out
 }
 

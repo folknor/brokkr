@@ -285,8 +285,8 @@ These rules apply to its children:
   the preflight once the lease's release window after its exit passes.
 - Its output is piped rather than spooled. The result has the first MiB of
   stdout and stderr and no `stderr_tail`, `stdout_file` or `stderr_file`,
-  so `r:ok()` names the last stderr line of that first MiB. If brokkr
-  cannot finish draining one of the child's streams, that stream's
+  so `r:ok()` quotes the last non-empty stderr line of that first MiB. If
+  brokkr cannot finish draining one of the child's streams, that stream's
   truncation flag is true because its preview may be incomplete.
 - brokkr stores nothing a preflight launches.
 
@@ -726,12 +726,13 @@ the project's own flags stay. It appends them to a set `RUSTFLAGS` or
 or build table. When the config chain holds a target table brokkr can't
 judge, the build fails rather than risk flags that never reach rustc.
 
-A bench that sets `rustflags` builds with `CARGO_TARGET_DIR` and
-`CARGO_BUILD_BUILD_DIR` both at `BASE/rustflags-v1-bench-HASH`. `BASE` is the
-worktree's target dir under `--commit` and cargo's target dir otherwise,
-and the hash is keyed by the resolved tokens. Each recipe, the empty one
-too, keeps its own cache, and none disturbs the plain build. `--hotpath`
-and `--alloc` builds take the same recipe.
+A bench that sets `rustflags` builds with `CARGO_TARGET_DIR` at
+`BASE/rustflags-v1-bench-HASH`, and `CARGO_BUILD_BUILD_DIR` at the same path
+when Cargo can represent it (see `brokkr man config worktree_keep` for the
+path limits). `BASE` is the worktree's target dir under `--commit` and
+cargo's target dir otherwise, and the hash is keyed by the resolved tokens.
+Each recipe, the empty one too, keeps its own cache. `--hotpath` and
+`--alloc` builds take the same recipe.
 
 brokkr snapshots the built executable into `.brokkr/artifacts/XXH128/NAME`
 as `brokkr build` does. Once per arm, it probes the build with `cargo run`
@@ -789,7 +790,7 @@ param is nil in both, and a `required` one never is. TOML integers beyond
 The whole block is measured. brokkr's own work for each `binary()` call,
 admitting it, preparing its spool and marker FIFO, and releasing it, is
 inside the wall, and brokkr records each child's own wall and start offset
-beside it.
+beside it. The console labels the iteration's elapsed time `bench block`.
 
 An iteration is ranked on that block wall unless one of its calls is marked
 `measured = true` (see binary_with). Its result is then that child's wall,
@@ -858,7 +859,9 @@ The builtins are:
   to have it reserved, digested and paired.
 - **`fail(reason)`**: fail the iteration with `reason`.
 - **`record`**: the table stored with the iteration (see Iteration).
-- **`print(...)`**: a `[bench]` line on brokkr's console.
+- **`print(...)`**: a `[bench]` message on brokkr's console with the
+  source and line when known. An inline script uses its config file's line
+  numbers when brokkr can map them.
 
 A handle is a table whose `path` field is the path as a string. Passing the
 handle itself to `binary()` reserves what it names for that call; passing
@@ -923,9 +926,9 @@ directory. The result is a table:
   `stop_at` marker (see binary_with). Otherwise it fails the iteration,
   naming how the child ended and its last non-empty stderr line within
   `stderr_tail`, or within `stderr` for a preflight's result (see
-  Preflight). The line is cut at 2000 characters and marked `...` when
-  longer. It is the last line written, which cleanup after an error may
-  follow.
+  Preflight). brokkr escapes control characters and shows at most 2000
+  characters, including escapes and `...` when it cuts the line.
+  Cleanup after an error can write the line brokkr quotes.
 
 The spools go with the iteration. The store keeps a child's stderr size and
 its last 64 KiB (see Stored runs).
@@ -1047,12 +1050,17 @@ before launching, and brokkr stores the child with the mark.
 page cache, or reads through into it, after admitting the call and before
 launching it, then checks and stores (see Page cache).
 
-**`deadline`** is a number of seconds above zero, fractions allowed, that
-the child may live, counted from its launch, after admission and any `cold`
-or `warm` preparation. brokkr kills a child still running once it passes,
-its whole process group at once, and the iteration fails naming the call and
-the bound. brokkr stores the child with its deadline as its ending, and
-still keeps a hotpath report it wrote before the kill.
+**`deadline`** gives the child an optional lifetime limit in positive
+seconds, fractions allowed. Each call counts from its own launch.
+Executable resolution, digesting for an external bench child, admission,
+and any `cold` or `warm` preparation come first. brokkr kills the process
+group of a child still running once the deadline passes. The iteration
+fails naming the call and the bound. brokkr stores the child's deadline
+ending and keeps a hotpath report the child wrote before the kill.
+
+After the child, brokkr waits for the call's reservation to be released
+(see binary). Lua runs until it returns, fails or you stop it (see
+Interrupts). Publication follows the retry policy in Destination.
 
 The deadline caps the child's whole life, not the time to reach a marker.
 Beside `stop_at` and `hotpath`, the stop's SIGTERM grace ends at the
@@ -1259,9 +1267,10 @@ What Ctrl-C does depends on where it arrives:
 - **During a child**: it stops the child and ends the iteration
   interrupted. brokkr stores the run as interrupted, and the command exits
   as an interrupt.
-- **During Lua**, at the top level or in `bench()`: the VM sees it within a
-  few milliseconds at its next safepoint, a loop's backward jump or a call,
-  so a script spinning in a loop that calls no builtin stops too.
+- **During Lua**: brokkr polls for a stop at 10 ms intervals. The VM sees it
+  at its next safepoint, such as a loop's backward jump or a function call.
+  A loop that calls no builtin stops too. A blocked host call can delay the
+  stop until it returns.
 
 brokkr stores an iteration a stop reached as interrupted, whatever it would
 otherwise have been. A second Ctrl-C while the first is pending takes the
@@ -1290,7 +1299,8 @@ removes by fixed name, such as a tool install or cache under the data dir,
 is a misplacement the protections don't cover.
 
 Before the build, and during `--dry-run`, brokkr warns about filesystem
-obstacles at the iteration container path, including a dangling symlink.
+obstacles at the iteration container path, including a dangling symlink at
+the container or one of its ancestors.
 A symlink to a directory can serve as the container. A preflight or build
 can prepare scratch, and lease conflicts can change before an iteration
 starts. brokkr creates the container and checks lease admission at the start

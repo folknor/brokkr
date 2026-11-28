@@ -8,7 +8,8 @@
 //! lifecycle up to the build. The params bind with the real binder against
 //! the real resolved view of the project's composed config, every host
 //! section replaced by the one the spec gives (held to the host schema a
-//! config load applies); `validate()` runs on the real validate host;
+//! config load applies). `validate()` and `fstrim()` run on the real
+//! validate host. The test evaluates the trim decision without trimming.
 //! `preflight()` and `bench()` run on virtual hosts that apply the real call
 //! policy and answer every effect from the spec (`host`). A fixture the
 //! script contradicts fails the test, never the script: it is the spec
@@ -511,8 +512,6 @@ fn hook_ended(
         return Err(fixture_fault(fault));
     }
     match outcome {
-        // A contract test runs validate and preflight only, which never
-        // decide; fstrim() is the runner's.
         lua::HookOutcome::Passed | lua::HookOutcome::Decided(_) => Ok(None),
         lua::HookOutcome::Refused(why) => Ok(Some(Ended::at(stage, "refused", Some(why)))),
         lua::HookOutcome::Broken(why) => Ok(Some(Ended::at(stage, "broken", Some(why)))),

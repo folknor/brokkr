@@ -555,7 +555,7 @@ Each row has these columns:
 
 - uuid
 - start (UTC)
-- the commit's first eight digits (`-dirty` for a run of a dirty tree)
+- the commit's first nine digits (`-dirty` for a run of a dirty tree)
 - the bench, as renamed (`concat (as cat)` for a run stored as `cat`)
 - the result: the fastest iteration's wall at microsecond precision, a
   marked `measured` call's wall for a run that marked one, or `failed` or

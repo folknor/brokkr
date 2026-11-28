@@ -119,6 +119,10 @@ prebuilds the sweep, lists each binary's filtered tests, and then executes
 each prebuilt binary once per selected test with
 `--exact NAME --test-threads=1`. It reconstructs the same cargo launch
 contract as the parallel lane (see "Parallel test binaries").
+Forwarded name filters apply when brokkr lists the tests. Each process uses
+the full name from that listing and keeps forwarded options with their
+operands.
+
 `--test-threads=1` alone serializes tests within one process per test binary
 but doesn't isolate them. Tests that touch process-global state, such as a
 global logger, need the fresh-process guarantee CI's nextest provides.
@@ -267,12 +271,13 @@ parallel binary: the sweep's floor, and the one to split. When two or more
 binaries each claim the whole budget (budget above 1), they couldn't overlap,
 and that prints as a warning.
 
-A passing binary prints nothing of its own. A failing one prints its label, a
-copy-pasteable repro command and its output. brokkr reports failures after
-the join in plan order, so concurrent failures never interleave. A binary that
-a signal ended also prints the last 40 lines of its own stderr. No cargo wraps
-the launch to name the crash, and whatever the binary wrote before it died,
-such as an abort guard's message, is there.
+A passing binary prints nothing of its own. A failing one prints its label,
+its output and a Cargo repro command with the libtest arguments it ran with.
+Run the command from the project root with the sweep's environment set.
+brokkr reports failures after the join in plan order, so concurrent failures
+never interleave. When a signal ends a binary, brokkr also prints the last
+40 lines of its stderr. That output includes messages the binary wrote
+before the crash, such as an abort guard's message.
 
 The lane is mutually exclusive with `isolation = "process"`. Doctests can't
 run on a parallel sweep: `[test] doctests = true` needs at least one
@@ -480,6 +485,9 @@ If a libtest run loses stderr, brokkr names the affected pipe in the run log
 and marks the accounting incomplete. The test results still come from
 stdout and the process status. Brokkr rejects a listing if reading either
 pipe fails or a pipe stays open past the drain grace.
+
+For a libtest text listing, brokkr checks the reported test and benchmark
+totals against the listed rows before deduplicating names.
 
 A support build inventory requires valid artifact records and a successful
 build-finished record.

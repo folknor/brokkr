@@ -228,6 +228,9 @@ pub(crate) fn main() {
     // Keep recovery and inspection independent of history I/O. Lock and
     // bare guard only inspect, and kill's authority is for cancellation and
     // signalling. Guard enrolment and removal are administrative writes.
+    // Read-only commands outside these exceptions still record their
+    // completion so global history preserves the sequence of commands
+    // between measurements.
     let record_history = audit.is_none()
         && !matches!(
             cli.command,
@@ -401,6 +404,8 @@ pub(super) fn run_program(
     if let Some(with) = with {
         return run_with(with, name, choice, feat, commit, args, detection);
     }
+    // Plain and commit-only runs let Cargo hand off the executable directly.
+    // Their launching cargo run can rebuild or recreate the uplifted file.
     let launch = |build_root: &std::path::Path,
                   run_dir: &std::path::Path,
                   bin_cfg: Option<&crate::config::BinConfig>|
@@ -476,6 +481,10 @@ fn run_with(
     let _interrupts = crate::shutdown::SigtermGuard::install();
     trees.with_build_roots(commit, Some(with), |outer_root, peer_root| {
         let lock = context::reenter_command_lock()?;
+        // Keep the configured output layout and build order. Cargo can reuse
+        // one uplift path for different recipes, so the later probe can refuse
+        // after a collision. Isolating the pair needs the resolved output
+        // layout for each recipe, including runtime library search paths.
         let peer = trees.build_peer(peer_root, with, choice.cloned())?;
         let outer = trees.build_probed(outer_root, name, choice.cloned(), feat)?;
         match outer {
@@ -535,7 +544,8 @@ pub(super) fn run_serve(req: &ServeRequest<'_>) -> Result<(), DevError> {
 }
 
 /// Both build roots stay active until both probes finish. Two refs naming
-/// the same commit share one worktree activation.
+/// the same commit share one worktree activation. Worktree activation alone
+/// cannot isolate recipes that Cargo resolves to the same output layout.
 struct ProgramTrees<'a> {
     project: Option<&'a Project>,
     bin: Option<&'a config::BinConfig>,

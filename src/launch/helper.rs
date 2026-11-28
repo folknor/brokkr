@@ -106,61 +106,39 @@ fn install_at(base: &Path, bytes: &[u8]) -> Result<PathBuf, DevError> {
         Err(_) if matches() => return Ok(file),
         Err(e) => return Err(e.into()),
     };
-    if let Err(e) = remove_staging(&helpers) {
-        crate::output::warn(&format!(
-            "could not scan for interrupted launch helper copies in {}: {e}",
-            crate::output::path(&helpers)
-        ));
-    }
+    remove_staging(&helpers);
     if matches() {
         return Ok(file);
     }
+    // Use the same private stage as executable snapshots. The ordinary
+    // atomic writer creates stages with 0666 less umask and requires a file
+    // fsync. This rebuildable copy needs private creation, an explicit
+    // executable mode and atomic visibility under the publication lock.
     let (staging, mut copy) = Staging::create(&dir)?;
     copy.write_all(bytes)?;
     copy.set_permissions(std::fs::Permissions::from_mode(0o755))?;
-    drop(copy);
-    staging.publish(&file)?;
+    staging.publish(&copy, &file)?;
     Ok(file)
 }
 
 /// Sweep only helper staging files, while the publication lock is held.
 #[cfg_attr(not(launch_helper), allow(dead_code))]
-fn remove_staging(helpers: &Path) -> std::io::Result<()> {
-    for dir in std::fs::read_dir(helpers)?.flatten() {
-        let is_digest = dir.file_name().to_str().is_some_and(is_digest_dir_name);
-        if !is_digest || !dir.file_type().is_ok_and(|kind| kind.is_dir()) {
-            continue;
-        }
-        let path = dir.path();
-        let entries = match std::fs::read_dir(&path) {
-            Ok(entries) => entries,
-            Err(e) => {
-                crate::output::warn(&format!(
-                    "could not scan for interrupted launch helper copies in {}: {e}",
-                    crate::output::path(&path)
-                ));
-                continue;
-            }
-        };
-        for entry in entries.flatten() {
-            let is_staging = entry.file_name().to_str().is_some_and(|name| {
-                name.strip_prefix(".staging-")
-                    .is_some_and(crate::maintenance::is_number_pair)
-            });
-            if is_staging && entry.file_type().is_ok_and(|kind| kind.is_file()) {
-                let path = entry.path();
-                if let Err(e) = std::fs::remove_file(&path)
-                    && e.kind() != std::io::ErrorKind::NotFound
-                {
-                    crate::output::warn(&format!(
-                        "could not remove launch helper staging copy {}: {e}",
-                        crate::output::path(&path)
-                    ));
-                }
-            }
-        }
-    }
-    Ok(())
+fn remove_staging(helpers: &Path) {
+    crate::maintenance::recover_files(helpers, |scan, root| {
+        scan.entries(
+            root,
+            |name, kind| kind.is_dir() && is_digest_dir_name(name),
+            |scan, digest, _, _| {
+                scan.matching(digest, Candidate::Leftover, |name, kind| {
+                    kind.is_file()
+                        && name
+                            .strip_prefix(".staging-")
+                            .is_some_and(crate::maintenance::is_number_pair)
+                });
+            },
+        );
+    })
+    .report("launch helper staging scan", crate::output::warn);
 }
 
 #[cfg(test)]

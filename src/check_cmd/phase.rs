@@ -70,10 +70,11 @@ pub(crate) fn cmd_check(
         certifies,
         claim,
         skip_phases,
-        prose_skips,
+        schedule,
         owed_scripts,
         sweeps,
-        doc_facts,
+        doc_only_rules,
+        workspace_doctests,
         doctests,
         serial_builds,
         diagnostic_serial_builds,
@@ -99,9 +100,6 @@ pub(crate) fn cmd_check(
         &Narrator::live(),
     )?;
     let script_checks = owed_scripts.as_slice();
-    let skip = |phase: Phase| {
-        skip_phases.iter().any(|name| name == phase.as_str()) || prose_skips.contains(&phase)
-    };
 
     let mut collected_timings: Vec<TestTiming> = Vec::new();
     // What the run reports beyond its verdict: how it stopped, and - under a
@@ -123,7 +121,7 @@ pub(crate) fn cmd_check(
     // success, so after an Err it names the phase that failed - the one
     // per-phase datum the `--json` summary carries.
     let mut failing_phase: Option<Phase> = None;
-    let background = BackgroundScripts::start(project_root, script_checks, skip(Phase::ScriptCheck));
+    let background = BackgroundScripts::start(project_root, script_checks, schedule.skips(Phase::ScriptCheck));
     let run_phases = || -> Result<(), PhaseFailure> {
         run_convention_phases(
             &ConventionPhaseArgs {
@@ -138,13 +136,22 @@ pub(crate) fn cmd_check(
                 fix_gremlins,
                 commands,
             },
-            &skip,
+            &schedule,
             &mut failing_phase,
         )
         .map_err(|error| {
             PhaseFailure::for_phase(failing_phase.unwrap_or(Phase::Gremlins), error)
         })?;
 
+        // Keep these refusals at the build-phase boundary, after conventions.
+        doc_only_rules?;
+        if workspace_doctests.is_some() {
+            // The audit judges the planning snapshot. A pre-clippy script
+            // can change workspace defaults, so ask again here through the
+            // usual metadata cache and its input invalidation.
+            let whole = build::project_info(Some(project_root))?.bare_selection_is_whole_workspace;
+            verify_workspace_doc_carrier(sweeps.tested(), doctests, whole)?;
+        }
         run_build_phases(
             &BuildPhaseArgs {
                 project,
@@ -160,12 +167,11 @@ pub(crate) fn cmd_check(
                 rustdoc_cfg,
                 claim,
                 doctests,
-                workspace_doctests_owed: doc_facts.as_ref().is_some_and(DocFacts::any_doctestable),
                 commands,
                 extra_args,
                 background: &background,
             },
-            &skip,
+            &schedule,
             &mut failing_phase,
             &mut ledger,
             timings.then_some(&mut collected_timings),
@@ -206,7 +212,7 @@ pub(crate) fn cmd_check(
         sweep_labels: &ran_labels,
         lints,
         skip_phases,
-        prose_only: !prose_skips.is_empty(),
+        prose_only: schedule.prose_only,
         package: package_label.as_deref(),
         failing_phase,
         report: run_report,
@@ -745,62 +751,62 @@ struct ConventionPhaseArgs<'a> {
 /// keeping `failing_phase` pointed at the phase in flight.
 fn run_convention_phases(
     a: &ConventionPhaseArgs<'_>,
-    skip: &dyn Fn(Phase) -> bool,
+    schedule: &PhaseSchedule,
     failing_phase: &mut Option<Phase>,
 ) -> Result<(), DevError> {
     // The convention phases share one green line: each is seconds at most
     // and "ok" plus its counts is all a pass has to say.
     let started = std::time::Instant::now();
     conventions_open();
-    let result = run_convention_phases_inner(a, skip, failing_phase);
+    let result = run_convention_phases_inner(a, schedule, failing_phase);
     conventions_close(result.is_ok(), started.elapsed());
     result
 }
 
 fn run_convention_phases_inner(
     a: &ConventionPhaseArgs<'_>,
-    skip: &dyn Fn(Phase) -> bool,
+    schedule: &PhaseSchedule,
     failing_phase: &mut Option<Phase>,
 ) -> Result<(), DevError> {
     // One working-tree snapshot for every file scanner below.
     let tree = LazyTree::new(a.project_root);
 
-    if !skip(Phase::Gremlins) {
+    if !schedule.skips(Phase::Gremlins) {
         start_phase(failing_phase, Phase::Gremlins);
         run_gremlins(&tree, a.gremlins_cfg, a.fix_gremlins)?;
     }
 
-    if !skip(Phase::Header) {
+    if !schedule.skips(Phase::Header) {
         start_phase(failing_phase, Phase::Header);
         run_header(&tree, a.header_cfg)?;
     }
 
-    if !skip(Phase::Textlint) {
+    if !schedule.skips(Phase::Textlint) {
         start_phase(failing_phase, Phase::Textlint);
         run_textlint(&tree, a.textlint_rules)?;
     }
 
-    if !skip(Phase::Manifest) {
+    if !schedule.skips(Phase::Manifest) {
         start_phase(failing_phase, Phase::Manifest);
         run_manifest(&tree, a.manifest_cfg)?;
     }
 
-    if !skip(Phase::Bench) {
+    if !schedule.skips(Phase::Bench) {
         start_phase(failing_phase, Phase::Bench);
         run_bench(a.benches)?;
     }
 
-    if !skip(Phase::ScriptCheck) {
+    if !schedule.skips(Phase::ScriptCheck) {
         start_phase(failing_phase, Phase::ScriptCheck);
         run_script_checks(a.project_root, a.script_checks, Stage::PreClippy)?;
     }
 
-    if !skip(Phase::DependencyRules) {
+    if !schedule.skips(Phase::DependencyRules) {
         start_phase(failing_phase, Phase::DependencyRules);
         run_dependency_rules(a.project_root, a.dependency_rules, a.commands)?;
     }
 
-    if !skip(Phase::PublishCycle) {
+    if !schedule.skips(Phase::PublishCycle) {
         start_phase(failing_phase, Phase::PublishCycle);
         run_publish_cycle(a.project_root, a.commands)?;
     }
@@ -841,7 +847,6 @@ struct BuildPhaseArgs<'a> {
     doctests: bool,
     /// The complete claim owes doctests (no `doctests` quarantine) and some
     /// member has a doctested target, so a workspace-shaped carrier must run.
-    workspace_doctests_owed: bool,
     commands: bool,
     extra_args: &'a [String],
     /// Joined before the prepare phase lists anything.
@@ -888,18 +893,15 @@ struct Prepared {
 #[allow(clippy::too_many_arguments)]
 fn run_build_phases(
     a: &BuildPhaseArgs<'_>,
-    skip: &dyn Fn(Phase) -> bool,
+    schedule: &PhaseSchedule,
     failing_phase: &mut Option<Phase>,
     ledger: &mut ReachLedger,
     collected_timings: Option<&mut Vec<TestTiming>>,
     run_report: &mut RunReport,
 ) -> Result<(), PhaseFailure> {
-    // A refusal here prints through `finish_check`, like every error that is
-    // not `DevError::Reported`.
-    verify_doc_only_rules(a)?;
-    run_diagnostic_phases(a, skip, failing_phase, ledger)?;
+    run_diagnostic_phases(a, schedule, failing_phase, ledger)?;
 
-    if !skip(Phase::ScriptCheck) {
+    if !schedule.skips(Phase::ScriptCheck) {
         start_phase(failing_phase, Phase::ScriptCheck);
         run_script_checks(a.project_root, a.script_checks, Stage::PreTest)?;
     }
@@ -907,14 +909,13 @@ fn run_build_phases(
     let certifying = a.claim.requires_attribution();
     let mut test_failure: Option<PhaseFailure> = None;
     let mut prepared: Option<Prepared> = None;
-    if !skip(Phase::Test) {
-        // A `-p` that rules every lane out of the test phase is refused
-        // before preparation, under the test phase's name: a run that will
-        // test nothing compiles nothing for it.
-        if a.selections.test.refusal().is_some() {
-            start_phase(failing_phase, Phase::Test);
-            a.selections.test.check_refusal()?;
-        }
+    // A `-p` that rules every lane out of the test phase is refused before
+    // preparation, under the test phase's name.
+    if matches!(schedule.skip_reason(Phase::Prepare), Some(PhaseSkip::TestRefused)) {
+        start_phase(failing_phase, Phase::Test);
+        a.selections.test.check_refusal()?;
+    }
+    if !schedule.skips(Phase::Prepare) {
         // Every run prepares: the execution inventory is what a stop is
         // reported against, certifying or not. Only the certifying claim
         // makes a preparation failure fatal.
@@ -978,7 +979,7 @@ fn run_build_phases(
             journal_close();
         }
     }
-    finish_build_phases(a, skip, failing_phase, prepared, run_report, test_failure)
+    finish_build_phases(a, schedule, failing_phase, prepared, run_report, test_failure)
 }
 
 /// The `prepare` phase: plan the whole invocation, persist the plan, open the
@@ -1089,11 +1090,11 @@ fn run_prepare_phase(a: &BuildPhaseArgs<'_>, certifying: bool) -> Result<Prepare
 /// Both run over every lane, the `[[lint_sweep]]` ones included.
 fn run_diagnostic_phases(
     a: &BuildPhaseArgs<'_>,
-    skip: &dyn Fn(Phase) -> bool,
+    schedule: &PhaseSchedule,
     failing_phase: &mut Option<Phase>,
     ledger: &mut ReachLedger,
 ) -> Result<(), PhaseFailure> {
-    if !skip(Phase::Clippy) {
+    if !schedule.skips(Phase::Clippy) {
         start_phase(failing_phase, Phase::Clippy);
         run_clippy_phase(
             a.project_root,
@@ -1107,7 +1108,7 @@ fn run_diagnostic_phases(
         )?;
     }
 
-    if !skip(Phase::Rustdoc) {
+    if !schedule.skips(Phase::Rustdoc) {
         start_phase(failing_phase, Phase::Rustdoc);
         run_rustdoc_phase(
             a.project_root,
@@ -1128,7 +1129,7 @@ fn run_diagnostic_phases(
 /// fixture-lint.
 fn finish_build_phases(
     a: &BuildPhaseArgs<'_>,
-    skip: &dyn Fn(Phase) -> bool,
+    schedule: &PhaseSchedule,
     failing_phase: &mut Option<Phase>,
     prepared: Option<Prepared>,
     run_report: &mut RunReport,
@@ -1140,7 +1141,7 @@ fn finish_build_phases(
     // needs no process the shutdown flag would refuse, and the worksheet is
     // most needed exactly on the unhealthy runs.
     if let Some(prepared) = prepared {
-        if a.claim.enumerates_universe() {
+        if !schedule.skips(Phase::Coverage) {
             // Stays on the phase that failed - the audit only contributes its
             // findings and counts there.
             if test_failure.is_none() {
@@ -1186,8 +1187,8 @@ fn finish_build_phases(
     // markdown-only shortcut) also leaves `test_failure` empty, and a
     // post-test check run there judges a test phase that never happened.
     // Named, not silent - a narrowed run must never look like a full one.
-    if !skip(Phase::ScriptCheck) {
-        if skip(Phase::Test) {
+    if !schedule.skips(Phase::ScriptCheck) {
+        if schedule.skips(Phase::Test) {
             let held = a.script_checks.iter().filter(|c| c.stage == Stage::PostTest).count();
             if held > 0 {
                 output::run_msg(&format!(
@@ -1204,7 +1205,7 @@ fn finish_build_phases(
     // Last on purpose: per-member package-mode resolves and a fixture's own
     // dependency build are the most expensive compiles on a cold store, and
     // the repo's ordering rule is cheap-fails-first.
-    if !skip(Phase::MemberCheck) {
+    if !schedule.skips(Phase::MemberCheck) {
         start_phase(failing_phase, Phase::MemberCheck);
         run_member_check_phase(
             a.project_root,
@@ -1213,7 +1214,7 @@ fn finish_build_phases(
             a.commands,
         )?;
     }
-    if !skip(Phase::FixtureLint) {
+    if !schedule.skips(Phase::FixtureLint) {
         // Fixture preflight reads the live tree before its own Cargo work.
         // Keep it after the scripts that can prepare fixture inputs.
         start_phase(failing_phase, Phase::FixtureLint);
@@ -1224,8 +1225,8 @@ fn finish_build_phases(
     Ok(())
 }
 
-/// The doc-only rules that need resolved sweeps, the CLI args, or the tree -
-/// checked before anything compiles:
+/// The doc-only rules for resolved sweeps and CLI args. Planning decides
+/// them, and the run reports them at the build-phase boundary.
 ///
 /// - A run containing a doc-only sweep refuses forwarded cargo target
 ///   selectors: `--doc` is exclusive in cargo, and stripping the selector for
@@ -1239,44 +1240,35 @@ fn finish_build_phases(
 ///   `skip`/`only` could never be audited for liveness and a dead one would
 ///   silently reshape the doctest run under a complete claim. Compose the
 ///   doc twin as its own filterless lane.
-/// - Under `certifies = "complete"` owing doctests (no `doctests`
-///   quarantine, and some member has a doctested target), some sweep -
-///   configured or derived - must be a WORKSPACE-SHAPED doctest carrier:
-///   `packages` empty, and either `test_exclude_packages` non-empty (which
-///   forces an explicit `--workspace`, the exclusion reported like every
-///   other declared narrowing) or the bare selection confirmed to be the
-///   whole workspace. The derived carriers cover every tested build, but a
-///   member no lane selects is in none of them: without a workspace-shaped
-///   carrier its doctests would stop running unseen - the audit cannot see
-///   doctests, so this structural rule is the only guard.
-fn verify_doc_only_rules(a: &BuildPhaseArgs<'_>) -> Result<(), DevError> {
-    // Every configured doc-only sweep, for the structural carrier rule below.
+fn verify_doc_only_rules(
+    sweeps: &[PlannedSweep],
+    test: &PhaseSelection,
+    extra_args: &[String],
+    claim: Claim,
+) -> Result<(), DevError> {
     let is_doc_only = |s: &PlannedSweep| matches!(s.lane_exec(), LaneExec::DocOnly { .. });
-    let doc_sweeps: Vec<&PlannedSweep> =
-        a.tested().iter().filter(|s| is_doc_only(s)).collect();
     // The execution-compatibility rules judge only the doc-only lanes this
     // invocation will attempt: a lane the Test selection excludes (an
     // out-of-scope `-p`) or a disabled Test phase never runs `--doc`, so it
     // cannot conflict with a forwarded selector or a run shape.
-    let attempted: Vec<&PlannedSweep> = a
-        .tested()
+    let mut attempted = sweeps
         .iter()
         .enumerate()
-        .filter(|(i, s)| is_doc_only(s) && a.selections.test.attempt(LaneIdx::new(*i)).is_some())
+        .filter(|(i, s)| is_doc_only(s) && test.attempt(LaneIdx::new(*i)).is_some())
         .map(|(_, s)| s)
-        .collect();
-    if !attempted.is_empty() {
-        let (selectors, _) = ForwardedArgs::parse(a.extra_args).partition_targets();
+        .peekable();
+    if let Some(first) = attempted.peek() {
+        let (selectors, _) = ForwardedArgs::parse(extra_args).partition_targets();
         if !selectors.is_empty() {
             return Err(DevError::Config(format!(
                 "sweep '{}' is doc-only (`cargo test --doc`, an exclusive selector), and the \
                  forwarded args carry the target selector(s) {}. Drop them, or run a profile \
                  without the doc-only sweep.",
-                attempted[0].label,
+                first.label,
                 selectors.join(" ")
             )));
         }
-        for s in &attempted {
+        for s in attempted {
             // Isolation cannot reach a doc-only lane at all (`LaneExec`
             // resolution refuses the combination); delegated threads can.
             if s.lane_exec().threads().is_some_and(Threads::is_cargo_mediated) {
@@ -1289,10 +1281,10 @@ fn verify_doc_only_rules(a: &BuildPhaseArgs<'_>) -> Result<(), DevError> {
             }
         }
     }
-    if !a.claim.enumerates_universe() {
+    if !claim.enumerates_universe() {
         return Ok(());
     }
-    for s in &doc_sweeps {
+    for s in sweeps.iter().filter(|s| is_doc_only(s)) {
         let filters = s.lane_filters();
         if !filters.filters.is_empty()
             || !filters.targets.is_empty()
@@ -1308,29 +1300,43 @@ fn verify_doc_only_rules(a: &BuildPhaseArgs<'_>) -> Result<(), DevError> {
             )));
         }
     }
-    if a.workspace_doctests_owed {
-        let whole =
-            build::project_info(Some(a.project_root))?.bare_selection_is_whole_workspace;
-        // Derived carriers count: one cloned from a workspace-shaped lane is
-        // as workspace-shaped as its source.
-        let carrier = a.tested().iter().any(|s| {
-            let carries = lane_runs_doctests(s, a.doctests);
-            let workspace_shaped =
-                s.packages.is_empty() && (!s.test_exclude_packages.is_empty() || whole);
-            carries && workspace_shaped
-        });
-        if !carrier {
-            return Err(DevError::Config(
-                "this \"complete\" profile owes doctests but no referenced sweep carries \
-                 workspace doctests: every lane is package-scoped or narrower than the \
-                 workspace, so a member no lane selects would have its doctests stop running \
-                 unseen. Add a workspace-shaped `doc_only = true` [[check]] entry to the \
-                 profile (its `packages` empty; `test_exclude_packages` is allowed and \
-                 reported), or justify the absence with a `[[quarantine]] category = \
-                 \"doctests\"` entry."
-                    .into(),
-            ));
-        }
+    Ok(())
+}
+
+/// Under `certifies = "complete"` owing doctests (no `doctests`
+/// quarantine, and some member has a doctested target), some sweep -
+/// configured or derived - must be a WORKSPACE-SHAPED doctest carrier:
+/// `packages` empty, and either `test_exclude_packages` non-empty (which
+/// forces an explicit `--workspace`, the exclusion reported like every
+/// other declared narrowing) or the bare selection confirmed to be the
+/// whole workspace. The derived carriers cover every tested build, but a
+/// member no lane selects is in none of them: without a workspace-shaped
+/// carrier its doctests would stop running unseen - the audit cannot see
+/// doctests, so this structural rule is the only guard.
+fn verify_workspace_doc_carrier(
+    sweeps: &[PlannedSweep],
+    doctests: bool,
+    whole: bool,
+) -> Result<(), DevError> {
+    // Derived carriers count: one cloned from a workspace-shaped lane is
+    // as workspace-shaped as its source.
+    let carrier = sweeps.iter().any(|s| {
+        let carries = lane_runs_doctests(s, doctests);
+        let workspace_shaped =
+            s.packages.is_empty() && (!s.test_exclude_packages.is_empty() || whole);
+        carries && workspace_shaped
+    });
+    if !carrier {
+        return Err(DevError::Config(
+            "this \"complete\" profile owes doctests but no referenced sweep carries \
+             workspace doctests: every lane is package-scoped or narrower than the \
+             workspace, so a member no lane selects would have its doctests stop running \
+             unseen. Add a workspace-shaped `doc_only = true` [[check]] entry to the \
+             profile (its `packages` empty; `test_exclude_packages` is allowed and \
+             reported), or justify the absence with a `[[quarantine]] category = \
+             \"doctests\"` entry."
+                .into(),
+        ));
     }
     Ok(())
 }

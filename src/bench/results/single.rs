@@ -5,6 +5,7 @@
 
 use std::fmt::Write;
 
+use super::super::evidence::{STDERR_DISPLAY_CHARS, stderr_diagnostic_line};
 use super::super::store::{
     CaptureOutcome, Child, ChildEnding, ExecutableIdentity, IterationOutcome, MarkView,
     Measurement, RunDocument, RunOutcome, StderrCapture, StderrTail, StoredRun,
@@ -363,10 +364,8 @@ fn child(out: &mut String, idx: usize, child: &Child) {
     }
 }
 
-/// The stderr tail lines a child's view shows at most, and their characters
-/// together, escapes and omission markers included.
+/// The stderr tail lines a child's view shows at most.
 const STDERR_SHOWN_LINES: usize = 10;
-const STDERR_SHOWN_CHARS: usize = 2000;
 
 /// A child's stderr capture: its size and state, then the last few lines of
 /// its kept tail, bounded and with control characters escaped.
@@ -392,20 +391,11 @@ fn stderr_lines(out: &mut String, stderr: &StderrCapture) {
         format_args!("           stderr {size}{unreleased}{state}"),
     );
     let Some(text) = text else { return };
-    let lines: Vec<&str> = text.lines().collect();
     let mut shown: Vec<String> = Vec::new();
-    let mut budget = STDERR_SHOWN_CHARS;
-    for line in lines.iter().rev().take(STDERR_SHOWN_LINES) {
-        let escaped: Vec<char> = line.chars().flat_map(char::escape_debug).collect();
-        if escaped.len() > budget && budget < 3 {
+    let mut budget = STDERR_DISPLAY_CHARS;
+    for line in text.lines().rev().take(STDERR_SHOWN_LINES) {
+        let Some(line) = stderr_diagnostic_line(line, budget) else {
             break;
-        }
-        let line: String = if escaped.len() > budget {
-            // Room for the marker, so the lines shown stay within the bound.
-            let keep = budget.saturating_sub(3);
-            escaped[..keep].iter().chain(['.'; 3].iter()).collect()
-        } else {
-            escaped.iter().collect()
         };
         budget = budget.saturating_sub(line.chars().count());
         shown.push(line);

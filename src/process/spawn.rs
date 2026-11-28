@@ -410,7 +410,6 @@ impl ChildPolicy {
         if isolation.is_process_group() {
             inner.process_group(0);
         }
-        crate::oom::protect_child(&mut inner);
         FullEnvCommand {
             inner,
             admission: env.admission.clone(),
@@ -421,7 +420,6 @@ impl ChildPolicy {
     /// Apply capability and lifecycle policy after the caller finishes its
     /// command environment. Cargo evaluation remains in `command`.
     pub(crate) fn apply_runtime_policy(self, cmd: &mut Command) {
-        crate::oom::protect_child(cmd);
         if self.needs_parent_death() {
             crate::shutdown::die_with_parent(cmd);
         }
@@ -489,19 +487,24 @@ fn spawn_command(
     on_spawn: Option<&dyn Fn(u32)>,
 ) -> Result<std::process::Child, DevError> {
     let program = command.get_program().to_string_lossy().into_owned();
-    let gate = LaunchGuard::arm(&mut command, &program)?;
-    let child = admission
-        .at_spawn(|| command.spawn())?
-        .map_err(|error| gate.classify(DevError::Spawn { program, error }))?;
+    let gate = LaunchGuard::arm(&mut command, &program, true)?;
+    let child = match admission.at_spawn(|| command.spawn())? {
+        Ok(child) => child,
+        Err(error) => return Err(gate.classify(DevError::Spawn { program, error })),
+    };
     if let Some(on_spawn) = on_spawn {
         on_spawn(child.id());
     }
+    // A successful spawn cannot have a gate refusal. Read its optional OOM
+    // outcome after publishing the child to its supervisor.
+    drop(read_launch_marker(&gate.reader, &program));
     Ok(child)
 }
 
 /// The byte a child writes to its gate pipe when the launch gate refuses it.
 const GATE_REFUSED: u8 = b's';
 const EXEC_REACHED: u8 = b'x';
+const OOM_FAILED: u8 = b'o';
 
 /// The admission of one launch against a stop.
 ///
@@ -511,8 +514,8 @@ const EXEC_REACHED: u8 = b'x';
 /// invalidated. A child whose load precedes the stop is an ordinary tracked
 /// child. Stopping never waits for a fork or exec.
 ///
-/// Only the marker tells a refusal from any other spawn failure, so a real
-/// setup or exec error that races a stop keeps its meaning.
+/// Only the refusal marker distinguishes a stop from another spawn error.
+/// For ordinary children this pipe also carries the optional OOM outcome.
 struct LaunchGuard {
     reader: std::os::fd::OwnedFd,
 }
@@ -520,17 +523,20 @@ struct LaunchGuard {
 impl LaunchGuard {
     /// Refuse a launch during a stop, else register the child's gate
     /// as the command's last `pre_exec` step.
-    fn arm(command: &mut Command, program: &str) -> Result<Self, DevError> {
+    fn arm(command: &mut Command, program: &str, adjust_oom: bool) -> Result<Self, DevError> {
         use std::os::unix::process::CommandExt as _;
         let (permit, reader, writer) = gate_parts(program)?;
         let signal = writer.as_raw_fd();
         // SAFETY: the closure runs between fork and exec and calls only an
-        // atomic load and write(2) on memory and a descriptor prepared before
-        // the fork. The writer is close-on-exec and dropped by the parent
-        // with the command, after the spawn.
+        // OOM adjustment and the gate's atomic load and writes to a descriptor
+        // prepared before the fork. The close-on-exec writer is dropped by
+        // the parent with the command, after the spawn.
         unsafe {
             command.pre_exec(move || {
                 let _keep = &writer;
+                if adjust_oom {
+                    adjust_child_oom(signal);
+                }
                 check_launch_permit(&permit, signal)
             });
         }
@@ -540,7 +546,10 @@ impl LaunchGuard {
     /// A failed spawn's error: [`DevError::Interrupted`] when the child's
     /// gate refused it, else `error` as it is.
     fn classify(&self, error: DevError) -> DevError {
-        match read_marker(&self.reader) {
+        let DevError::Spawn { program, .. } = &error else {
+            return error;
+        };
+        match read_launch_marker(&self.reader, program) {
             Ok(Some(GATE_REFUSED)) => return DevError::Interrupted,
             Err(read_error) => {
                 crate::output::warn(&format!("cannot read the launch marker: {read_error}"));
@@ -596,16 +605,50 @@ fn check_launch_permit(
     Err(std::io::Error::from_raw_os_error(libc::ECANCELED))
 }
 
+/// Send an optional OOM error before the gate or exact-exec marker. The
+/// complete packet fits in one atomic pipe write and never refuses a launch.
+fn adjust_child_oom(writer: RawFd) {
+    if let Err(error) = crate::oom::protect_child() {
+        let errno = error.raw_os_error().unwrap_or(libc::EIO);
+        let mut packet = [OOM_FAILED; 1 + std::mem::size_of::<libc::c_int>()];
+        packet[1..].copy_from_slice(&errno.to_ne_bytes());
+        write_launch_record(writer, &packet).ok();
+    }
+}
+
+fn read_launch_marker(reader: &std::os::fd::OwnedFd, program: &str) -> std::io::Result<Option<u8>> {
+    let marker = read_marker(reader)?;
+    if marker != Some(OOM_FAILED) {
+        return Ok(marker);
+    }
+    let mut bytes = [0; std::mem::size_of::<libc::c_int>()];
+    for byte in &mut bytes {
+        *byte = read_marker(reader)?.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "incomplete OOM score outcome",
+            )
+        })?;
+    }
+    crate::oom::report_failure(program, libc::c_int::from_ne_bytes(bytes));
+    read_marker(reader)
+}
+
 /// Write the child-side marker without allocating or blocking after fork.
 /// An interrupted write made no progress. Any other failure is a spawn
 /// setup error, and the child still cannot reach exec.
 fn write_marker(writer: std::os::fd::RawFd, byte: u8) -> std::io::Result<()> {
+    write_launch_record(writer, &[byte])
+}
+
+fn write_launch_record(writer: RawFd, record: &[u8]) -> std::io::Result<()> {
     retry_marker_write(|| {
-        // SAFETY: the byte is live for the call and write checks the fd.
-        match unsafe { libc::write(writer, (&raw const byte).cast(), 1) } {
-            1 => Ok(()),
-            0 => Err(std::io::Error::from_raw_os_error(libc::EIO)),
-            _ => Err(std::io::Error::last_os_error()),
+        // SAFETY: the record is live for the call and write checks the fd.
+        let result = unsafe { libc::write(writer, record.as_ptr().cast(), record.len()) };
+        match usize::try_from(result) {
+            Ok(n) if n == record.len() => Ok(()),
+            Ok(_) => Err(std::io::Error::from_raw_os_error(libc::EIO)),
+            Err(_) => Err(std::io::Error::last_os_error()),
         }
     })
 }
@@ -619,9 +662,9 @@ fn retry_marker_write(mut write: impl FnMut() -> std::io::Result<()>) -> std::io
     }
 }
 
-/// The one byte a failed child left in its marker pipe, if any. Once spawn
-/// has returned, the child's marker is in the pipe or never will be. EOF
-/// and an empty non-blocking pipe both mean the child left no marker.
+/// Read one byte of the launch record. Once spawn has returned, the child's
+/// records are already in the pipe. EOF and an empty non-blocking pipe both
+/// mean there are no bytes left to read.
 fn read_marker(reader: &std::os::fd::OwnedFd) -> std::io::Result<Option<u8>> {
     let mut byte = [0u8; 1];
     loop {
@@ -709,7 +752,7 @@ pub(crate) fn spawn_detached(
     }
     // Detachment decides who owns the process, not whether it may start: a
     // serve launched during a stop is refused like any launch.
-    let gate = LaunchGuard::arm(&mut command, &program)?;
+    let gate = LaunchGuard::arm(&mut command, &program, false)?;
     let child = command
         .spawn()
         .map_err(|error| gate.classify(DevError::Spawn { program, error }))?;
@@ -888,12 +931,12 @@ pub(crate) fn spawn_exact(command: ExactCommand) -> Result<std::process::Child, 
     let (permit, reader, writer) = gate_parts(&program).map_err(ExactSpawnError::Setup)?;
     let signal = writer.as_raw_fd();
     // SAFETY: the closure runs between fork and exec and calls only
-    // async-signal-safe functions (an atomic load, write, execve) on memory
-    // prepared before the fork; it is registered last, so every other setup
-    // has run. A marker that cannot be written fails the spawn unmarked, as
-    // a setup failure: brokkr's, never a refusal of the program.
+    // async-signal-safe functions on memory prepared before the fork. This
+    // hook is last. A missing required marker means a setup failure, while
+    // reporting the OOM adjustment is best effort.
     unsafe {
         command.pre_exec(move || {
+            adjust_child_oom(signal);
             check_launch_permit(&permit, signal)?;
             write_marker(signal, EXEC_REACHED)?;
             libc::execve(exact.path(), exact.argv(), exact.envp());
@@ -904,7 +947,8 @@ pub(crate) fn spawn_exact(command: ExactCommand) -> Result<std::process::Child, 
         .at_spawn(|| command.spawn())
         .map_err(ExactSpawnError::Setup)?;
     drop(writer);
-    spawned.map_err(|error| classify_exact_failure(read_marker(&reader), error, setup))
+    let marker = read_launch_marker(&reader, &program);
+    spawned.map_err(|error| classify_exact_failure(marker, error, setup))
 }
 
 fn classify_exact_failure(
@@ -912,8 +956,8 @@ fn classify_exact_failure(
     error: std::io::Error,
     setup: impl FnOnce(std::io::Error) -> ExactSpawnError,
 ) -> ExactSpawnError {
-    // The private pipe has two defined bytes. Anything else leaves the
-    // failing stage unestablished, so treat it as a setup failure.
+    // After the optional OOM outcome, two marker bytes identify the stage.
+    // Anything else leaves it unestablished, so treat it as a setup failure.
     match marker {
         Ok(Some(GATE_REFUSED)) => ExactSpawnError::Setup(DevError::Interrupted),
         Ok(Some(EXEC_REACHED)) => ExactSpawnError::Exec(error),

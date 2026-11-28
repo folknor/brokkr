@@ -793,20 +793,7 @@ impl LaneFilters {
 
     /// Whether the complete launch argv executes ignored tests.
     pub fn runs_ignored_with<'a>(&self, extra: impl IntoIterator<Item = &'a str>) -> bool {
-        if self.include_ignored {
-            return true;
-        }
-        let mut args = extra.into_iter();
-        while let Some(arg) = args.next() {
-            match arg {
-                "--skip" => {
-                    args.next();
-                }
-                "--include-ignored" | "--ignored" => return true,
-                _ => {}
-            }
-        }
-        false
+        self.include_ignored || crate::test_runner::LibtestArgs::runs_ignored(extra)
     }
 
     /// Render cargo's target selectors at the launch boundary.

@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use crate::build_purpose::environment::worktree_env;
 use crate::cargo::metadata::{self, PackageId, Query};
 use crate::config::BinConfig;
 use crate::error::{DevError, EXIT_SUCCESS};
@@ -72,8 +73,12 @@ struct Discovered {
 
 /// Discover every bin and executable example target in the workspace via
 /// `cargo metadata --no-deps`.
-fn discover(project_root: &Path) -> Result<Discovered, DevError> {
-    let metadata = metadata::load(project_root, Query::workspace(), &[], None)?;
+fn discover(project_root: &Path, env: &[(String, String)]) -> Result<Discovered, DevError> {
+    let env: Vec<_> = env
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    let metadata = metadata::load(project_root, Query::workspace(), &env, None)?;
     runnables_of(&metadata)
 }
 
@@ -245,7 +250,9 @@ pub fn cmd_run(
     args: &[String],
     lock: Option<&crate::lockfile::LockGuard>,
 ) -> Result<(), DevError> {
-    let discovered = discover(build_root)?;
+    // Discovery, the captured build and the launching Cargo share the pins.
+    let env = worktree_env(build_root);
+    let discovered = discover(build_root, &env)?;
     let Some(target) = resolve_target(&discovered, cfg, name)? else {
         return Ok(());
     };
@@ -259,21 +266,9 @@ pub fn cmd_run(
         features: crate::build_purpose::Features::values(feat.features, feat.all, feat.no_default),
         unification: Vec::new(),
         targets: Vec::new(),
-        env: Vec::new(),
+        env,
         build_root: Some(build_root),
     });
-    // One recipe for the build and the launch. A worktree builds into its own
-    // target dir, as `build::cargo_build` isolates it, and the launching
-    // `cargo run` must see the same dir or it would build elsewhere.
-    // The build dir is pinned beside it: an inherited absolute
-    // `build.build-dir` would otherwise share intermediates and fingerprints
-    // between the commit and the live tree.
-    let mut env = shape.env;
-    if let Some(dir) = crate::build::cargo_target_dir_override(build_root) {
-        env.retain(|(key, _)| key != "CARGO_TARGET_DIR" && key != "CARGO_BUILD_BUILD_DIR");
-        env.push(("CARGO_TARGET_DIR".into(), dir.clone()));
-        env.push(("CARGO_BUILD_BUILD_DIR".into(), dir));
-    }
     // Always name the target explicitly. `-p` alone leaves a multi-bin
     // package ambiguous, and cargo bails rather than guessing.
     let mut selection = shape.args;
@@ -289,7 +284,7 @@ pub fn cmd_run(
     build_args.push("--message-format=json".into());
     // Cover evaluation, preflight and the handoff between the two cargos.
     let _interrupts = crate::shutdown::SigtermGuard::install();
-    let inputs = CargoInputs::prepare(&build_args, build_root, &env)?;
+    let inputs = CargoInputs::prepare(&build_args, build_root, &shape.env)?;
     let launch = prepare_launch(build_root, run_dir, &inputs)?;
     crate::build::cargo_captured(
         &build_args,
@@ -452,7 +447,7 @@ pub(crate) fn cmd_build_probed(
     choice: Option<crate::build::RustProfile>,
     feat: &FeatureArgs<'_>,
 ) -> Result<Option<PendingLaunch>, DevError> {
-    let discovered = discover(build_root)?;
+    let discovered = discover(build_root, &worktree_env(build_root))?;
     let Some(target) = resolve_target(&discovered, cfg, name)? else {
         return Ok(None);
     };
@@ -505,7 +500,7 @@ pub fn cmd_build(
     choice: Option<crate::build::RustProfile>,
     feat: &FeatureArgs<'_>,
 ) -> Result<PathBuf, DevError> {
-    let discovered = discover(build_root)?;
+    let discovered = discover(build_root, &worktree_env(build_root))?;
     let Some(target) = resolve_target(&discovered, cfg, name)? else {
         return Err(DevError::Refused(
             "no target chosen: name one (`brokkr build <name>`) or set [bin] default".into(),
@@ -544,12 +539,19 @@ fn build_config(
 /// so a live-tree edit between arms (a second package gaining the same
 /// target name, which must refuse) would go unseen, even by an arm whose own
 /// tree reads clean. A failed query is not cached either way.
+/// This query supplies the target identity. A bench's rustflags subdirectory
+/// is selected later, when the build recipe is known.
 pub(crate) fn resolve_build_target(
     build_root: &Path,
     cfg: Option<&BinConfig>,
     name: Option<&str>,
 ) -> Result<(crate::build::BuildPackage, String, bool), DevError> {
-    let metadata = metadata::load_fresh(build_root, &Query::workspace(), &[], None)?;
+    let pins = worktree_env(build_root);
+    let env: Vec<_> = pins
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    let metadata = metadata::load_fresh(build_root, &Query::workspace(), &env, None)?;
     let discovered = runnables_of(&metadata)?;
     let Some(target) = resolve_target(&discovered, cfg, name)? else {
         return Err(DevError::Refused(
@@ -587,7 +589,7 @@ pub(crate) fn snapshot_executable(exe: &Path, store: &Path) -> Result<(PathBuf, 
     let mut source = std::fs::File::open(exe)?;
     let permissions = source.metadata()?.permissions();
     std::io::copy(&mut source, &mut copy)?;
-    let digest = crate::preflight::compute_file_digest(&staging.0)?;
+    let digest = crate::preflight::compute_file_digest(staging.path())?;
     let digest_name = digest.to_string();
     let dir = store.join(&digest_name);
     let dest = dir.join(file_name);
@@ -602,8 +604,7 @@ pub(crate) fn snapshot_executable(exe: &Path, store: &Path) -> Result<(PathBuf, 
         return Ok((dest, digest_name));
     }
     copy.set_permissions(permissions)?;
-    drop(copy);
-    staging.publish(&dest)?;
+    staging.publish(&copy, &dest)?;
     Ok((dest, digest_name))
 }
 
@@ -644,13 +645,20 @@ pub(crate) fn is_staging_copy_name(name: &str) -> bool {
 }
 
 /// An exclusive staging file for a snapshot or embedded launch helper.
-/// Drop removes a partial or unused copy. Publication renames it into place.
-pub(crate) struct Staging(PathBuf);
+/// Drop removes a partial or unused copy. Publication renames it into place
+/// through [`crate::atomic_write::publish_prepared`], from the directory the
+/// stage was created in. The stage stays private at `0600` until the caller
+/// sets its final mode; the copy is rebuildable, so it is not synced.
+pub(crate) struct Staging {
+    path: PathBuf,
+    dir: std::fs::File,
+}
 
 impl Staging {
     pub(crate) fn create(dir: &Path) -> std::io::Result<(Self, std::fs::File)> {
         use std::os::unix::fs::OpenOptionsExt;
 
+        let dir_handle = open_directory(dir)?;
         static NEXT: AtomicU64 = AtomicU64::new(0);
         loop {
             let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -661,31 +669,67 @@ impl Staging {
                 .mode(0o600)
                 .open(&path)
             {
-                Ok(file) => return Ok((Self(path), file)),
+                Ok(file) => {
+                    return Ok((
+                        Self {
+                            path,
+                            dir: dir_handle,
+                        },
+                        file,
+                    ));
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
             }
         }
     }
 
-    pub(crate) fn publish(mut self, dest: &Path) -> std::io::Result<()> {
-        std::fs::rename(&self.0, dest)?;
-        self.0.clear();
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Rename the still-open `staged` copy to `dest`. The stage is cleared
+    /// only after the rename succeeds; on failure Drop removes it.
+    pub(crate) fn publish(mut self, staged: &std::fs::File, dest: &Path) -> std::io::Result<()> {
+        let name = |path: &Path| {
+            path.file_name()
+                .map(std::ffi::OsStr::to_owned)
+                .ok_or_else(|| {
+                    std::io::Error::other(format!("{} names no file", output::path(path)))
+                })
+        };
+        let from = name(&self.path)?;
+        let to = name(dest)?;
+        let parent = dest
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty());
+        let to_dir = open_directory(parent.unwrap_or_else(|| Path::new(".")))?;
+        crate::atomic_write::publish_prepared(&self.dir, &from, staged, &to_dir, &to)?;
+        self.path.clear();
         Ok(())
     }
 }
 
+fn open_directory(dir: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(dir)
+}
+
 impl Drop for Staging {
     fn drop(&mut self) {
-        if self.0.as_os_str().is_empty() {
+        if self.path.as_os_str().is_empty() {
             return;
         }
-        match std::fs::remove_file(&self.0) {
+        match std::fs::remove_file(&self.path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => output::warn(&format!(
                 "could not remove executable staging copy {}: {e}",
-                output::path(&self.0)
+                output::path(&self.path)
             )),
         }
     }
@@ -1189,7 +1233,7 @@ mod tests {
         let dir = crate::test_scratch::scratch("runnables", "staging");
         let (first, _first_file) = Staging::create(&dir).unwrap();
         let (second, _second_file) = Staging::create(&dir).unwrap();
-        assert_ne!(first.0, second.0);
+        assert_ne!(first.path, second.path);
         for entry in std::fs::read_dir(&dir).unwrap() {
             assert!(is_staging_copy_name(
                 entry.unwrap().file_name().to_str().unwrap()

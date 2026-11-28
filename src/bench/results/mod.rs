@@ -30,6 +30,7 @@ pub(crate) use single::{ending as child_ending, format_single};
 pub(crate) use table::format_table;
 
 use super::store::{self, RunFilter, StoredRun, wire};
+use crate::elf_section::provenance::SHORT_HASH_LEN;
 use crate::error::DevError;
 
 /// `results`' row filters as they apply to bench runs.
@@ -672,10 +673,11 @@ fn ms(us: i64) -> String {
     format!("{ms:.3} ms")
 }
 
-/// A commit as the views show it: eight hex digits, `-dirty` for a run of a
+/// A commit as the views show it: nine hex digits, `-dirty` for a run of a
 /// dirty tree.
 fn short_commit(run: &StoredRun) -> String {
-    let short: String = run.doc.commit.chars().take(8).collect();
+    // Stored rows and remote replies can reach the renderer without ID validation.
+    let short: String = run.doc.commit.chars().take(SHORT_HASH_LEN).collect();
     if run.doc.dirty {
         format!("{short}-dirty")
     } else {

@@ -7,7 +7,9 @@
 
 use std::io;
 use std::os::fd::BorrowedFd;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 
 use super::paths::Spelled;
 use super::store::{Access, Disposition, Lease, Resource};
@@ -311,13 +313,12 @@ pub(crate) fn hold_reads(paths: &[&Path]) -> Result<ReadHold, DevError> {
     let store = super::store().ok_or_else(|| {
         DevError::Config("$HOME is not set: the launch lease store has nowhere to live".into())
     })?;
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
     let _serial = super::serialize().map_err(|e| io_error("cannot reserve the inputs", e))?;
     let scan = store.scan();
     let resources = paths
         .iter()
         .map(|path| {
-            Spelled::of(path, &cwd)
+            Spelled::in_current_dir(path)
                 .map(|s| Resource::new(&s, Access::Read, Disposition::Reserve))
                 .map_err(|e| io_error(&format!("cannot resolve {}", crate::output::path(path)), e))
         })

@@ -1,5 +1,6 @@
 //! Cargo's recorded launch environment and the executable it identified.
-//! A direct launch uses the record only after checking freshness and bytes.
+//! A direct launch uses the record only after checking freshness and comparing
+//! the opened executable with the build and snapshot.
 //! The probe and saved serve files both decode into a map of unique OS
 //! assignments. Reject an entry that the map could only store by dropping
 //! it or choosing among duplicates. Each file has its own framing.
@@ -277,19 +278,48 @@ fn require_fresh(stdout: &[u8]) -> Result<(), DevError> {
 }
 
 fn verify_executable(probed: &Path, built: &Path, snapshot: &Path) -> Result<(), DevError> {
-    let built_meta = std::fs::metadata(built)?;
-    let meta = std::fs::metadata(probed)?;
-    if !meta.is_file() || (meta.dev(), meta.ino()) != (built_meta.dev(), built_meta.ino()) {
-        return Err(DevError::Refused(
-            "cargo's launch probe selected a different file from the build".into(),
-        ));
+    // The helper records the path it receives, so this checks the file the
+    // parent opens after the probe. An inode saved at build time would reject
+    // a fresh Cargo run that recreates the uplifted executable before handoff.
+    // Compare identity and bytes on the same opened probe file instead.
+    let refused = |why: &str| {
+        DevError::Refused(format!(
+            "cargo's launch probe {why} (probe {}, build {}, snapshot {})",
+            crate::output::path(probed),
+            crate::output::path(built),
+            crate::output::path(snapshot),
+        ))
+    };
+    let open = |path: &Path, flags| {
+        std::fs::File::options()
+            .read(true)
+            .custom_flags(flags)
+            .open(path)
+            .and_then(|file| file.metadata().map(|meta| (file, meta)))
+            .map_err(|error| {
+                refused(&format!(
+                    "could not inspect {}: {error}",
+                    crate::output::path(path),
+                ))
+            })
+    };
+    // O_PATH keeps the build-side check metadata-only. Nonblocking reads
+    // let a FIFO replacement fail the regular-file check without waiting.
+    let (_built_file, built_meta) = open(built, libc::O_PATH)?;
+    let (probe_file, probe_meta) = open(probed, libc::O_NONBLOCK)?;
+    if !probe_meta.is_file()
+        || (probe_meta.dev(), probe_meta.ino()) != (built_meta.dev(), built_meta.ino())
+    {
+        return Err(refused("selected a different file from the build"));
     }
-    let probe_bytes = BufReader::new(std::fs::File::open(probed)?);
-    let snapshot_bytes = BufReader::new(std::fs::File::open(snapshot)?);
-    if !same_bytes(probe_bytes, snapshot_bytes)? {
-        return Err(DevError::Refused(
-            "cargo's launch probe selected bytes different from the snapshot".into(),
-        ));
+    let (snapshot_file, snapshot_meta) = open(snapshot, libc::O_NONBLOCK)?;
+    if !snapshot_meta.is_file() {
+        return Err(refused("expected a regular snapshot file"));
+    }
+    let same = same_bytes(BufReader::new(probe_file), BufReader::new(snapshot_file))
+        .map_err(|error| refused(&format!("could not compare executable bytes: {error}")))?;
+    if !same {
+        return Err(refused("selected bytes different from the snapshot"));
     }
     Ok(())
 }

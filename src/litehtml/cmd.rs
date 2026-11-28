@@ -1226,19 +1226,38 @@ pub(crate) fn stale_script_cache_dirs() -> Vec<PathBuf> {
     let Ok(root) = script_cache_root() else {
         return Vec::new();
     };
-    let Ok(entries) = std::fs::read_dir(&root) else {
+    let mut scan = crate::maintenance::ScanErrors::default();
+    let Some(entries) = scan.read_dir(&root, &root) else {
+        scan.report("litehtml script cache scan", output::warn);
         return Vec::new();
     };
     let current = script_cache_key();
-    entries
-        .flatten()
-        .filter(|entry| entry.path().is_dir())
-        .filter_map(|entry| {
-            let name = entry.file_name().into_string().ok()?;
-            let ours = name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit());
-            (ours && name != current).then(|| entry.path())
-        })
-        .collect()
+    let mut stale = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                scan.entry(&root, error);
+                continue;
+            }
+        };
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let ours = name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit());
+        if !ours || name == current {
+            continue;
+        }
+        // Follow a symlink, as the cache's earlier eligibility check did.
+        let path = entry.path();
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_dir() => stale.push(path),
+            Ok(_) => {}
+            Err(error) => scan.entry(&path, error),
+        }
+    }
+    scan.report("litehtml script cache scan", output::warn);
+    stale
 }
 
 /// Private script/dependency cache keyed by the bundled package, lockfile,
@@ -1376,25 +1395,40 @@ fn ensure_pinned_chrome(project_root: &Path) -> Result<(), DevError> {
 // Prepare command
 // ---------------------------------------------------------------------------
 
+/// Check the path before setup. Node opens it later and handles stream inputs.
+fn check_script_input(path: &Path, label: &str) -> Result<(), DevError> {
+    let shown = output::path(path);
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => {
+            Err(DevError::Config(format!("{label} is a directory: {shown}")))
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(DevError::Config(format!("{label} not found: {shown}")))
+        }
+        Err(error) => Err(DevError::Config(format!(
+            "cannot inspect {label} {shown}: {error}"
+        ))),
+    }
+}
+
 pub(crate) fn prepare(
     project_root: &Path,
     litehtml_config: &LitehtmlConfig,
     input: &str,
     output_path: &str,
 ) -> Result<(), DevError> {
-    let ratio = litehtml_config.effective_fallback_aspect_ratio();
+    let input_path = project_root.join(input);
+    check_script_input(&input_path, "input file")?;
+
+    // Prepare embeds fixtures/Ahem.ttf from the directory with brokkr.toml.
+    // The sibling litehtml-rs owns renderer font lookup. Its fixture mode uses
+    // the renderer's compile-time CARGO_MANIFEST_DIR, which can differ here.
+    let ahem_path = project_root.join("fixtures").join("Ahem.ttf");
+    check_script_input(&ahem_path, "Ahem font")?;
 
     let script = ensure_litehtml_scripts(project_root)?;
     let script_str = script.display().to_string();
-
-    let input_path = project_root.join(input);
-    if !input_path.exists() {
-        return Err(DevError::Config(format!(
-            "input file not found: {}",
-            output::path(&input_path),
-        )));
-    }
-
     let input_str = input_path.display().to_string();
     let output_resolved = project_root.join(output_path);
     let output_str = output_resolved.display().to_string();
@@ -1404,19 +1438,10 @@ pub(crate) fn prepare(
     std::fs::create_dir_all(&cache_dir)?;
     let cache_str = cache_dir.display().to_string();
 
-    // Prepare embeds fixtures/Ahem.ttf from the directory with brokkr.toml.
-    // The sibling litehtml-rs owns renderer font lookup. Its fixture mode uses
-    // the renderer's compile-time CARGO_MANIFEST_DIR, which can differ here.
-    let ahem_path = project_root.join("fixtures").join("Ahem.ttf");
     let ahem_str = ahem_path.display().to_string();
-    if !ahem_path.exists() {
-        return Err(DevError::Config(format!(
-            "Ahem font not found: {}",
-            output::path(&ahem_path),
-        )));
-    }
-
-    let ratio_str = ratio.to_string();
+    let ratio_str = litehtml_config
+        .effective_fallback_aspect_ratio()
+        .to_string();
 
     let args = vec![
         script_str.as_str(),
@@ -1467,17 +1492,11 @@ pub(crate) fn extract(
     to: Option<&str>,
     output_path: &str,
 ) -> Result<(), DevError> {
+    let input_path = project_root.join(input);
+    check_script_input(&input_path, "input file")?;
+
     let script = ensure_litehtml_scripts(project_root)?;
     let script_str = script.display().to_string();
-
-    let input_path = project_root.join(input);
-    if !input_path.exists() {
-        return Err(DevError::Config(format!(
-            "input file not found: {}",
-            output::path(&input_path),
-        )));
-    }
-
     let input_str = input_path.display().to_string();
     let output_resolved = project_root.join(output_path);
     let output_str = output_resolved.display().to_string();
@@ -1540,18 +1559,7 @@ pub(crate) fn outline(
     selectors: bool,
 ) -> Result<(), DevError> {
     let input_path = project_root.join(input);
-    let input_exists = input_path.try_exists().map_err(|error| {
-        DevError::Config(format!(
-            "cannot inspect input {}: {error}",
-            output::path(&input_path),
-        ))
-    })?;
-    if !input_exists {
-        return Err(DevError::Config(format!(
-            "input file not found: {}",
-            output::path(&input_path),
-        )));
-    }
+    check_script_input(&input_path, "input file")?;
 
     let script = ensure_litehtml_scripts(project_root)?;
     let script_str = script.display().to_string();

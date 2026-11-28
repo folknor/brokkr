@@ -40,14 +40,17 @@
 //! An inline script's line numbers are mapped to its config file's
 //! (`super::script_lines`) when the script carries a map: compile errors,
 //! every traceback frame of the script's own chunk (never a module's) and
-//! the location a builtin's failure is given.
+//! the locations of builtin failures and console prints.
 
+use std::borrow::Cow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use ::dellingr::error::{Error, ErrorKind, StackFrame};
 use ::dellingr::{ArgCount, LuaType, RetCount, RustFnHandle, State};
 
+use super::evidence::{STDERR_DISPLAY_CHARS, stderr_diagnostic_line};
 use super::json;
 use super::script_lines::LineMap;
 pub(crate) use super::store::CacheMode;
@@ -691,7 +694,7 @@ pub(crate) struct Hooked {
 /// back.
 pub(crate) fn run_hook<H: Host>(hook: Hook, script: &Script, args: &Args, host: H) -> (Hooked, H) {
     let interrupt = ::dellingr::Interrupt::new();
-    let (mut state, ok, marks) = match fresh_state::<H>(Some(interrupt.clone())) {
+    let (mut state, ok, marks) = match fresh_state::<H>(Some((script, interrupt.clone()))) {
         Ok(fresh) => fresh,
         Err(error) => {
             return (
@@ -712,7 +715,8 @@ pub(crate) fn run_hook<H: Host>(hook: Hook, script: &Script, args: &Args, host: 
     }));
     let outcome = watched::<H, _>(&interrupt, || {
         call_hook::<H>(hook, &mut state, script, args, &marks)
-    });
+    })
+    .unwrap_or_else(|error| HookOutcome::Failed(error.to_string()));
     let ctx = state
         .user_data_mut::<Option<Ctx<H>>>()
         .and_then(Option::take);
@@ -827,7 +831,7 @@ struct Marks {
 /// extracted. Returns the host for the next sample.
 pub(crate) fn run_sample<H: Host>(script: &Script, args: &Args, host: H) -> (Sample, H) {
     let interrupt = ::dellingr::Interrupt::new();
-    let (mut state, ok, marks) = match fresh_state::<H>(Some(interrupt.clone())) {
+    let (mut state, ok, marks) = match fresh_state::<H>(Some((script, interrupt.clone()))) {
         Ok(fresh) => fresh,
         Err(error) => {
             return (
@@ -843,7 +847,8 @@ pub(crate) fn run_sample<H: Host>(script: &Script, args: &Args, host: H) -> (Sam
         marks: marks.clone(),
         modules: Modules::of(script),
     }));
-    let mut sample = watched::<H, _>(&interrupt, || sample::<H>(&mut state, script, args, &marks));
+    let mut sample = watched::<H, _>(&interrupt, || sample::<H>(&mut state, script, args, &marks))
+        .unwrap_or_else(|error| failed(error.to_string(), None));
     let ctx = state
         .user_data_mut::<Option<Ctx<H>>>()
         .and_then(Option::take);
@@ -860,12 +865,19 @@ pub(crate) fn run_sample<H: Host>(script: &Script, args: &Args, host: H) -> (Sam
 /// A State as every sample starts in, its builtins installed: the one setup
 /// a sample and a name check share, so they resolve the same names.
 fn fresh_state<H: Host>(
-    interrupt: Option<::dellingr::Interrupt>,
+    execution: Option<(&Script, ::dellingr::Interrupt)>,
 ) -> Result<(State, RustFnHandle, Marks), Error> {
-    let mut builder = State::builder().callbacks(Box::new(Console));
-    if let Some(interrupt) = interrupt {
-        builder = builder.interrupt(interrupt);
+    let mut builder = State::builder();
+    if let Some((script, interrupt)) = execution {
+        builder = builder.interrupt(interrupt).callbacks(Box::new(Console {
+            program: script.program.clone(),
+            lines: script.lines.clone(),
+        }));
     }
+    // dellingr's cost budget meters game actions and leaves structural loops
+    // free, even `while true do end`. A finite cost or elapsed-time ceiling
+    // would also refuse valid bench work. The VM interrupt follows the host's
+    // stop request. A separate fuel mechanism belongs in dellingr.
     let mut state = builder.build();
     let (ok, marks) = install::<H>(&mut state)?;
     Ok((state, ok, marks))
@@ -874,24 +886,49 @@ fn fresh_state<H: Host>(
 /// How often the watcher asks the host for a pending stop.
 const STOP_POLL: Duration = Duration::from_millis(10);
 
+/// Request watcher exit before the thread scope joins, including on unwind.
+struct StopWatcher<'a> {
+    done: &'a AtomicBool,
+    thread: std::thread::Thread,
+}
+
+impl Drop for StopWatcher<'_> {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Relaxed);
+        self.thread.unpark();
+    }
+}
+
 /// Run `work` while a watcher thread triggers `interrupt` once the host
-/// reports a pending stop. The watcher ends with `work`.
-fn watched<H: Host, T>(interrupt: &::dellingr::Interrupt, work: impl FnOnce() -> T) -> T {
-    let done = std::sync::atomic::AtomicBool::new(false);
+/// reports a pending stop. The host owns the stop decision and the watcher
+/// only forwards it. The watcher ends with `work`.
+fn watched<H: Host, T>(
+    interrupt: &::dellingr::Interrupt,
+    work: impl FnOnce() -> T,
+) -> std::io::Result<T> {
+    let done = AtomicBool::new(false);
     std::thread::scope(|scope| {
-        let watcher = scope.spawn(|| {
-            while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                if H::stop_requested() {
-                    interrupt.trigger();
-                    return;
+        let watcher = std::thread::Builder::new()
+            .spawn_scoped(scope, || {
+                while !done.load(Ordering::Relaxed) {
+                    if H::stop_requested() {
+                        interrupt.trigger();
+                        return;
+                    }
+                    std::thread::park_timeout(STOP_POLL);
                 }
-                std::thread::park_timeout(STOP_POLL);
-            }
-        });
-        let result = work();
-        done.store(true, std::sync::atomic::Ordering::Relaxed);
-        watcher.thread().unpark();
-        result
+            })
+            .map_err(|error| {
+                std::io::Error::new(
+                    error.kind(),
+                    format!("cannot start the Lua interrupt watcher: {error}"),
+                )
+            })?;
+        let _stop = StopWatcher {
+            done: &done,
+            thread: watcher.thread().clone(),
+        };
+        Ok(work())
     })
 }
 
@@ -996,6 +1033,17 @@ impl<'a> Lines<'a> {
             line
         }
     }
+
+    fn with_location<'m>(self, source: Option<&[u8]>, line: u32, message: &'m str) -> Cow<'m, str> {
+        match (source, line) {
+            (Some(source), 1..) => Cow::Owned(format!(
+                "{}:{}: {message}",
+                String::from_utf8_lossy(source),
+                self.at(Some(source), line)
+            )),
+            _ => Cow::Borrowed(message),
+        }
+    }
 }
 
 /// A sample ended by an error out of the chunk or `bench()`. A builtin's
@@ -1033,12 +1081,10 @@ fn located(error: &Error, lines: Lines<'_>, why: &str) -> String {
         .stack_trace()
         .iter()
         .find(|f| f.source.is_some() && f.line != 0);
-    match frame.and_then(|f| f.source.as_deref().map(|s| (s, f.line))) {
-        Some((source, line)) => format!(
-            "{}:{}: {why}",
-            String::from_utf8_lossy(source),
-            lines.at(Some(source), line)
-        ),
+    match frame {
+        Some(frame) => lines
+            .with_location(frame.source.as_deref(), frame.line, why)
+            .into_owned(),
         None => why.to_owned(),
     }
 }
@@ -2426,9 +2472,6 @@ fn table_value(
     Ok(Value::List(array.into_iter().map(|(_, v)| v).collect()))
 }
 
-/// The most of a stderr line `result:ok()` quotes.
-const MAX_OK_LINE_CHARS: usize = 2000;
-
 /// `result:ok()`: the result itself when the child exited 0 or was stopped
 /// at its `stop_at` marker; otherwise the
 /// sample fails, naming how the child ended and its last stderr line.
@@ -2486,10 +2529,15 @@ fn lua_result_ok<H: Host>(state: &mut State) -> Result<u8, Error> {
         state.pop(1)?;
         field(state, "stderr")?;
     }
-    let stderr = if state.typ(-1) == LuaType::String {
-        String::from_utf8_lossy(state.to_bytes(-1)?).into_owned()
+    let excerpt = if state.typ(-1) == LuaType::String {
+        String::from_utf8_lossy(state.to_bytes(-1)?)
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .and_then(|line| stderr_diagnostic_line(line, STDERR_DISPLAY_CHARS))
     } else {
-        String::new()
+        None
     };
     state.pop(1)?;
     let ending = match (exit, signal) {
@@ -2498,16 +2546,9 @@ fn lua_result_ok<H: Host>(state: &mut State) -> Result<u8, Error> {
         (None, None) => "did not exit".to_owned(),
     };
     let mut why = format!("{program} {ending}");
-    if let Some(line) = stderr.lines().rev().find(|l| !l.trim().is_empty()) {
-        let line = line.trim();
+    if let Some(excerpt) = excerpt {
         why.push_str(": ");
-        match line.char_indices().nth(MAX_OK_LINE_CHARS) {
-            Some((cut, _)) => {
-                why.push_str(&line[..cut]);
-                why.push_str("...");
-            }
-            None => why.push_str(line),
-        }
+        why.push_str(&excerpt);
     }
     // The script's own verdict on what the child did, as `fail()` is.
     Err(raise(state, Abort::Fail(why)))
@@ -2636,7 +2677,7 @@ pub(crate) fn run_suite<D: Driver>(
         cases: Vec::new(),
         ended: SuiteEnd::Failed(why),
     };
-    let (mut state, ok, marks) = match fresh_state::<Suite<D>>(Some(interrupt.clone())) {
+    let (mut state, ok, marks) = match fresh_state::<Suite<D>>(Some((script, interrupt.clone()))) {
         Ok(fresh) => fresh,
         Err(error) => return failed(format!("cannot set up the Lua state: {error}")),
     };
@@ -2681,9 +2722,10 @@ pub(crate) fn run_suite<D: Driver>(
             .and_then(|()| state.call(ArgCount::Fixed(0), RetCount::Fixed(0)))
     });
     let ended = match ran {
-        Ok(()) => SuiteEnd::Done,
-        Err(error) if interrupted(&error) => SuiteEnd::Interrupted,
-        Err(error) => SuiteEnd::Failed(failure_text(error, lines)),
+        Ok(Ok(())) => SuiteEnd::Done,
+        Ok(Err(error)) if interrupted(&error) => SuiteEnd::Interrupted,
+        Ok(Err(error)) => SuiteEnd::Failed(failure_text(error, lines)),
+        Err(error) => SuiteEnd::Failed(error.to_string()),
     };
     let cases = state
         .user_data_mut::<Option<Ctx<Suite<D>>>>()
@@ -2806,10 +2848,13 @@ fn lua_suite_test<D: Driver>(state: &mut State) -> Result<u8, Error> {
 /// `print`, routed through brokkr's console channel rather than straight to
 /// brokkr's stdout as dellingr's default callbacks would - or, inside
 /// [`capture_prints`], into that capture.
-struct Console;
+struct Console {
+    program: ::dellingr::Program,
+    lines: Option<Arc<LineMap>>,
+}
 
 impl ::dellingr::HostCallbacks for Console {
-    fn on_print(&mut self, _source: Option<&[u8]>, _line: u32, message: &[u8]) {
+    fn on_print(&mut self, source: Option<&[u8]>, line: u32, message: &[u8]) {
         let message = String::from_utf8_lossy(message);
         let captured = CAPTURED.with_borrow_mut(|captured| match captured {
             Some(lines) => {
@@ -2819,7 +2864,11 @@ impl ::dellingr::HostCallbacks for Console {
             None => false,
         });
         if !captured {
-            crate::output::bench_msg(&message);
+            let lines = Lines {
+                map: self.lines.as_deref(),
+                chunk: self.program.source_name(),
+            };
+            crate::output::bench_msg(&lines.with_location(source, line, &message));
         }
     }
 }

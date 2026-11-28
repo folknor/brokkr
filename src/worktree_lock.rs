@@ -184,9 +184,10 @@ pub fn seed(live_root: &Path, slot: &Path, checkout: &Path) -> Result<Source, De
             Source::Fresh
         });
     };
-    // The shared writer stages beside Cargo.lock, inside the checkout. An
-    // interrupted seed there could make the next pristine check refuse reuse.
-    // Stage in the slot and create the file exclusively to avoid following links.
+    // The shared writer stages beside its destination. An interrupted seed
+    // beside Cargo.lock could make the next pristine check refuse reuse.
+    // Use the slot's one reserved name so a killed seed leaves at most one
+    // file there. Exclusive creation avoids following links at that name.
     let staging = slot.join(STAGING);
     match std::fs::remove_file(&staging) {
         Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),

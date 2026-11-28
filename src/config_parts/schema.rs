@@ -1090,6 +1090,9 @@ pub struct DependencyRule {
     /// for all workspace packages.
     #[serde(deserialize_with = "string_or_vec")]
     pub from: Vec<String>,
+    /// Keep both authored fields so the parser can diagnose a missing or
+    /// duplicate polarity. The evaluator uses RulePolarity after validation.
+    ///
     /// Package names that may not appear in `from`'s direct dependencies.
     /// Exactly one of `forbid` / `allow` is set (enforced by the parser).
     #[serde(default, deserialize_with = "opt_string_or_vec")]

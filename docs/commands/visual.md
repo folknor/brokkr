@@ -408,6 +408,10 @@ until the rename. A destination symlink stays in place and brokkr publishes
 to its target. Other hard links to the previous file keep the previous
 bytes. Streams such as pipes and devices use a direct write.
 
+`prepare`, `html-extract` and `outline` check the HTML input path before
+setting up the script cache. `prepare` also checks the Ahem font path before
+setting up either cache.
+
 ## html-extract
 
 `html-extract INPUT.html [--selector S | --from S --to S] OUTPUT.html`
@@ -426,5 +430,4 @@ in the full email.
 overview of prepared HTML: sections, image dimensions, text previews and
 suggested CSS selectors for `html-extract`. `--depth` limits ordinary rows.
 Deeper sections still appear, with their selectors when you pass
-`--selectors`. Brokkr checks the input path before setting up the script
-cache. The outline goes to stdout and operator messages go to stderr.
+`--selectors`. The outline goes to stdout and operator messages go to stderr.

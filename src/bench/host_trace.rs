@@ -221,6 +221,54 @@ pub(crate) struct CellCursor {
     boot_offset: Option<(i64, u32)>,
 }
 
+/// Why a cell's in-progress cursor was not written.
+#[derive(Debug)]
+pub(crate) enum CursorStartError {
+    /// No cursor could be opened: no hold, or no home to keep it in.
+    Locate(io::Error),
+    /// The start write failed. `cleanup` is the removal of the older entry,
+    /// which must not outlive this cell unseen.
+    Write {
+        path: PathBuf,
+        source: io::Error,
+        cleanup: io::Result<()>,
+    },
+}
+
+impl std::fmt::Display for CursorStartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Locate(error) => write!(f, "bench cell cursor not opened: {error}"),
+            Self::Write {
+                path,
+                source,
+                cleanup,
+            } => {
+                write!(
+                    f,
+                    "bench cell cursor {} not written: {source}; ",
+                    crate::output::path(path)
+                )?;
+                match cleanup {
+                    Ok(()) => f.write_str("the older entry was cleared"),
+                    Err(error) => write!(f, "could not clear the older entry ({error})"),
+                }
+            }
+        }
+    }
+}
+
+/// `PROJECT/BENCH run UUID iteration N`, counting iterations from one.
+fn cell_label(cell: &Cell) -> String {
+    format!(
+        "{}/{} run {} iteration {}",
+        cell.project,
+        cell.bench,
+        cell.run,
+        u64::from(cell.iteration) + 1
+    )
+}
+
 /// This envelope belongs to the local cursor only. A stored run embeds the
 /// cursor evidence with its existing schema, after the writer checks it.
 #[derive(Deserialize, Serialize)]
@@ -250,49 +298,55 @@ impl CellCursor {
     }
 
     /// Read the predecessor and publish this cell before its reset or sample.
-    pub(crate) fn begin(cell: &Cell) -> (Option<Self>, Option<Cursor>, bool) {
+    /// A start that could not be written is returned for the caller to
+    /// report, once, with its cause.
+    pub(crate) fn begin(
+        cell: &Cell,
+    ) -> (Option<Self>, Option<Cursor>, Result<(), CursorStartError>) {
         let cursor = match Self::locked() {
             Ok(cursor) => cursor,
-            Err(error) => {
-                crate::output::warn(&format!("bench cell cursor not written: {error}"));
-                return (None, None, false);
-            }
+            Err(error) => return (None, None, Err(CursorStartError::Locate(error))),
         };
         let previous = match cursor.read(cell.boot_id.as_deref()) {
             Ok(previous) => previous,
             Err(error) => {
-                crate::output::detail(&format!("bench cell cursor could not be read: {error}"));
+                crate::output::detail(&format!(
+                    "bench cell cursor {} could not be read for {}: {error}",
+                    crate::output::path(&cursor.path),
+                    cell_label(cell)
+                ));
                 None
             }
         };
-        let written = match cursor.write(Cursor::InProgress { cell: cell.clone() }) {
-            Ok(()) => true,
-            Err(error) => {
-                let cleanup = match cursor.clear() {
-                    Ok(()) => "the older entry was cleared".to_owned(),
-                    Err(error) => format!("could not clear the older entry ({error})"),
-                };
-                crate::output::warn(&format!(
-                    "bench cell cursor not written: {error}; {cleanup}"
-                ));
-                false
-            }
+        let started = match cursor.write(Cursor::InProgress { cell: cell.clone() }) {
+            Ok(()) => Ok(()),
+            Err(source) => Err(CursorStartError::Write {
+                path: cursor.path.clone(),
+                source,
+                cleanup: cursor.clear(),
+            }),
         };
-        (Some(cursor), previous, written)
+        (Some(cursor), previous, started)
     }
 
     /// Publish the release observation, or keep the in-progress entry when
     /// the boot clock could not stamp the release.
-    pub(crate) fn end(&self, ended: Option<Cursor>) {
+    pub(crate) fn end(&self, cell: &Cell, ended: Option<Cursor>) {
         match ended.map(|cursor| self.write(cursor)) {
             Some(Ok(())) => {}
             Some(Err(error)) => {
-                crate::output::warn(&format!("bench cell cursor not written: {error}"));
+                crate::output::warn(&format!(
+                    "bench cell cursor {} not written for {}: {error}",
+                    crate::output::path(&self.path),
+                    cell_label(cell)
+                ));
             }
             None => {
-                crate::output::warn(
-                    "bench cell cursor not ended: the boot clock could not be read",
-                );
+                crate::output::warn(&format!(
+                    "bench cell cursor {} not ended for {}: the boot clock could not be read",
+                    crate::output::path(&self.path),
+                    cell_label(cell)
+                ));
             }
         }
     }

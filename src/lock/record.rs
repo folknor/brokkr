@@ -8,6 +8,9 @@ use crate::process::{BootId, HostScope, NsInode, Pid, ProcIdentity, StartTicks};
 
 const READ_STABILITY_ATTEMPTS: usize = 3;
 const READ_STABILITY_RETRY: std::time::Duration = std::time::Duration::from_millis(10);
+// Allow room for escaped argv and a large child census. Reject an oversized
+// record as unreadable, since a prefix could omit fields used to scope kills.
+const MAX_LOCK_RECORD_BYTES: usize = 32 * 1024 * 1024;
 
 /// Info read back from the lock file. `starttime` and `boot_id` are the
 /// holder's identity tokens; every PID here is meaningful only after
@@ -237,6 +240,14 @@ pub(super) fn rewrite_from_state(fd: RawFd, state: &LockState) -> std::io::Resul
 /// prefix per holder, every key is always emitted, and parsing is
 /// first-occurrence-wins so a stale tail can never override a fresh prefix.
 pub(super) fn read_lock_contents(fd: RawFd) -> Option<LockInfo> {
+    // SAFETY: the caller owns a live descriptor and `stat` is an out buffer.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &raw mut stat) } != 0
+        || stat.st_mode & libc::S_IFMT != libc::S_IFREG
+        || usize::try_from(stat.st_size).ok()? > MAX_LOCK_RECORD_BYTES
+    {
+        return None;
+    }
     for attempt in 0..READ_STABILITY_ATTEMPTS {
         if attempt > 0 {
             std::thread::sleep(READ_STABILITY_RETRY);
@@ -251,13 +262,15 @@ pub(super) fn read_lock_contents(fd: RawFd) -> Option<LockInfo> {
     None
 }
 
-/// One full read of the lock file from offset 0.
+/// One bounded read of the lock file from offset 0.
 fn read_file_bytes(fd: RawFd) -> Option<Vec<u8>> {
-    unsafe { libc::lseek(fd, 0, libc::SEEK_SET) };
     let mut contents: Vec<u8> = Vec::with_capacity(2048);
     let mut chunk = [0u8; 2048];
     loop {
-        let n = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+        // Read one extra byte to detect growth past the limit after fstat.
+        let remaining = (MAX_LOCK_RECORD_BYTES + 1 - contents.len()).min(chunk.len());
+        let offset = libc::off_t::try_from(contents.len()).ok()?;
+        let n = unsafe { libc::pread(fd, chunk.as_mut_ptr().cast(), remaining, offset) };
         if n < 0 {
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EINTR) {
@@ -269,10 +282,10 @@ fn read_file_bytes(fd: RawFd) -> Option<Vec<u8>> {
             break;
         }
         let len = usize::try_from(n).ok()?;
-        contents.extend_from_slice(&chunk[..len]);
-        if len < chunk.len() {
-            break;
+        if len > MAX_LOCK_RECORD_BYTES - contents.len() {
+            return None;
         }
+        contents.extend_from_slice(&chunk[..len]);
     }
     Some(contents)
 }

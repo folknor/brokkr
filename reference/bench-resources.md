@@ -127,6 +127,11 @@ section, in three steps:
 The owner lease itself is admitted like a launch: refused when its inputs or
 its directory conflict with any reservation.
 
+During overlap checks, the input read hold and mutation gate resolve relative
+operands against brokkr's current directory. If brokkr cannot read that
+directory, they refuse the relative operand. Absolute operands can still be
+resolved.
+
 ## brokkr's own creations
 
 brokkr makes the iteration's areas, scratch directories, spools and reports
@@ -368,6 +373,8 @@ empty directory to the proposed path with a no-clobber rename. It syncs
 the parent and records the directory as reclaimable before laying it out.
 A crash before the identity is durable can leave an empty staging
 directory. A proposal alone gives brokkr no authority to remove either name.
+The advertised parent must resolve to the pinned parent. A failed
+inspection reports the filesystem error.
 
 To reclaim a recorded directory, brokkr checks the parent identity and
 moves the directory back to the staging name. It checks the identity of

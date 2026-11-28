@@ -36,6 +36,19 @@ through a `Narrator`: a run prints them as they are decided, and the audit
 collects them. A refusal mid-plan therefore leaves the same partial narration
 in both.
 
+The phase schedule records each skip and its cause. Selection, execution and
+the audit read that schedule. A skipped test phase also skips preparation
+and coverage. A test selection refusal also skips preparation. A complete
+claim schedules the coverage audit. Other claims can still report dead
+filters under the `coverage` phase name.
+
+Planning checks the doc-only rules that depend on selected lanes and command
+arguments. The run reports a refusal after conventions, at the build-phase
+boundary. The audit reports the same refusal as a finding. It also checks
+workspace carrier coverage against the planning metadata. The run reads
+workspace defaults again after pre-clippy scripts, since those scripts can
+edit the workspace manifest.
+
 Selection decides invocations only. It never predicts binaries, tests,
 inventory or outcomes; the prepared inventory and the runtime record (journal,
 accounting) keep their own models.
@@ -99,6 +112,14 @@ Every cargo argv takes its package and feature flags from a request, never
 from the sweep. That covers clippy, rustdoc, the pre-builds, the test runs,
 the prebuilds and listings, the coverage enumeration and `brokkr test`.
 
+Forwarded Cargo target selectors are classified once, in `ForwardedArgs`.
+Each keeps its raw tokens, which ride the prebuild, and a typed
+`CargoTargetSelector` projection, which narrows the enumerated binaries. A
+valued selector that lost its operand has no projection; Cargo diagnoses it on
+the original argv. Every lane builds with its complete argv, `--tests`
+included when nothing else names a target, and saves that argv with each
+resolution, so a rebuild before the lane runs exactly what the plan built.
+
 The parallel lane's repro line for a failing binary is the whole request that
 built it, its full package selection and projected features, plus the
 binary's target selector. The repro therefore resolves the prebuild's exact
@@ -110,11 +131,11 @@ package's lib harness.
 Dedupe differs by phase:
 
 - **Clippy and rustdoc** fold a sweep onto an earlier one that compiles the
-  same thing. That means the same compile inputs (profile, rustflags, env,
-  unification) and the same requests: every run's selection (provenance
-  ignored), resolution boundary and projected features, and every support
-  build with its projected features. Two sweeps that a `-p` narrows to the
-  same package and projected features are linted once.
+  same thing. That means the same compile inputs (profile, target, rustflags,
+  env and unification) and the same diagnostic requests. Each request compares
+  package selection, resolution boundary and projected features without
+  selection provenance. Support builds belong to the test phase. Two sweeps
+  that a `-p` narrows to the same package and projected features are linted once.
 - **`check`'s test lanes** never dedupe: their filters and execution policies
   differ even where their builds don't.
 - **`brokkr test`** dedupes on what a lane would execute: the same requests
@@ -131,9 +152,10 @@ before any request or dedupe candidate is built. It neither absorbs an
 eligible twin nor folds onto one. The journal, built from attempted lanes
 only, holds nothing for it.
 
-The coverage audit still groups by the configured shape (`build_shape_key`).
-The shape identifies the declared sweep, and a complete profile refuses `-p`
-anyway.
+The coverage audit groups by `DeclaredShape`, which identifies the configured
+packages, exclusions and features. Both identities use `CompileInputs` for
+the shared settings. Dedupe compares effective requests in memory. The
+accounting record uses the stable encoding of the declared shape.
 
 ### Derived doctest carriers
 
@@ -757,9 +779,12 @@ attributed by what it was exec'd with.
 The reap removes strays after the fact; the guard stops them compiling at
 all. `brokkr-rustc-guard` (`src/bin/rustc_guard.rs`) is a second bin target
 installed next to `brokkr`. `brokkr guard --install` enrolls it user-wide as
-`build.rustc-wrapper` in `$CARGO_HOME/config.toml`. From then on every cargo
-this user runs routes each rustc invocation through the guard: PATH-resolved
-or absolute-path, rust-analyzer's, an agent harness's, or a hand-typed one.
+`build.rustc-wrapper` in `$CARGO_HOME/config.toml`. Cargo routes rustc
+through the guard when it selects that wrapper setting: PATH-resolved or
+absolute-path, rust-analyzer's, an agent harness's, or a hand-typed cargo.
+Environment or higher-precedence config can select a different wrapper.
+Enrollment refuses a guard path Cargo's TOML config can't represent, rather
+than writing a lossy one.
 
 Cargo's startup `rustc -vV` probe goes through the wrapper too. The guard
 admits probes (see "Query admission"), since refusing one poisons cargo's
@@ -849,13 +874,18 @@ The guard decides in this order:
 
 1. `BROKKR_CARGO` set passes, checked **before any lease**. A hatch that needs
    working lock infrastructure is useless exactly when it is needed.
-2. The guard takes the lease and reads the record.
+2. The guard takes the lease, opens `brokkr.lock` nonblocking, and reads
+   through the first `auth` field of a regular file, up to 8 MiB. It uses that
+   descriptor for the flock probe.
 3. A flock probe of `brokkr.lock` has the final word on whether a hold exists
    at all. A verified idle flock passes, whatever the file says, and so does
    a probe that fails to establish a holder; both keep the shared lease
-   through `exec` so a later hold drains this compilation.
+   through `exec` so a later hold drains this compilation. An unusable lock
+   file or an exhausted auth read limit leaves the hold unverified, and the
+   guard passes silently with the lease.
 4. Held with an empty `auth` refuses: a hold is starting up. An unreadable or
-   malformed `auth` under a confirmed hold is a refusal of its own.
+   malformed `auth` under a confirmed hold, when the read stays within its
+   limit, is a refusal of its own.
 5. Held with a non-empty `auth` admits only a matching capability. An empty
    capability nonce counts as missing.
 
@@ -1048,9 +1078,14 @@ for, which is the failure the per-acquisition nonce exists to prevent.
 
 1. the caller environment
 2. `cargo_env`
-3. OOM protection
-4. test and service parent-death and orphan policy
-5. the hold capability, last
+3. test and service parent-death and orphan policy
+4. the hold capability, last
+
+Ordinary and exact spawns adjust the child's OOM score before the final
+launch-gate check. A failed adjustment sends its errno through the existing
+launch marker pipe. The parent writes the first adjustment failure per process
+to the run log only, since an unwritable procfs fails for every child, and
+lets the launch proceed. Detached spawns make no adjustment.
 
 The `cargo_env` step returns an `Admission` that travels with the prepared
 command, or with the frozen environment of a captured build and its launch.
@@ -1169,7 +1204,9 @@ that protocol.
 
 Observation never creates lock state. The holder probe opens the existing
 `brokkr.lock` read-only for a shared-flock test, and a missing file reads as
-idle. The holder's control socket tracks a bounded number of partial requests
+idle. For a held lock, brokkr compares two reads of regular-file metadata,
+with a 32 MiB cap per read. A record beyond the cap reads as an unknown holder.
+The holder's control socket tracks a bounded number of partial requests
 at once while one reporting worker streams status, with one status job
 queued behind it. A stop commits once per acquisition, answers before it
 signals, and replays the same commitment and signal outcome to a retry.
@@ -1337,13 +1374,20 @@ Cargo judges a doc unit up to date by its output,
 every run would therefore re-document every member, changed or not.
 
 After a successful Cargo invocation that requested lint-only mode, brokkr
-stamps non-fresh doc artifacts with an empty `filenames` list. It infers the
-`index.html` path, creates a placeholder only if absent, and sets the page's
-mtime to the moment before Cargo started, so an unchanged member stays fresh
-and a source edited mid-run is still newer. Cargo replays cached diagnostics
-for fresh units, so a warning keeps failing the phase on an unchanged rerun.
+handles non-fresh doc artifacts:
 
-Artifact records omit the effective rustdoc mode and expected path. Host
+- **Empty `filenames` list**: brokkr infers the `index.html` path and creates
+  a placeholder if absent.
+- **Reported index inside the target dir**: brokkr refreshes only a regular,
+  single-link file containing its exact placeholder.
+
+A stamp uses the time before Cargo started, so an unchanged member stays fresh
+and a source edited during the run stays newer. Cargo replays cached
+diagnostics for fresh units, so a warning keeps failing the phase on an
+unchanged rerun.
+
+Artifact records omit the effective rustdoc mode and any output that is
+absent. Host
 units and ambient `build.target` can put the page elsewhere. An inferred path
 can leave a stray placeholder or adjust the mtime of another page with the
 same name. The phase shares the sweep's target to reuse compilation under its
@@ -1523,10 +1567,12 @@ inert side. A set-but-empty `CARGO_TARGET_TRIPLE_RUSTFLAGS` doesn't make the
 target layer live: cargo falls through to `build.rustflags` when the joined
 target source is empty.
 
-The run log names the plain-sweep destination when placement succeeds:
+The run log names each distinct destination once as the test phase reaches
+lanes. brokkr reads the destination from the lane's resolved Cargo inputs.
+The first reached lane with a potentially inert placement gets a warning.
 
 ```text
-test: allowing deprecated via --config target."cfg(all())".rustflags ([lints] allow)
+test: allowing deprecated via --config target."cfg(all())".rustflags ([lints])
 ```
 
 ### The failure list
@@ -1791,7 +1837,10 @@ tokens.
 Sharing the default `target/` would force a full recompile in both directions
 every time the sweep alternated with the plain sweeps. Isolation keeps the two
 caches apart, and brokkr recomputes `BROKKR_TEST_BIN_DIR` and
-`CARGO_TARGET_DIR` against the isolated dir. Sweeps with *identical* flags
+`CARGO_TARGET_DIR` against the isolated dir. brokkr also pins
+`CARGO_BUILD_BUILD_DIR` to the isolated dir when Cargo can represent the
+path. Explicit sweep and forwarded directory overrides keep their precedence.
+Sweeps with *identical* flags
 share one dir, so several madsim legs compile the simulator once. Isolation
 is automatic, and there is no `target_dir` key. Setting `RUSTFLAGS` or
 `CARGO_TARGET_DIR` in the entry's `env` alongside `rustflags` is a parse
@@ -1932,7 +1981,8 @@ makes its whole selector undecided.
 The two halves are two types:
 
 - **`TargetFacts`** is the triple and its cfg facts, read by
-  `TargetFacts::query`, refusing nothing. Everything matching cargo's
+  `TargetFacts::query`, which requires the cfg report to include a target
+  architecture. Everything matching cargo's
   `[target.*]` tables takes it: `src/rustflags.rs` and
   `place_sweep_rustdocflags`.
 - **`SweepTarget`** is the preflighted lane target, made only by
@@ -2095,7 +2145,10 @@ the slowest across sweeps; each sweep's own floor is in the run log, which is
 where a tuning session reads.
 
 Failures are the exception. A failing binary prints its label, its
-copy-pasteable cargo line and its output. brokkr buffers every binary's output
+copy-pasteable cargo line and its output. The cargo line shell-quotes each
+token and ends with the binary's effective libtest argv. It names no
+environment values: a sweep or build script can set credentials under any
+name, so the line relies on the configured environment. brokkr buffers every binary's output
 and reports it after the join, in plan order, so concurrent binaries can't
 braid their failures together and two identical red runs produce identical
 output.
@@ -2218,6 +2271,13 @@ passes are:
    unlistable binaries), `skipped`, `unavailable`, or `doc_tests` for a
    doctest-only lane. A skipped lane has no selected executions, and an
    unavailable lane has no binary inventory.
+   brokkr resolves Cargo inputs after joining background scripts, when it
+   builds the authoritative shape. It refreshes that answer after a Cargo
+   build, since build scripts and wrappers can change the inputs. If the
+   resolved inputs differ, brokkr logs that it used the refreshed answer.
+   The listing and execution of its inventory use the same launch snapshot.
+   When the lane has no support or shape build, brokkr reuses the build
+   step's answer for listing.
 3. **Policy (complete claims only).** After every lane's inventory
    disposition is fixed, each shape resolution's universe is built again,
    alone, and snapshotted straight after that build, as a lane's is. brokkr
@@ -2735,6 +2795,11 @@ and its tests run like any other. One that doesn't fails the lane or the
 enumeration cleanly ("did not produce a complete libtest listing"), never
 contributing an empty set.
 
+A text listing is complete only when its closing `N tests, M benchmarks`
+tallies, summed, equal the raw count of `: test` and `: benchmark` rows. Both
+totals are checked before the names are sorted and deduplicated, and a listing
+with no tally is refused even when empty.
+
 The one added exposure is a **serial lane under a partial profile**, which
 runs its binaries only through cargo and still has an inventory. There, a
 `harness = false` target is recognised from its package manifest, the same
@@ -2789,6 +2854,10 @@ args and whatever was forwarded after `--`. `brokkr check -- -- --ignored`
 lists ignored tests only, and they are expected to run. Resolving from the
 sweep's args alone would read "exclude" and drop every one of them from the
 inventory.
+
+The ignored-only listing replaces the lane's ignore mode with `--ignored`. A
+flag-shaped operand stays with its option, so `--skip --ignored` keeps
+skipping the name `--ignored` rather than losing its operand.
 
 When the test phase ends, brokkr closes each journal that opened
 successfully. A journal without its closing record remains incomplete.

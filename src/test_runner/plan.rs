@@ -41,56 +41,46 @@ pub(crate) fn hash_file_at(site: HashSite, path: &Path) -> std::io::Result<Strin
     result
 }
 
-/// Where a plan's content hash was taken, for the run log's per-site
-/// account of what preparing and verifying read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum HashSite {
-    /// A lane's (or universe's) snapshot, straight after its build.
-    Snapshot,
-    /// A snapshot checked again: before listing, after listing, at lane entry.
-    Recheck,
-    /// A test executable's identity read where no snapshot covers it.
-    Listing,
-    /// The runtime index's `CARGO_BIN_EXE_*` bins, where no snapshot covers them.
-    RuntimeIndex,
-    /// The support executables' fingerprint.
-    Support,
-    /// A lane's build compared with its plan (rebuild at lane entry, serial gate).
-    Compare,
-    /// The nextest lane's binaries.
-    Nextest,
-    /// A strict harness shim's handshake.
-    Handshake,
-    /// Anything else (`brokkr test`'s plan, tests).
-    Other,
+macro_rules! hash_sites {
+    ($($(#[$doc:meta])* $site:ident => $label:literal),+ $(,)?) => {
+        /// Where a plan's content hash was taken, for the run log's per-site
+        /// account of what preparing and verifying read.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum HashSite {
+            $($(#[$doc])* $site),+
+        }
+
+        impl HashSite {
+            const ALL: &'static [Self] = &[$(Self::$site),+];
+
+            fn label(self) -> &'static str {
+                match self {
+                    $(Self::$site => $label),+
+                }
+            }
+        }
+    };
 }
 
-impl HashSite {
-    const ALL: [HashSite; 9] = [
-        Self::Snapshot,
-        Self::Recheck,
-        Self::Listing,
-        Self::RuntimeIndex,
-        Self::Support,
-        Self::Compare,
-        Self::Nextest,
-        Self::Handshake,
-        Self::Other,
-    ];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Snapshot => "snapshot",
-            Self::Recheck => "recheck",
-            Self::Listing => "listing",
-            Self::RuntimeIndex => "runtime index",
-            Self::Support => "support",
-            Self::Compare => "compare",
-            Self::Nextest => "nextest",
-            Self::Handshake => "handshake",
-            Self::Other => "other",
-        }
-    }
+hash_sites! {
+    /// A lane's (or universe's) snapshot, straight after its build.
+    Snapshot => "snapshot",
+    /// A snapshot checked again: before listing, after listing, at lane entry.
+    Recheck => "recheck",
+    /// A test executable's identity read where no snapshot covers it.
+    Listing => "listing",
+    /// The runtime index's `CARGO_BIN_EXE_*` bins, where no snapshot covers them.
+    RuntimeIndex => "runtime index",
+    /// The support executables' fingerprint.
+    Support => "support",
+    /// A lane's build compared with its plan (rebuild at lane entry, serial gate).
+    Compare => "compare",
+    /// The nextest lane's binaries.
+    Nextest => "nextest",
+    /// A strict harness shim's handshake.
+    Handshake => "handshake",
+    /// Anything else (`brokkr test`'s plan, tests).
+    Other => "other",
 }
 
 /// One site's running totals: files, bytes read, nanoseconds spent reading
@@ -129,7 +119,8 @@ impl SiteStats {
     }
 }
 
-static HASH_STATS: [SiteStats; 9] = [const { SiteStats::new() }; 9];
+static HASH_STATS: [SiteStats; HashSite::ALL.len()] =
+    [const { SiteStats::new() }; HashSite::ALL.len()];
 
 /// What every site hashed since the last report, one line per site that read
 /// anything, and the counters reset. `phase` names the span in each line.
