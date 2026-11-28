@@ -371,7 +371,9 @@ fn insert_capture(
 
 /// The stored spelling of an ending: a kind, an integer and a text, each
 /// used by the kinds that carry one. A deadline's seconds span a `u64`, so
-/// they are decimal text, its nanoseconds the integer.
+/// they are decimal text, its nanoseconds the integer. The frozen `children`
+/// table CHECK in `schema.rs` records the allowed kinds, and `read.rs`
+/// decodes the same triples.
 fn encode_ending(ending: &ChildEnding) -> (&'static str, Option<i64>, Option<String>) {
     match ending {
         ChildEnding::Exited { code } => ("exited", Some(i64::from(*code)), None),

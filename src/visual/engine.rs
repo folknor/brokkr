@@ -147,13 +147,55 @@ pub(crate) fn collect_clean_approval(
     build_root: &Path,
     included_config_files: &[std::path::PathBuf],
 ) -> Result<GitInfo, DevError> {
-    let git_info = git::collect_with_config_paths(build_root, included_config_files)?;
-    if !git_info.is_clean {
+    let deadline = git::ReadDeadline::Standard;
+    let commit = git::head(build_root, deadline)?;
+    let state = git::TreeState::read_measurement_with_deadline(
+        build_root,
+        included_config_files,
+        deadline,
+    )?;
+    if state.for_measurement_with_deadline(deadline) {
         return Err(DevError::Verify(format!(
             "{subject} approve requires a clean git tree"
         )));
     }
-    Ok(git_info)
+    if git::head(build_root, deadline)? != commit {
+        return Err(DevError::Verify(format!(
+            "the checkout moved while checking {subject} approval provenance; retry approval"
+        )));
+    }
+    Ok(GitInfo {
+        commit,
+        is_clean: true,
+    })
+}
+
+/// Keep results available when we cannot certify that the checkout stayed
+/// clean across the build and render. An interruption still aborts the run.
+pub(crate) fn visual_checkout_changed(
+    initial: &GitInfo,
+    build_root: &Path,
+    included_config_files: &[std::path::PathBuf],
+) -> Result<bool, DevError> {
+    if !initial.is_clean {
+        return Ok(false);
+    }
+    match git::collect_with_config_paths(build_root, included_config_files) {
+        Ok(current) => Ok(!current.is_clean || current.commit != initial.commit),
+        Err(DevError::Interrupted) => Err(DevError::Interrupted),
+        Err(error) => {
+            crate::output::detail(&error.to_string());
+            Ok(true)
+        }
+    }
+}
+
+pub(crate) fn report_partial_approval(subject: &str, id: &str, published: usize, total: usize) {
+    if published != 0 {
+        crate::output::result_forced(&format!(
+            "published {published} of {total} {subject} approvals before '{id}' failed"
+        ));
+    }
 }
 
 /// Refuse to pin an approval to the current commit unless its image came from

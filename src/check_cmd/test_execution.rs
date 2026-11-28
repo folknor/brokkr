@@ -504,10 +504,8 @@ pub(crate) fn serial_shim_fallback_with_config(
             }
         });
     }
-    // The runner execs brokkr through `/proc/<pid>/exe` (see
-    // `harness_shim::own_exe`), so only a missing `/proc` rules it out.
-    if std::fs::metadata("/proc/self/exe").is_err() {
-        return Some("/proc/self/exe is unreadable, so cargo cannot exec brokkr as the runner".into());
+    if let Some(reason) = crate::test_runner::shim_unavailable_on_host() {
+        return Some(reason.into());
     }
     if crate::rustflags::host_triple().is_none() {
         return Some("host target could not be determined".into());

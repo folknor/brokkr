@@ -966,6 +966,46 @@ pub struct Evidence {
     pub calls_overflowed: bool,
 }
 
+/// Retained sidecar evidence counts. Census entries belong to each child,
+/// so an id seen by two children takes two entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SidecarCounts {
+    pub samples: usize,
+    pub markers: usize,
+    pub counters: usize,
+    pub call_ids: usize,
+}
+
+impl SidecarCounts {
+    pub const RUN: Self = Self {
+        samples: 100_000,
+        markers: 10_000,
+        counters: 20_000,
+        call_ids: 4_096,
+    };
+
+    /// Debit the retained evidence and report whether it fit.
+    pub fn spend(&mut self, evidence: &Evidence) -> bool {
+        let samples = evidence.samples.len();
+        let markers = evidence
+            .records
+            .iter()
+            .filter(|record| matches!(record, Record::Marker { .. } | Record::Terminal { .. }))
+            .count();
+        let counters = evidence.records.len() - markers;
+        let call_ids = evidence.calls_seen.len();
+        let fits = samples <= self.samples
+            && markers <= self.markers
+            && counters <= self.counters
+            && call_ids <= self.call_ids;
+        self.samples = self.samples.saturating_sub(samples);
+        self.markers = self.markers.saturating_sub(markers);
+        self.counters = self.counters.saturating_sub(counters);
+        self.call_ids = self.call_ids.saturating_sub(call_ids);
+        fits
+    }
+}
+
 /// One FIFO record. Stamps are the child's own, and an off-contract stamp
 /// (negative, or past the child's wall) is kept as it came.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1095,6 +1135,23 @@ pub(super) fn is_lower_hex(text: &str, lengths: &[usize]) -> bool {
 }
 
 impl RunDocument {
+    /// Check the current runner's capture policy before publication. Format
+    /// 1 also represents runs captured with per-child budgets, so general
+    /// store validation must still accept those documents and exact retries.
+    pub fn validate_sidecar_budget(&self) -> Result<(), StoreError> {
+        let mut remaining = SidecarCounts::RUN;
+        for (iteration_idx, iteration) in self.iterations.iter().enumerate() {
+            for (child_idx, child) in iteration.children.iter().enumerate() {
+                if !remaining.spend(&child.evidence) {
+                    return Err(refuse(format!(
+                        "iteration {iteration_idx}, child {child_idx}: evidence exceeds the run-wide sidecar budget"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Refuse a document the store must not hold: malformed identity, a
     /// shape no run can have, or a completed outcome its iterations do not
     /// support.

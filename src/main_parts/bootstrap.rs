@@ -33,9 +33,7 @@ use std::time::Instant;
 /// hiding commands on the strength of a guess. A `brokkr.toml` so broken that
 /// the project is unknown must not also cost the user their `--help`.
 ///
-/// Also captures the invocation a results row records, here because only the
-/// parse knows which trailing tokens are positional values rather than
-/// brokkr's options (`run_invocation::positional_tail`).
+/// Retains the exact argv for script-bench provenance after clap accepts it.
 fn parse_cli(
     project: Option<&Project>,
     raw_argv: Vec<String>,
@@ -74,11 +72,6 @@ fn parse_cli(
         Ok(matches) => matches,
         Err(e) => e.exit(),
     };
-    let positional_tail = match crate::run_invocation::positional_tail(&cmd, &matches, &raw_argv) {
-        Ok(tail) => tail,
-        Err(message) => clap::Error::raw(clap::error::ErrorKind::ArgumentConflict, message).exit(),
-    };
-    let invocation = crate::run_invocation::capture(raw_argv, positional_tail);
     let Some(command_id) = matches
         .subcommand_name()
         .and_then(cli::CommandId::from_name)
@@ -111,7 +104,11 @@ fn parse_cli(
         )
         .exit();
     }
-    (cli, command_id, invocation)
+    (
+        cli,
+        command_id,
+        crate::db::RunInvocation::from_argv(raw_argv),
+    )
 }
 
 /// Clear invocation-specific environment at command startup.
@@ -489,7 +486,7 @@ pub(super) struct ServeRequest<'a> {
 /// Build and probe the server and any peer under the dispatch hold, then
 /// hand their snapshots and recorded environments to the serve supervisor.
 pub(super) fn run_serve(req: &ServeRequest<'_>) -> Result<(), DevError> {
-    crate::serve::refuse_nested_start()?;
+    crate::serve::preflight_start(req.name)?;
     let fallback = project::detect_roots()?;
     let trees = ProgramTrees::resolve(req.detection, &fallback)?;
     let _interrupts = crate::shutdown::SigtermGuard::install();

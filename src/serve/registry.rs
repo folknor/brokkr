@@ -12,8 +12,7 @@
 //! - `<token>.state`: the mutable [`State`] the supervisor publishes (its own
 //!   identity, then the server's), replaced whole by rename so a reader sees
 //!   one version or the other. Absent means the generation is starting.
-//! - `registry.lock`: serialises publishing an entry and retiring one, and
-//!   nothing else; it is held for a few syscalls at a time.
+//! - `registry.lock`: serialises publishing an entry and retiring one.
 //!
 //! An entry is retired - its files removed - only once its flock is free and
 //! a carrier scan finds none of its processes left (`super::carriers`); a held
@@ -32,6 +31,8 @@ use std::time::Duration;
 
 use crate::lockfile::{RunToken, escape_value, unescape_value};
 use crate::process::{BootId, Pid, ProcIdentity, StartTicks};
+
+use super::Deadline;
 
 const LOCK_EXT: &str = "lock";
 const STATE_EXT: &str = "state";
@@ -289,20 +290,38 @@ impl State {
 }
 
 /// An exclusive hold on `registry.lock`, waited for. Released on drop.
-pub(super) struct RegistryLock {
+struct RegistryLock {
     _file: std::fs::File,
 }
 
 impl RegistryLock {
-    pub(super) fn acquire(dir: &Path) -> std::io::Result<Self> {
+    fn acquire(dir: &Path, deadline: Option<Deadline>) -> std::io::Result<Self> {
         std::fs::create_dir_all(dir)?;
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .open(dir.join(REGISTRY_LOCK))?;
-        lock_blocking(&file)?;
+        lock(&file, deadline)?;
         Ok(Self { _file: file })
+    }
+}
+
+fn lock(file: &std::fs::File, deadline: Option<Deadline>) -> std::io::Result<()> {
+    let Some(deadline) = deadline else {
+        return lock_blocking(file);
+    };
+    loop {
+        if deadline.remaining().is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out waiting for the serve registry lock",
+            ));
+        }
+        if try_lock(file)? {
+            return Ok(());
+        }
+        deadline.sleep(super::POLL);
     }
 }
 
@@ -336,7 +355,7 @@ fn try_lock(file: &std::fs::File) -> std::io::Result<bool> {
     }
 }
 
-fn lock_path(dir: &Path, token: &RunToken) -> PathBuf {
+pub(super) fn lock_path(dir: &Path, token: &RunToken) -> PathBuf {
     dir.join(format!("{}.{LOCK_EXT}", token.as_str()))
 }
 
@@ -347,7 +366,16 @@ fn state_path(dir: &Path, token: &RunToken) -> PathBuf {
 /// Publish a new generation: create its entry, take its flock and write the
 /// intent, all under `registry.lock`. The returned file holds the flock; the
 /// caller hands it to the supervisor and drops its own copy.
+#[cfg(test)]
 pub(super) fn publish(dir: &Path, intent: &Intent) -> std::io::Result<std::fs::File> {
+    publish_before(dir, intent, None)
+}
+
+pub(super) fn publish_before(
+    dir: &Path,
+    intent: &Intent,
+    deadline: Option<Deadline>,
+) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt as _;
     if u64::try_from(intent.grace.as_millis()).is_err() {
         return Err(std::io::Error::new(
@@ -355,7 +383,7 @@ pub(super) fn publish(dir: &Path, intent: &Intent) -> std::io::Result<std::fs::F
             "serve grace exceeds the registry's millisecond range",
         ));
     }
-    let _registry = RegistryLock::acquire(dir)?;
+    let _registry = RegistryLock::acquire(dir, deadline)?;
     let path = lock_path(dir, &intent.token);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -368,7 +396,7 @@ pub(super) fn publish(dir: &Path, intent: &Intent) -> std::io::Result<std::fs::F
     // file's flock for a moment. It reads the entry as free meanwhile, and
     // any retirement it then attempts waits for `registry.lock` and finds
     // the flock held.
-    let published = lock_blocking(&file).and_then(|()| {
+    let published = lock(&file, deadline).and_then(|()| {
         file.write_all(intent.render().as_bytes())?;
         file.sync_data()
     });
@@ -382,6 +410,8 @@ pub(super) fn publish(dir: &Path, intent: &Intent) -> std::io::Result<std::fs::F
 /// Publish the supervisor's state, replacing the previous version whole.
 pub(super) fn write_state(dir: &Path, token: &RunToken, state: &State) -> std::io::Result<()> {
     // State is used within this boot. Replace the registry entry itself.
+    // The atomic writer owns the stage naming protocol. Reclaiming stages
+    // after a killed writer needs an ownership-aware sweep in that module.
     crate::atomic_write::replace_no_follow(&state_path(dir, token), state.render().as_bytes(), None)
 }
 
@@ -464,7 +494,16 @@ pub(super) fn retire(
     token: &RunToken,
     intent: Option<&Intent>,
 ) -> std::io::Result<bool> {
-    let _registry = RegistryLock::acquire(dir)?;
+    retire_before(dir, token, intent, None)
+}
+
+pub(super) fn retire_before(
+    dir: &Path,
+    token: &RunToken,
+    intent: Option<&Intent>,
+    deadline: Option<Deadline>,
+) -> std::io::Result<bool> {
+    let _registry = RegistryLock::acquire(dir, deadline)?;
     let path = lock_path(dir, token);
     let file = match std::fs::File::open(&path) {
         Ok(file) => file,
@@ -488,7 +527,17 @@ pub(super) fn retire(
             }
         }
     }
-    match std::fs::remove_file(state_path(dir, token)) {
+    let state = state_path(dir, token);
+    let legacy_stage = state.with_extension("state.tmp");
+    if let Err(e) = std::fs::remove_file(&legacy_stage)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        crate::output::warn(&format!(
+            "cannot remove retired serve stage {}: {e}",
+            crate::output::path(&legacy_stage)
+        ));
+    }
+    match std::fs::remove_file(state) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),

@@ -4,43 +4,41 @@ use serde::{Serialize, Serializer};
 
 use super::DepsEvent;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Phase {
-    DuplicateVersion,
-    GitDependency,
-    PathDependency,
-    PublishCycle,
-    WorkspaceDep,
-    NativeCode,
-    Outdated,
-    Stale,
+macro_rules! phase_catalogue {
+    ($($phase:ident => ($name:literal, $gating:literal)),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+        pub(super) enum Phase {
+            $($phase),+
+        }
+
+        impl Phase {
+            pub(super) const ALL: &[Self] = &[$(Self::$phase),+];
+
+            pub(super) const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$phase => $name),+
+                }
+            }
+
+            const fn is_gating(self) -> bool {
+                match self {
+                    $(Self::$phase => $gating),+
+                }
+            }
+        }
+    };
 }
 
-impl Phase {
-    pub(super) const fn as_str(self) -> &'static str {
-        match self {
-            Self::DuplicateVersion => "duplicate_version",
-            Self::GitDependency => "git_dependency",
-            Self::PathDependency => "path_dependency",
-            Self::PublishCycle => "publish_cycle",
-            Self::WorkspaceDep => "workspace_dep",
-            Self::NativeCode => "native_code",
-            Self::Outdated => "outdated",
-            Self::Stale => "stale",
-        }
-    }
-
-    /// Only these offline smell phases affect the command's exit status.
-    pub(super) const fn is_gating(self) -> bool {
-        matches!(
-            self,
-            Self::DuplicateVersion
-                | Self::GitDependency
-                | Self::PathDependency
-                | Self::PublishCycle
-                | Self::WorkspaceDep
-        )
-    }
+// Declaration order is report order. Only gating phases affect exit status.
+phase_catalogue! {
+    DuplicateVersion => ("duplicate_version", true),
+    GitDependency => ("git_dependency", true),
+    PathDependency => ("path_dependency", true),
+    PublishCycle => ("publish_cycle", true),
+    WorkspaceDep => ("workspace_dep", true),
+    NativeCode => ("native_code", false),
+    Outdated => ("outdated", false),
+    Stale => ("stale", false),
 }
 
 impl Serialize for Phase {

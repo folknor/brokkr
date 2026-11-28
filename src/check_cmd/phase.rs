@@ -1199,6 +1199,8 @@ fn finish_build_phases(
         )?;
     }
     if !skip(Phase::FixtureLint) {
+        // Fixture preflight reads the live tree before its own Cargo work.
+        // Keep it after the scripts that can prepare fixture inputs.
         start_phase(failing_phase, Phase::FixtureLint);
         run_fixture_lint_phase(a.project_root, &a.selections.fixtures, a.commands)?;
     }

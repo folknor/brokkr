@@ -1,4 +1,4 @@
-//! Insert operations for the results database.
+//! Forced deletion for typed results and fixture writes for its readers.
 
 use super::ResultsDb;
 use super::run_store::RunId;
@@ -47,7 +47,8 @@ impl ResultsDb {
         Ok(removed)
     }
 
-    /// Insert a benchmark result row. Returns `(full_uuid, short_uuid)`.
+    /// Seed a typed result and its children for reader and deletion fixtures.
+    /// Returns `(full_uuid, short_uuid)`.
     #[cfg(test)]
     pub fn insert(&self, row: &RunRow) -> Result<(String, String), DevError> {
         let uuid = generate_uuid()?;

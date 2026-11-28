@@ -1004,12 +1004,13 @@ the stop is a bound param.
 
 brokkr reads the FIFO on the supervisor's ticks and when the child exits, so
 it stops the child once it recognizes the marker, with no bound on how long
-after. The marker's stamp in the child's evidence is the precise end of the
-phase (`brokkr sidecar`). Beside `hotpath`, brokkr asks the child to stop
-rather than killing it. It sends the child's process group one SIGTERM and
-waits up to 30 seconds, never past the call's `deadline`, for it to exit
-before the SIGKILL. A build that cancels on SIGTERM can then unwind and write
-its report (see Hotpath capture). brokkr SIGKILLs the group once the child
+after. A retained marker's stamp gives the phase end in `brokkr sidecar`.
+The stop can still fire once the run's retention budget is spent
+(`brokkr man measure capture-limits`). Beside `hotpath`, brokkr sends the
+child's process group one SIGTERM and waits up to 30 seconds, never past
+the call's `deadline`, for it to exit before the SIGKILL. A build that
+cancels on SIGTERM can then unwind and write its report (see Hotpath
+capture). brokkr SIGKILLs the group once the child
 exits too, so the report is the child's to write before it exits, and a
 helper of its still running is ended.
 

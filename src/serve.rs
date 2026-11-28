@@ -35,7 +35,10 @@
 //! kernel-contained generation (its own delegated cgroup) is what would make
 //! it strict.
 
+use std::io::PipeReader;
+use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use crate::error::DevError;
@@ -44,6 +47,7 @@ use crate::lockfile::RunToken;
 use crate::output;
 
 mod carriers;
+mod log;
 mod registry;
 mod supervisor;
 
@@ -51,14 +55,14 @@ pub(crate) use carriers::SERVE_ENV;
 pub(crate) use supervisor::maybe_run as maybe_run_supervisor;
 
 use carriers::{Carrier, Scan};
+#[cfg(test)]
+use log::contains;
 use registry::{Entry, Intent, Phase, State};
 
 /// The generation directory's slot for the served program.
 const PROGRAM_SLOT: &str = "program";
 /// The generation directory's slot for the `--with` executable.
 const WITH_SLOT: &str = "with";
-/// The generation directory's log: the server's and the supervisor's output.
-const LOG_FILE: &str = "log";
 /// A private file with the complete environment for this generation.
 const LAUNCH_ENV_FILE: &str = "launch.env";
 
@@ -77,7 +81,38 @@ const STATE_WAIT: Duration = Duration::from_secs(5);
 const STOP_MARGIN: Duration = Duration::from_secs(10);
 /// How long a stop waits after SIGKILLing a supervisor that would not exit.
 const KILL_WAIT: Duration = Duration::from_secs(3);
+/// Remaining carrier checks and retirement after the supervisor's wait.
+const CLEANUP_WAIT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(50);
+
+/// A monotonic origin plus a budget, without adding an arbitrary CLI timeout
+/// to an Instant that might not represent it.
+/// This bounds wait loops and flock acquisition. Filesystem and procfs calls
+/// may still block in the kernel.
+#[derive(Clone, Copy)]
+struct Deadline {
+    started: Instant,
+    budget: Duration,
+}
+
+impl Deadline {
+    fn new(started: Instant, budget: Duration) -> Self {
+        Self { started, budget }
+    }
+
+    fn remaining(self) -> Duration {
+        self.budget.saturating_sub(self.started.elapsed())
+    }
+
+    fn sleep(self, poll: Duration) -> bool {
+        let left = self.remaining();
+        if left.is_zero() {
+            return false;
+        }
+        std::thread::sleep(left.min(poll));
+        true
+    }
+}
 
 /// Where one outstanding generation stands.
 #[derive(Debug)]
@@ -152,9 +187,8 @@ fn outstanding(dir: &Path) -> Result<Vec<Outstanding>, DevError> {
     collect(dir, Reconcile::Act)
 }
 
-/// Whether reading the registry also acts on it: SIGKILLing an abandoned
-/// generation's carriers and retiring what is quiescent. `brokkr lock`
-/// only looks.
+/// A registry read can sweep abandoned carriers and retire quiescent entries.
+/// Lock reporting and generation selection only inspect them.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Reconcile {
     Act,
@@ -383,8 +417,11 @@ fn unix_now() -> u64 {
 /// generation refuses. Takes no lock: the generation is resolved once, to a
 /// token, and only that token is acted on.
 pub(crate) fn cmd_stop(which: Option<&str>, root: Option<&Path>) -> Result<(), DevError> {
+    let started = Instant::now();
     let dir = registry_dir()?;
-    let live = outstanding(&dir)?;
+    // Resolve without sweeping unrelated generations or waiting for their
+    // retirement. Only the selected generation owns this stop's budget.
+    let live = collect(&dir, Reconcile::Look)?;
     let in_project =
         |o: &&Outstanding| root.is_some_and(|r| o.intent.as_ref().is_some_and(|i| i.root == r));
     let chosen: Vec<&Outstanding> = match which {
@@ -415,7 +452,7 @@ pub(crate) fn cmd_stop(which: Option<&str>, root: Option<&Path>) -> Result<(), D
             return Err(DevError::Refused(with_listing_refs(what, &listed)));
         }
     };
-    stop(&dir, &one.token)?;
+    stop_from(&dir, &one.token, started)?;
     output::serve_msg(&format!("stopped {} [{}]", one.name(), one.short_id()));
     Ok(())
 }
@@ -443,11 +480,15 @@ fn with_listing_refs(mut what: String, live: &[&Outstanding]) -> String {
 /// limit the module doc states. Anything less is an error that leaves the
 /// generation outstanding.
 fn stop(dir: &Path, token: &RunToken) -> Result<(), DevError> {
+    stop_from(dir, token, Instant::now())
+}
+
+fn stop_from(dir: &Path, token: &RunToken, started: Instant) -> Result<(), DevError> {
     let Some(entry) = registry::read_entry(dir, token).map_err(io("cannot read a serve entry"))?
     else {
         return Ok(());
     };
-    let Some(intent) = entry.intent.clone() else {
+    let Some(intent) = entry.intent else {
         if entry.held {
             return Err(DevError::Refused(format!(
                 "serve {} is still being published; try again",
@@ -455,14 +496,14 @@ fn stop(dir: &Path, token: &RunToken) -> Result<(), DevError> {
             )));
         }
         // A free entry that never had a supervisor (see `reconcile`).
-        retire(dir, token, None)?;
-        return Ok(());
+        return retire_stopped(dir, token, None, Deadline::new(started, CLEANUP_WAIT));
     };
+    let supervisor_budget = STATE_WAIT + intent.grace + STOP_MARGIN + KILL_WAIT;
+    let deadline = Deadline::new(started, supervisor_budget + CLEANUP_WAIT);
     match registry::scope_of(&intent) {
         registry::Scope::Here => {}
         registry::Scope::EarlierBoot => {
-            retire(dir, token, Some(&intent))?;
-            return Ok(());
+            return retire_stopped(dir, token, Some(&intent), deadline);
         }
         registry::Scope::Unknown => {
             return Err(DevError::Refused(format!(
@@ -473,18 +514,15 @@ fn stop(dir: &Path, token: &RunToken) -> Result<(), DevError> {
         }
     }
     if entry.held {
-        stop_supervisor(dir, token, &intent)?;
+        stop_supervisor(
+            dir,
+            token,
+            &intent,
+            Deadline::new(started, supervisor_budget),
+        )?;
     }
-    match carriers::sweep(token.as_str(), carriers::Exempt::Family) {
-        Scan::Known(left) if left.is_empty() => {
-            if retire(dir, token, Some(&intent))? {
-                Ok(())
-            } else {
-                Err(DevError::Internal(
-                    "a stopped serve's flock was taken again".into(),
-                ))
-            }
-        }
+    match carriers::sweep_until(token.as_str(), carriers::Exempt::Family, Some(deadline)) {
+        Scan::Known(left) if left.is_empty() => retire_stopped(dir, token, Some(&intent), deadline),
         Scan::Known(left) => {
             let own = left.iter().any(|c| c.exempt);
             Err(DevError::Refused(format!(
@@ -512,12 +550,35 @@ fn stop(dir: &Path, token: &RunToken) -> Result<(), DevError> {
     }
 }
 
+fn retire_stopped(
+    dir: &Path,
+    token: &RunToken,
+    intent: Option<&Intent>,
+    deadline: Deadline,
+) -> Result<(), DevError> {
+    if registry::retire_before(dir, token, intent, Some(deadline))
+        .map_err(io("cannot retire the stopped serve"))?
+    {
+        Ok(())
+    } else {
+        Err(DevError::Refused(format!(
+            "serve {} still holds its flock; it stays outstanding",
+            registry::short_id(token)
+        )))
+    }
+}
+
 /// Ask the supervisor to stop, then make sure it has: SIGTERM through a
 /// verified pidfd, its grace plus the margin for its own cleanup, then
 /// SIGKILL (parent-death takes the server with it). Returns once the flock is
 /// free; an error if it never frees.
-fn stop_supervisor(dir: &Path, token: &RunToken, intent: &Intent) -> Result<(), DevError> {
-    let start = Instant::now();
+fn stop_supervisor(
+    dir: &Path,
+    token: &RunToken,
+    intent: &Intent,
+    deadline: Deadline,
+) -> Result<(), DevError> {
+    let identity_deadline = Deadline::new(deadline.started, STATE_WAIT);
     let state = loop {
         let Some(now) =
             registry::read_entry(dir, token).map_err(io("cannot read a serve entry"))?
@@ -530,20 +591,25 @@ fn stop_supervisor(dir: &Path, token: &RunToken, intent: &Intent) -> Result<(), 
         if let Some(state) = now.state {
             break state;
         }
-        if start.elapsed() >= STATE_WAIT {
+        if !identity_deadline.sleep(POLL) {
             return Err(DevError::Refused(format!(
                 "{}/{} is still starting and has published no supervisor to signal; try again",
                 intent.project, intent.name
             )));
         }
-        std::thread::sleep(POLL);
     };
     let boot = crate::process::BootId::new(&intent.boot_id);
     let supervisor = crate::process::VerifiedProcess::open(state.supervisor, boot.as_ref()).ok();
     if let Some(process) = &supervisor {
         process.send_signal(libc::SIGTERM).ok();
     }
-    if wait_free(dir, token, intent.grace + STOP_MARGIN)? {
+    let grace = intent.grace + STOP_MARGIN;
+    let term_budget = deadline.started.elapsed().saturating_add(grace);
+    let term_deadline = Deadline::new(
+        deadline.started,
+        term_budget.min(deadline.budget - KILL_WAIT),
+    );
+    if wait_free(dir, token, term_deadline)? {
         return Ok(());
     }
     if let Some(process) = &supervisor {
@@ -551,11 +617,13 @@ fn stop_supervisor(dir: &Path, token: &RunToken, intent: &Intent) -> Result<(), 
             "the supervisor of {}/{} did not finish within {}; sending SIGKILL",
             intent.project,
             intent.name,
-            output::format_duration(intent.grace + STOP_MARGIN)
+            output::format_duration(grace)
         ));
         process.send_signal(libc::SIGKILL).ok();
     }
-    if wait_free(dir, token, KILL_WAIT)? {
+    let kill_budget = deadline.started.elapsed().saturating_add(KILL_WAIT);
+    let kill_deadline = Deadline::new(deadline.started, kill_budget.min(deadline.budget));
+    if wait_free(dir, token, kill_deadline)? {
         return Ok(());
     }
     Err(DevError::Refused(format!(
@@ -566,19 +634,17 @@ fn stop_supervisor(dir: &Path, token: &RunToken, intent: &Intent) -> Result<(), 
     )))
 }
 
-/// Wait up to `budget` for the entry's flock to free: `Ok(true)` once it has.
-fn wait_free(dir: &Path, token: &RunToken, budget: Duration) -> Result<bool, DevError> {
-    let start = Instant::now();
+/// Wait for the entry's flock to free within the current stop deadline.
+fn wait_free(dir: &Path, token: &RunToken, deadline: Deadline) -> Result<bool, DevError> {
     loop {
         match registry::read_entry(dir, token).map_err(io("cannot read a serve entry"))? {
             None => return Ok(true),
             Some(entry) if !entry.held => return Ok(true),
             Some(_) => {}
         }
-        if start.elapsed() >= budget {
+        if !deadline.sleep(POLL) {
             return Ok(false);
         }
-        std::thread::sleep(POLL);
     }
 }
 
@@ -623,10 +689,49 @@ fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// Facts a start can check before choosing any worktree or launching Cargo.
+pub(crate) struct StartHost {
+    dir: PathBuf,
+    scope: (String, String, String),
+}
+
+pub(crate) fn preflight_start(name: Option<&str>) -> Result<StartHost, DevError> {
+    refuse_nested_start()?;
+    if let Some(name) = name {
+        validate_name(name)?;
+    }
+    Ok(StartHost {
+        dir: registry_dir()?,
+        scope: local_scope()?,
+    })
+}
+
+fn validate_name(name: &str) -> Result<(), DevError> {
+    if valid_name(name) {
+        return Ok(());
+    }
+    Err(DevError::Usage(format!(
+        "serve name '{name}' must be 1 to 64 ASCII letters, digits, '-' or '_'"
+    )))
+}
+
+fn local_scope() -> Result<(String, String, String), DevError> {
+    registry::local_scope().ok_or_else(|| {
+        DevError::Refused(
+            "this host's boot id or this process's PID or time namespace cannot be read, so a \
+             serve started here could never be judged gone; refusing to start one"
+                .into(),
+        )
+    })
+}
+
 /// Start a generation, replacing one of the same identity. Runs under the
 /// dispatch hold, which it needs: a generation is published only under it.
 pub(crate) fn start(mut req: StartRequest<'_>) -> Result<(), DevError> {
-    refuse_nested_start()?;
+    let StartHost {
+        dir,
+        scope: (boot_id, pid_ns, time_ns),
+    } = preflight_start(req.name)?;
     crate::lockfile::require_hold(|| {
         DevError::Internal("a serve started without holding the brokkr lock".into())
     })?;
@@ -638,42 +743,20 @@ pub(crate) fn start(mut req: StartRequest<'_>) -> Result<(), DevError> {
         .ok_or_else(|| DevError::Internal("the served snapshot has no file name".into()))?
         .to_owned();
     let name = req.name.unwrap_or(&target).to_owned();
-    if !valid_name(&name) {
-        return Err(DevError::Usage(format!(
-            "serve name '{name}' must be 1 to 64 ASCII letters, digits, '-' or '_'"
-        )));
-    }
-    let dir = registry_dir()?;
-
-    // The generation this one replaces, stopped through the same verified
-    // path as `--stop`; a stop that cannot finish refuses the start.
-    for old in outstanding(&dir)? {
-        if old
-            .intent
-            .as_ref()
-            .is_some_and(|i| i.root == req.root && i.name == name)
-        {
-            output::serve_msg(&format!("replacing {}", old.describe()));
-            stop(&dir, &old.token)?;
-        }
-    }
+    // The implicit name comes from Cargo's emitted executable filename.
+    // Keep that identity for existing callers, including renamed artifacts.
+    validate_name(&name)?;
+    std::fs::create_dir_all(&dir).map_err(io("cannot create the serve registry"))?;
     let state = crate::clean::layout::ProjectState::new(req.root);
-    sweep_retired_generations(&state.serve_dir(), Some(&name));
 
     let token = RunToken::mint()
         .ok_or_else(|| DevError::Internal("no entropy for a serve token".into()))?;
     let generation = state.serve_dir().join(format!("{name}.{}", token.as_str()));
-    let (boot_id, pid_ns, time_ns) = registry::local_scope().ok_or_else(|| {
-        DevError::Refused(
-            "this host's boot id or this process's PID or time namespace cannot be read, so a \
-             serve started here could never be judged gone; refusing to start one"
-                .into(),
-        )
-    })?;
     let mut pending = UnpublishedGeneration::new(&generation)?;
     let (program, with) = prepare_generation(&generation, &token, &mut req)?;
-    let log = generation.join(LOG_FILE);
-    std::fs::write(&log, b"").map_err(io("cannot create the serve log"))?;
+    let log = generation.join(log::LOG);
+    std::fs::File::create_new(&log).map_err(io("cannot create the serve log"))?;
+    let (mut command, ready) = prepare_supervisor(&dir, &token, &generation, req.ready)?;
     let intent = Intent {
         token: token.clone(),
         project: req.project.to_owned(),
@@ -697,19 +780,39 @@ pub(crate) fn start(mut req: StartRequest<'_>) -> Result<(), DevError> {
     // waits below poll, so it takes the started server down through `stop`
     // rather than killing this process and leaving the supervisor running.
     let _interrupts = crate::shutdown::SigtermGuard::install();
-    let flock = registry::publish(&dir, &intent).map_err(io("cannot publish the serve"))?;
-    pending.published = true;
-    let spawned = spawn_supervisor(&dir, &token, &flock, &log);
-    // From here the supervisor, if it was spawned, holds the flock alone.
-    drop(flock);
-    if let Err(e) = spawned {
-        retire(&dir, &token, Some(&intent)).ok();
-        return Err(e);
+    // Prepare the new generation before stopping the live one. Publish it
+    // after the stop so each registered name selects one generation. The new
+    // server can need the old one's port, so spawn is also after the stop.
+    stop_replaced(&dir, req.root, &name)?;
+    if crate::shutdown::is_shutdown_requested() {
+        return Err(DevError::Interrupted);
     }
 
-    match wait_started(&dir, &intent)
-        .and_then(|server| wait_ready(&dir, &intent, &req).map(|()| server))
-    {
+    let started = Instant::now();
+    let start_deadline = Deadline::new(started, START_BUDGET);
+    let flock = registry::publish_before(&dir, &intent, Some(start_deadline))
+        .map_err(io("cannot publish the serve"))?;
+    pending.published = true;
+    command.arg(flock.as_raw_fd().to_string());
+    let spawned = crate::process::spawn::spawn_detached(command, flock.as_raw_fd());
+    // From here the supervisor, if it was spawned, holds the flock alone.
+    drop(flock);
+    let result = spawned.and_then(|_| wait_started(&dir, &intent, start_deadline));
+    match result.and_then(|server| {
+        if let (Some(reader), Some(text)) = (ready, req.ready) {
+            let budget = started
+                .elapsed()
+                .min(START_BUDGET)
+                .saturating_add(req.ready_timeout);
+            let deadline = Deadline::new(started, budget);
+            wait_ready(&dir, &intent, reader, text, req.ready_timeout, deadline)?;
+        }
+        sweep_retired_generations(&state.serve_dir(), &name, &generation);
+        if crate::shutdown::is_shutdown_requested() {
+            return Err(DevError::Interrupted);
+        }
+        Ok(server)
+    }) {
         Ok(server) => {
             output::serve_msg(&format!(
                 "serving {}/{name} [{}], PID {server}; log {}",
@@ -724,13 +827,32 @@ pub(crate) fn start(mut req: StartRequest<'_>) -> Result<(), DevError> {
         }
         Err(e) => {
             if let Err(stop_error) = stop(&dir, &token) {
-                output::warn(&format!(
-                    "could not take the failed serve down: {stop_error}"
+                output::error(&format!(
+                    "could not take the failed serve down: {stop_error}\n\
+                     retry with `brokkr serve --stop {}`",
+                    token.as_str()
                 ));
             }
-            Err(e)
+            Err(with_failure_tail(&intent, e))
         }
     }
+}
+
+fn stop_replaced(dir: &Path, root: &Path, name: &str) -> Result<(), DevError> {
+    for old in collect(dir, Reconcile::Look)? {
+        if old
+            .intent
+            .as_ref()
+            .is_some_and(|i| i.root == root && i.name == name)
+        {
+            if crate::shutdown::is_shutdown_requested() {
+                return Err(DevError::Interrupted);
+            }
+            output::serve_msg(&format!("replacing {}", old.describe()));
+            stop(dir, &old.token)?;
+        }
+    }
+    Ok(())
 }
 
 /// Until the intent is published, the launcher owns setup and cleanup.
@@ -788,6 +910,9 @@ fn prepare_generation(
         None
     };
     let env = req.program.env.with_additions(additions);
+    // Freezing the runtime would require a file manifest beyond the
+    // environment probe. Rewriting Cargo's library paths changes loader
+    // behavior, and leasing shared target directories blocks other builds.
     // The saved environment, which every start of this generation's server
     // uses, is the peer plan's base.
     if let Some((peer, dir)) = &peer {
@@ -811,36 +936,43 @@ fn place(exe: &Path, slot: &Path) -> Result<PathBuf, DevError> {
     Ok(dest)
 }
 
-fn spawn_supervisor(
+fn prepare_supervisor(
     dir: &Path,
     token: &RunToken,
-    flock: &std::fs::File,
-    log: &Path,
-) -> Result<(), DevError> {
-    use std::os::fd::AsRawFd as _;
+    generation: &Path,
+    ready: Option<&str>,
+) -> Result<(Command, Option<PipeReader>), DevError> {
     let exe = std::env::current_exe().map_err(io("cannot locate the brokkr executable"))?;
-    let out = std::fs::OpenOptions::new()
+    let status = std::fs::OpenOptions::new()
         .append(true)
-        .open(log)
-        .map_err(io("cannot open the serve log"))?;
-    let err = out.try_clone().map_err(io("cannot share the serve log"))?;
-    let entry = dir.join(format!("{}.lock", token.as_str()));
+        .create_new(true)
+        .open(generation.join(log::STATUS))
+        .map_err(io("cannot create the serve supervisor log"))?;
     let mut cmd = crate::process::spawn::ChildPolicy::plain_command(&exe);
     cmd.arg(supervisor::SUPERVISOR_ARG)
-        .arg(&entry)
-        .arg(flock.as_raw_fd().to_string())
+        .arg(registry::lock_path(dir, token))
         .current_dir(dir)
         .env_remove(SERVE_ENV)
         .env_remove("BROKKR_HARNESS_ARTEFACT_DIR")
         .stdin(std::process::Stdio::null())
-        .stdout(out)
-        .stderr(err);
-    crate::process::spawn::spawn_detached(cmd, flock.as_raw_fd()).map(drop)
+        .stderr(status)
+        .stdout(std::process::Stdio::null());
+    let reader = if let Some(text) = ready {
+        let input =
+            log::pattern_input(generation, text).map_err(io("cannot prepare the ready pattern"))?;
+        let (reader, writer) =
+            std::io::pipe().map_err(io("cannot create a serve readiness pipe"))?;
+        log::nonblocking(reader.as_raw_fd()).map_err(io("cannot read the readiness pipe"))?;
+        cmd.stdin(input).stdout(writer);
+        Some(reader)
+    } else {
+        None
+    };
+    Ok((cmd, reader))
 }
 
 /// Wait for the supervisor to report its server spawned; the server's PID.
-fn wait_started(dir: &Path, intent: &Intent) -> Result<u32, DevError> {
-    let start = Instant::now();
+fn wait_started(dir: &Path, intent: &Intent, deadline: Deadline) -> Result<u32, DevError> {
     loop {
         if crate::shutdown::is_shutdown_requested() {
             return Err(DevError::Interrupted);
@@ -865,31 +997,30 @@ fn wait_started(dir: &Path, intent: &Intent) -> Result<u32, DevError> {
             }
             _ => return Err(not_running(intent, "the supervisor exited before serving")),
         }
-        if start.elapsed() >= START_BUDGET {
+        if !deadline.sleep(POLL) {
             return Err(not_running(
                 intent,
                 "the supervisor reported no server in time",
             ));
         }
-        std::thread::sleep(POLL);
     }
 }
 
-/// `--ready TEXT`: wait for TEXT in the generation's log, read from its first
-/// byte. A server that buffers its output may print it late or never.
-fn wait_ready(dir: &Path, intent: &Intent, req: &StartRequest<'_>) -> Result<(), DevError> {
-    let Some(text) = req.ready else {
-        return Ok(());
-    };
-    let start = Instant::now();
+/// Wait for the supervisor's streaming match of the server's output.
+fn wait_ready(
+    dir: &Path,
+    intent: &Intent,
+    mut reader: PipeReader,
+    text: &str,
+    timeout: Duration,
+    deadline: Deadline,
+) -> Result<(), DevError> {
     loop {
         if crate::shutdown::is_shutdown_requested() {
             return Err(DevError::Interrupted);
         }
-        // The log first, the generation's standing after: the supervisor
-        // publishes `Ended` before it appends its closing line, so a match
-        // that came from that line is always seen with the ending.
-        let found = std::fs::read(&intent.log).is_ok_and(|log| contains(&log, text.as_bytes()));
+        let found = log::read_ready(&mut reader)
+            .map_err(|e| not_running(intent, &format!("cannot read readiness: {e}")))?;
         let entry =
             registry::read_entry(dir, &intent.token).map_err(io("cannot read the serve entry"))?;
         let ended = match &entry {
@@ -905,37 +1036,34 @@ fn wait_ready(dir: &Path, intent: &Intent, req: &StartRequest<'_>) -> Result<(),
                 "the server ended before it printed the ready text",
             ));
         }
-        if start.elapsed() >= req.ready_timeout {
+        if !deadline.sleep(POLL) {
             return Err(not_running(
                 intent,
                 &format!(
                     "'{text}' did not appear in its output within {}",
-                    output::format_duration(req.ready_timeout)
+                    output::format_duration(timeout)
                 ),
             ));
         }
-        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
-}
-
-/// A failed start, with the end of the generation's log.
 fn not_running(intent: &Intent, why: &str) -> DevError {
-    let tail = std::fs::read_to_string(&intent.log)
-        .map(|log| {
-            let lines: Vec<&str> = log.lines().collect();
-            lines[lines.len().saturating_sub(20)..].join("\n")
-        })
-        .unwrap_or_default();
-    let mut message = format!(
+    DevError::Refused(format!(
         "{}/{}: {why}; log {}",
         intent.project,
         intent.name,
         crate::output::path(&intent.log)
-    );
+    ))
+}
+
+/// Read after cleanup, so the server's last output and the supervisor's
+/// own startup error are present even when startup failed before spawn.
+fn with_failure_tail(intent: &Intent, error: DevError) -> DevError {
+    let DevError::Refused(mut message) = error else {
+        return error;
+    };
+    let tail = log::failure_tail(&intent.generation);
     if !tail.is_empty() {
         message.push('\n');
         message.push_str(&tail);
@@ -947,8 +1075,11 @@ fn not_running(intent: &Intent, why: &str) -> DevError {
 /// retired (no registry entry names its token), optionally only those of one
 /// name; returns what it removed. A generation still outstanding is never
 /// touched, whatever its standing.
-fn sweep_retired_generations(serve_dir: &Path, name: Option<&str>) {
-    for dir in retired_generations(serve_dir, name) {
+fn sweep_retired_generations(serve_dir: &Path, name: &str, keep: &Path) {
+    for dir in retired_generations(serve_dir, Some(name)) {
+        if dir == keep {
+            continue;
+        }
         if let Err(e) = std::fs::remove_dir_all(&dir) {
             output::warn(&format!(
                 "could not remove the ended serve generation {}: {e}",
@@ -979,6 +1110,9 @@ pub(crate) fn ended_generations(serve_dir: &Path, dry_run: bool) -> Vec<PathBuf>
 /// The generation directories under `serve_dir` whose generation is retired,
 /// optionally only those of one name.
 fn retired_generations(serve_dir: &Path, name: Option<&str>) -> Vec<PathBuf> {
+    // A retired record no longer establishes ownership of a root. Discover
+    // old generation directories through the current project layout only.
+    // A global policy would need a durable, rename-safe ownership index.
     let Some(registry) = registry::dir() else {
         return Vec::new();
     };

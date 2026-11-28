@@ -145,6 +145,10 @@ pub(crate) fn cmd_run(
     let build_config = build::BuildConfig::release_with_features(package, features);
     let build_start = Instant::now();
     let binary = if opts.no_build {
+        // This option also accepts binaries built outside brokkr. Requiring
+        // a published build record would refuse those and pre-existing
+        // binaries. A path from metadata alone cannot establish which
+        // package, features or profile produced the bytes now on disk.
         build::resolve_existing_binary(package, &build_config.profile, build_root.as_path())?
     } else {
         build::cargo_build(&build_config, build_root.as_path())?.path

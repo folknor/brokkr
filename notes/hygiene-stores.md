@@ -119,25 +119,11 @@ A delete can commit results, fail on sidecar, stop partway through a set and nev
 Enforcement: import typed history into one owned store, or a durable recovery record with defined reader snapshots. Schema coverage tests from the foreign-key graph.
 Reported by: results-server-and-stores, worktree-clean-git-deps.
 
-## STORE-023 - Historical constants are both contracts and drift points
-
-Sites: `src/db/schema.rs`, `src/db/query.rs`, `src/db/migrate.rs`, `src/run_invocation.rs`, `src/bench/store/write.rs`, `src/main_parts/bootstrap.rs`, `src/db/types.rs`, `src/db/write.rs`.
-The `pbfhogg` project fallback appears in schema, row mapping and qualification migration. `qualified-v1` is recognised by both the encoder and a literal prefix check. Typed ending strings and exit shorthand have SQL, fixture, decoder and presentation spellings. Bootstrap builds a `RunInvocation` and its arm key for every command and can reject one on old arm-key assumptions, while production consumers read only `.argv`. `positional_tail`, `arm_key` and the always-`None` `arm_qualifier` are read only by the fixture writer, while the historical transforms are load-bearing in migrations. Arm-key normalisation mirrors hardcoded CLI option names.
-Enforcement: keep the historical copies explicit with old-file fixtures, move current arm-key construction behind test config, and pin migration transforms alongside their SQL.
-Reported by: results-server-and-stores, launch-and-install.
-
 ## STORE-024 - Query strings mean different things per store
 
 Sites: `src/db/query.rs`, `src/bench/store/list.rs`, `src/history.rs`.
 Typed commit search matches in both directions for abbreviated commits, while bench search matches a full-SHA prefix. Typed grep searches serialised invocation strings, including JSON, while bench grep searches decoded argv and child env. History's command substring searches serialised JSON.
 Enforcement: a shared semantic filter representation with the abbreviated-commit case as a legacy adapter.
-Reported by: results-server-and-stores.
-
-## STORE-025 - Retired typed-history writers and tables survive
-
-Sites: `src/db/sidecar.rs`, `src/db/schema.rs`, `src/health.rs`, `src/cli/schema.rs`, `reference/measure-harness.md`.
-`backup_to_path` is removed and `library_documents` is created only by its migration. `ResultsDb::insert`, `store_session` and `set_latest` stay as test fixtures (38, six and two call sites). `reopen` and `sidecar_forced` are test-only, and `reference/output.md` still describes `sidecar_forced` as production output. The sidecar backup size reporter stays because retained backups still use disk.
-Enforcement: a static reference check for current DB tables and test-only writers.
 Reported by: results-server-and-stores.
 
 ## STORE-026 - History embeds ambient facts
@@ -166,15 +152,15 @@ Reported by: results-server-and-stores.
 ## STORE-031 - The measurement-wide capture cap is per child
 
 Sites: `docs/commands/measure.md`, `src/sidecar.rs`, `src/bench/runner/host.rs`, `src/bench/store/document.rs`.
-The docs and `MeasurementTunables` describe budgets across a measurement's runs, but each launch gets a fresh FIFO, resetting 100,000 samples, 10,000 markers, 20,000 counters and the 4,096-id census. Publication validation doesn't check these caps. FIFO construction and supervision take separate tunables, so one capture can mix policies.
-Enforcement: a run-owned measurement budget distinct from a per-child cap, validated at publication.
+The bench runner now shares the caps across every child and iteration, warns when they drop evidence, and validates new documents against them before publication. General store validation still accepts format-1 documents captured under per-child limits, exact retries included.
+Enforcement: a capture-policy discriminator in the document, so direct store requests can be checked too.
 Reported by: results-server-and-stores.
 
 ## STORE-032 - Sidecar sampling and FIFO lifetime
 
 Sites: `src/sidecar.rs`, `src/sidecar/namespace.rs`, `src/clean.rs`.
-The sampler opens three `/proc/PID` files by number and needs all three to succeed. It verifies the PID in `stat` but not the generation across reads. Permission, namespace and parse failures drop the whole sample, while missing `io` or `status` fields become zero. FIFO cleanup takes the exclusive lock, but enumeration takes only a path and relies on the caller to hold the guard, and it discards directory, entry and probe errors, as do create and destroy for unlink. Any nonempty token matches the cleanup envelope, and an empty or non-UTF-8 project path fails before launch. The "last marker" status is one global slot that every create, drop and drain updates, tagged markers included, so overlapping captures interfere. The cleanup sweep reports only removals and doesn't name an incomplete scan.
-Enforcement: an identity-bound injected procfs reader with optional fields and counted failures, discovery tied to the exclusive guard, and capture-scoped activity tokens.
+The sampler now pins the child's process directory after a namespace check and counts skipped ticks, discovery needs the exclusive guard and reports an incomplete scan, unlink failures are logged and marker status is scoped per capture. Fifteen metric fields still record a missing or malformed value as zero, which needs a change to the stored sample shape and view arithmetic.
+Enforcement: optional sample fields.
 Reported by: results-server-and-stores, worktree-clean-git-deps.
 
 ## STORE-033 - Sidecar view options are validated in stages
@@ -196,8 +182,8 @@ Reported by: results-server-and-stores.
 ## STORE-036 - Visual approval omits inputs that determine the image
 
 Sites: `src/git.rs`, `src/git/tree_state.rs`, `src/visual/engine.rs`, `src/visual_approve_cmd.rs`, `src/cli/schema.rs`, `docs/commands/visual.md`.
-Approval reuses measurement cleanliness, which exempts the root and included config even though they choose modes, paths, fonts, dimensions and scoring. Ignored or external assets escape Git status. Litehtml checks width and reference id, and sluggrs neither. The commit is nine hex characters, collected separately from status and build, and Git failures become "requires a clean git tree". Batch approval reopens the store and reads Git per id, so a later bad id leaves earlier approvals committed (as documented) with no batch outcome, and duplicate ids or aliases repeat the write. Clap and the handler check combinations twice.
-Enforcement: bind approval to a full commit plus a render and scoring input fingerprint, and resolve and publish batches transactionally.
+Runs store full commits, Git failures surface directly, batches resolve and deduplicate before writing and report a partial count, and new sluggrs approvals bind commit, pixels, dimensions, scoring and font inputs. Still open: litehtml has no render-input fingerprint and its batch is not one SQLite transaction; sluggrs publication across several Git-visible paths can leave a prefix; the bytes the child actually consumed and device identity have no producer receipt; a read-only status command can see the PNG and SQLite on opposite sides of a concurrent rename.
+Enforcement: a litehtml input digest on scored results and approvals, and producer receipts.
 Reported by: visual-projects.
 
 ## STORE-037 - Visual artifacts live in project fixture trees by convention
@@ -210,8 +196,8 @@ Reported by: visual-projects.
 ## STORE-038 - Visual scoring policy and ids are resolved per backend
 
 Sites: `src/config_parts/project_config/litehtml.rs`, `src/config_parts/project_config/sluggrs.rs`, `src/visual/status.rs`, `src/visual/compare.rs`, `src/visual/engine.rs`, `src/litehtml/cmd.rs`, `src/sluggrs/cmd.rs`, `src/visual/db.rs`.
-Both backends now share fuzz and ratchet resolution, exact-id lookup and the persisted status spellings, unreachable SQL branches are gone, and nonfinite thresholds warn. Dimension rules and case-sensitive ids stay (stricter validation would reject configs that load today; remapping ids needs a history and artifact migration). The renderers can still allocate from configured dimensions before comparison and their output dimensions are not checked against the viewport, and the sluggrs approval guide still describes the database-first publication.
-Enforcement: check rendered dimensions against the request.
+Sluggrs now checks requested and decoded dimensions, and the approval guide describes PNG-first publication. Litehtml's viewport is unchecked because its producer sizes the PNG from layout width, so an equality check would reject valid renders, and renderer-side allocation limits live in the sibling tools.
+Enforcement: a viewport receipt from litehtml-rs and capture, checked before publication.
 Reported by: visual-projects.
 
 ## STORE-039 - The litehtml layout contract spans Rust, JS and the sibling
@@ -231,8 +217,8 @@ Reported by: visual-projects.
 ## STORE-043 - Visual child work is bounded per step only
 
 Sites: `src/output/child.rs`, `src/litehtml/capture.js`, `scripts/litehtml-prepare/prepare.js`, `src/main_parts/dispatch.rs`, `src/litehtml/compare.rs`.
-Renderer, capture, prepare, extract and outline children run with `Duration::MAX`. The navigation timeout doesn't cover font readiness, traversal, screenshot or shutdown. Images are fetched serially with no cumulative budget, and a response that keeps trickling outlives the inactivity timeout. `visual` and `prepare` hold the cross-project lock throughout. Capture runs with sandboxing off and scripts and network on, and takes layout and screenshot in separate page operations. The sidecar records time and versions but verifies only width and id. Image headers, attributes, SVG sizes and fallback ratios feed PNG allocations with no pixel cap. HTML, both dumps, all offenders and the outline are materialised, and outline recurses fully whatever `--depth` says. Style-size regexes, tracking thresholds and data-URI rules are repeated across prepare, extract and outline. The smoke test is manual. `isMsoComment` has no caller, outline's `isLastChild` and section `index` don't affect output, and nothing creates `.miss` though prepare probes for it.
-Enforcement: wall budgets with phase attribution, an explicit browser isolation and network policy, decoded-size and depth budgets, one HTML implementation, and browser-based fidelity fixtures.
+Litehtml children now have wall limits with phase attribution, image transfers a 120 s budget, layout dumps a 32 MiB cap, traversal explicit stacks, and the dead helpers are gone. Still open: capture keeps sandboxing off with scripts and network on (documented as a trusted-input boundary) and takes layout and screenshot separately; Puppeteer runs Chrome in its own process group, so a wedged Chrome can outlive the Node deadline; HTML parsing keeps the full DOM and offender ranking the full list; renderer-side limits and fidelity fixtures are missing.
+Enforcement: same-frame capture, renderer-side limits in the sibling tools, and browser fidelity fixtures.
 Reported by: visual-projects.
 
 ## STORE-044 - Visual messages bypass event semantics

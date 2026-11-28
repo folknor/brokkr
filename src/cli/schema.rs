@@ -415,18 +415,18 @@ signal: it gives up its wait, never runs, and exits 130. It covers every
 command that had printed its wait line before kill started.
 
 Default for the holder: it is asked over its control socket and sends
-itself SIGTERM. Brokkr catches it, forwards SIGTERM to the run child
-(cargo for plain run, the program with --commit or --with), and waits
-up to 1.5s before SIGKILLing that child. Run descendants receive no
-direct signal from brokkr. Bench children receive SIGTERM as a process
-group; after the leader exits or 1.5s, the group receives SIGKILL.
+itself SIGTERM. During a run, brokkr forwards SIGTERM to its direct child
+and waits up to 1.5s before SIGKILLing it. Plain run and run --commit
+launch through cargo. With --with, the child is the outer snapshot.
+Run descendants receive no direct signal from brokkr. Bench children
+receive SIGTERM as a process group. The group receives SIGKILL after
+the leader exits or 1.5s passes.
 This gives a directly run program a bounded graceful stop; completion
 of shutdown output is not guaranteed.
 
-Brokkr flushes partial sidecar data (reachable via
-`brokkr sidecar dirty`), discards the stopped
-attempt's own scratch output, and releases the lock. No project
-clean follows; diagnostics and kept run directories stay.
+Brokkr discards the stopped attempt's own scratch output and releases
+the lock. No project clean follows, so diagnostics and kept run
+directories stay.
 
 --hard: sends SIGKILL to an in-scope holder and its descendants
 without any cleanup. Use when the default path is wedged; follow up
@@ -1616,6 +1616,7 @@ pub(crate) struct TestCmd {
 #[derive(Args)]
 pub(crate) struct ApproveCmd {
     /// Fixture/snapshot IDs (or unique prefixes). Repeatable.
+    #[arg(required_unless_present = "all")]
     pub(crate) fixture: Vec<String>,
 
     /// Approve every configured fixture/snapshot

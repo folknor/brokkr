@@ -1188,7 +1188,7 @@ fn preflight_identity(
             crate::process::PidfdRefusal::Unverified => {
                 format!("{role} PID {pid}: identity could not be verified from this namespace")
             }
-            crate::process::PidfdRefusal::OpenFailed => {
+            crate::process::PidfdRefusal::OpenFailed(_) => {
                 format!(
                     "{role} PID {pid}: could not open a pidfd (process gone or namespace-isolated)"
                 )

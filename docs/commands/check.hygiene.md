@@ -81,10 +81,11 @@ the kill, so a write or `/proc` read that blocks can't delay it. Between the
 two lines, a third lists what was in flight. It shows the descendants still
 live when it was read as a tree, with PID, age and command line; since the
 kill races the scan, some may already be gone. Under each process, brokkr
-included, it lists every file-lock wait `/proc/locks` attributes to it, with
-the locked file and the PID the kernel reports on the grant. That PID is
-advisory: a flock can outlive the process that took it, through an inherited
-descriptor.
+included, it lists every file-lock wait `/proc/locks` attributes to it. When
+brokkr can resolve the locked file, paths inside the project print relative to
+where you ran brokkr. The reported PID names the immediate blocker, which can
+be the holder or another queued waiter. Treat that PID as advisory, since an
+inherited descriptor can keep a flock alive after the holder exits.
 
 The ceiling names only the phase whose clock ran out. The listing names what
 the run was waiting on, which can be something else:
@@ -246,6 +247,10 @@ Stopping on a timeout has a price in two lanes:
   the failure list is. Its `grace-period` is `0s`, because a grace period
   SIGTERMs at the ceiling and SIGKILLs only afterwards, which lets a test that
   blocks SIGTERM outlive its budget.
+
+A parallel worker panic fails the lane. brokkr still reports the binary
+results that workers recorded before the join.
+
 ### Interrupts
 
 Interrupting brokkr stops the tests too. The libtest runners put their
@@ -334,9 +339,10 @@ line. The lines mean:
   is a bounded sample of distinct PIDs across the group and its
   descendants. When enumeration hits a limit or can't read part of
   the group, the line adds `(membership sample incomplete)`.
-- **`last marker`** is the latest sidecar phase marker the holder has seen in
-  this hold, with how long ago. It's a marker observed, not proof of the
-  child's current step.
+- **`last marker`** is the latest marker observed among the hold's open
+  sidecar captures, with how long ago. Closing a capture removes its
+  observation. It's a marker observed, not proof of the child's current
+  step: FIFO drains can lag the child.
 
 For cgroup accounting, brokkr needs a writable cgroup v2 mount that resolves
 to the holder's current domain. The holder's user must own that directory and

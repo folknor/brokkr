@@ -358,6 +358,8 @@ fn parse_member_check(
 fn parse_fixture_lints(
     table: &toml::map::Map<String, toml::Value>,
 ) -> Result<Vec<FixtureLint>, DevError> {
+    // Keep gate cadence valid in shared configs that also reach projects
+    // without a complete profile. Reachability belongs to the check audit.
     let Some(value) = table.get("fixture_lint") else {
         return Ok(Vec::new());
     };
@@ -406,6 +408,8 @@ fn parse_fixture_lints(
                     v.name
                 )));
             }
+            // PATH and CARGO_HOME are also used to choose intentional variant
+            // toolchains and wrappers. Only reserve brokkr's launch plumbing.
             if let Some(bad) = v
                 .env
                 .keys()

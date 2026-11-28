@@ -6,7 +6,9 @@
 //! viewport and the pipeline's `--width`, so a result is never scored at a
 //! width other than its reference's.
 
+use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::build;
 use crate::cli::{LitehtmlVisualArgs, VisualArgs};
@@ -23,6 +25,11 @@ use crate::visual::status::StatusColumns;
 use super::compare;
 use super::db::{MechanicalDb, ReferenceStamp, recorded_width};
 use super::reference::{self, Inspection, ReferenceFiles};
+
+// Per invocation, so a slow fixture gets the same room in a full batch as
+// when run on its own. Prepare also spends time fetching images serially.
+const VISUAL_CHILD_DEADLINE: Duration = Duration::from_secs(30 * 60);
+const PREPARE_DEADLINE: Duration = Duration::from_secs(60 * 60);
 
 fn open_db(project_root: &Path) -> Result<MechanicalDb, DevError> {
     engine::open_visual_db(project_root, MechanicalDb::open)
@@ -178,8 +185,17 @@ fn run_pipeline(
 
     output::litehtml_msg(&format!("  rendering {} ({width}px)", fixture.id));
 
-    let captured = output::run_captured(&binary_str, &args, ctx.project_root)?;
+    let captured = output::child::run_captured_in_group(
+        &binary_str,
+        &args,
+        ctx.project_root,
+        &[],
+        VISUAL_CHILD_DEADLINE,
+    )?;
 
+    if captured.ending.is_deadline() {
+        return captured.check_success(&format!("pipeline for {}", fixture.id));
+    }
     if !captured.success() {
         let stderr = String::from_utf8_lossy(&captured.stderr);
         return Err(DevError::Verify(format!(
@@ -478,15 +494,15 @@ fn write_offenders_file(
         return Ok(());
     }
 
-    let mut body = String::from(
-        "# missing layout boxes and geometry mismatches, worst first\n\
-         # deltas are pipeline-minus-reference; x/y parent-relative where possible\n",
-    );
+    let mut file = BufWriter::new(std::fs::File::create(fixture_dir.join(OFFENDERS_FILE))?);
+    file.write_all(
+        b"# missing layout boxes and geometry mismatches, worst first\n\
+          # deltas are pipeline-minus-reference; x/y parent-relative where possible\n",
+    )?;
     for o in offenders {
-        body.push_str(&format_offender(o));
-        body.push('\n');
+        writeln!(file, "{}", format_offender(o))?;
     }
-    std::fs::write(fixture_dir.join(OFFENDERS_FILE), body)?;
+    file.flush()?;
     Ok(())
 }
 
@@ -721,7 +737,7 @@ pub(crate) fn test(
     let dirty_label = if dirty { ", dirty" } else { "" };
     output::litehtml_msg(&format!(
         "MECHANICAL TEST RESULTS  (run {short_id}, commit {}{dirty_label})",
-        git_info.commit,
+        git_info.commit.short(),
     ));
     output::litehtml_msg("");
     print_table_header();
@@ -790,6 +806,7 @@ pub(crate) fn list(project_root: &Path, litehtml_config: &LitehtmlConfig) -> Res
 // ---------------------------------------------------------------------------
 
 const CAPTURE_JS: &str = include_str!("capture.js");
+const CAPTURE_PHASE_PREFIX: &str = "brokkr capture phase: ";
 
 fn write_capture_script() -> Result<PathBuf, DevError> {
     let dir = runtime_scripts_dir()?;
@@ -803,6 +820,8 @@ fn write_capture_script() -> Result<PathBuf, DevError> {
 /// directory, returning its new id. The capture lands in a staging directory
 /// under `.brokkr/` first, so a failed or interrupted capture never touches
 /// the published reference; see `reference.rs` for the publication order.
+/// The command lock spans capture, rendering and scoring because a second
+/// writer could otherwise replace the fixed artifact paths mid-comparison.
 fn capture_fixture(
     fixture: &LitehtmlFixture,
     width: u32,
@@ -840,6 +859,7 @@ fn capture_fixture(
     let png_str = staged.png.display().to_string();
     let json_str = staged.json.display().to_string();
     let vp_str = width.to_string();
+    let layout_limit = compare::MAX_LAYOUT_BYTES.to_string();
     let Some(cache_dir) = capture_script.parent() else {
         return Err(DevError::Internal(
             "capture script has no parent directory".into(),
@@ -847,15 +867,31 @@ fn capture_fixture(
     };
     let browser_cache = cache_dir.join("puppeteer").display().to_string();
 
-    let captured = output::run_captured_with_env(
+    let captured = output::child::run_captured_in_group(
         "node",
-        &[&script_str, &html_str, &png_str, &json_str, &vp_str],
+        &[
+            &script_str,
+            &html_str,
+            &png_str,
+            &json_str,
+            &vp_str,
+            &layout_limit,
+        ],
         project_root,
         &[("PUPPETEER_CACHE_DIR", &browser_cache)],
+        VISUAL_CHILD_DEADLINE,
     )?;
 
     if !captured.success() {
         let stderr = String::from_utf8_lossy(&captured.stderr);
+        if captured.ending.is_deadline() {
+            let phase = stderr
+                .lines()
+                .rev()
+                .find_map(|line| line.strip_prefix(CAPTURE_PHASE_PREFIX))
+                .unwrap_or("starting Node");
+            captured.check_success(&format!("Chrome capture for {} ({phase})", fixture.id))?;
+        }
         // Puppeteer pins a browser build per version; a puppeteer bump
         // quietly invalidates the previously installed Chrome.
         if stderr.contains("Could not find Chrome") {
@@ -869,8 +905,12 @@ fn capture_fixture(
                 ));
             }
         }
+        let diagnostics: String = stderr
+            .split_inclusive('\n')
+            .filter(|line| !line.starts_with(CAPTURE_PHASE_PREFIX))
+            .collect();
         return Err(DevError::Verify(format!(
-            "Chrome capture failed for {}: {stderr}",
+            "Chrome capture failed for {}: {diagnostics}",
             fixture.id,
         )));
     }
@@ -942,7 +982,8 @@ pub(crate) fn approve(
 
     output::litehtml_msg(&format!(
         "approved '{}' at pixel={pixel_pct:.1}%, elements={element_pct:.0}%, {width}px (commit {})",
-        fixture.id, git_info.commit,
+        fixture.id,
+        git_info.commit.short(),
     ));
 
     Ok(())
@@ -1352,7 +1393,8 @@ pub(crate) fn prepare(
 
     output::litehtml_msg(&format!("preparing {input}"));
 
-    let captured = output::run_captured("node", &args, project_root)?;
+    let captured =
+        output::child::run_captured_in_group("node", &args, project_root, &[], PREPARE_DEADLINE)?;
 
     // Print warnings from stderr.
     let stderr = String::from_utf8_lossy(&captured.stderr);
@@ -1362,6 +1404,9 @@ pub(crate) fn prepare(
         }
     }
 
+    if captured.ending.is_deadline() {
+        return captured.check_success(&format!("prepare for {input}"));
+    }
     if !captured.success() {
         return Err(DevError::Verify(format!("prepare failed for {input}",)));
     }
@@ -1416,7 +1461,13 @@ pub(crate) fn extract(
 
     output::litehtml_msg(&label);
 
-    let captured = output::run_captured("node", &args, project_root)?;
+    let captured = output::child::run_captured_in_group(
+        "node",
+        &args,
+        project_root,
+        &[],
+        VISUAL_CHILD_DEADLINE,
+    )?;
 
     let stderr = String::from_utf8_lossy(&captured.stderr);
     for line in stderr.lines() {
@@ -1425,6 +1476,9 @@ pub(crate) fn extract(
         }
     }
 
+    if captured.ending.is_deadline() {
+        return captured.check_success(&format!("extract for {input}"));
+    }
     if !captured.success() {
         return Err(DevError::Verify(format!("extract failed for {input}",)));
     }
@@ -1473,7 +1527,17 @@ pub(crate) fn outline(
         args.push("--selectors");
     }
 
-    let captured = output::run_captured("node", &args, project_root)?;
+    let captured = output::child::run_captured_in_group(
+        "node",
+        &args,
+        project_root,
+        &[],
+        VISUAL_CHILD_DEADLINE,
+    )?;
+
+    if captured.ending.is_deadline() {
+        return captured.check_success(&format!("outline for {input}"));
+    }
 
     // Outline output goes to stdout from the script.
     let stdout = String::from_utf8_lossy(&captured.stdout);

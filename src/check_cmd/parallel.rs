@@ -499,7 +499,11 @@ fn run_parallel_sweep(
     // and a started part still cannot widen. Smaller units are the consumer's
     // to draw - more test targets, or `harness = "nextest"`; see the sweeps
     // doc's tail section.
-    let queue = std::sync::Mutex::new(planned.iter());
+    // The lane owns one result slot per plan entry. Dequeuing gives a worker
+    // exclusive access to that slot, and unwinding leaves earlier results in
+    // place for the join to read in plan order.
+    let mut runs: Vec<_> = planned.iter().map(|_| None).collect();
+    let queue = Mutex::new(planned.iter().zip(&mut runs));
     // The lane and each binary in flight as holder activities, so `brokkr
     // lock` shows which binaries run and how many are done. Workers name the
     // lane as their parent explicitly: threads do not inherit activities.
@@ -509,17 +513,16 @@ fn run_parallel_sweep(
     let total = planned.len() as u64;
     lane.progress(0, total);
     let work = || {
-        let mut completed = Vec::new();
         loop {
             let next = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).next();
-            let Some((run, slots)) = next else { break };
+            let Some(((run, slots), result)) = next else { break };
             let permit = match pool.acquire_until(*slots, || {
                 crate::shutdown::is_shutdown_requested()
                     || aborted.load(std::sync::atomic::Ordering::SeqCst)
             }) {
                 Ok(permit) => Some(permit),
                 Err(error) if crate::shutdown::is_shutdown_requested() => {
-                    completed.push(Err(error));
+                    *result = Some(Err(error));
                     break;
                 }
                 Err(_) => None,
@@ -533,18 +536,22 @@ fn run_parallel_sweep(
                 );
                 run_one_binary(state_root, sweep, run, &extras, runtime, &env_refs, *slots, tap, &aborted)
             };
-            let done = finished.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-            lane.progress(done, total);
             if out.as_ref().is_ok_and(|r| r.hung.is_some()) {
                 aborted.store(true, std::sync::atomic::Ordering::SeqCst);
             }
+            *result = Some(out);
+            let done = finished.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            lane.progress(done, total);
             drop(permit);
-            completed.push(out);
         }
-        completed
     };
     let workers = planned.len().min(usize::try_from(budget).unwrap_or(usize::MAX));
-    let runs = run_parallel_workers(workers, &work);
+    let worker_errors = run_parallel_workers(workers, &work);
+    let runs: Vec<_> = runs
+        .into_iter()
+        .flatten()
+        .chain(worker_errors.into_iter().map(Err))
+        .collect();
 
     // Recorded before reporting, and for a red, aborted or interrupted sweep
     // too: every test that completed took the time it took. Per test name,
@@ -578,16 +585,18 @@ fn run_parallel_sweep(
 
 /// Every worker drains the same queue, so a failed start leaves its work
 /// available to the workers that started. The caller drains it if none start.
+/// The returned errors describe panics from those workers or the caller's
+/// fallback. Binary results already live in the lane's plan slots.
 /// Each binary claims at least one slot, so the budget already bounds the
 /// number of workers that can hold permits. Background scripts can wait for
 /// a specific peer to start, so they start one worker per entry in
 /// `concurrency.rs`, where grouped builds also start one worker per chain.
 fn run_parallel_workers(
     workers: usize,
-    work: &(impl Fn() -> Vec<Result<BinaryRun, DevError>> + Sync),
-) -> Vec<Result<BinaryRun, DevError>> {
+    work: &(impl Fn() + Sync),
+) -> Vec<DevError> {
     std::thread::scope(|scope| {
-        let panicked = || vec![Err(DevError::Build("a parallel test binary thread panicked".into()))];
+        let panicked = || DevError::Build("a parallel test binary thread panicked".into());
         let mut handles = Vec::new();
         for _ in 0..workers {
             match std::thread::Builder::new().spawn_scoped(scope, work) {
@@ -598,15 +607,16 @@ fn run_parallel_workers(
                 }
             }
         }
-        if handles.is_empty() {
-            return std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
-                .unwrap_or_else(|_| panicked());
+        let mut errors = Vec::new();
+        if handles.is_empty() && std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).is_err() {
+            errors.push(panicked());
         }
-        let mut runs = Vec::new();
         for handle in handles {
-            runs.extend(handle.join().unwrap_or_else(|_| panicked()));
+            if handle.join().is_err() {
+                errors.push(panicked());
+            }
         }
-        runs
+        errors
     })
 }
 

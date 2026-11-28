@@ -19,7 +19,7 @@ The plumbing is spread over these modules:
   rendering and `--compare`.
 - `src/db/`: `ResultsDb` and `src/db/sidecar.rs`'s `SidecarDb`, the typed
   history's readers.
-- `src/lock_service.rs`: the holder's control socket.
+- `src/lock/service.rs`: the holder's control socket.
 - `src/shutdown.rs`: `SigtermGuard`.
 - `src/oom.rs`: the child's OOM-killer preference.
 
@@ -40,9 +40,11 @@ existing typed files for writing. It applies any pending migrations to
 those files and deletes the selected results and sidecar sessions.
 
 `ResultsDb::insert`, `SidecarDb::store_session` and `SidecarDb::set_latest`
-compile under `cfg(test)` to seed reader fixtures. A field only a fixture
-writer reads carries `cfg_attr(not(test), allow(dead_code))`. Script benches
-write through the bench store (`reference/bench-store.md`).
+compile under `cfg(test)` to seed reader and deletion fixtures. Bootstrap
+captures argv for script-bench provenance. The typed arm-key normalizer and
+its positional-boundary check compile for fixtures, while results migrations
+retain the historical key transforms. Script benches write through the bench
+store (`reference/bench-store.md`).
 
 Before results v24 drops `runs.extra`, `preserve_malformed_distributions`
 checks whether a millisecond-only distribution matches the v3 zero fallback.
@@ -53,7 +55,8 @@ distribution, because a stored zero can be a rounded wall.
 
 The results v25-to-v26 migration creates `library_documents`. Current
 readers use the digests on the runs and leave any stored documents intact.
-`brokkr env` still reports the space occupied by retained sidecar backups.
+`brokkr env` reports the space occupied by retained sidecar backups.
+`brokkr check` includes their filesystem in its free-space probe.
 
 ## Command history and visual schemas
 
@@ -75,7 +78,10 @@ runs; a caller that wants the stream shown replays the captured bytes
 afterwards.
 
 The sidecar supplies only the per-tick `/proc` sampler and the FIFO observer.
-A stop marker SIGKILLs the child's process group through
+The sampler pins the unreaped child's procfs directory once, after checking
+that procfs shows brokkr's own PID namespace, and reads every tick through
+that handle. A tick whose clock or metrics cannot be read is skipped, and the
+run log counts the skipped samples. A stop marker SIGKILLs the child's process group through
 `process::signal_process_group`.
 
 ## Sidecar FIFO
@@ -88,8 +94,10 @@ post-exit drains under their byte budgets.
 
 A sidecar run is `supervise_sidecar`, which samples and drains until the
 child ends and hands back an `OpenCapture`, then `OpenCapture::finish`,
-which closes the capture into a `SidecarRunResult`. A script-bench call
-pumps the open capture while its borrow's release waits.
+which closes the capture into a `SidecarRunResult`. `OpenCapture` owns the
+FIFO from the child's end. A script-bench call pumps it while its borrow's
+release waits; if the release fails, the capture closes without a last
+drain and is marked as possibly missing records.
 
 ## MeasurementTunables
 
@@ -98,9 +106,13 @@ pumps the open capture while its borrow's release waits.
 copies the value and overrides fields:
 
 - `sample_interval`: the sampling cadence, 100 ms
-- `max_samples`, `max_markers`, `max_counters`: capture budgets across every
-  run of one measurement
+- `max_samples`, `max_markers`, `max_counters`: per-child retention
+  ceilings
 - `max_fifo_line_bytes`: bytes kept from one FIFO line
+
+The aggregate budget across a script-bench run comes from
+`SidecarCounts::RUN`, and `RunDocument::validate_sidecar_budget` checks it
+before the runner publishes the run.
 
 ## Rendering
 
@@ -137,7 +149,7 @@ thread rows on each side.
 ## Control socket and guards
 
 Every fresh hold binds `~/.brokkr/lock/ACQUISITION_ID.sock` in
-`src/lock_service.rs`, which serves `stop` and status requests. Every
+`src/lock/service.rs`, which serves `stop` and status requests. Every
 tracked-child window installs a `SigtermGuard` from `src/shutdown.rs`; guards
 nest, and the outermost installs and restores the handlers. `src/oom.rs`
 writes `1000` to the child's `oom_score_adj` before exec, ignoring errors.

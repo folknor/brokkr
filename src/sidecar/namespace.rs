@@ -44,8 +44,9 @@ pub(crate) fn fifo_name(token: &str) -> String {
 }
 
 /// Whether `name` has the reserved envelope: the prefix, a nonempty token,
-/// the suffix. The token is never decoded, so a pid-named FIFO an older
-/// brokkr left matches too.
+/// the suffix. The envelope reserves the name, so a PID-named leftover
+/// matches alongside a random token. The FIFO type and reader probe still
+/// determine whether it can be removed.
 fn is_fifo_name(name: &str) -> bool {
     name.strip_prefix(PREFIX)
         .and_then(|rest| rest.strip_suffix(SUFFIX))
@@ -120,32 +121,88 @@ impl NamespaceLock {
     }
 }
 
-/// The FIFOs in `dir` no process reads: reserved name, FIFO type, and a
-/// non-blocking write open refused with `ENXIO`. Call it under the sweep's
-/// [`NamespaceLock`]. An unreadable directory has none; a probe failing any
-/// other way keeps the FIFO.
-pub(crate) fn abandoned(dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_fifo()))
-        .filter(|entry| entry.file_name().to_str().is_some_and(is_fifo_name))
-        .map(|entry| entry.path())
-        .filter(|path| has_no_reader(path))
-        .collect()
+/// An exclusive namespace acquisition bound to the directory it may scan.
+pub(crate) struct Sweep<'a> {
+    dir: &'a Path,
+    _lock: NamespaceLock,
 }
 
-fn has_no_reader(path: &Path) -> bool {
+impl<'a> Sweep<'a> {
+    pub(crate) fn acquire(dir: &'a Path) -> Result<Self, DevError> {
+        let lock = NamespaceLock::acquire(dir, Access::Sweep, true)?
+            .ok_or_else(|| DevError::Internal("a waiting namespace lock returned none".into()))?;
+        Ok(Self { dir, _lock: lock })
+    }
+
+    /// A FIFO qualifies only when a non-blocking write open fails with ENXIO.
+    /// Preserve confirmed candidates from a partial scan.
+    pub(crate) fn abandoned(&self) -> Scan {
+        let mut scan = Scan::default();
+        let entries = match std::fs::read_dir(self.dir) {
+            Ok(entries) => entries,
+            Err(error) => {
+                scan.failed("cannot list", self.dir, &error);
+                return scan;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    scan.failed("cannot read entry in", self.dir, &error);
+                    continue;
+                }
+            };
+            if !entry.file_name().to_str().is_some_and(is_fifo_name) {
+                continue;
+            }
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(kind) if kind.is_fifo() => {}
+                Ok(_) => continue,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    scan.failed("cannot inspect", &path, &error);
+                    continue;
+                }
+            }
+            match has_no_reader(&path) {
+                Ok(true) => scan.paths.push(path),
+                Ok(false) => {}
+                Err(error) => scan.failed("cannot probe", &path, &error),
+            }
+        }
+        scan
+    }
+}
+
+/// What a sweep could establish and the first reason it stopped short.
+#[derive(Default)]
+pub(crate) struct Scan {
+    pub(crate) paths: Vec<PathBuf>,
+    pub(crate) failures: usize,
+    pub(crate) first_error: Option<DevError>,
+}
+
+impl Scan {
+    fn failed(&mut self, action: &str, path: &Path, error: &io::Error) {
+        self.failures += 1;
+        self.first_error
+            .get_or_insert_with(|| io_error(action, path, error));
+    }
+}
+
+fn has_no_reader(path: &Path) -> io::Result<bool> {
     match OpenOptions::new()
         .write(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)
     {
         // A reader holds it; the probe writes nothing and closes at once.
-        Ok(_) => false,
-        Err(e) => e.raw_os_error() == Some(libc::ENXIO),
+        Ok(_) => Ok(false),
+        Err(e) if e.raw_os_error() == Some(libc::ENXIO) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
@@ -196,10 +253,11 @@ mod tests {
         std::fs::write(&plain, b"").unwrap();
         let reader = open_reader(&live);
 
-        assert_eq!(abandoned(&dir), vec![dead.clone()]);
+        let sweep = Sweep::acquire(&dir).unwrap();
+        assert_eq!(sweep.abandoned().paths, vec![dead.clone()]);
 
         drop(reader);
-        let mut found = abandoned(&dir);
+        let mut found = sweep.abandoned().paths;
         found.sort();
         let mut expected = vec![dead, live];
         expected.sort();
@@ -215,7 +273,8 @@ mod tests {
         let mut reader = open_reader(&path);
         let mut writer = OpenOptions::new().write(true).open(&path).unwrap();
         writer.write_all(b"1 A\n").unwrap();
-        assert!(abandoned(&dir).is_empty());
+        let sweep = Sweep::acquire(&dir).unwrap();
+        assert!(sweep.abandoned().paths.is_empty());
         drop(writer);
         let mut got = Vec::new();
         reader.read_to_end(&mut got).unwrap();

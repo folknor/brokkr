@@ -17,6 +17,9 @@ use std::path::{Path, PathBuf};
 
 use crate::atomic_write::Staged;
 use crate::error::DevError;
+use crate::visual::compare::MAX_ENCODED_PNG_BYTES;
+
+use super::compare::MAX_LAYOUT_BYTES;
 
 const PNG: &str = "chrome.png";
 const JSON: &str = "chrome.json";
@@ -135,8 +138,8 @@ pub(crate) fn publish(staging: &Path, dir: &Path, width: u32) -> Result<String, 
     let png = Staged::stable(&published.png)?;
     let json = Staged::stable(&published.json)?;
     let marker = Staged::stable(&published.meta)?;
-    std::fs::copy(&staged.png, png.tmp_path())?;
-    std::fs::copy(&staged.json, json.tmp_path())?;
+    copy_artifact(&staged.png, png.tmp_path(), MAX_ENCODED_PNG_BYTES)?;
+    copy_artifact(&staged.json, json.tmp_path(), MAX_LAYOUT_BYTES)?;
     validate_artifacts(png.tmp_path(), json.tmp_path())?;
     let id = crate::db::generate_uuid()?;
     stamp_id(&mut meta, &id);
@@ -163,6 +166,14 @@ pub(crate) fn publish(staging: &Path, dir: &Path, width: u32) -> Result<String, 
     Ok(id)
 }
 
+fn copy_artifact(source: &Path, destination: &Path, limit: u64) -> Result<(), DevError> {
+    let input = std::fs::File::open(source)?;
+    check_artifact_size(source, input.metadata()?.len(), limit)?;
+    let mut output = std::fs::File::create_new(destination)?;
+    let len = std::io::copy(&mut input.take(limit + 1), &mut output)?;
+    check_artifact_size(source, len, limit)
+}
+
 fn validate_artifacts(png: &Path, json: &Path) -> Result<(), DevError> {
     let input = std::io::BufReader::new(std::fs::File::open(png)?);
     crate::visual::compare::decode_png_reader(input, png)?;
@@ -173,14 +184,18 @@ fn check_artifacts(
     files: &ReferenceFiles,
     meta: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<Result<(), String>, DevError> {
-    for (name, path, key) in [
-        (PNG, &files.png, PNG_DIGEST),
-        (JSON, &files.json, JSON_DIGEST),
+    for (name, path, key, limit) in [
+        (PNG, &files.png, PNG_DIGEST, MAX_ENCODED_PNG_BYTES),
+        (JSON, &files.json, JSON_DIGEST, MAX_LAYOUT_BYTES),
     ] {
         // Legacy markers have no digests. Preserve their identities and
         // validate their content until the next capture can stamp digests.
         match std::fs::metadata(path) {
-            Ok(info) if info.is_file() => {}
+            Ok(info) if info.is_file() => {
+                if let Err(error) = check_artifact_size(path, info.len(), limit) {
+                    return Ok(Err(error.to_string()));
+                }
+            }
             Ok(_) => return Ok(Err(format!("{name} is not a regular file"))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Err(format!("{name} is missing")));
@@ -188,7 +203,7 @@ fn check_artifacts(
             Err(e) => return Err(e.into()),
         }
         if let Some(expected) = meta.get(key) {
-            let digest = artifact_digest(path)?;
+            let digest = artifact_digest(path, limit)?;
             if expected.as_str() != Some(digest.as_str()) {
                 return Ok(Err(format!("{name} does not match {META}")));
             }
@@ -210,18 +225,32 @@ fn stamp_artifacts(
     png: &Path,
     json: &Path,
 ) -> Result<(), DevError> {
-    for (path, key) in [(png, PNG_DIGEST), (json, JSON_DIGEST)] {
-        meta.insert(key.into(), artifact_digest(path)?.into());
+    for (path, key, limit) in [
+        (png, PNG_DIGEST, MAX_ENCODED_PNG_BYTES),
+        (json, JSON_DIGEST, MAX_LAYOUT_BYTES),
+    ] {
+        meta.insert(key.into(), artifact_digest(path, limit)?.into());
     }
     Ok(())
 }
 
-fn artifact_digest(path: &Path) -> std::io::Result<String> {
-    let mut file = std::fs::File::open(path)?;
+fn check_artifact_size(path: &Path, bytes: u64, limit: u64) -> Result<(), DevError> {
+    if bytes > limit {
+        return Err(DevError::Verify(format!(
+            "{} exceeds the {limit}-byte file limit",
+            crate::output::path(path)
+        )));
+    }
+    Ok(())
+}
+
+fn artifact_digest(path: &Path, limit: u64) -> Result<String, DevError> {
+    let mut file = std::fs::File::open(path)?.take(limit + 1);
     let mut digest = xxhash_rust::xxh3::Xxh3::new();
     let mut buf = [0; 8192];
     loop {
         let len = file.read(&mut buf)?;
+        check_artifact_size(path, limit + 1 - file.limit(), limit)?;
         if len == 0 {
             return Ok(format!("{:032x}", digest.digest128()));
         }
@@ -253,6 +282,9 @@ fn read_meta(
 }
 
 fn judge_meta(meta: &serde_json::Map<String, serde_json::Value>, width: u32) -> Inspection {
+    // Browser and Puppeteer versions and the timestamp are provenance.
+    // Recapture changes the reference id; a tool upgrade by itself should
+    // leave an existing reference usable.
     let captured = meta
         .get("viewport")
         .and_then(|viewport| viewport.get("width"))

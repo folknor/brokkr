@@ -26,9 +26,10 @@ The test phase runs after clippy, one lane per selected sweep:
 - **Without the isolation shim** the sweep drops `--no-fail-fast`, warns, and
   stops at the first failing harness; a complete profile refuses such a
   lane. The shim can't be installed under a configured runner or rustdoc, an
-  ambient non-host build target, or a forwarded `--config` or `--target`. A
-  `[[check]] target` sweep keeps the shim, which stands in for both the
-  triple's runner and the host's.
+  ambient non-host build target, or a forwarded `--config` or `--target`.
+  It also needs procfs, a known host triple and kernel support for process
+  file descriptors. A `[[check]] target` sweep uses the shim for both the
+  triple's runner and the host's when the shim can be installed.
 - **A failing sweep ends the run** before later sweeps test, so their results
   are absent from a red run.
 - **Warnings** from a passing sweep and its pre-builds are filtered by owner

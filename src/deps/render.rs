@@ -1,14 +1,15 @@
 //! Text and NDJSON renderers for `brokkr deps` events.
 
 use super::DepsEvent;
-use super::ccu::{OutdatedEvent, StaleEvent};
+use super::ccu::{IncompleteEvent, OutdatedEvent, StaleEvent, ToolSkipEvent};
 use super::duplicate_version::DuplicateVersionEvent;
-use super::git_dependency::{GitDependencyEvent, GitRef};
+use super::git_dependency::GitDependencyEvent;
 use super::native_code::NativeDependencyEvent;
 use super::path_dependency::PathDependencyEvent;
 use super::phase::{Phase, PhaseStatus};
 use super::publish_cycle::{self, PublishCycleEvent};
 use super::workspace_dep::UnusedWorkspaceDepEvent;
+use crate::cargo::metadata::GitRef;
 use crate::error::DevError;
 use crate::output;
 
@@ -76,39 +77,54 @@ pub(super) fn render_text(events: &[DepsEvent]) {
             .then(b.age_days.cmp(&a.age_days))
     });
 
-    render_dup_section(&dups);
-    render_section(&gits, "git dependency", "git dependencies", "");
-    render_section(
-        &paths,
-        "path dependency",
-        "path dependencies",
-        "outside workspace",
-    );
-    render_section(
-        &cycles,
-        "cargo publication cycle",
-        "cargo publication cycles",
-        "",
-    );
-    if !cycles.is_empty() {
-        output::deps_msg(&format!("  {}", publish_cycle::INVENTORY_CAVEAT));
-    }
-    render_section(
-        &ws,
-        "unused workspace dependency",
-        "unused workspace dependencies",
-        "not inherited by any member",
-    );
-    render_section(
-        &native,
-        "dependency with native code",
-        "dependencies with native code",
-        "",
-    );
     let outdated_incomplete = incomplete.iter().any(|gap| gap.phase == Phase::Outdated);
-    render_outdated_section(&outdated, outdated_ran, outdated_incomplete);
-    render_section(&stale, "stale dependency", "stale dependencies", "");
+    for phase in Phase::ALL {
+        match phase {
+            Phase::DuplicateVersion => render_dup_section(&dups),
+            Phase::GitDependency => render_section(&gits, "git dependency", "git dependencies", ""),
+            Phase::PathDependency => render_section(
+                &paths,
+                "path dependency",
+                "path dependencies",
+                "outside workspace",
+            ),
+            Phase::PublishCycle => {
+                render_section(
+                    &cycles,
+                    "cargo publication cycle",
+                    "cargo publication cycles",
+                    "",
+                );
+                if !cycles.is_empty() {
+                    output::deps_msg(&format!("  {}", publish_cycle::INVENTORY_CAVEAT));
+                }
+            }
+            Phase::WorkspaceDep => render_section(
+                &ws,
+                "unused workspace dependency",
+                "unused workspace dependencies",
+                "not inherited by any member",
+            ),
+            Phase::NativeCode => render_section(
+                &native,
+                "dependency with native code",
+                "dependencies with native code",
+                "",
+            ),
+            Phase::Outdated => {
+                render_outdated_section(&outdated, outdated_ran, outdated_incomplete);
+            }
+            Phase::Stale => render_section(&stale, "stale dependency", "stale dependencies", ""),
+        }
+    }
+    render_footer(events, &incomplete, &skipped);
+}
 
+fn render_footer(
+    events: &[DepsEvent],
+    incomplete: &[&IncompleteEvent],
+    skipped: &[&ToolSkipEvent],
+) {
     for gap in incomplete {
         output::deps_msg(&format!(
             "{} incomplete (ccu): {}",
@@ -232,7 +248,9 @@ fn render_git_text(git: &GitDependencyEvent) {
 fn render_path_text(path: &PathDependencyEvent) {
     output::deps_msg(&format!(
         "  {} {}  {}",
-        path.krate, path.version, path.manifest_path
+        path.krate,
+        path.version,
+        output::path(&path.manifest_path)
     ));
 }
 

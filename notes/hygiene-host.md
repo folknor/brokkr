@@ -92,13 +92,6 @@ The calendar core is shared with `build.rs`, `ccu` validates dates and offsets, 
 Enforcement: one clock interface with paired readings, and fallible decoding at the remaining callers.
 Reported by: launch-and-install, host-fs-output, process-and-reservations, worktree-clean-git-deps, bench.
 
-## HOST-015 - Entropy and identifiers have separate plumbing
-
-Sites: `src/lock_tokens.rs`, `src/db/types.rs`, `src/bin/results_server/identity.rs`, `src/install_step/transaction.rs`, `src/launch/mod.rs`, `src/test_runner/harness_shim.rs`, `src/check_cmd/accounting/journal.rs`, `src/test_runner/hung.rs`, `src/test_orphans.rs`.
-brokkr now shares one fallible 128-bit source, and launch plans, accounting runs, hang snapshots and orphan files are created exclusively. The results server keeps its own nonblocking draw (it is a separate binary with a deploy deadline). The inert test hold still mints a nonce and discards it (`src/lock/hold_protocol.rs`).
-Enforcement: drop the discarded mint.
-Reported by: test-runner, check-orchestration, launch-and-install, lock, results-server-and-stores, visual-projects.
-
 ## HOST-016 - The disk gate guesses where builds write
 
 Sites: `src/disk_gate.rs`, `src/env.rs`, `src/worktree.rs`, `src/build.rs`, `src/config_parts/parser.rs`.
@@ -176,13 +169,6 @@ Sites: `src/error.rs`, `src/preflight/digest.rs`, `src/output/child.rs`, `src/sc
 Enforcement: errors that carry action, identity, cause and evidence, rendered once at the boundary. A scoped rule against stringifying a typed error before it crosses its API.
 Reported by: host-fs-output, results-server-and-stores, process-and-reservations, cargo-integration, config-cli-startup.
 
-## HOST-028 - Exit codes have several owners
-
-Sites: `src/error.rs` (`result_exit_code`, `EXIT_INTERRUPTED`), `src/main_parts/bootstrap.rs`, `src/check_cmd/verdict.rs`, `src/test_cmd/verdict.rs`, `src/runnables.rs`, `src/visual/engine.rs`, `src/bin/rustc_guard.rs`.
-One `ProcessVerdict` now drives history and exit, and the error path uses the supervisor's status decoder; every existing exit code is kept. The test runner still reads exit code and signal separately for its journal (`src/test_runner/run.rs`), and the watchdog keeps its own emergency history and exit path for a main thread that fails to unwind (`src/check_cmd/watchdog.rs`). A missing launch receipt can also mean the helper ran but failed to create it, which the parent still fails.
-Enforcement: move the test runner onto the shared decoder.
-Reported by: test-runner, launch-and-install, lock, process-and-reservations, results-server-and-stores, config-cli-startup, host-fs-output, visual-projects.
-
 ## HOST-029 - The tunables inventory is partial
 
 Sites: `reference/check-internals.md` (platform tunables index), `src/test_runner/ceilings.rs`, plus every subsystem below.
@@ -203,12 +189,26 @@ Some couplings are unchecked: the client's 330 s attempt against a 20 s read win
 Enforcement: typed policy catalogues per owner (purpose, unit, default, override) that generate the index and expose effective values. Inject clocks and sleepers. A source rule against new policy literals at call sites. Assert the relationships between coupled values.
 Reported by: all thirteen scopes.
 
-## HOST-030 - Two stale source paths in the docs
+## HOST-035 - Five hand-written xxh3 streaming loops remain
 
-Sites: `reference/measure-harness.md`, `src/build_purpose.rs`.
-The listed drift is corrected. `reference/measure-harness.md` still points to the retired `src/lock_service.rs` in two places, and `src/build_purpose.rs` says foreground `run --commit` builds through `cargo_build` while `src/runnables.rs` calls `cargo_captured`.
-Enforcement: a script check that cited source paths exist.
-Reported by: wave 9 fixer (lateral).
+Sites: `src/preflight/digest.rs`, `src/bench/external.rs`, `src/test_runner/plan.rs`.
+The xxh3 `std` feature is now on and the build stamp streams through `io::copy`, but preflight digests, bench artifact hashing and test-plan hashing still keep five manual read loops.
+Enforcement: one streaming helper.
+Reported by: wave 10 fixer (lateral).
+
+## HOST-037 - Two ProcDirectory types and two PackageSource types
+
+Sites: `src/sidecar.rs`, `src/process/inflight.rs`, `src/check_cmd/`, `src/cargo/metadata.rs`.
+`ProcDirectory` exists in both the sidecar (namespace check, `openat` with `O_NOFOLLOW`) and the lock-wait snapshot (`ProcStat` identity, reads through `/proc/self/fd`). Separately, `check_cmd::PackageSource` and `cargo::metadata::PackageSource` are unrelated types with one name.
+Enforcement: one `process::ProcDirectory` with both checks, and rename the check-side type.
+Reported by: wave 10 reconciler (lateral).
+
+## HOST-036 - The results guide speaks of pairing with a new row
+
+Sites: `docs/commands/results.md`.
+The historical arm-key examples still describe pairing with a "new row", which no longer matches how typed history is written.
+Enforcement: reword the examples.
+Reported by: wave 10 fixer (lateral).
 
 ## HOST-031 - Production-dead output and config paths
 

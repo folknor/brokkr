@@ -1,0 +1,87 @@
+//! The declared render and comparison inputs behind a sluggrs result.
+
+use std::fs::OpenOptions;
+use std::io;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+
+use xxhash_rust::xxh3::Xxh3;
+
+use crate::config::project_config::sluggrs::{SluggrsConfig, SluggrsSnapshot};
+
+pub(super) struct SnapshotFonts {
+    pub(super) required: Vec<String>,
+    pub(super) optional: Vec<String>,
+}
+
+impl SnapshotFonts {
+    pub(super) fn resolve(project_root: &Path, snapshot: &SluggrsSnapshot) -> Self {
+        let resolve = |fonts: &[String]| {
+            fonts
+                .iter()
+                .map(|path| project_root.join(path).display().to_string())
+                .collect()
+        };
+        Self {
+            required: resolve(&snapshot.fonts),
+            optional: resolve(snapshot.optional_fonts.as_deref().unwrap_or_default()),
+        }
+    }
+
+    pub(super) fn fingerprint(
+        &self,
+        project_root: &Path,
+        config: &SluggrsConfig,
+    ) -> Option<String> {
+        let policy = config.comparison_policy();
+        let mut hash = Xxh3::new();
+        hash.update(b"sluggrs-inputs-v1");
+        hash.update(&config.width.to_be_bytes());
+        hash.update(&config.height.to_be_bytes());
+        hash.update(&config.pixel_diff_threshold.to_bits().to_be_bytes());
+        hash.update(&policy.regression_tolerance.to_bits().to_be_bytes());
+        hash.update(&[policy.pixel_fuzz_percent]);
+        for (required, fonts) in [(true, &self.required), (false, &self.optional)] {
+            hash.update(&(fonts.len() as u64).to_be_bytes());
+            for path in fonts {
+                hash.update(&(path.len() as u64).to_be_bytes());
+                hash.update(path.as_bytes());
+                match font_digest(&project_root.join(path))? {
+                    Some(digest) => {
+                        hash.update(&[1]);
+                        hash.update(&digest.to_be_bytes());
+                    }
+                    None if required => return None,
+                    None => hash.update(&[0]),
+                }
+            }
+        }
+        Some(format!("{:032x}", hash.digest128()))
+    }
+}
+
+// Keep the renderer's optional-file semantics. An unavailable font is a
+// comparable input. Special files cannot be sampled independently of the
+// renderer, since a second read of a stream can consume different bytes.
+fn font_digest(path: &Path) -> Option<Option<u128>> {
+    let Ok(mut file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return Some(None);
+    };
+    let kind = file.metadata().ok()?.file_type();
+    if kind.is_dir() {
+        return Some(None);
+    }
+    if !kind.is_file() {
+        return None;
+    }
+    let mut hash = Xxh3::new();
+    Some(
+        io::copy(&mut file, &mut hash)
+            .ok()
+            .map(|_| hash.digest128()),
+    )
+}

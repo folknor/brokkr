@@ -53,30 +53,34 @@ server outlives the hold it was started under. The peer launcher's merge
 works against this saved environment (see `--with` in `brokkr man run`). brokkr adds the generation's `BROKKR_SERVE` token to both the
 server and the peer, plus the peer paths to the server when given.
 Everything after `--` goes to the server. It runs from the live build root
-with stdin closed and both output streams on the generation's log. brokkr
-prints the server's PID and the log's path, releases the lock and returns.
-The serve lives until it is stopped or exits.
+with stdin closed. The supervisor merges both output streams into the log
+described under Files. brokkr prints the server's PID and the log path,
+releases the lock and returns. The serve lives until it stops or exits.
 
 A serve's identity is its project's state root plus its name. The state root
 is where `brokkr.toml` lives, or the working directory without one. The name
 is the target's name unless `--name NAME` gives another, so you can serve one
-target twice, say two datasets on two ports.
+target twice, say two datasets on two ports. A `--name` is 1 to 64 ASCII
+letters, digits, `-` or `_`, checked before anything is built.
 
-Starting an identity that is already served replaces it. brokkr stops the
-live one first, through the same path as `--stop`, and a stop that can't
-finish refuses the start. Serves of different identities run side by side; a
-port they both want is the servers' clash, which the second one reports in
-its log.
+Starting an identity that is already served replaces it. brokkr prepares the
+new generation's executable links, launch files and log before asking the
+live one to stop. After that stop succeeds, brokkr publishes and launches
+the new generation. Serves of different identities run side by side. If
+both want the same port, the second server reports the clash in its log.
 
 Without `--ready`, the start returns once the supervisor reports the server
-spawned. `--ready TEXT` requires non-empty text and waits under the lock
-until it appears in the log or `--ready-timeout` seconds pass (default 60). Use
+spawned. brokkr allows 15 seconds to publish the generation and receive that
+report. `--ready TEXT` then waits under the lock for non-empty text in the
+server's output, up to `--ready-timeout` seconds (default 60). Use
 `--ready 'Listening on'`, for example, for a server that says so once its
 socket is bound.
 
-If the server exits first or the wait runs out, the start fails, prints the
-end of the log and stops what it started. A server that buffers its output
-may print its ready line late or never; that is the server's to fix.
+If the server exits first or the wait runs out, the start fails and stops
+what it started. It prints the last 20 lines, using up to 64 KiB each of
+server output and supervisor diagnostics. If cleanup fails, brokkr reports
+the generation's full stop token. A server that buffers its output may
+print its ready line late or never.
 
 A stop while the start still holds the lock takes the starting server down.
 That covers `brokkr kill` in the serve's project and Ctrl-C. `brokkr kill
@@ -143,9 +147,13 @@ then does this:
    it.
 4. SIGKILLs any process still carrying the serve's token, and exits.
 
-brokkr SIGKILLs a supervisor that hasn't finished within the grace plus a
-margin, which takes the server with it. A supervisor ignores a repeated
-SIGTERM, so two stops never turn a server's graceful shutdown into a kill.
+brokkr SIGKILLs a supervisor that still holds its flock after the grace plus
+10 seconds, which takes the server with it. The stop also allows up to 5
+seconds for a starting supervisor to publish its identity, up to 3 seconds
+to confirm release after SIGKILL, and time for carrier cleanup and
+retirement. The waits share one budget of the grace plus 23 seconds.
+Filesystem and process-table calls can take longer. A supervisor ignores a
+repeated SIGTERM, so two stops never turn a graceful shutdown into a kill.
 
 `brokkr kill` doesn't stop a serve. Once its start has returned, a serve
 isn't the lock holder, and kill cancels commands. Kill lists its scope's live
@@ -166,9 +174,10 @@ What that sweep couldn't see or finish is left to the cleanup below.
 
 Once the supervisor is gone, because it exited or something SIGKILLed it,
 the serve stays outstanding and measurements keep refusing until a scan finds
-none of its processes left. Every command that reads the registry SIGKILLs
-what it finds and retires the serve once nothing is left: a measurement's
-check, a listing, a start, a stop and `brokkr clean`.
+none of its processes left. A measurement's check, a listing and
+`brokkr clean` sweep all outstanding generations. A stop or a replacement
+sweeps the generation it stops. A sweep SIGKILLs surviving processes it
+finds and retires the generation once none remain.
 
 That cleanup is best effort. It rests on a contract the served program keeps:
 every process of a served program keeps `BROKKR_SERVE` in its environment,
@@ -193,14 +202,22 @@ A serve keeps its state in two places:
   server.
 - `.brokkr/serve/NAME.TOKEN/` under the state root: the generation
   directory, holding the served executables' links (`program/`, `with/`),
-  private launch files and `log`. Retirement removes the links and launch
-  files and keeps the log so you can read a crash. The next start of the same name removes the ended
-  generations of that name, and `brokkr clean` removes every ended one.
+  private launch files, server logs and supervisor diagnostics. Retirement
+  removes the links and launch files. The next successful start of the same
+  name removes its ended generations. `brokkr clean` removes ended
+  generations under the project's state root.
+
+Server output starts in `log`. At 8 MiB, brokkr saves that first segment as
+`log.startup` when it rolls over. Further rollovers keep the most recent
+completed segment as `log.previous` and write new output to `log`. Read
+the files in that order for the retained output, up to 24 MiB per
+generation. Use `tail -F` on `log` to follow it across rollovers.
+
+The supervisor writes startup errors and an ending summary to `log.status`.
+It also writes `exit.json` when it records the server's ending.
 
 ## Exit statuses
 
 A start, a list and a stop exit 0 on success and 1 on failure. A start
-interrupted by a stop request takes down what it started and exits 130. A
-stop runs to its end, which the serve's grace plus a margin bounds. The
-served program's own exit status is in its log, on the line the supervisor
-appends when it ends.
+interrupted by a stop request attempts the same cleanup and exits 130.
+The served program's ending appears in `log.status` and `exit.json`.

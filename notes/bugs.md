@@ -41,11 +41,17 @@ Sites: `src/lock/collector.rs`.
 The holder-side sampler now cuts at the hold's start in raw ticks. When only the holder process's start is known, processes started between process start and hold start can count, and with neither start known, older processes can count too.
 Reported by: wave 5 reviewer (lateral).
 
-## BUG-141 - Parallel check reporting is not in plan order
+## BUG-148 - Parallel progress counts can go backward
 
-Sites: `src/check_cmd/parallel.rs`.
-Parallel reporting claims plan order, but the join concatenates per-worker batches, and a worker panic discards the results already buffered in that worker's batch.
-Reported by: wave 9 fixer (lateral).
+Sites: `src/check_cmd/parallel.rs`, `src/lock/observe.rs`.
+Two workers can publish progress out of order: one reads `done = 1`, pauses, and overwrites the `done = 2` its peer published, so `brokkr lock` briefly shows the count going backward.
+Reported by: wave 10 fixer (lateral).
+
+## BUG-153 - Acceptor panics and observation writes go unacknowledged
+
+Sites: `src/test_runner/run.rs`, `src/test_runner/events.rs`.
+`run.rs` discards harness acceptor thread panics. The observation sink returns no write acknowledgment, so emitting a doctest decline before replying fixes call order but cannot prove the journal write succeeded.
+Reported by: wave 10 fixer (lateral).
 
 ## BUG-142 - A dangling symlink at the bench scratch path escapes the preview warning
 
@@ -54,12 +60,6 @@ The scratch probe follows symlinks and treats `NotFound` as clear, so a dangling
 Reported by: wave 9 fixer (lateral).
 
 ## Convention gates
-
-## BUG-125 - Fixture lock stability is checked per batch, not per variant
-
-Sites: `src/check_cmd/fixture_lint/mod.rs`.
-The lock bytes are compared before and after the whole variant batch, so a change that one variant makes and a later variant reverts escapes detection. The docs now describe the batch-level check.
-Reported by: wave 5 fixers (lateral).
 
 ## Cargo integration and launch
 
@@ -88,6 +88,18 @@ Reported by: wave 9 fixer (lateral).
 Sites: `src/lock/cgroup.rs`.
 Setup now tries other mounts of a verified parent after access and path errors, and counts distinct PIDs. Other entry errors and post-migration verification failures still end the search, and the alias probes are synchronous with unmeasured cost.
 Reported by: wave 8 fixer (lateral).
+
+## BUG-149 - Child start identity skips the namespace check, and the measure guide states a retired pipe limit
+
+Sites: `src/lock/mod.rs`, `docs/commands/measure.md`.
+`src/lock/mod.rs` captures a child's start identity by numeric PID without the namespace check the sidecar sampler now does. The measure guide describes a 16 MiB pipe limit for measurements, while the only live bench path spools both streams.
+Reported by: wave 10 fixer (lateral).
+
+## BUG-151 - Serve stop discards signal errors and can collide on a token
+
+Sites: `src/serve.rs`.
+Stop discards pidfd open and signal errors, and a full stop token can collide with another serve's name.
+Reported by: wave 10 fixer (lateral).
 
 ## BUG-144 - Descendant signal errors and wide cgroup trees
 
@@ -131,22 +143,28 @@ Reported by: wave 9 fixer (lateral).
 
 ## Worktree, deps and crit
 
-## BUG-130 - Focus merges routes through same-named packages from different sources
+## BUG-152 - The publication fixture generator deletes its output tree, and host projection indexes twice
 
-Sites: `src/cargo/metadata.rs`, `src/deps/focus.rs`.
-Focus deduplicates by rendered name and version, so distinct package-id routes collapse into one displayed chain when packages from different sources share a name and version.
-Reported by: wave 5 fixer (lateral).
+Sites: `scripts/publish-cycle-fixture.py`, `src/cargo/metadata.rs`.
+The fixture generator recursively deletes an existing output directory. Host projection builds temporary and final graph indexes, revisiting target selectors.
+Reported by: wave 10 fixer (lateral).
 
 ## Visual projects and datasets
 
-## BUG-088 - Sluggrs first approval can read as absent before confirmation
+## BUG-154 - Grouped visual children return truncated output quietly
 
-Sites: `src/sluggrs/cmd.rs`, `src/sluggrs/db.rs`.
-Publication is now recorded when `visual` reads a valid embedded approval, and later deletion reports `ERROR`. A first approved PNG that disappears before confirmation or observation still reads as absent (confirming before the rename would misclassify interrupted approvals), and old run completion stays unknown because those records lack the evidence.
-Reported by: visual-projects.
+Sites: `src/output/child.rs`.
+`run_captured_in_group` returns only the captured streams and drops `output_cut` and the drain issues, so a litehtml or sluggrs child whose pipe stayed open past the drain grace returns truncated output with no sign of it.
+Reported by: wave 10 reconciler (lateral).
 
-## BUG-095 - Non-PNG images are validated by header only
+## BUG-155 - Gate-only entries outside fixture lint can be unreachable silently
+
+Sites: `src/check_cmd/check_plan.rs`.
+`check --audit` now reports a gate-only `[[fixture_lint]]` no complete profile admits, but the same gap applies to `[member_check]`, `[[lint_sweep]]` and script checks with `when = "gate"`.
+Reported by: wave 10 reconciler (lateral).
+
+## BUG-150 - Prepare and extract write HTML in place
 
 Sites: `scripts/litehtml-prepare/prepare.js`.
-PNG payloads are now decoded and placeholders capped, but other formats still use header dimensions, and animated PNG validation covers the default image only.
-Reported by: visual-projects.
+`prepare` and `html-extract` write directly to the destination, so an interruption during the final write can leave partial HTML. Reference publication already stages its output.
+Reported by: wave 10 fixer (lateral).

@@ -17,7 +17,7 @@ pub(crate) use command::{
 };
 pub(crate) use tree_state::TreeState;
 
-/// Width of the abbreviated commit shown in messages and stored in results.
+/// Width of the abbreviated commit shown in messages and stored in measurements.
 ///
 /// Full object ids key new worktree slots and automatic Criterion labels,
 /// since a fixed-width prefix can name more than one commit.
@@ -215,10 +215,9 @@ pub fn commit_subject(repo: &Path, commit: &Commit) -> Result<String, DevError> 
     Ok(String::from_utf8_lossy(&bytes).trim().to_owned())
 }
 
-/// Structured git state for the benchmark harness.
+/// Git provenance for a visual run or approval.
 pub struct GitInfo {
-    /// `HEAD`'s fixed-width abbreviation.
-    pub commit: ShortCommit,
+    pub commit: Commit,
     /// True when the tree is clean under the measurement policy.
     pub is_clean: bool,
 }
@@ -231,9 +230,14 @@ pub(crate) fn collect_with_config_paths(
     workspace_root: &Path,
     included_config_files: &[std::path::PathBuf],
 ) -> Result<GitInfo, DevError> {
-    let commit = head(workspace_root, ReadDeadline::Standard)?.short();
-    let is_clean = match TreeState::read_measurement(workspace_root, included_config_files) {
-        Ok(state) => !state.for_measurement(),
+    let deadline = ReadDeadline::Standard;
+    let commit = head(workspace_root, deadline)?;
+    let check = || -> Result<bool, DevError> {
+        let state = TreeState::read_measurement(workspace_root, included_config_files)?;
+        Ok(!state.for_measurement() && head(workspace_root, deadline)? == commit)
+    };
+    let is_clean = match check() {
+        Ok(is_clean) => is_clean,
         Err(DevError::Interrupted) => return Err(DevError::Interrupted),
         Err(error) => {
             crate::output::detail(&error.to_string());

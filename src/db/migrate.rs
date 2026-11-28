@@ -4,7 +4,9 @@
 use super::KvClass;
 use super::schema::HOTPATH_TYPED_DDL;
 use super::store::{column_exists, table_exists};
+use super::types::DEFAULT_PROJECT;
 use crate::error::DevError;
+use crate::run_invocation::{QUALIFIED_ARM_KEY_TAG, historical_arm_key, qualified_arm_key};
 
 /// Current schema version. Increment when adding new migrations.
 pub(super) const SCHEMA_VERSION: i64 = 27;
@@ -102,8 +104,14 @@ fn run_migrations_from_v23(conn: &rusqlite::Connection, current: i64) -> Result<
         migrate_v24_to_v25(conn)?;
     }
     if current < 26 {
-        // v25 -> v26: the canonical documents library rows name by digest.
-        conn.execute_batch(super::schema::LIBRARY_DOCUMENTS_DDL)?;
+        // v25 -> v26 created this table for canonical library documents.
+        // Keep its DDL in the historical step and preserve existing documents.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS library_documents (
+                digest      TEXT NOT NULL PRIMARY KEY,
+                canonical   TEXT NOT NULL
+            );",
+        )?;
     }
     if current < 27 {
         migrate_v26_to_v27(conn)?;
@@ -116,13 +124,12 @@ fn run_migrations_from_v23(conn: &rusqlite::Connection, current: i64) -> Result<
 /// several cells, and their rows shared one pairing key, so `results
 /// --compare` paired whichever cell it met first. A row is qualified only
 /// where its recorded `cli_args` proves which cell it was
-/// (`bench_cells::historical_qualifier`, which accepts only the exact shapes
+/// (`historical_qualifier`, which accepts only the exact shapes
 /// those benchmarks emitted, retired values included), and the qualifier is
 /// folded onto the key the row already compared under: its stored `arm_key`,
 /// or the `brokkr_args` compare falls back to when that is NULL. No base is
-/// reconstructed, so the recovered cells stop colliding and pair with new
-/// rows exactly where their bases already matched; the recorded argv
-/// columns and every other row stay as they were. A row stored under
+/// reconstructed. The recovered cells stop colliding and can pair with
+/// qualified rows whose bases already matched. A row stored under
 /// `--hotpath` or `--alloc` from before these cells were profiled carries no
 /// profile, and qualifying it does not give it one.
 fn migrate_v26_to_v27(conn: &rusqlite::Connection) -> Result<(), DevError> {
@@ -156,14 +163,17 @@ fn migrate_v26_to_v27(conn: &rusqlite::Connection) -> Result<(), DevError> {
             })?
             .collect::<Result<Vec<_>, _>>()?
     };
+    // Preserve the original migration's prefix check. The version tag comes
+    // from the tuple encoder so both paths recognise the same historical key.
+    let qualified_prefix = format!("[\"{QUALIFIED_ARM_KEY_TAG}\"");
     for (id, command, cli_args, arm_key, brokkr_args, project) in rows {
         // A row without attribution is pbfhogg's, as the query path reads it.
-        if project.as_deref().is_some_and(|p| p != "pbfhogg") {
+        if project.as_deref().is_some_and(|p| p != DEFAULT_PROJECT) {
             continue;
         }
         if arm_key
             .as_deref()
-            .is_some_and(|key| key.starts_with("[\"qualified-v1\""))
+            .is_some_and(|key| key.starts_with(qualified_prefix.as_str()))
         {
             continue;
         }
@@ -173,7 +183,7 @@ fn migrate_v26_to_v27(conn: &rusqlite::Connection) -> Result<(), DevError> {
             continue;
         };
         let base = arm_key.or(brokkr_args).unwrap_or_default();
-        let qualified = crate::run_invocation::qualified_arm_key(&base, Some(&qualifier));
+        let qualified = qualified_arm_key(&base, Some(&qualifier));
         conn.execute(
             "UPDATE runs SET arm_key = ?1 WHERE id = ?2",
             rusqlite::params![qualified, id],
@@ -193,7 +203,7 @@ fn migrate_v22_to_v23(conn: &rusqlite::Connection) -> Result<(), DevError> {
 }
 
 /// Remove legacy JSON columns after v2→v3 migrated their contents into the
-/// normalized child tables. Current writers and readers use those tables.
+/// normalized child tables. Typed readers and fixture writers use those tables.
 fn migrate_v23_to_v24(conn: &rusqlite::Connection) -> Result<(), DevError> {
     if column_exists(conn, "runs", "extra")?
         && table_exists(conn, "run_distribution")?
@@ -310,7 +320,7 @@ fn migrate_v24_to_v25(conn: &rusqlite::Connection) -> Result<(), DevError> {
                 // so recompute with it: the redaction is the only change.
                 let safe_arm = arm_key
                     .filter(|key| !key.is_empty())
-                    .map(|_| crate::run_invocation::historical_arm_key(&redacted));
+                    .map(|_| historical_arm_key(&redacted));
                 conn.execute(
                     "UPDATE runs SET brokkr_args = ?1, arm_key = ?2 WHERE id = ?3",
                     rusqlite::params![encoded, safe_arm, id],
@@ -414,6 +424,7 @@ fn migrate_v2_to_v3(conn: &rusqlite::Connection) -> Result<(), DevError> {
     }
     if !column_exists(conn, "runs", "project")? {
         // Existing rows in the original results database belong to pbfhogg.
+        // Keep the v3 column default literal in this schema step.
         conn.execute_batch("ALTER TABLE runs ADD COLUMN project TEXT NOT NULL DEFAULT 'pbfhogg'")?;
     }
 

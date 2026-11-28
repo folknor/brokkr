@@ -3,7 +3,7 @@
 use super::ResultsDb;
 use super::like::{ESCAPE, contains_pattern, prefix_pattern, require_prefix};
 use super::schema::SELECT_COLS;
-use super::types::{KvClass, KvKey, Wall, canonical_cargo_features};
+use super::types::{DEFAULT_PROJECT, KvClass, KvKey, Wall, canonical_cargo_features};
 use super::{
     Distribution, HotpathData, HotpathFunction, HotpathThread, KvPair, KvValue, Percentile,
     Quantity, QueryFilter, RunId, StoredRow,
@@ -339,7 +339,7 @@ fn map_stored_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRow> {
         // results store's project identity.
         project: row
             .get::<_, Option<String>>("project")?
-            .unwrap_or_else(|| "pbfhogg".to_owned()),
+            .unwrap_or_else(|| DEFAULT_PROJECT.to_owned()),
         stop_marker_requested: row
             .get::<_, Option<String>>("stop_marker_requested")?
             .unwrap_or_default(),

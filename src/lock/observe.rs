@@ -16,12 +16,12 @@
 //! at launch, captured as text then, so a later reader never attaches a
 //! process to whatever step happens to be running now.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-use super::AcqId;
+use super::{AcqId, RunToken};
 
 /// The inherited environment variable naming a child's launch cohort:
 /// `<acquisition id>.<sequence>`.
@@ -68,7 +68,7 @@ pub(crate) struct Observed {
     activities: Mutex<Activities>,
     launches: Mutex<VecDeque<LaunchRecord>>,
     next_seq: AtomicU64,
-    marker: Mutex<Option<(String, Instant)>>,
+    markers: Mutex<HashMap<RunToken, (String, Instant)>>,
     narration: Mutex<Option<(String, Instant)>>,
     cgroup: OnceLock<super::cgroup::CgroupView>,
     /// When the table was made, which is no later than the first spawn under
@@ -84,7 +84,7 @@ impl Observed {
             activities: Mutex::new(Activities::default()),
             launches: Mutex::new(VecDeque::new()),
             next_seq: AtomicU64::new(1),
-            marker: Mutex::new(None),
+            markers: Mutex::new(HashMap::new()),
             narration: Mutex::new(None),
             cgroup: OnceLock::new(),
         }
@@ -217,12 +217,18 @@ impl Observed {
         launches.iter().find(|l| l.seq == seq).cloned()
     }
 
-    pub(crate) fn note_marker(&self, name: Option<&str>) {
-        *self
-            .marker
+    pub(crate) fn note_marker(&self, token: &RunToken, name: &str) {
+        self.markers
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            name.map(|n| (clip(n), Instant::now()));
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(token.clone(), (clip(name), Instant::now()));
+    }
+
+    pub(crate) fn close_marker(&self, token: &RunToken) {
+        self.markers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(token);
     }
 
     pub(crate) fn set_cgroup(&self, view: super::cgroup::CgroupView) {
@@ -241,7 +247,11 @@ impl Observed {
             .try_lock()
             .ok()
             .map_or((None, 0), |table| (Some(table.open.clone()), table.omitted));
-        let marker = self.marker.try_lock().ok().and_then(|m| m.clone());
+        let marker = self
+            .markers
+            .try_lock()
+            .ok()
+            .and_then(|m| m.values().max_by_key(|(_, at)| *at).cloned());
         let narration = self.narration.try_lock().ok().and_then(|n| n.clone());
         ObservedSnapshot {
             activities,

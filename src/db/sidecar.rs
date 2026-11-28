@@ -291,8 +291,8 @@ fn drop_summary_payload(conn: &rusqlite::Connection) -> Result<(), DevError> {
     Ok(())
 }
 
-/// The stored spelling of a run's ending: `exited:N`, `signal:N`,
-/// `deadline:MS`, `stop_marker:NAME`, `interrupted`, `wait_failed:WHY`.
+/// Seed the historical typed ending text. Keep these spellings independent
+/// of the script-bench store, which uses three columns and a finer deadline.
 #[cfg(test)]
 fn encode_ending(ending: &Ending) -> String {
     match ending {
@@ -305,7 +305,8 @@ fn encode_ending(ending: &Ending) -> String {
     }
 }
 
-/// Decode the spellings written by the supervisor.
+/// Decode the historical `sidecar_meta.ending` spellings, including deadlines
+/// in milliseconds. The fixture writer above reproduces this disk format.
 fn decode_ending(text: &str) -> Option<Ending> {
     if text == "interrupted" {
         return Some(Ending::Interrupted);
@@ -339,12 +340,15 @@ fn decode_drops(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<u64>
         .map_err(|_| invalid_stored_text(column, "invalid sidecar drop count"))
 }
 
-/// The integer status for fixtures with an exit code or `128 + signal`.
+/// The signal offset in the historical `sidecar_meta.exit_code` column.
+const LEGACY_SIGNAL_OFFSET: i32 = 128;
+
+/// Seed the legacy integer status alongside a typed ending for fixtures.
 #[cfg(test)]
 fn legacy_exit_code(ending: &Ending) -> Option<i32> {
     match ending {
         Ending::Exited(code) => Some(*code),
-        Ending::Signalled(signal) => Some(128 + signal),
+        Ending::Signalled(signal) => Some(LEGACY_SIGNAL_OFFSET + signal),
         Ending::Deadline(_)
         | Ending::StopMarker(_)
         | Ending::Interrupted
@@ -352,11 +356,11 @@ fn legacy_exit_code(ending: &Ending) -> Option<i32> {
     }
 }
 
-/// A row from before v6: only the integer, read by the convention it was
-/// written with (above 128 is a signal).
+/// Read the historical shorthand. The integer alone is ambiguous above 128,
+/// so a recognised typed ending takes precedence when the row has one.
 fn ending_from_legacy_exit_code(code: i32) -> Ending {
-    if code > 128 {
-        Ending::Signalled(code - 128)
+    if code > LEGACY_SIGNAL_OFFSET {
+        Ending::Signalled(code - LEGACY_SIGNAL_OFFSET)
     } else {
         Ending::Exited(code)
     }

@@ -85,7 +85,7 @@ brokkr deps hashbrown@0.17.1
 brokkr deps mime              # substring fallback: mime, mime_guess, ...
 ```
 
-Focus mode suppresses the other phases. For each matched version it emits a
+Focus mode suppresses the other phases. For each matched package it emits a
 one-line metadata header, then every distinct Normal-kind chain down to it
 from the nearest workspace member on that route. A workspace member
 matches its own single-package chain. A focus spec requires a package name
@@ -96,22 +96,30 @@ The report shows the package header followed by its chains.
 
 ```text
 [deps] hashbrown 0.17.1  source=crates.io
-         manifest=~/.cargo/.../Cargo.toml  (6 chains)
+         manifest=/opt/cargo/registry/.../Cargo.toml  (6 chains)
 [deps]   bifrost-graph 0.1.0 -> reqwest 0.13.3 -> h2 0.4.14
            -> indexmap 2.14.0 -> hashbrown 0.17.1
 [deps]   ...
 ```
 
-The header (wrapped here for width) has these fields:
+The `source` field shows `crates.io`, `workspace`, `path` or `registry=URL`
+for an alternate registry. Git labels keep Cargo's source string, including
+the requested ref and resolved commit when present. Unrecognised sources
+also keep Cargo's spelling.
 
-- **`source`**: the normalised origin: `crates.io`, `git+URL#SHA`,
-  `registry=URL` (an alternate registry, git-index `registry+` and
-  sparse-index `sparse+` alike), `workspace` or `path`.
-- **`manifest`**: the resolved `Cargo.toml`, with `$HOME` collapsed to `~`.
+Text shows the resolved `manifest` path. Paths within the project appear
+relative to the invocation directory where possible. Other paths appear
+absolute.
+
+Two chains can have identical names and versions even when Cargo resolves
+them through different packages. When their labels match, text includes
+Cargo's package IDs at the hops where the routes differ.
 
 Each JSON record has the same `source` and uses Cargo's absolute path in
-`manifest_path`. An optional `prefix_note` keeps the explanation when a
-record came from an all-target or substring fallback.
+`manifest_path`. The `chains` array holds the compact name and version
+labels in workspace-to-target order. Read the corresponding chain and hop
+in `chain_package_ids` to distinguish routes with identical labels. An
+optional `prefix_note` explains an all-target or substring fallback.
 
 Resolution falls back in three steps:
 
@@ -189,13 +197,15 @@ flat `rev`, `branch` and `tag` fields for NDJSON consumers. `rev` holds the
 resolved fragment, falling back to a requested `?rev=` when Cargo provides
 no fragment.
 
+An empty ref selector or fragment supplies no ref value.
+
 ### path_dependency
 
 `path_dependency` reports any package with no source that isn't a workspace
-member, with its resolved manifest path. Path-linking inside a workspace is
-the point of a workspace. A path dependency outside it is usually a dev
-shortcut, such as an unpublished fork, or a hand-patched dependency that
-wouldn't reproduce on a clean checkout.
+member, with its resolved manifest path. It follows the path display rules
+in Focus mode. JSON keeps the absolute `manifest_path`. A path dependency
+outside the workspace can come from an unpublished fork or a hand-patched
+dependency that wouldn't reproduce on a clean checkout.
 
 ### publish_cycle
 
@@ -280,7 +290,8 @@ Cargo doesn't interpret as dependency declarations.
 The `[deps] workspace_dep_ignore` list exempts names that are legitimately
 unreferenced, such as dev tools or top-level members. An entry ending in `*`
 is a prefix match (`cargo-*`). Every ignore entry must match a declared
-workspace dependency; brokkr refuses a stale entry.
+workspace dependency during a full audit. Focus mode skips this check with
+the rest of the phase.
 
 A root or member manifest that can't be read or parsed fails the run rather
 than being skipped. A skipped root would read as an all-clear, and a skipped

@@ -1,5 +1,6 @@
 //! Command dispatch for sluggrs visual snapshot testing.
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
@@ -15,6 +16,7 @@ use crate::visual::engine::{self, Subject, SubjectItem, SummaryOptions};
 use crate::visual::{compare, status};
 
 use super::db::SnapshotDb;
+use super::inputs::SnapshotFonts;
 
 fn open_db(project_root: &Path) -> Result<SnapshotDb, DevError> {
     engine::open_visual_db(project_root, SnapshotDb::open)
@@ -116,6 +118,7 @@ fn image_digest(bytes: &[u8]) -> String {
 
 // The PNG carries this record through Git without a copy of the local visual DB.
 const APPROVAL_TEXT: &str = "brokkr-sluggrs-approval-v1";
+const APPROVAL_TEXT_V2: &str = "brokkr-sluggrs-approval-v2";
 
 fn approval_fingerprint(snapshot_id: &str, image: &compare::DecodedPng) -> String {
     let mut hash = xxhash_rust::xxh3::Xxh3::new();
@@ -130,20 +133,56 @@ fn encode_approval(
     snapshot_id: &str,
     commit: &str,
     image: &compare::DecodedPng,
+    input_digest: Option<&str>,
 ) -> Result<Vec<u8>, DevError> {
     let mut bytes = Vec::new();
     let mut encoder = png::Encoder::new(&mut bytes, image.width, image.height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
-    let record = format!("{commit} {}", approval_fingerprint(snapshot_id, image));
+    let pixels = approval_fingerprint(snapshot_id, image);
+    let (keyword, record) = if let Some(inputs) = input_digest {
+        let provenance = format!("{commit} {inputs}");
+        let fingerprint = image_digest(format!("{provenance} {pixels}").as_bytes());
+        (APPROVAL_TEXT_V2, format!("{provenance} {fingerprint}"))
+    } else {
+        (APPROVAL_TEXT, format!("{commit} {pixels}"))
+    };
     let encode = || -> Result<(), png::EncodingError> {
-        encoder.add_text_chunk(APPROVAL_TEXT.into(), record)?;
+        encoder.add_text_chunk(keyword.into(), record)?;
         let mut writer = encoder.write_header()?;
         writer.write_image_data(&image.rgba)?;
         writer.finish()
     };
     encode().map_err(|error| DevError::Verify(format!("cannot encode approved.png: {error}")))?;
     Ok(bytes)
+}
+
+fn embedded_approval(image: &compare::DecodedPng) -> Option<&png::text_metadata::TEXtChunk> {
+    image
+        .text
+        .iter()
+        .find(|chunk| matches!(chunk.keyword.as_str(), APPROVAL_TEXT | APPROVAL_TEXT_V2))
+}
+
+fn approval_matches(
+    record: &png::text_metadata::TEXtChunk,
+    snapshot_id: &str,
+    image: &compare::DecodedPng,
+) -> bool {
+    let Some((provenance, fingerprint)) = record.text.rsplit_once(' ') else {
+        return false;
+    };
+    let pixels = approval_fingerprint(snapshot_id, image);
+    if record.keyword == APPROVAL_TEXT {
+        return !provenance.is_empty() && !provenance.contains(' ') && fingerprint == pixels;
+    }
+    let Some((commit, inputs)) = provenance.split_once(' ') else {
+        return false;
+    };
+    commit.parse::<git::Commit>().is_ok()
+        && inputs.len() == 32
+        && inputs.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && fingerprint == image_digest(format!("{provenance} {pixels}").as_bytes())
 }
 
 fn read_baseline(
@@ -157,17 +196,8 @@ fn read_baseline(
         // their pairs usable. Approval only pins the old bytes for replacement.
         let digest = image_digest(&bytes);
         let image = compare::decode_png_reader(Cursor::new(bytes), path)?;
-        if let Some(record) = image
-            .text
-            .iter()
-            .find(|chunk| chunk.keyword == APPROVAL_TEXT)
-        {
-            let expected = approval_fingerprint(snapshot_id, &image);
-            if record
-                .text
-                .split_once(' ')
-                .is_some_and(|(commit, fingerprint)| !commit.is_empty() && fingerprint == expected)
-            {
+        if let Some(record) = embedded_approval(&image) {
+            if approval_matches(record, snapshot_id, &image) {
                 return Ok(Some((image, 0.0)));
             }
         } else if let SnapshotBaseline::Approved(score) = db.baseline(snapshot_id, Some(&digest))? {
@@ -188,10 +218,7 @@ fn read_baseline_for_run(
 ) -> Result<Option<(compare::DecodedPng, f64)>, DevError> {
     let baseline = read_baseline(db, snapshot_id, path)?;
     if let Some((image, _)) = &baseline
-        && image
-            .text
-            .iter()
-            .any(|chunk| chunk.keyword == APPROVAL_TEXT)
+        && embedded_approval(image).is_some()
         && let Err(error) = db.remember_publication(snapshot_id)
     {
         output::warn(&format!(
@@ -310,6 +337,9 @@ fn print_render_diagnostics(snapshot_id: &str, stderr: &[u8], stdout: &[u8]) {
 // Per-snapshot test
 // ---------------------------------------------------------------------------
 
+/// Wall limit for one snapshot render; its process group stops there.
+const SNAPSHOT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
 #[allow(clippy::too_many_lines)]
 fn run_snapshot(
     binary: &Path,
@@ -342,27 +372,13 @@ fn run_snapshot(
         &height_str,
     ];
 
-    // The renderer owns font reads and distinguishes required fonts from
-    // optional ones it can skip. Its errors become per-snapshot results.
-    let font_strs: Vec<String> = snapshot
-        .fonts
-        .iter()
-        .map(|f| project_root.join(f).display().to_string())
-        .collect();
-    for font in &font_strs {
+    let fonts = SnapshotFonts::resolve(project_root, snapshot);
+    for font in &fonts.required {
         args.push("--font");
         args.push(font);
     }
 
-    // Pass optional font paths.
-    let opt_font_strs: Vec<String> = snapshot
-        .optional_fonts
-        .as_deref()
-        .unwrap_or(&[])
-        .iter()
-        .map(|f| project_root.join(f).display().to_string())
-        .collect();
-    for font in &opt_font_strs {
+    for font in &fonts.optional {
         args.push("--optional-font");
         args.push(font);
     }
@@ -377,10 +393,6 @@ fn run_snapshot(
         }
     }
 
-    output::sluggrs_msg(&format!("  rendering {}", snapshot.id));
-
-    let captured = output::run_captured(&binary_str, &args, project_root)?;
-
     let error_outcome = || -> Result<SnapshotOutcome, DevError> {
         db.insert_result(run_id, &snapshot.id, None, status::Status::Error)?;
         Ok(SnapshotOutcome {
@@ -388,6 +400,28 @@ fn run_snapshot(
             status: status::Status::Error,
         })
     };
+    if let Err(error) = compare::validate_fixed_png_request(config.width, config.height) {
+        output::sluggrs_msg(&format!("  ERROR: {} ({error})", snapshot.id));
+        return error_outcome();
+    }
+
+    output::sluggrs_msg(&format!("  rendering {}", snapshot.id));
+    let input_digest = fonts.fingerprint(project_root, config);
+    let captured = output::child::run_captured_in_group(
+        &binary_str,
+        &args,
+        project_root,
+        &[],
+        SNAPSHOT_DEADLINE,
+    )?;
+    if let output::Ending::Deadline(limit) = &captured.ending {
+        output::sluggrs_msg(&format!(
+            "  ERROR: {} (renderer exceeded its {} deadline)",
+            snapshot.id,
+            output::format_duration(*limit),
+        ));
+        return error_outcome();
+    }
 
     if !captured.success() {
         print_render_diagnostics(&snapshot.id, &captured.stderr, &captured.stdout);
@@ -423,6 +457,18 @@ fn run_snapshot(
             return error_outcome();
         }
     };
+    if (image.width, image.height) != (config.width, config.height) {
+        output::sluggrs_msg(&format!(
+            "  ERROR: {} (output.png is {}x{}, requested {}x{})",
+            snapshot.id, image.width, image.height, config.width, config.height
+        ));
+        return error_outcome();
+    }
+    // The child opens the font files itself. Matching reads on both sides
+    // detect changes that persist across the render, but an exact receipt
+    // for the bytes the renderer consumed has to come from the child.
+    let input_digest = input_digest
+        .filter(|before| fonts.fingerprint(project_root, config).as_ref() == Some(before));
 
     let policy = config.comparison_policy();
     let comparison = (|| -> Result<_, DevError> {
@@ -475,6 +521,7 @@ fn run_snapshot(
             output_digest,
             adapter: meta.adapter,
             backend: meta.backend,
+            input_digest,
         },
     )?;
     Ok(SnapshotOutcome {
@@ -489,6 +536,9 @@ struct SnapshotRunner<'a> {
     project_root: &'a Path,
     db: &'a SnapshotDb,
     run_id: &'a str,
+    build_root: &'a Path,
+    included_config_files: &'a [PathBuf],
+    git_info: &'a git::GitInfo,
 }
 
 impl Subject for SnapshotRunner<'_> {
@@ -519,7 +569,12 @@ impl Subject for SnapshotRunner<'_> {
     }
 
     fn finish(&mut self, tally: &status::StatusTally) -> Result<(), DevError> {
-        self.db.mark_run_complete(self.run_id)?;
+        let changed = engine::visual_checkout_changed(
+            self.git_info,
+            self.build_root,
+            self.included_config_files,
+        )?;
+        self.db.finish_run(self.run_id, changed)?;
         engine::print_run_summary(
             tally,
             &SummaryOptions {
@@ -561,7 +616,7 @@ pub(crate) fn test(
     let dirty_label = if dirty { ", dirty" } else { "" };
     output::sluggrs_msg(&format!(
         "SNAPSHOT TEST RESULTS  (run {short_id}, commit {}{dirty_label})",
-        git_info.commit,
+        git_info.commit.short(),
     ));
     output::sluggrs_msg("");
     print_table_header();
@@ -572,6 +627,9 @@ pub(crate) fn test(
         project_root,
         db: &db,
         run_id: &run_id,
+        build_root,
+        included_config_files,
+        git_info: &git_info,
     };
     engine::run(&mut runner, &snapshots)?;
     Ok(())
@@ -617,17 +675,98 @@ pub(crate) fn approve(
     build_root: &Path,
     included_config_files: &[PathBuf],
     sluggrs_config: &SluggrsConfig,
-    snapshot_id: &str,
+    snapshots: &[&SluggrsSnapshot],
 ) -> Result<(), DevError> {
+    if snapshots.is_empty() {
+        return Ok(());
+    }
     let git_info = engine::collect_clean_approval("sluggrs", build_root, included_config_files)?;
-
     let db = open_db(project_root)?;
-    let snapshot = resolve_snapshot(sluggrs_config, snapshot_id)?;
+    let mut paths = HashSet::new();
+    let mut prepared = Vec::with_capacity(snapshots.len());
+    for snapshot in snapshots {
+        prepared.push(prepare_approval(
+            project_root,
+            &db,
+            git_info.commit.as_str(),
+            sluggrs_config,
+            snapshot,
+            &mut paths,
+        )?);
+    }
 
+    // A staged PNG can have a symlinked destination outside snapshots/.
+    // Its temporary sibling participates in status, so recheck HEAD here.
+    if git::head(build_root, git::ReadDeadline::Standard)? != git_info.commit {
+        return Err(DevError::Verify(
+            "the checkout moved while preparing sluggrs approvals; retry approval".into(),
+        ));
+    }
+
+    // Each PNG is a tracked, self-contained baseline. A series of renames
+    // cannot publish all these paths atomically, and rollback could undo a
+    // concurrent Git or filesystem edit. Stage the whole batch first, then
+    // report exactly how many files were published if a rename fails.
+    let total = prepared.len();
+    for (published, approval) in prepared.into_iter().enumerate() {
+        let id = approval.id;
+        let publish = || -> Result<(), DevError> {
+            if let Some(previous_digest) = approval.previous_digest.as_deref() {
+                db.stage_approval(id, Some(previous_digest))?;
+            }
+            approval.staged.commit()?;
+            Ok(())
+        };
+        if let Err(error) = publish() {
+            engine::report_partial_approval("sluggrs", id, published, total);
+            return Err(error);
+        }
+        // The rename is authoritative. The same absent PNG is possible
+        // after interruption before rename or deletion before confirmation.
+        // Only a successful rename or a read of the PNG can confirm it.
+        if let Err(error) = db.confirm_approval(id) {
+            output::warn(&format!(
+                "approved '{id}' but could not record publication confirmation: {error}"
+            ));
+        }
+        output::sluggrs_msg(&format!(
+            "approved '{id}' (commit {})",
+            git_info.commit.short(),
+        ));
+    }
+    Ok(())
+}
+
+fn approval_destination(path: &Path) -> Result<PathBuf, DevError> {
+    match path.canonicalize() {
+        Ok(target) => Ok(target),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+                return Err(DevError::Internal("invalid sluggrs approval path".into()));
+            };
+            Ok(parent.canonicalize()?.join(name))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+struct StagedApproval<'a> {
+    id: &'a str,
+    previous_digest: Option<String>,
+    staged: crate::atomic_write::Staged,
+}
+
+fn prepare_approval<'a>(
+    project_root: &Path,
+    db: &SnapshotDb,
+    commit: &str,
+    config: &SluggrsConfig,
+    snapshot: &'a SluggrsSnapshot,
+    paths: &mut HashSet<PathBuf>,
+) -> Result<StagedApproval<'a>, DevError> {
     let snap_dir = snapshot_dir(project_root, &snapshot.id);
     let output_png = snap_dir.join("output.png");
     let approved_png = approved_baseline_path(project_root, &snapshot.id);
-
     let result = db
         .latest_result_for_snapshot(&snapshot.id)?
         .ok_or_else(|| {
@@ -643,12 +782,23 @@ pub(crate) fn approve(
         )));
     }
     let run = db.run_summary(&result.run_id)?;
-    engine::validate_approval_origin(
-        "sluggrs",
-        &result.run_id,
-        run.as_ref(),
-        git_info.commit.as_str(),
-    )?;
+    engine::validate_approval_origin("sluggrs", &result.run_id, run.as_ref(), commit)?;
+
+    let render = db.render(&result.run_id, &snapshot.id)?;
+    let input_digest = render
+        .as_ref()
+        .and_then(|render| render.input_digest.as_deref());
+    let current_inputs =
+        SnapshotFonts::resolve(project_root, snapshot).fingerprint(project_root, config);
+    let Some(input_digest) =
+        input_digest.filter(|digest| current_inputs.as_deref() == Some(*digest))
+    else {
+        return Err(DevError::Verify(format!(
+            "latest completed render of '{}' has different or unrecorded render inputs. \
+             Rerun it with readable regular font files before approval.",
+            snapshot.id
+        )));
+    };
 
     let bytes = read_image(&output_png)?.ok_or_else(|| {
         DevError::Verify(format!(
@@ -656,19 +806,23 @@ pub(crate) fn approve(
             snapshot.id
         ))
     })?;
-    let render = db.render(&result.run_id, &snapshot.id)?;
     validate_output(&snapshot.id, render.as_ref(), &bytes)?;
     let image = compare::decode_png_reader(Cursor::new(bytes), &output_png)?;
-    let bytes = encode_approval(&snapshot.id, git_info.commit.as_str(), &image)?;
+    let bytes = encode_approval(&snapshot.id, commit, &image, Some(input_digest))?;
+    if !paths.insert(approval_destination(&approved_png)?) {
+        return Err(DevError::Verify(format!(
+            "multiple snapshots share the approval destination {}",
+            output::path(&approved_png)
+        )));
+    }
+
     let previous_digest = read_image(&approved_png)?.and_then(|bytes| {
         let image = compare::decode_png_reader(Cursor::new(&bytes), &approved_png).ok()?;
         // An embedded record supersedes the legacy row. Pin only the image
         // that actually needed the legacy row for its approval.
-        (!image
-            .text
-            .iter()
-            .any(|chunk| chunk.keyword == APPROVAL_TEXT))
-        .then(|| image_digest(&bytes))
+        embedded_approval(&image)
+            .is_none()
+            .then(|| image_digest(&bytes))
     });
 
     let staged = crate::atomic_write::Staged::stable(&approved_png)?;
@@ -677,24 +831,11 @@ pub(crate) fn approve(
         .create_new(true)
         .open(staged.tmp_path())?
         .write_all(&bytes)?;
-    // The rename publishes pixels and approval metadata together. SQLite
-    // tracks whether a missing file should be reported as a deleted baseline.
-    // A pending row and an absent PNG cannot tell whether the rename happened.
-    db.stage_approval(&snapshot.id, previous_digest.as_deref())?;
-    staged.commit()?;
-    if let Err(error) = db.confirm_approval(&snapshot.id) {
-        output::warn(&format!(
-            "approved '{}' but could not record publication confirmation: {error}",
-            snapshot.id
-        ));
-    }
-
-    output::sluggrs_msg(&format!(
-        "approved '{}' (commit {})",
-        snapshot.id, git_info.commit,
-    ));
-
-    Ok(())
+    Ok(StagedApproval {
+        id: &snapshot.id,
+        previous_digest,
+        staged,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -878,6 +1019,7 @@ mod tests {
             output_digest: image_digest(b"scored image"),
             adapter: "GPU".into(),
             backend: "Vulkan".into(),
+            input_digest: None,
         };
         assert!(validate_output("snapshot", Some(&render), b"scored image").is_ok());
         assert!(validate_output("snapshot", Some(&render), b"replacement").is_err());
@@ -903,7 +1045,7 @@ mod tests {
         let db = open_db_read_only(&dir).unwrap();
         let path = dir.join("approved.png");
         let image = one_pixel_image();
-        let bytes = encode_approval("snapshot", "commit", &image).unwrap();
+        let bytes = encode_approval("snapshot", "commit", &image, None).unwrap();
         std::fs::write(&path, &bytes).unwrap();
 
         let (decoded, score) = read_baseline(&db, "snapshot", &path).unwrap().unwrap();
@@ -927,7 +1069,7 @@ mod tests {
 
         for id in ["pending", "from-git"] {
             assert!(read_baseline(&db, id, &path).unwrap().is_none());
-            std::fs::write(&path, encode_approval(id, "commit", &image).unwrap()).unwrap();
+            std::fs::write(&path, encode_approval(id, "commit", &image, None).unwrap()).unwrap();
 
             // Reading through list or status does not record publication.
             assert!(read_baseline(&db, id, &path).unwrap().is_some());

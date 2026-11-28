@@ -81,9 +81,9 @@ struct LockState {
     /// `CODEX_THREAD_ID` from the holder's environment, when set. Advisory
     /// attribution for the same-thread hint.
     codex_thread: String,
-    /// Hash of this acquisition's capability nonce (`crate::hold`), or `None`
-    /// while the hold is still draining and has not minted one. `None` is what
-    /// makes the drain safe: a guard that reads an empty `auth` refuses, so no
+    /// Hash of this acquisition's capability nonce (`crate::hold`). `None`
+    /// during the drain and throughout an inert test hold. Empty `auth` makes
+    /// the drain safe: a guard that reads it refuses, so no
     /// long-running compile can be admitted into a window brokkr has not
     /// finished clearing. It is the anti-starvation property, obtained from the
     /// publication order rather than from a separate flag that a crashed writer

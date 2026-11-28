@@ -12,6 +12,8 @@
 // full cargo launch envelope - see direct_runtime.rs - and so is the
 // process-isolated lane's; the sequential lane still executes through cargo.
 
+use crate::executable_artifact::package_name_from_id;
+
 /// One test executable and its owning package, from the build's artifact
 /// stream.
 #[derive(Debug, Clone)]
@@ -451,22 +453,6 @@ pub(crate) fn prebuilt_harnesses(stdout: &str) -> Option<(Vec<TestBinary>, Build
     binaries.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.target.cmp(&b.target)));
     binaries.dedup_by(|a, b| a.executable == b.executable);
     Some((binaries, index))
-}
-
-/// Extract the package name from a cargo `package_id`, across the
-/// formats cargo has used:
-/// - spec URL: `path+file:///…/crates/infrastructure#nautilus-infrastructure@0.1.0`
-/// - spec URL, name == dir: `path+file:///…/nautilus-cli#0.1.0`
-/// - legacy: `nautilus-common 0.1.0 (path+file:///…)`
-fn package_name_from_id(id: &str) -> String {
-    if let Some((base, frag)) = id.rsplit_once('#') {
-        if let Some((name, _ver)) = frag.rsplit_once('@') {
-            return name.to_owned();
-        }
-        // Fragment is a bare version: the name is the last path segment.
-        return base.rsplit('/').next().unwrap_or(base).to_owned();
-    }
-    id.split_whitespace().next().unwrap_or(id).to_owned()
 }
 
 /// The toolchain's target-libdir, for the dynamic-loader path when

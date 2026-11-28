@@ -11,8 +11,8 @@ use super::{BootId, Pid, ProcIdentity, ProcStat};
 pub enum PidfdRefusal {
     /// Recorded tokens do not describe a process visible in this scope.
     Unverified,
-    /// The process disappeared or pidfd creation was unavailable.
-    OpenFailed,
+    /// The OS error code from a failed `pidfd_open`.
+    OpenFailed(libc::c_int),
     /// The PID changed generation while the pidfd was being opened.
     IdentityChanged,
 }
@@ -38,7 +38,7 @@ impl VerifiedProcess {
         if !matches_now(identity) {
             return Err(PidfdRefusal::Unverified);
         }
-        let pidfd = pidfd_open(identity.pid()).ok_or(PidfdRefusal::OpenFailed)?;
+        let pidfd = pidfd_open_errno(identity.pid()).map_err(PidfdRefusal::OpenFailed)?;
         if !matches_now(identity) {
             return Err(PidfdRefusal::IdentityChanged);
         }
@@ -138,10 +138,6 @@ pub fn generation(identity: ProcIdentity) -> Generation {
             _ => Generation::Unknown,
         },
     }
-}
-
-fn pidfd_open(pid: Pid) -> Option<OwnedFd> {
-    pidfd_open_errno(pid).ok()
 }
 
 fn pidfd_open_errno(pid: Pid) -> Result<OwnedFd, libc::c_int> {

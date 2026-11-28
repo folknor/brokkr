@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::cargo::metadata::{self, Query};
+use crate::cargo::metadata::{self, PackageId, Query};
 use crate::config::BinConfig;
 use crate::error::{DevError, EXIT_SUCCESS};
 use crate::launch::{Prepared, Receipt};
@@ -41,6 +41,8 @@ struct Runnable {
     name: String,
     /// Owning package name (the `-p` selector).
     package: String,
+    /// Opaque package identity for matching compiler-artifact records.
+    package_id: PackageId,
     /// Directory containing the owning package's `Cargo.toml` (the
     /// `cargo install --path` target).
     package_dir: PathBuf,
@@ -114,6 +116,7 @@ fn runnables_of(metadata: &crate::cargo::metadata::CargoMetadata) -> Result<Disc
             out.push(Runnable {
                 name: target.name.clone(),
                 package: pkg.name.clone(),
+                package_id: pkg.id.clone(),
                 package_dir: package_dir.clone(),
                 example,
             });
@@ -502,7 +505,10 @@ fn build_config(
     feat: &FeatureArgs<'_>,
 ) -> crate::build::BuildConfig {
     crate::build::BuildConfig {
-        package: Some(target.package.clone()),
+        package: Some(crate::build::BuildPackage::discovered(
+            target.package.clone(),
+            target.package_id.clone(),
+        )),
         bin: (!target.example).then(|| target.name.clone()),
         example: target.example.then(|| target.name.clone()),
         features: feat.features.to_vec(),
@@ -513,8 +519,8 @@ fn build_config(
 }
 
 /// A script bench's build target, resolved as `brokkr build` resolves NAME
-/// (`name` > `[bin] default` > the sole runnable) in `build_root`: its
-/// package, target name and whether it is an example.
+/// (`name` > `[bin] default` > the sole runnable) in `build_root`. The
+/// package retains its ID from this discovery for the artifact lookup.
 ///
 /// Read fresh rather than through the invocation's metadata cache: a bench
 /// resolves once per arm, and the cache keeps the first successful snapshot,
@@ -525,7 +531,7 @@ pub(crate) fn resolve_build_target(
     build_root: &Path,
     cfg: Option<&BinConfig>,
     name: Option<&str>,
-) -> Result<(String, String, bool), DevError> {
+) -> Result<(crate::build::BuildPackage, String, bool), DevError> {
     let metadata = metadata::load_fresh(build_root, &Query::workspace(), &[], None)?;
     let discovered = runnables_of(&metadata)?;
     let Some(target) = resolve_target(&discovered, cfg, name)? else {
@@ -533,7 +539,11 @@ pub(crate) fn resolve_build_target(
             "no target chosen: name one in the bench's `target` or set [bin] default".into(),
         ));
     };
-    Ok((target.package.clone(), target.name.clone(), target.example))
+    Ok((
+        crate::build::BuildPackage::discovered(target.package.clone(), target.package_id.clone()),
+        target.name.clone(),
+        target.example,
+    ))
 }
 
 /// Copy `exe` to `store/<xxh128>/<file name>` and return that path and the

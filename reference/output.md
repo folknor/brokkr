@@ -17,12 +17,8 @@ operator messages use the console printers. The channel owns:
 
 `output::result_msg` and `output::result_forced` share one result renderer.
 Quiet progress still reaches an open run log. Forced results stay visible
-when the result can't be retrieved from storage.
-
-`output::sidecar_forced` applies the same rule to a sidecar session with no
-results row. The line naming its id is the session's only handle, so brokkr
-never quiet-suppresses it. Warnings and errors are never quiet-suppressed
-either.
+when the result can't be retrieved from storage. Warnings and errors are
+never quiet-suppressed.
 
 ## Streams
 

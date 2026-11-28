@@ -352,6 +352,13 @@ Stamps stay on the child's own clock and are never rebased; an off-contract
 stamp is kept as it came. Library call boundaries aren't stored: only a
 library call document supplies them, and a script bench parses none.
 
+The bench runner spends a run-wide sidecar budget across these children.
+`SidecarCounts` counts each retained sample, record and census entry.
+`RunDocument::validate_sidecar_budget` checks that budget before the runner
+sends a new document to either backend. General format 1 validation also
+accepts evidence collected under per-child budgets, including exact retries
+of documents already published.
+
 The fields below are each omitted when absent, so a child without one
 encodes as a child stored before the field existed.
 

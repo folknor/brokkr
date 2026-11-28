@@ -14,7 +14,7 @@ use super::{
     join_drains, spawn_cargo_process_group, spawn_process_group, watchdog_loop,
 };
 use crate::error::DevError;
-use crate::output::CapturedOutput;
+use crate::output::{CapturedOutput, Ending};
 
 /// Whether, and how strictly, a cargo-launched run isolates its harnesses.
 #[derive(Clone, Default)]
@@ -344,10 +344,10 @@ where
             test: None,
         });
     }
-    use std::os::unix::process::ExitStatusExt;
+    let ending = Ending::from_exit_status(&status);
     primary.emit(ObsEvent::Exited {
-        code: status.code(),
-        signal: status.signal(),
+        code: ending.exit_code(),
+        signal: ending.signal(),
     });
     if stopped || context.stop.is_requested() {
         if !stopped {
@@ -387,7 +387,7 @@ where
 
     Ok(LibtestRun {
         captured: CapturedOutput {
-            ending: crate::output::Ending::from_exit_status(&status),
+            ending,
             stdout,
             stderr,
             elapsed,

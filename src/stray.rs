@@ -374,14 +374,8 @@ impl FileId {
     }
 
     fn from_lock(location: &str) -> Option<Self> {
-        let (major, rest) = location.split_once(':')?;
-        let (minor, inode) = rest.split_once(':')?;
-        let major = u32::from_str_radix(major, 16).ok()?;
-        let minor = u32::from_str_radix(minor, 16).ok()?;
-        Some(Self {
-            dev: libc::makedev(major, minor),
-            inode: inode.parse().ok()?,
-        })
+        let (dev, inode) = crate::process::inflight::lock_location(location)?;
+        Some(Self { dev, inode })
     }
 }
 

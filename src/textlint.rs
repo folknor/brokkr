@@ -527,17 +527,21 @@ fn select(
     })
 }
 
-/// Every rule's [`Selection`] over `present`, a file list already reduced to
-/// present files (the audit's presence prefilter): what `check --audit` counts
-/// and reports.
-pub(crate) fn selections(
-    rules: &[TextlintRule],
-    present: &[PathBuf],
-) -> Result<Vec<Selection>, DevError> {
-    compiled_of(rules)?
-        .iter()
-        .map(|c| select(c, present, &|_| Ok(true)))
-        .collect()
+/// The audit probes presence using the rule's compiled positive selector,
+/// then counts and reports the scope with the same selectors as the scan.
+pub(crate) fn audit_selection(
+    rule: &TextlintRule,
+    present: impl FnOnce(&globset::GlobSet) -> Result<Vec<PathBuf>, DevError>,
+) -> Result<Selection, DevError> {
+    let uncached;
+    let compiled = if let Some(cached) = &rule.compiled {
+        cached
+    } else {
+        uncached = compile(std::slice::from_ref(rule))?;
+        &uncached[0]
+    };
+    let files = present(&compiled.paths)?;
+    select(compiled, &files, &|_| Ok(true))
 }
 
 /// The rules' compiled forms: the cache config parsing filled, or compiled

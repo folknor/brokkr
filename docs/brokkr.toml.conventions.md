@@ -991,21 +991,25 @@ clean = true
 **The fixture.** `path` and `manifest` must resolve inside the project tree,
 after `..` and symlinks. `name` is letters, digits, `-` and `_`, since it
 names the target dir. The fixture's `Cargo.toml` is its own single-package
-workspace: a `[package]` plus an empty `[workspace]` table. The lint selects
-its lib target, or its only bin when it has no lib, and brokkr refuses any
-other shape.
+workspace with `[package]` and `[workspace]` tables. brokkr checks the
+expectation manifest and its disk inventory before resolving or seeding the
+fixture. The lint selects its lib target, or its only bin when it has no lib,
+and brokkr refuses any other shape.
 
 **The run, per variant.** brokkr first runs `cargo clean -p FIXTURE`, then
 `cargo clippy --no-deps --locked TARGET --message-format=json -- LINT_ARGS`.
 Both run under the variant's environment and the persistent target dir
-`TARGET_DIR/fixture-NAME`, whose size the ok line reports. `unset` removes a
-variable outright, since an empty value wouldn't test absence.
+`TARGET_DIR/fixture-NAME`, whose size the ok line reports. brokkr resolves
+the fixture under the base environment. For clippy, `[cargo_env]` can
+override values from a variant's `env`. brokkr applies `unset` last to
+remove variables from the child's environment.
 
 The clean is there because cargo replays a fresh unit's cached diagnostics.
 Without it, a variant whose difference clippy didn't fingerprint would
 silently report the previous variant's output. The run must also produce the
 selected fixture target's artifact with `fresh: false` and
-`profile.test: false`. `--no-deps` limits clippy to
+`profile.test: false`. If the artifact reports a source path, it must match
+the target's source from metadata. `--no-deps` limits clippy to
 the fixture: the product crates it depends on are path dependencies and would
 otherwise be linted under the variant's config too. brokkr injects no
 `[lints]` allows, since one could suppress the very lint being proven.
@@ -1031,14 +1035,18 @@ refuses a manifest where every file is clean. Reading the path out of the messag
 adapter: a rewording shows up as a visible failure, never a loose match.
 
 **The inventory.** The `.rs` files under the fixture dir, except its own
-`target/`, must equal the manifest's files. Every listed file must be reached
-from the target root through unconditional `mod` declarations:
+`target/`, must equal the manifest's files. brokkr visits each directory
+once and keeps the disk scan inside the fixture. An unreadable directory
+fails the inventory. Every listed file must be reached from the target root
+through unconditional `mod` declarations. Every reached `.rs` file inside
+that boundary must also be listed. The module walk applies these rules:
 
 - A `cfg` or `cfg_attr` on any route is refused: a `mod` item, an inline
   module, or a file's inner attributes.
 - A `mod` inside a function or macro isn't followed.
 - `include!` is never followed.
-- `#[path]` is followed only at file scope.
+- `#[path]` is followed only at file scope. It can reach shared sources
+  beyond the fixture's disk inventory.
 
 So a `clean` file means "compiled, and produced nothing". The exception is
 item-level `cfg` inside a reached file, which the walk doesn't judge: keep
@@ -1054,12 +1062,13 @@ the fixture pulls in fails.
 
 That check is containment, not graph equivalence: where the main lock holds
 two versions of a crate, a fixture edge may resolve to either. Every lint run
-is then `--locked`, and the fixture lock must not change: brokkr reads it
-before and after running the variants, even if one returns an operational
-error. A passing fixture keeps the resolved lock in its own directory. If
-seeding, validation or a lint variant fails, brokkr restores the previous
-file's contents and permission bits, restores the previous symlink, or removes
-the new lock if there was none. Seeding leaves a symlink's target untouched.
+is then `--locked`. brokkr reads the lock's bytes before the first variant
+and compares them after each variant, even on an operational error.
+A changed or unreadable lock stops the fixture. A passing fixture keeps the
+resolved lock in its own directory. If seeding, validation or a lint
+variant fails, brokkr restores the previous file's contents and permissions,
+restores the previous symlink, or removes the new lock if there was none.
+Seeding leaves a symlink's target untouched.
 The fixture's `Cargo.lock` must be gitignored because brokkr rewrites the
 entry every run.
 
@@ -1072,8 +1081,10 @@ doesn't read `[patch]` and `[replace]`: cargo applies only the root's
 overrides, and their effect shows in the resolved packages that are compared.
 
 **When it runs.** Each entry's `when` is judged against the claim, as for
-`[member_check]`, independent of `-p`, since a fixture isn't a workspace
-package. A partial profile may name `fixture_lint` in `skip_phases`.
+`[member_check]`, independent of `-p`. The default `when = "gate"` runs
+only under a profile that declares `certifies = "complete"`. Set
+`when = "always"` to run the fixture outside a complete claim. A partial
+profile may name `fixture_lint` in `skip_phases`.
 
 Two checks stay in the project as script checks, since both only read files:
 

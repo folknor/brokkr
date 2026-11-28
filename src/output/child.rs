@@ -306,6 +306,32 @@ pub fn run_captured_with_env(
     captured_without_incomplete_output(program, dc, ChildOptions::DEFAULT)
 }
 
+/// Capture a bounded command in its own process group. Keep a shutdown guard
+/// in scope so terminal interrupts still reach the group. At the wall limit
+/// the supervisor stops the leader and any descendants that share its group.
+pub(crate) fn run_captured_in_group(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    env: &[(&str, &str)],
+    deadline: Duration,
+) -> Result<CapturedOutput, DevError> {
+    let guard = crate::shutdown::SigtermGuard::install();
+    let run = run_captured_with_env_and_deadline(
+        program,
+        args,
+        cwd,
+        env,
+        deadline,
+        None,
+        ChildIsolation::ProcessGroup(&guard),
+    );
+    if guard.leave() {
+        return Err(DevError::Interrupted);
+    }
+    Ok(run?.captured)
+}
+
 /// [`run_captured_with_env_and_deadline`] keeping at most `cap` bytes of each
 /// stream, for a caller whose own contract bounds the output it accepts (the
 /// `[cargo_env]` evaluator): a runaway child costs that much memory and no

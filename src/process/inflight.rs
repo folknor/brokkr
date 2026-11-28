@@ -1,13 +1,13 @@
 //! A process subtree snapshot for watchdog shutdown. It includes each live
 //! descendant's age and command line, and each identifiable file-lock wait
-//! with its path and reported holder PID when available.
+//! with its path and reported immediate blocker PID when available.
 //!
 //! A time ceiling names the phase whose clock ran out, which is not always
 //! what the run was waiting on: a background script check runs beside the
 //! phases, and a cargo blocked on another cargo's lock (`Blocking waiting for
 //! file lock`, printed into a captured stream nobody sees) looks from outside
 //! like a phase that simply never finished. The kernel marks blocked requests
-//! with `->` under the corresponding grant in `/proc/locks`. The report uses
+//! with `->` under their immediate blocker in `/proc/locks`. The report uses
 //! those requests to show where the processes are blocked.
 
 use std::collections::HashMap;
@@ -36,12 +36,18 @@ pub(crate) struct InFlight {
 #[derive(Debug)]
 pub(crate) struct LockWait {
     /// The locked file, when one of the waiter's descriptors names it.
-    pub path: Option<String>,
-    /// The PID reported on the grant and a command line from the snapshot,
-    /// when known. A flock can outlive its original caller through inherited
-    /// descriptors. Procfs can keep the original PID after that caller exits.
-    /// An open-file-description lock has no process owner to name.
-    pub holder: Option<(u32, String)>,
+    pub path: Option<PathBuf>,
+    pub blocker: Option<LockBlocker>,
+}
+
+/// The kernel-reported blocker PID and its command line when readable.
+/// Grants can outlive their original caller through inherited descriptors.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct LockBlocker {
+    pub pid: u32,
+    pub command: String,
+    /// Whether the blocker is itself a queued request.
+    pub queued: bool,
 }
 
 /// The live descendants of `root`, parents before their children and
@@ -54,39 +60,19 @@ fn subtree_at(procfs: &Path, root: u32) -> (Vec<InFlight>, Vec<LockWait>) {
     let Ok(table) = ProcTable::snapshot_at(procfs) else {
         return (Vec::new(), Vec::new());
     };
-    let locks = fs::read_to_string(procfs.join("locks"))
+    let requests_by_pid = fs::read_to_string(procfs.join("locks"))
         .map(|text| parse_locks(&text))
         .unwrap_or_default();
     let uptime = uptime_secs(procfs);
     let hz = super::clock_ticks_per_second();
 
     let stats: HashMap<_, _> = table.iter().map(|(&pid, stat)| (pid, stat)).collect();
-    let mut grant_pids = HashMap::new();
-    let mut requests_by_pid = HashMap::<_, Vec<_>>::new();
-    for row in &locks {
-        if row.blocked {
-            // A request without a PID cannot be attributed to a process.
-            if let Some(pid) = row.pid {
-                requests_by_pid.entry(pid).or_default().push(row);
-            }
-        } else {
-            grant_pids
-                .entry((row.id, row.dev, row.inode))
-                .or_insert(row.pid);
-        }
-    }
     let lock_waits = |process: &ProcDirectory| {
         requests_by_pid
             .get(&process.pid)
             .into_iter()
             .flatten()
-            .map(|request| {
-                let holder_pid = grant_pids
-                    .get(&(request.id, request.dev, request.inode))
-                    .copied()
-                    .flatten();
-                lock_wait(procfs, process, request, holder_pid, &stats)
-            })
+            .map(|request| lock_wait(procfs, process, request, &stats))
             .collect::<Vec<_>>()
     };
 
@@ -142,13 +128,8 @@ fn subtree_at(procfs: &Path, root: u32) -> (Vec<InFlight>, Vec<LockWait>) {
     (out, own_waits)
 }
 
-/// One row of `/proc/locks`.
-#[derive(Debug, PartialEq, Eq)]
+/// The PID and file identity from one row of `/proc/locks`.
 struct LockRow {
-    /// The lock ID shared by a grant and its tree of blocked requests.
-    id: u64,
-    /// A `->` row marks a blocked request in that tree.
-    blocked: bool,
     /// Nonpositive values have no local process to identify. They include
     /// open-file-description locks, remote locks and invisible owners.
     pid: Option<Pid>,
@@ -156,56 +137,109 @@ struct LockRow {
     inode: u64,
 }
 
-/// Parse `/proc/locks`. Rows look like
-/// `3: FLOCK  ADVISORY  WRITE 4242 08:02:1234 0 EOF`, and a blocked request
-/// like `3: -> FLOCK  ADVISORY  WRITE 4243 08:02:1234 0 EOF`. A row that does
-/// not parse is skipped: the report is best-effort, never a failure.
-fn parse_locks(text: &str) -> Vec<LockRow> {
-    text.lines()
-        .filter_map(|line| {
-            let (id, rest) = line.split_once(':')?;
-            let id = id.trim().parse().ok()?;
-            let mut fields = rest.split_whitespace().peekable();
-            let blocked = fields.next_if_eq(&"->").is_some();
-            // kind, advisory/mandatory, access mode, then the pid.
-            let pid: libc::pid_t = fields.nth(3)?.parse().ok()?;
-            let pid = u32::try_from(pid).ok().and_then(Pid::new);
-            let mut location = fields.next()?.split(':');
-            let major = u32::from_str_radix(location.next()?, 16).ok()?;
-            let minor = u32::from_str_radix(location.next()?, 16).ok()?;
-            let inode = location.next()?.parse().ok()?;
-            if location.next().is_some() {
-                return None;
-            }
-            Some(LockRow {
-                id,
-                blocked,
-                pid,
-                dev: libc::makedev(major, minor),
-                inode,
-            })
-        })
-        .collect()
+#[derive(Debug)]
+struct LockRequest {
+    dev: libc::dev_t,
+    inode: u64,
+    /// The immediate blocker's PID and whether it is a queued request.
+    blocker: Option<(Pid, bool)>,
+}
+
+/// Index the blocked requests in `/proc/locks` by waiter PID. Linux emits
+/// each grant's tree in preorder under one numeric ID. `3: -> ...` is a
+/// direct child of the grant, and `3:  -> ...` is a child of that request.
+fn parse_locks(text: &str) -> HashMap<Pid, Vec<LockRequest>> {
+    let mut requests = HashMap::<_, Vec<_>>::new();
+    let mut ancestors: Vec<Option<LockRow>> = Vec::new();
+    let mut group = None;
+    for line in text.lines() {
+        let Some((id, rest)) = line.split_once(':') else {
+            ancestors.clear();
+            continue;
+        };
+        let Ok(id) = id.trim().parse::<u64>() else {
+            ancestors.clear();
+            continue;
+        };
+        if group != Some(id) {
+            ancestors.clear();
+            group = Some(id);
+        }
+
+        let request = rest.trim_start_matches(' ');
+        let (depth, fields) = match request.strip_prefix("-> ") {
+            Some(fields) => (rest.len() - request.len(), fields),
+            None => (0, rest),
+        };
+        ancestors.truncate(depth);
+        let row = parse_lock_row(fields);
+        if let Some(parent_depth) = depth.checked_sub(1)
+            && let Some(row) = &row
+            && let Some(pid) = row.pid
+        {
+            let blocker = ancestors
+                .get(parent_depth)
+                .and_then(Option::as_ref)
+                .filter(|parent| (parent.dev, parent.inode) == (row.dev, row.inode))
+                .and_then(|parent| parent.pid)
+                .map(|pid| (pid, parent_depth > 0));
+            requests.entry(pid).or_default().push(LockRequest {
+                dev: row.dev,
+                inode: row.inode,
+                blocker,
+            });
+        }
+        // Keep the depth of an unreadable row or gap. Its children still
+        // have waits to report, but an older sibling is not their blocker.
+        ancestors.resize_with(depth, || None);
+        ancestors.push(row);
+    }
+    requests
+}
+
+fn parse_lock_row(fields: &str) -> Option<LockRow> {
+    let mut fields = fields.split_whitespace();
+    // kind, advisory/mandatory, access mode, then the pid.
+    let pid: libc::pid_t = fields.nth(3)?.parse().ok()?;
+    let pid = u32::try_from(pid).ok().and_then(Pid::new);
+    let (dev, inode) = lock_location(fields.next()?)?;
+    Some(LockRow { pid, dev, inode })
+}
+
+/// The `MAJOR:MINOR:INODE` field of a kernel lock row, as `/proc/locks` and
+/// fdinfo `lock:` lines print it: hex device numbers, decimal inode.
+pub(crate) fn lock_location(field: &str) -> Option<(libc::dev_t, u64)> {
+    let mut location = field.split(':');
+    let major = u32::from_str_radix(location.next()?, 16).ok()?;
+    let minor = u32::from_str_radix(location.next()?, 16).ok()?;
+    let inode = location.next()?.parse().ok()?;
+    if location.next().is_some() {
+        return None;
+    }
+    Some((libc::makedev(major, minor), inode))
 }
 
 fn lock_wait(
     procfs: &Path,
     process: &ProcDirectory,
-    request: &LockRow,
-    holder_pid: Option<Pid>,
+    request: &LockRequest,
     stats: &HashMap<Pid, &ProcStat>,
 ) -> LockWait {
-    let holder = holder_pid.map(|pid| {
+    let blocker = request.blocker.map(|(pid, queued)| {
         let command = stats
             .get(&pid)
             .and_then(|stat| ProcDirectory::open(procfs, stat.identity()))
-            .and_then(|holder| holder.command_line())
+            .and_then(|blocker| blocker.command_line())
             .unwrap_or_else(|| "?".to_owned());
-        (pid.get(), command)
+        LockBlocker {
+            pid: pid.get(),
+            command,
+            queued,
+        }
     });
     LockWait {
         path: process.locked_path(request.dev, request.inode),
-        holder,
+        blocker,
     }
 }
 
@@ -230,7 +264,7 @@ impl ProcDirectory {
     }
 
     /// Find the path of a descriptor open on the requested device and inode.
-    fn locked_path(&self, dev: libc::dev_t, inode: u64) -> Option<String> {
+    fn locked_path(&self, dev: libc::dev_t, inode: u64) -> Option<PathBuf> {
         let fds = fs::read_dir(fd_path(&self.dir).join("fd")).ok()?;
         for fd in fds.flatten() {
             // Pin the target too. The waiter can close and reuse its fd
@@ -249,7 +283,7 @@ impl ProcDirectory {
                 && meta.ino() == inode
                 && let Ok(path) = fs::read_link(fd_path(&file))
             {
-                return Some(path.display().to_string());
+                return Some(path);
             }
         }
         None
@@ -295,23 +329,14 @@ mod tests {
                     4: -> OFDLCK  ADVISORY  WRITE -1 08:02:9876 0 EOF\n\
                     garbage\n";
         let rows = parse_locks(text);
-        assert_eq!(rows.len(), 5, "{rows:?}");
-        assert_eq!(
-            rows[2],
-            LockRow {
-                id: 3,
-                blocked: true,
-                pid: Pid::new(4243),
-                dev: libc::makedev(8, 2),
-                inode: 1234
-            }
-        );
-        assert!(!rows[1].blocked);
-        assert_eq!(rows[0].dev, libc::makedev(259, 0x12345));
-        assert_eq!(rows[3].pid, None);
-        assert!(!rows[3].blocked);
-        assert_eq!(rows[4].pid, None);
-        assert!(rows[4].blocked);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let waits = &rows[&Pid::new(4243).unwrap()];
+        assert_eq!(waits.len(), 1, "{waits:?}");
+        assert_eq!(waits[0].dev, libc::makedev(8, 2));
+        assert_eq!(waits[0].inode, 1234);
+        assert_eq!(waits[0].blocker, Some((Pid::new(4242).unwrap(), false)));
+        let row = parse_lock_row("POSIX ADVISORY WRITE 900 103:12345:77 0 EOF").unwrap();
+        assert_eq!(row.dev, libc::makedev(259, 0x12345));
     }
 
     #[test]
@@ -348,9 +373,16 @@ mod tests {
         let waits = &rows[0].waits_on;
         assert_eq!(waits.len(), 2);
         let wait = &waits[0];
-        assert_eq!(wait.path.as_deref(), path.to_str());
-        assert_eq!(wait.holder, None);
-        assert_eq!(waits[1].holder, Some((41, "holder --arg".to_owned())));
+        assert_eq!(wait.path.as_deref(), Some(path.as_path()));
+        assert_eq!(wait.blocker, None);
+        assert_eq!(
+            waits[1].blocker,
+            Some(LockBlocker {
+                pid: 41,
+                command: "holder --arg".to_owned(),
+                queued: false,
+            })
+        );
     }
 
     #[test]
@@ -420,11 +452,8 @@ mod tests {
         // The kernel names the lock by its resolved path, so a scratch dir
         // reached through a symlinked target dir must be compared resolved.
         let resolved = std::fs::canonicalize(&path).unwrap();
-        assert_eq!(
-            wait.path.as_deref(),
-            Some(resolved.display().to_string().as_str())
-        );
-        assert_eq!(wait.holder.map(|(pid, _)| pid), Some(me));
+        assert_eq!(wait.path.as_deref(), Some(resolved.as_path()));
+        assert_eq!(wait.blocker.map(|blocker| blocker.pid), Some(me));
         assert!(row.command.contains("flock"), "{}", row.command);
     }
 }

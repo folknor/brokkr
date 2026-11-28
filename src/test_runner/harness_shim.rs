@@ -31,18 +31,20 @@
 //! closed on a refusal: it exits rather than exec'ing a harness no one can
 //! account for.
 
+use std::cell::Cell;
 use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::symlink;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, symlink};
+use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -54,18 +56,22 @@ use super::{
     StreamTap, StrictPlan, TestTracker, WATCHDOG_POLL, hash_file_at,
 };
 use crate::error::DevError;
-use crate::process::{Pid, ProcStat, VerifiedProcess};
+use crate::maintenance::{Candidate, Location, Scan};
+use crate::output;
+use crate::process::pidfd::{self, PidfdWait};
+use crate::process::{Pid, PidfdRefusal, ProcIdentity, ProcStat, VerifiedProcess};
 
 pub(super) struct Harness {
     pidfd: OwnedFd,
+    admitted: AtomicBool,
     /// The verified peer's pid and start time, bound to `pidfd` at admission.
     /// A timeout report names its threads only where a reading's process
     /// start matches. The peer may not have reached its exec of the test
     /// binary yet.
     pid: u32,
     start: u64,
-    tracker: Arc<Mutex<TestTracker>>,
-    eof: Arc<AtomicBool>,
+    tracker: Mutex<TestTracker>,
+    eof: AtomicBool,
     /// This harness's stream on the caller's sink, when one was given: where a
     /// kill the watchdog charges to this harness is reported.
     tap: Option<StreamTap>,
@@ -80,9 +86,18 @@ impl Harness {
     }
 }
 
-fn live_harness(harness: &Harness) -> bool {
+fn live_harness(harness: &Harness, on_error: impl FnOnce(io::Error)) -> bool {
     // EOF alone is not a process boundary: a live test can close stdout.
-    !pidfd_exited(&harness.pidfd)
+    match pidfd_exited(&harness.pidfd) {
+        Ok(exited) => !exited,
+        Err(error) => {
+            on_error(error);
+            Pid::new(harness.pid)
+                .and_then(|pid| ProcStat::read(pid).ok())
+                // A present generation may still have running threads.
+                .is_some_and(|stat| stat.start().get() == harness.start)
+        }
+    }
 }
 
 /// The environment the shim is driven by. Scrubbed from the program it execs,
@@ -105,9 +120,13 @@ const ROLE_RUSTDOC: u8 = b'D';
 /// How long the listener waits for a connected shim's handshake. The shim
 /// writes it before it reads anything, so a peer that sends nothing is not one.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+/// Keep a slow handshake from serializing other connections without letting
+/// the number of admission threads grow with the number of connections.
+const MAX_ADMISSIONS: usize = 8;
 
 /// The name the rustdoc entry point is linked under; `argv[0]` selects it.
 const RUSTDOC_LINK: &str = "rustdoc-shim";
+const SOCKET_NAME: &str = "socket";
 
 /// This process's executable as cargo should exec it: `/proc/<pid>/exe`, not
 /// `current_exe()`. Cargo splits a string-form runner on whitespace, and
@@ -130,6 +149,33 @@ pub(crate) fn is_session_dir_name(name: &str) -> bool {
             && pid.bytes().all(|b| b.is_ascii_digit())
             && crate::maintenance::is_number_pair(rest)
     })
+}
+
+pub(crate) fn scan_leftovers(scan: &mut Scan<'_>, dir: &Location) {
+    scan.matching(dir, Candidate::Leftover, |name, kind| {
+        kind.is_dir() && is_session_dir_name(name)
+    });
+}
+
+/// Return conclusive evidence that this host lacks a required facility.
+pub(crate) fn unavailable_on_host() -> Option<&'static str> {
+    if fs::metadata("/proc/self/exe").is_err() {
+        return Some("/proc/self/exe is unreadable, so cargo cannot exec brokkr as the runner");
+    }
+    let Err(error) = pidfd::open_own(std::process::id()) else {
+        return None;
+    };
+    // A sandbox can return ENOSYS for particular pidfd_open arguments.
+    // Resource failures and filtered or unknown results say nothing about
+    // whether a cargo child can be opened later. Admission reports its errno.
+    (error.raw_os_error() == Some(libc::ENOSYS)
+        && fs::read_to_string("/proc/self/status").is_ok_and(|status| {
+            status.lines().any(|line| {
+                line.strip_prefix("Seccomp:")
+                    .is_some_and(|mode| mode.trim() == "0")
+            })
+        }))
+    .then_some("the kernel does not implement pidfd_open for harness liveness")
 }
 
 /// Whether `pid` runs the same executable inode as this process. Compared by
@@ -164,11 +210,10 @@ const DECLINE: u8 = 3;
 /// State shared by the session owner, acceptor, watchdog, and drains.
 struct SessionState {
     cargo_pid: AtomicU32,
-    harnesses: Mutex<Vec<Harness>>,
+    admissions: Mutex<Admissions>,
     /// (pid, starttime) of every accepted peer: once per process identity,
     /// never refusing a recycled pid.
-    seen: Mutex<HashSet<(u32, String)>>,
-    drains: Mutex<Vec<thread::JoinHandle<()>>>,
+    seen: Mutex<HashSet<ProcIdentity>>,
     accepting: AtomicBool,
     drain_cancel: AtomicBool,
     watchdog_done: Doorbell,
@@ -179,17 +224,78 @@ struct SessionState {
     /// run may attribute, and whether a rustdoc may connect. Anything else,
     /// and any cargo child that fails the handshake, is refused.
     strict: Option<StrictPlan>,
-    /// Set when the caller holds the run's own build to a plan: every
-    /// connection waits for that comparison before it is answered. A strict
+    /// Set when the caller holds the run's own build to a plan: direct cargo
+    /// children wait for the comparison before they are answered. A strict
     /// session admits only on [`GateState::Clean`]; a permissive one admits
     /// whatever the verdict, having only waited so no test can touch the
     /// compared files before they are hashed.
     gate: Option<Arc<BuildGate>>,
+    gate_verdict: OnceLock<Option<GateState>>,
+}
+
+#[derive(Default)]
+struct Admissions {
+    harnesses: Vec<Arc<Harness>>,
+    drains: Vec<thread::JoinHandle<()>>,
+}
+
+fn accept_connections(listener: UnixListener, state: &Arc<SessionState>) {
+    let mut workers = Vec::<thread::JoinHandle<()>>::new();
+    let failure = loop {
+        if !state.accepting.load(Ordering::Acquire) {
+            break None;
+        }
+        workers.retain(|worker| !worker.is_finished());
+        if workers.len() == MAX_ADMISSIONS {
+            thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => break Some(("accept", e)),
+        };
+        let deadline = Instant::now() + HELLO_TIMEOUT;
+        let worker_state = Arc::clone(state);
+        match thread::Builder::new().spawn(move || {
+            if let Err(refusal) = accept_before(&stream, &worker_state, deadline) {
+                refuse(&stream, &refusal, &worker_state);
+            }
+        }) {
+            Ok(worker) => workers.push(worker),
+            Err(e) => break Some(("start admission worker", e)),
+        }
+    };
+    // The acceptor has the only listener. Closing it wakes queued peers and
+    // stops further connects, including when accept itself fails.
+    drop(listener);
+    if let Some((operation, error)) = failure {
+        acceptor_failed(state, operation, &error);
+    }
+    for worker in workers {
+        worker.join().ok();
+    }
+}
+
+fn acceptor_failed(state: &SessionState, operation: &str, error: &io::Error) {
+    let detail = format!("harness listener could not {operation}: {error}");
+    output::detail(&detail);
+    if state.strict.is_some()
+        && let Some(sink) = &state.sink
+    {
+        StreamTap::new(sink, StreamSource::Process).emit(ObsEvent::AttributionRefused {
+            refusal: AttributionRefusal::SessionIo { detail },
+        });
+    }
 }
 
 pub(super) struct Session {
-    dir: PathBuf,
-    listener: UnixListener,
+    paths: SessionPaths,
+    listener: Cell<Option<UnixListener>>,
     state: Arc<SessionState>,
 }
 
@@ -201,14 +307,25 @@ impl Session {
         gate: Option<Arc<BuildGate>>,
         context: RunContext,
     ) -> Result<Self, DevError> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        // Beside the other per-run state in ~/.brokkr, and short enough for a
-        // unix socket path. Keep the compact sequence suffix to leave room
-        // for the home path. An existing directory refuses the session.
         let base = crate::user_dirs::harness_dir().ok_or_else(|| {
             DevError::Config("$HOME is not set or is empty; no place for the harness socket".into())
         })?;
-        fs::create_dir_all(&base).map_err(DevError::Io)?;
+        Self::new_in(&base, stdout, sink, strict, gate, context)
+    }
+
+    fn new_in(
+        base: &Path,
+        stdout: Arc<Mutex<Vec<u8>>>,
+        sink: Option<ObservationSink>,
+        strict: Option<StrictPlan>,
+        gate: Option<Arc<BuildGate>>,
+        context: RunContext,
+    ) -> Result<Self, DevError> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let base = std::path::absolute(base)?;
+        fs::create_dir_all(&base)?;
+        // Keep this name recognizable by scan_leftovers, even if the process
+        // dies between mkdir and binding the socket.
         let dir = base.join(format!(
             "{}-{}-{}",
             std::process::id(),
@@ -217,15 +334,14 @@ impl Session {
                 .map_or(0, |d| d.as_nanos()),
             NEXT.fetch_add(1, Ordering::Relaxed),
         ));
-        let listener = bind_session(&dir).map_err(DevError::Io)?;
+        let (paths, listener) = bind_session(&dir)?;
         Ok(Self {
-            dir,
-            listener,
+            paths,
+            listener: Cell::new(Some(listener)),
             state: Arc::new(SessionState {
                 cargo_pid: AtomicU32::new(0),
-                harnesses: Mutex::new(Vec::new()),
+                admissions: Mutex::new(Admissions::default()),
                 seen: Mutex::new(HashSet::new()),
-                drains: Mutex::new(Vec::new()),
                 accepting: AtomicBool::new(true),
                 drain_cancel: AtomicBool::new(false),
                 watchdog_done: Doorbell::default(),
@@ -234,15 +350,16 @@ impl Session {
                 context,
                 strict,
                 gate,
+                gate_verdict: OnceLock::new(),
             }),
         })
     }
 
     pub(super) fn socket(&self) -> String {
-        self.dir.join("socket").to_string_lossy().into_owned()
+        self.paths.socket.clone()
     }
     pub(super) fn rustdoc(&self) -> String {
-        self.dir.join(RUSTDOC_LINK).to_string_lossy().into_owned()
+        self.paths.rustdoc.clone()
     }
     pub(super) fn set_cargo_pid(&self, pid: u32) {
         self.state.cargo_pid.store(pid, Ordering::Release);
@@ -254,9 +371,13 @@ impl Session {
     pub(super) fn finish(&self) {
         self.state.accepting.store(false, Ordering::Release);
         self.stop_watchdog();
-        let drains = match self.state.drains.lock() {
-            Ok(mut drains) => std::mem::take(&mut *drains),
-            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+        let drains = {
+            let mut admissions = self
+                .state
+                .admissions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut admissions.drains)
         };
         super::procgroup::join_drains(drains, &self.state.drain_cancel, &self.state.context);
     }
@@ -270,9 +391,9 @@ impl Session {
         while Instant::now() < until {
             if self
                 .state
-                .harnesses
+                .admissions
                 .lock()
-                .is_ok_and(|all| all.iter().all(|h| h.eof.load(Ordering::Acquire)))
+                .is_ok_and(|all| all.harnesses.iter().all(|h| h.eof.load(Ordering::Acquire)))
             {
                 break;
             }
@@ -281,30 +402,21 @@ impl Session {
     }
 
     pub(super) fn run_acceptor(&self) -> Result<thread::JoinHandle<()>, DevError> {
-        let listener = self.listener.try_clone().map_err(DevError::Io)?;
+        let listener = self
+            .listener
+            .take()
+            .ok_or_else(|| io::Error::other("the harness acceptor already owns the listener"))?;
         let state = Arc::clone(&self.state);
-        Ok(thread::spawn(move || {
-            while state.accepting.load(Ordering::Acquire) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        if let Err(refusal) = accept_one(&stream, &state) {
-                            refuse(&stream, &refusal, &state);
-                        }
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(_) => break,
-                }
-            }
-        }))
+        thread::Builder::new()
+            .spawn(move || accept_connections(listener, &state))
+            .map_err(DevError::Io)
     }
 
     pub(super) fn totals(&self) -> (Vec<(String, Duration)>, Vec<String>) {
         let mut completed = Vec::new();
         let mut in_flight = Vec::new();
-        if let Ok(harnesses) = self.state.harnesses.lock() {
-            for h in harnesses.iter() {
+        if let Ok(admissions) = self.state.admissions.lock() {
+            for h in &admissions.harnesses {
                 if let Ok(mut t) = h.tracker.lock() {
                     completed.append(&mut t.completed);
                     in_flight.extend(t.current.keys().cloned());
@@ -315,7 +427,7 @@ impl Session {
         (completed, in_flight)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(super) fn watchdog(
         &self,
         state_root: PathBuf,
@@ -334,6 +446,7 @@ impl Session {
         thread::spawn(move || {
             let mut idle_since = started;
             let mut presampler = super::evidence::Presampler::default();
+            let mut reported_pidfd_failure = false;
             loop {
                 if state.watchdog_done.is_rung() {
                     return;
@@ -346,24 +459,36 @@ impl Session {
                 let mut taps = Vec::new();
                 let mut executing = false;
                 let mut live = 0usize;
-                if let Ok(harnesses) = state.harnesses.lock() {
-                    for h in harnesses.iter() {
-                        if !live_harness(h) {
-                            continue;
-                        }
-                        live += 1;
-                        if let Ok(t) = h.tracker.lock() {
-                            executing |= t.executing;
-                            if let Some(d) = t.next_deadline(timeout) {
-                                wait = wait.min(d);
-                                nearest = Some(nearest.map_or(d, |n| n.min(d)));
+                let harnesses = state
+                    .admissions
+                    .lock()
+                    .map(|admissions| admissions.harnesses.clone())
+                    .unwrap_or_default();
+                for h in &harnesses {
+                    if !h.admitted.load(Ordering::Acquire)
+                        || !live_harness(h, |error| {
+                            if !reported_pidfd_failure {
+                                output::detail(&format!(
+                                    "could not poll harness PID {} ({error}), checking its /proc identity",
+                                    h.pid,
+                                ));
+                                reported_pidfd_failure = true;
                             }
-                            readings.push(
-                                super::DeadlineReading::from_tracker(&t, timeout)
-                                    .of(Some(h.root())),
-                            );
-                            taps.push(h.tap.clone());
+                        })
+                    {
+                        continue;
+                    }
+                    live += 1;
+                    if let Ok(t) = h.tracker.lock() {
+                        executing |= t.executing;
+                        if let Some(d) = t.next_deadline(timeout) {
+                            wait = wait.min(d);
+                            nearest = Some(nearest.map_or(d, |n| n.min(d)));
                         }
+                        readings.push(
+                            super::DeadlineReading::from_tracker(&t, timeout).of(Some(h.root())),
+                        );
+                        taps.push(h.tap.clone());
                     }
                 }
                 // The shared stream covers unisolated passthroughs. Its idle
@@ -435,22 +560,74 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.finish();
-        fs::remove_dir_all(&self.dir).ok();
     }
 }
 
-fn bind_session(dir: &Path) -> io::Result<UnixListener> {
-    fs::create_dir(dir)?;
-    let result = (|| {
-        symlink(own_exe(), dir.join(RUSTDOC_LINK))?;
-        let listener = UnixListener::bind(dir.join("socket"))?;
-        listener.set_nonblocking(true)?;
-        Ok(listener)
-    })();
-    if result.is_err() {
-        drop(fs::remove_dir_all(dir));
+#[derive(Debug)]
+struct SessionDirectory(PathBuf);
+
+impl Drop for SessionDirectory {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).ok();
     }
-    result
+}
+
+#[derive(Debug)]
+struct SessionPaths {
+    socket: String,
+    rustdoc: String,
+    _dir: SessionDirectory,
+    _anchor: Option<fs::File>,
+}
+
+fn bind_session(dir: &Path) -> io::Result<(SessionPaths, UnixListener)> {
+    let direct_socket = dir.join(SOCKET_NAME);
+    let use_direct =
+        direct_socket.to_str().is_some() && SocketAddr::from_pathname(&direct_socket).is_ok();
+    fs::DirBuilder::new().mode(0o700).create(dir)?;
+    let owned = SessionDirectory(dir.to_path_buf());
+    let anchor = if use_direct {
+        None
+    } else {
+        Some(
+            fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(dir)?,
+        )
+    };
+    // Both /proc/PID/fd and /proc/PID/exe use the procfs read-credentials
+    // check. Keep the directory descriptor open for the whole session. Cargo
+    // and existing shim clients still get ordinary absolute filesystem paths,
+    // while maintenance only has the one lock-owned directory to recover.
+    let endpoint = anchor.as_ref().map_or_else(
+        || dir.to_path_buf(),
+        |fd| {
+            PathBuf::from(format!(
+                "/proc/{}/fd/{}",
+                std::process::id(),
+                fd.as_raw_fd()
+            ))
+        },
+    );
+    let endpoint = endpoint
+        .into_os_string()
+        .into_string()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "shim endpoint is not UTF-8"))?;
+    let socket = format!("{endpoint}/{SOCKET_NAME}");
+    let rustdoc = format!("{endpoint}/{RUSTDOC_LINK}");
+    symlink(own_exe(), &rustdoc)?;
+    let listener = UnixListener::bind(&socket)?;
+    listener.set_nonblocking(true)?;
+    Ok((
+        SessionPaths {
+            socket,
+            rustdoc,
+            _dir: owned,
+            _anchor: anchor,
+        },
+        listener,
+    ))
 }
 
 /// Why a connection does not get a pipe.
@@ -485,7 +662,6 @@ enum Refusal {
     },
     RunnerMismatch,
     RunnerExitedDuringHandshake,
-    ProcessIdentityUnavailable,
     DuplicateConnection,
     SessionClosing,
     StatePoisoned(&'static str),
@@ -532,9 +708,6 @@ impl Refusal {
             Self::RunnerExitedDuringHandshake => {
                 Some(AttributionRefusal::RunnerExitedDuringHandshake)
             }
-            Self::ProcessIdentityUnavailable => {
-                Some(AttributionRefusal::ProcessIdentityUnavailable)
-            }
             Self::DuplicateConnection => Some(AttributionRefusal::DuplicateConnection),
             Self::SessionClosing => Some(AttributionRefusal::SessionClosing),
             Self::StatePoisoned(name) => Some(AttributionRefusal::StatePoisoned {
@@ -558,14 +731,20 @@ fn refuse(stream: &UnixStream, refusal: &Refusal, s: &SessionState) {
         send_verdict(stream, PASSTHROUGH, None).ok();
         return;
     }
-    let detail = refusal.detail();
     if s.strict.is_some() {
-        send_verdict(stream, REFUSE, None).ok();
+        if let Err(e) = send_verdict(stream, REFUSE, None) {
+            output::detail(&format!("could not send harness refusal: {e}"));
+        }
     } else {
-        send_verdict(stream, PASSTHROUGH, None).ok();
-        s.context.warn(&format!(
-            "a test harness could not be isolated and runs on the shared stream: {detail}"
-        ));
+        let detail = refusal.detail();
+        match send_verdict(stream, PASSTHROUGH, None) {
+            Ok(()) => s.context.warn(&format!(
+                "a test harness could not be isolated and runs on the shared stream: {detail}"
+            )),
+            Err(e) => s.context.warn(&format!(
+                "a test harness could not be isolated ({detail}) or sent a shared-stream verdict ({e})"
+            )),
+        }
     }
     if let Some(sink) = s.sink.as_ref()
         && let Some(refusal) = refusal.observation()
@@ -580,7 +759,7 @@ fn refuse(stream: &UnixStream, refusal: &Refusal, s: &SessionState) {
 /// does not hold - or none at all - is refused: only a positively identified
 /// library may be either run or declined. Sessions without a table (every
 /// other lane) admit any rustdoc the carrier flag allows.
-fn rustdoc_declined(s: &SessionState, package_dir: String) -> Result<Option<String>, Refusal> {
+fn rustdoc_declined(s: &SessionState, package_dir: &OsStr) -> Result<Option<String>, Refusal> {
     let Some(table) = s
         .strict
         .as_ref()
@@ -589,10 +768,14 @@ fn rustdoc_declined(s: &SessionState, package_dir: String) -> Result<Option<Stri
         return Ok(None);
     };
     let library = (!package_dir.is_empty())
-        .then(|| table.get(&super::canonical_package_dir(Path::new(&package_dir))))
+        .then(|| table.get(&super::canonical_package_dir(Path::new(package_dir))))
         .flatten();
     match library {
-        None => Err(Refusal::UnidentifiedRustdoc { package_dir }),
+        None => Err(Refusal::UnidentifiedRustdoc {
+            package_dir: package_dir
+                .to_str()
+                .map_or_else(|| format!("{package_dir:?}"), str::to_owned),
+        }),
         Some(lib) if !lib.doctested => Ok(Some(lib.package.clone())),
         Some(_) => Ok(None),
     }
@@ -608,7 +791,15 @@ fn await_verified_build(s: &SessionState) -> Result<(), Refusal> {
         return Ok(());
     };
     let closed = || !s.accepting.load(Ordering::Acquire) || s.context.stop.is_requested();
-    match gate.wait(GATE_PENDING_BOUND, closed) {
+    // One waiter owns the expiry hook. Another connection must not observe
+    // expiry and run tests before that hook has recorded the supersession.
+    let verdict = s
+        .gate_verdict
+        .get_or_init(|| gate.wait(GATE_PENDING_BOUND, closed));
+    if closed() {
+        return Err(Refusal::SessionClosing);
+    }
+    match verdict {
         None => Err(Refusal::SessionClosing),
         Some(GateState::Clean) => Ok(()),
         Some(state) if s.strict.is_some() => Err(Refusal::UnverifiedBuild {
@@ -618,26 +809,51 @@ fn await_verified_build(s: &SessionState) -> Result<(), Refusal> {
     }
 }
 
+#[cfg(test)]
 fn accept_one(stream: &UnixStream, s: &Arc<SessionState>) -> Result<(), Refusal> {
+    accept_before(stream, s, Instant::now() + HELLO_TIMEOUT)
+}
+
+fn accept_before(
+    stream: &UnixStream,
+    s: &Arc<SessionState>,
+    deadline: Instant,
+) -> Result<(), Refusal> {
     // SO_PEERCRED supplies the kernel's PID at connect time. Check the direct
-    // cargo parent and executable before giving this peer a pipe.
+    // cargo parent before trusting a hello or touching the build gate.
     let pid = peer_pid(stream).map_err(Refusal::AuthenticationIo)?;
-    // The shim writes its handshake before reading anything, so reading it
-    // first costs nothing and leaves no peer waiting on an unread message.
-    let (role, executable) = recv_hello(stream).map_err(Refusal::HandshakeIo)?;
-    let root = s.cargo_pid.load(Ordering::Acquire);
-    if root == 0 || proc_parent(pid).map_err(Refusal::AuthenticationIo)? != root {
+    let stat = ProcStat::read(pid).map_err(Refusal::AuthenticationIo)?;
+    let root = Pid::new(s.cargo_pid.load(Ordering::Acquire));
+    if root.is_none() || stat.parent() != root {
+        // Nested shims write their hello first, including existing clients.
+        // Drain it so closing the stream cannot discard their passthrough.
+        recv_hello(stream, deadline).ok();
         return Err(Refusal::NotCargoChild);
     }
-    // Nothing cargo runs is answered before its build has been held to the
-    // plan. Every check below - the strict hash, the peer's liveness - runs
-    // after this wait, however long it took.
+    let identity = stat.identity();
+    let verified = authenticate_runner(pid, identity);
+    let hello = recv_hello(stream, deadline).map_err(Refusal::HandshakeIo);
+    let pidfd = verified?;
+    let (role, named) = hello?;
+    // Keep the hello deadline a transport bound. The lane watchdog stays
+    // active during gate comparison and the strict content read. It can
+    // stop cargo, but cannot interrupt a filesystem read in this worker.
     await_verified_build(s)?;
     // The library a derived carrier's rustdoc is for, when its manifest opts
     // out of doctests: decided here, acted on once the peer is authenticated.
-    let mut declined: Option<String> = None;
-    let source = match role {
+    let (source, declined) = match role {
         ROLE_HARNESS => {
+            // Cargo's artifact stream and the accounting plan identify
+            // executable paths as UTF-8 strings. Lossy conversion could
+            // assign a harness to a different planned unit. Keep the
+            // permissive shared-stream fallback until those paths can be
+            // represented without loss from planning through accounting.
+            let executable = named.into_string().map_err(|path| {
+                Refusal::HandshakeIo(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("harness executable path is not UTF-8: {path:?}"),
+                ))
+            })?;
             if let Some(plan) = &s.strict {
                 let Some(planned) = plan.known.get(&executable) else {
                     return Err(Refusal::UnplannedExecutable { executable });
@@ -659,34 +875,20 @@ fn accept_one(stream: &UnixStream, s: &Arc<SessionState>) -> Result<(), Refusal>
                     }
                 }
             }
-            StreamSource::Harness { executable }
+            (StreamSource::Harness { executable }, None)
         }
         ROLE_RUSTDOC => {
             if s.strict.as_ref().is_some_and(|plan| !plan.rustdoc) {
                 return Err(Refusal::RustdocWithoutCarrier);
             }
-            declined = rustdoc_declined(s, executable)?;
-            StreamSource::Rustdoc
+            (StreamSource::Rustdoc, rustdoc_declined(s, &named)?)
         }
         role => return Err(Refusal::UnknownRole { role }),
     };
-    if !same_exe(pid).map_err(Refusal::AuthenticationIo)? {
-        return Err(Refusal::RunnerMismatch);
-    }
-    // Bind the peer's current process generation to a pidfd: the identity is
-    // re-read around `pidfd_open`, and from then on the pidfd names this exact
-    // process, so PID reuse cannot retire or revive its tracker. The second
-    // parent check closes the connect/open race.
-    let stat = Pid::new(pid)
-        .and_then(|p| ProcStat::read(p).ok())
-        .ok_or(Refusal::ProcessIdentityUnavailable)?;
-    let pidfd = VerifiedProcess::open(stat.identity(), None)
-        .map_err(|_| Refusal::RunnerExitedDuringHandshake)?
-        .into_pidfd();
-    if pidfd_exited(&pidfd) || proc_parent(pid).map_err(Refusal::AuthenticationIo)? != root {
+    let current = ProcStat::read(pid).map_err(Refusal::AuthenticationIo)?;
+    if current.identity() != identity || current.parent() != root {
         return Err(Refusal::RunnerExitedDuringHandshake);
     }
-    let identity = (pid, stat.start().get().to_string());
     let fresh = s
         .seen
         .lock()
@@ -695,52 +897,99 @@ fn accept_one(stream: &UnixStream, s: &Arc<SessionState>) -> Result<(), Refusal>
     if !fresh {
         return Err(Refusal::DuplicateConnection);
     }
-    // An authenticated rustdoc for an opted-out library: recorded first, then
-    // told to exit successfully without running. A decline whose record could
-    // not be written is never acknowledged - the shim then fails closed.
-    if let Some(package) = declined {
-        if !s.accepting.load(Ordering::Acquire) {
-            return Err(Refusal::SessionClosing);
-        }
-        if let Some(sink) = s.sink.as_ref() {
-            StreamTap::new(sink, StreamSource::Rustdoc).emit(ObsEvent::DoctestDeclined { package });
-        }
-        return send_verdict(stream, DECLINE, None).map_err(Refusal::SessionIo);
-    }
-    // The drain list is the admission barrier with `finish`: if this
-    // connection began before shutdown, finish will collect its thread; after
-    // shutdown begins, no untracked harness can receive a pipe.
-    let mut drains = s
-        .drains
-        .lock()
-        .map_err(|_| Refusal::StatePoisoned("drain list"))?;
-    let mut harnesses = s
-        .harnesses
-        .lock()
-        .map_err(|_| Refusal::StatePoisoned("harness list"))?;
     // A strict session admits nothing once a stop is requested, even after a
     // clean verdict: the run is ending and certifies nothing past this point.
     if !s.accepting.load(Ordering::Acquire) || (s.strict.is_some() && s.context.stop.is_requested())
     {
         return Err(Refusal::SessionClosing);
     }
+    // Record an authenticated rustdoc for an opted-out library before
+    // telling it to exit successfully.
+    if let Some(package) = declined {
+        if let Some(sink) = s.sink.as_ref() {
+            StreamTap::new(sink, StreamSource::Rustdoc).emit(ObsEvent::DoctestDeclined { package });
+        }
+        return send_verdict(stream, DECLINE, None).map_err(Refusal::SessionIo);
+    }
+    hand_off_pipe(stream, s, source, pidfd, identity)
+}
+
+fn authenticate_runner(pid: Pid, identity: ProcIdentity) -> Result<OwnedFd, Refusal> {
+    if !same_exe(pid.get()).map_err(Refusal::AuthenticationIo)? {
+        return Err(Refusal::RunnerMismatch);
+    }
+    let verified = VerifiedProcess::open(identity, None).map_err(|refusal| match refusal {
+        PidfdRefusal::OpenFailed(errno) => {
+            let error = io::Error::from_raw_os_error(errno);
+            Refusal::AuthenticationIo(io::Error::new(
+                error.kind(),
+                format!("pidfd_open for runner PID {} failed: {error}", pid.get()),
+            ))
+        }
+        PidfdRefusal::Unverified => Refusal::AuthenticationIo(io::Error::other(
+            "could not verify runner identity immediately before pidfd_open",
+        )),
+        PidfdRefusal::IdentityChanged => Refusal::RunnerExitedDuringHandshake,
+    })?;
+    Ok(verified.into_pidfd())
+}
+
+fn hand_off_pipe(
+    stream: &UnixStream,
+    s: &Arc<SessionState>,
+    source: StreamSource,
+    pidfd: OwnedFd,
+    identity: ProcIdentity,
+) -> Result<(), Refusal> {
     let (reader, writer) = pipe().map_err(Refusal::SessionIo)?;
+    let harness = Arc::new(Harness {
+        pidfd,
+        admitted: AtomicBool::new(false),
+        pid: identity.pid().get(),
+        start: identity.start().get(),
+        tracker: Mutex::new(TestTracker::default()),
+        eof: AtomicBool::new(false),
+        tap: s.sink.as_ref().map(|sink| StreamTap::new(sink, source)),
+    });
+    let (ready, delivered) = mpsc::sync_channel::<()>(1);
+    let state = Arc::clone(s);
+    let draining = Arc::clone(&harness);
+    {
+        // Register the drain before any peer can receive a pipe. Finish
+        // takes this same list, even if delivery is still in progress.
+        let mut admissions = s
+            .admissions
+            .lock()
+            .map_err(|_| Refusal::StatePoisoned("admissions"))?;
+        if !s.accepting.load(Ordering::Acquire) {
+            return Err(Refusal::SessionClosing);
+        }
+        let handle = thread::Builder::new()
+            .spawn(move || {
+                if delivered.recv().is_ok() {
+                    drain_harness(
+                        reader,
+                        &state,
+                        &draining.tracker,
+                        &draining.eof,
+                        draining.tap.clone(),
+                    );
+                } else {
+                    draining.eof.store(true, Ordering::Release);
+                }
+            })
+            .map_err(Refusal::SessionIo)?;
+        admissions.harnesses.push(Arc::clone(&harness));
+        admissions.drains.push(handle);
+    }
+    if !s.accepting.load(Ordering::Acquire) || (s.strict.is_some() && s.context.stop.is_requested())
+    {
+        return Err(Refusal::SessionClosing);
+    }
     send_verdict(stream, ACCEPT, Some(writer.as_raw_fd())).map_err(Refusal::SessionIo)?;
     drop(writer);
-    let tracker = Arc::new(Mutex::new(TestTracker::default()));
-    let eof = Arc::new(AtomicBool::new(false));
-    let tap = s.sink.as_ref().map(|sink| StreamTap::new(sink, source));
-    harnesses.push(Harness {
-        pidfd,
-        pid,
-        start: stat.start().get(),
-        tracker: Arc::clone(&tracker),
-        eof: Arc::clone(&eof),
-        tap: tap.clone(),
-    });
-    let state = Arc::clone(s);
-    let handle = thread::spawn(move || drain_harness(reader, &state, &tracker, &eof, tap));
-    drains.push(handle);
+    harness.admitted.store(true, Ordering::Release);
+    ready.send(()).ok();
     Ok(())
 }
 
@@ -854,7 +1103,7 @@ fn close_unfinished_suite(
     out
 }
 
-fn peer_pid(stream: &UnixStream) -> io::Result<u32> {
+fn peer_pid(stream: &UnixStream) -> io::Result<Pid> {
     let mut cred = libc::ucred {
         pid: 0,
         uid: 0,
@@ -879,9 +1128,13 @@ fn peer_pid(stream: &UnixStream) -> io::Result<u32> {
             "runner uid differs",
         ));
     }
-    u32::try_from(cred.pid).map_err(|_| io::Error::other("invalid peer pid"))
+    u32::try_from(cred.pid)
+        .ok()
+        .and_then(Pid::new)
+        .ok_or_else(|| io::Error::other("invalid peer pid"))
 }
 
+#[cfg(test)]
 fn proc_parent(pid: u32) -> io::Result<u32> {
     let pid = Pid::new(pid).ok_or_else(|| io::Error::other("invalid pid"))?;
     ProcStat::read(pid)?
@@ -894,20 +1147,25 @@ fn proc_parent(pid: u32) -> io::Result<u32> {
 /// not yet reaped, so the pid cannot have been recycled.
 #[cfg(test)]
 pub(super) fn open_pidfd(pid: u32) -> io::Result<OwnedFd> {
-    crate::process::pidfd::open_own(pid)
+    pidfd::open_own(pid)
 }
 
-fn pidfd_exited(fd: &OwnedFd) -> bool {
-    pidfd_wait(fd, Duration::ZERO)
+fn pidfd_exited(fd: &OwnedFd) -> io::Result<bool> {
+    loop {
+        match pidfd::wait(fd, Duration::ZERO) {
+            PidfdWait::Exited => return Ok(true),
+            PidfdWait::TimedOut => return Ok(false),
+            PidfdWait::Failed(error) => return Err(error),
+            PidfdWait::Interrupted => {}
+        }
+    }
 }
 
 /// Wait up to `wait` for the process behind `fd` to exit; true once it has.
 /// A pidfd turns readable at exit, so the waiter wakes then, not a poll later.
+#[cfg(test)]
 pub(super) fn pidfd_wait(fd: &OwnedFd, wait: Duration) -> bool {
-    matches!(
-        crate::process::pidfd::wait(fd, wait),
-        crate::process::pidfd::PidfdWait::Exited
-    )
+    matches!(pidfd::wait(fd, wait), PidfdWait::Exited)
 }
 
 fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
@@ -922,9 +1180,6 @@ fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
 
 /// Send the one-byte verdict, with `fd` attached as `SCM_RIGHTS` when given.
 fn send_verdict(stream: &UnixStream, verdict: u8, fd: Option<RawFd>) -> io::Result<()> {
-    let Some(fd) = fd else {
-        return (&*stream).write_all(&[verdict]);
-    };
     let mut byte = [verdict];
     let mut iov = libc::iovec {
         iov_base: byte.as_mut_ptr().cast(),
@@ -935,27 +1190,40 @@ fn send_verdict(stream: &UnixStream, verdict: u8, fd: Option<RawFd>) -> io::Resu
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
-    msg.msg_control = control.as_mut_ptr().cast();
-    msg.msg_controllen = unsafe { libc::CMSG_SPACE(FD_SIZE) as usize };
     unsafe {
-        let cmsg = libc::CMSG_FIRSTHDR(&msg);
-        if cmsg.is_null() {
-            return Err(io::Error::other("no fd control space"));
+        if let Some(fd) = fd {
+            msg.msg_control = control.as_mut_ptr().cast();
+            msg.msg_controllen = libc::CMSG_SPACE(FD_SIZE) as usize;
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            if cmsg.is_null() {
+                return Err(io::Error::other("no fd control space"));
+            }
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(FD_SIZE) as usize;
+            std::ptr::write(libc::CMSG_DATA(cmsg).cast::<RawFd>(), fd);
         }
-        (*cmsg).cmsg_level = libc::SOL_SOCKET;
-        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-        (*cmsg).cmsg_len = libc::CMSG_LEN(FD_SIZE) as usize;
-        std::ptr::write(libc::CMSG_DATA(cmsg).cast::<RawFd>(), fd);
-        if libc::sendmsg(stream.as_raw_fd(), &msg, 0) != 1 {
-            return Err(io::Error::last_os_error());
+        loop {
+            match libc::sendmsg(
+                stream.as_raw_fd(),
+                &msg,
+                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+            ) {
+                1 => return Ok(()),
+                0 => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+                _ => {
+                    let error = io::Error::last_os_error();
+                    if error.kind() != io::ErrorKind::Interrupted {
+                        return Err(error);
+                    }
+                }
+            }
         }
     }
-    Ok(())
 }
 
 /// The shim's handshake: its role, then the executable it is about to run
-/// (length-prefixed, raw bytes - a path need not be UTF-8 on the wire, though
-/// the parent attributes only paths that are).
+/// or the package directory for rustdoc, as length-prefixed raw bytes.
 fn send_hello(stream: &UnixStream, role: u8, executable: &[u8]) -> io::Result<()> {
     let len = u32::try_from(executable.len())
         .map_err(|_| io::Error::other("executable path too long"))?;
@@ -968,10 +1236,9 @@ fn send_hello(stream: &UnixStream, role: u8, executable: &[u8]) -> io::Result<()
 
 /// Read a shim's handshake, bounded in time and size: a peer that sends
 /// nothing, or a length no path has, is not a shim.
-fn recv_hello(stream: &UnixStream) -> io::Result<(u8, String)> {
-    stream.set_read_timeout(Some(HELLO_TIMEOUT))?;
+fn recv_hello(stream: &UnixStream, deadline: Instant) -> io::Result<(u8, OsString)> {
     let mut head = [0_u8; 5];
-    (&*stream).read_exact(&mut head)?;
+    read_exact_before(stream, &mut head, deadline)?;
     let len = u32::from_le_bytes([head[1], head[2], head[3], head[4]]);
     if len > 64 * 1024 {
         return Err(io::Error::other(format!(
@@ -979,11 +1246,39 @@ fn recv_hello(stream: &UnixStream) -> io::Result<(u8, String)> {
         )));
     }
     let mut path = vec![0_u8; len as usize];
-    (&*stream).read_exact(&mut path)?;
-    stream.set_read_timeout(None)?;
-    let path =
-        String::from_utf8(path).map_err(|_| io::Error::other("handshake path is not UTF-8"))?;
-    Ok((head[0], path))
+    read_exact_before(stream, &mut path, deadline)?;
+    Ok((head[0], OsString::from_vec(path)))
+}
+
+fn read_exact_before(
+    stream: &UnixStream,
+    mut bytes: &mut [u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    let mut stream = stream;
+    while !bytes.is_empty() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "harness hello timed out",
+            ));
+        }
+        stream.set_read_timeout(Some(left))?;
+        match stream.read(bytes) {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+            Ok(n) => bytes = &mut bytes[n..],
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                ) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// What a shim learned from the session it connected to.
@@ -1217,10 +1512,14 @@ mod tests {
     }
 
     #[test]
-    fn a_session_with_an_unbindable_socket_cleans_up_its_directory() {
+    fn a_session_with_a_long_path_uses_a_short_socket_name() {
         let root = crate::test_scratch::scratch("harness_shim", "session_bind_failure");
         let dir = root.join("s".repeat(108));
-        assert!(bind_session(&dir).is_err());
+        let (paths, listener) = bind_session(&dir).expect("bind through the procfs alias");
+        assert!(UnixStream::connect(&paths.socket).is_ok());
+        assert!(dir.join(SOCKET_NAME).exists());
+        drop(listener);
+        drop(paths);
         assert!(!dir.exists());
     }
 
@@ -1228,9 +1527,18 @@ mod tests {
     fn session_has_distinct_socket_and_rustdoc_entrypoint() {
         let stdout = Arc::new(Mutex::new(Vec::new()));
         let context = RunContext::new(super::super::StopSignal::new(|| false), |_| {});
-        let first = Session::new(Arc::clone(&stdout), None, None, None, context.clone())
-            .expect("first session");
-        let second = Session::new(stdout, None, None, None, context).expect("second session");
+        let root = crate::test_scratch::scratch("harness_shim", "session_paths");
+        let first = Session::new_in(
+            &root,
+            Arc::clone(&stdout),
+            None,
+            None,
+            None,
+            context.clone(),
+        )
+        .expect("first session");
+        let second =
+            Session::new_in(&root, stdout, None, None, None, context).expect("second session");
         assert_ne!(first.socket(), second.socket());
         assert_eq!(
             fs::read_link(first.rustdoc()).expect("rustdoc symlink"),
@@ -1279,9 +1587,9 @@ mod tests {
     fn the_handshake_round_trips_role_and_executable() {
         let (a, b) = UnixStream::pair().expect("socket pair");
         send_hello(&a, ROLE_HARNESS, b"/t/debug/deps/suite-abc").expect("send");
-        let (role, path) = recv_hello(&b).expect("recv");
+        let (role, path) = recv_hello(&b, Instant::now() + HELLO_TIMEOUT).expect("recv");
         assert_eq!(role, ROLE_HARNESS);
-        assert_eq!(path, "/t/debug/deps/suite-abc");
+        assert_eq!(path.as_os_str(), OsStr::new("/t/debug/deps/suite-abc"));
     }
 
     /// A session state whose "cargo" is this test process's parent,
@@ -1295,9 +1603,8 @@ mod tests {
         let parent = proc_parent(std::process::id()).expect("own parent");
         Arc::new(SessionState {
             cargo_pid: AtomicU32::new(parent),
-            harnesses: Mutex::new(Vec::new()),
+            admissions: Mutex::new(Admissions::default()),
             seen: Mutex::new(HashSet::new()),
-            drains: Mutex::new(Vec::new()),
             accepting: AtomicBool::new(true),
             drain_cancel: AtomicBool::new(false),
             watchdog_done: Doorbell::default(),
@@ -1313,6 +1620,7 @@ mod tests {
                 rustdoc_admission: None,
             }),
             gate: None,
+            gate_verdict: OnceLock::new(),
         })
     }
 
@@ -1444,7 +1752,7 @@ mod tests {
 
     fn release(state: &SessionState) {
         state.accepting.store(false, Ordering::Release);
-        let drains = std::mem::take(&mut *state.drains.lock().expect("drains"));
+        let drains = std::mem::take(&mut state.admissions.lock().expect("admissions").drains);
         super::super::procgroup::join_drains(drains, &state.drain_cancel, &state.context);
     }
 
@@ -1753,16 +2061,17 @@ mod tests {
         healthy.observe_start("healthy".into());
         let healthy = Harness {
             pidfd: open_pidfd(std::process::id()).expect("pidfd"),
+            admitted: AtomicBool::new(true),
             pid: std::process::id(),
             start: 0,
-            tracker: Arc::new(Mutex::new(healthy)),
-            eof: Arc::new(AtomicBool::new(false)),
+            tracker: Mutex::new(healthy),
+            eof: AtomicBool::new(false),
             tap: None,
         };
-        assert!(live_harness(&healthy));
+        assert!(live_harness(&healthy, |_| {}));
         healthy.eof.store(true, Ordering::Release);
         assert!(
-            live_harness(&healthy),
+            live_harness(&healthy, |_| {}),
             "closing stdout cannot retire a live test"
         );
         assert!(
@@ -1790,13 +2099,14 @@ mod tests {
         tracker.last_progress = Instant::now() - TEST_TIMEOUT;
         let harness = Harness {
             pidfd,
+            admitted: AtomicBool::new(true),
             pid: 0,
             start: 0,
-            tracker: Arc::new(Mutex::new(tracker)),
-            eof: Arc::new(AtomicBool::new(false)),
+            tracker: Mutex::new(tracker),
+            eof: AtomicBool::new(false),
             tap: None,
         };
-        assert!(!live_harness(&harness));
+        assert!(!live_harness(&harness, |_| {}));
         assert!(!harness.eof.load(Ordering::Acquire));
     }
 }

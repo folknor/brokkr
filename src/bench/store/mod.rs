@@ -41,7 +41,7 @@ pub use document::{
     HotpathCapture, Iteration, IterationOutcome, LfsPointer, LockSource, Lockfile, Loss,
     Measurement, PairingClass, ParamValue, Placement, PreviousCommand, RESET_TRIM_V1, Reading,
     Record, Reset, ResetStage, ResolvedBuild, RunDocument, RunOutcome, Rustflags, STDERR_RUN_BYTES,
-    STDERR_TAIL_BYTES, Sample, SinkEnd, StderrCapture, StderrTail,
+    STDERR_TAIL_BYTES, Sample, SidecarCounts, SinkEnd, StderrCapture, StderrTail,
 };
 pub use error::StoreError;
 pub use list::{RunFilter, Selection, StoredRun};

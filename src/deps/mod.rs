@@ -26,9 +26,7 @@ mod render;
 mod workspace_dep;
 
 pub use crate::cargo::metadata::DependencyKind;
-pub(crate) use crate::cargo::metadata::{
-    CargoMetadata, CargoPackage, PackageId, PackageSourceKind,
-};
+pub(crate) use crate::cargo::metadata::{CargoMetadata, CargoPackage, PackageId};
 use focus::run_focus;
 use phase::{Phase, PhaseOutcome, PhaseSummary};
 
@@ -84,7 +82,8 @@ pub fn run(project_root: &Path, args: &DepsArgs) -> Result<(), DevError> {
     }
 
     let metadata = load_metadata(project_root)?;
-    let host_metadata = load_metadata_host_filtered(project_root)?;
+    let rustc = crate::cargo::rustc::load(project_root)?;
+    let host_metadata = metadata.filtered_for_platform(&rustc.host);
     // duplicate_version uses host-filtered metadata so transitive crates
     // brought in only for inactive targets (e.g. wasmparser -> hashbrown
     // 0.15.5 on a linux host) don't show up as bogus duplicates.
@@ -137,6 +136,7 @@ pub fn run(project_root: &Path, args: &DepsArgs) -> Result<(), DevError> {
             .collect(),
     ));
     outcomes.extend(ccu::run(project_root)?);
+    outcomes.sort_by_key(|outcome| outcome.phase);
 
     let findings: usize = outcomes.iter().map(PhaseOutcome::findings).sum();
     let phases_run: Vec<Phase> = outcomes
@@ -170,6 +170,8 @@ pub fn run(project_root: &Path, args: &DepsArgs) -> Result<(), DevError> {
     Ok(())
 }
 
+/// Audit the lockfile with a resolving `--locked` query. Cargo can still
+/// download source manifests that are missing from the local cache.
 fn load_metadata(project_root: &Path) -> Result<std::sync::Arc<CargoMetadata>, DevError> {
     metadata::load(
         project_root,
@@ -180,29 +182,6 @@ fn load_metadata(project_root: &Path) -> Result<std::sync::Arc<CargoMetadata>, D
         &[],
         None,
     )
-    .map_err(with_locked_explanation)
-}
-
-/// A resolving `cargo metadata`, pinned with `--locked`. `deps` audits the
-/// lockfile as committed; without the flag cargo re-resolves whenever the
-/// lock is missing or behind a manifest, rewriting `Cargo.lock` and querying
-/// the registry index - so the report would describe a graph that exists
-/// nowhere but this run, and the tree would be dirty afterwards. `--offline`
-/// is deliberately not passed: metadata reads every dependency's manifest,
-/// so an uncached crate source still has to be downloaded, and refusing that
-/// would fail on any fresh machine for no correctness gain.
-///
-/// No lockfile at all is refused rather than generated: there is nothing to
-/// audit, and creating one is a build's job, not a report's.
-fn with_locked_explanation(error: DevError) -> DevError {
-    match error {
-        DevError::Build(msg) => DevError::Build(format!(
-            "{msg}\n`brokkr deps` runs cargo metadata with --locked: it audits Cargo.lock as \
-             committed and never rewrites it. A missing or out-of-date lockfile must be \
-             brought current by a build first."
-        )),
-        other => other,
-    }
 }
 
 /// The shared renderer: `deps` and the `check` phase print an identical
@@ -226,15 +205,48 @@ pub(crate) fn publication_cycles(project_root: &Path) -> Result<Vec<PublishCycle
     publish_cycle::run(&metadata)
 }
 
-/// Project the shared resolving graph to the selected rustc host, dropping
-/// packages and edges confined to inactive targets. Used by
-/// `duplicate_version` to avoid blaming the workspace for transitive crates
-/// that only exist on other targets (the `cargo tree -i <crate> --target all`
-/// case where nothing actually depends on the crate on an active target).
-fn load_metadata_host_filtered(
-    project_root: &Path,
-) -> Result<std::sync::Arc<CargoMetadata>, DevError> {
-    let host = crate::cargo::rustc::load(project_root)?.host.clone();
-    let metadata = load_metadata(project_root)?;
-    Ok(std::sync::Arc::new(metadata.filtered_for_platform(&host)))
+#[cfg(test)]
+mod fixture_tests {
+    use serde_json::Value;
+
+    fn lines(text: &str) -> Vec<Value> {
+        text.lines()
+            .map(|line| serde_json::from_str(line).expect("fixture line is JSON"))
+            .collect()
+    }
+
+    #[test]
+    fn audit_fixture_is_ndjson_with_typed_events_and_a_summary() {
+        let events = lines(include_str!("fixtures/audit.ndjson"));
+        assert!(!events.is_empty());
+        for event in &events {
+            assert!(
+                event["type"].is_string(),
+                "every audit event is typed: {event}"
+            );
+        }
+        let summary = events.last().expect("non-empty");
+        assert_eq!(summary["type"], "summary");
+        assert!(summary["phases_run"].is_array());
+        assert!(summary["findings"].is_number());
+        assert!(summary["phase_outcomes"].is_array());
+    }
+
+    #[test]
+    fn focus_fixture_is_ndjson_with_trace_fields() {
+        let traces = lines(include_str!("fixtures/focus.ndjson"));
+        assert!(!traces.is_empty());
+        for trace in &traces {
+            for key in [
+                "crate",
+                "version",
+                "source",
+                "manifest_path",
+                "chains",
+                "chain_package_ids",
+            ] {
+                assert!(!trace[key].is_null(), "focus trace has {key}: {trace}");
+            }
+        }
+    }
 }

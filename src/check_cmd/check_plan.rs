@@ -15,8 +15,9 @@
 // planner existed, and the audit collects the same lines instead.
 //
 // The audit's own findings live here too: `[[check]]` entries no lane
-// references, package selectors naming no workspace package, and absent
-// `[lints] allow_exact` paths.
+// references, gate-only fixture lints no complete profile runs, package
+// selectors naming no workspace package, and absent `[lints] allow_exact`
+// paths.
 
 /// Where planning's announcements go: straight to the console and run log
 /// (a check run), or into a list the audit prints as part of its plan.
@@ -327,6 +328,7 @@ pub(crate) fn cmd_check_audit(plan_inputs: &PlanInputs<'_>, a: &AuditInputs<'_>)
         output::run_msg(&line);
     }
     findings.extend(unreferenced_check_entries(plan_inputs.check_entries, plan_inputs.test_cfg));
+    findings.extend(unreachable_gate_fixture_lints(plan_inputs.gated.fixture_lints, plan_inputs.test_cfg));
     let packages = audit_branch(&mut findings, "package selectors", || {
         workspace_selector_findings(root, a.dependency_rules, plan_inputs.quarantine, policy_block)
     })?;
@@ -364,7 +366,8 @@ fn audit_branch<T>(
 }
 
 /// Share the Git inventory and each presence observation across selectors.
-/// A branch only stats paths its positive selectors could use.
+/// Each branch supplies its positive selector so an excluded file can still
+/// keep the glob that picked it live.
 struct AuditPaths<'a> {
     root: &'a Path,
     inventory: std::cell::OnceCell<Result<Vec<PathBuf>, DevError>>,
@@ -399,12 +402,11 @@ impl<'a> AuditPaths<'a> {
         Ok(present)
     }
 
-    fn for_globs(&mut self, patterns: &[String], label: &str) -> Result<Vec<PathBuf>, DevError> {
-        if patterns.is_empty() {
+    fn matching(&mut self, matcher: &globset::GlobSet) -> Result<Vec<PathBuf>, DevError> {
+        if matcher.is_empty() {
             return Ok(Vec::new());
         }
-        let matcher = crate::globs::build_set(patterns, label)?;
-        self.present(|rel| crate::globs::matches(&matcher, rel))
+        self.present(|rel| crate::globs::matches(matcher, rel))
     }
 }
 
@@ -424,11 +426,11 @@ fn audit_path_selectors(
     if let Some(config) = a.gremlins_cfg.filter(|c| !c.disable && (!c.include.is_empty() || !c.exclude.is_empty())) {
         let branch = audit_branch(findings, "[gremlins] selectors", || {
             let present = if config.exclude.is_empty() {
-                paths.present(|rel| crate::globs::matches(&config.include_set, rel))?
+                paths.matching(&config.include_set)?
             } else {
                 paths.present(|rel| crate::gremlins::is_candidate(rel, Some(config)))?
             };
-            conventions::selector_findings(&present, Some(config), None, &[], None)
+            Ok(conventions::gremlins_scope(&present, config))
         })?;
         findings.extend(branch.into_iter().flatten());
     }
@@ -436,7 +438,7 @@ fn audit_path_selectors(
         let branch = audit_branch(findings, "[header] selectors", || {
             let selection = crate::header::selection(config)?;
             let present = paths.present(|rel| selection.paths.matches(rel))?;
-            conventions::selector_findings(&present, None, Some(config), &[], None)
+            Ok(conventions::header_scope(&present, &selection))
         })?;
         findings.extend(branch.into_iter().flatten());
     }
@@ -444,15 +446,12 @@ fn audit_path_selectors(
     let mut textlint = Vec::new();
     for rule in a.textlint_rules {
         let label = format!("[[textlint]] {:?}", rule.name);
-        let branch = audit_branch(findings, &label, || {
-            let present = paths.for_globs(&rule.paths, &label)?;
-            let selected = crate::textlint::selections(std::slice::from_ref(rule), &present)?;
-            let findings = conventions::selector_findings(&present, None, None, &selected, None)?;
-            Ok((selected, findings))
+        let selection = audit_branch(findings, &label, || {
+            crate::textlint::audit_selection(rule, |matcher| paths.matching(matcher))
         })?;
-        if let Some((selected, rule_findings)) = branch {
-            textlint.extend(selected);
-            findings.extend(rule_findings);
+        if let Some(selection) = selection {
+            conventions::textlint_scope(&selection, findings);
+            textlint.push(selection);
         }
     }
 
@@ -460,7 +459,7 @@ fn audit_path_selectors(
         let branch = audit_branch(findings, "[manifest] selectors", || {
             let selectors = crate::manifest::selectors(config)?;
             let present = paths.present(|rel| selectors.selection.paths.matches(rel))?;
-            conventions::selector_findings(&present, None, None, &[], Some(config))
+            Ok(conventions::manifest_scope(&present, &selectors))
         })?;
         findings.extend(branch.into_iter().flatten());
     }
@@ -640,6 +639,25 @@ fn unreferenced_check_entries(entries: &[CheckEntry], test_cfg: Option<&TestConf
         .collect()
 }
 
+/// Gate-only `[[fixture_lint]]` entries when no `[test.profiles]` entry
+/// certifies complete: only a complete claim runs them, so none ever does.
+fn unreachable_gate_fixture_lints(
+    entries: &[crate::config::FixtureLint],
+    test_cfg: Option<&TestConfig>,
+) -> Vec<String> {
+    let complete = test_cfg.is_some_and(|test| {
+        test.profiles.values().any(|profile| Claim::new(profile.certifies).enumerates_universe())
+    });
+    if complete {
+        return Vec::new();
+    }
+    entries
+        .iter()
+        .filter(|entry| entry.when == crate::config::Cadence::Gate)
+        .map(|entry| format!("[[fixture_lint]] {:?}: no complete profile admits this gate-only entry", entry.name))
+        .collect()
+}
+
 /// Package selectors that name no workspace package: every
 /// `[[dependency_rule]]` `from` and `except` the dependency-rules phase would
 /// refuse, and every `[[quarantine]] package` - which, naming no member,
@@ -759,15 +777,17 @@ sweeps = ["b"]
         paths.inventory.set(Ok(["loop.txt", "missing.rs", "present.rs"].map(PathBuf::from).into())).unwrap();
 
         let mut findings = Vec::new();
+        let rust_globs = crate::globs::build_set(&["*.rs".into()], "paths").unwrap();
         let rust = audit_branch(&mut findings, "Rust paths", || {
-            paths.for_globs(&["*.rs".into()], "paths")
+            paths.matching(&rust_globs)
         }).unwrap();
         assert_eq!(rust, Some(vec![PathBuf::from("present.rs")]));
         assert_eq!(paths.presence.len(), 2);
         assert!(findings.is_empty());
 
+        let text_globs = crate::globs::build_set(&["*.txt".into()], "paths").unwrap();
         let text = audit_branch(&mut findings, "text paths", || {
-            paths.for_globs(&["*.txt".into()], "paths")
+            paths.matching(&text_globs)
         }).unwrap();
         assert!(text.is_none());
         assert_eq!(findings.len(), 1);
@@ -780,11 +800,13 @@ sweeps = ["b"]
         let root = crate::test_scratch::scratch("check_plan", "audit_walk_failure");
         let mut paths = AuditPaths::new(&root);
         let mut findings = Vec::new();
-        assert!(paths.for_globs(&[], "paths").unwrap().is_empty());
+        let empty = crate::globs::build_set(&[], "paths").unwrap();
+        assert!(paths.matching(&empty).unwrap().is_empty());
         assert!(paths.inventory.get().is_none());
         paths.inventory.set(Err(DevError::Build("injected inventory failure".into()))).unwrap();
+        let rust_globs = crate::globs::build_set(&["*.rs".into()], "paths").unwrap();
         assert!(audit_branch(&mut findings, "path selectors", || {
-            paths.for_globs(&["*.rs".into()], "paths")
+            paths.matching(&rust_globs)
         }).unwrap().is_none());
 
         let lints = LintsConfig {

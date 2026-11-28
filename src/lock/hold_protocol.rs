@@ -8,7 +8,8 @@
 //! 3. The free-space gate (`crate::disk_gate`).
 //! 4. The drain: a draining record is published, the queue place is
 //!    claimed, then earlier compile leases are waited out.
-//! 5. The capability hash is published and the tree policy activated.
+//! 5. The tree policy is activated and the capability hash, when enabled,
+//!    is published.
 //! 6. The hold goes live: it enters the accounting cgroup before anything is
 //!    spawned, then runs the post-hold reaps and warnings.
 //!
@@ -56,8 +57,8 @@ pub(super) struct HoldEffects {
     pub(super) drain: fn() -> Result<Option<OwnedFd>, DevError>,
     /// Activate the context's tree policy, when one is carried.
     pub(super) tree: fn(&LockContext<'_>) -> Result<Option<crate::tree_policy::HeldTree>, DevError>,
-    /// Attach this hold's minted nonce to the live guard for child stamping.
-    pub(super) capability: fn(Nonce) -> Option<Nonce>,
+    /// Mint and publish a compilation capability for the live hold.
+    pub(super) mint_capability: bool,
     /// Runs once the fresh hold is registered: the stray reap and the stale
     /// guard warning.
     pub(super) after_fresh_hold: fn(&crate::project::BuildRoot),
@@ -79,7 +80,7 @@ pub(super) const HOST_EFFECTS: HoldEffects = HoldEffects {
     disk_gate: crate::disk_gate::check,
     drain: host_drain,
     tree: activate_tree,
-    capability: Some,
+    mint_capability: true,
     after_fresh_hold: host_after_fresh_hold,
     cgroup: super::cgroup::enter,
     maintenance: false,
@@ -98,7 +99,7 @@ pub(super) const HOST_EFFECTS_WITHOUT_TREE: HoldEffects = HoldEffects {
     disk_gate: crate::disk_gate::check,
     drain: host_drain,
     tree: no_tree,
-    capability: Some,
+    mint_capability: true,
     after_fresh_hold: host_after_fresh_hold,
     cgroup: super::cgroup::enter,
     maintenance: false,
@@ -113,7 +114,7 @@ pub(super) const HOST_EFFECTS_FOR_COMMAND: HoldEffects = HoldEffects {
 
 /// The effects every test hold uses: no drain of the real compile lease
 /// (and so no stray reap, which SIGKILLs host processes), no tree
-/// activation, no capability attached to the hold, no post-hold reap, and no
+/// activation, no capability mint or publication, no post-hold reap, and no
 /// free-space gate (a test must not fail because the host's disk is full).
 /// What remains is the flock, re-entry, and the lock-file metadata.
 #[cfg(test)]
@@ -122,7 +123,7 @@ pub(super) const INERT: HoldEffects = HoldEffects {
     disk_gate: |_, _| Ok(()),
     drain: || Ok(None),
     tree: no_tree,
-    capability: |_| None,
+    mint_capability: false,
     after_fresh_hold: |_| {},
     cgroup: |_| None,
     maintenance: false,
@@ -320,8 +321,8 @@ pub(super) fn acquire_at_with(
     let flocked = flocked.start_service(ctx, effects.service)?;
     let gated = flocked.gate(ctx, effects.disk_gate)?;
     let drained = gated.drain(ctx, effects.drain)?;
-    let authorized = drained.authorize(effects.tree, ctx)?;
-    let guard = authorized.into_live(effects.capability, effects.cgroup, effects.maintenance);
+    let authorized = drained.authorize(effects.tree, effects.mint_capability, ctx)?;
+    let guard = authorized.into_live(effects.cgroup, effects.maintenance);
     // Hooks can consult or re-enter the now-registered hold.
     drop(pending);
     (effects.after_fresh_hold)(ctx.build_root);
@@ -471,24 +472,29 @@ struct Drained {
 }
 
 impl Drained {
-    /// Run fallible tree activation before publishing the capability.
-    /// Once this transition succeeds, `Authorized::into_live` performs no
-    /// fallible work before the new `LockInner` owns the capability.
+    /// Run fallible tree activation before publishing the live record. A
+    /// host hold publishes the hash of the nonce its live owner will carry.
+    /// An inert test hold publishes the same lifecycle fields with empty auth.
     fn authorize(
         mut self,
         tree_effect: fn(&LockContext<'_>) -> Result<Option<crate::tree_policy::HeldTree>, DevError>,
+        mint_capability: bool,
         ctx: &LockContext<'_>,
     ) -> Result<Authorized, DevError> {
         refuse_if_stopping()?;
         let tree = tree_effect(ctx)?;
         refuse_if_stopping()?;
 
-        let nonce = Nonce::mint().ok_or_else(|| {
-            DevError::Lock(LockError::acquisition(AcquireRefusal::Entropy {
-                purpose: EntropyPurpose::Capability,
-            }))
-        })?;
-        self.state.auth = Some(nonce.auth_hash());
+        let nonce = if mint_capability {
+            Some(Nonce::mint().ok_or_else(|| {
+                DevError::Lock(LockError::acquisition(AcquireRefusal::Entropy {
+                    purpose: EntropyPurpose::Capability,
+                }))
+            })?)
+        } else {
+            None
+        };
+        self.state.auth = nonce.as_ref().map(Nonce::auth_hash);
         self.state.draining = false;
         rewrite_from_state(self.flocked.fd.as_raw_fd(), &self.state).map_err(|source| {
             DevError::Lock(LockError::acquisition(AcquireRefusal::MetadataPublish {
@@ -511,20 +517,15 @@ impl Drained {
 struct Authorized {
     flocked: Flocked,
     state: LockState,
-    nonce: Nonce,
+    nonce: Option<Nonce>,
     tree: Option<crate::tree_policy::HeldTree>,
 }
 
 impl Authorized {
     /// Move into the live RAII owner. This transition is intentionally
-    /// infallible: the published capability immediately becomes owned by the
+    /// infallible: any published capability immediately becomes owned by the
     /// `LockInner` that controls its lifetime.
-    fn into_live(
-        self,
-        attach_capability: fn(Nonce) -> Option<Nonce>,
-        enter_cgroup: CgroupEntry,
-        maintenance: bool,
-    ) -> LockGuard {
+    fn into_live(self, enter_cgroup: CgroupEntry, maintenance: bool) -> LockGuard {
         let Flocked {
             service,
             mut unpublish,
@@ -559,7 +560,7 @@ impl Authorized {
             path,
             state: Mutex::new(self.state),
             tree: self.tree,
-            capability: attach_capability(self.nonce),
+            capability: self.nonce,
             active_tree_dirs: Mutex::new(active_tree_dirs),
             service,
             observed,

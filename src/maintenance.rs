@@ -126,11 +126,7 @@ fn scan_in(
         errors: ScanErrors::default(),
     };
     if let Some(harness) = harness {
-        scan.entries(&Location::new(harness), |scan, path, name, kind| {
-            if crate::test_runner::is_session_dir_name(name) {
-                (scan.candidate)(path, kind, Candidate::Leftover);
-            }
-        });
+        crate::test_runner::scan_shim_leftovers(&mut scan, &Location::new(harness));
     }
     if let Some(launch) = launch {
         scan.open_dir(&Location::new(launch), |scan, launch| {

@@ -95,14 +95,18 @@ impl SnapshotDb {
     /// after a failed confirmation or when a PNG arrives through Git.
     pub fn remember_publication(&self, snapshot_id: &str) -> Result<(), DevError> {
         if self.baseline(snapshot_id, None)? == SnapshotBaseline::Missing {
-            self.stage_approval(snapshot_id, None)?;
             self.confirm_approval(snapshot_id)?;
         }
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn mark_run_complete(&self, run_id: &str) -> Result<(), DevError> {
         self.inner.mark_run_complete(run_id)
+    }
+
+    pub fn finish_run(&self, run_id: &str, dirty: bool) -> Result<(), DevError> {
+        self.inner.finish_run(run_id, dirty)
     }
 
     pub fn report(&self, id: &str) -> Result<db::RunReport, DevError> {
@@ -170,6 +174,7 @@ mod tests {
                     output_digest: id.into(),
                     adapter: adapter.into(),
                     backend: backend.into(),
+                    input_digest: None,
                 },
             )
             .unwrap();

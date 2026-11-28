@@ -29,15 +29,22 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+/// One physical source and both of its module lookup contexts. The same file
+/// can have different children when loaded by a plain `mod` or a `#[path]`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Route {
+    file: PathBuf,
+    module_dir: PathBuf,
+    file_dir: PathBuf,
+}
+
 /// The canonical files reached, and every refusal met on the way.
 #[derive(Debug, Default)]
 pub(super) struct Walk {
     pub(super) reached: BTreeSet<PathBuf>,
     pub(super) refusals: Vec<String>,
-    /// (file, module directory) pairs already visited. One file can be
-    /// loaded twice with different child resolution (`mod a;` beside
-    /// `#[path = "a.rs"] mod b;`), so the file alone is not the visit key.
-    visited: BTreeSet<(PathBuf, PathBuf)>,
+    visited: BTreeSet<Route>,
+    active: BTreeSet<Route>,
 }
 
 /// Walk from the target's root source file.
@@ -71,13 +78,38 @@ fn path_attr(attrs: &[syn::Attribute]) -> Option<Result<String, ()>> {
 
 /// Visit one file. `module_dir` is where its child modules resolve.
 fn visit_file(file: &Path, module_dir: &Path, out: &mut Walk) {
-    let canonical = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
-    if !out
-        .visited
-        .insert((canonical.clone(), module_dir.to_path_buf()))
-    {
+    let file_dir = file.parent().unwrap_or_else(|| Path::new(""));
+    let physical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let route = Route {
+        file: physical(file),
+        module_dir: physical(module_dir),
+        file_dir: physical(file_dir),
+    };
+    if !out.visited.insert(route.clone()) {
+        if out.active.contains(&route) {
+            out.refusals.push(format!(
+                "{}: module route returns to {} with the same lookup directories",
+                crate::output::path(file),
+                crate::output::path(&route.file)
+            ));
+        }
         return;
     }
+    out.active.insert(route.clone());
+    read_and_visit_file(file, module_dir, file_dir, &route.file, out);
+    out.active.remove(&route);
+}
+
+fn read_and_visit_file(
+    file: &Path,
+    module_dir: &Path,
+    file_dir: &Path,
+    canonical: &Path,
+    out: &mut Walk,
+) {
+    // A path dependency or a sibling fixture can supply a shared #[path]
+    // module. Still inspect its module routes, since they can lead back to
+    // files in the fixture inventory that must be reached unconditionally.
     let source = match std::fs::read_to_string(file) {
         Ok(s) => s,
         Err(e) => {
@@ -104,9 +136,8 @@ fn visit_file(file: &Path, module_dir: &Path, out: &mut Walk) {
         return;
     }
     // Reached only once its own inner attributes are known unconditional.
-    out.reached.insert(canonical);
-    let file_dir = file.parent().map(Path::to_path_buf).unwrap_or_default();
-    visit_items(&parsed.items, file, module_dir, Some(&file_dir), out);
+    out.reached.insert(canonical.to_path_buf());
+    visit_items(&parsed.items, file, module_dir, Some(file_dir), out);
 }
 
 /// Visit a module scope's items. `path_base` is `Some` only at file scope,

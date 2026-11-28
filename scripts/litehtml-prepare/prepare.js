@@ -7,6 +7,7 @@ const crypto = require("crypto");
 const https = require("https");
 const http = require("http");
 const { Buffer } = require("buffer");
+const { once } = require("events");
 const { inflateSync } = require("zlib");
 
 const cheerio = require("cheerio");
@@ -125,12 +126,20 @@ function warn(msg) {
 // ---------------------------------------------------------------------------
 
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+const IMAGE_TRANSFER_DEADLINE_MS = 120 * 1000;
 const MAX_IMAGE_CACHE_BYTES = 128 * 1024 * 1024;
 const MAX_IMAGE_CACHE_ENTRIES = 512;
 const IMAGE_CACHE_KEY = /^[a-f0-9]{64}$/;
 const IMAGE_CACHE_PART = /^[a-f0-9]{64}\.[a-f0-9]{16}\.part$/;
 
-async function fetchUrl(location, redirectCount = 0, base) {
+// One timer covers DNS, redirects and the complete response body. Keep the
+// shorter per-socket idle timeout for an unresponsive server.
+async function fetchUrl(
+	location,
+	signal = AbortSignal.timeout(IMAGE_TRANSFER_DEADLINE_MS),
+	redirectCount = 0,
+	base,
+) {
 	const url = new URL(location, base);
 	if (redirectCount > 5) throw new Error(`too many redirects: ${url}`);
 	if (url.protocol !== "https:" && url.protocol !== "http:") {
@@ -139,8 +148,15 @@ async function fetchUrl(location, redirectCount = 0, base) {
 
 	return new Promise((resolve, reject) => {
 		const mod = url.protocol === "https:" ? https : http;
+		const rejectTransfer = (error) => {
+			const seconds = IMAGE_TRANSFER_DEADLINE_MS / 1000;
+			reject(signal.aborted
+				? new Error(`image transfer exceeded ${seconds}s for ${url}`)
+				: error);
+		};
 		// Some image CDNs 403 node's default UA; present a browser-like one.
 		const options = {
+			signal,
 			timeout: 10000,
 			headers: {
 				"User-Agent":
@@ -148,19 +164,19 @@ async function fetchUrl(location, redirectCount = 0, base) {
 			},
 		};
 		const req = mod.get(url, options, (res) => {
-			res.on("error", reject);
+			res.on("error", rejectTransfer);
 			if (
 				res.statusCode >= 300 &&
 				res.statusCode < 400 &&
 				res.headers.location
 			) {
-				res.resume();
-				resolve(fetchUrl(res.headers.location, redirectCount + 1, url));
+				resolve(fetchUrl(res.headers.location, signal, redirectCount + 1, url));
+				res.destroy();
 				return;
 			}
 			if (res.statusCode !== 200) {
-				res.resume();
 				reject(new Error(`HTTP ${res.statusCode} for ${url}`));
+				res.destroy();
 				return;
 			}
 			const contentLength = Number(res.headers["content-length"]);
@@ -168,7 +184,6 @@ async function fetchUrl(location, redirectCount = 0, base) {
 				Number.isFinite(contentLength) &&
 				contentLength > MAX_IMAGE_BYTES
 			) {
-				res.resume();
 				reject(
 					new Error(
 						"image response exceeds " +
@@ -177,6 +192,7 @@ async function fetchUrl(location, redirectCount = 0, base) {
 							url,
 					),
 				);
+				res.destroy();
 				return;
 			}
 			const chunks = [];
@@ -187,7 +203,6 @@ async function fetchUrl(location, redirectCount = 0, base) {
 				receivedBytes += chunk.length;
 				if (receivedBytes > MAX_IMAGE_BYTES) {
 					tooLarge = true;
-					res.destroy();
 					reject(
 						new Error(
 							"image response exceeds " +
@@ -196,6 +211,7 @@ async function fetchUrl(location, redirectCount = 0, base) {
 								url,
 						),
 					);
+					res.destroy();
 					return;
 				}
 				chunks.push(chunk);
@@ -203,12 +219,12 @@ async function fetchUrl(location, redirectCount = 0, base) {
 			res.on("end", () => {
 				if (!tooLarge) resolve(Buffer.concat(chunks));
 			});
-			res.on("aborted", () => reject(new Error("incomplete image response for " + url)));
+			res.on("aborted", () => rejectTransfer(new Error("incomplete image response for " + url)));
 		});
-		req.on("error", reject);
+		req.on("error", rejectTransfer);
 		req.on("timeout", () => {
-			req.destroy();
 			reject(new Error(`timeout fetching ${url}`));
+			req.destroy();
 		});
 	});
 }
@@ -242,16 +258,8 @@ function pruneImageCache(
 	let totalBytes = 0;
 
 	for (const entry of entries) {
-		if (!entry.isFile()) continue;
+		if (!entry.isFile() || !IMAGE_CACHE_KEY.test(entry.name)) continue;
 		const filePath = path.join(cacheDir, entry.name);
-		if (
-			entry.name.endsWith(".miss") &&
-			IMAGE_CACHE_KEY.test(entry.name.slice(0, -".miss".length))
-		) {
-			fs.rmSync(filePath, { force: true });
-			continue;
-		}
-		if (!IMAGE_CACHE_KEY.test(entry.name)) continue;
 		const stats = fs.statSync(filePath);
 		files.push({ filePath, size: stats.size, modified: stats.mtimeMs });
 		totalBytes += stats.size;
@@ -366,6 +374,8 @@ function decodeImageDataUri(src) {
 // Dimension resolution helpers
 // ---------------------------------------------------------------------------
 
+// The placeholder keeps only the dimensions of PNG's default image. APNG
+// frame decoding would add work per frame without changing the replacement.
 function validatePng(buf, { width, height }) {
 	// Check the whole zlib stream before handing it to pngjs. Its sync reader
 	// can stop at the expected pixel count, and uses an unbounded inflate for
@@ -423,8 +433,9 @@ function imageDimensions(buf) {
 	if (!fitsPlaceholder(dims)) {
 		throw new Error("image dimensions are invalid or exceed the placeholder limits");
 	}
-	// Keep image-size's format coverage. The bundled pixel decoder handles PNG;
-	// the remaining formats still supply dimensions through their headers.
+	// Only bounded dimensions reach the placeholder encoder. Keep image-size's
+	// format coverage for non-PNG sources. Requiring a pixel decoder here would
+	// send valid inputs from unsupported formats through the size fallback.
 	if (type === "png") validatePng(buf, dims);
 	return dims;
 }
@@ -443,32 +454,21 @@ function dimensionsFromAttributes(el) {
 	return w && h ? { width: w, height: h } : null;
 }
 
-function dimensionsFromInlineStyle(el) {
-	const style = el.attr("style");
-	if (!style) return null;
-	const wm = style.match(/(?:^|;)\s*width\s*:\s*(\d+(?:\.\d+)?px)/i);
-	const hm = style.match(/(?:^|;)\s*height\s*:\s*(\d+(?:\.\d+)?px)/i);
-	if (wm && hm) {
-		return {
-			width: Math.round(parseFloat(wm[1])),
-			height: Math.round(parseFloat(hm[1])),
-		};
-	}
-	return null;
+function inlineStyleDimensions(el) {
+	const style = el.attr("style") || "";
+	const width = style.match(/(?:^|;)\s*width\s*:\s*(\d+(?:\.\d+)?px)/i);
+	const height = style.match(/(?:^|;)\s*height\s*:\s*(\d+(?:\.\d+)?px)/i);
+	return { width: parsePxValue(width?.[1]), height: parsePxValue(height?.[1]) };
 }
 
-function singleDimensionFromAttrsOrStyle(el) {
+function singleDimensionFromAttrsOrStyle(el, styleDims) {
 	const w = parsePxValue(el.attr("width"));
 	const h = parsePxValue(el.attr("height"));
 	if (w) return { known: "width", value: w };
 	if (h) return { known: "height", value: h };
 
-	const style = el.attr("style");
-	if (!style) return null;
-	const wm = style.match(/(?:^|;)\s*width\s*:\s*(\d+(?:\.\d+)?px)/i);
-	if (wm) return { known: "width", value: Math.round(parseFloat(wm[1])) };
-	const hm = style.match(/(?:^|;)\s*height\s*:\s*(\d+(?:\.\d+)?px)/i);
-	if (hm) return { known: "height", value: Math.round(parseFloat(hm[1])) };
+	if (styleDims.width !== null) return { known: "width", value: styleDims.width };
+	if (styleDims.height !== null) return { known: "height", value: styleDims.height };
 	return null;
 }
 
@@ -481,10 +481,10 @@ function fallbackDimensions(el, fallbackRatio) {
 	const fromAttrs = dimensionsFromAttributes(el);
 	if (fromAttrs) return fromAttrs;
 
-	const fromStyle = dimensionsFromInlineStyle(el);
-	if (fromStyle) return fromStyle;
+	const fromStyle = inlineStyleDimensions(el);
+	if (fromStyle.width !== null && fromStyle.height !== null) return fromStyle;
 
-	const single = singleDimensionFromAttrsOrStyle(el);
+	const single = singleDimensionFromAttrsOrStyle(el, fromStyle);
 	if (single) {
 		if (single.known === "width") {
 			return {
@@ -521,8 +521,8 @@ function svgDimensions(el) {
 		}
 	}
 
-	const fromStyle = dimensionsFromInlineStyle(el);
-	if (fromStyle) return fromStyle;
+	const fromStyle = inlineStyleDimensions(el);
+	if (fromStyle.width !== null && fromStyle.height !== null) return fromStyle;
 
 	return null;
 }
@@ -1017,13 +1017,19 @@ function serializeAttributes(node) {
 	return parts.join(" ");
 }
 
+function loadFixtureHtml(input, sourceCodeLocationInfo = false) {
+	// Selectors, parent context and CSS rewrites need the full tree. Layout
+	// output can be streamed after parsing, while retaining that context.
+	const html = fs.readFileSync(input, "utf-8");
+	return cheerio.load(html, { decodeEntities: false, sourceCodeLocationInfo });
+}
+
 // ---------------------------------------------------------------------------
 // Prepare command
 // ---------------------------------------------------------------------------
 
 async function cmdPrepare(input, output, opts) {
-	const html = fs.readFileSync(input, "utf-8");
-	const $ = cheerio.load(html, { decodeEntities: false });
+	const $ = loadFixtureHtml(input);
 
 	const cacheDir = opts.cacheDir;
 	const ahemFont = opts.ahemFont;
@@ -1218,8 +1224,7 @@ function buildExtractedDoc($, targets) {
 }
 
 function cmdExtract(input, output, opts) {
-	const html = fs.readFileSync(input, "utf-8");
-	const $ = cheerio.load(html, { decodeEntities: false });
+	const $ = loadFixtureHtml(input);
 
 	if (opts.from && opts.to) {
 		// Range extraction: --from / --to
@@ -1305,23 +1310,16 @@ function isHiddenElement(el) {
 	return false;
 }
 
-function isMsoComment(node) {
-	if (node.type === "comment") {
-		const data = node.data || "";
-		return /\[if\s+mso/i.test(data) || /\[endif\]/i.test(data);
-	}
-	return false;
-}
-
 function isTrackingImg(el) {
+	// Outline hides the 1x1 placeholders produced by prepare. Its input can
+	// also be raw HTML, where a 2x2 or 3x3 author image is worth showing.
 	const w = parsePxValue(el.attr("width"));
 	const h = parsePxValue(el.attr("height"));
 	return w && h && w <= 1 && h <= 1;
 }
 
-function isEmptySpacer(el, $) {
-	const text = el.text();
-	return ZERO_WIDTH_RE.test(text) && el.children().length === 0;
+function isEmptySpacer(el) {
+	return el.children().length === 0 && ZERO_WIDTH_RE.test(el.text());
 }
 
 function isSectionMarker(el) {
@@ -1354,15 +1352,37 @@ function imgDimsLabel(el) {
 	return "";
 }
 
-function textPreview(el, $) {
+function directText(el) {
 	// Direct text children only (not nested element text).
 	let text = "";
 	el.contents().each(function () {
 		if (this.type === "text") text += this.data;
 	});
-	text = text.trim();
+	return text.trim();
+}
+
+function textPreview(el) {
+	const text = directText(el);
 	if (!text) return "";
 	return text.length > 60 ? `"${text.slice(0, 57)}..."` : `"${text}"`;
+}
+
+// Yield descendants in document order with an explicit stack. The filter
+// can skip a whole subtree, for example a hidden element in the outline.
+function* outlineElements(root, $, include) {
+	const stack = [root.children().toArray().values()];
+	while (stack.length) {
+		const { value, done } = stack[stack.length - 1].next();
+		if (done) {
+			stack.pop();
+			continue;
+		}
+		const el = $(value);
+		if (include && !include(el)) continue;
+		yield { el, depth: stack.length - 1 };
+		const children = el.children();
+		if (children.length) stack.push(children.toArray().values());
+	}
 }
 
 function sectionSummary(el, $) {
@@ -1371,39 +1391,25 @@ function sectionSummary(el, $) {
 	let foundImg = false;
 	let foundText = false;
 
-	function scan(node) {
-		if (foundImg && foundText) return;
-		const children = node.children().toArray();
-		for (const child of children) {
-			if (foundImg && foundText) return;
-			const ch = $(child);
-			const tag = child.name;
-			if (tag === "img" && !foundImg) {
-				const w = ch.attr("width");
-				const h = ch.attr("height");
-				if (w && h && !(parseInt(w, 10) <= 1 && parseInt(h, 10) <= 1)) {
-					annotations.push(`img ${w}x${h}`);
-					foundImg = true;
-				}
+	for (const { el: ch } of outlineElements(el, $)) {
+		if (ch[0].name === "img" && !foundImg) {
+			const w = ch.attr("width");
+			const h = ch.attr("height");
+			if (w && h && !(parseInt(w, 10) <= 1 && parseInt(h, 10) <= 1)) {
+				annotations.push(`img ${w}x${h}`);
+				foundImg = true;
 			}
-			if (!foundText) {
-				// Check direct text children of this element.
-				let text = "";
-				ch.contents().each(function () {
-					if (this.type === "text") text += this.data;
-				});
-				text = text.trim();
-				if (text && !ZERO_WIDTH_RE.test(text)) {
-					const preview = text.length > 50 ? text.slice(0, 47) + "..." : text;
-					annotations.push(`"${preview}"`);
-					foundText = true;
-				}
-			}
-			scan(ch);
 		}
+		if (!foundText) {
+			const text = directText(ch);
+			if (text && !ZERO_WIDTH_RE.test(text)) {
+				const preview = text.length > 50 ? text.slice(0, 47) + "..." : text;
+				annotations.push(`"${preview}"`);
+				foundText = true;
+			}
+		}
+		if (foundImg && foundText) break;
 	}
-
-	scan(el);
 	return annotations.length > 0 ? annotations.join(", ") : "";
 }
 
@@ -1443,12 +1449,8 @@ function buildSelectorForSection(el, $) {
 	}
 }
 
-function cmdOutline(input, opts) {
-	const html = fs.readFileSync(input, "utf-8");
-	const $ = cheerio.load(html, {
-		decodeEntities: false,
-		sourceCodeLocationInfo: true,
-	});
+async function cmdOutline(input, opts) {
+	const $ = loadFixtureHtml(input, true);
 
 	const maxDepth = opts.full ? Infinity : opts.depth;
 	const showSelectors = opts.selectors;
@@ -1458,22 +1460,11 @@ function cmdOutline(input, opts) {
 		return loc ? loc.startLine : null;
 	}
 
-	const output = [];
 	const sections = [];
-	let sectionCount = 0;
+	let printed = false;
 
-	function walk(node, depth, isLastChild) {
-		const type = node[0] && node[0].type;
-		if (!type) return;
-
-		// Skip comments (including MSO).
-		if (type === "comment") return;
-		if (type === "text") return;
-		if (type !== "tag" && type !== "style" && type !== "script") return;
-
-		const tag = node[0].name;
-		const el = node;
-
+	function visible(el) {
+		const tag = el[0].name;
 		// Skip non-layout elements.
 		if (
 			tag === "style" ||
@@ -1482,22 +1473,29 @@ function cmdOutline(input, opts) {
 			tag === "link" ||
 			tag === "head"
 		)
-			return;
+			return false;
 
 		// Skip hidden elements.
-		if (isHiddenElement(el)) return;
+		if (isHiddenElement(el)) return false;
 
 		// Skip empty spacers.
-		if ((tag === "div" || tag === "span") && isEmptySpacer(el, $)) return;
+		if ((tag === "div" || tag === "span") && isEmptySpacer(el)) return false;
 
 		// Skip tracking pixels.
-		if (tag === "img" && isTrackingImg(el)) return;
+		return tag !== "img" || !isTrackingImg(el);
+	}
+
+	for (const { el, depth } of outlineElements($("body"), $, visible)) {
+		const tag = el[0].name;
+		const isSection = isSectionMarker(el);
+		// Depth limits ordinary rows. Keep scanning for deeper section
+		// markers, whose selectors may be used for extraction.
+		if (depth >= maxDepth && !isSection) continue;
 
 		const lineNum = lineNumberFor(el);
 		const lineLabel = lineNum ? `L${String(lineNum).padStart(3)}` : "    ";
 
 		// Build tree prefix.
-		const isSection = isSectionMarker(el);
 		let prefix;
 		if (depth === 0 || isSection) {
 			prefix = "\u250c"; // ┌
@@ -1523,63 +1521,34 @@ function cmdOutline(input, opts) {
 			if (dims) desc = `img ${dims}`;
 		}
 
-		const textPrev = textPreview(el, $);
+		const textPrev = textPreview(el);
 		if (textPrev) desc += `  ${textPrev}`;
 
 		if (isSection) {
 			const summary = sectionSummary(el, $);
 			desc += "  [SECTION]";
 			if (summary) desc += `  ${summary}`;
-			sections.push({ el, index: sectionCount++ });
+			if (showSelectors) sections.push(el);
 		}
 
-		// Only print non-section elements when within depth limit.
-		const withinDepth = depth < maxDepth;
-		if (withinDepth || isSection) {
-			output.push(`${lineLabel}  ${prefix} ${desc}`);
-		}
-
-		if (withinDepth) {
-			// Recurse into children.
-			const children = el.children().toArray();
-			for (let i = 0; i < children.length; i++) {
-				walk($(children[i]), depth + 1, i === children.length - 1);
-			}
-		} else if (isSection) {
-			// Section beyond depth limit - children already summarized via sectionSummary.
-			// Recurse to find nested sections but don't print non-section content.
-			const children = el.children().toArray();
-			for (let i = 0; i < children.length; i++) {
-				walk($(children[i]), depth + 1, i === children.length - 1);
-			}
-		} else {
-			// Beyond depth limit, not a section - scan for deeper sections only.
-			const children = el.children().toArray();
-			for (let i = 0; i < children.length; i++) {
-				walk($(children[i]), depth + 1, i === children.length - 1);
-			}
+		printed = true;
+		if (!process.stdout.write(`${lineLabel}  ${prefix} ${desc}\n`)) {
+			await once(process.stdout, "drain");
 		}
 	}
 
-	// Start from body children.
-	const body = $("body");
-	if (body.length) {
-		const children = body.children().toArray();
-		for (let i = 0; i < children.length; i++) {
-			walk($(children[i]), 0, i === children.length - 1);
-		}
-	}
-
-	process.stdout.write(output.join("\n") + "\n");
+	if (!printed) process.stdout.write("\n");
 
 	// Selector hints.
-	if (showSelectors && sections.length > 0) {
+	if (sections.length > 0) {
 		process.stdout.write("\nSuggested selectors:\n");
-		for (const { el, index } of sections) {
+		for (const el of sections) {
 			const selector = buildSelectorForSection(el, $);
 			const lineNum = lineNumberFor(el);
 			const lineLabel = lineNum ? `L${lineNum}` : "";
-			process.stdout.write(`  ${lineLabel.padEnd(6)} ${selector}\n`);
+			if (!process.stdout.write(`  ${lineLabel.padEnd(6)} ${selector}\n`)) {
+				await once(process.stdout, "drain");
+			}
 		}
 	}
 }
@@ -1596,7 +1565,7 @@ async function main() {
 	} else if (parsed.command === "extract") {
 		cmdExtract(parsed.input, parsed.output, parsed.opts);
 	} else if (parsed.command === "outline") {
-		cmdOutline(parsed.input, parsed.opts);
+		await cmdOutline(parsed.input, parsed.opts);
 	}
 }
 

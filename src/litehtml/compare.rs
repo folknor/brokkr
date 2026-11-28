@@ -1,6 +1,7 @@
 //! Comparison logic for litehtml visual reference testing.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Read as _;
 use std::path::Path;
 
 use crate::error::DevError;
@@ -67,6 +68,10 @@ pub(crate) struct ElementComparisonPolicy {
 /// no height at all". A property of the dump, not a tolerance, so it is not
 /// configurable.
 const ZERO_HEIGHT_THRESHOLD: f64 = 0.05;
+
+// Both path indexes and the sorted offender list scale with the input.
+// Bound the two encoded dumps before either can grow those allocations.
+pub(super) const MAX_LAYOUT_BYTES: u64 = 32 * 1024 * 1024;
 
 impl ElementComparisonPolicy {
     pub(crate) fn from_config(
@@ -176,10 +181,25 @@ pub(crate) fn validate_reference_layout(path: &Path) -> Result<(), DevError> {
 fn read_layout(path: &Path) -> Result<Vec<LayoutElement>, DevError> {
     let file = std::fs::File::open(path)
         .map_err(|e| DevError::Verify(format!("cannot read {}: {e}", crate::output::path(path))))?;
-    let elements: Vec<LayoutElement> = serde_json::from_reader(std::io::BufReader::new(file))
-        .map_err(|e| {
-            DevError::Verify(format!("invalid layout {}: {e}", crate::output::path(path)))
-        })?;
+    let size_error = || {
+        DevError::Verify(format!(
+            "layout {} exceeds the {MAX_LAYOUT_BYTES}-byte file limit",
+            crate::output::path(path)
+        ))
+    };
+    if file.metadata()?.len() > MAX_LAYOUT_BYTES {
+        return Err(size_error());
+    }
+    // Also bound a file that grows after the metadata read. The extra byte
+    // distinguishes an exact-limit file from a prefix of a larger file.
+    let mut reader = std::io::BufReader::new(file.take(MAX_LAYOUT_BYTES + 1));
+    let elements = serde_json::from_reader::<_, Vec<LayoutElement>>(&mut reader);
+    if reader.get_ref().limit() == 0 {
+        return Err(size_error());
+    }
+    let elements = elements.map_err(|e| {
+        DevError::Verify(format!("invalid layout {}: {e}", crate::output::path(path)))
+    })?;
     let mut paths = HashSet::new();
     for element in &elements {
         if element.path.is_empty() || !paths.insert(element.path.as_str()) {

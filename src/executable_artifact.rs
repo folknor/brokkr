@@ -1,32 +1,67 @@
 //! Picking the executable a `cargo build --message-format=json` produced.
 //!
-//! The build names what it wants with `-p SPEC`, `--bin NAME` or
-//! `--example NAME`, and the same selection picks the record: package by
-//! the record's full `package_id` (name, version, source, as cargo's package
-//! spec grammar reads them, globs included), target by `target.kind` and
-//! `target.name`. A file stem is never the key: a bin and an example share
-//! one, and so does every copy of one target. Test-profile units are
-//! skipped.
+//! Match the package IDs from discovery and the build's target kind and
+//! name. Cargo decides which units to compile, including which bins meet
+//! their required features. Test-profile units are skipped.
 //!
 //! Exactly one record may survive. Several do when one target is compiled
-//! more than once in a build - one per compile target when cargo config sets
-//! several `build.target`s (brokkr passes no `--target`), or an
-//! artifact-dependency unit beside the requested one - and the lookup
-//! refuses rather than pick by cargo's unordered output. What it cannot
-//! tell apart is a requested unit from a dependency artifact when only the
-//! latter was built (nightly artifact dependencies with `required-features`
-//! off for the root): cargo's records do not say which units were roots, so
-//! that case is cargo's to expose, not something a selector here can close.
+//! more than once in a build, as with several configured `build.target`s
+//! or an artifact dependency on the same target. Several matches are an
+//! error. A dependency build can also be the only match when the requested
+//! bin's required features are off. Identifying that case requires Cargo to
+//! mark the root compilation units in its artifact records.
 
 use std::path::PathBuf;
 
+use crate::cargo::metadata::PackageId;
 use crate::error::DevError;
 
-/// What the build asked for, as it was passed to cargo.
+#[derive(Clone, Copy)]
+pub(crate) enum Target<'a> {
+    Default,
+    Bin(&'a str),
+    Example(&'a str),
+}
+
+impl<'a> Target<'a> {
+    /// The Cargo target kind, also the name of its selection flag.
+    pub(crate) fn named(self) -> Option<(&'static str, &'a str)> {
+        match self {
+            Self::Default => None,
+            Self::Bin(name) => Some(("bin", name)),
+            Self::Example(name) => Some(("example", name)),
+        }
+    }
+}
+
+pub(crate) enum Packages<'a> {
+    /// Cargo's default members for the build directory, when metadata
+    /// reports them. Cargo before 1.71 omitted this list.
+    Default(Option<Vec<PackageId>>),
+    Named {
+        name: &'a str,
+        /// Workspace discovery supplies the ID. Deprecated passthrough
+        /// can name a dependency outside that workspace. Cargo's `pkgid`
+        /// requires an existing lockfile and fetched dependencies, which
+        /// a first build need not have.
+        id: Option<PackageId>,
+    },
+}
+
+impl Packages<'_> {
+    fn matches(&self, id: &PackageId) -> bool {
+        match self {
+            Self::Default(ids) => ids.as_ref().is_none_or(|ids| ids.contains(id)),
+            Self::Named { id: Some(want), .. } => want == id,
+            Self::Named { name, id: None } => *name == package_name_from_id(&id.to_string()),
+        }
+    }
+}
+
+/// The package and target identities available before the build.
 pub(crate) struct Selector<'a> {
-    pub(crate) package: Option<&'a str>,
-    pub(crate) bin: Option<&'a str>,
-    pub(crate) example: Option<&'a str>,
+    pub(crate) packages: Packages<'a>,
+    pub(crate) target: Target<'a>,
 }
 
 #[derive(Clone, Debug)]
@@ -39,7 +74,7 @@ pub(crate) struct CargoExecutableArtifact {
 }
 
 struct Record {
-    package_id: String,
+    package_id: PackageId,
     kinds: Vec<String>,
     artifact: CargoExecutableArtifact,
 }
@@ -50,57 +85,44 @@ pub(crate) fn find(
     selector: &Selector<'_>,
 ) -> Result<CargoExecutableArtifact, DevError> {
     let records = parse(stdout)?;
-    let package = selector.package.map(PackageSpec::parse).transpose()?;
-    let in_package = |r: &&Record| {
-        package
-            .as_ref()
-            .is_none_or(|spec| spec.matches(&r.package_id))
-    };
-    let named = |kind: &str, name: &str| -> Result<Vec<&Record>, DevError> {
-        let pattern = NamePattern::new(name)?;
-        Ok(records
+    let (kind, target_name) = selector
+        .target
+        .named()
+        .map_or(("bin", None), |(kind, name)| (kind, Some(name)));
+    let mut candidates: Vec<&Record> = records
+        .iter()
+        .filter(|r| selector.packages.matches(&r.package_id))
+        .filter(|r| r.kinds.iter().any(|k| k == kind))
+        .filter(|r| target_name.is_none_or(|name| name == r.artifact.target))
+        .collect();
+    let what = if let Some(name) = target_name {
+        format!("{kind} `{name}`")
+    } else if let Packages::Named { name: package, .. } = &selector.packages {
+        let mut names: Vec<&str> = candidates
             .iter()
-            .filter(in_package)
-            .filter(|r| r.kinds.iter().any(|k| k == kind) && pattern.matches(&r.artifact.target))
-            .collect())
-    };
-    let (candidates, what) = if let Some(bin) = selector.bin {
-        (named("bin", bin)?, format!("bin `{bin}`"))
-    } else if let Some(example) = selector.example {
-        (named("example", example)?, format!("example `{example}`"))
-    } else if let Some(spec) = &package {
-        let bins: Vec<&Record> = records
-            .iter()
-            .filter(in_package)
-            .filter(|r| r.kinds.iter().any(|k| k == "bin"))
+            .copied()
+            .map(|r| r.artifact.target.as_str())
             .collect();
-        let mut names: Vec<&str> = bins.iter().map(|r| r.artifact.target.as_str()).collect();
         names.sort_unstable();
         names.dedup();
-        // Cargo's `-p` alone builds every bin of the package.
-        let chosen = spec
-            .name
-            .as_deref()
-            .map_or_else(|| sole(&names), |pkg| package_bin(&names, pkg));
-        match chosen {
-            Some(name) => (
-                bins.into_iter()
-                    .filter(|r| r.artifact.target == name)
-                    .collect(),
-                format!("bin `{name}` of package `{}`", spec.raw),
-            ),
-            None if names.is_empty() => (Vec::new(), format!("a bin of package `{}`", spec.raw)),
+        // With `-p` alone, Cargo decides which declared bins have the
+        // required features. Apply the package's preference to that set.
+        match package_bin(&names, package) {
+            Some(name) => {
+                candidates.retain(|r| r.artifact.target == name);
+                format!("bin `{name}` of package `{package}`")
+            }
+            None if names.is_empty() => format!("a bin of package `{package}`"),
             None => {
                 return Err(DevError::Build(format!(
-                    "package `{}` built {} bins ({}) and none is named like it; name one with --bin",
-                    spec.raw,
+                    "package `{package}` built {} bins ({}) and none is named like it; name one with --bin",
                     names.len(),
                     names.join(", ")
                 )));
             }
         }
     } else {
-        (records.iter().collect(), "an executable".to_owned())
+        "an executable".to_owned()
     };
     match candidates.as_slice() {
         [one] => Ok(one.artifact.clone()),
@@ -132,13 +154,9 @@ pub(crate) fn find(
 /// order. Shared by this lookup and `build::resolve_existing_binary`, which
 /// applies it to cargo metadata's declared bins instead of built records.
 pub(crate) fn package_bin<'a>(names: &[&'a str], package: &str) -> Option<&'a str> {
-    sole(names).or_else(|| names.iter().copied().find(|n| *n == package))
-}
-
-fn sole<'a>(names: &[&'a str]) -> Option<&'a str> {
     match names {
         [one] => Some(*one),
-        _ => None,
+        _ => names.iter().copied().find(|n| *n == package),
     }
 }
 
@@ -208,7 +226,7 @@ fn parse(stdout: &[u8]) -> Result<Vec<Record>, DevError> {
             .get("package_id")
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| malformed("missing `package_id`"))?
-            .to_owned();
+            .into();
         let features = val
             .get("features")
             .and_then(serde_json::Value::as_array)
@@ -233,165 +251,30 @@ fn parse(stdout: &[u8]) -> Result<Vec<Record>, DevError> {
     Ok(records)
 }
 
-/// A target or package name as cargo takes it: literal, or a glob when it
-/// holds `*`, `?` or `[`.
-enum NamePattern {
-    Literal(String),
-    Glob(globset::GlobMatcher),
-}
-
-impl NamePattern {
-    fn new(raw: &str) -> Result<Self, DevError> {
-        if raw.contains(['*', '?', '[']) {
-            let glob = globset::Glob::new(raw)
-                .map_err(|e| DevError::Build(format!("invalid name pattern `{raw}`: {e}")))?;
-            Ok(Self::Glob(glob.compile_matcher()))
-        } else {
-            Ok(Self::Literal(raw.to_owned()))
+/// Recover the package name when Cargo provided only an artifact ID.
+/// Passthrough needs this for a named package outside the workspace, and
+/// test output uses it to label harnesses and diagnostics. Cargo before
+/// 1.77 serialized IDs as `name version (source)`, including for pinned
+/// toolchains. Keep that form as well as modern URL IDs.
+pub(crate) fn package_name_from_id(id: &str) -> String {
+    if let Some((name, _)) = id.split_once(' ') {
+        return name.to_owned();
+    }
+    if let Some((base, fragment)) = id.rsplit_once('#') {
+        if let Some((name, _)) = fragment.rsplit_once('@') {
+            return name.to_owned();
         }
+        // A bare version fragment implies the name from the URL path.
+        let path = base.split_once('?').map_or(base, |(path, _)| path);
+        let path = path.trim_end_matches('/');
+        return path.rsplit('/').next().unwrap_or(path).to_owned();
     }
-
-    fn matches(&self, name: &str) -> bool {
-        match self {
-            Self::Literal(literal) => literal == name,
-            Self::Glob(glob) => glob.is_match(name),
-        }
-    }
-}
-
-/// The parts of a cargo package id or spec: `name`, `name@ver`, `name:ver`,
-/// `url`, `url#ver`, `url#name`, `url#name@ver`, and the legacy
-/// `name ver (url)` id. A URL may carry a `kind+` source prefix.
-#[derive(Debug, PartialEq, Eq)]
-struct IdParts {
-    source: Option<String>,
-    name: Option<String>,
-    version: Option<String>,
-}
-
-fn split_name_version(text: &str) -> (String, Option<String>) {
-    match text.split_once(['@', ':']) {
-        Some((name, version)) => (name.to_owned(), Some(version.to_owned())),
-        None => (text.to_owned(), None),
-    }
-}
-
-fn last_segment(url: &str) -> Option<String> {
-    let path = url.split(['?', '#']).next().unwrap_or(url);
-    path.trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-}
-
-fn id_parts(text: &str) -> IdParts {
-    if let Some((name, rest)) = text.split_once(' ') {
-        // Legacy `name ver (source)`.
-        let mut rest = rest.splitn(2, ' ');
-        let version = rest.next().map(str::to_owned);
-        let source = rest
-            .next()
-            .map(|s| s.trim_start_matches('(').trim_end_matches(')').to_owned());
-        return IdParts {
-            source,
-            name: Some(name.to_owned()),
-            version,
-        };
-    }
-    if !text.contains("://") {
-        let (name, version) = split_name_version(text);
-        return IdParts {
-            source: None,
-            name: Some(name),
-            version,
-        };
-    }
-    let (url, fragment) = match text.split_once('#') {
-        Some((url, fragment)) => (url, Some(fragment)),
-        None => (text, None),
-    };
-    let (name, version) = match fragment {
-        None => (last_segment(url), None),
-        Some(fragment) if fragment.starts_with(|c: char| c.is_ascii_digit()) => {
-            (last_segment(url), Some(fragment.to_owned()))
-        }
-        Some(fragment) => {
-            let (name, version) = split_name_version(fragment);
-            (Some(name), version)
-        }
-    };
-    IdParts {
-        source: Some(url.to_owned()),
-        name,
-        version,
-    }
-}
-
-/// A `-p` spec, matched against a record's `package_id`.
-struct PackageSpec {
-    raw: String,
-    name: Option<String>,
-    pattern: Option<NamePattern>,
-    version: Option<String>,
-    source: Option<String>,
-}
-
-impl PackageSpec {
-    fn parse(raw: &str) -> Result<Self, DevError> {
-        let parts = id_parts(raw);
-        let pattern = parts.name.as_deref().map(NamePattern::new).transpose()?;
-        Ok(Self {
-            raw: raw.to_owned(),
-            name: parts.name,
-            pattern,
-            version: parts.version,
-            source: parts.source,
-        })
-    }
-
-    fn matches(&self, package_id: &str) -> bool {
-        let id = id_parts(package_id);
-        let name_ok = match (&self.pattern, &id.name) {
-            (None, _) => true,
-            (Some(pattern), Some(name)) => pattern.matches(name),
-            (Some(_), None) => false,
-        };
-        // A partial version (`1.2`) matches every version it prefixes.
-        let version_ok = match (&self.version, &id.version) {
-            (None, _) => true,
-            (Some(want), Some(have)) => {
-                have == want
-                    || have
-                        .strip_prefix(want.as_str())
-                        .is_some_and(|r| r.starts_with('.'))
-            }
-            (Some(_), None) => false,
-        };
-        // A spec without a `kind+` prefix matches any source kind; one with
-        // it must match the kind too.
-        let source_ok = match (&self.source, &id.source) {
-            (None, _) => true,
-            (Some(want), Some(have)) => {
-                let have = if want.contains('+') {
-                    have.as_str()
-                } else {
-                    have.split_once('+').map_or(have.as_str(), |(_, url)| url)
-                };
-                have == want
-                    || have
-                        .strip_prefix(want.as_str())
-                        .is_some_and(|r| r.starts_with('?'))
-            }
-            (Some(_), None) => false,
-        };
-        name_ok && version_ok && source_ok
-    }
+    id.to_owned()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Selector, find};
+    use super::{Packages, Selector, Target, find};
 
     fn record(id: &str, kind: &str, name: &str, path: &str, test: bool) -> String {
         format!(
@@ -407,15 +290,16 @@ mod tests {
     const ENGINE2: &str = "path+file:///w/engine#engine@2.0.0";
     const ENGINE1: &str = "registry+https://github.com/rust-lang/crates.io-index#engine@1.0.0";
 
-    fn sel<'a>(
-        package: Option<&'a str>,
-        bin: Option<&'a str>,
-        example: Option<&'a str>,
-    ) -> Selector<'a> {
+    fn sel<'a>(package: Option<(&'a str, &str)>, target: Target<'a>) -> Selector<'a> {
         Selector {
-            package,
-            bin,
-            example,
+            packages: match package {
+                Some((name, id)) => Packages::Named {
+                    name,
+                    id: Some(id.into()),
+                },
+                None => Packages::Default(None),
+            },
+            target,
         }
     }
 
@@ -437,12 +321,12 @@ mod tests {
                 false,
             ),
         ]);
-        let err = find(&out, &sel(Some("app"), Some("app"), None))
+        let err = find(&out, &sel(Some(("app", APP)), Target::Bin("app")))
             .expect_err("refused")
             .to_string();
         assert!(err.contains("2 executables for bin `app`"), "{err}");
         assert!(err.contains("build.target"), "{err}");
-        let err = find(&out, &sel(Some("app"), None, None))
+        let err = find(&out, &sel(Some(("app", APP)), Target::Default))
             .expect_err("refused")
             .to_string();
         assert!(err.contains("2 executables"), "{err}");
@@ -460,14 +344,14 @@ mod tests {
                 false,
             ),
         ]);
-        let ex = find(&out, &sel(Some("app"), None, Some("demo"))).expect("selected");
+        let ex = find(&out, &sel(Some(("app", APP)), Target::Example("demo"))).expect("selected");
         assert!(ex.path.ends_with("examples/demo"));
-        let bin = find(&out, &sel(Some("app"), Some("demo"), None)).expect("selected");
+        let bin = find(&out, &sel(Some(("app", APP)), Target::Bin("demo"))).expect("selected");
         assert!(bin.path.ends_with("debug/demo"));
     }
 
     #[test]
-    fn package_spec_qualifiers_exclude_other_versions() {
+    fn package_identity_excludes_other_versions_and_sources() {
         // The requested package's sole bin is `worker`; a dependency of the
         // same name but another version supplies a bin named like the package.
         let out = stdout(&[
@@ -480,13 +364,8 @@ mod tests {
                 false,
             ),
         ]);
-        let got = find(&out, &sel(Some("engine@2.0.0"), None, None)).expect("selected");
+        let got = find(&out, &sel(Some(("engine", ENGINE2)), Target::Default)).expect("selected");
         assert_eq!(got.target, "worker");
-        let got = find(&out, &sel(Some("engine:2"), None, None)).expect("selected");
-        assert_eq!(got.target, "worker");
-        let got = find(&out, &sel(Some("file:///w/engine#2.0"), None, None)).expect("selected");
-        assert_eq!(got.target, "worker");
-        assert!(find(&out, &sel(Some("registry+file:///w/engine"), None, None)).is_err());
     }
 
     #[test]
@@ -496,7 +375,7 @@ mod tests {
             record(APP, "bin", "app", "/w/target/debug/app", false),
         ]);
         assert_eq!(
-            find(&out, &sel(Some("app"), None, None))
+            find(&out, &sel(Some(("app", APP)), Target::Default))
                 .expect("selected")
                 .target,
             "app"
@@ -505,22 +384,17 @@ mod tests {
             record(APP, "bin", "helper", "/w/target/debug/helper", false),
             record(APP, "bin", "other", "/w/target/debug/other", false),
         ]);
-        let err = find(&out, &sel(Some("app"), None, None))
+        let err = find(&out, &sel(Some(("app", APP)), Target::Default))
             .expect_err("refused")
             .to_string();
         assert!(err.contains("none is named like it"), "{err}");
     }
 
     #[test]
-    fn globs_filter_as_predicates_and_test_units_are_skipped() {
+    fn default_member_filter_skips_dependency_and_test_units() {
+        let app = "path+file:///w/app-cli#0.1.0";
         let out = stdout(&[
-            record(
-                "path+file:///w/app-cli#0.1.0",
-                "bin",
-                "cli",
-                "/w/target/debug/cli",
-                false,
-            ),
+            record(app, "bin", "cli", "/w/target/debug/cli", false),
             record(
                 "path+file:///w/tools#0.1.0",
                 "bin",
@@ -528,41 +402,30 @@ mod tests {
                 "/w/target/debug/helper",
                 false,
             ),
-            record(
-                "path+file:///w/app-cli#0.1.0",
-                "bin",
-                "cli",
-                "/w/target/debug/deps/cli-abc",
-                true,
-            ),
+            record(app, "bin", "cli", "/w/target/debug/deps/cli-abc", true),
         ]);
-        assert_eq!(
-            find(&out, &sel(Some("app-*"), None, None))
-                .expect("selected")
-                .target,
-            "cli"
-        );
-        assert_eq!(
-            find(&out, &sel(None, Some("c*"), None))
-                .expect("selected")
-                .target,
-            "cli"
-        );
+        let selector = Selector {
+            packages: Packages::Default(Some(vec![app.into()])),
+            target: Target::Default,
+        };
+        assert_eq!(find(&out, &selector).expect("selected").target, "cli");
     }
 
     #[test]
     fn no_selector_needs_exactly_one_executable() {
         let one = stdout(&[record(APP, "bin", "app", "/w/target/release/app", false)]);
         assert_eq!(
-            find(&one, &sel(None, None, None)).expect("selected").target,
+            find(&one, &sel(None, Target::Default))
+                .expect("selected")
+                .target,
             "app"
         );
         let two = stdout(&[
             record(APP, "bin", "app", "/w/target/release/app", false),
             record(APP, "bin", "b", "/w/target/release/b", false),
         ]);
-        assert!(find(&two, &sel(None, None, None)).is_err());
-        let err = find(b"", &sel(None, None, None))
+        assert!(find(&two, &sel(None, Target::Default)).is_err());
+        let err = find(b"", &sel(None, Target::Default))
             .expect_err("refused")
             .to_string();
         assert!(err.contains("no executable"), "{err}");

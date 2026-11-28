@@ -465,18 +465,32 @@ fn clean_sidecar_fifos(state: &layout::ProjectState, c: &Cleaner) -> Result<(), 
     use crate::sidecar::namespace;
     // Acquiring the namespace lock may create it and may wait for a live
     // creator. Without it, a FIFO could be between creation and reader open.
-    if c.dry_run || !state.root().is_dir() {
+    if c.dry_run {
         return Ok(());
     }
-    let Some(_lock) =
-        namespace::NamespaceLock::acquire(state.root(), namespace::Access::Sweep, true)?
-    else {
-        return Err(DevError::Internal(
-            "a waiting namespace lock returned none".into(),
+    let root = state.root();
+    match std::fs::metadata(root) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            output::warn(&format!(
+                "sidecar FIFO scan incomplete: cannot inspect {}: {error}",
+                output::path(root)
+            ));
+            return Ok(());
+        }
+    }
+    let sweep = namespace::Sweep::acquire(root)?;
+    let scan = sweep.abandoned();
+    if let Some(error) = scan.first_error {
+        output::warn(&format!(
+            "sidecar FIFO scan incomplete ({}): {error}",
+            output::count(scan.failures, "error")
         ));
-    };
+    }
     let mut removed = 0usize;
-    for fifo in namespace::abandoned(state.root()) {
+    for fifo in scan.paths {
         removed += usize::from(c.file(&fifo)?);
     }
     if removed > 0 {

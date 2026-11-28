@@ -625,14 +625,20 @@ fn classify_exact_failure(
 }
 
 /// A command [`spawn_exact`] runs, made by [`ChildPolicy::exact`]: only its
-/// streams can be set, so its environment is the inherited one with the
-/// command's own changes and its `argv[0]` its program, which is what
-/// `spawn_exact` passes to `execve`.
+/// streams and added variables can be set, so its environment is the
+/// inherited one with the command's own changes and its `argv[0]` its
+/// program, which is what `spawn_exact` passes to `execve`. A variable added
+/// here (a byte-valued path such as the marker FIFO) sits outside the policy.
 pub(crate) struct ExactCommand {
     inner: Command,
 }
 
 impl ExactCommand {
+    pub(crate) fn env(&mut self, name: &str, value: &OsStr) -> &mut Self {
+        self.inner.env(name, value);
+        self
+    }
+
     pub(crate) fn stdin(&mut self, stdio: Stdio) -> &mut Self {
         self.inner.stdin(stdio);
         self

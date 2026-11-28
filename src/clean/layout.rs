@@ -13,8 +13,6 @@ use std::path::{Path, PathBuf};
 
 use crate::config;
 
-pub(crate) const RUSTFLAGS_TARGET_PREFIX: &str = crate::target_namespace::RUSTFLAGS_PREFIX;
-
 /// The project-local state directory's name, relative to the project root.
 pub(crate) const PROJECT_STATE_DIR: &str = ".brokkr";
 
@@ -514,7 +512,7 @@ impl<'a> PrefixedTargets<'a> {
 
     /// Sweep and live-tree bench caches, including earlier key formats.
     pub(crate) fn rustflags(target_root: &'a Path) -> Self {
-        Self::new(target_root, RUSTFLAGS_TARGET_PREFIX)
+        Self::new(target_root, crate::target_namespace::RUSTFLAGS_PREFIX)
     }
 
     pub(crate) fn existing_dirs(&self) -> Vec<PathBuf> {

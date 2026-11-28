@@ -1,5 +1,7 @@
 //! Launch wire format and layout shared with the standalone no-std helper.
 
+/// The helper uses this basename for plan and probe modes. A copy under
+/// another name is a peer launcher.
 pub(crate) const HELPER_NAME: &str = "brokkr-launch";
 pub(crate) const PLAN_MODE: &str = "--plan";
 pub(crate) const PROBE_MODE: &str = "--probe";

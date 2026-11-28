@@ -64,15 +64,17 @@ it's a proxy for page-cache state: together with `prev.input_file` it tells
 
 ## Sidecar
 
-The sidecar profiler samples a measured child's `/proc/PID/stat`,
-`/proc/PID/io` and `/proc/PID/status` every 100 ms and reads phase markers
-from a FIFO. It buffers its data in memory during the run and hands it to
-the script-bench runner after the child exits, which stores it with the run
-in the bench store.
+The sidecar profiler samples a measured child's procfs metrics every 100 ms
+and reads phase markers from a FIFO. It buffers its data in memory during
+the run and hands it to the script-bench runner after the child exits. The
+runner stores it with the run in the bench store.
 
 The child gets a `BROKKR_MARKER_FIFO` env var pointing to a named pipe,
 `.brokkr/.sidecar-TOKEN.fifo`, with a fresh 128-bit random token per
 measured child. `brokkr man clean` says what `brokkr clean` removes.
+The child receives the path as filesystem bytes. The stored environment
+uses replacement characters for bytes that aren't UTF-8. An unlink
+failure is recorded in the run log.
 
 Only a child brokkr attaches a FIFO to gets the variable. brokkr drops
 `BROKKR_MARKER_FIFO` and `BROKKR_HARNESS_ARTEFACT_DIR` from its own
@@ -235,10 +237,14 @@ short child reads `0ms` there; the JSONL has microseconds.
 
 ## Sample fields
 
-Each 100 ms sample is assembled from three files, and **all three reads must
-succeed or the whole sample is dropped**: a partial read at process exit
-would corrupt phase deltas. The field names below are the tokens `--fields`,
-`--where` and `--stat` accept. `t` is always present in `--samples` JSON.
+brokkr opens the child's procfs directory before it waits for the child.
+It samples only when procfs uses the same PID namespace as brokkr. **All
+three metric reads and the clock reading must succeed to keep a sample.**
+The run log counts failed samples for each child. Missing or unparseable
+I/O and status fields in a read that succeeded still appear as zero.
+
+The field names below are the tokens `--fields`, `--where` and `--stat`
+accept. `t` is always present in `--samples` JSON.
 
 | Field | Source | Meaning |
 |---|---|---|
@@ -302,9 +308,9 @@ microseconds (see "The clock"):
 - **Marker**: `US NAME`. Each gets a monotonic `marker_idx` in arrival order.
   The last name seen is also recorded, with the time it was seen, on the live
   hold's in-memory observation table. So `brokkr lock` shows it as `last
-  marker: NAME (12s ago)` over the holder's control socket. The table entry
-  is cleared whenever a FIFO is created or dropped, so an earlier run's marker
-  in the same hold never stands in for the current run's. Markers are
+  marker: NAME (12s ago)` over the holder's control socket. The display uses
+  the latest observed marker from any open capture in the hold. Closing a
+  capture removes its own marker from the display. Markers are
   point-in-time bookmarks: the protocol itself knows nothing about spans or
   pairs. The name is untrusted text; every JSONL view encodes it with
   serde_json, so control characters are escaped.
@@ -770,11 +776,18 @@ memory blow-up takes the benchmarked process, not the host.
 
 ## Capture limits
 
-Samples, markers, counters and FIFO records have explicit limits. The sample,
-marker and counter budgets apply across all iterations in one measurement, so
-a large iteration count can't multiply the retained trajectory without
-bound. Overlong FIFO records are discarded through their newline without
-growing the temporary line buffer.
+One script-bench run shares the following retention limits across all
+children and iterations, in execution order.
+
+- 100,000 samples
+- 10,000 markers and terminal records combined
+- 20,000 counters and sealing emissions combined
+- 4,096 call-id census entries. An id seen by two children uses one entry
+  in each child's census.
+
+Earlier children can use up the budget. brokkr still reads the FIFO and
+honors a stop marker after the retention limit. It discards an overlong
+FIFO record through its newline without growing the line buffer.
 
 Reading the FIFO is bounded too. Each supervisor tick consumes at most 4 MiB
 of it, discarded bytes included, so a child writing without pause can't hold
@@ -783,18 +796,19 @@ tick. After the child ends, one last drain reads at most 16 MiB. A child's
 descendant still writing past that leaves records possibly unread, which
 counts as an omission like the limits above.
 
-A sealing emission counts against the counter limit and a terminal record
-against the marker limit. A FIFO read error is an omission too.
+A FIFO read error counts as a possible omission.
 
-When anything is omitted, the run warns naming each cause:
+The run warns about the following causes of incomplete capture.
 
 - rejected lines
 - records possibly unread
 - the marker or counter limit
 - the sample limit
+- the call-id census limit
 - cut child output
 
-It also stores a truncation flag with that iteration's sidecar data.
+The run stores capture-loss flags and a census overflow flag with each
+affected child's sidecar data.
 `brokkr sidecar` warns when a selected trajectory is incomplete. For typed
 sessions, it names the UUID and each affected run index in the selection.
 With `--run all`, it uses the stored flags even if the session's run count

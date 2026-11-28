@@ -77,9 +77,10 @@ impl Purpose {
         match self {
             Self::Run | Self::Build => Policy {
                 features: true,
-                // `build::cargo_build` isolates a worktree's target dir itself,
-                // because the same override must reach its metadata query and
-                // executable lookup too; `run --commit` builds through it.
+                // `build::cargo_build` sets the worktree target override for
+                // its build, metadata query and executable lookup. Foreground
+                // `run --commit` sets it in `runnables::cmd_run` for the
+                // `cargo_captured` build and the `cargo run` that launches it.
                 worktree_target: false,
                 dev_flag: None,
                 release_flag: Some("--release"),

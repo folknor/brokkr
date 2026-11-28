@@ -47,7 +47,7 @@ pub fn run(
         .filter(|dep| dep.scope == ManifestDependencyScope::Workspace)
         .map(|dep| dep.key.to_owned())
         .collect();
-    validate_ignore(ignore, &declared)?;
+    let ignored = resolve_ignores(ignore, &declared)?;
     if declared.is_empty() {
         return Ok(Vec::new());
     }
@@ -61,42 +61,36 @@ pub fn run(
     }
 
     Ok(declared
-        .into_iter()
-        .filter(|d| !used.contains(d.as_str()) && !ignored(d, ignore))
-        .map(|krate| UnusedWorkspaceDepEvent { krate })
+        .iter()
+        .filter(|d| !used.contains(d.as_str()) && !ignored.contains(d.as_str()))
+        .map(|krate| UnusedWorkspaceDepEvent {
+            krate: krate.clone(),
+        })
         .collect())
 }
 
-/// Whether `name` matches any ignore entry - exact, or a `*`-suffixed prefix.
-///
-/// A bare `"*"` is treated literally (exact match against a crate named `*`,
-/// i.e. never), not as an empty prefix: `strip_suffix('*')` on it yields `""`,
-/// and `starts_with("")` is always true, which would silently disable the whole
-/// phase.
-fn ignored(name: &str, ignore: &[String]) -> bool {
-    ignore.iter().any(|ig| ignore_entry_matches(name, ig))
-}
-
-fn ignore_entry_matches(name: &str, entry: &str) -> bool {
-    match entry.strip_suffix('*') {
-        Some("") => entry == name,
-        Some(prefix) => name.starts_with(prefix),
-        None => entry == name,
-    }
-}
-
-fn validate_ignore(ignore: &[String], declared: &BTreeSet<String>) -> Result<(), DevError> {
+/// Resolve ignores against Cargo's workspace root. Config loading and focus
+/// mode can accept these strings without inspecting workspace dependencies.
+fn resolve_ignores<'a>(
+    ignore: &[String],
+    declared: &'a BTreeSet<String>,
+) -> Result<BTreeSet<&'a str>, DevError> {
+    let mut ignored = BTreeSet::new();
     for entry in ignore {
-        if !declared
-            .iter()
-            .any(|name| ignore_entry_matches(name, entry))
-        {
+        // Treat a bare "*" literally. An empty prefix would exempt every key.
+        let prefix = entry.strip_suffix('*').filter(|prefix| !prefix.is_empty());
+        let mut matches = declared.iter().map(String::as_str).filter(|name| {
+            prefix.map_or(*name == entry.as_str(), |prefix| name.starts_with(prefix))
+        });
+        let Some(first) = matches.next() else {
             return Err(DevError::Config(format!(
                 "[deps].workspace_dep_ignore entry {entry:?} matches no [workspace.dependencies] key"
             )));
-        }
+        };
+        ignored.insert(first);
+        ignored.extend(matches);
     }
-    Ok(())
+    Ok(ignored)
 }
 
 /// Names of deps this manifest inherits from the workspace
@@ -164,12 +158,14 @@ libc = { workspace = true }\n";
     #[test]
     fn ignore_matches_exact_and_prefix_glob() {
         let ignore = vec!["lychee".to_string(), "cargo-*".to_string()];
-        assert!(ignored("lychee", &ignore));
-        assert!(ignored("cargo-machete", &ignore));
-        assert!(ignored("cargo-nextest", &ignore));
-        assert!(!ignored("serde", &ignore));
-        // "cargo" lacks the trailing hyphen, so the `cargo-*` glob misses it.
-        assert!(!ignored("cargo", &ignore));
+        let declared = ["lychee", "cargo-machete", "cargo-nextest", "serde", "cargo"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            resolve_ignores(&ignore, &declared).unwrap(),
+            BTreeSet::from(["lychee", "cargo-machete", "cargo-nextest"])
+        );
     }
 
     #[test]
@@ -177,22 +173,27 @@ libc = { workspace = true }\n";
         // A lone "*" must not silently disable the phase (empty-prefix match).
         // It is treated literally: only a crate actually named "*" would match.
         let ignore = vec!["*".to_string()];
-        assert!(!ignored("serde", &ignore));
-        assert!(!ignored("tokio", &ignore));
-        assert!(ignored("*", &ignore));
+        let declared = ["serde", "tokio", "*"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            resolve_ignores(&ignore, &declared).unwrap(),
+            BTreeSet::from(["*"])
+        );
     }
 
     #[test]
     fn unmatched_ignore_entries_are_rejected() {
         let declared = ["serde", "tokio"].into_iter().map(str::to_owned).collect();
-        assert!(validate_ignore(&["ser*".into()], &declared).is_ok());
-        let error = validate_ignore(&["missing".into()], &declared).unwrap_err();
+        assert!(resolve_ignores(&["ser*".into()], &declared).is_ok());
+        let error = resolve_ignores(&["missing".into()], &declared).unwrap_err();
         assert!(
             error
                 .to_string()
                 .contains("matches no [workspace.dependencies] key")
         );
-        assert!(validate_ignore(&["anything*".into()], &BTreeSet::new()).is_err());
+        assert!(resolve_ignores(&["anything*".into()], &BTreeSet::new()).is_err());
     }
 
     fn metadata_for(root: &Path, member_manifest: &Path) -> CargoMetadata {

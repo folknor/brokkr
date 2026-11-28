@@ -141,7 +141,8 @@ Bare `brokkr clean` removes the following paths after store maintenance:
   parses the token. A live brokkr always holds its FIFO's read end. Each
   creator holds `.brokkr/.sidecar.lock` shared across the window before it
   opens one, and the sweep holds it exclusive (clean waits for it); the lock
-  file stays.
+  file stays. An incomplete scan warns once and clean still removes the
+  abandoned FIFOs it confirmed.
 - **Elivagar**: nothing. elivagar-devkit's own clean removes what brokkr
   swept for it before (scratch, `tilegen_tmp`, `corpus-calibrands/`, the
   corpus-sort spill directories and the tilegen archive store).

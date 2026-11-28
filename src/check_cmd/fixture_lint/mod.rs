@@ -33,6 +33,7 @@ mod lock;
 mod manifest;
 mod walk;
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::config::FixtureLint;
@@ -54,11 +55,10 @@ pub(super) fn run_fixture_lint_phase(
         );
         return Ok(());
     }
-    let main_target = crate::build::project_info(Some(project_root))?.target_dir;
     let mut ok = true;
     let mut summaries = Vec::new();
     for f in fixtures {
-        match lint_fixture(project_root, &main_target, f, commands)? {
+        match lint_fixture(project_root, f, commands)? {
             Some(summary) => summaries.push(summary),
             None => ok = false,
         }
@@ -119,24 +119,29 @@ fn resolve_seed(
 /// `Ok(None)` on reported findings, `Err` on an operational failure.
 fn lint_fixture(
     project_root: &Path,
-    main_target: &Path,
     f: &FixtureLint,
     commands: bool,
 ) -> Result<Option<String>, DevError> {
     output::status(&format!("fixture-lint {}", f.name));
-    let dir = project_root.join(&f.path);
-    let target_dir = main_target.join(format!(
-        "{}{}",
-        crate::target_namespace::FIXTURE_PREFIX,
-        f.name
-    ));
+    let preflight = match preflight(project_root, f) {
+        Ok(preflight) => preflight,
+        Err(findings) => {
+            for finding in findings {
+                fail(&f.name, &finding);
+            }
+            return Ok(None);
+        }
+    };
+    let dir = &preflight.dir;
+    let target_dir = crate::build::project_info(Some(project_root))?
+        .target_dir
+        .join(format!(
+            "{}{}",
+            crate::target_namespace::FIXTURE_PREFIX,
+            f.name
+        ));
     let target_env = target_dir.to_string_lossy().into_owned();
-    let env: Vec<(&str, &str)> = vec![("CARGO_TARGET_DIR", target_env.as_str())];
-
-    if let Err(msg) = preflight(project_root, &dir, f) {
-        fail(&f.name, &msg);
-        return Ok(None);
-    }
+    let env = [("CARGO_TARGET_DIR", target_env.as_str())];
 
     let main_meta = crate::cargo::metadata::load(
         project_root,
@@ -149,7 +154,7 @@ fn lint_fixture(
     )?;
     let inputs = FixtureInputs {
         project_root,
-        dir: &dir,
+        preflight: &preflight,
         target_dir: &target_dir,
         env: &env,
         main_meta: &main_meta,
@@ -185,12 +190,14 @@ fn lint_fixture(
             return Ok(None);
         }
     };
+    // A detached fixture copy would change Cargo and Clippy config discovery
+    // and break manifest-relative dependencies on sibling project crates.
     lock::with_seed(
         &dir.join("Cargo.lock"),
         main_lock.as_bytes(),
         &f.name,
         || {
-            if !resolve_seed(f, &dir, &env, commands)? {
+            if !resolve_seed(f, dir, &env, commands)? {
                 return Ok(None);
             }
             validate_fixture(f, &inputs, Some(&main_packages))
@@ -200,7 +207,7 @@ fn lint_fixture(
 
 struct FixtureInputs<'a> {
     project_root: &'a Path,
-    dir: &'a Path,
+    preflight: &'a FixturePreflight,
     target_dir: &'a Path,
     env: &'a [(&'a str, &'a str)],
     main_meta: &'a crate::cargo::metadata::CargoMetadata,
@@ -215,14 +222,18 @@ fn validate_fixture(
 ) -> Result<Option<String>, DevError> {
     let FixtureInputs {
         project_root,
-        dir,
+        preflight,
         target_dir,
         env,
         main_meta,
         commands,
     } = *inputs;
+    let FixturePreflight { dir, manifest } = preflight;
     // A fixture entry can reseed or restore this lock at the same path.
     // Read the graph that belongs to this entry's current lockfile.
+    // Configured variants can use wrappers that only implement clean and
+    // clippy. Keep metadata on the base invocation and check the observed
+    // target against that snapshot.
     let fixture_meta = crate::cargo::metadata::load_fresh(
         dir,
         &crate::cargo::metadata::Query {
@@ -263,25 +274,14 @@ fn validate_fixture(
         &fixture.root_id,
     ));
 
-    let manifest = match std::fs::read_to_string(project_root.join(&f.manifest))
-        .map_err(|e| e.to_string())
-        .and_then(|t| manifest::Manifest::parse(&t))
-    {
-        Ok(m) => m,
-        Err(e) => {
-            let shown = output::path(&f.manifest);
-            fail(&f.name, &format!("manifest {shown}: {e}"));
-            return Ok(None);
-        }
-    };
-    findings.extend(inventory(&fixture, &manifest));
+    findings.extend(module_findings(&fixture, manifest));
     if !findings.is_empty() {
         for finding in &findings {
             fail(&f.name, finding);
         }
         return Ok(None);
     }
-    if !lint_variants(project_root, f, &fixture, &manifest, env, commands)? {
+    if !lint_variants(project_root, f, &fixture, manifest, env, commands)? {
         return Ok(None);
     }
     let expectations: usize = manifest.files.values().map(Vec::len).sum();
@@ -305,7 +305,7 @@ fn lint_variants(
     commands: bool,
 ) -> Result<bool, DevError> {
     let fixture_lock_path = fixture.dir.join("Cargo.lock");
-    let lock_before = std::fs::read(&fixture_lock_path).map_err(|e| {
+    let lock_before = lock::read_lock_bytes(&fixture_lock_path).map_err(|e| {
         std::io::Error::new(
             e.kind(),
             format!(
@@ -314,47 +314,88 @@ fn lint_variants(
             ),
         )
     })?;
-    let variants = f.variants.iter().try_fold(true, |ok, v| {
-        lint_variant(project_root, f, v, fixture, manifest, env, commands).map(|passed| ok & passed)
-    });
-    // Check even when a variant could not run to completion.
-    let lock_check = lock::verify_unchanged(&fixture_lock_path, &lock_before);
-    if let Err(e) = &lock_check {
-        fail(&f.name, e);
+    let mut ok = true;
+    for variant in &f.variants {
+        let label = format!("{}/{}", f.name, variant.name);
+        let invocation = FixtureInvocation::new(project_root, fixture, variant, env, commands);
+        let outcome = lint_variant(&label, f, fixture, manifest, &invocation);
+        // Check even on an operational error. Stop on drift so the next
+        // variant cannot run against a different graph or undo the change.
+        let unchanged = lock::verify_unchanged(&fixture_lock_path, &lock_before);
+        if let Err(e) = &unchanged {
+            fail(&label, e);
+        }
+        ok &= outcome?;
+        if unchanged.is_err() {
+            return Ok(false);
+        }
     }
-    Ok(variants? && lock_check.is_ok())
+    Ok(ok)
 }
 
-/// Checks that need only the filesystem and git.
-fn preflight(project_root: &Path, dir: &Path, f: &FixtureLint) -> Result<(), String> {
-    // In-tree means in-tree after `..` and symlinks: with `seed_lock` the
-    // phase rewrites the fixture's lock, and must never do that elsewhere.
+/// Static inputs needed before any Cargo call for this fixture.
+struct FixturePreflight {
+    dir: PathBuf,
+    manifest: manifest::Manifest,
+}
+
+fn preflight(project_root: &Path, f: &FixtureLint) -> Result<FixturePreflight, Vec<String>> {
+    let (dir, manifest_path) = preflight_paths(project_root, f).map_err(|e| vec![e])?;
+    let manifest = std::fs::read_to_string(&manifest_path)
+        .map_err(|e| e.to_string())
+        .and_then(|text| manifest::Manifest::parse(&text))
+        .map_err(|e| vec![format!("manifest {}: {e}", output::path(&f.manifest))])?;
+    let disk = on_disk(&dir).map_err(|e| vec![e])?;
+    let mut findings = Vec::new();
+    for file in disk
+        .iter()
+        .filter(|file| !manifest.files.contains_key(*file))
+    {
+        findings.push(format!("{file} is on disk but not in the manifest"));
+    }
+    for file in manifest.files.keys().filter(|file| !disk.contains(*file)) {
+        findings.push(format!("{file} is in the manifest but not on disk"));
+    }
+    if !findings.is_empty() {
+        return Err(findings);
+    }
+    Ok(FixturePreflight { dir, manifest })
+}
+
+fn preflight_paths(project_root: &Path, f: &FixtureLint) -> Result<(PathBuf, PathBuf), String> {
     let root = project_root
         .canonicalize()
         .map_err(|e| format!("{}: {e}", output::path(project_root)))?;
-    for (key, p) in [
-        ("path", dir.to_path_buf()),
-        ("manifest", project_root.join(&f.manifest)),
-    ] {
-        let canonical = p
+    // Use the checked directory for Cargo and seeding as well as preflight.
+    let resolve = |key: &str, path: &Path| {
+        let path = project_root.join(path);
+        let canonical = path
             .canonicalize()
-            .map_err(|e| format!("`{key}` {}: {e}", output::path(&p)))?;
+            .map_err(|e| format!("`{key}` {}: {e}", output::path(&path)))?;
         if !canonical.starts_with(&root) || (key == "path" && canonical == root) {
             return Err(format!(
                 "`{key}` {} resolves to {}, outside the project tree (or the root itself)",
-                output::path(&p),
+                output::path(&path),
                 output::path(&canonical)
             ));
         }
-    }
+        Ok(canonical)
+    };
+    let dir = resolve("path", &f.path)?;
+    let manifest = resolve("manifest", &f.manifest)?;
     let manifest_path = dir.join("Cargo.toml");
     let text = std::fs::read_to_string(&manifest_path)
         .map_err(|e| format!("{}: {e}", output::path(&manifest_path)))?;
     let toml: toml::Table =
         toml::from_str(&text).map_err(|e| format!("{}: {e}", output::path(&manifest_path)))?;
-    if !toml.contains_key("workspace") || !toml.contains_key("package") {
+    // Cargo allows a nonempty workspace table, for example [workspace] with
+    // resolver set. Check the member count in metadata, where Cargo resolves it.
+    if !["workspace", "package"]
+        .iter()
+        .all(|key| toml.get(*key).is_some_and(toml::Value::is_table))
+    {
         return Err(format!(
-            "{} must be its own single-package workspace: a [package] with an empty [workspace] table",
+            "{} must be its own single-package workspace with [package] and [workspace] tables",
             output::path(&manifest_path)
         ));
     }
@@ -372,7 +413,7 @@ fn preflight(project_root: &Path, dir: &Path, f: &FixtureLint) -> Result<(), Str
             ));
         }
     }
-    Ok(())
+    Ok((dir, manifest))
 }
 
 /// The fixture's package and selected target from its own resolve.
@@ -425,7 +466,11 @@ fn shape(dir: &Path, meta: &crate::cargo::metadata::CargoMetadata) -> Result<Fix
 fn relative(dir: &Path, path: &Path) -> Option<String> {
     let dir = dir.canonicalize().ok()?;
     let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let rel = path.strip_prefix(&dir).ok()?;
+    relative_name(&dir, &path)
+}
+
+fn relative_name(dir: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(dir).ok()?;
     Some(
         rel.components()
             .map(|c| c.as_os_str().to_string_lossy())
@@ -434,54 +479,87 @@ fn relative(dir: &Path, path: &Path) -> Option<String> {
     )
 }
 
-/// Every `.rs` file under the fixture dir, except its own `target/`.
-fn on_disk(dir: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
+/// Every `.rs` file under the canonical fixture dir, except its own `target/`.
+fn on_disk(dir: &Path) -> Result<BTreeSet<String>, String> {
+    use std::fs;
+    use std::io::ErrorKind;
+
+    let unreadable = |path: &Path, error: std::io::Error| {
+        format!("cannot inventory {}: {error}", output::path(path))
+    };
+    let mut out = BTreeSet::new();
+    let mut visited = BTreeSet::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&d) else {
+        if !visited.insert(d.clone()) {
             continue;
-        };
-        for e in entries.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                if !(d == dir && e.file_name() == "target") {
-                    stack.push(p);
+        }
+        let entries = fs::read_dir(&d).map_err(|e| unreadable(&d, e))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| unreadable(&d, e))?;
+            if d == dir && entry.file_name() == "target" {
+                continue;
+            }
+            let path = entry.path();
+            let kind = entry.file_type().map_err(|e| unreadable(&path, e))?;
+            let (physical, is_dir) = if kind.is_symlink() {
+                match path.canonicalize() {
+                    Ok(to) if to.starts_with(dir) => {
+                        let meta = fs::metadata(&to).map_err(|e| unreadable(&to, e))?;
+                        (to, meta.is_dir())
+                    }
+                    Ok(_) => continue,
+                    // Keep the name of a dangling .rs entry in the inventory.
+                    Err(e)
+                        if e.kind() == ErrorKind::NotFound
+                            || e.raw_os_error() == Some(libc::ELOOP) =>
+                    {
+                        (path.clone(), false)
+                    }
+                    Err(e) => return Err(unreadable(&path, e)),
                 }
-            } else if p.extension().is_some_and(|x| x == "rs") {
-                out.push(p);
+            } else {
+                (path.clone(), kind.is_dir())
+            };
+            if is_dir {
+                stack.push(physical);
+            } else if path.extension().is_some_and(|x| x == "rs")
+                && let Some(name) = relative_name(dir, &physical)
+            {
+                out.insert(name);
             }
         }
     }
-    out
+    Ok(out)
 }
 
-/// Two-sided inventory: the files on disk equal the files listed, and every
-/// listed file is reached unconditionally from the target root.
-fn inventory(fixture: &Fixture, manifest: &manifest::Manifest) -> Vec<String> {
-    let mut findings = Vec::new();
-    let disk: std::collections::BTreeSet<String> = on_disk(&fixture.dir)
+/// Every inventoried file must be reached unconditionally from the target root.
+fn module_findings(fixture: &Fixture, manifest: &manifest::Manifest) -> Vec<String> {
+    let walk = walk::walk(&fixture.target.1);
+    let mut findings: Vec<_> = walk
+        .refusals
         .iter()
-        .filter_map(|p| relative(&fixture.dir, p))
+        .map(|r| format!("module walk: {r}"))
         .collect();
-    for f in disk.iter().filter(|f| !manifest.files.contains_key(*f)) {
-        findings.push(format!("{f} is on disk but not in the manifest"));
-    }
-    for f in manifest.files.keys().filter(|f| !disk.contains(*f)) {
-        findings.push(format!("{f} is in the manifest but not on disk"));
-    }
-    let w = walk::walk(&fixture.target.1);
-    findings.extend(w.refusals.iter().map(|r| format!("module walk: {r}")));
-    let reached: std::collections::BTreeSet<String> = w
+    // A fixture may compile a clean shared #[path] module outside its
+    // inventory. Requiring the entire reached set to equal the manifest
+    // would reject that layout, including unlisted modules using non-.rs names.
+    let reached: BTreeSet<String> = walk
         .reached
         .iter()
-        .filter_map(|p| relative(&fixture.dir, p))
+        .filter_map(|p| relative_name(&fixture.dir, p))
         .collect();
-    for f in manifest
-        .files
-        .keys()
-        .filter(|f| disk.contains(*f) && !reached.contains(*f))
+    // Also catch an in-scope module introduced after the disk preflight.
+    for name in reached
+        .iter()
+        .filter(|name| !manifest.files.contains_key(*name))
     {
+        let path = Path::new(name);
+        if !path.starts_with("target") && path.extension().is_some_and(|ext| ext == "rs") {
+            findings.push(format!("{name} is reached but not in the manifest"));
+        }
+    }
+    for f in manifest.files.keys().filter(|f| !reached.contains(*f)) {
         findings.push(format!(
             "{f} is not reached from {} through unconditional `mod` declarations - it may never compile",
             fixture.target.0
@@ -490,37 +568,66 @@ fn inventory(fixture: &Fixture, manifest: &manifest::Manifest) -> Vec<String> {
     findings
 }
 
+/// Both commands in a variant use the same cwd, additions and removals.
+struct FixtureInvocation<'a> {
+    cwd: &'a Path,
+    base_env: &'a [(&'a str, &'a str)],
+    values: Vec<(&'a str, String)>,
+    unset: Vec<&'a str>,
+    commands: bool,
+}
+
+impl<'a> FixtureInvocation<'a> {
+    fn new(
+        project_root: &Path,
+        fixture: &'a Fixture,
+        variant: &'a crate::config::FixtureVariant,
+        base_env: &'a [(&'a str, &'a str)],
+        commands: bool,
+    ) -> Self {
+        let root = project_root.to_string_lossy();
+        Self {
+            cwd: &fixture.dir,
+            base_env,
+            values: variant
+                .env
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.replace("{root}", &root)))
+                .collect(),
+            unset: variant.unset.iter().map(String::as_str).collect(),
+            commands,
+        }
+    }
+
+    fn run(&self, args: &[String]) -> Result<output::CapturedOutput, DevError> {
+        cargo_line(self.commands, &format!("cargo {}", args.join(" ")));
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut env = self.base_env.to_vec();
+        env.extend(
+            self.values
+                .iter()
+                .map(|(name, value)| (*name, value.as_str())),
+        );
+        // Keep the shared Cargo hook on clippy for dependency build scripts.
+        // Its computed values can override additions, and removals apply last.
+        output::run_cargo_unsetting(&refs, self.cwd, &env, &self.unset, Some(Phase::FixtureLint))
+    }
+}
+
 /// Lint one variant. `Ok(true)` on a pass; findings are reported here.
 fn lint_variant(
-    project_root: &Path,
+    label: &str,
     f: &FixtureLint,
-    v: &crate::config::FixtureVariant,
     fixture: &Fixture,
     manifest: &manifest::Manifest,
-    base_env: &[(&str, &str)],
-    commands: bool,
+    invocation: &FixtureInvocation<'_>,
 ) -> Result<bool, DevError> {
-    let label = format!("{}/{}", f.name, v.name);
     output::status(&format!("fixture-lint {label}"));
-    let root = project_root.to_string_lossy();
-    let values: Vec<(String, String)> = v
-        .env
-        .iter()
-        .map(|(k, val)| (k.clone(), val.replace("{root}", &root)))
-        .collect();
-    let mut env: Vec<(&str, &str)> = base_env.to_vec();
-    env.extend(values.iter().map(|(k, val)| (k.as_str(), val.as_str())));
-    let unset: Vec<&str> = v.unset.iter().map(String::as_str).collect();
-    let run = |args: &[String]| -> Result<output::CapturedOutput, DevError> {
-        cargo_line(commands, &format!("cargo {}", args.join(" ")));
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        output::run_cargo_unsetting(&refs, &fixture.dir, &env, &unset, Some(Phase::FixtureLint))
-    };
 
-    let clean = run(&["clean".into(), "-p".into(), fixture.root_name.clone()])?;
+    let clean = invocation.run(&["clean".into(), "-p".into(), fixture.root_name.clone()])?;
     if !clean.success() {
         fail(
-            &label,
+            label,
             &format!(
                 "cargo clean -p {} failed, so freshness cannot be guaranteed:\n{}",
                 fixture.root_name,
@@ -535,7 +642,7 @@ fn lint_variant(
     args.push("--message-format=json".into());
     args.push("--".into());
     args.extend(f.lint_args.iter().cloned());
-    let captured = run(&args)?;
+    let captured = invocation.run(&args)?;
     let stdout = String::from_utf8_lossy(&captured.stdout);
     let diagnostics = crate::cargo_json::parse_cargo_diagnostics(&stdout);
 
@@ -560,7 +667,7 @@ fn lint_variant(
     let observed = fixture_warnings(diagnostics, fixture, manifest, &mut failures);
     failures.extend(manifest::verdict(manifest, &observed));
     for failure in &failures {
-        fail(&label, failure);
+        fail(label, failure);
     }
     Ok(failures.is_empty())
 }
@@ -624,22 +731,32 @@ fn fresh_artifact(stdout: &str, fixture: &Fixture) -> bool {
     struct Target {
         name: String,
         kind: Vec<String>,
+        src_path: Option<PathBuf>,
     }
     #[derive(serde::Deserialize)]
     struct Profile {
         test: bool,
     }
     let root = fixture.root_id.to_string();
+    let (target_name, target_source) = &fixture.target;
     stdout
         .lines()
         .filter_map(|l| serde_json::from_str::<Artifact>(l).ok())
         .any(|a| {
             a.reason == "compiler-artifact"
                 && a.package_id == root
-                && a.target.name == fixture.target.0
+                && &a.target.name == target_name
                 && TargetClass::of(&a.target.kind) == Some(fixture.class)
                 && !a.fresh
                 && !a.profile.test
+                && a.target.src_path.is_none_or(|path| {
+                    &path == target_source
+                        || path.canonicalize().is_ok_and(|physical| {
+                            target_source
+                                .canonicalize()
+                                .is_ok_and(|expected| physical == expected)
+                        })
+                })
         })
 }
 

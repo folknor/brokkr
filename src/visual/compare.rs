@@ -56,6 +56,13 @@ fn rgba_size(width: u32, height: u32) -> Result<usize, String> {
         .ok_or_else(|| format!("PNG dimensions {width}x{height} exceed the RGBA byte limit"))
 }
 
+/// A renderer asked to produce a fixed-size PNG must fit the decoder budget.
+pub(crate) fn validate_fixed_png_request(width: u32, height: u32) -> Result<(), DevError> {
+    rgba_size(width, height)
+        .map(|_| ())
+        .map_err(DevError::Verify)
+}
+
 fn zeroed_bytes(len: usize, path: &Path) -> Result<Vec<u8>, DevError> {
     let mut buf = Vec::new();
     buf.try_reserve_exact(len).map_err(|error| {
@@ -167,6 +174,8 @@ fn padded_row(image: &DecodedPng, y: usize) -> impl Iterator<Item = [u8; 4]> + '
         .chain(std::iter::repeat([255; 4]))
 }
 
+// Litehtml compares a layout-sized pipeline PNG and a full-page screenshot.
+// Their dimensions cannot attest to the viewport the producers used.
 pub(crate) fn compare_pixels(
     pipeline_png: &Path,
     reference_png: &Path,

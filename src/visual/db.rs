@@ -161,6 +161,7 @@ pub(crate) struct SnapshotRender {
     pub(crate) output_digest: String,
     pub(crate) adapter: String,
     pub(crate) backend: String,
+    pub(crate) input_digest: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -272,12 +273,17 @@ impl VisualDb {
 
     /// Stamp a run as having reached the end of its fixture loop.
     pub(crate) fn mark_run_complete(&self, run_id: &str) -> Result<(), DevError> {
+        self.finish_run(run_id, false)
+    }
+
+    /// Publish completion and any dirt discovered during the run together.
+    pub(crate) fn finish_run(&self, run_id: &str, dirty: bool) -> Result<(), DevError> {
         self.conn.execute(
             &format!(
-                "UPDATE {} SET completed = 1 WHERE run_id = ?1",
+                "UPDATE {} SET completed = 1, dirty = dirty OR ?2 WHERE run_id = ?1",
                 self.layout.runs
             ),
-            rusqlite::params![run_id],
+            rusqlite::params![run_id, dirty],
         )?;
         Ok(())
     }
@@ -404,8 +410,9 @@ impl VisualDb {
     ) -> Result<(), DevError> {
         self.conn.execute(
             "INSERT INTO snapshot_results
-             (run_id, snapshot_id, pixel_diff_pct, status, output_digest, adapter_name, backend)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             (run_id, snapshot_id, pixel_diff_pct, status, output_digest, adapter_name, backend,
+              input_digest)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             rusqlite::params![
                 run_id,
                 snapshot_id,
@@ -414,6 +421,7 @@ impl VisualDb {
                 render.output_digest,
                 render.adapter,
                 render.backend,
+                render.input_digest,
             ],
         )?;
         Ok(())
@@ -427,7 +435,7 @@ impl VisualDb {
         Ok(self
             .conn
             .query_row(
-                "SELECT output_digest, adapter_name, backend FROM snapshot_results
+                "SELECT output_digest, adapter_name, backend, input_digest FROM snapshot_results
                  WHERE run_id = ?1 AND snapshot_id = ?2 AND output_digest IS NOT NULL",
                 [run_id, snapshot_id],
                 |row| {
@@ -435,6 +443,7 @@ impl VisualDb {
                         output_digest: row.get(0)?,
                         adapter: row.get(1)?,
                         backend: row.get(2)?,
+                        input_digest: row.get(3)?,
                     })
                 },
             )
@@ -446,6 +455,8 @@ impl VisualDb {
         snapshot_id: &str,
         digest: Option<&str>,
     ) -> Result<SnapshotBaseline, DevError> {
+        // A first publication needs positive evidence. An absent PNG and a
+        // pending row can survive both a failed rename and a later deletion.
         let (legacy_score, expected): (Option<f64>, bool) = self.conn.query_row(
             "SELECT
                 (SELECT pixel_diff_pct FROM snapshot_approvals WHERE snapshot_id = ?1
@@ -476,8 +487,8 @@ impl VisualDb {
              WHERE snapshot_id = ?1 AND image_digest IS NULL",
             rusqlite::params![snapshot_id, previous_digest],
         )?;
-        // A pending first approval with no PNG still means no baseline.
-        // Keep a prior confirmation if a new publication is interrupted.
+        // Older pending rows still supply no evidence of publication, and
+        // a new stage must preserve any confirmation already on record.
         tx.execute(
             "INSERT OR IGNORE INTO snapshot_publications (snapshot_id) VALUES (?1)",
             [snapshot_id],
@@ -488,7 +499,8 @@ impl VisualDb {
 
     pub(crate) fn confirm_snapshot_approval(&self, snapshot_id: &str) -> Result<(), DevError> {
         self.conn.execute(
-            "UPDATE snapshot_publications SET published = 1 WHERE snapshot_id = ?1",
+            "INSERT INTO snapshot_publications (snapshot_id, published) VALUES (?1, 1)
+             ON CONFLICT(snapshot_id) DO UPDATE SET published = 1",
             [snapshot_id],
         )?;
         Ok(())
@@ -617,7 +629,8 @@ impl VisualDb {
 /// adapter reads as the pipeline's default width (see `recorded_width` in
 /// `src/litehtml/db.rs`).
 /// 4 tracks sluggrs completion, render identity and baseline publication.
-const SCHEMA_VERSION: i64 = 4;
+/// 5 records the declared inputs of each sluggrs render; older rows keep NULL.
+const SCHEMA_VERSION: i64 = 5;
 const LEGACY_IMPORT: &str = "results-db-visual-v1";
 
 struct LegacyRun {
@@ -774,6 +787,7 @@ fn add_missing_columns(conn: &Connection, layout: &Layout) -> Result<(), DevErro
             (layout.results, "output_digest"),
             (layout.results, "adapter_name"),
             (layout.results, "backend"),
+            (layout.results, "input_digest"),
             (layout.approvals, "image_digest"),
         ] {
             if !crate::db::store::column_exists(conn, table, column)? {

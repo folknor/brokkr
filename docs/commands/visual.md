@@ -60,6 +60,10 @@ starts, and a failure there ends the command before any fixture runs.
 Litehtml checks that the configured HTML path exists before each fixture's
 capture. An absent or uninspectable path produces a fixture `ERROR`.
 
+A sluggrs renderer has a 30-minute wall limit per snapshot, and a timeout
+records one `ERROR` row. See `brokkr man litehtml` for the litehtml child
+limits.
+
 ### Completion
 
 Both projects record whether a visual run finished. Brokkr stamps a run
@@ -79,7 +83,11 @@ Litehtml captures with a bundled Puppeteer script, which awaits
 `@font-face` decoding, and measuring before Ahem is active captures
 fallback-font geometry. The screenshot is `fullPage` at the measurement
 viewport, and the viewport is never resized between the JSON dump and the
-PNG.
+PNG. Layout and screenshot are separate browser operations.
+
+Chrome runs the fixture's scripts and can request network resources, and
+capture runs it with sandboxing disabled, so capture fixtures only you
+trust.
 
 Each capture writes a `chrome.meta.json` sidecar: browser and Puppeteer
 version, viewport and timestamp. A silent Chrome update is then attributable,
@@ -100,37 +108,41 @@ approval state.
 ## approve
 
 `approve ID... | --all` records the current divergence as the accepted
-baseline. It takes several IDs, or `--all` for every configured entry. The
-natural flow is to run `visual`, look at the images, approve the good ones,
-and commit the baselines once. The first bad ID stops the batch, and IDs
-together with `--all` are refused.
+baseline. Run `visual`, look at the images, approve the good ones and commit
+the baselines once. Give IDs or `--all`. Brokkr resolves every ID before
+writing an approval and handles repeated IDs or prefixes for the same item
+once. If a failure leaves part of the batch in place, brokkr reports how many
+approvals it published.
 
-Only a scored result can be approved:
+Both projects need a completed render to approve a baseline.
 
-- **Litehtml** needs the latest result to have both a pixel and an element
-  score. An `ERROR` row is refused rather than stored as a perfect 0%
-  baseline, and a missing element score would disable the element ratchet.
-- **Sluggrs** refuses a snapshot whose latest run is `ERROR`. Approving
-  makes `output.png` the new `approved.png` and records a 0% pixel baseline,
-  since that image is what later runs are compared against. brokkr stages the
-  image, writes the record, then renames the image into place, so a database
-  failure leaves the old baseline intact.
+- **Litehtml** needs both a pixel and an element score. A problem with a
+  later fixture's result can leave earlier approvals in place.
+- **Sluggrs** accepts `NO_BASELINE` and scored results. It checks the bytes
+  of `output.png` and the render's inputs before staging every selected
+  image. Each rename publishes the pixels and the embedded 0% baseline
+  together. Brokkr confirms each publication in the local store after its
+  rename.
 
-`approve` requires a clean git tree, so the commit an approval is pinned to
-describes what rendered the image. The clean-tree check exempts
-`results.db`, `*.md`, `brokkr.toml` and sluggrs' own
-`snapshots/*/approved.png`. The image is the approve operation's output, so
-it can't invalidate the pin; without the exemption, every `approve` after
-the first would refuse until you committed.
+`approve` requires a clean git tree under the measurement policy. That
+policy exempts untracked `.brokkr/` state, prose, the root and included
+config files, and sluggrs approval images and their staging files. You can
+approve several sluggrs images before committing them.
 
-The latest scored result must also come from a run recorded as clean at the
-same commit as the current checkout. If the checkout moved or the image came
-from a dirty run, rerun the visual command from the current clean tree
-before approving.
+The latest eligible result must come from a run recorded as clean at the
+current checkout's full commit ID. Rerun `visual` before approving if the
+checkout moved, the original run was dirty or it recorded an abbreviated
+commit. Existing approvals continue to apply.
 
 Litehtml also requires that result to be the comparison a run would make
 now. It must be measured at the width the fixture renders at, and scored
 against the Chrome reference published now (see Approvals and width).
+
+For sluggrs, rerun `visual` if the requested dimensions, comparison
+settings, or ordered font paths and file contents changed since the render.
+The inputs also record which optional fonts were unavailable. A result that
+predates input tracking or whose font inputs could not be verified requires
+a fresh render before approval.
 
 ## report
 
@@ -228,6 +240,10 @@ reads a reference. Older references without digests get content validation.
 ## Pixel comparison
 
 Both subjects pad the two PNGs with white to the larger width and height.
+A sluggrs render must produce the requested width and height before brokkr
+compares it with the approved PNG. Older approved images can have different
+dimensions and participate in the padded comparison.
+
 A pixel counts as different when any R, G or B channel differs by more
 than `pixel_fuzz_percent` (default 5) percent of 255, rounded to the
 nearest step (13 at the default). Alpha is not compared. The pixel score
@@ -238,7 +254,8 @@ Brokkr reads the PNG's default image as 8-bit red, green, blue and alpha
 high byte of 16-bit samples. Each PNG file can be up to 128 MiB. Each input
 and the padded canvas can have up to 65,536 pixels per edge and 16,777,216
 pixels in total (64 MiB of RGBA). An image or canvas over its limit produces
-a fixture or snapshot `ERROR`.
+a fixture or snapshot `ERROR`. Sluggrs checks these dimension limits before
+launching the renderer and reports a mismatched output size as `ERROR`.
 
 ## Element comparison
 
@@ -258,8 +275,8 @@ rather than flattering:
 - **`head` is filtered from both sides**: the `head` element and its
   subtree, matched by whole path segment, so `thead` is scored.
 - **Both dumps are required**. Each needs unique, nonempty paths and numeric
-  `x`, `y`, `w` and `h` values. An invalid dump or a comparison with no
-  scorable boxes yields `ERROR`.
+  `x`, `y`, `w` and `h` values, and can be up to 32 MiB. An invalid or
+  oversized dump or a comparison with no scorable boxes yields `ERROR`.
 - **`br` is filtered from both sides**: Chrome emits `br` boxes, and the
   pipeline folds line breaks into rich-text leaves and never will emit them.
 - **Chrome-only boxes on inline tags leave the denominator** as possible
@@ -395,4 +412,6 @@ in the full email.
 
 `outline INPUT.html [--depth N] [--full] [--selectors]` prints a structural
 overview of prepared HTML: sections, image dimensions, text previews and
-suggested CSS selectors for `html-extract`.
+suggested CSS selectors for `html-extract`. `--depth` limits ordinary rows.
+Deeper sections still appear, with their selectors when you pass
+`--selectors`.

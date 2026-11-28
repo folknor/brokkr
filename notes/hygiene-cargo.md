@@ -153,8 +153,8 @@ Reported by: launch-and-install.
 ## CARGO-022 - Artifact selection reinterprets Cargo after it builds
 
 Sites: `src/executable_artifact.rs`, `src/build.rs`, `src/check_cmd/binaries.rs`.
-The parser has its own partial-version, URL, legacy-id and glob grammar. `BuildConfig` permits both bin and example, which puts both selectors on argv while selection prefers the bin. An executable record has no root-unit provenance, so an artifact dependency's executable can be returned. Passthrough `--no-build` constructs a host-layout path and can run stale bytes. The legacy space-separated package-id branch has no evidence of current use, and no evidence that it's dead.
-Enforcement: resolve to a typed package and target before spawn, make bin and example exclusive, and have no-build consume a published record.
+Lookup now matches Cargo's opaque package ids and exact target kind and name, and bin plus example refuses before Cargo runs. An artifact dependency can still be the sole matching record when Cargo skips the requested bin for disabled required features, since Cargo does not mark root units in `compiler-artifact` records. Passthrough `--no-build` keeps its host-layout lookup (commented as deliberate) and can run stale bytes.
+Enforcement: root-unit provenance from Cargo; it is a Cargo-side change.
 Reported by: launch-and-install, check-orchestration.
 
 ## CARGO-023 - Probe freshness and executable identity are checked at different times
@@ -163,13 +163,6 @@ Sites: `src/launch/probed.rs`, `src/main_parts/bootstrap.rs`.
 Every `compiler-artifact` must be `fresh: true`, but no digest is bound at handoff. The parent stats the probed and built paths, then opens them separately. Failure messages don't name the pair. `--with` builds both sides before probing, and recipes sharing an uplift path can refuse after both builds. Focused `test` similarly opens executables by path after verification and reuses paths across repeats.
 Enforcement: capture identity at handoff, compare opened files, and isolate same-output recipes.
 Reported by: launch-and-install, test-runner.
-
-## CARGO-024 - The launch helper protocol is spelled on both sides
-
-Sites: `build.rs`, `src/launch/mod.rs`, `src/launch/helper_main.rs`, `src/launch/probed.rs`, `src/maintenance.rs`.
-A core-only `src/launch/protocol.rs` now shares the wire format and names across parent, helper, build script and cleaner, and the decoder refuses malformed plans with positioned errors. The build script still lists supported architectures apart from the syscall code, and the helper cache basename in `src/launch/helper.rs` is checked against the shared name rather than taken from it. The probe checks metadata by path before reopening the executable.
-Enforcement: take the cache basename from the protocol source.
-Reported by: cargo-integration, launch-and-install, process-and-reservations, bench, config-cli-startup, host-fs-output, worktree-clean-git-deps.
 
 ## CARGO-025 - The launch helper implements host process policy by hand
 
@@ -226,13 +219,6 @@ Sites: `build.rs`, `src/build_info.rs`, `src/git/tree_state.rs`, `src/git.rs`, `
 `build.rs` runs plain porcelain with a nine-character minimum. Install takes a full commit with `TreeState::for_install`, forcing submodule reporting and excluding brokkr's own mutations. `--version` shortens to eight characters while the git module defines nine, and visual approval stamps nine. `build.rs` rerun hints cover a loose HEAD ref, index, `packed-refs` and selected paths, and assume Git on PATH. The build-script status defect is in `bugs.md`.
 Enforcement: one provenance vocabulary with observation time, dirt policy and an `Unknown` cause, sharing the codec and width across the build-script boundary.
 Reported by: launch-and-install, visual-projects.
-
-## CARGO-033 - The build stamp format has several owners
-
-Sites: `src/build_info.rs`, `src/elf_section.rs`, `src/bin/results_server/identity.rs`, `src/version_cmd.rs`.
-`src/elf_section.rs` now owns the section name, `BuildStamp` codec and a bounded reader that covers both ELF classes and byte orders and refuses duplicates. The self-reader keeps `/proc/self/exe` deliberately (reopening by path can hash a replacement inode), and serve and deploy keep a local xxh3 streaming loop because `Xxh3`'s `io::Write` needs the crate's `std` feature. `--version` shows eight digits where Git abbreviates to nine.
-Enforcement: enable the xxh3 `std` feature and drop the loop.
-Reported by: launch-and-install, bench, results-server-and-stores, host-fs-output.
 
 ## CARGO-034 - Companion binary discovery has several owners
 
@@ -349,8 +335,8 @@ Reported by: worktree-clean-git-deps, cargo-integration.
 ## CARGO-051 - Deps source classification is split among renderers
 
 Sites: `src/cargo/metadata.rs`, `src/deps/git_dependency.rs`, `src/deps/focus.rs`, `src/deps/render.rs`, `src/deps/phase.rs`, `src/deps/workspace_dep.rs`, `src/deps/mod.rs`, `reference/deps.md`, `scripts/publish-cycle-fixture.py`.
-Metadata guesses unfamiliar sources are registries. Full deps hand-splits Git URLs with its own tag, branch and rev precedence and accepts empty values. Focus prints raw Git sources and recognises the two crates.io spellings separately. Path reporting is absolute in full deps and tilde-substituted in focus. `workspace_dep_ignore` is stored raw and validated after metadata, or not at all in focus mode. Metadata and deps each own the `--locked` hint. `OutdatedComplete` and the flat `rev` / `branch` / `tag` fields are compatibility-only. Phase order is positional. The publication fixture has no configured script check.
-Enforcement: one parsed source with an unknown case, structured paths, an NDJSON schema fixture, and phase metadata from one catalogue.
+One parsed source model with an unknown case now serves Git audit, path audit and focus, phases come from one catalogue and metadata owns the `--locked` hint. `workspace_dep_ignore` is still validated only during a full audit, and the publication fixture has no live script check because a script check holds the lock that `brokkr deps` needs.
+Enforcement: a supervised check stage after lock release that can run the binary under test.
 Reported by: worktree-clean-git-deps.
 
 ## CARGO-052 - Crit baselines can describe a different tree from the one measured
@@ -377,8 +363,8 @@ Reported by: check-orchestration, convention-gates.
 ## CARGO-056 - Fixture lint state and isolation
 
 Sites: `src/check_cmd/fixture_lint/mod.rs`, `src/check_cmd/fixture_lint/walk.rs`, `src/config_parts/parser.rs`, `src/check_cmd/phase.rs`, `src/atomic_write.rs`, `docs/brokkr.toml.conventions.md`.
-The expectation manifest is read after seeding and lock resolution, so a typo surfaces late and after changing the fixture checkout. Preflight checks that `[workspace]` keys exist, not that the table is empty. A default `when = "gate"` fixture can be stranded without a complete profile. Preflight never checks the lock target, and the atomic writer follows an existing symlink, so the seeded `Cargo.lock` can escape the fixture. Variants can change PATH or `CARGO_HOME` while fixture shape is resolved once under the base env, and the shared Cargo hook can override supplied values before `unset` applies. The disk walk drops `read_dir` errors and follows directory symlinks with no visited set. The module walk can reach files outside via `#[path]`, and the final comparison checks only one direction. The lib kinds are enumerated here and in member checks. The project also has two external scripts checking `clippy.toml` equality and nested-config shadowing.
-Enforcement: validate static fixture inputs before expensive work, a brokkr-owned fixture workspace under project state, one typed invocation per variant, and a bounded rooted inventory compared in both directions.
+Expectations and inventory are now checked before Cargo work, the walks are bounded and compared both ways, and each variant gets one typed invocation. Still open: seeding stays in the checkout, with rollback state in memory, so a hard exit can leave the seed; metadata resolves once under the base environment and `[cargo_env]` keeps precedence over variant values; a gate-only fixture can still load without a complete profile; fixture lint pins `CARGO_TARGET_DIR` but a configured `CARGO_BUILD_BUILD_DIR` stays shared; `--commands` omits the locked fixture metadata launch.
+Enforcement: a brokkr-owned fixture workspace under project state.
 Reported by: convention-gates, cargo-integration, host-fs-output.
 
 ## CARGO-057 - The profile selector reaches the rustflags prefix through clean

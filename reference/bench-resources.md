@@ -333,11 +333,9 @@ and a report a child replaced is read as what it is.
 
 While a call's borrow release waits for its last holder, the caller may run
 an observer between the window's polls. The runner drains the child's
-marker FIFO there, so a descendant writing records after the child exited
-is never left blocked on a full pipe until the window closes. brokkr closes
-the FIFO's capture only once the release proved no holder. There's one FIFO
-per child, so a record goes into the evidence of the child whose borrow
-wrote it.
+marker FIFO there. A successful release gets a bounded final drain before
+the runner closes the FIFO. A failed release closes the FIFO and marks
+possible unread records. Each FIFO belongs to one child's evidence.
 
 ## Placement and cleanup
 

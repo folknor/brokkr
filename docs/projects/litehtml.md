@@ -136,6 +136,17 @@ directory's `node_modules`, and Puppeteer's matching Chrome build is
 installed under it. `brokkr clean` in a litehtml tree removes the directories
 of every other key.
 
+## Child process limits
+
+Each renderer and Chrome capture script has a 30-minute wall limit per
+fixture. A renderer or capture timeout records a fixture `ERROR`. A
+capture wall timeout also names the last phase the capture script entered.
+
+The `prepare` script has a 60-minute wall limit. Each image transfer has
+120s to finish, including redirects. A transfer timeout uses the usual image
+size fallback. The `html-extract` and `outline` scripts each have a
+30-minute wall limit. Dependency and browser installs have separate limits.
+
 ## Test runner
 
 `brokkr test` runs a single cargo test here, as it does in any project. It

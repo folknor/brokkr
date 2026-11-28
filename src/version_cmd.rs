@@ -6,6 +6,7 @@
 use crate::bench::store::wire;
 use crate::build_info::companions;
 use crate::elf_section::{self, BuildStamp};
+use crate::git::SHORT_HASH_LEN;
 use crate::output;
 
 pub(crate) fn print_version() {
@@ -126,9 +127,9 @@ fn server_line(local: Option<&BuildStamp>) {
     output::data_stdout(&line);
 }
 
-/// A validated stamp as an eight-digit commit id, with `-dirty` when unclean.
+/// Show the standard commit abbreviation with `-dirty` for an unclean stamp.
 fn short_stamp(stamp: &BuildStamp) -> String {
-    let short = &stamp.commit()[..8];
+    let short = &stamp.commit()[..SHORT_HASH_LEN];
     if stamp.is_clean() {
         short.to_owned()
     } else {

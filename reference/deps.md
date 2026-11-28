@@ -15,7 +15,7 @@ is in `docs/commands/deps.md`.
 - **`render.rs`**: the `Render` trait the text renderer uses per event
 - **`duplicate_version.rs`**: blame-aware duplicate detection
 - **`focus.rs`**: the `brokkr deps PKG` chain trace
-- **`git_dependency.rs`**: `git+` source scanning with ref parsing
+- **`git_dependency.rs`**: Git source events and their compatibility fields
 - **`path_dependency.rs`**: non-workspace path dependencies
 - **`publish_cycle.rs`**: publication cycles among members
 - **`workspace_dep.rs`**: unused `[workspace.dependencies]` entries
@@ -28,17 +28,17 @@ is in `docs/commands/deps.md`.
 ## Phase model
 
 The audit mirrors `brokkr check`: each phase returns a `PhaseOutcome`, ran
-or skipped with a reason, holding its events. `phases_run`, `phase_outcomes`
-and the finding count are all derived from the outcomes, and
-`Phase::is_gating` alone decides which phases drive the exit code.
+or skipped with a reason, holding its events. The phase catalogue defines
+the report order, wire labels and gating flags. The outcomes determine
+`phases_run`, `phase_outcomes` and the finding count.
 
 To add a phase:
 
-1. Add its `Phase` variant and its name, and classify it in `is_gating`.
+1. Add the variant, wire label and gating flag to the phase catalogue.
 2. Define its event type in the phase's module and wrap it in a
    `DepsEvent` variant.
 3. Return a `PhaseOutcome` from the phase.
-4. Implement `Render` for its event.
+4. Implement `Render` for its event and render the section in catalogue order.
 
 A phase backed by an external tool must skip with a reason when the tool is
 missing or fails, never error the run, as the ccu phases do.
@@ -46,19 +46,26 @@ missing or fails, never error the run, as the ccu phases do.
 ## Metadata graph
 
 `src/cargo/metadata.rs` loads `cargo metadata` and indexes it into one
-`Graph` per load. The graph owns `PackageId` lookups, source classification,
-workspace membership and reverse Normal-kind adjacency. brokkr deserializes
-only the subset deps needs (packages, membership, declared dependencies and
-resolve edges), with no extra crate dependency. A resolving query requires
-a graph with valid package and node references. The `--no-deps` query has
-workspace facts and no resolve graph. Both queries validate the paths that
-brokkr uses before indexing the snapshot.
+`Graph` per load. The graph owns `PackageId` lookups, workspace membership
+and reverse Normal-kind adjacency. brokkr deserializes the subset deps
+needs with no extra crate dependency. A resolving query requires a graph
+with valid package and node references. The `--no-deps` query has workspace
+facts and no resolve graph. Both queries validate the paths that brokkr
+uses before indexing the snapshot.
+
+The snapshot parses package sources once and shares them with host
+projections. Git and path audits and focus read the same `PackageSource`.
+The unknown case retains the raw source string, as does the Git focus label.
+Dependency rules read declared dependency kinds separately. Fixture lint
+uses the wire source string to compare lock identities and report origins.
 
 Focus enumerates simple reverse Normal paths with per-path ancestry so
 converging routes stay visible. Each route stops at its first member. The
 walk retains one active path and visits completed routes as it finds them.
-Focus sorts and deduplicates the rendered routes for one matched package at
-a time. Exhaustive output can still grow exponentially.
+Focus sorts one matched package's routes by labels and then by package IDs.
+Each sequence of IDs is distinct. Exhaustive output can still grow
+exponentially.
+
 Duplicate detection computes Normal reachability once before grouping
 packages by name and version. Its workspace-anchor walk visits each
 nonmember once because its output is a set of anchors.
@@ -90,6 +97,8 @@ supplies the release date lookup for `stale`.
 
 The `OutdatedComplete` marker and the flat `rev`, `branch` and `tag` fields
 on a git-dependency event stay for NDJSON consumers that read them.
+Example streams in `src/deps/fixtures/` record these compatibility fields
+and show how focus represents two routes with identical compact labels.
 
 ## Publish-cycle walk
 
@@ -111,5 +120,7 @@ after each fix make the loop sound.
 `brokkr check`'s `publish_cycle` phase calls the same function and renderer,
 so the two commands can't disagree about a tree. Keep it one function.
 
-`scripts/publish-cycle-fixture.py` writes a throwaway workspace in both
-shapes for manual end-to-end checks.
+`scripts/publish-cycle-fixture.py` writes a throwaway workspace in either
+shape for manual end-to-end checks. Run the audit from outside an active
+brokkr command. A script check holds the global lock, and the lock protocol
+refuses a child command that requires the same lock.

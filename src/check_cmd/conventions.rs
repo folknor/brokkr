@@ -1,8 +1,7 @@
 //! The convention phases' orchestration: the scans over one working-tree
 //! snapshot, finding blocks, script-check failure rendering, and the
-//! selector hygiene only `check --audit` reports (`selector_findings`). The
-//! scanners themselves live in their own crate modules; cargo diagnostics
-//! live in `diagnostics.rs`.
+//! selector hygiene only `check --audit` reports. The scanners live in their
+//! own crate modules. Cargo diagnostics live in `diagnostics.rs`.
 
 use super::{Phase, cargo_line, fmt_wall, phase_inert, phase_ok, phase_time_left};
 use crate::config::{
@@ -340,48 +339,21 @@ pub(super) fn run_bench(set: super::Benches<'_>) -> Result<(), DevError> {
     )
 }
 
-/// The selector-hygiene findings `brokkr check --audit` reports: configured
-/// paths that select nothing, and exclusions that excuse everything their
-/// selector picked. Resolved against `present`, the Git inventory less paths
-/// observed absent (the audit's presence prefilter: git keeps listing an
-/// unstaged deletion, which no scanner reads); no content is scanned and no
-/// phase runs. `textlint` is the rules' [`crate::textlint::Selection`]s over
-/// the same list. An ordinary check reports none of this, except that the
-/// textlint phase fails on the dead scope of a rule setting
-/// `require_live_paths`, through the same `Selection`.
-pub(super) fn selector_findings(
-    present: &[PathBuf],
-    gremlins_cfg: Option<&GremlinsConfig>,
-    header_cfg: Option<&HeaderConfig>,
-    textlint: &[crate::textlint::Selection],
-    manifest_cfg: Option<&ManifestConfig>,
-) -> Result<Vec<String>, DevError> {
-    let mut out = Vec::new();
-    gremlins_scope(present, gremlins_cfg, &mut out);
-    header_scope(present, header_cfg, &mut out)?;
-    textlint_scopes(textlint, &mut out);
-    manifest_scope(present, manifest_cfg, &mut out)?;
-    Ok(out)
-}
-
 /// `[gremlins]` selector hygiene. Each `include` glob is judged against the
-/// whole file list, before exclusion and whether or not the built-in extension
+/// present file list, before exclusion and whether or not the built-in extension
 /// list already covers its matches, like the other shared selectors. Each
 /// `exclude` entry is judged against the candidate set (built-in extensions
 /// plus `include`, before exclusion), so an exclusion covering only an included
 /// file is live.
-fn gremlins_scope(files: &[PathBuf], config: Option<&GremlinsConfig>, out: &mut Vec<String>) {
-    let Some(config) = config.filter(|config| !config.disable) else {
-        return;
-    };
-    out.extend(globs::unmatched(
+pub(super) fn gremlins_scope(files: &[PathBuf], config: &GremlinsConfig) -> Vec<String> {
+    let mut out = globs::unmatched(
         config.include.iter().map(String::as_str),
         &config.include_set,
         files.iter().map(PathBuf::as_path),
         "[gremlins].include",
-    ));
+    );
     if config.exclude.is_empty() {
-        return;
+        return out;
     }
     let candidates: Vec<&Path> = files
         .iter()
@@ -401,67 +373,55 @@ fn gremlins_scope(files: &[PathBuf], config: Option<&GremlinsConfig>, out: &mut 
     if !candidates.is_empty() && candidates.iter().all(|path| config.is_excluded(path)) {
         out.push("[gremlins].exclude removes every scannable present path".to_owned());
     }
+    out
 }
 
-fn header_scope(
-    files: &[PathBuf],
-    config: Option<&HeaderConfig>,
-    out: &mut Vec<String>,
-) -> Result<(), DevError> {
-    let Some(config) = config else {
-        return Ok(());
-    };
-    let selection = crate::header::selection(config)?;
-    let (had_candidates, included) = selection.audit(files, out);
+pub(super) fn header_scope(files: &[PathBuf], selection: &globs::Selection<'_>) -> Vec<String> {
+    let mut out = Vec::new();
+    let (had_candidates, included) = selection.audit(files, &mut out);
     if had_candidates && included.is_empty() {
         out.push("[header].exempt excuses every file [header].paths selects".to_owned());
     }
-    Ok(())
+    out
 }
 
-/// Every rule's dead scope, worded as the other selectors' findings are. A
+/// A rule's dead scope, worded as the other selectors' findings are. A
 /// finding the textlint phase also fails on, because the rule sets
 /// `require_live_paths`, says so; whether that phase runs is the plan's to
 /// say.
-fn textlint_scopes(selections: &[crate::textlint::Selection], out: &mut Vec<String>) {
+pub(super) fn textlint_scope(s: &crate::textlint::Selection, out: &mut Vec<String>) {
     const ENFORCED: &str = " (fails textlint when run: require_live_paths)";
-    for s in selections {
-        let enforced = if s.enforced { ENFORCED } else { "" };
-        let paths_field = format!("[[textlint]] {:?} paths", s.rule);
-        for glob in &s.dead_paths {
-            out.push(format!(
-                "{}{enforced}",
-                globs::unmatched_finding(&paths_field, glob)
-            ));
-        }
-        let exclude_field = format!("[[textlint]] {:?} exclude", s.rule);
-        for glob in &s.dead_excludes {
-            out.push(globs::unmatched_finding(&exclude_field, glob));
-        }
-        if s.excuses_everything() {
-            out.push(format!(
-                "[[textlint]] {:?}: exclude excuses every file paths selects{enforced}",
-                s.rule
-            ));
-        }
+    let enforced = if s.enforced { ENFORCED } else { "" };
+    let paths_field = format!("[[textlint]] {:?} paths", s.rule);
+    for glob in &s.dead_paths {
+        out.push(format!(
+            "{}{enforced}",
+            globs::unmatched_finding(&paths_field, glob)
+        ));
+    }
+    let exclude_field = format!("[[textlint]] {:?} exclude", s.rule);
+    for glob in &s.dead_excludes {
+        out.push(globs::unmatched_finding(&exclude_field, glob));
+    }
+    if s.excuses_everything() {
+        out.push(format!(
+            "[[textlint]] {:?}: exclude excuses every file paths selects{enforced}",
+            s.rule
+        ));
     }
 }
 
-fn manifest_scope(
+pub(super) fn manifest_scope(
     files: &[PathBuf],
-    config: Option<&ManifestConfig>,
-    out: &mut Vec<String>,
-) -> Result<(), DevError> {
-    let Some(config) = config else {
-        return Ok(());
-    };
-    let selectors = crate::manifest::selectors(config)?;
-    let (_, included) = selectors.selection.audit(files, out);
+    selectors: &crate::manifest::Selectors<'_>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let (_, included) = selectors.selection.audit(files, &mut out);
     if included.is_empty() {
         out.push("[manifest] paths and exclude leave no manifest to scan".to_owned());
     }
     out.extend(selectors.shape_exclude.unmatched(included));
-    Ok(())
+    out
 }
 
 /// The shared finding block for file convention scans. Scanners own the
@@ -1009,9 +969,7 @@ mod gremlins_scope_tests {
 
     fn findings(files: &[&str], cfg: &GremlinsConfig) -> Vec<String> {
         let files: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
-        let mut out = Vec::new();
-        gremlins_scope(&files, Some(cfg), &mut out);
-        out
+        gremlins_scope(&files, cfg)
     }
 
     #[test]
@@ -1099,8 +1057,7 @@ mod manifest_scope_tests {
         assert!(!selectors.selection.selects(&files[3]));
         assert!(selectors.shape_exclude.matches(&files[1]));
 
-        let mut findings = Vec::new();
-        manifest_scope(&files, Some(&cfg), &mut findings).unwrap();
+        let findings = manifest_scope(&files, &selectors);
         assert_eq!(
             findings,
             [globs::unmatched_finding(

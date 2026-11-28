@@ -7,7 +7,7 @@ use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::DevError;
 use crate::output;
@@ -371,7 +371,7 @@ fn decode(stdout: &[u8], query: &Query, invocation: &str) -> Result<CargoMetadat
 
 /// Cargo's opaque package identity. Names and versions are not unique in a
 /// resolved graph, so phase code keys graph operations by this type.
-#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
 pub(crate) struct PackageId(String);
 
@@ -541,6 +541,8 @@ pub(crate) struct CargoMetadata {
     /// wire format. Core brokkr consumers use the typed fields above.
     raw_json: Option<Arc<str>>,
     resolve: Option<CargoResolve>,
+    /// Parsed once for the resolving snapshot and shared by its projections.
+    sources: Arc<HashMap<PackageId, PackageSource>>,
     graph: Graph,
 }
 
@@ -564,6 +566,17 @@ impl CargoMetadata {
             raw.resolve.as_ref(),
             None,
         );
+        let sources = raw
+            .packages
+            .iter()
+            .map(|package| {
+                let source = PackageSource::parse(
+                    package.source.as_deref(),
+                    graph.members.contains(&package.id),
+                );
+                (package.id.clone(), source)
+            })
+            .collect();
         Self {
             packages: raw.packages,
             workspace_root: raw.workspace_root,
@@ -573,6 +586,7 @@ impl CargoMetadata {
             workspace_default_members: raw.workspace_default_members,
             raw_json: None,
             resolve: raw.resolve,
+            sources: Arc::new(sources),
             graph,
         }
     }
@@ -584,18 +598,15 @@ impl CargoMetadata {
         resolve: &CargoResolve,
         workspace_root: String,
     ) -> Self {
-        let graph = Graph::build(&packages, workspace_members, Some(resolve), None);
-        Self {
+        Self::from_raw(RawCargoMetadata {
             packages,
             workspace_root,
             target_directory: String::new(),
             build_directory: None,
             workspace_members: workspace_members.to_vec(),
             workspace_default_members: None,
-            raw_json: None,
             resolve: Some(resolve.clone()),
-            graph,
-        }
+        })
     }
 
     /// Cargo's `--filter-platform` view as a projection of the unfiltered
@@ -635,6 +646,7 @@ impl CargoMetadata {
             workspace_default_members: self.workspace_default_members.clone(),
             raw_json: None,
             resolve: Some(resolve),
+            sources: Arc::clone(&self.sources),
             graph,
         }
     }
@@ -738,12 +750,11 @@ impl CargoMetadata {
             .map(|dep| &dep.pkg)
     }
 
-    pub(crate) fn source_kind(&self, id: &PackageId) -> PackageSourceKind {
-        self.graph
-            .source_kinds
-            .get(id)
-            .copied()
-            .unwrap_or(PackageSourceKind::Path)
+    pub(crate) fn source(&self, id: &PackageId) -> Option<&PackageSource> {
+        if !self.graph.package_indexes.contains_key(id) {
+            return None;
+        }
+        self.sources.get(id)
     }
 
     /// Members and packages reachable from them using only Normal edges.
@@ -792,7 +803,7 @@ impl CargoMetadata {
         &'a self,
         target: &'a PackageId,
         reachable: &HashSet<&PackageId>,
-        mut visit: impl FnMut(&[&PackageId]),
+        mut visit: impl FnMut(&[&'a PackageId]),
     ) {
         if self.is_member(target) {
             visit(&[target]);
@@ -824,23 +835,135 @@ impl CargoMetadata {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PackageSourceKind {
-    Registry,
-    Git,
+/// Provenance of a resolved package. Cargo encodes both local cases as null,
+/// so only the graph can distinguish a workspace member from a path dependency.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum PackageSource {
+    CratesIo,
+    Registry(String),
+    Git(Box<GitSource>),
     Path,
     Member,
+    Unknown(String),
 }
 
-/// Indexed package identities, membership, source provenance, and reverse
-/// Normal-kind edges for one Cargo metadata snapshot.
+impl PackageSource {
+    pub(crate) fn parse(source: Option<&str>, member: bool) -> Self {
+        if member {
+            return Self::Member;
+        }
+        let Some(source) = source else {
+            return Self::Path;
+        };
+        if matches!(
+            source,
+            "registry+https://github.com/rust-lang/crates.io-index"
+                | "sparse+https://index.crates.io/"
+        ) {
+            return Self::CratesIo;
+        }
+        if let Some(body) = source.strip_prefix("git+")
+            && let Some(git) = GitSource::parse(source, body)
+        {
+            return Self::Git(Box::new(git));
+        }
+        if let Some(url) = source
+            .strip_prefix("registry+")
+            .or_else(|| source.strip_prefix("sparse+"))
+            .filter(|url| !url.is_empty())
+        {
+            return Self::Registry(url.to_owned());
+        }
+        Self::Unknown(source.to_owned())
+    }
+
+    pub(crate) fn label(&self) -> String {
+        match self {
+            Self::CratesIo => "crates.io".into(),
+            Self::Registry(url) => format!("registry={url}"),
+            Self::Git(git) => git.raw.clone(),
+            Self::Path => "path".into(),
+            Self::Member => "workspace".into(),
+            Self::Unknown(raw) => raw.clone(),
+        }
+    }
+}
+
+/// A requested Git ref, distinct from the commit Cargo resolved.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub(crate) enum GitRef {
+    Branch(String),
+    Tag(String),
+    Rev(String),
+    DefaultBranch,
+}
+
+/// The parsed fields of `git+URL[?branch=NAME|tag=NAME|rev=SHA]#SHA`.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct GitSource {
+    // Keep Cargo's spelling for the published focus source label.
+    raw: String,
+    pub(crate) url: String,
+    pub(crate) requested_ref: GitRef,
+    pub(crate) resolved_rev: Option<String>,
+    pub(crate) requested_rev: Option<String>,
+    pub(crate) branch: Option<String>,
+    pub(crate) tag: Option<String>,
+}
+
+impl GitSource {
+    fn parse(raw: &str, body: &str) -> Option<Self> {
+        let (url_and_query, fragment) = body
+            .split_once('#')
+            .map_or((body, None), |(url, fragment)| (url, Some(fragment)));
+        let (url, query) = url_and_query.split_once('?').unwrap_or((url_and_query, ""));
+        if url.is_empty() {
+            return None;
+        }
+
+        let mut branch = None;
+        let mut tag = None;
+        let mut requested_rev = None;
+        for (key, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
+            if value.is_empty() {
+                continue;
+            }
+            match key {
+                "branch" => branch = Some(value.to_owned()),
+                "tag" => tag = Some(value.to_owned()),
+                "rev" => requested_rev = Some(value.to_owned()),
+                _ => {}
+            }
+        }
+        // Cargo emits one ref selector. Keep deps' precedence if metadata
+        // supplies several, and keep their values in Cargo's URL spelling.
+        let requested_ref = tag
+            .clone()
+            .map(GitRef::Tag)
+            .or_else(|| branch.clone().map(GitRef::Branch))
+            .or_else(|| requested_rev.clone().map(GitRef::Rev))
+            .unwrap_or(GitRef::DefaultBranch);
+        Some(Self {
+            raw: raw.to_owned(),
+            url: url.to_owned(),
+            requested_ref,
+            resolved_rev: fragment.filter(|sha| !sha.is_empty()).map(str::to_owned),
+            requested_rev,
+            branch,
+            tag,
+        })
+    }
+}
+
+/// Indexed package identities, membership and reverse Normal-kind edges
+/// for one Cargo metadata view.
 #[derive(Clone)]
 pub(crate) struct Graph {
     package_indexes: HashMap<PackageId, usize>,
     members: HashSet<PackageId>,
     normal_parents: HashMap<PackageId, Vec<PackageId>>,
     resolved_dependencies: HashMap<PackageId, Vec<ResolvedDependency>>,
-    source_kinds: HashMap<PackageId, PackageSourceKind>,
 }
 
 #[derive(Clone)]
@@ -862,25 +985,6 @@ impl Graph {
             .enumerate()
             .map(|(index, package)| (package.id.clone(), index))
             .collect();
-        let source_kinds = packages
-            .iter()
-            .map(|package| {
-                let kind = if members.contains(&package.id) {
-                    PackageSourceKind::Member
-                } else {
-                    match package.source.as_deref() {
-                        None => PackageSourceKind::Path,
-                        Some(source) if source.starts_with("git+") => PackageSourceKind::Git,
-                        // Focus uses this bucket to format non-path, non-git
-                        // sources. It normalizes known registry prefixes and
-                        // prints any other source string as received.
-                        Some(_) => PackageSourceKind::Registry,
-                    }
-                };
-                (package.id.clone(), kind)
-            })
-            .collect();
-
         let mut parents: HashMap<PackageId, BTreeSet<PackageId>> = HashMap::new();
         let mut edges: HashMap<PackageId, BTreeSet<(PackageId, DependencyKind)>> = HashMap::new();
         for node in resolve.into_iter().flat_map(|resolve| &resolve.nodes) {
@@ -927,7 +1031,6 @@ impl Graph {
             members,
             normal_parents,
             resolved_dependencies,
-            source_kinds,
         }
     }
 
@@ -1433,20 +1536,20 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(
-            metadata.source_kind(&PackageId::from("member")),
-            PackageSourceKind::Member
+            metadata.source(&PackageId::from("member")),
+            Some(&PackageSource::Member)
         );
         assert_eq!(
-            metadata.source_kind(&PackageId::from("registry")),
-            PackageSourceKind::Registry
+            metadata.source(&PackageId::from("registry")),
+            Some(&PackageSource::Registry("https://example.com/index".into()))
         );
+        assert!(matches!(
+            metadata.source(&PackageId::from("git")),
+            Some(PackageSource::Git(_))
+        ));
         assert_eq!(
-            metadata.source_kind(&PackageId::from("git")),
-            PackageSourceKind::Git
-        );
-        assert_eq!(
-            metadata.source_kind(&PackageId::from("path")),
-            PackageSourceKind::Path
+            metadata.source(&PackageId::from("path")),
+            Some(&PackageSource::Path)
         );
         let mut paths = Vec::new();
         metadata.visit_normal_paths_to_members(

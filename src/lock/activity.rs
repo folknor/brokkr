@@ -161,10 +161,31 @@ pub(crate) struct LaunchContext {
     pub(crate) capability: Option<super::Nonce>,
 }
 
-/// Record the sidecar's latest phase marker (`None` clears it at a run
-/// boundary) on the live hold.
-pub(crate) fn note_marker(name: Option<&str>) {
-    if let Some(observed) = super::current_observed() {
-        observed.note_marker(name);
+/// The observations owned by one open marker FIFO on the hold that made it.
+pub(crate) struct MarkerActivity {
+    observed: Weak<Observed>,
+    token: super::RunToken,
+}
+
+impl MarkerActivity {
+    pub(crate) fn new(token: super::RunToken) -> Self {
+        let observed = super::current_observed()
+            .as_ref()
+            .map_or_else(Weak::new, Arc::downgrade);
+        Self { observed, token }
+    }
+
+    pub(crate) fn note(&self, name: &str) {
+        if let Some(observed) = self.observed.upgrade() {
+            observed.note_marker(&self.token, name);
+        }
+    }
+}
+
+impl Drop for MarkerActivity {
+    fn drop(&mut self) {
+        if let Some(observed) = self.observed.upgrade() {
+            observed.close_marker(&self.token);
+        }
     }
 }

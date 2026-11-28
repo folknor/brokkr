@@ -1,0 +1,5 @@
+{"type":"git_dependency","crate":"bridge","version":"1.0.0","url":"https://example.invalid/bridge","requested_ref":{"kind":"tag","value":"v1"},"resolved_rev":"1111111111111111111111111111111111111111","rev":"1111111111111111111111111111111111111111","tag":"v1"}
+{"type":"git_dependency","crate":"driver","version":"2.0.0","url":"https://example.invalid/driver","requested_ref":{"kind":"branch","value":"main"},"resolved_rev":"2222222222222222222222222222222222222222","rev":"2222222222222222222222222222222222222222","branch":"main"}
+{"type":"path_dependency","crate":"helper","version":"0.1.0","manifest_path":"/checkout/helper/Cargo.toml"}
+{"type":"outdated_complete"}
+{"type":"summary","phases_run":["duplicate_version","git_dependency","path_dependency","publish_cycle","workspace_dep","native_code","outdated","stale"],"findings":3,"phase_outcomes":[{"phase":"duplicate_version","status":"ran"},{"phase":"git_dependency","status":"ran"},{"phase":"path_dependency","status":"ran"},{"phase":"publish_cycle","status":"ran"},{"phase":"workspace_dep","status":"ran"},{"phase":"native_code","status":"ran"},{"phase":"outdated","status":"ran"},{"phase":"stale","status":"ran"}]}

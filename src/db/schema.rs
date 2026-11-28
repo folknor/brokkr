@@ -34,16 +34,6 @@ CREATE TABLE IF NOT EXISTS run_iterations (
 );
 ";
 
-/// The v25->v26 migration creates this table for canonical library plans
-/// and contexts. Keep the migration DDL and any documents already on disk.
-/// Current readers use the digests stored with the runs.
-pub(super) const LIBRARY_DOCUMENTS_DDL: &str = "\
-CREATE TABLE IF NOT EXISTS library_documents (
-    digest      TEXT NOT NULL PRIMARY KEY,
-    canonical   TEXT NOT NULL
-);
-";
-
 const SCHEMA: &str = "\
 CREATE TABLE IF NOT EXISTS runs (
     id              INTEGER PRIMARY KEY,
@@ -74,15 +64,14 @@ CREATE TABLE IF NOT EXISTS runs (
     storage_notes   TEXT,
     uuid            TEXT,
     cli_args        TEXT,
-    -- Results predating project attribution belong to the original pbfhogg store.
+    -- Historical default shared with the v3 migration and the typed reader.
     project         TEXT NOT NULL DEFAULT 'pbfhogg',
     -- Marker that actually ended the child; NULL unless --stop fired.
     stop_marker     TEXT,
     -- User's configured --stop spelling, retained separately from its outcome.
     stop_marker_requested TEXT,
-    -- JSON argv array for new brokkr invocations. Historical rows retain
-    -- their original joined string. Parallel to cli_args, which captures the
-    -- subprocess invocation of the tool.
+    -- Later typed invocations store JSON argv arrays. Earlier rows retain
+    -- their joined string. The cli_args column describes the subprocess.
     brokkr_args     TEXT,
     arm_key         TEXT
 );

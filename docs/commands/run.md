@@ -322,13 +322,13 @@ The flags mean the same as on the plain path: the profile, `--features`,
 brokkr discovers targets in the worktree, since the commit may predate a
 target or have one the live tree dropped.
 
-For direct launches and `brokkr build`, brokkr selects the executable cargo
-reported for the requested package and target, bin or example. Exactly one
-has to match. A build
-that compiles the target more than once fails rather than guess, as when
-cargo config lists several `build.target`s or an artifact dependency names
-it. Plain `run` and `--commit` leave the choice to the launching `cargo
-run`, as `cargo run` itself does.
+For direct launches and `brokkr build`, brokkr matches the package ID from
+discovery and the target's exact kind and name against cargo's artifact
+records. Exactly one record has to match. Several `build.target`s or an
+artifact dependency on the same target can produce multiple matches.
+Cargo's records lack a field identifying which units it built as roots.
+Plain `run` and `--commit` use the executable the launching `cargo run`
+selects.
 
 ## --with
 
@@ -626,15 +626,16 @@ The `shipped:` lines read the guard and results server beside the running
 brokkr. Which guard Cargo uses depends on that invocation's config and
 environment. The `helper:` line reads the privileged trim helper at its
 fixed root-owned path. brokkr reads these files without executing them.
-A valid stamp gives a short hash, adds `-dirty` for an unclean tree and
-flags a different commit. The lines also report missing files and unstamped
-builds. A malformed or duplicate stamp is reported as unreadable.
+A valid stamp shows the commit's first nine hex digits and adds `-dirty`
+for an unclean tree. The lines also flag a different commit and report
+missing files and unstamped builds. brokkr reports malformed and duplicate
+stamps as unreadable.
 
-The `server:` line reports the stamp and protocol from the running server
-named by the user-wide `results_server` setting. brokkr makes one request
-with a 10s deadline. The output flags a different commit or protocol and
-reports an unconfigured server, a failed request or an invalid identity.
-The command exits 0.
+The `server:` line reports the stamp in the same short form, along with the
+protocol from the server named by the user-wide `results_server` setting.
+brokkr makes one request with a 10s deadline. The output flags a different
+commit or protocol and reports an unconfigured server, a failed request or
+an invalid identity. The command exits 0.
 
 The stamp doesn't see:
 

@@ -1851,6 +1851,12 @@ impl Destination {
     /// Publish `document`, latching uncertainty: once an attempt's outcome
     /// is unknown, only a success settles it (`super::publication`).
     fn publish(&mut self, document: &store::RunDocument) -> Result<(), DevError> {
+        document.validate_sidecar_budget().map_err(|error| {
+            DevError::Internal(format!(
+                "bench run {} was not stored: {error}",
+                document.uuid
+            ))
+        })?;
         match self {
             Self::Local { store, path } => {
                 let place = path.display().to_string();

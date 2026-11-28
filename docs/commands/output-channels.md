@@ -105,8 +105,9 @@ row lists those as counters present on one side only.
 ### FIFO
 
 FIFO markers and counters go through `BROKKR_MARKER_FIFO`. The target writes
-one of these line formats, where `US` is microseconds since the process
-started:
+one of these line formats, where `US` is microseconds on the boot clock
+since the process brokkr spawned started (see "The clock" in `brokkr man
+measure`):
 
 - `US NAME`, a marker
 - `US @NAME=VALUE`, a counter; the value must parse as `i64`

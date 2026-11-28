@@ -123,20 +123,25 @@ pub(super) fn with_seed<T>(
 }
 
 pub(super) fn verify_unchanged(path: &Path, before: &[u8]) -> Result<(), String> {
-    let after = std::fs::read(path).map_err(|e| {
-        format!(
-            "cannot read {} after linting: {e}",
-            crate::output::path(path)
-        )
-    })?;
+    let mut after = Vec::new();
+    // One extra byte distinguishes an appended lock without reading an
+    // arbitrarily larger replacement under the phase ceiling.
+    open_lock(path)
+        .and_then(|file| file.take(before.len() as u64 + 1).read_to_end(&mut after))
+        .map_err(|e| {
+            format!(
+                "cannot read {} after linting: {e}",
+                crate::output::path(path)
+            )
+        })?;
     if after.as_slice() != before {
-        return Err("the fixture's Cargo.lock changed during the locked lint runs".into());
+        return Err("the fixture's Cargo.lock changed during the variant".into());
     }
     Ok(())
 }
 
-pub(super) fn read_lock(path: &Path) -> io::Result<String> {
-    let mut file = std::fs::OpenOptions::new()
+fn open_lock(path: &Path) -> io::Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(path)?;
@@ -146,8 +151,18 @@ pub(super) fn read_lock(path: &Path) -> io::Result<String> {
             "expected a regular lockfile",
         ));
     }
+    Ok(file)
+}
+
+pub(super) fn read_lock_bytes(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    open_lock(path)?.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+pub(super) fn read_lock(path: &Path) -> io::Result<String> {
     let mut text = String::new();
-    file.read_to_string(&mut text)?;
+    open_lock(path)?.read_to_string(&mut text)?;
     Ok(text)
 }
 

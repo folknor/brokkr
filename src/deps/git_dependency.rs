@@ -1,13 +1,11 @@
 //! `git_dependency` phase.
 //!
-//! Scans resolved packages for sources starting with `git+`. Cargo encodes
-//! git sources as `git+URL[?branch=NAME|tag=NAME|rev=SHA]#RESOLVED_SHA`.
-//! The query string carries what the manifest asked for; the fragment is
-//! always the actual resolved commit.
+//! Reports Git packages using the source parsed by Cargo metadata.
 
 use serde::Serialize;
 
-use super::{CargoMetadata, PackageSourceKind};
+use super::CargoMetadata;
+use crate::cargo::metadata::{GitRef, PackageSource};
 
 #[derive(Serialize)]
 pub(super) struct GitDependencyEvent {
@@ -35,102 +33,42 @@ pub(super) struct GitDependencyEvent {
     pub(super) tag: Option<String>,
 }
 
-/// A requested Git ref, distinct from the commit Cargo resolved.
-#[derive(Serialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
-pub(super) enum GitRef {
-    /// A branch name from `?branch=...`.
-    Branch(String),
-    /// A tag name from `?tag=...`.
-    Tag(String),
-    /// A revision from `?rev=...`.
-    Rev(String),
-    /// No branch, tag, or revision was specified.
-    DefaultBranch,
-}
-
 pub fn run(metadata: &CargoMetadata) -> Vec<GitDependencyEvent> {
     let mut events = Vec::new();
     for pkg in &metadata.packages {
-        if metadata.source_kind(&pkg.id) != PackageSourceKind::Git {
-            continue;
-        }
-        let Some(source) = &pkg.source else { continue };
-        let Some(parsed) = parse_git_source(source) else {
+        let Some(PackageSource::Git(source)) = metadata.source(&pkg.id) else {
             continue;
         };
         events.push(GitDependencyEvent {
             krate: pkg.name.clone(),
             version: pkg.version.clone(),
-            url: parsed.url,
-            requested_ref: parsed.requested_ref,
-            resolved_rev: parsed.resolved_rev,
-            rev: parsed.rev,
-            branch: parsed.branch,
-            tag: parsed.tag,
+            url: source.url.clone(),
+            requested_ref: source.requested_ref.clone(),
+            resolved_rev: source.resolved_rev.clone(),
+            rev: source
+                .resolved_rev
+                .as_ref()
+                .or(source.requested_rev.as_ref())
+                .cloned(),
+            branch: source.branch.clone(),
+            tag: source.tag.clone(),
         });
     }
     events.sort_by(|a, b| a.krate.cmp(&b.krate).then(a.version.cmp(&b.version)));
     events
 }
 
-struct ParsedGitSource {
-    url: String,
-    requested_ref: GitRef,
-    resolved_rev: Option<String>,
-    rev: Option<String>,
-    branch: Option<String>,
-    tag: Option<String>,
-}
-
-fn parse_git_source(source: &str) -> Option<ParsedGitSource> {
-    let body = source.strip_prefix("git+")?;
-    let (url_and_query, fragment) = match body.split_once('#') {
-        Some((a, b)) => (a, Some(b)),
-        None => (body, None),
-    };
-    let (url, query) = match url_and_query.split_once('?') {
-        Some((u, q)) => (u, Some(q)),
-        None => (url_and_query, None),
-    };
-
-    let mut branch = None;
-    let mut tag = None;
-    let mut query_rev = None;
-    if let Some(q) = query {
-        for pair in q.split('&') {
-            if let Some((k, v)) = pair.split_once('=') {
-                match k {
-                    "branch" => branch = Some(v.to_string()),
-                    "tag" => tag = Some(v.to_string()),
-                    "rev" => query_rev = Some(v.to_string()),
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    let requested_ref = tag
-        .as_ref()
-        .map(|tag| GitRef::Tag(tag.clone()))
-        .or_else(|| branch.as_ref().map(|branch| GitRef::Branch(branch.clone())))
-        .or_else(|| query_rev.as_ref().map(|rev| GitRef::Rev(rev.clone())))
-        .unwrap_or(GitRef::DefaultBranch);
-    let resolved_rev = fragment.map(str::to_string);
-    let rev = resolved_rev.clone().or_else(|| query_rev.clone());
-    Some(ParsedGitSource {
-        url: url.to_string(),
-        requested_ref,
-        resolved_rev,
-        rev,
-        branch,
-        tag,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cargo::metadata::GitSource;
+
+    fn parse_git_source(source: &str) -> Option<Box<GitSource>> {
+        match PackageSource::parse(Some(source), false) {
+            PackageSource::Git(git) => Some(git),
+            _ => None,
+        }
+    }
 
     #[test]
     fn parses_rev_pin() {

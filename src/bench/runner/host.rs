@@ -9,9 +9,9 @@
 //! holder. A call's `stop_at` reaches the sidecar supervisor as an exact
 //! marker, with a SIGTERM grace on a hotpath call so the child can write its
 //! report, and its `deadline` as the wall limit, worded by [`overdue`].
-//! Stderr snapshots, hotpath reports and host-trace readings each draw on a
-//! run-wide [`Budget`], and the host trace (`crate::bench::host_trace`) is
-//! read around each sample.
+//! Sidecar evidence, stderr snapshots, hotpath reports and host-trace
+//! readings each draw on a run-wide [`Budget`]. The host trace
+//! (`crate::bench::host_trace`) is read around each sample.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::{AsRawFd as _, OwnedFd};
@@ -329,7 +329,7 @@ fn reset_outcome(reset: &store::Reset) -> Option<store::IterationOutcome> {
     })
 }
 
-/// What a run may still keep of its children's output, spent across its
+/// What a run may still keep of its evidence, spent across its
 /// iterations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Budget {
@@ -339,6 +339,8 @@ pub(super) struct Budget {
     pub(super) stderr: usize,
     /// Periodic host readings.
     pub(super) host_readings: usize,
+    /// Samples, FIFO records and call-id entries kept across children.
+    sidecar: store::SidecarCounts,
 }
 
 impl Budget {
@@ -347,6 +349,7 @@ impl Budget {
         reports: RUN_REPORT_BYTES,
         stderr: store::STDERR_RUN_BYTES,
         host_readings: crate::bench::host_trace::RUN_READINGS,
+        sidecar: store::SidecarCounts::RUN,
     };
 }
 
@@ -789,18 +792,17 @@ impl IterationHost {
         self.calls.handles.get(index, function)
     }
 
-    /// A fresh marker FIFO for one child, and its path.
-    fn marker_fifo(&self) -> Result<(crate::sidecar::SidecarFifo, String), Abort> {
-        let fifo = crate::sidecar::SidecarFifo::create(
+    /// A fresh marker FIFO for one child.
+    fn marker_fifo(&self) -> Result<crate::sidecar::SidecarFifo, Abort> {
+        crate::sidecar::SidecarFifo::create(
             &self.state_root,
-            &crate::sidecar::DEFAULT_MEASUREMENT_TUNABLES,
+            crate::sidecar::DEFAULT_MEASUREMENT_TUNABLES,
+            self.budget.sidecar,
         )
-        .map_err(|e| Abort::Failed(format!("cannot make the marker FIFO: {e}")))?;
-        let path = fifo
-            .path_str()
-            .map_err(|e| Abort::Failed(format!("cannot name the marker FIFO: {e}")))?
-            .to_owned();
-        Ok((fifo, path))
+        .map_err(|e| match e {
+            DevError::Interrupted => Abort::Interrupted,
+            e => Abort::Failed(format!("cannot make the marker FIFO: {e}")),
+        })
     }
 
     /// What a call launches: the snapshot, or its `program` resolved, with
@@ -826,7 +828,7 @@ impl IterationHost {
         let short = program
             .file_name()
             .map_or_else(|| program_str.clone(), |n| n.to_string_lossy().into_owned());
-        let (mut fifo, fifo_path) = self.marker_fifo()?;
+        let fifo = self.marker_fifo()?;
         let mut admitted = self
             .resources()?
             .call(
@@ -840,6 +842,7 @@ impl IterationHost {
         let (call_stdout, call_stderr, stderr_spool) = child_streams(&mut admitted)?;
         let report = admitted.report().map(Path::to_path_buf);
         let report_str = report.as_deref().map(utf8_report).transpose()?;
+        let fifo_path = fifo.path().to_string_lossy().into_owned();
         let env = call_environment(
             call,
             &fifo_path,
@@ -877,6 +880,7 @@ impl IterationHost {
                 args: &arg_refs,
                 cwd: &self.cwd,
                 env: &env,
+                fifo: fifo.path(),
                 guard: &guard,
                 frozen: executable.is_none().then_some(&self.program.env),
             },
@@ -901,9 +905,10 @@ impl IterationHost {
         if let Some(hold) = &hold {
             hold.set_child_pid(pid);
         }
+        let sampler = crate::sidecar::ProcSidecarSampler::for_child(&child);
         let open = crate::sidecar::supervise_sidecar(
             child,
-            &mut fifo,
+            fifo,
             self.children.len(),
             start,
             call.stop_at
@@ -915,25 +920,24 @@ impl IterationHost {
             // A ceiling on the child's lifetime from `start`, the stop's
             // grace included.
             call.deadline,
-            &crate::sidecar::DEFAULT_MEASUREMENT_TUNABLES,
             // Neither stream is piped: both go to their spools, so nothing
             // is drained and the cap binds nothing.
             crate::output::child::CaptureCap {
                 stdout: PREVIEW_BYTES,
                 stderr: PREVIEW_BYTES,
             },
-            &mut crate::sidecar::ProcSidecarSampler,
+            sampler,
         );
         if let Some(hold) = &hold {
             hold.clear_child_pid();
         }
         drop(guard);
         // The borrow's release waits for every holder; meanwhile the FIFO is
-        // drained, so a descendant still writing markers is never blocked on
-        // it, and only once no holder is left is the capture closed.
+        // drained while descendants may still write. A failed release
+        // closes the capture and marks possible unread records.
         let mut open = open;
-        let finished = admitted.finish_observed(&mut || open.pump(&mut fifo));
-        let run = open.finish(&mut fifo, finished.is_ok());
+        let finished = admitted.finish_observed(&mut || open.pump());
+        let run = open.finish(finished.is_ok());
         self.keep_child(program_str, argv, &env, pid, start.at, &run, executable);
         if let Some(child) = self.children.last_mut() {
             child.cache = cache;
@@ -1069,6 +1073,9 @@ impl IterationHost {
             .iter()
             .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
             .collect();
+        let evidence = evidence::evidence(&run.data);
+        let fits = self.budget.sidecar.spend(&evidence);
+        debug_assert!(fits, "capture exceeded the budget it received");
         self.children.push(store::Child {
             program,
             argv: crate::history::redact_secret_argv(argv),
@@ -1077,7 +1084,7 @@ impl IterationHost {
             origin_offset_us: origin,
             wall_us: i64::try_from(run.elapsed.as_micros()).unwrap_or(i64::MAX),
             ending: evidence::child_ending(&run.data.ending),
-            evidence: evidence::evidence(&run.data),
+            evidence,
             hotpath: None,
             executable,
             stderr: None,
@@ -1261,6 +1268,8 @@ struct Launch<'a> {
     args: &'a [&'a str],
     cwd: &'a Path,
     env: &'a [(&'a str, &'a str)],
+    /// The actual path in the child's environment. The stored environment is text.
+    fifo: &'a Path,
     guard: &'a crate::shutdown::SigtermGuard,
     /// A built snapshot has a cargo record. An external program inherits.
     frozen: Option<&'a crate::launch::probed::FrozenEnv>,
@@ -1279,14 +1288,16 @@ fn spawn_child(
     let policy = crate::process::spawn::ChildPolicy::plain();
     let isolation = crate::shutdown::ChildIsolation::ProcessGroup(launch.guard);
     let cwd = Some(launch.cwd);
+    let fifo_key = crate::sidecar::MARKER_FIFO_ENV;
     if let Some(frozen) = launch.frozen {
         // The reservation's orphan marker is an explicit call addition,
         // applied before the call's own keys.
-        let env = frozen.with_additions(
+        let mut env = frozen.with_additions(
             crate::test_orphans::child_env()
                 .into_iter()
                 .chain(launch.env.iter().copied()),
         );
+        env.insert(fifo_key.into(), launch.fifo.as_os_str().to_owned());
         let mut command = crate::process::spawn::ChildPolicy::full_env(
             launch.program,
             launch.args,
@@ -1301,6 +1312,7 @@ fn spawn_child(
         DevError::Refused("the resolved external program path is not UTF-8".into())
     })?;
     let mut command = policy.exact(program, launch.args, cwd, launch.env, isolation)?;
+    command.env(fifo_key, launch.fifo.as_os_str());
     command.stdin(stdin).stdout(stdout).stderr(stderr);
     crate::process::spawn::spawn_exact(command).map_err(|error| match error {
         crate::process::spawn::ExactSpawnError::Setup(error) => error,

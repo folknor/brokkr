@@ -122,13 +122,6 @@ The supervisor issues signals, discards delivery errors and can block in `Child:
 Enforcement: one cancellable drain primitive with EOF, error and stopped results, one lifecycle owner that reports incomplete reap, and presentation kept off reader threads.
 Reported by: test-runner, process-and-reservations, host-fs-output, convention-gates.
 
-## PROC-016 - Lock-wait diagnostics name the grant, not the immediate blocker
-
-Sites: `src/process/inflight.rs`.
-Every attributable wait is now rendered and grant PIDs are labelled advisory. Linux groups nested blocked requests under one grant id, so the report can name the grant's PID when another queued request is the immediate blocker. Resolved lock paths bypass `output::path`, so a lock inside the project prints absolute.
-Enforcement: walk the nested request chain, and render paths through `output::path`.
-Reported by: process-and-reservations.
-
 ## Lock and guard
 
 ## PROC-018 - Lock identity and the state directory are taken on trust
@@ -317,8 +310,8 @@ Reported by: test-runner.
 ## PROC-050 - The harness shim has host and locking assumptions
 
 Sites: `src/test_runner/harness_shim.rs`, `src/maintenance.rs`.
-Socket binding under `~/.brokkr/harness` doesn't pre-check address length, so a long home fails at setup. Non-UTF-8 socket paths convert lossily, and executable names cross a raw-byte sender to a UTF-8 receiver. A kernel without pidfds passes the `/proc/self/exe` preflight and fails at handshake. One acceptor waits for the hello, the build gate and a full-file hash before accepting another peer, and reads the hello before checking parentage. The five-second timeout applies per read. `accept_one` holds the drain and harness-list mutexes across pipe creation and send, while the watchdog and shutdown need those lists. Accept errors end the acceptor silently. A pidfd failure becomes "runner exited during handshake", and a poll error reads as alive. The permissive warning claims the shared stream even when sending the verdict failed. A unit test creates real `~/.brokkr/harness` entries. Setup failures before `Session` exists leave partial directories for maintenance, which recognises names separately from the generator.
-Enforcement: probe capabilities before lane selection, a short private runtime dir, an absolute transaction deadline with no IPC or hashing under locks, preserved failure causes, and a state-root seam for tests.
+Long and non-UTF-8 session paths, the pidfd capability probe, bounded admission workers with a hello deadline, preserved failure causes and a writer-owned recovery scan are in. Strict attribution of a harness with a non-UTF-8 executable path still needs a lossless executable identity from Cargo through accounting, and shutdown can still wait for a worker blocked in a filesystem read.
+Enforcement: a byte-preserving artifact identity through binaries, plan and events.
 Reported by: test-runner.
 
 ## PROC-052 - The test-code classifier is a second module and cfg interpreter
@@ -347,8 +340,8 @@ Reported by: convention-gates, config-cli-startup.
 ## PROC-056 - Selector policy has several owners
 
 Sites: `src/manifest.rs`, `src/check_cmd/conventions.rs`, `src/header.rs`, `src/globs.rs`, `src/check_cmd/check_plan.rs`.
-Header and manifest share selector definitions across validation, scanning and audit, and gremlins audit reuses the compiled include matcher. Header and manifest still compile at load and again at use (retaining matchers needs `src/config_parts/schema.rs`), `src/check_cmd/check_plan.rs` still has its own manifest default and recompiles globs for its presence prefilter (it can use `manifest::selectors`, `header::selection` and `include_set`), and `TreeSnapshot::present_files` now has no caller.
-Enforcement: move the check_plan prefilter onto the shared selectors and drop the dead helper.
+The audit now reuses compiled selectors and `present_files` is gone. Header and manifest selectors still compile at config validation and again once when a scan or audit uses them.
+Enforcement: owned matcher fields in the schemas, filled at validation.
 Reported by: convention-gates.
 
 ## PROC-057 - Textlint has three matching paths with overlapping policy
@@ -392,6 +385,6 @@ Reported by: worktree-clean-git-deps.
 ## PROC-063 - Serve lifecycle budgets and its log
 
 Sites: `src/main_parts/bootstrap.rs`, `src/serve.rs`, `src/serve/supervisor.rs`, `src/serve/registry.rs`, `docs/commands/serve.md`.
-Start validates the name and host prerequisites only after building and probing, and can stop an old instance before later setup fails. Stop combines several waits around a blocking registry, while the docs promise grace plus margin. A cleanup failure after interrupted startup is only warned. Both server streams append forever. Readiness rereads the whole log every 100 ms under the global lock and treats read failure as not-ready. The failure tail loads the whole file as UTF-8 before keeping 20 lines, so one bad byte erases it. The supervisor has a handwritten prefix and ending formatter, and a failed `Ended` write is discarded. Crashes leave `.state.tmp` files. Generations under renamed or abandoned roots have no global budget. The saved environment points library paths at Cargo targets that later builds or eviction can change. The grace defect is in `bugs.md`.
-Enforcement: a validated request with one monotonic deadline per operation, a separate readiness channel or bounded stream matching, a bounded byte tail, a typed exit record, and frozen runtime files or leases.
+Readiness now matches as output arrives, retained output is capped at 24 MiB per generation, stop waits share one monotonic budget, the failure tail is bounded bytes and the supervisor writes a typed exit record. Still open: registry publication, supervisor setup and spawn follow the stop of an old instance, so a failure there can leave it stopped; orphaned `.state.tmp-PID-N` stages from the atomic writer are not reclaimed; generations under renamed or abandoned roots have no global budget; the saved environment still points library paths at Cargo targets that later builds can change.
+Enforcement: an atomic-writer cleanup by target, a rename-safe ownership index, and frozen runtime files or leases.
 Reported by: worktree-clean-git-deps, launch-and-install, config-cli-startup.

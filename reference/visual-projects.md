@@ -26,6 +26,12 @@ and retain their spelling as history keys and artifact directory names.
 The six persisted statuses share one set of spellings. Litehtml computes
 `STALE` when it displays a historical result for a different comparison.
 
+Visual runs store the full commit ID. Approval propagates Git status errors
+and checks `HEAD` on either side of the cleanliness read. The measurement
+policy exempts config files. Litehtml checks width and reference identity
+at approval time. Sluggrs checks a fingerprint of its resolved inputs.
+Existing run and approval records stay readable.
+
 The common PNG decoder keeps one RGBA buffer per input and expands packed
 samples in place. It preserves the byte representation used for approval
 fingerprints for the previously supported 8-bit direct-color formats,
@@ -63,6 +69,13 @@ Chrome-only side. The pipeline omits folded descendants from its dump.
 An emitted pipeline box with no Chrome path still counts as a mismatch.
 The dumps lack the computed display styles needed to identify exactly which
 Chrome-only boxes can fold.
+
+The capture script reports its current phase on stderr, so a deadline
+diagnostic can name where it stopped. Chrome talks over the DevTools pipe
+and keeps its profile in capture staging, so the pipe closing when the
+supervisor stops Node asks Chrome to shut down. Capture enforces the layout
+byte limit before taking the dump from Chrome, and publication, digest
+verification and scoring all bound their reads.
 
 The `prepare` command lock serializes image cache writes. The script clears
 interrupted staging files by their cache filename pattern on startup.
@@ -104,6 +117,10 @@ The sluggrs code is split across these modules:
   store. Snapshot tables live in `.brokkr/sluggrs-visual.db`, and brokkr
   imports existing `snapshot_*` rows from `.brokkr/results.db` on first open,
   through the same one-time import in `src/visual/db.rs`.
+- **`src/sluggrs/inputs.rs`** fingerprints resolved dimensions, scoring
+  settings, and ordered required and optional fonts. It hashes the font
+  files through the paths passed to the renderer and records skipped
+  optional fonts.
 
 ## sluggrs run and approval identity
 
@@ -112,23 +129,36 @@ decoded render. A new run starts with `completed = 0` and the runner sets it
 to 1 after the snapshot loop. Latest-result queries skip unfinished runs.
 Older runs retain NULL completion and remain visible in history and status.
 
-Brokkr decodes the same bytes it hashes before scoring, even when no baseline
-exists. Approval requires a matching output digest from the latest eligible
-row. It also checks the run's clean-tree provenance. Older rows lack that
-digest and require a fresh render before approval.
+Brokkr checks fixed-size requests against the decoder budget before launch.
+It decodes the same bytes it hashes before scoring and verifies both PNG
+dimensions even when no baseline exists. When the run finishes, brokkr
+checks for checkout changes and can complete it with the dirty flag set.
+
+Store version 5 records the declared input fingerprint if reads before and
+after the render agree. Approval requires matching inputs and output bytes
+from the latest eligible row. Older rows lack the fingerprint and require a
+fresh render before approval. An exact record of the fonts the renderer
+consumed would have to come from the renderer.
 
 The renderer sends an adapter and backend in a JSON object on stdout. Brokkr
 ignores unrelated lines and requires a single valid metadata object. It stores
 the two fields with each decoded render and displays them in the run report.
 
-New baseline PNGs contain a text chunk with the approving commit and a digest
-of the snapshot ID and decoded pixels. The 0% baseline takes effect when
-brokkr renames the staged PNG into place. The file can travel with the Git
-checkout independently of the local store.
+New baseline PNGs contain a version 2 text chunk that binds the full commit,
+input fingerprint, snapshot ID and decoded pixels. Brokkr also reads version
+1 chunks and legacy PNGs with a stored score. The 0% baseline takes effect
+when brokkr renames the staged PNG into place. The file can travel with the
+Git checkout independently of the local store. The fingerprint records
+provenance, and the published PNG remains the comparison baseline across
+config changes.
 
-Legacy PNGs still use their stored scores. Brokkr pins a legacy record to
-the previous image's bytes before replacing that image. After a successful
-rename, brokkr confirms the publication in SQLite. A visual run also
-confirms publication when it reads a PNG with a valid embedded approval.
-The local store reports an absent baseline if the first published PNG
-disappears before either confirmation.
+Brokkr stages every selected PNG before publishing any of them. Each rename
+updates one Git-visible path, so an interruption or write failure during
+publication can leave a prefix of the batch in place. Brokkr pins a legacy
+record to the previous image's bytes before replacing that image.
+
+After a successful rename, brokkr confirms publication in SQLite. A visual
+run also confirms publication when it reads a PNG with a valid embedded
+approval. Interruption before the first rename and deletion before either
+confirmation can leave the same absent PNG and unconfirmed store. Brokkr
+reports an absent baseline in both cases.

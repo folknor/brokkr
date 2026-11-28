@@ -504,7 +504,7 @@ impl IsolatedTargetKey {
     fn directory_name(&self) -> String {
         match self {
             Self::Rustflags(hash) => {
-                format!("{}{hash}", crate::clean::layout::RUSTFLAGS_TARGET_PREFIX)
+                format!("{}{hash}", crate::target_namespace::RUSTFLAGS_PREFIX)
             }
             Self::Unify {
                 mode,

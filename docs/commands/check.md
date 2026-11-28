@@ -607,6 +607,8 @@ The audit prints each finding as a warning:
   `extends` or `lanes`, reported only where profiles exist. It isn't dead:
   without a `default_profile` a bare check and `brokkr test` select every
   entry, and `brokkr clippy --sweep` replays any entry.
+- A `[[fixture_lint]]` entry with `when = "gate"` when no `[test.profiles]`
+  entry certifies `complete`, so no run admits it.
 - Every `[[dependency_rule]]` `from` name that isn't a workspace package, and
   every `except` name that `from` doesn't select. The audit lists all of them,
   where the dependency-rules phase refuses on the first. Names in `forbid` and
@@ -1355,6 +1357,7 @@ Member-check's green line has only the run's counts and profile
 explanation of the phase (each member resolved on its own like
 `cargo install`, shared lockfile, no codegen) is log-only. Fixture-lint's
 line names each fixture's variants, files, expectations and target-dir size.
+If a variant changes the fixture lock, the failure names that variant.
 
 The shim-fallback warning (`harness isolation unavailable (...)`) prints once
 per sweep per run, not once per cargo resolution of a package-mode sweep.

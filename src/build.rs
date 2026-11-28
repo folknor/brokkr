@@ -22,8 +22,9 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::cargo::metadata::{self, CargoMetadata, Query};
+use crate::cargo::metadata::{self, CargoMetadata, PackageId, Query};
 use crate::error::DevError;
+use crate::executable_artifact::{Packages, Selector, Target};
 use crate::output;
 
 // ---------------------------------------------------------------------------
@@ -268,7 +269,7 @@ pub struct BuiltArtifact {
 
 #[derive(Debug)]
 pub struct BuildConfig {
-    pub package: Option<String>,
+    pub package: Option<BuildPackage>,
     pub bin: Option<String>,
     pub example: Option<String>,
     pub features: Vec<String>,
@@ -279,10 +280,26 @@ pub struct BuildConfig {
     pub profile: RustProfile,
 }
 
+#[derive(Debug)]
+pub struct BuildPackage {
+    /// Use the package name on argv. Older Cargo IDs are opaque tokens.
+    name: String,
+    id: Option<PackageId>,
+}
+
+impl BuildPackage {
+    pub(crate) fn discovered(name: String, id: PackageId) -> Self {
+        Self { name, id: Some(id) }
+    }
+}
+
 impl BuildConfig {
     pub fn release(package: Option<&str>) -> Self {
         Self {
-            package: package.map(std::borrow::ToOwned::to_owned),
+            package: package.map(|name| BuildPackage {
+                name: name.to_owned(),
+                id: None,
+            }),
             bin: None,
             example: None,
             features: Vec::new(),
@@ -296,6 +313,18 @@ impl BuildConfig {
         Self {
             features: features.to_vec(),
             ..Self::release(package)
+        }
+    }
+
+    /// The build argv and the artifact lookup share one target choice.
+    fn target(&self) -> Result<Target<'_>, DevError> {
+        match (self.bin.as_deref(), self.example.as_deref()) {
+            (None, None) => Ok(Target::Default),
+            (Some(name), None) => Ok(Target::Bin(name)),
+            (None, Some(name)) => Ok(Target::Example(name)),
+            (Some(_), Some(_)) => Err(DevError::Internal(
+                "a build must choose between --bin and --example".into(),
+            )),
         }
     }
 }
@@ -515,7 +544,10 @@ pub(crate) fn cargo_build_probed(
     injection: Option<&RustflagsInjection>,
 ) -> Result<BuiltArtifact, DevError> {
     with_published_cargo(None, |publish| {
-        let recipe = BuildRecipe::new(config, project_root, injection).prepare_probe()?;
+        let target = config.target()?;
+        let build = BuildRecipe::new(config, project_root, injection, target);
+        let selector = build.executable_selector(config.package.as_ref(), target)?;
+        let recipe = build.prepare_probe()?;
         let args = recipe.build.args("build");
         let (captured, elapsed) = recipe.build.capture(
             &args,
@@ -523,7 +555,7 @@ pub(crate) fn cargo_build_probed(
             publish,
             crate::shutdown::ChildIsolation::Inherit,
         )?;
-        finish_build(&captured, elapsed, config, Some(recipe))
+        finish_build(&captured, elapsed, &selector, Some(recipe))
     })
 }
 
@@ -579,8 +611,13 @@ struct ProbedRecipe {
 }
 
 impl BuildRecipe {
-    fn new(config: &BuildConfig, root: &Path, injection: Option<&RustflagsInjection>) -> Self {
-        let mut selection = build_selection(config);
+    fn new(
+        config: &BuildConfig,
+        root: &Path,
+        injection: Option<&RustflagsInjection>,
+        target: Target<'_>,
+    ) -> Self {
+        let mut selection = build_selection(config, target);
         let mut overrides = crate::process::spawn::FullEnv::new();
         let mut inline_rustflags = false;
         if let Some(injection) = injection {
@@ -637,6 +674,36 @@ impl BuildRecipe {
                 })
             })
             .collect()
+    }
+
+    fn executable_selector<'a>(
+        &self,
+        package: Option<&'a BuildPackage>,
+        target: Target<'a>,
+    ) -> Result<Selector<'a>, DevError> {
+        let packages = if let Some(package) = package
+            && let Some(id) = &package.id
+        {
+            Packages::Named {
+                name: &package.name,
+                id: Some(id.clone()),
+            }
+        } else {
+            let metadata =
+                metadata::load(&self.root, Query::workspace(), &self.env_pairs()?, None)?;
+            match package {
+                Some(package) => Packages::Named {
+                    name: &package.name,
+                    id: metadata
+                        .packages
+                        .iter()
+                        .find(|member| member.name == package.name)
+                        .map(|member| member.id.clone()),
+                },
+                None => Packages::Default(metadata.workspace_default_members.clone()),
+            }
+        };
+        Ok(Selector { packages, target })
     }
 
     fn prepare_probe(self) -> Result<ProbedRecipe, DevError> {
@@ -711,15 +778,17 @@ fn cargo_build_locked(
     on_spawn: &dyn Fn(u32),
     isolation: crate::shutdown::ChildIsolation<'_>,
 ) -> Result<BuiltArtifact, DevError> {
-    let recipe = BuildRecipe::new(config, project_root, None);
+    let target = config.target()?;
+    let recipe = BuildRecipe::new(config, project_root, None, target);
+    let selector = recipe.executable_selector(config.package.as_ref(), target)?;
     let (captured, elapsed) = recipe.capture(&recipe.args("build"), None, on_spawn, isolation)?;
-    finish_build(&captured, elapsed, config, None)
+    finish_build(&captured, elapsed, &selector, None)
 }
 
 fn finish_build(
     captured: &output::CapturedOutput,
     elapsed: std::time::Duration,
-    config: &BuildConfig,
+    selector: &Selector<'_>,
     probe_recipe: Option<ProbedRecipe>,
 ) -> Result<BuiltArtifact, DevError> {
     if !captured.success() {
@@ -727,14 +796,7 @@ fn finish_build(
         dump_build_stderr(&captured.stderr);
         return Err(DevError::Reported("cargo build failed".into()));
     }
-    let executable = crate::executable_artifact::find(
-        &captured.stdout,
-        &crate::executable_artifact::Selector {
-            package: config.package.as_deref(),
-            bin: config.bin.as_deref(),
-            example: config.example.as_deref(),
-        },
-    )?;
+    let executable = crate::executable_artifact::find(&captured.stdout, selector)?;
     let built = BuiltArtifact {
         path: executable.path,
         target: executable.target,
@@ -965,31 +1027,23 @@ pub fn resolve_existing_binary(
 }
 
 /// The build selection shared by `cargo build` and its launch probe.
-fn build_selection(config: &BuildConfig) -> Vec<String> {
+fn build_selection(config: &BuildConfig, target: Target<'_>) -> Vec<String> {
     let shape = crate::build_purpose::resolve(crate::build_purpose::Request {
         purpose: crate::build_purpose::Purpose::Build,
         profile: config.profile.clone().into(),
         packages: config
             .package
             .as_ref()
-            .map_or_else(Vec::new, |pkg| vec!["-p".into(), pkg.clone()]),
+            .map_or_else(Vec::new, |pkg| vec!["-p".into(), pkg.name.clone()]),
         features: crate::build_purpose::Features::values(
             &config.features,
             config.all_features,
             !config.default_features,
         ),
         unification: Vec::new(),
-        targets: config
-            .bin
-            .iter()
-            .flat_map(|bin| ["--bin".into(), bin.clone()])
-            .chain(
-                config
-                    .example
-                    .iter()
-                    .flat_map(|name| ["--example".into(), name.clone()]),
-            )
-            .collect(),
+        targets: target.named().map_or_else(Vec::new, |(kind, name)| {
+            vec![format!("--{kind}"), name.into()]
+        }),
         env: Vec::new(),
         build_root: None,
     });
@@ -1367,7 +1421,7 @@ mod probe_recipe_tests {
                 profile,
                 ..BuildConfig::release(Some("app"))
             };
-            let recipe = BuildRecipe::new(&config, root, None);
+            let recipe = BuildRecipe::new(&config, root, None, config.target().unwrap());
             let selection: Vec<&str> = flags.iter().copied().chain(["-p", "app"]).collect();
             assert_eq!(&recipe.args("build")[2..], selection.as_slice());
             assert_eq!(&recipe.args("run")[3..], selection.as_slice());
@@ -1395,7 +1449,7 @@ mod probe_recipe_tests {
         ] {
             let config = BuildConfig::release_with_features(package, features);
             assert_eq!(config.profile.target_dir(), "release");
-            assert_eq!(build_selection(&config), args);
+            assert_eq!(build_selection(&config, config.target().unwrap()), args);
         }
     }
 
@@ -1403,7 +1457,10 @@ mod probe_recipe_tests {
     fn build_and_probe_share_selection_and_rustflags_inputs() {
         let root = Path::new("/build");
         let config = BuildConfig {
-            package: Some("workspace-member".into()),
+            package: Some(BuildPackage::discovered(
+                "workspace-member".into(),
+                "path+file:///build/workspace-member#0.1.0".into(),
+            )),
             bin: None,
             example: Some("sample".into()),
             features: vec!["extra".into()],
@@ -1420,7 +1477,8 @@ mod probe_recipe_tests {
             },
             target_dir: "/target/rustflags-recipe".into(),
         };
-        let recipe = BuildRecipe::new(&config, root, Some(&injected));
+        let target = config.target().unwrap();
+        let recipe = BuildRecipe::new(&config, root, Some(&injected), target);
         let build = recipe.args("build");
         let run = recipe.args("run");
         assert_eq!(&build[..2], &["build", "--message-format=json"]);
@@ -1452,7 +1510,7 @@ mod probe_recipe_tests {
             },
             ..injected
         };
-        let recipe = BuildRecipe::new(&config, root, Some(&injected));
+        let recipe = BuildRecipe::new(&config, root, Some(&injected), target);
         assert!(!recipe.inline_rustflags);
         assert!(
             recipe

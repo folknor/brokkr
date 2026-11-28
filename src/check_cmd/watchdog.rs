@@ -428,10 +428,17 @@ fn render_in_flight(
 }
 
 fn render_wait(wait: &crate::process::inflight::LockWait) -> String {
-    let path = wait.path.as_deref().unwrap_or("an unnamed file");
-    match &wait.holder {
-        Some((pid, command)) => {
-            format!("waits on a file lock on {path}, reported holder PID {pid} ({command})")
+    let path = wait.path.as_deref().map_or_else(
+        || "an unnamed file".to_owned(),
+        |path| output::path(path).to_string(),
+    );
+    match &wait.blocker {
+        Some(blocker) => {
+            let role = if blocker.queued { "queued blocker" } else { "holder" };
+            format!(
+                "waits on a file lock on {path}, reported {role} PID {} ({})",
+                blocker.pid, blocker.command
+            )
         }
         None => format!("waits on a file lock on {path}"),
     }
@@ -686,10 +693,13 @@ mod watchdog_tests {
     /// under the process blocked on it, naming the file and the holder.
     #[test]
     fn in_flight_report_names_the_waiter_the_lock_and_its_holder() {
-        use crate::process::inflight::{InFlight, LockWait};
+        use crate::process::inflight::{InFlight, LockBlocker, LockWait};
         let rows = vec![
             InFlight { depth: 0, pid: 10, age_secs: Some(120), command: "cargo metadata --no-deps".into(),
-                waits_on: vec![LockWait { path: Some("/c/.package-cache".into()), holder: Some((20, "cargo miri test".into())) }] },
+                waits_on: vec![LockWait {
+                    path: Some("/c/.package-cache".into()),
+                    blocker: Some(LockBlocker { pid: 20, command: "cargo miri test".into(), queued: false }),
+                }] },
             InFlight { depth: 0, pid: 11, age_secs: None, command: "sh -c cargo miri test".into(), waits_on: Vec::new() },
             InFlight { depth: 1, pid: 20, age_secs: Some(119), command: "cargo miri test".into(), waits_on: Vec::new() },
         ];

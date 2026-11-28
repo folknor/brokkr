@@ -8,16 +8,13 @@
 
 use std::path::{Path, PathBuf};
 
+use super::protocol::HELPER_NAME;
 use crate::error::DevError;
 use crate::maintenance::{Candidate, Location, Scan};
 use crate::runnables::{Staging, ensure_cache_dir};
 
 #[cfg(launch_helper)]
 static BYTES: &[u8] = include_bytes!(env!("BROKKR_LAUNCH_HELPER"));
-
-/// The helper's file name. It switches mode on it: under this name it takes
-/// `--plan` and `--probe`; a copy under any other name is a peer launcher.
-pub(crate) const NAME: &str = "brokkr-launch";
 
 const HELPERS_DIR: &str = "helper";
 
@@ -86,7 +83,7 @@ fn install_at(base: &Path, bytes: &[u8]) -> Result<PathBuf, DevError> {
     // The publication lock serializes helper writers. Reuse and launch by
     // path assume other processes leave this per-user cache alone.
     ensure_cache_dir(&dir)?;
-    let file = dir.join(NAME);
+    let file = dir.join(HELPER_NAME);
     let matches = || {
         std::fs::symlink_metadata(&file)
             .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o7777 == 0o755)
@@ -177,7 +174,7 @@ mod tests {
 
         let base = crate::test_scratch::scratch("launch", "helper");
         let first = install_at(&base, b"helper bytes").unwrap();
-        assert_eq!(first.file_name().unwrap(), NAME);
+        assert_eq!(first.file_name().unwrap(), HELPER_NAME);
         assert_eq!(install_at(&base, b"helper bytes").unwrap(), first);
         // A truncated copy is rewritten rather than run.
         std::fs::write(&first, b"helper").unwrap();

@@ -868,7 +868,7 @@ fn run_project(
             project_root,
             build_root,
             detection.config_sources.included(),
-            fixture,
+            &fixture,
             all,
         ),
         Command::Report(cli::ReportCmd { run_id }) => match project {

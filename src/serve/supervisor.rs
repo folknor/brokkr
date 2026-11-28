@@ -17,22 +17,26 @@
 //!    identity: a stopper that read the identity always finds the handler.
 //! 3. Spawn the server as its own process-group leader, dying with the
 //!    supervisor (parent-death SIGKILL), with the stored launch environment
-//!    and its streams on the generation log.
+//!    and a merged output pipe drained into the generation log.
 //! 4. Supervise it until it exits or a stop arrives; either way its group is
 //!    SIGKILLed while the leader is still an unreaped child
 //!    (`output::child::supervise_group_leader`).
-//! 5. Sweep the generation's remaining carriers, append the ending to the
-//!    log, and exit - which is what frees the flock.
+//! 5. Sweep the generation's remaining carriers, finish the log, record
+//!    the ending, and exit, freeing the flock.
 
-use std::io::Write as _;
-use std::os::fd::RawFd;
-use std::path::Path;
+use std::io::{PipeWriter, Read as _};
+use std::os::fd::{AsRawFd as _, RawFd};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use crate::output::{self, Ending};
+
+use super::log::Pump;
 use super::registry::{self, Phase, State};
 
 /// `argv[1]` of a supervisor invocation. Not a word any command takes.
 pub(super) const SUPERVISOR_ARG: &str = "--brokkr-serve-supervisor";
+const EXIT_FILE: &str = "exit.json";
 
 /// Run as the supervisor when invoked as one; `None` for any other
 /// invocation. Returns the process exit code.
@@ -43,19 +47,16 @@ pub(crate) fn maybe_run() -> Option<i32> {
     }
     let entry = std::path::PathBuf::from(args.next()?);
     let fd: RawFd = args.next()?.to_str()?.parse().ok()?;
+    // Stdout is a one-byte notification pipe when readiness was requested.
+    // The common output renderer sends all supervisor diagnostics to stderr.
+    output::reserve_stdout();
     Some(match run(&entry, fd) {
         Ok(()) => 0,
         Err(message) => {
-            // The supervisor's streams are the generation log.
-            log_line_stderr(&message);
+            output::error(&message);
             1
         }
     })
-}
-
-#[allow(clippy::print_stderr)] // The supervisor's stderr is the generation log, not a console.
-fn log_line_stderr(message: &str) {
-    eprintln!("brokkr serve: {message}");
 }
 
 fn run(entry: &Path, fd: RawFd) -> Result<(), String> {
@@ -102,7 +103,25 @@ fn run(entry: &Path, fd: RawFd) -> Result<(), String> {
     }
 
     // 3. The server.
-    let child = spawn_server(&intent, &guard).map_err(|e| e.to_string())?;
+    let mut ready = Vec::new();
+    std::io::stdin()
+        .read_to_end(&mut ready)
+        .map_err(|e| format!("cannot read the serve readiness pattern: {e}"))?;
+    // Keep output and the exit record in this generation if its root moves.
+    let generation = std::fs::File::open(&intent.generation)
+        .map_err(|e| format!("cannot open the serve generation: {e}"))?;
+    let generation_path = PathBuf::from(format!("/proc/self/fd/{}", generation.as_raw_fd()));
+    let (reader, writer) =
+        std::io::pipe().map_err(|e| format!("cannot create the server's output pipe: {e}"))?;
+    let pump = Pump::start(&generation_path, reader, &ready)
+        .map_err(|e| format!("cannot start the serve log: {e}"))?;
+    let child = match spawn_server(&intent, &guard, writer) {
+        Ok(child) => child,
+        Err(e) => {
+            finish_log(pump);
+            return Err(e.to_string());
+        }
+    };
     let server_pid = crate::process::Pid::new(child.id());
     state.server = server_pid
         .and_then(|pid| crate::process::ProcStat::read(pid).ok())
@@ -118,57 +137,75 @@ fn run(entry: &Path, fd: RawFd) -> Result<(), String> {
         intent.grace,
     );
 
-    // 5. What is left, then the record of how it ended. Nothing of the
-    // supervisor's reaches the log once a server has served unless `Ended`
-    // was published first: the launcher's `--ready` wait reads the log and
-    // trusts a match only while the generation has not ended, so a line of
-    // the supervisor's own must never pass for the server's.
+    // 5. Mark the end before the carrier sweep and final pipe drain. Even
+    // when publication fails, the readiness pipe carries only server matches.
     state.phase = Phase::Ended;
     let ended = registry::write_state(dir, &token, &state);
     let left = match super::carriers::sweep(token.as_str(), super::carriers::Exempt::Nothing) {
         super::carriers::Scan::Known(left) => left.len().to_string(),
         super::carriers::Scan::Unknown(why) => format!("unknown ({why})"),
     };
-    drop(guard);
-    if ended.is_err() {
-        return Ok(());
+    finish_log(pump);
+    if let Err(e) = write_ending(&generation_path, &ending) {
+        output::warn(&format!("cannot record the server's ending: {e}"));
     }
-    let mut log = std::fs::OpenOptions::new()
-        .append(true)
-        .open(&intent.log)
-        .map_err(|e| e.to_string())?;
-    writeln!(
-        log,
-        "brokkr serve: server ended ({}); processes still carrying its token: {left}",
+    output::serve_msg(&format!(
+        "server ended ({}); processes still carrying its token: {left}",
         describe(&ending)
-    )
-    .ok();
-    published.map_err(|e| format!("cannot publish the server's state: {e}"))
+    ));
+    if let Err(e) = published {
+        output::warn(&format!("cannot publish the server's state: {e}"));
+    }
+    if let Err(e) = ended {
+        return Err(format!("cannot publish the server's ended state: {e}"));
+    }
+    Ok(())
 }
 
-fn describe(ending: &crate::output::child::Ending) -> String {
-    use crate::output::child::Ending;
+fn finish_log(pump: Pump) {
+    if let Err(e) = pump.finish() {
+        output::warn(&format!("cannot finish reading the server's output: {e}"));
+    }
+}
+
+fn describe(ending: &Ending) -> String {
     match ending {
         Ending::Exited(code) => format!("exit code {code}"),
         Ending::Signalled(signal) => format!("signal {signal}"),
         Ending::Interrupted => "stopped".to_owned(),
         Ending::WaitFailed(why) => format!("wait failed: {why}"),
-        Ending::StopMarker(_) | Ending::Deadline(_) => format!("{ending:?}"),
+        Ending::StopMarker(marker) => format!("stop marker {marker}"),
+        Ending::Deadline(limit) => format!("deadline after {}", output::format_duration(*limit)),
     }
+}
+
+fn write_ending(generation: &Path, ending: &Ending) -> std::io::Result<()> {
+    let record = match ending {
+        Ending::Exited(code) => serde_json::json!({"kind": "exited", "code": code}),
+        Ending::Signalled(signal) => serde_json::json!({"kind": "signalled", "signal": signal}),
+        Ending::Interrupted => serde_json::json!({"kind": "interrupted"}),
+        Ending::WaitFailed(why) => serde_json::json!({"kind": "wait_failed", "reason": why}),
+        Ending::StopMarker(marker) => serde_json::json!({"kind": "stop_marker", "marker": marker}),
+        Ending::Deadline(limit) => serde_json::json!({
+            "kind": "deadline",
+            "seconds": limit.as_secs(),
+            "nanoseconds": limit.subsec_nanos()
+        }),
+    };
+    let mut bytes = serde_json::to_vec(&record)?;
+    bytes.push(b'\n');
+    crate::atomic_write::replace_no_follow(&generation.join(EXIT_FILE), &bytes, None)
 }
 
 fn spawn_server(
     intent: &registry::Intent,
     guard: &crate::shutdown::SigtermGuard,
+    writer: PipeWriter,
 ) -> Result<std::process::Child, crate::error::DevError> {
     let env = crate::launch::probed::load_env(&intent.generation.join(super::LAUNCH_ENV_FILE))?;
-    let log = std::fs::OpenOptions::new()
-        .append(true)
-        .open(&intent.log)
-        .map_err(super::io("cannot open the serve log"))?;
-    let err = log
+    let err = writer
         .try_clone()
-        .map_err(super::io("cannot share the serve log"))?;
+        .map_err(super::io("cannot share the server's output pipe"))?;
     let args: Vec<&str> = intent.args.iter().map(String::as_str).collect();
     let mut cmd = crate::process::spawn::ChildPolicy::full_env(
         &intent.program,
@@ -177,7 +214,7 @@ fn spawn_server(
         &env,
         crate::shutdown::ChildIsolation::ProcessGroup(guard),
     );
-    cmd.inner.stdin(Stdio::null()).stdout(log).stderr(err);
+    cmd.inner.stdin(Stdio::null()).stdout(writer).stderr(err);
     crate::shutdown::die_with_parent(&mut cmd.inner);
     crate::process::spawn::spawn_full_env(cmd, None)
 }

@@ -25,10 +25,9 @@ impl StoredProfile {
     }
 }
 
-/// The `runs.project` column default: rows written before the column existed
-/// were all pbfhogg's. Must match the `DEFAULT` spelled in the schema DDL and
-/// in the migration that added the column; displays hide it as the implied
-/// project.
+/// The implied project of typed rows without attribution. Keep the historical
+/// `pbfhogg` defaults in the schema DDL and the v2-to-v3 migration in sync with
+/// this value. Displays hide it as the implied project.
 pub(crate) const DEFAULT_PROJECT: &str = "pbfhogg";
 
 // ---------------------------------------------------------------------------
@@ -690,8 +689,7 @@ pub struct RunRow {
     pub avail_memory_mb: Option<i64>,
     pub storage_notes: Option<String>,
     pub cli_args: Option<String>,
-    /// Exact brokkr argv and the pairing identity computed from the parsed
-    /// CLI. `arm_key` deliberately remains opaque to the storage layer.
+    /// Fixture argv and the inputs for its stored pairing key.
     pub invocation: RunInvocation,
     pub project: String,
     /// Stop request and observed event as `(requested, fired)`, kept together
@@ -709,20 +707,36 @@ pub struct RunRow {
     pub hotpath: Option<HotpathData>,
 }
 
-/// Structured brokkr invocation captured at the CLI boundary.
+/// Exact brokkr argv captured at the CLI boundary, with pairing inputs for
+/// typed history fixtures.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RunInvocation {
     pub argv: Vec<String>,
-    /// How many trailing `argv` tokens clap assigned to the command's trailing
-    /// positional (`crate::run_invocation::positional_tail`); the arm key
-    /// keeps them verbatim. Redaction keeps the token count, so the writer
-    /// applies it to the stored argv as captured.
+    /// How many trailing `argv` tokens are positional values. Redaction
+    /// preserves the token count, so the fixture writer keeps those tokens in
+    /// the arm key after redaction.
+    #[cfg(test)]
     pub positional_tail: usize,
+    /// An empty string requests a fixture row with no stored arm key.
+    #[cfg(test)]
     pub arm_key: String,
-    /// Row-level identity beyond the argv (see
-    /// `crate::harness::BenchConfig::arm_qualifier`); the writer folds it
-    /// into the stored `arm_key`.
+    /// Row-level identity beyond the argv, folded into the stored `arm_key`.
+    #[cfg(test)]
     pub arm_qualifier: Option<String>,
+}
+
+impl RunInvocation {
+    pub(crate) fn from_argv(argv: Vec<String>) -> Self {
+        Self {
+            argv,
+            #[cfg(test)]
+            positional_tail: 0,
+            #[cfg(test)]
+            arm_key: String::new(),
+            #[cfg(test)]
+            arm_qualifier: None,
+        }
+    }
 }
 
 /// A row read back from the database.

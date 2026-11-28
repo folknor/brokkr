@@ -19,6 +19,8 @@ use std::path::Path;
 
 use crate::process::{Pid, ProcIdentity, ProcStat, ProcTable};
 
+use super::Deadline;
+
 /// The variable carrying a served program's generation token.
 pub(crate) const SERVE_ENV: &str = "BROKKR_SERVE";
 
@@ -122,6 +124,10 @@ const SETTLE: std::time::Duration = std::time::Duration::from_secs(1);
 /// between two verifications of its starttime, rescanning between passes so
 /// a child forked meanwhile is caught next round; return the final scan.
 pub(crate) fn sweep(token: &str, exempt: Exempt) -> Scan {
+    sweep_until(token, exempt, None)
+}
+
+pub(super) fn sweep_until(token: &str, exempt: Exempt, limit: Option<Deadline>) -> Scan {
     let mut last = scan(token, exempt);
     for _ in 0..PASSES {
         let Scan::Known(carriers) = &last else {
@@ -138,16 +144,21 @@ pub(crate) fn sweep(token: &str, exempt: Exempt) -> Scan {
         for identity in &targets {
             crate::process::kill_verified(*identity, libc::SIGKILL).ok();
         }
-        let deadline = std::time::Instant::now() + SETTLE;
-        while std::time::Instant::now() < deadline
-            && targets.iter().any(|id| {
+        let room = limit.map_or(SETTLE, |deadline| SETTLE.min(deadline.remaining()));
+        let settle = Deadline::new(std::time::Instant::now(), room);
+        while !settle.remaining().is_zero() {
+            if !targets.iter().any(|id| {
                 ProcStat::read(id.pid())
                     .is_ok_and(|s| s.start() == id.start() && !matches!(s.state(), 'Z' | 'X'))
-            })
-        {
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            }) {
+                break;
+            }
+            settle.sleep(std::time::Duration::from_millis(5));
         }
         last = scan(token, exempt);
+        if limit.is_some_and(|deadline| deadline.remaining().is_zero()) {
+            break;
+        }
     }
     last
 }

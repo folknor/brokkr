@@ -11,25 +11,23 @@
 //! enumerates `mime`, `mime_guess`, ... instead of erroring out -
 //! matches what people kept hand-rolling against `cargo metadata`.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 
-use super::{
-    CargoMetadata, CargoPackage, PackageId, PackageSourceKind, load_metadata,
-    load_metadata_host_filtered,
-};
+use super::{CargoMetadata, CargoPackage, PackageId, load_metadata};
 use crate::error::DevError;
 use crate::output;
 
 pub(super) fn run_focus(project_root: &Path, spec: &str, json: bool) -> Result<(), DevError> {
     let (name, version) = parse_spec(spec)?;
-    let host_md = load_metadata_host_filtered(project_root)?;
+    let rustc = crate::cargo::rustc::load(project_root)?;
+    let unfiltered = load_metadata(project_root)?;
+    let host_md = unfiltered.filtered_for_platform(&rustc.host);
 
     if has_exact_match(&host_md, name, version) {
         return emit_traces(&host_md, &exact_predicate(name, version), None, json);
     }
 
-    let unfiltered = load_metadata(project_root)?;
     if has_exact_match(&unfiltered, name, version) {
         let note = format!("{spec}: not in host-filtered graph; showing all-target chains");
         return emit_traces(
@@ -66,22 +64,37 @@ fn emit_traces(
     json: bool,
 ) -> Result<(), DevError> {
     let mut targets: Vec<&CargoPackage> = md.packages.iter().filter(|p| predicate(p)).collect();
-    targets.sort_by(|a, b| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
+    targets.sort_unstable_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then(a.version.cmp(&b.version))
+            .then(a.id.cmp(&b.id))
+    });
 
     let reachable = md.normal_reachable_from_members();
     if !json && let Some(note) = prefix_note {
         output::deps_msg(note);
     }
     for p in targets {
-        let t = ChainTrace {
-            krate: p.name.clone(),
-            version: p.version.clone(),
-            source: format_source(p, md.source_kind(&p.id)),
-            manifest_path: &p.manifest_path,
-            prefix_note: prefix_note.map(str::to_owned),
-            chains: chains_to_workspace(md, &p.id, &reachable),
-        };
+        let source = md.source(&p.id).ok_or_else(|| {
+            DevError::Internal(format!("dependency focus found no source for {}", p.id))
+        })?;
+        let source = source.label();
+        let manifest_path = Path::new(&p.manifest_path);
+        let chains = chains_to_workspace(md, &p.id, &reachable);
         if json {
+            let t = ChainTrace {
+                krate: &p.name,
+                version: &p.version,
+                source: &source,
+                manifest_path,
+                prefix_note,
+                chains: chains.iter().map(|chain| chain.labels.as_slice()).collect(),
+                chain_package_ids: chains
+                    .iter()
+                    .map(|chain| chain.package_ids.as_slice())
+                    .collect(),
+            };
             let line = serde_json::to_string(&t).map_err(|error| {
                 DevError::Internal(format!(
                     "could not serialize dependency focus result: {error}"
@@ -90,25 +103,18 @@ fn emit_traces(
             output::try_data_stdout(&line)?;
             continue;
         }
-        let chain_label = if t.chains.len() == 1 {
-            "1 chain".to_string()
-        } else {
-            format!("{} chains", t.chains.len())
-        };
+        let chain_label = output::count(chains.len(), "chain");
         output::deps_msg(&format!(
             "{} {}  source={}  manifest={}  ({chain_label})",
-            t.krate,
-            t.version,
-            t.source,
-            tildify(t.manifest_path),
+            p.name,
+            p.version,
+            source,
+            output::path(manifest_path),
         ));
-        if t.chains.is_empty() {
-            output::deps_msg("  (no parents - package is a workspace member or unreachable)");
-            continue;
+        if chains.is_empty() {
+            output::deps_msg("  (no Normal-kind path from a workspace member)");
         }
-        for chain in &t.chains {
-            output::deps_msg(&format!("  {}", chain.join(" -> ")));
-        }
+        render_chains(&chains);
     }
     Ok(())
 }
@@ -116,22 +122,20 @@ fn emit_traces(
 #[derive(serde::Serialize)]
 struct ChainTrace<'a> {
     #[serde(rename = "crate")]
-    pub krate: String,
-    pub version: String,
-    /// Normalised source label: `crates.io`, `git+<url>#<sha>`,
-    /// `registry=<url>` (git or sparse index), `workspace`, or `path`. Replaces the raw
-    /// `source` string from cargo metadata which is verbose and full
-    /// of `registry+` URL noise.
-    pub source: String,
+    krate: &'a str,
+    version: &'a str,
+    source: &'a str,
     /// Manifest path in cargo metadata's spelling.
-    pub manifest_path: &'a str,
+    manifest_path: &'a Path,
     /// Why focus mode fell back from an exact host-graph match, when it did.
     /// Included in JSON so consumers can distinguish an exact result from a
     /// result selected by an all-target or substring fallback.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub prefix_note: Option<String>,
-    /// Chains ordered workspace-root first, target last.
-    pub chains: Vec<Vec<String>>,
+    prefix_note: Option<&'a str>,
+    /// Chains ordered workspace member first, target last.
+    chains: Vec<&'a [String]>,
+    /// Cargo's opaque IDs, in the same chain and hop order as `chains`.
+    chain_package_ids: Vec<&'a [&'a PackageId]>,
 }
 
 fn parse_spec(spec: &str) -> Result<(&str, Option<&str>), DevError> {
@@ -159,93 +163,70 @@ fn exact_predicate<'a>(
     move |p: &CargoPackage| p.name == name && version.is_none_or(|v| p.version == v)
 }
 
-/// Normalised source label. Cargo spells a registry source two ways:
-/// `registry+<url>` for a git-protocol index and `sparse+<url>` for a
-/// sparse one (crates.io itself is canonicalised to its git-index id, but
-/// the sparse form is accepted too in case that ever changes). Both become
-/// `registry=<url>` - the protocol is transport, not provenance.
-fn format_source(p: &CargoPackage, source_kind: PackageSourceKind) -> String {
-    const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
-    const CRATES_IO_SPARSE: &str = "sparse+https://index.crates.io/";
-    match source_kind {
-        PackageSourceKind::Member => "workspace".to_string(),
-        PackageSourceKind::Path => "path".to_string(),
-        PackageSourceKind::Git => p.source.clone().unwrap_or_else(|| "git".to_string()),
-        PackageSourceKind::Registry => {
-            let Some(s) = p.source.as_deref() else {
-                return "path".to_string();
-            };
-            if s == CRATES_IO || s == CRATES_IO_SPARSE {
-                return "crates.io".to_string();
-            }
-            match s
-                .strip_prefix("registry+")
-                .or_else(|| s.strip_prefix("sparse+"))
-            {
-                Some(rest) => format!("registry={rest}"),
-                None => s.to_string(),
-            }
-        }
-    }
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+struct Chain<'a> {
+    labels: Vec<String>,
+    package_ids: Vec<&'a PackageId>,
 }
 
-fn tildify(path: &str) -> String {
-    tildify_with_home(path, crate::user_dirs::home().as_deref())
-}
-
-fn tildify_with_home(path: &str, home: Option<&Path>) -> String {
-    if let Some(home) = home
-        && let Ok(rest) = Path::new(path).strip_prefix(home)
-    {
-        if rest.as_os_str().is_empty() {
-            return "~".to_string();
-        }
-        return Path::new("~").join(rest).to_string_lossy().into_owned();
-    }
-    path.to_string()
-}
-
-/// Render and deduplicate each route as soon as the graph visits it.
-/// Sorting buffers one package's distinct rendered chains, which can grow
-/// exponentially. A cap would omit chains the focus report promises.
-fn chains_to_workspace(
-    metadata: &CargoMetadata,
-    target_id: &PackageId,
+/// Buffer one package's routes for sorting. The graph visits each sequence
+/// of package IDs once. Repeated labels can still describe distinct routes.
+fn chains_to_workspace<'a>(
+    metadata: &'a CargoMetadata,
+    target_id: &'a PackageId,
     reachable: &HashSet<&PackageId>,
-) -> Vec<Vec<String>> {
-    let mut chains = BTreeSet::new();
+) -> Vec<Chain<'a>> {
+    let mut chains = Vec::new();
     metadata.visit_normal_paths_to_members(target_id, reachable, |path| {
-        chains.insert(path.iter().rev().map(|id| metadata.label(id)).collect());
+        chains.push(Chain {
+            labels: path.iter().rev().map(|id| metadata.label(id)).collect(),
+            package_ids: path.iter().rev().copied().collect(),
+        });
     });
-    chains.into_iter().collect()
+    chains.sort_unstable();
+    chains
+}
+
+fn render_chains(chains: &[Chain<'_>]) {
+    for group in chains.chunk_by(|a, b| a.labels == b.labels) {
+        let [first, rest @ ..] = group else { continue };
+        if rest.is_empty() {
+            output::deps_msg(&format!("  {}", first.labels.join(" -> ")));
+            continue;
+        }
+
+        // Add IDs only at the hops that distinguish these otherwise identical
+        // lines. A source label alone cannot distinguish two local paths.
+        let differing: Vec<_> = first
+            .package_ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| rest.iter().any(|chain| chain.package_ids[i] != *id))
+            .collect();
+        for chain in group {
+            let labels: Vec<_> = chain
+                .labels
+                .iter()
+                .zip(&chain.package_ids)
+                .zip(&differing)
+                .map(|((label, id), &differs)| {
+                    if differs {
+                        format!("{label} [{id}]")
+                    } else {
+                        label.clone()
+                    }
+                })
+                .collect();
+            output::deps_msg(&format!("  {}", labels.join(" -> ")));
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-
-    fn pkg(source: Option<&str>) -> CargoPackage {
-        CargoPackage {
-            name: "x".to_string(),
-            version: "1.0.0".to_string(),
-            id: "x-id".into(),
-            source: source.map(str::to_string),
-            manifest_path: String::new(),
-            links: None,
-            publish: None,
-            dependencies: Vec::new(),
-            targets: Vec::new(),
-            features: Default::default(),
-            authors: Vec::new(),
-            description: None,
-            homepage: None,
-            license: None,
-            license_file: None,
-            repository: None,
-            rust_version: None,
-        }
-    }
+    use crate::cargo::metadata::PackageSource;
 
     #[test]
     fn focus_requires_a_nonempty_name_and_version_suffix() {
@@ -285,7 +266,10 @@ mod tests {
         .unwrap();
         let reachable = md.normal_reachable_from_members();
         assert_eq!(
-            chains_to_workspace(&md, &PackageId::from("leaf"), &reachable),
+            chains_to_workspace(&md, &PackageId::from("leaf"), &reachable)
+                .into_iter()
+                .map(|chain| chain.labels)
+                .collect::<Vec<_>>(),
             vec![
                 vec!["member 1", "shared 1", "left 1", "leaf 1"],
                 vec!["member 1", "shared 1", "right 1", "leaf 1"],
@@ -295,7 +279,7 @@ mod tests {
 
     #[test]
     fn format_source_normalises_both_registry_protocols() {
-        let label = |s| format_source(&pkg(Some(s)), PackageSourceKind::Registry);
+        let label = |s| PackageSource::parse(Some(s), false).label();
         assert_eq!(
             label("registry+https://github.com/rust-lang/crates.io-index"),
             "crates.io"
@@ -310,28 +294,23 @@ mod tests {
             "registry=https://example.com/index/"
         );
         assert_eq!(
-            format_source(
-                &pkg(Some("git+https://example.com/r#abc")),
-                PackageSourceKind::Git,
-            ),
+            label("git+https://example.com/r#abc"),
             "git+https://example.com/r#abc"
         );
-        assert_eq!(format_source(&pkg(None), PackageSourceKind::Path), "path");
-        assert_eq!(
-            format_source(&pkg(None), PackageSourceKind::Member),
-            "workspace"
-        );
+        assert_eq!(PackageSource::parse(None, false).label(), "path");
+        assert_eq!(PackageSource::parse(None, true).label(), "workspace");
     }
 
     #[test]
     fn focus_json_keeps_the_fallback_note() {
         let trace = ChainTrace {
-            krate: "x".into(),
-            version: "1.0.0".into(),
-            source: "crates.io".into(),
-            manifest_path: "/home/folk/Cargo.toml",
-            prefix_note: Some("x: not in host-filtered graph; showing all-target chains".into()),
+            krate: "x",
+            version: "1.0.0",
+            source: "crates.io",
+            manifest_path: Path::new("/home/folk/Cargo.toml"),
+            prefix_note: Some("x: not in host-filtered graph; showing all-target chains"),
             chains: Vec::new(),
+            chain_package_ids: Vec::new(),
         };
         let value = serde_json::to_value(trace).unwrap();
         assert_eq!(value["manifest_path"], "/home/folk/Cargo.toml");
@@ -344,33 +323,15 @@ mod tests {
     #[test]
     fn exact_focus_json_omits_an_absent_note() {
         let trace = ChainTrace {
-            krate: "x".into(),
-            version: "1.0.0".into(),
-            source: "crates.io".into(),
-            manifest_path: "/home/folk/Cargo.toml",
+            krate: "x",
+            version: "1.0.0",
+            source: "crates.io",
+            manifest_path: Path::new("/home/folk/Cargo.toml"),
             prefix_note: None,
             chains: Vec::new(),
+            chain_package_ids: Vec::new(),
         };
         let value = serde_json::to_value(trace).unwrap();
         assert!(value.get("prefix_note").is_none());
-    }
-
-    #[test]
-    fn tildify_uses_the_supplied_home() {
-        assert_eq!(
-            tildify_with_home(
-                "/home/folk/.cargo/registry/src",
-                Some(Path::new("/home/folk"))
-            ),
-            "~/.cargo/registry/src"
-        );
-        assert_eq!(
-            tildify_with_home("/opt/cargo/registry/src", Some(Path::new("/home/folk"))),
-            "/opt/cargo/registry/src"
-        );
-        assert_eq!(
-            tildify_with_home("relative/Cargo.toml", None),
-            "relative/Cargo.toml"
-        );
     }
 }

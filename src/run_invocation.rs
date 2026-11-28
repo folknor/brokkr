@@ -1,15 +1,8 @@
-//! The brokkr invocation a results row records: the exact argv, and the arm
-//! key `brokkr results --compare` pairs rows by.
+//! The historical arm-key formats used by typed results migrations and
+//! fixtures. Comparison uses the stored key as an opaque identity.
 //!
-//! Both are captured once, at the CLI boundary, from the argv clap parsed -
-//! so the stored argv is exact (no re-quoting of a joined string) and the
-//! pairing key never has to be recovered by re-parsing stored text.
-//!
-//! The arm key is the argv with the tokens that name *provenance or
-//! presentation* rather than the benchmark arm removed. The argv is in the key
-//! on purpose: `--direct-io` and its kin define genuinely different arms, and
-//! collapsing them into one row would silently average two different
-//! benchmarks. What leaves it:
+//! The key keeps the argv tokens that define the benchmark arm, such as
+//! `--direct-io`. It normalizes the following historical spellings:
 //!
 //! - `--commit REF` is the whole point of a comparison, not part of the
 //!   subject's identity: `--compare A B` asks for the same benchmark at two
@@ -23,14 +16,9 @@
 //! - `argv[0]` is reduced to its basename: `brokkr` and `~/.cargo/bin/brokkr`
 //!   are the same program to the user.
 //!
-//! Only brokkr's own options leave. The tokens clap assigned to the command's
-//! trailing positional (`brokkr run NAME ARGS...`, the argv brokkr
-//! forwards to the child) are values, never brokkr options, so they stay
-//! verbatim whatever they spell: a child's `-v`, `--commit X` or `--bench 3`
-//! asks for different work. That tail is a suffix of the argv (`trailing_var_arg`
-//! takes every token from its first value on, `--` included, and a `last`
-//! positional takes everything after `--`, where clap parses no options), so
-//! the boundary is one count, [`positional_tail`], taken from the parse.
+//! In the later format, the command's trailing positional tokens stay
+//! verbatim, since a child's `-v`, `--commit X` or `--bench 3` defines its
+//! work. The early format normalized the whole argv without that boundary.
 //!
 //! The kept tokens are joined by single spaces, which cannot tell `["a b"]`
 //! from `["a", "b"]`. An argv whose kept tokens include an empty one or one
@@ -38,25 +26,10 @@
 //! `["argv-v1", <tokens>...]` instead; every other argv keys exactly as it
 //! always has.
 //!
-//! That argv key is the *base* key. A row whose measurement depends on a
-//! config-resolved selection the argv cannot show carries a per-row qualifier
-//! (`BenchConfig::arm_qualifier`), and the writer stores
-//! [`qualified_arm_key`] of the two.
+//! A row whose measurement depends on a config-resolved choice can store
+//! the argv key with a per-row qualifier in a versioned JSON tuple.
 
-use crate::db::RunInvocation;
-
-/// This process's invocation, as the results row records it: the exact argv
-/// and how many of its
-/// trailing tokens are positional values.
-pub(crate) fn capture(argv: Vec<String>, positional_tail: usize) -> RunInvocation {
-    let arm_key = arm_key(&argv, positional_tail);
-    RunInvocation {
-        argv,
-        positional_tail,
-        arm_key,
-        arm_qualifier: None,
-    }
-}
+pub(crate) const QUALIFIED_ARM_KEY_TAG: &str = "qualified-v1";
 
 /// How many trailing tokens of `argv` clap assigned to the parsed leaf
 /// command's trailing positional (`trailing_var_arg` or `last`), from the
@@ -66,7 +39,8 @@ pub(crate) fn capture(argv: Vec<String>, positional_tail: usize) -> RunInvocatio
 /// argv's suffix, else the error names the command. Clap guarantees that for
 /// both kinds today; a `value_delimiter` or `value_terminator` on such a
 /// positional would break it, and keying on a guessed boundary would pair
-/// invocations that differ, so the schema change has to answer it here.
+/// invocations that differ. The CLI schema fixture checks that assumption.
+#[cfg(test)]
 pub(crate) fn positional_tail(
     command: &clap::Command,
     matches: &clap::ArgMatches,
@@ -129,12 +103,13 @@ pub(crate) fn positional_tail(
 pub(crate) fn qualified_arm_key(base: &str, qualifier: Option<&str>) -> String {
     match qualifier {
         None => base.to_owned(),
-        Some(qualifier) => serde_json::json!(["qualified-v1", base, qualifier]).to_string(),
+        Some(qualifier) => serde_json::json!([QUALIFIED_ARM_KEY_TAG, base, qualifier]).to_string(),
     }
 }
 
 /// The pairing identity of an argv whose last `positional_tail` tokens are
 /// positional values (see the module doc).
+#[cfg(test)]
 pub(crate) fn arm_key(argv: &[String], positional_tail: usize) -> String {
     let split = argv.len().saturating_sub(positional_tail).max(1);
     let (options, tail) = argv.split_at(split.min(argv.len()));
@@ -165,7 +140,8 @@ pub(crate) fn historical_arm_key(argv: &[String]) -> String {
 }
 
 /// `argv` with brokkr's provenance and presentation tokens removed and
-/// `argv[0]` basenamed.
+/// `argv[0]` basenamed. These option spellings are part of the v25 results
+/// migration's input format. Changes to the live CLI must not change them.
 fn without_provenance(argv: &[String]) -> Vec<&str> {
     let mut out: Vec<&str> = Vec::new();
     let mut skip_value = false;

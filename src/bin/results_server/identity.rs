@@ -9,7 +9,7 @@
 //! nonce the route echoes, so the caller knows the answer was made for its
 //! own request rather than replayed.
 
-use std::io::Read;
+use std::io;
 
 use xxhash_rust::xxh3::Xxh3;
 
@@ -23,18 +23,8 @@ const PROBE_MAX: usize = 64;
 pub(crate) fn executable_digest() -> Result<String, String> {
     let mut file =
         std::fs::File::open(RUNNING_EXE).map_err(|e| format!("cannot open {RUNNING_EXE}: {e}"))?;
-    // Xxh3 implements io::Write only with its optional std feature.
     let mut hasher = Xxh3::new();
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(|e| format!("cannot read {RUNNING_EXE}: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
+    io::copy(&mut file, &mut hasher).map_err(|e| format!("cannot read {RUNNING_EXE}: {e}"))?;
     Ok(format!("{:032x}", hasher.digest128()))
 }
 

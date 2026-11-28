@@ -434,8 +434,10 @@ When a check watchdog ceiling fires, the watchdog publishes the expired
 clock, requests shutdown and sweeps the descendants for killing. Separate
 workers attempt the journal append, the process snapshot and the console
 output. The snapshot lists every blocked `/proc/locks` request it can
-attribute to a process, brokkr included. The grant's PID is advisory, since
-a flock can outlive the process that took it. The snapshot races the kill
+attribute to a process, brokkr included. The request's parent row names the
+immediate blocker, either a grant or another queued request. The blocker's
+PID is advisory, since an inherited descriptor can keep a flock alive after
+the process that took it exits. The snapshot races the kill
 sweeps, so some processes or file-lock waits may already be gone. The console
 worker waits up to 2s for the snapshot. Forced shutdown errors attempt the
 run log and stderr, preserving any JSON trailer on stdout.
@@ -744,7 +746,8 @@ reasons:
 The comm walk isn't kept as a fallback either.
 
 Instead, the holder marks its descendants. When a hold begins, brokkr mints a
-random per-acquisition **nonce** (`src/hold.rs`) and hands it to every child
+random per-acquisition **nonce** (`src/lock/hold_protocol.rs`) and
+`src/hold.rs` hands it to every child
 it starts, through the environment. Inheritance is the point: the nonce
 reaches a grandchild cargo spawned by a test binary or a script check, without
 brokkr having to predict which executables might invoke cargo. The lock file
@@ -1505,14 +1508,29 @@ listener creates a pipe, keeps the read end and sends the write end to the
 shim. The shim puts the write end on stdout and execs the real harness,
 keeping its PID and parent. The shim inherits cargo's stderr.
 
+Each session has a private `~/.brokkr/harness/PID-NANOS-N/` directory.
+If the pathname exceeds the Unix socket address limit or contains non-UTF-8
+bytes, brokkr passes paths through an open directory descriptor under
+`/proc/PID/fd/`. Cargo and shim clients still receive ordinary filesystem
+paths. Setup errors remove the new directory. After a kill, maintenance
+asks the shim which directory names to recover under the next fresh hold.
+
 brokkr authenticates each connection from the kernel, once per process
-identity. `SO_PEERCRED`'s PID must have the root cargo as its parent, and its
-executable must be brokkr. brokkr drains every pipe into its own
-reconstructor and tracker. A pidfd decides liveness: a dead harness stops
-being billed even if a leaked descendant holds its pipe open, while a live
-test that only closed stdout is still billed. A run-level idle clock covers
+identity. It checks the UID and parent from `SO_PEERCRED` and procfs before
+reading the hello. A direct cargo child's executable must be brokkr, and its
+process generation is bound to a pidfd. The watchdog bills a harness until
+the pidfd reports exit, even if the test closes stdout early or a descendant
+keeps the pipe open after exit. If polling fails, it logs the first error
+and checks the process generation in procfs. A run-level idle clock covers
 the gaps between harnesses, including rustdoc compiling doctests after the
-last one, so a gap isn't charged to the previous suite.
+last one.
+
+The listener accepts connections independently of their admission work,
+with up to eight workers. An admission registers its drain before delivering
+the descriptor. Shutdown takes the same registration list. Socket writes
+occur outside its mutex, and the drain starts reporting after delivery
+succeeds. A terminal listener error closes the listening socket and goes
+to the run log and, in a strict session, to the attribution journal.
 
 A harness that died with its suite open has that suite closed for it: its
 real failures rendered, and the in-flight test printed as a **suspect** only.
@@ -1532,7 +1550,15 @@ The handshake names its role, `harness` or `rustdoc`, and for a harness the
 executable cargo asked the runner to run. Cargo runs
 `RUNNER EXECUTABLE ARGS`, so the runner argv is the one place cargo states
 which test binary a harness process is, and the stream is attributed to that
-executable.
+executable. The header and path share a five-second deadline from accept.
+Verdict delivery uses a nonblocking write. The lane watchdog stays active
+during the build gate wait and strict file hash. Shutdown joins the
+workers, including any worker still reading a file.
+
+The wire format sends Unix path bytes. Rustdoc admission uses those bytes
+directly. The executable paths in Cargo's artifact stream and brokkr's
+accounting plan are UTF-8. A harness path that can't be represented there
+receives an attribution refusal or the permissive shared-stream verdict.
 
 Under a `certifies = "complete"` profile the session is **strict**:
 
@@ -1545,10 +1571,11 @@ Under a `certifies = "complete"` profile the session is **strict**:
 - After a run cargo reports green, a planned harness with expected executions
   that never presented its stream is an attribution error too.
 
-Outside a complete profile the session stays permissive: a harness that can't
-be isolated runs on the shared stream with a warning. On a lane that verifies
-its own build (see "Serial lane entry"), every connection, in either mode,
-first waits for that verdict; only a strict session refuses on it.
+Outside a complete profile the session stays permissive. brokkr warns when
+it sends a harness to the shared stream or when verdict delivery fails. On a
+lane that verifies its own build (see "Serial lane entry"), direct cargo
+children in either mode wait for that verdict. Strict sessions require a
+clean build.
 
 ### Rustdoc handshake
 
@@ -1577,19 +1604,24 @@ gets cargo's meaning of it.
 
 ### When the shim can't be installed
 
-Some sweeps can't take the runner without overriding something:
+Runner installation needs access to host facilities and to Cargo's runner
+and rustdoc settings. These conditions prevent installation.
 
 - a runner already configured for the host
 - a configured rustdoc
 - an ambient target other than the host (`CARGO_BUILD_TARGET`,
   `build.target`) on a sweep without its own `target`
 - a forwarded `--config` or `--target`
+- unreadable `/proc/self/exe`, an undetermined host triple, or a kernel
+  confirmed to lack `pidfd_open`
 
 Such a sweep drops `--no-fail-fast` instead, warns why, and stops at the
 first failing harness: an honest short list rather than a wrong name. A
 complete profile refuses such a lane during `prepare`, with the reason. Every
 harness would share one stream, and an unattributable stream can't be
-accounted.
+accounted. The pidfd probe treats an unfiltered `ENOSYS` as kernel absence.
+Ambiguous errors are handled during admission, where brokkr can report the
+error for the actual peer.
 
 The runner names brokkr as `/proc/PID/exe`, not its install path. Cargo
 splits a runner string on whitespace. A binary replaced mid-run (a
@@ -2246,11 +2278,12 @@ would make for that resolution:
   `cargo test`, so the plan keeps one per resolution beside the merged one.
 - the support executables, hashed again from their recorded descriptors
 
-Until that verdict is in, the harness shim answers no connection, harness or
-rustdoc: the comparison reads live files, and a test that ran first could
-change them. A strict session then admits only a clean build. A drifted,
-unverifiable or failed comparison refuses every connection of that resolution
-before any of its tests runs, and the lane fails with the reason. A
+The harness shim waits for that verdict before answering direct cargo
+children, including harnesses and rustdoc. The comparison reads live files,
+which a test could change if it started early. A strict session then admits
+only a clean build. A drifted, unverifiable or failed comparison refuses
+every direct child of that resolution before any of its tests runs, and the
+lane fails with the reason. A
 non-certifying session admits whatever the verdict. A drift there supersedes
 the lane, journaled the moment it is found, whether or not anything ever
 connects.
