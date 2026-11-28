@@ -13,7 +13,7 @@ impl StopSignal {
     }
 
     pub(crate) fn process() -> Self {
-        Self::new(crate::shutdown::is_shutdown_requested)
+        Self::new(crate::shutdown::should_unwind)
     }
 
     pub(crate) fn is_requested(&self) -> bool {

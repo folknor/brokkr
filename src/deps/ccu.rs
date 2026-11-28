@@ -197,7 +197,7 @@ struct CcuDependency {
 pub(super) fn run(project_root: &Path) -> Result<Vec<PhaseOutcome>, DevError> {
     match try_run(project_root) {
         Ok(parsed) => Ok(outcomes_from_output(parsed, SystemTime::now())),
-        Err(_) if crate::shutdown::is_shutdown_requested() => Err(DevError::Interrupted),
+        Err(_) if crate::shutdown::should_unwind() => Err(DevError::Interrupted),
         Err(failure) => {
             let (missing, reason) = match failure {
                 CcuFailure::Missing => (true, INSTALL_HINT.to_owned()),

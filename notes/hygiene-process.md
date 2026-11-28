@@ -59,13 +59,6 @@ Sites: `src/process/reap.rs`, `src/process/mod.rs`, `src/stray.rs`, `src/test_or
 Enforcement: require a verified local PID view before building a signalable identity, and make termination an acquisition-scoped operation. Namespace fixtures.
 Reported by: process-and-reservations, lock.
 
-## PROC-011 - Signal dispositions have two writers
-
-Sites: `src/shutdown.rs`.
-One controller now owns SIGINT and SIGTERM, hands off from guard to reaper without a default-disposition window, and restores inherited handlers. The documented second-signal escalation stays, since shutdown state cannot tell a stalled wait from cleanup. `is_shutdown_requested` (26 references) and `should_unwind` (23) are still two names for one poll.
-Enforcement: pick one poll name; decide the escalation policy with the CLI docs.
-Reported by: process-and-reservations, lock.
-
 ## PROC-014 - Supervisor deadlines are deadlines to start termination
 
 Sites: `src/output/child.rs`, `src/test_runner/run.rs`, `src/test_runner/procgroup.rs`, `src/fs_probe.rs`, `src/test_runner/libtest_json.rs`.

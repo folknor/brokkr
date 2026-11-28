@@ -895,7 +895,7 @@ fn supervise_child_capped(
             break Some(ending);
         }
 
-        if crate::shutdown::is_shutdown_requested() {
+        if crate::shutdown::should_unwind() {
             let ending = terminate_and_wait(
                 &mut child,
                 (isolation, group_fd.as_ref()),
@@ -1424,7 +1424,7 @@ pub(crate) fn supervise_group_leader(
     let mut pidfd = group_fd.as_ref();
     let mut observed_child = false;
     loop {
-        if crate::shutdown::is_shutdown_requested() {
+        if crate::shutdown::should_unwind() {
             let grace_end = terminate_child(
                 &mut child,
                 (isolation, group_fd.as_ref()),
@@ -1627,7 +1627,7 @@ fn passthrough(
     // A stop that landed while the command was prepared launches nothing: the
     // supervisor would kill the child at its first poll, but not before it
     // had started doing whatever it does.
-    if crate::shutdown::is_shutdown_requested() {
+    if crate::shutdown::should_unwind() {
         return Err(DevError::Interrupted);
     }
     // The elapsed time is the child's, from its launch: preparation, the

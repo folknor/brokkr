@@ -81,7 +81,7 @@ pub(crate) fn run(
     if ceiling.finish().is_some() {
         return Err(DevError::ExitCode(check_cmd::WATCHDOG_EXIT_CODE));
     }
-    if crate::shutdown::is_shutdown_requested() {
+    if crate::shutdown::should_unwind() {
         return Err(DevError::Interrupted);
     }
     result

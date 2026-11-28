@@ -141,7 +141,7 @@ fn git_provenance(detection: &project::Detection) -> (Option<git::ShortCommit>, 
         deadline,
     )
     .ok()
-    .filter(|_| !deadline.expired() && !crate::shutdown::is_shutdown_requested())
+    .filter(|_| !deadline.expired() && !crate::shutdown::should_unwind())
     .and_then(|state| {
         let dirty = state.for_measurement_with_deadline(deadline);
         // The command's guards have dropped. Compare full HEADs around the
@@ -151,7 +151,7 @@ fn git_provenance(detection: &project::Detection) -> (Option<git::ShortCommit>, 
         // can still race this best-effort sample.
         (git::head(root, deadline).is_ok_and(|after| after == commit)
             && !deadline.expired()
-            && !crate::shutdown::is_shutdown_requested())
+            && !crate::shutdown::should_unwind())
         .then_some(dirty)
     });
     (Some(commit.short()), dirty)

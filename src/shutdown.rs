@@ -24,7 +24,7 @@
 //!    would leave behind is a test runner's detached process group, and while
 //!    one is live a [`GroupReaper`] handler SIGKILLs it and re-raises, so
 //!    brokkr still dies by the signal.
-//! 3. The sidecar loop polls [`is_shutdown_requested`] on every sample tick
+//! 3. The sidecar loop polls [`should_unwind`] on every sample tick
 //!    (alongside `try_wait` and the stop marker check). When set, it
 //!    `SIGKILL`s the child and breaks out of the loop with
 //!    `stopped_by_signal = true`.
@@ -464,11 +464,6 @@ pub fn should_unwind() -> bool {
     !in_cleanup() && current_state().should_unwind()
 }
 
-/// Compatibility name used by existing polling paths.
-pub fn is_shutdown_requested() -> bool {
-    should_unwind()
-}
-
 /// Request shutdown without delivering a signal. The `check` watchdog uses
 /// it before killing the run's processes, so every polling runner returns
 /// `Interrupted`, no new test group is spawned, and the command unwinds
@@ -488,8 +483,14 @@ extern "C" fn shutdown_handler(sig: libc::c_int) {
     // cooperative-shutdown contract to honour. See [`GroupReaper`].
     kill_registered_groups();
     if mark_requested() && !NEVER_ESCALATE.load(Ordering::SeqCst) {
-        // The CLI documents a second signal as a forced exit. This state
-        // cannot distinguish a stalled wait from cleanup already in progress.
+        // A second signal is a forced exit, as the CLI documents, and that
+        // is a settled policy, not a gap. This state cannot tell a stalled
+        // wait from cleanup in progress, so the alternatives both lose:
+        // cooperative repeats leave a wait that doesn't poll with no escape
+        // short of `brokkr kill --hard`, and a grace period would need a
+        // process-wide notion of "cleaning up" and still escalate when it
+        // ran out. Cutting cleanup short leaves only state that later runs
+        // and `brokkr clean` already reclaim.
         // SAFETY: signal(2) and raise(3) are async-signal-safe.
         unsafe {
             libc::signal(sig, libc::SIG_DFL);

@@ -794,7 +794,7 @@ fn prepare_policy_universes(
             ledger.record_all_unknown(sweep);
             continue;
         };
-        if stopped || crate::shutdown::is_shutdown_requested() {
+        if stopped || crate::shutdown::should_unwind() {
             ledger.record_all_unknown(sweep);
             continue;
         }
@@ -816,7 +816,7 @@ fn prepare_policy_universes(
                     Ok(universe) => Some(universe),
                     Err(e) => {
                         plan.incomplete.push(format!("sweep '{}': universe: {e}", sweep.label).into());
-                        if matches!(e, DevError::Interrupted) || crate::shutdown::is_shutdown_requested() {
+                        if matches!(e, DevError::Interrupted) || crate::shutdown::should_unwind() {
                             stopped = true;
                         }
                         if error.is_none() {

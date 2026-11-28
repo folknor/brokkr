@@ -102,7 +102,7 @@ pub(crate) fn cmd_env(
     let target_dir = resolve_target_dir(dev_config, &hostname, project_root.as_path(), || {
         cargo_target_dir(build_root.as_path())
     });
-    if crate::shutdown::is_shutdown_requested() {
+    if crate::shutdown::should_unwind() {
         return Err(DevError::Interrupted);
     }
 
@@ -114,7 +114,7 @@ pub(crate) fn cmd_env(
         build_root.as_path(),
         sources,
     );
-    if crate::shutdown::is_shutdown_requested() {
+    if crate::shutdown::should_unwind() {
         return Err(DevError::Interrupted);
     }
     print(&info);

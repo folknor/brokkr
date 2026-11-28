@@ -164,7 +164,7 @@ impl Budget {
     }
 
     fn acquire(&self, n: u32) -> Result<BudgetPermit<'_>, DevError> {
-        self.acquire_until(n, crate::shutdown::is_shutdown_requested)
+        self.acquire_until(n, crate::shutdown::should_unwind)
     }
 
     fn acquire_until(&self, n: u32, stopped: impl Fn() -> bool) -> Result<BudgetPermit<'_>, DevError> {
@@ -535,11 +535,11 @@ fn run_parallel_sweep(
             let next = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).next();
             let Some(((run, slots), result)) = next else { break };
             let permit = match pool.acquire_until(*slots, || {
-                crate::shutdown::is_shutdown_requested()
+                crate::shutdown::should_unwind()
                     || aborted.load(std::sync::atomic::Ordering::SeqCst)
             }) {
                 Ok(permit) => Some(permit),
-                Err(error) if crate::shutdown::is_shutdown_requested() => {
+                Err(error) if crate::shutdown::should_unwind() => {
                     *result = Some(Err(error));
                     break;
                 }
@@ -588,7 +588,7 @@ fn run_parallel_sweep(
     // the queued ones: the runs are not a verdict, so they are not reported.
     // What they observed is already journaled; the stop is what explains the
     // rest.
-    if crate::shutdown::is_shutdown_requested() {
+    if crate::shutdown::should_unwind() {
         tap.terminate(TerminationScope::Lane, stop_cause(), None);
         return Err(DevError::Interrupted);
     }

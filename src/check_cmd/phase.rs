@@ -190,7 +190,7 @@ pub(crate) fn cmd_check(
     // Finish the status-line write while the whole-run clock can still fire.
     output::disable_status_line();
     let deadline = run.seal_verdict(std::time::Instant::now());
-    let shutdown = crate::shutdown::is_shutdown_requested();
+    let shutdown = crate::shutdown::should_unwind();
     let stop = run_stop(&outcome, deadline, shutdown);
     finish_check(FinishInput {
         outcome: &outcome,
@@ -278,7 +278,7 @@ pub(crate) fn cmd_check_selected(
     if active_check_run().and_then(|run| run.seal_verdict(std::time::Instant::now())).is_some() {
         return Err(DevError::ExitCode(WATCHDOG_EXIT_CODE));
     }
-    if crate::shutdown::is_shutdown_requested()
+    if crate::shutdown::should_unwind()
         || matches!(scripts, Err(DevError::Interrupted))
         || matches!(textlint, Err(DevError::Interrupted))
     {
@@ -957,7 +957,7 @@ fn run_build_phases(
         } else {
             // A lane without an inventory still runs. Only a stop ends the
             // run here.
-            !crate::shutdown::is_shutdown_requested()
+            !crate::shutdown::should_unwind()
         };
         if proceed {
             p.test_phase_ran = true;

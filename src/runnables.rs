@@ -292,7 +292,7 @@ pub fn cmd_run(
         "cargo build failed",
         crate::build::CompilerWarnings::LeaveToRun,
     )?;
-    if crate::shutdown::is_shutdown_requested() {
+    if crate::shutdown::should_unwind() {
         return Err(DevError::Interrupted);
     }
 

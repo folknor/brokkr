@@ -278,10 +278,16 @@ hung-test snapshot the run captured stays. For the whole run, `check` kills
 the registered test groups as soon as the signal arrives, every runner that
 polls the stop flag returns, and no new test group is spawned.
 
+After a graceful interrupt, `--json` still emits its trailer, with verdict
+`"failed"`.
+
 A second signal while brokkr is still honouring the first takes the default
-action, so a wait that doesn't poll can't swallow the interrupt. `--json`
-still emits its trailer, with verdict `"failed"`. `brokkr test` and
-`brokkr clippy` behave the same way.
+action and kills brokkr at once, so a wait that doesn't poll can't swallow the
+interrupt and a stuck cleanup stays escapable. That exit can cut cleanup short
+and skips the `--json` trailer. It's deliberate: brokkr can't tell a stalled
+wait from cleanup in progress, and what an interrupted cleanup leaves behind,
+later runs and `brokkr clean` reclaim. `brokkr test` and `brokkr clippy`
+behave the same way.
 
 ### Run log
 

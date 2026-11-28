@@ -265,7 +265,7 @@ fn prepare(
     // arguments. Only the launch caller knows all three.
     failed.check_config(config_conflict(&names, &dir, prefix, effective_env), phase)?;
     for (name, entry) in &invocation.entries {
-        if crate::shutdown::is_shutdown_requested() {
+        if crate::shutdown::should_unwind() {
             return Err(DevError::Interrupted);
         }
         let command = &entry.command;
@@ -314,7 +314,7 @@ fn prepare(
             }
         }
     }
-    if crate::shutdown::is_shutdown_requested() {
+    if crate::shutdown::should_unwind() {
         return Err(DevError::Interrupted);
     }
     Ok(())

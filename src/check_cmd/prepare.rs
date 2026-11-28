@@ -699,7 +699,7 @@ fn existence_listing(
         match listed {
             Ok(Some(listing)) => return Ok(Ok(listing)),
             Err(DevError::Interrupted) => return Err(DevError::Interrupted),
-            _ if crate::shutdown::is_shutdown_requested() => return Err(DevError::Interrupted),
+            _ if crate::shutdown::should_unwind() => return Err(DevError::Interrupted),
             Err(error) => held.push(error.to_string()),
             Ok(None) => {}
         }
@@ -1942,7 +1942,7 @@ fn hash_all(paths: &[String], site: HashSite) -> Result<Vec<std::io::Result<Stri
         // The caller also drains the queue when no helper can start.
         work();
     });
-    if crate::shutdown::is_shutdown_requested() {
+    if crate::shutdown::should_unwind() {
         return Err(DevError::Interrupted);
     }
     Ok(slots
@@ -2059,7 +2059,7 @@ pub(crate) fn build_profile(
         // while it is still available even if shutdown skips the inventory.
         // The remaining errors belong to their lane's preparation outcome.
         crate::cargo_env::replay_captured_failure(&mut held);
-        if matches!(built, Err(DevError::Interrupted)) || crate::shutdown::is_shutdown_requested() {
+        if matches!(built, Err(DevError::Interrupted)) || crate::shutdown::should_unwind() {
             return Err(DevError::Interrupted);
         }
         Ok((built.map(drop), held))
@@ -2335,7 +2335,7 @@ pub(crate) fn prepare_profile(
             ..LaneRecord::empty(lane_idx, sweep.label.clone(), kind, shape.clone())
         };
 
-        if stopped || crate::shutdown::is_shutdown_requested() {
+        if stopped || crate::shutdown::should_unwind() {
             if !stopped {
                 plan.incomplete.push("preparation stopped before every lane was prepared".into());
             }
@@ -2388,7 +2388,7 @@ pub(crate) fn prepare_profile(
                 prepared
             }
             Err(e) => {
-                let was_stopped = matches!(e, DevError::Interrupted) || crate::shutdown::is_shutdown_requested();
+                let was_stopped = matches!(e, DevError::Interrupted) || crate::shutdown::should_unwind();
                 if was_stopped {
                     stopped = true;
                     plan.incomplete.push(format!(

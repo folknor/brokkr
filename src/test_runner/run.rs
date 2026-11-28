@@ -271,7 +271,7 @@ where
         handle.signal_group(libc::SIGKILL);
         handle.reap(child).ok();
     };
-    if crate::shutdown::is_shutdown_requested() || context.stop.is_requested() {
+    if crate::shutdown::should_unwind() || context.stop.is_requested() {
         abandon(&mut child);
         return Err(DevError::Interrupted);
     }
@@ -572,7 +572,7 @@ pub(crate) fn run_listing(
     let kill_group = || {
         crate::process::pidfd::signal_owned_group(pgid, pidfd.as_deref(), libc::SIGKILL).ok();
     };
-    if crate::shutdown::is_shutdown_requested() || context.stop.is_requested() {
+    if crate::shutdown::should_unwind() || context.stop.is_requested() {
         kill_group();
         child.wait().ok();
         return Err(DevError::Interrupted);

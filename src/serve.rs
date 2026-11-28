@@ -858,7 +858,7 @@ pub(crate) fn start(mut req: StartRequest<'_>) -> Result<(), DevError> {
     // after the stop so each registered name selects one generation. The new
     // server can need the old one's port, so spawn is also after the stop.
     stop_replaced(&dir, req.root, &name)?;
-    if crate::shutdown::is_shutdown_requested() {
+    if crate::shutdown::should_unwind() {
         return Err(DevError::Interrupted);
     }
 
@@ -882,7 +882,7 @@ pub(crate) fn start(mut req: StartRequest<'_>) -> Result<(), DevError> {
             wait_ready(&dir, &intent, reader, text, req.ready_timeout, deadline)?;
         }
         sweep_retired_generations(&state.serve_dir(), &name, &generation);
-        if crate::shutdown::is_shutdown_requested() {
+        if crate::shutdown::should_unwind() {
             return Err(DevError::Interrupted);
         }
         Ok(server)
@@ -921,7 +921,7 @@ fn stop_replaced(dir: &Path, root: &Path, name: &str) -> Result<(), DevError> {
             .is_some_and(|i| i.root == root && i.name == name)
     })?;
     for old in replaced {
-        if crate::shutdown::is_shutdown_requested() {
+        if crate::shutdown::should_unwind() {
             return Err(DevError::Interrupted);
         }
         output::serve_msg(&format!("replacing {}", old.describe()));
@@ -1054,7 +1054,7 @@ fn prepare_supervisor(
 /// Wait for the supervisor to report its server spawned; the server's PID.
 fn wait_started(dir: &Path, intent: &Intent, deadline: Deadline) -> Result<u32, DevError> {
     loop {
-        if crate::shutdown::is_shutdown_requested() {
+        if crate::shutdown::should_unwind() {
             return Err(DevError::Interrupted);
         }
         let entry =
@@ -1096,7 +1096,7 @@ fn wait_ready(
     deadline: Deadline,
 ) -> Result<(), DevError> {
     loop {
-        if crate::shutdown::is_shutdown_requested() {
+        if crate::shutdown::should_unwind() {
             return Err(DevError::Interrupted);
         }
         let found = log::read_ready(&mut reader)

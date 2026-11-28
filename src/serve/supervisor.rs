@@ -98,7 +98,7 @@ fn run(entry: &Path, fd: RawFd) -> Result<(), String> {
     };
     registry::write_state(dir, &token, &state)
         .map_err(|e| format!("cannot publish the supervisor's state: {e}"))?;
-    if crate::shutdown::is_shutdown_requested() {
+    if crate::shutdown::should_unwind() {
         return Ok(());
     }
 

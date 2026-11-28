@@ -413,7 +413,7 @@ pub(crate) fn cmd_check_audit(plan_inputs: &PlanInputs<'_>, a: &AuditInputs<'_>)
     })?;
     findings.extend(packages.into_iter().flatten());
     findings.extend(absent_allow_exact_paths(root, a.lints));
-    if crate::shutdown::is_shutdown_requested() {
+    if crate::shutdown::should_unwind() {
         return Err(DevError::Interrupted);
     }
 
@@ -431,7 +431,7 @@ fn audit_branch<T>(
     label: &str,
     inspect: impl FnOnce() -> Result<T, DevError>,
 ) -> Result<Option<T>, DevError> {
-    if crate::shutdown::is_shutdown_requested() {
+    if crate::shutdown::should_unwind() {
         return Err(DevError::Interrupted);
     }
     match inspect() {
@@ -463,7 +463,7 @@ impl<'a> AuditPaths<'a> {
         let files = files.as_ref().map_err(crate::cargo::metadata::clone_error)?;
         let mut present = Vec::new();
         for rel in files.iter().filter(|path| interested(path)) {
-            if crate::shutdown::is_shutdown_requested() {
+            if crate::shutdown::should_unwind() {
                 return Err(DevError::Interrupted);
             }
             let observed = self.presence.entry(rel.clone()).or_insert_with(|| {
@@ -547,7 +547,7 @@ fn audit_path_selectors(
 
 /// An error that stops the command rather than describing the config.
 fn is_stop(e: &DevError) -> bool {
-    matches!(e, DevError::Interrupted | DevError::ExitCode(_)) || crate::shutdown::is_shutdown_requested()
+    matches!(e, DevError::Interrupted | DevError::ExitCode(_)) || crate::shutdown::should_unwind()
 }
 
 /// The profile the plan resolved and what it claims.

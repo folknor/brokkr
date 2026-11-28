@@ -963,7 +963,7 @@ pub(crate) fn record_run_stop(error: &DevError, decisive: Option<Termination>) -
     };
     let stop = match error {
         DevError::Interrupted => record(run_stop_cause(run.as_deref())),
-        _ if crate::shutdown::is_shutdown_requested() => record(run_stop_cause(run.as_deref())),
+        _ if crate::shutdown::should_unwind() => record(run_stop_cause(run.as_deref())),
         _ => record(decisive.as_ref().map_or(TerminationCause::FailFast, |t| t.cause)),
     };
     decisive.or(Some(stop))

@@ -153,12 +153,12 @@ fn run_grouped<T: Send>(
     let run_chain = |chain: &[usize]| -> Vec<(usize, Result<T, DevError>)> {
         let mut out = Vec::new();
         for &pos in chain {
-            let r = if crate::shutdown::is_shutdown_requested() {
+            let r = if crate::shutdown::should_unwind() {
                 Err(DevError::Interrupted)
             } else {
                 work(items[pos].0)
             };
-            let stopped = matches!(r, Err(DevError::Interrupted)) || crate::shutdown::is_shutdown_requested();
+            let stopped = matches!(r, Err(DevError::Interrupted)) || crate::shutdown::should_unwind();
             out.push((pos, r));
             if stopped {
                 break;
