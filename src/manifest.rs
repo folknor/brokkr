@@ -12,6 +12,7 @@
 //! source overrides through `dependency_paths`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 
 use toml_edit::{DocumentMut, Item, Table, TableLike};
@@ -19,6 +20,7 @@ use toml_edit::{DocumentMut, Item, Table, TableLike};
 use crate::config::{AdapterGroup, ManifestConfig, VersionAlign};
 use crate::deps::DependencyKind;
 use crate::error::DevError;
+use crate::fs_probe::{LeafSymlinks, open_regular};
 use crate::globs;
 
 /// One structural convention violation in a manifest.
@@ -219,10 +221,15 @@ pub(crate) fn parse_manifest_bytes(bytes: &[u8]) -> Result<DocumentMut, String> 
 }
 
 pub(crate) fn read_manifest(path: &Path) -> Result<DocumentMut, String> {
-    let bytes = std::fs::read(path)
-        .map_err(|e| format!("cannot read {}: {e}", crate::output::path(path)))?;
-    parse_manifest_bytes(&bytes)
-        .map_err(|e| format!("cannot parse {}: {e}", crate::output::path(path)))
+    let label = crate::output::path(path);
+    let read_error = |e| format!("cannot read {label}: {e}");
+    let opened = open_regular(path, LeafSymlinks::Follow).map_err(read_error)?;
+    let Some((mut file, _)) = opened else {
+        return Err(format!("cannot read {label}: expected a regular file"));
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(read_error)?;
+    parse_manifest_bytes(&bytes).map_err(|e| format!("cannot parse {label}: {e}"))
 }
 
 /// Whether the leading decoration of a key contains a blank line - i.e. the key

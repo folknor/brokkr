@@ -1293,10 +1293,15 @@ and removes one a crash left behind once nothing that inherited its
 reservation is still running. Its outputs and scratch go to that configured
 drive.
 
-brokkr refuses a `scratch` inside the project's `.brokkr/` unless it is
-`.brokkr` itself. A `scratch` inside a directory brokkr installs, prunes or
-removes by fixed name, such as a tool install or cache under the data dir,
-is a misplacement the protections don't cover.
+When folding `..` puts the iteration container inside the project's
+`.brokkr/`, brokkr follows existing symlinks to check where it resolves.
+It refuses a container that still falls inside `.brokkr/`, except for the
+state root's own `bench-iterations/`. Use `scratch = ".brokkr"` to select
+that directory.
+
+A `scratch` inside a directory brokkr installs, prunes or removes by fixed
+name, such as a tool install or cache under the data dir, falls outside the
+reservation protections.
 
 Before the build, and during `--dry-run`, brokkr warns about filesystem
 obstacles at the iteration container path, including a dangling symlink at
@@ -1394,8 +1399,9 @@ Publishing retries what may succeed on a repeat:
   two minutes of the first attempt, and there are eight attempts at most.
   Each attempt waits as long as the server's own deadline, five minutes
   plus a proxy's allowance, before giving up on it.
-- A publication whose outcome is unknown always gets one more attempt past
-  those limits.
+- An uncertain publication can start one extra retry past those limits
+  after a retryable failure. A bare HTTP 4xx alone cannot grant that extra
+  retry.
 
 A Ctrl-C that stopped the run still leaves it one publication attempt. A
 Ctrl-C during the retries ends them once the attempt in flight returns. The

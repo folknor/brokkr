@@ -90,12 +90,11 @@ libtest entries it drives and compose the two with `lanes`.
 
 A parallel sweep enforces the same 20s per-test cap as the serial path, by the
 same means: every lane drives libtest's JSON event stream
-(`--format json -Z unstable-options`, injected automatically, native on
-nightly). Each `started` event arms the cap for that test and each `ok` or
-`failed` disarms it. brokkr names a test that crosses 20s and kills its
-process group. It reconstructs the events into human libtest text, so the
-filtered output looks as it always does. Every lane reserves `--format` for
-the runner's JSON protocol.
+(`--format json -Z unstable-options` on nightly). Each `started` event arms
+the cap for that test and each `ok` or `failed` disarms it. brokkr names a
+test that crosses 20s and kills its process group. It reconstructs the events
+into human libtest text. Every lane reserves `--format` for the runner's
+JSON protocol.
 
 This lane is for large workspaces where a few wall-clock-heavy tests
 (live, network, multi-second lifecycle) dominate serial execution and
@@ -356,9 +355,8 @@ brokkr and the engine split the work this way:
 
 brokkr translates the sweep's filters for the engine:
 
-- The sweep's `only` and unqualified `skip` entries use nextest's own libtest
-  pattern emulation, with identical substring semantics and nothing to
-  escape.
+- The sweep's `only` and unqualified `skip` entries and a Cargo positional
+  test name use nextest's libtest-style substring matching.
 - `include_ignored` maps to nextest's run-ignored policy.
 - A package-qualified skip compiles to the term
   `not (package(P) & test(~X))`.
@@ -1131,10 +1129,9 @@ is unjudged:
   testcases), or a `doc_only` lane
 - a serial lane that also runs doctests, since its filters reach doctests
   nobody listed
-- run with forwarded libtest args (`brokkr check -- -- --exact ...`): the
-  verdict is about the configured filters under libtest's substring rule, and
-  a forwarded `--exact`, `--ignored` or `--include-ignored` changes what they
-  select
+- run with a positional test name or forwarded libtest args, such as
+  `brokkr check -- -- --exact ...`. The verdict concerns configured filters
+  under libtest's default substring rule.
 - holding a binary whose unfiltered listing failed or that can't be listed
 
 ### Run-time guard

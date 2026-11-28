@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read as _, Seek as _, Write as _};
 use std::os::fd::{FromRawFd as _, IntoRawFd as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::DevError;
 use crate::lockfile::RunToken;
@@ -204,7 +204,6 @@ const WATCHDOG_GENERATION_STEP: u64 = 1 << 32;
 // The upper bits change on every open, so a watchdog paused before claiming
 // cannot take a recycled descriptor from a later run.
 static WATCHDOG_SLOT: AtomicU64 = AtomicU64::new(WATCHDOG_FD_MASK);
-static JOURNAL_UNLOCKED_FAILED: AtomicBool = AtomicBool::new(false);
 
 fn watchdog_generation(state: u64) -> u64 {
     state & !WATCHDOG_FD_MASK
@@ -221,11 +220,6 @@ fn watchdog_slot_fd(state: u64) -> i32 {
 
 fn watchdog_claimed(fd: i32) -> bool {
     matches!(fd, WATCHDOG_CLAIMED | WATCHDOG_WRITTEN | WATCHDOG_FAILED)
-}
-
-/// Whether close found that the watchdog's marker had not reached disk yet.
-pub(crate) fn journal_unlocked_write_failed() -> bool {
-    JOURNAL_UNLOCKED_FAILED.load(Ordering::Acquire)
 }
 
 fn watchdog_record() -> JournalRecord {
@@ -395,11 +389,11 @@ pub(crate) struct AccountingPaths {
 /// Runs kept, newest first.
 pub(crate) const ACCOUNTING_RUNS_KEPT: usize = 10;
 
-/// A new run id, sortable by its wall-clock millisecond prefix.
+/// A new run id, with a wall-clock millisecond prefix when available.
 pub(crate) fn new_run_id() -> String {
-    let ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis());
+    let ms = crate::wall_clock::since_unix_epoch(std::time::SystemTime::now())
+        .ok()
+        .map(|elapsed| elapsed.as_millis());
     // Planning can continue without entropy. Opening the accounting record
     // still claims the directory exclusively, including for a fallback ID.
     let token = match RunToken::try_mint() {
@@ -414,7 +408,11 @@ pub(crate) fn new_run_id() -> String {
     run_id_at(ms, std::process::id(), token.as_ref())
 }
 
-fn run_id_at(ms: u128, pid: u32, token: Option<&RunToken>) -> String {
+fn run_id_at(ms: Option<u128>, pid: u32, token: Option<&RunToken>) -> String {
+    // The ID is a directory name and is exposed as source_run_id. Keep
+    // its unsigned decimal prefix. Zero is the existing encoding for an
+    // unavailable wall stamp and sorts with the oldest run IDs.
+    let ms = ms.unwrap_or(0);
     match token {
         Some(token) => format!("{ms}-{pid}-{}", token.as_str()),
         None => format!("{ms}-{pid}"),
@@ -498,7 +496,6 @@ pub(crate) fn accounting_open(
         }
     };
     *slot = Some(journal);
-    JOURNAL_UNLOCKED_FAILED.store(false, Ordering::Release);
     WATCHDOG_SLOT.store(
         watchdog_slot_with(generation, watchdog.into_raw_fd()),
         Ordering::Release,
@@ -522,8 +519,8 @@ fn accounting_keeps_legacy_ids_and_refuses_to_overwrite_a_run() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let root = crate::test_scratch::scratch("accounting", "exclusive_run");
     let token = RunToken::parse("0123456789abcdef0123456789abcdef").unwrap();
-    let current = run_id_at(123, 42, Some(&token));
-    let legacy = run_id_at(123, 42, None);
+    let current = run_id_at(Some(123), 42, Some(&token));
+    let legacy = run_id_at(Some(123), 42, None);
     assert_eq!(legacy, "123-42");
     assert_eq!(current, "123-42-0123456789abcdef0123456789abcdef");
     assert!(is_run_id(&legacy) && is_run_id(&current));
@@ -681,17 +678,18 @@ fn append_for_run(rec: &JournalRecord, generation: Option<u64>) -> bool {
 
 /// Detach the watchdog and write the main journal's closing record. A
 /// claimed watchdog record is mirrored even when its disk write is pending.
-pub(crate) fn journal_close() {
+/// Returns whether the watchdog had claimed its marker without confirming
+/// the marker reached disk; `false` when no journal was open.
+pub(crate) fn journal_close() -> bool {
     let mut slot = JOURNAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(mut journal) = slot.take() else {
-        return;
+        return false;
     };
     let state = WATCHDOG_SLOT.load(Ordering::Relaxed);
     let detached = WATCHDOG_SLOT.swap(watchdog_slot_with(state, WATCHDOG_INACTIVE), Ordering::AcqRel);
     let fd = watchdog_slot_fd(detached);
-    if watchdog_claimed(fd) {
-        JOURNAL_UNLOCKED_FAILED.store(fd != WATCHDOG_WRITTEN, Ordering::Release);
-    } else if fd >= 0 {
+    let unconfirmed = watchdog_claimed(fd) && fd != WATCHDOG_WRITTEN;
+    if !watchdog_claimed(fd) && fd >= 0 {
         // SAFETY: detaching transfers ownership if it was unclaimed.
         drop(unsafe { File::from_raw_fd(fd) });
     }
@@ -705,6 +703,7 @@ pub(crate) fn journal_close() {
     if let Some(e) = journal.failed {
         output::warn(&format!("could not finish accounting journal {}: {e}", output::path(&journal.path)));
     }
+    unconfirmed
 }
 
 enum WatchdogMarker {
@@ -1178,13 +1177,13 @@ mod journal_tests {
         assert!(!closed && errors.is_empty(), "{errors:?}");
         assert_eq!(records.last(), Some(&watchdog_record()));
 
-        journal_close();
+        let unconfirmed = journal_close();
         journal_watchdog_fired();
         let (records, closed, errors) = read_journal(&paths.journal);
         assert!(closed && errors.is_empty(), "{errors:?}");
         assert_eq!(records.iter().filter(|r| is_watchdog_record(r)).count(), 1);
         assert_eq!(records.last(), Some(&JournalRecord::Closed));
-        assert!(!journal_unlocked_write_failed());
+        assert!(!unconfirmed);
     }
 
     #[test]

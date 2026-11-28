@@ -725,8 +725,9 @@ named under the pair rather than splitting it:
   features, and the resolved bin and features; never the artifact digest,
   which differs across commits by construction.
 - **`lfs pointers on A`** (or `B`): that side's `--commit` worktree held
-  tracked files left as Git LFS pointers, the first by path and how many
-  more, so its numbers may be of a build or script that read pointer text.
+  tracked files left as Git LFS pointers. The line shows an escaped preview
+  of the first in path order and a count of any others. The build or script may
+  have read pointer text.
   Silent for a run with none and for one that recorded nothing.
 - **`root Cargo.lock differs:`**: both sides recorded the digest of the
   build root's `Cargo.lock` after the build and the bytes differ, with each

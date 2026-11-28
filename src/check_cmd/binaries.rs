@@ -71,13 +71,22 @@ impl TestBinary {
 /// `out_dir` is kept for identity only - it is what tells two runs of one
 /// package's build script apart - and is never exported: cargo sets `OUT_DIR`
 /// for build scripts and rustdoc, not for the test processes it launches.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 struct BuildScriptOut {
     out_dir: Option<String>,
     /// `cargo::rustc-env=K=V` pairs, exported to the test process.
     env: Vec<(String, String)>,
     /// `cargo::rustc-link-search` directories, folded into the loader path.
     linked_paths: Vec<String>,
+}
+
+impl std::fmt::Debug for BuildScriptOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BuildScriptOut")
+            .field("out_dir", &self.out_dir)
+            .field("linked_paths", &self.linked_paths)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Everything the artifact stream carries beyond the test binaries
@@ -120,14 +129,13 @@ impl BuildRuntimeIndex {
     }
 
     /// What the launch envelope is built from, as sorted lines a plan can
-    /// hold and compare: every build script run's `out_dir`, `rustc-env`
-    /// pairs and link-search dirs, and every support bin behind runtime
-    /// `CARGO_BIN_EXE_<name>` with the xxh3 of its content. Equal
-    /// fingerprints cover the Cargo build-stream inputs. The launch envelope
-    /// also depends on Cargo config, package metadata and loader paths. The contents of
-    /// the link-search directories are outside the fingerprint. Cargo names
-    /// directories, and a recursive hash would include unrelated files and
-    /// still miss libraries resolved through the inherited loader path.
+    /// hold and compare: every build script run's `out_dir`, a process-keyed
+    /// hash of its `rustc-env` pairs and its link-search dirs, and every
+    /// support bin behind runtime `CARGO_BIN_EXE_<name>` with the xxh3 of its
+    /// content. The launch envelope also depends on Cargo config, package
+    /// metadata and loader paths. Cargo names link-search directories, and
+    /// hashing their contents would include unrelated files and miss
+    /// libraries resolved through the inherited loader path.
     pub(crate) fn fingerprint(&self) -> Result<Vec<String>, DevError> {
         self.fingerprint_with(&mut |exe| {
             crate::test_runner::hash_file_at(crate::test_runner::HashSite::RuntimeIndex, Path::new(exe))
@@ -142,12 +150,20 @@ impl BuildRuntimeIndex {
         &self,
         digest: &mut dyn FnMut(&str) -> Result<String, DevError>,
     ) -> Result<Vec<String>, DevError> {
+        use std::hash::BuildHasher as _;
+
+        // Compared within one process. Keying the hash keeps a fingerprint
+        // from serving as a lookup for guesses at low-entropy env values.
+        static ENV_HASHER: std::sync::LazyLock<std::hash::RandomState> =
+            std::sync::LazyLock::new(std::hash::RandomState::new);
+
         let mut out = Vec::new();
         for (pkg, runs) in &self.build_scripts {
             for run in runs {
+                let env_hash = ENV_HASHER.hash_one(&run.env);
                 out.push(format!(
-                    "build-script {pkg} out_dir={:?} env={:?} linked={:?}",
-                    run.out_dir, run.env, run.linked_paths
+                    "build-script {pkg} out_dir={:?} linked={:?} env={env_hash:016x}",
+                    run.out_dir, run.linked_paths
                 ));
             }
         }
@@ -159,6 +175,17 @@ impl BuildRuntimeIndex {
         }
         out.sort();
         Ok(out)
+    }
+
+    /// Human-readable details of a fingerprint line. The final field of a
+    /// build-script line is its private env hash, used only for comparison.
+    fn fingerprint_label(line: &str) -> &str {
+        if line.starts_with("build-script ")
+            && let Some((label, _)) = line.rsplit_once(" env=")
+        {
+            return label;
+        }
+        line
     }
 
     /// The executables behind runtime `CARGO_BIN_EXE_<name>`, by path.

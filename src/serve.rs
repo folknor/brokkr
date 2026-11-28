@@ -400,10 +400,16 @@ pub(crate) fn cmd_list() -> Result<(), DevError> {
     for one in &live {
         output::serve_msg(&format!("  {}", one.describe()));
         if let Some(i) = &one.intent {
+            let age = match now.zip(i.launched) {
+                Some((now, launched)) => format!(
+                    "up {}",
+                    output::format_duration(Duration::from_secs(now.saturating_sub(launched)))
+                ),
+                None => "age unavailable".to_owned(),
+            };
             output::serve_msg(&format!(
-                "    target {}, up {}, root {}",
+                "    target {}, {age}, root {}",
                 i.target,
-                output::format_duration(Duration::from_secs(now.saturating_sub(i.launched))),
                 crate::output::path(&i.root)
             ));
             output::serve_msg(&format!("    log {}", crate::output::path(&i.log)));
@@ -412,10 +418,11 @@ pub(crate) fn cmd_list() -> Result<(), DevError> {
     Ok(())
 }
 
-fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+/// Whole seconds since the Unix epoch; `None` when the clock reads before it.
+fn unix_now() -> Option<u64> {
+    crate::wall_clock::since_unix_epoch(std::time::SystemTime::now())
+        .ok()
+        .map(|elapsed| elapsed.as_secs())
 }
 
 /// `brokkr serve --stop [WHICH]`. Bare: the current project's one
@@ -1297,7 +1304,7 @@ mod tests {
             boot_id,
             pid_ns,
             time_ns,
-            launched: 1,
+            launched: Some(1),
         }
     }
 

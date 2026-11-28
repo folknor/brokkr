@@ -56,10 +56,12 @@ as the launch store's scan in `src/launch/`. Maintenance supplies the
 scanner: it pins each directory it opens, never follows a final symlink,
 and looks up every child relative to the pinned parent. A directory it
 cannot open and a partial listing are reported. Entries it did read are
-still recovered. The scanner finishes each listing before recovery changes
-it and retains only matching entries and directories it will descend into.
-Recursive removal stays under the hold, so no other writer can reuse a name
-while it runs.
+still recovered. An explicit clean warns on an incomplete scan and suppresses
+its empty summary. Other commands record the scan failure in the run log.
+The scanner finishes each listing before recovery changes it and retains
+only matching entries and directories it will descend into. Recursive
+removal stays under the hold, so no other writer can reuse a name while
+it runs.
 
 The foreground `run --with` launcher now lives in the per-user launch
 store. The older layout, beside a snapshot in the project's

@@ -124,7 +124,7 @@ project. Each line shows:
 - the project and name
 - a short id
 - whether it is serving, and the server's PID
-- the target and its age
+- the target and its age, when the wall-clock readings are available
 - the state root and the log
 
 `brokkr lock` prints the same lines after the lock holder's. Neither command
@@ -194,7 +194,10 @@ That cleanup is best effort. It rests on a contract the served program keeps:
 every process of a served program keeps `BROKKR_SERVE` in its environment,
 stays readable in `/proc` (not made undumpable) and stays in the PID
 namespace the serve started in. A process that breaks the contract escapes
-the cleanup, as can one forked in the instant a scan passes its parent.
+the cleanup. A scan that finds none is repeated once before the generation
+retires, which narrows the window for a process forked in the instant a scan
+passes its parent without closing it; a failure on the repeat keeps the serve
+outstanding.
 
 brokkr never judges some serves gone. A serve recorded in another PID
 namespace than the reader's, or whose recorded scope this reader can't
@@ -225,7 +228,9 @@ the files in that order for the retained output, up to 24 MiB per
 generation. Use `tail -F` on `log` to follow it across rollovers.
 
 The supervisor writes startup errors and an ending summary to `log.status`.
-It also writes `exit.json` when it records the server's ending.
+It also writes `exit.json` when it records the server's ending. When brokkr
+retires the generation, it tries to remove temporary files left by
+interrupted writes to `TOKEN.state` and `exit.json`.
 
 ## Exit statuses
 

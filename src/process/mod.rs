@@ -1,5 +1,6 @@
 //! Shared process identity, `/proc` snapshots and verified signalling.
 
+mod directory;
 pub(crate) mod exec_fd;
 mod helpers;
 mod identity;
@@ -9,6 +10,7 @@ mod reap;
 pub(crate) mod spawn;
 mod table;
 
+pub(crate) use self::directory::ProcDirectory;
 pub(crate) use self::helpers::{environ_value, signal_process_group_raw};
 pub use self::helpers::{signal_pid, signal_process_group};
 pub use self::identity::{BootId, HostScope, NsInode, Pid, ProcIdentity, StartTicks};

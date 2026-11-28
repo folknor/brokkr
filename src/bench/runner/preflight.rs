@@ -101,9 +101,9 @@ impl PreflightHost {
         };
         let (run, released) = child.supervise(
             |child| {
-                if let Some(hold) = &hold {
-                    hold.set_child_pid(child.id());
-                }
+                let registration = hold
+                    .as_ref()
+                    .and_then(|hold| hold.register_child(child.id()));
                 let run = crate::output::child::supervise_child(
                     child,
                     name,
@@ -122,9 +122,7 @@ impl PreflightHost {
                     },
                     |_| None,
                 );
-                if let Some(hold) = &hold {
-                    hold.clear_child_pid();
-                }
+                drop(registration);
                 drop(guard);
                 run
             },

@@ -53,8 +53,8 @@ Reported by: test-runner, launch-and-install, lock, process-and-reservations, re
 ## PROC-005 - Publication and child tracking depend on call order
 
 Sites: `src/build.rs`, `src/output/child.rs`, `src/maintenance.rs`, `src/lock/mod.rs`, `src/lock/activity.rs`.
-Build looks up the ambient hold, publishes a child PID, runs a callback and clears after it returns. Passthrough publishes and clears separately. Probe preparation, snapshots and install recovery can mutate without a lock argument. `set_child_pid` keys slots by thread, so a second child on one thread replaces the first, and poisoned state skips publication silently. `Activity` is movable across threads although its drop edits the dropping thread's TLS.
-Enforcement: lease-bound writer APIs, a registration token per supervised child, and a thread-bound TLS guard.
+Each supervised child now owns a registration tied to the hold, so two children on one thread keep separate entries, snapshot publication recovers from poison, and `Activity` stays on its opening thread with progress through `ActivityHandle`. Still open: `Probe::prepare`, `snapshot_executable` (through `cmd_build`, `cmd_build_probed` and the bench `Attempt::build`) and install recovery at `install_step::preflight` take no `&LockGuard`; build admission still resolves the ambient hold at entry; the helper staging sweep runs under its own flock with no typed publication guard passed to `recover_files`.
+Enforcement: lease-bound writer APIs at those remaining boundaries.
 Reported by: launch-and-install, lock.
 
 ## Processes, signals and reaping
@@ -154,8 +154,8 @@ Reported by: process-and-reservations, bench.
 ## PROC-042 - Phase time, failure and run lifetime have separate owners
 
 Sites: `src/check_cmd/watchdog.rs`, `src/check_cmd/phase.rs`, `src/check_cmd/verdict.rs`, `src/cargo_env.rs`, `src/check_cmd/report.rs`, `src/check_cmd/continuation.rs`, `src/build_purpose/environment.rs`, `src/test_cmd/run.rs`.
-The active clock is global, the failure phase is a mutable local, lock activity is thread-local and the watchdog records a string. Re-entering `ScriptCheck` restarts its clock. Clearing the failure phase leaves clock and activity in place during finalisation. The journal, watchdog result, Cargo env failure cache and warning-dedup sets ("once per run") live for the process, and `reconcile_run` reads a global flag despite being described as pure. The watchdog main loop reads a mutex-backed clock that recovery can hold while rendering. Focused `test` resets the sweep clock at preparation, recheck and before iteration one, while the manual says it covers preparation through the first run.
-Enforcement: phase identity and deadline in the stop itself, a run handle for per-run state, and a two-run test.
+Every `check` phase entry now scopes its clock and lock activity, the watchdog publishes the expired phase and deadline atomically, a run handle owns the clock, stop result, grouped report and rustdoc dedup, and journal close returns the marker result to reconciliation. Focused `test` deliberately keeps a fresh window at preparation, recheck, each iteration and re-preparation, as the manual now says. Still open: the journal writer and the watchdog marker slot are process-wide storage, and a whole-run expiry can land after `check` samples its stop state while the final verdict is written.
+Enforcement: a run-owned journal handle passed to the watchdog writer and lane taps, and a two-run test.
 Reported by: check-orchestration, test-runner.
 
 ## Test runner
@@ -165,13 +165,6 @@ Reported by: check-orchestration, test-runner.
 Sites: `src/test_cmd/focused.rs`, `src/check_cmd/binaries.rs`, `src/test_runner/libtest_json.rs`, `src/test_runner/outcome.rs`, `src/test_runner/deadline.rs`, `src/test_cmd/display.rs`, `src/test_runner/output.rs`, `reference/check-internals.md`.
 Focused discovery requires JSON open and close records, UTF-8 and agreed counts, but accepts duplicate names and treats missing `ignore` as false. Check's `binary_list` uses a terse tally, lossy UTF-8 and a separate benchmark parser. Both use `run_listing` but order timeout against unsettled output differently. In execution, malformed counters become zero, nameless test events disappear, unknown records become output, and the reducer ignores the announced `test_count`. Test output shares the channel that drives clock transitions, so a new name or apparent suite boundary in output can change a kill decision. Cargo's `Finished`, `Running`, failure and backtrace strings are interpreted separately for filtering, timing, build failure and crash reports.
 Enforcement: one typed discovery decoder and one validated event stream driving a single state machine, with a version-tested text adapter for the remaining phrases.
-Reported by: test-runner.
-
-## PROC-050 - The harness shim has host and locking assumptions
-
-Sites: `src/test_runner/harness_shim.rs`, `src/maintenance.rs`.
-The UTF-8 attribution boundary is documented. A blocked executable hash during admission can still hold shutdown through the worker join after the lane watchdog stops Cargo.
-Enforcement: a bounded shutdown path for admission filesystem work.
 Reported by: test-runner.
 
 ## PROC-052 - The test-code classifier is a second module and cfg interpreter
@@ -205,10 +198,3 @@ Sites: `src/serve.rs`, `src/serve/registry.rs`, `src/serve/carriers.rs`.
 Listing calls `outstanding`, which sweeps abandoned processes and retires entries, so an ordinary read can reconcile and kill. Stop reconciles every generation before selecting one, and lock reporting only looks. Fresh-hold warnings use raw entries, so they can warn about retired generations and skip errors. Readers take the same flock that establishes supervision, so a probe can be mistaken for a supervisor. A free record that parses badly is retired as an interrupted publication. Intent accepts arbitrary paths, a loosely parsed boolean and a token independent of the filename, and retirement removes files via the stored path. Publication and retirement hold the registry flock through `sync_data` or recursive removal, and publish discards its rollback error. Refusal hints give a bare name, which is ambiguous across roots, and a short id that can collide. `.lock` is repeated, and phase strings and record fields are hand-written and parsed. The persisted `with` field is written and parsed but unused by launch.
 Enforcement: one typed registry state machine with an atomic intent commit, an explicit corruption state, a separate ownership handle, and paths derived from verified roots.
 Reported by: worktree-clean-git-deps.
-
-## PROC-063 - Serve lifecycle budgets and its log
-
-Sites: `src/main_parts/bootstrap.rs`, `src/serve.rs`, `src/serve/supervisor.rs`, `src/serve/registry.rs`, `docs/commands/serve.md`.
-Replacement order, retention and loader paths are documented. Crash stages from the atomic writer are not reclaimed: retirement removes only the legacy `.state.tmp` spelling.
-Enforcement: reclaim current stages by target under registry exclusion.
-Reported by: worktree-clean-git-deps, launch-and-install, config-cli-startup.

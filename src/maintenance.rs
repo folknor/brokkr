@@ -23,11 +23,12 @@ use crate::output;
 /// Run every store's maintenance, consuming the phase. `state_root` is the
 /// project whose `.brokkr` is maintained; the per-user stores are maintained
 /// regardless. Explicit clean also reclaims obsolete helper copies. Return
-/// whether anything was removed.
+/// whether anything was reported: a removal, or for explicit clean an
+/// incomplete scan.
 pub(crate) fn run(_phase: MaintenancePhase<'_>, state_root: Option<&Path>, clean: bool) -> bool {
     let mut removed = 0;
     let mut obsolete_helpers = 0;
-    scan_stores(state_root, clean, &mut |path, kind, candidate| {
+    let scan = scan_stores(state_root, clean, &mut |path, kind, candidate| {
         // Removing these paths after the hold drops would permit another
         // writer to reuse a name. Moving deletion outside the hold needs a
         // separate disposal namespace. Skip a second walk for byte accounting.
@@ -47,9 +48,15 @@ pub(crate) fn run(_phase: MaintenancePhase<'_>, state_root: Option<&Path>, clean
                 output::path(&path.report),
             )),
         }
-    })
-    // Run log only: an unreadable directory would repeat on every hold.
-    .report("maintenance scan", output::detail);
+    });
+    if clean {
+        // Explicit clean says so, and the scan's gap stands in for its
+        // "nothing to clean" claim.
+        scan.report("maintenance scan", output::warn);
+    } else {
+        // Run log only: an unreadable directory would repeat on every hold.
+        scan.report("maintenance scan", output::detail);
+    }
     if removed > 0 {
         output::run_msg(&format!(
             "removed {} a killed brokkr left",
@@ -62,7 +69,7 @@ pub(crate) fn run(_phase: MaintenancePhase<'_>, state_root: Option<&Path>, clean
             output::count(obsolete_helpers, "obsolete launch helper directory"),
         ));
     }
-    removed > 0 || obsolete_helpers > 0
+    removed > 0 || obsolete_helpers > 0 || (clean && scan.incomplete())
 }
 
 /// Count entries maintenance would inspect. A fresh hold is what proves the
@@ -93,8 +100,9 @@ pub(crate) fn preview(state_root: &Path) {
     }
 }
 
-/// A writer with its own exclusion can recover its staged regular files
-/// through the same pinned scanner while that exclusion is held.
+/// Recover a writer's staged regular files through the same pinned scanner.
+/// The launch helper calls this while holding the helper cache's publication
+/// flock, which serializes the helper writers even without a command hold.
 pub(crate) fn recover_files(
     root: &Path,
     identify: impl FnOnce(&mut Scan<'_>, &Location),

@@ -162,9 +162,12 @@ fn cargo_target_dir(build_root: &Path) -> Result<PathBuf, String> {
             output::path(build_root)
         ));
     }
-    let target_override = crate::build::cargo_target_dir_override(build_root);
+    let target_override = crate::worktree::isolated_target_dir(build_root);
     let env = target_override
         .as_deref()
+        .map(crate::utf8_path::path_str)
+        .transpose()
+        .map_err(|error| error.to_string())?
         .map(|dir| ("CARGO_TARGET_DIR", dir));
     let args = Query::workspace().cargo_args();
     let args: Vec<_> = args.iter().map(String::as_str).collect();

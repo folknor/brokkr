@@ -58,13 +58,8 @@ pub(crate) fn cmd_check(
     extra_args: &[String],
 ) -> Result<(), DevError> {
     let started = std::time::Instant::now();
-    let _scope = RunScope::begin()?;
-    // A graceful `brokkr kill` / Ctrl-C ends the run as `Interrupted` (exit 130,
-    // through the normal unwind) rather than killing brokkr on the default action
-    // mid-phase. Every runner the phases use either polls the flag or is
-    // released by the handler killing its registered test group; a wait that
-    // does neither still yields to a second signal. See `crate::shutdown`.
-    let _interrupts = crate::shutdown::SigtermGuard::install();
+    let scope = RunScope::begin()?;
+    let run = &scope.run;
     let CheckPlan {
         profile_label,
         certifies,
@@ -116,13 +111,8 @@ pub(crate) fn cmd_check(
     // Run every phase behind one closure so a failure from *any* of them
     // (not just the test phase) still funnels through the summary line below,
     // reporting the same total wall time a passing run does.
-    //
-    // `failing_phase` names the phase about to run and is cleared on
-    // success, so after an Err it names the phase that failed - the one
-    // per-phase datum the `--json` summary carries.
-    let mut failing_phase: Option<Phase> = None;
     let background = BackgroundScripts::start(project_root, script_checks, schedule.skips(Phase::ScriptCheck));
-    let run_phases = || -> Result<(), PhaseFailure> {
+    let run_phases = || -> Result<(), CheckFailure> {
         run_convention_phases(
             &ConventionPhaseArgs {
                 project_root,
@@ -137,11 +127,8 @@ pub(crate) fn cmd_check(
                 commands,
             },
             &schedule,
-            &mut failing_phase,
-        )
-        .map_err(|error| {
-            PhaseFailure::for_phase(failing_phase.unwrap_or(Phase::Gremlins), error)
-        })?;
+            run,
+        )?;
 
         // Keep these refusals at the build-phase boundary, after conventions.
         doc_only_rules?;
@@ -172,7 +159,7 @@ pub(crate) fn cmd_check(
                 background: &background,
             },
             &schedule,
-            &mut failing_phase,
+            run,
             &mut ledger,
             timings.then_some(&mut collected_timings),
             &mut run_report,
@@ -183,7 +170,6 @@ pub(crate) fn cmd_check(
     // and its phase together.
     let (outcome, failing_phase) = resolve_phase_outcome(
         outcome,
-        failing_phase,
         background.join(),
         crate::cargo_env::failure().map(|(_, phase)| phase),
     );
@@ -203,7 +189,7 @@ pub(crate) fn cmd_check(
 
     // The watchdog publishes its deadline before requesting shutdown.
     let shutdown = crate::shutdown::is_shutdown_requested();
-    let stop = run_stop(&outcome, watchdog_fired(), shutdown);
+    let stop = run_stop(&outcome, run.fired(), shutdown);
     finish_check(FinishInput {
         outcome: &outcome,
         stop,
@@ -225,12 +211,12 @@ pub(crate) fn cmd_check(
 /// Cargo env already reported its failure and supplies the verdict only
 /// when both phase paths succeeded.
 fn resolve_phase_outcome(
-    foreground: Result<(), PhaseFailure>,
-    phase: Option<Phase>,
+    foreground: Result<(), CheckFailure>,
     background: Result<(), DevError>,
     cargo_env: Option<Option<Phase>>,
 ) -> (Result<(), DevError>, Option<Phase>) {
-    let foreground = foreground.map_err(PhaseFailure::into_dev_error);
+    let phase = foreground.as_ref().err().and_then(|failure| failure.phase);
+    let foreground = foreground.map_err(|failure| failure.error.into_dev_error());
     match (foreground, background) {
         (Err(DevError::Interrupted), _) | (_, Err(DevError::Interrupted)) => {
             (Err(DevError::Interrupted), phase)
@@ -273,9 +259,6 @@ pub(crate) fn cmd_check_selected(
     let rules = select_named(textlint_rules, textlint_names, |r| &r.name, "[[textlint]]")?;
     let checks = select_named(script_checks, script_names, |c| &c.name, "[[script_check]]")?;
     output::run_msg("selected entries only - not a gate; run `brokkr check` before committing");
-    // As in `cmd_check`: a graceful kill unwinds as `Interrupted`.
-    let _interrupts = crate::shutdown::SigtermGuard::install();
-
     let started = std::time::Instant::now();
     let textlint = run_textlint(&LazyTree::new(project_root), &rules);
     // Every stage in one pass: the selection names entries, and an entry's stage
@@ -726,10 +709,68 @@ fn run_check_cargo(
     output::run_cargo(args, cwd, env, current_phase())
 }
 
-/// Point the verdict's failing phase at `phase` and restart the watchdog's
-/// phase clock for it.
-fn start_phase(failing_phase: &mut Option<Phase>, phase: Phase) {
-    begin_phase(failing_phase, phase);
+/// A foreground error keeps its own phase after the live clock closes.
+struct CheckFailure {
+    phase: Option<Phase>,
+    error: PhaseFailure,
+}
+
+impl CheckFailure {
+    fn at(phase: Phase, error: PhaseFailure) -> Self {
+        Self {
+            phase: Some(phase),
+            error,
+        }
+    }
+}
+
+impl From<DevError> for CheckFailure {
+    fn from(error: DevError) -> Self {
+        Self {
+            phase: None,
+            error: error.into(),
+        }
+    }
+}
+
+/// Close the live clock and holder activity on every exit from a check phase.
+struct CheckPhase<'a> {
+    run: &'a CheckRun,
+    _activity: crate::lockfile::activity::Activity,
+}
+
+impl Drop for CheckPhase<'_> {
+    fn drop(&mut self) {
+        self.run.leave_phase();
+    }
+}
+
+impl CheckRun {
+    fn in_phase<T>(
+        &self,
+        phase: Phase,
+        work: impl FnOnce() -> Result<T, PhaseFailure>,
+    ) -> Result<T, CheckFailure> {
+        self.enter_phase(phase);
+        let _phase = CheckPhase {
+            run: self,
+            _activity: crate::lockfile::activity::Activity::begin(format!(
+                "phase {}",
+                phase.as_str(),
+            )),
+        };
+        output::detail(&format!("phase {}: started", phase.as_str()));
+        output::status(phase.as_str());
+        work().map_err(|error| CheckFailure::at(phase, error))
+    }
+
+    fn convention(
+        &self,
+        phase: Phase,
+        work: impl FnOnce() -> Result<(), DevError>,
+    ) -> Result<(), CheckFailure> {
+        self.in_phase(phase, || work().map_err(|error| PhaseFailure::for_phase(phase, error)))
+    }
 }
 
 /// Everything the convention phases (gremlins through publish cycle) need,
@@ -747,18 +788,17 @@ struct ConventionPhaseArgs<'a> {
     commands: bool,
 }
 
-/// Run the convention phases in order, honouring `skip_phases` and
-/// keeping `failing_phase` pointed at the phase in flight.
+/// Run the convention phases in order, honouring `skip_phases`.
 fn run_convention_phases(
     a: &ConventionPhaseArgs<'_>,
     schedule: &PhaseSchedule,
-    failing_phase: &mut Option<Phase>,
-) -> Result<(), DevError> {
+    run: &CheckRun,
+) -> Result<(), CheckFailure> {
     // The convention phases share one green line: each is seconds at most
     // and "ok" plus its counts is all a pass has to say.
     let started = std::time::Instant::now();
     conventions_open();
-    let result = run_convention_phases_inner(a, schedule, failing_phase);
+    let result = run_convention_phases_inner(a, schedule, run);
     conventions_close(result.is_ok(), started.elapsed());
     result
 }
@@ -766,49 +806,40 @@ fn run_convention_phases(
 fn run_convention_phases_inner(
     a: &ConventionPhaseArgs<'_>,
     schedule: &PhaseSchedule,
-    failing_phase: &mut Option<Phase>,
-) -> Result<(), DevError> {
+    run: &CheckRun,
+) -> Result<(), CheckFailure> {
     // One working-tree snapshot for every file scanner below.
     let tree = LazyTree::new(a.project_root);
 
     if !schedule.skips(Phase::Gremlins) {
-        start_phase(failing_phase, Phase::Gremlins);
-        run_gremlins(&tree, a.gremlins_cfg, a.fix_gremlins)?;
+        run.convention(Phase::Gremlins, || run_gremlins(&tree, a.gremlins_cfg, a.fix_gremlins))?;
     }
-
     if !schedule.skips(Phase::Header) {
-        start_phase(failing_phase, Phase::Header);
-        run_header(&tree, a.header_cfg)?;
+        run.convention(Phase::Header, || run_header(&tree, a.header_cfg))?;
     }
-
     if !schedule.skips(Phase::Textlint) {
-        start_phase(failing_phase, Phase::Textlint);
-        run_textlint(&tree, a.textlint_rules)?;
+        run.convention(Phase::Textlint, || run_textlint(&tree, a.textlint_rules))?;
     }
-
     if !schedule.skips(Phase::Manifest) {
-        start_phase(failing_phase, Phase::Manifest);
-        run_manifest(&tree, a.manifest_cfg)?;
+        run.convention(Phase::Manifest, || run_manifest(&tree, a.manifest_cfg))?;
     }
-
     if !schedule.skips(Phase::Bench) {
-        start_phase(failing_phase, Phase::Bench);
-        run_bench(a.benches)?;
+        run.convention(Phase::Bench, || run_bench(a.benches))?;
     }
-
     if !schedule.skips(Phase::ScriptCheck) {
-        start_phase(failing_phase, Phase::ScriptCheck);
-        run_script_checks(a.project_root, a.script_checks, Stage::PreClippy)?;
+        // Pre-clippy, pre-test and post-test each get their own advertised
+        // five minutes under the same public phase name.
+        run.convention(Phase::ScriptCheck, || {
+            run_script_checks(a.project_root, a.script_checks, Stage::PreClippy)
+        })?;
     }
-
     if !schedule.skips(Phase::DependencyRules) {
-        start_phase(failing_phase, Phase::DependencyRules);
-        run_dependency_rules(a.project_root, a.dependency_rules, a.commands)?;
+        run.convention(Phase::DependencyRules, || {
+            run_dependency_rules(a.project_root, a.dependency_rules, a.commands)
+        })?;
     }
-
     if !schedule.skips(Phase::PublishCycle) {
-        start_phase(failing_phase, Phase::PublishCycle);
-        run_publish_cycle(a.project_root, a.commands)?;
+        run.convention(Phase::PublishCycle, || run_publish_cycle(a.project_root, a.commands))?;
     }
     Ok(())
 }
@@ -883,44 +914,42 @@ struct Prepared {
     /// nothing, so its plan's executions are unobserved because nothing ran,
     /// not because a stop interrupted them - there is nothing to continue.
     test_phase_ran: bool,
+    journal_marker_unconfirmed: bool,
 }
 
 /// Run clippy, the test phase and - under a `complete` claim - the `prepare`
 /// phase before the tests and the coverage audit after them. Threads the
-/// reach ledger (which sweeps each phase group started work on), the
-/// `failing_phase` pointer and the run report the summary carries even on a
-/// failing run.
+/// reach ledger (which sweeps each phase group started work on) and the run
+/// report the summary carries even on a failing run.
 #[allow(clippy::too_many_arguments)]
 fn run_build_phases(
     a: &BuildPhaseArgs<'_>,
     schedule: &PhaseSchedule,
-    failing_phase: &mut Option<Phase>,
+    run: &CheckRun,
     ledger: &mut ReachLedger,
     collected_timings: Option<&mut Vec<TestTiming>>,
     run_report: &mut RunReport,
-) -> Result<(), PhaseFailure> {
-    run_diagnostic_phases(a, schedule, failing_phase, ledger)?;
+) -> Result<(), CheckFailure> {
+    run_diagnostic_phases(a, schedule, run, ledger)?;
 
     if !schedule.skips(Phase::ScriptCheck) {
-        start_phase(failing_phase, Phase::ScriptCheck);
-        run_script_checks(a.project_root, a.script_checks, Stage::PreTest)?;
+        run.in_phase(Phase::ScriptCheck, || {
+            run_script_checks(a.project_root, a.script_checks, Stage::PreTest).map_err(Into::into)
+        })?;
     }
 
     let certifying = a.claim.requires_attribution();
-    let mut test_failure: Option<PhaseFailure> = None;
-    let mut prepared: Option<Prepared> = None;
-    // A `-p` that rules every lane out of the test phase is refused before
-    // preparation, under the test phase's name.
+    let mut test_failure = None;
+    let mut prepared = None;
+    // A package selection refusal takes the test phase's name and runs
+    // before preparation.
     if matches!(schedule.skip_reason(Phase::Prepare), Some(PhaseSkip::TestRefused)) {
-        start_phase(failing_phase, Phase::Test);
-        a.selections.test.check_refusal()?;
+        run.in_phase(Phase::Test, || a.selections.test.check_refusal().map_err(Into::into))?;
     }
     if !schedule.skips(Phase::Prepare) {
-        // Every run prepares: the execution inventory is what a stop is
-        // reported against, certifying or not. Only the certifying claim
-        // makes a preparation failure fatal.
-        start_phase(failing_phase, Phase::Prepare);
-        let p = run_prepare_phase(a, certifying)?;
+        let mut p = run.in_phase(Phase::Prepare, || {
+            run_prepare_phase(a, certifying).map_err(Into::into)
+        })?;
         let proceed = if certifying {
             p.prep.error.is_none() && p.prep.plan.complete && p.paths.is_some()
         } else {
@@ -928,58 +957,53 @@ fn run_build_phases(
             // run here.
             !crate::shutdown::is_shutdown_requested()
         };
-        if !proceed {
-            // Nothing runs on an incomplete plan under a claim: a test phase
-            // that ran anyway would produce a record nothing could certify.
-            // The audit below still reports what the plan knows.
-            test_failure = Some(PhaseFailure::Findings(Phase::Prepare));
+        if proceed {
+            p.test_phase_ran = true;
+            let outcome = run.in_phase(Phase::Test, || {
+                let outcome = run_test_phase(
+                    &TestPhaseArgs {
+                        project: a.project.clone(),
+                        project_root: a.project_root,
+                        state_root: a.state_root,
+                        sweeps: a.tested(),
+                        selection: &a.selections.test,
+                        doctests: a.doctests,
+                        commands: a.commands,
+                        extra_args: a.extra_args,
+                        lints: a.lints,
+                        certifying,
+                    },
+                    Some(&p.prep.lanes),
+                    collected_timings,
+                    ledger,
+                    &mut run_report.termination,
+                );
+                // Lane-entry rechecks, rebuild comparisons and shim handshakes.
+                for line in crate::test_runner::hash_report("test") {
+                    output::detail(&line);
+                }
+                outcome.map_err(|error| match error {
+                    TestPhaseFailure::TestsFailed => {
+                        PhaseFailure::Printed(DevError::Reported("tests failed".into()))
+                    }
+                    TestPhaseFailure::Error(other) => other.into(),
+                })
+            });
+            test_failure = outcome.err();
+        } else {
+            test_failure = Some(CheckFailure::at(
+                Phase::Prepare,
+                PhaseFailure::Findings(Phase::Prepare),
+            ));
+        }
+        // The test phase is over, however it ended. Reconciliation reads the
+        // marker status from this close and the records written to disk.
+        if p.paths.is_some() {
+            p.journal_marker_unconfirmed = close_run_journal();
         }
         prepared = Some(p);
-        if test_failure.is_none() {
-            if let Some(p) = prepared.as_mut() {
-                p.test_phase_ran = true;
-            }
-            start_phase(failing_phase, Phase::Test);
-            let lanes = prepared.as_ref().map(|p| &p.prep.lanes);
-            test_failure = run_test_phase(
-                &TestPhaseArgs {
-                    project: a.project.clone(),
-                    project_root: a.project_root,
-                    state_root: a.state_root,
-                    sweeps: a.tested(),
-                    selection: &a.selections.test,
-                    doctests: a.doctests,
-                    commands: a.commands,
-                    extra_args: a.extra_args,
-                    lints: a.lints,
-                    certifying,
-                },
-                lanes,
-                collected_timings,
-                ledger,
-                &mut run_report.termination,
-            )
-            .err()
-            .map(|error| match error {
-                // Red test outcomes have already printed their failure list;
-                // operational errors still need the ordinary phase rendering.
-                TestPhaseFailure::TestsFailed => {
-                    PhaseFailure::Printed(DevError::Reported("tests failed".into()))
-                }
-                TestPhaseFailure::Error(other) => other.into(),
-            });
-            // Lane-entry rechecks, rebuild comparisons and shim handshakes.
-            for line in crate::test_runner::hash_report("test") {
-                output::detail(&line);
-            }
-        }
-        // The test phase is over, however it ended: the journal says so. A
-        // journal without this line was cut short.
-        if prepared.as_ref().is_some_and(|p| p.paths.is_some()) {
-            journal_close();
-        }
     }
-    finish_build_phases(a, schedule, failing_phase, prepared, run_report, test_failure)
+    finish_build_phases(a, schedule, run, prepared, run_report, test_failure)
 }
 
 /// The `prepare` phase: plan the whole invocation, persist the plan, open the
@@ -1081,7 +1105,12 @@ fn run_prepare_phase(a: &BuildPhaseArgs<'_>, certifying: bool) -> Result<Prepare
             output::detail(&line);
         }
     }
-    Ok(Prepared { prep, paths, test_phase_ran: false })
+    Ok(Prepared {
+        prep,
+        paths,
+        test_phase_ran: false,
+        journal_marker_unconfirmed: false,
+    })
 }
 
 /// The two per-build-shape diagnostic phases: clippy, then rustdoc. Rustdoc
@@ -1091,35 +1120,37 @@ fn run_prepare_phase(a: &BuildPhaseArgs<'_>, certifying: bool) -> Result<Prepare
 fn run_diagnostic_phases(
     a: &BuildPhaseArgs<'_>,
     schedule: &PhaseSchedule,
-    failing_phase: &mut Option<Phase>,
+    run: &CheckRun,
     ledger: &mut ReachLedger,
-) -> Result<(), PhaseFailure> {
+) -> Result<(), CheckFailure> {
     if !schedule.skips(Phase::Clippy) {
-        start_phase(failing_phase, Phase::Clippy);
-        run_clippy_phase(
-            a.project_root,
-            a.sweeps.linted(),
-            &a.selections.clippy,
-            a.lints,
-            Reporter::Check { commands: a.commands },
-            &mut |i| ledger.reach_diagnostics(LaneIdx::new(i)),
-            false,
-            a.diagnostic_serial_builds,
-        )?;
+        run.in_phase(Phase::Clippy, || {
+            run_clippy_phase(
+                a.project_root,
+                a.sweeps.linted(),
+                &a.selections.clippy,
+                a.lints,
+                Reporter::Check { commands: a.commands },
+                &mut |i| ledger.reach_diagnostics(LaneIdx::new(i)),
+                false,
+                a.diagnostic_serial_builds,
+            )
+        })?;
     }
 
     if !schedule.skips(Phase::Rustdoc) {
-        start_phase(failing_phase, Phase::Rustdoc);
-        run_rustdoc_phase(
-            a.project_root,
-            a.rustdoc_cfg,
-            a.sweeps.linted(),
-            &a.selections.rustdoc,
-            a.lints,
-            Reporter::Check { commands: a.commands },
-            &mut |i| ledger.reach_diagnostics(LaneIdx::new(i)),
-            a.diagnostic_serial_builds,
-        )?;
+        run.in_phase(Phase::Rustdoc, || {
+            run_rustdoc_phase(
+                a.project_root,
+                a.rustdoc_cfg,
+                a.sweeps.linted(),
+                &a.selections.rustdoc,
+                a.lints,
+                Reporter::Check { commands: a.commands },
+                &mut |i| ledger.reach_diagnostics(LaneIdx::new(i)),
+                a.diagnostic_serial_builds,
+            )
+        })?;
     }
     Ok(())
 }
@@ -1130,11 +1161,11 @@ fn run_diagnostic_phases(
 fn finish_build_phases(
     a: &BuildPhaseArgs<'_>,
     schedule: &PhaseSchedule,
-    failing_phase: &mut Option<Phase>,
+    run: &CheckRun,
     prepared: Option<Prepared>,
     run_report: &mut RunReport,
-    test_failure: Option<PhaseFailure>,
-) -> Result<(), PhaseFailure> {
+    test_failure: Option<CheckFailure>,
+) -> Result<(), CheckFailure> {
     // The audit runs only under a complete claim - it is what the claim buys -
     // and it runs on every outcome of the test phase, a watchdog kill
     // included: it is pure reconciliation of the plan and the journal, so it
@@ -1142,20 +1173,27 @@ fn finish_build_phases(
     // most needed exactly on the unhealthy runs.
     if let Some(prepared) = prepared {
         if !schedule.skips(Phase::Coverage) {
-            // Stays on the phase that failed - the audit only contributes its
-            // findings and counts there.
-            if test_failure.is_none() {
-                start_phase(failing_phase, Phase::Coverage);
+            let tests_green = test_failure.is_none();
+            let mut audit = || {
+                let audit = audit_coverage(&prepared, a.tested(), a.quarantine, tests_green);
+                // Keep the counts even when the audit supplies the verdict.
+                if run_report.termination.is_none() {
+                    run_report.termination = audit.termination;
+                }
+                run_report.accounting = Some(audit.blocks);
+                run_report.continuation = audit.continuation;
+                audit.result
+            };
+            if tests_green {
+                run.in_phase(Phase::Coverage, audit)?;
+            } else {
+                // The audit after a test or preparation error adds evidence
+                // without starting a new phase or changing that error.
+                if let Err(error) = audit() {
+                    let phase = test_failure.as_ref().and_then(|failure| failure.phase);
+                    return Err(CheckFailure { phase, error });
+                }
             }
-            let audit = audit_coverage(&prepared, a.tested(), a.quarantine, test_failure.is_none());
-            // Counts first, verdict second: the summary carries them even when
-            // the audit is what failed.
-            if run_report.termination.is_none() {
-                run_report.termination = audit.termination;
-            }
-            run_report.accounting = Some(audit.blocks);
-            run_report.continuation = audit.continuation;
-            audit.result?;
         } else {
             // No claim to audit, but the inventory and the journal are as real:
             // what a stop left unresolved is read from them the same way.
@@ -1167,8 +1205,7 @@ fn finish_build_phases(
             let dead = &prepared.prep.dead_filters;
             report_dead_filters(dead);
             if test_failure.is_none() && !dead.is_empty() {
-                start_phase(failing_phase, Phase::Coverage);
-                return Err(PhaseFailure::Findings(Phase::Coverage));
+                return run.in_phase(Phase::Coverage, || Err(PhaseFailure::Findings(Phase::Coverage)));
             }
         }
     }
@@ -1197,8 +1234,9 @@ fn finish_build_phases(
                 ));
             }
         } else {
-            start_phase(failing_phase, Phase::ScriptCheck);
-            run_script_checks(a.project_root, a.script_checks, Stage::PostTest)?;
+            run.in_phase(Phase::ScriptCheck, || {
+                run_script_checks(a.project_root, a.script_checks, Stage::PostTest).map_err(Into::into)
+            })?;
         }
     }
 
@@ -1206,22 +1244,24 @@ fn finish_build_phases(
     // dependency build are the most expensive compiles on a cold store, and
     // the repo's ordering rule is cheap-fails-first.
     if !schedule.skips(Phase::MemberCheck) {
-        start_phase(failing_phase, Phase::MemberCheck);
-        run_member_check_phase(
-            a.project_root,
-            &a.selections.members,
-            &crate::config::check::test_phase_allow_flags(a.lints),
-            a.commands,
-        )?;
+        run.in_phase(Phase::MemberCheck, || {
+            run_member_check_phase(
+                a.project_root,
+                &a.selections.members,
+                &crate::config::check::test_phase_allow_flags(a.lints),
+                a.commands,
+            )
+            .map_err(Into::into)
+        })?;
     }
     if !schedule.skips(Phase::FixtureLint) {
         // Fixture preflight reads the live tree before its own Cargo work.
         // Keep it after the scripts that can prepare fixture inputs.
-        start_phase(failing_phase, Phase::FixtureLint);
-        run_fixture_lint_phase(a.project_root, &a.selections.fixtures, a.commands)?;
+        run.in_phase(Phase::FixtureLint, || {
+            run_fixture_lint_phase(a.project_root, &a.selections.fixtures, a.commands).map_err(Into::into)
+        })?;
     }
 
-    *failing_phase = None;
     Ok(())
 }
 
@@ -1354,7 +1394,11 @@ struct AuditOutcome {
 /// Read a prepared run's journal back and reconcile the plan against it.
 /// Pure: spawns nothing, builds nothing, arms no deadline.
 fn reconcile_prepared(prepared: &Prepared) -> (Vec<JournalRecord>, Reconciliation) {
-    reconcile_run(&prepared.prep.plan, prepared.paths.as_ref().map(|p| p.journal.as_path()))
+    reconcile_run(
+        &prepared.prep.plan,
+        prepared.paths.as_ref().map(|p| p.journal.as_path()),
+        prepared.journal_marker_unconfirmed,
+    )
 }
 
 /// The continuation report of a run no claim audits. `None` when the run left
@@ -1707,14 +1751,16 @@ fn reject_extra_args_complete(
 
 #[cfg(test)]
 mod phase_outcome_tests {
-    use super::{DevError, Phase, PhaseFailure, resolve_phase_outcome};
+    use super::{CheckFailure, DevError, Phase, PhaseFailure, resolve_phase_outcome};
 
     #[test]
     fn background_findings_keep_their_phase_and_foreground_diagnostic() {
         let ((result, phase), diagnostics) = crate::output::capture_errors(|| {
             resolve_phase_outcome(
-                Err(DevError::Build("foreground build failed".into()).into()),
-                Some(Phase::Clippy),
+                Err(CheckFailure::at(
+                    Phase::Clippy,
+                    DevError::Build("foreground build failed".into()).into(),
+                )),
                 Err(DevError::Reported("script-check failed".into())),
                 Some(Some(Phase::Prepare)),
             )
@@ -1729,15 +1775,14 @@ mod phase_outcome_tests {
     fn saved_cargo_env_failure_only_supplies_a_missing_failure() {
         let cargo_env = Some(Some(Phase::Prepare));
         let (result, phase) = resolve_phase_outcome(
-            Err(PhaseFailure::Findings(Phase::Test)),
-            Some(Phase::Test),
+            Err(CheckFailure::at(Phase::Test, PhaseFailure::Findings(Phase::Test))),
             Ok(()),
             cargo_env,
         );
         assert!(matches!(result, Err(DevError::Reported(message)) if message == "test failed"));
         assert_eq!(phase, Some(Phase::Test));
 
-        let (result, phase) = resolve_phase_outcome(Ok(()), None, Ok(()), cargo_env);
+        let (result, phase) = resolve_phase_outcome(Ok(()), Ok(()), cargo_env);
         assert!(matches!(result, Err(DevError::Reported(_))));
         assert_eq!(phase, Some(Phase::Prepare));
     }
@@ -1745,8 +1790,7 @@ mod phase_outcome_tests {
     #[test]
     fn background_interrupt_keeps_the_foreground_phase() {
         let (result, phase) = resolve_phase_outcome(
-            Err(PhaseFailure::Findings(Phase::Clippy)),
-            Some(Phase::Clippy),
+            Err(CheckFailure::at(Phase::Clippy, PhaseFailure::Findings(Phase::Clippy))),
             Err(DevError::Interrupted),
             Some(Some(Phase::Prepare)),
         );
@@ -2038,6 +2082,7 @@ mod continuation_gate_tests {
             prep: ProfilePrep { plan, lanes: Lanes::from_sweeps(&sweeps, |_, _| None), error: None, dead_filters: Vec::new() },
             paths: Some(AccountingPaths { plan: dir.join("plan.json"), journal }),
             test_phase_ran: ran,
+            journal_marker_unconfirmed: false,
         }
     }
 

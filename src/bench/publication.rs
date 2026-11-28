@@ -7,8 +7,8 @@
 //! proved unapplied and whether repeating it may succeed. Once an attempt is
 //! not proved unapplied the publication is uncertain, and stays so across
 //! later refusals and proved-unapplied attempts, since the uncertain one may
-//! still commit: only a success settles it, and the error names the
-//! uncertain attempt, never the refusal that ended the loop.
+//! still commit. A success settles it, and an uncertain error names the
+//! attempt whose outcome was unknown.
 
 use std::time::{Duration, Instant};
 
@@ -97,14 +97,13 @@ impl Admission {
     /// After a retryable failure: whether another attempt starts, after its
     /// pause. Nothing is waited for when none would start, and admission is
     /// checked again after the pause. A pending stop ends the retries,
-    /// during the pause too. `latched` lets one attempt past the window or
-    /// the cap, once, so an uncertain publication always gets a chance to
-    /// settle.
-    pub(crate) fn another(&mut self, latched: bool) -> bool {
+    /// during the pause too. `allow_extra_attempt` lets one attempt past the
+    /// window or the cap so an uncertain publication can settle.
+    pub(crate) fn another(&mut self, allow_extra_attempt: bool) -> bool {
         if crate::shutdown::should_unwind() {
             return false;
         }
-        if !self.ordinary() && !(latched && !self.exception_spent) {
+        if !self.ordinary() && !(allow_extra_attempt && !self.exception_spent) {
             return false;
         }
         let delay = self.policy.delay(self.made);
@@ -125,12 +124,22 @@ impl Admission {
         if self.ordinary() {
             return true;
         }
-        if latched && !self.exception_spent {
+        if allow_extra_attempt && !self.exception_spent {
             self.exception_spent = true;
             return true;
         }
         false
     }
+}
+
+/// Evidence about whether one failed attempt applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Application {
+    ProvedUnapplied,
+    Uncertain,
+    /// A bare HTTP 4xx can follow a commit. Keep the existing retry schedule
+    /// for these statuses, including the cap on retries of 408 and 429.
+    UnverifiedRefusal,
 }
 
 /// How one publication attempt ended.
@@ -139,8 +148,7 @@ pub(crate) enum Attempt {
     /// The run is stored, now or before.
     Settled,
     Failed {
-        /// This attempt is proved not to have applied.
-        unapplied: bool,
+        application: Application,
         /// Repeating it may succeed.
         retry: bool,
         message: String,
@@ -200,6 +208,7 @@ pub(crate) fn write(
     let named = subject.named;
     let mut admission = Admission::new(policy);
     let mut uncertain: Option<String> = None;
+    let mut unverified_refusal: Option<String> = None;
     let last = loop {
         admission.attempt();
         match attempt() {
@@ -213,12 +222,14 @@ pub(crate) fn write(
                 return Ok(());
             }
             Attempt::Failed {
-                unapplied,
+                application,
                 retry,
                 message,
             } => {
-                if !unapplied {
-                    uncertain = Some(message.clone());
+                match application {
+                    Application::ProvedUnapplied => {}
+                    Application::Uncertain => uncertain = Some(message.clone()),
+                    Application::UnverifiedRefusal => unverified_refusal = Some(message.clone()),
                 }
                 if !retry || !admission.another(uncertain.is_some()) {
                     break message;
@@ -230,7 +241,7 @@ pub(crate) fn write(
         usize::try_from(admission.made()).unwrap_or(usize::MAX),
         "attempt",
     );
-    Err(DevError::Database(match uncertain {
+    Err(DevError::Database(match uncertain.or(unverified_refusal) {
         Some(why) => format!(
             "{named} may or may not have been stored at {place} (outcome unknown after {attempts}): {why}; {}",
             subject.uncertain_hint
@@ -247,7 +258,11 @@ pub(crate) fn local_attempt(result: Result<(), &super::store::StoreError>) -> At
         Err(error) => {
             let kind = super::store::wire::Kind::of(error);
             Attempt::Failed {
-                unapplied: kind.unapplied(),
+                application: if kind.unapplied() {
+                    Application::ProvedUnapplied
+                } else {
+                    Application::Uncertain
+                },
                 retry: kind.retry(),
                 message: error.to_string(),
             }
@@ -269,7 +284,11 @@ mod tests {
 
     fn failed(unapplied: bool, retry: bool, message: &str) -> Attempt {
         Attempt::Failed {
-            unapplied,
+            application: if unapplied {
+                Application::ProvedUnapplied
+            } else {
+                Application::Uncertain
+            },
             retry,
             message: message.into(),
         }
@@ -410,7 +429,7 @@ mod tests {
         assert!(matches!(
             local_attempt(Err(&StoreError::Failed("x".into()))),
             Attempt::Failed {
-                unapplied: true,
+                application: Application::ProvedUnapplied,
                 retry: true,
                 ..
             }
@@ -418,7 +437,7 @@ mod tests {
         assert!(matches!(
             local_attempt(Err(&StoreError::Conflict { uuid: "u".into() })),
             Attempt::Failed {
-                unapplied: true,
+                application: Application::ProvedUnapplied,
                 retry: false,
                 ..
             }

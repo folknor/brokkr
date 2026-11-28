@@ -80,8 +80,10 @@ impl ProcStat {
             return None;
         }
         let state = fields.first()?.chars().next()?;
-        let parent = fields.get(1)?.parse::<u32>().ok().and_then(Pid::new);
-        let group = fields.get(2)?.parse::<u32>().ok().and_then(Pid::new);
+        // Only a genuine zero marks the end of a parent chain. A malformed
+        // field is a failed row, so ancestry checks cannot treat it as a root.
+        let parent = Pid::new(fields.get(1)?.parse::<u32>().ok()?);
+        let group = Pid::new(fields.get(2)?.parse::<u32>().ok()?);
         let user_ticks = fields.get(11)?.parse().ok()?;
         let system_ticks = fields.get(12)?.parse().ok()?;
         let minor_faults = fields.get(7)?.parse().ok()?;
@@ -169,8 +171,8 @@ pub struct ProcTable {
 }
 
 impl ProcTable {
-    /// Capture readable numeric process entries under `/proc`. Callers that
-    /// require completeness must also check `incomplete()`.
+    /// Capture readable numeric process entries under `/proc`. Callers
+    /// deciding whether evidence is sufficient should check `incomplete()`.
     pub fn snapshot() -> io::Result<Self> {
         Self::snapshot_at(Path::new("/proc"))
     }
@@ -219,8 +221,9 @@ impl ProcTable {
         table
     }
 
-    /// The first unexpected failure reading a visible entry. Processes can
-    /// still appear or exit between reads even when no failures are recorded.
+    /// The first unexpected failure enumerating or reading a visible entry.
+    /// Mount and namespace visibility can omit entries outright. Fork and
+    /// exit can move processes between reads, including when this is `None`.
     pub(crate) fn incomplete(&self) -> Option<&str> {
         self.incomplete.as_deref()
     }

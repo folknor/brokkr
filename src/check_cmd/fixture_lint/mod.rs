@@ -36,6 +36,7 @@ mod walk;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use crate::cargo::metadata::{self, Query};
 use crate::config::FixtureLint;
 use crate::error::DevError;
 use crate::output;
@@ -49,6 +50,8 @@ pub(super) fn run_fixture_lint_phase(
     fixtures: &[FixtureLint],
     commands: bool,
 ) -> Result<(), DevError> {
+    let seed_journal = lock::SeedJournal::for_checkout(project_root)?;
+    seed_journal.recover()?;
     if fixtures.is_empty() {
         output::detail(
             "fixture-lint: not applicable (no [[fixture_lint]] entry runs under this claim)",
@@ -58,7 +61,7 @@ pub(super) fn run_fixture_lint_phase(
     let mut ok = true;
     let mut summaries = Vec::new();
     for f in fixtures {
-        match lint_fixture(project_root, f, commands)? {
+        match lint_fixture(project_root, f, &seed_journal, commands)? {
             Some(summary) => summaries.push(summary),
             None => ok = false,
         }
@@ -90,19 +93,49 @@ fn fail(name: &str, msg: &str) {
     super::conventions::print_gate_error(Phase::FixtureLint, Some(name), msg, |_| {});
 }
 
+/// Label the working directory because the main and fixture resolves use
+/// identical arguments. A cached workspace query can reuse an earlier probe.
+fn metadata_line(commands: bool, query: &Query, dir: &Path, name: &str) {
+    let cwd = crate::lockfile::shell_quote(dir.as_os_str());
+    cargo_line(
+        commands,
+        &format!("{} (fixture-lint {name} in {cwd})", query.display()),
+    );
+}
+
 /// Let cargo resolve a seeded lock once, unlocked, to add fixture entries
 /// and prune unused packages. `Ok(false)` when a failure was reported.
 fn resolve_seed(
     f: &FixtureLint,
     dir: &Path,
     env: &[(&str, &str)],
+    journal: &std::fs::File,
     commands: bool,
 ) -> Result<bool, DevError> {
-    let query = crate::cargo::metadata::Query::resolving();
-    cargo_line(commands, &query.display());
+    use crate::process::spawn::{self, ChildPolicy};
+
+    let query = Query::resolving();
+    metadata_line(commands, &query, dir, &f.name);
     let args = query.cargo_args();
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let prep = output::run_cargo(&arg_refs, dir, env, Some(Phase::FixtureLint))?;
+    let mut cmd = ChildPolicy::plain_command("cargo");
+    cmd.args(&arg_refs)
+        .current_dir(dir)
+        .envs(env.iter().copied());
+    let profile = output::SpawnProfile::Cargo {
+        phase: Some(Phase::FixtureLint),
+    };
+    let admission = crate::cargo_env::apply(&mut cmd, profile, &arg_refs, Some(dir), env)?;
+    let env = spawn::freeze_env(cmd, admission);
+    let isolation = crate::shutdown::ChildIsolation::Inherit;
+    let mut cmd = ChildPolicy::full_env("cargo", &arg_refs, Some(dir), &env, isolation);
+    let _inherited_journal = lock::inherit_journal_lock(&mut cmd.inner, journal)?;
+    let prep = output::child::run_captured_full_env(
+        cmd,
+        None,
+        isolation,
+        output::child::ChildOptions::CARGO,
+    )?;
     if prep.success() {
         return Ok(true);
     }
@@ -121,6 +154,7 @@ fn resolve_seed(
 fn lint_fixture(
     project_root: &Path,
     f: &FixtureLint,
+    seed_journal: &lock::SeedJournal,
     commands: bool,
 ) -> Result<Option<String>, DevError> {
     output::status(&format!("fixture-lint {}", f.name));
@@ -134,28 +168,26 @@ fn lint_fixture(
         }
     };
     let dir = &preflight.dir;
-    let target_dir = crate::build::project_info(Some(project_root))?
-        .target_dir
-        .join(format!(
-            "{}{}",
-            crate::target_namespace::FIXTURE_PREFIX,
-            f.name
-        ));
+    let workspace_query = Query::workspace();
+    metadata_line(commands, &workspace_query, project_root, &f.name);
+    let workspace = metadata::load(project_root, workspace_query, &[], None)?;
+    let target_dir = Path::new(&workspace.target_directory).join(format!(
+        "{}{}",
+        crate::target_namespace::FIXTURE_PREFIX,
+        f.name
+    ));
     let target_env = target_dir.to_string_lossy().into_owned();
     let env = crate::build_purpose::environment::isolated_dir_env(target_env.as_str(), |key| {
         std::env::var_os(key)
     })
     .collect::<Vec<_>>();
 
-    let main_meta = crate::cargo::metadata::load(
-        project_root,
-        crate::cargo::metadata::Query {
-            locked: true,
-            ..Default::default()
-        },
-        &[],
-        Some(Phase::FixtureLint),
-    )?;
+    let main_query = Query {
+        locked: true,
+        ..Query::resolving()
+    };
+    metadata_line(commands, &main_query, project_root, &f.name);
+    let main_meta = metadata::load(project_root, main_query, &[], Some(Phase::FixtureLint))?;
     let inputs = FixtureInputs {
         project_root,
         preflight: &preflight,
@@ -198,11 +230,12 @@ fn lint_fixture(
     // A detached fixture copy would change Cargo and Clippy config discovery
     // and break manifest-relative dependencies on sibling project crates.
     lock::with_seed(
-        &dir.join("Cargo.lock"),
+        seed_journal,
+        dir,
         main_lock.as_bytes(),
         &f.name,
-        || {
-            if !resolve_seed(f, dir, &env, commands)? {
+        |journal| {
+            if !resolve_seed(f, dir, &env, journal, commands)? {
                 return Ok(None);
             }
             validate_fixture(f, &inputs, Some(&main_packages))
@@ -241,15 +274,12 @@ fn validate_fixture(
     // Configured variants can use wrappers that only implement clean and
     // clippy. Keep metadata on the base invocation and check the observed
     // target against that snapshot.
-    let fixture_meta = crate::cargo::metadata::load_fresh(
-        dir,
-        &crate::cargo::metadata::Query {
-            locked: true,
-            ..Default::default()
-        },
-        env,
-        Some(Phase::FixtureLint),
-    )?;
+    let fixture_query = Query {
+        locked: true,
+        ..Query::resolving()
+    };
+    metadata_line(commands, &fixture_query, dir, &f.name);
+    let fixture_meta = metadata::load_fresh(dir, &fixture_query, env, Some(Phase::FixtureLint))?;
     let fixture = match shape(dir, &fixture_meta) {
         Ok(fx) => fx,
         Err(msg) => {

@@ -48,8 +48,7 @@ pub(super) fn run_stop(
 /// Use the phase the watchdog observed even if the run advanced during unwind.
 fn reported_failure_phase(stop: Option<RunStop>, phase: Option<Phase>) -> Option<Phase> {
     match stop {
-        Some(RunStop::Watchdog(WatchdogDeadline::Run)) => None,
-        Some(RunStop::Watchdog(WatchdogDeadline::Phase(expired))) => Some(expired),
+        Some(RunStop::Watchdog(deadline)) => deadline.phase,
         _ => phase,
     }
 }
@@ -795,7 +794,10 @@ mod failure_exit_tests {
     #[test]
     fn a_late_stop_fails_a_run_whose_phases_succeeded() {
         let ok: Result<(), DevError> = Ok(());
-        let deadline = WatchdogDeadline::Phase(Phase::Coverage);
+        let deadline = WatchdogDeadline {
+            phase: Some(Phase::Coverage),
+            at: std::time::Instant::now(),
+        };
         assert_eq!(
             run_stop(&ok, Some(deadline), true),
             Some(RunStop::Watchdog(deadline))
@@ -818,7 +820,11 @@ mod failure_exit_tests {
     #[test]
     fn watchdog_scope_comes_from_the_expired_clock() {
         let script = Some(Phase::ScriptCheck);
-        let phase_stop = Some(RunStop::Watchdog(WatchdogDeadline::Phase(Phase::Prepare)));
+        let at = std::time::Instant::now();
+        let phase_stop = Some(RunStop::Watchdog(WatchdogDeadline {
+            phase: Some(Phase::Prepare),
+            at,
+        }));
         assert_eq!(
             reported_failure_phase(phase_stop, script),
             Some(Phase::Prepare)
@@ -828,7 +834,10 @@ mod failure_exit_tests {
             Some(Phase::Prepare)
         );
         assert_eq!(
-            reported_failure_phase(Some(RunStop::Watchdog(WatchdogDeadline::Run)), script),
+            reported_failure_phase(
+                Some(RunStop::Watchdog(WatchdogDeadline { phase: None, at })),
+                script
+            ),
             None
         );
         assert_eq!(reported_failure_phase(None, script), script);

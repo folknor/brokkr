@@ -47,200 +47,284 @@ use crate::test_runner::ceilings::UNWIND_GRACE;
 // every lane's `cargo test --no-run`, cold on a fresh store - plus every
 // listing.
 
+use std::sync::{Arc, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
 /// The clock that expired, captured before the run can advance to another phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WatchdogDeadline {
-    Run,
-    Phase(Phase),
+pub(crate) struct WatchdogDeadline {
+    /// None for the whole-run ceiling.
+    phase: Option<Phase>,
+    at: Instant,
 }
 
-static WATCHDOG_FIRED: std::sync::Mutex<Option<WatchdogDeadline>> = std::sync::Mutex::new(None);
-static WATCHDOG_FIRED_POISON_REPORTED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+#[derive(Clone, Copy)]
+struct PhaseClock {
+    phase: Phase,
+    started: Instant,
+}
 
-/// Why the watchdog fired, if it has. A command that armed one checks this
-/// on its way out and exits [`WATCHDOG_EXIT_CODE`] when it is set, whatever
-/// error the kill surfaced as.
-pub(crate) fn watchdog_fired() -> Option<WatchdogDeadline> {
-    match WATCHDOG_FIRED.lock() {
-        Ok(fired) => *fired,
-        Err(poisoned) => {
-            let guard = poisoned.into_inner();
-            let fired = *guard;
-            WATCHDOG_FIRED.clear_poison();
-            // The deadline publisher must never wait behind this warning.
-            drop(guard);
-            if !WATCHDOG_FIRED_POISON_REPORTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                crate::output::warn_forced(
-                    "watchdog result mutex was poisoned; recovered its recorded result",
-                );
+impl PhaseClock {
+    fn deadline(self) -> Instant {
+        self.started + self.phase.ceiling()
+    }
+
+    fn time_left(self) -> Duration {
+        self.deadline().saturating_duration_since(Instant::now())
+    }
+}
+
+// The low byte indexes Phase::ALL, with zero for no phase. The next three
+// bits retain the expired clock through unwind while the active phase closes.
+// The high bits are monotonic microseconds since the run started. One atomic
+// update decides whether expiry or a phase transition happened first.
+const PHASE_MASK: u64 = 0xff;
+const PHASE_EXPIRED: u64 = 1 << 8;
+const RUN_EXPIRED: u64 = 1 << 9;
+const PHASE_CLOSED: u64 = 1 << 10;
+const STOP_MASK: u64 = PHASE_EXPIRED | RUN_EXPIRED;
+const CLOCK_SHIFT: u32 = 11;
+const _: () = assert!(Phase::ALL.len() <= u8::MAX as usize);
+
+struct CheckRun {
+    started: Instant,
+    limit: Option<Duration>,
+    clock: AtomicU64,
+    disarm: AtomicBool,
+    report: Mutex<Option<Report>>,
+    report_poison_reported: AtomicBool,
+    rustdoc_guesses: Mutex<std::collections::HashSet<String>>,
+}
+
+// Deep launch and reporting callers use a weak lookup for the CLI's one
+// active command. The watchdog owns an Arc and never takes this lookup lock.
+static ACTIVE_CHECK_RUN: Mutex<Weak<CheckRun>> = Mutex::new(Weak::new());
+
+fn active_check_run() -> Option<Arc<CheckRun>> {
+    ACTIVE_CHECK_RUN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .upgrade()
+}
+
+impl CheckRun {
+    fn new(limit: Option<Duration>) -> Self {
+        Self {
+            started: Instant::now(),
+            limit,
+            clock: AtomicU64::new(0),
+            disarm: AtomicBool::new(false),
+            report: Mutex::default(),
+            report_poison_reported: AtomicBool::new(false),
+            rustdoc_guesses: Mutex::default(),
+        }
+    }
+
+    fn decode_clock(&self, state: u64) -> Option<PhaseClock> {
+        let index = u8::try_from(state & PHASE_MASK).ok()?.checked_sub(1)?;
+        Some(PhaseClock {
+            phase: *Phase::ALL.get(usize::from(index))?,
+            started: self.started + Duration::from_micros(state >> CLOCK_SHIFT),
+        })
+    }
+
+    fn phase_clock(&self) -> Option<PhaseClock> {
+        let state = self.clock.load(Ordering::Acquire);
+        if state & PHASE_CLOSED != 0 {
+            return None;
+        }
+        self.decode_clock(state)
+    }
+
+    fn enter_phase(&self, phase: Phase) {
+        let Some(index) = Phase::ALL.iter().position(|p| *p == phase) else {
+            return;
+        };
+        // Round up so encoding the start cannot shorten the ceiling.
+        // The timestamp saturates after more than 280 years.
+        let elapsed = self.started.elapsed().as_nanos().div_ceil(1_000);
+        let micros = u64::try_from(elapsed)
+            .unwrap_or(u64::MAX)
+            .min(u64::MAX >> CLOCK_SHIFT);
+        let word = (micros << CLOCK_SHIFT) | (index as u64 + 1);
+        self.clock
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                (state & STOP_MASK == 0).then_some(word)
+            })
+            .ok();
+    }
+
+    fn leave_phase(&self) {
+        self.clock
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                Some(if state & STOP_MASK == 0 {
+                    0
+                } else {
+                    state | PHASE_CLOSED
+                })
+            })
+            .ok();
+    }
+
+    fn watchdog_deadline(&self, state: u64) -> Option<WatchdogDeadline> {
+        if state & RUN_EXPIRED != 0 {
+            return self.limit.map(|limit| WatchdogDeadline {
+                phase: None,
+                at: self.started + limit,
+            });
+        }
+        if state & PHASE_EXPIRED == 0 {
+            return None;
+        }
+        self.decode_clock(state).map(|clock| WatchdogDeadline {
+            phase: Some(clock.phase),
+            at: clock.deadline(),
+        })
+    }
+
+    fn fired(&self) -> Option<WatchdogDeadline> {
+        self.watchdog_deadline(self.clock.load(Ordering::Acquire))
+    }
+
+    fn expire(&self, now: Instant) -> Option<WatchdogDeadline> {
+        let mut state = self.clock.load(Ordering::Acquire);
+        loop {
+            if state & STOP_MASK != 0 {
+                return None;
             }
-            fired
+            let flag = if self.limit.is_some_and(|limit| now >= self.started + limit) {
+                RUN_EXPIRED
+            } else if self.decode_clock(state).is_some_and(|clock| now >= clock.deadline()) {
+                PHASE_EXPIRED
+            } else {
+                return None;
+            };
+            let expired = state | flag;
+            match self.clock.compare_exchange(state, expired, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return self.watchdog_deadline(expired),
+                Err(updated) => state = updated,
+            }
         }
     }
 }
 
-/// Mark `phase` as the phase in flight for foreground errors and restart its
-/// clock. A watchdog verdict uses the clock recorded at expiry.
-pub(crate) fn begin_phase(failing_phase: &mut Option<Phase>, phase: Phase) {
-    begin_phase_with(failing_phase, phase, enter_phase);
-    output::detail(&format!("phase {}: started", phase.as_str()));
-    // The phase in flight as a holder activity: one per thread, replaced by
-    // the next phase, so `brokkr lock` shows "phase test (3m)" with the
-    // lane's status narration beneath it. The previous phase closes first,
-    // so the new one is not opened as its child.
-    PHASE_ACTIVITY.with(|slot| {
-        drop(slot.borrow_mut().take());
-        *slot.borrow_mut() = Some(crate::lockfile::activity::Activity::begin(format!(
-            "phase {}",
-            phase.as_str()
-        )));
-    });
-    output::status(phase.as_str());
+/// Why the current run's watchdog fired, if it has.
+pub(crate) fn watchdog_fired() -> Option<WatchdogDeadline> {
+    active_check_run()?.fired()
 }
 
-thread_local! {
-    /// The open activity for the phase in flight on this thread.
-    static PHASE_ACTIVITY: std::cell::RefCell<Option<crate::lockfile::activity::Activity>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// The two bookkeeping updates with an injected clock entry for unit tests.
-fn begin_phase_with(failing_phase: &mut Option<Phase>, phase: Phase, enter: impl FnOnce(Phase)) {
-    *failing_phase = Some(phase);
-    enter(phase);
-}
-
-/// Restart the phase clock for `phase` alone - for the commands that borrow
-/// check's ceilings without its summary (`brokkr test`, `brokkr clippy`).
+/// Start a fresh window for the commands that borrow check's ceilings
+/// without its grouped phase report.
 pub(crate) fn enter_phase(phase: Phase) {
-    crate::cargo_env::enter_phase(phase);
+    if let Some(run) = active_check_run() {
+        run.enter_phase(phase);
+    }
 }
 
-/// The phase in flight, if any: the phase a cargo launch inside it names on
-/// its spawn profile, so a `[cargo_env]` failure is attributed to it.
+/// The phase in flight for Cargo failure attribution.
 pub(crate) fn current_phase() -> Option<Phase> {
-    crate::cargo_env::current_phase()
+    Some(active_check_run()?.phase_clock()?.phase)
 }
 
-/// How long the phase in flight has been running - the wall time its grouped
-/// green line reports. Zero outside a phase.
-pub(crate) fn phase_elapsed() -> std::time::Duration {
-    crate::cargo_env::phase_clock()
-        .map(|(_, since)| since.elapsed())
+/// How long the phase in flight has been running. Zero outside a phase.
+pub(crate) fn phase_elapsed() -> Duration {
+    active_check_run()
+        .and_then(|run| run.phase_clock())
+        .map(|clock| clock.started.elapsed())
         .unwrap_or_default()
 }
 
-/// How much of the phase in flight's ceiling is left, or `None` outside a
-/// phase. What a child with its own deadline inside the phase (a script check)
-/// should stay under, so its overrun fails that child rather than firing the
-/// watchdog on the whole run.
-pub(crate) fn phase_time_left() -> Option<std::time::Duration> {
-    phase_time_left_at(crate::cargo_env::phase_clock())
+/// How much of the phase in flight's ceiling is left. Foreground script
+/// checks reserve time within this ceiling.
+pub(crate) fn phase_time_left() -> Option<Duration> {
+    let clock = active_check_run()?.phase_clock()?;
+    Some(clock.time_left())
 }
 
-/// [`phase_time_left`] over a given clock reading.
-fn phase_time_left_at(
-    clock: Option<(Phase, std::time::Instant)>,
-) -> Option<std::time::Duration> {
-    clock.map(|(phase, since)| crate::test_runner::ceilings::phase_ceiling(phase).saturating_sub(since.elapsed()))
-}
-
-/// Arms the ceilings; dropping it disarms. Hold it for the whole command.
+/// Arms the ceilings. Hold it for the whole command so the watchdog joins
+/// before lock teardown or history can start new children.
 pub(crate) struct CheckWatchdog {
-    disarm: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    run: Arc<CheckRun>,
     thread: Option<std::thread::JoinHandle<()>>,
+    // A watchdog stop remains scoped through its last sweep. Dropping the
+    // guard after the join reopens child admission for normal cleanup.
+    _interrupts: crate::shutdown::SigtermGuard,
 }
 
 impl CheckWatchdog {
-    /// `check`'s ceilings: `limit` on the whole run, plus the phase clock.
-    pub(crate) fn arm(limit: std::time::Duration) -> Result<Self, crate::error::DevError> {
+    pub(crate) fn arm(limit: Duration) -> Result<Self, DevError> {
         Self::arm_for("check", Some(limit))
     }
 
-    /// Ceilings for `command`: an optional whole-run `limit`, plus the phase
-    /// clock (which does nothing until a phase is entered). `brokkr test` arms
-    /// no whole-run limit - a `-N` repeat run is bounded per iteration, not in
-    /// total. Returns an error before command work begins if the watchdog
-    /// thread cannot be started; these commands never run without their
-    /// configured phase ceilings.
-    pub(crate) fn arm_for(
-        command: &'static str,
-        limit: Option<std::time::Duration>,
-    ) -> Result<Self, crate::error::DevError> {
-        let disarm = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = std::sync::Arc::clone(&disarm);
-        let started = std::time::Instant::now();
+    /// An optional whole-run limit plus the ceiling on each entered phase.
+    pub(crate) fn arm_for(command: &'static str, limit: Option<Duration>) -> Result<Self, DevError> {
+        let run = Arc::new(CheckRun::new(limit));
+        let interrupts = crate::shutdown::SigtermGuard::install();
+        let worker = Arc::clone(&run);
         let thread = std::thread::Builder::new()
             .name("check-watchdog".into())
             .spawn(move || {
-                // Parked rather than slept, so a disarm (which unparks) releases
-                // the thread at once and the drop's join costs nothing.
-                loop {
-                    if flag.load(std::sync::atomic::Ordering::SeqCst) {
-                        return;
-                    }
-                    if let Some(limit) = limit
-                        && started.elapsed() >= limit
-                    {
-                        fire(
-                            WatchdogDeadline::Run,
-                            format!(
+                while !worker.disarm.load(Ordering::Acquire) {
+                    if let Some(deadline) = worker.expire(Instant::now()) {
+                        let why = match deadline.phase {
+                            None => format!(
                                 "{command} exceeded its {} whole-run ceiling",
-                                crate::output::format_duration(limit),
+                                output::format_duration(deadline.at.duration_since(worker.started)),
                             ),
-                            &flag,
-                        );
-                        return;
-                    }
-                    let overrun = crate::cargo_env::phase_clock().and_then(|(phase, since)| {
-                        let ceiling = crate::test_runner::ceilings::phase_ceiling(phase);
-                        (since.elapsed() >= ceiling).then_some((phase, ceiling))
-                    });
-                    if let Some((phase, ceiling)) = overrun {
-                        fire(
-                            WatchdogDeadline::Phase(phase),
-                            format!(
+                            Some(phase) => format!(
                                 "{command}'s {} phase exceeded its {} ceiling",
                                 phase.as_str(),
-                                crate::output::format_duration(ceiling),
+                                output::format_duration(phase.ceiling()),
                             ),
-                            &flag,
-                        );
+                        };
+                        fire(why, &worker.disarm);
                         return;
                     }
-                    std::thread::park_timeout(std::time::Duration::from_secs(1));
+                    // Retain the existing poll interval. Drop unparks the
+                    // worker so a normal join never waits out the poll.
+                    std::thread::park_timeout(Duration::from_secs(1));
                 }
             })
-            .map_err(|error| crate::error::DevError::Spawn {
+            .map_err(|error| DevError::Spawn {
                 program: format!("{command} time-limit watchdog thread"),
                 error,
             })?;
+        *ACTIVE_CHECK_RUN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(&run);
         Ok(Self {
-            disarm,
+            run,
             thread: Some(thread),
+            _interrupts: interrupts,
         })
+    }
+
+    /// Join before reading the verdict when all timed work has finished.
+    pub(crate) fn finish(&mut self) -> Option<WatchdogDeadline> {
+        self.run.disarm.store(true, Ordering::Release);
+        self.run.leave_phase();
+        if let Some(t) = self.thread.take() {
+            t.thread().unpark();
+            t.join().ok();
+        }
+        self.run.fired()
     }
 }
 
 impl Drop for CheckWatchdog {
     fn drop(&mut self) {
-        self.disarm.store(true, std::sync::atomic::Ordering::SeqCst);
-        crate::cargo_env::clear_phase();
-        // Wait for the timed kill loop before later work (history's `git`,
-        // say) spawns a process it would otherwise SIGKILL.
-        if let Some(t) = self.thread.take() {
-            t.thread().unpark();
-            t.join().ok();
+        let _ = self.finish();
+        let mut active = ACTIVE_CHECK_RUN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if std::ptr::eq(active.as_ptr(), Arc::as_ptr(&self.run)) {
+            *active = Weak::new();
         }
     }
 }
 
-/// Publish the expired clock, start best-effort diagnostics, and stop the run.
-fn fire(deadline: WatchdogDeadline, why: String, disarm: &std::sync::atomic::AtomicBool) {
-    *WATCHDOG_FIRED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(deadline);
+/// Start best-effort diagnostics and stop the run after publishing expiry.
+fn fire(why: String, disarm: &AtomicBool) {
     let (unwind, finished) = std::sync::mpsc::channel();
     let started = std::time::Instant::now();
     // The sweep discovers and verifies process identities via /proc.
@@ -452,7 +536,7 @@ const BACKSTOP_CLEANUP_BUDGET: std::time::Duration = std::time::Duration::from_s
 /// and lockfile readers fail closed on the stale record.
 fn backstop_exit() -> ! {
     let ended_at = std::time::SystemTime::now();
-    let elapsed_ms = process_age_ms();
+    let ending = Instant::now();
     run_backstop_cleanup(
         BACKSTOP_CLEANUP_BUDGET,
         || {
@@ -463,6 +547,10 @@ fn backstop_exit() -> ! {
         },
         move || {
             crate::tree_policy::restore_active_hold();
+            // History timing can block in procfs. Restore the hold first and
+            // leave these reads inside the bounded cleanup worker.
+            let delay_ms = u64::try_from(ending.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let elapsed_ms = process_age_ms().saturating_sub(delay_ms);
             let raw_args: Vec<String> = std::env::args().skip(1).collect();
             crate::history_cmd::record_history(
                 &raw_args,
@@ -539,12 +627,21 @@ mod watchdog_tests {
     }
 
     #[test]
-    fn begin_phase_sets_both_bookkeepings() {
-        let mut failing = None;
-        let mut entered = None;
-        begin_phase_with(&mut failing, Phase::Gremlins, |phase| entered = Some(phase));
-        assert_eq!(failing, Some(Phase::Gremlins));
-        assert_eq!(entered, failing);
+    fn phase_expiry_survives_close_and_stays_with_its_run() {
+        let first = CheckRun::new(None);
+        first.enter_phase(Phase::Gremlins);
+        let at = first.phase_clock().expect("phase in flight").deadline();
+        let stop = WatchdogDeadline { phase: Some(Phase::Gremlins), at };
+        assert_eq!(first.expire(at), Some(stop));
+        first.leave_phase();
+        assert!(first.phase_clock().is_none());
+        assert_eq!(first.fired(), Some(stop));
+
+        let second = CheckRun::new(None);
+        assert!(second.fired().is_none());
+        assert!(second.phase_clock().is_none());
+        second.enter_phase(Phase::ScriptCheck);
+        assert_eq!(second.phase_clock().expect("phase in flight").phase, Phase::ScriptCheck);
     }
 
     /// The watchdog's append can record why the run stopped while an ordinary
@@ -732,16 +829,12 @@ mod watchdog_tests {
     #[test]
     fn phase_time_left_counts_down_from_the_ceiling() {
         let ceiling = Phase::ScriptCheck.ceiling();
-        assert_eq!(phase_time_left_at(None), None);
-        let fresh = phase_time_left_at(Some((Phase::ScriptCheck, std::time::Instant::now())))
-            .expect("in flight");
-        assert!(fresh <= ceiling && fresh > ceiling - std::time::Duration::from_secs(5));
+        let fresh = PhaseClock { phase: Phase::ScriptCheck, started: Instant::now() }.time_left();
+        assert!(fresh <= ceiling && fresh > ceiling - Duration::from_secs(5));
         // A phase already past its ceiling has nothing left, not a wrapped value.
-        if let Some(overdue) =
-            std::time::Instant::now().checked_sub(ceiling + std::time::Duration::from_secs(1))
-        {
-            let spent = phase_time_left_at(Some((Phase::ScriptCheck, overdue))).expect("in flight");
-            assert_eq!(spent, std::time::Duration::ZERO);
+        if let Some(overdue) = Instant::now().checked_sub(ceiling + Duration::from_secs(1)) {
+            let spent = PhaseClock { phase: Phase::ScriptCheck, started: overdue }.time_left();
+            assert_eq!(spent, Duration::ZERO);
         }
     }
 }

@@ -428,9 +428,11 @@ pub(crate) struct PreparedLane {
     /// The direct-execution lanes' launch envelope.
     pub(crate) runtime: Option<DirectRuntime>,
     pub(crate) nextest: Option<NextestPrepared>,
-    /// Forwarded cargo args (refused under a complete profile), for repro lines.
+    /// Forwarded cargo options for repro lines. Target selectors are replaced
+    /// by the binary's selector, and TESTNAME is in the harness argv.
     pub(crate) cargo_extra: Vec<String>,
-    /// Forwarded libtest args, appended to every direct execution.
+    /// Forwarded harness arguments, including Cargo's positional test name.
+    /// Direct libtest lanes use them for execution as well as listing.
     pub(crate) libtest_extra: Vec<String>,
     /// Test binaries the prebuild produced before any narrowing.
     pub(crate) enumerated: usize,
@@ -633,6 +635,16 @@ fn lane_filter_args(sweep: &PlannedSweep, libtest_extra: &[String]) -> Vec<Strin
     args
 }
 
+/// Cargo passes its positional TESTNAME ahead of the arguments after `--`.
+fn forwarded_harness_args(forwarded: &ForwardedArgs) -> Vec<String> {
+    forwarded
+        .positional_test_name()
+        .map(str::to_owned)
+        .into_iter()
+        .chain(forwarded.libtest().iter().cloned())
+        .collect()
+}
+
 /// Whether a libtest argv executes `#[ignore]`d tests: `--include-ignored`
 /// runs every test, `--ignored` runs only the ignored ones. The value of
 /// `--skip` is never read as a flag.
@@ -665,10 +677,9 @@ fn ignored_listing_args<'a>(filter_args: &[&'a str]) -> Vec<&'a str> {
 ///
 /// Only where the judgement can be sound: a certifying run judges against its
 /// policy universe instead; a sweep with no `skip`/`only` has nothing to judge;
-/// and a run with forwarded libtest args is left unjudged, because the verdict
-/// is about the CONFIGURED filters under libtest's default substring rule, and
-/// a forwarded `--exact`, `--ignored` or `--include-ignored` changes what the
-/// lane's filters actually select.
+/// and a run with a positional TESTNAME or forwarded libtest args is left
+/// unjudged. The verdict is about the configured filters under libtest's
+/// default substring rule.
 fn wants_existence(certifying: bool, sweep: &PlannedSweep, libtest_extra: &[String]) -> bool {
     !certifying && !sweep.lane_filters().filters.is_empty() && libtest_extra.is_empty()
 }
@@ -1274,13 +1285,7 @@ fn prepare_serial(
         return Ok(PreparedLane::without_inventory(env.clone(), u.reason));
     }
     let forwarded = ForwardedArgs::parse(extra_args);
-    // Cargo passes its positional TESTNAME before the arguments after `--`.
-    let libtest_extra: Vec<String> = forwarded
-        .positional_test_name()
-        .into_iter()
-        .map(str::to_owned)
-        .chain(forwarded.libtest().iter().cloned())
-        .collect();
+    let libtest_extra = forwarded_harness_args(&forwarded);
     let libtest_extra = libtest_extra.as_slice();
     let env_refs = env.refs();
     let runs_doctests = lane_runs_doctests_with_args(sweep, inputs.doctests, &forwarded);
@@ -1394,42 +1399,17 @@ fn build_serial(
     })
 }
 
-/// A direct lane's forwarded `-- …` args, split the way they ride.
-struct Forwarded {
-    /// Target selectors as raw argv: they ride the prebuild.
-    selectors: Vec<String>,
-    /// The same selectors' typed projection: they narrow the plan.
-    typed: Vec<CargoTargetSelector>,
-    /// Everything else cargo-side: it rides the prebuild.
-    cargo: Vec<String>,
-    /// Appended to every direct execution.
-    libtest: Vec<String>,
-}
-
-/// What the direct lanes refuse before building anything, and the forwarded
-/// args split the way they ride.
+/// What the direct lanes refuse before building anything.
 fn direct_preflight(
     sweep: &PlannedSweep,
-    extra_args: &[String],
+    forwarded: &ForwardedArgs,
     env: &LaneEnv,
-) -> Result<Forwarded, DevError> {
-    let forwarded = ForwardedArgs::parse(extra_args);
-    // Target selectors narrow the plan; the rest rides on the prebuild. The
-    // shared parser also applies package-mode and direct-execution refusals.
-    // The isolated runner reconstructs each child argv from its prepared case
-    // and the forwarded libtest options, so its selection remains exact.
-    let (extra_selectors, cargo_extra) = forwarded.partition_targets();
-    reject_forwarded_package_selectors(sweep, &forwarded)?;
-    reject_direct_execution_args(sweep, &forwarded)?;
+) -> Result<(), DevError> {
+    reject_forwarded_package_selectors(sweep, forwarded)?;
+    reject_direct_execution_args(sweep, forwarded)?;
     test_runner::LibtestArgs::validate_passthrough(forwarded.libtest())?;
     // Direct execution would bypass a configured runner; refuse before building.
-    refuse_configured_runner_with_config(&env.launch_config)?;
-    Ok(Forwarded {
-        selectors: extra_selectors,
-        typed: forwarded.target_selectors().cloned().collect(),
-        cargo: cargo_extra,
-        libtest: forwarded.libtest().to_vec(),
-    })
+    refuse_configured_runner_with_config(&env.launch_config)
 }
 
 /// The direct lanes' build, after [`direct_preflight`]. `Ok(None)` is a build
@@ -1441,7 +1421,8 @@ fn build_direct(
     extra_args: &[String],
     env: &LaneEnv,
 ) -> Result<Option<CargoBuilt>, DevError> {
-    let forwarded = direct_preflight(sweep, extra_args, env)?;
+    let forwarded = ForwardedArgs::parse(extra_args);
+    direct_preflight(sweep, &forwarded, env)?;
     let per_package = attempt.runs().iter().any(|run| run.resolution.is_some());
     let metadata = if per_package && !sweep.lane_filters().targets.is_empty() {
         Some(crate::cargo::metadata::load(
@@ -1457,12 +1438,11 @@ fn build_direct(
         let mut selection = env.config_args.clone();
         let (resolved, selects) = resolution_selection(sweep, run, metadata.as_deref());
         selection.extend(resolved);
-        selection.extend(forwarded.selectors.iter().cloned());
-        selection.extend(forwarded.cargo.iter().cloned());
+        selection.extend(forwarded.cargo().iter().cloned());
         // `--tests` builds lib, bins and integration harnesses. A selection
         // that already names a target must not be broadened: Cargo unions
         // selection flags.
-        if !selects && forwarded.selectors.is_empty() {
+        if !selects && !forwarded.has_target_selector() {
             selection.push("--tests".into());
         }
         selection
@@ -1482,8 +1462,9 @@ fn prepare_direct(
     prebuilt: Option<CargoBuilt>,
     digests: Digests<'_>,
 ) -> Result<PreparedLane, DevError> {
-    let Forwarded { typed: extra_selectors, cargo: cargo_extra, libtest: libtest_extra, .. } =
-        direct_preflight(sweep, extra_args, env)?;
+    let forwarded = ForwardedArgs::parse(extra_args);
+    direct_preflight(sweep, &forwarded, env)?;
+    let libtest_extra = forwarded_harness_args(&forwarded);
     let env_refs = env.refs();
     let (built, digests) = match prebuilt {
         Some(b) => (b, digests),
@@ -1512,8 +1493,8 @@ fn prepare_direct(
     // has (`resolution_selection`), so this is where the rest narrow.
     prepared.target_filters =
         sweep.lane_filters().targets.iter().map(CargoTargetSelector::from).collect();
-    prepared.target_filters.extend(extra_selectors);
-    prepared.cargo_extra = cargo_extra;
+    prepared.target_filters.extend(forwarded.target_selectors().cloned());
+    prepared.cargo_extra = forwarded.partition_targets().1;
     prepared.libtest_extra = libtest_extra.clone();
     let existence = wants_existence(inputs.certifying, sweep, &libtest_extra);
     list_direct_binaries(sweep, built, &mut prepared, &libtest_extra, &env_refs, &runtime, existence, digests)?;
@@ -1729,9 +1710,11 @@ impl DriftCheck<'_> {
         let mut drift = artifact_drift(&self.artifacts, current);
         if let Some(planned) = self.runtime_fingerprint {
             for line in planned.iter().filter(|l| !runtime_now.contains(l)) {
+                let line = BuildRuntimeIndex::fingerprint_label(line);
                 drift.push(format!("the launch envelope's `{line}` no longer holds"));
             }
             for line in runtime_now.iter().filter(|l| !planned.contains(l)) {
+                let line = BuildRuntimeIndex::fingerprint_label(line);
                 drift.push(format!("the launch envelope gained `{line}`"));
             }
         }

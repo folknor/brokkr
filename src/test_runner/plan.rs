@@ -30,15 +30,47 @@ pub(crate) fn hash_file(path: &Path) -> std::io::Result<String> {
 /// What is cut instead is rereading within one observation: a caller that
 /// already holds a digest the same check covers forwards it.
 pub(crate) fn hash_file_at(site: HashSite, path: &Path) -> std::io::Result<String> {
-    let started = Instant::now();
-    let mut read = 0_u64;
-    let result = (|| {
-        let mut file = fs::File::open(path)?;
-        let hasher = hash_stream(1 << 20, |buf| file.read(buf).inspect(|&n| read += n as u64))?;
-        Ok(format!("{:016x}", hasher.digest()))
-    })();
-    HASH_STATS[site as usize].add(read, started.elapsed());
-    result
+    FileHash::read(path, || false).record(site)
+}
+
+/// The read and its cost, held together so a cancelled admission read can
+/// finish without changing the counters after the lane reports them.
+pub(super) struct FileHash {
+    result: std::io::Result<String>,
+    bytes: u64,
+    elapsed: Duration,
+}
+
+impl FileHash {
+    pub(super) fn read(path: &Path, cancelled: impl Fn() -> bool) -> Self {
+        let check = || -> std::io::Result<()> {
+            if cancelled() {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            Ok(())
+        };
+        let started = Instant::now();
+        let mut bytes = 0_u64;
+        let result = (|| {
+            check()?;
+            let mut file = fs::File::open(path)?;
+            let hasher = hash_stream(1 << 20, |buf| {
+                check()?;
+                file.read(buf).inspect(|&n| bytes += n as u64)
+            })?;
+            Ok(format!("{:016x}", hasher.digest()))
+        })();
+        Self {
+            result,
+            bytes,
+            elapsed: started.elapsed(),
+        }
+    }
+
+    pub(super) fn record(self, site: HashSite) -> std::io::Result<String> {
+        HASH_STATS[site as usize].add(self.bytes, self.elapsed);
+        self.result
+    }
 }
 
 macro_rules! hash_sites {

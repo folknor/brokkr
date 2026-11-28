@@ -42,6 +42,10 @@ for a bounded time; there is no offline spool. Before building anything,
 the run fails the publication, and the error says whether the run may still
 have been stored. Run `brokkr results UUID` to see whether it was.
 
+An HTTP 4xx without a server error envelope leaves a write's outcome
+unknown. If the status is 408 or 429, brokkr can retry within its ordinary
+retry budget.
+
 ## Running
 
 Start the server with a database path and a listen address:
@@ -65,15 +69,17 @@ It takes two flags:
 Keep the database and its adjacent `.lock` file in a directory you control.
 Leave both paths in place while the service runs. Another process can bypass
 the server's lock by replacing the lock file or opening the database directly.
+If the lock path points to a named pipe with no reader, startup fails at
+the lock open.
 
 The server binds its listen address before it creates the database directory
 or opens the store. It takes the file lock and migrates before answering
-requests. It refuses a schema newer than it knows. A second server on the
-same file exits at once naming the lock. On startup stderr shows the bound
-address, protocol and effective admission limits. Failure logs carry a
-server-local request ID where a connection was accepted. Busy replies and
-connection-cap refusals have separate cumulative counts. There is no access
-log.
+requests. It checks the schema before requesting WAL mode. A second server
+on the same file exits at once naming the lock. On startup stderr shows
+the bound address, protocol and effective admission limits. Failure logs
+carry a server-local request ID where a connection was accepted. Busy
+replies and connection-cap refusals have separate cumulative counts.
+There is no access log.
 
 The server exits `1` when it can't start (an unusable path, a held lock, a
 newer or foreign database, an address it can't bind) or when its database

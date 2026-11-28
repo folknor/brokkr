@@ -934,9 +934,7 @@ impl IterationHost {
         let ((pid, open), finished) = child.supervise(
             |child| {
                 let pid = child.id();
-                if let Some(hold) = &hold {
-                    hold.set_child_pid(pid);
-                }
+                let registration = hold.as_ref().and_then(|hold| hold.register_child(pid));
                 let sampler = crate::sidecar::ProcSidecarSampler::for_child(&child);
                 let open = crate::sidecar::supervise_sidecar(
                     child,
@@ -959,9 +957,7 @@ impl IterationHost {
                     },
                     sampler,
                 );
-                if let Some(hold) = &hold {
-                    hold.clear_child_pid();
-                }
+                drop(registration);
                 drop(guard);
                 (pid, open)
             },

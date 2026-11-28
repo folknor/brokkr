@@ -24,7 +24,8 @@ use crate::visual::failure::{Phase, VisualFailure, check_child, diagnostic_tail}
 use crate::visual::status::StatusColumns;
 
 use super::compare;
-use super::db::{MechanicalDb, ReferenceStamp, recorded_width};
+use super::db::{Approval, MechanicalDb, ReferenceStamp, recorded_width};
+use super::inputs;
 use super::reference::{self, Inspection, ReferenceFiles};
 
 // Per invocation, so a slow fixture gets the same room in a full batch as
@@ -83,6 +84,7 @@ struct TestContext<'a> {
     binary: &'a Path,
     config: &'a LitehtmlConfig,
     project_root: &'a Path,
+    build_root: &'a Path,
     db: &'a MechanicalDb,
     run_id: &'a str,
     capture_script: Option<&'a Path>,
@@ -269,6 +271,7 @@ fn run_fixture(ctx: &TestContext, fixture: &LitehtmlFixture) -> Result<FixtureOu
     }
 
     let width = fixture.resolved_viewport_width(ctx.config);
+    let input_digest = inputs::fingerprint(ctx.project_root, ctx.build_root, ctx.config, fixture);
     let reference_id = match ensure_reference(ctx, fixture, &fixture_dir, width)? {
         Ok(id) => id,
         Err(failure) => return record_error(&failure),
@@ -306,9 +309,17 @@ fn run_fixture(ctx: &TestContext, fixture: &LitehtmlFixture) -> Result<FixtureOu
         return record_error(&failure);
     }
 
+    // Keep the scores when an input cannot be sampled or changed during
+    // capture or render, but record no digest for them. Approval then
+    // treats the result like one scored before digests existed.
+    let input_digest = input_digest.filter(|before| {
+        inputs::fingerprint(ctx.project_root, ctx.build_root, ctx.config, fixture).as_ref()
+            == Some(before)
+    });
     let stamp = ReferenceStamp {
         viewport_width: width,
         reference_id: &reference_id,
+        input_digest: input_digest.as_deref(),
     };
     score_fixture(ctx, fixture, &fixture_dir, stamp)
 }
@@ -415,8 +426,8 @@ fn score_fixture(
         Some(fixture.resolved_element_threshold(ctx.config))
     };
     let expected_fail = fixture.expected == ExpectedOutcome::Fail;
-    // An approval ratchets only the comparison it measured: one taken at
-    // another width scores this run as unapproved, and says so.
+    // Keep the ratchet at the approved width across edits. The digest serves
+    // as provenance, and older approvals continue to ratchet without one.
     let approval = ctx.db.get_approval(&fixture.id)?.filter(|approval| {
         let approved_width = recorded_width(approval.viewport_width);
         let applies = approved_width == stamp.viewport_width;
@@ -789,6 +800,7 @@ pub(crate) fn test(
         binary: &binary,
         config: litehtml_config,
         project_root,
+        build_root,
         db: &db,
         run_id: &run_id,
         capture_script: recapture_script.as_ref().map(|s| s.path.as_path()),
@@ -976,15 +988,53 @@ pub(crate) fn approve(
     build_root: &Path,
     included_config_files: &[PathBuf],
     litehtml_config: &LitehtmlConfig,
-    fixture_id: &str,
+    fixtures: &[&LitehtmlFixture],
 ) -> Result<(), DevError> {
+    if fixtures.is_empty() {
+        return Ok(());
+    }
     let git_info =
         engine::collect_clean_approval("litehtml", build_root, included_config_files, None)?;
-
     let db = open_db(project_root)?;
+    let mut approvals = Vec::with_capacity(fixtures.len());
+    for fixture in fixtures {
+        approvals.push(prepare_approval(
+            project_root,
+            build_root,
+            &db,
+            git_info.commit.as_str(),
+            litehtml_config,
+            fixture,
+        )?);
+    }
 
-    let fixture = resolve_fixture(litehtml_config, fixture_id)?;
+    if git::head(build_root, git::ReadDeadline::Standard)? != git_info.commit {
+        return Err(DevError::Verify(
+            "the checkout moved while preparing litehtml approvals; retry approval".into(),
+        ));
+    }
+    db.set_approvals(git_info.commit.as_str(), &approvals)?;
+    for approval in approvals {
+        let id = approval.subject_id;
+        let pixel_pct = approval.pixel_diff_pct;
+        let element_pct = format_pct(approval.element_match_pct, 0);
+        let width = recorded_width(approval.viewport_width);
+        output::litehtml_msg(&format!(
+            "approved '{id}' at pixel={pixel_pct:.1}%, elements={element_pct}, {width}px (commit {})",
+            git_info.commit.short(),
+        ));
+    }
+    Ok(())
+}
 
+fn prepare_approval(
+    project_root: &Path,
+    build_root: &Path,
+    db: &MechanicalDb,
+    commit: &str,
+    config: &LitehtmlConfig,
+    fixture: &LitehtmlFixture,
+) -> Result<Approval, DevError> {
     let result = db.latest_result_for_fixture(&fixture.id)?.ok_or_else(|| {
         DevError::Verify(format!(
             "no test results for fixture '{}' \u{2014} run `brokkr visual {}` first",
@@ -996,14 +1046,9 @@ pub(crate) fn approve(
     // and a missing element score would disable the element ratchet for good.
     let (pixel_pct, element_pct) = approval_scores(&fixture.id, &result)?;
     let run = db.run_summary(&result.run_id)?;
-    engine::validate_approval_origin(
-        "litehtml",
-        &result.run_id,
-        run.as_ref(),
-        git_info.commit.as_str(),
-    )?;
-    let width = fixture.resolved_viewport_width(litehtml_config);
-    let fixture_dir = project_root.join("fixtures").join(&fixture.id);
+    engine::validate_approval_origin("litehtml", &result.run_id, run.as_ref(), commit)?;
+    let width = fixture.resolved_viewport_width(config);
+    let fixture_dir = fixture_dir(project_root, &fixture.id);
     let current = reference::inspect(&fixture_dir, width).map_err(|e| {
         DevError::Verify(format!(
             "cannot read the Chrome reference for fixture '{id}': {e} - restore it and approve \
@@ -1013,21 +1058,31 @@ pub(crate) fn approve(
     })?;
     approval_comparison(&fixture.id, &result, width, &current)?;
 
-    db.set_approval(
-        &fixture.id,
-        git_info.commit.as_str(),
-        pixel_pct,
-        Some(element_pct),
-        width,
-    )?;
-
-    output::litehtml_msg(&format!(
-        "approved '{}' at pixel={pixel_pct:.1}%, elements={element_pct:.0}%, {width}px (commit {})",
-        fixture.id,
-        git_info.commit.short(),
-    ));
-
-    Ok(())
+    // A result scored before the digest existed approves as it always did,
+    // with no digest recorded: refusing it would strand every stored result
+    // until a fresh run. A recorded digest must still match the inputs now.
+    let input_digest = match result.input_digest {
+        None => None,
+        Some(recorded) => {
+            let current_inputs = inputs::fingerprint(project_root, build_root, config, fixture);
+            if current_inputs.as_ref() != Some(&recorded) {
+                return Err(DevError::Verify(format!(
+                    "latest result for fixture '{id}' was scored against different render \
+                     inputs. Rerun `brokkr visual {id}` with readable regular input files \
+                     before approval",
+                    id = fixture.id,
+                )));
+            }
+            Some(recorded)
+        }
+    };
+    Ok(Approval {
+        subject_id: fixture.id.clone(),
+        pixel_diff_pct: pixel_pct,
+        element_match_pct: Some(element_pct),
+        viewport_width: Some(width),
+        input_digest,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1662,6 +1717,7 @@ mod tests {
             status,
             viewport_width: Some(800),
             reference_id: Some("reference".into()),
+            input_digest: None,
             failure: None,
             capture_stderr: None,
         }
@@ -1823,6 +1879,7 @@ mod tests {
                 binary: Path::new("unused"),
                 config: &cfg,
                 project_root: &project_root,
+                build_root: &project_root,
                 db: &db,
                 run_id,
                 capture_script: None,
@@ -1830,6 +1887,7 @@ mod tests {
             let stamp = ReferenceStamp {
                 viewport_width: 800,
                 reference_id: "reference",
+                input_digest: None,
             };
             let outcome = score_fixture(&ctx, fixture, &fixture_dir, stamp).unwrap();
             assert_eq!(outcome.status, compare::Status::Error, "{run_id}");

@@ -3,11 +3,11 @@
 //! HTTP, for a user whose user-wide config names one (`results_server`).
 //!
 //! One attempt is one HTTP exchange. Its answer is classified by the failure
-//! envelope when there is one (`wire::Failure::classify_attempt`), and by its
-//! status alone when there is not: a bare 4xx is proved unapplied and final
-//! (408 and 429 retryable), anything else uncertain and retryable. A
-//! transport error is proved unapplied only when no byte of the request can
-//! have left.
+//! envelope when there is one (`wire::Failure::classify_attempt`). A bare
+//! 4xx leaves application uncertain and is final except for 408 and 429,
+//! which can retry within the ordinary budget. Other bare statuses are
+//! uncertain and retryable. A transport error proves non-application only
+//! when no byte of the request can have left.
 //! Retries follow [`super::publication`]'s admission; an attempt is never cut
 //! short of the server's own connection deadline, so a server that is not
 //! stuck always answers or closes first.
@@ -15,7 +15,7 @@
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use super::publication::{self, Admission, Attempt, Policy};
+use super::publication::{self, Admission, Application, Attempt, Policy};
 use super::store::wire;
 use crate::config::ResultsServer;
 use crate::error::DevError;
@@ -57,7 +57,7 @@ enum Exchange {
 /// A failed exchange, classified.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Failure {
-    unapplied: bool,
+    application: Application,
     retry: bool,
     message: String,
 }
@@ -72,12 +72,22 @@ pub(crate) struct Client {
 
 impl Client {
     pub(crate) fn new(server: &ResultsServer) -> Self {
-        Self::with_policies(server, Policy::READ, Policy::PUBLISH)
+        Self::with_proxy(
+            server,
+            Policy::READ,
+            Policy::PUBLISH,
+            proxy_from_environment(),
+        )
     }
 
-    pub(crate) fn with_policies(server: &ResultsServer, read: Policy, publish: Policy) -> Self {
+    fn with_proxy(
+        server: &ResultsServer,
+        read: Policy,
+        publish: Policy,
+        proxy: Option<ureq::Proxy>,
+    ) -> Self {
         let config = ureq::Agent::config_builder()
-            .proxy(proxy_from_environment())
+            .proxy(proxy)
             // Every status is an answer to classify, not an error.
             .http_status_as_error(false)
             // A request is never re-sent elsewhere, a publication least of all.
@@ -127,7 +137,7 @@ impl Client {
             let failure = match exchange() {
                 Exchange::Answered(body) => return Ok(body),
                 Exchange::Unreadable(why) => Failure {
-                    unapplied: false,
+                    application: Application::Uncertain,
                     retry: true,
                     message: format!("its answer could not be read: {why}"),
                 },
@@ -238,7 +248,7 @@ impl Client {
                     Attempt::Settled
                 }
                 Exchange::Failed(failure) => Attempt::Failed {
-                    unapplied: failure.unapplied,
+                    application: failure.application,
                     retry: failure.retry,
                     message: failure.message,
                 },
@@ -279,7 +289,7 @@ impl Client {
                     Attempt::Settled
                 }
                 Exchange::Failed(failure) => Attempt::Failed {
-                    unapplied: failure.unapplied,
+                    application: failure.application,
                     retry: failure.retry,
                     message: failure.message,
                 },
@@ -308,7 +318,7 @@ fn answer(
     // policy depending on an envelope and displays no remote error text.
     if status != 200 && !read_refusal {
         return Exchange::Failed(Failure {
-            unapplied: false,
+            application: Application::Uncertain,
             retry: false,
             message: format!("answered HTTP {status}"),
         });
@@ -333,22 +343,27 @@ fn answer(
     Exchange::Failed(classify_refusal(status, &body.unwrap_or_default()))
 }
 
-/// A non-200 answer: by its envelope, else by its status alone.
+/// Classify a non-200 answer. Without an envelope, status controls retries.
 fn classify_refusal(status: u16, body: &[u8]) -> Failure {
     if let Some(envelope) = wire::Failure::decode(body) {
         let class = envelope.classify_attempt();
         return Failure {
-            unapplied: class.unapplied,
+            application: if class.unapplied {
+                Application::ProvedUnapplied
+            } else {
+                Application::Uncertain
+            },
             retry: class.retry,
             message: format!("{} (HTTP {status}): {}", envelope.kind, envelope.message),
         };
     }
     let message = format!("HTTP {status} without an error envelope");
     if (400..500).contains(&status) {
-        // Treat a bare 4xx as an early refusal. This assumes intermediaries
-        // preserve the upstream result once they forward a write.
+        // Even a direct or bypassed connection can end at a reverse proxy
+        // that replaces the reply after forwarding the request. Keep the
+        // status-based retry decision without treating it as delivery proof.
         Failure {
-            unapplied: true,
+            application: Application::UnverifiedRefusal,
             retry: matches!(status, 408 | 429),
             message,
         }
@@ -356,7 +371,7 @@ fn classify_refusal(status: u16, body: &[u8]) -> Failure {
         // A proxy's 5xx (a 502 or 503 included), or anything else: the
         // request may have reached the server.
         Failure {
-            unapplied: false,
+            application: Application::Uncertain,
             retry: true,
             message,
         }
@@ -383,7 +398,11 @@ fn transport(error: &ureq::Error) -> Failure {
         _ => false,
     };
     Failure {
-        unapplied: unsent,
+        application: if unsent {
+            Application::ProvedUnapplied
+        } else {
+            Application::Uncertain
+        },
         retry: true,
         message: if unsent {
             format!("cannot reach it: {error}")

@@ -12,11 +12,11 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use super::{Pid, ProcIdentity, ProcStat, ProcTable};
+use super::{Pid, ProcDirectory, ProcStat, ProcTable};
 
 /// One process of the subtree, in tree order.
 #[derive(Debug)]
@@ -76,7 +76,7 @@ fn subtree_at(procfs: &Path, root: u32) -> (Vec<InFlight>, Vec<LockWait>) {
 
     let lock_waits = |process: &ProcDirectory| {
         requests_by_pid
-            .get(&process.pid)
+            .get(&process.pid())
             .into_iter()
             .flatten()
             .map(|request| lock_wait(procfs, process, request, &table))
@@ -93,10 +93,10 @@ fn subtree_at(procfs: &Path, root: u32) -> (Vec<InFlight>, Vec<LockWait>) {
             (Some(up), Some(hz)) => Some(up.saturating_sub(stat.start().get() / hz)),
             _ => None,
         };
-        let process = ProcDirectory::open(procfs, stat.identity());
+        let process = ProcDirectory::open_at(procfs, stat.identity());
         let command = process
             .as_ref()
-            .and_then(ProcDirectory::command_line)
+            .and_then(command_line)
             .unwrap_or_else(|| format!("[{}]", stat.comm()));
         out.push(InFlight {
             depth,
@@ -108,7 +108,7 @@ fn subtree_at(procfs: &Path, root: u32) -> (Vec<InFlight>, Vec<LockWait>) {
     }
     let own_waits = table
         .get(root)
-        .and_then(|stat| ProcDirectory::open(procfs, stat.identity()))
+        .and_then(|stat| ProcDirectory::open_at(procfs, stat.identity()))
         .as_ref()
         .map(lock_waits)
         .unwrap_or_default();
@@ -215,8 +215,9 @@ fn lock_wait(
     let blocker = request.blocker.map(|(pid, queued)| {
         let command = stats
             .get(pid)
-            .and_then(|stat| ProcDirectory::open(procfs, stat.identity()))
-            .and_then(|blocker| blocker.command_line())
+            .and_then(|stat| ProcDirectory::open_at(procfs, stat.identity()))
+            .as_ref()
+            .and_then(command_line)
             .unwrap_or_else(|| "?".to_owned());
         LockBlocker {
             pid: pid.get(),
@@ -225,75 +226,54 @@ fn lock_wait(
         }
     });
     LockWait {
-        path: process.locked_path(request.dev, request.inode),
+        path: locked_path(process, request.dev, request.inode),
         blocker,
     }
 }
 
-/// A process directory verified against the snapshot. Procfs lookups through
-/// its descriptor stay on this generation even when the numeric PID changes.
-struct ProcDirectory {
-    pid: Pid,
-    dir: File,
-}
-
-impl ProcDirectory {
-    fn open(procfs: &Path, identity: ProcIdentity) -> Option<Self> {
-        let pid = identity.pid();
-        let dir = File::options()
+/// Find the path of a descriptor open on the requested device and inode.
+fn locked_path(process: &ProcDirectory, dev: libc::dev_t, inode: u64) -> Option<PathBuf> {
+    let fds = fs::read_dir(fd_path(process.as_fd()).join("fd")).ok()?;
+    for fd in fds.flatten() {
+        // Pin the target too. The waiter can close and reuse its fd
+        // between checking the inode and reading the path.
+        let Ok(file) = File::options()
             .read(true)
-            .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
-            .open(procfs.join(pid.get().to_string()))
-            .ok()?;
-        let raw = fs::read(fd_path(&dir).join("stat")).ok()?;
-        let stat = ProcStat::parse(&String::from_utf8_lossy(&raw))?;
-        (stat.identity() == identity).then_some(Self { pid, dir })
-    }
-
-    /// Find the path of a descriptor open on the requested device and inode.
-    fn locked_path(&self, dev: libc::dev_t, inode: u64) -> Option<PathBuf> {
-        let fds = fs::read_dir(fd_path(&self.dir).join("fd")).ok()?;
-        for fd in fds.flatten() {
-            // Pin the target too. The waiter can close and reuse its fd
-            // between checking the inode and reading the path.
-            let Ok(file) = File::options()
-                .read(true)
-                .custom_flags(libc::O_PATH)
-                .open(fd.path())
-            else {
-                continue;
-            };
-            let Ok(meta) = file.metadata() else {
-                continue;
-            };
-            if meta.dev() == dev
-                && meta.ino() == inode
-                && let Ok(path) = fs::read_link(fd_path(&file))
-            {
-                return Some(path);
-            }
+            .custom_flags(libc::O_PATH)
+            .open(fd.path())
+        else {
+            continue;
+        };
+        let Ok(meta) = file.metadata() else {
+            continue;
+        };
+        if meta.dev() == dev
+            && meta.ino() == inode
+            && let Ok(path) = fs::read_link(fd_path(file.as_fd()))
+        {
+            return Some(path);
         }
-        None
     }
-
-    /// Command line with NULs as spaces and credentials redacted.
-    fn command_line(&self) -> Option<String> {
-        let raw = fs::read(fd_path(&self.dir).join("cmdline")).ok()?;
-        let text: String = String::from_utf8_lossy(&raw)
-            .split('\0')
-            .filter(|arg| !arg.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
-        if text.is_empty() {
-            return None;
-        }
-        let text = crate::history::redact_secret_text(&text);
-        Some(crate::lockfile::observe::clip(&text))
-    }
+    None
 }
 
-fn fd_path(file: &File) -> PathBuf {
-    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+/// Command line with NULs as spaces and credentials redacted.
+fn command_line(process: &ProcDirectory) -> Option<String> {
+    let raw = process.read(c"cmdline")?;
+    let text: String = String::from_utf8_lossy(&raw)
+        .split('\0')
+        .filter(|arg| !arg.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if text.is_empty() {
+        return None;
+    }
+    let text = crate::history::redact_secret_text(&text);
+    Some(crate::lockfile::observe::clip(&text))
+}
+
+fn fd_path(fd: BorrowedFd<'_>) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()))
 }
 
 fn uptime_secs(procfs: &Path) -> Option<u64> {
@@ -306,6 +286,7 @@ fn uptime_secs(procfs: &Path) -> Option<u64> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use crate::process::ProcIdentity;
 
     #[test]
     fn locks_parse_granted_and_blocked_rows() {
@@ -376,14 +357,14 @@ mod tests {
     fn process_directory_stays_bound_to_the_verified_generation() {
         let procfs = crate::test_scratch::scratch("inflight", "process_directory");
         let old = write_process(&procfs, 42, 40, 12, b"old\0");
-        let opened = ProcDirectory::open(&procfs, old).unwrap();
+        let opened = ProcDirectory::open_at(&procfs, old).unwrap();
         fs::rename(procfs.join("42"), procfs.join("previous")).unwrap();
         let new = write_process(&procfs, 42, 40, 13, b"new\0");
 
-        assert!(ProcDirectory::open(&procfs, old).is_none());
-        assert_eq!(opened.command_line().as_deref(), Some("old"));
-        let replacement = ProcDirectory::open(&procfs, new).unwrap();
-        assert_eq!(replacement.command_line().as_deref(), Some("new"));
+        assert!(ProcDirectory::open_at(&procfs, old).is_none());
+        assert_eq!(command_line(&opened).as_deref(), Some("old"));
+        let replacement = ProcDirectory::open_at(&procfs, new).unwrap();
+        assert_eq!(command_line(&replacement).as_deref(), Some("new"));
     }
 
     fn write_process(

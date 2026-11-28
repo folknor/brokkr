@@ -1,10 +1,11 @@
 //! The runner's typed libtest selection (`LibtestArgs`, `TestThreads`) and
-//! launch rendering. Protocol flags are set here, never taken from a
-//! caller's passthrough.
+//! launch rendering. The runner sets the JSON format and supplies the
+//! unstable-options switch when the caller omits it.
 use super::Launch;
 use crate::error::DevError;
 
-const JSON_OPTIONS: [&str; 4] = ["-Z", "unstable-options", "--format", "json"];
+const UNSTABLE_OPTIONS: [&str; 2] = ["-Z", "unstable-options"];
+const JSON_FORMAT: [&str; 2] = ["--format", "json"];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum TestThreads {
@@ -14,7 +15,7 @@ pub(crate) enum TestThreads {
     Count(u32),
 }
 
-/// Protocol flags are owned here, never part of a caller's passthrough.
+/// The harness selection and the caller's non-format options.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LibtestArgs {
     cargo: Vec<String>,
@@ -49,6 +50,21 @@ impl<'a> LibtestArg<'a> {
 
     fn ignored_mode(self) -> bool {
         matches!(self, Self::Option("--ignored" | "--include-ignored", _))
+    }
+
+    fn enables_unstable(self) -> bool {
+        let Self::Option(token, operand) = self else {
+            return false;
+        };
+        let value = match short_unstable_value(token) {
+            Some("") => operand,
+            Some(value) => Some(value),
+            None => self
+                .option()
+                .filter(|(name, _)| *name == "--Z")
+                .and_then(|(_, value)| value),
+        };
+        value == Some(UNSTABLE_OPTIONS[1])
     }
 
     fn tokens(self) -> impl Iterator<Item = &'a str> {
@@ -88,9 +104,7 @@ fn libtest_args<'a>(
 }
 
 fn takes_separate_operand(token: &str) -> bool {
-    // Libtest uses getopts. A required operand can look like a flag. Its
-    // only value-taking short option is -Z, which can follow -h or -q in
-    // the same token. Getopts also accepts the long spelling --Z.
+    // Libtest uses getopts. A required operand can look like a flag.
     matches!(
         token,
         "--skip"
@@ -100,10 +114,17 @@ fn takes_separate_operand(token: &str) -> bool {
             | "--format"
             | "--test-threads"
             | "--Z"
-    ) || token
-        .strip_prefix('-')
-        .and_then(|tail| tail.strip_suffix('Z'))
-        .is_some_and(|prefix| prefix.chars().all(|ch| matches!(ch, 'h' | 'q')))
+    ) || short_unstable_value(token) == Some("")
+}
+
+/// Getopts takes the rest of a short-option cluster as the value of `-Z`.
+/// The preceding short options can be `-h` and `-q`.
+fn short_unstable_value(token: &str) -> Option<&str> {
+    let (prefix, value) = token.strip_prefix('-')?.split_once('Z')?;
+    prefix
+        .chars()
+        .all(|ch| matches!(ch, 'h' | 'q'))
+        .then_some(value)
 }
 
 impl LibtestArgs {
@@ -216,7 +237,8 @@ impl LibtestArgs {
     }
 
     pub(crate) const fn discovery_argv() -> [&'static str; 5] {
-        let [unstable_flag, unstable_value, format_flag, format] = JSON_OPTIONS;
+        let [unstable_flag, unstable_value] = UNSTABLE_OPTIONS;
+        let [format_flag, format] = JSON_FORMAT;
         ["--list", unstable_flag, unstable_value, format_flag, format]
     }
 
@@ -257,7 +279,14 @@ impl LibtestArgs {
             TestThreads::One => args.push("--test-threads=1".into()),
             TestThreads::Count(count) => args.push(format!("--test-threads={count}")),
         }
-        args.extend(JSON_OPTIONS.map(str::to_owned));
+        // Libtest only accepts one -Z. Preserve an explicit enabling option,
+        // including any short flags it was grouped with.
+        if !libtest_args(self.passthrough.iter().map(String::as_str))
+            .any(LibtestArg::enables_unstable)
+        {
+            args.extend(UNSTABLE_OPTIONS.map(str::to_owned));
+        }
+        args.extend(JSON_FORMAT.map(str::to_owned));
         if let Some(filters) = &self.after_separator {
             args.push("--".into());
             args.extend(filters.iter().cloned());

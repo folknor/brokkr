@@ -157,8 +157,7 @@ pub(super) fn prepare_sweep<'s>(
 ) -> Result<SweepOutcome<'s>, DevError> {
     let (project_root, name) = (cx.project_root, cx.name);
     let (profile_override, timeout) = (cx.profile_override, cx.timeout);
-    // The sweep's pre-build, enumeration and first run share one phase clock,
-    // as a `check` test phase's builds and runs do.
+    // Open a fresh `test` phase window for this build and discovery.
     check_cmd::enter_phase(check_cmd::Phase::Test);
 
     // Only an attempt reaches here, so the selection has already ruled out
@@ -1073,7 +1072,7 @@ pub(super) fn resolve_package(
     cli_package: Option<&str>,
     dev_config: &DevConfig,
     project: &Project,
-) -> Result<(String, check_cmd::PackageSource), DevError> {
+) -> Result<(String, check_cmd::TestPackageSource), DevError> {
     let (spec, source) = resolve_package_spec(cli_package, dev_config, project)?;
     Ok((single_package(spec)?, source))
 }
@@ -1093,18 +1092,18 @@ pub(super) fn resolve_package_spec(
     cli_package: Option<&str>,
     dev_config: &DevConfig,
     project: &Project,
-) -> Result<(String, check_cmd::PackageSource), DevError> {
-    use check_cmd::PackageSource;
+) -> Result<(String, check_cmd::TestPackageSource), DevError> {
+    use check_cmd::TestPackageSource;
     if let Some(p) = cli_package {
-        return Ok((p.to_owned(), PackageSource::Cli));
+        return Ok((p.to_owned(), TestPackageSource::Cli));
     }
     if let Some(cfg) = &dev_config.test
         && let Some(p) = &cfg.default_package
     {
-        return Ok((p.clone(), PackageSource::DefaultPackage));
+        return Ok((p.clone(), TestPackageSource::DefaultPackage));
     }
     if let Some(p) = project.cli_package() {
-        return Ok((p.to_owned(), PackageSource::ProjectDefault));
+        return Ok((p.to_owned(), TestPackageSource::ProjectDefault));
     }
     Err(DevError::Config(format!(
         "'brokkr test' needs a cargo package for '-p'. This project ({project}) has no built-in default. \

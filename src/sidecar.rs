@@ -74,7 +74,9 @@ use crate::error::DevError;
 use crate::lockfile::activity::MarkerActivity;
 use crate::output::child::{self, ChildLimit, Ending};
 use crate::output::console;
-use crate::process::{Pid, ProcStat};
+#[cfg(test)]
+use crate::process::ProcStat;
+use crate::process::{Pid, ProcDirectory};
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -1031,8 +1033,9 @@ fn read_proc_io(pid: u32) -> Option<ProcIo> {
 }
 
 fn parse_proc_io(contents: &str) -> Option<ProcIo> {
-    // Keep the numeric sample contract for kernels that omit some counters.
-    // Nullable readings need matching store columns and view aggregation.
+    // The bench store's NOT NULL sample columns and strict results protocol
+    // require integer readings. Recording absence needs a store migration,
+    // a protocol rollout and views that aggregate only observed readings.
     let mut io = ProcIo {
         rchar: 0,
         wchar: 0,
@@ -1075,7 +1078,8 @@ fn read_proc_status(pid: u32) -> Option<ProcStatus> {
 }
 
 fn parse_proc_status(contents: &str) -> Option<ProcStatus> {
-    // As with I/O, absent fields keep the numeric sample contract.
+    // The bench store and results protocol require integers here too.
+    // Historical zeroes represent both measured and substituted values.
     let mut status = ProcStatus {
         vm_rss_kb: 0,
         rss_anon_kb: 0,
@@ -1128,11 +1132,7 @@ fn read_proc_metrics(
     sample_idx: i32,
     timestamp_us: i64,
 ) -> Option<Sample> {
-    let stat = process.read(c"stat")?;
-    let stat = ProcStat::parse(&String::from_utf8_lossy(&stat))?;
-    if stat.identity().pid() != process.pid {
-        return None;
-    }
+    let stat = process.stat()?;
     let io = process.read(c"io")?;
     let io = parse_proc_io(&String::from_utf8_lossy(&io))?;
     let status = process.read(c"status")?;
@@ -1180,55 +1180,13 @@ pub(crate) trait SidecarSampler {
     fn sample(&mut self, sample_idx: i32, at: ChildUs) -> Option<Sample>;
 }
 
-/// A pinned directory in the PID namespace of the measured child.
-struct ProcDirectory {
-    pid: Pid,
-    dir: File,
-}
-
-impl ProcDirectory {
-    fn open(pid: Pid) -> Option<Self> {
-        if !crate::process::procfs_is_own_namespace() {
-            return None;
-        }
-        let dir = File::options()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(format!("/proc/{}", pid.get()))
-            .ok()?;
-        Some(Self { pid, dir })
-    }
-
-    fn read(&self, name: &std::ffi::CStr) -> Option<Vec<u8>> {
-        use std::io::Read as _;
-        use std::os::fd::{AsRawFd as _, FromRawFd as _};
-
-        // SAFETY: the descriptor and the NUL-terminated name live through
-        // this open. A successful open transfers sole ownership to File.
-        let fd = unsafe {
-            libc::openat(
-                self.dir.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-            )
-        };
-        if fd < 0 {
-            return None;
-        }
-        let mut file = unsafe { File::from_raw_fd(fd) };
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).ok()?;
-        Some(bytes)
-    }
-}
-
 pub(crate) struct ProcSidecarSampler(Option<ProcDirectory>);
 
 impl ProcSidecarSampler {
     pub(crate) fn for_child(child: &Child) -> Self {
         // This is our own unreaped child. Its PID cannot be recycled before
         // the directory is pinned. Each read then stays on that generation.
-        Self(Pid::new(child.id()).and_then(ProcDirectory::open))
+        Self(Pid::new(child.id()).and_then(ProcDirectory::open_local))
     }
 }
 
@@ -1832,24 +1790,26 @@ impl OpenCapture {
                 crate::output::count(self.skipped_samples, "sample")
             ));
         }
-        let boot = ChildBoot {
-            launch: self.boot_origin,
-            interval: run.ended_boot.map(|end| end.since(self.boot_origin)),
-        };
-        let clock = match boot.interval {
-            Some(interval) => {
-                warn_if_suspended(&label, run.elapsed, interval);
-                clock_outliers(&capture.records, interval)
+        let boot_origin = self.boot_origin;
+        let interval = run.ended_boot.map(|end| end.since(boot_origin));
+        let clock = match &interval {
+            Ok(span) => {
+                warn_if_suspended(&label, run.elapsed, *span);
+                clock_outliers(&capture.records, *span)
             }
-            None => {
+            Err(error) => {
                 // No bound on the stamps' clock: judging them against the
                 // wall would invent one.
                 console::warn(&format!(
-                    "{label}: the boot clock could not be read at the child's end; its clock \
-                     check was skipped"
+                    "{label}: the boot clock could not be read at the child's end ({error}); \
+                     its clock check was skipped"
                 ));
                 ClockOutliers::default()
             }
+        };
+        let boot = ChildBoot {
+            launch: boot_origin,
+            interval: interval.ok(),
         };
         if let Some(message) = clock.message(&label) {
             console::warn(&message);
@@ -2027,7 +1987,7 @@ mod tests {
     #[test]
     fn full_sample_self() {
         let pid = std::process::id();
-        let process = ProcDirectory::open(Pid::new(pid).unwrap()).unwrap();
+        let process = ProcDirectory::open_local(Pid::new(pid).unwrap()).unwrap();
         let sample = read_proc_metrics(&process, 0, 12345);
         assert!(sample.is_some());
         let sample = sample.unwrap();
@@ -2479,7 +2439,7 @@ mod tests {
     // bound; a UNIX-epoch stamp is always outside.
     #[test]
     fn the_clock_check_counts_records_outside_the_run_interval() {
-        let wall = Duration::from_millis(500);
+        let wall = BootInstant::decoded(500_000).since(BootInstant::decoded(0));
         let inside = Record::Marker(marker(0, 1_500_000, "AT_BOUND"));
         let epoch = Record::Marker(marker(1, 1_784_405_827_990_876, "SYNC_START"));
         let negative = Record::Counter(Counter {
@@ -2495,7 +2455,6 @@ mod tests {
             end: SinkEnd::Sealed,
             drops: 0,
         });
-        let wall = BootElapsed::decoded_us(wall.as_micros() as i64);
         let found = clock_outliers(&[inside.clone(), epoch, negative, late], wall);
         assert_eq!(found.count, 3);
         assert_eq!(found.min_us, Some(-1));

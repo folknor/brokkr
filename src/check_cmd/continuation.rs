@@ -33,14 +33,21 @@ fn candidates_of(recon: &Reconciliation) -> impl Iterator<Item = &Accounted> {
         .filter(|a| matches!(a.outcome, Outcome::Interrupted | Outcome::Unobserved))
 }
 
+/// Capture the marker result at close, while this run owns the journal.
+/// Pass the result with the plan and journal path to reconciliation.
+pub(crate) fn close_run_journal() -> bool {
+    journal_close()
+}
+
 /// Read the persisted journal and reconcile it against the plan. The
 /// returned records are only the named terminations continuation can use.
 pub(crate) fn reconcile_run(
     plan: &AccountingPlan,
     journal: Option<&Path>,
+    journal_marker_unconfirmed: bool,
 ) -> (Vec<JournalRecord>, Reconciliation) {
     let (suspects, mut recon) = reconcile_journal(plan, journal);
-    if journal.is_some() && journal_unlocked_write_failed() {
+    if journal.is_some() && journal_marker_unconfirmed {
         recon.journal_errors.push("the watchdog's stop marker was not confirmed before journal close".into());
     }
     (suspects, recon)

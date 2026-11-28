@@ -2882,12 +2882,27 @@ thread_local! {
 /// than sent to the console, one entry per call, in order. Every hook and
 /// sample runs its script on the calling thread, so a contract run's prints
 /// are all here. A capture inside a capture hands its prints to the inner one
-/// and restores the outer on return.
+/// and restores the outer on return or unwind.
 pub(crate) fn capture_prints<T>(work: impl FnOnce() -> T) -> (T, Vec<String>) {
-    let outer = CAPTURED.with_borrow_mut(|captured| captured.replace(Vec::new()));
-    let result = work();
-    let printed = CAPTURED.with_borrow_mut(|captured| std::mem::replace(captured, outer));
-    (result, printed.unwrap_or_default())
+    struct RestoreCapture<'a> {
+        slot: &'a std::cell::RefCell<Option<Vec<String>>>,
+        outer: Option<Vec<String>>,
+    }
+
+    impl Drop for RestoreCapture<'_> {
+        fn drop(&mut self) {
+            self.slot.replace(self.outer.take());
+        }
+    }
+
+    CAPTURED.with(|slot| {
+        let _restore = RestoreCapture {
+            slot,
+            outer: slot.replace(Some(Vec::new())),
+        };
+        let result = work();
+        (result, slot.take().unwrap_or_default())
+    })
 }
 
 #[cfg(test)]

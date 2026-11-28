@@ -6,7 +6,7 @@
 //! `already_applied`. Admission (`store::marks`) decides whether the store
 //! takes it; nothing here judges the state.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use super::publication::{self, Subject};
 use super::store::{self, Mark, MarkRequest, Marked};
@@ -173,7 +173,7 @@ fn mint(action: &MarkAction, project: &str) -> Result<MarkRequest, DevError> {
 }
 
 fn mark_time(now: SystemTime) -> Result<i64, DevError> {
-    let since_epoch = now.duration_since(UNIX_EPOCH).map_err(|_| {
+    let since_epoch = crate::wall_clock::since_unix_epoch(now).map_err(|_| {
         DevError::Refused(
             "cannot record a mark while the system clock is before the Unix epoch".into(),
         )
@@ -249,7 +249,7 @@ mod tests;
 #[cfg(test)]
 #[test]
 fn mark_time_requires_a_representable_post_epoch_timestamp() {
-    use std::time::Duration;
+    use std::time::{Duration, UNIX_EPOCH};
 
     assert!(matches!(mark_time(UNIX_EPOCH), Ok(0)));
     assert!(matches!(

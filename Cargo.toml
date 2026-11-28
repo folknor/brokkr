@@ -131,6 +131,10 @@ ureq = { version = "3.4.2", default-features = false, features = ["rustls"] }
 # The build script reads the shipped companion names from the bin targets above.
 toml = "1.1.3"
 
+[target.'cfg(unix)'.build-dependencies]
+# The build script shares the runtime's pipe poll and bounds Git group cleanup.
+libc = "0.2.191"
+
 [dev-dependencies]
 # The results server's job-race tests run the handler on a paused clock, so
 # its wait expires when the test says, not when the scheduler does.

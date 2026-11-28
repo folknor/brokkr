@@ -665,7 +665,7 @@ pub(super) struct WithTarget<'a> {
 }
 
 /// `build` builds the code tree (cwd), or a `--commit` worktree of it, and
-/// prints the snapshot's path as its one stdout line (startup reserved stdout
+/// prints the snapshot's path as its only stdout record (startup reserved stdout
 /// for it). The snapshot store is the project's own `.brokkr/artifacts`
 /// whichever tree was built, so `brokkr clean` finds every snapshot.
 pub(super) fn run_build(
@@ -676,11 +676,11 @@ pub(super) fn run_build(
     detection: Option<&project::Detection>,
 ) -> Result<(), DevError> {
     let path = build_snapshot(name, choice, feat, commit, detection)?;
-    output::try_data_stdout(&path.display().to_string())?;
+    output::try_path_stdout(&path)?;
     Ok(())
 }
 
-/// `build`'s work without the stdout line: build the live tree or a
+/// `build`'s work without the stdout record: build the live tree or a
 /// `--commit` worktree and return the snapshot's path.
 fn build_snapshot(
     name: Option<&str>,

@@ -136,6 +136,8 @@ impl Probe {
         // unconditionally, so it must never name another probe's record.
         let id = crate::lockfile::RunToken::try_mint()?;
         let record = base.join(format!("{}.probe", id.as_str()));
+        // The runner setting is TOML text. runner_config checks the helper
+        // and probe paths at that boundary. The receipt itself carries bytes.
         let config_arg =
             super::runner_config(&triple, &helper, protocol::PROBE_MODE, &record, string)?;
         Ok(Self { record, config_arg })

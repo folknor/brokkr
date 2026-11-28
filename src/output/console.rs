@@ -64,19 +64,36 @@ pub fn data_stdout(line: &str) {
 
 /// One line of a command's data on stdout, teed to the run log.
 pub fn try_data_stdout(line: &str) -> std::io::Result<()> {
-    let text = format!("{line}\n");
-    log_write(&text, false);
-    write_stdout(&text)
+    write_data_record(line.as_bytes())
+}
+
+/// A single path record on stdout, ending with an LF. The reader consumes
+/// through EOF and removes the final byte, since a path can contain LF.
+pub(crate) fn try_path_stdout(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+    write_data_record(path.as_os_str().as_bytes())
+}
+
+fn write_data_record(bytes: &[u8]) -> std::io::Result<()> {
+    let mut record = Vec::with_capacity(bytes.len() + 1);
+    record.extend_from_slice(bytes);
+    record.push(b'\n');
+    log_write_bytes(&record, false, false);
+    write_stdout_bytes(&record)
 }
 
 /// Write data verbatim and report errors from either the write or flush.
 pub fn write_stdout(text: &str) -> std::io::Result<()> {
+    write_stdout_bytes(text.as_bytes())
+}
+
+fn write_stdout_bytes(bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let _held = RENDER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut out = std::io::stdout().lock();
-    out.write_all(text.as_bytes())?;
+    out.write_all(bytes)?;
     out.flush()
 }
 

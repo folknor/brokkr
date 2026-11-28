@@ -91,8 +91,9 @@ pub(crate) struct Intent {
     pub(crate) boot_id: String,
     pub(crate) pid_ns: String,
     pub(crate) time_ns: String,
-    /// Seconds since the epoch at launch.
-    pub(crate) launched: u64,
+    /// Seconds since the epoch at launch; `None` when the clock read before
+    /// the epoch, stored as `launched=-`.
+    pub(crate) launched: Option<u64>,
 }
 
 impl Intent {
@@ -125,7 +126,11 @@ impl Intent {
         line("boot_id", escape_value(&self.boot_id));
         line("pid_ns", escape_value(&self.pid_ns));
         line("time_ns", escape_value(&self.time_ns));
-        line("launched", self.launched.to_string());
+        line(
+            "launched",
+            self.launched
+                .map_or_else(|| "-".to_owned(), |secs| secs.to_string()),
+        );
         for arg in &self.args {
             line("arg", escape_value(arg));
         }
@@ -172,7 +177,10 @@ impl Intent {
             boot_id: take("boot_id")?,
             pid_ns: take("pid_ns")?,
             time_ns: take("time_ns")?,
-            launched: take("launched")?.parse().ok()?,
+            launched: match take("launched")?.as_str() {
+                "-" => None,
+                secs => Some(secs.parse().ok()?),
+            },
             args,
         })
     }
@@ -410,8 +418,6 @@ pub(super) fn publish_before(
 /// Publish the supervisor's state, replacing the previous version whole.
 pub(super) fn write_state(dir: &Path, token: &RunToken, state: &State) -> std::io::Result<()> {
     // State is used within this boot. Replace the registry entry itself.
-    // The atomic writer owns the stage naming protocol. Reclaiming stages
-    // after a killed writer needs an ownership-aware sweep in that module.
     crate::atomic_write::replace_no_follow(&state_path(dir, token), state.render().as_bytes(), None)
 }
 
@@ -462,7 +468,7 @@ pub(crate) fn entries(dir: &Path) -> std::io::Result<Vec<Entry>> {
             out.push(entry);
         }
     }
-    out.sort_by_key(|e| e.intent.as_ref().map_or(0, |i| i.launched));
+    out.sort_by_key(|e| e.intent.as_ref().and_then(|i| i.launched));
     Ok(out)
 }
 
@@ -498,9 +504,10 @@ pub(crate) fn read_entry(dir: &Path, token: &RunToken) -> std::io::Result<Option
     }))
 }
 
-/// Retire an entry whose flock is free: remove its state and its record, and
-/// the served executables and environment from its generation directory,
-/// keeping the log for a later look. Refuses (`Ok(false)`) an entry whose flock is held.
+/// Retire an entry whose flock is free: remove its state, its record, and the
+/// served executables and environment from its generation directory. Keep the
+/// log and try to remove any stages from interrupted writes. Refuses
+/// (`Ok(false)`) an entry whose flock is held.
 pub(super) fn retire(
     dir: &Path,
     token: &RunToken,
@@ -540,6 +547,18 @@ pub(super) fn retire_before(
         }
     }
     let state = state_path(dir, token);
+    let exit = intent.map(|intent| intent.generation.join(super::supervisor::EXIT_FILE));
+    // The generation flock excludes the supervisor's writes, and the registry
+    // flock prevents a new publication during cleanup. Keep the record until
+    // after stage cleanup so a killed retirement can retry.
+    for target in std::iter::once(&state).chain(exit.as_ref()) {
+        if let Err(e) = crate::atomic_write::clear_per_process_stages(target) {
+            crate::output::warn(&format!(
+                "cannot remove retired serve stages for {}: {e}",
+                crate::output::path(target)
+            ));
+        }
+    }
     let legacy_stage = state.with_extension("state.tmp");
     if let Err(e) = std::fs::remove_file(&legacy_stage)
         && e.kind() != std::io::ErrorKind::NotFound
@@ -629,7 +648,7 @@ mod tests {
             boot_id: "b".into(),
             pid_ns: "1".into(),
             time_ns: "2".into(),
-            launched: 7,
+            launched: Some(7),
         }
     }
 

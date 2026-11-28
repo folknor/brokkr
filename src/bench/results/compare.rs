@@ -78,7 +78,7 @@ fn lfs_line(run: &StoredRun, side: &str) -> Option<String> {
     Some(format!(
         "  lfs pointers on {side}, {}: {}{}",
         short(run),
-        first.path,
+        crate::worktree_lfs::pointer_path_preview(&first.path),
         if rest == 0 {
             String::new()
         } else {

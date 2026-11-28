@@ -36,6 +36,8 @@ const VERSIONS: [&str; 3] = [
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Pointer {
     /// Repository-relative path, lossily decoded for display and storage.
+    /// Bench history and its wire format carry a string. Distinct non-UTF-8
+    /// paths can share this spelling until the format can carry raw bytes.
     pub path: String,
     /// The object the pointer names, `sha256:<hex>`.
     pub oid: String,
@@ -72,6 +74,8 @@ pub fn inspect(checkout: &Path) -> Result<Vec<Pointer>, DevError> {
 
 /// `git ls-tree -r -l -z HEAD`, raw bytes: paths are NUL-framed and must not
 /// pass through a lossy, trimming reader.
+/// Keep the supervised Git runner's capture bound until it can deliver
+/// complete NUL-framed records while retaining the same failure handling.
 fn ls_tree(checkout: &Path) -> Result<Vec<u8>, DevError> {
     crate::git::run(
         checkout,
@@ -220,19 +224,24 @@ fn path_preview(path: &str, limit: usize) -> String {
     preview
 }
 
+/// An escaped, bounded pointer path for an operator line, including one
+/// read from stored bench history.
+pub(crate) fn pointer_path_preview(path: &str) -> String {
+    path_preview(path, 72)
+}
+
 /// The operator line for a worktree admitted with pointer text, including
 /// its checkout and a sample of paths. `None` when there are no pointers.
 pub fn warning(checkout: &Path, commit: &str, pointers: &[Pointer]) -> Option<String> {
     const SHOWN: usize = 3;
     const CHECKOUT_LIMIT: usize = 160;
-    const PATH_LIMIT: usize = 72;
     if pointers.is_empty() {
         return None;
     }
     let mut paths: Vec<String> = pointers
         .iter()
         .take(SHOWN)
-        .map(|p| path_preview(&p.path, PATH_LIMIT))
+        .map(|p| pointer_path_preview(&p.path))
         .collect();
     let rest = pointers.len().saturating_sub(SHOWN);
     if rest > 0 {

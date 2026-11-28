@@ -20,10 +20,12 @@
 //! `--commit` checkout. [`restore_active_hold`] is the watchdog backstop's
 //! bounded restore of every registered directory.
 
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 
 use crate::cargo_config_strip::{self, Installed};
 use crate::error::DevError;
+use crate::fs_probe::{LeafSymlinks, open_regular};
 use crate::toolchain::{self, DisabledToolchain};
 
 /// The edits a project's config asks for.
@@ -71,27 +73,33 @@ impl TreePolicy {
             return Ok(None);
         }
         let cargo_dir = dir.join(".cargo");
-        // Cargo's selection opens the legacy name. Avoid opening a FIFO or
-        // following a symlink before we know that input is a regular file.
+        // Cargo's selector probes the legacy spelling even if it is a
+        // symlink or FIFO. Keep the audit's stricter legacy gate before
+        // selection. The selected file is checked again on its descriptor.
         let irregular = "strip_rustflags needs a regular, readable Cargo config";
         match std::fs::symlink_metadata(cargo_dir.join("config")) {
             Ok(meta) if meta.is_file() => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             _ => return Ok(Some(irregular)),
         }
         let Some(path) = crate::rustflags::selected_config_file(&cargo_dir) else {
             return Ok(None);
         };
-        if !std::fs::symlink_metadata(&path)?.is_file() {
-            return Ok(Some(irregular));
-        }
         let label = crate::output::path(&path);
-        let original = std::fs::read_to_string(&path).map_err(|error| {
-            DevError::Io(std::io::Error::new(
+        let read_error = |error: io::Error| {
+            DevError::Io(io::Error::new(
                 error.kind(),
                 format!("cannot read {label}: {error}"),
             ))
-        })?;
+        };
+        let mut file = match open_regular(&path, LeafSymlinks::Reject) {
+            Ok(Some((file, _))) => file,
+            Ok(None) => return Ok(Some(irregular)),
+            Err(error) if error.raw_os_error() == Some(libc::ELOOP) => return Ok(Some(irregular)),
+            Err(error) => return Err(read_error(error)),
+        };
+        let mut original = String::new();
+        file.read_to_string(&mut original).map_err(read_error)?;
         let edit = cargo_config_strip::matching::filter_document(
             &original,
             &self.strip_rustflags,

@@ -1,8 +1,41 @@
-//! Descriptor-level probes used by child-process output readers.
+//! Descriptor-level filesystem and I/O probes.
 
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+#[path = "process/pipe_capture.rs"]
+mod pipe_capture;
+
+/// How to open a symlink at the final path component.
+#[derive(Clone, Copy)]
+pub(crate) enum LeafSymlinks {
+    Follow,
+    Reject,
+}
+
+/// Open for reading without waiting for a FIFO writer, then inspect the
+/// opened file. An opened non-regular file yields `None`.
+pub(crate) fn open_regular(
+    path: &Path,
+    symlinks: LeafSymlinks,
+) -> io::Result<Option<(File, Metadata)>> {
+    let flags = libc::O_NONBLOCK
+        | match symlinks {
+            LeafSymlinks::Follow => 0,
+            LeafSymlinks::Reject => libc::O_NOFOLLOW,
+        };
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)?;
+    let meta = file.metadata()?;
+    Ok(meta.is_file().then_some((file, meta)))
+}
 
 /// Read a ready chunk. Zero bytes means EOF, and `None` means cancellation.
 ///
@@ -14,33 +47,7 @@ pub(crate) fn read_unless_cancelled<R: Read + AsRawFd>(
     buf: &mut [u8],
     cancel: &AtomicBool,
 ) -> io::Result<Option<usize>> {
-    loop {
-        if cancel.load(Ordering::Acquire) {
-            return Ok(None);
-        }
-        let mut pfd = libc::pollfd {
-            fd: pipe.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: one valid pollfd for a descriptor owned by the caller.
-        let ready = unsafe { libc::poll(&mut pfd, 1, 100) };
-        if ready == 0 {
-            continue;
-        }
-        if ready < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error);
-        }
-        if cancel.load(Ordering::Acquire) {
-            return Ok(None);
-        }
-        return match pipe.read(buf) {
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            result => result.map(Some),
-        };
-    }
+    pipe_capture::read_until(pipe, buf, || {
+        (!cancel.load(Ordering::Acquire)).then_some(Duration::from_millis(100))
+    })
 }

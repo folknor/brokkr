@@ -422,7 +422,7 @@ pub(crate) enum SourceOrigin {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ConfigEnvEntry {
     pub(crate) key: String,
-    pub(crate) value: String,
+    pub(crate) value: std::ffi::OsString,
     /// `force = true`: overrides an inherited environment value; without it
     /// the entry only fills a hole.
     pub(crate) force: bool,
@@ -964,8 +964,8 @@ fn config_env_entry(
             }
         };
         let value = match (relative, anchor) {
-            (true, Some(dir)) => dir.join(value).display().to_string(),
-            _ => value,
+            (true, Some(dir)) => dir.join(value).into_os_string(),
+            _ => value.into(),
         };
         Ok(ConfigEnvEntry {
             key: key.to_owned(),
@@ -2181,9 +2181,9 @@ mod tests {
         let foo = env.iter().find(|e| e.key == "FOO").unwrap();
         assert!(foo.force);
         let physical = root.canonicalize().unwrap();
-        assert_eq!(foo.value, physical.join("data").display().to_string());
+        assert_eq!(foo.value, physical.join("data").into_os_string());
         let bar = env.iter().find(|e| e.key == "BAR").unwrap();
-        assert_eq!(bar.value, "high");
+        assert_eq!(bar.value, std::ffi::OsStr::new("high"));
         assert_eq!(env.len(), 2);
 
         std::fs::write(inner.join(".cargo/config.toml"), "[env]\nFOO = \"plain\"\n").unwrap();

@@ -552,6 +552,10 @@ entry is bound. A file entry's subtables may be file entries too, and one
 inside an array has its `file` made absolute, though no `from` path can
 select it. Every other table is left as composed.
 
+Paths in `config()` are text. The resolved view shows a replacement character
+for bytes it can't represent as UTF-8. Binding a file through `from` requires
+a path the script can pass on as text.
+
 The raw TOML doesn't change. brokkr derives the view per run from what the
 run stores (its config text, project root and hostname), and doesn't store
 the view itself.

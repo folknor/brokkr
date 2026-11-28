@@ -12,7 +12,7 @@
 //! servers only. Local brokkr opens take their locks through SQLite.
 
 use std::fs::{File, OpenOptions, TryLockError};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::store::Store;
@@ -74,10 +74,14 @@ pub(crate) fn own(db: &Path) -> Result<Owned, String> {
     // A deployed lock pathname may be a symlink or hard link. Forbidding
     // either would change which deployments start and still leave the
     // database path and SQLite's side-file names under operator control.
+    // Open with O_NONBLOCK so a FIFO without a reader fails immediately.
+    // Some existing nonregular targets can still hold a flock, including a
+    // FIFO with a reader. Requiring a regular target would reject those.
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
+        .custom_flags(libc::O_NONBLOCK)
         .open(&lock_path)
         .map_err(|e| format!("cannot open {}: {e}", lock_path.display()))?;
     match lock.try_lock() {

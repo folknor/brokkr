@@ -25,6 +25,7 @@ use std::time::Instant;
 use crate::cargo::metadata::{self, CargoMetadata, PackageId, Query};
 use crate::error::DevError;
 use crate::executable_artifact::{Packages, Selector, Target};
+use crate::lockfile::LockGuard;
 use crate::output;
 
 // ---------------------------------------------------------------------------
@@ -329,12 +330,6 @@ impl BuildConfig {
     }
 }
 
-/// The target-only override for probes that report a worktree's target.
-/// Build callers also set the intermediate directory where Cargo accepts it.
-pub(crate) fn cargo_target_dir_override(build_root: &Path) -> Option<String> {
-    crate::worktree::isolated_target_dir(build_root).map(|path| path.display().to_string())
-}
-
 // ---------------------------------------------------------------------------
 // Project info
 // ---------------------------------------------------------------------------
@@ -397,47 +392,20 @@ pub fn project_info(cwd: Option<&Path>) -> Result<ProjectInfo, DevError> {
 
 /// Build a crate and return the compiled executable and its build identity.
 ///
-/// Parses `--message-format=json` output to find the `"executable"` field.
-///
-/// Refuses unless this process holds the brokkr lock - see
-/// [`cargo_build_observed`].
+/// Requires the brokkr lock and picks the executable from Cargo's JSON output.
 pub fn cargo_build(config: &BuildConfig, project_root: &Path) -> Result<BuiltArtifact, DevError> {
-    cargo_build_observed(
-        config,
-        project_root,
-        None,
-        crate::shutdown::ChildIsolation::Inherit,
-    )
-}
-
-/// As [`cargo_build`], but takes an extra `on_spawn` observer that fires with
-/// the cargo PID, and an isolation policy. Process-group isolation borrows the
-/// caller's live `SigtermGuard`, the proof that terminal signals bridge to
-/// cargo's process group.
-///
-/// **Every build runs under the lock, and publishes its cargo PID into it.**
-/// The hold is looked up here ([`crate::lockfile::require_hold`]) and a build
-/// with none is refused: an unlocked build competes with a measurement, and on
-/// a guarded host it fails anyway at cargo's first rustc probe, in words that
-/// never mention the lock. Checking at this one choke point covers call paths
-/// several layers below the command that took the lock, where threading a
-/// `&LockGuard` down would not. The cargo PID goes into the lock file for the
-/// build's duration, so `brokkr kill --hard` during a build reaches cargo.
-pub fn cargo_build_observed(
-    config: &BuildConfig,
-    project_root: &Path,
-    on_spawn: Option<&dyn Fn(u32)>,
-    isolation: crate::shutdown::ChildIsolation<'_>,
-) -> Result<BuiltArtifact, DevError> {
-    with_published_cargo(on_spawn, |publish| {
-        cargo_build_locked(config, project_root, publish, isolation)
+    with_cargo_hold(|hold| {
+        let target = config.target()?;
+        let recipe = BuildRecipe::new(config, project_root, None, target);
+        let selector = recipe.executable_selector(config.package.as_ref(), target)?;
+        let (captured, elapsed) = recipe.capture(&recipe.args("build"), None, hold)?;
+        finish_build(&captured, elapsed, &selector, None)
     })
 }
 
-fn with_published_cargo<T>(
-    on_spawn: Option<&dyn Fn(u32)>,
-    run: impl FnOnce(&dyn Fn(u32)) -> Result<T, DevError>,
-) -> Result<T, DevError> {
+/// Resolve the hold at the build entry point. The child runner receives
+/// that exact guard and owns publication for the life of its child.
+fn with_cargo_hold<T>(run: impl FnOnce(&LockGuard) -> Result<T, DevError>) -> Result<T, DevError> {
     let hold = crate::lockfile::require_hold(|| {
         DevError::Lock(
             "refusing to run cargo outside the brokkr lock - this is a brokkr bug: \
@@ -450,16 +418,8 @@ fn with_published_cargo<T>(
     // killing brokkr and orphaning cargo in its process group. Guards nest, so
     // callers that already hold one are unaffected.
     let _interrupts = crate::shutdown::SigtermGuard::install();
-    let _activity = crate::lockfile::activity::Activity::begin("cargo build");
-    let publish = |pid: u32| {
-        hold.set_child_pid(pid);
-        if let Some(cb) = on_spawn {
-            cb(pid);
-        }
-    };
-    let result = run(&publish);
-    hold.clear_child_pid();
-    result
+    let _activity = crate::lockfile::activity::Activity::begin_on(&hold, "cargo build");
+    run(&hold)
 }
 
 /// How a script bench's `rustflags` reach one cargo build: injected at the
@@ -539,18 +499,13 @@ pub(crate) fn cargo_build_probed(
     project_root: &Path,
     injection: Option<&RustflagsInjection>,
 ) -> Result<BuiltArtifact, DevError> {
-    with_published_cargo(None, |publish| {
+    with_cargo_hold(|hold| {
         let target = config.target()?;
         let build = BuildRecipe::new(config, project_root, injection, target);
         let selector = build.executable_selector(config.package.as_ref(), target)?;
-        let recipe = build.prepare_probe()?;
+        let recipe = build.prepare_probe(hold)?;
         let args = recipe.build.args("build");
-        let (captured, elapsed) = recipe.build.capture(
-            &args,
-            Some(&recipe.env),
-            publish,
-            crate::shutdown::ChildIsolation::Inherit,
-        )?;
+        let (captured, elapsed) = recipe.build.capture(&args, Some(&recipe.env), hold)?;
         finish_build(&captured, elapsed, &selector, Some(recipe))
     })
 }
@@ -565,15 +520,10 @@ impl BuiltArtifact {
         })?;
         // Callers keep their worktree and stop guard across the build and
         // probe, including the other build when launching a pair.
-        with_published_cargo(None, |publish| {
+        with_cargo_hold(|hold| {
             let mut args = recipe.build.args("run");
             args.extend(recipe.probe.config_args());
-            let (captured, _) = recipe.build.capture(
-                &args,
-                Some(&recipe.env),
-                publish,
-                crate::shutdown::ChildIsolation::Inherit,
-            )?;
+            let (captured, _) = recipe.build.capture(&args, Some(&recipe.env), hold)?;
             if !captured.success() {
                 dump_compiler_messages(&captured.stdout);
                 dump_build_stderr(&captured.stderr);
@@ -715,7 +665,9 @@ impl BuildRecipe {
         Ok(Selector { packages, target })
     }
 
-    fn prepare_probe(self) -> Result<ProbedRecipe, DevError> {
+    // A fresh hold sweeps probe records, so preparation belongs inside the
+    // build's hold just like the Cargo invocation that will write the record.
+    fn prepare_probe(self, _hold: &LockGuard) -> Result<ProbedRecipe, DevError> {
         use crate::output::SpawnProfile;
         use crate::process::spawn::{self, ChildPolicy};
 
@@ -745,13 +697,13 @@ impl BuildRecipe {
         &self,
         args: &[String],
         full_env: Option<&crate::process::spawn::FullEnv>,
-        publish: &dyn Fn(u32),
-        isolation: crate::shutdown::ChildIsolation<'_>,
+        hold: &LockGuard,
     ) -> Result<(output::CapturedOutput, std::time::Duration), DevError> {
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         output::build_msg(&format!("cargo {}", refs.join(" ")));
         let start = Instant::now();
         let captured = if let Some(env) = full_env {
+            let isolation = crate::shutdown::ChildIsolation::Inherit;
             let cmd = crate::process::spawn::ChildPolicy::full_env(
                 "cargo",
                 &refs,
@@ -761,37 +713,15 @@ impl BuildRecipe {
             );
             output::child::run_captured_full_env(
                 cmd,
-                Some(publish),
+                Some(hold),
                 isolation,
                 output::child::ChildOptions::CARGO,
             )?
         } else {
-            output::run_captured_observed(
-                "cargo",
-                &refs,
-                &self.root,
-                &self.env_pairs()?,
-                Some(publish),
-                isolation,
-                output::SpawnProfile::Cargo { phase: None },
-            )?
+            output::child::run_cargo_locked(&refs, &self.root, &self.env_pairs()?, hold)?
         };
         Ok((captured, start.elapsed()))
     }
-}
-
-/// Body of [`cargo_build_observed`], run once the hold is established.
-fn cargo_build_locked(
-    config: &BuildConfig,
-    project_root: &Path,
-    on_spawn: &dyn Fn(u32),
-    isolation: crate::shutdown::ChildIsolation<'_>,
-) -> Result<BuiltArtifact, DevError> {
-    let target = config.target()?;
-    let recipe = BuildRecipe::new(config, project_root, None, target);
-    let selector = recipe.executable_selector(config.package.as_ref(), target)?;
-    let (captured, elapsed) = recipe.capture(&recipe.args("build"), None, on_spawn, isolation)?;
-    finish_build(&captured, elapsed, &selector, None)
 }
 
 fn finish_build(
@@ -857,22 +787,14 @@ pub(crate) fn cargo_captured(
 
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     output::build_msg(&format!("cargo {}", arg_refs.join(" ")));
-    with_published_cargo(None, |publish| {
+    with_cargo_hold(|hold| {
         let start = Instant::now();
         let isolation = ChildIsolation::Inherit;
         let captured = match env {
             CargoCaptureEnv::Evaluate(env) => {
                 let env_refs: Vec<(&str, &str)> =
                     env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-                output::run_captured_observed(
-                    "cargo",
-                    &arg_refs,
-                    project_root,
-                    &env_refs,
-                    Some(publish),
-                    isolation,
-                    output::SpawnProfile::Cargo { phase: None },
-                )?
+                output::child::run_cargo_locked(&arg_refs, project_root, &env_refs, hold)?
             }
             CargoCaptureEnv::Prepared(inputs) => {
                 let cmd = ChildPolicy::full_env(
@@ -884,7 +806,7 @@ pub(crate) fn cargo_captured(
                 );
                 output::child::run_captured_full_env(
                     cmd,
-                    Some(publish),
+                    Some(hold),
                     isolation,
                     output::child::ChildOptions::CARGO,
                 )?
@@ -1029,7 +951,7 @@ pub fn resolve_existing_binary(
     profile: &RustProfile,
     project_root: &Path,
 ) -> Result<PathBuf, DevError> {
-    let worktree_env = crate::build_purpose::environment::worktree_env(project_root);
+    let worktree_env = crate::build_purpose::environment::worktree_env(project_root)?;
     let env: Vec<_> = worktree_env
         .iter()
         .map(|(key, value)| (key.as_str(), value.as_str()))
@@ -1088,7 +1010,6 @@ fn build_selection(config: &BuildConfig, target: Target<'_>) -> Vec<String> {
             vec![format!("--{kind}"), name.into()]
         }),
         env: Vec::new(),
-        build_root: None,
     });
     shape.args
 }

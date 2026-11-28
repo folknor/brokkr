@@ -18,6 +18,8 @@
 //! the activity scopes, never to the narration.
 
 use std::cell::RefCell;
+use std::marker::PhantomData;
+use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
 use super::observe::Observed;
@@ -27,29 +29,49 @@ thread_local! {
     static STACK: RefCell<Vec<(Weak<Observed>, u64)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// A sendable reference to an open activity, for naming it as the parent of
-/// work on another thread.
+/// A sendable reference to an open activity. A worker can report progress
+/// or name it as the parent of its own activity.
 #[derive(Clone)]
 pub(crate) struct ActivityHandle {
     observed: Weak<Observed>,
     id: Option<u64>,
 }
 
-/// An open activity. Closed on drop.
+impl ActivityHandle {
+    /// Record done/total progress (`done` of `total` units).
+    pub(crate) fn progress(&self, done: u64, total: u64) {
+        if let (Some(observed), Some(id)) = (self.observed.upgrade(), self.id) {
+            observed.set_progress(id, done, total);
+        }
+    }
+}
+
+/// An open activity. Closed on drop on the thread that opened it.
 #[must_use = "an activity is closed when its guard drops"]
 pub(crate) struct Activity {
     observed: Weak<Observed>,
     id: Option<u64>,
+    // Drop removes this scope from the opening thread's activity stack.
+    _thread_bound: PhantomData<Rc<()>>,
 }
 
 impl Activity {
     /// Open `label` under this thread's innermost activity on the live hold.
     pub(crate) fn begin(label: impl AsRef<str>) -> Self {
-        let Some(observed) = super::current_observed() else {
+        Self::begin_observed(super::current_observed().as_ref(), label.as_ref())
+    }
+
+    /// Open `label` on the same hold the caller uses to supervise its work.
+    pub(crate) fn begin_on(hold: &super::LockGuard, label: &str) -> Self {
+        Self::begin_observed(hold.inner.observed.as_ref(), label)
+    }
+
+    fn begin_observed(observed: Option<&Arc<Observed>>, label: &str) -> Self {
+        let Some(observed) = observed else {
             return Self::inert();
         };
-        let parent = innermost_on(&observed);
-        Self::open(&observed, parent, label.as_ref())
+        let parent = innermost_on(observed);
+        Self::open(observed, parent, label)
     }
 
     /// Open `label` under `parent`, which may belong to another thread.
@@ -64,6 +86,7 @@ impl Activity {
         Self {
             observed: Weak::new(),
             id: None,
+            _thread_bound: PhantomData,
         }
     }
 
@@ -73,7 +96,11 @@ impl Activity {
         if let Some(id) = id {
             STACK.with(|stack| stack.borrow_mut().push((Weak::clone(&weak), id)));
         }
-        Self { observed: weak, id }
+        Self {
+            observed: weak,
+            id,
+            _thread_bound: PhantomData,
+        }
     }
 
     pub(crate) fn handle(&self) -> ActivityHandle {
@@ -82,13 +109,6 @@ impl Activity {
                 .id
                 .map_or_else(Weak::new, |_| Weak::clone(&self.observed)),
             id: self.id,
-        }
-    }
-
-    /// Record done/total progress (`done` of `total` units).
-    pub(crate) fn progress(&self, done: u64, total: u64) {
-        if let (Some(observed), Some(id)) = (self.observed.upgrade(), self.id) {
-            observed.set_progress(id, done, total);
         }
     }
 }

@@ -385,14 +385,15 @@ fails. The staging name is reserved for brokkr. Private paths in version 1
 and version 2 records retain their original reclamation rules, including
 path-based cleanup when the record has no inode identity.
 
-Before any attempt, the runner refuses a container strictly inside the
-project state root (`.brokkr/`) other than `STATE_ROOT/bench-iterations`,
-the place a `scratch = ".brokkr"` gives. Every other directory there is one
-brokkr removes or prunes by fixed name outside the gate. The comparison is
-lexical, `..` folded, so it's a diagnostic for that one misplacement, not
-the guarantee. Filesystem probes and iteration placement use the configured
-scratch path, so the kernel follows symlinks before processing later `..`
-components.
+Before any attempt, the runner looks for a lexical collision inside the
+project state root (`.brokkr/`) with `..` folded. It checks the resolved
+paths before refusing. It follows existing symlinks before processing later
+`..` components and treats absent names as directories that can be created.
+
+The state root's own `bench-iterations` is allowed, including when
+`scratch = ".brokkr"`. Other directories there can be removed or pruned by
+fixed name outside the gate. Filesystem probes and iteration placement use
+the configured scratch path.
 
 The placement meets one obligation: every brokkr operation whose operand
 names the container, or one of its ancestors, by path, goes through the

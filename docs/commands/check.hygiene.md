@@ -28,7 +28,7 @@ phase has its own ceiling on top of that:
 | `coverage`, `script_check` | 5 min |
 | every other phase | 2 min |
 
-The other phases are `gremlins`, `header`, `textlint`, `manifest`,
+The other phases are `gremlins`, `header`, `textlint`, `manifest`, `bench`,
 `dependency_rules` and `publish_cycle`.
 
 `prepare` runs on every run that runs tests (see the `coverage` phase and
@@ -46,11 +46,11 @@ its per-test cap during execution.
 Clippy's five-minute ceiling covers hangs. One clippy invocation held the
 lock for 1h15m. Warm, the largest consuming workspace finishes in about 20s.
 
-The phase clock restarts at every phase entry, so a `script_check` stage that
-runs three times gets five minutes each time. When the watchdog fires, the
-JSON summary uses the expired clock for both `failed_phase` and
-`termination.scope`. A whole-run ceiling sets `failed_phase` to `null` and
-`termination.scope` to `"run"`.
+Each phase has a fresh clock. The pre-clippy, pre-test and post-test
+`script_check` stages each get five minutes. The whole-run clock continues
+through final reporting. When the watchdog fires, the JSON summary uses the
+expired clock for both `failed_phase` and `termination.scope`. A whole-run
+ceiling sets `failed_phase` to `null` and `termination.scope` to `"run"`.
 
 Foreground script checks share the `script_check` phase ceiling for their
 stage. Each entry gets the time remaining less 10s for cleanup and reporting,
@@ -65,8 +65,10 @@ pipelines, with no whole-run ceiling:
 
 - `brokkr clippy` runs under the `clippy` ceiling.
 - `brokkr test` runs under the `test` ceiling, restarted for every sweep and
-  for every `-N` iteration after that. A sweep's clock covers its pre-build,
-  its `--timeout` enumeration and its first run.
+  for every `-N` iteration. A sweep's preparation (its pre-build and its
+  `--timeout` enumeration), its rebuild check before running, and each
+  iteration get a fresh window of their own, as does a preparation repeated
+  after build drift.
 
 ### Ceiling kills
 
@@ -118,11 +120,13 @@ thread hasn't unwound and the workers haven't finished 20 seconds after the
 kill, the watchdog takes the backstop. A separate worker times that window,
 so a `/proc` sweep that stalls can't hold the backstop off. If that worker
 can't start, the watchdog checks the window between sweeps. The backstop
-gives restoring the toolchain pin and recording the history row a shared
-five-second window on a worker, then calls `_exit(124)` without joining it,
-so stdio isn't flushed and exit hooks don't run. Pending journal, log and
-console writes can be lost. The kernel then releases the flock, and lockfile
-readers fail closed on the stale metadata exactly as after a hard kill.
+starts a five-second window for a worker to restore the toolchain pin and
+record the history row. The worker reads `/proc` for the history duration
+inside that window. The backstop calls `_exit(124)` without joining the
+worker, so stdio isn't flushed and exit hooks don't run. Pending journal,
+log and console writes can be lost. The kernel releases the flock, and
+lockfile readers fail closed on the stale metadata exactly as after a hard
+kill.
 
 ### Idle ceiling
 
@@ -591,6 +595,9 @@ a sample of PIDs and reasons. The reap follows these rules:
   lock and compile nothing.
 - Every signal goes through a verified process handle, so a reused pid is
   never hit.
+- A process table read only in part is recorded in the run log, and the
+  reap still acts on the candidates whose ancestry and identity it can
+  verify.
 
 A second reap at the same point kills orphaned test processes. These are
 tests left running by a brokkr that died without a handler (the OOM killer).
@@ -601,10 +608,11 @@ If procfs uses a different PID namespace, the scan fails, or a relevant
 parent chain has a gap, the reap keeps the run registrations for the next
 hold.
 
-`brokkr strays` is the by-hand form, host-wide: it lists every eligible
-same-user Cargo-family process in its visible PID namespace. With `--kill`,
-it lists then kills. It exits 1 if a selected process couldn't be verified
-or signalled; an empty list, or targets already gone, count as success. It
+`brokkr strays` is the by-hand form, host-wide: it lists the eligible
+same-user Cargo-family processes it can verify in its visible PID namespace.
+After a partial process scan it warns once and makes no claim that nothing
+was found. With `--kill`, it lists then kills. It exits 1 if a selected
+process couldn't be verified or signalled; an empty list, or targets already gone, count as success. It
 doesn't list orphans, and it works with no `brokkr.toml`.
 
 ## guard

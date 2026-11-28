@@ -351,7 +351,8 @@ fn open_and_enter_child(parent: RawFd, name: &OsStr, acq: &AcqId) -> Result<Owne
     // still empty group. The kernel keeps the attribute for the group's
     // lifetime, including after holder death. If the kernel or delegation
     // rejects it, accounting and normal release still work. A later sweep
-    // leaves groups that were never marked, including a crash during setup.
+    // skips unmarked groups where user xattrs are supported. On EOPNOTSUPP
+    // it accepts an acquisition-shaped name and lets rmdir check emptiness.
     let id = acq.as_str().as_bytes();
     // SAFETY: valid descriptor, C string and byte buffer for this call.
     unsafe {
@@ -476,7 +477,7 @@ fn append_member_pids(reader: impl BufRead, out: &mut Vec<u32>) -> bool {
     complete && out.len() < MAX_MEMBER_PIDS
 }
 
-/// Remove marked leftover groups under `dir`, bottom-up. Charge every
+/// Sweep leftover acquisition groups under `dir`, bottom-up. Charge every
 /// directory entry we could descend into, including unowned or unreadable
 /// entries, so a wide delegated parent cannot monopolize lock setup.
 fn sweep_leftovers(dir: RawFd, depth: usize, remaining_dirs: &mut usize) {

@@ -10,7 +10,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::super::publication::Policy;
+use super::super::publication::{Application, Policy};
 use super::super::results::BenchReader;
 use super::super::results::tests::{filter, run};
 use super::super::store::{self, wire};
@@ -48,6 +48,14 @@ enum Reply {
 fn serve(
     respond: impl FnMut(&Seen) -> Reply + Send + 'static,
 ) -> (ResultsServer, Arc<Mutex<Vec<Seen>>>) {
+    serve_with_connect(false, respond)
+}
+
+/// A scripted origin can also accept CONNECT and serve the tunneled request.
+fn serve_with_connect(
+    allow_connect: bool,
+    respond: impl FnMut(&Seen) -> Reply + Send + 'static,
+) -> (ResultsServer, Arc<Mutex<Vec<Seen>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -56,9 +64,22 @@ fn serve(
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
-            let Some(request) = read_request(&mut stream) else {
+            let Some(mut request) = read_request(&mut stream) else {
                 continue;
             };
+            if allow_connect && request.method == "CONNECT" {
+                log.lock().unwrap().push(request);
+                if stream
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .is_err()
+                {
+                    continue;
+                }
+                let Some(tunneled) = read_request(&mut stream) else {
+                    continue;
+                };
+                request = tunneled;
+            }
             log.lock().unwrap().push(request.clone());
             let reply = match respond(&request) {
                 Reply::Answer(status, body) => {
@@ -137,7 +158,7 @@ fn envelope(status: u16, kind: wire::Kind) -> Reply {
 }
 
 fn client(server: &ResultsServer) -> Client {
-    Client::with_policies(server, QUICK, QUICK)
+    Client::with_proxy(server, QUICK, QUICK, None)
 }
 
 /// A real store behind the wire, as the server runs it.
@@ -168,7 +189,7 @@ fn a_run_publishes_and_reads_back_through_the_wire_with_the_protocol_on_every_re
     // A replay is answered, not applied twice.
     client.publish(&documents[0]).unwrap();
 
-    let reader = BenchReader::remote(Client::with_policies(&server, QUICK, QUICK), "pbfhogg");
+    let reader = BenchReader::remote(Client::with_proxy(&server, QUICK, QUICK, None), "pbfhogg");
     assert!(reader.has_runs().unwrap());
     let table = reader.table(&filter()).unwrap().runs;
     assert_eq!(
@@ -288,6 +309,68 @@ fn a_refusal_before_any_uncertainty_is_final_and_not_stored() {
 }
 
 #[test]
+fn writes_use_the_direct_connect_and_bypassed_routes() {
+    let (direct, direct_seen) = serve(backed_by("direct_and_bypassed"));
+    client(&direct)
+        .publish(&run(9, "cat", 'a', 1_000, 500))
+        .unwrap();
+
+    let mut origin = backed_by("connect");
+    let (proxy, proxy_seen) = serve_with_connect(true, move |seen| {
+        assert!(matches!(origin(seen), Reply::Answer(200, _)));
+        // The write committed before the intermediary supplied its own 403.
+        Reply::Answer(403, b"<html>denied</html>".to_vec())
+    });
+    let proxy = ureq::Proxy::builder(ureq::ProxyProtocol::Http)
+        .host(proxy.endpoint.host().unwrap())
+        .port(proxy.endpoint.port_u16().unwrap())
+        .no_proxy("127.0.0.1")
+        .build()
+        .unwrap();
+    let tunneled = ResultsServer::parse("http://results.invalid:8650").unwrap();
+    let error = Client::with_proxy(&tunneled, QUICK, QUICK, Some(proxy.clone()))
+        .publish(&run(10, "cat", 'a', 1_000, 500))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("outcome unknown after 1 attempt"), "{error}");
+    assert!(
+        error.contains("HTTP 403 without an error envelope"),
+        "{error}"
+    );
+
+    Client::with_proxy(&direct, QUICK, QUICK, Some(proxy))
+        .publish(&run(11, "cat", 'a', 1_000, 500))
+        .unwrap();
+    let direct_seen = direct_seen.lock().unwrap();
+    assert_eq!(direct_seen.len(), 2);
+    assert!(direct_seen.iter().all(|request| request.method == "POST"));
+    let proxy_seen = proxy_seen.lock().unwrap();
+    assert_eq!(proxy_seen.len(), 2);
+    assert_eq!(proxy_seen[0].method, "CONNECT");
+    assert_eq!(proxy_seen[0].path, "results.invalid:8650");
+    assert_eq!(proxy_seen[1].method, "POST");
+    assert_eq!(proxy_seen[1].path, "/bench");
+}
+
+#[test]
+fn a_bare_408_or_429_can_retry_but_cannot_extend_the_attempt_cap() {
+    for status in [408, 429] {
+        let (server, seen) = serve(move |_| Reply::Answer(status, Vec::new()));
+        let error = client(&server)
+            .publish(&run(12, "cat", 'a', 1_000, 500))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("outcome unknown after 4 attempts"),
+            "{error}"
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        assert!(seen.iter().all(|request| request.body == seen[0].body));
+    }
+}
+
+#[test]
 fn an_unreachable_server_fails_reads_probes_and_publications_without_uncertainty() {
     let address = TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -367,7 +450,7 @@ fn the_probe_refuses_another_protocol_and_a_run_answer_must_load_what_was_asked(
 
 #[test]
 fn an_answer_without_an_envelope_is_classified_by_its_status_alone() {
-    // A bare 4xx: refused before any brokkr server ran it; 408 and 429 retry.
+    // A bare 4xx supplies no proof of application; 408 and 429 can retry.
     for (status, retry) in [
         (400, false),
         (404, false),
@@ -377,19 +460,28 @@ fn an_answer_without_an_envelope_is_classified_by_its_status_alone() {
     ] {
         let failure = classify_refusal(status, b"<html/>");
         assert!(
-            failure.unapplied && failure.retry == retry,
+            failure.application == Application::UnverifiedRefusal && failure.retry == retry,
             "{status}: {failure:?}"
         );
     }
     // Anything else may have reached the server, a proxy's 502 and 503 too.
     for status in [500, 502, 503, 504, 301, 204] {
         let failure = classify_refusal(status, b"");
-        assert!(!failure.unapplied && failure.retry, "{status}: {failure:?}");
+        assert!(
+            failure.application == Application::Uncertain && failure.retry,
+            "{status}: {failure:?}"
+        );
     }
     // An envelope decides over its status.
     let busy = wire::Failure::new(wire::Kind::Busy, "full").encode();
     let failure = classify_refusal(503, &busy);
-    assert!(failure.unapplied && failure.retry, "{failure:?}");
+    assert!(
+        failure.application == Application::ProvedUnapplied && failure.retry,
+        "{failure:?}"
+    );
     let uncertain = wire::Failure::new(wire::Kind::CommitUncertain, "disk").encode();
-    assert!(!classify_refusal(400, &uncertain).unapplied);
+    assert_eq!(
+        classify_refusal(400, &uncertain).application,
+        Application::Uncertain
+    );
 }

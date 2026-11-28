@@ -484,9 +484,10 @@ mod tests {
         // than its wall: the phases follow the stamps' clock.
         let child = Process::Child {
             wall_us: 700_000,
-            end: crate::sidecar::ChildEnd::Boot(crate::boot_clock::BootElapsed::decoded_us(
-                900_000,
-            )),
+            end: crate::sidecar::ChildEnd::Boot(
+                crate::boot_clock::BootInstant::decoded(900_000)
+                    .since(crate::boot_clock::BootInstant::decoded(0)),
+            ),
         };
         assert_eq!(
             build_phases(&markers, &[], child),

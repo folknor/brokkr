@@ -116,6 +116,11 @@ impl MechanicalDb {
         self.inner.get_approval(fixture_id)
     }
 
+    pub fn set_approvals(&self, commit: &str, approvals: &[Approval]) -> Result<(), DevError> {
+        self.inner.set_mechanical_approvals(commit, approvals)
+    }
+
+    #[cfg(test)]
     pub fn set_approval(
         &self,
         fixture_id: &str,
@@ -209,6 +214,7 @@ mod tests {
         let stamp = ReferenceStamp {
             viewport_width: 720,
             reference_id: "ref",
+            input_digest: None,
         };
         db.insert_result(
             run,

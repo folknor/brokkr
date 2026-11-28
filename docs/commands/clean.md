@@ -98,8 +98,8 @@ them:
 Dispatch removes these entries when it next takes a fresh global hold,
 before it calls the command handler. The sweep skips symlinked snapshot
 directories and reports how many entries it removed. If a scan fails,
-brokkr records the first failed path in the run log and recovers
-reachable entries.
+brokkr recovers reachable entries. An explicit clean warns with the first
+failed path. Other commands record it in the run log.
 
 On a fresh hold, an explicit clean also prunes obsolete digest directories
 from `~/.brokkr/launch/helper/`. It keeps the digest of the helper it embeds.
@@ -210,8 +210,8 @@ their logs. Starting a new serve sweeps retired generations of that name.
 
 If persistent worktrees exist, a routine clean names them and points at
 `--worktrees` rather than removing them. A routine clean that finds nothing
-prints `nothing to clean` when neither maintenance nor a cargo sweep has
-reported removals.
+prints `nothing to clean` after complete scans and when neither maintenance
+nor a cargo sweep has reported removals.
 
 ## After an interrupt
 

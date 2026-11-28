@@ -54,13 +54,6 @@ Reported by: bench, results-server-and-stores.
 
 ## Results server and wire
 
-## STORE-014 - Proxy policy is ambient
-
-Sites: `src/bench/remote.rs`, `src/bin/results_server/deploy.rs`.
-Proxy policy is snapshotted and documented. A bare 4xx still counts as proof a forwarded write was unapplied, and direct, proxied and bypassed routes have no runtime coverage.
-Enforcement: a typed transport proof and route tests.
-Reported by: bench, results-server-and-stores.
-
 ## STORE-015 - Publication certainty rests on transport assumptions
 
 Sites: `src/bench/publication.rs`, `src/bench/remote.rs`, `src/bench/store/wire.rs`, `docs/commands/bench.md`, `reference/bench-store.md`.
@@ -78,8 +71,8 @@ Reported by: bench, results-server-and-stores, host-fs-output.
 ## STORE-018 - Store file ownership is cooperative
 
 Sites: `src/bin/results_server/owner.rs`, `src/bench/store/schema.rs`, `src/bin/results_server/main.rs`, `reference/results-server.md`, `docs/results-server.md`.
-Bind-first startup and the cooperative model are documented. The lock open can still block on a FIFO, and writable setup switches an unstamped foreign database to WAL before checking its tables.
-Enforcement: a nonblocking regular-file lock open, and schema checks before WAL.
+The lock open is nonblocking, so a FIFO without a reader fails before SQLite opens, and writable setup checks the schema before requesting WAL and again inside the migration transaction. The lock target is still not required to be a regular file, since that would refuse targets that accept `flock` today (a FIFO with a reader), and the unstamped-database check keeps its `LIKE 'sqlite_%'` predicate, since tightening it would refuse databases accepted today.
+Enforcement: none beyond those two kept acceptance rules.
 Reported by: bench, results-server-and-stores.
 
 ## Typed stores and history
@@ -114,13 +107,6 @@ Pbfhogg's reader and brokkr each implement the 64-byte call id, 400-byte sealing
 Enforcement: a small shared codec owning framing, names and single-write emission, shared byte fixtures, and a producer-reported clock identity. Producer sides filed as pbfhogg#85, elivagar#14 and ratatoskr#5.
 Reported by: results-server-and-stores.
 
-## STORE-032 - Sidecar sampling and FIFO lifetime
-
-Sites: `src/sidecar.rs`, `src/sidecar/namespace.rs`, `src/clean.rs`.
-The sampler now pins the child's process directory after a namespace check and counts skipped ticks, discovery needs the exclusive guard and reports an incomplete scan, unlink failures are logged and marker status is scoped per capture. Fifteen metric fields still record a missing or malformed value as zero, which needs a change to the stored sample shape and view arithmetic.
-Enforcement: optional sample fields.
-Reported by: results-server-and-stores, worktree-clean-git-deps.
-
 ## STORE-034 - Typed provenance opens historical paths on today's host
 
 Sites: `src/sidecar_fmt.rs`, `src/preflight/digest.rs`.
@@ -133,8 +119,8 @@ Reported by: results-server-and-stores.
 ## STORE-036 - Visual approval omits inputs that determine the image
 
 Sites: `src/git.rs`, `src/git/tree_state.rs`, `src/visual/engine.rs`, `src/visual_approve_cmd.rs`, `src/cli/schema.rs`, `docs/commands/visual.md`.
-Runs store full commits, Git failures surface directly, batches resolve and deduplicate before writing and report a partial count, and new sluggrs approvals bind commit, pixels, dimensions, scoring and font inputs. Still open: litehtml has no render-input fingerprint and its batch is not one SQLite transaction; sluggrs publication across several Git-visible paths can leave a prefix; the bytes the child actually consumed and device identity have no producer receipt; a read-only status command can see the PNG and SQLite on opposite sides of a concurrent rename.
-Enforcement: a litehtml input digest on scored results and approvals, and producer receipts.
+Litehtml now records a render-input digest on scored results and approvals and writes each approval batch in one SQLite transaction. A result with no digest, every result scored before it existed included, still approves without an input check, so stored results need no fresh run; a run whose input samples disagreed lands in the same case. Still open: the bytes the child actually consumed and device identity have no producer receipt; sluggrs publication across several Git-visible paths can leave a prefix; a read-only status command can see the PNG and SQLite on opposite sides of a concurrent rename.
+Enforcement: producer receipts.
 Reported by: visual-projects.
 
 ## STORE-037 - Visual artifacts live in project fixture trees by convention

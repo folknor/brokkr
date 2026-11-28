@@ -36,9 +36,8 @@ pub struct Record {
     pub codex_session: String,
     pub auth: String,
     pub draining: bool,
-    /// Every published workload child, one per spawning thread. The first is
-    /// also written as `child_pid`/`child_starttime`, the single slot older
-    /// readers know.
+    /// Every published workload child. The first is also written as
+    /// `child_pid`/`child_starttime`, the single slot older readers know.
     pub children: Vec<(u32, String)>,
     /// New holds emit an empty key to shadow any stale tail. Hard kill still
     /// verifies any mock identities it reads from a record.

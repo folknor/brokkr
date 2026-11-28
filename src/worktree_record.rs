@@ -49,7 +49,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use crate::error::DevError;
 use crate::output;
@@ -81,13 +81,6 @@ pub struct Store {
 
 fn store_path(project_root: &Path) -> PathBuf {
     crate::clean::layout::ProjectState::new(project_root).worktrees_file()
-}
-
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 const STORE_HEADER: &str =
@@ -146,8 +139,16 @@ impl Store {
     /// Mark a worktree as used now, and persist.
     pub fn touch(project_root: &Path, name: &str) -> Result<(), DevError> {
         let mut store = Self::load(project_root)?;
+        // Replacing a previous stamp with zero would make this worktree an
+        // eviction candidate even though the command just used it.
+        let Ok(now) = crate::wall_clock::since_unix_epoch(SystemTime::now()) else {
+            output::detail(&format!(
+                "could not update worktree bookkeeping for {name}: the system clock is before the Unix epoch"
+            ));
+            return Ok(());
+        };
         let entry = store.entries.entry(name.to_owned()).or_default();
-        entry.last_used = now_secs();
+        entry.last_used = now.as_secs();
         store.save(project_root)
     }
 

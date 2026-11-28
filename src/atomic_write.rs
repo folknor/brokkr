@@ -43,6 +43,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
+const PER_PROCESS_STAGE_PREFIX: &str = "tmp-";
+
 /// Atomically replace `path` with `contents`.
 ///
 /// An existing target is resolved through any symlink first, so the link
@@ -65,6 +67,48 @@ pub(crate) fn replace_no_follow(
     mode: Option<u32>,
 ) -> std::io::Result<()> {
     replace_no_follow_with_log_policy(path, contents, mode, false)
+}
+
+/// Remove per-process stages for `target` as spelled, without following its
+/// final component. The caller must exclude all writers to that target for
+/// the duration of the scan and removal. The target itself is kept.
+pub(crate) fn clear_per_process_stages(target: &Path) -> std::io::Result<()> {
+    let prefix = format!(
+        "{}{PER_PROCESS_STAGE_PREFIX}",
+        stage_prefix(&file_name(target)?)
+    );
+    let dir = match open_dir(parent_dir(target)) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut result = Ok(());
+    let mut stages = Vec::new();
+    // Finish the listing before unlinking and keep both on the opened directory.
+    for entry in std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))? {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                result = result.and(Err(e));
+                continue;
+            }
+        };
+        let name = entry.file_name();
+        if let Some(tail) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(prefix.as_str()))
+            && let Some((pid, n)) = tail.split_once('-')
+            && let (Ok(pid), Ok(n)) = (pid.parse::<u32>(), n.parse::<u64>())
+            && pid != 0
+            && tail == format!("{pid}-{n}")
+        {
+            stages.push(name);
+        }
+    }
+    for name in stages {
+        result = result.and(clear_at(&dir, &name));
+    }
+    result
 }
 
 /// The same replacement with best-effort durability and cleanup failures
@@ -318,15 +362,9 @@ impl Staged {
         } else {
             path.to_path_buf()
         };
-        let dir = target
-            .parent()
-            .filter(|d| !d.as_os_str().is_empty())
-            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-        let name = target
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let tmp = dir.join(format!(".{name}.{suffix}"));
+        let dir = parent_dir(&target).to_path_buf();
+        let prefix = stage_prefix(target.file_name().unwrap_or_default());
+        let tmp = dir.join(format!("{prefix}{suffix}"));
         Ok(Self {
             target,
             dir,
@@ -470,7 +508,18 @@ impl Drop for Staged {
 fn per_process_suffix() -> String {
     static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    format!("tmp-{}-{n}", std::process::id())
+    format!("{PER_PROCESS_STAGE_PREFIX}{}-{n}", std::process::id())
+}
+
+fn stage_prefix(name: &OsStr) -> String {
+    format!(".{}.", name.to_string_lossy())
+}
+
+fn parent_dir(target: &Path) -> &Path {
+    target
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
 }
 
 /// Remove whatever is at a temp name before a writer is handed it - a link

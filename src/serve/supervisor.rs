@@ -36,7 +36,7 @@ use super::registry::{self, Phase, State};
 
 /// `argv[1]` of a supervisor invocation. Not a word any command takes.
 pub(super) const SUPERVISOR_ARG: &str = "--brokkr-serve-supervisor";
-const EXIT_FILE: &str = "exit.json";
+pub(super) const EXIT_FILE: &str = "exit.json";
 
 /// Run as the supervisor when invoked as one; `None` for any other
 /// invocation. Returns the process exit code.

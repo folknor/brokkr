@@ -23,7 +23,7 @@ use crate::profile::{LaneExec, PlannedSweep, SweepDecl};
 
 /// Where `brokkr test`'s one package came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PackageSource {
+pub(crate) enum TestPackageSource {
     /// `-p` on the command line.
     Cli,
     /// `[test] default_package`.
@@ -38,7 +38,7 @@ pub(crate) enum Provenance {
     /// `brokkr check -p` / `brokkr clippy -p`.
     Cli,
     /// `brokkr test`'s resolved package, whatever its source.
-    ResolvedPackage(PackageSource),
+    ResolvedPackage(TestPackageSource),
 }
 
 /// The effective package selection of one phase of one sweep.
@@ -175,6 +175,17 @@ enum ForwardedCargoArg {
     Other(Vec<String>),
 }
 
+impl ForwardedCargoArg {
+    fn positional_test_name(&self) -> Option<&str> {
+        match self {
+            Self::Other(tokens) if tokens[0] == "-" || !tokens[0].starts_with('-') => {
+                Some(tokens[0].as_str())
+            }
+            _ => None,
+        }
+    }
+}
+
 impl ForwardedArgs {
     pub(crate) fn parse(args: &[String]) -> Self {
         let separator = args.iter().position(|arg| arg == "--");
@@ -194,12 +205,15 @@ impl ForwardedArgs {
         &self.libtest
     }
 
-    /// Target selectors shape enumeration and are removed from each
-    /// per-binary cargo invocation. All other cargo tokens keep order.
+    /// Split out target selectors from the remaining cargo options for a
+    /// per-binary repro. TESTNAME already appears in the rendered harness argv.
     pub(crate) fn partition_targets(&self) -> (Vec<String>, Vec<String>) {
         let mut targets = Vec::new();
         let mut rest = Vec::new();
         for arg in &self.classified {
+            if arg.positional_test_name().is_some() {
+                continue;
+            }
             let (tokens, is_target) = match arg {
                 ForwardedCargoArg::Target { tokens, .. } => (tokens, true),
                 ForwardedCargoArg::Package(tokens)
@@ -238,12 +252,9 @@ impl ForwardedArgs {
     }
 
     pub(crate) fn positional_test_name(&self) -> Option<&str> {
-        self.classified.iter().find_map(|arg| match arg {
-            ForwardedCargoArg::Other(tokens) if !tokens[0].starts_with('-') => {
-                Some(tokens[0].as_str())
-            }
-            _ => None,
-        })
+        self.classified
+            .iter()
+            .find_map(ForwardedCargoArg::positional_test_name)
     }
 
     pub(crate) fn no_run(&self) -> bool {
@@ -455,7 +466,7 @@ fn classify_cargo_args(args: &[String]) -> Vec<ForwardedCargoArg> {
             .contains(&head);
             // Keep option values from looking like Cargo's positional TESTNAME.
             let mut tokens = vec![arg.clone()];
-            if [
+            if ([
                 "--target",
                 "--config",
                 "--manifest-path",
@@ -472,6 +483,7 @@ fn classify_cargo_args(args: &[String]) -> Vec<ForwardedCargoArg> {
                 "-C",
             ]
             .contains(&head)
+                || cargo_short_cluster_takes_operand(head))
                 && !arg.contains('=')
                 && let Some(value) = args.get(i + 1)
             {
@@ -487,6 +499,22 @@ fn classify_cargo_args(args: &[String]) -> Vec<ForwardedCargoArg> {
         i += 1;
     }
     classified
+}
+
+/// A value-taking short option at the end of a cluster still consumes the
+/// next token, as in `-vj 4` or `-rF feature`.
+fn cargo_short_cluster_takes_operand(token: &str) -> bool {
+    let Some((last, preceding)) = token
+        .strip_prefix('-')
+        .and_then(|short| short.as_bytes().split_last())
+    else {
+        return false;
+    };
+    matches!(*last, b'p' | b'F' | b'j' | b'Z' | b'C')
+        && !preceding.is_empty()
+        && preceding
+            .iter()
+            .all(|flag| matches!(*flag, b'r' | b'v' | b'q' | b'h'))
 }
 
 /// The one invocation-wide resolution point: package scope, forwarded
@@ -1668,7 +1696,7 @@ impl PhaseSelection {
     pub(crate) fn for_brokkr_test(
         sweeps: &[PlannedSweep],
         package: &str,
-        source: PackageSource,
+        source: TestPackageSource,
         untargeted: &[bool],
         profile_of: &dyn Fn(&PlannedSweep) -> Result<SweepProfile, ProfileConflict>,
         oracle: &FeatureOracle<'_>,
@@ -2401,7 +2429,7 @@ mod tests {
     fn for_brokkr_test(
         sweeps: &[PlannedSweep],
         package: &str,
-        source: PackageSource,
+        source: TestPackageSource,
         profile_of: &dyn Fn(&PlannedSweep) -> Result<SweepProfile, ProfileConflict>,
     ) -> Result<PhaseSelection, DevError> {
         PhaseSelection::for_brokkr_test(
@@ -2952,7 +2980,7 @@ mod tests {
         let sel = for_brokkr_test(
             &[dev.clone(), rel.clone()],
             "a",
-            PackageSource::Cli,
+            TestPackageSource::Cli,
             &under(Some(true), None),
         )
         .unwrap();
@@ -2961,7 +2989,7 @@ mod tests {
         );
         // Without the override each pin decides its own profile.
         let sel =
-            for_brokkr_test(&[dev, rel], "a", PackageSource::Cli, &under(None, None)).unwrap();
+            for_brokkr_test(&[dev, rel], "a", TestPackageSource::Cli, &under(None, None)).unwrap();
         assert!(sel.entries().iter().all(|e| e.attempt().is_some()));
     }
 
@@ -2976,8 +3004,13 @@ mod tests {
             vec![required.clone(), plain.clone()],
             vec![plain.clone(), required.clone()],
         ] {
-            let sel = for_brokkr_test(&sweeps, "a", PackageSource::Cli, &under(Some(false), None))
-                .unwrap();
+            let sel = for_brokkr_test(
+                &sweeps,
+                "a",
+                TestPackageSource::Cli,
+                &under(Some(false), None),
+            )
+            .unwrap();
             for (s, e) in sweeps.iter().zip(sel.entries().iter()) {
                 if s.label == "required" {
                     let LaneEntry::Excluded(x) = e else {
@@ -3000,8 +3033,13 @@ mod tests {
         // The agreeing flag, and no flag, run it; under the agreeing flag it
         // executes what the unpinned sweep does and dedupes onto it.
         let sweeps = [plain.clone(), required.clone()];
-        let sel =
-            for_brokkr_test(&sweeps, "a", PackageSource::Cli, &under(Some(true), None)).unwrap();
+        let sel = for_brokkr_test(
+            &sweeps,
+            "a",
+            TestPackageSource::Cli,
+            &under(Some(true), None),
+        )
+        .unwrap();
         assert!(
             matches!(sel.entry(LaneIdx::new(1)), Some(LaneEntry::Deduped(d)) if d.onto() == LaneIdx::new(0))
         );
@@ -3009,7 +3047,7 @@ mod tests {
         let sel = for_brokkr_test(
             std::slice::from_ref(&required),
             "a",
-            PackageSource::Cli,
+            TestPackageSource::Cli,
             &under(None, Some(false)),
         )
         .unwrap();
@@ -3029,7 +3067,7 @@ mod tests {
         let sel = for_brokkr_test(
             &sweeps,
             "a",
-            PackageSource::DefaultPackage,
+            TestPackageSource::DefaultPackage,
             &debug_of(false),
         )
         .unwrap();
@@ -3037,7 +3075,7 @@ mod tests {
             sel.attempt(LaneIdx::new(0)).unwrap().selection(),
             &Selection::Override {
                 packages: s(&["a"]),
-                provenance: Provenance::ResolvedPackage(PackageSource::DefaultPackage)
+                provenance: Provenance::ResolvedPackage(TestPackageSource::DefaultPackage)
             }
         );
         assert!(matches!(
@@ -3054,7 +3092,7 @@ mod tests {
         let sel = for_brokkr_test(
             &[sweep("default"), twin],
             "a",
-            PackageSource::Cli,
+            TestPackageSource::Cli,
             &debug_of(false),
         )
         .unwrap();
@@ -3069,7 +3107,7 @@ mod tests {
         let sel = for_brokkr_test(
             &[sweep("plain"), server],
             "a",
-            PackageSource::Cli,
+            TestPackageSource::Cli,
             &debug_of(false),
         )
         .unwrap();
@@ -3095,7 +3133,7 @@ mod tests {
         let from_cli = of(cli(&["a"]));
         let from_default = of(Selection::Override {
             packages: s(&["a"]),
-            provenance: Provenance::ResolvedPackage(PackageSource::ProjectDefault),
+            provenance: Provenance::ResolvedPackage(TestPackageSource::ProjectDefault),
         });
         let explicit = of(Selection::Explicit(s(&["a"])));
         assert_eq!(from_cli, from_default);
@@ -3201,7 +3239,7 @@ mod tests {
         let sel = PhaseSelection::for_brokkr_test(
             &[piners_sweep()],
             "piners-vm",
-            PackageSource::Cli,
+            TestPackageSource::Cli,
             &[],
             &debug_of(false),
             &oracle,
@@ -3379,7 +3417,7 @@ mod tests {
         let sel = PhaseSelection::for_brokkr_test(
             &sweeps,
             "piners-vm",
-            PackageSource::Cli,
+            TestPackageSource::Cli,
             &[],
             &debug_of(false),
             &oracle,
@@ -3401,7 +3439,7 @@ mod tests {
     #[test]
     fn brokkr_test_never_dedupes_an_excluded_lane() {
         let sweeps = vec![excluding("excl", &["a"]), sweep("plain")];
-        let sel = for_brokkr_test(&sweeps, "a", PackageSource::Cli, &debug_of(false)).unwrap();
+        let sel = for_brokkr_test(&sweeps, "a", TestPackageSource::Cli, &debug_of(false)).unwrap();
         assert!(matches!(
             sel.entry(LaneIdx::new(0)),
             Some(LaneEntry::Excluded(_))

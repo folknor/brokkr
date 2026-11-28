@@ -39,7 +39,7 @@ pub struct LockInfo {
     pub command: String,
     pub args: String,
     pub project_root: String,
-    /// Every published workload child (one per spawning thread).
+    /// Every published workload child, in registration order.
     pub children: Vec<(u32, String)>,
     /// Mock generations from older records still enter hard-kill preflight.
     pub mocks: Vec<(u32, String)>,
@@ -175,7 +175,7 @@ pub(super) fn rewrite_from_state(fd: RawFd, state: &LockState) -> std::io::Resul
         children: state
             .children
             .iter()
-            .map(|(_, tracked)| tracked.wire())
+            .map(|tracked| tracked.wire())
             .collect(),
         mocks: Vec::new(),
         progress: state.progress,

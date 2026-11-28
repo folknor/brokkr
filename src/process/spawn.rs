@@ -417,6 +417,26 @@ impl ChildPolicy {
         }
     }
 
+    /// Prepare a plain captured child whose program and appended arguments
+    /// can be OS strings. Keep inheritance and stamp the launch at spawn.
+    pub(crate) fn plain_capture(
+        program: &OsStr,
+        cwd: &Path,
+        env: &[(&str, &OsStr)],
+    ) -> FullEnvCommand {
+        let mut cmd = Self::full_env(
+            program,
+            &[],
+            Some(cwd),
+            &FullEnv::inherited(),
+            ChildIsolation::Inherit,
+        );
+        cmd.inner.envs(env.iter().copied());
+        Self::plain().apply_runtime_policy(&mut cmd.inner);
+        cmd.stamp_launch = true;
+        cmd
+    }
+
     /// Apply capability and lifecycle policy after the caller finishes its
     /// command environment. Cargo evaluation remains in `command`.
     pub(crate) fn apply_runtime_policy(self, cmd: &mut Command) {

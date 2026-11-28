@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use crate::error::{DevError, LockError};
 use crate::process::{HostScope, Pid, ProcIdentity, StartTicks};
@@ -94,14 +94,10 @@ struct LockState {
     /// Published in the control-service snapshot so `brokkr lock` can distinguish
     /// acquisition from work.
     draining: bool,
-    /// The workload children brokkr published under the lock, one slot per
-    /// spawning thread so concurrent lanes do not overwrite each other, each
-    /// paired with its starttime token when procfs can identify the child.
-    /// A missing token fails verification closed. Updated by the harness
-    /// each iteration of a bench run; cleared by the orchestrator after the
-    /// captured runner returns. A slot left behind is harmless to a recycled
-    /// PID: `--hard` signals only a generation whose starttime still matches.
-    children: Vec<(std::thread::ThreadId, TrackedProcess)>,
+    /// Workload children in registration order. Each registration owns its
+    /// slot, even when one thread starts multiple children. A missing start
+    /// token fails verification closed.
+    children: Vec<Arc<TrackedProcess>>,
     /// The nested-guard fixture publishes progress through the legacy field.
     progress: Option<(u32, u32)>,
 }
@@ -109,7 +105,7 @@ struct LockState {
 /// A tracked process slot keeps a usable PID for diagnostics and an optional
 /// typed generation token for signalling. Missing start ticks are `None`,
 /// never an empty string that each caller must remember to reject.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct TrackedProcess {
     pid: Pid,
     start: Option<StartTicks>,
@@ -186,6 +182,12 @@ struct LockInner {
 }
 
 impl LockInner {
+    fn state(&self) -> MutexGuard<'_, LockState> {
+        // Updates leave a valid state even if publication panics. The next
+        // update can rewrite the whole record and socket snapshot from it.
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Rewrite the lock file and the service's status snapshot from `state`.
     fn publish(&self, state: &LockState) {
         publish(self.fd.as_raw_fd(), state);
@@ -311,40 +313,19 @@ impl LockGuard {
         }
     }
 
-    /// Record the PID of the child process currently running under the lock
-    /// and its starttime token if available. Rewrite the lock file so
-    /// concurrent `brokkr lock` invocations can see it.
-    ///
-    /// One slot per calling thread: a second call from the same thread
-    /// replaces its earlier child, and concurrent lanes on other threads keep
-    /// theirs. Slots whose process has gone are pruned on every update.
-    pub fn set_child_pid(&self, pid: u32) {
-        let Some(child) = TrackedProcess::capture(pid) else {
-            return;
+    /// Publish a successfully spawned child under this hold. Keep the
+    /// registration until supervision ends. A stop committed since the spawn
+    /// still needs the child to be visible to `brokkr kill --hard`.
+    pub(crate) fn register_child(&self, pid: u32) -> Option<ChildRegistration<'_>> {
+        let registration = ChildRegistration {
+            inner: &self.inner,
+            child: Arc::new(TrackedProcess::capture(pid)?),
         };
-        let me = std::thread::current().id();
-        if let Ok(mut state) = self.inner.state.lock() {
-            state
-                .children
-                .retain(|(thread, tracked)| *thread != me && !tracked.gone());
-            state.children.push((me, child));
-            self.inner.publish(&state);
-        }
-    }
-
-    /// Drop this thread's workload child PID. Called by orchestrators after
-    /// the captured runner returns, so `brokkr lock` stops showing it and
-    /// `--hard` does not have to classify it. Other threads' slots stay,
-    /// except any whose process is provably gone - so a slot set on one
-    /// thread and cleared from another does not linger either.
-    pub fn clear_child_pid(&self) {
-        let me = std::thread::current().id();
-        if let Ok(mut state) = self.inner.state.lock() {
-            state
-                .children
-                .retain(|(thread, tracked)| *thread != me && !tracked.gone());
-            self.inner.publish(&state);
-        }
+        let mut state = self.inner.state();
+        state.children.retain(|tracked| !tracked.gone());
+        state.children.push(Arc::clone(&registration.child));
+        self.inner.publish(&state);
+        Some(registration)
     }
 
     /// Publish legacy progress to verify that a nested guard updates the
@@ -354,10 +335,26 @@ impl LockGuard {
         if total <= 1 {
             return;
         }
-        if let Ok(mut state) = self.inner.state.lock() {
-            state.progress = Some((run, total));
-            self.inner.publish(&state);
-        }
+        let mut state = self.inner.state();
+        state.progress = Some((run, total));
+        self.inner.publish(&state);
+    }
+}
+
+/// The holder record entry owned by one supervised child.
+#[must_use = "the child is unpublished when its registration drops"]
+pub(crate) struct ChildRegistration<'a> {
+    inner: &'a LockInner,
+    child: Arc<TrackedProcess>,
+}
+
+impl Drop for ChildRegistration<'_> {
+    fn drop(&mut self) {
+        let mut state = self.inner.state();
+        state
+            .children
+            .retain(|tracked| !Arc::ptr_eq(tracked, &self.child) && !tracked.gone());
+        self.inner.publish(&state);
     }
 }
 
@@ -1352,29 +1349,28 @@ mod tests {
     #[test]
     fn nested_guard_forwards_state_to_the_lock_file() {
         let path = tmp_lock("forwarding.lock");
-        let outer = acquire_at(&path, &ctx(), &INERT).unwrap();
+        let _outer = acquire_at(&path, &ctx(), &INERT).unwrap();
         let nested = acquire_at(&path, &ctx(), &INERT).unwrap();
 
-        nested.set_child_pid(4242);
+        let child = nested.register_child(4242).unwrap();
         nested.set_progress(2, 5);
 
         let contents = std::fs::read_to_string(&path).unwrap();
         assert!(contents.contains("child_pid=4242"), "got: {contents}");
         assert!(contents.contains("progress=2/5"), "got: {contents}");
 
-        // And the clear forwards too - via the outer handle, proving both
-        // handles mutate the same state. Every key stays present (always-emit
-        // format), but with an empty value.
-        outer.clear_child_pid();
+        // Every key stays present (always-emit format), with an empty child
+        // value once the registration ends.
+        drop(child);
         let contents = std::fs::read_to_string(&path).unwrap();
         assert!(contents.contains("child_pid=\n"), "got: {contents}");
     }
 
-    /// Concurrent lanes publish one child each; clearing on one thread leaves
-    /// the other's slot, and the first slot stays readable as `child_pid` by
-    /// readers that know only the single key.
+    /// One thread can publish multiple children. Dropping a registration on
+    /// another thread leaves the other slot, and the first slot is readable
+    /// as `child_pid` by readers that know only the single key.
     #[test]
-    fn child_slots_are_per_thread() {
+    fn child_slots_follow_their_registrations() {
         let path = tmp_lock("child-slots.lock");
         let guard = acquire_at(&path, &ctx(), &INERT).unwrap();
         let me = std::process::id();
@@ -1383,14 +1379,8 @@ mod tests {
             .parent()
             .unwrap()
             .get();
-        guard.set_child_pid(me);
-        let other = LockGuard {
-            inner: Arc::clone(&guard.inner),
-            maintenance_pending: false,
-        };
-        std::thread::spawn(move || other.set_child_pid(parent))
-            .join()
-            .unwrap();
+        let first = guard.register_child(me).unwrap();
+        let _second = guard.register_child(parent).unwrap();
         let info = parse_lock_contents(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let pids: Vec<u32> = info.children.iter().map(|(pid, _)| *pid).collect();
         assert_eq!(pids, vec![me, parent]);
@@ -1399,7 +1389,9 @@ mod tests {
             contents.contains(&format!("child_pid={me}\n")),
             "{contents}"
         );
-        guard.clear_child_pid();
+        std::thread::scope(|scope| {
+            scope.spawn(move || drop(first)).join().unwrap();
+        });
         let info = parse_lock_contents(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let pids: Vec<u32> = info.children.iter().map(|(pid, _)| *pid).collect();
         assert_eq!(pids, vec![parent]);

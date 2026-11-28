@@ -111,6 +111,24 @@ exclude = ["src/clean/layout.rs", "src/user_dirs.rs", "src/user_dirs/paths.rs", 
 region = "string"
 message = "construct .brokkr paths through ProjectState, a project layout, or user_dirs"
 
+# Read the effective Cargo home through the shared resolver. Setting the
+# variable, passing its name to Cargo, and naming it in diagnostics are valid.
+[[textlint]]
+name = "cargo-home-has-one-resolver"
+pattern = '\b(?:(?:var(?:_os)?|get(?:_env)?(?:_os)?|contains(?:_key)?|source|non_empty_var|env)\s*(?:::\s*<[^>\r\n]{1,80}>)?\s*|(?:env|option_env)!\s*)\(\s*(?:OsStr::new\s*\(\s*)?(?:r#*)?"CARGO_HOME"'
+paths = ["src/**/*.rs", "build.rs"]
+exclude = ["src/user_dirs.rs"]
+multiline = true
+message = "resolve Cargo home through crate::user_dirs::cargo_home with the Cargo child's cwd and environment"
+
+# These launch sites take native paths, or validate them where Cargo requires
+# a text argument. Keep display formatting out of those values.
+[[textlint]]
+name = "launch-paths-keep-their-spelling"
+pattern = '\.display\(\)\s*\.to_string\(\)'
+paths = ["src/runnables.rs", "src/passthrough_cmd.rs", "src/main_parts/bootstrap.rs"]
+message = "pass the path directly or validate UTF-8 at the text boundary"
+
 # The toolchain probe has one owner, which caches it per invocation. The guard
 # binary's argument classifier recognises the flag; it never runs it.
 [[textlint]]

@@ -32,13 +32,16 @@ pub(crate) fn isolated_dir_env<S: AsRef<OsStr> + ?Sized>(
     .flatten()
 }
 
-/// The worktree's directory pins for Cargo callers using string pairs.
-pub(crate) fn worktree_env(build_root: &Path) -> Vec<(String, String)> {
-    crate::worktree::isolated_target_dir(build_root).map_or_else(Vec::new, |dir| {
-        isolated_dir_env(dir.as_os_str(), |key| std::env::var_os(key))
-            .map(|(key, value)| (key.to_owned(), value.to_string_lossy().into_owned()))
-            .collect()
-    })
+/// The worktree's pins for callers that discover artifacts with Cargo's
+/// JSON metadata, which also has to represent the worktree paths as text.
+pub(crate) fn worktree_env(build_root: &Path) -> Result<Vec<(String, String)>, DevError> {
+    let Some(dir) = crate::worktree::isolated_target_dir(build_root) else {
+        return Ok(Vec::new());
+    };
+    let dir = crate::utf8_path::path_str(&dir)?;
+    Ok(isolated_dir_env(dir, |key| std::env::var_os(key))
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect())
 }
 
 /// Project + profile-aware env vars set on every cargo test/build
@@ -365,7 +368,10 @@ pub(crate) fn place_sweep_rustdocflags<'t>(
             &additions,
         )?
     };
-    if !placement.certain && !cfg.is_empty() && first_rustdoc_guess_notice(&sweep.label) {
+    if !placement.certain
+        && !cfg.is_empty()
+        && crate::check_cmd::first_rustdoc_guess_notice(&sweep.label)
+    {
         crate::output::warn(&format!(
             "sweep '{}': a `target.*.rustdocflags` table in the cargo config could not be \
              judged, so its rustflags cfg rides `--config build.rustdocflags` and may not reach \
@@ -380,16 +386,6 @@ pub(crate) fn place_sweep_rustdocflags<'t>(
         env.push((key.clone(), value.clone()));
     }
     Ok(placement.env)
-}
-
-/// True the first time a sweep label asks, for the once-per-run guess warning.
-fn first_rustdoc_guess_notice(label: &str) -> bool {
-    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-        std::sync::OnceLock::new();
-    SEEN.get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(label.to_owned())
 }
 
 /// Combine the sweep's profile-defined env with the project's

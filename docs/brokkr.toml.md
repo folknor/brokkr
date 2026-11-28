@@ -285,10 +285,12 @@ names is still read as a hostname section:
 A host section is a table named after a machine's hostname, holding that
 host's options. `[host.NAME]` is also accepted and lets a hostname use a
 reserved section name, such as `[host.test]`. A host table must set at least
-one supported option, and brokkr rejects unknown fields inside one.
+one supported option, and brokkr rejects unknown fields inside one. Declaring
+the same hostname in both forms is a config error.
 
-brokkr matches the kernel hostname as UTF-8. A command that needs the name
-for host paths or run records reports the error if it can't read the name.
+brokkr matches the full UTF-8 kernel hostname exactly, including case. A
+command that needs the name for host paths or run records reports the error
+if it can't read the name.
 
 When host sections exist but none names this machine, defaults apply
 silently on ordinary commands, since a config shared across machines is
@@ -298,23 +300,19 @@ interprets any table with a valid host shape as a host, even if its name
 resembles a misspelled section. `[pbfhogg]` is an ordinary hostname section;
 a `[pbfhogg.library]` table fails to load as an unknown host field.
 
-Datasets belong to a host. The `data` and `scratch` paths are relative to
-the project root when written as relative paths. The defaults are `data`
-and `data/scratch`. A custom `data` leaves the scratch default in place.
+Datasets belong to a host. brokkr joins relative `data`, `scratch` and
+`output` paths to the project root and uses absolute paths as written.
+It preserves their spelling so filesystem lookup follows a symlink before
+processing a later `..`. The respective defaults are `data`, `data/scratch`
+and `data/tilegen`. Each path defaults independently.
+
 Only `brokkr env`'s storage report reads `target`. It uses cargo's target
 dir when the key is absent. Builds and `brokkr clean` use cargo's target dir.
 
-**Host features.** brokkr adds a host's `features` to these builds:
-
-- measured-request builds, through the shared build context
-- the `passthrough` path
-- a script bench's build (`brokkr bench`), before the bench's own `features`
-
-Standalone `run`, `install`, `check`, `clippy`, `test` and Criterion `crit`
-use their own cargo default or sweep feature selection and don't inherit host
-features. Where a path applies host features, CLI `--features` add to them,
-with duplicates removed. This list is the complete policy for which cargo
-builds inherit host features.
+**Host features.** brokkr adds a host's `features` only to `passthrough`
+and script bench builds. When the host supplies features, brokkr starts
+with that list and appends distinct extras from `passthrough`'s
+`--features` or the bench's `features`.
 
 **port.** A host's `port` is for the project's own tools, which read it from
 the composed config (nidhogg's do). No built-in command reads it; a script
@@ -324,8 +322,7 @@ bench-config`).
 **elivagar's host keys.** Elivagar uses `output` for its durable tilegen
 store and `[HOST.tilegen.NAME]` for tilegen settings. A tilegen block
 accepts any table contents and counts as host content. A script bench sees
-both in the resolved view's `host` table. Relative `output` resolves against
-the project root and defaults to `data/tilegen` (`brokkr man bench-config`).
+both in the resolved view's `host` table (`brokkr man bench-config`).
 
 **verify_reference_budget.** This host key is retired: a host that sets it
 loads, and no command acts on the value. The value must still be a valid byte
@@ -371,7 +368,8 @@ a bookkeeping update.
 total grows with the number of projects that use worktrees. Only a global
 byte budget could promise never to fill the disk; a count is a proxy for the
 real constraint, bytes. The bookkeeping records last-use time but not
-worktree size.
+worktree size. Before the Unix epoch, brokkr leaves the last-use record as
+it was.
 
 Eviction obeys two rules:
 

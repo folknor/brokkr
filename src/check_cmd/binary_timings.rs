@@ -219,13 +219,25 @@ pub(crate) struct Observed {
     pub(crate) completed: Vec<(String, Duration)>,
 }
 
+/// The timing store needs a usable wall stamp for both observations and
+/// expiry. Preserve its previous state while the clock is before the epoch.
+pub(crate) fn timings_record_now(state_root: &Path, entry: &str, observed: &[Observed]) {
+    let Ok(now) = crate::wall_clock::since_unix_epoch(std::time::SystemTime::now()) else {
+        output::detail(&format!(
+            "could not record test timings for {entry}: the system clock is before the Unix epoch"
+        ));
+        return;
+    };
+    timings_record(state_root, entry, observed, now.as_secs());
+}
+
 /// Merge this sweep's observations into the store and write it back.
 ///
 /// Per test name: a completed observation replaces that name's record (the
 /// last sample of a name within the run wins), and every name the run did not
 /// complete - unselected, ignored, unstarted, hung - keeps its record. Names
 /// unobserved for [`RETENTION_SECS`] are then dropped store-wide.
-pub(crate) fn timings_record(state_root: &Path, entry: &str, observed: &[Observed], now: u64) {
+fn timings_record(state_root: &Path, entry: &str, observed: &[Observed], now: u64) {
     let path = store_path(state_root);
     let mut store = TimingHistory::read(&path).or_empty(
         &path, entry, "merging observations into an empty history",
@@ -273,14 +285,6 @@ fn expire(store: &mut Store, now: u64) {
         binaries.retain(|_, tests| !tests.is_empty());
     }
     store.retain(|_, binaries| !binaries.is_empty());
-}
-
-/// Unix seconds now, for [`timings_record`]; zero on a clock before the epoch,
-/// which only delays expiry.
-pub(crate) fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 #[cfg(test)]

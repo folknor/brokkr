@@ -42,10 +42,16 @@ required: `check` doesn't collect trailing arguments, so an unrecognised
 brokkr flag is a parse error rather than a token silently forwarded to
 `cargo test`.
 
+A Cargo positional test name also filters tests in the direct and nextest
+lanes. For example, `brokkr check -- --test cli_sort parses_paths` builds
+the `cli_sort` target and selects tests matching `parses_paths`.
+
 A libtest option operand stays with its option even if it starts with a dash.
 For example, `brokkr check -- -- --skip --ignored` skips names containing
-`--ignored`. See [Process isolation](check.test-lanes.md#process-isolation)
-for how the isolated lane applies name filters.
+`--ignored`. If you pass libtest `-Z unstable-options`, brokkr uses that
+option to enable its JSON event stream. See
+[Process isolation](check.test-lanes.md#process-isolation) for how the
+isolated lane applies name filters.
 
 The test phase fails when a successful `cargo test` ran zero tests (no
 suites, or filters excluded everything), so a too-narrow profile and filter
@@ -294,8 +300,9 @@ brokkr reserves the log before taking the lock and opens it under the lock,
 before the compile-lease drain and toolchain narration. Waiting commands
 can't open or prune logs. An open failure warns and keeps history. Names
 advance past the newest visible same-kind stamp even after a clock rollback.
-If the next name exceeds the filesystem's length limit, the open fails and
-the command continues without a log. If brokkr can't list the whole
+Before the Unix epoch, brokkr advances the visible sequence or starts at 1
+when it sees no same-kind logs. If the next name exceeds the filesystem's
+length limit, the open fails and the command continues without a log. If brokkr can't list the whole
 directory, it warns and prunes using the entries it could read. Unseen logs
 can leave a kind above its retention limit. brokkr also warns when it can't
 size a log or remove a log it selected for pruning.

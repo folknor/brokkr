@@ -490,7 +490,8 @@ reading two clocks in turn. A reader places the child on the host trace at
 `launch_us`, and closes its timeline at `interval_us`, or at the wall when
 that is absent. A child stored before the field existed has neither, and a
 reader falls back to the wall and to the block start plus the origin offset,
-which a suspend misplaces.
+which a suspend misplaces. The sidecar reader also warns and uses the wall
+if it encounters a negative stored interval.
 
 Publication refuses a negative reading or span. Schema step 14 keeps them as
 the `children` columns `boot_launch_us` and `boot_interval_us`; the reader
@@ -674,10 +675,9 @@ a missing file is `None`, which a reader treats as no history. A store at
 the current version opens read-only and `query_only`. One on an older
 version is migrated first, then reopened read-only. The migration uses a
 writable connection opened without `SQLITE_OPEN_CREATE`, so a file removed
-in between is an error, not a fresh store. A newer or negative stamp, and a
-file with tables but no stamp, are refused, as by `Store::open`. The
-promise is about the database file: SQLite may make the `-wal` and `-shm`
-files a WAL read needs.
+in between is an error, not a fresh store. Reads apply the version and
+unstamped schema checks described in The migration chain. SQLite may make
+the `-wal` and `-shm` files a WAL read needs.
 
 The listing queries live here, not in the reader, so a results server
 answers the same queries from the same SQL. `RunFilter` always names a
@@ -820,12 +820,12 @@ A client reads the envelope through `Failure::classify_attempt`:
 - The client uses the envelope's `retry` value and includes its kind and
   message in the diagnostic.
 - A body without a well-formed envelope (a proxy's page, hyper's own
-  refusal of malformed HTTP, a truncated answer) is classified by its
-  status alone, whatever its headers.
+  refusal of malformed HTTP, a truncated answer) leaves application
+  uncertain. The client uses the status to decide whether to retry.
 
 **What a client owes the contract.** `applied: false` speaks for that
 attempt only. A publication can become uncertain through no answer,
-`commit_uncertain`, an uncertain `wait_expired`, `internal`, or a 5xx
+`commit_uncertain`, an uncertain `wait_expired`, `internal`, or any error
 without an envelope. Once any attempt is uncertain, the publication stays
 uncertain across later refusals and proved-unapplied attempts, since the
 uncertain one may still commit. Only a successful answer (`stored` or
@@ -841,12 +841,12 @@ every request.
 **brokkr's client** (`src/bench/remote.rs`) keeps those duties, with these
 rules of its own:
 
-- **By status alone**, for an answer without a well-formed envelope: a 4xx
-  is proved unapplied and final, and 408 and 429 are unapplied and
-  retryable. A 4xx without an envelope was refused before a brokkr server
-  ran the request, by a proxy or by the HTTP layer on malformed HTTP; this
-  assumes an intermediary uses its statuses faithfully. Anything else, a
-  proxy's bare 502 or 503 included, is uncertain and retryable.
+- **By status alone**, a 4xx without a well-formed envelope leaves the
+  outcome uncertain. A reverse proxy can replace an answer after forwarding
+  a write on any route, including a route that bypasses the configured proxy.
+  Only 408 and 429 can retry among these 4xx responses, under the ordinary
+  retry budget. Other bare statuses, including 502 and 503, are retryable
+  and can grant the extra attempt described below.
 - **A transport error** is proved unapplied only when the connection never
   existed: the name didn't resolve, connecting timed out, or the
   connection was refused. Each attempt makes one fresh connection (no
@@ -860,9 +860,9 @@ rules of its own:
 - **Retries** (`src/bench/publication.rs`) start only inside a window from
   the first attempt and under a cap: 120s and 8 attempts for a
   publication, 20s and 6 for a read or the probe, with a backoff from
-  250 ms. A publication whose uncertainty is latched gets one attempt past
-  either limit, so an attempt that timed out late still has a
-  republication to settle it.
+  250 ms. An uncertain publication can start one retry past either limit,
+  so an attempt that timed out late still has a republication to settle it.
+  A 4xx without a well-formed envelope alone cannot grant that extra retry.
 - **Retries end** on a final failure. A pending stop ends them after the
   first attempt, during a backoff too, but never cuts the attempt in
   flight. brokkr takes no pause when no attempt would follow it, and checks
@@ -912,8 +912,11 @@ frozen-step test pins each shipped step's text by digest.
 
 Sample columns are spelled out in the step that adds them. A test holds
 them to the store's sample fields and those to the sidecar's, so a new
-`/proc` field needs a new step. Opening refuses a store stamped newer than
-the code, and a file with tables but no stamp, which isn't a bench store.
+`/proc` field needs a new step. A writable open checks the stamp and any
+unstamped schema in one snapshot before requesting WAL. It refuses a newer
+or negative stamp. For an unstamped file it refuses schema entries whose
+names fall outside the SQL `LIKE 'sqlite_%'` pattern. The migration
+transaction repeats those checks before applying pending steps.
 Tables are `STRICT`, and the checks that tie an outcome to its result,
 failure and verdict columns are in the schema as well as in validation.
 

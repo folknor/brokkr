@@ -1081,6 +1081,16 @@ Seeding leaves a symlink's target untouched.
 The fixture's `Cargo.lock` must be gitignored because brokkr rewrites the
 entry every run.
 
+Before seeding, brokkr saves the previous lock state in the project's
+`.brokkr` directory. After a hard exit, the next fixture-lint phase in that
+checkout restores the pending lock before inspecting fixtures. If the
+previous Cargo resolver is still active, the phase reports the pending seed
+and leaves it for a later run.
+
+With `--commands`, brokkr shows the target-directory probe and both locked
+metadata queries with their working directories. A main-workspace query
+can reuse a result from earlier in the same check.
+
 **Path identity** is always checked. Every path package in the fixture's
 resolve other than its root must be a path package of the main resolve, with
 the same name, version and canonical manifest. Every direct dependency of the

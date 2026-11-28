@@ -15,13 +15,6 @@ Findings from the hygiene hunt: values with more than one owner, and assumptions
    and they are never deduplicated through git history. Carry the context
    inline instead.
 
-## HOST-001 - Cargo home has two resolvers
-
-Sites: `src/user_dirs.rs` (`cargo_home`), `src/rustflags.rs` (`cargo_home`), `src/guard.rs`, `src/build_info.rs`, `src/crit_cmd/stamp.rs`.
-One resolver (`user_dirs::resolve_cargo_home`) now owns the rule for all callers. Still open: a text rule against reading `CARGO_HOME` outside the resolver; Cargo 1.99 lexically normalises the home path (a symlink before `..` can pick a different directory) while brokkr keeps 1.98 semantics; install converts `--root` through `display()`.
-Enforcement: the text rule.
-Reported by: test-runner, cargo-integration, launch-and-install, lock, config-cli-startup, host-fs-output, worktree-clean-git-deps.
-
 ## HOST-002 - HOME has several meanings in one invocation
 
 Sites: `src/user_dirs/paths.rs`, `src/user_dirs.rs`, `src/history.rs` (redaction), `src/bin/results_server/deploy.rs`, `src/config_parts/user.rs` (`BROKKR_USER_CONFIG`).
@@ -32,15 +25,15 @@ Reported by: lock, process-and-reservations, results-server-and-stores, config-c
 ## HOST-004 - Hostname observation is hidden in the config parser
 
 Sites: `src/config_parts/parser.rs`, `src/env.rs`, `src/bench/view.rs`, `../elivagar/crates/devkit/src/config.rs`, `../pbfhogg/crates/devkit/src/datasets.rs`.
-One cached hostname read lives in `src/host/hostname.rs` with the OS error, and host selection distinguishes match, empty and unmatched. Sibling conformance fixtures and the host-features schema comment remain.
-Enforcement: shared fixtures with the elivagar and pbfhogg devkits.
+brokkr has one cached hostname reader with three selection outcomes, and shared fixtures in `src/host/fixtures/selection.toml` pin them. Only sibling adoption is open: the elivagar and pbfhogg devkits do not yet run the fixtures, and elivagar's duplicate-spelling behaviour differs from brokkr's refusal.
+Enforcement: the shared fixtures run by the elivagar and pbfhogg devkits.
 Reported by: config-cli-startup, host-fs-output, visual-projects.
 
 ## HOST-005 - Host data paths are resolved by three readers
 
 Sites: `src/config_parts/parser.rs`, `src/bench/view.rs`, `src/bench/runner/mod.rs`, `../elivagar/crates/devkit/src/config.rs`.
-`data`, `scratch` and `output` resolve through one owner with the Lua projection unchanged, and the runner keeps the configured scratch spelling. A symlink fixture and sibling path parity are open.
-Enforcement: a symlink fixture and shared fixtures with the sibling devkits.
+`data`, `scratch` and `output` resolve through one owner, and `src/host/fixtures/data-paths.toml` pins defaults, absolute overrides, root-relative paths and a symlink-then-`..` case. Only sibling path parity is open: the elivagar and pbfhogg devkits do not yet run the fixtures.
+Enforcement: the shared fixtures run by the sibling devkits.
 Reported by: bench, config-cli-startup, visual-projects.
 
 ## HOST-006 - Startup OS inputs are captured in several places
@@ -53,8 +46,8 @@ Reported by: config-cli-startup, host-fs-output, lock.
 ## HOST-007 - Non-UTF-8 paths survive some paths and change meaning on others
 
 Sites: `src/runnables.rs`, `src/passthrough_cmd.rs`, `src/build_purpose.rs`, `src/build_purpose/environment.rs`, `src/main_parts/bootstrap.rs`, `src/target_platform.rs`, `src/rustflags.rs`, `src/launch/probed.rs`, `src/bench/view.rs`.
-Install renders the package dir and root through `display()` into argv. Passthrough converts its executable that way although spawn takes `OsStr`. The worktree target override goes through `display()`. `build` prints its path through `display()` as shell-consumed data, so a newline breaks the one-line contract. Compiler and wrapper selection drop non-UTF-8 values and try lower-priority inputs, while launch receipts keep bytes. Bench path projection alternates between explicit refusal and lossy spelling.
-Enforcement: OS-native argv and path types through spawn. A lint against display-to-argv conversion. A data-path writer with defined framing.
+Passthrough spawns the native executable path, install passes the original spelling and reports what Cargo's text parser cannot take, compiler and wrapper paths keep their bytes, and `build` writes exact path bytes plus one LF. The probe keeps Cargo's fallback for tool environment values that are not UTF-8 and the bench Lua projections keep their lossy values, both deliberate. Still open: sweep runtime environment paths, direct-test Cargo `[env]` overlays, and compiler `sysroot` and `target-libdir` output pass through lossy decoding.
+Enforcement: OS-native values through those remaining readers.
 Reported by: cargo-integration, launch-and-install, bench.
 
 ## HOST-008 - CPU budgets are resolved independently by each consumer
@@ -77,13 +70,6 @@ Sites: `src/process/mod.rs`, `src/process/table.rs`, `src/process/inflight.rs`, 
 `/proc/uptime` is parsed in the watchdog, lock collector, lock presentation and in-flight report with different precision and fallbacks. `_SC_CLK_TCK` is read again by the watchdog and sidecar rendering: 100 on failure in one, `None` in the helper, zero age in the watchdog. Sidecar normalises historical CPU ticks with the viewer's tick rate because evidence stores no source rate. Bench trace rereads the boot id and accepts any nonempty string, while process safety uses `BootId`. `ProcStat` drops a whole row on invalid-UTF-8 `comm`, maps invalid fields to absence and missing RSS to zero. Serve reimplements boot, PID-namespace and time-namespace discovery despite `HostScope::current`.
 Enforcement: one procfs capability with typed boot, namespace, tick and uptime facts and explicit unknowns. Persist the tick rate with new evidence. Ban direct `_SC_CLK_TCK` outside the adapter.
 Reported by: check-orchestration, lock, process-and-reservations, results-server-and-stores, host-fs-output, bench, worktree-clean-git-deps.
-
-## HOST-014 - Clock acquisition and calendar arithmetic leak policy
-
-Sites: `src/boot_clock.rs`, `src/output/child.rs`, `build.rs`, `src/civil_date.rs`, `src/deps/ccu.rs`, `src/bin/fstrim_helper.rs`, `src/bench/runner/mod.rs`, `src/bench/marking.rs`.
-The calendar core is shared with `build.rs`, `ccu` validates dates and offsets, marks refuse pre-epoch time, the fstrim helper checks every clock read, and `BootElapsed::try_decoded_us` exists. Still open: the sidecar bench reader uses the compatibility decoder (warns and shows zero for a negative span); the supervisor drops its end-read cause; pre-epoch zero fallbacks remain in `src/bench/runner/mod.rs`, `src/run_log.rs`, `src/check_cmd/accounting/journal.rs`, `src/check_cmd/binary_timings.rs`, `src/worktree_record.rs` and `src/serve.rs`.
-Enforcement: one clock interface with paired readings, and fallible decoding at the remaining callers.
-Reported by: launch-and-install, host-fs-output, process-and-reservations, worktree-clean-git-deps, bench.
 
 ## HOST-016 - The disk gate guesses where builds write
 
@@ -160,10 +146,3 @@ An index exists, and `ceilings.rs` asserts ordering at compile time. It omits, p
 Some couplings are unchecked: the client's 330 s attempt against a 20 s read window, egress left out of the server's phase assertion, and the 2^53 exact-integer bound plus the 16 MiB and depth-64 caps spelled across layers in bench.
 Enforcement: typed policy catalogues per owner (purpose, unit, default, override) that generate the index and expose effective values. Inject clocks and sleepers. A source rule against new policy literals at call sites. Assert the relationships between coupled values.
 Reported by: all thirteen scopes.
-
-## HOST-037 - Two ProcDirectory types and two PackageSource types
-
-Sites: `src/sidecar.rs`, `src/process/inflight.rs`, `src/check_cmd/`, `src/cargo/metadata.rs`.
-`ProcDirectory` exists in both the sidecar (namespace check, `openat` with `O_NOFOLLOW`) and the lock-wait snapshot (`ProcStat` identity, reads through `/proc/self/fd`). Separately, `check_cmd::PackageSource` and `cargo::metadata::PackageSource` are unrelated types with one name.
-Enforcement: one `process::ProcDirectory` with both checks, and rename the check-side type.
-Reported by: wave 10 reconciler (lateral).

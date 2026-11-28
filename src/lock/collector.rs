@@ -424,8 +424,11 @@ fn mark_cgroup(
 /// the token could have been the proof for still matters: one that is already
 /// a member (descendant or cgroup) is counted as a row, the holder is not a
 /// member of itself, and one that started before the hold began cannot carry a
-/// token minted by it. When the hold's start is unavailable in ticks, use
-/// the holder's own start if known.
+/// token minted by it. The cutoff sits one second before the hold's start, a
+/// margin for the uptime and elapsed readings, so a process started just
+/// before the hold still counts. When the hold's start is unavailable in
+/// ticks, use the holder's own start if known; with neither, every candidate
+/// counts.
 fn count_unreadable(
     root: Option<u32>,
     cutoff: Option<u64>,

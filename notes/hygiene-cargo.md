@@ -45,26 +45,12 @@ Every builder that pinned only the target directory now pins the build directory
 Enforcement: one artifact and intermediate directory plan consumed by the gate.
 Reported by: convention-gates, cargo-integration, launch-and-install, worktree-clean-git-deps.
 
-## CARGO-014 - Plan, build, listing and execution observe configuration separately
-
-Sites: `src/check_cmd/prepare.rs`, `src/check_cmd/test_phase.rs`, `src/check_cmd/diagnostics.rs`, `src/check_cmd/selection.rs`, `src/test_cmd/plan.rs`, `src/test_cmd/run.rs`.
-Lanes without a build reuse their environment observation, the test phase reports actual lint placement, and focused `test` now runs selection under the prepare clock and checks `--timeout` on doc-only lanes before support builds. Eager validation stays partial, since scripts and Cargo children can write inputs later steps need, and direct launch is still validated after prebuild.
-Enforcement: none beyond the documented ordering.
-Reported by: check-orchestration, test-runner.
-
 ## CARGO-016 - Reserved target-directory names are weaker than ownership
 
 Sites: `src/target_namespace.rs`, `src/clean/layout.rs`, `src/clean.rs`, `src/check_cmd/fixture_lint/mod.rs`, `src/test_scratch.rs`.
 The reservation applies to profiles selected through brokkr. Cargo or another user of a shared target root can create `fixture-*`, `unify-*` or `rustflags-*` dirs that cleanup will claim. Comparison is case-sensitive, so two fixture names that differ only in case alias on a case-insensitive store. The bare prefix is rejected as a profile but skipped by cleanup. `read_dir` errors are lost and size walks undercount silently. Removed fixture entries leave output until an explicit clean. `target/test-tmp` is spelled by both the scratch allocator and the fixture classifier. The guard probe script writes a checkout-keyed dir under the target root under a name absent from the namespace.
 Enforcement: allocate isolated outputs in a brokkr-owned cache root and clean only through it, or through positive ownership records.
 Reported by: convention-gates, cargo-integration, test-runner, worktree-clean-git-deps, launch-and-install, lock.
-
-## CARGO-017 - Cargo config stripping has gaps at its boundary
-
-Sites: `src/cargo_config_strip/transaction.rs`, `src/cargo_config_strip/mod.rs`, `src/rustflags.rs`, `src/git/tree_state.rs`.
-The transaction gaps are closed and documented. The read-only audit in `src/tree_policy.rs` still checks the leaf by pathname and reopens it, so a replacement can cause a symlink read or a FIFO wait.
-Enforcement: a nonblocking no-follow open validated on the descriptor.
-Reported by: convention-gates, cargo-integration, config-cli-startup.
 
 ## CARGO-018 - Tree policy edits the user's checkout under a lifetime set by convention
 
@@ -143,13 +129,6 @@ Every caller of `project_info` passes `Some(root)`. Production plain-run plans l
 Enforcement: require an explicit root, typed plan modes, and owned handoff types (`ResolvedLane` to `BuiltLane` to `ListedLane`), and drop stale suppressions.
 Reported by: launch-and-install, cargo-integration, check-orchestration.
 
-## CARGO-039 - Phase and shape identity have parallel definitions
-
-Sites: `src/check_cmd/check_plan.rs`, `src/check_cmd/phase.rs`, `src/check_cmd/selection.rs`, `src/test_runner/plan.rs`.
-Planning, execution and audit share one phase schedule and the shape identities share compile fields. Audit presentation for unconfigured or inert hooks still differs from execution, which enters them for their log lines.
-Enforcement: none beyond that presentation.
-Reported by: check-orchestration, test-runner.
-
 ## CARGO-040 - Worktree link and container used as ownership records
 
 Sites: `src/worktree.rs`.
@@ -160,8 +139,8 @@ Reported by: worktree-clean-git-deps, cargo-integration.
 ## CARGO-041 - The worktree sibling-dependency resolver has its own manifest rules
 
 Sites: `src/worktree.rs`, `src/deps/workspace_dep.rs`.
-Path placement and link verification are in. The shared manifest reader in `src/manifest.rs` can block on a FIFO, the sibling-manifest Git inventory uses the capped capture so a large index can fail admission, Cargo config path overrides bypass the scan and a non-UTF-8 checkout name becomes `project`.
-Enforcement: a nonblocking regular-file manifest reader and a streaming inventory.
+The shared manifest reader now opens without waiting for a FIFO and refuses a non-regular target, keeping symlinks to regular manifests. Still open: the sibling-manifest Git inventory uses the capped capture, so a large index can fail admission, and Cargo config path overrides bypass the scan. The `project` fallback for a non-UTF-8 checkout name is deliberate and commented in `src/worktree.rs`, since changing it needs a migration of slots, Git registrations and worktree records.
+Enforcement: a streaming inventory.
 Reported by: worktree-clean-git-deps.
 
 ## CARGO-043 - Worktree retention and removal depend on call order
@@ -174,8 +153,8 @@ Reported by: worktree-clean-git-deps, process-and-reservations, config-cli-start
 ## CARGO-046 - LFS admission speaks with more certainty than it has
 
 Sites: `src/worktree_lfs.rs`.
-Pointer recognition, the warning wording and its bounded escaped preview are fixed, and the 1,024-byte gate is kept deliberately (commented at the site). Still open: stored comparisons print the first pointer path verbatim (`src/bench/results/compare.rs`), stored paths can collapse distinct non-UTF-8 names, and a large `ls-tree` response can hit the shared 16 MiB capture cap (`src/output/child.rs`).
-Enforcement: escape stored paths at render, and stream the NUL-framed inventory through the Git runner.
+Stored comparisons now render the pointer path through the same escaped, bounded preview as admission. Still open: stored paths are kept as lossy text, so distinct non-UTF-8 names can collapse, and a large `ls-tree` response can hit the shared 16 MiB capture cap.
+Enforcement: a compatible raw-path representation in the store, and the NUL-framed inventory streamed through the supervised Git runner.
 Reported by: worktree-clean-git-deps.
 
 ## CARGO-047 - Cleanup's ownership claims exceed its evidence
@@ -185,25 +164,11 @@ Prefix matches claim any directory with a nonempty suffix. The retired library s
 Enforcement: a dedicated brokkr cache root, a typed cleanup plan with a read-only planning pass, module-level mutation access, and independent step results.
 Reported by: worktree-clean-git-deps, cargo-integration, process-and-reservations, visual-projects.
 
-## CARGO-048 - The helper staging sweep drops errors
-
-Sites: `src/launch/helper.rs`.
-Maintenance now scans writer-owned recovery enumerators and reports partial and inaccessible directories; deletion under the hold and old-layout peer recovery are deliberate (commented in `src/maintenance.rs`). The helper's separate publication-time staging sweep still drops individual iterator and file-type errors.
-Enforcement: report them through the same scan diagnostics.
-Reported by: worktree-clean-git-deps, launch-and-install.
-
-## CARGO-049 - fmt and wc leave runtime choices to callers
-
-Sites: `src/main_parts/bootstrap.rs`, `src/runnables.rs`, `src/wc.rs`, `src/gremlins.rs`.
-fmt keeps its conditional hold by design (commented), and wc streams and reports unreadable files once. wc follows symlinks, so a `.rs` link to a FIFO can block it, and non-UTF-8 names render with replacement characters.
-Enforcement: a nonblocking regular-file open in wc.
-Reported by: worktree-clean-git-deps.
-
 ## CARGO-050 - Deps graph projection has its own view of the host
 
 Sites: `src/deps/mod.rs`, `src/cargo/metadata.rs`, `src/deps/duplicate_version.rs`, `src/deps/focus.rs`.
-Full deps and focus share a target input defaulting to Cargo's configured compiler, and projection keeps undecided edges. There is no CLI target selection, no live Cargo differential coverage, and feature resolution stays one snapshot.
-Enforcement: differential fixtures against Cargo.
+A live differential test in `src/cargo/metadata.rs` now compares the projection with `cargo metadata --filter-platform` for Linux and Windows over a five-package fixture (ids, edges with kinds and selectors, Normal-edge reachability). Still open: there is no CLI target selection, feature resolution stays one snapshot, and the fixture has no optional dependencies or pairs that carry inactive kinds beside active ones.
+Enforcement: extend the differential fixture to optional dependencies and multi-kind pairs.
 Reported by: worktree-clean-git-deps, cargo-integration.
 
 ## CARGO-052 - Crit baselines can describe a different tree from the one measured
@@ -212,10 +177,3 @@ Sites: `src/crit_cmd/mod.rs`, `src/crit_cmd/discover.rs`, `src/crit_cmd/stamp.rs
 `crit` resolves the ref, or live HEAD and dirt, before locking, and the worktree path resolves it again. A ref moving in between labels one commit and measures another. Criterion writes each benchmark separately while brokkr replaces one global stamp per label, so a stamp can vouch for mixed data. Empty-run detection scans the whole store twice and treats a changed mtime as the only evidence of a rewrite. `stamps` and `.txt` are spelled in two places. The stamp captures ambient `RUSTFLAGS` and the rustc on PATH after the run, resolves a relative `CARGO_HOME` against brokkr's cwd, pairs ancestor configs by depth, and parses an empty or malformed stamp as valid. Crit echoes forwarded arguments and prints raw flags. Duplicate target names are pushed back to the operator, though the owning package is known. `artefacts::validate_test_id` is referenced with no implementation.
 Enforcement: resolve a full commit once, a package/target-keyed store of immutable completed measurements, and versioned typed provenance captured from the effective launch.
 Reported by: worktree-clean-git-deps, cargo-integration.
-
-## CARGO-056 - Fixture lint state and isolation
-
-Sites: `src/check_cmd/fixture_lint/mod.rs`, `src/check_cmd/fixture_lint/walk.rs`, `src/config_parts/parser.rs`, `src/check_cmd/phase.rs`, `src/atomic_write.rs`, `docs/brokkr.toml.conventions.md`.
-Expectations, inventory and per-variant invocations are in and the rest is documented. Rollback state lives in memory, so a hard exit can strand an in-checkout seed, and `--commands` omits both the locked fixture and main-workspace metadata queries.
-Enforcement: durable seed recovery and complete `--commands` output.
-Reported by: convention-gates, cargo-integration, host-fs-output.

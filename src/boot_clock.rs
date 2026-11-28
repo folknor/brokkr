@@ -86,17 +86,6 @@ impl BootElapsed {
         Some(Self(Duration::from_micros(u64::try_from(us).ok()?)))
     }
 
-    /// The sidecar view's existing display fallback for an invalid row.
-    /// The reader owns the choice between a boot interval and a wall time.
-    pub(crate) fn decoded_us(us: i64) -> Self {
-        Self::try_decoded_us(us).unwrap_or_else(|| {
-            crate::output::sidecar_warn(&format!(
-                "invalid stored boot interval {us} us, displaying zero"
-            ));
-            Self(Duration::ZERO)
-        })
-    }
-
     pub(crate) fn as_duration(self) -> Duration {
         self.0
     }
@@ -132,8 +121,8 @@ pub(crate) struct RunStart {
 
 impl RunStart {
     /// Both readings, the monotonic first. Refused when the boot clock can't
-    /// be read, before anything is spawned. The supervisor owns the end
-    /// observation so it can still report a wall time if boot time is absent.
+    /// be read, before anything is spawned. The end is a [`RunEnd`], which
+    /// keeps the wall time even when its boot read fails.
     pub(crate) fn now() -> Result<Self, DevError> {
         Self::read(Instant::now, BootInstant::now)
     }
@@ -145,6 +134,21 @@ impl RunStart {
         let at = monotonic();
         let boot = boottime()?;
         Ok(Self { at, boot })
+    }
+}
+
+/// One end observation of a supervised child on both clocks.
+pub(crate) struct RunEnd {
+    pub(crate) elapsed: Duration,
+    pub(crate) boot: Result<BootInstant, DevError>,
+}
+
+impl RunEnd {
+    /// Read the wall first, then keep the boot reading or its error.
+    pub(crate) fn now(start: Instant) -> Self {
+        let elapsed = start.elapsed();
+        let boot = BootInstant::now();
+        Self { elapsed, boot }
     }
 }
 

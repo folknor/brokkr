@@ -16,6 +16,16 @@ use crate::error::DevError;
 use super::failure::VisualFailure;
 use super::status::Status;
 
+// 2 added litehtml run completion and 3 added width and reference identity.
+// Older rows keep NULL in those columns. A NULL width reads as 800px.
+// 4 tracks sluggrs completion, render identity and baseline publication.
+// 5 records the declared inputs of each sluggrs render; older rows keep NULL.
+// 6 records structured failures and litehtml capture stderr.
+// Litehtml 7 adds nullable input digests to results and approvals.
+const LITEHTML_SCHEMA_VERSION: i64 = 7;
+const SLUGGRS_SCHEMA_VERSION: i64 = 6;
+const LEGACY_IMPORT: &str = "results-db-visual-v1";
+
 #[derive(Clone, Copy)]
 pub(crate) enum DbSubject {
     Litehtml,
@@ -61,6 +71,13 @@ impl Layout {
         matches!(self.subject, DbSubject::Sluggrs)
     }
 
+    fn schema_version(&self) -> i64 {
+        match self.subject {
+            DbSubject::Litehtml => LITEHTML_SCHEMA_VERSION,
+            DbSubject::Sluggrs => SLUGGRS_SCHEMA_VERSION,
+        }
+    }
+
     fn element_column(&self) -> &'static str {
         if self.is_litehtml() {
             "element_match_pct"
@@ -87,21 +104,21 @@ impl Layout {
         }
     }
 
-    /// The reference columns read through an optional table alias, or `NULL`
-    /// stand-ins for a store without them.
-    fn reference_columns(&self, alias: &str) -> String {
+    /// The litehtml comparison columns read through a table alias, or `NULL`
+    /// stand-ins for sluggrs, which reads its render identity separately.
+    fn comparison_columns(&self, alias: &str) -> String {
         if self.is_litehtml() {
-            format!("{alias}viewport_width, {alias}reference_id")
+            format!("{alias}.viewport_width, {alias}.reference_id, {alias}.input_digest")
         } else {
-            "NULL, NULL".to_owned()
+            "NULL, NULL, NULL".to_owned()
         }
     }
 
-    fn approval_width_column(&self) -> &'static str {
+    fn approval_comparison_columns(&self) -> &'static str {
         if self.is_litehtml() {
-            "viewport_width"
+            "viewport_width, input_digest"
         } else {
-            "NULL"
+            "NULL, NULL"
         }
     }
 }
@@ -113,14 +130,16 @@ pub(crate) struct Approval {
     /// The width the approved result was measured at; `None` on a row
     /// written before the store recorded it, and on every sluggrs row.
     pub(crate) viewport_width: Option<u32>,
+    /// The input fingerprint at approval time. Legacy approvals keep NULL.
+    pub(crate) input_digest: Option<String>,
 }
 
-/// What a scored litehtml result was compared against: the width both sides
-/// rendered at and the identity of the published Chrome reference.
+/// The width, Chrome reference and declared inputs of a scored litehtml result.
 #[derive(Clone, Copy)]
 pub(crate) struct ReferenceStamp<'a> {
     pub(crate) viewport_width: u32,
     pub(crate) reference_id: &'a str,
+    pub(crate) input_digest: Option<&'a str>,
 }
 
 pub(crate) struct RunSummary {
@@ -156,6 +175,8 @@ pub(crate) struct ResultRow {
     /// row, a row written before the store recorded it, and every sluggrs row.
     pub(crate) viewport_width: Option<u32>,
     pub(crate) reference_id: Option<String>,
+    /// The declared litehtml inputs, if the samples agreed around rendering.
+    pub(crate) input_digest: Option<String>,
     pub(crate) failure: Option<VisualFailure>,
     pub(crate) capture_stderr: Option<String>,
 }
@@ -203,16 +224,17 @@ impl VisualDb {
         let path = store_path(state, subject);
         let legacy_results_path = state.results_db();
         let legacy_results_path = legacy_results_path.as_path();
+        let schema_version = layout.schema_version();
         let conn = if path.exists() {
             crate::db::store::open_read_only_with_snapshot(
                 &path,
                 layout.store_name,
-                SCHEMA_VERSION,
+                schema_version,
                 |snapshot| {
                     crate::db::store::migrate(
                         snapshot,
                         layout.store_name,
-                        SCHEMA_VERSION,
+                        schema_version,
                         |conn, _current| initialize(conn, &layout),
                     )?;
                     import_legacy(snapshot, legacy_results_path, &layout)
@@ -321,8 +343,8 @@ impl VisualDb {
                 &format!(
                     "INSERT INTO {} \
                      (run_id, {}, pixel_diff_pct, element_match_pct, status, \
-                      viewport_width, reference_id) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                      viewport_width, reference_id, input_digest) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                     self.layout.results, self.layout.id,
                 ),
                 rusqlite::params![
@@ -333,6 +355,7 @@ impl VisualDb {
                     status.as_str(),
                     stamp.map(|s| s.viewport_width),
                     stamp.map(|s| s.reference_id),
+                    stamp.and_then(|s| s.input_digest),
                 ],
             )?;
         } else {
@@ -390,7 +413,7 @@ impl VisualDb {
              FROM {} WHERE {} = ?1",
             self.layout.id,
             self.layout.element_column(),
-            self.layout.approval_width_column(),
+            self.layout.approval_comparison_columns(),
             self.layout.approvals,
             self.layout.id,
         ))?;
@@ -402,6 +425,36 @@ impl VisualDb {
         }
     }
 
+    /// Publish the prepared litehtml approvals together or roll them all back.
+    pub(crate) fn set_mechanical_approvals(
+        &self,
+        commit: &str,
+        approvals: &[Approval],
+    ) -> Result<(), DevError> {
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO mechanical_approvals
+                 (fixture_id, [commit], pixel_diff_pct, element_match_pct, viewport_width,
+                  input_digest)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for approval in approvals {
+                stmt.execute(rusqlite::params![
+                    approval.subject_id,
+                    commit,
+                    approval.pixel_diff_pct,
+                    approval.element_match_pct,
+                    approval.viewport_width,
+                    approval.input_digest,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_approval(
         &self,
         subject_id: &str,
@@ -411,31 +464,22 @@ impl VisualDb {
         viewport_width: Option<u32>,
     ) -> Result<(), DevError> {
         if self.layout.is_litehtml() {
-            self.conn.execute(
-                &format!(
-                    "INSERT OR REPLACE INTO {} \
-                     ({}, [commit], pixel_diff_pct, element_match_pct, viewport_width) \
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    self.layout.approvals, self.layout.id,
-                ),
-                rusqlite::params![
-                    subject_id,
-                    commit,
+            return self.set_mechanical_approvals(
+                commit,
+                &[Approval {
+                    subject_id: subject_id.to_owned(),
                     pixel_diff_pct,
                     element_match_pct,
-                    viewport_width
-                ],
-            )?;
-        } else {
-            self.conn.execute(
-                &format!(
-                    "INSERT OR REPLACE INTO {} ({}, [commit], pixel_diff_pct) \
-                     VALUES (?1, ?2, ?3)",
-                    self.layout.approvals, self.layout.id,
-                ),
-                rusqlite::params![subject_id, commit, pixel_diff_pct],
-            )?;
+                    viewport_width,
+                    input_digest: None,
+                }],
+            );
         }
+        self.conn.execute(
+            "INSERT OR REPLACE INTO snapshot_approvals (snapshot_id, [commit], pixel_diff_pct)
+             VALUES (?1, ?2, ?3)",
+            rusqlite::params![subject_id, commit, pixel_diff_pct],
+        )?;
         Ok(())
     }
 
@@ -623,7 +667,7 @@ impl VisualDb {
              FROM {} r WHERE r.run_id = ?1",
             self.layout.id,
             self.layout.qualified_element_column("r"),
-            self.layout.reference_columns("r."),
+            self.layout.comparison_columns("r"),
             self.layout.results,
         ))?;
         let rows = stmt.query_map(rusqlite::params![run_id], map_result_row)?;
@@ -636,7 +680,7 @@ impl VisualDb {
              FROM {} ORDER BY {}",
             self.layout.id,
             self.layout.element_column(),
-            self.layout.approval_width_column(),
+            self.layout.approval_comparison_columns(),
             self.layout.approvals,
             self.layout.id,
         ))?;
@@ -656,7 +700,7 @@ impl VisualDb {
              ORDER BY runs.timestamp DESC, runs.rowid DESC LIMIT 1",
             self.layout.id,
             self.layout.qualified_element_column("r"),
-            self.layout.reference_columns("r."),
+            self.layout.comparison_columns("r"),
             self.layout.results,
             self.layout.runs,
             self.layout.id,
@@ -669,17 +713,6 @@ impl VisualDb {
         }
     }
 }
-
-/// 2 added `completed` to litehtml's runs table; older rows keep NULL.
-/// 3 added `viewport_width` and `reference_id` to litehtml's results and
-/// `viewport_width` to its approvals; older rows keep NULL, which the litehtml
-/// adapter reads as the pipeline's default width (see `recorded_width` in
-/// `src/litehtml/db.rs`).
-/// 4 tracks sluggrs completion, render identity and baseline publication.
-/// 5 records the declared inputs of each sluggrs render; older rows keep NULL.
-/// 6 records structured failures and litehtml capture stderr.
-const SCHEMA_VERSION: i64 = 6;
-const LEGACY_IMPORT: &str = "results-db-visual-v1";
 
 struct LegacyRun {
     run_id: String,
@@ -724,11 +757,12 @@ fn open_writable(path: &Path, layout: &Layout) -> Result<Connection, DevError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let conn = crate::db::store::open_read_write(path, layout.store_name, SCHEMA_VERSION)?;
+    let schema_version = layout.schema_version();
+    let conn = crate::db::store::open_read_write(path, layout.store_name, schema_version)?;
     crate::db::store::migrate(
         &conn,
         layout.store_name,
-        SCHEMA_VERSION,
+        schema_version,
         |conn, _current| initialize(conn, layout),
     )?;
     // A current-version store may be missing an index or a table after manual
@@ -754,12 +788,12 @@ fn initialize(conn: &Connection, layout: &Layout) -> Result<(), DevError> {
         ""
     };
     let result_reference = if layout.is_litehtml() {
-        ", viewport_width INTEGER, reference_id TEXT"
+        ", viewport_width INTEGER, reference_id TEXT, input_digest TEXT"
     } else {
         ""
     };
     let approval_reference = if layout.is_litehtml() {
-        ", viewport_width INTEGER"
+        ", viewport_width INTEGER, input_digest TEXT"
     } else {
         ""
     };
@@ -837,7 +871,9 @@ fn add_missing_columns(conn: &Connection, layout: &Layout) -> Result<(), DevErro
         for (table, column, kind) in [
             (layout.results, "viewport_width", "INTEGER"),
             (layout.results, "reference_id", "TEXT"),
+            (layout.results, "input_digest", "TEXT"),
             (layout.approvals, "viewport_width", "INTEGER"),
+            (layout.approvals, "input_digest", "TEXT"),
         ] {
             if !crate::db::store::column_exists(conn, table, column)? {
                 conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
@@ -1153,6 +1189,7 @@ fn map_approval(row: &Row<'_>) -> rusqlite::Result<Approval> {
         pixel_diff_pct: row.get(1)?,
         element_match_pct: row.get(2)?,
         viewport_width: row.get(3)?,
+        input_digest: row.get(4)?,
     })
 }
 
@@ -1167,12 +1204,12 @@ fn map_run_summary(row: &Row<'_>) -> rusqlite::Result<RunSummary> {
 
 fn map_result_row(row: &Row<'_>) -> rusqlite::Result<ResultRow> {
     let failure = row
-        .get::<_, Option<String>>(7)?
+        .get::<_, Option<String>>(8)?
         .map(|json| serde_json::from_str(&json))
         .transpose()
         .map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(
-                7,
+                8,
                 rusqlite::types::Type::Text,
                 Box::new(error),
             )
@@ -1185,8 +1222,9 @@ fn map_result_row(row: &Row<'_>) -> rusqlite::Result<ResultRow> {
         status: row.get(4)?,
         viewport_width: row.get(5)?,
         reference_id: row.get(6)?,
+        input_digest: row.get(7)?,
         failure,
-        capture_stderr: row.get(8)?,
+        capture_stderr: row.get(9)?,
     })
 }
 

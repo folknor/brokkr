@@ -168,8 +168,9 @@ labelled `--run N --child N`.
 A child's interval is known, from its spawn to its stored end. brokkr keeps
 that end on the boot clock its stamps count on, so it matches the wall
 unless the run spanned a suspend. A child stored before it was kept, or
-whose end brokkr couldn't read on that clock, ends at its wall. So its process timeline closes at that end, not at its last
-sample:
+whose end brokkr couldn't read on that clock, ends at its wall. A negative
+stored boot interval produces a warning and uses the recorded wall too. So
+its process timeline closes at that end, not at its last sample:
 
 - The last phase ends there, or at a marker stamped past it, which moves
   only the segment end.
@@ -259,7 +260,7 @@ accept. `t` is always present in `--samples` JSON.
 | `shmem` | status `RssShmem` | shared-memory RSS (kB) |
 | `swap` | status `VmSwap` | swapped-out (kB) |
 | `hwm` | status `VmHWM` | peak RSS high-water mark (kB) |
-| `vsize` | stat field 22 | virtual size (kB) |
+| `vsize` | stat field 23 | virtual size (kB) |
 | `utime`/`stime` | stat 14/15 | user/kernel CPU jiffies |
 | `threads` | stat field 20 | live thread count |
 | `minflt`/`majflt` | stat 10/12 | minor/major page faults |
@@ -401,9 +402,9 @@ record stamped negative, or later than the run interval plus one second, as
 outside the run interval. The interval runs from brokkr's boot reading
 before the spawn to the one at the child's observed end, so it includes any
 suspend, as the stamps do; the wall, which excludes suspend, is not the
-bound. When that end reading fails, brokkr warns and skips the check rather
-than judge the stamps against the wall. It warns about outliers once and
-stores the count: on the run's sidecar.db summary for a typed run
+bound. When that end reading fails, brokkr warns, naming the clock error,
+and skips the check rather than judge the stamps against the wall. It warns
+about outliers once and stores the count: on the run's sidecar.db summary for a typed run
 (`clock_outliers` and the smallest such stamp, since v11), and on the
 child's evidence for a script-bench child. Every `brokkr sidecar` query of that run repeats the warning, one
 line per run. The records themselves are stored and shown as written; nothing

@@ -97,11 +97,11 @@ mod textlint;
 mod toolchain;
 mod tree_policy;
 mod user_dirs;
-#[cfg(test)]
 mod utf8_path;
 mod version_cmd;
 mod visual;
 mod visual_approve_cmd;
+mod wall_clock;
 mod wc;
 mod worktree;
 mod worktree_lfs;

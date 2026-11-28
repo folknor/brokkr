@@ -251,7 +251,7 @@ pub fn cmd_run(
     lock: Option<&crate::lockfile::LockGuard>,
 ) -> Result<(), DevError> {
     // Discovery, the captured build and the launching Cargo share the pins.
-    let env = worktree_env(build_root);
+    let env = worktree_env(build_root)?;
     let discovered = discover(build_root, &env)?;
     let Some(target) = resolve_target(&discovered, cfg, name)? else {
         return Ok(());
@@ -267,7 +267,6 @@ pub fn cmd_run(
         unification: Vec::new(),
         targets: Vec::new(),
         env,
-        build_root: Some(build_root),
     });
     // Always name the target explicitly. `-p` alone leaves a multi-bin
     // package ambiguous, and cargo bails rather than guessing.
@@ -447,7 +446,7 @@ pub(crate) fn cmd_build_probed(
     choice: Option<crate::build::RustProfile>,
     feat: &FeatureArgs<'_>,
 ) -> Result<Option<PendingLaunch>, DevError> {
-    let discovered = discover(build_root, &worktree_env(build_root))?;
+    let discovered = discover(build_root, &worktree_env(build_root)?)?;
     let Some(target) = resolve_target(&discovered, cfg, name)? else {
         return Ok(None);
     };
@@ -500,7 +499,7 @@ pub fn cmd_build(
     choice: Option<crate::build::RustProfile>,
     feat: &FeatureArgs<'_>,
 ) -> Result<PathBuf, DevError> {
-    let discovered = discover(build_root, &worktree_env(build_root))?;
+    let discovered = discover(build_root, &worktree_env(build_root)?)?;
     let Some(target) = resolve_target(&discovered, cfg, name)? else {
         return Err(DevError::Refused(
             "no target chosen: name one (`brokkr build <name>`) or set [bin] default".into(),
@@ -546,7 +545,7 @@ pub(crate) fn resolve_build_target(
     cfg: Option<&BinConfig>,
     name: Option<&str>,
 ) -> Result<(crate::build::BuildPackage, String, bool), DevError> {
-    let pins = worktree_env(build_root);
+    let pins = worktree_env(build_root)?;
     let env: Vec<_> = pins
         .iter()
         .map(|(key, value)| (key.as_str(), value.as_str()))
@@ -906,12 +905,16 @@ pub fn cmd_install(
         let shape = crate::build_purpose::resolve(crate::build_purpose::Request {
             purpose,
             profile: profile.clone(),
-            packages: vec!["--path".into(), package.package_dir.display().to_string()],
+            // Cargo parses --path and --root as UTF-8. Pass the original
+            // spelling or report the path before Cargo can install elsewhere.
+            packages: vec![
+                "--path".into(),
+                crate::utf8_path::path_string(&package.package_dir)?,
+            ],
             features: crate::build_purpose::Features::default(),
             unification: Vec::new(),
             targets: Vec::new(),
             env: Vec::new(),
-            build_root: Some(build_root),
         });
         cargo_args.extend(shape.args);
         if locked {
@@ -929,7 +932,7 @@ pub fn cmd_install(
         )?;
         if let crate::build_info::InstallRoot::Default(root) = &root {
             cargo_args.push("--root".into());
-            cargo_args.push(root.display().to_string());
+            cargo_args.push(crate::utf8_path::path_string(root)?);
         }
         // Captured like `run`'s build: progress held back, diagnostics on
         // failure. Nothing replays compiler warnings after an install, so

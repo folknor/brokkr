@@ -16,8 +16,10 @@ use std::process::ExitStatus;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use crate::boot_clock::{BootInstant, RunEnd};
 pub use crate::cargo_env::SpawnProfile;
 use crate::error::DevError;
+use crate::lockfile::{ChildRegistration, LockGuard};
 use crate::shutdown::ChildIsolation;
 
 const DEFAULT_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
@@ -227,47 +229,46 @@ pub fn run_cargo(
     captured_without_incomplete_output("cargo", dc, ChildOptions::CARGO)
 }
 
-/// As [`run_captured`], but invokes `on_spawn` with the child's PID
-/// immediately after `Command::spawn` returns. Lets callers (notably
-/// `cargo_build_observed`) publish the live PID into the lockfile so
-/// `brokkr kill --hard` during a long cargo build can SIGKILL cargo too.
-/// `env` adds variables on top of the inherited environment - the worktree
-/// build path uses it to pin `CARGO_TARGET_DIR`.
-pub fn run_captured_observed(
-    program: &str,
+/// Capture a Cargo build and publish its child for the duration of supervision.
+pub(crate) fn run_cargo_locked(
     args: &[&str],
     cwd: &Path,
     env: &[(&str, &str)],
-    on_spawn: Option<&dyn Fn(u32)>,
-    isolation: ChildIsolation<'_>,
-    profile: SpawnProfile,
+    hold: &LockGuard,
 ) -> Result<CapturedOutput, DevError> {
-    let dc = run_captured_limited(
-        program,
-        args,
-        cwd,
-        env,
+    use crate::process::spawn::{self, ChildPolicy};
+
+    let start = Instant::now();
+    let isolation = ChildIsolation::Inherit;
+    let mut command = ChildPolicy::cargo(None).command("cargo", args, Some(cwd), env, isolation)?;
+    spawn::capture_stdio(&mut command);
+    let (child, registration) = spawn_tracked(Some(hold), |notify| spawn::spawn(command, notify))?;
+    let dc = collect_captured(
+        child,
+        "cargo",
+        start,
         ChildLimit::Wall(Duration::MAX),
-        on_spawn,
         isolation,
-        profile,
         ChildOptions::CARGO,
         false,
-    )?;
-    captured_without_incomplete_output(program, dc, ChildOptions::CARGO)
+    );
+    drop(registration);
+    captured_without_incomplete_output("cargo", dc?, ChildOptions::CARGO)
 }
 
 /// Capture a command with an already prepared, complete environment.
 pub(crate) fn run_captured_full_env(
     mut command: crate::process::spawn::FullEnvCommand,
-    on_spawn: Option<&dyn Fn(u32)>,
+    hold: Option<&LockGuard>,
     isolation: ChildIsolation<'_>,
     options: ChildOptions,
 ) -> Result<CapturedOutput, DevError> {
     let program = command.inner.get_program().to_string_lossy().into_owned();
     let start = Instant::now();
     crate::process::spawn::capture_stdio(&mut command.inner);
-    let child = crate::process::spawn::spawn_full_env(command, on_spawn)?;
+    let (child, registration) = spawn_tracked(hold, |notify| {
+        crate::process::spawn::spawn_full_env(command, notify)
+    })?;
     let dc = collect_captured(
         child,
         &program,
@@ -276,8 +277,9 @@ pub(crate) fn run_captured_full_env(
         isolation,
         options,
         false,
-    )?;
-    captured_without_incomplete_output(&program, dc, options)
+    );
+    drop(registration);
+    captured_without_incomplete_output(&program, dc?, options)
 }
 
 /// Run a subprocess with extra environment variables, capturing stdout and stderr.
@@ -453,21 +455,14 @@ pub(crate) struct SupervisedChild {
     pub stderr: Vec<u8>,
     pub elapsed: Duration,
     /// The boot clock read at the same end observation as `elapsed`, for a
-    /// caller whose child clock is the boot clock; `None` when the read
-    /// failed.
-    pub ended_boot: Option<crate::boot_clock::BootInstant>,
+    /// caller whose child clock is the boot clock; the read's error when it
+    /// failed, kept so the caller can say why.
+    pub ended_boot: Result<BootInstant, DevError>,
     pub output_cut: bool,
     pub stdout_drain_issue: Option<DrainIssue>,
     pub stderr_drain_issue: Option<DrainIssue>,
     pub stdout_truncated: bool,
     pub stderr_truncated: bool,
-}
-
-/// One end observation of a supervised child on both clocks: the wall from
-/// `start`, and the boot clock read straight after it.
-fn observe_end(start: Instant) -> (Duration, Option<crate::boot_clock::BootInstant>) {
-    let elapsed = start.elapsed();
-    (elapsed, crate::boot_clock::BootInstant::now().ok())
 }
 
 /// Spawn a subprocess with captured stdio and a wall-clock deadline.
@@ -792,7 +787,7 @@ pub(crate) enum Wake {
 }
 
 /// Wait until `next_tick`, waking early if the pidfd reports the exit, and
-/// return the exit observation ([`observe_end`]) when it does. A wait already
+/// return the exit observation ([`RunEnd::now`]) when it does. A wait already
 /// past its tick still checks the pidfd once. A pidfd that fails is dropped
 /// from waiting, and the rest of the wait, and every later one, is a plain
 /// sleep. The caller keeps the descriptor itself for group signals.
@@ -801,11 +796,11 @@ fn wait_for_tick(
     who: (&str, u32),
     next_tick: Instant,
     start: Instant,
-) -> Option<(Duration, Option<crate::boot_clock::BootInstant>)> {
+) -> Option<RunEnd> {
     use crate::process::pidfd::{PidfdWait, wait};
     while let Some(fd) = *pidfd {
         match wait(fd, next_tick.saturating_duration_since(Instant::now())) {
-            PidfdWait::Exited => return Some(observe_end(start)),
+            PidfdWait::Exited => return Some(RunEnd::now(start)),
             PidfdWait::TimedOut => return None,
             PidfdWait::Interrupted => {}
             PidfdWait::Failed(error) => {
@@ -896,7 +891,7 @@ fn supervise_child_capped(
                 expired_at(Instant::now()),
                 marker,
             );
-            child_elapsed = Some(observe_end(start));
+            child_elapsed = Some(RunEnd::now(start));
             break Some(ending);
         }
 
@@ -908,7 +903,7 @@ fn supervise_child_capped(
                 &options,
                 Ending::Interrupted,
             );
-            child_elapsed = Some(observe_end(start));
+            child_elapsed = Some(RunEnd::now(start));
             break Some(ending);
         }
 
@@ -919,7 +914,7 @@ fn supervise_child_capped(
         let (operation, waited) = if keep_group_leader {
             match leader_exited(child_pid) {
                 Ok(true) => {
-                    child_elapsed = Some(exit_at.unwrap_or_else(|| observe_end(start)));
+                    child_elapsed = Some(exit_at.take().unwrap_or_else(|| RunEnd::now(start)));
                     break None;
                 }
                 Ok(false) => ("waitid", Ok(None)),
@@ -945,7 +940,7 @@ fn supervise_child_capped(
         };
         match waited {
             Ok(Some(status)) => {
-                child_elapsed = Some(exit_at.unwrap_or_else(|| observe_end(start)));
+                child_elapsed = Some(exit_at.take().unwrap_or_else(|| RunEnd::now(start)));
                 break Some(Ending::from_exit_status(&status));
             }
             Ok(None) => {
@@ -958,7 +953,7 @@ fn supervise_child_capped(
                         &options,
                         Ending::Deadline(duration),
                     );
-                    child_elapsed = Some(observe_end(start));
+                    child_elapsed = Some(RunEnd::now(start));
                     break Some(ending);
                 }
             }
@@ -970,7 +965,7 @@ fn supervise_child_capped(
                     operation,
                     &error,
                 );
-                child_elapsed = Some(observe_end(start));
+                child_elapsed = Some(RunEnd::now(start));
                 break Some(ending);
             }
         }
@@ -1002,13 +997,13 @@ fn supervise_child_capped(
     let mut bufs = bufs.into_iter();
     let stdout = bufs.next().unwrap_or_default();
     let stderr = bufs.next().unwrap_or_default();
-    let (elapsed, ended_boot) = child_elapsed.unwrap_or_else(|| observe_end(start));
+    let end = child_elapsed.unwrap_or_else(|| RunEnd::now(start));
     SupervisedChild {
         ending,
         stdout: stdout.bytes,
         stderr: stderr.bytes,
-        elapsed,
-        ended_boot,
+        elapsed: end.elapsed,
+        ended_boot: end.boot,
         output_cut: stdout.issue.is_some() || stderr.issue.is_some(),
         stdout_drain_issue: stdout.issue,
         stderr_drain_issue: stderr.issue,
@@ -1571,20 +1566,11 @@ pub fn spawn_captured_unsetting(
     crate::process::spawn::spawn(cmd, None)
 }
 
-/// Run a subprocess with inherited stdio (passthrough mode), returning timing.
+/// Run a subprocess with inherited stdio and report its elapsed time.
 ///
 /// If the process is killed by a signal (e.g. OOM killer SIGKILL), returns a
 /// `DevError::Subprocess` with the signal number instead of silently mapping
 /// to exit code 1.
-pub fn run_passthrough_timed(
-    program: &str,
-    args: &[&str],
-    lock: Option<&crate::lockfile::LockGuard>,
-) -> Result<PassthroughOutput, DevError> {
-    run_passthrough_in(program, args, None, &[], SpawnProfile::Plain, lock)
-}
-
-/// [`run_passthrough_timed`] with a working directory and environment.
 ///
 /// Same lifecycle guarantees - that is the point of having it. A caller needing
 /// to set `cwd` or an env var previously had to reach for a bare
@@ -1608,7 +1594,9 @@ pub fn run_passthrough_in(
     let _guard = crate::shutdown::SigtermGuard::install();
     let policy = crate::process::spawn::ChildPolicy::from_cargo_profile(profile);
     let cmd = policy.command(program, args, dir, env, ChildIsolation::Inherit)?;
-    passthrough(label, lock, || crate::process::spawn::spawn(cmd, None))
+    passthrough(label, lock, |notify| {
+        crate::process::spawn::spawn(cmd, notify)
+    })
 }
 
 pub(crate) fn run_passthrough_full_env(
@@ -1626,15 +1614,15 @@ pub(crate) fn run_passthrough_full_env(
         env,
         ChildIsolation::Inherit,
     );
-    passthrough(&program.to_string_lossy(), Some(lock), || {
-        crate::process::spawn::spawn_full_env(cmd, None)
+    passthrough(&program.to_string_lossy(), Some(lock), |notify| {
+        crate::process::spawn::spawn_full_env(cmd, notify)
     })
 }
 
 fn passthrough(
     label: &str,
-    lock: Option<&crate::lockfile::LockGuard>,
-    spawn: impl FnOnce() -> Result<std::process::Child, DevError>,
+    lock: Option<&LockGuard>,
+    spawn: impl FnOnce(Option<&dyn Fn(u32)>) -> Result<std::process::Child, DevError>,
 ) -> Result<PassthroughOutput, DevError> {
     // A stop that landed while the command was prepared launches nothing: the
     // supervisor would kill the child at its first poll, but not before it
@@ -1654,15 +1642,7 @@ fn passthrough(
     // ctrl-C) reaches the child. The child stays in brokkr's process group -
     // not isolated - so a terminal SIGINT still hits it directly, and the guard
     // covers the `brokkr kill` case where only brokkr's PID is signalled.
-    let child = spawn()?;
-    // Publish the child PID into the lockfile so `brokkr kill --hard` (which
-    // reads child_pid from the lock file rather than holding the Child handle)
-    // can SIGKILL it, and `brokkr lock` can show it. Cleared on every exit path
-    // below so a recycled PID can't be killed after this returns.
-    if let Some(lock) = lock {
-        lock.set_child_pid(child.id());
-    }
-
+    let (child, registration) = spawn_tracked(lock, spawn)?;
     let run = supervise_child(
         child,
         label,
@@ -1672,9 +1652,7 @@ fn passthrough(
         ChildOptions::DEFAULT,
         |_| None,
     );
-    if let Some(lock) = lock {
-        lock.clear_child_pid();
-    }
+    drop(registration);
     match run.ending {
         ending @ Ending::Exited(_) => Ok(PassthroughOutput {
             ending,
@@ -1690,6 +1668,20 @@ fn passthrough(
             }),
         },
     }
+}
+
+/// Register at the successful spawn notification, before launch diagnostics,
+/// and hand the registration to the code supervising that child.
+fn spawn_tracked<'a>(
+    hold: Option<&'a LockGuard>,
+    spawn: impl FnOnce(Option<&dyn Fn(u32)>) -> Result<std::process::Child, DevError>,
+) -> Result<(std::process::Child, Option<ChildRegistration<'a>>), DevError> {
+    let Some(hold) = hold else {
+        return Ok((spawn(None)?, None));
+    };
+    let registration = std::cell::Cell::new(None);
+    let child = spawn(Some(&|pid| registration.set(hold.register_child(pid))))?;
+    Ok((child, registration.into_inner()))
 }
 
 /// Capture a caller-configured plain command under the shared supervisor.

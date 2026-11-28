@@ -282,6 +282,9 @@ fn resolve(base: &Path, rel: &str) -> PathBuf {
 }
 
 fn path_value(path: &Path) -> toml::Value {
+    // This is the public text view. Keep its replacement characters for
+    // scripts and stored configs. File bindings use FileNode::path for I/O
+    // and check that it can cross the script's text boundary before binding.
     toml::Value::String(path.to_string_lossy().into_owned())
 }
 

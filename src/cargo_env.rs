@@ -122,10 +122,6 @@ pub(crate) struct Invocation {
 /// can load config without publishing a command here.
 static ACTIVE: Mutex<Weak<Invocation>> = Mutex::new(Weak::new());
 
-/// The watchdog also needs the clock for check runs without project config.
-/// The launch caller copies the phase into its profile for failure attribution.
-static PHASE_CLOCK: Mutex<Option<(Phase, Instant)>> = Mutex::new(None);
-
 #[derive(Default)]
 struct FailureState(Mutex<Option<FailureRecord>>);
 
@@ -182,39 +178,9 @@ impl Admission {
     }
 }
 
-/// Recover the copied clock on poison to preserve Cargo failure attribution
-/// and phase expiry. The watchdog polls this lock, so recovery must be free
-/// of output, including forced output whose writes can still block.
-fn phase_clock_lock() -> std::sync::MutexGuard<'static, Option<(Phase, Instant)>> {
-    match PHASE_CLOCK.lock() {
-        Ok(clock) => clock,
-        Err(poisoned) => {
-            let clock = poisoned.into_inner();
-            PHASE_CLOCK.clear_poison();
-            clock
-        }
-    }
-}
-
-/// Start `phase` and its wall clock. Called by the check watchdog at each
-/// phase boundary.
-pub(crate) fn enter_phase(phase: Phase) {
-    *phase_clock_lock() = Some((phase, Instant::now()));
-}
-
-/// Clear phase context when the command watchdog is disarmed.
-pub(crate) fn clear_phase() {
-    *phase_clock_lock() = None;
-}
-
-/// Snapshot the current phase and start time for the watchdog.
-pub(crate) fn phase_clock() -> Option<(Phase, Instant)> {
-    *phase_clock_lock()
-}
-
 /// The phase in flight, if any, for lower-level Cargo launch callers.
 pub(crate) fn current_phase() -> Option<Phase> {
-    phase_clock().map(|(phase, _)| phase)
+    crate::check_cmd::current_phase()
 }
 
 /// The phase a recorded failure happened in, if one is recorded.

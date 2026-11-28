@@ -14,6 +14,8 @@ The plumbing is spread over these modules:
 - `src/output/child.rs`: the shared child supervisor.
 - `src/sidecar.rs`: the `/proc` sampler, `SidecarFifo` and
   `MeasurementTunables`.
+- `src/process/directory.rs`: the pinned procfs directory used for sidecar
+  sampling and lock-wait snapshots.
 - `src/sidecar/namespace.rs`: FIFO naming.
 - `src/sidecar_fmt.rs` and `src/sidecar_fmt/compare.rs`: `brokkr sidecar`
   rendering and `--compare`.
@@ -84,14 +86,21 @@ settle period so it can signal the group before releasing the leader's PID.
 If a syscall filter disallows that wait, it reaps normally and attempts
 group delivery through the retained pidfd.
 A caller that wants the stream shown replays the captured bytes afterwards.
+At the end it reads the wall and then the boot clock in one observation, and
+keeps the boot read's error when it fails, so the sidecar's end-read warning
+can name the clock error.
 
 The sidecar supplies only the per-tick `/proc` sampler and the FIFO observer.
 The sampler pins the unreaped child's procfs directory once, after checking
-that procfs shows brokkr's own PID namespace, and reads every tick through
-that handle. A tick whose clock or metrics cannot be read is skipped, and the
-run log counts the skipped samples. A stop marker SIGKILLs the child's
-process group. The supervisor prefers the group pidfd and uses a group
-number while the leader is still unreaped.
+that procfs shows brokkr's own PID namespace. The sampler reads each tick
+through the directory descriptor. The lock-wait snapshot also pins process
+directories and checks each stat row against the PID and start time from
+its procfs snapshot, whose PID namespace can differ from brokkr's.
+
+A tick whose clock or metrics cannot be read is skipped, and the run log
+counts the skipped samples. A stop marker SIGKILLs the child's process
+group. The supervisor prefers the group pidfd and uses a group number
+while the leader is still unreaped.
 
 ## Sidecar FIFO
 

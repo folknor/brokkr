@@ -186,7 +186,14 @@ impl LeaderHandle {
             match pidfd::wait(fd, wait) {
                 // On interruption the caller checks its stop flags and reaps again.
                 PidfdWait::Exited | PidfdWait::TimedOut | PidfdWait::Interrupted => return,
-                PidfdWait::Failed(_) => self.poll_failed.store(true, Ordering::Relaxed),
+                PidfdWait::Failed(error) => {
+                    if !self.poll_failed.swap(true, Ordering::Relaxed) {
+                        crate::output::detail(&format!(
+                            "cannot poll test leader PID {}: {error}. Using timed waits.",
+                            self.pgid
+                        ));
+                    }
+                }
             }
         }
         std::thread::sleep(wait);

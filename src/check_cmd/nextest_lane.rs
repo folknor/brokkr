@@ -423,7 +423,7 @@ pub(crate) fn build_nextest(
     if sweep.lane_filters().targets.is_empty() && !forwarded.has_target_selector() {
         selection.push("--tests".into());
     }
-    build_nextest_shape(inputs, sweep, selection, env)
+    build_nextest_shape(inputs, sweep, selection, forwarded.positional_test_name(), env)
         .inspect_err(|e| report_certifying_failure(inputs, sweep, attempt, e))
 }
 
@@ -462,6 +462,7 @@ fn build_platforms(
 /// [`assemble_nextest_lane`] once nothing else compiles.
 pub(crate) struct NextestBuilt {
     pub(crate) selection: Vec<String>,
+    test_name: Option<String>,
     metadata_json: String,
     pub(crate) stdout: String,
     build_platforms: BuildPlatforms,
@@ -472,6 +473,7 @@ impl NextestBuilt {
         NextestBuild {
             metadata_json: &self.metadata_json,
             stdout: &self.stdout,
+            test_name: self.test_name.as_deref(),
             build_platforms: self.build_platforms.clone(),
             ceiling: test_runner::TEST_TIMEOUT,
         }
@@ -484,6 +486,7 @@ fn build_nextest_shape(
     inputs: &LaneInputs<'_>,
     sweep: &PlannedSweep,
     selection: Vec<String>,
+    test_name: Option<&str>,
     env: &LaneEnv,
 ) -> Result<NextestBuilt, DevError> {
     let label = sweep.label.as_str();
@@ -554,15 +557,21 @@ fn build_nextest_shape(
     // read from it would be accepted as an empty selection.
     require_build_finished(&build.stdout, &args)?;
     let stdout = String::from_utf8_lossy(&build.stdout).into_owned();
-    Ok(NextestBuilt { selection, metadata_json, stdout, build_platforms })
+    Ok(NextestBuilt {
+        selection,
+        test_name: test_name.map(str::to_owned),
+        metadata_json,
+        stdout,
+        build_platforms,
+    })
 }
 
-/// What a cargo build handed the engine: the `cargo metadata` document, the
-/// `--message-format=json` artifact stream, the platforms, and the per-test cap
-/// the synthesized config carries.
+/// The engine's preparation inputs: Cargo metadata, the build's artifact
+/// stream and platforms, the positional test name, and the per-test cap.
 pub(crate) struct NextestBuild<'a> {
     pub(crate) metadata_json: &'a str,
     pub(crate) stdout: &'a str,
+    pub(crate) test_name: Option<&'a str>,
     pub(crate) build_platforms: BuildPlatforms,
     pub(crate) ceiling: std::time::Duration,
 }
@@ -583,8 +592,8 @@ pub(crate) fn assemble_nextest_lane(
 ) -> Result<PreparedLane, DevError> {
     let label = sweep.label.as_str();
     let env_refs = env.refs();
-    let NextestBuild { metadata_json, stdout, build_platforms, ceiling } = build;
-    let (stdout, ceiling) = (*stdout, *ceiling);
+    let NextestBuild { metadata_json, stdout, test_name, build_platforms, ceiling } = build;
+    let (stdout, test_name, ceiling) = (*stdout, *test_name, *ceiling);
     let build_platforms = build_platforms.clone();
     let graph: &'static PackageGraph = Box::leak(Box::new(
         PackageGraph::from_json(metadata_json)
@@ -630,11 +639,10 @@ pub(crate) fn assemble_nextest_lane(
     let known_groups = early_profile.known_groups();
     let profile = early_profile.apply_build_platforms(&build_platforms);
 
-    // Filters: `only` and unqualified `skip` ride nextest's own libtest
-    // pattern emulation (same substring semantics, nothing to escape);
-    // package-qualified skips become one filterset each.
+    // `only`, the Cargo TESTNAME and unqualified `skip` use nextest's
+    // libtest-style substring matching. Package-qualified skips use a filterset.
     refuse_stale_exclusions(label, &sweep.filters, lane_binaries.iter())?;
-    let test_filter = sweep_engine_filter(sweep, &pcx, &known_groups)?;
+    let test_filter = sweep_engine_filter(sweep, test_name, &pcx, &known_groups)?;
 
     // Double-spawn re-invokes the CURRENT executable with a `__double-spawn`
     // subcommand - a protocol cargo-nextest's own binary implements and
@@ -770,6 +778,7 @@ pub(crate) fn assemble_nextest_lane(
     // must too, or a rebuild reads them as artifacts the plan never held.
     prepared.target_exclusions = sweep.filters.exclude.clone();
     prepared.include_ignored = sweep.filters.include_ignored;
+    prepared.libtest_extra.extend(test_name.map(str::to_owned));
     prepared.enumerated = lane_binaries.len();
     prepared.resolutions.push(PreparedResolution { resolution: None, selection, binaries });
     prepared.nextest = Some(NextestPrepared {
@@ -1157,11 +1166,17 @@ fn require_build_finished(stdout: &[u8], args: &[String]) -> Result<(), DevError
 /// execution (which runs the prepared list) cannot disagree.
 fn sweep_engine_filter(
     sweep: &PlannedSweep,
+    test_name: Option<&str>,
     pcx: &ParseContext<'_>,
     known_groups: &nextest_filtering::KnownGroups,
 ) -> Result<TestFilter, DevError> {
     let mut patterns = TestFilterPatterns::new(
-        sweep.filters.only().map(|filter| filter.pattern.clone()).collect(),
+        sweep
+            .filters
+            .only()
+            .map(|filter| filter.pattern.clone())
+            .chain(test_name.map(str::to_owned))
+            .collect(),
     );
     let run_ignored = if sweep.filters.include_ignored {
         RunIgnored::All
@@ -1510,6 +1525,7 @@ mod nextest_lane_tests {
                 &NextestBuild {
                     metadata_json: &metadata,
                     stdout: &stream,
+                    test_name: None,
                     build_platforms: build_platforms(&root, &[], None).unwrap(),
                     // One second: the cap the synthesized config carries.
                     ceiling: std::time::Duration::from_secs(1),
@@ -1598,6 +1614,7 @@ mod nextest_lane_tests {
                 &NextestBuild {
                     metadata_json: &metadata,
                     stdout: &stream,
+                    test_name: None,
                     build_platforms: build_platforms(&root, &[], None).unwrap(),
                     ceiling: std::time::Duration::from_secs(1),
                 },

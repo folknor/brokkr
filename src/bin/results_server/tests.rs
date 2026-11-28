@@ -8,6 +8,8 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -750,4 +752,56 @@ fn one_file_has_one_server_whatever_it_is_called() {
     std::os::unix::fs::symlink(dir.join("nothing.db"), dir.join("dangling.db")).unwrap();
     assert!(crate::owner::own(&dir.join("dangling.db")).is_err());
     assert!(crate::owner::own(Path::new("relative.db")).is_err());
+}
+
+#[test]
+fn a_lock_fifo_fails_without_a_reader_and_still_locks_with_one() {
+    let dir = scratch("lock-fifo");
+    let db = dir.join("bench.db");
+    let fifo = dir.join("bench.db.lock");
+    let path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: path is NUL-terminated and lives through the call.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+
+    let (send, receive) = std::sync::mpsc::channel();
+    let db_path = db.clone();
+    let opener = std::thread::spawn(move || {
+        send.send(crate::owner::own(&db_path).err()).ok();
+    });
+    let result = receive.recv_timeout(Duration::from_secs(5));
+    // Release the opener even if a regression made it wait for a reader.
+    let _reader = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&fifo)
+        .unwrap();
+    opener.join().unwrap();
+    let error = result
+        .expect("opening the FIFO must not wait for a reader")
+        .expect("a FIFO with no reader must fail to open");
+    assert!(error.contains("bench.db.lock"), "{error}");
+    assert!(!db.exists());
+
+    let held = crate::owner::own(&db).unwrap();
+    let error = crate::owner::own(&db).err().unwrap();
+    assert!(error.contains("another server holds"), "{error}");
+    drop(held);
+}
+
+#[test]
+fn a_foreign_database_keeps_its_journal_mode_after_startup_refuses_it() {
+    let db = scratch("foreign-owner").join("bench.db");
+    let foreign = rusqlite::Connection::open(&db).unwrap();
+    foreign
+        .execute_batch("PRAGMA journal_mode = DELETE; CREATE TABLE foreign_data (id INTEGER)")
+        .unwrap();
+    drop(foreign);
+
+    let error = crate::owner::own(&db).err().unwrap();
+    assert!(error.contains("not a bench store"), "{error}");
+    let mode: String = rusqlite::Connection::open(&db)
+        .unwrap()
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
 }

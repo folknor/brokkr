@@ -404,31 +404,33 @@ fn publish_arm(
 
 /// Where this host's iterations make their directories:
 /// `<scratch>/bench-iterations`, on the drive the typed commands write to.
-/// Refused when it lies strictly inside the project state root anywhere but
-/// the state root's own `bench-iterations` (a scratch of `.brokkr` itself):
-/// every other directory there is one brokkr wipes or prunes by fixed name,
-/// outside the reservation gate (`reference/bench-resources.md`, Placement
-/// and cleanup). Compared lexically, `..` folded: a diagnostic for the one
-/// misplacement cheap to detect exactly, not the placement guarantee. The
-/// returned container keeps the configured spelling.
-/// Report filesystem obstacles as observed now. The preflight or build can
-/// still prepare the directory, so only the placement rule refuses early.
+/// Confirm a lexical collision with a fixed name inside the state root
+/// before refusing it. The returned container keeps the configured spelling.
+/// The preflight or build can still prepare the directory, so obstacles
+/// that prevent resolving its location are left to the normal warning.
 fn iteration_container(detection: &Detection, hostname: &str) -> Result<PathBuf, DevError> {
     let root = detection.project_root.as_path();
     let scratch = crate::config::resolve_paths(&detection.config, hostname, root).scratch_dir;
-    // The configured spelling places the iterations, so the kernel follows
-    // a symlink before a later `..`; only the placement rule folds it.
     let container = crate::clean::layout::bench_iterations_container(&scratch);
     let folded_container = fold(&container);
     let state = crate::clean::layout::ProjectState::new(root);
-    let (state_root, allowed) = (fold(state.root()), fold(&state.bench_iterations_dir()));
-    if folded_container != allowed && folded_container.starts_with(&state_root) {
+    let folded_state = fold(state.root());
+    let allowed = fold(&state.bench_iterations_dir());
+    // The lexical check selects candidates only. An existing symlink can
+    // lead outside the state root, especially when followed by `..`.
+    if folded_container != allowed
+        && folded_container.starts_with(&folded_state)
+        && let Some(resolved) = resolve_placement(&container)
+        && let Some(state_root) = resolve_placement(state.root())
+        && resolved.starts_with(&state_root)
+        && resolved != crate::clean::layout::bench_iterations_container(&state_root)
+    {
         return Err(DevError::Config(format!(
             "host {hostname}'s scratch {} puts bench iterations at {}, inside brokkr's state \
              root {}, where brokkr removes directories by fixed name: point scratch elsewhere, \
              or at {} itself",
             crate::output::path(&scratch),
-            crate::output::path(&folded_container),
+            crate::output::path(&resolved),
             crate::output::path(&state_root),
             crate::output::path(&state_root)
         )));
@@ -437,6 +439,44 @@ fn iteration_container(detection: &Detection, hostname: &str) -> Result<PathBuf,
         output::warn(&obstacle);
     }
     Ok(container)
+}
+
+/// Follow each existing symlink before processing a later `..`. Treat
+/// missing names as directories that can be created. An inaccessible path,
+/// non-directory, or dangling symlink leaves placement unknown.
+fn resolve_placement(path: &Path) -> Option<PathBuf> {
+    use std::io::ErrorKind::NotFound;
+    use std::path::Component;
+
+    let mut resolved = if path.is_absolute() {
+        PathBuf::new()
+    } else {
+        std::fs::canonicalize(".").ok()?
+    };
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => {
+                resolved.push(name);
+                match resolved.symlink_metadata() {
+                    Ok(meta) if meta.is_symlink() => {
+                        resolved = resolved.canonicalize().ok()?;
+                        if !resolved.is_dir() {
+                            return None;
+                        }
+                    }
+                    Ok(meta) if meta.is_dir() => {}
+                    Err(error) if error.kind() == NotFound => {}
+                    _ => return None,
+                }
+            }
+            root => resolved.push(root),
+        }
+    }
+    Some(resolved)
 }
 
 /// `path` with `.` and `..` folded lexically.
@@ -1266,10 +1306,11 @@ where
     })
 }
 
+/// Signed milliseconds since the Unix epoch: a clock before the epoch reads
+/// negative rather than as the epoch itself.
 fn unix_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+    let ms = crate::wall_clock::unix_millis(std::time::SystemTime::now());
+    i64::try_from(ms).unwrap_or(if ms < 0 { i64::MIN } else { i64::MAX })
 }
 
 /// The profile `bench` builds with: its own, else the project's default.

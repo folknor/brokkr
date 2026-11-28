@@ -20,8 +20,8 @@ use crate::worktree;
 pub(crate) struct CleanOpts {
     /// The dispatch site already reported the cargo sweep.
     pub(crate) cargo_swept: bool,
-    /// The fresh-hold maintenance pass already reported removing entries.
-    pub(crate) maintenance_removed: bool,
+    /// The fresh-hold maintenance pass reported removals or an incomplete scan.
+    pub(crate) maintenance_reported: bool,
     pub(crate) worktrees: bool,
     pub(crate) dry_run: bool,
 }
@@ -201,7 +201,7 @@ pub(crate) fn cmd_clean(
 ) -> Result<(), DevError> {
     let CleanOpts {
         cargo_swept,
-        maintenance_removed,
+        maintenance_reported,
         worktrees,
         dry_run,
     } = opts;
@@ -291,7 +291,7 @@ pub(crate) fn cmd_clean(
     let (slots, legacy) = worktree_inventory?;
     let found = slots.len() + legacy.len();
     if !cargo_swept
-        && !maintenance_removed
+        && !maintenance_reported
         && !worktrees
         && !dry_run
         && c.hits.get() == 0
@@ -596,7 +596,7 @@ mod tests {
             &detected.build_root,
             CleanOpts {
                 cargo_swept: false,
-                maintenance_removed: false,
+                maintenance_reported: false,
                 worktrees: false,
                 dry_run: true,
             },

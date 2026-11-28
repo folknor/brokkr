@@ -75,9 +75,9 @@ An interrupted or aborted run never gets the stamp.
 
 On an unstamped run, `report` prints an `INCOMPLETE RUN` line above the
 partial rows, which are kept for diagnosis. `visual-status` and `approve`
-ignore its rows, so partial numbers are never the "last run". Runs written
-before completion tracking still count for `visual-status` and `approve`.
-`report` shows their completion as unknown.
+ignore its rows, so partial numbers are never the "last run". For runs that
+predate completion tracking, `report` shows unknown completion and
+`visual-status` and `approve` still consider their rows as the latest result.
 
 ### Capture
 
@@ -114,18 +114,18 @@ approval state.
 baseline. Run `visual`, look at the images, approve the good ones and commit
 the baselines once. Give IDs or `--all`. Brokkr resolves every ID before
 writing an approval and handles repeated IDs or prefixes for the same item
-once. If a failure leaves part of the batch in place, brokkr reports how many
-approvals it published.
+once.
 
 Both projects need a completed render to approve a baseline.
 
-- **Litehtml** needs both a pixel and an element score. A problem with a
-  later fixture's result can leave earlier approvals in place.
+- **Litehtml** needs both a pixel and an element score. Brokkr validates the
+  selected results and records the whole batch in one SQLite transaction.
 - **Sluggrs** accepts `NO_BASELINE` and scored results. It checks the bytes
   of `output.png` and the render's inputs before staging every selected
   image. Each rename publishes the pixels and the embedded 0% baseline
   together. Brokkr confirms each publication in the local store after its
-  rename.
+  rename. If a failure leaves part of the batch in place, brokkr reports how
+  many approvals it published.
 
 `approve` requires a clean git tree under the measurement policy. That
 policy exempts untracked `.brokkr/` state, prose, the root and included
@@ -141,6 +141,11 @@ commit. Existing approvals continue to apply.
 Litehtml also requires that result to be the comparison a run would make
 now. It must be measured at the width the fixture renders at, and scored
 against the Chrome reference published now (see Approvals and width).
+Rerun `visual` if the recorded render inputs differ from the current inputs.
+A result without a fingerprint, such as one scored before brokkr recorded
+them, approves as before, without that check. Brokkr checks the configured
+HTML path and its contents, the resolved width and mode, the presence and contents of
+the pipeline's Ahem font in Ahem mode, and the effective scoring settings.
 
 For sluggrs, rerun `visual` if the requested dimensions, comparison
 settings, or ordered font paths and file contents changed since the render.
@@ -212,9 +217,10 @@ width its result was measured at. Rows from before these were recorded read
 as 800, which is what every one of them measured (see `brokkr man
 litehtml`).
 
-An approval ratchets only the comparison it measured. At another width it
-doesn't apply. With a usable reference at the new width, the fixture scores
-as unapproved (`PASS`, `FAIL_THRESHOLD` or `EXPECTED_FAIL`). The run prints a
+An approval ratchets scores at its recorded width, including when the HTML
+or other input is edited and when the approval predates input fingerprints.
+With a usable reference at a different width, the fixture scores as
+unapproved (`PASS`, `FAIL_THRESHOLD` or `EXPECTED_FAIL`). The run prints a
 note naming the approved width.
 
 So a fixture moved from 800 to 720 runs `ERROR` until `--recapture`, since

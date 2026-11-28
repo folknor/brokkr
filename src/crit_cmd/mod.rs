@@ -572,6 +572,11 @@ fn cargo_bench(
 ) -> Result<(), DevError> {
     std::fs::create_dir_all(home)?;
 
+    let mut env = vec![(
+        "CRITERION_HOME".into(),
+        criterion_dir(home).display().to_string(),
+    )];
+    env.extend(crate::build_purpose::environment::worktree_env(build_root)?);
     let shape = crate::build_purpose::resolve(crate::build_purpose::Request {
         purpose: crate::build_purpose::Purpose::Crit,
         profile: crate::build_purpose::Profile::Bench,
@@ -579,11 +584,7 @@ fn cargo_bench(
         features: crate::build_purpose::Features::default(),
         unification: Vec::new(),
         targets: vec!["--bench".into(), target.name.clone()],
-        env: vec![(
-            "CRITERION_HOME".into(),
-            criterion_dir(home).display().to_string(),
-        )],
-        build_root: Some(build_root),
+        env,
     });
     let mut cargo_args = vec!["bench".into()];
     cargo_args.extend(shape.args);

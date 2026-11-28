@@ -450,7 +450,11 @@ fn connect_existing(path: &Path, flags: OpenFlags) -> Result<Option<Connection>,
 fn prepare_writable(conn: Connection, path: &Path) -> Result<Connection, StoreError> {
     conn.busy_timeout(BUSY_TIMEOUT)?;
     conn.pragma_update(None, "foreign_keys", true)?;
-    refuse_newer(&conn)?;
+    // Read the stamp and any unstamped schema in one snapshot. Release it
+    // before requesting WAL, which SQLite cannot enable in a transaction.
+    let snapshot = conn.unchecked_transaction()?;
+    check_schema(&snapshot)?;
+    snapshot.commit()?;
     let mode: String =
         conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
     if !mode.eq_ignore_ascii_case("wal") {
@@ -518,6 +522,26 @@ fn refuse_newer(conn: &Connection) -> Result<i64, StoreError> {
     Ok(current)
 }
 
+/// Check the version and look for foreign schema entries in the same snapshot.
+fn check_schema(conn: &Connection) -> Result<i64, StoreError> {
+    let current = refuse_newer(conn)?;
+    if current == 0 {
+        // Keep the shipped LIKE predicate. Escaping its underscore would
+        // also reject previously accepted schemas with names like sqliteX.
+        let tables: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",
+            [],
+            |row| row.get(0),
+        )?;
+        if tables > 0 {
+            return Err(StoreError::Refused(
+                "the file holds tables but no schema version; it is not a bench store".to_owned(),
+            ));
+        }
+    }
+    Ok(current)
+}
+
 /// Apply the pending steps under one `BEGIN IMMEDIATE`, the stamp re-read
 /// inside it so two first writers cannot both plan from a stale one.
 fn migrate(conn: &Connection) -> Result<(), StoreError> {
@@ -526,20 +550,7 @@ fn migrate(conn: &Connection) -> Result<(), StoreError> {
     }
     conn.execute_batch("BEGIN IMMEDIATE")?;
     let applied = (|| {
-        let current = refuse_newer(conn)?;
-        if current == 0 {
-            let tables: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",
-                [],
-                |row| row.get(0),
-            )?;
-            if tables > 0 {
-                return Err(StoreError::Refused(
-                    "the file holds tables but no schema version; it is not a bench store"
-                        .to_owned(),
-                ));
-            }
-        }
+        let current = check_schema(conn)?;
         let start = usize::try_from(current).unwrap_or(usize::MAX);
         for step in MIGRATIONS.iter().skip(start) {
             conn.execute_batch(step)?;

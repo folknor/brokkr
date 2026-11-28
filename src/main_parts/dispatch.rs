@@ -104,7 +104,7 @@ pub(super) fn run(
     // A fresh hold's maintenance phase, before the command does anything:
     // what killed brokkr commands left goes now, and nothing this one makes
     // can be swept.
-    let maintenance_removed = _lock
+    let maintenance_reported = _lock
         .as_mut()
         .and_then(lockfile::LockGuard::take_maintenance)
         .is_some_and(|phase| {
@@ -390,7 +390,7 @@ pub(super) fn run(
         _ => run_project(
             cli.command,
             require_detection(detection)?,
-            maintenance_removed,
+            maintenance_reported,
         ),
     }
 }
@@ -469,7 +469,7 @@ fn with_target(program: &cli::ProgramArgs) -> Option<WithTarget<'_>> {
 fn run_project(
     command: Command,
     detection: &project::Detection,
-    maintenance_removed: bool,
+    maintenance_reported: bool,
 ) -> Result<(), DevError> {
     let project = &detection.project;
     let dev_config = &detection.config;
@@ -691,7 +691,7 @@ fn run_project(
                 &detection.build_root,
                 CleanOpts {
                     cargo_swept,
-                    maintenance_removed,
+                    maintenance_reported,
                     worktrees: worktrees || all,
                     dry_run,
                 },

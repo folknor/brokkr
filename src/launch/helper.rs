@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use super::protocol::HELPER_NAME;
 use crate::error::DevError;
+use crate::fs_probe::{LeafSymlinks, open_regular};
 use crate::maintenance::{Candidate, Location, Scan};
 use crate::runnables::{Staging, ensure_cache_dir};
 
@@ -73,7 +74,7 @@ pub(crate) fn path() -> Result<PathBuf, DevError> {
 /// regular file with matching bytes and permissions is already there.
 #[cfg_attr(not(launch_helper), allow(dead_code))]
 fn install_at(base: &Path, bytes: &[u8]) -> Result<PathBuf, DevError> {
-    use std::io::Write;
+    use std::io::{Read as _, Write as _};
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
     std::fs::create_dir_all(base)?;
@@ -85,9 +86,13 @@ fn install_at(base: &Path, bytes: &[u8]) -> Result<PathBuf, DevError> {
     ensure_cache_dir(&dir)?;
     let file = dir.join(HELPER_NAME);
     let matches = || {
-        std::fs::symlink_metadata(&file)
-            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o7777 == 0o755)
-            && std::fs::read(&file).is_ok_and(|on_disk| on_disk == bytes)
+        let Ok(Some((mut installed, meta))) = open_regular(&file, LeafSymlinks::Reject) else {
+            return false;
+        };
+        let mut on_disk = Vec::new();
+        meta.permissions().mode() & 0o7777 == 0o755
+            && installed.read_to_end(&mut on_disk).is_ok()
+            && on_disk == bytes
     };
     let lock = std::fs::OpenOptions::new()
         .write(true)
@@ -122,6 +127,7 @@ fn install_at(base: &Path, bytes: &[u8]) -> Result<PathBuf, DevError> {
 }
 
 /// Sweep only helper staging files, while the publication lock is held.
+/// The maintenance scanner reports partial listings and file-type errors.
 #[cfg_attr(not(launch_helper), allow(dead_code))]
 fn remove_staging(helpers: &Path) {
     crate::maintenance::recover_files(helpers, |scan, root| {

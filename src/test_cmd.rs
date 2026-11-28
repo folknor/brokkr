@@ -108,7 +108,7 @@ mod tests {
         check_cmd::PhaseSelection::for_brokkr_test(
             sweeps,
             pkg,
-            check_cmd::PackageSource::Cli,
+            check_cmd::TestPackageSource::Cli,
             &[],
             &|s| resolve_eligible(profile_override, None, s),
             // Every package unknown: projection is the identity, so these
@@ -530,7 +530,7 @@ mod tests {
         let sel = check_cmd::PhaseSelection::for_brokkr_test(
             &sweeps,
             "pkg",
-            check_cmd::PackageSource::Cli,
+            check_cmd::TestPackageSource::Cli,
             &[false, false, true],
             &|_| Ok(SweepProfile::Release),
             &check_cmd::FeatureOracle::empty(),
@@ -1236,7 +1236,7 @@ include_ignored = false
         let sel = check_cmd::PhaseSelection::for_brokkr_test(
             std::slice::from_ref(&sweep),
             "piners-strategy",
-            check_cmd::PackageSource::Cli,
+            check_cmd::TestPackageSource::Cli,
             &[],
             &|_| Ok(SweepProfile::Release),
             &check_cmd::FeatureOracle::fixed(ws),

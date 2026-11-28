@@ -384,7 +384,6 @@ fn member_check_args(
         unification: Vec::new(),
         targets: target_selector.to_vec(),
         env: Vec::new(),
-        build_root: None,
     });
     args.extend(shape.args);
     args.push("--message-format=json".into());

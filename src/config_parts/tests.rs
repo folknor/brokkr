@@ -1372,6 +1372,138 @@ capture_env = ["  PBFHOGG*  ", "MALLOC_CONF"]
         assert!(resolved.datasets.is_empty());
     }
 
+    #[derive(Deserialize)]
+    struct HostFixtures<Case> {
+        case: Vec<Case>,
+    }
+
+    #[derive(Deserialize)]
+    struct HostSelectionCase {
+        name: String,
+        hostname: String,
+        config: String,
+        expected: ExpectedHostSelection,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(tag = "selection", rename_all = "snake_case")]
+    enum ExpectedHostSelection {
+        Matched { section: Vec<String>, data: String },
+        NoSections,
+        Unmatched { configured: Vec<String> },
+        Duplicate,
+    }
+
+    #[test]
+    fn host_selection_conformance() {
+        let fixtures: HostFixtures<HostSelectionCase> =
+            toml::from_str(include_str!("../host/fixtures/selection.toml")).unwrap();
+        for case in fixtures.case {
+            let name = &case.name;
+            let hostname = &case.hostname;
+            let table = toml::from_str(&case.config).unwrap_or_else(|error| panic!("{name}: {error}"));
+            let parsed = parse_dev_config(&table);
+            if matches!(&case.expected, ExpectedHostSelection::Duplicate) {
+                let Err(DevError::Config(message)) = parsed else {
+                    panic!("{name}: expected a duplicate host config error");
+                };
+                assert!(message.contains("is configured both as"), "{name}: {message}");
+                continue;
+            }
+
+            let config = parsed.unwrap_or_else(|error| panic!("{name}: {error}"));
+            let (raw_section, raw) = raw_host_section(&table, hostname);
+            match (case.expected, select_host(&config, hostname)) {
+                (ExpectedHostSelection::Matched { section, data }, HostSelection::Matched(host)) => {
+                    assert_eq!(raw_section, section, "{name}: selected table");
+                    assert_eq!(host.data.as_deref(), Some(data.as_str()), "{name}: validated data");
+                    let raw_data = raw.and_then(|h| h.get("data")).and_then(toml::Value::as_str);
+                    assert_eq!(raw_data, Some(data.as_str()), "{name}: raw data");
+                }
+                (ExpectedHostSelection::NoSections, HostSelection::NoSections) => {
+                    assert!(raw.is_none(), "{name}: unexpected raw host table");
+                }
+                (
+                    ExpectedHostSelection::Unmatched { configured },
+                    HostSelection::Unmatched(hosts),
+                ) => {
+                    let mut names: Vec<_> = hosts.keys().cloned().collect();
+                    names.sort_unstable();
+                    assert_eq!(names, configured, "{name}: configured hostnames");
+                    assert!(raw.is_none(), "{name}: unexpected raw host table");
+                }
+                (expected, _) => panic!("{name}: expected {expected:?}"),
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct HostDataPathsCase {
+        name: String,
+        hostname: String,
+        config: String,
+        paths: BTreeMap<String, String>,
+        filesystem: Option<HostFixtureFilesystem>,
+    }
+
+    #[derive(Deserialize)]
+    struct HostFixtureFilesystem {
+        directories: Vec<String>,
+        link: String,
+        target: String,
+        physical: BTreeMap<String, String>,
+    }
+
+    #[test]
+    fn host_data_paths_conformance() {
+        use std::{fs, os::unix::fs::symlink};
+
+        let fixtures: HostFixtures<HostDataPathsCase> =
+            toml::from_str(include_str!("../host/fixtures/data-paths.toml")).unwrap();
+        for case in fixtures.case {
+            let name = &case.name;
+            let root = crate::test_scratch::scratch("host-data-paths", name)
+                .canonicalize()
+                .unwrap();
+            if let Some(fs) = &case.filesystem {
+                for directory in &fs.directories {
+                    fs::create_dir_all(root.join(directory)).unwrap();
+                }
+                symlink(&fs.target, root.join(&fs.link)).unwrap();
+            }
+
+            let table = toml::from_str(&case.config).unwrap_or_else(|error| panic!("{name}: {error}"));
+            let config = parse_dev_config(&table).unwrap_or_else(|error| panic!("{name}: {error}"));
+            let validated = resolve_paths(&config, &case.hostname, &root);
+            let (_, raw_host) = raw_host_section(&table, &case.hostname);
+            let raw = HostDataPaths::from_raw(raw_host);
+            let data = raw.data_dir(&root);
+            let scratch = raw.scratch_dir(&root);
+            assert_eq!(validated.data_dir.as_os_str(), data.as_os_str(), "{name}: validated data");
+            assert_eq!(
+                validated.scratch_dir.as_os_str(),
+                scratch.as_os_str(),
+                "{name}: validated scratch"
+            );
+
+            let actual = [
+                ("data", data),
+                ("scratch", scratch),
+                ("output", raw.output_dir(&root)),
+            ];
+            for (role, path) in actual {
+                let expected = root.join(&case.paths[role]);
+                assert_eq!(path.as_os_str(), expected.as_os_str(), "{name}: {role} spelling");
+                if let Some(fs) = &case.filesystem {
+                    let physical = path.canonicalize().unwrap_or_else(|error| {
+                        panic!("{name}: resolving {role} at {path:?}: {error}")
+                    });
+                    assert_eq!(physical, root.join(&fs.physical[role]), "{name}: {role} directory");
+                }
+            }
+        }
+    }
+
     /// The host section's `target`, relative to the project root, else the
     /// cargo target dir handed in: what env reports and clean looks under.
     #[test]

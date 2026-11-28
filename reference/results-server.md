@@ -50,11 +50,15 @@ missing file resolves by its canonical parent and name after the server
 creates its directory. The server refuses a dangling symlink or a file
 with more than one hard link, since another name would take its own lock.
 
-It then takes an exclusive, non-blocking `flock` on `FILE.lock` beside it
-(`std::fs::File::try_lock`). The server leaves that lock path in place, so
-a second server on the same file fails at once. Only then does it call
-`Store::open`, which requires WAL, applies the frozen migration chain, and
-refuses a newer schema. The server migrates only at startup.
+It opens `FILE.lock` beside the store with `O_NONBLOCK`, so a FIFO without
+a reader fails at open. It then takes an exclusive, non-blocking `flock`
+with `std::fs::File::try_lock`. The server leaves the lock path in place,
+so a second server on the same file fails at once.
+
+The server then calls `Store::open`. Before requesting WAL, the store
+checks the schema version and inspects an unstamped database's schema.
+The server runs the frozen migration chain only at startup. See The
+migration chain in `reference/bench-store.md`.
 
 The store worker keeps the lock and closes SQLite before dropping it. The
 flock protects the inode the server opened. Replacing or redirecting the
@@ -300,7 +304,8 @@ It covers:
   malformed body
 - the store's refusal, and `busy`
 - ownership: a second server, a symlinked alias, a hard link, a dangling
-  link, and a relative path
+  link, a relative path, and a lock FIFO with and without a reader
+- startup refusal of a foreign database with its journal mode preserved
 - the job races
 
 The job races use a paused clock and claim jobs by hand. They exercise

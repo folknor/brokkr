@@ -6,8 +6,9 @@
 //! decisions. This module owns profile defaults, feature admission and
 //! Cargo profile flags, and a sweep's profile precedence and eligibility: a
 //! `profile_required` pin a `brokkr test` flag contradicts leaves the sweep
-//! out (`eligible_sweep_profile`). Host `features` never enter here: measured builds receive them
-//! already merged into their feature list (`command_args`), and the standalone
+//! out (`eligible_sweep_profile`). Host `features` never enter here:
+//! `passthrough` and script benches pass feature lists already merged by
+//! `command_args`, and the standalone
 //! purposes (run, install, check, clippy, test, crit) do not inherit them -
 //! the host feature policy in `docs/brokkr.toml.md`. Computed `[cargo_env]`
 //! values remain spawn-time inputs: resolving a shape must not evaluate or
@@ -16,8 +17,6 @@
 pub(crate) mod environment;
 pub(crate) mod features;
 pub(crate) mod requests;
-
-use std::path::Path;
 
 use crate::build::RustProfile;
 use crate::config::{BinConfig, SweepProfile};
@@ -65,7 +64,6 @@ impl From<RustProfile> for Profile {
 
 struct Policy {
     features: bool,
-    worktree_dirs: bool,
     dev_flag: Option<&'static str>,
     release_flag: Option<&'static str>,
 }
@@ -77,33 +75,26 @@ impl Purpose {
         match self {
             Self::Run | Self::Build => Policy {
                 features: true,
-                // BuildRecipe can use a more specific bench rustflags dir.
-                // Foreground run prepares its worktree env before discovery.
-                worktree_dirs: false,
                 dev_flag: None,
                 release_flag: Some("--release"),
             },
             Self::Install => Policy {
                 features: false,
-                worktree_dirs: false,
                 dev_flag: Some("--debug"),
                 release_flag: None,
             },
             Self::MemberCheck => Policy {
                 features: false,
-                worktree_dirs: false,
                 dev_flag: None,
                 release_flag: Some("--release"),
             },
             Self::Check => Policy {
                 features: true,
-                worktree_dirs: false,
                 dev_flag: None,
                 release_flag: Some("--release"),
             },
             Self::Crit => Policy {
                 features: false,
-                worktree_dirs: true,
                 dev_flag: None,
                 release_flag: None,
             },
@@ -245,7 +236,7 @@ impl Features {
     }
 }
 
-pub(crate) struct Request<'a> {
+pub(crate) struct Request {
     pub(crate) purpose: Purpose,
     /// Already resolved: [`profile`] for build/run/install, the sweep's own
     /// profile for check and test, the purpose's fixed profile for crit.
@@ -257,7 +248,6 @@ pub(crate) struct Request<'a> {
     pub(crate) unification: Vec<String>,
     pub(crate) targets: Vec<String>,
     pub(crate) env: Vec<(String, String)>,
-    pub(crate) build_root: Option<&'a Path>,
 }
 
 pub(crate) struct Shape {
@@ -276,7 +266,7 @@ pub(crate) fn profile_args(purpose: Purpose, profile: &Profile) -> Vec<String> {
     flag.into_iter().map(str::to_owned).collect()
 }
 
-pub(crate) fn resolve(request: Request<'_>) -> Shape {
+pub(crate) fn resolve(request: Request) -> Shape {
     let policy = request.purpose.policy();
     let mut args = Vec::new();
     args.extend(profile_args(request.purpose, &request.profile));
@@ -286,14 +276,10 @@ pub(crate) fn resolve(request: Request<'_>) -> Shape {
         args.extend(request.features.0);
     }
     args.extend(request.targets);
-    let mut env = request.env;
-    if let Some(root) = request.build_root.filter(|_| policy.worktree_dirs) {
-        for (key, value) in environment::worktree_env(root) {
-            env.retain(|(existing, _)| *existing != key);
-            env.push((key, value));
-        }
+    Shape {
+        args,
+        env: request.env,
     }
-    Shape { args, env }
 }
 
 /// All sweep compilation fragments, including support builds, use the same
@@ -315,7 +301,6 @@ pub(crate) fn sweep_args(
         unification: sweep.unification_args(),
         targets,
         env: Vec::new(),
-        build_root: None,
     })
     .args;
     args.extend(triple_args(sweep));
@@ -454,7 +439,6 @@ mod tests {
                 unification: Vec::new(),
                 targets: Vec::new(),
                 env: Vec::new(),
-                build_root: None,
             });
             if matches!(purpose, Purpose::Install | Purpose::Crit) {
                 assert!(

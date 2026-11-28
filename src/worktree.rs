@@ -47,7 +47,7 @@
 //! environment override, but does not resolve cargo-config target overrides.
 //! Each worktree still gets its own directory there: sharing one with the
 //! live tree lets a reused worktree re-link a stale binary (see
-//! `build::cargo_build_observed`). The `.brokkr-target` link is how a build
+//! `build::cargo_build`). The `.brokkr-target` link is how a build
 //! in the worktree finds it ([`isolated_target_dir`]).
 //!
 //! ## Admission and removal
@@ -103,6 +103,8 @@ fn container() -> Result<PathBuf, DevError> {
 
 /// The checkout's directory name (`piners`).
 fn checkout_name(git_root: &Path) -> String {
+    // Keep the spelling that existing slots, Git registrations and worktree
+    // records use for non-UTF-8 checkouts. A new spelling needs layout recovery.
     git_root
         .file_name()
         .and_then(|n| n.to_str())

@@ -11,8 +11,7 @@
 //! Also exports the shipped companion binary names, read from `Cargo.toml`'s
 //! bin targets by source path, for `build_info::companions`.
 //!
-//! Kept dependency-light: shells `git` directly rather than pulling crates, and
-//! falls back to `unknown` outside a checkout (e.g. a `cargo install` tarball
+//! Falls back to `unknown` outside a checkout (e.g. a `cargo install` tarball
 //! with no `.git`, or no `git` on PATH) so a release never fails to build for
 //! lack of git metadata. The build time is formatted here rather than by
 //! `date`, and honours `SOURCE_DATE_EPOCH` for reproducible builds.
@@ -20,13 +19,14 @@
 //! These reads run before the runtime child supervisor is built. A runtime
 //! probe would describe the checkout that invokes the resulting binary.
 //! Cargo builds from source archives and installs outside brokkr also need
-//! this entry point. Bounding its Git reads requires a build-time child
-//! runner that can drain pipes and terminate children and their descendants.
+//! this entry point. Git runs under one build-time budget with a bounded pipe
+//! drain shared with the runtime. Git transports are disabled.
 
 use std::ffi::OsStr;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Command, Output};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // The runtime uses the rest of the calendar API.
 #[allow(dead_code)]
@@ -35,6 +35,10 @@ mod civil_date;
 
 #[path = "src/git/provenance.rs"]
 mod provenance;
+
+#[cfg(unix)]
+#[path = "src/process/pipe_capture.rs"]
+mod pipe_capture;
 
 // The build script uses only the output name from the shared protocol.
 #[allow(dead_code)]
@@ -47,16 +51,124 @@ mod companion_targets;
 use civil_date::{SECONDS_PER_DAY, unix_date_parts};
 use provenance::{Cleanliness, short_commit, valid_object_id};
 
+const GIT_BUDGET: Duration = Duration::from_secs(5);
+const GIT_VALUE_BYTES: usize = 64 * 1024;
+const GIT_STATUS_BYTES: usize = 16 * 1024 * 1024;
+
+#[cfg(unix)]
+fn git_output(args: &[&str], deadline: Instant, cap: usize) -> io::Result<Output> {
+    use std::os::unix::process::CommandExt as _;
+    use std::process::Stdio;
+
+    // Leave room inside the shared budget to kill and reap a stuck command.
+    const REAP_GRACE: Duration = Duration::from_millis(100);
+    let read_deadline = deadline - REAP_GRACE;
+    if Instant::now() >= read_deadline {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "build Git budget exhausted",
+        ));
+    }
+    let mut child = Command::new("git")
+        .args(["-c", "core.fsmonitor=false"])
+        .args(args)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let result = capture_git(&mut child, read_deadline, cap);
+    if let Err(error) = &result
+        && error.raw_os_error() != Some(libc::ECHILD)
+    {
+        // The leader has not been reaped, so its PID still identifies the
+        // group created by process_group(0). Signal it before trying to reap.
+        if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+            // SAFETY: the positive, unreaped child PID names our new group.
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+        }
+        child.kill().ok();
+        let reap_deadline = deadline.min(Instant::now() + REAP_GRACE);
+        while matches!(child.try_wait(), Ok(None)) {
+            let room = reap_deadline.saturating_duration_since(Instant::now());
+            if room.is_zero() {
+                break;
+            }
+            std::thread::sleep(room.min(Duration::from_millis(1)));
+        }
+    }
+    result
+}
+
+#[cfg(unix)]
+fn capture_git(
+    child: &mut std::process::Child,
+    deadline: Instant,
+    cap: usize,
+) -> io::Result<Output> {
+    let mut pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("missing Git stdout pipe"))?;
+    let mut stdout = Vec::new();
+    let mut buffer = [0_u8; 8192];
+    let poll_wait = || {
+        let room = deadline.saturating_duration_since(Instant::now());
+        (!room.is_zero()).then_some(room)
+    };
+    // Drain through EOF before reaping the leader. A descendant can hold
+    // stdout open, and then the deadline still needs a safe group to kill.
+    loop {
+        let Some(n) = pipe_capture::read_until(&mut pipe, &mut buffer, poll_wait)? else {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Git stdout did not close",
+            ));
+        };
+        if n == 0 {
+            break;
+        }
+        if n > cap - stdout.len() {
+            return Err(io::Error::other(
+                "Git stdout exceeded the build capture limit",
+            ));
+        }
+        stdout.extend_from_slice(&buffer[..n]);
+    }
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Output {
+                status,
+                stdout,
+                stderr: Vec::new(),
+            });
+        }
+        let room = deadline.saturating_duration_since(Instant::now());
+        if room.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "Git did not exit"));
+        }
+        std::thread::sleep(room.min(Duration::from_millis(1)));
+    }
+}
+
+#[cfg(not(unix))]
+fn git_output(_args: &[&str], _deadline: Instant, _cap: usize) -> io::Result<Output> {
+    // Hosts without these Unix process primitives use the unknown stamp.
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 /// Read one Git value for the build stamp or Cargo's text protocol. Strip
 /// Git's terminator only: whitespace can belong to the path itself.
-fn git_value(args: &[&str]) -> Option<String> {
-    let out = Command::new("git").args(args).output().ok()?;
+fn git_value(args: &[&str], deadline: Instant) -> Option<String> {
+    let out = git_output(args, deadline, GIT_VALUE_BYTES).ok()?;
     if !out.status.success() {
         return None;
     }
     let value = out.stdout.strip_suffix(b"\n")?;
-    #[cfg(windows)]
-    let value = value.strip_suffix(b"\r").unwrap_or(value);
     let value = std::str::from_utf8(value).ok()?;
     (!value.is_empty() && !value.contains('\0')).then(|| value.to_owned())
 }
@@ -100,8 +212,8 @@ fn rerun_if_exists(path: &Path) {
     }
 }
 
-fn rerun_git_path(name: &str) {
-    if let Some(path) = git_value(&["rev-parse", "--git-path", name]) {
+fn rerun_git_path(name: &str, deadline: Instant) {
+    if let Some(path) = git_value(&["rev-parse", "--git-path", name], deadline) {
         rerun_if_exists(Path::new(&path));
     }
 }
@@ -209,9 +321,10 @@ fn main() {
         return;
     }
     launch_helper();
+    let git_deadline = Instant::now() + GIT_BUDGET;
     // `--version` can still name the release when Git cannot resolve HEAD.
     // Keep the hash unknown so source archives and unborn checkouts build.
-    let commit = git_value(&["rev-parse", "--verify", "HEAD^{commit}"])
+    let commit = git_value(&["rev-parse", "--verify", "HEAD^{commit}"], git_deadline)
         .filter(|id| valid_object_id(id.as_bytes()));
     let hash = commit.as_deref().map_or_else(
         || "unknown".to_owned(),
@@ -219,16 +332,17 @@ fn main() {
             // This banner describes plain Git status at build-script time.
             // A direct Cargo build has no resolved brokkr policy or locked
             // tree edits to verify. Git's configured submodule policy applies.
-            let dirty = match Command::new("git")
-                .args([
+            let dirty = match git_output(
+                &[
                     "status",
                     "--porcelain=v2",
                     "--branch",
                     "--no-ahead-behind",
                     "-z",
-                ])
-                .output()
-            {
+                ],
+                git_deadline,
+                GIT_STATUS_BYTES,
+            ) {
                 Ok(out) if out.status.success() => match build_status_dirty(id, &out.stdout) {
                     Ok(dirty) => Cleanliness::from_dirty(dirty),
                     Err(cause) => Cleanliness::Unknown(format!("{cause} for brokkr's version")),
@@ -276,10 +390,10 @@ fn main() {
     // every build stale. Git can change refs between these reads, so the
     // hints are best effort. Source archives also build without Git on PATH.
     for name in ["HEAD", "index", "packed-refs"] {
-        rerun_git_path(name);
+        rerun_git_path(name, git_deadline);
     }
-    if let Some(head_ref) = git_value(&["symbolic-ref", "-q", "HEAD"]) {
-        rerun_git_path(&head_ref);
+    if let Some(head_ref) = git_value(&["symbolic-ref", "-q", "HEAD"], git_deadline) {
+        rerun_git_path(&head_ref, git_deadline);
     }
     for input in [
         "src",

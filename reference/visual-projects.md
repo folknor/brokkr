@@ -34,9 +34,9 @@ read without a reason. Live output and `report` render failures through
 
 Visual runs store the full commit ID. Approval propagates Git status errors
 and checks `HEAD` on either side of the cleanliness read. The measurement
-policy exempts config files. Litehtml checks width and reference identity
-at approval time. Sluggrs checks a fingerprint of its resolved inputs.
-Existing run and approval records stay readable.
+policy exempts config files. Both backends check a fingerprint of the
+declared render and scoring inputs at approval time. Litehtml also checks
+reference identity. Existing run and approval records stay readable.
 
 The common PNG decoder keeps one RGBA buffer per input and expands packed
 samples in place. It preserves the byte representation used for approval
@@ -55,6 +55,8 @@ The litehtml code is split across these modules:
 - **`src/litehtml/capture.js`**: the Puppeteer reference capture script,
   bundled into brokkr and materialized in brokkr's per-user runtime cache.
 - **`src/litehtml/db.rs`**: the litehtml adapter for `MechanicalDb`.
+- **`src/litehtml/inputs.rs`** fingerprints the declared render and scoring
+  inputs used to validate a new approval.
 - **`src/litehtml/reference.rs`**: the published Chrome reference: staged
   publication, the `chrome.meta.json` commit marker, and the width and
   identity checks.
@@ -113,6 +115,24 @@ Rows from before version 3 have neither and read as 800. That default is
 exact, not a guess: the pipeline was never passed a width before then, so it
 rendered at its default of 800, and every litehtml configuration until then
 set 800 with no fixture override.
+
+Litehtml store version 7 adds a nullable input digest to results and
+approvals. Brokkr samples the declared inputs before capture or rendering
+and again after rendering. A scored result gets a digest only when both
+samples agree. Brokkr samples again at approval and copies the matching
+digest to the approval alongside the scores, width and commit. A result
+with no digest, older results included, approves with a NULL digest and no
+input check, so stored results stay approvable without a fresh run; a run
+whose input samples disagreed or could not be read lands in the same case.
+
+The pipeline resolves its Ahem font from the build checkout. The digest
+records the font's absence when the pipeline would fall back. The input
+samples cover the files brokkr can identify from the invocation. A record
+of system fonts and Chrome subresources used would come from the children.
+
+Brokkr validates the whole approval batch before writing it in one SQLite
+transaction. The width still governs whether a published approval applies
+to a later score. A NULL digest on an older approval preserves its ratchet.
 
 ## sluggrs modules
 

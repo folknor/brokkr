@@ -77,8 +77,9 @@ accepting empty ones.
 ## Cargo invocation
 
 The build-purpose resolver in `src/build_purpose.rs` selects the bench
-profile, default features and the worktree target override, as for every
-build. `-p` comes from the bench target's own package, never the caller:
+profile and default features. Discovery and `cargo bench` share the
+worktree directory pins from `src/build_purpose/environment.rs`.
+`-p` comes from the bench target's own package, never the caller:
 building several bench targets in one cargo invocation can link a crate
 declaring `panic = "abort"` against a harness compiled to unwind, which
 fails at link time. Deriving the package makes the one-crate-at-a-time rule

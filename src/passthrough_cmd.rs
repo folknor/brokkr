@@ -174,10 +174,16 @@ pub(crate) fn cmd_run(
         if runs > 1 {
             output::run_msg(&format!("run {}/{}", idx + 1, runs));
         }
-        let binary_str = binary.display().to_string();
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        output::run_msg(&format!("{binary_str} {}", args.join(" ")));
-        let out = output::run_passthrough_timed(&binary_str, &arg_refs, lock)?;
+        output::run_msg(&format!("{} {}", output::path(&binary), args.join(" ")));
+        let out = output::run_passthrough_in(
+            &binary,
+            &arg_refs,
+            None,
+            &[],
+            output::SpawnProfile::Plain,
+            lock,
+        )?;
         if let Some(code) = out.failed_code(crate::output::child::Exits::SUCCESS) {
             return Err(DevError::ExitCode(code));
         }

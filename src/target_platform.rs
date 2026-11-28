@@ -20,6 +20,8 @@
 //! table refuses, an undecided rustflags table falls back with a notice.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
 use crate::error::DevError;
@@ -189,13 +191,24 @@ pub(crate) fn cargo_config_env(
         .iter()
         .map(|&(key, value)| (key.to_owned(), value.to_owned()))
         .collect();
-    pairs.extend(
-        config_env
-            .iter()
-            .filter(|entry| entry.force || !env.contains(&entry.key))
-            .map(|entry| (entry.key.clone(), entry.value.clone())),
-    );
+    // Direct test envelopes still use text env pairs. Cargo's compiler
+    // probe applies the same entries as native environment values below.
+    pairs.extend(config_env_overrides(env, config_env).map(|entry| {
+        (
+            entry.key.clone(),
+            entry.value.to_string_lossy().into_owned(),
+        )
+    }));
     pairs
+}
+
+fn config_env_overrides<'a>(
+    env: EffectiveEnv<'a>,
+    config_env: &'a [ConfigEnvEntry],
+) -> impl Iterator<Item = &'a ConfigEnvEntry> {
+    config_env
+        .iter()
+        .filter(move |entry| entry.force || !env.contains(&entry.key))
 }
 
 /// How cargo itself queries its compiler: the selected rustc behind the
@@ -205,8 +218,8 @@ pub(crate) fn cargo_config_env(
 /// so a direct `rustc` can answer differently from the one cargo runs.
 pub(crate) struct CargoProbe {
     root: PathBuf,
-    chain: Vec<String>,
-    env: Vec<(String, String)>,
+    chain: Vec<OsString>,
+    env: Vec<(String, OsString)>,
     full_env: Option<crate::process::spawn::FullEnv>,
 }
 
@@ -217,7 +230,7 @@ impl CargoProbe {
         files: &[(PathBuf, toml::Table)],
         config_env: &[ConfigEnvEntry],
     ) -> Self {
-        let mut chain: Vec<String> = [
+        let mut chain: Vec<_> = [
             wrapper(
                 root,
                 env,
@@ -240,16 +253,24 @@ impl CargoProbe {
         .flatten()
         .collect();
         chain.push(compiler(root, env, files));
-        let pairs = cargo_config_env(env, config_env);
+        let mut pairs: Vec<(String, OsString)> = env
+            .pairs()
+            .iter()
+            .map(|&(key, value)| (key.to_owned(), value.into()))
+            .collect();
+        pairs.extend(
+            config_env_overrides(env, config_env)
+                .map(|entry| (entry.key.clone(), entry.value.clone())),
+        );
+        let full_env = env.full_env().cloned().map(|mut full| {
+            full.extend(pairs.iter().map(|(k, v)| (k.as_str().into(), v.clone())));
+            full
+        });
         Self {
             root: root.to_path_buf(),
             chain,
-            full_env: env.full_env().map(|base| {
-                let mut full = base.clone();
-                full.extend(pairs.iter().map(|(k, v)| (k.into(), v.into())));
-                full
-            }),
             env: pairs,
+            full_env,
         }
     }
 
@@ -258,38 +279,44 @@ impl CargoProbe {
         let Some((program, prefix)) = self.chain.split_first() else {
             return Err(DevError::Internal("empty compiler chain".into()));
         };
-        let mut all: Vec<&str> = prefix.iter().map(String::as_str).collect();
-        all.extend_from_slice(args);
-        let refs: Vec<(&str, &str)> = self
+        let mut all: Vec<&OsStr> = prefix.iter().map(OsString::as_os_str).collect();
+        all.extend(args.iter().map(OsStr::new));
+        let captured = self.capture(program, &all)?;
+        probe_output(program, &all, &captured)
+    }
+
+    fn capture(
+        &self,
+        program: &OsStr,
+        args: &[&OsStr],
+    ) -> Result<output::CapturedOutput, DevError> {
+        let refs: Vec<_> = self
             .env
             .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .map(|(k, v)| (k.as_str(), v.as_os_str()))
             .collect();
-        let captured = match &self.full_env {
-            Some(env) => capture_full(&self.root, program, &all, env)?,
-            None => output::run_captured_with_env(program, &all, &self.root, &refs)?,
-        };
-        probe_output(program, &all, &captured)
+        crate::cargo::rustc::capture(&self.root, program, args, &refs, self.full_env.as_ref())
     }
 
     /// The host triple the chain reports.
     pub(crate) fn host_triple(&self) -> Result<String, DevError> {
-        if let Some(env) = &self.full_env {
-            let info = crate::cargo::rustc::query_chain(&self.chain, |program, args| {
-                capture_full(&self.root, program, args, env)
-            })?;
-            return Ok(info.host);
+        if self.full_env.is_none()
+            && let Some(refs) = self
+                .env
+                .iter()
+                .map(|(k, v)| v.to_str().map(|v| (k.as_str(), v)))
+                .collect::<Option<Vec<_>>>()
+        {
+            return Ok(
+                crate::cargo::rustc::load_chain(&self.root, &self.chain, &refs)?
+                    .host
+                    .clone(),
+            );
         }
-        let refs: Vec<(&str, &str)> = self
-            .env
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        Ok(
-            crate::cargo::rustc::load_chain(&self.root, &self.chain, &refs)?
-                .host
-                .clone(),
-        )
+        let info = crate::cargo::rustc::query_chain(&self.chain, |program, args| {
+            self.capture(program, args)
+        })?;
+        Ok(info.host)
     }
 }
 
@@ -381,7 +408,7 @@ impl TargetFacts {
         root: &Path,
         triple: &str,
         env: EffectiveEnv<'_>,
-        rustc: &str,
+        rustc: &OsStr,
     ) -> Result<Self, DevError> {
         let cfg = TargetCfg::parse_report(&probe(
             root,
@@ -508,104 +535,88 @@ pub(crate) fn host_libdir(root: &Path, env: EffectiveEnv<'_>) -> Result<String, 
         .to_owned())
 }
 
-/// The compiler cargo runs, by cargo's own precedence: `RUSTC`, then
-/// `CARGO_BUILD_RUSTC`, then the highest-precedence `build.rustc` in the
-/// config chain, then `rustc` from `PATH`. A config path holding a `/` is
-/// taken relative to the directory containing that config's `.cargo`, as
-/// cargo does; a bare name is looked up on `PATH`.
-/// A configured rustc wrapper: the first non-empty of the `env_keys`, else
-/// `build.KEY` from the config chain, resolved as [`compiler`] resolves
-/// `build.rustc`. An empty value means none, as cargo reads it.
+/// The first configured wrapper environment value, or `build.KEY`.
+/// A present empty value disables the wrapper and stops the search.
 fn wrapper(
     root: &Path,
     env: EffectiveEnv<'_>,
     files: &[(PathBuf, toml::Table)],
     env_keys: &[&str],
     key: &str,
-) -> Option<String> {
+) -> Option<OsString> {
     for name in env_keys {
-        if let Some(value) = env.get_os(name).and_then(|v| v.into_string().ok()) {
-            return (!value.is_empty()).then(|| absolute_if_path(root, &value));
+        if let Some(value) = tool_env(env, name) {
+            return (!value.is_empty()).then(|| absolute_if_path(root, value));
         }
     }
-    let (path, value) = files.iter().find_map(|(path, doc)| {
-        let value = doc.get("build")?.as_table()?.get(key)?.as_str()?;
-        Some((path, value.to_owned()))
-    })?;
-    if value.is_empty() {
-        return None;
+    configured_program(root, files, key).filter(|value| !value.is_empty())
+}
+
+/// The compiler in Cargo's precedence order, skipping empty overrides.
+fn compiler(root: &Path, env: EffectiveEnv<'_>, files: &[(PathBuf, toml::Table)]) -> OsString {
+    for key in ["RUSTC", "CARGO_BUILD_RUSTC"] {
+        if let Some(value) = tool_env(env, key).filter(|v| !v.is_empty()) {
+            return absolute_if_path(root, value);
+        }
     }
-    Some(if value.contains('/') {
+    configured_program(root, files, "rustc").unwrap_or_else(|| "rustc".into())
+}
+
+/// Cargo's tool selector ignores an environment value it cannot read as
+/// text. Mirror that fallback so the probe describes the tool Cargo runs.
+/// A path resolved from a config file can acquire native bytes from its
+/// anchor after that text boundary.
+fn tool_env(env: EffectiveEnv<'_>, key: &str) -> Option<OsString> {
+    env.get_os(key).filter(|value| value.to_str().is_some())
+}
+
+fn configured_program(
+    root: &Path,
+    files: &[(PathBuf, toml::Table)],
+    key: &str,
+) -> Option<OsString> {
+    files.iter().find_map(|(path, doc)| {
+        let value = doc.get("build")?.as_table()?.get(key)?.as_str()?;
         let anchor = path.parent().and_then(Path::parent).unwrap_or(root);
-        anchor.join(value).display().to_string()
-    } else {
-        value
+        Some(absolute_if_path(anchor, value.into()))
     })
 }
 
-fn compiler(root: &Path, env: EffectiveEnv<'_>, files: &[(PathBuf, toml::Table)]) -> String {
-    for key in ["RUSTC", "CARGO_BUILD_RUSTC"] {
-        if let Some(value) = env
-            .get_os(key)
-            .and_then(|v| v.into_string().ok())
-            .filter(|v| !v.is_empty())
-        {
-            return absolute_if_path(root, &value);
-        }
-    }
-    let configured = files.iter().find_map(|(path, doc)| {
-        let value = doc.get("build")?.as_table()?.get("rustc")?.as_str()?;
-        Some((path, value.to_owned()))
-    });
-    match configured {
-        Some((path, value)) if value.contains('/') => {
-            let anchor = path.parent().and_then(Path::parent).unwrap_or(root);
-            anchor.join(value).display().to_string()
-        }
-        Some((_, value)) => value,
-        None => "rustc".to_owned(),
-    }
-}
-
-fn absolute_if_path(root: &Path, value: &str) -> String {
-    if value.contains('/') {
-        root.join(value).display().to_string()
+/// Anchor a path at its origin and leave a bare program name for PATH lookup.
+fn absolute_if_path(root: &Path, value: OsString) -> OsString {
+    if value.as_bytes().contains(&b'/') {
+        root.join(value).into_os_string()
     } else {
-        value.to_owned()
+        value
     }
 }
 
 fn probe(
     root: &Path,
     env: EffectiveEnv<'_>,
-    program: &str,
+    program: &OsStr,
     args: &[&str],
 ) -> Result<String, DevError> {
-    let captured = output::run_captured_with_env(program, args, root, env.pairs())?;
-    probe_output(program, args, &captured)
-}
-
-fn capture_full(
-    root: &Path,
-    program: &str,
-    args: &[&str],
-    env: &crate::process::spawn::FullEnv,
-) -> Result<output::CapturedOutput, DevError> {
-    let isolation = crate::shutdown::ChildIsolation::Inherit;
-    let cmd =
-        crate::process::spawn::ChildPolicy::full_env(program, args, Some(root), env, isolation);
-    output::child::run_captured_full_env(cmd, None, isolation, output::child::ChildOptions::DEFAULT)
+    let args: Vec<_> = args.iter().map(OsStr::new).collect();
+    let pairs: Vec<_> = env
+        .pairs()
+        .iter()
+        .map(|&(k, v)| (k, OsStr::new(v)))
+        .collect();
+    let captured = crate::cargo::rustc::capture(root, program, &args, &pairs, env.full_env())?;
+    probe_output(program, &args, &captured)
 }
 
 fn probe_output(
-    program: &str,
-    args: &[&str],
+    program: &OsStr,
+    args: &[&OsStr],
     captured: &output::CapturedOutput,
 ) -> Result<String, DevError> {
     if !captured.success() {
         return Err(DevError::Build(format!(
-            "`{program} {}` failed: {}",
-            args.join(" "),
+            "`{} {}` failed: {}",
+            program.to_string_lossy(),
+            args.join(OsStr::new(" ")).to_string_lossy(),
             String::from_utf8_lossy(&captured.stderr).trim()
         )));
     }
@@ -615,7 +626,7 @@ fn probe_output(
 /// Refuse a cargo older than [`MIN_CARGO_MINOR`]: it would build a target
 /// sweep's doctests and then not run them.
 fn require_cargo_version(root: &Path, env: EffectiveEnv<'_>) -> Result<(), DevError> {
-    let text = probe(root, env, "cargo", &["--version"])?;
+    let text = probe(root, env, OsStr::new("cargo"), &["--version"])?;
     match cargo_minor(&text) {
         Some(minor) if minor >= MIN_CARGO_MINOR => Ok(()),
         Some(_) => Err(DevError::Config(format!(
@@ -811,7 +822,7 @@ mod tests {
         let files = vec![(PathBuf::from("/w/.cargo/config.toml"), config)];
         assert_eq!(
             compiler(root, EffectiveEnv::new(&[("RUSTC", "my-rustc")]), &files),
-            "my-rustc"
+            OsStr::new("my-rustc")
         );
         assert_eq!(
             compiler(
@@ -819,7 +830,7 @@ mod tests {
                 EffectiveEnv::new(&[("RUSTC", ""), ("CARGO_BUILD_RUSTC", "bin/rc")]),
                 &files
             ),
-            "/w/bin/rc"
+            OsStr::new("/w/bin/rc")
         );
         // Empty values are unset; the config path is anchored at the
         // directory holding `.cargo`.
@@ -829,7 +840,7 @@ mod tests {
                 EffectiveEnv::new(&[("RUSTC", ""), ("CARGO_BUILD_RUSTC", "")]),
                 &files
             ),
-            "/w/tools/rustc"
+            OsStr::new("/w/tools/rustc")
         );
     }
 }

@@ -254,7 +254,13 @@ fn direct_libtest_args(
             sweep.label
         )));
     }
-    libtest_args.push(format!("--test-threads={threads}"));
+    // Ahead of a forwarded `--`, after which libtest reads every word as a
+    // positional filter.
+    let at = libtest_args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(libtest_args.len());
+    libtest_args.insert(at, format!("--test-threads={threads}"));
 
     Ok(libtest_args)
 }
@@ -516,7 +522,7 @@ fn run_parallel_sweep(
     let lane_handle = lane.handle();
     let finished = std::sync::atomic::AtomicU64::new(0);
     let total = planned.len() as u64;
-    lane.progress(0, total);
+    lane_handle.progress(0, total);
     let work = || {
         loop {
             let next = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).next();
@@ -546,7 +552,7 @@ fn run_parallel_sweep(
             }
             *result = Some(out);
             let done = finished.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-            lane.progress(done, total);
+            lane_handle.progress(done, total);
             drop(permit);
         }
     };
@@ -569,7 +575,7 @@ fn run_parallel_sweep(
         .filter(|r| !r.skipped)
         .map(|r| Observed { key: r.timing_key.clone(), completed: r.completed.clone() })
         .collect();
-    timings_record(state_root, &sweep.entry_name, &observed, unix_now());
+    timings_record_now(state_root, &sweep.entry_name, &observed);
 
     // An interrupt (or the watchdog) killed the in-flight groups and refused
     // the queued ones: the runs are not a verdict, so they are not reported.

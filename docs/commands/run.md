@@ -541,14 +541,15 @@ worktree, and copies the executable to this path under the project root:
 .brokkr/artifacts/XXH128/NAME
 ```
 
-Then it prints that absolute path. On a build, the path is the only line on
-stdout. Everything else, from a lock wait to the cargo build and any error,
-goes to stderr, so `bin=$(brokkr build dellingr --release)` captures the
-path and nothing else. `--help` isn't a build: clap prints it to stdout
-before anything else runs. A `NAME` that doesn't pick exactly one target
-fails after printing the same index `run` prints. A command whose output is
-a path has nothing to print when it chose nothing, and an exit 0 would hand
-the script an empty value.
+On success, stdout contains the absolute path's filesystem bytes followed by
+one line feed. Read through end of file and remove exactly the final byte if
+the path may end with a line feed. For ordinary paths,
+`bin=$(brokkr build dellingr --release)` captures the path. Lock waits,
+build progress and errors go to stderr.
+
+`--help` prints to stdout before anything else runs. A `NAME` that doesn't
+pick exactly one target fails after printing the same index `run` prints.
+It writes no path to stdout.
 
 brokkr hashes the snapshot copy to choose its directory. A later build
 reuses a regular file there if its digest and permissions match. If the
@@ -637,12 +638,16 @@ commit. `install` also refuses to run when
 `brokkr.toml` or a file it includes changed while it waited for the lock, so
 a moved checkout can't pair one commit's stamp with another's plan.
 
-To know where the bins land, brokkr passes `--root` itself: the cargo home
-(`CARGO_HOME`, else `.cargo` under the home directory, as cargo resolves
-it), where cargo would install anyway. When `CARGO_INSTALL_ROOT` is nonempty,
-or a cargo config that `install` reads sets `install.root`, brokkr leaves the
-root to cargo and warns that the bins have no stamp. brokkr checks config
-from both the package directory and the directory where install runs.
+To know where the bins land, brokkr passes the Cargo home as `--root`.
+It anchors a relative `CARGO_HOME` at Cargo's working directory and keeps its
+path components. If `CARGO_HOME` is empty or unset, brokkr uses `.cargo` under
+the home directory. Cargo takes `--path` and `--root` as UTF-8 text, so brokkr
+reports a path that can't be passed to either option.
+
+When `CARGO_INSTALL_ROOT` is nonempty or an install config sets `install.root`,
+brokkr leaves the root to Cargo and warns that the bins have no stamp.
+brokkr checks config from both the package directory and the directory where
+install runs.
 Outside a git checkout or before its first commit, brokkr reports that the
 bins have no stamp. The Git reads that locate the checkout and resolve HEAD
 are interruptible and have no wall deadline. If Git fails to run or reports

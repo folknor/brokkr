@@ -2099,7 +2099,8 @@ pub struct HostConfig {
     /// in the resolved view.
     pub port: Option<u16>,
     pub drives: Option<DriveConfig>,
-    /// Cargo features for measured-request builds, passthrough, and script benches on this host.
+    /// Host features that `passthrough` and script bench builds start with
+    /// before adding their own requested features.
     #[serde(default)]
     pub features: Vec<String>,
     #[serde(default)]

@@ -19,7 +19,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::io::ErrorKind;
 use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize, Serializer};
 
@@ -503,8 +503,7 @@ fn decimal(field: &[u8]) -> Option<u32> {
 }
 
 fn now_unix_day(now: SystemTime) -> Result<i64, String> {
-    let now_secs = now
-        .duration_since(UNIX_EPOCH)
+    let now_secs = crate::wall_clock::since_unix_epoch(now)
         .map_err(|_| "system clock is before the Unix epoch".to_string())?
         .as_secs();
     i64::try_from(now_secs / SECONDS_PER_DAY.unsigned_abs())
@@ -514,6 +513,8 @@ fn now_unix_day(now: SystemTime) -> Result<i64, String> {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
+    use std::time::UNIX_EPOCH;
+
     use super::*;
 
     #[test]

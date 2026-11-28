@@ -501,7 +501,7 @@ expect_json "the timed-out test is not a candidate; every candidate is unresolve
    | all(.test != "hang_probe" and (.outcome == "unobserved" or .outcome == "interrupted"))'
 expect_json "the continuation names its source run and carries no replay" \
   '.diagnostic_continuation as $d
-   | ($d.source_run_id | test("^[0-9]+-[0-9]+$")) and ($d | has("replay") | not)'
+   | ($d.source_run_id | test("^[0-9]+-[0-9]+(-[^/ ]+)?$")) and ($d | has("replay") | not)'
 
 # The text report names the same candidates the summary does. Candidate
 # lines: after the optional output prefix, two spaces, the outcome word, then

@@ -268,13 +268,19 @@ fn protection(pid: u32, comm: &str) -> Protection {
     }
 }
 
-fn read_proc() -> Result<HashMap<u32, ProcEntry>, ScanRefusal> {
+fn read_proc(report_incomplete: impl FnOnce(&str)) -> Result<HashMap<u32, ProcEntry>, ScanRefusal> {
     if !crate::process::procfs_is_own_namespace() {
         return Err(ScanRefusal::ProcNamespace);
     }
     let snapshot = crate::process::ProcTable::snapshot().map_err(ScanRefusal::Proc)?;
-    // An incomplete unrelated row cannot block all stray cleanup. A target
-    // still needs its own verified ancestry and current blocking evidence.
+    // Report gaps while retaining verified candidates. An unrelated unreadable
+    // row cannot prevent recovery from a visible blocker. A root still needs
+    // a complete ancestry chain, a fresh identity and, for automatic reaps,
+    // current blocking evidence. Even an error-free scan is only a census of
+    // visible processes and can miss a fork or reparenting during the scan.
+    if let Some(reason) = snapshot.incomplete() {
+        report_incomplete(reason);
+    }
     let table: HashMap<_, _> = snapshot
         .iter()
         .map(|(&pid, stat)| {
@@ -478,8 +484,11 @@ fn fdinfo_flocks(info: &str) -> impl Iterator<Item = (&str, FileId)> {
     })
 }
 
-fn find(scope: ReapScope<'_>) -> Result<Vec<Stray>, ScanRefusal> {
-    let table = read_proc()?;
+fn find(
+    scope: ReapScope<'_>,
+    report_incomplete: impl FnOnce(&str),
+) -> Result<Vec<Stray>, ScanRefusal> {
+    let table = read_proc(report_incomplete)?;
     let mut strays = classify(&table, current_ownership(&table)?);
     strays
         .retain(|stray| scope.includes(stray) && crate::process::identity_matches(stray.identity));
@@ -549,11 +558,15 @@ impl ReapReport<'_> {
     }
 }
 
-fn kill<'a>(strays: &'a [Stray], scope: ReapScope<'_>) -> Result<ReapReport<'a>, ScanRefusal> {
+fn kill<'a>(
+    strays: &'a [Stray],
+    scope: ReapScope<'_>,
+    report_incomplete: impl FnOnce(&str),
+) -> Result<ReapReport<'a>, ScanRefusal> {
     // Selection and delivery use different points in time. The manual list
     // may take time to print, and an automatic root may have entered a
     // protected tree or stopped blocking the hold while we checked its fds.
-    let table = read_proc()?;
+    let table = read_proc(report_incomplete)?;
     let ownership = current_ownership(&table)?;
     let fresh: HashMap<_, _> = classify(&table, ownership)
         .into_iter()
@@ -712,7 +725,10 @@ fn reap_line(report: &ReapReport<'_>) -> String {
 }
 
 fn reap_automatically(scope: ReapScope<'_>) -> bool {
-    let strays = match find(scope) {
+    let log_incomplete = |reason: &str| {
+        output::detail(&format!("stray process scan incomplete: {reason}"));
+    };
+    let strays = match find(scope, log_incomplete) {
         Ok(strays) if strays.is_empty() => return false,
         Ok(strays) => strays,
         Err(error) => {
@@ -720,7 +736,7 @@ fn reap_automatically(scope: ReapScope<'_>) -> bool {
             return false;
         }
     };
-    match kill(&strays, scope) {
+    match kill(&strays, scope, log_incomplete) {
         Ok(report) if report.sent() > 0 => {
             output::strays_msg(&reap_line(&report));
             true
@@ -777,9 +793,17 @@ pub fn reap_for_drain() {
 
 /// Bare `brokkr strays` lists the same candidates `--kill` can explicitly reap.
 pub fn cmd_strays(kill_them: bool) -> Result<(), DevError> {
-    let strays = find(ReapScope::Host)?;
+    let mut incomplete = false;
+    let mut warn_incomplete = |reason: &str| {
+        if !std::mem::replace(&mut incomplete, true) {
+            output::warn(&format!("stray process scan incomplete: {reason}"));
+        }
+    };
+    let strays = find(ReapScope::Host, &mut warn_incomplete)?;
     if strays.is_empty() {
-        output::strays_msg("no stray cargo processes");
+        if !incomplete {
+            output::strays_msg("no stray cargo processes");
+        }
         return Ok(());
     }
     for s in &strays {
@@ -791,7 +815,7 @@ pub fn cmd_strays(kill_them: bool) -> Result<(), DevError> {
         ));
     }
     if kill_them {
-        let report = kill(&strays, ReapScope::Host)?;
+        let report = kill(&strays, ReapScope::Host, &mut warn_incomplete)?;
         output::strays_msg(&reap_line(&report));
         if report.failures.count() > 0 {
             return Err(DevError::ExitCode(EXIT_FAILURE));
@@ -1067,6 +1091,6 @@ mod tests {
     #[test]
     fn own_process_tree_reads_without_panicking() {
         // Whatever is running on the test host, the scan must be total.
-        let _result = find(ReapScope::Host);
+        let _result = find(ReapScope::Host, |_| {});
     }
 }

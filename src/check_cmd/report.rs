@@ -14,9 +14,8 @@
 // `output::detail`, written as it happens so an incomplete run keeps
 // everything up to the point it stopped.
 //
-// Global for the same reason `PHASE_CLOCK` is: the facts come from deep
-// inside the lanes (post-join parallel reporting, per-resolution test runs),
-// and there is one run per process.
+// Deep lane reporters look up the active command. The watchdog's run
+// handle owns their grouped output state.
 
 pub(crate) use crate::run_log::{RunLog, run_log_kind};
 
@@ -55,52 +54,22 @@ struct Report {
     warnings: Vec<(String, Vec<String>)>,
 }
 
-static REPORT: std::sync::Mutex<Option<Report>> = std::sync::Mutex::new(None);
-static REPORT_POISON_REPORTED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
 fn with_report<R>(f: impl FnOnce(&mut Report) -> R) -> Option<R> {
-    let mut guard = match REPORT.lock() {
+    let run = active_check_run()?;
+    let mut guard = match run.report.lock() {
         Ok(guard) => guard,
         Err(poisoned) => {
             drop(poisoned.into_inner());
-            report_poisoned();
+            report_poisoned(&run);
             return None;
         }
     };
     guard.as_mut().map(f)
 }
 
-fn report_poisoned() {
-    if !REPORT_POISON_REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+fn report_poisoned(run: &CheckRun) {
+    if !run.report_poison_reported.swap(true, Ordering::Relaxed) {
         output::error("check report state is poisoned; check output may be incomplete");
-    }
-}
-
-/// Start a fresh report. Called once per `cmd_check`.
-fn report_begin() -> Result<(), crate::error::DevError> {
-    let mut report = REPORT
-        .lock()
-        .map_err(|_| crate::error::DevError::Build("check report state is poisoned".into()))?;
-    if report.is_some() {
-        return Err(crate::error::DevError::Build(
-            "a check report is already active in this process".into(),
-        ));
-    }
-    *report = Some(Report::default());
-    Ok(())
-}
-
-fn report_end() {
-    match REPORT.lock() {
-        Ok(mut report) => {
-            report.take();
-        }
-        Err(poisoned) => {
-            let mut report = poisoned.into_inner();
-            report.take();
-            report_poisoned();
-        }
     }
 }
 
@@ -275,19 +244,52 @@ fn cargo_line(commands: bool, line: &str) {
 
 /// Holds a check's report and status line open. The run log is the caller's
 /// ([`RunLog`], reserved before the lock).
-struct RunScope;
+struct RunScope {
+    run: Arc<CheckRun>,
+}
 
 impl RunScope {
-    fn begin() -> Result<Self, crate::error::DevError> {
-        report_begin()?;
+    fn begin() -> Result<Self, DevError> {
+        let run = active_check_run()
+            .ok_or_else(|| DevError::Internal("check started without its watchdog".into()))?;
+        {
+            let mut report = run
+                .report
+                .lock()
+                .map_err(|_| DevError::Build("check report state is poisoned".into()))?;
+            if report.is_some() {
+                return Err(DevError::Build(
+                    "a check report is already active in this process".into(),
+                ));
+            }
+            *report = Some(Report::default());
+        }
         output::enable_status_line();
-        Ok(RunScope)
+        Ok(Self { run })
     }
 }
 
 impl Drop for RunScope {
     fn drop(&mut self) {
         output::disable_status_line();
-        report_end();
+        match self.run.report.lock() {
+            Ok(mut report) => {
+                report.take();
+            }
+            Err(poisoned) => {
+                poisoned.into_inner().take();
+                report_poisoned(&self.run);
+            }
+        }
     }
+}
+
+/// A placement guess is disclosed once per sweep in a watched command.
+pub(crate) fn first_rustdoc_guess_notice(label: &str) -> bool {
+    active_check_run().is_none_or(|run| {
+        run.rustdoc_guesses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(label.to_owned())
+    })
 }

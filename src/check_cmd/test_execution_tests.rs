@@ -2362,7 +2362,7 @@ mod build_gate_tests {
     fn an_unplanned_executable_or_envelope_is_drift() {
         let (_, artifact, line) = planned("envelope");
         let (mut v, gate) = verifier(artifact, true);
-        v.check.runtime_fingerprint = Some(vec!["build-script core out_dir=None env=[] linked=[]".into()]);
+        v.check.runtime_fingerprint = Some(vec!["build-script core out_dir=None linked=[] env=0000000000000000".into()]);
         v.line(&line);
         v.line(FINISHED);
         assert!(matches!(gate.state(), GateState::Drift(d) if d.iter().any(|l| l.contains("launch envelope"))));

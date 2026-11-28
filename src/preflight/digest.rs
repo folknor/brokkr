@@ -521,8 +521,16 @@ pub(crate) fn hash_stream<E>(
 /// that overlaps the read, not one after it, and is no snapshot.
 fn hash_file_stable(path: &Path) -> Result<(Xxh128, FileStamp), DevError> {
     use std::os::unix::fs::MetadataExt;
-    let mut file = std::fs::File::open(path)?;
-    let opened = file.metadata()?;
+    // The path inspection for the cache can race a replacement. Open without
+    // waiting for a FIFO writer and check the descriptor before reading it.
+    let Some((mut file, opened)) =
+        crate::fs_probe::open_regular(path, crate::fs_probe::LeafSymlinks::Follow)?
+    else {
+        return Err(DevError::Preflight(vec![format!(
+            "{} is no longer a regular file: no digest can cover it",
+            crate::output::path(path)
+        )]));
+    };
     let before = FileStamp::of(&opened);
     let hasher = hash_stream(FILE_HASH_BUFFER_BYTES, |buf| file.read(buf))?;
     let after = FileStamp::of(&file.metadata()?);

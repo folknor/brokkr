@@ -48,11 +48,8 @@ pub(crate) fn run(
     sweep_filter: Option<&str>,
     timings: bool,
 ) -> Result<(), DevError> {
-    // Declared before the guard, so the guard drops first and the watchdog's
-    // join is the last thing the command does. The run log is the caller's
-    // (`main`, opened before the lock), so it outlives the join.
-    let _ceiling = check_cmd::CheckWatchdog::arm_for("brokkr test", None)?;
-    let _interrupts = crate::shutdown::SigtermGuard::install();
+    // The caller's run log outlives the watchdog's shutdown and join.
+    let mut ceiling = check_cmd::CheckWatchdog::arm_for("brokkr test", None)?;
     let collected = std::cell::RefCell::new(Vec::new());
     let result = run_sweeps(
         dev_config,
@@ -81,7 +78,7 @@ pub(crate) fn run(
     }
     // Whatever `result` is: a ceiling that fired as the last child exited can
     // leave an `Ok` behind it, and a killed run is not a pass.
-    if check_cmd::watchdog_fired().is_some() {
+    if ceiling.finish().is_some() {
         return Err(DevError::ExitCode(check_cmd::WATCHDOG_EXIT_CODE));
     }
     if crate::shutdown::is_shutdown_requested() {
@@ -279,7 +276,7 @@ pub(super) fn run_sweeps(
 fn select_for_package(
     sweeps: Vec<PlannedSweep>,
     pkg: &str,
-    source: check_cmd::PackageSource,
+    source: check_cmd::TestPackageSource,
     dev_config: &DevConfig,
     profile_override: Option<bool>,
     project_root: &Path,
@@ -342,6 +339,8 @@ pub(super) fn run_ready(
         // re-uplifts its support binaries - and held to its prepared record,
         // always. It says nothing unless it fails or finds drift: a routine
         // re-verification narrated as a second build reads like one.
+        // Rechecking and iteration one historically get separate windows.
+        // Combining them with preparation would newly time out slow sweeps.
         check_cmd::enter_phase(check_cmd::Phase::Test);
         let fresh;
         let r: &ReadySweep<'_> = match settle_sweep(prepared, cx, inventory, si, repeat) {
@@ -720,10 +719,10 @@ impl TestInventory {
 
     /// The journal's closing line: the run is over.
     pub(super) fn close(self) -> ClosedInventory {
-        check_cmd::journal_close();
         ClosedInventory {
             plan: self.plan,
             journal: self.journal,
+            journal_marker_unconfirmed: check_cmd::close_run_journal(),
         }
     }
 }
@@ -732,11 +731,16 @@ impl TestInventory {
 pub(super) struct ClosedInventory {
     pub(super) plan: check_cmd::AccountingPlan,
     pub(super) journal: PathBuf,
+    journal_marker_unconfirmed: bool,
 }
 
 impl ClosedInventory {
     pub(super) fn continuation(&self) -> Option<check_cmd::ContinuationReport> {
-        let (records, recon) = check_cmd::reconcile_run(&self.plan, Some(&self.journal));
+        let (records, recon) = check_cmd::reconcile_run(
+            &self.plan,
+            Some(&self.journal),
+            self.journal_marker_unconfirmed,
+        );
         check_cmd::build_continuation(&self.plan, &recon, &records)
     }
 }

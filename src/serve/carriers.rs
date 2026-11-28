@@ -65,7 +65,20 @@ pub(crate) fn scan(token: &str, exempt: Exempt) -> Scan {
     scan_at(Path::new("/proc"), token, exempt)
 }
 
+/// An empty census is the one answer that retires a generation, and a
+/// process forked during the walk can be missed by it, so an empty result is
+/// confirmed by a second census. A failure on that pass keeps the serve
+/// outstanding. Processes outside this PID namespace's view stay invisible to
+/// both; strict containment would need a delegated per-generation cgroup.
 fn scan_at(procfs: &Path, token: &str, exempt: Exempt) -> Scan {
+    let first = scan_once(procfs, token, exempt);
+    if matches!(&first, Scan::Known(carriers) if carriers.is_empty()) {
+        return scan_once(procfs, token, exempt);
+    }
+    first
+}
+
+fn scan_once(procfs: &Path, token: &str, exempt: Exempt) -> Scan {
     let table = match ProcTable::snapshot_at(procfs) {
         Ok(table) => table,
         Err(e) => return Scan::Unknown(format!("cannot read the process table: {e}")),

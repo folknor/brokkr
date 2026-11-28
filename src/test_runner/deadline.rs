@@ -378,10 +378,8 @@ pub(super) struct TestTracker {
     /// is needed on top of the per-test one, and `observe_start` for why only
     /// first sightings count.
     pub(super) last_progress: Instant,
-    /// Names whose start has been counted, so a repeated start cannot refresh the
-    /// clock. A test can write lifecycle-shaped records to the same stdout the
-    /// protocol uses; this bounds how many refreshes such a forgery can buy to the
-    /// number of distinct names it invents.
+    /// Names whose start has been counted since the last accepted suite start,
+    /// so a repeated start within that suite cannot refresh the clock.
     pub(super) seen: HashSet<String>,
     /// Names whose completion has been counted, for the same reason.
     pub(super) finished: HashSet<String>,
@@ -411,19 +409,18 @@ impl Default for TestTracker {
 
 impl TestTracker {
     pub(super) fn observe_start(&mut self, name: String) {
-        // Refreshes the no-completion clock, and only the FIRST time this name is
-        // seen. Two reasons, and they pull in opposite directions.
+        // Refreshes the no-completion clock on the first report of this name
+        // within the suite.
         //
         // It must refresh at all, or the clock false-kills honest runs: a suite
         // that announces itself at t=0, starts its first test at t=2 and finishes
         // it at t=19 has broken no budget, yet a clock armed only by the suite
         // event fires at t=20 and kills a healthy test.
         //
-        // It must refresh only once per name, or it is a forgery channel: a test
-        // writing straight to the process's stdout can emit lifecycle records, and
-        // one that re-emits the same start (or completion) on a timer would reset
-        // the clock forever and run until the sweep backstop. Once-per-name means
-        // a forger can spend only as many refreshes as there are real tests.
+        // Replaying a start or completion for the same name buys no further
+        // refresh within the suite. A test can report new names on stdout or
+        // report a summary and start another suite, so the wall clock still
+        // bounds a stream that keeps claiming progress.
         let first_sighting = self.seen.insert(name.clone());
         self.current.entry(name).or_insert_with(Instant::now);
         self.idle_since = Instant::now();
@@ -485,8 +482,8 @@ impl TestTracker {
         self.finished.clear();
     }
 
-    /// A suite reported its summary, so the next suite-started record is a real
-    /// boundary. See [`Self::observe_suite_start`].
+    /// A suite reported its summary, so the next suite-started record is
+    /// accepted as a boundary. See [`Self::observe_suite_start`].
     pub(super) fn observe_suite_end(&mut self) {
         // A live test can print the same summary. Disarming the no-completion
         // clock here would give a test whose start was lost the idle window.

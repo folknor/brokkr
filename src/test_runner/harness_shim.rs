@@ -50,11 +50,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(test)]
 use super::hash_file;
+use super::plan::FileHash;
 use super::procgroup::Drain;
 use super::{
     AttributionRefusal, BuildGate, Ceilings, Doorbell, GATE_PENDING_BOUND, GateState, HashSite,
     HungTest, JsonReconstructor, ObsEvent, ObservationSink, RunContext, StreamEnd, StreamSource,
-    StreamTap, StrictPlan, TestTracker, WATCHDOG_POLL, hash_file_at,
+    StreamTap, StrictPlan, TestTracker, WATCHDOG_POLL,
 };
 use crate::error::DevError;
 use crate::maintenance::{Candidate, Location, Scan};
@@ -215,7 +216,7 @@ struct SessionState {
     /// (pid, starttime) of every accepted peer: once per process identity,
     /// never refusing a recycled pid.
     seen: Mutex<HashSet<ProcIdentity>>,
-    accepting: AtomicBool,
+    accepting: Arc<AtomicBool>,
     drain_cancel: AtomicBool,
     watchdog_done: Doorbell,
     stdout: Arc<Mutex<Vec<u8>>>,
@@ -367,7 +368,7 @@ impl Session {
                 cargo_pid: AtomicU32::new(0),
                 admissions: Mutex::new(Admissions::default()),
                 seen: Mutex::new(HashSet::new()),
-                accepting: AtomicBool::new(true),
+                accepting: Arc::new(AtomicBool::new(true)),
                 drain_cancel: AtomicBool::new(false),
                 watchdog_done: Doorbell::default(),
                 stdout,
@@ -390,7 +391,8 @@ impl Session {
         self.state.cargo_pid.store(pid, Ordering::Release);
     }
 
-    /// Stop accepting, then join every admission and its registered drain.
+    /// Stop accepting and cancel admission path waits before joining the
+    /// listener, the admission workers and their registered drains.
     /// A leaked descriptor gets the shared drain grace interval to close.
     pub(super) fn finish(&self) {
         self.state.accepting.store(false, Ordering::Release);
@@ -757,6 +759,11 @@ impl Refusal {
 /// exits) and records why, because a harness that cannot be attributed cannot
 /// be accounted for.
 fn refuse(stream: &UnixStream, refusal: &Refusal, s: &SessionState) {
+    if matches!(refusal, Refusal::SessionClosing) && !s.accepting.load(Ordering::Acquire) {
+        // The lane has already entered teardown. Drop the connection without
+        // starting a diagnostic or journal write for a cancelled admission.
+        return;
+    }
     if matches!(refusal, Refusal::NotCargoChild) {
         send_verdict(stream, PASSTHROUGH, None).ok();
         return;
@@ -783,6 +790,44 @@ fn refuse(stream: &UnixStream, refusal: &Refusal, s: &SessionState) {
     }
 }
 
+/// Wait for one project filesystem lookup without making teardown wait for
+/// its syscall. The reader owns its inputs, the cancellation flag and the
+/// reply sender. The joined admission worker keeps the socket and accounting.
+fn read_admission_path<T: Send + 'static>(
+    s: &SessionState,
+    read: impl FnOnce(&AtomicBool) -> T + Send + 'static,
+) -> Result<T, Refusal> {
+    if !s.accepting.load(Ordering::Acquire) {
+        return Err(Refusal::SessionClosing);
+    }
+    let accepting = Arc::clone(&s.accepting);
+    let (send, recv) = mpsc::sync_channel(1);
+    // Each admission worker waits for at most one reader. It drops the
+    // receiver only when the session closes, so it cannot start a replacement.
+    let _reader = thread::Builder::new()
+        .spawn(move || {
+            if accepting.load(Ordering::Acquire) {
+                send.send(read(&accepting)).ok();
+            }
+        })
+        .map_err(Refusal::SessionIo)?;
+    loop {
+        let reply = recv.recv_timeout(WATCHDOG_POLL);
+        if !s.accepting.load(Ordering::Acquire) {
+            return Err(Refusal::SessionClosing);
+        }
+        match reply {
+            Ok(value) => return Ok(value),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(Refusal::SessionIo(io::Error::other(
+                    "harness admission filesystem worker stopped without a result",
+                )));
+            }
+        }
+    }
+}
+
 /// A derived carrier admits rustdoc per library, by the package directory the
 /// handshake names: `Some(package)` when that library's manifest opts out of
 /// doctests and it is to be declined, `None` to run it. A directory the table
@@ -797,9 +842,13 @@ fn rustdoc_declined(s: &SessionState, package_dir: &OsStr) -> Result<Option<Stri
     else {
         return Ok(None);
     };
-    let library = (!package_dir.is_empty())
-        .then(|| table.get(&super::canonical_package_dir(Path::new(package_dir))))
-        .flatten();
+    let library = if package_dir.is_empty() {
+        None
+    } else {
+        let path = PathBuf::from(package_dir);
+        let canonical = read_admission_path(s, move |_| super::canonical_package_dir(&path))?;
+        table.get(&canonical)
+    };
     match library {
         None => Err(Refusal::UnidentifiedRustdoc {
             package_dir: package_dir
@@ -865,9 +914,8 @@ fn accept_before(
     let hello = recv_hello(stream, deadline).map_err(Refusal::HandshakeIo);
     let pidfd = verified?;
     let (role, named) = hello?;
-    // Keep the hello deadline a transport bound. The lane watchdog stays
-    // active during gate comparison and the strict content read. It can
-    // stop cargo, but cannot interrupt a filesystem read in this worker.
+    // The hello deadline bounds transport. The lane watchdog stays active
+    // throughout the build gate wait and the project filesystem reads.
     await_verified_build(s)?;
     // The library a derived carrier's rustdoc is for, when its manifest opts
     // out of doctests: decided here, acted on once the peer is authenticated.
@@ -892,7 +940,11 @@ fn accept_before(
                 // about to exec is the one the plan enumerated, byte for
                 // byte. A path match alone admits whatever a later build
                 // wrote there.
-                match hash_file_at(HashSite::Handshake, Path::new(&executable)) {
+                let path = PathBuf::from(executable.as_str());
+                let hash = read_admission_path(s, move |accepting| {
+                    FileHash::read(&path, || !accepting.load(Ordering::Acquire))
+                })?;
+                match hash.record(HashSite::Handshake) {
                     Ok(now) if &now == planned => {}
                     Ok(_) => {
                         return Err(Refusal::RebuiltExecutable { executable });
@@ -1644,7 +1696,7 @@ mod tests {
             cargo_pid: AtomicU32::new(parent),
             admissions: Mutex::new(Admissions::default()),
             seen: Mutex::new(HashSet::new()),
-            accepting: AtomicBool::new(true),
+            accepting: Arc::new(AtomicBool::new(true)),
             drain_cancel: AtomicBool::new(false),
             watchdog_done: Doorbell::default(),
             stdout: Arc::new(Mutex::new(Vec::new())),

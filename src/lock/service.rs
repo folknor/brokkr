@@ -271,9 +271,11 @@ impl Service {
 
     /// Republish the mutable snapshot status replies are built from.
     pub fn update(&self, snapshot: Snapshot) {
-        if let Ok(mut slot) = self.shared.snapshot.lock() {
-            *slot = snapshot;
-        }
+        *self
+            .shared
+            .snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
     }
 }
 
@@ -455,8 +457,12 @@ fn write_signal_error(stream: &UnixStream, error: Option<&str>, deadline: Instan
 // Vendored clients require mocks, codex_session and threads in status replies.
 // Keep emitting these keys until those clients accept their absence.
 fn write_status(shared: &Shared, out: &mut impl Write) -> io::Result<()> {
-    let Ok(snapshot) = shared.snapshot.try_lock().map(|s| *s) else {
-        return writeln!(out, "{BUSY}");
+    // The writer replaces this Copy value whole. A poisoned slot still
+    // contains a complete snapshot, and a later publication can replace it.
+    let snapshot = match shared.snapshot.try_lock() {
+        Ok(slot) => *slot,
+        Err(std::sync::TryLockError::Poisoned(error)) => *error.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return writeln!(out, "{BUSY}"),
     };
     let own_cpu = self_cpu();
     let own_rss = self_rss_kb();

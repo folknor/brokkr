@@ -190,8 +190,15 @@ fn parse_probe<'a>(text: &'a str, ending: &Ending, cut: bool) -> Result<Probe<'a
 }
 
 fn probe_status(helper: &Helper) -> Result<(), String> {
-    let out = run_helper(helper, &[PROBE], &[], ChildLimit::Wall(PROBE_TIMEOUT))
-        .map_err(|e| format!("{HELPER_PATH} could not run: {e}"))?;
+    let hold = crate::lockfile::live_hold();
+    let out = run_helper(
+        helper,
+        &[PROBE],
+        &[],
+        ChildLimit::Wall(PROBE_TIMEOUT),
+        hold.as_ref(),
+    )
+    .map_err(|e| format!("{HELPER_PATH} could not run: {e}"))?;
     let text = String::from_utf8_lossy(&out.stdout);
     match parse_probe(&text, &out.ending, out.output_cut || out.stdout_truncated) {
         Ok(Probe::Ready) => Ok(()),
@@ -233,6 +240,7 @@ fn run_helper(
     args: &[&str],
     inherit: &[i32],
     limit: ChildLimit,
+    hold: Option<&crate::lockfile::LockGuard>,
 ) -> std::io::Result<crate::output::child::SupervisedChild> {
     use std::os::unix::process::CommandExt as _;
     let exe = duplicate_for_child(helper.fd.as_fd())?;
@@ -263,10 +271,7 @@ fn run_helper(
         }
         other => std::io::Error::other(other.to_string()),
     })?;
-    let hold = crate::lockfile::live_hold();
-    if let Some(hold) = &hold {
-        hold.set_child_pid(child.id());
-    }
+    let registration = hold.and_then(|hold| hold.register_child(child.id()));
     let run = crate::output::child::supervise_child(
         child,
         FSTRIM,
@@ -276,9 +281,7 @@ fn run_helper(
         crate::output::child::ChildOptions::DEFAULT,
         |_| None,
     );
-    if let Some(hold) = &hold {
-        hold.clear_child_pid();
-    }
+    drop(registration);
     drop(exe);
     Ok(run)
 }
@@ -640,6 +643,7 @@ pub(crate) fn trim(
         &[dir.as_raw_fd(), lock.as_raw_fd()],
         // Filesystem writeback and discard have no fixed time budget.
         ChildLimit::None,
+        Some(hold),
     );
     let run = match run {
         Ok(run) => run,

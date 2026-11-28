@@ -75,10 +75,11 @@ pub(crate) use crate::build_purpose::features::feature_fixture;
 pub(crate) use crate::build_purpose::requests::SupportRequest;
 pub(crate) use selection::{
     AdmissionNote, AdmissionRule, Attempt, CheckSelections, DeclaredShape, Excluded,
-    ExclusionCause, ForwardedArgs, GatedPhases, LaneEntry, MemberSelection, PackageSource,
-    PhaseSelection, ReachLedger, ReproLine, Resolution, ResolutionRun, RunSweeps, Selection,
-    SelectionPhase, ShapeId, derive_doctest_carriers, feature_drop_lines, join_notes, plan_sweep,
-    reject_direct_execution_args, reject_forwarded_package_selectors, resolve_invocation_sweeps,
+    ExclusionCause, ForwardedArgs, GatedPhases, LaneEntry, MemberSelection, PhaseSelection,
+    ReachLedger, ReproLine, Resolution, ResolutionRun, RunSweeps, Selection, SelectionPhase,
+    ShapeId, TestPackageSource, derive_doctest_carriers, feature_drop_lines, join_notes,
+    plan_sweep, reject_direct_execution_args, reject_forwarded_package_selectors,
+    resolve_invocation_sweeps,
 };
 #[cfg(test)]
 pub(crate) use selection::{package_args, resolve_planned_sweep, resolve_unification};

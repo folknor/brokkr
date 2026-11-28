@@ -5,11 +5,11 @@
 //! excluded) and prints those over the threshold, largest first.
 
 use std::ffi::OsStr;
-use std::fs::File;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 
 use crate::error::DevError;
+use crate::fs_probe::{LeafSymlinks, open_regular};
 use crate::output;
 
 /// Default threshold: files with strictly more lines than this are listed.
@@ -32,7 +32,8 @@ pub fn run(project_root: &Path, threshold: usize) -> Result<(), DevError> {
     {
         let abs = project_root.join(&rel);
         let lines = match count_lines(&abs) {
-            Ok(lines) => lines,
+            Ok(Some(lines)) => lines,
+            Ok(None) => continue,
             // Git can list an index path that is absent from the working tree
             // or whose working-tree file was replaced by a directory.
             Err(error)
@@ -80,8 +81,12 @@ pub fn run(project_root: &Path, threshold: usize) -> Result<(), DevError> {
 
     println!("{:>width$}  file", "lines");
     for e in &entries {
-        // Keep the table as UTF-8 text. Lookup and sorting use the native path.
-        println!("{:>width$}  {}", e.lines, e.path.display());
+        if let Some(path) = e.path.to_str() {
+            println!("{:>width$}  {path}", e.lines);
+        } else {
+            // Path's debug format quotes the name and escapes invalid bytes.
+            println!("{:>width$}  {:?}", e.lines, e.path);
+        }
     }
     output::wc_msg(&format!(
         "{} over {threshold} lines",
@@ -106,14 +111,16 @@ fn count_digits(n: usize) -> usize {
 
 /// Count LF-delimited lines with the same final-line rule as `str::lines()`.
 /// File contents need no text decoding, and long lines use the same buffer.
-fn count_lines(path: &Path) -> io::Result<usize> {
-    let mut file = File::open(path)?;
+fn count_lines(path: &Path) -> io::Result<Option<usize>> {
+    let Some((mut file, _)) = open_regular(path, LeafSymlinks::Follow)? else {
+        return Ok(None);
+    };
     let mut buffer = [0; 8192];
     let mut lines = 0;
     let mut last = b'\n';
     loop {
         match file.read(&mut buffer) {
-            Ok(0) => return Ok(lines + usize::from(last != b'\n')),
+            Ok(0) => return Ok(Some(lines + usize::from(last != b'\n'))),
             Ok(bytes_read) => {
                 lines += buffer[..bytes_read]
                     .iter()

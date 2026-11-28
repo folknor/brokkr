@@ -360,17 +360,24 @@ impl BenchRun {
     /// The process of iteration `run`'s child: its interval is known, on
     /// its boot clock when stored, else from its wall.
     pub(super) fn process(&self, run: usize) -> Process {
+        use crate::boot_clock::BootElapsed;
         use crate::sidecar::ChildEnd;
-        self.child_of(run)
-            .map_or(Process::Sampled, |child| Process::Child {
-                wall_us: child.wall_us,
-                end: child
-                    .boot
-                    .and_then(|boot| boot.interval_us)
-                    .map_or(ChildEnd::Wall(child.wall_us), |us| {
-                        ChildEnd::Boot(crate::boot_clock::BootElapsed::decoded_us(us))
-                    }),
-            })
+        let Some(child) = self.child_of(run) else {
+            return Process::Sampled;
+        };
+        let end = child.boot.and_then(|boot| boot.interval_us).and_then(|us| {
+            let interval = BootElapsed::try_decoded_us(us);
+            if interval.is_none() {
+                output::sidecar_warn(&format!(
+                    "iteration {run}: invalid stored boot interval {us} us, using the recorded wall time"
+                ));
+            }
+            interval
+        });
+        Process::Child {
+            wall_us: child.wall_us,
+            end: end.map_or(ChildEnd::Wall(child.wall_us), ChildEnd::Boot),
+        }
     }
 
     /// Refuse a `--call` no selected child knows, judged on each child's

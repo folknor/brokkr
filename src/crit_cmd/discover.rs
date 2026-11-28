@@ -32,7 +32,7 @@ pub struct BenchTarget {
 
 /// Discover every bench target in the workspace.
 pub fn discover(build_root: &Path) -> Result<Vec<BenchTarget>, DevError> {
-    let pins = crate::build_purpose::environment::worktree_env(build_root);
+    let pins = crate::build_purpose::environment::worktree_env(build_root)?;
     let env: Vec<_> = pins
         .iter()
         .map(|(key, value)| (key.as_str(), value.as_str()))

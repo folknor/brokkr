@@ -1,7 +1,7 @@
 //! Per-invocation run-log reservation and retention.
 
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 /// Retention policy for the human-readable run logs.
 #[derive(Debug, Clone, Copy)]
@@ -362,21 +362,25 @@ fn remove_logs(paths: Vec<PathBuf>) -> Vec<String> {
         .collect()
 }
 
-/// Choose a stamp at least as large as the wall time and greater than every
-/// visible stamp of this kind, even when the clock has moved backwards.
+/// Advance past every visible stamp of this kind. Use the wall time as a
+/// floor when it fits the unsigned filename grammar. With a pre-epoch
+/// clock and no visible logs, start the filename sequence at 1.
 fn next_log_stamp(existing: &[PathBuf], kind: &str, now: SystemTime) -> String {
-    let wall_stamp = now
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_millis())
-        .to_string();
+    let wall_stamp = crate::wall_clock::since_unix_epoch(now)
+        .ok()
+        .map(|duration| duration.as_millis().to_string());
     let latest = existing
         .iter()
         .filter_map(|path| run_log_digits(path, kind).map(stamp_order))
         .max();
-    match latest {
-        Some(latest) if latest >= stamp_order(&wall_stamp) => increment_log_stamp(latest.1),
-        _ => wall_stamp,
+    if let Some(latest) = latest
+        && wall_stamp
+            .as_deref()
+            .is_none_or(|stamp| latest >= stamp_order(stamp))
+    {
+        return increment_log_stamp(latest.1);
     }
+    wall_stamp.unwrap_or_else(|| "1".to_owned())
 }
 
 /// Order decimal stamps by magnitude with no fixed-width integer limit.
@@ -467,6 +471,8 @@ fn run_log_digits<'a>(path: &'a Path, kind: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
+    use std::time::UNIX_EPOCH;
+
     use super::*;
 
     #[test]

@@ -44,7 +44,7 @@ mod accounting {
         ACCOUNTING_BYTES_KEPT, ACCOUNTING_RUNS_KEPT, AccountingPaths, ChargedTo, JOURNAL_BYTES,
         JournalRecord, LaneTap, PLAN_BYTES, StreamOrigin, Termination, TerminationCause,
         TerminationScope, accounting_open,
-        journal_append, journal_close, journal_unlocked_write_failed,
+        journal_append, journal_close,
         journal_watchdog_fired, new_run_id, record_run_stop, stop_cause,
     };
     #[cfg(test)]

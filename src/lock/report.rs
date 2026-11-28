@@ -26,9 +26,10 @@
 //!   given only when the same process carried the same token in both;
 //! - the summed RSS is the sum of per-process RSS, shared pages counted once
 //!   per process; IO counters include children the process has waited for;
-//! - "unreadable" counts environments that could not be inspected and whose
-//!   process could still belong to the hold: not already a row, and not older
-//!   than the hold itself - those may or may not belong to it;
+//! - "unreadable" counts environments that could not be inspected, excluding
+//!   the holder and processes already matched to the hold. The start-time cutoff
+//!   allows a one-second margin before the hold. It falls back to the holder's
+//!   start time when known, or counts candidates of any age otherwise;
 //! - rows are a forest: a process precedes the ones it started, which are
 //!   indented beneath it; a row whose parent is not among the rows is a root;
 //! - the cgroup line includes resources charged to the hold's cgroup since

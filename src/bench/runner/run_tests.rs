@@ -1412,7 +1412,7 @@ fn a_committed_stop_refuses_a_launch_but_not_its_stamp() {
             "the run log still finds it"
         );
         let me = std::process::id();
-        hold.set_child_pid(me);
+        let _registration = hold.register_child(me).unwrap();
         let info = crate::lockfile::status().unwrap().expect("a held lock");
         assert!(
             info.children.iter().any(|(pid, _)| *pid == me),

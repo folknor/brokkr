@@ -277,15 +277,15 @@ fn with_workspace_target<T>(
     root: &Path,
     query: &Query,
     env: &[(&str, &str)],
-    run: impl FnOnce(&[(&str, &str)]) -> T,
-) -> T {
+    run: impl FnOnce(&[(&str, &str)]) -> Result<T, DevError>,
+) -> Result<T, DevError> {
     // Workspace discovery should report the build's worktree directories,
     // the same pair the builds pin. A caller can already have pinned a more
     // specific target dir; any key the caller supplied keeps its value.
     if !query.no_deps || env.iter().any(|&(key, _)| key == "CARGO_TARGET_DIR") {
         return run(env);
     }
-    let pins = crate::build_purpose::environment::worktree_env(root);
+    let pins = crate::build_purpose::environment::worktree_env(root)?;
     if pins.is_empty() {
         return run(env);
     }
@@ -765,6 +765,9 @@ impl CargoMetadata {
     /// Project the resolved edges to a single target. This can filter the
     /// available edges, but Cargo's target-specific feature resolver can
     /// select a different set of edges before it writes metadata.
+    /// Cargo can also emit every kind for a package pair where one kind
+    /// matches. Filtering each kind keeps an inactive Normal edge out of
+    /// the audit when a Dev or Build edge to the same package stays active.
     pub(crate) fn filtered_for_platform(
         &self,
         triple: Option<&str>,
@@ -1517,14 +1520,142 @@ mod tests {
                 env,
                 &[("CARGO_TARGET_DIR", dir), ("CARGO_BUILD_BUILD_DIR", dir)]
             );
-        });
+            Ok(())
+        })
+        .unwrap();
         let explicit = [("CARGO_TARGET_DIR", "/explicit-target")];
         with_workspace_target(&root, &Query::workspace(), &explicit, |env| {
             assert_eq!(env, explicit.as_slice());
-        });
+            Ok(())
+        })
+        .unwrap();
         with_workspace_target(&root, &Query::resolving(), &[], |env| {
             assert!(env.is_empty());
-        });
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn projection_matches_cargo_filter_platform() {
+        use crate::rustflags::EffectiveEnv;
+        use crate::target_platform::TargetFacts;
+
+        let _serial = crate::test_scratch::process_global_lock();
+        let root = crate::test_scratch::cargo_fixture("metadata-platform-projection");
+        // One workspace member with path dependencies outside its workspace.
+        // The fixture has no features or optional dependencies that could
+        // change resolution. Each package pair has one dependency declaration
+        // because Cargo can report inactive kinds alongside active ones.
+        let app_manifest = r#"
+[workspace]
+
+[dev-dependencies]
+test_support = { path = "../test_support" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+linux_dep = { path = "../linux_dep" }
+
+[target.x86_64-pc-windows-msvc.dependencies]
+windows_dep = { path = "../windows_dep" }
+"#;
+        for (name, manifest) in [
+            ("app", app_manifest),
+            (
+                "linux_dep",
+                "[dependencies]\nleaf = { path = \"../leaf\" }\n",
+            ),
+            ("windows_dep", ""),
+            ("leaf", ""),
+            ("test_support", ""),
+        ] {
+            let dir = root.join(name);
+            fs::create_dir_all(dir.join("src")).unwrap();
+            fs::write(dir.join("src/lib.rs"), "").unwrap();
+            fs::write(
+                dir.join("Cargo.toml"),
+                format!(
+                    "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\
+                     edition = \"2024\"\n{manifest}"
+                ),
+            )
+            .unwrap();
+        }
+        let app = root.join("app");
+        let env = [
+            ("CARGO_HOME", "cargo-home"),
+            ("CARGO_NET_OFFLINE", "true"),
+            ("CARGO_TARGET_DIR", "target"),
+            ("CARGO_BUILD_BUILD_DIR", "target"),
+        ];
+        let all = load_fresh(&app, &Query::resolving(), &env, None).unwrap();
+        assert_eq!(all.packages.len(), 5);
+
+        let package_ids = |metadata: &CargoMetadata| {
+            metadata
+                .packages
+                .iter()
+                .map(|pkg| pkg.id.clone())
+                .collect::<BTreeSet<_>>()
+        };
+        let effective_env = EffectiveEnv::new(&env);
+        let files = rustflags::read_config_files_under(&app, effective_env).unwrap();
+        let cases: [(&str, &[&str]); 2] = [
+            (
+                "x86_64-unknown-linux-gnu",
+                &["app", "leaf", "linux_dep", "test_support"],
+            ),
+            (
+                "x86_64-pc-windows-msvc",
+                &["app", "test_support", "windows_dep"],
+            ),
+        ];
+        for (triple, expected_packages) in cases {
+            let query = Query {
+                platform: Some(triple.to_owned()),
+                locked: true,
+                ..Query::resolving()
+            };
+            let cargo = load_fresh(&app, &query, &env, None).unwrap();
+            let facts = TargetFacts::query(&app, triple, effective_env, &files).unwrap();
+            let (projected, report) =
+                all.filtered_for_platform(Some(triple), Platform::Target(&facts));
+            assert!(report.undecided_selectors.is_empty(), "{triple}");
+            let cargo_names: BTreeSet<_> =
+                cargo.packages.iter().map(|pkg| pkg.name.as_str()).collect();
+            assert_eq!(
+                cargo_names,
+                expected_packages.iter().copied().collect::<BTreeSet<_>>(),
+                "{triple}"
+            );
+            assert_eq!(package_ids(&projected), package_ids(&cargo), "{triple}");
+            assert_eq!(resolve_edges(&projected), resolve_edges(&cargo), "{triple}");
+            assert_eq!(
+                projected.normal_reachable_from_members(),
+                cargo.normal_reachable_from_members(),
+                "{triple}"
+            );
+        }
+    }
+
+    type ResolveEdge<'a> = (&'a PackageId, DependencyKind, Option<&'a str>);
+
+    fn resolve_edges(metadata: &CargoMetadata) -> BTreeMap<&PackageId, BTreeSet<ResolveEdge<'_>>> {
+        metadata
+            .resolve
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .map(|node| {
+                let edges = node.deps.iter().flat_map(|dep| {
+                    dep.dep_kinds
+                        .iter()
+                        .map(move |kind| (&dep.pkg, kind.kind(), kind.target()))
+                });
+                (&node.id, edges.collect())
+            })
+            .collect()
     }
 
     const INVOCATION: &str = "cargo metadata --format-version 1 in /workspace";

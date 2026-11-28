@@ -264,7 +264,9 @@ Three details decide whether "20 seconds" means 20 seconds:
   flat 250 ms poll would make every cap "the ceiling plus up to 250 ms".
 - **The end of a run is not a poll away.** The runner waits on the child's
   pidfd, so the child's exit wakes the waiter at once; the poll only bounds
-  how late a stop or a sibling's abort is noticed. The watchdog sleeps on a
+  how late a stop or a sibling's abort is noticed. A pidfd poll failure is
+  recorded once per leader in the run log, and that leader's later exit
+  waits use timed sleeps. The watchdog sleeps on a
   doorbell (a condvar) that the end of the run rings, so joining it doesn't
   wait out its sleep either. With flat sleeps, a suite of sub-millisecond
   tests would cost up to two polls per run.
@@ -364,8 +366,10 @@ still goes unparsed is a lost event.
 Those records also *refresh* the clocks, so a test that emits them could
 otherwise buy itself unlimited time: re-emitting one completion on a timer
 would reset the no-progress clock forever. brokkr therefore counts a refresh
-**once per test name**. A forger can spend only as many refreshes as distinct
-names it invents, and a replayed record buys nothing.
+**once per test name**: each reported name refreshes the clock once per event
+kind within a suite. A reported summary followed by another suite start
+clears both name sets. Within a suite, a forger can spend only as many
+refreshes as distinct names it invents, and a replayed record buys nothing.
 
 The residual limit is this: on a shared harness, the cap is enforced through a
 stream the tests can write to. A determined test that invents a fresh
@@ -487,9 +491,16 @@ the backstop off. If that worker can't start, the watchdog checks the
 deadline between sweeps.
 
 At expiry, the backstop sends its final notice on a worker and gives tree
-restoration and history recording a shared 5s cleanup window. It then
-exits with status 124 through `_exit`, bypassing exit hooks and standard
-stream flushes. A blocked diagnostic can be lost at exit.
+restoration and history recording a shared 5s cleanup window. The procfs
+reads that estimate process age for the history row run on that cleanup
+worker, inside the window, so a stall there costs the row, not the exit. It
+then exits with status 124 through `_exit`, bypassing exit hooks and
+standard stream flushes. A blocked diagnostic can be lost at exit.
+
+Each phase owns its clock and the holder's activity for its span: leaving
+the phase closes both, and a failure between phases names no phase. The
+watchdog publishes an expired phase and its deadline atomically, without
+taking the reporting lock.
 
 ### Cargo config recovery
 
@@ -524,8 +535,8 @@ Selecting by name alone killed unrelated same-user Cargo jobs and the editor.
   that Cargo could itself wait on the lock being cleared.
 - **The drain reap.** Selection requires a shared flock on the compile
   lease's device and inode.
-- **`brokkr strays --kill`.** It selects every eligible same-user process
-  across its visible PID namespace.
+- **`brokkr strays --kill`.** It selects the eligible same-user processes it
+  can verify across its visible PID namespace.
 
 Both automatic scopes read grants from the process's own `fdinfo`, which
 also names flocks inherited from an exited parent, where `/proc/locks`'
@@ -534,7 +545,10 @@ recorded PID can be stale. The reaper kills leaves first and reports on one
 and failed deliveries. The live per-process detail is `brokkr strays`' job.
 The starter is the nearest ancestor outside the Cargo family, an attribution
 label only. A failed automatic scan sends nothing: the reap is on the way to
-the real work, never a gate on it.
+the real work, never a gate on it. A partial process table is not a failed
+scan: explicit scans warn once on the partial evidence, automatic scans
+record it in the run log, and both still act on the candidates whose
+ancestry and identity they can verify.
 
 The reaper spares rust-analyzer and the branches rooted at `cargo metadata`
 and formatters (`cargo-fmt`, and a `cargo` whose first positional argument
@@ -1673,8 +1687,15 @@ executable cargo asked the runner to run. Cargo runs
 which test binary a harness process is, and the stream is attributed to that
 executable. The header and path share a five-second deadline from accept.
 Verdict delivery uses a nonblocking write. The lane watchdog stays active
-during the build gate wait and strict file hash. Shutdown joins the
-workers, including any worker still reading a file.
+during the build gate wait and the admission reads of project paths.
+
+An admission worker delegates the strict executable hash or rustdoc package
+directory lookup to a read-only thread. When shutdown closes the session,
+admission workers stop waiting for these reads within one watchdog poll.
+A waiting worker drops its connection and discards any pending result. A
+filesystem call can stay blocked in the read-only thread. The admission
+worker owns verdict delivery, stream registration, observations and hash
+cost reporting, so a late result cannot change them.
 
 The wire format sends Unix path bytes. Rustdoc admission uses those bytes
 directly. The executable paths in Cargo's artifact stream and brokkr's
@@ -1936,7 +1957,12 @@ Other forwarded args are handled as follows:
 - The process-isolated lane keeps `--exact CASE` and `--test-threads=1` on
   each child. It applies positional filters during planning and forwards
   option args to each one-test child.
-- `--format` and `--test-threads` stay runner-owned.
+- A Cargo `TESTNAME` feeds libtest listings and direct selection, becomes a
+  nextest substring pattern, and suppresses the auxiliary filter-liveness
+  listings. Cargo still validates the original prebuild arguments.
+- `--format` and `--test-threads` stay runner-owned. The JSON runner reuses
+  an explicit `-Z unstable-options` in any of its spellings rather than
+  adding a second.
 
 ### Target sweeps
 
@@ -2086,8 +2112,9 @@ last (brokkr#224). An unrecorded name is priced at the mean over the recorded
 names in the plan's inventories. A tree with no history weights by test
 count instead, so a budget change measured there takes two runs, not one.
 The write goes to a sibling file renamed over the store, so a failed write
-leaves the old store whole. The pure allocator returns claims by plan index,
-largest first, so two runs sharing a measurement key both launch. Durations
+leaves the old store whole. Before the Unix epoch, brokkr keeps the existing
+timing store and logs why it skipped the write. The pure allocator returns
+claims by plan index, largest first, so two runs sharing a measurement key both launch. Durations
 are stored, not wall time, because wall time depends on the slots granted
 and feeding it back oscillates (see "Parallel allocator rationale").
 
@@ -2234,7 +2261,10 @@ The plan records:
 - the fingerprint of the runtime index the launch envelope is built from:
   build-script env, out dirs and link-search dirs, and every support bin
   behind `CARGO_BIN_EXE_NAME` by path and content hash. Every lane kind that
-  executes binaries has it, the nextest engine lane included.
+  executes binaries has it, the nextest engine lane included. The
+  build-script env component is a hash under a process-local key, so a
+  comparison within one run detects a change without exposing a stable
+  digest of the values, and drift messages omit it.
 - the executables each `build_packages` pre-build produced, by package,
   target, path and content hash, hashed after the lane's own build. A support
   package outside the test selection reaches the tests through
@@ -2373,8 +2403,9 @@ time summed over readers.
 ### The plan record
 
 brokkr writes the plan to `.brokkr/accounting/RUN_ID/plan.json`, under the
-config dir, before the first test executes. One writer appends observations
-to `journal.jsonl` as they happen, one JSON line each. The journal keeps its
+config dir, before the first test executes. An accounting ID uses a zero
+prefix when the wall clock is before the Unix epoch. One writer appends
+observations to `journal.jsonl` as they happen, one JSON line each. The journal keeps its
 first write failure and reports it at close. A journal without a closing
 line was cut short, and the audit says so.
 
@@ -2699,7 +2730,8 @@ termination when the foreground cannot finish the journal.
 The worker retries on `EINTR` and reports a failed write on the forced error
 channel. A blocked marker write can miss the backstop exit. If the worker
 claims the marker but close cannot confirm the write, the audit reports
-that uncertainty.
+that uncertainty. Close returns that result, and reconciliation receives it
+from close rather than from process-wide state.
 
 Every journal record ends with its newline. The reader reports a trailing
 segment without a newline as a journal error and skips parsing it.
