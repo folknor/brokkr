@@ -1506,6 +1506,7 @@ fn passthrough(
 
 /// Capture a caller-configured plain command under the shared supervisor.
 /// Keep the std::process return shape for byte-oriented probes and git readers.
+/// Diagnostic callers that need a wall deadline use [`run_probe`].
 pub(crate) fn command_output(
     command: &mut std::process::Command,
 ) -> std::io::Result<std::process::Output> {
@@ -1520,6 +1521,105 @@ pub(crate) fn command_output(
             ..ChildOptions::DEFAULT
         },
     )
+}
+
+/// A successful probe must exit zero and capture both streams through EOF
+/// within its byte limits.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ProbeFailure {
+    Missing,
+    FailedToStart,
+    Exit(i32),
+    Signal(i32),
+    WaitFailed,
+    TimedOut,
+    IncompleteCapture,
+    Interrupted,
+}
+
+impl ProbeFailure {
+    fn from_launch(error: DevError) -> Self {
+        match error {
+            DevError::Spawn { error, .. } if error.kind() == std::io::ErrorKind::NotFound => {
+                Self::Missing
+            }
+            DevError::Interrupted => Self::Interrupted,
+            _ => Self::FailedToStart,
+        }
+    }
+}
+
+impl std::fmt::Display for ProbeFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing => f.write_str("not found"),
+            Self::FailedToStart => f.write_str("failed to start"),
+            Self::Exit(code) => write!(f, "failed (exit {code})"),
+            Self::Signal(signal) => write!(f, "failed (signal {signal})"),
+            Self::WaitFailed => f.write_str("failed waiting for process"),
+            Self::TimedOut => f.write_str("timed out"),
+            Self::IncompleteCapture => f.write_str("incomplete output"),
+            Self::Interrupted => f.write_str("interrupted"),
+        }
+    }
+}
+
+/// Run a diagnostic in its own process group so a timeout can stop the
+/// wrapper and its children. Reuse the shared supervisor with a short drain
+/// grace for a pipe that stays open after the leader exits.
+pub(crate) fn run_probe(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    env: &[(&str, &str)],
+    profile: SpawnProfile,
+    deadline: Duration,
+    capture_cap: CaptureCap,
+) -> Result<CapturedOutput, ProbeFailure> {
+    let guard = crate::shutdown::SigtermGuard::install();
+    let isolation = ChildIsolation::ProcessGroup(&guard);
+    let start = Instant::now();
+    let mut command = crate::process::spawn::ChildPolicy::from_cargo_profile(profile)
+        .command(program, args, Some(cwd), env, isolation)
+        .map_err(ProbeFailure::from_launch)?;
+    command.stdin(std::process::Stdio::null());
+    crate::process::spawn::capture_stdio(&mut command);
+    let child = crate::process::spawn::spawn(command, None).map_err(ProbeFailure::from_launch)?;
+    let run = supervise_child(
+        child,
+        program,
+        start,
+        ChildLimit::Wall(deadline),
+        isolation,
+        ChildOptions {
+            capture_cap,
+            drain_grace: Duration::from_millis(250),
+            ..ChildOptions::DEFAULT
+        },
+        |_| None,
+    );
+    check_probe_capture(
+        &run.ending,
+        run.output_cut || run.stdout_truncated || run.stderr_truncated,
+    )?;
+    Ok(CapturedOutput {
+        ending: run.ending,
+        stdout: run.stdout,
+        stderr: run.stderr,
+        elapsed: run.elapsed,
+    })
+}
+
+fn check_probe_capture(ending: &Ending, incomplete: bool) -> Result<(), ProbeFailure> {
+    match ending {
+        Ending::Exited(0) if incomplete => Err(ProbeFailure::IncompleteCapture),
+        Ending::Exited(0) => Ok(()),
+        Ending::Exited(code) => Err(ProbeFailure::Exit(*code)),
+        Ending::Signalled(signal) => Err(ProbeFailure::Signal(*signal)),
+        Ending::Deadline(_) => Err(ProbeFailure::TimedOut),
+        Ending::Interrupted => Err(ProbeFailure::Interrupted),
+        Ending::WaitFailed(_) | Ending::StopMarker(_) => Err(ProbeFailure::WaitFailed),
+    }
 }
 
 /// Run the scope fixture's `git init` with its inherited streams.
@@ -1594,6 +1694,68 @@ mod tests {
 
     fn cwd() -> &'static Path {
         Path::new(".")
+    }
+
+    #[test]
+    fn probe_launch_distinguishes_not_found_from_other_failures() {
+        for (kind, failure) in [
+            (std::io::ErrorKind::NotFound, ProbeFailure::Missing),
+            (
+                std::io::ErrorKind::PermissionDenied,
+                ProbeFailure::FailedToStart,
+            ),
+        ] {
+            let error = DevError::Spawn {
+                program: "tool".to_owned(),
+                error: kind.into(),
+            };
+            assert_eq!(ProbeFailure::from_launch(error), failure);
+        }
+        assert_eq!(
+            ProbeFailure::from_launch(DevError::Interrupted),
+            ProbeFailure::Interrupted
+        );
+    }
+
+    #[test]
+    fn probe_distinguishes_exit_timeout_and_incomplete_capture() {
+        assert_eq!(check_probe_capture(&Ending::Exited(0), false), Ok(()));
+        assert_eq!(
+            check_probe_capture(&Ending::Exited(0), true),
+            Err(ProbeFailure::IncompleteCapture)
+        );
+        for (ending, failure) in [
+            (Ending::Exited(7), ProbeFailure::Exit(7)),
+            (
+                Ending::Signalled(libc::SIGKILL),
+                ProbeFailure::Signal(libc::SIGKILL),
+            ),
+            (
+                Ending::Deadline(Duration::from_secs(3)),
+                ProbeFailure::TimedOut,
+            ),
+            (Ending::Interrupted, ProbeFailure::Interrupted),
+            (Ending::WaitFailed(String::new()), ProbeFailure::WaitFailed),
+        ] {
+            assert_eq!(check_probe_capture(&ending, true), Err(failure));
+        }
+    }
+
+    #[test]
+    fn probe_rejects_truncated_stdout_from_a_successful_child() {
+        let probe = run_probe(
+            "/bin/echo",
+            &["too long"],
+            cwd(),
+            &[],
+            SpawnProfile::Plain,
+            Duration::from_secs(5),
+            CaptureCap {
+                stdout: 3,
+                stderr: 64,
+            },
+        );
+        assert!(matches!(probe, Err(ProbeFailure::IncompleteCapture)));
     }
 
     #[test]

@@ -6,12 +6,13 @@
 
 use crate::db;
 use crate::error::DevError;
-use crate::request::SidecarQuery;
 use crate::sidecar;
 
 mod compare;
+mod filters;
 
 pub(crate) use compare::{CompareSide, print_compare_timeline};
+pub(crate) use filters::{TimelineFilters, validate_timeline_args};
 
 /// What is known of the process a view reads, which decides how its stream
 /// is bounded and rendered (`docs/commands/measure.md`, Script-bench
@@ -154,6 +155,27 @@ fn sample_span(samples: &[sidecar::Sample]) -> Option<std::time::Duration> {
     (last > first).then(|| std::time::Duration::from_micros(last.abs_diff(first)))
 }
 
+fn verify_recorded_binary(path: &str, hash: &str) {
+    use crate::preflight::digest::{FileDigest, historical_file_digest};
+
+    let Ok(expected) = hash.parse::<FileDigest>() else {
+        crate::output::sidecar_info("current binary not verified: the recorded XXH128 is invalid");
+        return;
+    };
+    match historical_file_digest(std::path::Path::new(path)) {
+        Ok(current) if current == expected => {
+            crate::output::sidecar_info("current binary xxh128: match");
+        }
+        Ok(current) => {
+            let hash = current.to_string();
+            crate::output::sidecar_warn(&format!("current binary differs (xxh128: {hash:.12}...)"));
+        }
+        Err(reason) => {
+            crate::output::sidecar_info(&format!("current binary not verified: {reason}"));
+        }
+    }
+}
+
 /// Print run provenance header for sidecar queries.
 ///
 /// Writes to stderr so it never contaminates the raw JSONL stream on
@@ -210,30 +232,13 @@ pub(crate) fn print_run_info(
         crate::output::sidecar_error(&line);
     }
 
-    // Line 4-5: binary path and hash verification.
-    if let Some(ref path) = info.binary_path {
-        if let Some(ref hash) = info.binary_xxh128 {
+    // Every typed view with a provenance header shares this hook. Keep the
+    // check advisory and bound its wait so the view can render.
+    if let Some(path) = &info.binary_path {
+        if let Some(hash) = &info.binary_xxh128 {
             let short: String = hash.chars().take(12).collect();
             crate::output::sidecar_info(&format!("binary: {path} (xxh128: {short}...)"));
-
-            // Check if current binary on disk still matches.
-            match crate::preflight::compute_file_digest(std::path::Path::new(path))
-                .map(|d| d.to_string())
-            {
-                Ok(current_hash) => {
-                    if current_hash == *hash {
-                        crate::output::sidecar_info("current binary xxh128: match");
-                    } else {
-                        let current_short: String = current_hash.chars().take(12).collect();
-                        crate::output::sidecar_warn(&format!(
-                            "current binary differs (xxh128: {current_short}...)"
-                        ));
-                    }
-                }
-                Err(_) => {
-                    crate::output::sidecar_info("current binary: not found (deleted or moved)");
-                }
-            }
+            verify_recorded_binary(path, hash);
         } else {
             crate::output::sidecar_info(&format!("binary: {path}"));
         }
@@ -367,148 +372,6 @@ fn stream_heading(run_idx: usize, call: Option<&str>) -> String {
         Some(call) => format!("call {call} (run {run_idx})"),
         None => format!("process (run {run_idx})"),
     }
-}
-
-/// Parse a time range string like "10.0..82.0" (seconds) into (start_us, end_us).
-pub(crate) fn parse_time_range(range: &str) -> Result<(i64, i64), DevError> {
-    let (start_str, end_str) = range.split_once("..").ok_or_else(|| {
-        DevError::Config(format!(
-            "--range: expected 'start..end' in seconds, got '{range}'"
-        ))
-    })?;
-
-    let start_sec: f64 = start_str.trim().parse().map_err(|_| {
-        DevError::Config(format!(
-            "--range: cannot parse start '{start_str}' as number"
-        ))
-    })?;
-    let end_sec: f64 = end_str.trim().parse().map_err(|_| {
-        DevError::Config(format!("--range: cannot parse end '{end_str}' as number"))
-    })?;
-
-    #[allow(clippy::cast_possible_truncation)]
-    let start_us = (start_sec * 1_000_000.0) as i64;
-    #[allow(clippy::cast_possible_truncation)]
-    let end_us = (end_sec * 1_000_000.0) as i64;
-
-    Ok((start_us, end_us))
-}
-
-fn unknown_field(flag: &str, field: &str) -> DevError {
-    DevError::Config(format!(
-        "{flag}: unknown sample field '{field}' (known: {})",
-        sidecar::SAMPLE_FIELDS
-            .iter()
-            .map(|field| field.name)
-            .collect::<Vec<_>>()
-            .join(", ")
-    ))
-}
-
-fn is_sample_field(name: &str) -> bool {
-    sidecar::SAMPLE_FIELDS
-        .iter()
-        .any(|field| field.name == name)
-}
-
-/// Reject a malformed `--where`, or an unknown field in `--where`/`--fields`/
-/// `--stat`, before any output. Each of these used to fail open: a condition
-/// that did not parse was skipped (every sample printed), a `--where` on an
-/// unknown field filtered everything out, and an unknown `--fields` entry was
-/// dropped from the projection - all three indistinguishable from a real
-/// answer.
-pub(crate) fn validate_timeline_args(q: &SidecarQuery) -> Result<(), DevError> {
-    if let Some(ref cond) = q.where_cond {
-        parse_where_cond(cond)?;
-    }
-    for f in &q.fields {
-        if f != "t" && !is_sample_field(f) {
-            return Err(unknown_field("--fields", f));
-        }
-    }
-    if let Some(ref f) = q.stat
-        && !is_sample_field(f)
-    {
-        return Err(unknown_field("--stat", f));
-    }
-    Ok(())
-}
-
-/// Parse a --where condition like "majflt>0" or "anon>100000".
-///
-/// Returns (field, op, threshold). Supported ops: >, <, >=, <=, ==, !=.
-fn parse_where_cond(cond: &str) -> Result<(&str, &str, i64), DevError> {
-    // Try two-char operators first, then single-char.
-    for op in &[">=", "<=", "==", "!=", ">", "<"] {
-        if let Some(pos) = cond.find(op) {
-            let field = cond[..pos].trim();
-            let val_str = cond[pos + op.len()..].trim();
-            let val: i64 = val_str.parse().map_err(|_| {
-                DevError::Config(format!("--where: cannot parse '{val_str}' as integer"))
-            })?;
-            if !is_sample_field(field) {
-                return Err(unknown_field("--where", field));
-            }
-            return Ok((field, op, val));
-        }
-    }
-    Err(DevError::Config(format!(
-        "--where: invalid condition '{cond}' (expected e.g. 'majflt>0')"
-    )))
-}
-
-/// Apply --where, --every, --head, --tail filters to a sample list, as the
-/// positions of the samples kept, so a caller can carry something beside
-/// each sample (a script-bench child's iteration). A malformed `--where` is
-/// an error, never a skipped filter.
-pub(crate) fn timeline_filter_indices(
-    samples: &[sidecar::Sample],
-    q: &SidecarQuery,
-) -> Result<Vec<usize>, DevError> {
-    let mut result: Vec<usize> = (0..samples.len()).collect();
-
-    // --where filter
-    if let Some(ref cond) = q.where_cond {
-        let (field, op, threshold) = parse_where_cond(cond)?;
-        result.retain(|&i| {
-            let s = &samples[i];
-            if let Some(val) = s.field_value(field) {
-                match op {
-                    ">" => val > threshold,
-                    "<" => val < threshold,
-                    ">=" => val >= threshold,
-                    "<=" => val <= threshold,
-                    "==" => val == threshold,
-                    "!=" => val != threshold,
-                    _ => true,
-                }
-            } else {
-                false
-            }
-        });
-    }
-
-    // --every N (downsample)
-    if let Some(n) = q.every
-        && n > 1
-    {
-        result = result.into_iter().step_by(n).collect();
-    }
-
-    // --tail N (take last N before head, so --tail 100 --head 10 = last 100 then first 10 of those)
-    if let Some(n) = q.tail {
-        let len = result.len();
-        if n < len {
-            result = result.split_off(len - n);
-        }
-    }
-
-    // --head N
-    if let Some(n) = q.head {
-        result.truncate(n);
-    }
-
-    Ok(result)
 }
 
 /// Print min/max/avg/p50/p95 for a field across the given samples.
@@ -1794,17 +1657,6 @@ mod timeline_arg_tests {
             );
         }
         assert!(s.field_value("nope").is_none());
-    }
-
-    #[test]
-    fn where_rejects_malformed_and_unknown() {
-        assert!(parse_where_cond("majflt>0").is_ok());
-        assert!(parse_where_cond("majflt").is_err(), "no operator");
-        assert!(
-            parse_where_cond("majflt>x").is_err(),
-            "non-integer threshold"
-        );
-        assert!(parse_where_cond("majflts>0").is_err(), "unknown field");
     }
 
     #[test]

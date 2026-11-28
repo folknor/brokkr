@@ -499,46 +499,7 @@ fn has_scanned_extension(rel: &Path) -> bool {
 
 /// Tracked plus untracked-not-ignored files, via `git ls-files`.
 pub(crate) fn tracked_files(project_root: &Path) -> Result<Vec<PathBuf>, DevError> {
-    let output = crate::output::child::command_output(
-        crate::process::spawn::ChildPolicy::plain_command("git")
-            .args([
-                "ls-files",
-                "-z",
-                "--cached",
-                "--others",
-                "--exclude-standard",
-            ])
-            .current_dir(project_root),
-    )
-    .map_err(|error| DevError::Spawn {
-        program: "git ls-files".into(),
-        error,
-    })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        return Err(DevError::Subprocess {
-            program: "git ls-files".into(),
-            ending: crate::error::ProcessEnding::from_status(&output.status),
-            stderr,
-        });
-    }
-    let mut files = Vec::new();
-    for raw in output.stdout.split(|b| *b == 0) {
-        if raw.is_empty() {
-            continue;
-        }
-        let s = std::str::from_utf8(raw).map_err(|_| {
-            // The shared scanners cannot safely classify or report a path
-            // they cannot represent. Refuse the walk instead of silently
-            // omitting a possibly scannable file.
-            DevError::Verify(format!(
-                "git ls-files returned a non-UTF-8 path ({}); refusing to skip it",
-                raw.escape_ascii(),
-            ))
-        })?;
-        files.push(PathBuf::from(s));
-    }
-    Ok(files)
+    crate::git::visible_paths(project_root)
 }
 
 #[cfg(test)]

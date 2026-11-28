@@ -1,0 +1,241 @@
+//! Native Git arguments and paths, with capture and shutdown owned by the
+//! shared child supervisor.
+
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use crate::error::{ChildFailureKind, DevError};
+use crate::output::child::{
+    ChildLimit, ChildOptions, DrainIssue, Exits, IterationVerdict, verdict,
+};
+use crate::process::spawn::{self, ChildPolicy};
+use crate::shutdown::{ChildIsolation, SigtermGuard};
+
+const READ_LIMIT: Duration = Duration::from_secs(120);
+
+pub(crate) fn run(
+    cwd: &Path,
+    operation: &str,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+) -> Result<Vec<u8>, DevError> {
+    let mut command = ChildPolicy::plain_command("git");
+    command.current_dir(cwd).args(args);
+    capture(command, cwd, operation, ChildLimit::Wall(READ_LIMIT))
+}
+
+pub(crate) fn run_mutation(
+    cwd: &Path,
+    operation: &str,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    env: &[(&str, &str)],
+) -> Result<Vec<u8>, DevError> {
+    let mut command = ChildPolicy::plain_command("git");
+    command
+        .current_dir(cwd)
+        .args(args)
+        .envs(env.iter().copied());
+    // A checkout can be downloading LFS objects or running hooks. Keep its
+    // existing shutdown behavior and reserve the read deadline for queries.
+    capture(command, cwd, operation, ChildLimit::None)
+}
+
+fn capture(
+    mut command: Command,
+    cwd: &Path,
+    operation: &str,
+    limit: ChildLimit,
+) -> Result<Vec<u8>, DevError> {
+    let label = format!("git {operation} in {}", crate::output::path(cwd));
+    let guard = SigtermGuard::install();
+    let start = Instant::now();
+    let isolation = if matches!(limit, ChildLimit::None) {
+        ChildIsolation::Inherit
+    } else {
+        command.process_group(0);
+        ChildIsolation::ProcessGroup(&guard)
+    };
+    command.stdin(Stdio::null());
+    ChildPolicy::plain().apply_runtime_policy(&mut command);
+    spawn::capture_stdio(&mut command);
+    let child = spawn::spawn(command, None).map_err(|error| match error {
+        DevError::Spawn { error, .. } => DevError::Spawn {
+            program: label.clone(),
+            error,
+        },
+        error => error,
+    })?;
+    let options = ChildOptions {
+        poll_interval: Duration::from_millis(1),
+        ..ChildOptions::DEFAULT
+    };
+    let child = crate::output::child::supervise_child(
+        child,
+        &label,
+        start,
+        limit,
+        isolation,
+        options,
+        |_| None,
+    );
+    match verdict(&child.ending, &label, &child.stderr, Exits::SUCCESS) {
+        IterationVerdict::Counted => {}
+        IterationVerdict::Failed(error) => return Err(error),
+        IterationVerdict::Interrupted => return Err(DevError::Interrupted),
+    }
+    for (stream, truncated, bound, issue) in [
+        (
+            "stdout",
+            child.stdout_truncated,
+            options.capture_cap.stdout,
+            child.stdout_drain_issue,
+        ),
+        (
+            "stderr",
+            child.stderr_truncated,
+            options.capture_cap.stderr,
+            child.stderr_drain_issue,
+        ),
+    ] {
+        if truncated {
+            return Err(DevError::ChildFailure {
+                program: label,
+                failure: ChildFailureKind::CaptureLimit {
+                    stream,
+                    limit: bound,
+                },
+            });
+        }
+        if let Some(issue @ (DrainIssue::ReadFailed | DrainIssue::ReaderPanicked)) = issue {
+            return Err(DevError::Io(std::io::Error::other(format!(
+                "{label}: {stream} capture incomplete ({})",
+                issue.description()
+            ))));
+        }
+    }
+    if child.output_cut {
+        return Err(DevError::ChildFailure {
+            program: label,
+            failure: ChildFailureKind::OutputDrain {
+                grace: options.drain_grace,
+            },
+        });
+    }
+    Ok(child.stdout)
+}
+
+/// Anchor porcelain and committed-blob lookups at Git's actual top level.
+pub(crate) fn checkout_root(cwd: &Path) -> Result<PathBuf, DevError> {
+    let bytes = run(
+        cwd,
+        "rev-parse --show-toplevel",
+        ["rev-parse", "--path-format=absolute", "--show-toplevel"],
+    )?;
+    let root = bytes
+        .strip_suffix(b"\n")
+        .map(OsStr::from_bytes)
+        .map(Path::new);
+    let root = root.filter(|root| root.is_absolute()).ok_or_else(|| {
+        DevError::ContractViolation(format!(
+            "git rev-parse --show-toplevel returned an invalid root in {}",
+            crate::output::path(cwd)
+        ))
+    })?;
+    Ok(root.canonicalize()?)
+}
+
+/// Inventory paths relative to the caller's directory. With no pathspec,
+/// `ls-files` keeps entries below that directory and omits sibling paths.
+pub(crate) fn visible_paths(cwd: &Path) -> Result<Vec<PathBuf>, DevError> {
+    listed_paths(cwd, &["--others", "--exclude-standard"])
+}
+
+pub(crate) fn index_paths(cwd: &Path) -> Result<Vec<PathBuf>, DevError> {
+    listed_paths(cwd, &[])
+}
+
+fn listed_paths(cwd: &Path, extra: &[&str]) -> Result<Vec<PathBuf>, DevError> {
+    let bytes = run(
+        cwd,
+        "ls-files",
+        ["ls-files", "-z", "--cached", "--deduplicate"]
+            .into_iter()
+            .chain(extra.iter().copied()),
+    )?;
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let malformed = || {
+        DevError::ContractViolation(format!(
+            "git ls-files returned an invalid path listing in {}",
+            crate::output::path(cwd)
+        ))
+    };
+    bytes
+        .strip_suffix(b"\0")
+        .ok_or_else(malformed)?
+        .split(|byte| *byte == 0)
+        .map(|raw| relative_path(raw).ok_or_else(malformed))
+        .collect()
+}
+
+pub(super) fn relative_path(bytes: &[u8]) -> Option<PathBuf> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(OsStr::from_bytes(bytes));
+    path.components()
+        .all(|part| matches!(part, Component::Normal(_)))
+        .then_some(path)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn missing_git_is_a_spawn_failure_with_the_operation() {
+        let root = crate::test_scratch::scratch("git_command", "missing_git");
+        let mut command = ChildPolicy::plain_command(root.join("missing-git"));
+        command.current_dir(&root).args(["status", "-z"]);
+        let result = capture(command, &root, "status", ChildLimit::Wall(READ_LIMIT));
+        assert!(matches!(
+            result,
+            Err(DevError::Spawn { program, error })
+                if program.starts_with("git status in ")
+                    && error.kind() == std::io::ErrorKind::NotFound
+        ));
+    }
+
+    #[test]
+    fn inventory_lists_a_conflicted_path_once() {
+        let root = crate::scope::test_git_tree("git_command", "unmerged_inventory");
+        let mut trees = Vec::new();
+        for content in ["base\n", "ours\n", "theirs\n"] {
+            std::fs::write(root.join("file.rs"), content).expect("conflict fixture");
+            run(&root, "add", ["add", "--force", "--", "file.rs"]).expect("stage fixture");
+            let tree = run(&root, "write-tree", ["write-tree"]).expect("write tree");
+            trees.push(String::from_utf8(tree).expect("tree id").trim().to_owned());
+        }
+        run(&root, "read-tree", ["read-tree", "--empty"]).expect("clear stage zero");
+        run(
+            &root,
+            "read-tree",
+            ["read-tree", "-m"]
+                .into_iter()
+                .chain(trees.iter().map(String::as_str)),
+        )
+        .expect("install three unmerged stages");
+
+        let stages = run(&root, "ls-files", ["ls-files", "-u", "-z"]).expect("list stages");
+        assert_eq!(stages.iter().filter(|byte| **byte == 0).count(), 3);
+        let expected = vec![PathBuf::from("file.rs")];
+        assert_eq!(index_paths(&root).expect("index inventory"), expected);
+        assert_eq!(visible_paths(&root).expect("scan inventory"), expected);
+    }
+}

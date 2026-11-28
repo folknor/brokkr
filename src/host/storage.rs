@@ -4,6 +4,9 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+#[path = "mountinfo.rs"]
+pub(crate) mod mountinfo;
+
 /// Refuse a filesystem when less than this share of its size is available.
 pub(crate) const MIN_FREE_PERCENT: u64 = 5;
 
@@ -22,19 +25,11 @@ pub(crate) struct StorageInfo {
     pub total_bytes: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct MountEntry {
-    /// The source field as read from procfs, including kernel escapes.
-    device: Vec<u8>,
-    mount_point: PathBuf,
-    fstype: String,
-    options: String,
-}
-
 /// Probe several labeled paths, returning only paths whose mount could be
 /// identified.
 pub(crate) fn probe_paths(paths: &[(&str, &Path)]) -> Vec<StorageInfo> {
-    let mounts = read_mounts();
+    let content = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
+    let mounts: Vec<_> = mountinfo::entries(&content).collect();
     paths
         .iter()
         .filter_map(|(label, path)| probe_storage(label, path, &mounts))
@@ -45,7 +40,9 @@ pub(crate) fn probe_paths(paths: &[(&str, &Path)]) -> Vec<StorageInfo> {
 /// nearest existing ancestor. `None` means no containing mount was found; a
 /// zero `total_bytes` means `statvfs` failed.
 pub(crate) fn probe_path(label: &str, path: &Path) -> Option<StorageInfo> {
-    probe_storage(label, path, &read_mounts())
+    let content = std::fs::read("/proc/self/mountinfo").ok()?;
+    let mounts: Vec<_> = mountinfo::entries(&content).collect();
+    probe_storage(label, path, &mounts)
 }
 
 /// True when `free` is below [`MIN_FREE_PERCENT`] of `total`. A zero total
@@ -60,18 +57,18 @@ pub(crate) fn percent(free: u64, total: u64) -> f64 {
     free as f64 * 100.0 / total as f64
 }
 
-fn probe_storage(label: &str, path: &Path, mounts: &[MountEntry]) -> Option<StorageInfo> {
+fn probe_storage(label: &str, path: &Path, mounts: &[mountinfo::Mount<'_>]) -> Option<StorageInfo> {
     let existing = existing_ancestor(path)?;
     let canonical = std::fs::canonicalize(&existing).unwrap_or(existing);
     let mount = find_mount_for(&canonical, mounts)?;
-    let (model, rotational) = block_device_info(&mount.device);
+    let (model, rotational) = block_device_info(mount.source);
     let (free, total) = statvfs_bytes(&canonical).unwrap_or((0, 0));
     Some(StorageInfo {
         label: label.to_owned(),
-        mount_point: mount.mount_point.clone(),
-        device: String::from_utf8_lossy(&mount.device).into_owned(),
-        fstype: mount.fstype.clone(),
-        options: mount.options.clone(),
+        mount_point: mount.point.clone(),
+        device: String::from_utf8_lossy(mount.source).into_owned(),
+        fstype: String::from_utf8_lossy(mount.fstype).into_owned(),
+        options: storage_options(mount),
         model,
         rotational,
         free_bytes: free,
@@ -94,61 +91,25 @@ fn existing_ancestor(path: &Path) -> Option<PathBuf> {
     }
 }
 
-fn read_mounts() -> Vec<MountEntry> {
-    let content = std::fs::read("/proc/mounts").unwrap_or_default();
-    content
-        .split(|&byte| byte == b'\n')
-        .filter_map(parse_mount_line)
-        .collect()
-}
-
-fn parse_mount_line(line: &[u8]) -> Option<MountEntry> {
-    let mut parts = line
-        .split(|&byte| matches!(byte, b' ' | b'\t'))
-        .filter(|part| !part.is_empty());
-    let device = parts.next()?.to_vec();
-    let mount_bytes = unescape_mount_field(parts.next()?);
-    let mount_point = PathBuf::from(OsStr::from_bytes(&mount_bytes));
-    let fstype = String::from_utf8_lossy(parts.next()?).into_owned();
-    let options = String::from_utf8_lossy(parts.next()?).into_owned();
-    Some(MountEntry {
-        device,
-        mount_point,
-        fstype,
-        options,
-    })
-}
-
-/// `/proc/mounts` encodes spaces, tabs, newlines and backslashes as octal
-/// escapes (for example `\040` for space).
-fn unescape_mount_field(mut bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    while let [first, rest @ ..] = bytes {
-        match bytes {
-            [
-                b'\\',
-                a @ b'0'..=b'3',
-                b @ b'0'..=b'7',
-                c @ b'0'..=b'7',
-                tail @ ..,
-            ] => {
-                out.push((a - b'0') * 64 + (b - b'0') * 8 + (c - b'0'));
-                bytes = tail;
-            }
-            _ => {
-                out.push(*first);
-                bytes = rest;
-            }
+/// Keep one effective access mode, followed by both sets of mount options.
+fn storage_options(mount: &mountinfo::Mount<'_>) -> String {
+    let mut options = String::from(if mount.is_read_only() { "ro" } else { "rw" });
+    for field in [mount.mount_options, mount.super_options] {
+        if let Some(comma) = field.iter().position(|&byte| byte == b',') {
+            options.push_str(&String::from_utf8_lossy(&field[comma..]));
         }
     }
-    out
+    options
 }
 
-fn find_mount_for<'a>(path: &Path, mounts: &'a [MountEntry]) -> Option<&'a MountEntry> {
+fn find_mount_for<'a, 'b>(
+    path: &Path,
+    mounts: &'a [mountinfo::Mount<'b>],
+) -> Option<&'a mountinfo::Mount<'b>> {
     mounts
         .iter()
-        .filter(|m| path.starts_with(&m.mount_point))
-        .max_by_key(|m| m.mount_point.as_os_str().len())
+        .filter(|m| path.starts_with(&m.point))
+        .max_by_key(|m| m.point.as_os_str().len())
 }
 
 fn statvfs_bytes(path: &Path) -> Option<(u64, u64)> {
@@ -186,7 +147,7 @@ fn block_device_info(device: &[u8]) -> (Option<String>, Option<bool>) {
 /// Decode the path for lookup. Keep the procfs spelling in the report so
 /// embedded whitespace does not split a storage row.
 fn block_device_path(field: &[u8]) -> Option<PathBuf> {
-    let bytes = unescape_mount_field(field);
+    let bytes = mountinfo::decode_field(field);
     bytes
         .starts_with(b"/dev/")
         .then(|| PathBuf::from(OsStr::from_bytes(&bytes)))
@@ -211,21 +172,18 @@ mod tests {
 
     #[test]
     fn mount_lookup_preserves_raw_path_bytes() {
-        let mounts: Vec<_> = [
-            b"root / ext4 rw 0 0".as_slice(),
-            b"utf8 /caf\xc3\xa9\xc2\xa0name\\040disk ext4 rw 0 0",
-            b"raw /disk\xff ext4 rw 0 0",
-        ]
-        .into_iter()
-        .filter_map(parse_mount_line)
-        .collect();
+        let fixture = b"\
+            1 0 8:1 / / rw - ext4 root rw\n\
+            2 1 8:1 /bind /caf\xc3\xa9\xc2\xa0name\\040disk rw - ext4 utf8 rw\n\
+            3 1 8:2 / /disk\xff rw - ext4 raw rw\n";
+        let mounts: Vec<_> = mountinfo::entries(fixture).collect();
         for (path, device) in [
             (b"/caf\xc3\xa9\xc2\xa0name disk/target".as_slice(), "utf8"),
             (b"/disk\xff/target".as_slice(), "raw"),
         ] {
             let path = Path::new(OsStr::from_bytes(path));
             assert_eq!(
-                find_mount_for(path, &mounts).map(|m| m.device.as_slice()),
+                find_mount_for(path, &mounts).map(|m| m.source),
                 Some(device.as_bytes())
             );
         }
@@ -235,10 +193,10 @@ mod tests {
     #[allow(clippy::unwrap_used)]
     fn device_lookup_decodes_the_kernel_source_without_losing_path_bytes() {
         let field = b"/dev/mapper/my\\040disk\\011\\012\\134\xff";
-        let line = [field.as_slice(), b" /data ext4 rw 0 0"].concat();
-        let mount = parse_mount_line(&line).unwrap();
-        assert_eq!(mount.device.as_slice(), field);
-        let path = block_device_path(&mount.device).unwrap();
+        let line = [b"1 0 8:1 / /data rw - ext4 ".as_slice(), field, b" rw"].concat();
+        let mount = mountinfo::entries(&line).next().unwrap();
+        assert_eq!(mount.source, field);
+        let path = block_device_path(mount.source).unwrap();
         assert_eq!(
             path.as_os_str().as_bytes(),
             b"/dev/mapper/my disk\t\n\\\xff"
@@ -247,14 +205,14 @@ mod tests {
     }
 
     #[test]
-    fn mount_escapes_must_be_octal_bytes() {
-        assert_eq!(
-            unescape_mount_field(br"\040\011\012\134\377").as_slice(),
-            b" \t\n\\\xff"
-        );
-        assert_eq!(
-            unescape_mount_field(br"\089\400\77").as_slice(),
-            br"\089\400\77"
-        );
+    #[allow(clippy::unwrap_used)]
+    fn storage_options_include_both_sets_and_one_effective_mode() {
+        for fixture in [
+            b"1 0 8:1 /bind /data ro,nosuid - ext4 /dev/sda rw,errors=remount-ro".as_slice(),
+            b"1 0 8:1 /bind /data rw,nosuid - ext4 /dev/sda ro,errors=remount-ro",
+        ] {
+            let mount = mountinfo::entries(fixture).next().unwrap();
+            assert_eq!(storage_options(&mount), "ro,nosuid,errors=remount-ro");
+        }
     }
 }

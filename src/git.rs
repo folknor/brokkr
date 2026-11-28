@@ -8,7 +8,10 @@ use std::str::FromStr;
 
 use crate::error::DevError;
 
+mod command;
 mod tree_state;
+
+pub(crate) use command::{checkout_root, index_paths, run, run_mutation, visible_paths};
 pub(crate) use tree_state::TreeState;
 
 /// Width of the abbreviated commit shown in messages and stored in results.
@@ -125,93 +128,78 @@ impl fmt::Display for ShortCommit {
 /// pasted at any width names the same worktree and baseline.
 pub fn resolve_commit(repo: &Path, rev: &str) -> Result<Commit, DevError> {
     let spec = format!("{rev}^{{commit}}");
-    let output = crate::output::child::command_output(
-        crate::process::spawn::ChildPolicy::plain_command("git")
-            .args(["rev-parse", "--verify", "--quiet", &spec])
-            .current_dir(repo),
-    )
-    .map_err(|error| DevError::Spawn {
-        program: "git".to_owned(),
-        error,
-    })?;
-    if !output.status.success() {
-        return Err(DevError::Config(format!(
-            "{rev:?} does not name a commit in {}",
-            crate::output::path(repo)
-        )));
-    }
-    String::from_utf8_lossy(&output.stdout)
+    let bytes = match run(
+        repo,
+        "rev-parse --verify",
+        [
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &spec,
+        ],
+    ) {
+        Err(DevError::Subprocess {
+            ending: crate::error::ProcessEnding::Code(1),
+            ..
+        }) => {
+            return Err(DevError::Config(format!(
+                "{rev:?} does not name a commit in {}",
+                crate::output::path(repo)
+            )));
+        }
+        result => result?,
+    };
+    String::from_utf8_lossy(&bytes)
         .trim()
         .parse()
         .map_err(|error: String| {
-            DevError::Config(format!(
+            DevError::ContractViolation(format!(
                 "git returned an invalid commit id for {rev:?}: {error}"
             ))
         })
+}
+
+/// The current commit, with the same identity and error handling as any revision.
+pub(crate) fn head(repo: &Path) -> Result<Commit, DevError> {
+    resolve_commit(repo, "HEAD")
 }
 
 /// Check an old abbreviated label against Git's object namespace. Looking
 /// up the prefix as a revision could resolve a same-named ref instead.
 pub(crate) fn uniquely_abbreviates(repo: &Path, prefix: &str, commit: &Commit) -> bool {
     let spec = format!("--disambiguate={prefix}");
-    crate::output::child::command_output(
-        crate::process::spawn::ChildPolicy::plain_command("git")
-            .args(["rev-parse", &spec])
-            .current_dir(repo),
-    )
-    .is_ok_and(|output| {
-        output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == commit.as_str()
-    })
+    run(repo, "rev-parse --disambiguate", ["rev-parse", &spec])
+        .is_ok_and(|bytes| String::from_utf8_lossy(&bytes).trim() == commit.as_str())
 }
 
 /// Whether `ancestor` is `descendant` or one of its ancestors in `repo`
 /// (`git merge-base --is-ancestor`). Any answer other than yes or no is an
 /// error, never a guess.
 pub fn is_ancestor(repo: &Path, ancestor: &Commit, descendant: &Commit) -> Result<bool, DevError> {
-    let output = crate::output::child::command_output(
-        crate::process::spawn::ChildPolicy::plain_command("git")
-            .args([
-                "merge-base",
-                "--is-ancestor",
-                ancestor.as_str(),
-                descendant.as_str(),
-            ])
-            .current_dir(repo),
-    )
-    .map_err(|error| DevError::Spawn {
-        program: "git".to_owned(),
-        error,
-    })?;
-    match output.status.code() {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
-        _ => Err(DevError::Subprocess {
-            program: "git merge-base --is-ancestor".to_owned(),
-            ending: crate::error::ProcessEnding::from_status(&output.status),
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        }),
+    match run(
+        repo,
+        "merge-base --is-ancestor",
+        [
+            "merge-base",
+            "--is-ancestor",
+            ancestor.as_str(),
+            descendant.as_str(),
+        ],
+    ) {
+        Ok(_) => Ok(true),
+        Err(DevError::Subprocess {
+            ending: crate::error::ProcessEnding::Code(1),
+            ..
+        }) => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
 /// The first line of `commit`'s message.
 pub fn commit_subject(repo: &Path, commit: &Commit) -> Result<String, DevError> {
-    let output = crate::output::child::command_output(
-        crate::process::spawn::ChildPolicy::plain_command("git")
-            .args(["log", "-1", "--format=%s", commit.as_str()])
-            .current_dir(repo),
-    )
-    .map_err(|error| DevError::Spawn {
-        program: "git".to_owned(),
-        error,
-    })?;
-    if !output.status.success() {
-        return Err(DevError::Subprocess {
-            program: "git".to_owned(),
-            ending: crate::error::ProcessEnding::from_status(&output.status),
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        });
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    let bytes = run(repo, "log", ["log", "-1", "--format=%s", commit.as_str()])?;
+    Ok(String::from_utf8_lossy(&bytes).trim().to_owned())
 }
 
 /// Structured git state for the benchmark harness.
@@ -230,37 +218,15 @@ pub(crate) fn collect_with_config_paths(
     workspace_root: &Path,
     included_config_files: &[std::path::PathBuf],
 ) -> Result<GitInfo, DevError> {
-    let commit = read_commit_hash(workspace_root)?.short();
-    // Git failures keep the old conservative behavior: unknown is not clean.
-    let is_clean = TreeState::read_for_measurement(workspace_root, included_config_files)
-        .is_some_and(|state| !state.for_measurement());
+    let commit = head(workspace_root)?.short();
+    let is_clean = match TreeState::read_measurement(workspace_root, included_config_files) {
+        Ok(state) => !state.for_measurement(),
+        Err(DevError::Interrupted) => return Err(DevError::Interrupted),
+        Err(error) => {
+            crate::output::detail(&error.to_string());
+            false
+        }
+    };
 
     Ok(GitInfo { commit, is_clean })
-}
-
-fn read_commit_hash(workspace_root: &Path) -> Result<Commit, DevError> {
-    let output = crate::output::child::command_output(
-        crate::process::spawn::ChildPolicy::plain_command("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(workspace_root),
-    )
-    .map_err(|error| DevError::Spawn {
-        program: "git".to_owned(),
-        error,
-    })?;
-
-    if !output.status.success() {
-        return Err(DevError::Subprocess {
-            program: "git".to_owned(),
-            ending: crate::error::ProcessEnding::from_status(&output.status),
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        });
-    }
-
-    String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .parse()
-        .map_err(|error: String| {
-            DevError::Config(format!("git returned an invalid HEAD commit id: {error}"))
-        })
 }

@@ -1,16 +1,20 @@
-//! `deploy` against a real server on a loopback port: the confirmation by
-//! the executable digest, each way it fails, the restart command's bounds,
-//! and the declaration's refusals.
+//! Deploy's declaration, restart and watchdog policy, and identity probes
+//! against loopback responders.
 
 #![allow(clippy::unwrap_used)]
 
-use std::io::{Read, Write};
-use std::net::SocketAddr;
+use std::cell::{Cell, RefCell};
+use std::ffi::OsStr;
+use std::io::{self, Read, Write};
+use std::net::TcpListener;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
-use std::time::Instant;
+use std::process::ExitStatus;
+use std::time::{Duration, Instant};
 
 use crate::Limits;
-use crate::deploy::{self, Declaration};
+use crate::deploy::{self, Clock, Declaration, RestartChild, RestartPlan, WatchError};
 use crate::tests::{BUILD, scratch, server};
 
 fn declared(url: String, restart: &[&str], timeout_secs: u64) -> Declaration {
@@ -27,20 +31,38 @@ fn converge(declaration: &Declaration, digest: &str, cwd: &Path) -> Result<(), S
     deploy::converge(declaration, digest, cwd, deadline)
 }
 
-/// A loopback responder writing `answer` to every connection, for answers
-/// a real server never gives.
-fn responder(answer: Vec<u8>) -> SocketAddr {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+/// Send one scripted response over loopback and return the probe's verdict.
+#[allow(
+    clippy::unwrap_in_result,
+    reason = "the Result is the probe's verdict; fixture failures should panic"
+)]
+fn observe_response(answer: Vec<u8>) -> Result<String, String> {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { return };
-            let mut head = [0u8; 4096];
-            drop(stream.read(&mut head));
-            drop(stream.write_all(&answer));
+    let (done, finished) = std::sync::mpsc::channel();
+    let responder = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0u8];
+            stream.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
         }
+        // A probe may stop reading as soon as it sees an error status or limit.
+        drop(stream.write_all(&answer));
+        done.send(()).unwrap();
     });
-    addr
+    let answer = deploy::observe(
+        &deploy::probe_agent(),
+        &format!("http://{addr}/bench"),
+        Duration::from_secs(5),
+    );
+    finished.recv_timeout(Duration::from_secs(5)).unwrap();
+    responder.join().unwrap();
+    answer
 }
 
 #[test]
@@ -59,106 +81,222 @@ fn a_server_answering_with_this_build_confirms_the_deploy() {
     );
 }
 
-#[test]
-fn another_build_answering_fails_at_the_deadline_naming_it() {
-    let server = server("deploy-other", Limits::DEFAULT);
-    let declaration = declared(format!("http://{}/bench", server.addr), &["true"], 1);
-    let error = converge(&declaration, &"f".repeat(32), &scratch("deploy-other-home")).unwrap_err();
-    assert!(
-        error.contains(&format!("answered with build {BUILD}")),
-        "{error}"
-    );
+struct ManualClock {
+    now: Cell<Instant>,
+    delays: RefCell<Vec<Duration>>,
+}
+
+impl Default for ManualClock {
+    fn default() -> Self {
+        Self {
+            now: Cell::new(Instant::now()),
+            delays: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+impl Clock for ManualClock {
+    fn now(&self) -> Instant {
+        self.now.get()
+    }
+
+    fn sleep(&self, delay: Duration) {
+        self.delays.borrow_mut().push(delay);
+        self.now.set(self.now() + delay);
+    }
 }
 
 #[test]
-fn nothing_listening_fails_at_the_deadline() {
-    let addr = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap()
-    };
-    let declaration = declared(format!("http://{addr}/bench"), &["true"], 1);
-    let error = converge(&declaration, BUILD, &scratch("deploy-none-home")).unwrap_err();
-    assert!(error.contains("did not answer"), "{error}");
+fn probe_backoff_and_attempt_timeouts_fit_the_deadline() {
+    let clock = ManualClock::default();
+    let deadline = clock.now() + Duration::from_millis(350);
+    let mut timeouts = Vec::new();
+    let error = deploy::probe_until(BUILD, deadline, &clock, |timeout| {
+        timeouts.push(timeout);
+        if timeouts.len() == 1 {
+            Err("it did not answer".into())
+        } else {
+            Ok("f".repeat(32))
+        }
+    })
+    .unwrap_err();
+    assert_eq!(error, format!("it answered with build {}", "f".repeat(32)));
+    assert_eq!(timeouts, [350, 250, 50].map(Duration::from_millis));
+    assert_eq!(
+        *clock.delays.borrow(),
+        [100, 200, 50].map(Duration::from_millis)
+    );
+    assert_eq!(clock.now(), deadline);
+}
+
+#[test]
+fn a_probe_has_a_per_attempt_cap_and_only_an_on_time_match_counts() {
+    let clock = ManualClock::default();
+    let deadline = clock.now() + Duration::from_secs(12);
+    deploy::probe_until(BUILD, deadline, &clock, |timeout| {
+        assert_eq!(timeout, Duration::from_secs(10));
+        Ok(BUILD.into())
+    })
+    .unwrap();
+    assert!(clock.delays.borrow().is_empty());
+
+    let error = deploy::probe_until(BUILD, deadline, &clock, |_| {
+        clock.now.set(deadline);
+        Ok(BUILD.into())
+    })
+    .unwrap_err();
+    assert!(error.contains("after the deadline"), "{error}");
 }
 
 #[test]
 fn a_failed_status_or_an_oversized_answer_never_counts() {
-    let cwd = scratch("deploy-scripted-home");
-    let identity =
-        format!(r#"{{"server":"brokkr-results-server","protocol":1,"build":"{BUILD}"}}"#);
-    let busy = responder(
-        format!(
-            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{identity}",
-            identity.len()
-        )
-        .into_bytes(),
-    );
-    let error = converge(
-        &declared(format!("http://{busy}/bench"), &["true"], 1),
-        BUILD,
-        &cwd,
+    let busy = observe_response(
+        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            .to_vec(),
     )
     .unwrap_err();
-    assert!(error.contains("status 503"), "{error}");
+    assert!(busy.contains("status 503"), "{busy}");
 
     let padding = " ".repeat(70 * 1024);
-    let large = responder(
+    let large = observe_response(
         format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{padding}",
             padding.len()
         )
         .into_bytes(),
-    );
-    let error = converge(
-        &declared(format!("http://{large}/bench"), &["true"], 1),
-        BUILD,
-        &cwd,
     )
     .unwrap_err();
-    assert!(error.contains("could not be read"), "{error}");
+    assert!(large.contains("could not be read"), "{large}");
+}
+
+struct FakeChild {
+    poll: io::Result<Option<ExitStatus>>,
+    kill: io::Result<()>,
+    reap: Option<io::Result<ExitStatus>>,
+}
+
+impl RestartChild for FakeChild {
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        std::mem::replace(&mut self.poll, Ok(None))
+    }
+
+    fn kill(&mut self) -> io::Result<()> {
+        std::mem::replace(&mut self.kill, Ok(()))
+    }
+
+    fn wait(&mut self) -> io::Result<ExitStatus> {
+        self.reap.take().unwrap()
+    }
 }
 
 #[test]
-fn a_failing_or_hanging_restart_fails_before_any_probe() {
-    let server = server("deploy-restart", Limits::DEFAULT);
-    let url = format!("http://{}/bench", server.addr);
-    let cwd = scratch("deploy-restart-home");
-    let failed = converge(&declared(url.clone(), &["false"], 10), BUILD, &cwd).unwrap_err();
-    assert!(
-        failed.contains("the restart command `false` failed"),
-        "{failed}"
-    );
-
-    let started = Instant::now();
-    let hung = converge(&declared(url, &["sleep", "30"], 1), BUILD, &cwd).unwrap_err();
-    assert!(
-        hung.contains("did not finish within the deadline"),
-        "{hung}"
-    );
-    assert!(hung.contains("was killed"), "{hung}");
-    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+fn restart_keeps_argv_and_cwd_and_reports_failure_status() {
+    let clock = ManualClock::default();
+    let argv = ["env", "NAME=two words", "restart", ""].map(str::to_owned);
+    let cwd = Path::new("/restart-home");
+    let error = RestartPlan::new(&argv)
+        .unwrap()
+        .run(
+            cwd,
+            clock.now() + Duration::from_secs(1),
+            &clock,
+            |command| {
+                assert_eq!(command.get_program(), "env");
+                assert!(command.get_args().eq(argv[1..].iter().map(OsStr::new)));
+                assert_eq!(command.get_current_dir(), Some(cwd));
+                assert_eq!(command.get_envs().count(), 0);
+                Ok(FakeChild {
+                    poll: Ok(Some(ExitStatus::from_raw(1 << 8))),
+                    kill: Ok(()),
+                    reap: None,
+                })
+            },
+        )
+        .unwrap_err();
+    assert!(error.contains("exit status: 1"), "{error}");
+    assert!(clock.delays.borrow().is_empty());
 }
 
 #[test]
-fn the_watchdog_stops_waiting_for_work_blocked_past_the_deadline() {
-    let started = Instant::now();
-    let error = deploy::watched(started, 0, || {
-        std::thread::sleep(std::time::Duration::from_secs(30));
-        Ok(())
-    })
-    .unwrap_err();
-    assert!(error.contains("did not finish within 0 s"), "{error}");
-    assert!(started.elapsed() < std::time::Duration::from_secs(5));
-    assert_eq!(deploy::watched(started, 0, || Ok(7)).unwrap(), 7);
+fn restart_caps_polling_and_reports_the_result_of_termination() {
+    for (kill, reap, message) in [
+        (
+            Ok(()),
+            Some(Ok(ExitStatus::from_raw(libc::SIGKILL))),
+            "was killed and reaped",
+        ),
+        (
+            Ok(()),
+            Some(Ok(ExitStatus::from_raw(0))),
+            "was reaped (exit status: 0)",
+        ),
+        (
+            Ok(()),
+            Some(Err(io::Error::from_raw_os_error(libc::ECHILD))),
+            "reaping failed",
+        ),
+        (
+            Err(io::Error::from_raw_os_error(libc::EPERM)),
+            None,
+            "kill failed",
+        ),
+    ] {
+        let clock = ManualClock::default();
+        let argv = ["restart".to_owned()];
+        let error = RestartPlan::new(&argv)
+            .unwrap()
+            .run(
+                Path::new("."),
+                clock.now() + Duration::from_millis(55),
+                &clock,
+                |_| {
+                    Ok(FakeChild {
+                        poll: Ok(None),
+                        kill,
+                        reap,
+                    })
+                },
+            )
+            .unwrap_err();
+        assert!(
+            error.contains("did not finish within the deadline"),
+            "{error}"
+        );
+        assert!(error.contains(message), "{error}");
+        assert_eq!(*clock.delays.borrow(), [50, 5].map(Duration::from_millis));
+    }
 }
 
 #[test]
 fn a_deadline_already_passed_runs_no_restart() {
-    let cwd = scratch("deploy-late-home");
-    let declaration = declared("http://127.0.0.1:1/bench".into(), &["touch", "ran"], 1);
-    let error = deploy::converge(&declaration, BUILD, &cwd, Instant::now()).unwrap_err();
+    let clock = ManualClock::default();
+    let argv = ["restart".to_owned()];
+    let launched = Cell::new(false);
+    let error = RestartPlan::new(&argv)
+        .unwrap()
+        .run::<FakeChild>(Path::new("."), clock.now(), &clock, |_| {
+            launched.set(true);
+            Err(io::Error::other("unexpected launch"))
+        })
+        .unwrap_err();
+    assert!(!launched.get());
     assert!(error.contains("before the restart command"), "{error}");
-    assert!(!cwd.join("ran").exists());
+}
+
+#[test]
+fn the_watchdog_distinguishes_a_timeout_from_a_worker_that_stopped() {
+    let (send, receive) = std::sync::mpsc::channel();
+    assert!(matches!(
+        deploy::watch_outcome(&receive, Duration::ZERO),
+        Err(WatchError::TimedOut)
+    ));
+    send.send(7).unwrap();
+    assert_eq!(deploy::watch_outcome(&receive, Duration::ZERO).unwrap(), 7);
+    drop(send);
+    assert!(matches!(
+        deploy::watch_outcome(&receive, Duration::ZERO),
+        Err(WatchError::Disconnected)
+    ));
 }
 
 #[test]
@@ -276,4 +414,41 @@ fn declaration_decode_errors_omit_source_and_custom_field_names() {
         );
         assert!(!error.contains("secret"), "{error}");
     }
+}
+
+#[test]
+fn the_declaration_allows_regular_symlinks_and_refuses_fifos_and_oversized_files() {
+    let dir = scratch("deploy-file-bounds");
+    let regular = dir.join("regular.toml");
+    let link = dir.join("linked.toml");
+    let fifo = dir.join("fifo.toml");
+    let text = "url = \"http://h/bench\"\nrestart = [\"true\"]\n";
+    let mut padded = text.to_owned();
+    let limit = usize::try_from(deploy::DECLARATION_LIMIT).unwrap();
+    padded.extend(std::iter::repeat_n(' ', limit - text.len()));
+    std::fs::write(&regular, &padded).unwrap();
+    std::os::unix::fs::symlink(&regular, &link).unwrap();
+    assert!(deploy::load(&link).unwrap().is_some());
+    padded.push(' ');
+    std::fs::write(&regular, padded).unwrap();
+    assert!(deploy::load(&link).unwrap_err().contains("exceeds"));
+
+    let path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: path is NUL-terminated and lives through the call.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    assert!(deploy::load(&fifo).unwrap_err().contains("regular file"));
+}
+
+#[test]
+fn restart_nul_bytes_are_refused_without_echoing_the_argv() {
+    let dir = scratch("deploy-invalid-argv");
+    let path = dir.join("deploy.toml");
+    std::fs::write(
+        &path,
+        "url = \"http://h/bench\"\nrestart = [\"true\", \"secret\\u0000\"]\n",
+    )
+    .unwrap();
+    let error = deploy::load(&path).unwrap_err();
+    assert!(error.contains("NUL byte"), "{error}");
+    assert!(!error.contains("secret"), "{error}");
 }

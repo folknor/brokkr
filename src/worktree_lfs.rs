@@ -74,23 +74,11 @@ pub fn inspect(checkout: &Path) -> Result<Vec<Pointer>, DevError> {
 /// `git ls-tree -r -l -z HEAD`, raw bytes: paths are NUL-framed and must not
 /// pass through a lossy, trimming reader.
 fn ls_tree(checkout: &Path) -> Result<Vec<u8>, DevError> {
-    let output = crate::output::child::command_output(
-        crate::process::spawn::ChildPolicy::plain_command("git")
-            .args(["ls-tree", "-r", "-l", "-z", "--full-tree", "HEAD"])
-            .current_dir(checkout),
+    crate::git::run(
+        checkout,
+        "ls-tree HEAD",
+        ["ls-tree", "-r", "-l", "-z", "--full-tree", "HEAD"],
     )
-    .map_err(|error| DevError::Spawn {
-        program: "git".into(),
-        error,
-    })?;
-    if !output.status.success() {
-        return Err(DevError::Subprocess {
-            program: "git".into(),
-            ending: crate::error::ProcessEnding::from_status(&output.status),
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        });
-    }
-    Ok(output.stdout)
 }
 
 /// One `ls-tree -l` record, `<mode> <type> <oid> <size>\t<path>`: the path

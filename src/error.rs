@@ -11,14 +11,56 @@ pub(crate) const EXIT_SUCCESS: i32 = 0;
 pub(crate) const EXIT_FAILURE: i32 = 1;
 pub(crate) const EXIT_INTERRUPTED: i32 = 130;
 
-/// Resolve the top-level process code from one handler result. The command
-/// entry point should use this value for both history and the eventual exit.
-pub(crate) fn result_exit_code(result: &Result<(), DevError>) -> i32 {
-    match result {
-        Ok(()) => EXIT_SUCCESS,
-        Err(DevError::ExitCode(code)) => *code,
-        Err(DevError::Interrupted) => EXIT_INTERRUPTED,
-        Err(_) => EXIT_FAILURE,
+/// The verdict for a dispatched command, shared by history and process exit.
+pub(crate) enum ProcessVerdict<'a> {
+    Success,
+    SilentExit(i32),
+    Failure(&'a DevError),
+}
+
+impl<'a> ProcessVerdict<'a> {
+    pub(crate) fn from_result(result: &'a Result<(), DevError>) -> Self {
+        let Err(error) = result else {
+            return Self::Success;
+        };
+        match error {
+            DevError::ExitCode(code) => Self::SilentExit(*code),
+            DevError::Interrupted => Self::SilentExit(EXIT_INTERRUPTED),
+            DevError::Io(_)
+            | DevError::Config(_)
+            | DevError::Usage(_)
+            | DevError::WrongProject { .. }
+            | DevError::Internal(_)
+            | DevError::Build(_)
+            | DevError::ContractViolation(_)
+            | DevError::Preflight(_)
+            | DevError::Subprocess { .. }
+            | DevError::ChildFailure { .. }
+            | DevError::Spawn { .. }
+            | DevError::Reported(_)
+            | DevError::Refused(_)
+            | DevError::Lock(_)
+            | DevError::Database(_)
+            | DevError::Verify(_)
+            | DevError::CargoEnv(_) => Self::Failure(error),
+        }
+    }
+
+    pub(crate) fn code(&self) -> i32 {
+        match self {
+            Self::Success => EXIT_SUCCESS,
+            Self::SilentExit(code) => *code,
+            Self::Failure(_) => EXIT_FAILURE,
+        }
+    }
+
+    pub(crate) fn finish(self) {
+        match &self {
+            Self::Success => return,
+            Self::SilentExit(_) => {}
+            Self::Failure(error) => crate::output::error(&error.to_string()),
+        }
+        std::process::exit(self.code());
     }
 }
 
@@ -287,26 +329,33 @@ impl StdError for LockError {
     }
 }
 
-/// Error type for the dev tool.
-///
-/// How a subprocess that ran ended: its exit code, or the signal that killed
-/// it. On Unix every reaped child has exactly one of the two.
+/// How a subprocess that ran ended. A terminal Unix wait reports either an
+/// exit code or a killing signal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessEnding {
     Code(i32),
     Signal(i32),
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "only the test decoder builds it")
+    )]
+    UnexpectedWaitStatus(i32),
 }
 
 impl ProcessEnding {
-    /// From a reaped child's status. A status with neither (not produced by a
-    /// plain `wait`) is recorded by its raw wait value as a code, rather than
-    /// invented as a signal.
+    /// Decode the wait status through the supervisor's decoder. Keep an
+    /// unexpected raw status as diagnostic evidence.
+    #[cfg(test)]
     pub fn from_status(status: &std::process::ExitStatus) -> Self {
+        use crate::output::Ending;
         use std::os::unix::process::ExitStatusExt;
-        match (status.code(), status.signal()) {
-            (Some(code), _) => Self::Code(code),
-            (None, Some(signal)) => Self::Signal(signal),
-            (None, None) => Self::Code(status.into_raw()),
+        match Ending::from_exit_status(status) {
+            Ending::Exited(code) => Self::Code(code),
+            Ending::Signalled(signal) => Self::Signal(signal),
+            Ending::WaitFailed(_)
+            | Ending::StopMarker(_)
+            | Ending::Deadline(_)
+            | Ending::Interrupted => Self::UnexpectedWaitStatus(status.into_raw()),
         }
     }
 }
@@ -323,6 +372,9 @@ impl fmt::Display for ProcessEnding {
                 )
             }
             Self::Signal(signal) => write!(f, "killed by signal {signal}"),
+            Self::UnexpectedWaitStatus(raw) => {
+                write!(f, "returned unexpected wait status {raw:#x}")
+            }
         }
     }
 }
@@ -343,7 +395,8 @@ pub enum DevError {
     Io(io::Error),
     /// Configuration file parse or validation error.
     Config(String),
-    /// Invalid command usage that is not rejected by clap itself.
+    /// Invalid command usage discovered during dispatch, a command failure
+    /// with exit 1. Clap owns usage errors during parsing.
     Usage(String),
     /// A valid command was run for the wrong detected project.
     WrongProject {
@@ -361,8 +414,7 @@ pub enum DevError {
     /// One or more preflight checks failed.
     Preflight(Vec<String>),
     /// A subprocess ran and ended unsuccessfully, with how it ended carried
-    /// explicitly - an exit code or the signal that killed it - so rendering
-    /// never has to guess from the captured stderr.
+    /// explicitly so rendering never has to guess from the captured stderr.
     Subprocess {
         program: String,
         ending: ProcessEnding,
@@ -401,9 +453,9 @@ pub enum DevError {
     Database(String),
     /// A verification check found a mismatch or unexpected result.
     Verify(String),
-    /// A subprocess completed and the process should exit with this code.
-    /// Used by passthrough commands (`run`) to propagate exit codes
-    /// without calling `process::exit` in handlers.
+    /// Exit with this code without printing a diagnostic at the entry point.
+    /// Passthrough commands forward child codes. Commands with their own
+    /// summaries use this to return a verdict they have already shown.
     ExitCode(i32),
     /// A `[cargo_env]` command could not produce its variable for a cargo
     /// invocation, or an earlier one could not and cargo is refused for the
@@ -583,8 +635,80 @@ impl From<rusqlite::Error> for DevError {
 
 #[cfg(test)]
 mod tests {
-    use super::{DevError, ProcessEnding};
+    use super::{ChildFailureKind, DevError, ProcessEnding, ProcessVerdict};
     use std::io;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+    use std::time::Duration;
+
+    #[test]
+    fn process_verdict_preserves_codes_and_diagnostics() {
+        let result = Ok(());
+        let success = ProcessVerdict::from_result(&result);
+        assert!(matches!(success, ProcessVerdict::Success));
+        assert_eq!(success.code(), 0);
+
+        for code in [0, 1, 10, 42, 101, 124, 127, 130, 255] {
+            let result = Err(DevError::ExitCode(code));
+            let verdict = ProcessVerdict::from_result(&result);
+            assert!(matches!(verdict, ProcessVerdict::SilentExit(_)));
+            assert_eq!(verdict.code(), code);
+        }
+
+        let result = Err(DevError::Interrupted);
+        let interrupted = ProcessVerdict::from_result(&result);
+        assert!(matches!(interrupted, ProcessVerdict::SilentExit(130)));
+        assert_eq!(interrupted.code(), 130);
+
+        for error in [
+            DevError::Usage("invalid command selection".into()),
+            DevError::ChildFailure {
+                program: "example".into(),
+                failure: ChildFailureKind::Deadline(Duration::from_secs(1)),
+            },
+            DevError::Subprocess {
+                program: "example".into(),
+                ending: ProcessEnding::Signal(libc::SIGINT),
+                stderr: String::new(),
+            },
+        ] {
+            let expected = error.to_string();
+            let result = Err(error);
+            let verdict = ProcessVerdict::from_result(&result);
+            assert!(matches!(
+                verdict,
+                ProcessVerdict::Failure(diagnostic) if diagnostic.to_string() == expected
+            ));
+            assert_eq!(verdict.code(), 1);
+        }
+    }
+
+    #[test]
+    fn terminal_wait_statuses_keep_exit_codes_and_signals_distinct() {
+        for (raw, ending) in [
+            (0, ProcessEnding::Code(0)),
+            (130 << 8, ProcessEnding::Code(130)),
+            (libc::SIGINT, ProcessEnding::Signal(libc::SIGINT)),
+            (libc::SIGABRT | 0x80, ProcessEnding::Signal(libc::SIGABRT)),
+        ] {
+            assert_eq!(
+                ProcessEnding::from_status(&ExitStatus::from_raw(raw)),
+                ending
+            );
+        }
+    }
+
+    #[test]
+    fn nonterminal_wait_statuses_are_neither_codes_nor_signals() {
+        for raw in [(libc::SIGSTOP << 8) | 0x7f, 0xffff] {
+            let ending = ProcessEnding::from_status(&ExitStatus::from_raw(raw));
+            assert_eq!(ending, ProcessEnding::UnexpectedWaitStatus(raw));
+            assert_eq!(
+                ending.to_string(),
+                format!("returned unexpected wait status {raw:#x}")
+            );
+        }
+    }
 
     #[test]
     fn a_spawn_failure_does_not_read_as_a_signal_death() {

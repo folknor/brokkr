@@ -13,8 +13,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::cargo::metadata::{self, Query};
 use crate::config::BinConfig;
-use crate::error::DevError;
+use crate::error::{DevError, EXIT_SUCCESS};
+use crate::launch::Receipt;
 use crate::output;
+use crate::output::child::PassthroughOutput;
 
 // Script benches use the same fallback when they have no profile of their own.
 pub(crate) use crate::build_purpose::profile as build_profile;
@@ -307,15 +309,9 @@ pub fn cmd_run(
     // own to add once the program ran, so echoing it as a brokkr error and
     // exiting 1 only lost the code.
     let ended = run_cargo_with_env(&cargo_args, &env, Some(build_root), lock);
-    report_runtime(&target.name, &ended);
-    let code = ended?.0;
-    if let Some(prepared) = &prepared {
-        check_receipt(prepared, &target.name, code)?;
-    }
-    match code {
-        0 => Ok(()),
-        code => Err(DevError::ExitCode(code)),
-    }
+    let code = report_runtime(&target.name, ended)?;
+    let receipt = prepared.as_ref().map(crate::launch::Prepared::receipt);
+    run_exit(&target.name, code, receipt)
 }
 
 /// The launch plan for [`cmd_run`]'s `cargo run`, or `None` for a plain run
@@ -361,32 +357,35 @@ fn prepare_launch(
     }
 }
 
-/// What the receipt says about a launch that ended with `code`.
-fn check_receipt(
-    prepared: &crate::launch::Prepared,
-    name: &str,
-    code: i32,
-) -> Result<(), DevError> {
-    match prepared.receipt() {
-        crate::launch::Receipt::Started => Ok(()),
+/// The receipt determines whether the launch can forward the exit code.
+fn run_exit(name: &str, code: i32, receipt: Option<Receipt>) -> Result<(), DevError> {
+    match receipt {
+        None | Some(Receipt::Started) => {}
         // The helper said why on stderr; its 127 is not the program's.
-        crate::launch::Receipt::Failed => Err(DevError::Reported(format!(
-            "brokkr-launch could not start {name}"
-        ))),
-        // The helper writes its receipt before anything else, so no receipt
-        // means cargo never reached it. Cargo's own failure (a rebuild it
-        // failed, diagnostics printed) exits 101 and is passed through as on
-        // the plain path, which a bypassing program exiting 101 would also
-        // be: the code alone cannot tell them apart. Any other end means
-        // something else ran.
-        crate::launch::Receipt::Missing if code == CARGO_FAILED => Ok(()),
-        crate::launch::Receipt::Missing => Err(DevError::Internal(format!(
-            "cargo ended (exit {code}) without running {name} through brokkr-launch, so what \
-             ran and in which environment is unknown; did a cargo config change during the run?"
-        ))),
-        crate::launch::Receipt::Unreadable(e) => Err(DevError::Internal(format!(
-            "cannot read brokkr-launch's receipt for {name}: {e}"
-        ))),
+        Some(Receipt::Failed) => {
+            return Err(DevError::Reported(format!(
+                "brokkr-launch could not start {name}"
+            )));
+        }
+        // A missing receipt leaves the launch unverified. Cargo reports its
+        // own rebuild failures with 101. Pass that code through as on the
+        // plain path. A bypassing program can also return 101.
+        Some(Receipt::Missing) if code == CARGO_FAILED => {}
+        Some(Receipt::Missing) => {
+            return Err(DevError::Internal(format!(
+                "cargo ended (exit {code}) without running {name} through brokkr-launch, so what \
+                 ran and in which environment is unknown; did a cargo config change during the run?"
+            )));
+        }
+        Some(Receipt::Unreadable(e)) => {
+            return Err(DevError::Internal(format!(
+                "cannot read brokkr-launch's receipt for {name}: {e}"
+            )));
+        }
+    }
+    match code {
+        EXIT_SUCCESS => Ok(()),
+        code => Err(DevError::ExitCode(code)),
     }
 }
 
@@ -400,15 +399,17 @@ const CARGO_FAILED: i32 = 101;
 /// failed. An interrupt or a signal death carries no timing out of the
 /// supervisor, so it says only how the run ended; a launch that never
 /// happened says nothing, its error being the report.
-fn report_runtime(name: &str, ended: &Result<(i32, std::time::Duration), DevError>) {
-    match ended {
-        Ok((code, elapsed)) => output::run_msg(&format!(
-            "{name} finished after {} (exit {code})",
-            output::format_duration(*elapsed)
-        )),
-        Err(DevError::Interrupted) => output::run_msg(&format!("{name} interrupted")),
-        Err(_) => {}
+fn report_runtime(name: &str, ended: Result<PassthroughOutput, DevError>) -> Result<i32, DevError> {
+    if matches!(ended, Err(DevError::Interrupted)) {
+        output::run_msg(&format!("{name} interrupted"));
     }
+    let ended = ended?;
+    let code = ended.ending.exit_code().unwrap_or(EXIT_SUCCESS);
+    output::run_msg(&format!(
+        "{name} finished after {} (exit {code})",
+        output::format_duration(ended.elapsed)
+    ));
+    Ok(code)
 }
 
 /// A snapshot with its build recipe still available for a launch probe.
@@ -469,20 +470,9 @@ pub(crate) fn cmd_run_built(
     launcher.install(&peer, &env)?;
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let ended =
-        output::child::run_passthrough_full_env(&outer.path, &arg_refs, run_dir, &env, lock).map(
-            |out| {
-                (
-                    out.failed_code(crate::output::child::Exits::SUCCESS)
-                        .unwrap_or(0),
-                    out.elapsed,
-                )
-            },
-        );
-    report_runtime(&name, &ended);
-    match ended?.0 {
-        0 => Ok(()),
-        code => Err(DevError::ExitCode(code)),
-    }
+        output::child::run_passthrough_full_env(&outer.path, &arg_refs, run_dir, &env, lock);
+    let code = report_runtime(&name, ended)?;
+    run_exit(&name, code, None)
 }
 
 /// `brokkr build [NAME]`: build the target in `build_root` - the live tree,
@@ -966,37 +956,72 @@ pub(crate) fn run_cargo(
     args: &[String],
     lock: Option<&crate::lockfile::LockGuard>,
 ) -> Result<i32, DevError> {
-    run_cargo_with_env(args, &[], None, lock).map(|(code, _)| code)
+    run_cargo_with_env(args, &[], None, lock)
+        .map(|out| out.ending.exit_code().unwrap_or(EXIT_SUCCESS))
 }
 
-/// The exit code, and the elapsed time from cargo's launch to its end. `cwd`
+/// The supervisor's outcome and elapsed time. `cwd`
 /// is where cargo runs, which picks its config chain; `None` keeps brokkr's.
 fn run_cargo_with_env(
     args: &[String],
     env: &[(String, String)],
     cwd: Option<&Path>,
     lock: Option<&crate::lockfile::LockGuard>,
-) -> Result<(i32, std::time::Duration), DevError> {
+) -> Result<PassthroughOutput, DevError> {
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let env_refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let out = output::run_passthrough_in(
+    output::run_passthrough_in(
         "cargo",
         &arg_refs,
         cwd,
         &env_refs,
         output::SpawnProfile::Cargo { phase: None },
         lock,
-    )?;
-    Ok((
-        out.failed_code(crate::output::child::Exits::SUCCESS)
-            .unwrap_or(0),
-        out.elapsed,
-    ))
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::ProcessVerdict;
+
+    #[test]
+    fn plain_and_confirmed_launches_forward_the_program_exit() {
+        for receipt in [None, Some(Receipt::Started)] {
+            assert!(run_exit("app", 0, receipt).is_ok());
+        }
+        for code in [1, 10, 42, 101, 124, 127, 130, 255] {
+            for receipt in [None, Some(Receipt::Started)] {
+                let result = run_exit("app", code, receipt);
+                let verdict = ProcessVerdict::from_result(&result);
+                assert!(matches!(verdict, ProcessVerdict::SilentExit(_)));
+                assert_eq!(verdict.code(), code);
+            }
+        }
+    }
+
+    #[test]
+    fn receipt_failures_keep_the_cargo_failure_exception() {
+        assert!(matches!(
+            run_exit("app", 101, Some(Receipt::Missing)),
+            Err(DevError::ExitCode(101))
+        ));
+        assert!(matches!(
+            run_exit("app", 127, Some(Receipt::Failed)),
+            Err(DevError::Reported(message)) if message == "brokkr-launch could not start app"
+        ));
+        for code in [0, 42, 127] {
+            assert!(matches!(
+                run_exit("app", code, Some(Receipt::Missing)),
+                Err(DevError::Internal(message)) if message.contains(&format!("(exit {code})"))
+            ));
+        }
+        let unreadable = Receipt::Unreadable(std::io::Error::other("test read error"));
+        assert!(matches!(
+            run_exit("app", 101, Some(unreadable)),
+            Err(DevError::Internal(message)) if message.contains("test read error")
+        ));
+    }
 
     /// One package `app` with the given `(name, kind, crate_types)` targets.
     #[allow(clippy::unwrap_used)]

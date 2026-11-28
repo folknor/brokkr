@@ -9,8 +9,11 @@ use super::{
 #[cfg(test)]
 use super::{DoctestObserved, PhaseFailure};
 use crate::config::{Certifies, SitedAllow};
-use crate::error::DevError;
+use crate::error::{DevError, EXIT_FAILURE};
 use crate::output;
+
+/// A successful partial certification must still fail a shell gate.
+const PARTIAL_CHECK_EXIT_CODE: i32 = 10;
 
 /// How the RUN was stopped, when something stopped it - decided from the
 /// stop flags, independently of what the phases returned.
@@ -127,8 +130,8 @@ impl Verdict {
     fn exit(&self) -> Result<(), DevError> {
         match self {
             Self::Passed { .. } | Self::Complete => Ok(()),
-            Self::Partial { .. } => Err(DevError::ExitCode(10)),
-            Self::Failed(FailureKind::Error) => Err(DevError::ExitCode(1)),
+            Self::Partial { .. } => Err(DevError::ExitCode(PARTIAL_CHECK_EXIT_CODE)),
+            Self::Failed(FailureKind::Error) => Err(DevError::ExitCode(EXIT_FAILURE)),
             Self::Failed(FailureKind::Deadline) => Err(DevError::ExitCode(WATCHDOG_EXIT_CODE)),
             Self::Failed(FailureKind::Interrupt) => Err(DevError::Interrupted),
         }
@@ -736,10 +739,18 @@ mod json_summary_tests {
 #[cfg(test)]
 mod failure_exit_tests {
     use super::{
-        Certifies, FinishInput, Phase, PhaseFailure, RunReport, RunStop, WatchdogDeadline,
+        Certifies, FinishInput, Phase, PhaseFailure, RunReport, RunStop, Verdict, WatchdogDeadline,
         finish_check, reported_failure_phase, run_stop,
     };
-    use crate::error::DevError;
+    use crate::error::{DevError, ProcessVerdict};
+
+    #[test]
+    fn a_partial_certification_reports_partial_and_exits_ten() {
+        let verdict = Verdict::decide(Some(Certifies::Partial), None, &[], false, None);
+        assert_eq!(verdict.json_word(), "partial");
+        let result = verdict.exit();
+        assert_eq!(ProcessVerdict::from_result(&result).code(), 10);
+    }
 
     fn finish(outcome: &Result<(), DevError>) -> Result<(), DevError> {
         finish_stopped(outcome, run_stop(outcome, None, false), None)

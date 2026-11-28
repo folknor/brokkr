@@ -7,9 +7,9 @@ use crate::output;
 use crate::request::SidecarQuery;
 use crate::sidecar::Sample;
 use crate::sidecar_fmt::{
-    CallStreams, parse_time_range, print_call_timelines, print_counters, print_field_stat,
+    CallStreams, TimelineFilters, print_call_timelines, print_counters, print_field_stat,
     print_marker_durations, print_phase_summary, resolve_phase_range, sidecar_marker_json,
-    sidecar_sample_json_projected, stream_markers, timeline_filter_indices,
+    sidecar_sample_json_projected, stream_markers,
 };
 
 /// A view whose answer is one process timeline: concatenated runs would make
@@ -109,39 +109,43 @@ fn sample_call_needs_phase(q: &SidecarQuery) -> Result<(), DevError> {
     Ok(())
 }
 
-/// The samples of the selected runs with each one's run, narrowed to the
-/// `--phase` window and the `--range`; the phase is validated before any
-/// empty result can return. `None` when there are no samples at all.
-#[allow(clippy::type_complexity)]
-fn windowed_samples(
+struct FilteredSamples {
+    samples: Vec<Sample>,
+    runs: Vec<Option<usize>>,
+    indices: Vec<usize>,
+}
+
+/// The selected runs' samples and filter indices. Resolve the phase before
+/// returning `None` for a selection with no samples.
+fn filtered_samples(
     src: &Source<'_>,
-    run_filter: Option<usize>,
     q: &SidecarQuery,
-) -> Result<Option<(Vec<Sample>, Vec<Option<usize>>)>, DevError> {
+) -> Result<Option<FilteredSamples>, DevError> {
+    sample_call_needs_phase(q)?;
+    let filters = TimelineFilters::parse(q)?;
+    let run_filter = src.run_filter(q.run.as_deref())?;
+    src.check_call(run_filter, q.call.as_deref())?;
     let (samples, runs) = src.samples(run_filter)?;
     let window = phase_window(src, run_filter, q, &samples)?;
     if samples.is_empty() {
         return Ok(None);
     }
-    let range = q.range.as_deref().map(parse_time_range).transpose()?;
-    let inside = |s: &Sample, (start_us, end_us): (i64, i64)| {
-        s.timestamp_us >= start_us && s.timestamp_us < end_us
-    };
-    let (samples, runs) = samples
-        .into_iter()
-        .zip(runs)
-        .filter(|(s, _)| window.is_none_or(|w| inside(s, w)))
-        .filter(|(s, _)| range.is_none_or(|r| inside(s, r)))
-        .unzip();
-    Ok(Some((samples, runs)))
+    let indices = filters.indices(&samples, window);
+    Ok(Some(FilteredSamples {
+        samples,
+        runs,
+        indices,
+    }))
 }
 
 #[allow(clippy::print_stdout)] // Data output; preserve its bytes and stdout stream.
 pub(super) fn samples(src: &Source<'_>, q: &SidecarQuery) -> Result<(), DevError> {
-    sample_call_needs_phase(q)?;
-    let run_filter = src.run_filter(q.run.as_deref())?;
-    src.check_call(run_filter, q.call.as_deref())?;
-    let Some((samples, runs)) = windowed_samples(src, run_filter, q)? else {
+    let Some(FilteredSamples {
+        samples,
+        runs,
+        indices,
+    }) = filtered_samples(src, q)?
+    else {
         output::result_msg("no sidecar data for this result");
         return Ok(());
     };
@@ -150,7 +154,7 @@ pub(super) fn samples(src: &Source<'_>, q: &SidecarQuery) -> Result<(), DevError
     } else {
         Some(&q.fields)
     };
-    for i in timeline_filter_indices(&samples, q)? {
+    for i in indices {
         println!(
             "{}",
             sidecar_sample_json_projected(&samples[i], fields, runs[i])
@@ -269,16 +273,13 @@ pub(super) fn counters(src: &Source<'_>, q: &SidecarQuery) -> Result<(), DevErro
 }
 
 pub(super) fn stat(src: &Source<'_>, field: &str, q: &SidecarQuery) -> Result<(), DevError> {
-    sample_call_needs_phase(q)?;
-    let run_filter = src.run_filter(q.run.as_deref())?;
-    src.check_call(run_filter, q.call.as_deref())?;
-    let Some((samples, _)) = windowed_samples(src, run_filter, q)? else {
+    let Some(FilteredSamples {
+        samples, indices, ..
+    }) = filtered_samples(src, q)?
+    else {
         output::result_msg("no sidecar data for this result");
         return Ok(());
     };
-    let filtered: Vec<&Sample> = timeline_filter_indices(&samples, q)?
-        .into_iter()
-        .map(|i| &samples[i])
-        .collect();
+    let filtered: Vec<&Sample> = indices.into_iter().map(|i| &samples[i]).collect();
     print_field_stat(&filtered, field)
 }

@@ -6,6 +6,8 @@
 //! `already_applied`. Admission (`store::marks`) decides whether the store
 //! takes it; nothing here judges the state.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use super::publication::{self, Subject};
 use super::store::{self, Mark, MarkRequest, Marked};
 use crate::error::DevError;
@@ -160,15 +162,24 @@ impl MarkAction {
 
 /// Mint the request for `action` in `project`: a fresh uuid, now, this host.
 fn mint(action: &MarkAction, project: &str) -> Result<MarkRequest, DevError> {
-    let at_unix_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    let at_unix_ms = mark_time(SystemTime::now())?;
     Ok(MarkRequest {
         uuid: crate::db::generate_uuid()?,
         project: project.to_owned(),
         at_unix_ms,
         hostname: crate::config::hostname()?,
         mark: action.mark(),
+    })
+}
+
+fn mark_time(now: SystemTime) -> Result<i64, DevError> {
+    let since_epoch = now.duration_since(UNIX_EPOCH).map_err(|_| {
+        DevError::Refused(
+            "cannot record a mark while the system clock is before the Unix epoch".into(),
+        )
+    })?;
+    i64::try_from(since_epoch.as_millis()).map_err(|_| {
+        DevError::Refused("cannot record a mark outside the supported timestamp range".into())
     })
 }
 
@@ -234,3 +245,25 @@ fn local(
 #[cfg(test)]
 #[path = "marking_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn mark_time_requires_a_representable_post_epoch_timestamp() {
+    use std::time::Duration;
+
+    assert!(matches!(mark_time(UNIX_EPOCH), Ok(0)));
+    assert!(matches!(
+        mark_time(UNIX_EPOCH + Duration::from_micros(1_999)),
+        Ok(1)
+    ));
+    assert!(matches!(
+        mark_time(UNIX_EPOCH - Duration::from_nanos(1)),
+        Err(DevError::Refused(reason)) if reason.contains("before the Unix epoch")
+    ));
+    let last = UNIX_EPOCH + Duration::from_millis(i64::MAX.unsigned_abs());
+    assert!(matches!(mark_time(last), Ok(i64::MAX)));
+    assert!(matches!(
+        mark_time(last + Duration::from_millis(1)),
+        Err(DevError::Refused(reason)) if reason.contains("timestamp range")
+    ));
+}

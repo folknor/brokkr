@@ -120,8 +120,8 @@ Reported by: bench, results-server-and-stores, host-fs-output.
 ## STORE-017 - Server admission, jobs and shutdown
 
 Sites: `src/bin/results_server/main.rs`, `src/bin/results_server/http.rs`, `src/bin/results_server/worker.rs`, `src/bench/store/wire.rs`, `src/bin/results_server/tests.rs`.
-`Limits` holds 256 connections, 64 in-flight, 64 queued, 1 GiB admitted and 256 MiB per request plus phase bounds, while the header buffer, reservation unit, accept retry, busy wait and worker pool live elsewhere. The accept loop retries every error forever and logs each one. The phase assertion checks whole seconds on the compiled default only and leaves egress out. Failure kinds have names and policy on the wire enum, a manual inverse list in the decoder, and a separate HTTP status map, so a new kind can become an unknown envelope. HTTP builds the `AtomicU8`, reply channel and permits independently. The worker compares a `std::time::Instant` to a Tokio deadline, claim checks time before the CAS, and a withdrawn job keeps its body, slot and permits until the sole worker reaches it. The file lock lives in the server task while the connection is in a detached worker, so shutdown can release ownership first. Rejected connections, header or connection timeouts and abandoned replies log nothing, failure lines have status and kind only, and there's no request id. A worker panic becomes a generic `internal`. The response-builder defect is in `bugs.md`.
-Enforcement: one validated serve policy with an effective view, an exhaustive failure descriptor, a queue-owned job type with one clock, worker-owned lock and connection, and opaque request ids with overload counters.
+Limits are validated and logged at startup, accept retries only transient errors, the worker holds the lock through SQLite close, queued cancellation frees body and permits at once, and failure logs carry request ids. A withdrawn job still counts toward the 64-entry queue until the worker receives it. The failure-kind decoder stays in the shared wire module with the HTTP status map in the adapter. Startup still opens and migrates SQLite before binding, so a bind failure can leave a migrated store (see STORE-018).
+Enforcement: release the queue slot on withdrawal.
 Reported by: results-server-and-stores, host-fs-output, bench.
 
 ## STORE-018 - Store file ownership is cooperative
@@ -134,14 +134,14 @@ Reported by: bench, results-server-and-stores.
 ## STORE-019 - Deploy hands process policy to the host
 
 Sites: `src/bin/results_server/deploy.rs`, `src/bin/results_server/deploy_tests.rs`, `docs/results-server.md`.
-A relative restart program depends on the inherited PATH and runs from the resolved home with the inherited environment and streams. Spawn is left to discover bad argv. A descendant holding output can keep the caller's pipe open. Declaration reading happens before the deadline with an unbounded `read_to_string`, so a FIFO blocks. `recv_timeout` maps a disconnected worker and an elapsed deadline to the same message, and `stop` discards wait and kill errors and can say "killed" after a failed reap. Deploy's 300 s / 10 s / 100 ms-2 s backoff loop is separate from the client's, and its tests need real sleeps and processes.
-Enforcement: a validated restart plan with an injected launcher, typed termination and watchdog outcomes, and shared retry primitives with an injected clock.
+Declarations are bounded regular files read under a deadline, the watchdog tells timeout from disconnect, termination reports kill and reap errors, and restart and identity polling share an injectable clock. Inherited PATH, environment and streams stay as documented, so a descendant can still hold the caller's pipe open, and restart failure diagnostics can expose secrets passed in argv.
+Enforcement: redact restart argv in diagnostics.
 Reported by: results-server-and-stores.
 
 ## STORE-020 - The server reads its stamp lazily
 
 Sites: `src/bin/results_server/identity.rs`, `src/bin/results_server/http.rs`.
-A process-wide `OnceLock` does synchronous file I/O on a Tokio thread at the first GET, so concurrent first requests wait together and readiness is advertised before the stamp is known. Without `/proc/self/exe` the server runs but can't confirm a deploy. See also `hygiene-cargo.md` (build stamp format).
+A process-wide `OnceLock` does synchronous file I/O on a Tokio thread at the first GET, so concurrent first requests wait together and readiness is advertised before the stamp is known. Without `/proc/self/exe` the server runs but can't confirm a deploy. Reading the stamp before admission needs `main.rs` and `http.rs` to call the identity module at startup; priming inside the digest reader would add stamp I/O to deploy. See also `hygiene-cargo.md` (build stamp format).
 Enforcement: resolve identity before admission through an injected reader.
 Reported by: results-server-and-stores.
 
@@ -222,15 +222,15 @@ Reported by: results-server-and-stores, worktree-clean-git-deps.
 ## STORE-033 - Sidecar view options are validated in stages
 
 Sites: `src/cli/schema.rs`, `src/sidecar_fmt.rs`, `src/sidecar_cmd/views.rs`, `src/main_parts/dispatch.rs`.
-`--where` is parsed before the query and again when applied, with a branch (unreachable by today's parser) that would accept every row for an unknown operator. `--range` is parsed after samples and provenance are fetched, skipped for empty sets, and accepts nonfinite and reversed ranges. `--every 0` means no filter. `--run` can accompany `--compare`.
-Enforcement: one typed view request with a finite checked range and nonzero stride, and a CLI argument-matrix test.
+Ranges are now checked before history access, clap rejects a zero stride and `--run` with `--compare`, and samples and stats share typed predicates. The handler still takes a raw request, so `--where` and `--range` parse once for validation and again for rendering (`src/request.rs`, `src/sidecar_cmd/mod.rs`). The `--stat` renderer emits plain text while help calls it JSONL.
+Enforcement: carry the parsed request through the handler.
 Reported by: results-server-and-stores.
 
 ## STORE-034 - Typed provenance opens historical paths on today's host
 
 Sites: `src/sidecar_fmt.rs`, `src/preflight/digest.rs`.
-Provenance opens and hashes the stored binary path with no type, byte or time limit, so a relative path resolves against today's cwd and a FIFO or device can block even `--markers`. Every failure becomes "not found (deleted or moved)".
-Enforcement: an explicit verification step through a bounded regular-file reader that reports its reason.
+Provenance now requires an absolute path, pins the inode, checks for a regular file, hashes up to 256 MiB within 2 s and reports the reason. Verification is still automatic because the provenance hook has no per-request option, a syscall already in progress can outlast the deadline, and provenance reads the full sample list of the selected run to compute its span even for `--markers`.
+Enforcement: an opt-in verification flag on the request.
 Reported by: results-server-and-stores.
 
 ## Visual projects

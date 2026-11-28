@@ -11,8 +11,12 @@
 //! waits behind), so the report says it instead of leaving it to inference.
 
 use std::collections::HashMap;
+use std::fs::{self, File};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 
-use super::{Pid, ProcStat, ProcTable};
+use super::{Pid, ProcIdentity, ProcStat, ProcTable};
 
 /// One process of the subtree, in tree order.
 #[derive(Debug)]
@@ -32,22 +36,28 @@ pub(crate) struct InFlight {
 pub(crate) struct LockWait {
     /// The locked file, when one of the waiter's descriptors names it.
     pub path: Option<String>,
-    /// The process recorded on the granted lock, and its command line.
+    /// The PID recorded on the granted lock and its command line, when known.
+    /// An open-file-description lock has no process owner to name.
     pub holder: Option<(u32, String)>,
 }
 
 /// The live descendants of `root`, parents before their children and
 /// siblings oldest first, and whether `root` itself is blocked on a lock.
 pub(crate) fn subtree(root: u32) -> (Vec<InFlight>, Option<LockWait>) {
-    let Ok(table) = ProcTable::snapshot() else {
+    subtree_at(Path::new("/proc"), root)
+}
+
+fn subtree_at(procfs: &Path, root: u32) -> (Vec<InFlight>, Option<LockWait>) {
+    let Ok(table) = ProcTable::snapshot_at(procfs) else {
         return (Vec::new(), None);
     };
-    let locks = std::fs::read_to_string("/proc/locks")
+    let locks = fs::read_to_string(procfs.join("locks"))
         .map(|text| parse_locks(&text))
         .unwrap_or_default();
-    let uptime = uptime_secs();
+    let uptime = uptime_secs(procfs);
     let hz = super::clock_ticks_per_second();
 
+    let stats: HashMap<_, _> = table.iter().map(|(&pid, stat)| (pid, stat)).collect();
     let mut children: HashMap<u32, Vec<&ProcStat>> = HashMap::new();
     for (_, stat) in table.iter() {
         children
@@ -75,18 +85,29 @@ pub(crate) fn subtree(root: u32) -> (Vec<InFlight>, Option<LockWait>) {
             (Some(up), Some(hz)) => Some(up.saturating_sub(stat.start().get() / hz)),
             _ => None,
         };
+        let process = ProcDirectory::open(procfs, stat.identity());
+        let command = process
+            .as_ref()
+            .and_then(ProcDirectory::command_line)
+            .unwrap_or_else(|| format!("[{}]", stat.comm()));
         out.push(InFlight {
             depth,
             pid,
             age_secs,
-            command: command_line(pid).unwrap_or_else(|| format!("[{}]", stat.comm())),
-            waits_on: lock_wait(pid, &locks),
+            command,
+            waits_on: process
+                .as_ref()
+                .and_then(|process| lock_wait(procfs, process, &locks, &stats)),
         });
         if let Some(kids) = children.get(&pid) {
             stack.extend(kids.iter().rev().map(|kid| (depth + 1, *kid)));
         }
     }
-    (out, lock_wait(root, &locks))
+    let own_wait = Pid::new(root)
+        .and_then(|pid| stats.get(&pid))
+        .and_then(|stat| ProcDirectory::open(procfs, stat.identity()))
+        .and_then(|process| lock_wait(procfs, &process, &locks, &stats));
+    (out, own_wait)
 }
 
 /// One row of `/proc/locks`.
@@ -97,9 +118,10 @@ struct LockRow {
     id: u64,
     /// A `->` row: a request blocked behind the lock with the same `id`.
     blocked: bool,
-    pid: u32,
-    /// `major:minor` in hex as procfs prints them, then the inode.
-    dev: (u32, u32),
+    /// Nonpositive values have no local process to identify. They include
+    /// open-file-description locks, remote locks and invisible owners.
+    pid: Option<Pid>,
+    dev: libc::dev_t,
     inode: u64,
 }
 
@@ -115,84 +137,123 @@ fn parse_locks(text: &str) -> Vec<LockRow> {
             let mut fields = rest.split_whitespace().peekable();
             let blocked = fields.next_if_eq(&"->").is_some();
             // kind, advisory/mandatory, access mode, then the pid.
-            let pid = fields.nth(3)?.parse().ok()?;
+            let pid: libc::pid_t = fields.nth(3)?.parse().ok()?;
+            let pid = u32::try_from(pid).ok().and_then(Pid::new);
             let mut location = fields.next()?.split(':');
             let major = u32::from_str_radix(location.next()?, 16).ok()?;
             let minor = u32::from_str_radix(location.next()?, 16).ok()?;
             let inode = location.next()?.parse().ok()?;
+            if location.next().is_some() {
+                return None;
+            }
             Some(LockRow {
                 id,
                 blocked,
                 pid,
-                dev: (major, minor),
+                dev: libc::makedev(major, minor),
                 inode,
             })
         })
         .collect()
 }
 
-/// The lock `pid` is blocked on, if `/proc/locks` lists a request of its as
-/// waiting.
-fn lock_wait(pid: u32, locks: &[LockRow]) -> Option<LockWait> {
-    let request = locks.iter().find(|row| row.blocked && row.pid == pid)?;
-    let holder = locks
+fn lock_wait(
+    procfs: &Path,
+    process: &ProcDirectory,
+    locks: &[LockRow],
+    stats: &HashMap<Pid, &ProcStat>,
+) -> Option<LockWait> {
+    // The watchdog renders one wait per process. Keep the first identified
+    // request in kernel order until the report can represent multiple waits.
+    // A request without a PID cannot be attributed to this process.
+    let request = locks
         .iter()
-        .find(|row| !row.blocked && row.id == request.id)
-        .map(|row| {
-            (
-                row.pid,
-                command_line(row.pid).unwrap_or_else(|| "?".to_owned()),
-            )
-        });
+        .find(|row| row.blocked && row.pid == Some(process.pid))?;
+    let holder = locks.iter().find(|row| {
+        !row.blocked && row.id == request.id && row.dev == request.dev && row.inode == request.inode
+    });
+    let holder = holder.and_then(|row| row.pid).map(|pid| {
+        let command = stats
+            .get(&pid)
+            .and_then(|stat| ProcDirectory::open(procfs, stat.identity()))
+            .and_then(|holder| holder.command_line())
+            .unwrap_or_else(|| "?".to_owned());
+        (pid.get(), command)
+    });
     Some(LockWait {
-        path: locked_path(pid, request.dev, request.inode),
+        path: process.locked_path(request.dev, request.inode),
         holder,
     })
 }
 
-/// The path of the descriptor of `pid` open on the file `dev`/`inode`.
-fn locked_path(pid: u32, dev: (u32, u32), inode: u64) -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
-    let fds = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
-    for fd in fds.flatten() {
-        let Ok(meta) = std::fs::metadata(fd.path()) else {
-            continue;
-        };
-        if meta.ino() == inode && dev_numbers(meta.dev()) == dev {
-            return std::fs::read_link(fd.path())
-                .ok()
-                .map(|p| p.display().to_string());
+/// A process directory verified against the snapshot. Procfs lookups through
+/// its descriptor stay on this generation even when the numeric PID changes.
+struct ProcDirectory {
+    pid: Pid,
+    dir: File,
+}
+
+impl ProcDirectory {
+    fn open(procfs: &Path, identity: ProcIdentity) -> Option<Self> {
+        let pid = identity.pid();
+        let dir = File::options()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+            .open(procfs.join(pid.get().to_string()))
+            .ok()?;
+        let raw = fs::read(fd_path(&dir).join("stat")).ok()?;
+        let stat = ProcStat::parse(&String::from_utf8_lossy(&raw))?;
+        (stat.identity() == identity).then_some(Self { pid, dir })
+    }
+
+    /// Find the path of a descriptor open on the requested device and inode.
+    fn locked_path(&self, dev: libc::dev_t, inode: u64) -> Option<String> {
+        let fds = fs::read_dir(fd_path(&self.dir).join("fd")).ok()?;
+        for fd in fds.flatten() {
+            // Pin the target too. The waiter can close and reuse its fd
+            // between checking the inode and reading the path.
+            let Ok(file) = File::options()
+                .read(true)
+                .custom_flags(libc::O_PATH)
+                .open(fd.path())
+            else {
+                continue;
+            };
+            let Ok(meta) = file.metadata() else {
+                continue;
+            };
+            if meta.dev() == dev
+                && meta.ino() == inode
+                && let Ok(path) = fs::read_link(fd_path(&file))
+            {
+                return Some(path.display().to_string());
+            }
         }
+        None
     }
-    None
-}
 
-/// Linux's `dev_t` split into major and minor, as `MAJOR()`/`MINOR()` do.
-// Each half is masked to its bit width before the cast, so nothing is lost.
-#[allow(clippy::cast_possible_truncation)]
-const fn dev_numbers(dev: u64) -> (u32, u32) {
-    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
-    let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
-    (major as u32, minor as u32)
-}
-
-/// `pid`'s command line, NULs as spaces, credentials redacted, clipped.
-fn command_line(pid: u32) -> Option<String> {
-    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    let text: String = String::from_utf8_lossy(&raw)
-        .split('\0')
-        .filter(|arg| !arg.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    if text.is_empty() {
-        return None;
+    /// Command line with NULs as spaces and credentials redacted.
+    fn command_line(&self) -> Option<String> {
+        let raw = fs::read(fd_path(&self.dir).join("cmdline")).ok()?;
+        let text: String = String::from_utf8_lossy(&raw)
+            .split('\0')
+            .filter(|arg| !arg.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if text.is_empty() {
+            return None;
+        }
+        let text = crate::history::redact_secret_text(&text);
+        Some(crate::lockfile::observe::clip(&text))
     }
-    let text = crate::history::redact_secret_text(&text);
-    Some(crate::lockfile::observe::clip(&text))
 }
 
-fn uptime_secs() -> Option<u64> {
-    let text = std::fs::read_to_string("/proc/uptime").ok()?;
+fn fd_path(file: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+fn uptime_secs(procfs: &Path) -> Option<u64> {
+    let text = fs::read_to_string(procfs.join("uptime")).ok()?;
     let secs = text.split_whitespace().next()?.split('.').next()?;
     secs.parse().ok()
 }
@@ -204,48 +265,101 @@ mod tests {
 
     #[test]
     fn locks_parse_granted_and_blocked_rows() {
-        let text = "1: POSIX  ADVISORY  WRITE 900 00:1f:77 0 EOF\n\
+        let text = "1: POSIX  ADVISORY  WRITE 900 103:12345:77 0 EOF\n\
                     3: FLOCK  ADVISORY  WRITE 4242 08:02:1234 0 EOF\n\
                     3: -> FLOCK  ADVISORY  WRITE 4243 08:02:1234 0 EOF\n\
+                    4: OFDLCK  ADVISORY  WRITE -1 08:02:9876 0 EOF\n\
+                    4: -> OFDLCK  ADVISORY  WRITE -1 08:02:9876 0 EOF\n\
                     garbage\n";
         let rows = parse_locks(text);
-        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!(rows.len(), 5, "{rows:?}");
         assert_eq!(
             rows[2],
             LockRow {
                 id: 3,
                 blocked: true,
-                pid: 4243,
-                dev: (8, 2),
+                pid: Pid::new(4243),
+                dev: libc::makedev(8, 2),
                 inode: 1234
             }
         );
         assert!(!rows[1].blocked);
-        assert_eq!(rows[0].dev, (0, 0x1f));
+        assert_eq!(rows[0].dev, libc::makedev(259, 0x12345));
+        assert_eq!(rows[3].pid, None);
+        assert!(!rows[3].blocked);
+        assert_eq!(rows[4].pid, None);
+        assert!(rows[4].blocked);
     }
 
     #[test]
-    fn a_blocked_request_names_the_granted_lock_with_its_id() {
-        let rows = parse_locks(
-            "3: FLOCK  ADVISORY  WRITE 4242 08:02:1234 0 EOF\n\
-             3: -> FLOCK  ADVISORY  WRITE 4243 08:02:1234 0 EOF\n",
-        );
-        let wait = lock_wait(4243, &rows).unwrap();
-        assert_eq!(wait.holder.map(|(pid, _)| pid), Some(4242));
-        assert!(
-            lock_wait(4242, &rows).is_none(),
-            "the holder waits on nothing"
-        );
+    fn known_wait_keeps_its_path_when_the_grant_has_no_process_owner() {
+        let procfs = crate::test_scratch::scratch("inflight", "ofd_wait");
+        write_process(&procfs, 40, 1, 10, b"root\0");
+        write_process(&procfs, 41, 1, 11, b"holder\0--arg\0");
+        write_process(&procfs, 42, 40, 12, b"waiter\0");
+        let fd_dir = procfs.join("42/fd");
+        fs::create_dir(&fd_dir).unwrap();
+        let path = procfs.join("held.lock");
+        fs::write(&path, b"").unwrap();
+        let path = fs::canonicalize(path).unwrap();
+        std::os::unix::fs::symlink(&path, fd_dir.join("7")).unwrap();
+        let meta = fs::metadata(&path).unwrap();
+        let major = libc::major(meta.dev());
+        let minor = libc::minor(meta.dev());
+        let inode = meta.ino();
+        let named = "4: FLOCK ADVISORY WRITE 41 08:02:1234 0 EOF\n\
+                     4: -> FLOCK ADVISORY WRITE 42 08:02:1234 0 EOF\n";
+        fs::write(
+            procfs.join("locks"),
+            format!(
+                "3: OFDLCK ADVISORY WRITE -1 {major:x}:{minor:x}:{inode} 0 EOF\n\
+                 3: -> POSIX ADVISORY WRITE 42 {major:x}:{minor:x}:{inode} 0 EOF\n\
+                 3: -> OFDLCK ADVISORY WRITE -1 {major:x}:{minor:x}:{inode} 0 EOF\n\
+                 {named}"
+            ),
+        )
+        .unwrap();
+        let (rows, own_wait) = subtree_at(&procfs, 40);
+        assert!(own_wait.is_none());
+        assert_eq!(rows.len(), 1);
+        let wait = rows[0].waits_on.as_ref().unwrap();
+        assert_eq!(wait.path.as_deref(), path.to_str());
+        assert_eq!(wait.holder, None);
+
+        fs::write(procfs.join("locks"), named).unwrap();
+        let (rows, _) = subtree_at(&procfs, 40);
+        let wait = rows[0].waits_on.as_ref().unwrap();
+        assert_eq!(wait.holder, Some((41, "holder --arg".to_owned())));
     }
 
     #[test]
-    fn dev_numbers_match_procfs_rendering() {
-        // makedev(8, 2) and a large minor in the extended encoding.
-        assert_eq!(dev_numbers((8 << 8) | 2), (8, 2));
-        assert_eq!(
-            dev_numbers((259 << 8) | (0x12300 << 12) | 0x45),
-            (259, 0x12345)
-        );
+    fn process_directory_stays_bound_to_the_verified_generation() {
+        let procfs = crate::test_scratch::scratch("inflight", "process_directory");
+        let old = write_process(&procfs, 42, 40, 12, b"old\0");
+        let opened = ProcDirectory::open(&procfs, old).unwrap();
+        fs::rename(procfs.join("42"), procfs.join("previous")).unwrap();
+        let new = write_process(&procfs, 42, 40, 13, b"new\0");
+
+        assert!(ProcDirectory::open(&procfs, old).is_none());
+        assert_eq!(opened.command_line().as_deref(), Some("old"));
+        let replacement = ProcDirectory::open(&procfs, new).unwrap();
+        assert_eq!(replacement.command_line().as_deref(), Some("new"));
+    }
+
+    fn write_process(
+        procfs: &Path,
+        pid: u32,
+        parent: u32,
+        start: u64,
+        command: &[u8],
+    ) -> ProcIdentity {
+        let dir = procfs.join(pid.to_string());
+        fs::create_dir(&dir).unwrap();
+        let stat =
+            format!("{pid} (fixture) S {parent} 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 {start} 0");
+        fs::write(dir.join("stat"), &stat).unwrap();
+        fs::write(dir.join("cmdline"), command).unwrap();
+        ProcStat::parse(&stat).unwrap().identity()
     }
 
     /// A real flock wait between two processes of this test is reported, with

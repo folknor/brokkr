@@ -42,6 +42,8 @@ pub(crate) fn executable_digest() -> Result<String, String> {
 /// the running file object even after an install replaced its path. `None`
 /// for an unstamped build; an unreadable stamp is logged once and is `None`.
 pub(crate) fn own_stamp() -> Option<&'static str> {
+    // The HTTP handler still calls this directly. Resolving it before admission
+    // needs startup to pass the resolved value into the HTTP connection state.
     static STAMP: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     STAMP
         .get_or_init(|| match crate::elf_section::own_stamp(STAMP_SECTION) {
@@ -84,19 +86,29 @@ pub(crate) fn probe_of(query: Option<&str>) -> Result<Option<String>, String> {
 }
 
 /// A fresh random probe, 32 lowercase hex, from the kernel's generator.
-/// Never blocks: a generator not yet initialised is an error, not a wait.
+/// Refuses immediately if the kernel generator is still initialising.
 pub(crate) fn fresh_probe() -> Result<String, String> {
-    let mut bytes = [0u8; 16];
-    // SAFETY: the buffer is valid for writes of its whole length.
-    let read =
-        unsafe { libc::getrandom(bytes.as_mut_ptr().cast(), bytes.len(), libc::GRND_NONBLOCK) };
-    if usize::try_from(read).ok() != Some(bytes.len()) {
+    // Deploy's deadline requires a nonblocking kernel draw in this binary.
+    probe_from(|bytes| {
+        // SAFETY: the buffer is valid for writes of its whole length.
+        let read =
+            unsafe { libc::getrandom(bytes.as_mut_ptr().cast(), bytes.len(), libc::GRND_NONBLOCK) };
+        usize::try_from(read).map_err(|_| std::io::Error::last_os_error())
+    })
+}
+
+fn probe_from(
+    draw: impl FnOnce(&mut [u8; 16]) -> std::io::Result<usize>,
+) -> Result<String, String> {
+    let mut bytes = [0; 16];
+    let read = draw(&mut bytes).map_err(|e| format!("cannot draw a random probe: {e}"))?;
+    if read != bytes.len() {
         return Err(format!(
-            "cannot draw a random probe: {}",
-            std::io::Error::last_os_error()
+            "cannot draw a random probe: got {read} of {} bytes",
+            bytes.len()
         ));
     }
-    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
 }
 
 #[cfg(test)]
@@ -116,10 +128,27 @@ mod tests {
         assert!(probe_of(Some("probe=AB")).is_err());
         assert!(probe_of(Some(&format!("probe={}", "a".repeat(65)))).is_err());
         assert!(probe_of(Some("probe=ab&probe=ab")).is_err());
-        let fresh = fresh_probe().unwrap();
+        let fresh = probe_from(|bytes| {
+            bytes.fill(0xab);
+            Ok(bytes.len())
+        })
+        .unwrap();
+        assert_eq!(fresh, "abababababababababababababababab");
         assert_eq!(
             probe_of(Some(&format!("probe={fresh}"))).unwrap(),
             Some(fresh)
+        );
+    }
+
+    #[test]
+    fn a_probe_distinguishes_a_short_draw_from_an_io_error() {
+        assert_eq!(
+            probe_from(|_| Ok(7)).unwrap_err(),
+            "cannot draw a random probe: got 7 of 16 bytes"
+        );
+        assert_eq!(
+            probe_from(|_| Err(std::io::Error::other("generator unavailable"))).unwrap_err(),
+            "cannot draw a random probe: generator unavailable"
         );
     }
 

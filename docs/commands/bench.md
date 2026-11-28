@@ -1303,7 +1303,12 @@ make a tree dirty:
 - a change to the root `brokkr.toml`
 - a change to a config file it includes, one that isn't `Cargo.lock` or a
   toolchain file
-- a change to a `.md` file
+- a change to a `.md` or `.markdown` file, matched case-insensitively
+- untracked files under `.brokkr`
+
+A change to a tracked file under `.brokkr` counts unless it is an included
+config file. Submodule changes count even when Git is configured to hide
+them.
 
 A `--commit` worktree counts as clean.
 

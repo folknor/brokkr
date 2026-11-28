@@ -441,6 +441,10 @@ pub struct Reset {
 }
 
 impl Reset {
+    /// The success spelling in existing reset documents. Live trims use
+    /// the supervisor's typed ending before serializing it to this field.
+    pub(crate) const EXIT_SUCCESS: &str = "exit 0";
+
     /// Whether the record itself shows a completed procedure: both stages
     /// ok, a target, its fsid and the returned length, no refusal or
     /// malformed line, a whole capture, a confirmed exit 0.
@@ -465,7 +469,7 @@ impl Reset {
             && self.malformed.is_none()
             && !self.output_cut
             && !self.reap_unconfirmed
-            && self.ending == "exit 0"
+            && self.ending == Self::EXIT_SUCCESS
     }
 }
 

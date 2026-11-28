@@ -3,7 +3,7 @@
 use super::dispatch::run;
 use crate::cli::{Cli, Command};
 use crate::command_args::parse_env_overrides;
-use crate::error::DevError;
+use crate::error::{DevError, EXIT_SUCCESS, ProcessVerdict};
 use crate::passthrough_cmd::duration_ms;
 use crate::project::Project;
 use crate::{
@@ -14,6 +14,9 @@ use std::time::Instant;
 
 /// Parse argv, with subcommands that don't apply to the detected project
 /// hidden from `--help`.
+///
+/// Clap owns parsing exits, including help and argument errors. Those paths
+/// finish before command dispatch and have no history row.
 ///
 /// Hidden is not disabled: a hidden subcommand still parses and still reaches
 /// dispatch, which checks the same specification before entering the handler.
@@ -156,7 +159,7 @@ pub(crate) fn main() {
     // results server, and no history row: answered before any of them.
     if matches!(raw_argv.as_slice(), [_, flag] if flag == "--version" || flag == "-V") {
         crate::version_cmd::print_version();
-        std::process::exit(0);
+        std::process::exit(EXIT_SUCCESS);
     }
     // The CLI and its history use UTF-8. Validate before any downstream
     // consumer can iterate the original process arguments as strings.
@@ -224,28 +227,16 @@ pub(crate) fn main() {
     });
     let elapsed_ms = duration_ms(start.elapsed());
 
-    let exit_code = crate::error::result_exit_code(&result);
+    let verdict = ProcessVerdict::from_result(&result);
 
     if !is_history {
-        history_cmd::record_history(&raw_args, elapsed_ms, exit_code, detection.as_ref());
+        history_cmd::record_history(&raw_args, elapsed_ms, verdict.code(), detection.as_ref());
     }
 
-    match result {
-        Ok(()) => {}
-        Err(DevError::ExitCode(code)) => std::process::exit(code),
-        // No project-wide sweep follows an interrupt. It would run after every
-        // guard, the lock included, has dropped, and the routine set holds what
-        // runs keep on purpose: hung-test snapshots, failure artefacts, caches.
-        // A measured attempt discards its own scratch output while it unwinds,
-        // under its hold (`crate::measure`); other disposable working state
-        // an interrupted run leaves sits under a fixed name its next run
-        // clears, or goes with a `brokkr clean`.
-        Err(DevError::Interrupted) => std::process::exit(130),
-        Err(e) => {
-            output::error(&e.to_string());
-            std::process::exit(1);
-        }
-    }
+    // A measured attempt discards its scratch on interrupt under its hold.
+    // A sweep here would run after the lock dropped and remove retained
+    // hung-test snapshots, failure artefacts and caches.
+    verdict.finish();
 }
 
 /// Only commands that never read a project config run past a detection error.

@@ -5,9 +5,9 @@
 //! an empty `XDG_DATA_HOME` was taken at its word by each of them, so
 //! `history.db` landed in `./brokkr/` under whatever directory brokkr happened
 //! to run in, and the sidecar backups became an untracked directory that
-//! dirtied the next run's tree. The cargo config lookup disagreed with itself
-//! about which spelling wins. One resolver owns these rules; the standalone
-//! guard includes the shared home and lock-path source.
+//! dirtied the next run's tree. Cargo home resolution takes the caller's cwd
+//! and environment. The standalone guard includes the separate home and
+//! lock-path source in `paths.rs`.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -141,27 +141,44 @@ pub(crate) fn xdg_config_home() -> Option<PathBuf> {
     xdg_dir("XDG_CONFIG_HOME", &[".config"])
 }
 
-/// The cargo home: `$CARGO_HOME`, falling back to `.cargo` under `$HOME`,
-/// then under the account's passwd home.
-///
-/// Mirrors cargo's own resolution (the `home` crate over std's `home_dir`):
-/// an empty `CARGO_HOME` or `HOME` is ignored, and a relative one is taken
-/// relative to the cwd, which is what cargo itself would read.
-pub(crate) fn cargo_home() -> Option<PathBuf> {
-    if let Some(v) = non_empty_var("CARGO_HOME") {
-        let path = PathBuf::from(v);
-        if path.is_absolute() {
-            return Some(path);
-        }
-        return std::env::current_dir().ok().map(|cwd| cwd.join(path));
+/// Locate the cargo home for the supplied environment and working directory.
+/// Callers inspecting a cargo child supply that child's physical cwd.
+pub(crate) fn cargo_home(
+    cwd: &Path,
+    env: impl FnMut(&str) -> Option<OsString>,
+) -> Result<PathBuf, crate::error::DevError> {
+    resolve_cargo_home(cwd, env, account_home).ok_or_else(|| {
+        crate::error::DevError::Config(
+            "no cargo home: CARGO_HOME and HOME are unset and the account has no home directory"
+                .into(),
+        )
+    })
+}
+
+/// A nonempty `CARGO_HOME` takes precedence over `.cargo` under a nonempty
+/// `HOME` or the account's passwd home. Anchor relative paths to `cwd` so
+/// brokkr can inspect them from outside that directory. Preserve symlinks
+/// and `..` components for cargo 1.98's lookup. Cargo 1.99 normalizes the
+/// path lexically, which can select a different file at a symlink.
+fn resolve_cargo_home(
+    cwd: &Path,
+    mut env: impl FnMut(&str) -> Option<OsString>,
+    account_home: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(value) = env("CARGO_HOME").filter(|value| !value.is_empty()) {
+        return Some(cwd.join(value));
     }
-    home().or_else(account_home).map(|h| h.join(".cargo"))
+    let home = env("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(account_home)?;
+    Some(cwd.join(home).join(".cargo"))
 }
 
 /// The current account's home directory from the passwd database, the
 /// fallback std's `home_dir` (and so cargo) uses when `HOME` is unset or
 /// empty. `None` when the lookup fails or the entry names no directory.
-pub(crate) fn account_home() -> Option<PathBuf> {
+fn account_home() -> Option<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
     // SAFETY: sysconf takes no pointers.
     let size = match unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) } {
@@ -222,9 +239,103 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use std::ffi::OsString;
-    use std::path::PathBuf;
+    use std::os::unix::ffi::OsStringExt;
+    use std::path::{Path, PathBuf};
 
-    use super::{resolve_xdg, retry_passwd_lookup};
+    use super::{resolve_cargo_home, resolve_xdg, retry_passwd_lookup};
+
+    #[test]
+    fn cargo_home_precedence_and_relative_paths() {
+        let cases = [
+            (Some("/cargo"), Some("/home"), None, Some("/cargo"), false),
+            (
+                Some("registry"),
+                Some("/home"),
+                None,
+                Some("/build/registry"),
+                false,
+            ),
+            (None, Some("/home"), None, Some("/home/.cargo"), false),
+            (
+                Some(""),
+                Some("user"),
+                None,
+                Some("/build/user/.cargo"),
+                false,
+            ),
+            (None, None, Some("/user"), Some("/user/.cargo"), true),
+            (
+                Some(""),
+                Some(""),
+                Some("user"),
+                Some("/build/user/.cargo"),
+                true,
+            ),
+            (None, None, None, None, true),
+        ];
+        for (cargo, home, passwd, expected, lookup_expected) in cases {
+            let mut looked_up = false;
+            let resolved = resolve_cargo_home(
+                Path::new("/build"),
+                |key| match key {
+                    "CARGO_HOME" => cargo.map(OsString::from),
+                    "HOME" => home.map(OsString::from),
+                    _ => panic!("unexpected environment key {key}"),
+                },
+                || {
+                    looked_up = true;
+                    passwd.map(PathBuf::from)
+                },
+            );
+            assert_eq!(
+                resolved,
+                expected.map(PathBuf::from),
+                "{cargo:?}, {home:?}, {passwd:?}"
+            );
+            assert_eq!(
+                looked_up, lookup_expected,
+                "{cargo:?}, {home:?}, {passwd:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cargo_home_preserves_non_utf8_path_bytes() {
+        let value = OsString::from_vec(b"user-\xff".to_vec());
+        let cwd = Path::new("/build");
+        for (key, expected) in [
+            ("CARGO_HOME", cwd.join(&value)),
+            ("HOME", cwd.join(&value).join(".cargo")),
+        ] {
+            let resolved = resolve_cargo_home(
+                cwd,
+                |name| (key == name).then(|| value.clone()),
+                || panic!("passwd lookup with {key} set"),
+            );
+            assert_eq!(resolved, Some(expected), "{key}");
+        }
+    }
+
+    #[test]
+    fn cargo_home_preserves_symlink_sensitive_parent_components() -> std::io::Result<()> {
+        let cwd = crate::test_scratch::scratch("user_dirs", "cargo_home_symlink");
+        std::fs::create_dir_all(cwd.join("storage/nested"))?;
+        std::fs::create_dir(cwd.join("storage/registry"))?;
+        std::os::unix::fs::symlink("storage/nested", cwd.join("linked"))?;
+
+        let resolved = resolve_cargo_home(
+            &cwd,
+            |key| (key == "CARGO_HOME").then(|| "linked/../registry".into()),
+            || panic!("passwd lookup with CARGO_HOME set"),
+        )
+        .expect("configured cargo home");
+        assert_eq!(resolved, cwd.join("linked/../registry"));
+        assert_eq!(
+            resolved.canonicalize()?,
+            cwd.join("storage/registry").canonicalize()?
+        );
+        Ok(())
+    }
 
     #[test]
     fn passwd_lookup_grows_the_buffer_until_the_record_fits() {

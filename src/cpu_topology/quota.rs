@@ -3,11 +3,13 @@
 //! Walk every visible ancestor: an unlimited leaf can still be limited by
 //! its parent. Mount roots can hide further ancestors, which we cannot probe.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
+
+use crate::host::storage::mountinfo;
 
 pub(super) fn cpu_budget() -> Option<u32> {
-    let membership = std::fs::read_to_string("/proc/thread-self/cgroup").ok()?;
-    let mounts = std::fs::read_to_string("/proc/thread-self/mountinfo").ok()?;
+    let membership = std::fs::read("/proc/thread-self/cgroup").ok()?;
+    let mounts = std::fs::read("/proc/thread-self/mountinfo").ok()?;
     budget_at(&membership, &mounts, |path| {
         std::fs::read_to_string(path).ok()
     })
@@ -23,68 +25,17 @@ fn parse_max(text: &str) -> Option<u32> {
     Some(u32::try_from((quota / period).max(1)).unwrap_or(u32::MAX))
 }
 
-// mountinfo escapes whitespace and backslashes with octal sequences.
-fn mount_path(text: &str) -> Option<PathBuf> {
-    let mut decoded = String::new();
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            let code: String = chars.by_ref().take(3).collect();
-            decoded.push(match code.as_str() {
-                "040" => ' ',
-                "011" => '\t',
-                "012" => '\n',
-                "134" => '\\',
-                _ => return None,
-            });
-        } else {
-            decoded.push(c);
-        }
-    }
-    let path = PathBuf::from(decoded);
-    clean_absolute(&path).then_some(path)
-}
-
-fn clean_absolute(path: &Path) -> bool {
-    path.is_absolute()
-        && path
-            .components()
-            .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
-}
-
 fn budget_at(
-    membership: &str,
-    mounts: &str,
-    read: impl Fn(&Path) -> Option<String>,
+    membership: &[u8],
+    mounts: &[u8],
+    mut read: impl FnMut(&Path) -> Option<String>,
 ) -> Option<u32> {
-    let group = Path::new(
-        membership
-            .lines()
-            .find_map(|line| line.strip_prefix("0::"))?,
-    );
-    if !clean_absolute(group) {
-        return None;
-    }
+    let group = mountinfo::cgroup2_path(membership)?;
     let mut budget: Option<u32> = None;
-    for line in mounts.lines() {
-        let Some((before, after)) = line.split_once(" - ") else {
+    for mount in mountinfo::entries(mounts) {
+        let Some(mut current) = mount.cgroup_dir(group) else {
             continue;
         };
-        if after.split_whitespace().next() != Some("cgroup2") {
-            continue;
-        }
-        let fields: Vec<_> = before.split_whitespace().collect();
-        let Some((root, mount)) = fields
-            .get(3)
-            .and_then(|r| mount_path(r))
-            .zip(fields.get(4).and_then(|m| mount_path(m)))
-        else {
-            continue;
-        };
-        let Ok(relative) = group.strip_prefix(&root) else {
-            continue;
-        };
-        let mut current = mount.join(relative);
         loop {
             if let Some(cap) = read(&current.join("cpu.max"))
                 .as_deref()
@@ -92,7 +43,7 @@ fn budget_at(
             {
                 budget = Some(budget.map_or(cap, |old| old.min(cap)));
             }
-            if current == mount || !current.pop() {
+            if current == mount.point || !current.pop() {
                 break;
             }
         }
@@ -122,36 +73,50 @@ mod tests {
 
     #[test]
     fn inherited_caps_use_the_mount_root_and_stop_at_the_mount() {
-        let mounts = "1 0 0:1 /tenant /cg\\040space rw - cgroup2 cgroup rw\n";
-        let cap = budget_at("0::/tenant/parent/leaf\n", mounts, |path| {
-            match path.to_str()? {
-                "/cg space/parent/leaf/cpu.max" => Some("max 100000".into()),
-                "/cg space/parent/cpu.max" => Some("390000 100000".into()),
-                "/cg space/cpu.max" => Some("200000 100000".into()),
-                _ => panic!("unexpected path: {path:?}"),
+        let mounts = b"1 0 0:1 /tenant\\040dir /cg\\040space\xff ro - cgroup2 cgroup rw\n";
+        let mut reads = Vec::new();
+        let cap = budget_at(b"0::/tenant dir/parent/leaf\xff\n", mounts, |path| {
+            let path = path.as_os_str().as_encoded_bytes();
+            reads.push(path.to_vec());
+            match path {
+                b"/cg space\xff/parent/leaf\xff/cpu.max" => Some("max 100000".into()),
+                b"/cg space\xff/parent/cpu.max" => Some("390000 100000".into()),
+                b"/cg space\xff/cpu.max" => Some("200000 100000".into()),
+                _ => None,
             }
         });
         assert_eq!(cap, Some(2));
+        assert_eq!(
+            reads,
+            [
+                b"/cg space\xff/parent/leaf\xff/cpu.max".to_vec(),
+                b"/cg space\xff/parent/cpu.max".to_vec(),
+                b"/cg space\xff/cpu.max".to_vec(),
+            ]
+        );
     }
 
     #[test]
     fn missing_malformed_or_unrelated_inputs_add_no_cap() {
-        let mounts = "1 0 0:1 / /cg rw - cgroup2 cgroup rw\n";
-        assert_eq!(budget_at("0::/leaf", mounts, |_| None), None);
-        assert_eq!(budget_at("0::/leaf", mounts, |_| Some("bad".into())), None);
+        let mounts = b"1 0 0:1 / /cg rw - cgroup2 cgroup rw\n";
+        assert_eq!(budget_at(b"0::/leaf", mounts, |_| None), None);
+        assert_eq!(budget_at(b"0::/leaf", mounts, |_| Some("bad".into())), None);
+        let mut reads = 0;
+        let mut read = |_: &Path| {
+            reads += 1;
+            None
+        };
         for membership in ["1:cpu:/leaf", "0::/../outside"] {
-            assert_eq!(
-                budget_at(membership, mounts, |_| panic!("must not read")),
-                None
-            );
+            assert_eq!(budget_at(membership.as_bytes(), mounts, &mut read), None);
         }
         assert_eq!(
             budget_at(
-                "0::/other",
-                "1 0 0:1 /tenant /cg rw - cgroup2 cgroup rw",
-                |_| panic!("must not read")
+                b"0::/other",
+                b"1 0 0:1 /tenant /cg rw - cgroup2 cgroup rw",
+                read
             ),
             None
         );
+        assert_eq!(reads, 0);
     }
 }

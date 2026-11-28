@@ -395,11 +395,12 @@ eviction and pruning touch only records named for its own worktrees,
 canonical path. New slots use the full commit ID, and reused slots can keep
 their historical fixed-width abbreviation.
 
-**Reuse.** brokkr reuses a worktree only if its checkout is exactly its
-commit. Sandboxed agents can write to the worktree container
-(`~/.brokkr/worktrees`), so a worktree can be edited between runs, and
-reusing it would measure the edit under the commit's name. Such a run fails
-with the worktree's path; run `brokkr clean --worktrees` to clear it.
+**Reuse.** brokkr reuses a worktree only if its checkout matches its commit.
+It accepts an untracked root `Cargo.lock` and a moved toolchain pin whose
+sidecar still matches the committed pin. Both reuse and eviction count
+submodule changes even when Git is configured to hide them. An edited
+worktree fails admission with its path. Save any edits you want to keep
+before clearing the slot with `brokkr clean --worktrees`.
 
 ## disable_toolchain
 

@@ -33,9 +33,8 @@
 //!    data, discards the interrupted attempt's own scratch output as it
 //!    unwinds, still under the command's hold, and `main` exits 130.
 //!
-//! A committed stop also closes the launch gate ([`launch_gate`]), memory
-//! shared with every forked child, which `crate::process::spawn` checks in the
-//! parent before the fork and in the child just before its exec.
+//! Stop requests close the launch gate, shared with every forked child.
+//! `crate::process::spawn` checks it before the fork and just before exec.
 //!
 //! `brokkr kill --hard` bypasses this entirely: it SIGSTOPs the brokkr PID,
 //! SIGKILLs the recorded child PID and every identity-checked descendant of
@@ -48,8 +47,9 @@
 //! fresh hold (`crate::test_orphans`).
 
 use std::collections::HashMap;
+use std::io;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, Ordering};
 
 /// The shutdown protocol's complete state. The guard-scoped request is reset
 /// when the outermost guard leaves; a committed stop survives that transition.
@@ -67,8 +67,8 @@ enum ShutdownState {
 }
 
 impl ShutdownState {
-    fn decode(value: u8) -> Self {
-        match value {
+    fn decode(word: u64) -> Self {
+        match word & STATE_MASK {
             1 => Self::Guarded,
             2 => Self::Requested,
             3 => Self::RequestPending,
@@ -90,32 +90,16 @@ impl ShutdownState {
         )
     }
 
-    fn guard_active(self) -> bool {
-        matches!(
-            self,
-            Self::Guarded | Self::Requested | Self::CommittedGuarded | Self::CommittedRequested
-        )
+    fn admits_launch(self) -> bool {
+        matches!(self, Self::Running | Self::Guarded)
     }
 
-    fn admits_new_work(self) -> bool {
-        !matches!(
-            self,
-            Self::Committed
-                | Self::CommittedGuarded
-                | Self::CommittedRequested
-                | Self::CommittedRequestPending
-        )
+    fn committed(self) -> bool {
+        (self as u8) >= Self::Committed as u8
     }
 
     fn should_unwind(self) -> bool {
-        self.has_request()
-            || matches!(
-                self,
-                Self::Committed
-                    | Self::CommittedGuarded
-                    | Self::CommittedRequested
-                    | Self::CommittedRequestPending
-            )
+        !self.admits_launch()
     }
 
     fn enter_guard(self) -> Self {
@@ -155,28 +139,113 @@ impl ShutdownState {
     }
 }
 
-static STATE: AtomicU8 = AtomicU8::new(ShutdownState::Running as u8);
+// The low bits encode the stop state and the high bits identify the launch
+// generation. A scoped stop advances the generation so a launch it refused
+// stays refused even after the guard clears the request.
+const STATE_MASK: u64 = 0xf;
+const NEXT_GENERATION: u64 = STATE_MASK + 1;
+const USE_SHARED: u64 = u64::MAX;
 
-fn current_state() -> ShutdownState {
-    ShutdownState::decode(STATE.load(Ordering::SeqCst))
+struct ShutdownCell {
+    local: AtomicU64,
+    shared: AtomicPtr<AtomicU64>,
+    mapping: Mutex<()>,
 }
 
-/// Apply one state transition atomically, retrying if a signal handler or
-/// another thread changes the state between the load and compare-exchange.
-fn transition(update: fn(ShutdownState) -> ShutdownState) -> ShutdownState {
-    let mut current = STATE.load(Ordering::SeqCst);
-    loop {
-        let old = ShutdownState::decode(current);
-        let next = update(old);
-        match STATE.compare_exchange(current, next as u8, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => return old,
-            Err(actual) => current = actual,
+static STATE: ShutdownCell = ShutdownCell::new();
+
+impl ShutdownCell {
+    const fn new() -> Self {
+        Self {
+            local: AtomicU64::new(ShutdownState::Running as u64),
+            shared: AtomicPtr::new(std::ptr::null_mut()),
+            mapping: Mutex::new(()),
+        }
+    }
+
+    /// Load the published mapping after observing `USE_SHARED`.
+    fn mapped(&self) -> &'static AtomicU64 {
+        // SAFETY: `map_shared` publishes this pointer before storing the
+        // sentinel. The mapping is never unmapped or replaced.
+        unsafe { &*self.shared.load(Ordering::SeqCst) }
+    }
+
+    fn load(&self) -> u64 {
+        let word = self.local.load(Ordering::SeqCst);
+        if word == USE_SHARED {
+            self.mapped().load(Ordering::SeqCst)
+        } else {
+            word
+        }
+    }
+
+    /// Update the stop state without taking a lock, including in the handler.
+    fn transition(&self, update: fn(ShutdownState) -> ShutdownState) -> ShutdownState {
+        let mut cell = &self.local;
+        let mut word = cell.load(Ordering::SeqCst);
+        loop {
+            if word == USE_SHARED {
+                cell = self.mapped();
+                word = cell.load(Ordering::SeqCst);
+            }
+            let old = ShutdownState::decode(word);
+            let next = update(old);
+            let mut generation = word & !STATE_MASK;
+            if old.admits_launch() && !next.admits_launch() {
+                generation = generation.wrapping_add(NEXT_GENERATION);
+            }
+            match cell.compare_exchange(
+                word,
+                generation | next as u64,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return old,
+                Err(actual) => word = actual,
+            }
+        }
+    }
+
+    fn map_shared(
+        &self,
+        map: impl FnOnce() -> io::Result<&'static AtomicU64>,
+    ) -> io::Result<&'static AtomicU64> {
+        if self.local.load(Ordering::SeqCst) == USE_SHARED {
+            return Ok(self.mapped());
+        }
+        let _mapping = self
+            .mapping
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut word = self.local.load(Ordering::SeqCst);
+        if word == USE_SHARED {
+            return Ok(self.mapped());
+        }
+        let shared = map()?;
+        self.shared
+            .store(std::ptr::from_ref(shared).cast_mut(), Ordering::SeqCst);
+        // Transfer the latest state. A concurrent transition either wins
+        // this CAS and gets copied on retry, or sees the sentinel and updates
+        // the mapping directly. A failed mmap leaves the local state usable.
+        loop {
+            shared.store(word, Ordering::SeqCst);
+            match self
+                .local
+                .compare_exchange(word, USE_SHARED, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return Ok(shared),
+                Err(actual) => word = actual,
+            }
         }
     }
 }
 
+fn current_state() -> ShutdownState {
+    ShutdownState::decode(STATE.load())
+}
+
 fn mark_requested() -> bool {
-    transition(ShutdownState::request).has_request()
+    STATE.transition(ShutdownState::request).has_request()
 }
 
 /// Set once by a process whose every wait polls the flag, so a repeated
@@ -190,11 +259,6 @@ static NEVER_ESCALATE: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 pub fn never_escalate() {
     NEVER_ESCALATE.store(true, Ordering::SeqCst);
 }
-
-/// How many [`SigtermGuard`]s are live. Only the transition 0 -> 1 installs
-/// the handlers (and clears a stale request); only 1 -> 0 restores the
-/// defaults. Touched outside signal context only.
-static GUARD_DEPTH: Mutex<usize> = Mutex::new(0);
 
 /// Put brokkr in its own process group at startup when it is safe to do so,
 /// so brokkr's internal `kill(-pgid, …)` sweeps can never escape *upward*
@@ -271,86 +335,131 @@ fn terminal_foreground_pgrp() -> Option<libc::pid_t> {
 /// committed stop survives guard transitions because the requester was told
 /// the command is stopping.
 pub fn commit_stop() {
-    // The launch gate closes first, so a closed gate is a superset of a
-    // committed state at every instant: a launch that passed the parent's
-    // admission check can still be refused by its child's gate, never the
-    // reverse.
-    if let Some(gate) = launch_gate() {
-        gate.store(GATE_CLOSED, Ordering::SeqCst);
+    STATE.transition(ShutdownState::commit);
+}
+
+/// Prepare the shared state before the lock service publishes its socket.
+/// If mapping fails, the service can still commit a stop and launches can
+/// retry the mapping.
+pub(crate) fn launch_gate() {
+    drop(STATE.map_shared(map_shutdown_state));
+}
+
+fn map_shutdown_state() -> io::Result<&'static AtomicU64> {
+    let size = std::mem::size_of::<AtomicU64>();
+    // SAFETY: the kernel rounds the requested size up to a page. There is
+    // no file or fixed address, and we check for MAP_FAILED.
+    let page = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            size,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if page == libc::MAP_FAILED {
+        return Err(io::Error::last_os_error());
     }
-    transition(ShutdownState::commit);
+    if page.is_null() {
+        // SAFETY: mmap succeeded for exactly this address and length. A
+        // mapping at address zero cannot be used to construct a reference.
+        unsafe {
+            libc::munmap(page, size);
+        }
+        return Err(io::Error::from_raw_os_error(libc::EFAULT));
+    }
+    // SAFETY: a page-aligned, zeroed mapping, valid for the process's life
+    // and accessed only atomically.
+    Ok(unsafe { &*page.cast::<AtomicU64>() })
 }
 
-/// The launch gate's value once a stop is committed. A fresh mapping is
-/// zeroed, which is open.
-const GATE_CLOSED: u8 = 1;
-
-/// One byte of memory shared with every child brokkr forks
-/// (`MAP_SHARED | MAP_ANONYMOUS`), so a child between its fork and its exec
-/// sees a stop committed after the fork. A child's copy of [`STATE`] is a
-/// snapshot taken at the fork; this byte is not.
-struct LaunchGate(&'static std::sync::atomic::AtomicU8);
-
-static LAUNCH_GATE: std::sync::OnceLock<Option<LaunchGate>> = std::sync::OnceLock::new();
-
-/// The launch gate, mapped on first use. Both [`commit_stop`] and every gated
-/// launch reach the page through this one initialisation, so no commit can
-/// see an absent page that a launch then maps open. `None` when the mapping
-/// failed: a commit still stops the process, and a gated launch refuses.
-pub(crate) fn launch_gate() -> Option<&'static std::sync::atomic::AtomicU8> {
-    LAUNCH_GATE
-        .get_or_init(|| {
-            // SAFETY: an anonymous shared mapping of one page, no file and no
-            // fixed address; checked against MAP_FAILED below.
-            let page = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    4096,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_SHARED | libc::MAP_ANONYMOUS,
-                    -1,
-                    0,
-                )
-            };
-            if page == libc::MAP_FAILED {
-                return None;
-            }
-            // SAFETY: a page-aligned, zeroed, never-unmapped mapping, valid
-            // for the process's life and accessed only atomically.
-            Some(LaunchGate(unsafe {
-                &*page.cast::<std::sync::atomic::AtomicU8>()
-            }))
-        })
-        .as_ref()
-        .map(|gate| gate.0)
+/// Admission for one fork and exec. A request after admission invalidates
+/// this permit even if a later guard transition reopens admission.
+pub(crate) struct LaunchPermit {
+    state: &'static AtomicU64,
+    generation: u64,
+    /// Issued inside a [`CleanupScope`]: a stop never invalidates it.
+    cleanup: bool,
 }
 
-/// Close the launch gate alone, leaving the process state as it is: the
-/// instant inside [`commit_stop`] after the gate closes, where only a
-/// child's own gate can refuse a launch the parent admitted.
-#[cfg(test)]
-pub(crate) fn close_launch_gate_only() {
-    if let Some(gate) = launch_gate() {
-        gate.store(GATE_CLOSED, Ordering::SeqCst);
+impl LaunchPermit {
+    pub(crate) fn allowed(&self) -> bool {
+        if self.cleanup {
+            return true;
+        }
+        let word = self.state.load(Ordering::SeqCst);
+        word & !STATE_MASK == self.generation && ShutdownState::decode(word).admits_launch()
     }
 }
 
-/// Whether `gate` admits a launch. Async-signal-safe: a single atomic load,
-/// the check a child makes as the last step before its exec.
-pub(crate) fn gate_open(gate: &std::sync::atomic::AtomicU8) -> bool {
-    gate.load(Ordering::SeqCst) != GATE_CLOSED
+thread_local! {
+    static CLEANUP_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Whether work may still be admitted under the current process state.
+fn in_cleanup() -> bool {
+    CLEANUP_DEPTH.with(|depth| depth.get() > 0)
+}
+
+/// Marks this thread's work as cleanup or restore after a stop: removing what
+/// a stopped command left, undoing its changes. Inside the scope the launch
+/// gate admits spawns and `should_unwind` answers false, so such work still
+/// runs while a stop is pending (a git `worktree remove` during unwind after
+/// Ctrl-C). It covers only the thread that entered it, and a second signal
+/// still takes the default action. Never use it for work a stop should cancel.
+pub(crate) struct CleanupScope {
+    _private: (),
+}
+
+impl CleanupScope {
+    pub(crate) fn enter() -> Self {
+        CLEANUP_DEPTH.with(|depth| depth.set(depth.get() + 1));
+        Self { _private: () }
+    }
+}
+
+impl Drop for CleanupScope {
+    fn drop(&mut self) {
+        CLEANUP_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+pub(crate) fn launch_permit() -> io::Result<Option<LaunchPermit>> {
+    let cleanup = in_cleanup();
+    if !cleanup && !current_state().admits_launch() {
+        return Ok(None);
+    }
+    let state = STATE.map_shared(map_shutdown_state)?;
+    let word = state.load(Ordering::SeqCst);
+    if cleanup {
+        return Ok(Some(LaunchPermit {
+            state,
+            generation: word & !STATE_MASK,
+            cleanup,
+        }));
+    }
+    Ok(ShutdownState::decode(word)
+        .admits_launch()
+        .then_some(LaunchPermit {
+            state,
+            generation: word & !STATE_MASK,
+            cleanup,
+        }))
+}
+
+/// Whether a lock acquisition or build admission can proceed. This check
+/// is for the sticky socket stop, so the lock can attribute the refusal to
+/// `brokkr kill`. The launch permit also checks guard-scoped requests.
 pub fn admits_new_work() -> bool {
-    current_state().admits_new_work()
+    !current_state().committed()
 }
 
 /// Whether the active operation should unwind for a signal request or a
 /// committed stop. A signal request remains guard-scoped; a committed stop
 /// remains effective until the process exits.
 pub fn should_unwind() -> bool {
-    current_state().should_unwind()
+    !in_cleanup() && current_state().should_unwind()
 }
 
 /// Compatibility name used by existing polling paths.
@@ -358,25 +467,27 @@ pub fn is_shutdown_requested() -> bool {
     should_unwind()
 }
 
-/// Raise the shutdown flag from inside brokkr, exactly as a `brokkr kill`
-/// would, minus the signal. The `check` watchdog uses it after killing the
-/// run's processes, so every polling runner returns `Interrupted`, no new
-/// test group is spawned, and the command unwinds through its normal exit
+/// Request shutdown without delivering a signal. The `check` watchdog uses
+/// it before killing the run's processes, so every polling runner returns
+/// `Interrupted`, no new test group is spawned, and the command unwinds
+/// through its normal exit
 /// path (history, toolchain restore, lock release) instead of `exit`ing past
 /// them.
 pub fn request_shutdown() {
-    transition(ShutdownState::request);
+    STATE.transition(ShutdownState::request);
 }
 
 extern "C" fn shutdown_handler(sig: libc::c_int) {
+    if !is_signal_owner() {
+        return;
+    }
     // Registered test process groups go down at once, not on the next poll:
     // a runner blocked in `wait()` never polls, and a test process has no
     // cooperative-shutdown contract to honour. See [`GroupReaper`].
     kill_registered_groups();
     if mark_requested() && !NEVER_ESCALATE.load(Ordering::SeqCst) {
-        // A request is already pending and brokkr is still here: whatever is
-        // running is not polling the flag. The second Ctrl-C / `brokkr kill`
-        // takes the default action, as it would with no guard at all.
+        // The CLI documents a second signal as a forced exit. This state
+        // cannot distinguish a stalled wait from cleanup already in progress.
         // SAFETY: signal(2) and raise(3) are async-signal-safe.
         unsafe {
             libc::signal(sig, libc::SIG_DFL);
@@ -385,17 +496,8 @@ extern "C" fn shutdown_handler(sig: libc::c_int) {
     }
 }
 
-fn set_handler(signum: libc::c_int, handler: libc::sighandler_t) {
-    // SAFETY: `signal` with a plain function pointer is safe; the
-    // handler body only updates the AtomicU8 shutdown state and calls
-    // async-signal-safe functions.
-    unsafe {
-        libc::signal(signum, handler);
-    }
-}
-
 /// RAII guard that installs SIGTERM + SIGINT handlers for the duration
-/// of a tracked-child window and restores the default action on drop.
+/// of a tracked-child window and restores the preceding policy on drop.
 ///
 /// SIGTERM covers `brokkr kill`. SIGINT covers terminal Ctrl-C: now that
 /// captured children spawn with `process_group(0)`, the terminal sends
@@ -413,31 +515,21 @@ fn set_handler(signum: libc::c_int, handler: libc::sighandler_t) {
 ///
 /// **Re-entrant.** Guards nest the way the global lock does: the outermost
 /// install clears any stale request and installs the handlers, inner installs
-/// only count, and only the outermost drop restores `SIG_DFL` and clears the
-/// flag. Before, an inner guard (the sidecar's, inside an orchestrator's)
-/// cleared a request that had already landed, and its drop uncovered the
-/// outer window - Ctrl-C then killed brokkr outright, with no mock teardown
-/// and no toolchain restore.
+/// only count, and only the outermost drop clears the flag and switches
+/// directly to the reaper or the saved dispositions. An inner guard leaves
+/// the outer window and its pending requests in place.
 pub struct SigtermGuard {
     _private: (),
 }
 
-fn guard_depth() -> std::sync::MutexGuard<'static, usize> {
-    GUARD_DEPTH
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 impl SigtermGuard {
     pub fn install() -> Self {
-        let mut depth = guard_depth();
-        if *depth == 0 {
-            transition(ShutdownState::enter_guard);
-            let h: libc::sighandler_t = shutdown_handler as *const () as usize;
-            set_handler(libc::SIGTERM, h);
-            set_handler(libc::SIGINT, h);
+        let mut signals = signal_controller();
+        signals.guards += 1;
+        if signals.guards == 1 {
+            STATE.transition(ShutdownState::enter_guard);
+            signals.apply();
         }
-        *depth += 1;
         Self { _private: () }
     }
 }
@@ -446,9 +538,9 @@ impl SigtermGuard {
     /// Drop the guard, answering whether a stop was pending as its window
     /// closed: read in the same transition that leaves the window, so a
     /// request that landed inside it is never lost to the drop clearing it.
-    /// Once the handlers are back to the default, a later signal takes the
-    /// default action. An inner guard leaves the window to the outer one and
-    /// answers what `should_unwind` does.
+    /// A later signal follows the reaper or saved disposition. An inner
+    /// guard leaves the window to the outer one and answers what
+    /// `should_unwind` does.
     pub fn leave(self) -> bool {
         let stopped = Self::release();
         std::mem::forget(self);
@@ -456,19 +548,18 @@ impl SigtermGuard {
     }
 
     fn release() -> bool {
-        let mut depth = guard_depth();
-        *depth = depth.saturating_sub(1);
-        if *depth > 0 {
+        let mut signals = signal_controller();
+        signals.guards -= 1;
+        if signals.guards > 0 {
             // An outer guard still owns the window, and any pending request
             // is still its to act on.
             return should_unwind();
         }
-        set_handler(libc::SIGTERM, libc::SIG_DFL);
-        set_handler(libc::SIGINT, libc::SIG_DFL);
-        let before = transition(ShutdownState::leave_guard);
-        // A test process group registered inside this guard's window must stay
-        // covered once the guard's cooperative handler is gone.
-        reinstall_reaper_if_needed();
+        // A registered group stays covered throughout the handoff. Switch
+        // the handlers before clearing the scoped request: a handler that
+        // has already started can still be counted as part of this window.
+        signals.apply();
+        let before = STATE.transition(ShutdownState::leave_guard);
         // `leave_guard` cleared a scoped request so a captured subprocess
         // invoked after this window does not spuriously receive SIGTERM.
         before.should_unwind()
@@ -548,35 +639,138 @@ static REAP_PGIDS: [AtomicI32; REAP_SLOTS] = [const { AtomicI32::new(0) }; REAP_
 /// The signals the reaper handles: the same pair [`SigtermGuard`] covers.
 const REAPED_SIGNALS: [libc::c_int; 2] = [libc::SIGINT, libc::SIGTERM];
 
-/// Registration bookkeeping, touched only outside signal context.
-struct ReapState {
-    /// Number of occupied slots.
-    live: usize,
-    /// The dispositions the reaper replaced, restored when the last group
-    /// unregisters. `None` while the reaper handler is not installed.
-    saved: Option<[libc::sighandler_t; 2]>,
+/// The guard and group registrations share one disposition owner. Its mutex
+/// serializes installs, direct handoffs and restores. Handlers never take it.
+struct SignalController {
+    guards: usize,
+    groups: usize,
+    saved: [Option<libc::sigaction>; REAPED_SIGNALS.len()],
 }
 
-static REAP_STATE: Mutex<ReapState> = Mutex::new(ReapState {
-    live: 0,
-    saved: None,
+static SIGNALS: Mutex<SignalController> = Mutex::new(SignalController {
+    guards: 0,
+    groups: 0,
+    saved: [None; REAPED_SIGNALS.len()],
 });
 
-fn reap_state() -> std::sync::MutexGuard<'static, ReapState> {
-    REAP_STATE
+static SIGNAL_OWNER: AtomicI32 = AtomicI32::new(0);
+
+fn is_signal_owner() -> bool {
+    // SAFETY: getpid takes no pointers and is async-signal-safe. A forked
+    // child can inherit a handler until exec, but must never update the
+    // parent's shared stop state or act on the parent's group table.
+    unsafe { libc::getpid() == SIGNAL_OWNER.load(Ordering::SeqCst) }
+}
+
+fn signal_controller() -> std::sync::MutexGuard<'static, SignalController> {
+    SIGNALS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+impl SignalController {
+    fn apply(&mut self) {
+        // SAFETY: getpid takes no pointers. Publish the owner before
+        // installing a handler the next fork will inherit.
+        SIGNAL_OWNER.store(unsafe { libc::getpid() }, Ordering::SeqCst);
+        for (signum, saved) in REAPED_SIGNALS.into_iter().zip(&mut self.saved) {
+            let result = if self.guards > 0 || self.groups > 0 {
+                // Capture the entire disposition, including mask and flags.
+                // Read it before selecting a handler so a reaper-only
+                // window preserves an inherited SIG_IGN throughout.
+                let original = match *saved {
+                    Some(action) => action,
+                    None => match signal_action(signum, None) {
+                        Ok(action) => {
+                            *saved = Some(action);
+                            action
+                        }
+                        Err(error) => {
+                            warn_signal_action(signum, &error);
+                            continue;
+                        }
+                    },
+                };
+                let action = if self.guards > 0 {
+                    handler_action(shutdown_handler)
+                } else if original.sa_sigaction == libc::SIG_IGN {
+                    original
+                } else {
+                    handler_action(reap_and_die)
+                };
+                signal_action(signum, Some(&action))
+            } else if let Some(action) = saved.as_ref() {
+                let result = signal_action(signum, Some(action));
+                if result.is_ok() {
+                    *saved = None;
+                }
+                result
+            } else {
+                continue;
+            };
+            if let Err(error) = result {
+                warn_signal_action(signum, &error);
+            }
+        }
+    }
+}
+
+fn handler_action(handler: extern "C" fn(libc::c_int)) -> libc::sigaction {
+    // SAFETY: the zeroed struct is initialized below with a handler and an
+    // empty mask. SA_RESTART preserves the previous libc::signal behavior.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        libc::sigemptyset(&raw mut action.sa_mask);
+        action.sa_sigaction = handler as *const () as usize;
+        action.sa_flags = libc::SA_RESTART;
+        action
+    }
+}
+
+fn signal_action(
+    signum: libc::c_int,
+    action: Option<&libc::sigaction>,
+) -> io::Result<libc::sigaction> {
+    // SAFETY: the zeroed struct is a valid empty action. The optional input
+    // is valid for the call and sigaction fills the output on success.
+    let mut previous = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::sigaction(
+            signum,
+            action.map_or(std::ptr::null(), std::ptr::from_ref),
+            &raw mut previous,
+        )
+    } == 0
+    {
+        Ok(previous)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn warn_signal_action(signum: libc::c_int, error: &io::Error) {
+    crate::output::warn(&format!("cannot manage signal {signum}: {error}"));
+}
+
 /// SIGKILL every registered group. Async-signal-safe.
 fn kill_registered_groups() {
+    // SAFETY: this pointer addresses the interrupted thread's errno. Keep
+    // errors from kill(2) from replacing the interrupted call's error.
+    let errno = unsafe { libc::__errno_location() };
+    let saved = unsafe { *errno };
     for slot in &REAP_PGIDS {
         let pgid = slot.load(Ordering::SeqCst);
         let _ = crate::process::signal_process_group_raw(pgid, libc::SIGKILL);
     }
+    unsafe {
+        *errno = saved;
+    }
 }
 
 extern "C" fn reap_and_die(sig: libc::c_int) {
+    if !is_signal_owner() {
+        return;
+    }
     kill_registered_groups();
     // Back to the default action and re-deliver: brokkr terminates by the
     // signal it was sent, exactly as it did before the reaper existed. The
@@ -585,44 +779,6 @@ extern "C" fn reap_and_die(sig: libc::c_int) {
     unsafe {
         libc::signal(sig, libc::SIG_DFL);
         libc::raise(sig);
-    }
-}
-
-/// Install the reaper handler, remembering what it replaced. A signal brokkr
-/// was started with ignored (a background job's SIGINT) stays ignored.
-fn install_reaper(state: &mut ReapState) {
-    let h: libc::sighandler_t = reap_and_die as *const () as usize;
-    let mut saved = [libc::SIG_DFL; 2];
-    for (i, sig) in REAPED_SIGNALS.iter().enumerate() {
-        // SAFETY: as in `set_handler`; the handler touches only atomics and
-        // async-signal-safe calls.
-        let prev = unsafe { libc::signal(*sig, h) };
-        let original = state.saved.map_or(prev, |s| s[i]);
-        if original == libc::SIG_IGN {
-            set_handler(*sig, libc::SIG_IGN);
-        }
-        saved[i] = original;
-    }
-    state.saved = Some(saved);
-}
-
-fn uninstall_reaper(state: &mut ReapState) {
-    if let Some(saved) = state.saved.take() {
-        for (i, sig) in REAPED_SIGNALS.iter().enumerate() {
-            set_handler(*sig, saved[i]);
-        }
-    }
-}
-
-/// Called when a [`SigtermGuard`] drops: its default dispositions would
-/// otherwise uncover groups still registered.
-fn reinstall_reaper_if_needed() {
-    let mut state = reap_state();
-    if state.live > 0 {
-        install_reaper(&mut state);
-    } else {
-        // The guard just set the defaults; nothing of the reaper's to restore.
-        state.saved = None;
     }
 }
 
@@ -645,16 +801,16 @@ impl GroupReaper {
         if pgid <= 1 {
             return Self { slot: None };
         }
-        let mut state = reap_state();
-        let slot = REAP_PGIDS.iter().position(|s| {
-            s.compare_exchange(0, pgid, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-        });
-        if slot.is_some() {
-            state.live += 1;
-            if state.saved.is_none() && !current_state().guard_active() {
-                install_reaper(&mut state);
+        let mut signals = signal_controller();
+        let slot = REAP_PGIDS
+            .iter()
+            .position(|s| s.load(Ordering::SeqCst) == 0);
+        if let Some(i) = slot {
+            signals.groups += 1;
+            if signals.groups == 1 && signals.guards == 0 {
+                signals.apply();
             }
+            REAP_PGIDS[i].store(pgid, Ordering::SeqCst);
         }
         Self { slot }
     }
@@ -663,17 +819,11 @@ impl GroupReaper {
 impl Drop for GroupReaper {
     fn drop(&mut self) {
         let Some(i) = self.slot else { return };
-        let mut state = reap_state();
+        let mut signals = signal_controller();
         REAP_PGIDS[i].store(0, Ordering::SeqCst);
-        state.live = state.live.saturating_sub(1);
-        if state.live == 0 {
-            if current_state().guard_active() {
-                // The guard owns the dispositions now and restores the
-                // defaults itself when it drops.
-                state.saved = None;
-            } else {
-                uninstall_reaper(&mut state);
-            }
+        signals.groups -= 1;
+        if signals.groups == 0 && signals.guards == 0 {
+            signals.apply();
         }
     }
 }
@@ -684,29 +834,48 @@ impl Drop for GroupReaper {
 /// lane, cargo on the others); grandchildren are the [`GroupReaper`]'s job
 /// while brokkr lives, and `crate::test_orphans`' once it has died unannounced.
 ///
-/// The parent is the spawning THREAD, so the caller must wait on the child
-/// from the thread that spawned it - true of every test runner, which spawns
-/// and waits in one function.
+/// The kernel tracks the spawning thread, which must live as long as the
+/// child does. The getppid check can detect a lost process, while only the
+/// kernel tracks loss of the spawning thread after the signal is armed.
+/// The ordinary launch refuses if it cannot arm this protection.
 pub fn die_with_parent(cmd: &mut std::process::Command) {
     use std::os::unix::process::CommandExt;
 
     // SAFETY: getpid takes no pointers.
     let parent = unsafe { libc::getpid() };
-    let sig = libc::c_ulong::try_from(libc::SIGKILL).unwrap_or(9);
+    let sig = libc::c_ulong::from(libc::SIGKILL.unsigned_abs());
+    let zero: libc::c_ulong = 0;
     // SAFETY: between fork and exec only async-signal-safe calls are allowed;
     // prctl and getppid are both raw syscalls.
     unsafe {
         cmd.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, sig, 0, 0, 0) == 0 && libc::getppid() != parent {
-                // The parent died before the death signal was armed, so it
-                // will never fire: refuse to run an orphan. A raw errno, not
-                // a message: an io::Error with text allocates, which a child
-                // forked from a threaded process must never do.
-                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
-            }
-            Ok(())
+            check_parent_death(
+                parent,
+                || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, sig, zero, zero, zero) != 0 {
+                        Err(io::Error::last_os_error())
+                    } else {
+                        Ok(())
+                    }
+                },
+                || libc::getppid(),
+            )
         });
     }
+}
+
+fn check_parent_death(
+    parent: libc::pid_t,
+    arm: impl FnOnce() -> io::Result<()>,
+    parent_pid: impl FnOnce() -> libc::pid_t,
+) -> io::Result<()> {
+    arm()?;
+    if parent_pid() != parent {
+        // The parent died before the signal was armed. Use a raw errno so
+        // the forked child needs no allocation.
+        return Err(io::Error::from_raw_os_error(libc::ESRCH));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -782,6 +951,110 @@ mod tests {
     use super::*;
 
     #[test]
+    fn failed_mapping_retains_errno_and_can_be_retried_after_a_stop() {
+        static SHARED: AtomicU64 = AtomicU64::new(0);
+        let state = ShutdownCell::new();
+        let error = state
+            .map_shared(|| Err(io::Error::from_raw_os_error(libc::ENOMEM)))
+            .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOMEM));
+
+        state.transition(ShutdownState::enter_guard);
+        let shared = state
+            .map_shared(|| {
+                // Model a request during mmap, before the state is published.
+                state.transition(ShutdownState::request);
+                Ok(&SHARED)
+            })
+            .unwrap();
+        let word = shared.load(Ordering::SeqCst);
+        assert!(ShutdownState::decode(word).should_unwind());
+        assert_eq!(word & !STATE_MASK, NEXT_GENERATION);
+        state.transition(ShutdownState::leave_guard);
+        assert!(ShutdownState::decode(state.load()).admits_launch());
+        assert_eq!(state.load() & !STATE_MASK, NEXT_GENERATION);
+    }
+
+    #[test]
+    fn parent_death_setup_preserves_prctl_failure_and_checks_the_parent() {
+        let denied = check_parent_death(
+            42,
+            || Err(io::Error::from_raw_os_error(libc::EPERM)),
+            || panic!("parent probe after failed prctl"),
+        );
+        assert_eq!(denied.unwrap_err().raw_os_error(), Some(libc::EPERM));
+        let reparented = check_parent_death(42, || Ok(()), || 1);
+        assert_eq!(reparented.unwrap_err().raw_os_error(), Some(libc::ESRCH));
+        assert!(check_parent_death(42, || Ok(()), || 42).is_ok());
+    }
+
+    #[test]
+    fn guard_and_reaper_handoff_preserves_prior_signal_actions() {
+        const CHILD: &str = "BROKKR_TEST_SIGNAL_HANDOFF_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            extern "C" fn previous(_sig: libc::c_int) {}
+
+            let mut interrupt = handler_action(previous);
+            interrupt.sa_sigaction = libc::SIG_IGN;
+            signal_action(libc::SIGINT, Some(&interrupt)).unwrap();
+
+            let mut terminate = handler_action(previous);
+            terminate.sa_flags = 0;
+            // SAFETY: this is the initialized mask of our local action.
+            let added = unsafe { libc::sigaddset(&raw mut terminate.sa_mask, libc::SIGUSR1) };
+            assert_eq!(added, 0);
+            signal_action(libc::SIGTERM, Some(&terminate)).unwrap();
+
+            let disposition = |sig| signal_action(sig, None).unwrap().sa_sigaction;
+            let coop = shutdown_handler as *const () as usize;
+            let reap = reap_and_die as *const () as usize;
+            // Use an out-of-kernel-range PGID so this test owns no real group.
+            let guard = SigtermGuard::install();
+            let group = GroupReaper::register(0x3fff_fff1);
+            let inner = SigtermGuard::install();
+            assert_eq!(disposition(libc::SIGINT), coop);
+            assert_eq!(disposition(libc::SIGTERM), coop);
+            drop(inner);
+            assert_eq!(disposition(libc::SIGTERM), coop);
+            drop(guard);
+            assert_eq!(disposition(libc::SIGINT), libc::SIG_IGN);
+            assert_eq!(disposition(libc::SIGTERM), reap);
+            let guard = SigtermGuard::install();
+            assert_eq!(disposition(libc::SIGINT), coop);
+            drop(group);
+            assert_eq!(disposition(libc::SIGTERM), coop);
+            drop(guard);
+
+            assert_eq!(disposition(libc::SIGINT), libc::SIG_IGN);
+            let restored = signal_action(libc::SIGTERM, None).unwrap();
+            assert_eq!(restored.sa_sigaction, previous as *const () as usize);
+            assert_eq!(restored.sa_flags & libc::SA_RESTART, 0);
+            // SAFETY: sigaction returned the mask in the local action.
+            let member = unsafe { libc::sigismember(&raw const restored.sa_mask, libc::SIGUSR1) };
+            assert_eq!(member, 1);
+            return;
+        }
+        run_signal_case(
+            "shutdown::tests::guard_and_reaper_handoff_preserves_prior_signal_actions",
+            CHILD,
+        );
+    }
+
+    fn run_signal_case(name: &str, env: &str) {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(env, "1")
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+    }
+
+    #[test]
     fn own_process_is_a_descendant_of_its_grandparent() {
         let me = std::process::id();
         let parent_of = |pid: u32| {
@@ -816,7 +1089,14 @@ mod tests {
     /// inner guard leaves the request to the outer one.
     #[test]
     fn leaving_a_guard_reports_the_stop_it_clears() {
-        let _lock = crate::test_scratch::process_global_lock();
+        const CHILD: &str = "BROKKR_TEST_SIGNAL_LEAVE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            run_signal_case(
+                "shutdown::tests::leaving_a_guard_reports_the_stop_it_clears",
+                CHILD,
+            );
+            return;
+        }
         let guard = SigtermGuard::install();
         assert!(!guard.leave(), "no stop, none reported");
 
@@ -832,6 +1112,33 @@ mod tests {
         assert!(should_unwind(), "and leaves it to the outer window");
         assert!(outer.leave());
         assert!(!should_unwind());
+    }
+
+    /// Cleanup after a stop still launches: the scope admits spawns and keeps
+    /// the supervisor from unwinding, and ends with the scope.
+    #[test]
+    fn a_cleanup_scope_admits_launches_while_a_stop_is_pending() {
+        const CHILD: &str = "BROKKR_TEST_CLEANUP_SCOPE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            run_signal_case(
+                "shutdown::tests::a_cleanup_scope_admits_launches_while_a_stop_is_pending",
+                CHILD,
+            );
+            return;
+        }
+        let guard = SigtermGuard::install();
+        request_shutdown();
+        assert!(launch_permit().unwrap().is_none());
+        assert!(should_unwind());
+        {
+            let _cleanup = CleanupScope::enter();
+            let permit = launch_permit().unwrap().expect("cleanup is admitted");
+            assert!(permit.allowed());
+            assert!(!should_unwind());
+        }
+        assert!(launch_permit().unwrap().is_none());
+        assert!(should_unwind());
+        drop(guard);
     }
 
     /// A registration occupies a slot for exactly its guard's lifetime, and

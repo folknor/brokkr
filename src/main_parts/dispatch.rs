@@ -695,7 +695,7 @@ fn run_project(command: Command, detection: &project::Detection) -> Result<(), D
                 range,
                 where_cond: r#where,
                 fields,
-                every,
+                every: every.map(std::num::NonZeroUsize::get),
                 head,
                 tail,
             };

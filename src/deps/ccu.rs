@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize, Serializer};
 
 use super::DepsEvent;
 use super::phase::{Phase, PhaseOutcome};
+use crate::civil_date::{CivilDate, SECONDS_PER_DAY};
 use crate::error::DevError;
 use crate::output;
 
@@ -46,9 +47,9 @@ const INSTALL_HINT: &str = concat!(
 const SUPPORTED_SCHEMA: u32 = 1;
 
 /// Fixed policy age: below this, a crate's latest release is "fresh enough".
-const STALE_DAYS: i64 = 240;
+const STALE_DAYS: u64 = 240;
 /// Fixed policy age at which a stale crate is labelled "abandoned".
-const ABANDONED_DAYS: i64 = 730;
+const ABANDONED_DAYS: u64 = 730;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum OutdatedSeverity {
@@ -137,7 +138,7 @@ pub(super) struct StaleEvent {
     pub(super) version: String,
     /// ISO-8601 timestamp, verbatim from ccu / crates.io.
     pub(super) released_at: String,
-    /// Days since `released_at` as of the run.
+    /// UTC calendar days since `released_at` as of the run.
     pub(super) age_days: u64,
     /// Severity follows `STALE_DAYS` and `ABANDONED_DAYS` below.
     pub(super) severity: StaleSeverity,
@@ -282,7 +283,7 @@ fn parse_output(stdout: &[u8]) -> Result<CcuOutput, String> {
 }
 
 fn outcomes_from_output(parsed: CcuOutput, now: SystemTime) -> Vec<PhaseOutcome> {
-    let clock = now_julian_day(now);
+    let clock = now_unix_day(now);
     let (outdated, stale) = events_from_output(parsed, clock.as_ref().ok().copied());
     let mut stale = match clock {
         Ok(_) => PhaseOutcome::ran(Phase::Stale, stale),
@@ -297,7 +298,7 @@ fn outcomes_from_output(parsed: CcuOutput, now: SystemTime) -> Vec<PhaseOutcome>
     vec![PhaseOutcome::ran(Phase::Outdated, outdated), stale]
 }
 
-fn events_from_output(parsed: CcuOutput, now_jdn: Option<i64>) -> (Vec<DepsEvent>, Vec<DepsEvent>) {
+fn events_from_output(parsed: CcuOutput, now_day: Option<i64>) -> (Vec<DepsEvent>, Vec<DepsEvent>) {
     let mut outdated = Vec::new();
     let mut stale = Vec::new();
     let mut seen_outdated = HashSet::new();
@@ -341,20 +342,21 @@ fn events_from_output(parsed: CcuOutput, now_jdn: Option<i64>) -> (Vec<DepsEvent
             Ok(_) => {}
         }
 
-        if let Some(now_jdn) = now_jdn {
+        if let Some(now_day) = now_day {
             let dated_release = check
                 .latest_released_at
-                .and_then(|date| age_days_from(&date, now_jdn).map(|age_days| (date, age_days)));
+                .and_then(|date| release_unix_day(&date).map(|day| (date, now_day - day)));
             match dated_release {
                 Some((released_at, age_days)) => {
-                    if let Some(severity) = classify_age(age_days)
+                    if let Ok(age_days) = u64::try_from(age_days)
+                        && let Some(severity) = classify_age(age_days)
                         && seen_stale.insert((name.clone(), latest.clone()))
                     {
                         stale.push(DepsEvent::Stale(StaleEvent {
                             krate: name,
                             version: latest,
                             released_at,
-                            age_days: u64::try_from(age_days).unwrap_or(0),
+                            age_days,
                             severity,
                         }));
                     }
@@ -425,7 +427,7 @@ fn upgrade_event(
     }))
 }
 
-fn classify_age(age_days: i64) -> Option<StaleSeverity> {
+fn classify_age(age_days: u64) -> Option<StaleSeverity> {
     if age_days >= ABANDONED_DAYS {
         Some(StaleSeverity::Abandoned)
     } else if age_days >= STALE_DAYS {
@@ -435,45 +437,73 @@ fn classify_age(age_days: i64) -> Option<StaleSeverity> {
     }
 }
 
-/// Returns days between `now` and the date encoded in `released_at`.
-/// Accepts any ISO-8601-like string whose first 10 characters are
-/// `YYYY-MM-DD`; the rest (time, fraction, timezone offset) is
-/// ignored - day granularity is plenty for the 240-day age threshold.
-fn age_days_from(released_at: &str, now_jdn: i64) -> Option<i64> {
-    let (y, mo, d) = parse_iso_date(released_at)?;
-    Some(now_jdn - julian_day(y, mo, d))
-}
-
-fn parse_iso_date(s: &str) -> Option<(i32, u32, u32)> {
-    let bytes = s.as_bytes();
-    if bytes.len() < 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+/// A date-only release names its UTC day directly. A timestamp must carry
+/// a zone because its offset can move it across the UTC day boundary.
+fn release_unix_day(released_at: &str) -> Option<i64> {
+    let (date, time) = released_at.as_bytes().split_at_checked(10)?;
+    if date[4] != b'-' || date[7] != b'-' {
         return None;
     }
-    let year = std::str::from_utf8(&bytes[0..4]).ok()?.parse().ok()?;
-    let month = std::str::from_utf8(&bytes[5..7]).ok()?.parse().ok()?;
-    let day = std::str::from_utf8(&bytes[8..10]).ok()?.parse().ok()?;
-    Some((year, month, day))
+    let year = i32::try_from(decimal(&date[..4])?).ok()?;
+    let day = CivilDate::new(year, decimal(&date[5..7])?, decimal(&date[8..])?)?.unix_days();
+    if time.is_empty() {
+        return Some(day);
+    }
+    let (clock, suffix) = time.split_at_checked(9)?;
+    let [b'T' | b't' | b' ', _, _, b':', _, _, b':', _, _] = clock else {
+        return None;
+    };
+    let hour = decimal(&clock[1..3])?;
+    let minute = decimal(&clock[4..6])?;
+    let second = decimal(&clock[7..])?;
+    if hour >= 24 || minute >= 60 || second >= 60 {
+        return None;
+    }
+    let zone = if let [b'.', fraction @ ..] = suffix {
+        let digits = fraction
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        if digits == 0 {
+            return None;
+        }
+        &fraction[digits..]
+    } else {
+        suffix
+    };
+    let offset = match zone {
+        [b'Z' | b'z'] => 0,
+        [sign @ (b'+' | b'-'), _, _, b':', _, _] => {
+            let hour = decimal(&zone[1..3])?;
+            let minute = decimal(&zone[4..])?;
+            if hour >= 24 || minute >= 60 {
+                return None;
+            }
+            let seconds = i64::from(hour * 3_600 + minute * 60);
+            if *sign == b'-' { -seconds } else { seconds }
+        }
+        _ => return None,
+    };
+    let local_seconds = i64::from(hour * 3_600 + minute * 60 + second);
+    Some(day + (local_seconds - offset).div_euclid(SECONDS_PER_DAY))
 }
 
-/// Julian Day Number for a Gregorian date. Subtracting two JDNs gives
-/// the day difference - no calendar math needed in the caller.
-/// Formula from Richards (2013), via the Wikipedia "Julian day" article.
-fn julian_day(y: i32, mo: u32, d: u32) -> i64 {
-    let a = (14i64 - mo as i64) / 12;
-    let yy = y as i64 + 4800 - a;
-    let mm = mo as i64 + 12 * a - 3;
-    d as i64 + (153 * mm + 2) / 5 + 365 * yy + yy / 4 - yy / 100 + yy / 400 - 32045
+/// Each numeric field in the timestamp is two or four ASCII digits.
+fn decimal(field: &[u8]) -> Option<u32> {
+    field.iter().try_fold(0, |value, &digit| {
+        digit
+            .is_ascii_digit()
+            .then(|| value * 10 + u32::from(digit - b'0'))
+    })
 }
 
-fn now_julian_day(now: SystemTime) -> Result<i64, String> {
+fn now_unix_day(now: SystemTime) -> Result<i64, String> {
     let now_secs = now
         .duration_since(UNIX_EPOCH)
         .map_err(|_| "system clock is before the Unix epoch".to_string())?
         .as_secs();
-    // 2440588 is the JDN of 1970-01-01. as_secs() returns u64;
-    // dividing by 86400 brings it well within i64 range for any
-    // sane wall-clock value.
-    Ok(2440588 + i64::try_from(now_secs / 86400).unwrap_or(0))
+    i64::try_from(now_secs / SECONDS_PER_DAY.unsigned_abs())
+        .map_err(|_| "system clock is outside the supported day range".to_owned())
 }
 
 #[cfg(test)]
@@ -507,7 +537,7 @@ mod tests {
         )
         .unwrap();
 
-        let (outdated, stale) = events_from_output(parsed, Some(julian_day(2023, 1, 1)));
+        let (outdated, stale) = events_from_output(parsed, Some(19_358));
         assert_eq!(outdated.len(), 4);
         assert!(matches!(&outdated[0], DepsEvent::Outdated(event) if event.krate == "valid"));
         assert!(outdated.iter().any(|event| {
@@ -535,7 +565,7 @@ mod tests {
         }"#,
         )
         .unwrap();
-        let (outdated, stale) = events_from_output(parsed, Some(julian_day(2023, 1, 1)));
+        let (outdated, stale) = events_from_output(parsed, Some(19_358));
         for (event, target, severity) in [
             (&outdated[0], "1.0.1", "patch"),
             (&outdated[1], "1.1.0", "minor"),
@@ -568,32 +598,70 @@ mod tests {
     }
 
     #[test]
-    fn parses_iso_with_offset() {
+    fn release_days_use_the_utc_date_on_either_side_of_midnight() {
         assert_eq!(
-            parse_iso_date("2024-11-12T18:34:21.123456+00:00"),
-            Some((2024, 11, 12))
+            release_unix_day("2024-11-12T18:34:21.123456+00:00"),
+            Some(20_039)
         );
+        assert_eq!(release_unix_day("1970-01-01T00:29:59.999+00:30"), Some(-1));
+        assert_eq!(release_unix_day("1970-01-01T00:30:00+00:30"), Some(0));
+        assert_eq!(release_unix_day("1969-12-31T23:30:00-00:30"), Some(0));
+        assert_eq!(release_unix_day("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(release_unix_day("2000-02-29"), Some(11_016));
     }
 
     #[test]
-    fn parses_iso_with_zulu() {
-        assert_eq!(parse_iso_date("2023-04-15T07:00:00Z"), Some((2023, 4, 15)));
+    fn rejects_invalid_dates_times_and_offsets() {
+        for release in [
+            "nope",
+            "2023/04/15",
+            "1900-02-29",
+            "2024-04-31",
+            "2024-+4-10",
+            "2024-00-01",
+            "2024-04-00",
+            "2024-04-15garbage",
+            "2024-04-15T24:00:00Z",
+            "2024-04-15T00:60:00Z",
+            "2024-04-15T00:00:61Z",
+            "2024-04-15T00:00:00.Z",
+            "2024-04-15T00:00:00",
+            "2024-04-15T00:00:00+24:00",
+            "2024-04-15T00:00:00+00:60",
+            "2024-04-15T00:00:00Zjunk",
+        ] {
+            assert_eq!(release_unix_day(release), None, "{release}");
+        }
     }
 
     #[test]
-    fn rejects_garbage() {
-        assert!(parse_iso_date("nope").is_none());
-        assert!(parse_iso_date("2023/04/15").is_none());
-    }
+    fn utc_date_controls_the_threshold_and_invalid_dates_only_gap_stale() {
+        let parsed = parse_output(
+            br#"{"schema_version":1, "checks":[
+                {"dependency":{"name":"boundary","source_file":"Cargo.toml","line_number":1},
+                 "installed":"1.0.0","latest":"1.0.0",
+                 "latest_released_at":"1970-01-01T00:00:00+00:01"},
+                {"dependency":{"name":"invalid","source_file":"Cargo.toml","line_number":2},
+                 "installed":"1.0.0","latest":"2.0.0","target":"2.0.0","severity":"major",
+                 "latest_released_at":"1970-02-29"}
+            ]}"#,
+        )
+        .unwrap();
 
-    #[test]
-    fn julian_day_matches_known_values() {
-        // 1970-01-01 = JDN 2440588
-        assert_eq!(julian_day(1970, 1, 1), 2440588);
-        // 2000-01-01 = JDN 2451545
-        assert_eq!(julian_day(2000, 1, 1), 2451545);
-        // One year later
-        assert_eq!(julian_day(2001, 1, 1) - julian_day(2000, 1, 1), 366);
+        let (outdated, stale) = events_from_output(parsed, Some(239));
+        assert!(matches!(
+            outdated.as_slice(),
+            [DepsEvent::Outdated(event)] if event.krate == "invalid"
+        ));
+        assert!(matches!(
+            stale.as_slice(),
+            [DepsEvent::Stale(event), DepsEvent::CcuIncomplete(gap)]
+                if event.age_days == 240
+                    && event.severity == StaleSeverity::Stale
+                    && event.released_at == "1970-01-01T00:00:00+00:01"
+                    && gap.phase == Phase::Stale
+                    && gap.reason.contains("invalid")
+        ));
     }
 
     #[test]
@@ -606,14 +674,17 @@ mod tests {
     }
 
     #[test]
-    fn julian_day_uses_injected_time_and_rejects_pre_epoch() {
+    fn current_utc_day_uses_injected_time_and_rejects_pre_epoch() {
         let epoch = UNIX_EPOCH;
-        assert_eq!(now_julian_day(epoch).unwrap(), 2440588);
         assert_eq!(
-            now_julian_day(epoch + Duration::from_secs(86400)).unwrap(),
-            2440589
+            now_unix_day(epoch + Duration::from_secs(86_399)).unwrap(),
+            0
         );
-        assert!(now_julian_day(epoch - Duration::from_secs(1)).is_err());
+        assert_eq!(
+            now_unix_day(epoch + Duration::from_secs(86_400)).unwrap(),
+            1
+        );
+        assert!(now_unix_day(epoch - Duration::from_nanos(1)).is_err());
     }
 
     #[test]

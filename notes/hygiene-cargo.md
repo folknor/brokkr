@@ -314,15 +314,15 @@ Reported by: worktree-clean-git-deps, process-and-reservations, config-cli-start
 ## CARGO-044 - Git has one supervisor and several command contracts
 
 Sites: `src/git.rs`, `src/git/tree_state.rs`, `src/worktree.rs`, `src/worktree_lfs.rs`, `src/env.rs`, `src/scope.rs`, `src/gremlins.rs`.
-Commit-subject and HEAD lookups are duplicated. Worktree and LFS readers repeat spawn, status and stderr handling and often report just `git`. The status reader collapses spawn failure, interruption, nonzero status and bad output into `None`, which admission calls "modified" and retention calls "uncommitted work". The inventory refuses the whole walk on any non-UTF-8 name, while status carries it and drops diagnostic priority. From a subdirectory, porcelain is checkout-relative and `ls-files` is invocation-relative. Unmerged stages can repeat an inventory path.
-Enforcement: Git operations around repository identity with native argv, a deadline and typed outcomes. Tests for subdirectory, conflicted-index, non-UTF-8 and missing-Git cases.
+The Git operations in `git.rs`, `git/`, `worktree.rs`, `worktree_lfs.rs`, `scope.rs` and `gremlins.rs` now share one native-argument runner with typed errors and a 120 s read deadline; inventory keeps non-UTF-8 names and lists conflicts once. Still open: retention's summary still says "uncommitted work" when Git failed; `build_info.rs` `git_line` is not on the runner because it sets `LC_ALL=C` and the runner's read takes no env, and `scope.rs` still spawns Git directly (`env.rs` keeps its own 3 s probe by design); worktree removal falls back to filesystem deletion after a Git failure and discards the prune result.
+Enforcement: move the remaining readers onto the runner.
 Reported by: worktree-clean-git-deps, convention-gates, host-fs-output.
 
 ## CARGO-045 - Tree-state policies differ between consumers
 
 Sites: `src/globs.rs`, `src/git/tree_state.rs`.
-Check recognises `.md` and `.markdown` case-insensitively, while measurement hardcodes lowercase `.md`. Install overrides the submodule ignore policy, while measurement, reuse and deletion inherit it. Measurement exempts all of `.brokkr`, tracked files included, while install exempts only untracked state. Reuse accepts three generated-file status shapes without provenance. `ls-tree` / `show` / executable-bit verification is duplicated. The approved-image exemption matches `snapshots/*/approved.png` in every project and compares checkout-relative names against a config-rooted layout.
-Enforcement: central evidence for owned mutations, with each consumer declaring its exemptions, and a policy matrix test.
+Markdown recognition, submodule dirt and `.brokkr` handling are now shared, the toolchain reuse shapes need matching committed bytes and mode, and one blob verifier serves toolchain and Cargo config. The untracked root `Cargo.lock` allowance stays because older slots have no ownership marker. The approved-image exemption still matches `snapshots/*/approved.png` in every project, since scoping it needs the resolved project identity and config root passed through its callers.
+Enforcement: pass project context to the exemption.
 Reported by: worktree-clean-git-deps, visual-projects.
 
 ## CARGO-046 - LFS admission speaks with more certainty than it has

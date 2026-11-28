@@ -5,6 +5,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::error::DevError;
+use crate::lockfile::RunToken;
 use crate::output;
 use crate::test_runner::{KillCause, ObsEvent, Observation, ObservationSink, StreamSource};
 use super::super::watchdog_fired;
@@ -322,12 +323,30 @@ pub(crate) struct AccountingPaths {
 /// Runs kept, newest first.
 pub(super) const ACCOUNTING_RUNS_KEPT: usize = 10;
 
-/// A new run id: wall-clock milliseconds and pid, sortable by start.
+/// A new run id, sortable by its wall-clock millisecond prefix.
 pub(crate) fn new_run_id() -> String {
     let ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
-    format!("{ms}-{}", std::process::id())
+    // Planning can continue without entropy. Opening the accounting record
+    // still claims the directory exclusively, including for a fallback ID.
+    let token = match RunToken::try_mint() {
+        Ok(token) => Some(token),
+        Err(e) => {
+            output::warn(&format!(
+                "could not draw an accounting run token ({e}); using time and pid"
+            ));
+            None
+        }
+    };
+    run_id_at(ms, std::process::id(), token.as_ref())
+}
+
+fn run_id_at(ms: u128, pid: u32, token: Option<&RunToken>) -> String {
+    match token {
+        Some(token) => format!("{ms}-{pid}-{}", token.as_str()),
+        None => format!("{ms}-{pid}"),
+    }
 }
 
 /// Where the runs live.
@@ -335,44 +354,99 @@ pub(crate) fn accounting_base(state_root: &Path) -> PathBuf {
     crate::clean::layout::ProjectState::new(state_root).accounting_dir()
 }
 
-/// A run id is `<ms>-<pid>`; anything else is not a run directory (and, as a
-/// path component, must never be able to name another directory).
+/// Accept the historical and fallback `<ms>-<pid>` alongside the current
+/// `<ms>-<pid>-<token>`. Both are single path components.
 pub(crate) fn is_run_id(name: &str) -> bool {
-    name.split_once('-').is_some_and(|(a, b)| {
-        !a.is_empty()
-            && a.bytes().all(|c| c.is_ascii_digit())
-            && !b.is_empty()
-            && b.bytes().all(|c| c.is_ascii_digit())
-    })
+    let Some((ms, rest)) = name.split_once('-') else {
+        return false;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    let (pid, token) = rest
+        .split_once('-')
+        .map_or((rest, None), |(pid, token)| (pid, Some(token)));
+    digits(ms) && digits(pid) && token.is_none_or(|s| RunToken::parse(s).is_some())
 }
 
 /// Persist the plan and open the journal, before the first test runs.
-pub(crate) fn accounting_open(state_root: &Path, plan: &AccountingPlan) -> Result<AccountingPaths, DevError> {
+pub(crate) fn accounting_open(
+    state_root: &Path,
+    plan: &AccountingPlan,
+) -> Result<AccountingPaths, DevError> {
+    if !is_run_id(&plan.run_id) {
+        return Err(DevError::Build(format!(
+            "invalid accounting run id {:?}",
+            plan.run_id
+        )));
+    }
     let base = accounting_base(state_root);
     let dir = base.join(&plan.run_id);
-    std::fs::create_dir_all(&dir)?;
-    for failure in prune_accounting_runs(&base, &plan.run_id, ACCOUNTING_RUNS_KEPT) {
-        crate::output::warn(&format!("accounting retention: {failure}"));
-    }
     let plan_path = dir.join("plan.json");
     // Compact: a workspace's plan names every pair of every lane, and the
     // file is read by tools, not by eye.
     let body = serde_json::to_vec(plan)
         .map_err(|e| DevError::Build(format!("accounting plan did not serialize: {e}")))?;
-    crate::atomic_write::replace(&plan_path, &body)?;
+    std::fs::create_dir_all(&base)?;
+    std::fs::create_dir(&dir).map_err(|e| {
+        std::io::Error::new(e.kind(), format!("cannot create {}: {e}", output::path(&dir)))
+    })?;
+    crate::atomic_write::replace_no_follow(&plan_path, &body, None)?;
     let journal_path = dir.join("journal.jsonl");
     // Append mode: the watchdog writes through a second descriptor on the
     // same description, and O_APPEND is what keeps the two from overwriting
     // each other's lines.
-    let file = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&journal_path)?;
-    drop(file);
-    let file = std::fs::OpenOptions::new().append(true).open(&journal_path)?;
+    let file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .append(true)
+        .open(&journal_path)?;
     publish_journal_fd(&file)?;
     if let Ok(mut slot) = JOURNAL.lock() {
         *slot = Some(JournalFile { file, failed: None });
     }
     journal_append(&JournalRecord::Opened { run_id: plan.run_id.clone() });
-    Ok(AccountingPaths { plan: plan_path, journal: journal_path })
+    for failure in prune_accounting_runs(&base, &plan.run_id, ACCOUNTING_RUNS_KEPT) {
+        output::warn(&format!("accounting retention: {failure}"));
+    }
+    Ok(AccountingPaths {
+        plan: plan_path,
+        journal: journal_path,
+    })
+}
+
+#[cfg(test)]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn accounting_keeps_legacy_ids_and_refuses_to_overwrite_a_run() {
+    let _journal = JOURNAL_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = crate::test_scratch::scratch("accounting", "exclusive_run");
+    let token = RunToken::parse("0123456789abcdef0123456789abcdef").unwrap();
+    let current = run_id_at(123, 42, Some(&token));
+    let legacy = run_id_at(123, 42, None);
+    assert_eq!(legacy, "123-42");
+    assert_eq!(current, "123-42-0123456789abcdef0123456789abcdef");
+    assert!(is_run_id(&legacy) && is_run_id(&current));
+    assert!(!is_run_id("123-42-0123456789abcdef0123456789abcdef/"));
+    assert_eq!(run_id_millis(&legacy), run_id_millis(&current));
+
+    for run_id in [legacy, current] {
+        let dir = accounting_base(&root).join(&run_id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let plan_path = dir.join("plan.json");
+        let journal_path = dir.join("journal.jsonl");
+        std::fs::write(&plan_path, b"old plan").unwrap();
+        std::fs::write(&journal_path, b"old journal").unwrap();
+        let plan = AccountingPlan {
+            run_id,
+            ..AccountingPlan::default()
+        };
+        assert!(matches!(
+            accounting_open(&root, &plan),
+            Err(DevError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists
+        ));
+        assert_eq!(std::fs::read(&plan_path).unwrap(), b"old plan");
+        assert_eq!(std::fs::read(&journal_path).unwrap(), b"old journal");
+    }
 }
 
 /// The wall-clock milliseconds a run id starts with.

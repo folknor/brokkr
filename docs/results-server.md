@@ -55,14 +55,16 @@ It takes two flags:
 
 At startup the server locks the file, migrates it to the current schema, and
 refuses one written by a newer brokkr. A second server on the same file,
-under any name, exits at once naming the lock. The server then logs one
-line, `serving FILE on ADDR, protocol N`, and serves until stopped. It logs
-failures on stderr, one line each; there is no access log.
+under any name, exits at once naming the lock. On startup stderr shows the
+bound address, protocol and effective admission limits. Failure logs carry a
+server-local request ID where a connection was accepted. Busy replies and
+connection-cap refusals have separate cumulative counts. There is no access
+log.
 
 The server exits `1` when it can't start (an unusable path, a held lock, a
 newer or foreign database, an address it can't bind) or when its database
-worker stops, so a service manager restarts it. It exits `2` for a usage
-error.
+worker stops or the listener fails permanently, so a service manager can
+restart it. It exits `2` for a usage error.
 
 ## Access
 
@@ -180,12 +182,17 @@ The declaration has three keys:
   shell) from the home directory with deploy's own environment. A hook that
   strips `XDG_RUNTIME_DIR`, which `systemctl --user` needs, gets it back
   here, as above, with your uid.
-- **`timeout_secs`** (default 300): the deadline for the whole deploy,
-  including reading its own executable, the restart command and every
-  probe. It runs on the monotonic clock, so time asleep doesn't count.
-  Deploy stops waiting for its work at most a second after the deadline, and
-  starts no restart once it has passed. Writing its last line can still wait
-  on a caller that doesn't read its output.
+- **`timeout_secs`** (default 300): counts from deploy startup and covers
+  the declaration, executable digest, restart command and probes. It uses
+  the monotonic clock, so time asleep doesn't count. Once the declaration is
+  known, deploy stops waiting for its work within a second of the deadline.
+  It starts no restart after the deadline. Writing the last line can still
+  wait on a caller that doesn't read its output.
+
+Deploy reads at most 64 KiB of declaration text and accepts regular files,
+including links to them. It allows up to 5s to load the declaration before
+its configured deadline is known. If loading uses up that deadline, deploy
+fails before restarting the service.
 
 The restart command's output is deploy's own. A command that leaves a
 process behind holding it, one that daemonizes without closing its output,
@@ -206,8 +213,9 @@ is serving at the end.
 Exit status `1` is everything else, with the reason:
 
 - an unreadable or invalid declaration
-- a restart command that fails or outlasts the deadline; deploy tries to
-  kill it, and the command, or what it started, may still complete
+- a restart command that fails or outlasts the deadline. Deploy reports
+  the outcome of trying to kill and reap a command it stops waiting for.
+  The command or what it started may still complete
 - a deadline passed, with the last thing the endpoint said, such as another
   build's digest
 

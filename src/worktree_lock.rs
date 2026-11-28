@@ -99,23 +99,12 @@ fn present(path: &Path) -> Result<bool, DevError> {
 
 /// Whether the commit checked out at `checkout` tracks its root lock.
 fn tracked(checkout: &Path) -> Result<bool, DevError> {
-    let output = crate::output::child::command_output(
-        crate::process::spawn::ChildPolicy::plain_command("git")
-            .args(["ls-tree", "--name-only", "HEAD", "--", LOCK])
-            .current_dir(checkout),
-    )
-    .map_err(|error| DevError::Spawn {
-        program: "git".into(),
-        error,
-    })?;
-    if !output.status.success() {
-        return Err(DevError::Subprocess {
-            program: "git".into(),
-            ending: crate::error::ProcessEnding::from_status(&output.status),
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        });
-    }
-    Ok(!output.stdout.is_empty())
+    let stdout = crate::git::run(
+        checkout,
+        "ls-tree",
+        ["ls-tree", "--name-only", "HEAD", "--", LOCK],
+    )?;
+    Ok(!stdout.is_empty())
 }
 
 /// Bring the worktree's root lock in line with the live tree's, and say

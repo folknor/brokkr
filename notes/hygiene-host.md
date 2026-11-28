@@ -18,8 +18,8 @@ Findings from the hygiene hunt: values with more than one owner, and assumptions
 ## HOST-001 - Cargo home has two resolvers
 
 Sites: `src/user_dirs.rs` (`cargo_home`), `src/rustflags.rs` (`cargo_home`), `src/guard.rs`, `src/build_info.rs`, `src/crit_cmd/stamp.rs`.
-Both try nonempty `CARGO_HOME`, then `HOME/.cargo`, then passwd. `user_dirs` anchors a relative `CARGO_HOME` to the process cwd and returns a relative `HOME` fallback as spelled. `rustflags` anchors both to Cargo's child cwd and returns a typed failure when neither yields a home. So guard enrolment, part of crit's provenance and the actual launch can name different config trees. Install root detection uses the launch resolver but walks paths without the canonicalisation ordinary launch discovery does.
-Enforcement: one pure resolver over an explicit cwd, environment and account lookup. Table tests for absent, empty, relative, symlinked and non-UTF-8 inputs. A text rule against reading these variables outside the resolver.
+One resolver (`user_dirs::resolve_cargo_home`) now owns the rule for all callers. Still open: a text rule against reading `CARGO_HOME` outside the resolver; Cargo 1.99 lexically normalises the home path (a symlink before `..` can pick a different directory) while brokkr keeps 1.98 semantics; install converts `--root` through `display()`.
+Enforcement: the text rule.
 Reported by: test-runner, cargo-integration, launch-and-install, lock, config-cli-startup, host-fs-output, worktree-clean-git-deps.
 
 ## HOST-002 - HOME has several meanings in one invocation
@@ -32,8 +32,8 @@ Reported by: lock, process-and-reservations, results-server-and-stores, config-c
 ## HOST-003 - An explicit user-config path that doesn't exist is silently dropped
 
 Sites: `src/config_parts/user.rs`, `src/env.rs`.
-Startup discards the attempted path on `NotFound`, including an explicit `BROKKR_USER_CONFIG`, so a typo drops the user's gates. `env` calls the resolver again to display absence, and its tests compile out that branch's environment lookup.
-Enforcement: keep a startup record (disabled, absent default, absent explicit, loaded) and report it from `env`. A warning stays inside the config contract; a refusal would need approval.
+An explicit missing path now warns and `env` reports loaded layers from startup provenance. `ConfigSources` still does not record why a layer was absent, so `env` resolves the path again to display absence.
+Enforcement: record the absence reason in `ConfigSources`.
 Reported by: host-fs-output.
 
 ## HOST-004 - Hostname observation is hidden in the config parser
@@ -71,13 +71,6 @@ Parallel libtest uses physical cores, affinity, cache topology and visible cgrou
 Enforcement: one host topology snapshot with machine, affinity, cache and effective-budget fields, a bounded range type, and sysfs fixtures (multisocket, repeated core ids, quota-limited, sparse).
 Reported by: check-orchestration, test-runner, config-cli-startup, host-fs-output.
 
-## HOST-009 - Mount parsing has three owners
-
-Sites: `src/cpu_topology/quota.rs`, `src/lock/cgroup.rs`, `src/host/storage.rs`.
-The quota reader understands escaped mount paths and non-root cgroup mounts. The lock cgroup reader rejects both, so a container can get the quota cap but no cgroup containment. The storage parser's decoding defects are in `bugs.md`.
-Enforcement: one byte-preserving mountinfo decoder with fixtures for Unicode, escapes, bind mounts and rooted cgroups.
-Reported by: host-fs-output.
-
 ## HOST-010 - Storage identity and unknown space vary by caller
 
 Sites: `src/host/storage.rs`, `src/disk_gate.rs`, `src/health.rs`, `src/bench/host_trace.rs`, `src/env.rs`.
@@ -102,15 +95,15 @@ Reported by: check-orchestration, lock, process-and-reservations, results-server
 ## HOST-014 - Clock acquisition and calendar arithmetic leak policy
 
 Sites: `src/boot_clock.rs`, `src/output/child.rs`, `build.rs`, `src/civil_date.rs`, `src/deps/ccu.rs`, `src/bin/fstrim_helper.rs`, `src/bench/runner/mod.rs`, `src/bench/marking.rs`.
-`BootInstant`, `BootElapsed` and `ChildUs` protect units, but production calls the real clocks directly. A failed boot read at run start refuses with a bare I/O error, while the supervisor's end read drops the error into `None`. A negative decoded interval becomes zero. `build.rs` repeats the civil-date algorithm in `civil_date.rs`, and `ccu` has its own date parsing that accepts impossible dates and ignores offsets. Malformed `SOURCE_DATE_EPOCH` gives `unknown`, while a non-UTF-8 one falls back to the wall clock. The fstrim helper ignores its boot-clock error, so a bad read can become a plausible duration. The runner and marking each convert Unix milliseconds, mapping pre-epoch to zero.
-Enforcement: share the calendar core with the build script (it is core-only). One clock interface with paired readings. Fallible span decoding.
+The calendar core is shared with `build.rs`, `ccu` validates dates and offsets, marks refuse pre-epoch time, the fstrim helper checks every clock read, and `BootElapsed::try_decoded_us` exists. Still open: the sidecar bench reader uses the compatibility decoder (warns and shows zero for a negative span); the supervisor drops its end-read cause; pre-epoch zero fallbacks remain in `src/bench/runner/mod.rs`, `src/run_log.rs`, `src/check_cmd/accounting/journal.rs`, `src/check_cmd/binary_timings.rs`, `src/worktree_record.rs` and `src/serve.rs`.
+Enforcement: one clock interface with paired readings, and fallible decoding at the remaining callers.
 Reported by: launch-and-install, host-fs-output, process-and-reservations, worktree-clean-git-deps, bench.
 
 ## HOST-015 - Entropy and identifiers have separate plumbing
 
 Sites: `src/lock_tokens.rs`, `src/db/types.rs`, `src/bin/results_server/identity.rs`, `src/install_step/transaction.rs`, `src/launch/mod.rs`, `src/test_runner/harness_shim.rs`, `src/check_cmd/accounting/journal.rs`, `src/test_runner/hung.rs`, `src/test_orphans.rs`.
-Run tokens read `/dev/urandom` and lose the I/O cause. Run UUIDs open it separately. Deploy uses nonblocking `getrandom` and reports short reads through `last_os_error`. Install transactions use blocking `getrandom`. Launch names use PID, subsecond wall time and a counter. The shim combines PID, wall time and a sequence. Accounting uses milliseconds and PID with a pre-epoch fallback to zero. Hang snapshots use seconds, PID and a sanitised test name. The orphan token caches its first failure for the process, so one transient failure disables later stamping. The inert hold mints a nonce and discards it.
-Enforcement: one injected entropy and id source with explicit failure policy, and exclusive creation for on-disk identities.
+brokkr now shares one fallible 128-bit source, and launch plans, accounting runs, hang snapshots and orphan files are created exclusively. The results server keeps its own nonblocking draw (it is a separate binary with a deploy deadline). The inert test hold still mints a nonce and discards it (`src/lock/hold_protocol.rs`).
+Enforcement: drop the discarded mint.
 Reported by: test-runner, check-orchestration, launch-and-install, lock, results-server-and-stores, visual-projects.
 
 ## HOST-016 - The disk gate guesses where builds write
@@ -193,8 +186,8 @@ Reported by: host-fs-output, results-server-and-stores, process-and-reservations
 ## HOST-028 - Exit codes have several owners
 
 Sites: `src/error.rs` (`result_exit_code`, `EXIT_INTERRUPTED`), `src/main_parts/bootstrap.rs`, `src/check_cmd/verdict.rs`, `src/test_cmd/verdict.rs`, `src/runnables.rs`, `src/visual/engine.rs`, `src/bin/rustc_guard.rs`.
-Startup computes a code for history, then spells `0`, `1` and `130` again at process exit. Check verdict owns a partial code `10` and a literal failure code next to the shared `124` constant. The focused per-test expiry uses the generic failure code, while the phase watchdog uses 124. Run remaps a supervisor outcome to a number and then round-trips it through a receipt policy. The visual summary emits `ExitCode(1)`. Clap exits with its own usage semantics while a dispatch `DevError::Usage` exits 1. Raw wait status has two decoders: one yields `WaitFailed`, the other invents a code from raw bits.
-Enforcement: one process verdict that drives both history and exit, and one child-status decoder. Exhaustive matches and tests for signal, timeout, partial and passthrough.
+One `ProcessVerdict` now drives history and exit, and the error path uses the supervisor's status decoder; every existing exit code is kept. The test runner still reads exit code and signal separately for its journal (`src/test_runner/run.rs`), and the watchdog keeps its own emergency history and exit path for a main thread that fails to unwind (`src/check_cmd/watchdog.rs`). A missing launch receipt can also mean the helper ran but failed to create it, which the parent still fails.
+Enforcement: move the test runner onto the shared decoder.
 Reported by: test-runner, launch-and-install, lock, process-and-reservations, results-server-and-stores, config-cli-startup, host-fs-output, visual-projects.
 
 ## HOST-029 - The tunables inventory is partial
@@ -251,6 +244,6 @@ Reported by: host-fs-output.
 ## HOST-033 - env tool probes conflate failure modes
 
 Sites: `src/env.rs`, `src/output/child.rs`, `src/git.rs`, `src/cli/visibility.rs`.
-`env` runs `--version` on the inherited PATH and cwd and assumes the first stdout line has a digit-leading token. Spawn failure, nonzero exit and incomplete capture all show as `not found`. The command-output adapter has no wall limit, so a wrapper can hang `env`. Cargo metadata is a prerequisite even for CPU and memory facts. The Git revision reimplements the Git reader's `rev-parse HEAD`. The tool catalogue omits pnpm for litehtml.
-Enforcement: bounded injected probes that report missing, failed, timed out and unrecognised separately.
+Probes now have deadlines and report each failure mode, and Cargo metadata affects only the target row. `env` still has its own 3 s HEAD probe because `git::head` has a fixed 120 s budget; it should call `git::head` once that accepts a deadline. The tool catalogue omits pnpm for litehtml (`src/cli/visibility.rs`). Command history, recorded after `env` prints, still reads Git with the 120 s HEAD budget and five unbounded tree-state captures (`src/history_cmd.rs`, `src/git/tree_state.rs`).
+Enforcement: a caller deadline on `git::head`, and pnpm in the catalogue.
 Reported by: host-fs-output, visual-projects.

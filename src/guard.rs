@@ -79,11 +79,10 @@ fn guard_bin_path() -> Result<PathBuf, DevError> {
 /// is the path only when it is the only candidate (including the
 /// neither-exists case, where a fresh install should create the modern name).
 fn cargo_config_path() -> Result<PathBuf, DevError> {
-    let cargo_home = crate::user_dirs::cargo_home().ok_or_else(|| {
-        DevError::Config(
-            "neither $CARGO_HOME nor $HOME is set - cannot locate the cargo config".into(),
-        )
-    })?;
+    // Enrollment uses this invocation's directory and environment. If the
+    // cwd has no absolute spelling, same-process lookup can still use `.`.
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let cargo_home = crate::user_dirs::cargo_home(&cwd, |name| std::env::var_os(name))?;
     Ok(crate::rustflags::selected_config_file(&cargo_home)
         .unwrap_or_else(|| cargo_home.join("config.toml")))
 }

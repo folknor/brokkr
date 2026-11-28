@@ -3,13 +3,15 @@
 //! `host`'s, the store observations `health`'s.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::config::ResolvedPaths;
-use crate::context::{bootstrap, bootstrap_config};
+use crate::context::bootstrap_config;
 use crate::datasets::status::DatasetStatus;
 use crate::error::DevError;
 use crate::host::storage::StorageInfo;
 use crate::output;
+use crate::output::child::{CaptureCap, ProbeFailure, run_probe};
 use crate::project::Project;
 
 /// Environment information for `brokkr env`.
@@ -47,17 +49,22 @@ pub struct UserConfigStatus {
 /// Collect all environment information.
 pub fn collect(
     paths: &ResolvedPaths,
-    target_dir: &Path,
+    target_dir: Option<&Path>,
     project: &Project,
     project_root: &Path,
+    invocation_dir: &Path,
     sources: &crate::config::ConfigSources,
 ) -> EnvInfo {
-    let storage_paths: [(&str, &Path); 3] = [
-        ("data", &paths.data_dir),
-        ("scratch", &paths.scratch_dir),
+    let storage_paths = [
+        ("data", Some(paths.data_dir.as_path())),
+        ("scratch", Some(paths.scratch_dir.as_path())),
         ("target", target_dir),
     ];
-    let probed = crate::host::storage::probe_paths(&storage_paths);
+    let probe_paths: Vec<_> = storage_paths
+        .iter()
+        .filter_map(|&(label, path)| path.map(|path| (label, path)))
+        .collect();
+    let probed = crate::host::storage::probe_paths(&probe_paths);
     let storage = storage_paths
         .iter()
         .map(|(label, _)| {
@@ -74,7 +81,7 @@ pub fn collect(
         memory: crate::host::memory::collect(),
         drives: collect_drives(paths),
         storage,
-        tools: collect_tools(project, project_root),
+        tools: collect_tools(project, project_root, invocation_dir),
         datasets: paths.dataset_status(project_root),
         user_config: collect_user_config(sources),
     }
@@ -88,23 +95,31 @@ pub(crate) fn cmd_env(
     build_root: &crate::project::BuildRoot,
     sources: &crate::config::ConfigSources,
 ) -> Result<(), DevError> {
-    let pi = bootstrap(build_root)?;
+    let interrupts = crate::shutdown::SigtermGuard::install();
     let paths = bootstrap_config(dev_config, project_root)?;
-    let target_dir = crate::config::host_target_dir(
-        dev_config,
-        &paths.hostname,
-        project_root.as_path(),
-        &pi.target_dir,
-    );
+    let target_dir =
+        resolve_target_dir(dev_config, &paths.hostname, project_root.as_path(), || {
+            cargo_target_dir(build_root.as_path())
+        });
+    if crate::shutdown::is_shutdown_requested() {
+        return Err(DevError::Interrupted);
+    }
 
     let info = collect(
         &paths,
-        &target_dir,
+        target_dir.as_deref().ok(),
         project,
         project_root.as_path(),
+        build_root.as_path(),
         sources,
     );
+    if crate::shutdown::is_shutdown_requested() {
+        return Err(DevError::Interrupted);
+    }
     print(&info);
+    if let Err(reason) = target_dir {
+        output::warn(&format!("target storage is unavailable ({reason})"));
+    }
     print_fstrim(&crate::fstrim::env_status());
     crate::health::print_env(project_root.as_path());
     if let Some(note) = crate::config::unmatched_host_note(dev_config, &paths.hostname) {
@@ -112,14 +127,74 @@ pub(crate) fn cmd_env(
             "{note}. Host-specific settings are ignored and defaults apply."
         ));
     }
+    if interrupts.leave() {
+        return Err(DevError::Interrupted);
+    }
     Ok(())
+}
+
+fn resolve_target_dir(
+    config: &crate::config::DevConfig,
+    hostname: &str,
+    project_root: &Path,
+    cargo_target: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<PathBuf, String> {
+    // An empty fallback lets the shared resolver report whether the host
+    // configured a path. Only the target row needs a Cargo query.
+    let configured = crate::config::host_target_dir(config, hostname, project_root, Path::new(""));
+    if configured.as_os_str().is_empty() {
+        cargo_target()
+    } else {
+        Ok(configured)
+    }
+}
+
+fn cargo_target_dir(build_root: &Path) -> Result<PathBuf, String> {
+    use crate::cargo::metadata::Query;
+
+    if !build_root
+        .ancestors()
+        .any(|dir| dir.join("Cargo.toml").exists())
+    {
+        return Err(format!(
+            "no Cargo.toml in {} or its parents",
+            output::path(build_root)
+        ));
+    }
+    let target_override = crate::build::cargo_target_dir_override(build_root);
+    let env = target_override
+        .as_deref()
+        .map(|dir| ("CARGO_TARGET_DIR", dir));
+    let args = Query::workspace().cargo_args();
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    // Keep the shared query, Cargo policy and decoder. The workspace loader
+    // has no wall limit, and this diagnostic only needs the target directory.
+    let result = run_probe(
+        "cargo",
+        &args,
+        build_root,
+        env.as_slice(),
+        output::SpawnProfile::Cargo { phase: None },
+        Duration::from_secs(5),
+        CaptureCap::CARGO,
+    )
+    .map_err(|error| format!("cargo metadata {error}"))?;
+    target_dir_from_metadata(&result.stdout)
+}
+
+fn target_dir_from_metadata(stdout: &[u8]) -> Result<PathBuf, String> {
+    let metadata: crate::cargo::metadata::CargoMetadata = serde_json::from_slice(stdout)
+        .map_err(|error| format!("cargo metadata returned invalid JSON ({error})"))?;
+    if metadata.target_directory.is_empty() {
+        return Err("cargo metadata did not report a target directory".to_owned());
+    }
+    Ok(PathBuf::from(metadata.target_directory))
 }
 
 /// Report the user layer recorded by startup detection. Reading its entries in
 /// isolation would reject valid references to project presets and recomposing
 /// here could report a different file state from the config brokkr loaded.
 fn collect_user_config(sources: &crate::config::ConfigSources) -> Option<UserConfigStatus> {
-    let configured_path = configured_user_config_path();
     match sources.user_layer() {
         Some(user) => Some(UserConfigStatus {
             path: user.path.clone(),
@@ -129,7 +204,9 @@ fn collect_user_config(sources: &crate::config::ConfigSources) -> Option<UserCon
             results_server: user.results_server.as_ref().map(|s| s.shown.clone()),
         }),
         None => Some(UserConfigStatus {
-            path: configured_path?,
+            // Composition records only loaded layers. Recover the display
+            // path here without opening the file a second time.
+            path: configured_user_config_path()?,
             present: false,
             textlint: 0,
             script_checks: 0,
@@ -420,63 +497,88 @@ fn push_drive(out: &mut Vec<(String, String)>, label: &str, value: Option<&str>)
 /// One version row per tool the project's applicable commands use (their
 /// command specs name them, `crate::cli::tools_in`), then the project's own
 /// git revision.
-fn collect_tools(project: &Project, project_root: &Path) -> Vec<(String, String)> {
+fn collect_tools(
+    project: &Project,
+    project_root: &Path,
+    invocation_dir: &Path,
+) -> Vec<(String, String)> {
+    // Tool dependencies such as litehtml's pnpm belong in the command catalogue.
     let mut tools: Vec<(String, String)> = crate::cli::tools_in(project)
         .into_iter()
-        .map(|name| (name.to_owned(), read_tool_version(name, &["--version"])))
+        .map(|name| {
+            let probe = run_short_probe(name, &["--version"], invocation_dir);
+            (name.to_owned(), format_tool_version(probe))
+        })
         .collect();
     tools.push((project.name().to_owned(), read_git_rev(project_root)));
     tools
 }
 
-/// Run a command and extract the version from its first line of stdout.
-fn read_tool_version(name: &str, args: &[&str]) -> String {
-    let output = match crate::output::child::command_output(
-        crate::process::spawn::ChildPolicy::plain_command(name).args(args),
-    ) {
-        Ok(o) => o,
-        Err(_) => return "not found".to_owned(),
-    };
-
-    if !output.status.success() {
-        return "not found".to_owned();
-    }
-
-    extract_version_from_stdout(&output.stdout)
+fn run_short_probe(
+    name: &str,
+    args: &[&str],
+    cwd: &Path,
+) -> Result<output::CapturedOutput, ProbeFailure> {
+    run_probe(
+        name,
+        args,
+        cwd,
+        &[],
+        output::SpawnProfile::Plain,
+        Duration::from_secs(3),
+        CaptureCap {
+            stdout: 16 * 1024,
+            stderr: 16 * 1024,
+        },
+    )
 }
 
-fn extract_version_from_stdout(stdout: &[u8]) -> String {
-    let text = String::from_utf8_lossy(stdout);
-    let first_line = text.lines().next().unwrap_or("unknown");
-    // Find the first word that starts with a digit (the version number).
-    // Handles "cargo 1.95.0-nightly (...)" and "osmium version 1.19.0".
-    first_line
-        .split_whitespace()
-        .find(|w| w.as_bytes().first().is_some_and(u8::is_ascii_digit))
-        .unwrap_or("unknown")
-        .to_owned()
+fn format_tool_version(probe: Result<output::CapturedOutput, ProbeFailure>) -> String {
+    let output = match probe {
+        Ok(output) => output,
+        Err(error) => return error.to_string(),
+    };
+    let bytes = if output.stdout.iter().all(u8::is_ascii_whitespace) {
+        &output.stderr
+    } else {
+        &output.stdout
+    };
+    extract_version(bytes).unwrap_or_else(|| "unrecognised version output".to_owned())
+}
+
+fn extract_version(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let line = text.lines().find(|line| !line.trim().is_empty())?;
+    // A version starts with a numeric major and minor, optionally with v.
+    // Read the first nonblank line so later build metadata cannot win.
+    line.split_whitespace()
+        .find(|word| {
+            let number = word.strip_prefix('v').unwrap_or(word);
+            number.split_once('.').is_some_and(|(major, rest)| {
+                !major.is_empty()
+                    && major.bytes().all(|byte| byte.is_ascii_digit())
+                    && rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                    && rest.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'+' | b'-' | b'_')
+                    })
+            })
+        })
+        .map(str::to_owned)
 }
 
 /// Get the current fixed-width git short rev for the project.
 fn read_git_rev(project_root: &Path) -> String {
-    let output = match crate::output::child::command_output(
-        crate::process::spawn::ChildPolicy::plain_command("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(project_root),
-    ) {
-        Ok(o) => o,
-        Err(_) => return "unknown".to_owned(),
+    // The shared Git reader has its own checkout-wide read budget. Reuse
+    // the commit parser here and run HEAD under the short probe deadline.
+    let output = match run_short_probe("git", &["rev-parse", "HEAD"], project_root) {
+        Ok(output) => output,
+        Err(error) => return error.to_string(),
     };
-
-    if !output.status.success() {
-        return "unknown".to_owned();
-    }
-
     let full = String::from_utf8_lossy(&output.stdout);
     full.trim()
         .parse::<crate::git::Commit>()
         .map(|commit| commit.short().to_string())
-        .unwrap_or_else(|_| "unknown".to_owned())
+        .unwrap_or_else(|_| "unrecognised revision output".to_owned())
 }
 
 #[cfg(test)]
@@ -574,57 +676,119 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // extract_version_from_stdout
+    // Version and target probes
     // -----------------------------------------------------------------------
 
     #[test]
     fn version_from_cargo_output() {
         let stdout = b"cargo 1.95.0-nightly (abc123 2025-01-01)";
-        assert_eq!(extract_version_from_stdout(stdout), "1.95.0-nightly");
+        assert_eq!(extract_version(stdout).as_deref(), Some("1.95.0-nightly"));
     }
 
     #[test]
     fn version_from_osmium_output() {
         let stdout = b"osmium version 1.19.0\n";
-        assert_eq!(extract_version_from_stdout(stdout), "1.19.0");
+        assert_eq!(extract_version(stdout).as_deref(), Some("1.19.0"));
     }
 
     #[test]
     fn version_from_samply_output() {
         let stdout = b"samply 0.12.0";
-        assert_eq!(extract_version_from_stdout(stdout), "0.12.0");
+        assert_eq!(extract_version(stdout).as_deref(), Some("0.12.0"));
     }
 
     #[test]
     fn version_from_empty_output() {
-        assert_eq!(extract_version_from_stdout(b""), "unknown");
+        assert_eq!(extract_version(b""), None);
     }
 
     #[test]
     fn version_from_no_digit_word() {
-        // No word starts with a digit - should fall back to "unknown".
         let stdout = b"some tool running fine";
-        assert_eq!(extract_version_from_stdout(stdout), "unknown");
+        assert_eq!(extract_version(stdout), None);
     }
 
     #[test]
-    fn version_picks_first_digit_word_not_later() {
-        // Two digit-words: should return the first one.
-        let stdout = b"tool 2.0.0 built 3.1.4";
-        assert_eq!(extract_version_from_stdout(stdout), "2.0.0");
+    fn version_picks_the_first_version_word_past_a_build_number() {
+        let stdout = b"tool build 42 version 2.0.0 with lib 3.1.4";
+        assert_eq!(extract_version(stdout).as_deref(), Some("2.0.0"));
     }
 
     #[test]
     fn version_only_uses_first_line() {
         // Second line has a version, first line does not.
         let stdout = b"Welcome to tool\n1.2.3 is the version";
-        assert_eq!(extract_version_from_stdout(stdout), "unknown");
+        assert_eq!(extract_version(stdout), None);
     }
 
     #[test]
     fn version_from_single_version_word() {
         let stdout = b"3.14.159";
-        assert_eq!(extract_version_from_stdout(stdout), "3.14.159");
+        assert_eq!(extract_version(stdout).as_deref(), Some("3.14.159"));
+    }
+
+    #[test]
+    fn version_accepts_a_v_prefix_after_blank_lines() {
+        assert_eq!(
+            extract_version(b"\r\n \n v24.1.0\n").as_deref(),
+            Some("v24.1.0")
+        );
+    }
+
+    #[test]
+    fn version_falls_back_to_stderr_for_blank_stdout() {
+        let format = |stdout: &[u8]| {
+            format_tool_version(Ok(output::CapturedOutput {
+                ending: output::Ending::Exited(0),
+                stdout: stdout.to_vec(),
+                stderr: b"tool 2.0.0\n".to_vec(),
+                elapsed: Duration::ZERO,
+            }))
+        };
+        assert_eq!(format(b" \n"), "2.0.0");
+        assert_eq!(format(b"tool 1.0.0\n"), "1.0.0");
+        assert_eq!(
+            format(b"wrapper said hello\n"),
+            "unrecognised version output"
+        );
+        assert_eq!(format_tool_version(Err(ProbeFailure::Missing)), "not found");
+    }
+
+    #[test]
+    fn a_host_target_skips_cargo_and_an_unset_target_uses_it() {
+        let root = crate::test_scratch::scratch("env", "host-target-dir");
+        std::fs::write(
+            root.join("brokkr.toml"),
+            "project = \"brokkr\"\n[buildhost]\ntarget = \"fast/target\"\n",
+        )
+        .unwrap();
+        let (_, config, _, _) = crate::config::load_with_sources(&root).unwrap();
+        let target = resolve_target_dir(&config, "buildhost", &root, || {
+            panic!("host target should have skipped Cargo")
+        });
+        assert_eq!(target.unwrap(), root.join("fast/target"));
+        let cargo = root.join("cargo-target");
+        let target = resolve_target_dir(&config, "anotherhost", &root, || Ok(cargo.clone()));
+        assert_eq!(target.unwrap(), cargo);
+        let target =
+            resolve_target_dir(&config, "anotherhost", &root, || Err("no metadata".into()));
+        assert_eq!(target, Err("no metadata".to_owned()));
+    }
+
+    #[test]
+    fn metadata_requires_a_target_directory() {
+        let stdout =
+            br#"{"packages":[],"workspace_members":[],"target_directory":"/cargo-target"}"#;
+        assert_eq!(
+            target_dir_from_metadata(stdout).unwrap(),
+            Path::new("/cargo-target")
+        );
+        let stdout = br#"{"packages":[],"workspace_members":[]}"#;
+        assert_eq!(
+            target_dir_from_metadata(stdout),
+            Err("cargo metadata did not report a target directory".to_owned())
+        );
+        assert!(target_dir_from_metadata(b"wrapper message only").is_err());
     }
 
     // -----------------------------------------------------------------------

@@ -10,6 +10,7 @@ use std::fmt;
 use std::io::Read;
 use std::path::Path;
 use std::str::FromStr;
+use std::time::{Duration, Instant};
 
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -544,6 +545,246 @@ fn hash_file(path: &Path) -> Result<Xxh128, DevError> {
     }
 
     Ok(Xxh128(hasher.digest128().to_be_bytes()))
+}
+
+const HISTORICAL_DIGEST_MAX_BYTES: u64 = 256 * 1024 * 1024;
+const HISTORICAL_DIGEST_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug)]
+pub(crate) enum HistoricalDigestError {
+    RelativePath,
+    NotRegular,
+    TooLarge(u64),
+    Changed,
+    TimedOut,
+    WorkerStopped,
+    Io {
+        operation: &'static str,
+        source: std::io::Error,
+    },
+}
+
+impl fmt::Display for HistoricalDigestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RelativePath => f.write_str("the recorded path is relative"),
+            Self::NotRegular => f.write_str("the path does not name a regular file"),
+            Self::TooLarge(max) => write!(f, "the file exceeds the {max}-byte limit"),
+            Self::Changed => {
+                f.write_str("the file changed or its size disagreed with its metadata")
+            }
+            Self::TimedOut => f.write_str("the verification deadline expired"),
+            Self::WorkerStopped => f.write_str("the verification worker stopped without a result"),
+            Self::Io { operation, source } => write!(f, "{operation}: {source}"),
+        }
+    }
+}
+
+fn historical_io(operation: &'static str) -> impl FnOnce(std::io::Error) -> HistoricalDigestError {
+    move |source| HistoricalDigestError::Io { operation, source }
+}
+
+/// Read a current file named by stored provenance, within a byte and wait
+/// budget. A filesystem syscall can outlast the deadline, so the query
+/// waits on a reply rather than making the worker's syscalls itself.
+pub(crate) fn historical_file_digest(path: &Path) -> Result<FileDigest, HistoricalDigestError> {
+    if !path.is_absolute() {
+        return Err(HistoricalDigestError::RelativePath);
+    }
+    let path = path.to_owned();
+    let deadline = Instant::now() + HISTORICAL_DIGEST_TIMEOUT;
+    let (send, recv) = std::sync::mpsc::sync_channel(1);
+    let _worker = std::thread::Builder::new()
+        .name("sidecar-binary-digest".into())
+        .spawn(move || {
+            let digest = read_historical_file_digest(&path, HISTORICAL_DIGEST_MAX_BYTES, || {
+                Instant::now() >= deadline
+            });
+            // A dropped receiver means the caller stopped waiting.
+            send.send(digest).is_ok()
+        })
+        .map_err(historical_io("cannot start the verification worker"))?;
+    match recv.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(digest) => digest,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(HistoricalDigestError::TimedOut),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(HistoricalDigestError::WorkerStopped)
+        }
+    }
+}
+
+fn read_historical_file_digest(
+    path: &Path,
+    max_bytes: u64,
+    expired: impl Fn() -> bool,
+) -> Result<FileDigest, HistoricalDigestError> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let check_deadline = || {
+        if expired() {
+            Err(HistoricalDigestError::TimedOut)
+        } else {
+            Ok(())
+        }
+    };
+    check_deadline()?;
+    // O_PATH pins the resolved inode without opening a FIFO or invoking a
+    // device driver. Reopen that same inode only after checking its type.
+    let anchor = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_PATH)
+        .open(path)
+        .map_err(historical_io("cannot resolve the recorded path"))?;
+    check_deadline()?;
+    let opened = anchor
+        .metadata()
+        .map_err(historical_io("cannot inspect the recorded file"))?;
+    if !opened.is_file() {
+        return Err(HistoricalDigestError::NotRegular);
+    }
+    if opened.len() > max_bytes {
+        return Err(HistoricalDigestError::TooLarge(max_bytes));
+    }
+    check_deadline()?;
+    let file = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(format!("/proc/self/fd/{}", anchor.as_raw_fd()))
+        .map_err(historical_io(
+            "cannot open the resolved file through procfs",
+        ))?;
+    let before = FileStamp::of(&opened);
+    let mut reader = file.take(max_bytes.saturating_add(1));
+    let mut hasher = Xxh3::new();
+    let mut buf = vec![0_u8; 64 * 1024];
+    let mut seen = 0_u64;
+    loop {
+        check_deadline()?;
+        let n = reader
+            .read(&mut buf)
+            .map_err(historical_io("cannot read the file"))?;
+        if n == 0 {
+            break;
+        }
+        seen += n as u64;
+        if seen > max_bytes {
+            return Err(HistoricalDigestError::TooLarge(max_bytes));
+        }
+        hasher.update(&buf[..n]);
+    }
+
+    check_deadline()?;
+    let after = reader
+        .get_ref()
+        .metadata()
+        .map_err(historical_io("cannot recheck the open file"))?;
+    check_deadline()?;
+    let named =
+        std::fs::metadata(path).map_err(historical_io("cannot recheck the recorded path"))?;
+    check_deadline()?;
+    if seen != opened.len()
+        || before != FileStamp::of(&after)
+        || before != FileStamp::of(&named)
+        || opened.dev() != named.dev()
+    {
+        return Err(HistoricalDigestError::Changed);
+    }
+    Ok(FileDigest::new(Xxh128(hasher.digest128().to_be_bytes())))
+}
+
+#[cfg(test)]
+mod historical_digest_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use std::cell::Cell;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn historical_file_must_be_absolute_and_regular() {
+        let root = crate::test_scratch::scratch("preflight", "historical_file_type");
+        let fifo = root.join("fifo");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: the path is a live NUL-terminated string.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let link = root.join("link");
+        symlink(&fifo, &link).unwrap();
+        for path in [&root, &fifo, &link] {
+            assert!(matches!(
+                read_historical_file_digest(path, 64, || false),
+                Err(HistoricalDigestError::NotRegular)
+            ));
+        }
+        assert!(matches!(
+            historical_file_digest(Path::new("relative")),
+            Err(HistoricalDigestError::RelativePath)
+        ));
+    }
+
+    #[test]
+    fn historical_file_reports_missing_files_and_expired_checks() {
+        let root = crate::test_scratch::scratch("preflight", "historical_file_missing");
+        let missing = root.join("missing");
+        assert!(matches!(
+            read_historical_file_digest(&missing, 64, || false),
+            Err(HistoricalDigestError::Io { operation: "cannot resolve the recorded path", source })
+                if source.kind() == std::io::ErrorKind::NotFound
+        ));
+        assert!(matches!(
+            read_historical_file_digest(&missing, 64, || true),
+            Err(HistoricalDigestError::TimedOut)
+        ));
+    }
+
+    #[test]
+    fn historical_digest_matches_file_digest_and_enforces_byte_limit() {
+        let root = crate::test_scratch::scratch("preflight", "historical_file_limit");
+        let file = root.join("binary");
+        std::fs::write(&file, b"abc").unwrap();
+        let link = root.join("binary-link");
+        symlink(&file, &link).unwrap();
+        assert_eq!(
+            read_historical_file_digest(&link, 3, || false).unwrap(),
+            compute_file_digest(&file).unwrap()
+        );
+        assert!(matches!(
+            read_historical_file_digest(&file, 2, || false),
+            Err(HistoricalDigestError::TooLarge(2))
+        ));
+        let checks = Cell::new(0);
+        assert!(matches!(
+            read_historical_file_digest(&file, 3, || {
+                // Grow the file after its metadata passed the initial check.
+                if checks.get() == 2 {
+                    std::fs::write(&file, b"abcd").unwrap();
+                }
+                checks.set(checks.get() + 1);
+                false
+            }),
+            Err(HistoricalDigestError::TooLarge(3))
+        ));
+    }
+
+    #[test]
+    fn historical_digest_refuses_a_replacement_after_open() {
+        let root = crate::test_scratch::scratch("preflight", "historical_file_replaced");
+        let file = root.join("binary");
+        let replacement = root.join("replacement");
+        std::fs::write(&file, b"abc").unwrap();
+        std::fs::write(&replacement, b"xyz").unwrap();
+        let checks = Cell::new(0);
+        assert!(matches!(
+            read_historical_file_digest(&file, 3, || {
+                if checks.get() == 2 {
+                    std::fs::rename(&replacement, &file).unwrap();
+                }
+                checks.set(checks.get() + 1);
+                false
+            }),
+            Err(HistoricalDigestError::Changed)
+        ));
+    }
 }
 
 /// Compute the XXH128 digest of a directory tree.

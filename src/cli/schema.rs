@@ -321,6 +321,7 @@ Examples:
 In depth: `brokkr man measure`.",
         group(ArgGroup::new("sample_view").args(&["samples", "stat"]).multiple(false)),
         group(ArgGroup::new("phased_view").args(&["samples", "stat", "counters"]).multiple(false)),
+        group(ArgGroup::new("counter_view").args(&["counters"])),
     )]
     Sidecar(SidecarCmd),
     /// Clean build artifacts and scratch data.
@@ -1211,8 +1212,8 @@ pub(crate) struct SidecarCmd {
 
     /// Show a specific run index (0-based), or "all" for all runs. Defaults to the best run.
     /// For a script-bench run, the iteration: by default its result's, or
-    /// the last one for a run without a result.
-    #[arg(long)]
+    /// the last one for a run without a result. Refused with --compare.
+    #[arg(long, conflicts_with = "compare")]
     pub(crate) run: Option<String>,
 
     /// For a script-bench run, the child (0-based, launch order) of each
@@ -1230,7 +1231,7 @@ pub(crate) struct SidecarCmd {
     /// `--grep s1a_`). Requires --counters. A run emitting a progress
     /// counter every 64 blobs otherwise buries the ~30 lines that
     /// matter under a full dump.
-    #[arg(long, requires = "counters", value_name = "SUBSTR")]
+    #[arg(long, requires = "counter_view", value_name = "SUBSTR")]
     pub(crate) grep: Option<String>,
 
     /// Restrict the view to one call stream of a library-harness run
@@ -1240,7 +1241,8 @@ pub(crate) struct SidecarCmd {
     #[arg(long, value_name = "CALL_ID", conflicts_with = "compare")]
     pub(crate) call: Option<String>,
 
-    /// Filter samples by time range in seconds (e.g. "10.0..82.0"). Requires --samples or --stat.
+    /// Filter samples by a finite, ordered time range in seconds (e.g. "10.0..82.0").
+    /// Requires --samples or --stat.
     #[arg(long, requires = "sample_view")]
     pub(crate) range: Option<String>,
 
@@ -1257,9 +1259,9 @@ pub(crate) struct SidecarCmd {
     )]
     pub(crate) fields: Vec<String>,
 
-    /// Output every Nth sample (downsample). Requires --samples or --stat.
+    /// Output every Nth sample, with N greater than zero. Requires --samples or --stat.
     #[arg(long, requires = "sample_view")]
-    pub(crate) every: Option<usize>,
+    pub(crate) every: Option<std::num::NonZeroUsize>,
 
     /// Output only the first N samples. Requires --samples or --stat.
     #[arg(long, requires = "sample_view")]
@@ -1268,6 +1270,105 @@ pub(crate) struct SidecarCmd {
     /// Output only the last N samples. Requires --samples or --stat.
     #[arg(long, requires = "sample_view")]
     pub(crate) tail: Option<usize>,
+}
+
+#[cfg(test)]
+mod sidecar_args_tests {
+    use super::Cli;
+    use clap::{Parser, error::ErrorKind};
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(
+            ["brokkr", "sidecar"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )
+    }
+
+    #[test]
+    fn sidecar_views_are_mutually_exclusive() {
+        let views: &[&[&str]] = &[
+            &["--samples"],
+            &["--markers"],
+            &["--durations"],
+            &["--counters"],
+            &["--stalls"],
+            &["--stat", "rss"],
+        ];
+        for (index, view) in views.iter().enumerate() {
+            let mut single = vec!["uuid"];
+            single.extend_from_slice(view);
+            assert!(parse(&single).is_ok(), "{single:?}");
+            for other in &views[index + 1..] {
+                let mut both = single.clone();
+                both.extend_from_slice(other);
+                assert!(
+                    matches!(parse(&both), Err(err) if err.kind() == ErrorKind::ArgumentConflict),
+                    "{both:?}"
+                );
+            }
+            let mut compare = vec!["--compare", "aaa", "bbb"];
+            compare.extend_from_slice(view);
+            assert!(
+                matches!(parse(&compare), Err(err) if err.kind() == ErrorKind::ArgumentConflict),
+                "{compare:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sidecar_compare_uses_operand_selectors() {
+        let compare = ["--compare", "aaa/0/1", "bbb"];
+        assert!(parse(&compare).is_ok());
+        for selection in [
+            &["--run", "0"][..],
+            &["--run", "all"],
+            &["--child", "1"],
+            &["--call", "work"],
+            &["uuid"],
+        ] {
+            let mut args = compare.to_vec();
+            args.extend_from_slice(selection);
+            assert!(
+                matches!(parse(&args), Err(err) if err.kind() == ErrorKind::ArgumentConflict),
+                "{args:?}"
+            );
+        }
+        assert!(parse(&["uuid", "--run", "all", "--markers"]).is_ok());
+    }
+
+    #[test]
+    fn sidecar_filters_require_their_views() {
+        for filter in [
+            &["--where", "majflt>0"][..],
+            &["--range", "0..1"],
+            &["--every", "2"],
+            &["--head", "0"],
+            &["--tail", "0"],
+        ] {
+            let mut args = vec!["uuid"];
+            args.extend_from_slice(filter);
+            assert!(matches!(
+                parse(&args),
+                Err(err) if err.kind() == ErrorKind::MissingRequiredArgument
+            ));
+            let mut samples = vec!["uuid", "--samples"];
+            samples.extend_from_slice(filter);
+            assert!(parse(&samples).is_ok(), "{samples:?}");
+            let mut stat = vec!["uuid", "--stat", "rss"];
+            stat.extend_from_slice(filter);
+            assert!(parse(&stat).is_ok(), "{stat:?}");
+        }
+        assert!(matches!(
+            parse(&["uuid", "--samples", "--every", "0"]),
+            Err(err) if err.kind() == ErrorKind::ValueValidation
+        ));
+        assert!(parse(&["uuid", "--samples", "--fields", "t,rss", "--phase", "work"]).is_ok());
+        assert!(parse(&["uuid", "--stat", "rss", "--fields", "rss"]).is_err());
+        assert!(parse(&["uuid", "--counters", "--grep", "work", "--phase", "work"]).is_ok());
+        assert!(parse(&["uuid", "--markers", "--phase", "work"]).is_err());
+        assert!(parse(&["uuid", "--samples", "--grep", "work"]).is_err());
+    }
 }
 
 // `brokkr clean`'s arguments; see `Command::Clean`.

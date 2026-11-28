@@ -19,11 +19,15 @@
 //! run keeps exactly the stages it finished.
 
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use crate::bench::store::Reset;
 use crate::error::DevError;
+use crate::output::child::{ChildLimit, Ending};
 
-/// Where the operator installs the helper (`brokkr man fstrim`).
+/// The system install path for the privileged helper (`brokkr man fstrim`).
 #[cfg(not(test))]
 pub(crate) const HELPER_PATH: &str = "/usr/local/libexec/brokkr-fstrim";
 /// Under test, a path nothing installs: no test ever trims a real
@@ -31,16 +35,21 @@ pub(crate) const HELPER_PATH: &str = "/usr/local/libexec/brokkr-fstrim";
 #[cfg(test)]
 pub(crate) const HELPER_PATH: &str = "/usr/local/libexec/brokkr-fstrim-never-installed";
 
-/// The helper's line protocol this brokkr speaks.
-pub(crate) const PROTOCOL: u32 = 1;
+/// The helper's line protocol this brokkr speaks. A shared definition
+/// belongs in its own file so the privileged helper imports only wire code.
+const PROTOCOL: u32 = 1;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
-const EXT4_SUPER_MAGIC: i64 = 0xEF53;
-
-/// The install fix-it text every refusal names.
-pub(crate) const INSTALL_HINT: &str = "install the copy cargo install put beside brokkr: \
-    sudo install -D -o root -g \"$(id -gn)\" -m 0750 ~/.cargo/bin/brokkr-fstrim \
-    /usr/local/libexec/brokkr-fstrim, then sudo setcap cap_sys_admin+ep \
-    /usr/local/libexec/brokkr-fstrim (brokkr man fstrim)";
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "the function is a `map_err` callback receiving the error by value"
+)]
+fn install_error(why: String) -> String {
+    format!(
+        "{why}. Install the copy cargo install put beside brokkr at {HELPER_PATH} \
+         and set cap_sys_admin+ep (brokkr man fstrim)"
+    )
+}
 
 fn last_error() -> std::io::Error {
     std::io::Error::last_os_error()
@@ -55,7 +64,7 @@ fn stat_fd(fd: &OwnedFd) -> std::io::Result<libc::stat> {
     Ok(st)
 }
 
-fn openat(dir: Option<&OwnedFd>, name: &str, flags: i32) -> std::io::Result<OwnedFd> {
+fn openat(dir: Option<&OwnedFd>, name: &[u8], flags: i32) -> std::io::Result<OwnedFd> {
     let c = std::ffi::CString::new(name).map_err(|_| std::io::Error::other("NUL in path"))?;
     let base = dir.map_or(libc::AT_FDCWD, std::os::fd::AsRawFd::as_raw_fd);
     // SAFETY: a valid C string and a valid or AT_FDCWD base.
@@ -79,8 +88,8 @@ pub(crate) struct Helper {
 
 /// Walk [`HELPER_PATH`] from `/` through held descriptors, refusing a link,
 /// a node not owned by root, or one anyone else may write.
-pub(crate) fn open_helper() -> Result<Helper, String> {
-    let mut dir = openat(None, "/", libc::O_PATH | libc::O_DIRECTORY)
+fn open_helper() -> Result<Helper, String> {
+    let mut dir = openat(None, b"/", libc::O_PATH | libc::O_DIRECTORY)
         .map_err(|e| format!("cannot open /: {e}"))?;
     let mut walked = String::new();
     let parts: Vec<&str> = HELPER_PATH.split('/').filter(|p| !p.is_empty()).collect();
@@ -104,7 +113,7 @@ pub(crate) fn open_helper() -> Result<Helper, String> {
         } else {
             libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY
         };
-        let next = openat(Some(&dir), part, flags).map_err(|e| {
+        let next = openat(Some(&dir), part.as_bytes(), flags).map_err(|e| {
             if e.raw_os_error() == Some(libc::ENOENT) {
                 format!("{walked} does not exist")
             } else {
@@ -123,6 +132,8 @@ pub(crate) fn open_helper() -> Result<Helper, String> {
 /// Move a descriptor to 10 or above, close-on-exec, so no descriptor a spawn
 /// makes for itself collides with it.
 fn high_dup(fd: &impl std::os::fd::AsRawFd) -> std::io::Result<OwnedFd> {
+    // Keep the floor in step with LockGuard::duplicate_flock, which owns
+    // duplication of the lock descriptor.
     // SAFETY: a valid descriptor.
     let new = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 10) };
     if new < 0 {
@@ -132,21 +143,33 @@ fn high_dup(fd: &impl std::os::fd::AsRawFd) -> std::io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(new) })
 }
 
-/// What `--probe` reported, or why it could not run.
-pub(crate) struct Probe {
-    pub protocol: Option<u32>,
-    pub capable: bool,
-    pub detail: String,
+/// The probe checks the effective capability. Filesystem and device support
+/// can fail later, when the helper attempts the actual operations.
+enum Probe<'a> {
+    Ready,
+    WithoutCapability(&'a str),
+    OtherProtocol(u32),
 }
 
-/// Ask the pinned helper whether it runs with CAP_SYS_ADMIN. Only a run that
-/// ended as the probe ends, exit 0 with the capability or exit 1 without it,
-/// and printed both lines whole, is an answer; anything else is `Err`.
-pub(crate) fn probe(helper: &Helper) -> Result<Probe, String> {
-    let out = run_helper(helper, &["--probe"], &[])
-        .map_err(|e| format!("{HELPER_PATH} could not run: {e}"))?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let (lines, tail) = complete_lines(&text);
+fn parse_probe<'a>(text: &'a str, ending: &Ending, cut: bool) -> Result<Probe<'a>, String> {
+    if !matches!(ending, Ending::Exited(0 | 1)) {
+        return Err(format!(
+            "{HELPER_PATH} --probe ended as {}",
+            ending_words(ending)
+        ));
+    }
+    if cut {
+        return Err(format!("{HELPER_PATH} --probe output was cut"));
+    }
+    let (lines, tail) = complete_lines(text);
+    // Read the version first so another protocol can explain its mismatch
+    // even when its capability line has a different form.
+    let protocol = lines.first().and_then(|line| parse_version(line));
+    if let Some(version) = protocol
+        && version != PROTOCOL
+    {
+        return Ok(Probe::OtherProtocol(version));
+    }
     if tail || lines.len() != 2 {
         return Err(format!(
             "{HELPER_PATH} --probe printed {} line(s){}, expected 2",
@@ -154,33 +177,46 @@ pub(crate) fn probe(helper: &Helper) -> Result<Probe, String> {
             if tail { " and a partial one" } else { "" }
         ));
     }
-    let protocol = lines
-        .first()
-        .and_then(|l| l.strip_prefix("brokkr-fstrim "))
-        .and_then(|v| v.trim().parse().ok());
-    let detail = lines
-        .get(1)
-        .copied()
-        .unwrap_or("no capability line")
-        .to_owned();
-    let capable = match (&out.ending, detail.as_str()) {
-        (crate::output::child::Ending::Exited(0), "cap_sys_admin effective") => true,
-        (crate::output::child::Ending::Exited(1), d) if d.starts_with("cap_sys_admin ") => false,
-        (ending, _) => {
-            return Err(format!(
-                "{HELPER_PATH} --probe ended as {}",
-                ending_words(ending)
-            ));
-        }
-    };
-    if out.output_cut || out.stdout_truncated {
-        return Err(format!("{HELPER_PATH} --probe output was cut"));
+    if protocol.is_none() {
+        return Err(format!(
+            "{HELPER_PATH} --probe gave an invalid protocol line"
+        ));
     }
-    Ok(Probe {
-        protocol,
-        capable,
-        detail,
-    })
+    let detail = lines[1];
+    match (ending, detail) {
+        (Ending::Exited(0), "cap_sys_admin effective") => Ok(Probe::Ready),
+        (Ending::Exited(1), "cap_sys_admin absent") => Ok(Probe::WithoutCapability(detail)),
+        (Ending::Exited(1), msg)
+            if msg
+                .strip_prefix("cap_sys_admin unknown ")
+                .is_some_and(|errno| decimal(errno).is_some_and(|n| i32::try_from(n).is_ok())) =>
+        {
+            Ok(Probe::WithoutCapability(detail))
+        }
+        _ => Err(format!(
+            "{HELPER_PATH} --probe gave an invalid capability result ({})",
+            ending_words(ending)
+        )),
+    }
+}
+
+fn probe_status(helper: &Helper) -> Result<(), String> {
+    let out = run_helper(helper, &["--probe"], &[], ChildLimit::Wall(PROBE_TIMEOUT))
+        .map_err(|e| format!("{HELPER_PATH} could not run: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    match parse_probe(&text, &out.ending, out.output_cut || out.stdout_truncated) {
+        Ok(Probe::Ready) => Ok(()),
+        Ok(Probe::OtherProtocol(version)) => Err(format!(
+            "{HELPER_PATH} speaks protocol {version}, this brokkr {PROTOCOL}"
+        )),
+        Ok(Probe::WithoutCapability(detail)) => Err(format!(
+            "{HELPER_PATH} runs without CAP_SYS_ADMIN ({detail})"
+        )),
+        Err(why) => Err(match stderr_line(&out.stderr) {
+            Some(detail) => format!("{why}: {detail}"),
+            None => why,
+        }),
+    }
 }
 
 /// Pin the installed helper and probe it: its install validated, its
@@ -188,35 +224,15 @@ pub(crate) fn probe(helper: &Helper) -> Result<Probe, String> {
 /// [`Helper`] is the inode every trim of this use runs. `Err` is the
 /// refusal text.
 pub(crate) fn require_ready() -> Result<Helper, String> {
-    let helper = open_helper().map_err(|e| format!("{e}; {INSTALL_HINT}"))?;
-    let probe = probe(&helper).map_err(|e| format!("{e}; {INSTALL_HINT}"))?;
-    if probe.protocol != Some(PROTOCOL) {
-        return Err(format!(
-            "{HELPER_PATH} speaks protocol {}, this brokkr {PROTOCOL}; reinstall it. {INSTALL_HINT}",
-            probe
-                .protocol
-                .map_or_else(|| "unknown".to_owned(), |p| p.to_string())
-        ));
-    }
-    if !probe.capable {
-        return Err(format!(
-            "{HELPER_PATH} runs without CAP_SYS_ADMIN ({}); {INSTALL_HINT}",
-            probe.detail
-        ));
-    }
+    let helper = open_helper().map_err(install_error)?;
+    probe_status(&helper).map_err(install_error)?;
     Ok(helper)
 }
 
 /// The `brokkr env` row: whether a trim could run, and if not, why.
 pub(crate) fn env_status() -> String {
-    match open_helper().and_then(|h| probe(&h)) {
+    match open_helper().and_then(|h| probe_status(&h)) {
         Err(why) => format!("unavailable: {why}"),
-        Ok(p) if p.protocol != Some(PROTOCOL) => format!(
-            "{HELPER_PATH} speaks protocol {}, this brokkr {PROTOCOL}",
-            p.protocol
-                .map_or_else(|| "unknown".to_owned(), |v| v.to_string())
-        ),
-        Ok(p) if !p.capable => format!("{HELPER_PATH} without CAP_SYS_ADMIN ({})", p.detail),
         Ok(_) => format!("{HELPER_PATH} (protocol {PROTOCOL}, cap_sys_admin, ext4 only)"),
     }
 }
@@ -227,6 +243,7 @@ fn run_helper(
     helper: &Helper,
     args: &[&str],
     inherit: &[i32],
+    limit: ChildLimit,
 ) -> std::io::Result<crate::output::child::SupervisedChild> {
     use std::os::unix::process::CommandExt as _;
     let exe = high_dup(&helper.fd)?;
@@ -268,7 +285,7 @@ fn run_helper(
         child,
         "brokkr-fstrim",
         start,
-        crate::output::child::ChildLimit::None,
+        limit,
         crate::shutdown::ChildIsolation::Inherit,
         crate::output::child::ChildOptions::DEFAULT,
         |_| None,
@@ -309,20 +326,15 @@ pub(crate) struct Trim {
     pub malformed: Option<String>,
     /// Whether the capture was cut or truncated, so lines may be missing.
     pub output_cut: bool,
-    /// The supervisor could not confirm the helper exited (a wait failure):
-    /// it may still be running on the inherited lock, so no other trim may
-    /// start in this process.
-    pub reap_unconfirmed: bool,
-    /// How the helper ended, in words: `exit 0`, `exit 1`, `signal 9`,
-    /// `interrupted`.
-    pub ending: String,
+    ending: Ending,
+    stderr: Option<String>,
 }
 
 impl Trim {
     /// A finished, well-formed run of this brokkr's protocol: every stage in
     /// order and successful, nothing cut, exit 0.
     pub(crate) fn completed(&self) -> bool {
-        self.ending == "exit 0"
+        matches!(self.ending, Ending::Exited(0))
             && self.protocol == Some(PROTOCOL)
             && self.target.is_some()
             && self.refused.is_none()
@@ -340,8 +352,8 @@ impl Trim {
         path: &Path,
         started_us: Option<i64>,
         ended_us: Option<i64>,
-    ) -> crate::bench::store::Reset {
-        crate::bench::store::Reset {
+    ) -> Reset {
+        Reset {
             procedure: crate::bench::store::RESET_TRIM_V1.to_owned(),
             path: path.display().to_string(),
             target: self.target.clone(),
@@ -353,11 +365,24 @@ impl Trim {
             refused: self.refused.clone(),
             malformed: self.malformed.clone(),
             output_cut: self.output_cut,
-            reap_unconfirmed: self.reap_unconfirmed,
-            ending: self.ending.clone(),
+            reap_unconfirmed: self.reap_unconfirmed(),
+            ending: self.ending_description(),
             completed: self.completed(),
             started_us,
             ended_us,
+        }
+    }
+
+    /// The helper may still hold the inherited lock. Start no other trim.
+    fn reap_unconfirmed(&self) -> bool {
+        matches!(self.ending, Ending::WaitFailed(_))
+    }
+
+    fn ending_description(&self) -> String {
+        let ending = ending_words(&self.ending);
+        match (&self.ending, &self.stderr) {
+            (Ending::Exited(code), Some(detail)) if *code != 0 => format!("{ending}: {detail}"),
+            _ => ending,
         }
     }
 
@@ -367,7 +392,10 @@ impl Trim {
             return format!("refused: {why}");
         }
         if let Some(line) = &self.malformed {
-            return format!("unreadable helper output at {line:?} ({})", self.ending);
+            return format!(
+                "unreadable helper output at {line:?} ({})",
+                self.ending_description()
+            );
         }
         let stage = |name: &str, s: &Stage| match s {
             Stage::Ok { ns } => format!(
@@ -392,15 +420,15 @@ impl Trim {
             ));
         }
         if !self.completed() {
-            text.push_str(&format!(" ({})", self.ending));
+            text.push_str(&format!(" ({})", self.ending_description()));
         }
         text
     }
 }
 
-fn ending_words(ending: &crate::output::child::Ending) -> String {
-    use crate::output::child::Ending;
+fn ending_words(ending: &Ending) -> String {
     match ending {
+        Ending::Exited(0) => Reset::EXIT_SUCCESS.to_owned(),
         Ending::Exited(code) => format!("exit {code}"),
         Ending::Signalled(sig) => format!("signal {sig}"),
         Ending::Interrupted => "interrupted".to_owned(),
@@ -408,6 +436,14 @@ fn ending_words(ending: &crate::output::child::Ending) -> String {
         Ending::Deadline(d) => format!("deadline {}", crate::output::format_duration(*d)),
         Ending::WaitFailed(why) => format!("wait failed: {why}"),
     }
+}
+
+/// Keep the helper's first short, complete diagnostic without rendering
+/// control characters or all of a potentially large capture.
+fn stderr_line(stderr: &[u8]) -> Option<&str> {
+    let end = stderr.iter().take(256).position(|&b| b == b'\n')?;
+    let line = std::str::from_utf8(&stderr[..end]).ok()?;
+    (!line.is_empty() && !line.chars().any(char::is_control)).then_some(line)
 }
 
 /// The lines a run printed whole, and whether a partial line followed them:
@@ -420,14 +456,27 @@ fn complete_lines(text: &str) -> (Vec<&str>, bool) {
     (lines, tail)
 }
 
-/// `MAJOR:MINOR` as the helper prints a device, as a `dev_t`.
-fn parse_dev(text: &str) -> Option<u64> {
-    let (major, minor) = text.split_once(':')?;
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    if !digits(major) || !digits(minor) {
+fn decimal(text: &str) -> Option<u32> {
+    if !text.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    Some(libc::makedev(major.parse().ok()?, minor.parse().ok()?))
+    text.parse().ok()
+}
+
+fn parse_version(line: &str) -> Option<u32> {
+    let version = line.strip_prefix("brokkr-fstrim ")?;
+    if version.len() > 1 && version.starts_with('0') {
+        return None;
+    }
+    decimal(version)
+}
+
+/// `MAJOR:MINOR` as the helper prints a device, as a `dev_t`.
+fn parse_dev(text: &str) -> Option<u64> {
+    // The live check needs u32 device components for makedev. The store
+    // retains its historical digit-only validation for reset documents.
+    let (major, minor) = text.split_once(':')?;
+    Some(libc::makedev(decimal(major)?, decimal(minor)?))
 }
 
 /// An `f_fsid` as the helper prints it: sixteen lowercase hex digits.
@@ -457,7 +506,7 @@ enum Next {
 /// kept as `malformed` and ends the reading, so a run is credited only with
 /// the stages a well-formed prefix reports; a partial line after them
 /// counts as a cut capture, which no completed run has.
-pub(crate) fn parse(stdout: &str, ending: String, output_cut: bool, expected: Option<u64>) -> Trim {
+fn parse(stdout: &str, ending: Ending, output_cut: bool, expected: Option<u64>) -> Trim {
     let (lines, tail) = complete_lines(stdout);
     let mut trim = Trim {
         protocol: None,
@@ -470,8 +519,8 @@ pub(crate) fn parse(stdout: &str, ending: String, output_cut: bool, expected: Op
         refused: None,
         malformed: None,
         output_cut: output_cut || tail,
-        reap_unconfirmed: ending.starts_with("wait failed"),
         ending,
+        stderr: None,
     };
     let mut next = Next::Version;
     for line in lines {
@@ -484,7 +533,7 @@ pub(crate) fn parse(stdout: &str, ending: String, output_cut: bool, expected: Op
                 trim.refused = Some(rest.join(" "));
                 Some(Next::End)
             }
-            (Next::Version, ["brokkr-fstrim", v]) => v.parse().ok().map(|v| {
+            (Next::Version, _) => parse_version(line).map(|v| {
                 trim.protocol = Some(v);
                 Next::Lock
             }),
@@ -544,11 +593,12 @@ pub(crate) struct Target {
 
 /// Open `path` as a directory and check it is on ext4.
 pub(crate) fn open_target(path: &Path) -> Result<Target, String> {
-    let text = path
-        .to_str()
-        .ok_or_else(|| format!("{} is not UTF-8", path.display()))?;
-    let dir = openat(None, text, libc::O_RDONLY | libc::O_DIRECTORY)
-        .map_err(|e| format!("{}: {e} (a trim target is a directory)", path.display()))?;
+    let dir = openat(
+        None,
+        path.as_os_str().as_bytes(),
+        libc::O_RDONLY | libc::O_DIRECTORY,
+    )
+    .map_err(|e| format!("{}: {e} (a trim target is a directory)", path.display()))?;
     check_target(dir, path)
 }
 
@@ -556,12 +606,12 @@ pub(crate) fn open_target(path: &Path) -> Result<Target, String> {
 /// following a link, and check it is an ext4 directory; `path` is how it
 /// is shown.
 pub(crate) fn open_target_at(parent: &OwnedFd, name: &str, path: &Path) -> Result<Target, String> {
-    if name.is_empty() || name.contains('/') {
-        return Err(format!("{} is not one path component", path.display()));
+    if matches!(name, "" | "." | "..") || name.contains('/') {
+        return Err(format!("{} is not a child name", path.display()));
     }
     let dir = openat(
         Some(parent),
-        name,
+        name.as_bytes(),
         libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
     )
     .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -575,7 +625,9 @@ fn check_target(dir: OwnedFd, path: &Path) -> Result<Target, String> {
     if unsafe { libc::fstatfs(dir.as_raw_fd(), &raw mut sfs) } != 0 {
         return Err(format!("{}: {}", path.display(), last_error()));
     }
-    if sfs.f_type != EXT4_SUPER_MAGIC {
+    // This also matches ext2 and ext3. The helper attempts FITRIM on the
+    // actual mount after checking the same magic.
+    if sfs.f_type != libc::EXT4_SUPER_MAGIC {
         return Err(format!(
             "{} is not on ext4 (filesystem magic 0x{:x}); brokkr trims ext4 only",
             path.display(),
@@ -609,6 +661,8 @@ pub(crate) fn trim(
         helper,
         &["--trim", &protocol, &ppid, &dir_fd, &lock_fd],
         &[dir.as_raw_fd(), lock.as_raw_fd()],
+        // Filesystem writeback and discard have no fixed time budget.
+        ChildLimit::None,
     );
     let run = match run {
         Ok(run) => run,
@@ -619,12 +673,14 @@ pub(crate) fn trim(
             )));
         }
     };
-    Ok(parse(
+    let mut trim = parse(
         &String::from_utf8_lossy(&run.stdout),
-        ending_words(&run.ending),
+        run.ending,
         run.output_cut || run.stdout_truncated,
         Some(expected),
-    ))
+    );
+    trim.stderr = stderr_line(&run.stderr).map(str::to_owned);
+    Ok(trim)
 }
 
 /// `brokkr fstrim [PATH...]`: every target validated before the first trim,
@@ -651,6 +707,8 @@ pub(crate) fn cmd_fstrim(paths: &[PathBuf], default: Option<PathBuf>) -> Result<
     })?;
     let mut failed = 0_usize;
     for target in &targets {
+        // A start error leaves no transcript. A reaped helper's failure
+        // is a per-filesystem result, so the next target can still run.
         let result = trim(&helper, &target.dir, &hold)?;
         let line = format!(
             "{}: {}",
@@ -663,10 +721,10 @@ pub(crate) fn cmd_fstrim(paths: &[PathBuf], default: Option<PathBuf>) -> Result<
             failed += 1;
             crate::output::error(&line);
         }
-        if result.ending == "interrupted" {
+        if matches!(result.ending, Ending::Interrupted) {
             return Err(DevError::Interrupted);
         }
-        if result.reap_unconfirmed {
+        if result.reap_unconfirmed() {
             return Err(DevError::Reported(
                 "brokkr could not confirm the helper exited, so no further trim starts; \
                  the lock stays held until it does"
@@ -689,11 +747,66 @@ mod tests {
 
     const HEAD: &str = "brokkr-fstrim 1\nlock held\ntarget 259:2 0123456789abcdef\n";
 
-    fn run(body: &str, ending: &str) -> Trim {
-        parse(&format!("{HEAD}{body}"), ending.to_owned(), false, None)
+    fn run(body: &str, ending: Ending) -> Trim {
+        parse(&format!("{HEAD}{body}"), ending, false, None)
     }
 
     const OK: &str = "sync ok 1\ntrim ok 1 1\n";
+
+    #[test]
+    fn probe_accepts_shipped_protocol_one_replies() {
+        for (capability, code) in [
+            ("cap_sys_admin effective", 0),
+            ("cap_sys_admin absent", 1),
+            ("cap_sys_admin unknown 38", 1),
+        ] {
+            let text = format!("brokkr-fstrim 1\n{capability}\n");
+            let result = parse_probe(&text, &Ending::Exited(code), false);
+            if code == 0 {
+                assert!(matches!(result, Ok(Probe::Ready)));
+            } else {
+                assert!(
+                    matches!(result, Ok(Probe::WithoutCapability(detail)) if detail == capability)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn probe_reports_a_version_mismatch_before_reading_the_other_protocol() {
+        assert!(matches!(
+            parse_probe(
+                "brokkr-fstrim 2\na different reply\n",
+                &Ending::Exited(0),
+                false
+            ),
+            Ok(Probe::OtherProtocol(2))
+        ));
+    }
+
+    #[test]
+    fn probe_refuses_loose_versions_and_invalid_capability_results() {
+        for (text, code) in [
+            ("brokkr-fstrim  1\ncap_sys_admin effective\n", 0),
+            ("brokkr-fstrim 1 \ncap_sys_admin effective\n", 0),
+            ("brokkr-fstrim +1\ncap_sys_admin effective\n", 0),
+            ("brokkr-fstrim 01\ncap_sys_admin effective\n", 0),
+            ("brokkr-fstrim 1\ncap_sys_admin effective\n", 1),
+            ("brokkr-fstrim 1\ncap_sys_admin absent\n", 0),
+            ("brokkr-fstrim 1\ncap_sys_admin unexpected\n", 1),
+            ("brokkr-fstrim 1\ncap_sys_admin unknown 2147483648\n", 1),
+            ("brokkr-fstrim 1\ncap_sys_admin unknown \n", 1),
+            ("brokkr-fstrim 1\ncap_sys_admin effective", 0),
+        ] {
+            assert!(
+                parse_probe(text, &Ending::Exited(code), false).is_err(),
+                "{text:?}"
+            );
+        }
+        let valid = "brokkr-fstrim 1\ncap_sys_admin effective\n";
+        assert!(parse_probe(valid, &Ending::Exited(0), true).is_err());
+        assert!(parse_probe(valid, &Ending::Interrupted, false).is_err());
+    }
 
     /// The target must be a device in form, match the one opened, and carry
     /// a sixteen-digit fsid.
@@ -702,7 +815,7 @@ mod tests {
         let head = |target: &str| format!("brokkr-fstrim 1\nlock held\ntarget {target}\n{OK}");
         let good = parse(
             &head("259:2 0123456789abcdef"),
-            "exit 0".into(),
+            Ending::Exited(0),
             false,
             None,
         );
@@ -712,45 +825,66 @@ mod tests {
             "259:2 xyz",
             "259: 0123456789abcdef",
             "a:b 0123456789abcdef",
+            "4294967296:2 0123456789abcdef",
+            "2:4294967296 0123456789abcdef",
         ] {
-            let t = parse(&head(target), "exit 0".into(), false, None);
+            let t = parse(&head(target), Ending::Exited(0), false, None);
             assert!(t.malformed.is_some() && !t.completed(), "{target}");
         }
         let elsewhere = parse(
             &head("259:2 0123456789abcdef"),
-            "exit 0".into(),
+            Ending::Exited(0),
             false,
             Some(libc::makedev(259, 3)),
         );
         assert!(!elsewhere.completed());
         let same = parse(
             &head("259:2 0123456789abcdef"),
-            "exit 0".into(),
+            Ending::Exited(0),
             false,
             Some(libc::makedev(259, 2)),
         );
         assert!(same.completed());
     }
 
+    #[test]
+    fn target_opening_accepts_path_bytes_but_rejects_child_navigation() {
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"\xff\0"));
+        // The NUL refuses before a filesystem lookup, even in a non-UTF-8 path.
+        assert!(matches!(open_target(path), Err(why) if why.contains("NUL in path")));
+        let parent = openat(None, b".", libc::O_PATH | libc::O_DIRECTORY).unwrap();
+        for name in ["", ".", "..", "sub/dir"] {
+            assert!(matches!(
+                open_target_at(&parent, name, Path::new(name)),
+                Err(why) if why.ends_with("is not a child name")
+            ));
+        }
+    }
+
     /// A partial line after a complete success is a cut capture.
     #[test]
     fn a_partial_tail_after_success_fails_completion() {
-        let t = run(&format!("{OK}extra"), "exit 0");
+        let t = run(&format!("{OK}extra"), Ending::Exited(0));
         assert!(t.output_cut);
         assert!(!t.completed());
     }
 
     #[test]
     fn a_wait_failure_marks_the_reap_unconfirmed() {
-        let t = run(OK, "wait failed: ECHILD");
-        assert!(t.reap_unconfirmed);
+        let t = run(OK, Ending::WaitFailed("ECHILD".to_owned()));
+        assert!(t.reap_unconfirmed());
         assert!(!t.completed());
-        assert!(!run(OK, "exit 0").reap_unconfirmed);
+        let reset = t.to_reset(Path::new("/scratch"), None, None);
+        assert_eq!(reset.ending, "wait failed: ECHILD");
+        assert!(reset.reap_unconfirmed);
+        let t = run(OK, Ending::StopMarker("wait failed".to_owned()));
+        assert!(!t.reap_unconfirmed());
+        assert!(!run(OK, Ending::Exited(0)).reap_unconfirmed());
     }
 
     #[test]
     fn a_full_run_parses_as_completed() {
-        let t = run("sync ok 1500\ntrim ok 4096 2000000\n", "exit 0");
+        let t = run("sync ok 1500\ntrim ok 4096 2000000\n", Ending::Exited(0));
         assert_eq!(t.protocol, Some(1));
         assert!(t.lock_seen);
         assert_eq!(t.target.as_deref(), Some("259:2"));
@@ -761,10 +895,69 @@ mod tests {
         assert!(t.completed(), "{t:?}");
     }
 
+    #[test]
+    fn old_reset_endings_still_read() {
+        let reset = run(OK, Ending::Exited(0)).to_reset(Path::new("/scratch"), None, None);
+        assert_eq!(reset.ending, "exit 0");
+        let mut old = serde_json::to_value(reset).unwrap();
+        old["target"] = serde_json::Value::from("4294967296:4294967296");
+        for ending in [
+            "exit 0",
+            "exit 1",
+            "interrupted",
+            "signal 9",
+            "not started",
+            "wait failed: ECHILD",
+        ] {
+            old["ending"] = serde_json::Value::from(ending);
+            old["completed"] = serde_json::Value::from(ending == "exit 0");
+            let decoded: Reset = serde_json::from_value(old.clone()).unwrap();
+            assert_eq!(decoded.ending, ending);
+            assert_eq!(decoded.evidences_completion(), ending == "exit 0");
+        }
+    }
+
+    #[test]
+    fn clock_failure_is_diagnostic_without_crediting_an_untimed_stage() {
+        let diagnostic = b"CLOCK_BOOTTIME after trim: Input/output error (os error 5)\n";
+        let mut t = run("sync ok 10\n", Ending::Exited(1));
+        t.stderr = stderr_line(diagnostic).map(str::to_owned);
+        assert_eq!(t.sync, Stage::Ok { ns: 10 });
+        assert_eq!(t.trim, Stage::Unreported);
+        assert!(!t.completed());
+        assert!(
+            t.describe()
+                .contains("trim unreported (exit 1: CLOCK_BOOTTIME after trim:")
+        );
+        let reset = t.to_reset(Path::new("/scratch"), None, None);
+        assert_eq!(
+            reset.ending,
+            "exit 1: CLOCK_BOOTTIME after trim: Input/output error (os error 5)"
+        );
+        assert!(!reset.evidences_completion());
+        let mut stopped = run("sync ok 10\n", Ending::Interrupted);
+        stopped.stderr = t.stderr;
+        assert_eq!(
+            stopped.to_reset(Path::new("/scratch"), None, None).ending,
+            "interrupted"
+        );
+    }
+
+    #[test]
+    fn stderr_diagnostics_are_short_complete_and_printable() {
+        assert_eq!(stderr_line(b"first\nsecond\n"), Some("first"));
+        assert_eq!(stderr_line(b"incomplete"), None);
+        assert_eq!(stderr_line(b"\x1b[2Jignored\n"), None);
+        assert_eq!(stderr_line(b"invalid \xff\n"), None);
+        let mut long = vec![b'x'; 256];
+        long.push(b'\n');
+        assert_eq!(stderr_line(&long), None);
+    }
+
     /// A stop after the sync keeps the sync and leaves the trim unreported.
     #[test]
     fn a_stopped_run_keeps_the_stages_it_finished() {
-        let t = run("sync ok 10\n", "interrupted");
+        let t = run("sync ok 10\n", Ending::Interrupted);
         assert_eq!(t.sync, Stage::Ok { ns: 10 });
         assert_eq!(t.trim, Stage::Unreported);
         assert!(!t.completed());
@@ -774,19 +967,19 @@ mod tests {
     /// A last line without its newline was cut mid-write: not credited.
     #[test]
     fn an_unterminated_last_line_is_no_record() {
-        let t = run("sync ok 10\ntrim ok 4096 20", "exit 0");
+        let t = run("sync ok 10\ntrim ok 4096 20", Ending::Exited(0));
         assert_eq!(t.trim, Stage::Unreported);
         assert!(!t.completed());
     }
 
     #[test]
     fn failures_and_refusals_parse() {
-        let t = run("sync ok 1\ntrim failed 1\n", "exit 1");
+        let t = run("sync ok 1\ntrim failed 1\n", Ending::Exited(1));
         assert_eq!(t.trim, Stage::Failed { errno: 1 });
         assert!(!t.completed());
         let t = parse(
             "brokkr-fstrim 1\nrefused fstype 0x58465342\n",
-            "exit 2".to_owned(),
+            Ending::Exited(2),
             false,
             None,
         );
@@ -806,13 +999,13 @@ mod tests {
             "sync ok 1\nrefused late\n",
         ];
         for body in bad {
-            let t = run(body, "exit 0");
+            let t = run(body, Ending::Exited(0));
             assert!(!t.completed(), "{body:?}: {t:?}");
             assert!(t.malformed.is_some(), "{body:?}: {t:?}");
         }
         let skipped = parse(
             "brokkr-fstrim 1\nsync ok 1\ntrim ok 1 1\n",
-            "exit 0".to_owned(),
+            Ending::Exited(0),
             false,
             None,
         );
@@ -823,17 +1016,18 @@ mod tests {
     /// no trim line all fail completion.
     #[test]
     fn exit_zero_needs_the_whole_protocol() {
-        assert!(!run("sync ok 1\n", "exit 0").completed());
+        assert!(!run("sync ok 1\n", Ending::Exited(0)).completed());
         let other = parse(
-            "brokkr-fstrim 2\nlock held\ntarget 1:1 00\nsync ok 1\ntrim ok 1 1\n",
-            "exit 0".to_owned(),
+            "brokkr-fstrim 2\nlock held\ntarget 1:1 0123456789abcdef\nsync ok 1\ntrim ok 1 1\n",
+            Ending::Exited(0),
             false,
             None,
         );
+        assert!(other.malformed.is_none());
         assert!(!other.completed());
         let cut = parse(
             &format!("{HEAD}sync ok 1\ntrim ok 1 1\n"),
-            "exit 0".to_owned(),
+            Ending::Exited(0),
             true,
             None,
         );

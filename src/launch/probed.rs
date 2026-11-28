@@ -127,7 +127,10 @@ impl Probe {
             .join("probes");
         let base = std::path::absolute(base)?;
         std::fs::create_dir_all(&base)?;
-        let record = base.join(format!("{}-{}.probe", std::process::id(), super::unique()));
+        // A random name the helper creates exclusively. Drop unlinks it
+        // unconditionally, so it must never name another probe's record.
+        let id = crate::lockfile::RunToken::try_mint()?;
+        let record = base.join(format!("{}.probe", id.as_str()));
         let config_arg = super::runner_config(&triple, &helper, "--probe", &record, string)?;
         Ok(Self { record, config_arg })
     }
@@ -410,7 +413,8 @@ impl PeerLauncher {
     pub(crate) fn new(program: &Program) -> Result<Self, DevError> {
         let base = peer_directory(&program.path)?;
         std::fs::create_dir_all(&base)?;
-        let dir = base.join(format!("{}-{}", std::process::id(), super::unique()));
+        let id = crate::lockfile::RunToken::try_mint()?;
+        let dir = base.join(id.as_str());
         std::fs::create_dir(&dir)?;
         let path = peer_launcher_path(&dir);
         Ok(Self { dir, path })

@@ -356,8 +356,8 @@ audit's exit status to the gating phases.
 ### stale
 
 `stale` uses the same `ccu --json` response as `outdated`. It emits a stale
-event when a dependency's `latest_released_at` is older than a built-in age
-threshold, with severity `"abandoned"` past a higher built-in threshold.
+event when a dependency's `latest_released_at` reaches a built-in age
+threshold, with severity `"abandoned"` at a higher built-in threshold.
 You can't configure the thresholds. The closed severity values are
 serialized as strings.
 
@@ -365,5 +365,7 @@ The phase looks at the latest version's age, not the installed version's,
 to answer "is this project maintained?". A long gap since the latest release
 hints that nobody is pushing fixes upstream, whichever version you are on.
 
-It is informational, like `outdated`. Date parsing handles crates.io's
-verbatim ISO 8601 format (`"2024-11-12T18:34:21.123456+00:00"`).
+It is informational, like `outdated`. Age counts UTC calendar days. brokkr
+applies the offset in a timestamp such as `2024-11-12T18:34:21.123456+00:00`
+and reads a date alone as a UTC day. A missing or invalid release date
+emits a `ccu_incomplete` event for `stale`.

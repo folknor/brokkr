@@ -17,15 +17,11 @@
 //!
 //! # When it is used
 //!
-//! Only on cgroup v2, only when `/proc/self/mountinfo` shows a cgroup2 mount
-//! whose root is `/` (so the path in `/proc/self/cgroup` resolves under it
-//! without a namespace offset), only when that directory is owned by this
-//! user - systemd's delegation contract chowns a delegated subtree to its user,
-//! and a directory merely writable by root is another manager's - and never
-//! for root. A login session scope is not delegated, so on a plain ssh or tty
-//! login this layer is simply absent; under the user manager (`systemd-run
-//! --user`, a desktop app scope) it is present. Any failure before the
-//! migration means no cgroup, silently.
+//! The holder needs a writable cgroup v2 mount that resolves to its current
+//! domain, with both the directory and `cgroup.procs` owned by its effective
+//! user. Systemd can delegate a subtree with that ownership. Root skips setup
+//! because root ownership does not establish delegation. The command reports
+//! why setup could not proceed and continues with process sampling.
 //!
 //! # Restoring
 //!
@@ -36,25 +32,29 @@
 //! flag; and a holder already inside a `brokkr-*` group never creates another,
 //! so a stranded group cannot grow a nested chain of them.
 //!
-//! Every directory is reached through descriptors opened at setup, never by
-//! re-resolving a saved path. Leftover `brokkr-*` groups from crashed holders
-//! are removed bottom-up at the next setup in the same parent, and only groups
-//! with brokkr's own name pattern are ever touched; `rmdir` alone decides
-//! whether one is empty.
+//! After setup, enumeration and changes use the retained directory descriptors.
+//! The next setup in the same parent sweeps leftover `brokkr-*` groups
+//! bottom-up. The sweep matches brokkr's name pattern and leaves any group
+//! that `rmdir` can't remove.
 //!
 //! The holder lives inside the group, so nothing may ever use the group's
 //! `cgroup.kill` or `cgroup.freeze` to stop a run - it would stop the holder
 //! before its cleanup.
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString, OsStr, OsString};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use super::AcqId;
+use crate::host::storage::mountinfo;
 
 const PREFIX: &str = "brokkr-";
-/// Set when a release could not move the holder back out of its group.
+const MAX_MEMBER_PIDS: usize = 65_536;
+/// A failed restore makes the process ineligible for another migration.
 static STRANDED: AtomicBool = AtomicBool::new(false);
 
 /// The hold's ownership of its group: restores the holder on drop.
@@ -63,7 +63,7 @@ pub(crate) struct HoldCgroup {
     name: CString,
     /// The holder's cgroup path inside the group, as `/proc/self/cgroup`
     /// prints it - how release tells "still ours" from "moved by someone else".
-    inside: String,
+    inside: PathBuf,
 }
 
 /// Read-only access to the group's accounting files.
@@ -73,73 +73,193 @@ pub(crate) struct CgroupView {
     pub(crate) entered: Instant,
 }
 
-/// Create the group and move the holder into it, or `None` where the layer
-/// does not apply.
+/// Create the group and move the holder into it, reporting an omitted layer.
 pub(crate) fn enter(acq: &AcqId) -> Option<(HoldCgroup, CgroupView)> {
-    if STRANDED.load(Ordering::Relaxed) || unsafe { libc::geteuid() } == 0 {
-        return None;
+    match setup(acq) {
+        Ok(accounting) => Some(accounting),
+        Err(SetupError::Unavailable(reason)) => {
+            crate::output::detail_or_console(&format!("accounting cgroup skipped: {reason}"));
+            None
+        }
+        Err(SetupError::Failed(reason)) => {
+            crate::output::warn(&format!("accounting cgroup setup failed: {reason}"));
+            None
+        }
     }
-    let own_path = own_cgroup_path()?;
-    if own_path
-        .rsplit('/')
-        .next()
-        .is_some_and(|base| base.starts_with(PREFIX))
-    {
-        return None;
-    }
-    let mountpoint = cgroup2_mountpoint()?;
-    let dir_path = format!("{}{}", mountpoint.trim_end_matches('/'), own_path);
-    let parent = open_dir(None, &dir_path)?;
-    if !owned_by_me(parent.as_raw_fd(), None)
-        || !owned_by_me(parent.as_raw_fd(), Some("cgroup.procs"))
-        || read_at(parent.as_raw_fd(), "cgroup.type")?.trim() != "domain"
-    {
-        return None;
-    }
-    sweep_leftovers(parent.as_raw_fd(), 0);
+}
 
+#[derive(Debug)]
+enum SetupError {
+    Unavailable(&'static str),
+    Failed(String),
+}
+
+impl SetupError {
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "called from `map_err` closures that own the error"
+    )]
+    fn io(action: &str, err: io::Error) -> Self {
+        Self::Failed(format!("{action}: {err}"))
+    }
+}
+
+fn setup(acq: &AcqId) -> Result<(HoldCgroup, CgroupView), SetupError> {
+    use SetupError::Unavailable;
+
+    if STRANDED.load(Ordering::Relaxed) {
+        return Err(Unavailable(
+            "an earlier hold could not restore its parent cgroup",
+        ));
+    }
+    // Root ownership by itself cannot establish delegation.
+    let uid = unsafe { libc::geteuid() };
+    if uid == 0 {
+        return Err(Unavailable("root ownership cannot establish delegation"));
+    }
+    let group = own_cgroup_path()?;
+    if group
+        .file_name()
+        .is_some_and(|base| base.as_encoded_bytes().starts_with(PREFIX.as_bytes()))
+    {
+        return Err(Unavailable("the holder is already in a brokkr cgroup"));
+    }
+    let mounts = std::fs::read("/proc/self/mountinfo")
+        .map_err(|err| SetupError::io("could not read /proc/self/mountinfo", err))?;
+    let parent = select_parent(&mounts, &group, |path| check_parent(path, uid))?;
+    sweep_leftovers(parent.as_raw_fd(), 0);
+    enter_at(parent, &group, acq)
+}
+
+fn select_parent<T>(
+    mounts: &[u8],
+    group: &Path,
+    mut check: impl FnMut(&Path) -> Result<T, SetupError>,
+) -> Result<T, SetupError> {
+    use SetupError::Unavailable;
+
+    let mut writable_failure = None;
+    let mut read_only_match = false;
+    for mount in mountinfo::entries(mounts) {
+        let Some(path) = mount.cgroup_dir(group) else {
+            continue;
+        };
+        if mount.is_read_only() {
+            read_only_match = true;
+            continue;
+        }
+        match check(&path) {
+            Ok(parent) => return Ok(parent),
+            Err(SetupError::Failed(error)) => {
+                let path = crate::output::path(&path).to_string();
+                writable_failure = Some(SetupError::Failed(format!("{path:?}: {error}")));
+            }
+            Err(unavailable) if writable_failure.is_none() => {
+                writable_failure = Some(unavailable);
+            }
+            Err(_) => {}
+        }
+    }
+    let fallback = if read_only_match {
+        Unavailable("the holder's cgroup v2 mount is read-only")
+    } else {
+        Unavailable("no cgroup v2 mount resolves the holder's membership")
+    };
+    Err(writable_failure.unwrap_or(fallback))
+}
+
+fn check_parent(path: &Path, uid: libc::uid_t) -> Result<OwnedFd, SetupError> {
+    use SetupError::Unavailable;
+
+    let parent = open_dir(libc::AT_FDCWD, path.as_os_str())
+        .map_err(|err| SetupError::io("could not open the holder's cgroup", err))?;
+    let dir = parent.as_raw_fd();
+    require_cgroup2(dir)
+        .map_err(|err| SetupError::io("could not verify the cgroup filesystem", err))?;
+    let owner = owner_at(dir, c"", libc::AT_EMPTY_PATH)
+        .map_err(|err| SetupError::io("could not read the cgroup owner", err))?;
+    let procs_owner = owner_at(dir, c"cgroup.procs", libc::AT_SYMLINK_NOFOLLOW)
+        .map_err(|err| SetupError::io("could not read the cgroup.procs owner", err))?;
+    if owner != uid || procs_owner != uid {
+        return Err(Unavailable(
+            "the cgroup and cgroup.procs must both be owned by the holder's user",
+        ));
+    }
+    let kind = read_at(dir, "cgroup.type")
+        .map_err(|err| SetupError::io("could not read cgroup.type", err))?;
+    if kind.trim() != "domain" {
+        return Err(Unavailable("the holder's cgroup is not a domain"));
+    }
+    // A mount alias or namespace offset can resolve to a different group.
+    // Require the holder's PID before creating, sweeping or migrating anything.
+    let contains =
+        contains_holder(dir).map_err(|err| SetupError::io("could not read cgroup.procs", err))?;
+    if !contains {
+        return Err(Unavailable(
+            "the resolved cgroup does not contain the holder",
+        ));
+    }
+    Ok(parent)
+}
+
+fn enter_at(
+    parent: OwnedFd,
+    group: &Path,
+    acq: &AcqId,
+) -> Result<(HoldCgroup, CgroupView), SetupError> {
     let name_str = format!("{PREFIX}{}", acq.as_str());
-    let name = CString::new(name_str.clone()).ok()?;
+    let name = CString::new(name_str.as_bytes())
+        .map_err(|err| SetupError::Failed(format!("invalid cgroup directory name: {err}")))?;
+    let parent_fd = parent.as_raw_fd();
     // SAFETY: valid dirfd and NUL-terminated name.
-    if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o755) } != 0 {
-        return None;
+    if unsafe { libc::mkdirat(parent_fd, name.as_ptr(), 0o755) } != 0 {
+        return Err(SetupError::io(
+            "could not create the accounting cgroup",
+            io::Error::last_os_error(),
+        ));
     }
-    let undo_mkdir = |parent: &OwnedFd| unsafe {
-        libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR);
+    let own = match open_and_enter_child(parent_fd, OsStr::new(&name_str)) {
+        Ok(own) => own,
+        Err(err) => {
+            remove_group(parent_fd, &name);
+            return Err(err);
+        }
     };
-    let Some(own) = open_dir(Some(parent.as_raw_fd()), &name_str) else {
-        undo_mkdir(&parent);
-        return None;
-    };
-    if read_at(own.as_raw_fd(), "cgroup.type").is_none_or(|t| t.trim() != "domain") {
-        undo_mkdir(&parent);
-        return None;
-    }
-    let inside = format!("{}/{name_str}", own_path.trim_end_matches('/'));
-    if !write_at(own.as_raw_fd(), "cgroup.procs", b"0") {
-        undo_mkdir(&parent);
-        return None;
-    }
     let hold = HoldCgroup {
         parent,
         name,
-        inside: inside.clone(),
+        inside: group.join(&name_str),
     };
-    // Migrated: from here every exit path restores through `hold`'s drop.
-    if own_cgroup_path().as_deref() != Some(inside.as_str()) {
-        drop(hold);
-        return None;
+    // After migration, `hold` handles restoration even when verification fails.
+    if own_cgroup_path()? != hold.inside {
+        return Err(SetupError::Failed(
+            "the holder's cgroup membership did not match the new group".into(),
+        ));
     }
-    let view_fd = own.try_clone().ok()?;
-    drop(own);
-    Some((
+    Ok((
         hold,
         CgroupView {
-            dir: view_fd,
+            dir: own,
             name: name_str,
             entered: Instant::now(),
         },
     ))
+}
+
+fn open_and_enter_child(parent: RawFd, name: &OsStr) -> Result<OwnedFd, SetupError> {
+    let own = open_dir(parent, name)
+        .map_err(|err| SetupError::io("could not open the new cgroup", err))?;
+    let dir = own.as_raw_fd();
+    require_cgroup2(dir)
+        .map_err(|err| SetupError::io("could not verify the new cgroup filesystem", err))?;
+    let kind = read_at(dir, "cgroup.type")
+        .map_err(|err| SetupError::io("could not read the new cgroup's type", err))?;
+    if kind.trim() != "domain" {
+        return Err(SetupError::Unavailable("the new cgroup is not a domain"));
+    }
+    write_at(dir, "cgroup.procs", b"0")
+        .map_err(|err| SetupError::io("could not move the holder into the new cgroup", err))?;
+    Ok(own)
 }
 
 impl Drop for HoldCgroup {
@@ -147,25 +267,19 @@ impl Drop for HoldCgroup {
         // A verified move elsewhere by someone else is not ours to undo. An
         // unreadable location is not a verified move: restore then too, and
         // report a failure like any other.
-        let moved_elsewhere = own_cgroup_path().is_some_and(|now| now != self.inside);
-        if !moved_elsewhere && !write_at(self.parent.as_raw_fd(), "cgroup.procs", b"0") {
+        let moved_elsewhere = own_cgroup_path().is_ok_and(|now| now != self.inside);
+        if !moved_elsewhere
+            && let Err(err) = write_at(self.parent.as_raw_fd(), "cgroup.procs", b"0")
+        {
             STRANDED.store(true, Ordering::Relaxed);
+            let inside = crate::output::path(&self.inside).to_string();
             crate::output::warn(&format!(
-                "could not move brokkr back out of its accounting cgroup {}; later holds by \
-                 this process skip the cgroup layer",
-                self.inside
+                "could not move brokkr back out of its accounting cgroup {inside:?}: {err}; \
+                 later holds by this process skip the cgroup layer"
             ));
             return;
         }
-        // SAFETY: valid dirfd and NUL-terminated name; EBUSY (processes the
-        // hold leaked are still inside) leaves it for a later sweep.
-        unsafe {
-            libc::unlinkat(
-                self.parent.as_raw_fd(),
-                self.name.as_ptr(),
-                libc::AT_REMOVEDIR,
-            );
-        }
+        remove_group(self.parent.as_raw_fd(), &self.name);
     }
 }
 
@@ -182,7 +296,7 @@ impl HoldCgroup {
 impl CgroupView {
     /// Cumulative CPU of everything charged to the group, microseconds.
     pub(crate) fn cpu_usec(&self) -> Option<u64> {
-        let text = read_at(self.dir.as_raw_fd(), "cpu.stat")?;
+        let text = read_at(self.dir.as_raw_fd(), "cpu.stat").ok()?;
         text.lines()
             .find_map(|line| line.strip_prefix("usage_usec "))
             .and_then(|v| v.trim().parse().ok())
@@ -190,7 +304,8 @@ impl CgroupView {
 
     /// `memory.current`, when the memory controller is enabled for the group.
     pub(crate) fn memory_bytes(&self) -> Option<u64> {
-        read_at(self.dir.as_raw_fd(), "memory.current")?
+        read_at(self.dir.as_raw_fd(), "memory.current")
+            .ok()?
             .trim()
             .parse()
             .ok()
@@ -206,155 +321,153 @@ impl CgroupView {
 }
 
 fn collect_pids(dir: RawFd, depth: usize, out: &mut Vec<u32>) {
-    if depth > 8 || out.len() > 65_536 {
+    if out.len() >= MAX_MEMBER_PIDS {
         return;
     }
-    if let Some(text) = read_at(dir, "cgroup.procs") {
-        out.extend(text.lines().filter_map(|l| l.trim().parse::<u32>().ok()));
+    if let Ok(file) = open_file_at(dir, "cgroup.procs", libc::O_RDONLY) {
+        append_member_pids(BufReader::new(file), out);
+    }
+    if depth == 8 || out.len() >= MAX_MEMBER_PIDS {
+        return;
     }
     for child in subdirs(dir) {
-        if let Some(fd) = open_dir(Some(dir), &child) {
+        if out.len() >= MAX_MEMBER_PIDS {
+            break;
+        }
+        if let Ok(fd) = open_dir(dir, &child) {
             collect_pids(fd.as_raw_fd(), depth + 1, out);
         }
     }
 }
 
+fn append_member_pids(reader: impl BufRead, out: &mut Vec<u32>) {
+    // Bound each read by the remaining budget, including the root group.
+    let remaining = MAX_MEMBER_PIDS - out.len();
+    out.extend(
+        reader
+            .lines()
+            .map_while(Result::ok)
+            .take(remaining)
+            .filter_map(|line| line.parse::<u32>().ok()),
+    );
+}
+
 /// Remove leftover `brokkr-<hex>` groups under `dir`, bottom-up. Only groups
 /// with brokkr's own name pattern are descended into or removed.
 fn sweep_leftovers(dir: RawFd, depth: usize) {
+    // The name is the crash-recovery convention. Stronger ownership evidence
+    // requires a dedicated subtree or a durable record of created groups.
     if depth > 4 {
         return;
     }
     for child in subdirs(dir) {
-        let Some(id) = child.strip_prefix(PREFIX) else {
+        let Some(id) = child.to_str().and_then(|name| name.strip_prefix(PREFIX)) else {
             continue;
         };
         if AcqId::parse(id).is_none() {
             continue;
         }
-        if let Some(fd) = open_dir(Some(dir), &child) {
+        if let Ok(fd) = open_dir(dir, &child) {
             sweep_leftovers(fd.as_raw_fd(), depth + 1);
         }
-        if let Ok(name) = CString::new(child) {
-            // SAFETY: valid dirfd and NUL-terminated name. Failure (EBUSY,
-            // a live process inside) leaves it.
-            unsafe { libc::unlinkat(dir, name.as_ptr(), libc::AT_REMOVEDIR) };
+        if let Ok(name) = CString::new(child.into_encoded_bytes()) {
+            remove_group(dir, &name);
         }
     }
 }
 
-/// Directory entries of `dir` that are directories.
-fn subdirs(dir: RawFd) -> Vec<String> {
-    let Ok(path) = std::fs::read_link(format!("/proc/self/fd/{dir}")) else {
-        return Vec::new();
-    };
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return Vec::new();
-    };
-    entries
+fn remove_group(parent: RawFd, name: &CStr) {
+    // SAFETY: valid dirfd and NUL-terminated name. Nonempty groups are
+    // left for the next sweep.
+    unsafe { libc::unlinkat(parent, name.as_ptr(), libc::AT_REMOVEDIR) };
+}
+
+/// Follow procfs's descriptor link directly, so a rename cannot redirect
+/// enumeration through a saved pathname. Open children relative to `dir`.
+fn subdirs(dir: RawFd) -> impl Iterator<Item = OsString> {
+    std::fs::read_dir(format!("/proc/self/fd/{dir}"))
+        .into_iter()
         .flatten()
+        .filter_map(Result::ok)
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .filter_map(|e| e.file_name().into_string().ok())
-        .collect()
+        .map(|e| e.file_name())
 }
 
 /// The `0::` line of `/proc/self/cgroup`: this process's cgroup v2 path.
-fn own_cgroup_path() -> Option<String> {
-    let text = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    parse_own_path(&text)
+fn own_cgroup_path() -> Result<PathBuf, SetupError> {
+    let membership = std::fs::read("/proc/self/cgroup")
+        .map_err(|err| SetupError::io("could not read /proc/self/cgroup", err))?;
+    parse_own_path(&membership)
+        .map(Path::to_path_buf)
+        .ok_or(SetupError::Unavailable(
+            "/proc/self/cgroup has no usable cgroup v2 membership",
+        ))
 }
 
-fn parse_own_path(text: &str) -> Option<String> {
-    let path = text.lines().find_map(|l| l.strip_prefix("0::"))?.trim();
-    if !path.starts_with('/') || path.split('/').any(|c| c == ".." || c == ".") {
-        return None;
-    }
-    // A deleted cgroup reads with a suffix; never act on it.
-    if path.ends_with("(deleted)") {
-        return None;
-    }
-    Some(path.to_owned())
+fn parse_own_path(membership: &[u8]) -> Option<&Path> {
+    mountinfo::cgroup2_path(membership)
+        // Treat a possibly deleted group as unavailable before any migration.
+        .filter(|path| !path.as_os_str().as_encoded_bytes().ends_with(b" (deleted)"))
 }
 
-/// The mountpoint of a cgroup2 mount whose root is `/` - the only shape where
-/// the path `/proc/self/cgroup` prints resolves directly beneath it.
-fn cgroup2_mountpoint() -> Option<String> {
-    let text = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
-    parse_mountinfo(&text)
-}
-
-fn parse_mountinfo(text: &str) -> Option<String> {
-    for line in text.lines() {
-        let Some((pre, post)) = line.split_once(" - ") else {
-            continue;
-        };
-        let Some(fstype) = post.split_whitespace().next() else {
-            continue;
-        };
-        if fstype != "cgroup2" {
-            continue;
-        }
-        let fields: Vec<&str> = pre.split_whitespace().collect();
-        let (Some(root), Some(mountpoint)) = (fields.get(3), fields.get(4)) else {
-            continue;
-        };
-        if *root == "/" && !mountpoint.contains('\\') {
-            return Some((*mountpoint).to_owned());
+fn contains_holder(dir: RawFd) -> io::Result<bool> {
+    let file = open_file_at(dir, "cgroup.procs", libc::O_RDONLY)?;
+    let pid = std::process::id();
+    for line in BufReader::new(file).lines() {
+        if line?.parse::<u32>() == Ok(pid) {
+            return Ok(true);
         }
     }
-    None
+    Ok(false)
 }
 
-fn open_dir(at: Option<RawFd>, path: &str) -> Option<OwnedFd> {
-    let c = CString::new(path).ok()?;
-    let flags = libc::O_DIRECTORY | libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
-    // SAFETY: NUL-terminated path; dirfd valid when given.
-    let fd = unsafe { libc::openat(at.unwrap_or(libc::AT_FDCWD), c.as_ptr(), flags) };
+fn require_cgroup2(dir: RawFd) -> io::Result<()> {
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: valid descriptor and out-parameter.
+    if unsafe { libc::fstatfs(dir, &raw mut stat) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if stat.f_type != libc::CGROUP2_SUPER_MAGIC {
+        return Err(io::Error::other("resolved path is not on cgroup v2"));
+    }
+    Ok(())
+}
+
+fn open_dir(at: RawFd, path: &OsStr) -> io::Result<OwnedFd> {
+    open_at(at, path, libc::O_DIRECTORY | libc::O_RDONLY)
+}
+
+fn open_at(at: RawFd, path: &OsStr, access: libc::c_int) -> io::Result<OwnedFd> {
+    let c = CString::new(path.as_encoded_bytes())?;
+    let flags = access | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+    // SAFETY: valid dirfd or AT_FDCWD and NUL-terminated path.
+    let fd = unsafe { libc::openat(at, c.as_ptr(), flags) };
     if fd < 0 {
-        return None;
+        return Err(io::Error::last_os_error());
     }
     // SAFETY: fresh descriptor we own.
-    Some(unsafe { OwnedFd::from_raw_fd(fd) })
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-fn owned_by_me(dir: RawFd, file: Option<&str>) -> bool {
-    let name = CString::new(file.unwrap_or("")).unwrap_or_default();
+fn owner_at(dir: RawFd, name: &CStr, flags: libc::c_int) -> io::Result<libc::uid_t> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    let flags = if file.is_none() {
-        libc::AT_EMPTY_PATH
-    } else {
-        0
-    };
     // SAFETY: valid dirfd, NUL-terminated name, zeroed out-parameter.
-    let rc = unsafe { libc::fstatat(dir, name.as_ptr(), &raw mut st, flags) };
-    rc == 0 && st.st_uid == unsafe { libc::geteuid() }
+    if unsafe { libc::fstatat(dir, name.as_ptr(), &raw mut st, flags) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(st.st_uid)
 }
 
-fn read_at(dir: RawFd, file: &str) -> Option<String> {
-    let c = CString::new(file).ok()?;
-    // SAFETY: valid dirfd and NUL-terminated name.
-    let fd = unsafe { libc::openat(dir, c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-    if fd < 0 {
-        return None;
-    }
-    // SAFETY: fresh descriptor we own.
-    let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
-    std::io::read_to_string(file).ok()
+fn open_file_at(dir: RawFd, name: &str, access: libc::c_int) -> io::Result<File> {
+    open_at(dir, OsStr::new(name), access).map(File::from)
 }
 
-fn write_at(dir: RawFd, file: &str, bytes: &[u8]) -> bool {
-    use std::io::Write;
-    let Ok(c) = CString::new(file) else {
-        return false;
-    };
-    // SAFETY: valid dirfd and NUL-terminated name.
-    let fd = unsafe { libc::openat(dir, c.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
-    if fd < 0 {
-        return false;
-    }
-    // SAFETY: fresh descriptor we own.
-    let mut file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
-    file.write_all(bytes).is_ok()
+fn read_at(dir: RawFd, name: &str) -> io::Result<String> {
+    io::read_to_string(open_file_at(dir, name, libc::O_RDONLY)?)
+}
+
+fn write_at(dir: RawFd, name: &str, bytes: &[u8]) -> io::Result<()> {
+    open_file_at(dir, name, libc::O_WRONLY)?.write_all(bytes)
 }
 
 #[cfg(test)]
@@ -364,21 +477,71 @@ mod tests {
     #[test]
     fn own_path_takes_the_v2_line_and_refuses_odd_paths() {
         assert_eq!(
-            parse_own_path("12:cpu:/x\n0::/user.slice/a.scope\n").as_deref(),
-            Some("/user.slice/a.scope")
+            parse_own_path(b"12:cpu:/x\n0::/user.slice/a.scope \n"),
+            Some(Path::new("/user.slice/a.scope "))
         );
-        assert_eq!(parse_own_path("0::/a/../b\n"), None);
-        assert_eq!(parse_own_path("0::/a (deleted)\n"), None);
-        assert_eq!(parse_own_path("1:name=systemd:/x\n"), None);
+        assert_eq!(parse_own_path(b"0::/a/../b\n"), None);
+        assert_eq!(parse_own_path(b"0::/a (deleted)\n"), None);
+        assert_eq!(parse_own_path(b"1:name=systemd:/x\n"), None);
     }
 
     #[test]
-    fn mountinfo_requires_a_cgroup2_mount_rooted_at_slash() {
-        let host = "24 1 0:22 / /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw\n";
-        assert_eq!(parse_mountinfo(host).as_deref(), Some("/sys/fs/cgroup"));
-        let offset = "24 1 0:22 /user.slice /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n";
-        assert_eq!(parse_mountinfo(offset), None);
-        let none = "22 1 0:5 / /proc rw - proc proc rw\n";
-        assert_eq!(parse_mountinfo(none), None);
+    #[allow(clippy::unwrap_used)]
+    fn setup_tries_matching_writable_mounts_until_it_can_verify_the_parent() {
+        let mounts = b"\
+            20 1 0:5 / /proc rw - proc proc rw\n\
+            21 1 0:22 / /hidden ro - cgroup2 cgroup2 rw\n\
+            22 1 0:22 / /alias rw - cgroup2 cgroup2 rw\n\
+            23 1 0:22 /user.slice /run/cg\\040name\xff rw - cgroup2 cgroup2 rw\n";
+        let mut tried = Vec::new();
+        let parent = select_parent(mounts, Path::new("/user.slice/hold"), |path| {
+            let bytes = path.as_os_str().as_encoded_bytes();
+            tried.push(bytes.to_vec());
+            if bytes == b"/alias/user.slice/hold" {
+                return Err(SetupError::Unavailable("wrong group"));
+            }
+            Ok(path.to_path_buf())
+        })
+        .unwrap();
+        assert_eq!(
+            tried,
+            [
+                b"/alias/user.slice/hold".to_vec(),
+                b"/run/cg name\xff/hold".to_vec()
+            ]
+        );
+        assert_eq!(
+            parent.as_os_str().as_encoded_bytes(),
+            b"/run/cg name\xff/hold"
+        );
+    }
+
+    #[test]
+    fn setup_explains_read_only_and_unmappable_mounts() {
+        let mounts = b"\
+            21 1 0:22 /.. /outside rw - cgroup2 cgroup2 rw\n\
+            22 1 0:22 /tenant /readonly rw - cgroup2 cgroup2 ro\n";
+        for (group, message) in [
+            ("/tenant/leaf", "the holder's cgroup v2 mount is read-only"),
+            (
+                "/tenant2/leaf",
+                "no cgroup v2 mount resolves the holder's membership",
+            ),
+        ] {
+            let result = select_parent(mounts, Path::new(group), |_| {
+                Err::<(), _>(SetupError::Failed("unexpected mount".into()))
+            });
+            assert!(matches!(result, Err(SetupError::Unavailable(reason)) if reason == message));
+        }
+    }
+
+    #[test]
+    fn one_group_cannot_exceed_the_remaining_pid_budget() {
+        let mut pids = vec![1; MAX_MEMBER_PIDS - 2];
+        let mut procs = io::Cursor::new(b"2\n3\n4\n");
+        append_member_pids(&mut procs, &mut pids);
+        assert_eq!(pids.len(), MAX_MEMBER_PIDS);
+        assert_eq!(&pids[MAX_MEMBER_PIDS - 2..], &[2, 3]);
+        assert_eq!(procs.position(), 4);
     }
 }

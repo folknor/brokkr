@@ -55,8 +55,9 @@ impl BootInstant {
         self.0
     }
 
-    /// The span from `origin` to this reading; zero when this one is not
-    /// later (two reads of one monotonic clock never run backwards).
+    /// The span from `origin` to this reading, for live observations on
+    /// the same boot clock. Inverted pairs yield zero for the capture
+    /// caller, which owns the policy for missing intervals.
     pub(crate) fn since(self, origin: Self) -> BootElapsed {
         BootElapsed(Duration::from_micros(
             u64::try_from(self.0.saturating_sub(origin.0)).unwrap_or(0),
@@ -80,9 +81,20 @@ impl BootInstant {
 pub(crate) struct BootElapsed(Duration);
 
 impl BootElapsed {
-    /// A stored boot span, for the store's codec only.
+    /// A stored boot span. A negative value cannot represent an interval.
+    pub(crate) fn try_decoded_us(us: i64) -> Option<Self> {
+        Some(Self(Duration::from_micros(u64::try_from(us).ok()?)))
+    }
+
+    /// The sidecar view's existing display fallback for an invalid row.
+    /// The reader owns the choice between a boot interval and a wall time.
     pub(crate) fn decoded_us(us: i64) -> Self {
-        Self(Duration::from_micros(u64::try_from(us).unwrap_or(0)))
+        Self::try_decoded_us(us).unwrap_or_else(|| {
+            crate::output::sidecar_warn(&format!(
+                "invalid stored boot interval {us} us, displaying zero"
+            ));
+            Self(Duration::ZERO)
+        })
     }
 
     pub(crate) fn as_duration(self) -> Duration {
@@ -120,10 +132,18 @@ pub(crate) struct RunStart {
 
 impl RunStart {
     /// Both readings, the monotonic first. Refused when the boot clock can't
-    /// be read, before anything is spawned.
+    /// be read, before anything is spawned. The supervisor owns the end
+    /// observation so it can still report a wall time if boot time is absent.
     pub(crate) fn now() -> Result<Self, DevError> {
-        let at = Instant::now();
-        let boot = BootInstant::now()?;
+        Self::read(Instant::now, BootInstant::now)
+    }
+
+    fn read(
+        monotonic: impl FnOnce() -> Instant,
+        boottime: impl FnOnce() -> Result<BootInstant, DevError>,
+    ) -> Result<Self, DevError> {
+        let at = monotonic();
+        let boot = boottime()?;
         Ok(Self { at, boot })
     }
 }
@@ -139,7 +159,46 @@ mod tests {
         let second = BootInstant::now().unwrap();
         assert!(first.as_us() > 0);
         assert!(second >= first);
-        assert_eq!(first.since(second), BootElapsed::decoded_us(0));
+    }
+
+    #[test]
+    fn stored_boot_spans_distinguish_zero_from_invalid_values() {
+        for span in [0, 1, i64::MAX] {
+            assert_eq!(
+                BootElapsed::try_decoded_us(span).map(BootElapsed::as_us),
+                Some(span)
+            );
+        }
+        assert_eq!(BootElapsed::try_decoded_us(-1), None);
+        assert_eq!(BootElapsed::try_decoded_us(i64::MIN), None);
+    }
+
+    #[test]
+    fn paired_start_keeps_the_readings_and_the_boot_error() {
+        use std::cell::Cell;
+        use std::io;
+
+        let at = Instant::now();
+        let observed = Cell::new(false);
+        let monotonic = || {
+            observed.set(true);
+            at
+        };
+        let boot = BootInstant::decoded(72);
+        let start = RunStart::read(monotonic, || {
+            assert!(observed.get());
+            Ok(boot)
+        })
+        .unwrap();
+        assert_eq!(start.at, at);
+        assert_eq!(start.boot, boot);
+
+        let result = RunStart::read(
+            || at,
+            || Err(DevError::Io(io::Error::from_raw_os_error(libc::EIO))),
+        );
+        assert!(matches!(result, Err(DevError::Io(error))
+            if error.raw_os_error() == Some(libc::EIO)));
     }
 
     #[test]
@@ -150,5 +209,7 @@ mod tests {
         assert_eq!(stamp.as_us(), 2_500);
         assert_eq!(origin.offset_by(stamp), later);
         assert_eq!(later.since(origin).as_us(), 2_500);
+        assert_eq!(origin.since(origin).as_us(), 0);
+        assert_eq!(origin.since(later).as_us(), 0);
     }
 }

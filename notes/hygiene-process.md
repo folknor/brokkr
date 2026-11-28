@@ -87,13 +87,6 @@ Between `find` and `kill` a stray can exit and its PID be reused. Descendant exp
 Enforcement: destructive cleanup only on positive containment or an operator-selected scope, a typed `Unknown`, and a typed reap report.
 Reported by: process-and-reservations, lock.
 
-## PROC-008 - Environment readers for /proc/PID/environ disagree
-
-Sites: `src/process/helpers.rs`, `src/test_orphans.rs`, `src/serve/carriers.rs`, `src/lock/collector.rs`, `src/lock_cmd.rs`.
-The generic parser skips a first match with invalid UTF-8 and can return a later duplicate. The orphan parser takes the first match, then decodes it. Serve compares the first match as bytes and silently skips unreadable processes. Lock observation caps at 1 MiB and can accept a cut final fragment. Kill's reader reads the whole block and collapses absent with failure.
-Enforcement: one byte-oriented reader that keeps first match, truncation and I/O status, with each marker validating its own value.
-Reported by: process-and-reservations, lock, worktree-clean-git-deps.
-
 ## PROC-009 - Reapers repeat traversal and retry policy
 
 Sites: `src/stray.rs`, `src/shutdown.rs`, `src/process/inflight.rs`, `src/test_orphans.rs`, `src/serve/carriers.rs`, `src/check_cmd/watchdog.rs`, `src/lock/hold_protocol.rs`.
@@ -111,22 +104,15 @@ Reported by: lock, process-and-reservations, test-runner.
 ## PROC-011 - Signal dispositions have two writers
 
 Sites: `src/shutdown.rs`.
-`SigtermGuard` and `GroupReaper` use different mutexes, both install SIGINT and SIGTERM handlers, and infer each other's ownership from a third state. The last guard restores defaults before reinstalling the reaper, leaving a window with live groups and default handlers. The guard discards prior dispositions while the reaper preserves ignored signals. Escalation changes the disposition inside a handler, so a second stop request can become default termination during cleanup. `is_shutdown_requested` is an alias for `should_unwind`, and both have callers.
-Enforcement: one signal controller from startup, with policy as observed state, and subprocess transition tests.
+One controller now owns SIGINT and SIGTERM, hands off from guard to reaper without a default-disposition window, and restores inherited handlers. The documented second-signal escalation stays, since shutdown state cannot tell a stalled wait from cleanup. `is_shutdown_requested` (26 references) and `should_unwind` (23) are still two names for one poll.
+Enforcement: pick one poll name; decide the escalation policy with the CLI docs.
 Reported by: process-and-reservations, lock.
-
-## PROC-012 - Stop requests and the launch gate are separate operations
-
-Sites: `src/shutdown.rs`, `src/process/spawn.rs`.
-The socket commits a stop and closes the mmap-backed gate, but a watchdog or guarded signal can set the request flag while `admits_new_work` still permits launches. The gate caches mmap failure for the process, assumes a 4,096-byte mapping and loses errno. Ordinary and exact spawn each implement the refusal marker.
-Enforcement: stop scope and spawn stage in one launch protocol, with preserved syscall errors.
-Reported by: process-and-reservations.
 
 ## PROC-013 - Parent-death and OOM protection degrade silently
 
 Sites: `src/shutdown.rs`, `src/oom.rs`, `src/bin/fstrim_helper.rs`.
-Ordinary parent-death setup proceeds when `prctl` fails, while the trim helper refuses it. Setup is tied to the spawning thread and covers only the direct child. `protect_child` writes the opaque `1000` and ignores open, short-write and close results.
-Enforcement: each launch purpose declares required or best-effort setup, and the child returns a typed outcome.
+Ordinary parent-death setup now refuses on `prctl` failure, and the OOM hook checks its I/O. The kernel still ties parent-death to the spawning thread and the direct child, both OOM sites stay best-effort, and the parent gets no report of a failed OOM write. Test-runner group registration happens after spawn, leaving a pre-registration interval (`src/test_runner/run.rs`).
+Enforcement: a child-side outcome channel for OOM setup, and registration before spawn.
 Reported by: process-and-reservations.
 
 ## PROC-014 - Supervisor deadlines are deadlines to start termination
@@ -139,8 +125,8 @@ Reported by: test-runner, process-and-reservations, host-fs-output, convention-g
 ## PROC-016 - Lock-wait diagnostics are another kernel parser
 
 Sites: `src/process/inflight.rs`, `src/fstrim.rs`.
-It excludes negative owner PIDs (the open-file-description sentinel), reports only the first blocked row per PID, then reads cmdline and fds by bare PID. It splits device numbers independently of fstrim's `libc` helpers.
-Enforcement: read evidence through a process handle, keep owner-unavailable apart from no-lock, and use one device-number type.
+Device numbers now use `libc`, evidence is read through verified process directories, and an owner-less grant keeps its wait. The report still shows only the first identified wait per PID (the watchdog renderer would need changing), and a lock row's PID stays advisory since Linux can keep a flock owner's PID after it exits.
+Enforcement: render every wait per PID.
 Reported by: process-and-reservations.
 
 ## PROC-017 - Dead or redundant process and spawn APIs
@@ -197,8 +183,8 @@ Reported by: lock.
 ## PROC-024 - The workload cgroup works on a subset of hosts
 
 Sites: `src/lock/cgroup.rs`.
-Setup skips root, non-v2, non-domain, non-delegated, non-rooted or escaped mounts, mostly silently. `subdirs` resolves a descriptor back to a pathname. Cleanup assumes a matching empty `brokkr-<id>` belongs to brokkr. Restore drops errno and sets a process-global stranded flag. The member limit is checked before reading all of `cgroup.procs`.
-Enforcement: a dedicated delegated subtree, descriptor-relative enumeration, typed coverage and strict limits.
+Setup now reports why it skipped or what failed, accepts escaped and offset mounts after verifying containment, keeps errno on restore and enforces the member cap. Crash cleanup still identifies abandoned groups by the `brokkr-<id>` name, and the lock report has no cgroup-sampling completeness field.
+Enforcement: a durable ownership record for groups, and a completeness field.
 Reported by: lock.
 
 ## PROC-025 - Guard enrolment and effective routing are different facts
@@ -299,8 +285,8 @@ Reported by: process-and-reservations, bench.
 ## PROC-040 - The fstrim protocol is spelled in both binaries
 
 Sites: `src/fstrim.rs`, `src/bin/fstrim_helper.rs`, `src/bench/store/document.rs`, `src/bench/runner/mod.rs`, `src/bench/runner/host.rs`, `src/bench/host_trace.rs`, `src/lock/mod.rs`, `docs/commands/fstrim.md`.
-Both spell protocol `1`, the ext magic, arguments, stage words, capability messages and exit meanings. The handshake catches an installed mismatch but not same-version drift. The probe accepts trimmed version text and any `cap_sys_admin ` line on exit 1. The parent infers an unconfirmed reap from the English `wait failed` prefix and tests success via `"exit 0"`, which the bench document checks again, and the runner compares `"interrupted"`. The stored device predicate accepts fields larger than `u32` where the live parser doesn't. The fd floor `10` is in both fstrim and `LockGuard::duplicate_flock`, and `F_GETFD` / `F_SETFD` are repeated in reservation, detached spawn, fstrim and guard. The helper path is fixed at `/usr/local/libexec` and the hint assumes `~/.cargo/bin`. The probe checks only the capability, while seccomp, namespaces or a device refusing `FITRIM` fail later, and the magic can't certify the ext4 driver. Bench checks the scratch filesystem and retained iterations only at first reset, after the build, and prints an unbounded list. Probe and trim use `ChildLimit::None`. The host trace reads a fixed systemd timer stamp's mtime. The CLI target requires UTF-8, `open_target_at` accepts `.` and `..`, captured helper stderr is discarded, and a start error exits the loop while a syscall failure continues.
-Enforcement: a dependency-free shared wire definition with parser fixtures, a deployment descriptor for path and hints, typed reset endings, and stable prerequisites checked before the build.
+Both binaries now use libc's ext magic, the caller validates probe replies with a 3 s probe deadline, live endings are typed, the CLI takes path bytes, `.` and `..` are refused, and helper stderr is reported. Still open: protocol words and version are spelled in both binaries (pinned by comments and parser fixtures, not a shared source); the fd floor and close-on-exec edits are repeated across fstrim, lock, reservation launch, detached spawn and the rustc guard; bench checks the scratch filesystem and retained iterations only at reset, with an unbounded name list; the runner compares a stored `interrupted` string, needs a UTF-8 child name and drops two reset timestamp errors; the host trace reads a fixed systemd timer stamp.
+Enforcement: a standalone wire source both binaries include, and bench prerequisites checked before the build.
 Reported by: launch-and-install, lock, process-and-reservations, bench, config-cli-startup, host-fs-output, worktree-clean-git-deps.
 
 ## Check runner

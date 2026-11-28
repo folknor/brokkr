@@ -203,7 +203,8 @@ impl Session {
     ) -> Result<Self, DevError> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         // Beside the other per-run state in ~/.brokkr, and short enough for a
-        // unix socket path. [`is_session_dir_name`] recognises this name.
+        // unix socket path. Keep the compact sequence suffix to leave room
+        // for the home path. An existing directory refuses the session.
         let base = crate::user_dirs::harness_dir().ok_or_else(|| {
             DevError::Config("$HOME is not set or is empty; no place for the harness socket".into())
         })?;
@@ -216,10 +217,7 @@ impl Session {
                 .map_or(0, |d| d.as_nanos()),
             NEXT.fetch_add(1, Ordering::Relaxed),
         ));
-        fs::create_dir(&dir).map_err(DevError::Io)?;
-        symlink(own_exe(), dir.join(RUSTDOC_LINK)).map_err(DevError::Io)?;
-        let listener = UnixListener::bind(dir.join("socket")).map_err(DevError::Io)?;
-        listener.set_nonblocking(true).map_err(DevError::Io)?;
+        let listener = bind_session(&dir).map_err(DevError::Io)?;
         Ok(Self {
             dir,
             listener,
@@ -439,6 +437,20 @@ impl Drop for Session {
         self.finish();
         fs::remove_dir_all(&self.dir).ok();
     }
+}
+
+fn bind_session(dir: &Path) -> io::Result<UnixListener> {
+    fs::create_dir(dir)?;
+    let result = (|| {
+        symlink(own_exe(), dir.join(RUSTDOC_LINK))?;
+        let listener = UnixListener::bind(dir.join("socket"))?;
+        listener.set_nonblocking(true)?;
+        Ok(listener)
+    })();
+    if result.is_err() {
+        drop(fs::remove_dir_all(dir));
+    }
+    result
 }
 
 /// Why a connection does not get a pipe.
@@ -1189,6 +1201,28 @@ fn run_shim(role: u8, args: &[std::ffi::OsString], handshake: bool) -> ShimEnd {
 mod tests {
     use super::*;
     use crate::test_runner::TEST_TIMEOUT;
+
+    #[test]
+    fn a_session_collision_leaves_the_existing_directory_alone() {
+        let dir = crate::test_scratch::scratch("harness_shim", "session_collision");
+        let owned = dir.join(RUSTDOC_LINK);
+        fs::write(&owned, b"existing file").expect("write existing entry");
+        let err = bind_session(&dir).expect_err("cannot adopt existing directory");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            fs::read(owned).expect("read existing entry"),
+            b"existing file"
+        );
+        assert!(!dir.join("socket").exists());
+    }
+
+    #[test]
+    fn a_session_with_an_unbindable_socket_cleans_up_its_directory() {
+        let root = crate::test_scratch::scratch("harness_shim", "session_bind_failure");
+        let dir = root.join("s".repeat(108));
+        assert!(bind_session(&dir).is_err());
+        assert!(!dir.exists());
+    }
 
     #[test]
     fn session_has_distinct_socket_and_rustdoc_entrypoint() {

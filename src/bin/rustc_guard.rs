@@ -83,6 +83,9 @@ fn main() {
         return;
     }
 
+    let mut cmd = Command::new(&real);
+    cmd.args(&rest);
+
     // Compiler-information queries are admitted unconditionally, before any
     // lease or lock question is asked. Two reasons, both load-bearing:
     //
@@ -103,14 +106,7 @@ fn main() {
     // and a query holding a lease would only delay drains. An inherited
     // marker from an admitted ancestor rides along untouched.
     if classify(&rest) == Invocation::Query {
-        let mut cmd = Command::new(&real);
-        cmd.args(&rest);
-        let err = cmd.exec();
-        eprintln!(
-            "brokkr-rustc-guard: exec {} failed: {err}",
-            real.to_string_lossy()
-        );
-        std::process::exit(127);
+        exec_compiler(cmd);
     }
 
     let lease = match decide() {
@@ -156,8 +152,6 @@ fn main() {
         }
     };
 
-    let mut cmd = Command::new(&real);
-    cmd.args(&rest);
     // Tell any brokkr started from inside this compilation - a proc macro that
     // shells out - to refuse a fresh hold rather than deadlock waiting to drain
     // the very lease its own ancestor is holding.
@@ -167,10 +161,17 @@ fn main() {
         // the share for its whole run.
         lease.leak();
     }
+    exec_compiler(cmd);
+}
+
+// Successful exec leaves cargo observing rustc's own exit or signal. A
+// failed exec is a wrapper error, with the same status for queries and builds.
+#[allow(clippy::print_stderr)] // Wrapper protocol output.
+fn exec_compiler(mut cmd: Command) -> ! {
     let err = cmd.exec();
     eprintln!(
         "brokkr-rustc-guard: exec {} failed: {err}",
-        real.to_string_lossy()
+        cmd.get_program().to_string_lossy()
     );
     std::process::exit(127);
 }

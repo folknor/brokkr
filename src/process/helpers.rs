@@ -1,4 +1,4 @@
-//! Shared best-effort signalling.
+//! Shared best-effort signalling and procfs environment reads.
 //!
 //! These helpers are for brokkr-owned children. Callers that target recorded
 //! identities use the verified pidfd APIs in `reap`.
@@ -7,7 +7,7 @@
 //! - [`signal_process_group`] - send a signal to a known PGID.
 
 use std::fs;
-#[cfg(test)]
+use std::io::{self, Read};
 use std::path::Path;
 #[cfg(test)]
 use std::time::{Duration, Instant};
@@ -84,21 +84,50 @@ fn signal_result(ret: libc::c_int) -> std::io::Result<bool> {
     Err(err)
 }
 
-/// The value of `name` in `/proc/<pid>/environ`: the environment the process's
-/// current image started with. `None` when unreadable (another user, hidepid,
-/// a zombie reads empty) or absent - callers treat that as unmarked.
-pub(crate) fn environ_value(pid: u32, name: &str) -> Option<String> {
-    let block = fs::read(format!("/proc/{pid}/environ")).ok()?;
-    env_value(&block, name)
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct EnvironValue {
+    /// The first complete exact-name match, with its original bytes.
+    pub(crate) value: Option<Vec<u8>>,
+    /// The read limit omitted part of the block. A missing match is unknown.
+    pub(crate) truncated: bool,
 }
 
-/// The first `name=` entry of a raw NUL-separated environment block, as
-/// `getenv` resolves a duplicated name.
-pub(crate) fn env_value(block: &[u8], name: &str) -> Option<String> {
-    block.split(|b| *b == 0).find_map(|entry| {
-        let rest = entry.strip_prefix(name.as_bytes())?;
-        let value = rest.strip_prefix(b"=")?;
-        String::from_utf8(value.to_vec()).ok()
+/// Read a procfs environment block. The optional limit is in bytes, with one
+/// extra byte read to distinguish the limit from EOF. Callers own marker
+/// validation and the policy for missing, truncated or unreadable blocks.
+pub(crate) fn environ_value(
+    path: &Path,
+    name: &str,
+    limit: Option<u64>,
+) -> io::Result<EnvironValue> {
+    let mut file = fs::File::open(path)?;
+    let mut block = Vec::new();
+    let truncated = if let Some(limit) = limit {
+        file.take(limit.saturating_add(1)).read_to_end(&mut block)?;
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let truncated = block.len() > limit;
+        block.truncate(limit);
+        truncated
+    } else {
+        file.read_to_end(&mut block)?;
+        false
+    };
+    Ok(EnvironValue {
+        value: env_value(&block, name, truncated).map(<[u8]>::to_vec),
+        truncated,
+    })
+}
+
+/// A final entry can end at EOF. A cut entry needs a NUL within the limit
+/// before we can use its bytes. Select the first match before decoding it.
+fn env_value<'a>(block: &'a [u8], name: &str, truncated: bool) -> Option<&'a [u8]> {
+    block.split_inclusive(|&b| b == 0).find_map(|entry| {
+        let entry = match entry.strip_suffix(b"\0") {
+            Some(terminated) => terminated,
+            None if truncated => return None,
+            None => entry,
+        };
+        entry.strip_prefix(name.as_bytes())?.strip_prefix(b"=")
     })
 }
 
@@ -213,11 +242,48 @@ mod tests {
 
     #[test]
     fn env_value_takes_the_first_exact_name() {
-        let block = b"PATH=/bin\0BROKKR_EXEC=a.1\0BROKKR_EXEC=b.2\0";
-        assert_eq!(env_value(block, "BROKKR_EXEC").as_deref(), Some("a.1"));
-        assert_eq!(env_value(b"BROKKR_EXECX=a.1\0", "BROKKR_EXEC"), None);
-        assert_eq!(env_value(b"X_BROKKR_EXEC=a.1\0", "BROKKR_EXEC"), None);
-        assert_eq!(env_value(b"", "BROKKR_EXEC"), None);
+        let block = b"PATH=/bin\0MARKER_EXTRA=x\0X_MARKER=x\0MARKER=\xff\0MARKER=valid";
+        assert_eq!(env_value(block, "MARKER", false), Some(&b"\xff"[..]));
+        assert_eq!(
+            env_value(b"MARKER=\0MARKER=x\0", "MARKER", false),
+            Some(&b""[..])
+        );
+        assert_eq!(
+            env_value(b"X_MARKER=x\0MARKER_EXTRA=x", "MARKER", false),
+            None
+        );
+        assert_eq!(env_value(b"", "MARKER", false), None);
+    }
+
+    #[test]
+    fn environ_read_keeps_truncation_distinct_from_eof_and_io_failure() {
+        let dir = tmpdir("environ_limit");
+        let path = dir.join("environ");
+        fs::write(&path, b"M=a\0X=z").unwrap();
+        let read = |name, limit| environ_value(&path, name, Some(limit)).unwrap();
+
+        for (name, limit, value, truncated) in [
+            ("M", 4, Some(b"a".to_vec()), true),
+            ("M", 3, None, true),
+            ("X", 6, None, true),
+            ("X", 7, Some(b"z".to_vec()), false),
+            ("Y", 7, None, false),
+        ] {
+            assert_eq!(read(name, limit), EnvironValue { value, truncated });
+        }
+        assert_eq!(environ_value(&path, "X", None).unwrap(), read("X", 7));
+        assert_eq!(
+            environ_value(&dir.join("missing"), "M", None)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            environ_value(&dir, "M", Some(4))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EISDIR)
+        );
     }
 
     #[test]

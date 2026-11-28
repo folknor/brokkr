@@ -39,15 +39,6 @@ pub(crate) enum Scan {
     Unknown(String),
 }
 
-/// The token in a raw `/proc/<pid>/environ` block, first occurrence winning
-/// as it does for `getenv`.
-fn token_in_environ(environ: &[u8]) -> Option<&[u8]> {
-    let prefix = format!("{SERVE_ENV}=");
-    environ
-        .split(|&b| b == 0)
-        .find_map(|entry| entry.strip_prefix(prefix.as_bytes()))
-}
-
 /// Which carriers a scan marks exempt from signalling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Exempt {
@@ -87,7 +78,7 @@ fn scan_at(procfs: &Path, token: &str, exempt: Exempt) -> Scan {
     let mut out = Vec::new();
     for (pid, stat) in table.iter() {
         let path = procfs.join(format!("{}/environ", pid.get()));
-        let environ = match std::fs::read(&path) {
+        let environ = match crate::process::environ_value(&path, SERVE_ENV, None) {
             Ok(environ) => environ,
             Err(error) if ProcStat::is_missing(&error) => continue,
             // Processes outside the serve contract, including other users'
@@ -100,7 +91,7 @@ fn scan_at(procfs: &Path, token: &str, exempt: Exempt) -> Scan {
                 ));
             }
         };
-        if token_in_environ(&environ) != Some(token.as_bytes()) {
+        if environ.value.as_deref() != Some(token.as_bytes()) {
             continue;
         }
         let again = match ProcStat::read_at(procfs, *pid) {
@@ -167,13 +158,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_token_is_read_from_a_raw_environ_block() {
-        let block = b"A=1\0BROKKR_SERVE=abc\0BROKKR_SERVE=def\0";
-        assert_eq!(token_in_environ(block), Some(&b"abc"[..]));
-        assert_eq!(token_in_environ(b"BROKKR_SERVER=x\0"), None);
-    }
-
-    #[test]
     fn an_unreadable_visible_process_does_not_retire_a_serve() {
         let procfs = crate::test_scratch::scratch("serve_carriers", "incomplete_scan");
         let process = procfs.join("101");
@@ -198,7 +182,17 @@ mod tests {
             Scan::Unknown(why) if why.contains("/101/environ")
         ));
         std::fs::remove_dir(&environ).unwrap();
-        std::fs::write(&environ, b"BROKKR_SERVE=abc\0").unwrap();
+        std::fs::write(&environ, b"BROKKR_SERVE=\xff\0BROKKR_SERVE=abc\0").unwrap();
+        assert_eq!(
+            scan_at(&procfs, "abc", Exempt::Nothing),
+            Scan::Known(Vec::new())
+        );
+
+        std::fs::write(
+            &environ,
+            b"BROKKR_SERVER=x\0BROKKR_SERVE=abc\0BROKKR_SERVE=def\0",
+        )
+        .unwrap();
         assert!(matches!(
             scan_at(&procfs, "abc", Exempt::Nothing),
             Scan::Known(carriers) if carriers.len() == 1 && carriers[0].identity.pid().get() == 101

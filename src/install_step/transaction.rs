@@ -89,16 +89,8 @@ fn renameat2(
 }
 
 fn random_name() -> std::io::Result<String> {
-    let mut bytes = [0u8; 16];
-    // SAFETY: the buffer is valid for its length.
-    let got = unsafe { libc::getrandom(bytes.as_mut_ptr().cast(), bytes.len(), 0) };
-    if usize::try_from(got).ok() != Some(bytes.len()) {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(format!(
-        "{CONTAINER_PREFIX}{:032x}",
-        u128::from_le_bytes(bytes)
-    ))
+    let id = crate::lockfile::RunToken::try_mint()?;
+    Ok(format!("{CONTAINER_PREFIX}{}", id.as_str()))
 }
 
 fn dir_id(meta: &std::fs::Metadata) -> DirId {

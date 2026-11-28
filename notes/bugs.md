@@ -41,6 +41,12 @@ Sites: `src/check_cmd/accounting/reconcile.rs`, `src/lock/collector.rs`, `src/at
 `Detail::EngineSignal` would serialize as `{"engine_signal": N}` while `as_str` says `signal` (nothing emits it yet). With no tick rate, the collector's unreadable-process count loses its time cut where it used to assume 100 Hz. `replace_symlink` does not clear a leftover temp name before `symlinkat` and never cleans up after a failure. No test now covers `Timeline::segments()` for a lone `i64::MAX` sample. The prepare smoke test uses port 65536 in cache-hit URLs, which WHATWG `URL` rejects.
 Reported by: wave 5 reviewer (lateral).
 
+## BUG-133 - Wave 6 review loose ends
+
+Sites: `src/git/command.rs`, `src/lock/cgroup.rs`, `src/deps/ccu.rs`.
+Git mutations run with no deadline, so a hung `git worktree add` or `worktree remove` (hooks, LFS) is bounded only by a signal. `select_parent` keeps only the last failure when several writable cgroup mounts fail. A release dated in the future is left out of the stale list silently rather than recorded as a gap.
+Reported by: wave 6 reviewer (lateral).
+
 ## Convention gates
 
 ## BUG-125 - Fixture lock stability is checked per batch, not per variant

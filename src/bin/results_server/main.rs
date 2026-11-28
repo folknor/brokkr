@@ -74,7 +74,7 @@ struct ServeArgs {
     listen: SocketAddr,
 }
 
-/// Every bound the server keeps, in one place. A client attempt outlasts
+/// The HTTP and admission bounds. A client attempt outlasts
 /// `connection` (`store::wire::CONNECTION_DEADLINE`, which brokkr's client
 /// reads too) so it sees the server's own answer.
 #[derive(Debug, Clone, Copy)]
@@ -93,11 +93,16 @@ pub(crate) struct Limits {
     pub(crate) queue: usize,
     /// From accepting a connection to its request head being read.
     pub(crate) head: Duration,
+    pub(crate) head_buffer_bytes: usize,
+    pub(crate) reservation_unit: u64,
+    pub(crate) accept_retry: Duration,
     /// From admission to the whole body being read.
     pub(crate) body: Duration,
     /// How long a request waits for the worker to answer it. Bounds the
     /// wait, not the work: a running job holds the worker until it ends.
     pub(crate) wait: Duration,
+    /// Space in the connection budget for writing the answer.
+    pub(crate) egress: Duration,
     /// The whole connection, head to the last byte written.
     pub(crate) connection: Duration,
 }
@@ -110,21 +115,48 @@ impl Limits {
         max_request_bytes: store::wire::MAX_REQUEST_BYTES,
         queue: 64,
         head: Duration::from_secs(10),
+        head_buffer_bytes: 64 * 1024,
+        reservation_unit: 1024,
+        accept_retry: Duration::from_millis(100),
         body: Duration::from_secs(120),
         wait: Duration::from_secs(60),
+        egress: Duration::from_secs(110),
         connection: store::wire::CONNECTION_DEADLINE,
     };
-}
 
-// The phases of one request fit inside its connection's deadline, so a
-// request that is not stuck gets its answer written before the deadline cuts
-// the connection.
-const _: () = assert!(
-    Limits::DEFAULT.head.as_secs()
-        + Limits::DEFAULT.body.as_secs()
-        + Limits::DEFAULT.wait.as_secs()
-        < Limits::DEFAULT.connection.as_secs()
-);
+    fn validate(self) -> Result<usize, String> {
+        let phases = self.head.as_nanos() + self.body.as_nanos() + self.wait.as_nanos();
+        if self.egress.is_zero() || phases + self.egress.as_nanos() > self.connection.as_nanos() {
+            return Err("request phases and egress exceed the connection budget".into());
+        }
+        // Hyper's HTTP/1 builder requires at least 8 KiB.
+        if self.head_buffer_bytes < 8192 || self.accept_retry.is_zero() || self.queue == 0 {
+            return Err("invalid request head, accept retry, or queue limit".into());
+        }
+        let max_permits = tokio::sync::Semaphore::MAX_PERMITS;
+        let valid_budget = self
+            .budget_bytes
+            .checked_div(self.reservation_unit)
+            .and_then(|units| usize::try_from(units).ok())
+            .filter(|&units| (1..=max_permits).contains(&units));
+        let budget = valid_budget.ok_or("invalid byte reservation budget")?;
+        let request_units = u32::try_from(
+            self.max_request_bytes
+                .div_ceil(self.reservation_unit)
+                .max(1),
+        )
+        .ok()
+        .and_then(|units| usize::try_from(units).ok());
+        if self.connections > max_permits
+            || self.in_flight > max_permits
+            || usize::try_from(self.max_request_bytes).is_err()
+            || request_units.is_none_or(|units| units > budget)
+        {
+            return Err("admission limit exceeds its capacity".into());
+        }
+        Ok(budget)
+    }
+}
 
 /// One line on stderr, which a service manager's journal keeps.
 #[allow(clippy::print_stderr)] // The server's log is its stderr.
@@ -147,6 +179,8 @@ fn main() -> ExitCode {
 }
 
 fn serve(args: &ServeArgs) -> Result<(), String> {
+    let limits = Limits::DEFAULT;
+    let budget = limits.validate()?;
     // Read before anything else, from the opened executable, so it names
     // the file this process runs even if an install replaces the path while
     // the store migrates. A digest that cannot be read is no reason not to
@@ -155,6 +189,7 @@ fn serve(args: &ServeArgs) -> Result<(), String> {
         .map_err(|e| log(&format!("no build digest on the identity route: {e}")))
         .ok();
     let owned = owner::own(&args.db)?;
+    // Tokio sizes its I/O pool. The store runs on one dedicated worker.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -167,15 +202,15 @@ fn serve(args: &ServeArgs) -> Result<(), String> {
             .local_addr()
             .map_err(|e| format!("cannot read the listening address: {e}"))?;
         let path = owned.path.display().to_string();
-        let (queue, worker_gone) = worker::start(owned.store, Limits::DEFAULT.queue)?;
+        let (queue, worker_gone) = worker::start(owned, limits.queue)?;
         log(&format!(
             "serving {path} on {bound}, protocol {}",
             store::wire::PROTOCOL_VERSION
         ));
-        let shared = Arc::new(http::Shared::new(Limits::DEFAULT, queue, build));
-        let ended = http::serve(listener, shared, worker_gone, std::future::pending()).await;
-        // The lock is held until here, past the last request served.
-        drop(owned.lock);
-        ended
+        log(&format!(
+            "serve limits: {limits:?}; byte reservation permits: {budget}"
+        ));
+        let shared = Arc::new(http::Shared::new(limits, budget, queue, build));
+        http::serve(listener, shared, worker_gone, std::future::pending()).await
     })
 }

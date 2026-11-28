@@ -14,11 +14,9 @@
 //! is borrowed.
 //!
 //! Every launch through [`spawn`], [`spawn_exact`] and [`spawn_detached`] is
-//! admitted against a committed stop (`brokkr kill`), in the parent before
-//! the fork and in the child just before its exec ([`LaunchGuard`]). Nothing
-//! is exempt: every supervisor already ends its child at its first poll of a
-//! committed stop, so a launch after one could never do its work, and the
-//! unwind restores state through filesystem operations, not subprocesses.
+//! checked for shutdown in the parent before the fork and in the child just
+//! before exec ([`LaunchGuard`]). A stop invalidates permits issued before it,
+//! including when a guard later clears a scoped request.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -243,7 +241,7 @@ impl ChildPolicy {
 /// a hold, both are left as the command already carries them (an inherited
 /// cohort stays: the child still belongs to it).
 ///
-/// Every launch through here is admitted against a committed stop
+/// Every launch through here is checked for shutdown
 /// ([`LaunchGuard`]): refused before the fork, and again by the child as the
 /// last step before its exec, as [`DevError::Interrupted`].
 pub(crate) fn spawn(
@@ -281,18 +279,13 @@ fn spawn_command(
 const GATE_REFUSED: u8 = b's';
 const EXEC_REACHED: u8 = b'x';
 
-/// The admission of one launch against a committed stop (`brokkr kill`).
+/// The admission of one launch against a stop.
 ///
-/// A stop commits by closing a byte of memory every child shares
-/// (`crate::shutdown::launch_gate`) and only then its in-process state. The
-/// parent refuses a launch whose stop is already committed before it forks;
-/// the child loads the shared byte as its last step before the exec and, if
-/// closed, writes [`GATE_REFUSED`] to a close-on-exec pipe and fails the
-/// spawn, so its program never starts. A child whose load precedes the commit
-/// was admitted before the stop and is an ordinary tracked child: every
-/// supervisor ends its child at its first poll of the stop. The stop service
-/// never waits on a launch: committing is one store, so a wedged fork or exec
-/// cannot hang it.
+/// The stop state and launch generation share one atomic value. The parent
+/// issues a permit before it forks. The child checks that permit just before
+/// exec and writes [`GATE_REFUSED`] to a close-on-exec pipe if it was
+/// invalidated. A child whose load precedes the stop is an ordinary tracked
+/// child. Stopping never waits for a fork or exec.
 ///
 /// Only the marker tells a refusal from any other spawn failure, so a real
 /// setup or exec error that races a stop keeps its meaning.
@@ -301,12 +294,12 @@ struct LaunchGuard {
 }
 
 impl LaunchGuard {
-    /// Refuse a launch under a committed stop, else register the child's gate
+    /// Refuse a launch during a stop, else register the child's gate
     /// as the command's last `pre_exec` step.
     fn arm(command: &mut Command, program: &str) -> Result<Self, DevError> {
         use std::os::fd::AsRawFd as _;
         use std::os::unix::process::CommandExt as _;
-        let (gate, reader, writer) = gate_parts(program)?;
+        let (permit, reader, writer) = gate_parts(program)?;
         let signal = writer.as_raw_fd();
         // SAFETY: the closure runs between fork and exec and calls only an
         // atomic load and write(2) on memory and a descriptor prepared before
@@ -315,11 +308,7 @@ impl LaunchGuard {
         unsafe {
             command.pre_exec(move || {
                 let _keep = &writer;
-                if crate::shutdown::gate_open(gate) {
-                    return Ok(());
-                }
-                write_marker(signal, GATE_REFUSED)?;
-                Err(std::io::Error::from_raw_os_error(libc::ECANCELED))
+                check_launch_permit(&permit, signal)
             });
         }
         Ok(Self { reader })
@@ -339,30 +328,27 @@ impl LaunchGuard {
     }
 }
 
-/// The gate a launch checks and a non-blocking close-on-exec pipe for the
-/// child's marker, after refusing a launch whose stop is already committed.
+/// The permit a launch checks and a non-blocking close-on-exec pipe for the
+/// child's marker, after refusing a launch while a stop is pending.
 /// Non-blocking: a child another thread forks meanwhile may inherit the write
 /// end, so a closed write end in this process is no promise of EOF.
 fn gate_parts(
     program: &str,
 ) -> Result<
     (
-        &'static std::sync::atomic::AtomicU8,
+        crate::shutdown::LaunchPermit,
         std::os::fd::OwnedFd,
         std::os::fd::OwnedFd,
     ),
     DevError,
 > {
     use std::os::fd::{FromRawFd as _, OwnedFd};
-    let gate = crate::shutdown::launch_gate().ok_or_else(|| DevError::Spawn {
-        program: program.to_owned(),
-        error: std::io::Error::other("cannot map the launch gate"),
-    })?;
-    if parent_admission()
-        && (!crate::shutdown::gate_open(gate) || !crate::shutdown::admits_new_work())
-    {
-        return Err(DevError::Interrupted);
-    }
+    let permit = crate::shutdown::launch_permit()
+        .map_err(|error| DevError::Spawn {
+            program: program.to_owned(),
+            error,
+        })?
+        .ok_or(DevError::Interrupted)?;
     let mut fds = [0; 2];
     // SAFETY: a valid two-element buffer for the call's duration.
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
@@ -373,27 +359,18 @@ fn gate_parts(
     }
     // SAFETY: pipe2 just returned these two descriptors, owned by nobody else.
     let (reader, writer) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-    Ok((gate, reader, writer))
+    Ok((permit, reader, writer))
 }
 
-/// Set by the launch-gate test to skip the parent's check, standing for a
-/// stop committed after the parent admitted the launch and before its child
-/// reaches the gate.
-#[cfg(test)]
-static SKIP_PARENT_ADMISSION: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Whether the parent checks admission before the fork: always, except in
-/// the test that reaches the child's gate past it.
-fn parent_admission() -> bool {
-    #[cfg(test)]
-    {
-        !SKIP_PARENT_ADMISSION.load(std::sync::atomic::Ordering::SeqCst)
+fn check_launch_permit(
+    permit: &crate::shutdown::LaunchPermit,
+    writer: std::os::fd::RawFd,
+) -> std::io::Result<()> {
+    if permit.allowed() {
+        return Ok(());
     }
-    #[cfg(not(test))]
-    {
-        true
-    }
+    write_marker(writer, GATE_REFUSED)?;
+    Err(std::io::Error::from_raw_os_error(libc::ECANCELED))
 }
 
 /// Write the child-side marker without allocating or blocking after fork.
@@ -514,7 +491,7 @@ pub(crate) fn spawn_detached(
         });
     }
     // Detachment decides who owns the process, not whether it may start: a
-    // serve launched after a committed stop is refused like any launch.
+    // serve launched during a stop is refused like any launch.
     let gate = LaunchGuard::arm(&mut command, &program)?;
     let child = command
         .spawn()
@@ -526,9 +503,8 @@ pub(crate) fn spawn_detached(
 /// Transfer an armed reservation without changing the command environment.
 fn inherit_reservation(command: &mut Command) -> bool {
     // A reserved launch (`crate::reservations`): this child, and only this
-    // one, inherits the lease, dies with its parent where the kernel allows,
-    // and carries the orphan token, so a brokkr SIGKILLed under it leaves an
-    // orphan the next hold reaps rather than one that runs on.
+    // one, inherits the lease, requires a parent-death signal, and carries
+    // the orphan token so the next fresh hold can reap surviving descendants.
     if let Some(fd) = crate::reservations::take_armed(command.get_program()) {
         crate::reservations::inherit_in_child(command, fd);
         crate::shutdown::die_with_parent(command);
@@ -607,7 +583,7 @@ pub(crate) fn spawn_exact(command: ExactCommand) -> Result<std::process::Child, 
     let exact = Exact::of(&command).map_err(setup)?;
     // The launch gate ([`LaunchGuard`]) shares this pipe: a refusal writes
     // its own byte where the exec stage writes `x`.
-    let (gate, reader, writer) = gate_parts(&program).map_err(ExactSpawnError::Setup)?;
+    let (permit, reader, writer) = gate_parts(&program).map_err(ExactSpawnError::Setup)?;
     let signal = writer.as_raw_fd();
     // SAFETY: the closure runs between fork and exec and calls only
     // async-signal-safe functions (an atomic load, write, execve) on memory
@@ -616,10 +592,7 @@ pub(crate) fn spawn_exact(command: ExactCommand) -> Result<std::process::Child, 
     // a setup failure: brokkr's, never a refusal of the program.
     unsafe {
         command.pre_exec(move || {
-            if !crate::shutdown::gate_open(gate) {
-                write_marker(signal, GATE_REFUSED)?;
-                return Err(std::io::Error::from_raw_os_error(libc::ECANCELED));
-            }
+            check_launch_permit(&permit, signal)?;
             write_marker(signal, EXEC_REACHED)?;
             libc::execve(exact.path(), exact.argv(), exact.envp());
             Err(std::io::Error::last_os_error())
@@ -868,86 +841,103 @@ mod exact_tests {
         assert_eq!(text, format!("set|arg|{}", canonical.display()));
     }
 
-    /// A blocking pipe, read end first, as raw descriptors the test leaks.
-    fn blocking_pipe() -> (i32, i32) {
-        let mut fds = [0; 2];
-        // SAFETY: a valid two-element buffer.
-        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
-        (fds[0], fds[1])
+    /// Park a forked child until a scoped stop has arrived and cleared.
+    /// Socket timeouts bound a test failure on either side of the handshake.
+    fn park_before_stop(command: &mut Command, stop: fn()) -> std::thread::JoinHandle<()> {
+        use std::io::{Read as _, Write as _};
+        use std::os::fd::{AsRawFd as _, OwnedFd};
+        use std::os::unix::net::UnixStream;
+        use std::os::unix::process::CommandExt as _;
+
+        let (mut parent, child) = UnixStream::pair().unwrap();
+        let timeout = Some(std::time::Duration::from_secs(5));
+        for stream in [&parent, &child] {
+            stream.set_read_timeout(timeout).unwrap();
+            stream.set_write_timeout(timeout).unwrap();
+        }
+        let child = OwnedFd::from(child);
+        // SAFETY: the hook calls only descriptor I/O on the endpoint it
+        // owns. The bytes are from a one-byte handshake.
+        unsafe {
+            command.pre_exec(move || {
+                write_marker(child.as_raw_fd(), b'f')?;
+                if read_marker(&child)? == Some(b'r') {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::from_raw_os_error(libc::EIO))
+                }
+            });
+        }
+        let guard = crate::shutdown::SigtermGuard::install();
+        std::thread::spawn(move || {
+            let mut byte = [0];
+            parent.read_exact(&mut byte).unwrap();
+            assert_eq!(byte, [b'f']);
+            stop();
+            assert!(crate::shutdown::launch_permit().unwrap().is_none());
+            assert!(guard.leave());
+            assert!(crate::shutdown::launch_permit().unwrap().is_some());
+            parent.write_all(b"r").unwrap();
+        })
     }
 
-    /// Set in the child process of the launch-gate test: closing the gate is
-    /// sticky and process-wide, so it happens only in a process of its own.
+    /// The stop state is process-wide, so run the scenarios in a subprocess.
     const GATE_CHILD: &str = "BROKKR_TEST_LAUNCH_GATE_CHILD";
 
-    /// A launch the parent admitted is refused by its child's gate once the
-    /// gate closes, through every spawn entry, as `Interrupted` and with the
-    /// program never run; with the parent's check back, a committed stop
-    /// refuses before the fork.
     #[test]
     fn a_closed_launch_gate_refuses_the_child_before_its_exec() {
         if std::env::var_os(GATE_CHILD).is_some() {
             let dir = crate::test_scratch::scratch("spawn_gate", "child");
             let ran = dir.join("ran");
-            let script = format!("touch {}", ran.display());
+            let args = ["-c", "touch \"$1\"", "sh", ran.to_str().unwrap()];
+
             let mut open = ChildPolicy::plain_command("/bin/sh");
             open.args(["-c", "true"]);
-            let open = spawn(open, None).unwrap().wait().unwrap();
-            assert!(open.success(), "an open gate admits");
-            // The gate closes after the fork: the child, parked in an earlier
-            // hook, sees the parent's store only through the shared page.
-            let (forked_r, forked_w) = blocking_pipe();
-            let (release_r, release_w) = blocking_pipe();
-            let mut parked = ChildPolicy::plain_command("/bin/sh");
-            parked.args(["-c", &script]);
-            // SAFETY: write and read on descriptors made before the fork.
+            let guard = crate::shutdown::SigtermGuard::install();
+            // A signal to the forked child alone must not close the parent's
+            // shared state through the handler inherited at fork.
+            // SAFETY: raise is async-signal-safe.
             unsafe {
                 use std::os::unix::process::CommandExt as _;
-                parked.pre_exec(move || {
-                    let mut byte = [0u8; 1];
-                    libc::write(forked_w, b"f".as_ptr().cast(), 1);
-                    libc::read(release_r, byte.as_mut_ptr().cast(), 1);
+                open.pre_exec(|| {
+                    libc::raise(libc::SIGINT);
                     Ok(())
                 });
             }
-            let closer = std::thread::spawn(move || {
-                let mut byte = [0u8; 1];
-                // SAFETY: a valid one-byte buffer and descriptors this test owns.
-                unsafe {
-                    libc::read(forked_r, byte.as_mut_ptr().cast(), 1);
-                    crate::shutdown::close_launch_gate_only();
-                    libc::write(release_w, b"r".as_ptr().cast(), 1);
-                }
-            });
-            assert!(matches!(spawn(parked, None), Err(DevError::Interrupted)));
-            closer.join().unwrap();
-            assert!(!ran.exists(), "a child forked before the close never runs");
-            // Past the parent's check: only the child's gate can refuse.
-            SKIP_PARENT_ADMISSION.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert!(spawn(open, None).unwrap().wait().unwrap().success());
+            assert!(!guard.leave());
+
             let mut plain = ChildPolicy::plain_command("/bin/sh");
-            plain.args(["-c", &script]);
+            plain.args(args);
+            let stopper = park_before_stop(&mut plain, crate::shutdown::request_shutdown);
             assert!(matches!(spawn(plain, None), Err(DevError::Interrupted)));
+            stopper.join().unwrap();
+
+            let mut exact = exact("/bin/sh", &args, &dir);
+            let stopper = park_before_stop(&mut exact.inner, || {
+                // SAFETY: a guarded SIGINT to this test subprocess.
+                assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+            });
             assert!(matches!(
-                spawn_exact(exact("/bin/sh", &["-c", &script], &dir)),
+                spawn_exact(exact),
                 Err(ExactSpawnError::Setup(DevError::Interrupted))
             ));
+            stopper.join().unwrap();
+
             let mut detached = ChildPolicy::plain_command("/bin/sh");
-            detached.args(["-c", &script]);
+            detached.args(args);
+            let stopper = park_before_stop(&mut detached, crate::shutdown::request_shutdown);
             assert!(matches!(
-                spawn_detached(detached, 2),
+                spawn_detached(detached, libc::STDERR_FILENO),
                 Err(DevError::Interrupted)
             ));
-            assert!(!ran.exists(), "a refused child never runs its program");
-            SKIP_PARENT_ADMISSION.store(false, std::sync::atomic::Ordering::SeqCst);
-            assert!(
-                crate::shutdown::admits_new_work(),
-                "only the gate is closed"
-            );
+            stopper.join().unwrap();
+
             crate::shutdown::commit_stop();
             let mut late = ChildPolicy::plain_command("/bin/sh");
-            late.args(["-c", &script]);
+            late.args(args);
             assert!(matches!(spawn(late, None), Err(DevError::Interrupted)));
-            assert!(!ran.exists());
+            assert!(!ran.exists(), "a refused child never runs its program");
             return;
         }
         let ran = std::process::Command::new(std::env::current_exe().unwrap())

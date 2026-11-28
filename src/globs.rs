@@ -68,9 +68,12 @@ pub(crate) fn is_scanned_extension(extension: &str) -> bool {
         .any(|entry| entry.name.eq_ignore_ascii_case(extension))
 }
 
-/// Whether an extension is documentation eligible for `scope::dirt`'s prose
-/// shortcut. This is a subset of the scanned set by construction.
-pub(crate) fn is_prose_extension(extension: &str) -> bool {
+/// Whether a path has a Markdown extension. The rest of the path can contain
+/// native filename bytes. Prose extensions are also in the scanned set.
+pub(crate) fn is_prose_path(path: &Path) -> bool {
+    let Some(extension) = path.extension().and_then(|extension| extension.to_str()) else {
+        return false;
+    };
     SCANNED_EXTENSIONS
         .iter()
         .any(|entry| entry.prose && entry.name.eq_ignore_ascii_case(extension))
@@ -142,7 +145,8 @@ mod extension_tests {
         for entry in SCANNED_EXTENSIONS.iter().filter(|entry| entry.prose) {
             assert!(is_scanned_extension(entry.name));
             assert!(is_scanned_extension(&entry.name.to_ascii_uppercase()));
-            assert!(is_prose_extension(entry.name));
+            let path = format!("file.{}", entry.name.to_ascii_uppercase());
+            assert!(is_prose_path(Path::new(&path)));
         }
         assert!(is_scanned_extension("py"));
         assert!(is_scanned_extension("YML"));

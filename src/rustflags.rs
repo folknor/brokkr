@@ -502,8 +502,8 @@ impl CargoLaunchConfig {
 /// holds what cargo merges, repeats included:
 ///
 /// - the walk starts at the physical path of `build_root` ([`physical_cwd`]),
-///   the directory cargo's `current_dir()` reports, and a relative
-///   `CARGO_HOME` resolves against it;
+///   the directory cargo's `current_dir()` reports, which also anchors a
+///   relative cargo home;
 /// - every ancestor `.cargo` contributes its selected file; the cargo home is
 ///   skipped only when its directory, canonical or as spelled, is one of the
 ///   ancestor `.cargo` directories (cargo compares directories, not files);
@@ -541,30 +541,12 @@ pub(crate) fn physical_cwd(dir: &Path) -> Result<PathBuf, crate::error::DevError
     })
 }
 
-/// The cargo home a cargo child rooted at `cwd` uses: a nonempty
-/// `CARGO_HOME`, else `.cargo` under a nonempty `HOME`, else under the
-/// account's passwd home, as std's `home_dir` falls back. A relative value is
-/// resolved against `cwd`, the child's working directory. Cargo cannot start
-/// without a home, so neither source yielding one is an error.
+/// Resolve cargo home using the environment of a planned cargo child.
 pub(crate) fn cargo_home(
     cwd: &Path,
     env: EffectiveEnv<'_>,
 ) -> Result<PathBuf, crate::error::DevError> {
-    if let Some(value) = env.get_os("CARGO_HOME").filter(|value| !value.is_empty()) {
-        return Ok(cwd.join(PathBuf::from(value)));
-    }
-    let home = env
-        .get_os("HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(crate::user_dirs::account_home)
-        .ok_or_else(|| {
-            crate::error::DevError::Config(
-                "no cargo home: CARGO_HOME and HOME are unset and the account has no home directory"
-                    .into(),
-            )
-        })?;
-    Ok(cwd.join(home).join(".cargo"))
+    crate::user_dirs::cargo_home(cwd, |name| env.get_os(name))
 }
 
 /// [`read_config_files_under`] with the ancestor walk starting at

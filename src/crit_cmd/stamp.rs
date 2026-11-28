@@ -38,6 +38,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::DevError;
 use crate::preflight;
+use crate::rustflags::{self, EffectiveEnv};
 
 /// `key=value` lines describing one baseline's build environment.
 ///
@@ -82,33 +83,7 @@ impl Stamp {
                 .map_or_else(|| UNSET.to_owned(), |v| v.to_string_lossy().into_owned());
             fields.insert(var.to_lowercase(), val);
         }
-        if let Some(home) = crate::user_dirs::cargo_home() {
-            if no_config_candidate(&home) {
-                fields.insert("cargo_config".into(), ABSENT.into());
-            } else {
-                record_config(&mut fields, &home, "cargo_config");
-            }
-        }
-        // Use ancestor depth rather than discovery order. If one side lacks
-        // a config, the shared-fields rule must not pair the next one up
-        // with a config at a different depth.
-        for (depth, dir) in build_root.ancestors().enumerate() {
-            record_config(
-                &mut fields,
-                &dir.join(".cargo"),
-                &format!("repo_cargo_config_d{depth}"),
-            );
-        }
-        // The build root's own config is the same directory on both sides of
-        // any comparison, so its absence is a reading like any other: a config
-        // added between two commits is a difference. Deeper ancestors are not
-        // - a `--commit` worktree's parents are not the live tree's - so they
-        // stay one-sided when absent.
-        if !fields.contains_key("repo_cargo_config_d0")
-            && no_config_candidate(&build_root.join(".cargo"))
-        {
-            fields.insert("repo_cargo_config_d0".into(), ABSENT.into());
-        }
+        record_cargo_configs(&mut fields, build_root, EffectiveEnv::new(&[]));
 
         Self { fields }
     }
@@ -159,6 +134,36 @@ const UNSET: &str = "(unset)";
 
 /// The value of a config file that does not exist.
 const ABSENT: &str = "(absent)";
+
+/// Record the config locations for cargo's working directory and env.
+fn record_cargo_configs(
+    fields: &mut BTreeMap<String, String>,
+    build_root: &Path,
+    env: EffectiveEnv<'_>,
+) {
+    let Ok(cwd) = rustflags::physical_cwd(build_root) else {
+        return;
+    };
+    if let Ok(home) = rustflags::cargo_home(&cwd, env) {
+        if no_config_candidate(&home) {
+            fields.insert("cargo_config".into(), ABSENT.into());
+        } else {
+            record_config(fields, &home, "cargo_config");
+        }
+    }
+    // Depth pairs corresponding locations across baselines even when one
+    // side has fewer configs. Only the build root has a comparable absence.
+    for (depth, dir) in cwd.ancestors().enumerate() {
+        record_config(
+            fields,
+            &dir.join(".cargo"),
+            &format!("repo_cargo_config_d{depth}"),
+        );
+    }
+    if !fields.contains_key("repo_cargo_config_d0") && no_config_candidate(&cwd.join(".cargo")) {
+        fields.insert("repo_cargo_config_d0".into(), ABSENT.into());
+    }
+}
 
 /// Whether `dir` holds nothing at either cargo config spelling, not even a
 /// dangling symlink: only then is the config absent. Something there that
@@ -301,7 +306,7 @@ pub fn read(crit_home: &Path, baseline: &str) -> Result<Option<Stamp>, DevError>
 
 #[cfg(test)]
 mod tests {
-    use super::Stamp;
+    use super::{EffectiveEnv, Stamp, record_cargo_configs};
 
     #[test]
     fn roundtrips_through_render_and_parse() {
@@ -360,6 +365,42 @@ mod tests {
             );
         }
         assert_eq!(stamp.fields["repo_cargo_config_d0"], super::ABSENT);
+    }
+
+    #[test]
+    fn cargo_config_stamp_uses_the_childs_physical_cwd() -> Result<(), crate::error::DevError> {
+        let root = crate::test_scratch::scratch("crit_stamp", "physical_config_cwd");
+        let cwd = root.join("physical/build");
+        let spelled = root.join("spelled");
+        let user_config = cwd.join("user/.cargo");
+        let ancestor_config = root.join("physical/.cargo");
+        for (dir, flag) in [
+            (&user_config, "user"),
+            (&ancestor_config, "ancestor"),
+            (&spelled.join(".cargo"), "unrelated"),
+        ] {
+            std::fs::create_dir_all(dir)?;
+            std::fs::write(
+                dir.join("config.toml"),
+                format!("[build]\nrustflags = ['--cfg={flag}']\n"),
+            )?;
+        }
+        let build_root = spelled.join("build");
+        std::os::unix::fs::symlink("../physical/build", &build_root)?;
+
+        let mut stamp = Stamp::parse("");
+        let env = EffectiveEnv::new(&[("CARGO_HOME", ""), ("HOME", "user")]);
+        record_cargo_configs(&mut stamp.fields, &build_root, env);
+
+        for (key, dir) in [
+            ("cargo_config", user_config),
+            ("repo_cargo_config_d1", ancestor_config),
+        ] {
+            let digest = super::preflight::compute_file_digest(&dir.join("config.toml"))?;
+            assert_eq!(stamp.fields[key], digest.to_string(), "{key}");
+        }
+        assert_eq!(stamp.fields["repo_cargo_config_d0"], super::ABSENT);
+        Ok(())
     }
 
     #[test]

@@ -1,7 +1,6 @@
 //! Data types for the results database.
 
 use std::collections::BTreeMap;
-use std::io::Read;
 
 use crate::build::BuildKind;
 use crate::error::DevError;
@@ -905,14 +904,15 @@ impl RunRowBuilder {
 
 /// Generate a UUIDv4 as 32 hex chars (no dashes).
 pub(crate) fn generate_uuid() -> Result<String, DevError> {
-    let mut bytes = [0u8; 16];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(uuid_v4(crate::lockfile::RunToken::identity_bytes()?))
+}
+
+fn uuid_v4(mut bytes: [u8; 16]) -> String {
     // Set version 4.
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     // Set variant 1.
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    Ok(hex)
+    format!("{:032x}", u128::from_be_bytes(bytes))
 }
 
 /// Return the first eight characters of a UUID, including legacy text.
@@ -940,6 +940,12 @@ mod tests {
         clippy::useless_vec
     )]
     use super::*;
+
+    #[test]
+    fn generated_uuid_keeps_the_stored_spelling_and_bit_layout() {
+        let bytes = [0, 1, 2, 3, 4, 5, 0xff, 7, 0xff, 9, 10, 11, 12, 13, 14, 15];
+        assert_eq!(uuid_v4(bytes), "0001020304054f07bf090a0b0c0d0e0f");
+    }
 
     #[test]
     fn short_uuid_normal() {

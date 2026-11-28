@@ -5,6 +5,7 @@
 //! kill` cancels its [`KillScope`]'s queued commands, then stops the holder
 //! when it is in scope, and lists the scope's serves as left running.
 
+use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::error::{DevError, LockError};
@@ -1126,7 +1127,15 @@ fn kill_leaderless_group(
             if exclude.contains(&pid.get()) || !in_leaderless_group(row, pgid, leader_start) {
                 continue;
             }
-            let marker = crate::process::environ_value(pid.get(), crate::process::spawn::EXEC_ENV);
+            let path = format!("/proc/{}/environ", pid.get());
+            // Signalling requires positive evidence of the acquisition marker.
+            let marker = crate::process::environ_value(
+                Path::new(&path),
+                crate::process::spawn::EXEC_ENV,
+                None,
+            )
+            .ok()
+            .and_then(|entry| entry.value);
             if !marked_for(marker.as_deref(), &info.acq_id) {
                 continue;
             }
@@ -1177,9 +1186,10 @@ fn in_leaderless_group(
 }
 
 /// Whether a `BROKKR_EXEC` value names launch cohort of acquisition `acq`.
-fn marked_for(marker: Option<&str>, acq: &str) -> bool {
+fn marked_for(marker: Option<&[u8]>, acq: &str) -> bool {
     !acq.is_empty()
         && marker
+            .and_then(|value| std::str::from_utf8(value).ok())
             .and_then(lockfile::observe::parse_exec)
             .is_some_and(|(owner, _)| owner == acq)
 }
@@ -1324,11 +1334,15 @@ mod tests {
     fn only_this_acquisitions_cohort_marks_a_member() {
         use super::marked_for;
         let acq = "0123456789abcdef0123456789abcdef";
-        assert!(marked_for(Some(&format!("{acq}.7")), acq));
-        assert!(!marked_for(Some("fedcba98765432100123456789abcdef.7"), acq));
-        assert!(!marked_for(Some(acq), acq));
-        assert!(!marked_for(Some(&format!("{acq}.x")), acq));
+        assert!(marked_for(Some(format!("{acq}.7").as_bytes()), acq));
+        assert!(!marked_for(
+            Some(b"fedcba98765432100123456789abcdef.7"),
+            acq
+        ));
+        assert!(!marked_for(Some(acq.as_bytes()), acq));
+        assert!(!marked_for(Some(format!("{acq}.x").as_bytes()), acq));
+        assert!(!marked_for(Some(b"\xff"), acq));
         assert!(!marked_for(None, acq));
-        assert!(!marked_for(Some(".7"), ""));
+        assert!(!marked_for(Some(b".7"), ""));
     }
 }

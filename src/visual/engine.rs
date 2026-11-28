@@ -239,6 +239,7 @@ pub(crate) fn print_run_summary(
         emit(hint);
     }
     if tally.fails_run() {
+        // The rows and tally already describe the failure.
         return Err(DevError::ExitCode(EXIT_FAILURE));
     }
     Ok(())
@@ -247,7 +248,29 @@ pub(crate) fn print_run_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::ProcessVerdict;
     use crate::visual::db::RunSummary;
+
+    #[test]
+    fn visual_summary_keeps_its_exit_contract() {
+        let options = SummaryOptions {
+            divider_width: 1,
+            show_unexpected_passes: false,
+            no_baseline_hint: None,
+        };
+        for status in [Status::Pass, Status::NoBaseline, Status::ExpectedFail] {
+            let mut tally = StatusTally::default();
+            tally.record(status, false);
+            assert!(print_run_summary(&tally, &options, |_| {}).is_ok());
+        }
+        for status in [Status::FailThreshold, Status::Regression, Status::Error] {
+            let mut tally = StatusTally::default();
+            tally.record(status, false);
+            let result = print_run_summary(&tally, &options, |_| {});
+            let verdict = ProcessVerdict::from_result(&result);
+            assert!(matches!(verdict, ProcessVerdict::SilentExit(1)));
+        }
+    }
 
     fn run_summary(commit: &str, dirty: bool) -> RunSummary {
         RunSummary {

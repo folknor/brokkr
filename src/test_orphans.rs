@@ -13,10 +13,10 @@
 //! # The mark and the liveness proof
 //!
 //! Every process a test runner starts carries [`MARKER_ENV`]`=<token>`, where
-//! the token is minted once per brokkr process (lazily, at its first test
-//! spawn). The environment is inherited, so the mark reaches the test binary
-//! under cargo, rustdoc's doctest binaries and whatever a test spawns without
-//! brokkr having to predict their shape.
+//! the token is registered once per brokkr process (lazily, starting at its
+//! first test spawn). The environment is inherited, so the mark reaches the
+//! test binary under cargo, rustdoc's doctest binaries and whatever a test
+//! spawns without brokkr having to predict their shape.
 //!
 //! Alongside the token, the process creates `~/.brokkr/test-runs/<token>.lock`
 //! and holds an exclusive `flock` on it for the rest of its life. That flock is
@@ -66,7 +66,8 @@
 use std::collections::{HashMap, HashSet};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::{lockfile::RunToken, output};
@@ -103,15 +104,48 @@ struct Registration {
     _flock: std::fs::File,
 }
 
-static REGISTRATION: OnceLock<Option<Registration>> = OnceLock::new();
+struct RegistrationSlot {
+    value: OnceLock<Registration>,
+    initializing: Mutex<()>,
+}
+
+impl RegistrationSlot {
+    const fn new() -> Self {
+        Self {
+            value: OnceLock::new(),
+            initializing: Mutex::new(()),
+        }
+    }
+
+    fn get_or_register(
+        &self,
+        register: impl FnOnce() -> std::io::Result<Registration>,
+    ) -> std::io::Result<&Registration> {
+        if let Some(value) = self.value.get() {
+            return Ok(value);
+        }
+        let _initializing = self
+            .initializing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(value) = self.value.get() {
+            return Ok(value);
+        }
+        let value = register()?;
+        Ok(self.value.get_or_init(|| value))
+    }
+}
+
+static REGISTRATION: RegistrationSlot = RegistrationSlot::new();
+static WARNED: AtomicBool = AtomicBool::new(false);
 
 fn runs_dir() -> Option<PathBuf> {
     crate::user_dirs::test_runs_dir()
 }
 
 /// This process's token, registering it on first use. `None` when registration
-/// failed (warned once) - the test runs anyway, without orphan coverage, which
-/// is where every run stood before this module.
+/// fails. That child runs without this process's mark. Later spawns retry,
+/// and the first failure is reported once per process.
 ///
 /// Unit tests never register: that would write under the real `~/.brokkr`. The
 /// registration itself is tested against a scratch directory through
@@ -120,24 +154,21 @@ pub fn marker() -> Option<&'static str> {
     if cfg!(test) {
         return None;
     }
-    REGISTRATION
-        .get_or_init(|| {
-            let result = runs_dir()
-                .ok_or_else(|| std::io::Error::other("$HOME is not set or is empty"))
-                .and_then(|dir| register_in(&dir));
-            match result {
-                Ok(reg) => Some(reg),
-                Err(e) => {
-                    output::warn(&format!(
-                        "could not register this run for orphan cleanup ({e}); a test process \
-                         left behind if brokkr is SIGKILLed will not be reaped"
-                    ));
-                    None
-                }
+    match REGISTRATION.get_or_register(|| {
+        let dir =
+            runs_dir().ok_or_else(|| std::io::Error::other("$HOME is not set or is empty"))?;
+        register_in(&dir)
+    }) {
+        Ok(reg) => Some(reg.token.as_str()),
+        Err(e) => {
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                output::warn(&format!(
+                    "could not register this run for orphan cleanup ({e}); later spawns will retry"
+                ));
             }
-        })
-        .as_ref()
-        .map(|r| r.token.as_str())
+            None
+        }
+    }
 }
 
 /// The liveness marker to carry into a child, if this process registered.
@@ -157,11 +188,13 @@ pub fn stamp(cmd: &mut std::process::Command) {
 /// `.pending`, locked, then renamed to `.lock`, so no reaper ever sees a live
 /// registration's `.lock` without its flock.
 fn register_in(dir: &Path) -> std::io::Result<Registration> {
+    std::fs::create_dir_all(dir)?;
+    register_token(dir, RunToken::try_mint()?)
+}
+
+fn register_token(dir: &Path, token: RunToken) -> std::io::Result<Registration> {
     use std::os::unix::fs::OpenOptionsExt as _;
 
-    std::fs::create_dir_all(dir)?;
-    let token =
-        RunToken::mint().ok_or_else(|| std::io::Error::other("no entropy for a run token"))?;
     let pending = dir.join(format!("{}.{PENDING_EXT}", token.as_str()));
     let file = std::fs::OpenOptions::new()
         .write(true)
@@ -174,7 +207,7 @@ fn register_in(dir: &Path) -> std::io::Result<Registration> {
         return Err(err);
     }
     let live = dir.join(format!("{}.{LIVE_EXT}", token.as_str()));
-    if let Err(e) = std::fs::rename(&pending, &live) {
+    if let Err(e) = crate::cargo_config_strip::transaction::rename_noreplace(&pending, &live) {
         drop(std::fs::remove_file(&pending));
         return Err(e);
     }
@@ -269,15 +302,13 @@ struct Orphan {
     token: RunToken,
 }
 
-/// The [`MARKER_ENV`] value in a raw `/proc/<pid>/environ` block, first
-/// occurrence winning as it does for `getenv`.
-fn marker_in_environ(environ: &[u8]) -> Option<String> {
-    let prefix = format!("{MARKER_ENV}=");
-    environ
-        .split(|&b| b == 0)
-        .find_map(|entry| entry.strip_prefix(prefix.as_bytes()))
-        .and_then(|v| std::str::from_utf8(v).ok())
-        .map(str::to_owned)
+/// The [`MARKER_ENV`] value in a procfs environment block, first occurrence
+/// winning as it does for `getenv`. Unreadable or non-UTF-8 reads as unmarked.
+fn marker_at(environ: &Path) -> Option<String> {
+    crate::process::environ_value(environ, MARKER_ENV, None)
+        .ok()?
+        .value
+        .and_then(|v| String::from_utf8(v).ok())
 }
 
 fn read_table() -> std::io::Result<HashMap<u32, ProcRow>> {
@@ -299,9 +330,7 @@ fn read_table_at(procfs: &Path) -> std::io::Result<HashMap<u32, ProcRow>> {
     }
     for (pid, stat) in snapshot.iter() {
         let pid_num = pid.get();
-        let token = std::fs::read(procfs.join(format!("{pid_num}/environ")))
-            .ok()
-            .and_then(|env| marker_in_environ(&env));
+        let token = marker_at(&procfs.join(format!("{pid_num}/environ")));
         // A token read by numeric PID belongs to the stat generation only if
         // the generation still matches. Delivery independently pins a pidfd.
         if token.is_some()
@@ -567,21 +596,66 @@ mod tests {
     const DEAD: &str = "0123456789abcdef0123456789abcdef";
     const LIVE: &str = "fedcba9876543210fedcba9876543210";
 
+    #[test]
+    fn registration_retries_after_failure_and_then_keeps_the_live_token() {
+        let dir = crate::test_scratch::scratch("test_orphans", "registration_retry");
+        let slot = RegistrationSlot::new();
+        let unavailable = || Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+        assert!(matches!(
+            slot.get_or_register(unavailable),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+        ));
+        let token = RunToken::parse(LIVE).unwrap();
+        let registered = slot
+            .get_or_register(|| register_token(&dir, token))
+            .unwrap();
+        let reused = slot.get_or_register(unavailable).unwrap();
+        assert!(std::ptr::eq(registered, reused));
+        assert_eq!(reused.token.as_str(), LIVE);
+    }
+
+    #[test]
+    fn publishing_a_colliding_token_keeps_the_existing_registration() {
+        let dir = crate::test_scratch::scratch("test_orphans", "registration_collision");
+        let live = dir.join(format!("{LIVE}.{LIVE_EXT}"));
+        std::fs::write(&live, b"existing liveness file").unwrap();
+        let token = RunToken::parse(LIVE).unwrap();
+        assert!(matches!(
+            register_token(&dir, token),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists
+        ));
+        assert_eq!(std::fs::read(&live).unwrap(), b"existing liveness file");
+        let pending = dir.join(format!("{LIVE}.{PENDING_EXT}"));
+        assert!(!pending.exists());
+
+        std::fs::write(&pending, b"existing pending file").unwrap();
+        let token = RunToken::parse(LIVE).unwrap();
+        assert!(matches!(
+            register_token(&dir, token),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists
+        ));
+        assert_eq!(std::fs::read(&pending).unwrap(), b"existing pending file");
+    }
+
     fn dead_set() -> HashSet<RunToken> {
         HashSet::from([RunToken::parse(DEAD).unwrap()])
     }
 
     #[test]
     fn the_marker_is_read_from_a_raw_environ_block() {
+        let dir = crate::test_scratch::scratch("test_orphans", "environ_marker");
+        let path = dir.join("environ");
+        let read = |block: &[u8]| {
+            std::fs::write(&path, block).unwrap();
+            marker_at(&path)
+        };
         let env = b"PATH=/bin\0BROKKR_TEST_RUN=abc\0BROKKR_TEST_RUN=later\0HOME=/h\0";
-        assert_eq!(marker_in_environ(env).as_deref(), Some("abc"));
-        assert_eq!(
-            marker_in_environ(b"PATH=/bin\0NOT_BROKKR_TEST_RUN=x\0"),
-            None
-        );
+        assert_eq!(read(env).as_deref(), Some("abc"));
+        assert_eq!(read(b"PATH=/bin\0NOT_BROKKR_TEST_RUN=x\0"), None);
         // A prefix of the name is not the name.
-        assert_eq!(marker_in_environ(b"BROKKR_TEST_RUNNER=x\0"), None);
-        assert_eq!(marker_in_environ(b""), None);
+        assert_eq!(read(b"BROKKR_TEST_RUNNER=x\0"), None);
+        assert_eq!(read(b""), None);
+        assert_eq!(marker_at(&dir.join("missing")), None);
     }
 
     #[test]
@@ -790,10 +864,7 @@ mod tests {
         // Between fork and exec the child still shows the parent's
         // environment; wait until the marked one is visible.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while std::fs::read(format!("/proc/{pid}/environ"))
-            .ok()
-            .and_then(|e| marker_in_environ(&e))
-            .as_deref()
+        while marker_at(Path::new(&format!("/proc/{pid}/environ"))).as_deref()
             != Some(token.as_str())
         {
             assert!(std::time::Instant::now() < deadline, "child never exec'd");

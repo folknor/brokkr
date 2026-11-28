@@ -1,5 +1,5 @@
 //! The HTTP layer: hyper's HTTP/1.1 server on tokio, one request per
-//! connection, every bound from [`Limits`].
+//! connection, with admission and time bounds from [`Limits`].
 //!
 //! A request is routed and checked from its head alone (path, method,
 //! protocol, declared length), then admitted (an in-flight slot and a byte
@@ -15,10 +15,11 @@
 //! neither, and a client classifies them by status alone.
 
 use std::convert::Infallible;
+use std::io;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU8;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::TrySendError;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
@@ -32,11 +33,7 @@ use tokio::sync::{Semaphore, oneshot};
 
 use crate::Limits;
 use crate::store::wire::{self, Kind, Reply};
-use crate::worker::{self, Job, Queue, Waiting};
-
-/// A byte reservation's unit: the budget counts KiB, so a request cap fits a
-/// semaphore's per-call count.
-const BUDGET_UNIT: u64 = 1024;
+use crate::worker::{Admission, Job, Queue};
 
 /// Validate the wire header name at compile time.
 const PROTOCOL_HEADER: HeaderName = HeaderName::from_static(wire::PROTOCOL_HEADER);
@@ -46,8 +43,11 @@ pub(crate) struct Shared {
     pub(crate) limits: Limits,
     queue: Queue,
     connections: Arc<Semaphore>,
-    pub(crate) in_flight: Arc<Semaphore>,
+    in_flight: Arc<Semaphore>,
     budget: Arc<Semaphore>,
+    next_request: AtomicU64,
+    rejected_connections: AtomicU64,
+    busy_replies: AtomicU64,
     /// The digest of the executable this process runs
     /// ([`crate::identity::executable_digest`]), none when it could not be
     /// read: the identity route then omits it, and no deploy can confirm
@@ -56,16 +56,38 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    pub(crate) fn new(limits: Limits, queue: Queue, build: Option<String>) -> Self {
-        let units = usize::try_from(limits.budget_bytes / BUDGET_UNIT).unwrap_or(usize::MAX);
+    pub(crate) fn new(limits: Limits, budget: usize, queue: Queue, build: Option<String>) -> Self {
         Self {
             limits,
             queue,
             connections: Arc::new(Semaphore::new(limits.connections)),
             in_flight: Arc::new(Semaphore::new(limits.in_flight)),
-            budget: Arc::new(Semaphore::new(units.min(Semaphore::MAX_PERMITS))),
+            budget: Arc::new(Semaphore::new(budget)),
+            next_request: AtomicU64::new(1),
+            rejected_connections: AtomicU64::new(0),
+            busy_replies: AtomicU64::new(0),
             build,
         }
+    }
+
+    pub(crate) fn admit(&self, length: u64) -> Option<Admission> {
+        let units = u32::try_from(length.div_ceil(self.limits.reservation_unit).max(1)).ok()?;
+        let slot = Arc::clone(&self.in_flight).try_acquire_owned().ok()?;
+        let reservation = Arc::clone(&self.budget)
+            .try_acquire_many_owned(units)
+            .ok()?;
+        Some(Admission {
+            _slot: slot,
+            _reservation: reservation,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn available_admission(&self) -> (usize, usize) {
+        (
+            self.in_flight.available_permits(),
+            self.budget.available_permits(),
+        )
     }
 }
 
@@ -82,49 +104,95 @@ pub(crate) async fn serve(
         tokio::select! {
             _ = &mut worker_gone => return Err("the store worker stopped".to_owned()),
             () = &mut stop => return Ok(()),
-            accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => {
-                    let Ok(slot) = Arc::clone(&shared.connections).try_acquire_owned() else {
-                        drop(stream);
-                        continue;
-                    };
-                    let shared = Arc::clone(&shared);
-                    tokio::spawn(async move {
-                        connection(stream, shared).await;
-                        drop(slot);
-                    });
-                }
-                Err(error) => {
-                    // Out of descriptors, say: back off rather than spin.
-                    crate::log(&format!("accept failed: {error}"));
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-            },
+            accepted = accept(&listener, shared.limits.accept_retry) => {
+                let stream = accepted?;
+                let id = shared.next_request.fetch_add(1, Ordering::Relaxed);
+                let Ok(slot) = Arc::clone(&shared.connections).try_acquire_owned() else {
+                    let count = shared.rejected_connections.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+                    if count.is_power_of_two() {
+                        crate::log(&format!("request {id}: connection cap reached; rejected {count} total"));
+                    }
+                    drop(stream);
+                    continue;
+                };
+                let shared = Arc::clone(&shared);
+                tokio::spawn(async move {
+                    connection(stream, shared, id).await;
+                    drop(slot);
+                });
+            }
         }
     }
 }
 
-async fn connection(stream: TcpStream, shared: Arc<Shared>) {
+async fn accept(listener: &TcpListener, retry: Duration) -> Result<TcpStream, String> {
+    let mut retrying = false;
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => return Ok(stream),
+            Err(error) if retryable_accept(&error) => {
+                if !retrying {
+                    crate::log(&format!("accept failed, retrying: {error}"));
+                    retrying = true;
+                }
+                tokio::time::sleep(retry).await;
+            }
+            Err(error) => return Err(format!("cannot accept connections: {error}")),
+        }
+    }
+}
+
+// Linux can return pending network errors from the incoming socket at
+// accept. Retry those and temporary resource exhaustion on this listener.
+pub(crate) fn retryable_accept(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(
+            libc::EINTR
+                | libc::EAGAIN
+                | libc::ECONNABORTED
+                | libc::ECONNRESET
+                | libc::EPROTO
+                | libc::ENETDOWN
+                | libc::ENOPROTOOPT
+                | libc::EHOSTDOWN
+                | libc::ENONET
+                | libc::EHOSTUNREACH
+                | libc::EOPNOTSUPP
+                | libc::ENETUNREACH
+                | libc::EMFILE
+                | libc::ENFILE
+                | libc::ENOBUFS
+                | libc::ENOMEM
+        )
+    )
+}
+
+async fn connection(stream: TcpStream, shared: Arc<Shared>, id: u64) {
     let limits = shared.limits;
     let service = service_fn(move |request| {
         let shared = Arc::clone(&shared);
-        async move { Ok::<_, Infallible>(handle(request, &shared).await) }
+        async move { Ok::<_, Infallible>(handle(request, &shared, id).await) }
     });
     let mut builder = http1::Builder::new();
     builder
         .timer(TokioTimer::new())
         .header_read_timeout(limits.head)
         .keep_alive(false)
-        .max_buf_size(64 * 1024);
+        .max_buf_size(limits.head_buffer_bytes);
     let served = builder.serve_connection(TokioIo::new(stream), service);
-    // A connection past its deadline is cut; a client that stalled or went
-    // away needs no log line.
-    if let Ok(Err(_)) | Err(_) = tokio::time::timeout(limits.connection, served).await {}
+    match tokio::time::timeout(limits.connection, served).await {
+        Err(_) => crate::log(&format!("request {id}: connection deadline expired")),
+        Ok(Err(error)) if error.is_timeout() => {
+            crate::log(&format!("request {id}: request head deadline expired"));
+        }
+        Ok(_) => {}
+    }
 }
 
-/// The status a failure is answered with. Advisory: a client reads the
-/// envelope.
-fn status(kind: Kind) -> StatusCode {
+/// The HTTP adapter's status for a failure. Wire spellings and evidence
+/// about application and retries belong to the shared protocol.
+pub(crate) fn status(kind: Kind) -> StatusCode {
     match kind {
         Kind::Refused | Kind::BadRequest => StatusCode::BAD_REQUEST,
         Kind::Conflict => StatusCode::CONFLICT,
@@ -148,35 +216,53 @@ fn respond(code: StatusCode, body: Vec<u8>) -> Response<Full<Bytes>> {
     response
 }
 
-fn reply(answer: Reply) -> Response<Full<Bytes>> {
-    match answer.failure {
-        None => respond(StatusCode::OK, answer.body),
-        Some(kind) => {
-            let code = status(kind);
-            log_failure(code, kind);
-            respond(code, answer.body)
-        }
+fn reply(shared: &Shared, id: u64, code: StatusCode, answer: Reply) -> Response<Full<Bytes>> {
+    if let Some(kind) = answer.failure {
+        let count = if kind == Kind::Busy {
+            let n = shared
+                .busy_replies
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_add(1);
+            format!("; busy total {n}")
+        } else {
+            String::new()
+        };
+        crate::log(&format!(
+            "request {id}: answered {} {}{count}",
+            code.as_u16(),
+            kind.name()
+        ));
     }
+    respond(code, answer.body)
 }
 
-fn refuse(code: StatusCode, kind: Kind, message: impl Into<String>) -> Response<Full<Bytes>> {
-    log_failure(code, kind);
-    respond(code, Reply::failure(kind, message).body)
-}
-
-/// One stderr line per failure answered, whichever layer answered it.
-fn log_failure(code: StatusCode, kind: Kind) {
-    crate::log(&format!("answered {} {}", code.as_u16(), kind.name()));
+// The route, method and length refusals have their own HTTP statuses.
+fn refuse(
+    shared: &Shared,
+    id: u64,
+    code: StatusCode,
+    kind: Kind,
+    message: impl Into<String>,
+) -> Response<Full<Bytes>> {
+    reply(shared, id, code, Reply::failure(kind, message))
 }
 
 /// The server's identity, for a health check and for `deploy`: no store
 /// access. `build` is the running executable's digest; `probe`, when the
 /// query gives one, is echoed, so a caller knows the answer was made for its
 /// request.
-fn identity(shared: &Shared, query: Option<&str>) -> Response<Full<Bytes>> {
+fn identity(shared: &Shared, id: u64, query: Option<&str>) -> Response<Full<Bytes>> {
     let probe = match crate::identity::probe_of(query) {
         Ok(probe) => probe,
-        Err(message) => return refuse(StatusCode::BAD_REQUEST, Kind::BadRequest, message),
+        Err(message) => {
+            return refuse(
+                shared,
+                id,
+                StatusCode::BAD_REQUEST,
+                Kind::BadRequest,
+                message,
+            );
+        }
     };
     let mut body = serde_json::json!({
         "server": crate::identity::SERVER,
@@ -195,16 +281,24 @@ fn identity(shared: &Shared, query: Option<&str>) -> Response<Full<Bytes>> {
     respond(StatusCode::OK, body.to_string().into_bytes())
 }
 
-async fn handle(request: Request<Incoming>, shared: &Shared) -> Response<Full<Bytes>> {
+async fn handle(request: Request<Incoming>, shared: &Shared, id: u64) -> Response<Full<Bytes>> {
     if request.uri().path() != wire::PATH {
-        return refuse(StatusCode::NOT_FOUND, Kind::BadRequest, "no such route");
+        return refuse(
+            shared,
+            id,
+            StatusCode::NOT_FOUND,
+            Kind::BadRequest,
+            "no such route",
+        );
     }
     match *request.method() {
         // Health checks can discover the protocol without knowing it first.
-        Method::GET => return identity(shared, request.uri().query()),
+        Method::GET => return identity(shared, id, request.uri().query()),
         Method::POST => {}
         _ => {
             return refuse(
+                shared,
+                id,
                 StatusCode::METHOD_NOT_ALLOWED,
                 Kind::BadRequest,
                 "only GET and POST are served",
@@ -218,6 +312,8 @@ async fn handle(request: Request<Incoming>, shared: &Shared) -> Response<Full<By
         .map(str::trim);
     if protocol != Some(wire::PROTOCOL_VERSION.to_string().as_str()) {
         return refuse(
+            shared,
+            id,
             StatusCode::BAD_REQUEST,
             Kind::BadRequest,
             format!(
@@ -234,6 +330,8 @@ async fn handle(request: Request<Incoming>, shared: &Shared) -> Response<Full<By
         .and_then(|value| value.trim().parse::<u64>().ok());
     let Some(length) = length else {
         return refuse(
+            shared,
+            id,
             StatusCode::LENGTH_REQUIRED,
             Kind::BadRequest,
             "a request needs a Content-Length",
@@ -241,6 +339,8 @@ async fn handle(request: Request<Incoming>, shared: &Shared) -> Response<Full<By
     };
     if length > shared.limits.max_request_bytes {
         return refuse(
+            shared,
+            id,
             StatusCode::PAYLOAD_TOO_LARGE,
             Kind::TooLarge,
             format!(
@@ -249,68 +349,56 @@ async fn handle(request: Request<Incoming>, shared: &Shared) -> Response<Full<By
             ),
         );
     }
-    let busy = || {
-        refuse(
+    let Some(admission) = shared.admit(length) else {
+        return refuse(
+            shared,
+            id,
             StatusCode::SERVICE_UNAVAILABLE,
             Kind::Busy,
             "the server is at capacity",
-        )
+        );
     };
-    let Ok(slot) = Arc::clone(&shared.in_flight).try_acquire_owned() else {
-        return busy();
+    let body = read_body(request.into_body(), length, shared.limits.body).await;
+    let answer = match body {
+        Ok(body) => submit(shared, id, body, admission).await,
+        Err(failure) => failure,
     };
-    let units = u32::try_from(length.div_ceil(BUDGET_UNIT).max(1)).unwrap_or(u32::MAX);
-    let Ok(reservation) = Arc::clone(&shared.budget).try_acquire_many_owned(units) else {
-        return busy();
-    };
+    let code = answer.failure.map_or(StatusCode::OK, status);
+    reply(shared, id, code, answer)
+}
+
+async fn read_body(body: Incoming, length: u64, timeout: Duration) -> Result<Bytes, Reply> {
     let cap = usize::try_from(length).unwrap_or(usize::MAX);
-    let read = Limited::new(request.into_body(), cap).collect();
-    let body = match tokio::time::timeout(shared.limits.body, read).await {
+    let read = Limited::new(body, cap).collect();
+    let body = match tokio::time::timeout(timeout, read).await {
         Err(_) => {
-            return refuse(
-                StatusCode::REQUEST_TIMEOUT,
+            return Err(Reply::failure(
                 Kind::ReadTimeout,
                 "the request body did not arrive in time",
-            );
+            ));
         }
         Ok(Err(error)) => {
-            return refuse(
-                StatusCode::BAD_REQUEST,
+            return Err(Reply::failure(
                 Kind::BadRequest,
                 format!("the request body could not be read: {error}"),
-            );
+            ));
         }
         Ok(Ok(collected)) => collected.to_bytes(),
     };
     if u64::try_from(body.len()).ok() != Some(length) {
-        return refuse(
-            StatusCode::BAD_REQUEST,
+        return Err(Reply::failure(
             Kind::BadRequest,
             "the request body does not match its Content-Length",
-        );
+        ));
     }
-    reply(submit(shared, body, vec![slot, reservation]).await)
+    Ok(body)
 }
 
 /// Queue a body for the worker and wait for its reply until the job's
 /// deadline. However this future ends, its `Waiting` withdraws a job that has
 /// not started.
-pub(crate) async fn submit(
-    shared: &Shared,
-    body: Bytes,
-    held: Vec<tokio::sync::OwnedSemaphorePermit>,
-) -> Reply {
-    let state = Arc::new(AtomicU8::new(worker::QUEUED));
-    let waiting = Waiting(Arc::clone(&state));
-    let deadline = Instant::now() + shared.limits.wait;
-    let (sender, receiver) = oneshot::channel();
-    let job = Job {
-        body,
-        state: Arc::clone(&state),
-        deadline,
-        reply: sender,
-        held,
-    };
+pub(crate) async fn submit(shared: &Shared, id: u64, body: Bytes, admission: Admission) -> Reply {
+    let (job, waiting) = Job::new(id, body, admission, shared.limits.wait);
     match shared.queue.try_send(job) {
         Ok(()) => {}
         Err(TrySendError::Full(_)) => {
@@ -320,11 +408,5 @@ pub(crate) async fn submit(
             return Reply::failure(Kind::Busy, "the store worker has stopped");
         }
     }
-    let answer = match tokio::time::timeout_at(deadline.into(), receiver).await {
-        Ok(Ok(answer)) => answer,
-        Ok(Err(_)) => worker::unanswered(&state, false),
-        Err(_) => worker::unanswered(&state, true),
-    };
-    drop(waiting);
-    answer
+    waiting.answer().await
 }

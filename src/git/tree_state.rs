@@ -7,17 +7,27 @@
 //! are recognized, not counted as dirt: toolchain sidecar names come from
 //! `toolchain::moved_paths`, and a filtered cargo config is exempt only when
 //! `cargo_config_strip::verifies` it as brokkr's untouched install over an
-//! original equal to `HEAD`. Approved sluggrs images are recognized by
-//! sluggrs' writer-owned layout helper.
+//! original equal to `HEAD`.
 
 use std::collections::HashSet;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+
+use super::command::relative_path;
+use super::{checkout_root, run};
+use crate::error::DevError;
 
 #[derive(Debug)]
 struct Entry {
     index: u8,
     worktree: u8,
     paths: Vec<ClassifiedPath>,
+}
+
+impl Entry {
+    fn is_untracked(&self) -> bool {
+        (self.index, self.worktree) == (b'?', b'?')
+    }
 }
 
 #[derive(Debug)]
@@ -39,20 +49,27 @@ enum PathClass {
     ToolchainSidecar,
 }
 
-/// The parsed status for one repository root. `read` runs porcelain once;
-/// policy methods below interpret the same entries for measurement, record,
-/// reuse, and deletion decisions.
+#[derive(Clone, Copy)]
+enum Submodules {
+    Configured,
+    AllChanges,
+}
+
+/// The parsed status for one repository root. Each read runs porcelain once.
 pub(crate) struct TreeState {
     root: PathBuf,
     entries: Vec<Entry>,
 }
 
 impl TreeState {
-    /// Read `git status --porcelain=v1 -z`, or return `None` when git cannot
-    /// provide a trustworthy answer. NUL framing preserves paths containing
-    /// spaces, newlines, quotes, and non-UTF-8 bytes.
-    pub(crate) fn read(root: &Path) -> Option<Self> {
-        Self::read_with_measurement_inputs(root, &HashSet::new())
+    /// Read check's status using Git's configured submodule policy. Dirt is
+    /// checkout-wide, while priority can be projected into the scan scope.
+    pub(crate) fn read_for_check(cwd: &Path) -> Result<Self, DevError> {
+        Self::read_at_root(
+            &checkout_root(cwd)?,
+            Submodules::Configured,
+            &HashSet::new(),
+        )
     }
 
     /// Read the status snapshot with the composed config paths needed by the
@@ -61,50 +78,68 @@ impl TreeState {
         root: &Path,
         included_config_files: &[PathBuf],
     ) -> Option<Self> {
-        let canonical_root = std::fs::canonicalize(root).ok()?;
+        // Bench and Criterion still use absence as their conservative answer.
+        Self::read_measurement(root, included_config_files).ok()
+    }
+
+    pub(super) fn read_measurement(
+        cwd: &Path,
+        included_config_files: &[PathBuf],
+    ) -> Result<Self, DevError> {
+        let root = checkout_root(cwd)?;
         let included_configs: HashSet<PathBuf> = included_config_files
             .iter()
-            .filter_map(|path| path.strip_prefix(&canonical_root).ok().map(Path::to_owned))
+            .filter_map(|path| path.strip_prefix(&root).ok().map(Path::to_owned))
             .collect();
-        Self::read_with_measurement_inputs(root, &included_configs)
+        Self::read_at_root(&root, Submodules::AllChanges, &included_configs)
     }
 
     /// Read the status snapshot an install's build stamp judges: submodule
     /// changes always shown, whatever git config says about them. `root` must
     /// be the checkout's top level, where porcelain paths are anchored.
     pub(crate) fn read_for_install(root: &Path) -> Option<Self> {
-        Self::read_with_args(root, &["--ignore-submodules=none"], &HashSet::new())
+        Self::read_at_root(root, Submodules::AllChanges, &HashSet::new()).ok()
     }
 
-    fn read_with_measurement_inputs(
-        root: &Path,
-        included_configs: &HashSet<PathBuf>,
-    ) -> Option<Self> {
-        Self::read_with_args(root, &[], included_configs)
-    }
-
-    fn read_with_args(
-        root: &Path,
-        extra: &[&str],
-        included_configs: &HashSet<PathBuf>,
-    ) -> Option<Self> {
-        let output = crate::output::child::command_output(
-            crate::process::spawn::ChildPolicy::plain_command("git")
-                .args([
-                    "status",
-                    "--porcelain=v1",
-                    "-z",
-                    "--no-renames",
-                    "--untracked-files=all",
-                ])
-                .args(extra)
-                .current_dir(root),
-        )
-        .ok()?;
-        if !output.status.success() {
-            return None;
+    /// A worktree decision requires status for that checkout itself. A stale
+    /// directory inside some other checkout cannot borrow its parent's status.
+    pub(crate) fn read_worktree(path: &Path) -> Result<Self, DevError> {
+        let root = checkout_root(path)?;
+        if root != path.canonicalize()? {
+            return Err(DevError::Refused(format!(
+                "{} is not a Git checkout root",
+                crate::output::path(path)
+            )));
         }
-        Self::from_porcelain(root, &output.stdout, included_configs)
+        Self::read_at_root(&root, Submodules::AllChanges, &HashSet::new())
+    }
+
+    fn read_at_root(
+        root: &Path,
+        submodules: Submodules,
+        included_configs: &HashSet<PathBuf>,
+    ) -> Result<Self, DevError> {
+        let bytes = run(
+            root,
+            "status",
+            [
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--no-renames",
+                "--untracked-files=all",
+            ]
+            .into_iter()
+            .chain(
+                matches!(submodules, Submodules::AllChanges).then_some("--ignore-submodules=none"),
+            ),
+        )?;
+        Self::from_porcelain(root, &bytes, included_configs).ok_or_else(|| {
+            DevError::ContractViolation(format!(
+                "git status returned invalid porcelain in {}",
+                crate::output::path(root)
+            ))
+        })
     }
 
     fn from_porcelain(
@@ -127,14 +162,7 @@ impl TreeState {
             .entries
             .iter()
             .flat_map(|entry| &entry.paths)
-            .all(|path| {
-                path.path.to_str().is_some()
-                    && path
-                        .path
-                        .extension()
-                        .and_then(|ext| ext.to_str())
-                        .is_some_and(crate::globs::is_prose_extension)
-            })
+            .all(|path| crate::globs::is_prose_path(&path.path))
         {
             crate::scope::Dirt::ProseOnly
         } else {
@@ -144,34 +172,38 @@ impl TreeState {
 
     /// Worktree edits and untracked files are diagnostic priority. Staged-only
     /// entries remain visible to dirt policies but do not get edit priority.
-    pub(crate) fn unstaged_files(&self) -> Option<HashSet<PathBuf>> {
-        if self
-            .entries
+    pub(crate) fn unstaged_files(&self, scope: &Path) -> Result<HashSet<PathBuf>, DevError> {
+        let scope = scope.canonicalize()?;
+        let prefix = scope.strip_prefix(&self.root).map_err(|_| {
+            DevError::ContractViolation(format!(
+                "Git scan directory {} is outside its checkout {}",
+                crate::output::path(&scope),
+                crate::output::path(&self.root)
+            ))
+        })?;
+        Ok(self.unstaged_below(prefix))
+    }
+
+    fn unstaged_below(&self, prefix: &Path) -> HashSet<PathBuf> {
+        self.entries
             .iter()
+            .filter(|entry| entry.worktree != b' ')
             .flat_map(|entry| &entry.paths)
-            .any(|path| path.path.to_str().is_none())
-        {
-            return None;
-        }
-        Some(
-            self.entries
-                .iter()
-                .filter(|entry| entry.worktree != b' ')
-                .flat_map(|entry| entry.paths.iter().map(|path| path.path.clone()))
-                .collect(),
-        )
+            .filter_map(|path| path.path.strip_prefix(prefix).ok())
+            .map(Path::to_owned)
+            .collect()
     }
 
     #[cfg(test)]
     pub(crate) fn check_status(bytes: &[u8]) -> (crate::scope::Dirt, Option<HashSet<PathBuf>>) {
         Self::from_porcelain(Path::new("."), bytes, &HashSet::new())
-            .map(|state| (state.for_check(), state.unstaged_files()))
-            .unwrap_or((crate::scope::Dirt::Code, None))
+            .map(|state| (state.for_check(), Some(state.unstaged_below(Path::new("")))))
+            .unwrap_or((crate::scope::Dirt::Unknown, None))
     }
 
     /// Whether a source or build-input change would make a commit hash
-    /// misdescribe the measurement. Documentation, brokkr-owned state,
-    /// project config outputs, approved visual baselines, and brokkr's own
+    /// misdescribe the measurement. Documentation, untracked brokkr state,
+    /// project config, approved visual baselines, and brokkr's own
     /// locked-window tree edits over unchanged committed files (a moved
     /// toolchain pin, a filtered cargo config) are exempt.
     pub(crate) fn for_measurement(&self) -> bool {
@@ -179,10 +211,10 @@ impl TreeState {
         self.entries.iter().any(|entry| {
             entry.paths.iter().any(|path| {
                 !tree_edits.contains(&path.path)
+                    && !(entry.is_untracked() && path.class == PathClass::BrokkrStore)
                     && !matches!(
                         path.class,
-                        PathClass::BrokkrStore
-                            | PathClass::Prose
+                        PathClass::Prose
                             | PathClass::RootConfig
                             | PathClass::IncludedConfig
                             | PathClass::ApprovedBaseline
@@ -199,21 +231,26 @@ impl TreeState {
     pub(crate) fn for_install(&self) -> bool {
         let tree_edits = brokkr_tree_edits(&self.root, &self.entries);
         self.entries.iter().any(|entry| {
-            let untracked = matches!(entry.index, b'?' | b'!');
             entry.paths.iter().any(|path| {
                 !tree_edits.contains(&path.path)
-                    && !(untracked && path.class == PathClass::BrokkrStore)
+                    && !(entry.is_untracked() && is_brokkr_store(&path.path))
             })
         })
     }
 
     /// Whether a persistent worktree contains anything that makes reusing it
-    /// under its commit unsafe. Cargo's untracked lockfile and brokkr's moved
-    /// toolchain sidecars are the two known generated states.
+    /// under its commit unsafe. An unchanged moved pin can be restored. An
+    /// untracked root lockfile can be regenerated or overwritten by the seeder.
     pub(crate) fn for_reuse(&self) -> bool {
-        self.entries
-            .iter()
-            .any(|entry| !(entry.paths.len() == 1 && is_generated_reuse_entry(entry)))
+        let toolchain_moves = unchanged_toolchain_moves(&self.root, &self.entries);
+        // Old slots have no ownership marker for Cargo.lock. Admission must
+        // accept an untracked lockfile before the existing seeder can run.
+        self.entries.iter().any(|entry| {
+            entry.paths.iter().any(|path| {
+                !toolchain_moves.contains(&path.path)
+                    && !(entry.is_untracked() && path.class == PathClass::CargoLock)
+            })
+        })
     }
 
     /// Whether deleting the checkout could destroy uncommitted work. This is
@@ -224,24 +261,30 @@ impl TreeState {
 }
 
 fn parse_porcelain_z(bytes: &[u8], included_configs: &HashSet<PathBuf>) -> Option<Vec<Entry>> {
-    let mut fields = bytes.split(|byte| *byte == 0).peekable();
+    if bytes.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut fields = bytes.strip_suffix(b"\0")?.split(|byte| *byte == 0);
     let mut entries = Vec::new();
     while let Some(field) = fields.next() {
-        if field.is_empty() {
-            continue;
-        }
-        if field.len() < 4 || field[2] != b' ' {
+        let [index, worktree, b' ', raw_path @ ..] = field else {
+            return None;
+        };
+        let (index, worktree) = (*index, *worktree);
+        if ![index, worktree]
+            .into_iter()
+            .all(|code| b" MTADRCU?!".contains(&code))
+            || (index, worktree) == (b' ', b' ')
+        {
             return None;
         }
-        let path = path_from_bytes(&field[3..])?;
+        let path = relative_path(raw_path)?;
         let mut paths = vec![ClassifiedPath {
             class: classify_path(&path, included_configs),
             path,
         }];
-        let index = field[0];
-        let worktree = field[1];
         if index == b'R' || index == b'C' || worktree == b'R' || worktree == b'C' {
-            let path = path_from_bytes(fields.next()?)?;
+            let path = relative_path(fields.next()?)?;
             paths.push(ClassifiedPath {
                 class: classify_path(&path, included_configs),
                 path,
@@ -256,17 +299,6 @@ fn parse_porcelain_z(bytes: &[u8], included_configs: &HashSet<PathBuf>) -> Optio
     Some(entries)
 }
 
-#[cfg(unix)]
-fn path_from_bytes(bytes: &[u8]) -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStringExt;
-    Some(PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec())))
-}
-
-#[cfg(not(unix))]
-fn path_from_bytes(bytes: &[u8]) -> Option<PathBuf> {
-    Some(PathBuf::from(std::str::from_utf8(bytes).ok()?))
-}
-
 fn is_brokkr_store(path: &Path) -> bool {
     path.components()
         .next()
@@ -274,38 +306,28 @@ fn is_brokkr_store(path: &Path) -> bool {
 }
 
 fn classify_path(path: &Path, included_configs: &HashSet<PathBuf>) -> PathClass {
-    if is_brokkr_store(path) {
-        PathClass::BrokkrStore
-    } else if is_toolchain_original(path) {
+    if is_toolchain_original(path) {
         PathClass::ToolchainOriginal
     } else if is_toolchain_sidecar(path) {
         PathClass::ToolchainSidecar
     } else if path == Path::new("Cargo.lock") {
         PathClass::CargoLock
-    } else if path.extension().is_some_and(|ext| ext == "md") {
-        PathClass::Prose
     } else if path == Path::new("brokkr.toml") {
         PathClass::RootConfig
     } else if included_configs.contains(path) {
         PathClass::IncludedConfig
+    } else if is_brokkr_store(path) {
+        PathClass::BrokkrStore
+    } else if crate::globs::is_prose_path(path) {
+        PathClass::Prose
     } else if crate::sluggrs::cmd::is_approved_baseline(path) {
+        // Measurement callers still pass only a build root and include paths.
+        // Preserve sluggrs approvals until they can pass the resolved project
+        // identity and config root, which may be above the checkout.
         PathClass::ApprovedBaseline
     } else {
         PathClass::Source
     }
-}
-
-fn is_generated_reuse_entry(entry: &Entry) -> bool {
-    let Some(path) = entry.paths.first() else {
-        return false;
-    };
-    (entry.index == b'?' && entry.worktree == b'?' && path.class == PathClass::CargoLock)
-        || (entry.index == b'?'
-            && entry.worktree == b'?'
-            && path.class == PathClass::ToolchainSidecar)
-        || (entry.index == b' '
-            && entry.worktree == b'D'
-            && path.class == PathClass::ToolchainOriginal)
 }
 
 fn is_toolchain_original(path: &Path) -> bool {
@@ -323,29 +345,85 @@ fn brokkr_tree_edits(root: &Path, entries: &[Entry]) -> HashSet<PathBuf> {
     paths
 }
 
-/// The committed blob at `path` (relative to `root`) as (mode, bytes), when
-/// HEAD has one.
-fn head_blob(root: &Path, path: &str) -> Option<(String, Vec<u8>)> {
-    let tree = crate::output::child::command_output(
-        crate::process::spawn::ChildPolicy::plain_command("git")
-            .args(["ls-tree", "HEAD", "--", path])
-            .current_dir(root),
-    )
-    .ok()?;
-    if !tree.status.success() {
-        return None;
+/// Compare a moved file with the original's committed bytes and Git mode.
+/// Read the blob by object id so a concurrent HEAD change cannot pair one
+/// commit's mode with another commit's contents.
+fn matches_head_blob(root: &Path, original: &Path, moved: &Path) -> bool {
+    let moved = root.join(moved);
+    let Ok(meta) = moved.symlink_metadata() else {
+        return false;
+    };
+    let (mode, actual) = if meta.is_file() {
+        let mode = if meta.permissions().mode() & 0o100 != 0 {
+            "100755"
+        } else {
+            "100644"
+        };
+        (mode, std::fs::read(&moved))
+    } else if meta.is_symlink() {
+        let target =
+            std::fs::read_link(&moved).map(|path| path.as_os_str().as_encoded_bytes().to_vec());
+        ("120000", target)
+    } else {
+        return false;
+    };
+    let Ok(actual) = actual else {
+        return false;
+    };
+    let Ok(tree) = run(
+        root,
+        "ls-tree HEAD",
+        ["--literal-pathspecs", "ls-tree", "-z", "HEAD", "--"]
+            .map(std::ffi::OsStr::new)
+            .into_iter()
+            .chain([original.as_os_str()]),
+    ) else {
+        return false;
+    };
+    let Some((metadata, name)) = tree.strip_suffix(b"\0").and_then(|line| {
+        let tab = line.iter().position(|byte| *byte == b'\t')?;
+        Some((&line[..tab], &line[tab + 1..]))
+    }) else {
+        return false;
+    };
+    if name != original.as_os_str().as_encoded_bytes() {
+        return false;
     }
-    let mode = String::from_utf8_lossy(&tree.stdout)
-        .split_whitespace()
-        .next()?
-        .to_owned();
-    let head = crate::output::child::command_output(
-        crate::process::spawn::ChildPolicy::plain_command("git")
-            .args(["show", &format!("HEAD:./{path}")])
-            .current_dir(root),
-    )
-    .ok()?;
-    head.status.success().then_some((mode, head.stdout))
+    let Ok(metadata) = std::str::from_utf8(metadata) else {
+        return false;
+    };
+    let prefix = format!("{mode} blob ");
+    let Some(oid) = metadata.strip_prefix(&prefix) else {
+        return false;
+    };
+    run(root, "cat-file blob", ["cat-file", "blob", oid]).is_ok_and(|head| head == actual)
+}
+
+fn entry_status(entries: &[Entry], path: &Path) -> Option<(u8, u8)> {
+    entries
+        .iter()
+        .find(|entry| entry.paths.iter().any(|candidate| candidate.path == path))
+        .map(|entry| (entry.index, entry.worktree))
+}
+
+fn untracked_sidecar(root: &Path, entries: &[Entry], path: &Path) -> bool {
+    match entry_status(entries, path) {
+        Some(status) => status == (b'?', b'?'),
+        // An ignored sidecar may be absent from porcelain. `check-ignore`
+        // excludes tracked paths even if they match an ignore rule.
+        None => {
+            root.join(path).symlink_metadata().is_ok()
+                && run(
+                    root,
+                    "check-ignore",
+                    ["check-ignore", "-q", "--"]
+                        .map(std::ffi::OsStr::new)
+                        .into_iter()
+                        .chain([path.as_os_str()]),
+                )
+                .is_ok()
+        }
+    }
 }
 
 /// A filtered cargo config and its moved original are exempt only in the
@@ -357,21 +435,13 @@ fn head_blob(root: &Path, path: &str) -> Option<(String, Vec<u8>)> {
 /// bytes and its mode). Any edit to either file stays dirty.
 fn unchanged_cargo_config_strips(root: &Path, entries: &[Entry]) -> HashSet<PathBuf> {
     use crate::cargo_config_strip::transaction::{BASES, DISPLACED, INSTALLING, ORIGINAL};
-    let status = |path: &Path| {
-        entries
-            .iter()
-            .find(|entry| entry.paths.iter().any(|p| p.path == path))
-            .map(|entry| (entry.index, entry.worktree))
-    };
     let mut unchanged = HashSet::new();
     for base in BASES {
         let live = PathBuf::from(".cargo").join(base);
         let original = PathBuf::from(".cargo").join(format!("{base}{ORIGINAL}"));
-        let original_untracked = match status(&original) {
-            Some(state) => state == (b'?', b'?'),
-            None => root.join(&original).is_file(),
-        };
-        if status(&live) != Some((b' ', b'M')) || !original_untracked {
+        if entry_status(entries, &live) != Some((b' ', b'M'))
+            || !untracked_sidecar(root, entries, &original)
+        {
             continue;
         }
         if [INSTALLING, DISPLACED]
@@ -380,23 +450,7 @@ fn unchanged_cargo_config_strips(root: &Path, entries: &[Entry]) -> HashSet<Path
         {
             continue;
         }
-        let Some(live_str) = live.to_str() else {
-            continue;
-        };
-        let Some((mode, head)) = head_blob(root, live_str) else {
-            continue;
-        };
-        let Ok(moved) = std::fs::read(root.join(&original)) else {
-            continue;
-        };
-        let executable = {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::metadata(root.join(&original))
-                .ok()
-                .is_some_and(|meta| meta.permissions().mode() & 0o111 != 0)
-        };
-        if moved == head
-            && (mode == "100755") == executable
+        if matches_head_blob(root, &live, &original)
             && crate::cargo_config_strip::verifies(&root.join(&live), &root.join(&original))
         {
             unchanged.insert(live);
@@ -413,61 +467,194 @@ fn unchanged_toolchain_moves(root: &Path, entries: &[Entry]) -> HashSet<PathBuf>
     let mut unchanged = HashSet::new();
     for (name, sidecar) in crate::toolchain::moved_paths() {
         let original = PathBuf::from(name);
-        let original_status = entries
-            .iter()
-            .find(|entry| entry.paths.iter().any(|path| path.path == original));
-        let sidecar_status = entries
-            .iter()
-            .find(|entry| entry.paths.iter().any(|path| path.path == sidecar));
-        let (Some(original_status), Some(sidecar_status)) = (original_status, sidecar_status)
-        else {
-            continue;
-        };
-        if original_status.index != b' '
-            || original_status.worktree != b'D'
-            || sidecar_status.index != b'?'
-            || sidecar_status.worktree != b'?'
+        if entry_status(entries, &original) == Some((b' ', b'D'))
+            && untracked_sidecar(root, entries, &sidecar)
+            && matches_head_blob(root, &original, &sidecar)
         {
-            continue;
-        }
-
-        let tree = crate::output::child::command_output(
-            crate::process::spawn::ChildPolicy::plain_command("git")
-                .args(["ls-tree", "HEAD", "--", name])
-                .current_dir(root),
-        );
-        let Ok(tree) = tree else { continue };
-        if !tree.status.success() {
-            continue;
-        }
-        let tree_line = String::from_utf8_lossy(&tree.stdout);
-        let Some(mode) = tree_line.split_whitespace().next() else {
-            continue;
-        };
-        let head = crate::output::child::command_output(
-            crate::process::spawn::ChildPolicy::plain_command("git")
-                .args(["show", &format!("HEAD:./{name}")])
-                .current_dir(root),
-        );
-        let Ok(head) = head else { continue };
-        if !head.status.success() {
-            continue;
-        }
-        let moved = std::fs::read(root.join(&sidecar));
-        let Ok(moved) = moved else { continue };
-        #[cfg(unix)]
-        let executable = {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::metadata(root.join(&sidecar))
-                .ok()
-                .is_some_and(|meta| meta.permissions().mode() & 0o111 != 0)
-        };
-        #[cfg(not(unix))]
-        let executable = false;
-        if moved == head.stdout && (mode == "100755") == executable {
             unchanged.insert(original);
             unchanged.insert(sidecar);
         }
     }
     unchanged
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used)]
+
+    use super::*;
+    use crate::scope::{Dirt, test_git_tree};
+
+    #[test]
+    fn porcelain_requires_complete_records_and_relative_paths() {
+        for invalid in [
+            b" M no-final-nul.rs".as_slice(),
+            b"R  missing-origin.md\0",
+            b"?? ../outside.rs\0",
+            b"?? /absolute.rs\0",
+            b"XX unknown-status.rs\0",
+            b"\0",
+        ] {
+            assert!(parse_porcelain_z(invalid, &HashSet::new()).is_none());
+        }
+    }
+
+    #[test]
+    fn cleanliness_policies_apply_their_own_exemptions() {
+        let includes = [
+            PathBuf::from("custom.toml"),
+            Path::new(crate::clean::layout::PROJECT_STATE_DIR).join("host.toml"),
+        ]
+        .into_iter()
+        .collect();
+        // Columns after porcelain are check, measurement, install, reuse and deletion.
+        let cases = [
+            (b"".as_slice(), Dirt::Clean, false, false, false, false),
+            (
+                b" M guide.MD\0 M intro.markdown\0",
+                Dirt::ProseOnly,
+                false,
+                true,
+                true,
+                true,
+            ),
+            (
+                b" M .brokkr/input.md\0",
+                Dirt::ProseOnly,
+                true,
+                true,
+                true,
+                true,
+            ),
+            (
+                b"?? .brokkr/report.json\0",
+                Dirt::Code,
+                false,
+                false,
+                true,
+                true,
+            ),
+            (
+                b" M brokkr.toml\0 M custom.toml\0",
+                Dirt::Code,
+                false,
+                true,
+                true,
+                true,
+            ),
+            (
+                b" M .brokkr/host.toml\0",
+                Dirt::Code,
+                false,
+                true,
+                true,
+                true,
+            ),
+            (b"?? Cargo.lock\0", Dirt::Code, true, true, false, true),
+            (b" M Cargo.lock\0", Dirt::Code, true, true, true, true),
+            (b"UU src/lib.rs\0", Dirt::Code, true, true, true, true),
+        ];
+        for (bytes, check, measure, install, reuse, delete) in cases {
+            let state = TreeState::from_porcelain(Path::new("."), bytes, &includes)
+                .expect("valid porcelain fixture");
+            let actual = (
+                state.for_check(),
+                state.for_measurement(),
+                state.for_install(),
+                state.for_reuse(),
+                state.for_deletion(),
+            );
+            assert_eq!(
+                actual,
+                (check, measure, install, reuse, delete),
+                "{bytes:?}"
+            );
+        }
+    }
+
+    fn commit(root: &Path) {
+        run(root, "add", ["add", "--force", "--all"]).expect("stage fixture");
+        run(
+            root,
+            "commit",
+            [
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "user.name=Tester",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--quiet",
+                "--no-gpg-sign",
+                "-m",
+                "fixture",
+            ],
+        )
+        .expect("commit fixture");
+    }
+
+    #[test]
+    fn reuse_verifies_a_moved_toolchain_pin_even_if_ignored() {
+        let root = test_git_tree("git_tree_state", "moved_pin");
+        let original = root.join("rust-toolchain.toml");
+        let sidecar = root.join("rust-toolchain.toml.brokkr-disabled");
+        std::fs::write(&original, b"[toolchain]\nchannel = 'stable'\n").expect("pin");
+        std::fs::set_permissions(&original, std::fs::Permissions::from_mode(0o644))
+            .expect("non-executable pin");
+        std::fs::write(root.join(".gitignore"), b"*.brokkr-disabled\n").expect("ignore sidecar");
+        commit(&root);
+
+        let state = || TreeState::read_worktree(&root).expect("worktree status");
+        std::fs::rename(&original, &sidecar).expect("move pin");
+        assert!(!state().for_reuse());
+        assert!(!state().for_measurement());
+        assert!(!state().for_install());
+        assert!(state().for_deletion());
+
+        std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o755))
+            .expect("change mode");
+        assert!(state().for_reuse());
+        std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o644))
+            .expect("restore mode");
+        std::fs::write(&sidecar, b"changed pin").expect("edit sidecar");
+        assert!(state().for_reuse());
+        assert!(state().for_measurement());
+        assert!(state().for_install());
+        std::fs::remove_file(&sidecar).expect("remove sidecar");
+        assert!(state().for_reuse());
+    }
+
+    #[test]
+    fn commit_state_policies_see_dirt_in_an_ignored_submodule() {
+        let root = test_git_tree("git_tree_state", "ignored_submodule");
+        let vendor = root.join("vendor");
+        std::fs::create_dir(&vendor).expect("submodule directory");
+        run(&vendor, "init", ["init", "--quiet", "--template="]).expect("init submodule");
+        std::fs::write(vendor.join("file"), b"committed").expect("submodule file");
+        commit(&vendor);
+        std::fs::write(
+            root.join(".gitmodules"),
+            b"[submodule \"vendor\"]\npath = vendor\nurl = ./vendor\n",
+        )
+        .expect("register submodule");
+        commit(&root);
+        run(
+            &root,
+            "config",
+            ["config", "submodule.vendor.ignore", "all"],
+        )
+        .expect("configure Git status to ignore the submodule");
+        std::fs::write(vendor.join("file"), b"working copy edit").expect("edit submodule");
+
+        let check = TreeState::read_for_check(&root).expect("check status");
+        let measurement = TreeState::read_measurement(&root, &[]).expect("measurement status");
+        let install = TreeState::read_for_install(&root).expect("install status");
+        let worktree = TreeState::read_worktree(&root).expect("worktree status");
+        assert_eq!(check.for_check(), Dirt::Clean);
+        assert!(measurement.for_measurement());
+        assert!(install.for_install());
+        assert!(worktree.for_reuse());
+        assert!(worktree.for_deletion());
+    }
 }

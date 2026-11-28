@@ -681,7 +681,8 @@ pub(super) fn stop_for_budget(reports: &[RunReport], repeat: u32, label: &str) -
             output::plain(&line);
         }
     }
-    // `Reported`: the hung test's FAIL line and diagnosis already printed.
+    // The hung test's FAIL line and diagnosis already printed. Its budget
+    // expiry is a test failure (exit 1). The outer phase watchdog owns 124.
     DevError::Reported(format!(
         "a test exceeded its time budget in sweep '{label}' - stopping"
     ))
@@ -885,7 +886,19 @@ pub(super) fn print_fail_footer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::ProcessVerdict;
     use test_runner::{ExecutionOutcome, ObsEvent, StreamEnd, StreamSource, TestResult};
+
+    #[test]
+    fn an_expired_test_budget_exits_as_a_test_failure() {
+        let result = Err(stop_for_budget(&[], 1, "default"));
+        let verdict = ProcessVerdict::from_result(&result);
+        assert!(matches!(
+            verdict,
+            ProcessVerdict::Failure(DevError::Reported(_))
+        ));
+        assert_eq!(verdict.code(), 1);
+    }
 
     #[test]
     fn cargo_build_status_wins_when_banners_are_missing() {

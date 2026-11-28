@@ -17,7 +17,7 @@ use crate::store::wire::{self, Failure, Kind};
 use crate::store::{
     Build, Conditions, DOCUMENT_FORMAT, Measurement, RunDocument, RunOutcome, Store,
 };
-use crate::worker::{self, Job, RUNNING, WITHDRAWN};
+use crate::worker::{self, Job};
 
 /// A fresh directory under the crate's gitignored `target/test-tmp/`; each
 /// test names its own.
@@ -108,17 +108,21 @@ pub(crate) fn server(name: &str, limits: Limits) -> Server {
         .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
         .unwrap();
     let addr = listener.local_addr().unwrap();
-    let (queue, gone) = worker::start(owned.store, limits.queue).unwrap();
-    let shared = Arc::new(crate::http::Shared::new(limits, queue, Some(BUILD.into())));
+    let (queue, gone) = runtime
+        .block_on(async { worker::start(owned, limits.queue) })
+        .unwrap();
+    let shared = Arc::new(crate::http::Shared::new(
+        limits,
+        limits.validate().unwrap(),
+        queue,
+        Some(BUILD.into()),
+    ));
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let lock = owned.lock;
     runtime.spawn(async move {
-        let ended = crate::http::serve(listener, shared, gone, async {
+        crate::http::serve(listener, shared, gone, async {
             drop(stopped.await);
         })
-        .await;
-        drop(lock);
-        ended
+        .await
     });
     Server {
         addr,
@@ -467,6 +471,87 @@ fn server_with_no_slots() -> Server {
     )
 }
 
+#[test]
+fn the_serve_policy_checks_subsecond_phase_totals_and_reservation_capacity() {
+    assert!(Limits::DEFAULT.validate().is_ok());
+    let no_egress = Limits {
+        egress: Duration::ZERO,
+        ..Limits::DEFAULT
+    };
+    let overruns = Limits {
+        body: Limits::DEFAULT.body + Duration::from_nanos(1),
+        ..Limits::DEFAULT
+    };
+    assert!(no_egress.validate().unwrap_err().contains("egress"));
+    assert!(overruns.validate().unwrap_err().contains("egress"));
+
+    let invalid_unit = Limits {
+        reservation_unit: 0,
+        ..Limits::DEFAULT
+    };
+    let small_budget = Limits {
+        budget_bytes: 1024,
+        ..Limits::DEFAULT
+    };
+    assert!(
+        invalid_unit
+            .validate()
+            .unwrap_err()
+            .contains("byte reservation")
+    );
+    assert!(small_budget.validate().unwrap_err().contains("admission"));
+}
+
+#[test]
+fn accept_retries_network_and_resource_errors_but_stops_for_a_bad_listener() {
+    for code in [libc::ECONNABORTED, libc::EHOSTUNREACH, libc::EMFILE] {
+        assert!(crate::http::retryable_accept(
+            &std::io::Error::from_raw_os_error(code)
+        ));
+    }
+    for code in [libc::EBADF, libc::EINVAL, libc::ENOTSOCK] {
+        assert!(!crate::http::retryable_accept(
+            &std::io::Error::from_raw_os_error(code)
+        ));
+    }
+}
+
+#[test]
+fn every_failure_keeps_its_http_status_and_wire_evidence() {
+    for (kind, status, name, unapplied, retry) in [
+        (Kind::Refused, 400, "refused", true, false),
+        (Kind::Conflict, 409, "conflict", true, false),
+        (Kind::Failed, 500, "failed", true, true),
+        (Kind::CommitUncertain, 500, "commit_uncertain", false, true),
+        (Kind::BadRequest, 400, "bad_request", true, false),
+        (Kind::TooLarge, 413, "too_large", true, false),
+        (Kind::Busy, 503, "busy", true, true),
+        (Kind::ReadTimeout, 408, "read_timeout", true, true),
+        (
+            Kind::WaitExpired { withdrawn: true },
+            504,
+            "wait_expired",
+            true,
+            true,
+        ),
+        (
+            Kind::WaitExpired { withdrawn: false },
+            504,
+            "wait_expired",
+            false,
+            true,
+        ),
+        (Kind::Internal, 500, "internal", false, true),
+    ] {
+        let failure = Failure::decode(&wire::Reply::failure(kind, "fixture").body).unwrap();
+        assert_eq!(crate::http::status(kind).as_u16(), status);
+        assert_eq!(failure.kind, name);
+        assert_eq!(failure.applied, unapplied.then_some(false));
+        let classified = failure.classify_attempt();
+        assert_eq!((classified.unapplied, classified.retry), (unapplied, retry));
+    }
+}
+
 fn store(name: &str) -> Store {
     Store::open(&scratch(name).join("bench.db")).unwrap()
 }
@@ -487,6 +572,9 @@ impl Pending {
         let limits = Limits {
             wait,
             in_flight: 2,
+            reservation_unit: 1 << 20,
+            budget_bytes: 2 << 20,
+            max_request_bytes: 1 << 20,
             ..Limits::DEFAULT
         };
         Self {
@@ -495,7 +583,12 @@ impl Pending {
                 .start_paused(true)
                 .build()
                 .unwrap(),
-            shared: Arc::new(crate::http::Shared::new(limits, queue, None)),
+            shared: Arc::new(crate::http::Shared::new(
+                limits,
+                limits.validate().unwrap(),
+                queue,
+                None,
+            )),
             jobs,
         }
     }
@@ -503,14 +596,15 @@ impl Pending {
     /// Submit a publication holding one in-flight slot, as `handle` does,
     /// and take its job off the queue.
     fn submit(&self) -> (tokio::task::JoinHandle<wire::Reply>, Job) {
-        let slot = Arc::clone(&self.shared.in_flight)
-            .try_acquire_owned()
-            .unwrap();
         let body = serde_json::to_vec(&publish(&document(UUID, "demo"))).unwrap();
+        let admission = self
+            .shared
+            .admit(u64::try_from(body.len()).unwrap())
+            .unwrap();
         let shared = Arc::clone(&self.shared);
         let handler = self
             .runtime
-            .spawn(async move { crate::http::submit(&shared, body.into(), vec![slot]).await });
+            .spawn(async move { crate::http::submit(&shared, 1, body.into(), admission).await });
         // Let the handler run until it has queued its job and waits.
         for _ in 0..100 {
             if let Ok(job) = self.jobs.try_recv() {
@@ -521,31 +615,29 @@ impl Pending {
         panic!("the handler never queued its job");
     }
 
-    fn free_slots(&self) -> usize {
-        self.shared.in_flight.available_permits()
+    fn available_admission(&self) -> (usize, usize) {
+        self.shared.available_admission()
     }
 }
 
-fn state(job: &Job) -> u8 {
-    job.state.load(std::sync::atomic::Ordering::Acquire)
-}
-
 /// A handler dropped (its connection gone) before the worker reached its
-/// job: the job is withdrawn, keeps its admission while queued, never runs,
-/// and releases the admission when the worker drops it.
+/// job releases admission while the withdrawn job still waits to be read.
 #[test]
 fn a_job_whose_handler_is_dropped_before_its_claim_never_runs() {
     let mut store = store("withdrawn");
     let pending = Pending::new(Duration::from_secs(60));
     let (handler, job) = pending.submit();
-    assert_eq!(pending.free_slots(), 1);
+    assert_eq!(pending.available_admission(), (1, 1));
     handler.abort();
     assert!(pending.runtime.block_on(handler).is_err());
-    assert_eq!(state(&job), WITHDRAWN);
-    assert_eq!(pending.free_slots(), 1, "a queued job keeps its admission");
+    assert_eq!(
+        pending.available_admission(),
+        (2, 2),
+        "withdrawal releases admission"
+    );
     assert!(worker::process(&mut store, job));
     assert!(!store.has_runs("demo").unwrap());
-    assert_eq!(pending.free_slots(), 2);
+    assert_eq!(pending.available_admission(), (2, 2));
 }
 
 /// The handler's wait expires before the worker reaches the job: withdrawn
@@ -558,9 +650,9 @@ fn a_wait_expiring_before_the_claim_is_proved_unapplied() {
     let reply = pending.runtime.block_on(handler).unwrap();
     assert_eq!(reply.failure, Some(Kind::WaitExpired { withdrawn: true }));
     assert_eq!(Failure::decode(&reply.body).unwrap().applied, Some(false));
+    assert_eq!(pending.available_admission(), (2, 2));
     assert!(worker::process(&mut store, job));
     assert!(!store.has_runs("demo").unwrap());
-    assert_eq!(pending.free_slots(), 2);
 }
 
 /// The worker claims the job, then the handler's wait expires: the handler
@@ -571,18 +663,88 @@ fn a_wait_expiring_after_the_claim_is_uncertain_and_the_job_still_lands() {
     let mut store = store("started");
     let pending = Pending::new(Duration::from_secs(60));
     let (handler, job) = pending.submit();
-    assert!(worker::claim(&job.state, job.deadline));
-    assert_eq!(state(&job), RUNNING);
+    let claimed = pending.runtime.block_on(async { job.claim() }).unwrap();
     let reply = pending.runtime.block_on(handler).unwrap();
     assert_eq!(reply.failure, Some(Kind::WaitExpired { withdrawn: false }));
     let failure = Failure::decode(&reply.body).unwrap();
     assert_eq!(failure.applied, None);
     assert!(failure.retry);
-    assert_eq!(pending.free_slots(), 1, "a running job keeps its admission");
-    assert!(worker::run_claimed(&mut store, job));
+    assert_eq!(
+        pending.available_admission(),
+        (1, 1),
+        "a running job keeps its admission"
+    );
+    assert!(claimed.run(&mut store));
     assert!(store.has_runs("demo").unwrap());
     assert!(!store.in_transaction());
-    assert_eq!(pending.free_slots(), 2);
+    assert_eq!(pending.available_admission(), (2, 2));
+}
+
+#[test]
+fn the_worker_withdraws_an_expired_job_before_the_waiter_is_polled() {
+    let pending = Pending::new(Duration::from_secs(60));
+    let mut store = store("worker-expired");
+    pending.runtime.block_on(async {
+        let body = serde_json::to_vec(&publish(&document(UUID, "demo"))).unwrap();
+        let admission = pending
+            .shared
+            .admit(u64::try_from(body.len()).unwrap())
+            .unwrap();
+        let wait = Duration::from_secs(60);
+        let (job, waiting) = Job::new(1, body.into(), admission, wait);
+        tokio::time::advance(wait).await;
+        assert!(worker::process(&mut store, job));
+        assert_eq!(pending.available_admission(), (2, 2));
+        assert!(!store.has_runs("demo").unwrap());
+        let reply = waiting.answer().await;
+        assert_eq!(reply.failure, Some(Kind::WaitExpired { withdrawn: true }));
+    });
+}
+
+#[test]
+fn a_withdrawn_entry_still_counts_toward_the_queue_bound() {
+    let limits = Limits {
+        queue: 1,
+        ..Limits::DEFAULT
+    };
+    let budget = limits.validate().unwrap();
+    let (queue, jobs) = std::sync::mpsc::sync_channel(limits.queue);
+    let shared = crate::http::Shared::new(limits, budget, queue.clone(), None);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let admission = shared.admit(2).unwrap();
+        let body = hyper::body::Bytes::from_static(b"{}");
+        let (job, waiting) = Job::new(1, body.clone(), admission, limits.wait);
+        assert!(queue.try_send(job).is_ok());
+        drop(waiting);
+        assert_eq!(shared.available_admission(), (limits.in_flight, budget));
+
+        let admission = shared.admit(2).unwrap();
+        let answer = crate::http::submit(&shared, 2, body, admission).await;
+        assert_eq!(answer.failure, Some(Kind::Busy));
+        assert!(jobs.try_recv().unwrap().claim().is_none());
+        assert_eq!(shared.available_admission(), (limits.in_flight, budget));
+    });
+}
+
+#[test]
+fn the_worker_owns_the_file_until_it_closes_the_store() {
+    let db = scratch("worker-owner").join("bench.db");
+    let owned = crate::owner::own(&db).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (queue, gone) = worker::start(owned, Limits::DEFAULT.queue).unwrap();
+        assert!(crate::owner::own(&db).is_err());
+        drop(queue);
+        gone.await.unwrap();
+        assert!(crate::owner::own(&db).is_ok());
+    });
 }
 
 #[test]

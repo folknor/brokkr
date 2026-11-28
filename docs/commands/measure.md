@@ -94,9 +94,8 @@ for a table. The view selectors are mutually exclusive:
 `--call CALL_ID` isn't a view: it restricts any view but `--compare` to one
 call stream.
 
-Filter flags `--phase`, `--range` and `--where` compose with `--samples` and
-`--stat`. `--fields`, `--every`, `--head` and `--tail` compose only with
-`--samples`.
+Use the sample filters with `--samples` or `--stat`. `--fields` requires
+`--samples`. `--counters` also accepts `--phase`.
 
 A UUID is required except for `--compare`. The `dirty` pseudo-UUID resolves
 to the most recent typed run that filed no row (see "Stored history"), and
@@ -182,8 +181,8 @@ unknown one under an overflowed census is said to be possibly unrecorded.
 
 ### Child compare
 
-`--compare` takes `UUID`, `UUID/ITER` or `UUID/ITER/CHILD` per side, each
-side on its own. A bench side is its result's iteration and that iteration's
+`--compare` takes `UUID`, `UUID/ITER` or `UUID/ITER/CHILD` per side and
+refuses `--run`. A bench side is its result's iteration and that iteration's
 only child, unless the operand names others. A run without a result never
 compares, as `brokkr results --compare` holds. A typed side takes no
 qualifier and is its best run. Typed and bench sides mix, both being one
@@ -270,18 +269,21 @@ These flags filter and project `--samples` output (and, where noted,
 - **`--fields rss,anon`**: project to a subset; JSON always keeps `t`.
 - **`--where "majflt>0"`**: filter rows. Operators are `>`, `<`, `>=`, `<=`,
   `==` and `!=`, against any field in "Sample fields".
-- **`--every N`**: keep every Nth row (downsample).
+- **`--every N`**: keep every Nth row (downsample). Use a positive integer.
 - **`--tail N` then `--head M`**: tail is applied first, so `--tail 100
   --head 10` is "last 100 rows, then the first 10 of those".
-- **`--range 10.0..82.0`**: a seconds window.
+- **`--range 10.0..82.0`**: a seconds window that includes the start and
+  excludes the end, at microsecond resolution. Both endpoints must be
+  finite and fit in signed microseconds. The end can equal or follow the
+  start.
 - **`--phase FOO`**: restrict to a marker phase, by the name-resolution rules
   in "Marker views".
 - **`--stat FIELD`**: prints min, max and avg, plus p50 and p95 as
   linear-interpolation percentiles.
 
-A `--where` that doesn't parse, or a field name outside "Sample fields" in
-`--where`, `--fields` or `--stat`, is an error before anything prints. It's
-never a silently skipped filter or dropped column.
+brokkr checks `--range`, `--where` and the field names in `--fields` and
+`--stat` before opening a history store. Invalid filters are errors even
+when the selection has no samples.
 
 ## Marker & counter rules
 
@@ -566,7 +568,11 @@ empty queries.
   shows `sample span` when the last sample is later than the first. The
   span measures time between samples. With `--run all`, the header omits it
   because each run has its own sample clock. The header also reports
-  abnormal endings and checks the recorded binary digest against disk.
+  abnormal endings and the recorded binary path and digest, when present.
+  With both a path and a valid XXH128 digest, brokkr checks the current file.
+  The check requires an absolute path to a regular file, hashes up to
+  256 MiB and waits up to 2s. The header reports whether the digest matches
+  or why brokkr couldn't verify it.
 - **The per-phase summary** (the default view) is a `summary` record, then
   one `phase` record per segment. The human table's columns are Phase,
   Duration, Peak RSS, Peak Anon, Peak Mflt, Disk Read, Disk Write and Avg
@@ -848,5 +854,7 @@ a brokkr started beneath the lock holder included, are under "Refusals" in
 | `config: FLAG: unknown sample field 'NAME'` | `--fields`, `--where` or `--stat` named a field outside "Sample fields". | Use a field from the listed ones. |
 | `config: --where: invalid condition 'COND'` | The condition doesn't parse (see "Sample filters"). | Write it as `FIELD OP INTEGER`, such as `majflt>0`. |
 | `config: --range: expected 'start..end' in seconds` | The range doesn't parse. | Write it as `10.0..82.0`. |
+| `config: --range: start exceeds end in 'RANGE'` | The range runs backward. | Put the earlier time first. |
+| `config: --range: ENDPOINT 'VALUE' must be finite and fit in signed microseconds` | An endpoint is infinite, NaN or out of bounds. | Pass finite times that fit in signed microseconds. |
 | `config: --compare: bench run ID has no result; only a run with a result compares` | A bench side has no result iteration (see "Child compare"). | Compare a run that recorded a result. |
 | `usage: --compare: 'OPERAND' has more than UUID/ITER/CHILD` | The operand has too many parts, or a non-number part. | Write `UUID`, `UUID/ITER` or `UUID/ITER/CHILD`. |

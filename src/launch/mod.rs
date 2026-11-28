@@ -18,7 +18,9 @@
 //! `docs/commands/run.md` ("How a program is launched") is the contract.
 
 use std::ffi::{OsStr, OsString};
+use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 use crate::error::DevError;
@@ -93,12 +95,13 @@ impl Prepared {
             .ok_or_else(|| DevError::Config("cannot write a launch plan: $HOME is not set".into()))?
             .join("plans");
         std::fs::create_dir_all(&base)?;
-        let stem = format!("{}-{}", std::process::id(), unique());
+        let id = crate::lockfile::RunToken::try_mint()?;
+        let stem = id.as_str();
         let plan_path = base.join(format!("{stem}.plan"));
         // The helper's own rule: the receipt sits beside the plan.
         let receipt = base.join(format!("{stem}.plan.receipt"));
         let config_arg = runner_config(triple, &helper, "--plan", &plan_path, string)?;
-        std::fs::write(&plan_path, encode(plan)?)?;
+        write_plan(&plan_path, &receipt, &encode(plan)?)?;
         Ok(Self {
             plan: plan_path,
             receipt,
@@ -124,7 +127,8 @@ impl Prepared {
 
 impl Drop for Prepared {
     fn drop(&mut self) {
-        for path in [&self.plan, &self.receipt] {
+        // Keep the plan's claim until the receipt is gone.
+        for path in [&self.receipt, &self.plan] {
             remove_launch_file(path);
         }
     }
@@ -141,14 +145,31 @@ fn remove_launch_file(path: &Path) {
     }
 }
 
-/// A value distinct across the launches of one process.
-fn unique() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos());
-    format!("{nanos:09}-{}", NEXT.fetch_add(1, Ordering::Relaxed))
+/// Claim the pair by creating the plan exclusively. The helper creates the
+/// receipt exclusively when it starts. Refuse a name with an existing receipt
+/// so it can never be mistaken for evidence of this launch.
+fn write_plan(plan: &Path, receipt: &Path, body: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(plan)?;
+    let wrote = match std::fs::symlink_metadata(receipt) {
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "a launch receipt already exists at {}",
+                crate::output::path(receipt)
+            ),
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => file.write_all(body),
+        Err(e) => Err(e),
+    };
+    if wrote.is_err() {
+        drop(file);
+        remove_launch_file(plan);
+    }
+    wrote
 }
 
 /// The plan in the helper's format: the magic, then `TAG VALUE` pairs, every
@@ -273,6 +294,24 @@ fn runner_config(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn a_launch_plan_never_reuses_an_existing_plan_or_receipt() {
+        let root = crate::test_scratch::scratch("launch", "exclusive_plan");
+        let plan = root.join("id.plan");
+        let receipt = root.join("id.plan.receipt");
+        write_plan(&plan, &receipt, b"existing plan").unwrap();
+        let err = write_plan(&plan, &receipt, b"new plan").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&plan).unwrap(), b"existing plan");
+        std::fs::remove_file(&plan).unwrap();
+
+        std::os::unix::fs::symlink("missing", &receipt).unwrap();
+        let err = write_plan(&plan, &receipt, b"new plan").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(!plan.exists());
+        assert_eq!(std::fs::read_link(&receipt).unwrap(), Path::new("missing"));
+    }
 
     #[test]
     fn a_plan_encodes_as_nul_terminated_pairs() {

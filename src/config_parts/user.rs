@@ -18,8 +18,8 @@
 // Composition reads this table as the lowest-precedence layer before any
 // config section is parsed. Project loading and environment reporting both
 // use `compose`, so presets can resolve across the user and project layers.
-// Unit-test builds never read the developer's file: composition substitutes
-// no user layer there, so the environment-reading path is compiled out.
+// Unit-test composition substitutes no user layer. The file reader is also
+// exercised directly with fixture paths and a warning sink.
 
 /// Env override for the user-wide config path. A set-but-empty value disables
 /// the user-wide layer entirely, which is the documented opt-out for a shell
@@ -174,17 +174,66 @@ fn refuse_project_results_server(layers: &[(PathBuf, toml::Table)]) -> Result<()
 /// the project layers that sit above it.
 #[cfg(not(test))]
 fn load_user_table() -> Result<Option<(PathBuf, toml::Table)>, DevError> {
-    let Some(path) = user_config_path() else {
+    let override_path = std::env::var_os(USER_CONFIG_ENV);
+    let explicit = override_path.is_some();
+    read_user_table(
+        user_config_path_from_override(override_path),
+        explicit,
+        crate::output::startup_warn,
+    )
+}
+
+fn read_user_table(
+    path: Option<PathBuf>,
+    explicit: bool,
+    warn: impl FnOnce(&str),
+) -> Result<Option<(PathBuf, toml::Table)>, DevError> {
+    let Some(path) = path else {
         return Ok(None);
     };
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // A missing override has always meant an optional layer. Warn
+            // here while the attempted path and its caller's intent are known.
+            if explicit {
+                warn(&format!(
+                    "BROKKR_USER_CONFIG file {} was not found. \
+                     Continuing without the user-wide config.",
+                    crate::output::path(&path)
+                ));
+            }
+            return Ok(None);
+        }
         Err(e) => {
             return Err(DevError::Config(format!("{}: {e}", crate::output::path(&path))));
         }
     };
     parse_user_table(&text, &path).map(|table| Some((path, table)))
+}
+
+#[cfg(test)]
+#[test]
+fn user_config_warns_only_for_an_explicit_missing_file() {
+    let path = crate::test_scratch::scratch_path("user-config", "missing.toml");
+    let mut warnings = Vec::new();
+    let mut check = |path, explicit| {
+        assert!(matches!(
+            read_user_table(path, explicit, |msg| warnings.push(msg.to_owned())),
+            Ok(None)
+        ));
+    };
+    check(user_config_path_from_override(Some(std::ffi::OsString::new())), true);
+    check(Some(path.clone()), false);
+    check(Some(path.clone()), true);
+    assert_eq!(
+        warnings,
+        [format!(
+            "BROKKR_USER_CONFIG file {} was not found. \
+             Continuing without the user-wide config.",
+            crate::output::path(&path)
+        )]
+    );
 }
 
 fn parse_user_table(text: &str, path: &Path) -> Result<toml::Table, DevError> {

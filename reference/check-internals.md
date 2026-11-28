@@ -650,10 +650,15 @@ never has one acquisition's authorization and another's cohort. `brokkr lock`
 uses it to find the holder's processes wherever they reparented
 (`src/lock/collector.rs`).
 
-The launch token is for reporting only, and inert everywhere else:
+The launch token is mostly for reporting. Its one signalling use is
+`kill --hard` on a recorded process group whose leader has exited
+(`src/lock_cmd.rs`): a member is SIGKILLed only when its environment carries
+the hold's acquisition, and it is then pinned to a pidfd and its group
+re-read before the signal. Elsewhere it is inert:
 
 - neither reaper reads it
-- the watchdog and `kill --hard` don't select by it
+- the watchdog doesn't select by it, and `kill --hard` signals a live
+  leader's group by its recorded identity, not by the token
 - the guard admits by capability, not by it
 
 A process with one mark and not the other is reported or reaped by whichever

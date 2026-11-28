@@ -52,10 +52,9 @@
 //!
 //! ## Admission and removal
 //!
-//! Every admission, cut or reuse, refuses a checkout that isn't pristine
-//! ([`is_pristine`], asked only after cargo config recovery has undone a
-//! crashed run's filtered file) and then finds the tracked files left as LFS
-//! pointers ([`crate::worktree_lfs`]). A cut is gated on the container's free
+//! Admission checks that the checkout is pristine after cargo config recovery
+//! and then finds the tracked files left as LFS pointers
+//! ([`crate::worktree_lfs`]). A cut is gated on the container's free
 //! space and runs `git worktree add` with `GIT_LFS_SKIP_DOWNLOAD_ERRORS=1`, so
 //! an object the LFS server can't serve stays a pointer instead of failing
 //! the checkout.
@@ -195,7 +194,7 @@ impl Worktree {
     /// Create a worktree of `git_root` at the given commit ref (hash, branch,
     /// tag, HEAD~N, etc.), or reuse the one already there.
     ///
-    /// Reuse requires the checkout to be **pristine** ([`is_pristine`]). The
+    /// Reuse requires the checkout to be **pristine**. The
     /// container is writable to sandboxed agents, so a worktree can be edited
     /// between runs, and a run reusing an edited one would measure modified
     /// code under the commit's name. That fails the run with the path rather
@@ -273,15 +272,14 @@ impl Worktree {
         // Stale (different commit, an unfinished cut, git lost track of the
         // dir, or HEAD could not be read at all). A failed `rev-parse` is not
         // proof of staleness - it can be transient - so replacement goes
-        // through the same dirty rule eviction obeys: `is_dirty` reads "git
-        // could not answer" as dirty, and a dirty tree is refused rather than
-        // force-removed. The cost of a wrong refusal is one rerun; the cost of
-        // a wrong removal is somebody's uncommitted work.
-        if stale && has_checkout && is_dirty(&checkout) {
+        // through the same dirty rule eviction obeys. An unreadable checkout
+        // also refuses replacement, with the status error as the reason.
+        if stale && has_checkout && crate::git::TreeState::read_worktree(&checkout)?.for_deletion()
+        {
             return Err(DevError::Refused(format!(
                 "worktree at {} is not a complete checkout of {short} and has uncommitted \
-                 work (or git could not read it); refusing to replace it. Commit or move the \
-                 work, remove the directory by hand, then rerun",
+                 work; refusing to replace it. Commit or move the work, remove the directory \
+                 by hand, then rerun",
                 crate::output::path(&checkout)
             )));
         }
@@ -304,18 +302,19 @@ impl Worktree {
 
         std::fs::create_dir_all(&slot)?;
         std::fs::write(slot.join(CUTTING_MARK), b"")?;
-        let checkout_str = checkout.display().to_string();
         // An LFS object the server cannot serve stays a pointer rather than
         // failing the checkout: a commit whose LFS history has rotted is still
         // buildable, and `admit` names every file left that way.
-        run_git_env(
+        crate::git::run_mutation(
             git_root,
-            &[
-                "worktree",
-                "add",
-                "--detach",
-                &checkout_str,
-                full_hash.as_str(),
+            "worktree add",
+            [
+                OsStr::new("worktree"),
+                OsStr::new("add"),
+                OsStr::new("--detach"),
+                OsStr::new("--"),
+                checkout.as_os_str(),
+                OsStr::new(full_hash.as_str()),
             ],
             &[("GIT_LFS_SKIP_DOWNLOAD_ERRORS", "1")],
         )?;
@@ -367,7 +366,7 @@ fn complete_at(slot: &Path, checkout: &Path, commit: &crate::git::Commit) -> boo
             std::fs::symlink_metadata(slot.join(CUTTING_MARK)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound
         )
-        && run_git(checkout, &["rev-parse", "HEAD"]).is_ok_and(|head| head == commit.as_str())
+        && crate::git::head(checkout).is_ok_and(|head| &head == commit)
 }
 
 /// Permit a missing directory or a real one without following its final link.
@@ -403,7 +402,7 @@ fn admit(
     checkout: &Path,
     short: &crate::git::ShortCommit,
 ) -> Result<Vec<crate::worktree_lfs::Pointer>, DevError> {
-    if !is_pristine(checkout) {
+    if crate::git::TreeState::read_worktree(checkout)?.for_reuse() {
         return Err(DevError::Refused(format!(
             "worktree at {} has been modified since brokkr cut it (by a checkout hook, or by \
              hand), so a run would measure changed code under {short}'s name; refusing to use \
@@ -497,14 +496,12 @@ fn furnish(git_root: &Path, slot: &Path, checkout: &Path) -> Result<(), DevError
 /// `../pbfhogg/crates/x`). A dependency climbing further than one level is an
 /// error: the slot is the only level brokkr controls.
 fn outside_path_deps(checkout: &Path) -> Result<Vec<String>, DevError> {
-    let listed = run_git(checkout, &["ls-files"])?;
     let mut out: Vec<String> = Vec::new();
-    for rel in listed.lines() {
-        let rel = Path::new(rel);
-        if rel.file_name().and_then(|n| n.to_str()) != Some("Cargo.toml") {
+    for rel in crate::git::index_paths(checkout)? {
+        if rel.file_name() != Some(OsStr::new("Cargo.toml")) {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(checkout.join(rel)) else {
+        let Ok(text) = std::fs::read_to_string(checkout.join(&rel)) else {
             continue;
         };
         let Ok(table) = text.parse::<toml::Table>() else {
@@ -526,7 +523,7 @@ fn outside_path_deps(checkout: &Path) -> Result<Vec<String>, DevError> {
                         "{} has a path dependency '{dep}' reaching more than one level above \
                          the repository; a --commit worktree can only provide siblings of \
                          the checkout",
-                        crate::output::path(rel)
+                        crate::output::path(&rel)
                     )));
                 }
             }
@@ -692,10 +689,10 @@ fn legacy_git_dir(checkout: &Path) -> Result<Option<PathBuf>, DevError> {
 }
 
 fn git_common_dir(git_root: &Path) -> Result<PathBuf, DevError> {
-    let bytes = run_git_bytes(
+    let bytes = crate::git::run(
         git_root,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        &[],
+        "rev-parse --git-common-dir",
+        ["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )?;
     let raw = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
     Ok(std::fs::canonicalize(OsStr::from_bytes(raw))?)
@@ -890,10 +887,23 @@ fn remove_slot(git_root: &Path, slot: &Path) -> Result<(), DevError> {
 /// the fallback fails too, since it is usually the more telling of the two.
 /// Not gated itself: its callers run it under `crate::reservations::mutate`.
 fn remove_checkout(git_root: &Path, path: &Path) -> Result<(), DevError> {
-    let git = run_git(
+    // Removal is cleanup: it must still run while a stop unwinds the command.
+    let _cleanup = crate::shutdown::CleanupScope::enter();
+    let git = crate::git::run_mutation(
         git_root,
-        &["worktree", "remove", "--force", &path.display().to_string()],
+        "worktree remove",
+        [
+            OsStr::new("worktree"),
+            OsStr::new("remove"),
+            OsStr::new("--force"),
+            OsStr::new("--"),
+            path.as_os_str(),
+        ],
+        &[],
     );
+    if matches!(git, Err(DevError::Interrupted)) {
+        return Err(DevError::Interrupted);
+    }
     if path.exists()
         && let Err(e) = std::fs::remove_dir_all(path)
     {
@@ -909,62 +919,40 @@ fn remove_checkout(git_root: &Path, path: &Path) -> Result<(), DevError> {
             ),
         )));
     }
-    drop(run_git(git_root, &["worktree", "prune"]));
+    drop(crate::git::run_mutation(
+        git_root,
+        "worktree prune",
+        ["worktree", "prune"],
+        &[],
+    ));
     Ok(())
 }
 
 /// True when deleting the worktree could destroy uncommitted or untracked work.
 /// A git failure is treated as dirty.
 pub fn is_dirty(path: &Path) -> bool {
-    crate::git::TreeState::read(path).is_none_or(|state| state.for_deletion())
-}
-
-/// Whether a persistent worktree is safe to reuse for its named commit. The
-/// policy includes every source change and ignores only known generated states.
-pub fn is_pristine(path: &Path) -> bool {
-    crate::git::TreeState::read(path).is_some_and(|state| !state.for_reuse())
-}
-
-/// Run a git command in the given directory and return trimmed stdout.
-fn run_git(cwd: &Path, args: &[&str]) -> Result<String, DevError> {
-    run_git_env(cwd, args, &[])
-}
-
-/// [`run_git`] with extra environment for the child.
-fn run_git_env(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String, DevError> {
-    let bytes = run_git_bytes(cwd, args, env)?;
-    Ok(String::from_utf8_lossy(&bytes).trim().to_owned())
-}
-
-fn run_git_bytes(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u8>, DevError> {
-    let output = crate::output::child::command_output(
-        crate::process::spawn::ChildPolicy::plain_command("git")
-            .args(args)
-            .envs(env.iter().copied())
-            .current_dir(cwd),
-    )
-    .map_err(|error| DevError::Spawn {
-        program: "git".into(),
-        error,
-    })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(DevError::Subprocess {
-            program: "git".into(),
-            ending: crate::error::ProcessEnding::from_status(&output.status),
-            stderr: stderr.trim().to_owned(),
-        });
+    // The answer gates a removal, itself cleanup, so the read must also run
+    // while a stop unwinds the command.
+    let _cleanup = crate::shutdown::CleanupScope::enter();
+    match crate::git::TreeState::read_worktree(path) {
+        Ok(state) => state.for_deletion(),
+        Err(error) => {
+            // Retention still takes a boolean. Report why an unreadable
+            // checkout was kept before returning its conservative answer.
+            output::warn(&format!(
+                "keeping unreadable worktree {}: {error}",
+                output::path(path)
+            ));
+            true
+        }
     }
-
-    Ok(output.stdout)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         Escape, checkout_dirs_at, collect_dep_paths, escape_of, is_slot_name, is_worktree_name,
-        legacy_prefix, list_at, reusable_legacy_slot, run_git, target_destination,
+        legacy_prefix, list_at, reusable_legacy_slot, target_destination,
     };
     use std::path::Path;
 
@@ -1052,10 +1040,12 @@ mod tests {
         let scratch = crate::test_scratch::scratch("worktree", "colliding_legacy_key");
         let git_root = scratch.join("mine/checkout");
         std::fs::create_dir_all(&git_root).expect("checkout directory");
-        run_git(&git_root, &["init", "--quiet", "--template="]).expect("init Git repo");
-        run_git(
+        crate::git::run(&git_root, "init", ["init", "--quiet", "--template="])
+            .expect("init Git repo");
+        crate::git::run(
             &git_root,
-            &[
+            "commit",
+            [
                 "-c",
                 "user.name=Tester",
                 "-c",
@@ -1075,9 +1065,10 @@ mod tests {
         let other_parent = scratch.join("theirs");
         std::fs::create_dir(&other_parent).expect("clone parent");
         let other = other_parent.join("checkout");
-        run_git(
+        crate::git::run(
             &scratch,
-            &[
+            "clone",
+            [
                 "clone",
                 "--quiet",
                 "--local",
@@ -1092,9 +1083,10 @@ mod tests {
         let slot = dirs[1].join(commit.as_str());
         std::fs::create_dir_all(&slot).expect("slot directory");
         let checkout = super::checkout_in(&git_root, &slot);
-        run_git(
+        crate::git::run(
             &other,
-            &[
+            "worktree add",
+            [
                 "worktree",
                 "add",
                 "--detach",
@@ -1173,6 +1165,25 @@ mod tests {
         assert_eq!(escape_of(root, "../../far"), Escape::TooFar);
         assert_eq!(escape_of(root, ".."), Escape::TooFar);
         assert_eq!(escape_of(root, "/abs/dep"), Escape::Inside);
+    }
+
+    #[test]
+    fn path_deps_are_read_from_manifests_under_native_filenames() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let root = crate::scope::test_git_tree("worktree", "native_manifest_parent");
+        let parent = root.join(std::ffi::OsStr::from_bytes(b"crate-\xff\nname"));
+        std::fs::create_dir(&parent).expect("manifest directory");
+        std::fs::write(
+            parent.join("Cargo.toml"),
+            b"[dependencies]\npeer = { path = '../../peer' }\n",
+        )
+        .expect("manifest");
+        crate::git::run(&root, "add", ["add", "--force", "--all"]).expect("stage manifest");
+        assert_eq!(
+            super::outside_path_deps(&root).expect("path deps"),
+            ["peer"]
+        );
     }
 
     #[test]

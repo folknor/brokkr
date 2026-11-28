@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use crate::cargo::metadata::CargoPackage;
 use crate::error::DevError;
 use crate::git::TreeState;
+use crate::rustflags::{self, EffectiveEnv};
 
 /// The ELF section holding the stamp.
 pub(crate) const SECTION: &str = ".brokkr.build_info";
@@ -134,7 +135,7 @@ pub(crate) enum InstallRoot {
 pub(crate) fn install_root(
     build_root: &Path,
     package_dir: &Path,
-    env: crate::rustflags::EffectiveEnv<'_>,
+    env: EffectiveEnv<'_>,
 ) -> Result<InstallRoot, DevError> {
     if env
         .get_os("CARGO_INSTALL_ROOT")
@@ -142,11 +143,13 @@ pub(crate) fn install_root(
     {
         return Ok(InstallRoot::Overridden("CARGO_INSTALL_ROOT is set".into()));
     }
-    // One home for the invocation, resolved against cargo's cwd: cargo keeps
-    // its context's home when `install --path` reloads from the package.
-    let home = crate::rustflags::cargo_home(build_root, env)?;
-    for dir in [package_dir, build_root] {
-        for (path, doc) in crate::rustflags::read_config_files_from(dir, &home)? {
+    // Cargo keeps its cwd and home when `install --path` reloads config
+    // from the spelled package path.
+    let cwd = rustflags::physical_cwd(build_root)?;
+    let home = rustflags::cargo_home(&cwd, env)?;
+    let package_dir = cwd.join(package_dir);
+    for dir in [&package_dir, &cwd] {
+        for (path, doc) in rustflags::read_config_files_from(dir, &home)? {
             let root = doc
                 .get("install")
                 .and_then(toml::Value::as_table)

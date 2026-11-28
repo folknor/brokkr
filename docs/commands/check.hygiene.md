@@ -309,19 +309,25 @@ line. The lines mean:
 - **`doing:`** lists the holder's open activities, nested. These are the
   `check` phase in flight (with the lane's status line beside it), a parallel
   lane with its binaries done out of total and each binary in flight,
-  measured runs with run N of total, a cargo build, or a download. A long
-  non-verbose `verify` also keeps that step as a live status line on its own
-  terminal.
+  measured runs with run N of total, a cargo build, or a download.
 - **`processes:`** are the holder's processes, described under "lock
   processes".
-- **`cgroup`** appears only where the holder's cgroup is delegated to you:
-  under the systemd user manager, not a plain ssh or tty login session, whose
-  scope belongs to the system. Each hold then runs in its own
-  `brokkr-ACQUISITION_ID` cgroup. The line is everything charged to it since
-  entry, exited and reparented processes and the holder itself included.
+- **`cgroup`** shows everything Linux charged to the hold's
+  `brokkr-ACQUISITION_ID` cgroup since entry. This includes the holder and
+  work by processes that have since exited or reparented.
 - **`last marker`** is the latest sidecar phase marker the holder has seen in
   this hold, with how long ago. It's a marker observed, not proof of the
   child's current step.
+
+For cgroup accounting, brokkr needs a writable cgroup v2 mount that resolves
+to the holder's current domain. The holder's user must own that directory and
+its `cgroup.procs`. Root skips accounting because root ownership alone can't
+establish delegation.
+
+If brokkr skips cgroup accounting, it records the reason in the run log, or
+prints it when no log is open and quiet mode is off. Setup failures warn
+with the failed operation and its reason. The command continues with
+process sampling.
 
 The holder never waits on `brokkr lock`: the socket serves the latest sample
 and starts a fresh one. `brokkr lock` asks once more half a second later when

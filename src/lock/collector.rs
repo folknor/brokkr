@@ -29,6 +29,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -252,14 +253,17 @@ fn scan(
         children.entry(parent).or_default().push(pid.get());
         let same_user = entry.metadata().is_ok_and(|m| m.uid() == my_uid);
         let token = match spec.acq {
-            Some(_) if same_user && stat.state() != 'Z' => match exec_token(pid.get()) {
-                Environ::Found(value) => Some(value),
-                Environ::Absent => None,
-                Environ::Unreadable => {
-                    unreadable.push((pid.get(), stat_start(&stat)));
-                    None
+            Some(_) if same_user && stat.state() != 'Z' => {
+                let path = format!("/proc/{}/environ", pid.get());
+                match exec_token(Path::new(&path)) {
+                    Environ::Found(value) => Some(value),
+                    Environ::Absent => None,
+                    Environ::Unreadable => {
+                        unreadable.push((pid.get(), stat_start(&stat)));
+                        None
+                    }
                 }
-            },
+            }
             _ => None,
         };
         stats.insert(pid.get(), Seen { stat, token, at });
@@ -422,37 +426,22 @@ fn is_the_launch(argv: &str, label: &str) -> bool {
     !label.is_empty() && shortened.starts_with(label)
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum Environ {
     Found(String),
     Absent,
     Unreadable,
 }
 
-/// The `BROKKR_EXEC` value in `/proc/<pid>/environ`, reading at most
-/// [`MAX_ENVIRON`] bytes. A block cut off before the marker is found counts
-/// as not inspected, never as unmarked.
-fn exec_token(pid: u32) -> Environ {
-    let Ok(file) = std::fs::File::open(format!("/proc/{pid}/environ")) else {
+/// A cut block without a complete marker counts as uninspectable.
+fn exec_token(path: &Path) -> Environ {
+    let Ok(entry) = crate::process::environ_value(path, EXEC_ENV, Some(MAX_ENVIRON)) else {
         return Environ::Unreadable;
     };
-    let mut buf = Vec::new();
-    if file.take(MAX_ENVIRON + 1).read_to_end(&mut buf).is_err() {
-        return Environ::Unreadable;
-    }
-    let cut = buf.len() as u64 > MAX_ENVIRON;
-    let prefix = format!("{EXEC_ENV}=");
-    for entry in buf.split(|b| *b == 0) {
-        if let Some(value) = entry.strip_prefix(prefix.as_bytes()) {
-            return match std::str::from_utf8(value) {
-                Ok(v) => Environ::Found(v.to_owned()),
-                Err(_) => Environ::Unreadable,
-            };
-        }
-    }
-    if cut {
-        Environ::Unreadable
-    } else {
-        Environ::Absent
+    match entry.value {
+        Some(value) => String::from_utf8(value).map_or(Environ::Unreadable, Environ::Found),
+        None if entry.truncated => Environ::Unreadable,
+        None => Environ::Absent,
     }
 }
 
@@ -579,6 +568,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_collector_requires_a_complete_first_marker() {
+        let dir = crate::test_scratch::scratch("lock_collector", "environ_cap");
+        let path = dir.join("environ");
+        let tail = b"\0BROKKR_EXEC=hold.7";
+        let mut block = vec![b'x'; usize::try_from(MAX_ENVIRON).unwrap() - tail.len()];
+        block.extend_from_slice(tail);
+        std::fs::write(&path, &block).unwrap();
+        assert_eq!(exec_token(&path), Environ::Found("hold.7".to_owned()));
+
+        block.extend_from_slice(b"8\0");
+        std::fs::write(&path, &block).unwrap();
+        assert_eq!(exec_token(&path), Environ::Unreadable);
+
+        std::fs::write(&path, b"BROKKR_EXEC=\xff\0BROKKR_EXEC=hold.7\0").unwrap();
+        assert_eq!(exec_token(&path), Environ::Unreadable);
+    }
+
+    #[test]
     fn rates_use_the_supplied_tick_rate_and_require_a_comparable_reading() {
         let at = Instant::now();
         let before = CpuReading {
@@ -632,7 +639,10 @@ mod tests {
             .unwrap();
         // Wait until the exec has happened and the environment is visible.
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !matches!(exec_token(child.id()), Environ::Found(_)) && Instant::now() < deadline {
+        let path = format!("/proc/{}/environ", child.id());
+        while !matches!(exec_token(Path::new(&path)), Environ::Found(_))
+            && Instant::now() < deadline
+        {
             std::thread::sleep(Duration::from_millis(10));
         }
         let view = sample(&SampleSpec {

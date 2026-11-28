@@ -54,7 +54,8 @@ requires WAL, migrates through the frozen chain and refuses a store newer
 than itself, so a server migrates at startup and never later. It never uses
 `Store::open_read_only`, whose migration is a reader's.
 
-The lock coordinates servers only. A brokkr whose local store is the same
+The store worker keeps the lock and closes SQLite before dropping it. The
+lock coordinates servers only. A brokkr whose local store is the same
 file is outside it: a newer brokkr would migrate the file under a running
 older server. That the file belongs to its server alone is an operational
 requirement the docs state, not something the server can enforce.
@@ -68,12 +69,10 @@ the body, runs it through `wire::serve` and encodes the answer. So the
 async threads only move bytes, no unbounded synchronous work runs on them,
 and every write is serial under `BEGIN IMMEDIATE`.
 
-A job is `Queued`, then `Running` or `Withdrawn`, by compare-and-swap on
-both sides. The worker claims a job before touching it, and instead
-withdraws a job whose deadline passed before the worker got there. A
-handler that stops waiting withdraws the job through a drop guard, whatever
-stopped it: its wait expiring, the connection's deadline, or the connection
-closing and its future dropped. The outcomes:
+A job is `Queued`, then `Running` or `Withdrawn`. A mutex serializes the
+worker's deadline check and claim with withdrawal by the handler. Both use
+the runtime's monotonic clock. A drop guard withdraws the job when the
+handler stops waiting, when a connection times out, or when it closes.
 
 - Winning the withdrawal proves the job never ran: `wait_expired` with
   `applied: false`.
@@ -90,15 +89,16 @@ checks the connection is back in autocommit (`Store::in_transaction`). A
 connection left inside a transaction would poison every later request, so
 the worker stops instead, and the answer is never sent.
 
-A guard covers the worker's whole lifetime and signals the server when it
-ends, however it ends: a panic outside a job, the queue closing, or a
+A guard signals the server after the worker drops its connection and lock.
+Worker exit can follow a panic outside a job, the queue closing, or a
 poisoned connection. The server then exits non-zero so its service manager
-restarts it. A thread that can't be spawned fails startup before anything
+can restart it. A thread that can't be spawned fails startup before anything
 is served.
 
 ## Admission and bounds
 
-`Limits::DEFAULT` holds every bound, with no flag to tune them:
+`Limits::DEFAULT` defines the HTTP and admission bounds. Startup validates
+them and prints their effective values. The server has no tuning flags.
 
 - **Connections** (256): one past the cap is closed unanswered.
 - **The head** (10s, hyper's `header_read_timeout` with its tokio timer,
@@ -110,22 +110,24 @@ is served.
   (256 MiB).
 - **Admission before the body**: an in-flight slot (64) and a reservation
   of the declared length against a byte budget (1 GiB), both taken before
-  the body is polled. A refused request is answered `busy` without its body
-  being read; hyper sends no `100 Continue` for a body never polled.
+  the body is polled. A reservation rounds up to 1 KiB units with a minimum
+  of one unit. An unadmitted request gets `busy`, and hyper sends no
+  `100 Continue` for a body never polled.
 - **The body** (120s), then the queue (`busy` when full).
 - **The wait** (60s) for the worker's answer.
 - **The connection** (300s, `wire::CONNECTION_DEADLINE`), head to last
-  byte. The three phases fit inside it (a compile-time assertion), so a
-  request that isn't stuck has its answer written before the deadline cuts
-  the connection. The bound lives in the wire module because brokkr's
-  client reads it too: a client attempt outlasts it
-  (`reference/bench-store.md`, brokkr's client).
+  byte. Startup checks the three phase budgets plus 110s for writing the
+  response against the connection deadline at nanosecond precision. The
+  connection deadline also bounds response writes. A client attempt
+  outlasts it (`reference/bench-store.md`, brokkr's client).
+- **Accept retry** (100 ms) for transient network errors and resource
+  exhaustion. The server logs the first error in each retry sequence. Other
+  accept errors stop the server.
 
-The admission moves into the job, and the worker releases it when it drops
-the job, not when the job's handler gives up. A withdrawn job keeps its
-queue slot, in-flight slot and reservation until the worker reaches and
-drops it, so one long job can leave withdrawn bodies holding capacity until
-it ends.
+The job takes ownership of its admission. A withdrawal drops the body,
+in-flight slot and byte reservation. A running job keeps them through
+completion. The bounded queue still holds an entry for a withdrawn job
+until the worker receives it, so a long job can leave the queue full.
 
 Some things aren't bounded, and this page states them rather than hiding
 them:
@@ -169,11 +171,14 @@ the executable has none. Every answer the service composes has
 `Cache-Control: no-store`, since a replayed identity could report a build
 no live process runs.
 
-The server logs failures on stderr, one line each with the status and
-kind, for the service manager's journal; there's no access log. On SIGTERM
-the process ends without draining. SQLite rolls back an interrupted
-transaction, and a publication whose commit succeeded but whose answer was
-lost is answered from the stored run when the client republishes.
+The server logs failed replies on stderr with the request ID, status and
+kind. It also logs header and connection deadlines, store panics and store
+replies whose handler has dropped. Busy replies carry their cumulative count.
+The connection cap is logged at powers of two of its cumulative refusal
+count. IDs are local to the server and stay out of the wire. There is no
+access log. On SIGTERM the process ends without draining. SQLite rolls back
+an interrupted transaction. If a committed publication loses its answer,
+the next publication attempt is answered from the stored run.
 
 ## Deploy
 
@@ -236,12 +241,17 @@ command is an argv you write, run without a shell from the home directory,
 so whatever its launcher needs (`XDG_RUNTIME_DIR` for `systemctl --user`)
 is written there rather than guessed here.
 
-One deadline on the monotonic clock, fixed before anything else, covers:
+The deadline uses the monotonic clock and counts from deploy startup. Deploy
+allows up to 5s to discover the declaration and its timeout. The loader
+opens it nonblocking and checks the open file is regular. It limits the
+declaration to 64 KiB and reads at most one extra byte to detect overflow.
+If loading exhausts the configured deadline, deploy stops there. Once the
+declaration is known, the remaining time covers the following operations.
 
 - the self digest
-- the command, which deploy doesn't start once the deadline has passed and
-  tries to kill at it. One that can't be killed is left running, not
-  waited for, and what it started may continue.
+- the command, which deploy starts only before the deadline. It tries to
+  kill a command that outlasts the deadline and reaps it if the kill
+  succeeds. Failures to kill and failures to reap have distinct diagnostics.
 - every probe, each capped by what remains, with no proxy, no redirects, a
   bounded answer, and a probe drawn without blocking on the kernel's
   generator
@@ -254,10 +264,11 @@ If the declaration fails to decode, deploy names the file and includes the
 line number when the decoder supplies a location. It omits the decoder's
 message and source excerpt, which can quote credentials.
 
-The work runs on a thread of its own (`deploy::watched`), which the caller
-waits for until the deadline plus a second's grace. So a spawn, a reap or a
-TLS handshake that ignores its own timeout can't hold deploy past its
-bound. The grace is for the work's own report, not for new operations.
+The declaration load and the remaining deploy work each run on a watched
+thread (`deploy::watched`). The second watchdog allows a second's grace
+for the worker to report the outcome. A watchdog distinguishes a deadline
+from a worker that exited without reporting. A blocked filesystem read,
+spawn, reap or TLS handshake can outlive the watchdog.
 Writing deploy's last line is outside the bound: a caller that never reads
 a full pipe can still hold it.
 
@@ -279,26 +290,24 @@ It covers:
   link, and a relative path
 - the job races
 
-The job races run on the handler's own submission path, against a queue the
-test drains by hand. The handler runs on a paused clock, so its wait
-expires when the test blocks on it and no scheduling window decides a
-race. Each race checks the admission is held until the worker drops the
-job:
+The job races use a paused clock and a queue the test drains by hand. They
+exercise cancellation on the handler's submission path and expiry on the
+worker's claim path.
 
-- A handler dropped before the claim withdraws its job, which never runs.
-- A wait expiring before the claim is proved unapplied.
+- A handler dropped before the claim withdraws its job and releases admission.
+- Expiry before the claim proves the job unapplied and releases admission.
 - A wait expiring after the claim is uncertain, while the job still runs
-  to completion.
+  to completion and holds admission.
 
-`deploy_tests.rs` runs deploy's convergence against such a server:
+`deploy_tests.rs` covers deployment through a loopback server, scripted
+HTTP responses, and an injected clock and launcher.
 
 - this build confirmed
-- another build, an empty port, a failed status and an oversized answer,
-  each failing at the deadline
-- a failing and a hanging restart command
+- another build and a transport failure under a clipped probe budget
+- a failed status and an oversized answer over loopback
+- failing and stalled restart commands and the possible termination outcomes
 - the answers that don't count
-- the declaration's refusals, a dangling link and an unrepresentable
-  deadline among them
+- declaration bounds, symlinks, invalid fields and an unrepresentable deadline
 
 The wire without HTTP is tested in `src/bench/wire_tests.rs`, in the main
 crate.

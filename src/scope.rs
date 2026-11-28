@@ -24,7 +24,7 @@ pub(crate) fn test_git_tree(module: &str, name: &str) -> PathBuf {
     let root = crate::test_scratch::scratch(module, name);
     let status = crate::output::child::command_status(
         crate::process::spawn::ChildPolicy::plain_command("git")
-            .args(["init", "--quiet"])
+            .args(["init", "--quiet", "--template="])
             .current_dir(&root),
     )
     .expect("git is available");
@@ -44,7 +44,9 @@ pub(crate) fn test_git_tree(module: &str, name: &str) -> PathBuf {
 /// `None` when git cannot be asked (not a repository); callers then treat
 /// every error as a candidate.
 pub fn unstaged_files(project_root: &Path) -> Option<HashSet<PathBuf>> {
-    status_snapshot(project_root).and_then(|(_, unstaged)| unstaged)
+    crate::git::TreeState::read_for_check(project_root)
+        .and_then(|state| state.unstaged_files(project_root))
+        .ok()
 }
 
 /// What kind of work is uncommitted in the working tree.
@@ -81,14 +83,8 @@ pub enum Dirt {
 /// all count: what matters is whether anything not yet committed could change
 /// how the code builds, and an untracked `.rs` file certainly can.
 pub fn dirt(project_root: &Path) -> Dirt {
-    status_snapshot(project_root)
-        .map(|(dirt, _)| dirt)
-        .unwrap_or(Dirt::Unknown)
-}
-
-fn status_snapshot(project_root: &Path) -> Option<(Dirt, Option<HashSet<PathBuf>>)> {
-    let state = crate::git::TreeState::read(project_root)?;
-    Some((state.for_check(), state.unstaged_files()))
+    crate::git::TreeState::read_for_check(project_root)
+        .map_or(Dirt::Unknown, |state| state.for_check())
 }
 
 /// One check invocation's view of the working tree. Git paths are enumerated
@@ -104,7 +100,18 @@ pub(crate) struct TreeSnapshot {
 impl TreeSnapshot {
     pub(crate) fn load(project_root: &Path) -> Result<Self, crate::error::DevError> {
         let files = crate::gremlins::tracked_files(project_root)?;
-        let unstaged = status_snapshot(project_root).and_then(|(_, unstaged)| unstaged);
+        let unstaged = match crate::git::TreeState::read_for_check(project_root)
+            .and_then(|state| state.unstaged_files(project_root))
+        {
+            Ok(paths) => Some(paths),
+            Err(crate::error::DevError::Interrupted) => {
+                return Err(crate::error::DevError::Interrupted);
+            }
+            Err(error) => {
+                crate::output::detail(&error.to_string());
+                None
+            }
+        };
         Ok(Self {
             root: project_root.to_path_buf(),
             files,
@@ -310,6 +317,41 @@ mod tests {
             unstaged.unwrap(),
             [p("src/edit.rs"), p("notes/new.md")].into_iter().collect()
         );
+    }
+
+    #[test]
+    fn inventory_and_priority_use_native_paths_relative_to_the_scan_root() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let root = test_git_tree("scope", "nested_native_inventory");
+        crate::git::run(
+            &root,
+            "config",
+            ["config", "core.excludesFile", "/dev/null"],
+        )
+        .expect("isolate git ignores");
+        let code = root.join("outside.rs");
+        std::fs::write(&code, b"outside the scan root").unwrap();
+        let nested = root.join("scan\nroot");
+        std::fs::create_dir(&nested).unwrap();
+        let raw = Path::new(std::ffi::OsStr::from_bytes(b"guide-\xff.MARKDOWN"));
+        std::fs::write(nested.join(raw), b"native name").unwrap();
+        std::fs::write(nested.join("ordinary.md"), b"ordinary name").unwrap();
+
+        let tree = TreeSnapshot::load(&nested).unwrap();
+        let expected: HashSet<PathBuf> = [raw.to_owned(), p("ordinary.md")].into_iter().collect();
+        assert_eq!(
+            tree.files().iter().cloned().collect::<HashSet<_>>(),
+            expected
+        );
+        assert_eq!(tree.unstaged_files(), Some(&expected));
+        assert_eq!(
+            tree.read_file(raw).unwrap().unwrap().as_ref(),
+            b"native name"
+        );
+        assert_eq!(dirt(&nested), Dirt::Code);
+        std::fs::remove_file(code).unwrap();
+        assert_eq!(dirt(&nested), Dirt::ProseOnly);
     }
 
     #[test]

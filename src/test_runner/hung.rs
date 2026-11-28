@@ -5,12 +5,14 @@
 //! allowances, and writing the snapshot directory touches no target.
 
 use std::fs;
-use std::path::Path;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::evidence::{PassRecord, Root, TaskRow};
 use super::leader::SignalOutcome;
 use super::{Attribution, HungTest, Leader, TimeoutReason};
+use crate::lockfile::RunToken;
 
 /// A process whose threads may be the charged test's, with the test names
 /// its own stream had in flight. Only a process brokkr verified (a direct
@@ -85,22 +87,20 @@ pub(super) fn record_hung_test(state_root: &Path, filed: Filed, gathered: &Gathe
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let snapshots = crate::clean::layout::ProjectState::new(state_root).test_hung_dir();
-    prune_snapshots(&snapshots);
-    let snapshot_dir = snapshots.join(format!(
-        "{}-{}-{}",
-        unix_secs(),
-        filed.leader_pid,
-        sanitize_path_component(&component)
-    ));
-    let snapshot_error = fs::create_dir_all(&snapshot_dir)
-        .and_then(|()| {
-            fs::write(
-                snapshot_dir.join("evidence.txt"),
-                evidence_file(&evidence, gathered),
-            )
-        })
-        .err()
-        .map(|e| e.to_string());
+    let snapshot = RunToken::try_mint().and_then(|token| {
+        let name = format!(
+            "{}-{}-{}-{}",
+            unix_secs(),
+            filed.leader_pid,
+            token.as_str(),
+            sanitize_path_component(&component)
+        );
+        write_snapshot(&snapshots, &name, &evidence_file(&evidence, gathered))
+    });
+    let (snapshot_dir, snapshot_error) = match snapshot {
+        Ok(dir) => (dir, None),
+        Err(e) => (snapshots, Some(e.to_string())),
+    };
 
     HungTest {
         reason: filed.reason,
@@ -492,9 +492,37 @@ fn evidence_file(lines: &[String], gathered: &Gathered) -> String {
     out
 }
 
-/// Diagnostics are a bounded recent history, rather than an archive. Keep
-/// room for the snapshot about to be written. Never follow directory symlinks.
-fn prune_snapshots(root: &Path) {
+/// Claim a new snapshot directory before writing and only prune on success.
+fn write_snapshot(root: &Path, name: &str, evidence: &str) -> io::Result<PathBuf> {
+    fs::create_dir_all(root)?;
+    let dir = root.join(name);
+    fs::create_dir(&dir)?;
+    let path = dir.join("evidence.txt");
+    let mut file = match fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(e) => {
+            drop(fs::remove_dir(&dir));
+            return Err(e);
+        }
+    };
+    if let Err(e) = file.write_all(evidence.as_bytes()) {
+        drop(file);
+        drop(fs::remove_file(&path));
+        drop(fs::remove_dir(&dir));
+        return Err(e);
+    }
+    drop(file);
+    prune_snapshots(root, &dir);
+    Ok(dir)
+}
+
+/// Keep the newest diagnostics alongside the one just written. Older names
+/// also participate, and directory symlinks are skipped.
+fn prune_snapshots(root: &Path, opening: &Path) {
     const RETAINED: usize = 16;
     let Ok(entries) = fs::read_dir(root) else {
         return;
@@ -502,11 +530,12 @@ fn prune_snapshots(root: &Path) {
     let mut directories: Vec<_> = entries
         .flatten()
         .filter_map(|entry| {
-            let metadata = entry.metadata().ok()?;
-            if !entry.file_type().ok()?.is_dir() {
+            let path = entry.path();
+            if path == opening || !entry.file_type().ok()?.is_dir() {
                 return None;
             }
-            Some((metadata.modified().unwrap_or(UNIX_EPOCH), entry.path()))
+            let metadata = entry.metadata().ok()?;
+            Some((metadata.modified().unwrap_or(UNIX_EPOCH), path))
         })
         .collect();
     directories.sort_by(|a, b| b.cmp(a));
@@ -726,22 +755,40 @@ pub(crate) fn format_hung_test(hung: &HungTest, cwd: &Path) -> String {
 #[cfg(test)]
 mod retention_tests {
     #![allow(clippy::unwrap_used)]
+    use super::*;
+
     #[test]
-    fn snapshot_retention_leaves_room_for_the_next_diagnostic() {
+    fn retention_keeps_the_new_snapshot_and_fifteen_older_ones() {
         let root = crate::test_scratch::scratch("test_runner_hung", "retention");
         for n in 0..30 {
             std::fs::create_dir(root.join(format!("snapshot-{n}"))).unwrap();
         }
         let preserved = root.join("other-file");
         std::fs::write(&preserved, "untouched").unwrap();
-        super::prune_snapshots(&root);
+        let fresh = write_snapshot(&root, "snapshot-new", "new evidence").unwrap();
         assert_eq!(
             std::fs::read_dir(&root)
                 .unwrap()
                 .filter(|e| e.as_ref().unwrap().file_type().unwrap().is_dir())
                 .count(),
-            15
+            16
+        );
+        assert_eq!(
+            fs::read_to_string(fresh.join("evidence.txt")).unwrap(),
+            "new evidence"
         );
         assert!(preserved.exists());
+    }
+
+    #[test]
+    fn a_snapshot_collision_keeps_the_existing_evidence() {
+        let root = crate::test_scratch::scratch("test_runner_hung", "snapshot_collision");
+        let dir = write_snapshot(&root, "123-42-a_test", "first").unwrap();
+        let err = write_snapshot(&root, "123-42-a_test", "second").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            fs::read_to_string(dir.join("evidence.txt")).unwrap(),
+            "first"
+        );
     }
 }
