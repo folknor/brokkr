@@ -1176,10 +1176,9 @@ fn kill_leaderless_member(
     let pid = row.identity().pid();
     let path = format!("/proc/{}/environ", pid.get());
     // An unreadable marker cannot establish membership in this acquisition.
-    let marker =
-        crate::process::environ_value(Path::new(&path), crate::process::spawn::EXEC_ENV, None)
-            .ok()
-            .and_then(|entry| entry.value);
+    let marker = crate::process::environ_value(Path::new(&path), crate::child_env::EXEC_ENV, None)
+        .ok()
+        .and_then(|entry| entry.value);
     if !marked_for(marker.as_deref(), acquisition) {
         return Ok(false);
     }

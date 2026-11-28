@@ -448,9 +448,9 @@ The figures on a row follow these rules:
 - PIDs are printed only when they mean the same thing to you as to the
   holder.
 
-`BROKKR_EXEC` is reserved like the hold variables under "guard": a sweep env
-value for it is ignored. A nextest lane's processes share one launch token
-for the lane.
+Under a hold, brokkr stamps `BROKKR_EXEC` when it launches an ordinary child.
+The nextest lane filters any sweep value for this key. Its test processes
+share one launch token for the lane.
 
 ### Silent holder
 
@@ -638,13 +638,13 @@ compile admission.
 
 The guard follows these rules:
 
-- `BROKKR_CARGO=1` is the human escape hatch for one invocation. brokkr never
-  sets it on its own children.
+- `BROKKR_CARGO=1` is the human escape hatch for one invocation. The guard
+  accepts any nonempty value. brokkr leaves the key to the caller.
 - A poisoned probe cache seen outside brokkr is cured by
   `CARGO_CACHE_RUSTC_INFO=0 BROKKR_CARGO=1 cargo ...`.
-- `BROKKR_HOLD_NONCE`, `BROKKR_COMPILE_LEASE`, `CARGO_CACHE_RUSTC_INFO` and
-  `BROKKR_EXEC` (the launch token under "lock") are reserved: configs,
-  `[[check]] env` and build scripts must not set them.
+- brokkr rejects `BROKKR_HOLD_NONCE`, `BROKKR_COMPILE_LEASE` and
+  `CARGO_CACHE_RUSTC_INFO` in sweep and test profile `env` tables. Leave
+  these keys and `BROKKR_EXEC` to brokkr in Cargo config and build scripts.
 - A fresh acquisition drains compiles admitted earlier, and can **fail** if
   they don't drain in time. It reports that rather than measuring alongside
   them.

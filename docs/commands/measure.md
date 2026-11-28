@@ -76,13 +76,10 @@ The child receives the path as filesystem bytes. The stored environment
 uses replacement characters for bytes that aren't UTF-8. An unlink
 failure is recorded in the run log.
 
-Only a child brokkr attaches a FIFO to gets the variable. brokkr drops
-`BROKKR_MARKER_FIFO` and `BROKKR_HARNESS_ARTEFACT_DIR` from its own
-environment when a command starts. The exception is the test harness shim,
-which forwards its environment unchanged to the program cargo meant to run.
-So a brokkr started under another brokkr's sidecar passes that FIFO to none
-of its children, measured or not. Configured environment can still set the
-name explicitly.
+brokkr drops inherited `BROKKR_MARKER_FIFO` and `BROKKR_HARNESS_ARTEFACT_DIR`
+when a command starts. A nested brokkr command therefore starts with neither
+of those paths. The test harness shim skips that cleanup and forwards both
+keys when present. Configured environment can set a name explicitly.
 
 Sidecar data is kept even when the child fails: OOM, signal, deadline, or
 non-zero exit (see "Crash preservation").

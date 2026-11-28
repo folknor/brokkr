@@ -8,9 +8,6 @@ pub const LOCK_FILE: &str = "brokkr.lock";
 pub const COMPILE_LOCK_FILE: &str = "compile.lock";
 
 pub const AUTH_KEY: &str = "auth";
-pub const CAPABILITY_ENV: &str = "BROKKR_HOLD_NONCE";
-pub const LEASE_MARKER_ENV: &str = "BROKKR_COMPILE_LEASE";
-pub const CARGO_OVERRIDE_ENV: &str = "BROKKR_CARGO";
 
 pub const GUARD_INFO_ARG: &str = "--brokkr-guard-info";
 /// Version of the guard handshake. The lock file and status reply use their

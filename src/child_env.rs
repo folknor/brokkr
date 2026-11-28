@@ -1,0 +1,118 @@
+//! Names and policy sets for the child environment. The main binary and
+//! standalone rustc guard share this catalogue. Each launch engine still
+//! decides when to render its policy and how to pass it to the child.
+
+pub(crate) const BROKKR_PREFIX: &str = "BROKKR_";
+pub(crate) const HOTPATH_PREFIX: &str = "HOTPATH_";
+
+// The hold stamps a nonce if it owns one. Without a hold, inheritance is
+// allowed, but only a matching, nonempty canonical nonce admits compilation.
+pub(crate) const CAPABILITY_ENV: &str = "BROKKR_HOLD_NONCE";
+// The guard stamps 1 on a compiler holding a lease. Any nonempty inherited
+// value prevents a nested brokkr from taking a fresh hold against that lease.
+pub(crate) const LEASE_MARKER_ENV: &str = "BROKKR_COMPILE_LEASE";
+// The guard accepts any nonempty value as the operator's escape hatch.
+// brokkr never stamps the key. Normal environment inheritance applies.
+#[allow(dead_code)] // Only the standalone guard uses this key.
+pub(crate) const CARGO_OVERRIDE_ENV: &str = "BROKKR_CARGO";
+// The hold policy stamps 0 even without a hold, so Cargo probes rustc again.
+// An existing Cargo cache entry can replay a refusal without spawning a guard.
+pub(crate) const RUSTC_INFO_CACHE_ENV: &str = "CARGO_CACHE_RUSTC_INFO";
+
+// The spawn policy stamps <acquisition id>.<sequence> under a hold and
+// preserves the existing value otherwise. Empty is not a cohort.
+pub(crate) const EXEC_ENV: &str = "BROKKR_EXEC";
+// Test and reserved launches stamp the orphan reaper's run token when one
+// is registered. Descendants inherit it. An empty token names no run.
+pub(crate) const TEST_RUN_ENV: &str = "BROKKR_TEST_RUN";
+// Serve stamps a generation token on the server and its peer. Presence
+// blocks nesting, even if empty. The reaper matches the exact token.
+pub(crate) const SERVE_ENV: &str = "BROKKR_SERVE";
+
+// The measured child reads the FIFO path under the sidecar emitter protocol.
+// Bench supplies a fresh path per call. Startup removes inherited FIFO and
+// harness attachment paths, including empty values.
+pub(crate) const MARKER_FIFO_ENV: &str = "BROKKR_MARKER_FIFO";
+pub(crate) const HARNESS_ARTEFACT_DIR_ENV: &str = "BROKKR_HARNESS_ARTEFACT_DIR";
+pub(crate) const INVOCATION_ENV: &[&str] = &[MARKER_FIFO_ENV, HARNESS_ARTEFACT_DIR_ENV];
+
+// Cargo passes the harness shim its socket path and, for a strict session,
+// a strictness flag. An empty socket path fails to connect. Any present
+// strictness value, including empty or 0, selects strict mode. Presence
+// semantics here, for BROKKR_SERVE and the nonempty BROKKR_CARGO hatch are
+// kept deliberately: each fails toward the safer side, and a value rule would
+// change what inherited environments do today.
+pub(crate) const HARNESS_SOCKET_ENV: &str = "BROKKR_HARNESS_SOCKET";
+pub(crate) const HARNESS_STRICT_ENV: &str = "BROKKR_HARNESS_STRICT";
+pub(crate) const RUSTDOC_ENV: &str = "RUSTDOC";
+pub(crate) const RUNNER_ENV_PREFIX: &str = "CARGO_TARGET_";
+pub(crate) const RUNNER_ENV_SUFFIX: &str = "_RUNNER";
+// The shim removes its two keys and RUSTDOC when it execs the real tool.
+// RUSTDOC goes regardless of value, deliberately: a test that runs rustdoc
+// gets the toolchain's own, the documented contract, whoever set it.
+// Runner overrides go only when their value carries the shim's argv marker,
+// so an operator's own runner survives.
+pub(crate) const HARNESS_EXEC_UNSET: &[&str] =
+    &[HARNESS_SOCKET_ENV, HARNESS_STRICT_ENV, RUSTDOC_ENV];
+
+// The check pipeline supplies the resolved directory to test and build
+// processes. Peer launches set the launcher and artifact paths on the
+// outer program. These are paths with no special empty-value handling.
+pub(crate) const TEST_BIN_DIR_ENV: &str = "BROKKR_TEST_BIN_DIR";
+pub(crate) const WITH_EXE_ENV: &str = "BROKKR_WITH_EXE";
+pub(crate) const WITH_ARTIFACT_ENV: &str = "BROKKR_WITH_ARTIFACT";
+
+// Measured calls with a hotpath stage override these in either launch base.
+// Unmarked calls treat them like ordinary environment, including empty.
+pub(crate) const HOTPATH_METRICS_SERVER_OFF_ENV: &str = "HOTPATH_METRICS_SERVER_OFF";
+pub(crate) const HOTPATH_OUTPUT_FORMAT_ENV: &str = "HOTPATH_OUTPUT_FORMAT";
+pub(crate) const HOTPATH_OUTPUT_PATH_ENV: &str = "HOTPATH_OUTPUT_PATH";
+
+// Probe-time jobserver values describe the probe's descriptors. Live values,
+// including empty, come from the caller. Serve drops them from its saved map.
+pub(crate) const JOBSERVER_KEYS: [&str; 3] = ["MAKEFLAGS", "MFLAGS", "CARGO_MAKEFLAGS"];
+
+// Presence in a sweep or profile env map is a config error, even for empty
+// values. The first three names select Cargo's isolation inputs. The other
+// spawn-stamped keys (cohort, orphan token) are left loadable on purpose:
+// refusing them would turn a config that loads today into an error.
+pub(crate) const RESERVED_SWEEP_ENV: &[&str] = &[
+    "RUSTFLAGS",
+    "CARGO_ENCODED_RUSTFLAGS",
+    "CARGO_TARGET_DIR",
+    CAPABILITY_ENV,
+    LEASE_MARKER_ENV,
+    RUSTC_INFO_CACHE_ENV,
+];
+
+// Nextest filters sweep values for every key its child policy can render,
+// including when there is no hold or orphan registration to render. The
+// lease marker is not in the set on purpose: the lane never renders it, so
+// filtering would only change what an existing sweep value reaches.
+// Cargo `[env]` with `force` and a package's own `cargo::rustc-env` are
+// applied after this rendering and can still replace these values; that is
+// the caller's explicit choice, so neither is refused nor restamped.
+pub(crate) const NEXTEST_POLICY_ENV: &[&str] =
+    &[CAPABILITY_ENV, RUSTC_INFO_CACHE_ENV, TEST_RUN_ENV, EXEC_ENV];
+
+const HOLD_BOUND_ENV: [&str; 5] = [
+    CAPABILITY_ENV,
+    EXEC_ENV,
+    TEST_RUN_ENV,
+    LEASE_MARKER_ENV,
+    MARKER_FIFO_ENV,
+];
+
+/// Both the supervisor and the frozen serve record drop hold and invocation
+/// ownership, including a harness attachment.
+pub(crate) fn detached_keys() -> impl Iterator<Item = &'static str> {
+    HOLD_BOUND_ENV.into_iter().chain([HARNESS_ARTEFACT_DIR_ENV])
+}
+
+/// The peer launcher pins hold, serve and harness ownership to the peer's
+/// record, including absent and empty values.
+pub(crate) fn peer_pinned_keys() -> impl Iterator<Item = &'static str> {
+    HOLD_BOUND_ENV
+        .into_iter()
+        .chain([SERVE_ENV, HARNESS_ARTEFACT_DIR_ENV])
+}

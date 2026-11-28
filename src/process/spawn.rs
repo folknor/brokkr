@@ -27,9 +27,8 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-pub(crate) use crate::lockfile::observe::EXEC_ENV;
-
 use crate::cargo_env::{self, Admission, Phase, SpawnProfile as CargoProfile};
+use crate::child_env::{CAPABILITY_ENV, EXEC_ENV, detached_keys};
 use crate::error::DevError;
 use crate::shutdown::ChildIsolation;
 
@@ -288,15 +287,6 @@ impl ChildPolicy {
         }
     }
 
-    /// Every key [`Self::render_env`] can write, including ones a particular
-    /// rendering leaves out: an engine's own config must not set them.
-    pub(crate) const EXTERNAL_TEST_POLICY_KEYS: &[&str] = &[
-        crate::hold::CAPABILITY_ENV,
-        crate::hold::RUSTC_INFO_CACHE_ENV,
-        crate::test_orphans::MARKER_ENV,
-        EXEC_ENV,
-    ];
-
     /// The brokkr-owned environment carried by this policy. Used when a
     /// subprocess engine, such as nextest, constructs the child itself.
     ///
@@ -308,12 +298,9 @@ impl ChildPolicy {
         let mut env = crate::hold::child_env();
         if let Some(launch) = launch {
             // The capability of the same hold the cohort names.
-            env.retain(|(name, _)| name != crate::hold::CAPABILITY_ENV);
+            env.retain(|(name, _)| name != CAPABILITY_ENV);
             if let Some(nonce) = launch.capability {
-                env.push((
-                    crate::hold::CAPABILITY_ENV.to_owned(),
-                    nonce.expose().to_owned(),
-                ));
+                env.push((CAPABILITY_ENV.to_owned(), nonce.expose().to_owned()));
             }
             env.push((EXEC_ENV.to_owned(), launch.exec));
         }
@@ -703,18 +690,6 @@ fn read_marker(reader: &std::os::fd::OwnedFd) -> std::io::Result<Option<u8>> {
     }
 }
 
-/// The variables that tie a process to a hold, a run or a sidecar. A process
-/// spawned to outlive the hold ([`spawn_detached`]) carries none of them: it
-/// is no descendant of any hold, its compiles are no hold's, and no reaper or
-/// launch cohort owns it.
-pub(crate) const HOLD_BOUND_ENV: &[&str] = &[
-    crate::hold::CAPABILITY_ENV,
-    EXEC_ENV,
-    crate::test_orphans::MARKER_ENV,
-    crate::hold::LEASE_MARKER_ENV,
-    crate::sidecar::MARKER_FIFO_ENV,
-];
-
 /// Spawn a process meant to outlive the current hold: the `brokkr serve`
 /// supervisor (`crate::serve`). It bypasses [`stamp_launch_context`] and
 /// the caller supplies a command without runtime policy. Before it
@@ -733,7 +708,7 @@ pub(crate) fn spawn_detached(
     use std::os::unix::process::CommandExt as _;
 
     let program = command.get_program().to_string_lossy().into_owned();
-    for name in HOLD_BOUND_ENV {
+    for name in detached_keys() {
         command.env_remove(name);
     }
     let cgroup =
@@ -855,8 +830,8 @@ fn stamp_launch_context(command: &mut Command) {
     if let Some(launch) = crate::lockfile::activity::launch_context(&launch_label(command)) {
         command.env(EXEC_ENV, launch.exec);
         match launch.capability {
-            Some(nonce) => command.env(crate::hold::CAPABILITY_ENV, nonce.expose()),
-            None => command.env_remove(crate::hold::CAPABILITY_ENV),
+            Some(nonce) => command.env(CAPABILITY_ENV, nonce.expose()),
+            None => command.env_remove(CAPABILITY_ENV),
         };
     }
 }
@@ -1227,6 +1202,27 @@ mod exact_tests {
         // $PWD is the directory as the kernel resolved it, through any link.
         let canonical = std::fs::canonicalize(&dir).unwrap();
         assert_eq!(text, format!("set|arg|{}", canonical.display()));
+    }
+
+    #[test]
+    fn detached_spawn_drops_hold_and_harness_values() {
+        use crate::child_env::{HARNESS_ARTEFACT_DIR_ENV, RUSTC_INFO_CACHE_ENV};
+
+        let mut cmd = ChildPolicy::plain_command("/usr/bin/env");
+        cmd.env_clear()
+            .env(CAPABILITY_ENV, "inherited nonce")
+            .env(HARNESS_ARTEFACT_DIR_ENV, "")
+            .env(RUSTC_INFO_CACHE_ENV, "0")
+            .stdout(Stdio::piped());
+        let output = spawn_detached(cmd, libc::STDERR_FILENO)
+            .unwrap()
+            .wait_with_output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            output.stdout,
+            format!("{RUSTC_INFO_CACHE_ENV}=0\n").as_bytes()
+        );
     }
 
     /// Park a forked child until a scoped stop has arrived and cleared.

@@ -1025,7 +1025,7 @@ fn validate_and_dry_run_judge_the_invocation_before_anything_is_built() {
 
 /// `fstrim()` is asked per arm as `validate()` is: `--dry-run` names the
 /// arms that trim without probing anything, a run that would trim refuses
-/// before anything is built when the helper is not installed, and an
+/// before anything is built when the helper is unavailable, and an
 /// answer that is not one boolean is a script error.
 #[test]
 fn fstrim_answers_per_arm_and_a_trimming_run_needs_the_helper() {
@@ -1044,13 +1044,23 @@ fn fstrim_answers_per_arm_and_a_trimming_run_needs_the_helper() {
         ran.console
     );
 
+    // The fixture helper is absent. In a user namespace the helper walk can
+    // refuse an unmapped root-owned ancestor before it reaches that path.
+    let unavailable = match crate::fstrim::require_ready() {
+        Err(error) => error,
+        Ok(_) => panic!("the fixture unexpectedly found a usable trim helper"),
+    };
+    assert!(
+        unavailable.contains("brokkr-fstrim-never-installed does not exist")
+            || unavailable.contains("is not root-owned and writable by root alone"),
+        "{unavailable}"
+    );
     let error = fixture
         .bench("fstrim-real", "trimmed", 1, &["--mode", "a"])
         .error();
-    assert!(
-        error.contains("fstrim() asks for a trimmed scratch")
-            && error.contains("brokkr-fstrim-never-installed does not exist"),
-        "{error}"
+    assert_eq!(
+        error,
+        format!("fstrim() asks for a trimmed scratch: {unavailable}")
     );
     assert!(fixture.stored().is_empty(), "nothing is stored");
 

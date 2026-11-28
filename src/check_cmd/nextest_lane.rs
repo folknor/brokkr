@@ -181,7 +181,7 @@ fn sweep_env_config_body(env: &[(&str, &str)]) -> String {
         // Some protocol keys are absent from ChildPolicy's rendering when
         // there is no active hold. Filtering even those keys prevents a
         // caller value from standing in for absent process policy.
-        if crate::process::spawn::ChildPolicy::EXTERNAL_TEST_POLICY_KEYS.contains(key) {
+        if crate::child_env::NEXTEST_POLICY_ENV.contains(key) {
             continue;
         }
         let mut entry = toml_edit::InlineTable::new();
@@ -1392,14 +1392,18 @@ mod nextest_lane_tests {
     // orphan-reap token come from the final child policy.
     #[test]
     fn the_sweep_env_renders_as_a_forced_cargo_env_table() {
-        let body = sweep_env_config_body(&[
+        use crate::child_env::{CAPABILITY_ENV, EXEC_ENV, LEASE_MARKER_ENV, RUSTC_INFO_CACHE_ENV, TEST_RUN_ENV};
+
+        let pairs = [
             ("BROKKR_TEST_PLATFORM", "1"),
             ("WEIRD.KEY", "a \"quoted\" value"),
-            (crate::hold::CAPABILITY_ENV, "stale"),
-            (crate::test_orphans::MARKER_ENV, "stale"),
-            (crate::process::spawn::EXEC_ENV, "stale"),
-        ]);
-        assert!(!body.contains("\"stale\""), "a reserved name took a sweep value: {body}");
+            (CAPABILITY_ENV, "stale"),
+            (TEST_RUN_ENV, "stale"),
+            (EXEC_ENV, ""),
+            (RUSTC_INFO_CACHE_ENV, "1"),
+            (LEASE_MARKER_ENV, "legacy"),
+        ];
+        let body = sweep_env_config_body(&pairs);
         let parsed: toml::Table = toml::from_str(&body).unwrap();
         let env = parsed["env"].as_table().unwrap();
         let platform = env["BROKKR_TEST_PLATFORM"].as_table().unwrap();
@@ -1407,12 +1411,15 @@ mod nextest_lane_tests {
         assert_eq!(platform["force"].as_bool(), Some(true));
         assert_eq!(platform["relative"].as_bool(), Some(false));
         assert_eq!(env["WEIRD.KEY"]["value"].as_str(), Some("a \"quoted\" value"));
-        let policy = crate::process::spawn::ChildPolicy::test_process().render_env("nextest lane");
-        for key in [crate::hold::CAPABILITY_ENV, crate::test_orphans::MARKER_ENV, crate::hold::RUSTC_INFO_CACHE_ENV] {
-            let expected = policy.iter().find(|(name, _)| name == key).map(|(_, value)| value.as_str());
-            let actual = env.get(key).and_then(|entry| entry.get("value")).and_then(toml::Value::as_str);
-            assert_eq!(actual, expected, "{body}");
+        assert_eq!(env[LEASE_MARKER_ENV]["value"].as_str(), Some("legacy"));
+        let without_overrides: toml::Table = toml::from_str(&sweep_env_config_body(&[])).unwrap();
+        let baseline = without_overrides["env"].as_table().unwrap();
+        for key in [CAPABILITY_ENV, TEST_RUN_ENV, RUSTC_INFO_CACHE_ENV] {
+            assert_eq!(env.get(key), baseline.get(key), "{key}: {body}");
         }
+        // Each rendering allocates its own cohort if the test holds a lock.
+        assert_eq!(env.contains_key(EXEC_ENV), baseline.contains_key(EXEC_ENV));
+        assert_ne!(env.get(EXEC_ENV).and_then(|entry| entry["value"].as_str()), Some(""));
     }
 
     /// The engine ORs the filtersets it is given (nextest-runner's

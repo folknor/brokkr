@@ -894,8 +894,8 @@ blocker fails every retry.
 
 The guard decides in this order:
 
-1. `BROKKR_CARGO` set passes, checked **before any lease**. A hatch that needs
-   working lock infrastructure is useless exactly when it is needed.
+1. A nonempty `BROKKR_CARGO` passes. The guard checks it before taking any
+   lease so the hatch works when the lock infrastructure is unavailable.
 2. The guard takes the lease, opens `brokkr.lock` nonblocking, and reads
    through the first `auth` field of a regular file, up to 8 MiB. It uses that
    descriptor for the flock probe.
@@ -978,7 +978,7 @@ correctly-stamped child, then healed with no external change.
 
 Query admission stops *new* poison at the source. Against *historical* and
 *racing* poison, the shared spawn policy stamps `CARGO_CACHE_RUSTC_INFO=0`
-(`hold::RUSTC_INFO_CACHE_ENV`), and nextest's generated config passes it to
+(`child_env::RUSTC_INFO_CACHE_ENV`), and nextest's generated config passes it to
 engine-owned children. You cure a poisoned entry met *outside* brokkr with
 this command, where `CARGO_ARGS` stands for the cargo command you were
 running:
@@ -992,22 +992,24 @@ admit the probe's compile siblings.
 
 ### Reserved environment variables
 
-`BROKKR_HOLD_NONCE`, `BROKKR_COMPILE_LEASE` and `CARGO_CACHE_RUSTC_INFO` are
-brokkr's transport. Project configs, `[[check]] env` blocks, and
-user-authored build scripts or shell commands must not set, unset or override
-them. The internal guard decision probe sets `CARGO_CACHE_RUSTC_INFO=0` for
-its isolated cargo build, because that direct invocation bypasses brokkr's
-cargo spawn policy.
+`src/child_env.rs` defines the child transport names and the sets each
+launch path filters or removes. The standalone guard reads the compile
+admission keys from that catalogue. A textlint rule checks for raw key
+spellings in production Rust.
 
-The one hole `force` can't close is a *workspace* crate's own `build.rs`
-emitting `cargo::rustc-env=` for a reserved name. The nextest engine applies
-the test package's build-script env after cargo's `[env]` table, so the
-emitted value would displace the forced one for that crate's tests. The engine
-applies build-script env only for the test binary's own package, so
-dependencies can't cause it.
+Sweep and profile `env` validation rejects `BROKKR_HOLD_NONCE`,
+`BROKKR_COMPILE_LEASE` and `CARGO_CACHE_RUSTC_INFO`, including empty values.
+It also rejects three Cargo isolation inputs listed in the catalogue.
+Leave transport keys to brokkr in Cargo config, build scripts and shell
+commands. The guard decision probe sets the Cargo cache switch to `0` for
+its isolated Cargo build, which bypasses the spawn policy.
 
-`BROKKR_CARGO=1` is different in kind: it's the deliberate human escape
-hatch, set per invocation by a person and never by tooling.
+A forced Cargo `[env]` entry can replace an environment value brokkr set
+on Cargo's command. The nextest lane filters the keys its policy can
+render, then writes that policy through the generated Cargo config.
+Nextest applies a test package's `cargo::rustc-env` values after that
+config for the package's own tests. A build script that emits a transport
+key can replace it there.
 
 ### The version handshake
 
@@ -1096,12 +1098,18 @@ for, which is the failure the per-acquisition nonce exists to prevent.
 
 ### The spawn choke point
 
-`process::spawn::ChildPolicy` owns the shared spawn sequence, in this order:
+`process::spawn::ChildPolicy` prepares standard child commands in this order:
 
 1. the caller environment
 2. `cargo_env`
 3. test and service parent-death and orphan policy
 4. the hold capability, last
+
+Ordinary and exact spawns restamp the cohort and capability under the
+current hold. A frozen program starts with its recorded environment plus
+explicit additions. A reserved spawn stamps the orphan token for both
+exact and full-environment commands. The detached serve supervisor and
+frozen server and peer records drop the same hold, run and harness keys.
 
 Ordinary and exact spawns adjust the child's OOM score before the final
 launch-gate check. A failed adjustment sends its errno through the existing
@@ -1682,9 +1690,10 @@ failure list. That closure is display only. It never reaches the execution
 accounting, which reads the records the harness actually wrote.
 
 A connection that isn't cargo's direct child (the doctest runtool under
-rustdoc, anything nested) runs unisolated. The shim scrubs its own environment
-from the program it execs, so a test that runs cargo itself gets the
-toolchain's own.
+rustdoc, anything nested) runs unisolated. Any present `BROKKR_HARNESS_STRICT`
+value selects strict mode, including empty and `0`. When the shim execs the
+program, it removes the socket and strictness keys, `RUSTDOC`, and any Cargo
+target runner variable whose value contains the shim marker.
 
 ### Shim handshake
 

@@ -82,10 +82,6 @@ use crate::process::{Pid, ProcDirectory};
 // Constants
 // ---------------------------------------------------------------------------
 
-/// Environment variable the measured child uses to find the marker FIFO.
-/// This name is part of the sidecar emitter protocol.
-pub(crate) const MARKER_FIFO_ENV: &str = "BROKKR_MARKER_FIFO";
-
 /// Sampling and per-child FIFO limits. A child can keep only what remains
 /// of the run's separate evidence budget.
 #[derive(Debug, Clone, Copy)]

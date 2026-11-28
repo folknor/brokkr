@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::child_env::{HARNESS_SOCKET_ENV, HARNESS_STRICT_ENV, RUSTDOC_ENV};
+
 use super::harness_shim;
 use super::procgroup::Drain;
 use super::{
@@ -211,7 +213,7 @@ where
         LibtestEnv::Direct(_) => Vec::new(),
     };
     if strict.is_some() {
-        cargo_env.push((harness_shim::STRICT_ENV, "1"));
+        cargo_env.push((HARNESS_STRICT_ENV, "1"));
     }
     if let Some(session) = &session {
         let host = crate::rustflags::host_triple().ok_or_else(|| {
@@ -235,8 +237,8 @@ where
         if let Some((key, value)) = &target_runner_env {
             cargo_env.push((key, value));
         }
-        cargo_env.push(("BROKKR_HARNESS_SOCKET", &socket_env));
-        cargo_env.push(("RUSTDOC", &rustdoc_env));
+        cargo_env.push((HARNESS_SOCKET_ENV, &socket_env));
+        cargo_env.push((RUSTDOC_ENV, &rustdoc_env));
     }
 
     // Command::spawn returns the PID only after exec. Catch a stop before

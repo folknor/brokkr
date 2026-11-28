@@ -7,7 +7,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use super::{Nonce, ProtocolPaths, VERSION_PROBE_ARGS, lock_record::Record, protocol};
+use super::{Nonce, ProtocolPaths, VERSION_PROBE_ARGS, child_env, lock_record::Record, protocol};
 
 pub(super) const ARG: &str = "--decision-probe";
 
@@ -84,9 +84,9 @@ pub(super) fn emit() -> io::Result<()> {
     let cases = cases(&active_record, &draining_record, &invalid_record);
     let plan = serde_json::json!({
         "home_env": protocol::HOME_ENV,
-        "capability_env": protocol::CAPABILITY_ENV,
-        "override_env": protocol::CARGO_OVERRIDE_ENV,
-        "lease_env": protocol::LEASE_MARKER_ENV,
+        "capability_env": child_env::CAPABILITY_ENV,
+        "override_env": child_env::CARGO_OVERRIDE_ENV,
+        "lease_env": child_env::LEASE_MARKER_ENV,
         "lock_file": paths.lock_file,
         "compile_lock": paths.compile_lock,
         "cases": cases,

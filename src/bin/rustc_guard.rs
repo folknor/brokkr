@@ -42,6 +42,10 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[allow(dead_code)] // The standalone guard only reads the compile-admission keys.
+#[path = "../child_env.rs"]
+mod child_env;
+
 mod lock_probe {
     include!("../lock_probe.rs");
 }
@@ -134,7 +138,7 @@ fn main() {
             eprintln!(
                 "brokkr-rustc-guard: refusing to compile - {why}. `brokkr lock` shows the \
                  holder; {}=1 overrides.",
-                protocol::CARGO_OVERRIDE_ENV
+                child_env::CARGO_OVERRIDE_ENV
             );
             // A refused invocation carrying a `--print` request is one
             // `classify` did not recognize as a query - which means cargo may
@@ -151,8 +155,9 @@ fn main() {
                     "brokkr-rustc-guard: note: cargo may cache this refusal in \
                      target/.rustc_info.json and replay it after the hold ends; if you are \
                      reading this with no brokkr running, re-probe with \
-                     CARGO_CACHE_RUSTC_INFO=0 {}=1",
-                    protocol::CARGO_OVERRIDE_ENV
+                     {}=0 {}=1",
+                    child_env::RUSTC_INFO_CACHE_ENV,
+                    child_env::CARGO_OVERRIDE_ENV
                 );
             }
             std::process::exit(1);
@@ -166,7 +171,7 @@ fn main() {
         // The marker also warns a child whose own copy of the fd was closed:
         // its waiting ancestor may still have a copy. The environment and
         // the fd can be scrubbed independently, so this cannot prove ancestry.
-        cmd.env(protocol::LEASE_MARKER_ENV, "1");
+        cmd.env(child_env::LEASE_MARKER_ENV, "1");
     }
     // Keep the lease in scope through exec. The compiler inherits the fd on
     // success, and the kernel closes it on exit if exec fails.
@@ -646,7 +651,7 @@ where
 {
     // First, and before any lease: a hatch that needs working lock
     // infrastructure is useless exactly when it is needed.
-    if env(protocol::CARGO_OVERRIDE_ENV).is_some_and(|v| !v.is_empty()) {
+    if env(child_env::CARGO_OVERRIDE_ENV).is_some_and(|v| !v.is_empty()) {
         return Decision::Override;
     }
 
@@ -711,7 +716,7 @@ where
             };
         }
     };
-    let inherited = env(protocol::CAPABILITY_ENV).filter(|nonce| !nonce.is_empty());
+    let inherited = env(child_env::CAPABILITY_ENV).filter(|nonce| !nonce.is_empty());
     let why = match inherited.as_deref() {
         None => Refusal::NoCapability,
         Some(nonce) => match nonce.to_str().and_then(Nonce::parse) {
@@ -906,7 +911,9 @@ mod decision_tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{Decision, Nonce, ProtocolPaths, Refusal, decide_with, lock_record, protocol};
+    use super::{
+        Decision, Nonce, ProtocolPaths, Refusal, child_env, decide_with, lock_record, protocol,
+    };
 
     static NEXT_SCRATCH: AtomicU64 = AtomicU64::new(0);
     const NONCE: &str = "0123456789abcdef0123456789abcdef";
@@ -976,7 +983,7 @@ mod decision_tests {
 
     #[test]
     fn override_is_checked_before_lock_infrastructure() {
-        let variables = vars(&[(protocol::CARGO_OVERRIDE_ENV, "1")]);
+        let variables = vars(&[(child_env::CARGO_OVERRIDE_ENV, "1")]);
         assert!(matches!(
             decide_with(None, |name| variables.get(name).cloned()),
             Decision::Override
@@ -1031,13 +1038,13 @@ mod decision_tests {
         let paths = scratch.paths(Some(auth.as_str()));
         let lock = hold_exclusive(&paths.lock_file);
 
-        let matching = vars(&[(protocol::CAPABILITY_ENV, NONCE)]);
+        let matching = vars(&[(child_env::CAPABILITY_ENV, NONCE)]);
         match decide_with_vars(&paths, &matching) {
             Decision::Admitted(lease) => drop(lease),
             _ => panic!("the published capability should admit its compiler"),
         }
 
-        let different = vars(&[(protocol::CAPABILITY_ENV, OTHER_NONCE)]);
+        let different = vars(&[(child_env::CAPABILITY_ENV, OTHER_NONCE)]);
         match decide_with_vars(&paths, &different) {
             Decision::Refused {
                 lease,
@@ -1053,7 +1060,7 @@ mod decision_tests {
         let scratch = Scratch::new();
         let paths = scratch.paths(None);
         let lock = hold_exclusive(&paths.lock_file);
-        let variables = vars(&[(protocol::CARGO_OVERRIDE_ENV, "")]);
+        let variables = vars(&[(child_env::CARGO_OVERRIDE_ENV, "")]);
         match decide_with_vars(&paths, &variables) {
             Decision::Refused { lease, .. } => drop(lease),
             _ => panic!("an empty override must not bypass a live hold"),

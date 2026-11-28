@@ -1901,7 +1901,10 @@ fn options_at(state: &mut State, idx: isize) -> Result<CallOptions, Error> {
     }
     state.pop(1)?;
     if options.hotpath.is_some()
-        && let Some((name, _)) = options.env.iter().find(|(n, _)| n.starts_with("HOTPATH_"))
+        && let Some((name, _)) = options
+            .env
+            .iter()
+            .find(|(n, _)| n.starts_with(crate::child_env::HOTPATH_PREFIX))
     {
         let name = name.clone();
         return Err(raise_failed(
@@ -2067,7 +2070,7 @@ fn env_at(state: &mut State, table: isize) -> Result<Vec<(String, String)>, Erro
                 format!("binary_with(): env name {name:?} is not [A-Za-z_][A-Za-z0-9_]*"),
             ));
         }
-        if name.starts_with("BROKKR_") {
+        if name.starts_with(crate::child_env::BROKKR_PREFIX) {
             return Err(raise_failed(
                 state,
                 format!(

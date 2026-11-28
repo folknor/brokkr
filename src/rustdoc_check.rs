@@ -34,6 +34,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::SystemTime;
 
+use crate::child_env::RUSTDOC_ENV;
 use crate::output::{self, CapturedOutput};
 
 const UNSTABLE_OPTIONS: &str = "-Zunstable-options";
@@ -77,9 +78,9 @@ pub fn supported(project_root: &Path, env: &[(String, String)]) -> bool {
     let capability = CACHE.get_or_init(|| {
         let program = env
             .iter()
-            .find(|(k, _)| k == "RUSTDOC")
+            .find(|(k, _)| k == RUSTDOC_ENV)
             .map(|(_, v)| v.clone())
-            .or_else(|| std::env::var("RUSTDOC").ok())
+            .or_else(|| std::env::var(RUSTDOC_ENV).ok())
             .unwrap_or_else(|| "rustdoc".into());
         // Preserve the probe's two-argument spelling for rustdoc wrappers.
         let (option, value) = UNSTABLE_OPTIONS.split_at(2);

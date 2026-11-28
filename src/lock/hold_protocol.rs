@@ -277,7 +277,7 @@ pub(super) fn acquire_at_with(
     if crate::hold::inside_admitted_compilation() {
         return Err(DevError::Lock(LockError::acquisition(
             AcquireRefusal::InsideCompilation {
-                marker: crate::hold::LEASE_MARKER_ENV,
+                marker: crate::child_env::LEASE_MARKER_ENV,
             },
         )));
     }

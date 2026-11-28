@@ -177,7 +177,7 @@ fn parse_cargo_env(
         if !valid {
             return Err(DevError::Config(format!("[cargo_env] {name:?} is not an environment variable name")));
         }
-        let owned = ["BROKKR_", "CARGO", "RUST", "LD_"].iter().any(|p| name.starts_with(p))
+        let owned = [crate::child_env::BROKKR_PREFIX, "CARGO", "RUST", "LD_"].iter().any(|p| name.starts_with(p))
             || matches!(name.as_str(), "PATH" | "HOME");
         if owned {
             return Err(DevError::Config(format!(
@@ -398,7 +398,7 @@ fn parse_fixture_lints(
                 .env
                 .keys()
                 .chain(&v.unset)
-                .find(|n| n.starts_with("BROKKR_") || n.as_str() == "CARGO_TARGET_DIR")
+                .find(|n| n.starts_with(crate::child_env::BROKKR_PREFIX) || n.as_str() == "CARGO_TARGET_DIR")
             {
                 return Err(DevError::Config(format!(
                     "{at} variant {:?}: {bad} is brokkr's own plumbing and cannot be varied.",
@@ -1722,24 +1722,7 @@ fn parse_lint_sweeps(
     Ok(entries)
 }
 
-/// Env keys brokkr composes itself for a sweep's target-dir + `RUSTFLAGS`
-/// isolation (`sweep_runtime_env` / `sweep_cargo_env`). Both a `[[check]]`
-/// entry's `env` and a profile's `env` feed `merged_env`, which lets the sweep
-/// env win over the composed isolation overlay - so a hand-set value here
-/// silently *replaces* it rather than layering onto it. The hold capability,
-/// compile-lease marker and rustc-info cache switch are brokkr's own child
-/// protocol (`crate::hold`): the spawn choke point stamps them last, so a
-/// configured value could never take effect and is refused as a mistake.
-const RESERVED_SWEEP_ENV: [&str; 6] = [
-    "RUSTFLAGS",
-    "CARGO_ENCODED_RUSTFLAGS",
-    "CARGO_TARGET_DIR",
-    crate::hold::CAPABILITY_ENV,
-    crate::hold::LEASE_MARKER_ENV,
-    crate::hold::RUSTC_INFO_CACHE_ENV,
-];
-
-/// Reject any [`RESERVED_SWEEP_ENV`] key set by hand in an env map that feeds a
+/// Reject any [`crate::child_env::RESERVED_SWEEP_ENV`] key in an env map that feeds a
 /// sweep, **unconditionally** - not gated on `rustflags` being present, because
 /// the hazard is the hand-set key itself: it defeats the per-sweep isolation
 /// brokkr owns these keys for. cargo would build into one `CARGO_TARGET_DIR`
@@ -1750,7 +1733,7 @@ fn reject_reserved_sweep_env(
     env: &BTreeMap<String, String>,
     at: &str,
 ) -> Result<(), DevError> {
-    for banned in RESERVED_SWEEP_ENV {
+    for &banned in crate::child_env::RESERVED_SWEEP_ENV {
         if env.contains_key(banned) {
             return Err(DevError::Config(format!(
                 "{at} sets `env.{banned}`, a key brokkr composes itself (the \

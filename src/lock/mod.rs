@@ -53,9 +53,7 @@ mod lock_probe {
 }
 
 pub(crate) use hold_protocol::shell_quote;
-pub(crate) use lock_probe::protocol::{
-    CAPABILITY_ENV, GUARD_HANDSHAKE_PREFIX, GUARD_INFO_ARG, GUARD_PROTOCOL, LEASE_MARKER_ENV,
-};
+pub(crate) use lock_probe::protocol::{GUARD_HANDSHAKE_PREFIX, GUARD_INFO_ARG, GUARD_PROTOCOL};
 pub(crate) use lock_probe::{AcqId, AuthHash, Nonce, RunToken};
 pub(crate) use lock_record::{Record as LockRecord, escape_value, unescape_value};
 

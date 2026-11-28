@@ -23,10 +23,6 @@ use std::time::Instant;
 
 use super::{AcqId, RunToken};
 
-/// The inherited environment variable naming a child's launch cohort:
-/// `<acquisition id>.<sequence>`.
-pub(crate) const EXEC_ENV: &str = "BROKKR_EXEC";
-
 /// The most activities kept open at once. A runaway would otherwise grow the
 /// table without bound. Past it the holder counts open guards without metadata.
 const MAX_ACTIVITIES: usize = 512;

@@ -11,26 +11,13 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
+use crate::child_env::{JOBSERVER_KEYS, WITH_ARTIFACT_ENV, WITH_EXE_ENV, detached_keys};
 use crate::error::DevError;
 use crate::maintenance::{Candidate, Location, Scan};
 use crate::process::spawn::FullEnv;
 
 use super::{protocol, runner::Preflight};
 
-pub(super) const JOBSERVER_KEYS: [&str; 3] = ["MAKEFLAGS", "MFLAGS", "CARGO_MAKEFLAGS"];
-/// Attaches a process to a brokkr harness; only children brokkr attaches
-/// explicitly carry it (`main_parts/bootstrap.rs`).
-pub(crate) const HARNESS_ARTEFACT_DIR_ENV: &str = "BROKKR_HARNESS_ARTEFACT_DIR";
-
-/// Keys whose value, or absence, a peer launch takes from the peer's record
-/// whatever its caller passes: they say which hold, run, harness or serve
-/// generation owns the process, which no caller may reassign.
-pub(super) fn pinned_keys() -> impl Iterator<Item = &'static str> {
-    crate::process::spawn::HOLD_BOUND_ENV
-        .iter()
-        .copied()
-        .chain([crate::serve::SERVE_ENV, HARNESS_ARTEFACT_DIR_ENV])
-}
 const ENV_MAGIC: &[u8] = b"brokkr-launch-env-v1\0";
 
 /// A validated record, with cargo's jobserver variables removed.
@@ -47,14 +34,11 @@ impl FrozenEnv {
 
     /// For a process that outlives the hold (a `brokkr serve` server and its
     /// peer): drop every variable that ties a process to a hold, a run, a
-    /// sidecar or a harness. The probe ran under the hold and recorded its capability, and
-    /// a detached server that kept it could compile under a hold that is not
-    /// its own; the same rule `spawn_detached` applies to the supervisor.
+    /// sidecar or a harness. The probe recorded the hold's capability.
+    /// A server that keeps it could compile under that hold. The supervisor
+    /// drops the same keys in `spawn_detached`.
     pub(crate) fn detach(&mut self) {
-        for key in crate::process::spawn::HOLD_BOUND_ENV
-            .iter()
-            .chain(&[HARNESS_ARTEFACT_DIR_ENV])
-        {
+        for key in detached_keys() {
             self.0.remove(OsStr::new(key));
         }
     }
@@ -411,9 +395,6 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), DevError> {
     Ok(())
 }
 
-pub(crate) const WITH_EXE_ENV: &str = "BROKKR_WITH_EXE";
-pub(crate) const WITH_ARTIFACT_ENV: &str = "BROKKR_WITH_ARTIFACT";
-
 pub(crate) fn peer_additions(launcher: &Path, artifact: &Path) -> [(OsString, OsString); 2] {
     [
         (WITH_EXE_ENV.into(), launcher.as_os_str().to_owned()),
@@ -708,22 +689,40 @@ mod tests {
     /// capability and cohort, which the probe recorded, must not reach it.
     #[test]
     fn a_detached_record_carries_nothing_of_the_hold() {
+        use crate::child_env::{
+            CAPABILITY_ENV, EXEC_ENV, HARNESS_ARTEFACT_DIR_ENV, LEASE_MARKER_ENV, MARKER_FIFO_ENV,
+            RUSTC_INFO_CACHE_ENV, TEST_RUN_ENV,
+        };
+
+        let dropped = [
+            (CAPABILITY_ENV, "nonce"),
+            (EXEC_ENV, "cohort"),
+            (TEST_RUN_ENV, "token"),
+            (LEASE_MARKER_ENV, "1"),
+            (MARKER_FIFO_ENV, "/fifo"),
+            (HARNESS_ARTEFACT_DIR_ENV, ""),
+        ];
         let mut frozen = FrozenEnv::from_record(
-            crate::process::spawn::HOLD_BOUND_ENV
-                .iter()
-                .map(|key| (OsString::from(key), OsString::from("held")))
-                .chain([("CARGO_PKG_NAME".into(), "app".into())])
+            dropped
+                .into_iter()
+                .chain([("CARGO_PKG_NAME", "app"), (RUSTC_INFO_CACHE_ENV, "0")])
+                .map(|(key, value)| (key.into(), value.into()))
                 .collect(),
         );
         frozen.detach();
-        let env = frozen.with_additions(std::iter::empty::<(OsString, OsString)>());
-        for key in crate::process::spawn::HOLD_BOUND_ENV {
+        let env = frozen.compose(|_| None, std::iter::empty::<(&str, &str)>());
+        for (key, _) in dropped {
             assert!(!env.contains_key(OsStr::new(key)), "{key} survived");
         }
         assert_eq!(
             env.get(OsStr::new("CARGO_PKG_NAME"))
                 .map(OsString::as_os_str),
             Some(OsStr::new("app"))
+        );
+        assert_eq!(
+            env.get(OsStr::new(RUSTC_INFO_CACHE_ENV))
+                .map(OsString::as_os_str),
+            Some(OsStr::new("0")),
         );
     }
 
@@ -766,18 +765,14 @@ mod tests {
             OsString::from_vec(vec![0xff]),
         )]));
         let base = FullEnv::from([("OUTER".into(), "o".into())]);
-        let mut expected = b"brokkr-launch-plan-v1\0exe\0/snapshot/peer\0env\0merge\0\
-            keep\0MAKEFLAGS\0keep\0MFLAGS\0keep\0CARGO_MAKEFLAGS\0"
-            .to_vec();
-        for key in pinned_keys() {
-            expected.extend_from_slice(b"pin\0");
-            expected.extend_from_slice(key.as_bytes());
-            expected.push(0);
-        }
-        expected.extend_from_slice(b"base\0OUTER=o\0set\0NATIVE=\xff\0");
+        let expected = b"brokkr-launch-plan-v1\0exe\0/snapshot/peer\0env\0merge\0\
+            keep\0MAKEFLAGS\0keep\0MFLAGS\0keep\0CARGO_MAKEFLAGS\0\
+            pin\0BROKKR_HOLD_NONCE\0pin\0BROKKR_EXEC\0pin\0BROKKR_TEST_RUN\0\
+            pin\0BROKKR_COMPILE_LEASE\0pin\0BROKKR_MARKER_FIFO\0pin\0BROKKR_SERVE\0\
+            pin\0BROKKR_HARNESS_ARTEFACT_DIR\0base\0OUTER=o\0set\0NATIVE=\xff\0";
         assert_eq!(
             peer_plan(Path::new("/snapshot/peer"), &frozen, &base).unwrap(),
-            expected
+            expected.as_slice()
         );
     }
 

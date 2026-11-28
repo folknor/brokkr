@@ -41,6 +41,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use crate::child_env::{JOBSERVER_KEYS, SERVE_ENV};
 use crate::error::DevError;
 use crate::launch::probed::{self, Program};
 use crate::lockfile::RunToken;
@@ -51,7 +52,6 @@ mod log;
 mod registry;
 mod supervisor;
 
-pub(crate) use carriers::SERVE_ENV;
 pub(crate) use supervisor::maybe_run as maybe_run_supervisor;
 
 use carriers::{Carrier, Scan};
@@ -987,7 +987,7 @@ fn prepare_generation(
     let mut env = req.program.env.with_additions(additions);
     // The detached supervisor cannot inherit the jobserver descriptors these
     // name, so neither the saved server environment nor the peer base keeps them.
-    for key in ["MAKEFLAGS", "MFLAGS", "CARGO_MAKEFLAGS"] {
+    for key in JOBSERVER_KEYS {
         env.remove(std::ffi::OsStr::new(key));
     }
     // Freezing the runtime would require a file manifest beyond the
@@ -1034,7 +1034,6 @@ fn prepare_supervisor(
         .arg(registry::lock_path(dir, token))
         .current_dir(dir)
         .env_remove(SERVE_ENV)
-        .env_remove("BROKKR_HARNESS_ARTEFACT_DIR")
         .stdin(std::process::Stdio::null())
         .stderr(status)
         .stdout(std::process::Stdio::null());

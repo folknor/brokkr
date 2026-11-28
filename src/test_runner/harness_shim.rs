@@ -57,6 +57,10 @@ use super::{
     HungTest, JsonReconstructor, ObsEvent, ObservationSink, RunContext, StreamEnd, StreamSource,
     StreamTap, StrictPlan, TestTracker, WATCHDOG_POLL,
 };
+use crate::child_env::{
+    HARNESS_EXEC_UNSET, HARNESS_SOCKET_ENV, HARNESS_STRICT_ENV, RUNNER_ENV_PREFIX,
+    RUNNER_ENV_SUFFIX,
+};
 use crate::error::DevError;
 use crate::maintenance::{Candidate, Location, Scan};
 use crate::output;
@@ -101,15 +105,6 @@ fn live_harness(harness: &Harness, on_error: impl FnOnce(io::Error)) -> bool {
         }
     }
 }
-
-/// The environment the shim is driven by. Scrubbed from the program it execs,
-/// so a test that runs cargo or rustdoc itself gets the toolchain's own, not
-/// this run's shim.
-const SOCKET_ENV: &str = "BROKKR_HARNESS_SOCKET";
-
-/// Set on a strict session: the shim then fails closed when it cannot get a
-/// pipe, rather than running its program unisolated.
-pub(super) const STRICT_ENV: &str = "BROKKR_HARNESS_STRICT";
 
 /// The argv marker cargo's runner invocation carries.
 pub(super) const RUNNER_ARG: &str = "__brokkr_harness_shim";
@@ -1520,7 +1515,7 @@ fn run_shim(role: u8, args: &[std::ffi::OsString], handshake: bool) -> ShimEnd {
     let Some((program, rest)) = args.split_first() else {
         return ShimEnd::Failed(io::Error::other("missing harness program"));
     };
-    let strict = std::env::var_os(STRICT_ENV).is_some();
+    let strict = std::env::var_os(HARNESS_STRICT_ENV).is_some();
     // A harness names the executable cargo asked it to run; a rustdoc names
     // the package directory cargo runs it for (cargo's own environment for
     // the doctest invocation), which a derived carrier admits it by.
@@ -1530,7 +1525,7 @@ fn run_shim(role: u8, args: &[std::ffi::OsString], handshake: bool) -> ShimEnd {
         program.clone()
     };
     let verdict = if handshake {
-        std::env::var_os(SOCKET_ENV)
+        std::env::var_os(HARNESS_SOCKET_ENV)
             .ok_or_else(|| io::Error::other("no harness session in the environment"))
             .and_then(|socket| UnixStream::connect(Path::new(&socket)))
             .and_then(|stream| {
@@ -1569,13 +1564,13 @@ fn run_shim(role: u8, args: &[std::ffi::OsString], handshake: bool) -> ShimEnd {
     // What steers cargo and rustdoc at this run's shim goes no further than
     // the program cargo meant to run: a test that runs cargo or rustdoc gets
     // the toolchain's own.
-    cmd.env_remove(SOCKET_ENV)
-        .env_remove(STRICT_ENV)
-        .env_remove("RUSTDOC");
+    for name in HARNESS_EXEC_UNSET {
+        cmd.env_remove(name);
+    }
     for (key, value) in std::env::vars_os() {
         let is_runner = key
             .to_str()
-            .is_some_and(|k| k.starts_with("CARGO_TARGET_") && k.ends_with("_RUNNER"));
+            .is_some_and(|k| k.starts_with(RUNNER_ENV_PREFIX) && k.ends_with(RUNNER_ENV_SUFFIX));
         if is_runner && value.to_string_lossy().contains(RUNNER_ARG) {
             cmd.env_remove(key);
         }
@@ -1589,6 +1584,57 @@ mod tests {
     use crate::test_runner::TEST_TIMEOUT;
 
     #[test]
+    fn shim_preserves_presence_based_strictness_and_scrubs_its_exec() {
+        use crate::child_env::{MARKER_FIFO_ENV, RUSTDOC_ENV};
+
+        const FIXTURE: &str = "BROKKR_HARNESS_SHIM_EXEC_TEST_CHILD";
+        if std::env::var_os(FIXTURE).is_some() {
+            let end = run_shim(ROLE_HARNESS, &["/usr/bin/env".into()], true);
+            assert!(matches!(end, ShimEnd::Failed(error)
+                if error.to_string().contains("no verdict from the strict harness session")));
+            return;
+        }
+
+        let executable = std::env::current_exe().expect("test executable");
+        let shim_runner = crate::rustflags::runner_env_var("shim-fixture");
+        let plain_runner = crate::rustflags::runner_env_var("plain-fixture");
+        for strict in [None, Some(""), Some("0"), Some("1")] {
+            let mut cmd = Command::new(&executable);
+            cmd.args([
+                "--exact",
+                "test_runner::harness_shim::tests::shim_preserves_presence_based_strictness_and_scrubs_its_exec",
+            ])
+            .env_clear()
+            .env(FIXTURE, "1")
+            .env(HARNESS_SOCKET_ENV, "")
+            .env(RUSTDOC_ENV, "/custom-rustdoc")
+            .env(&shim_runner, format!("prefix{RUNNER_ARG}suffix"))
+            .env(&plain_runner, "other-runner")
+            .env(MARKER_FIFO_ENV, "/fifo");
+            if let Some(value) = strict {
+                cmd.env(HARNESS_STRICT_ENV, value);
+            }
+            let output = cmd.output().expect("run shim fixture");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{strict:?}: {stdout}");
+            assert_eq!(stdout.contains("/fifo"), strict.is_none(), "{stdout}");
+            assert_eq!(
+                stdout.contains("other-runner"),
+                strict.is_none(),
+                "{stdout}"
+            );
+            for key in [
+                HARNESS_SOCKET_ENV,
+                HARNESS_STRICT_ENV,
+                RUSTDOC_ENV,
+                &shim_runner,
+            ] {
+                assert!(!stdout.contains(&format!("{key}=")), "{stdout}");
+            }
+        }
+    }
+
+    #[test]
     fn a_session_collision_leaves_the_existing_directory_alone() {
         let dir = crate::test_scratch::scratch("harness_shim", "session_collision");
         let owned = dir.join(RUSTDOC_LINK);
@@ -1599,7 +1645,7 @@ mod tests {
             fs::read(owned).expect("read existing entry"),
             b"existing file"
         );
-        assert!(!dir.join("socket").exists());
+        assert!(!dir.join(SOCKET_NAME).exists());
     }
 
     #[test]

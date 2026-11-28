@@ -15,6 +15,7 @@ mod cargo_env;
 mod cargo_filter;
 mod cargo_json;
 mod check_cmd;
+mod child_env;
 mod civil_date;
 mod clean;
 mod cli;

@@ -57,6 +57,8 @@
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
+use crate::child_env::{RUNNER_ENV_PREFIX, RUNNER_ENV_SUFFIX, RUSTDOC_ENV};
+
 pub(crate) const BUILD_TARGET_ENV: &str = "CARGO_BUILD_TARGET";
 
 /// Raw `build.target` from one layer, including values Cargo may reject.
@@ -490,7 +492,7 @@ impl CargoLaunchConfig {
         // The serial shim needs the source to avoid replacing a configured
         // tool. The diagnostic phase has a separate legacy capability probe.
         let rustdoc = env
-            .source("RUSTDOC")
+            .source(RUSTDOC_ENV)
             .or_else(|| env.source("CARGO_BUILD_RUSTDOC"))
             .or_else(|| config_source(&files, "build", "rustdoc"));
         let build_dir = env.contains("CARGO_BUILD_BUILD_DIR")
@@ -779,7 +781,7 @@ pub(crate) fn config_paths_under(
 /// Cargo's documented env spelling for `[target.<triple>].runner`.
 pub(crate) fn runner_env_var(triple: &str) -> String {
     format!(
-        "CARGO_TARGET_{}_RUNNER",
+        "{RUNNER_ENV_PREFIX}{}{RUNNER_ENV_SUFFIX}",
         triple.to_uppercase().replace('-', "_")
     )
 }

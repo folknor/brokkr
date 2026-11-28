@@ -34,8 +34,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::observe::{EXEC_ENV, Observed, parse_exec, sanitize};
+use super::observe::{Observed, parse_exec, sanitize};
 use super::report::{CgroupRow, Inventory, ProcRow, SampleCounts, SampleView};
+use crate::child_env::EXEC_ENV;
 
 /// Time between a sample's two scans.
 pub(crate) const SAMPLE_GAP: Duration = Duration::from_millis(250);

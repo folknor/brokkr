@@ -121,6 +121,19 @@ exclude = ["src/user_dirs.rs"]
 multiline = true
 message = "resolve Cargo home through crate::user_dirs::cargo_home with the Cargo child's cwd and environment"
 
+# Keep child transport keys in the catalogue. Build-time metadata and the
+# startup user-config selector have separate owners. Tests can use literal
+# wire inputs and expected output.
+[[textlint]]
+name = "child-environment-keys-use-catalogue"
+pattern = '"(?:BROKKR_[A-Z0-9_]*|HOTPATH_[A-Z0-9_]*|CARGO_CACHE_RUSTC_INFO|RUSTDOC)"'
+paths = ["src/**/*.rs"]
+exclude = ["src/child_env.rs"]
+except = ['env!\("BROKKR_(?:BIN_[A-Z_]+|LAUNCH_HELPER|LONG_VERSION)"\)', '^\s*\("src/bin/.*", "BROKKR_BIN_[A-Z_]+"\),$', '^\s*"BROKKR_BIN_[A-Z_]+",$', '^const USER_CONFIG_ENV: &str = "BROKKR_USER_CONFIG";$']
+region = "string"
+test_code = "skip"
+message = "use the shared child environment catalogue in src/child_env.rs"
+
 # These launch sites take native paths, or validate them where Cargo requires
 # a text argument. Keep display formatting out of those values.
 [[textlint]]

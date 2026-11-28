@@ -115,13 +115,7 @@ fn parse_cli(
 /// The harness shim instead forwards its environment to the program Cargo
 /// meant to run.
 fn shed_inherited_run_env() {
-    // MARKER_FIFO_ENV defines BROKKR_MARKER_FIFO for all producers. Brokkr
-    // strips the inherited value and sets a fresh FIFO per measured launch.
-    // Each producer owns its lookup and error policy.
-    for name in [
-        crate::sidecar::MARKER_FIFO_ENV,
-        "BROKKR_HARNESS_ARTEFACT_DIR",
-    ] {
+    for name in crate::child_env::INVOCATION_ENV {
         // SAFETY: called from `main` before brokkr starts any thread, so no
         // other thread can read or write the environment concurrently.
         unsafe { std::env::remove_var(name) };
@@ -214,7 +208,7 @@ pub(crate) fn main() {
             unsafe {
                 std::env::set_var("GIT_OPTIONAL_LOCKS", "0");
                 std::env::set_var("RUSTUP_AUTO_INSTALL", "0");
-                std::env::set_var("CARGO_CACHE_RUSTC_INFO", "0");
+                std::env::set_var(crate::child_env::RUSTC_INFO_CACHE_ENV, "0");
             }
             Some(check)
         }

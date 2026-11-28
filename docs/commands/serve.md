@@ -48,14 +48,16 @@ loads a library from there after a later build changed it, or after a
 
 The detached supervisor starts the server directly with the saved
 environment. The saved file follows the assignment rules in How a program
-is launched in `brokkr man run`. It carries none of the probe's ties to the lock: no compile
-capability, no launch cohort and no harness artefact directory, since the
-server outlives the hold it was started under. The saved environment also
-omits jobserver variables (`MAKEFLAGS`, `MFLAGS` and `CARGO_MAKEFLAGS`),
-because the detached supervisor cannot inherit the jobserver descriptors.
-The peer launcher's merge
-works against this saved environment (see `--with` in `brokkr man run`). brokkr adds the generation's `BROKKR_SERVE` token to both the
-server and the peer, plus the peer paths to the server when given.
+is launched in `brokkr man run`. brokkr removes hold, test-run, sidecar and
+harness ownership keys from both the supervisor's environment and the
+saved server and peer environments. The saved environment also omits
+jobserver variables (`MAKEFLAGS`, `MFLAGS` and `CARGO_MAKEFLAGS`), because
+the detached supervisor cannot inherit the jobserver descriptors.
+
+The peer launcher's merge works against the saved environment (see `--with`
+in `brokkr man run`). brokkr adds the generation's `BROKKR_SERVE` token to
+the server and the peer. With `--with`, brokkr adds the peer paths to the
+server's environment.
 Everything after `--` goes to the server. It runs from the live build root
 with stdin closed. The supervisor merges both output streams into the log
 described under Files. brokkr prints the server's PID and the log path,

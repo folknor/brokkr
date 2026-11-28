@@ -43,13 +43,6 @@ Reported by: all thirteen scopes.
 
 ## Child environment and launch
 
-## PROC-002 - Reserved child-environment keys have no single catalogue
-
-Sites: `src/process/spawn.rs`, `src/config_parts/parser.rs`, `src/check_cmd/nextest_lane.rs`, `src/launch/probed.rs`, `src/main_parts/bootstrap.rs`, `src/serve.rs`, `src/serve/supervisor.rs`, `src/bench/lua.rs`, `src/bench/runner/host.rs`, `src/test_runner/run.rs`, `src/test_runner/harness_shim.rs`, `src/test_runner/output.rs`, `src/lock_cmd.rs`, `reference/check-internals.md`.
-The sweep validator rejects the nonce, lease marker and cache switch. Nextest filters the nonce, cache switch, orphan token and `BROKKR_EXEC`, but not the lease marker. `command` applies hold policy before spawn, normal spawn restamps cohort and capability, and full-env spawn keeps the supplied env and transfers the reservation fd without an orphan token, which the frozen bench caller adds by hand. Frozen detach removes the harness dir key while the detached spawn list omits it. `BROKKR_HARNESS_ARTEFACT_DIR` is a constant in launch and literals in bootstrap and serve. `BROKKR_HARNESS_SOCKET` is a literal at install and a constant in the shim, and the socket basename and runner marker are spelled twice. Shim strictness is presence-based, so an inherited empty or `0` is strict. Scrubbing drops `RUSTDOC` unconditionally and finds runner overrides by substring. `BROKKR_CARGO` accepts any nonempty value while operator text says `=1`. `BROKKR_SERVE` presence, even empty, triggers nested-start refusals while carrier cleanup needs the exact token. Forced Cargo `[env]` and nextest build-script env can displace transport values. Lua refuses caller `BROKKR_*` and marked-call `HOTPATH_*`, which makes some branches redundant. See also `hygiene-stores.md` (bench call precedence).
-Enforcement: define each key once with ownership, empty-value meaning, inheritance and removal rules. Render it per engine and test every launch mode with missing, empty, inherited and explicit values. A text rule for raw key spellings.
-Reported by: test-runner, launch-and-install, lock, process-and-reservations, results-server-and-stores, config-cli-startup, worktree-clean-git-deps, bench.
-
 ## PROC-005 - Publication and child tracking depend on call order
 
 Sites: `src/build.rs`, `src/output/child.rs`, `src/maintenance.rs`, `src/lock/mod.rs`, `src/lock/activity.rs`.

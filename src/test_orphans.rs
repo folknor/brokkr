@@ -12,7 +12,7 @@
 //!
 //! # The mark and the liveness proof
 //!
-//! Every process a test runner starts carries [`MARKER_ENV`]`=<token>`, where
+//! Every process a test runner starts carries [`TEST_RUN_ENV`]`=<token>`, where
 //! the token is registered once per brokkr process (lazily, starting at its
 //! first test spawn). The environment is inherited, so the mark reaches the
 //! test binary under cargo, rustdoc's doctest binaries and whatever a test
@@ -68,15 +68,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
+use crate::child_env::TEST_RUN_ENV;
 use crate::pending_lock::{self, LockAccess::ReadOnly, PENDING_EXT, open_lock, try_exclusive};
 use crate::process::{
     Delivery, Generation, MARKER_REAP_PASSES, MARKER_SETTLE_BUDGET, ProcIdentity,
     REAP_SAMPLE_LIMIT, ReapFailures, generation, kill_verified, settle_identified,
 };
 use crate::{lockfile::RunToken, output};
-
-/// The environment variable carrying the owning brokkr's token.
-pub const MARKER_ENV: &str = "BROKKR_TEST_RUN";
 
 /// A registered, flocked liveness file.
 const LIVE_EXT: &str = "lock";
@@ -158,7 +156,7 @@ pub fn marker() -> Option<&'static str> {
 
 /// The liveness marker to carry into a child, if this process registered.
 pub(crate) fn child_env() -> Option<(&'static str, &'static str)> {
-    marker().map(|token| (MARKER_ENV, token))
+    marker().map(|token| (TEST_RUN_ENV, token))
 }
 
 /// Stamp this process's token onto a test child. Called from the test runners'
@@ -258,9 +256,8 @@ struct ProcRow {
     ppid: u32,
     comm: String,
     start: crate::process::StartTicks,
-    /// The [`MARKER_ENV`] value from `/proc/<pid>/environ`, when readable and
-    /// present. Unreadable (another user's process, a kernel thread, a zombie)
-    /// reads as unmarked.
+    /// The [`TEST_RUN_ENV`] value from the per-process environment block in
+    /// procfs. A missing entry or an unreadable block reads as unmarked.
     token: Option<String>,
 }
 
@@ -273,10 +270,10 @@ struct Orphan {
     depth: usize,
 }
 
-/// The [`MARKER_ENV`] value in a procfs environment block, first occurrence
+/// The [`TEST_RUN_ENV`] value in a procfs environment block, first occurrence
 /// winning as it does for `getenv`. Unreadable or non-UTF-8 reads as unmarked.
 fn marker_at(environ: &Path) -> Option<String> {
-    crate::process::environ_value(environ, MARKER_ENV, None)
+    crate::process::environ_value(environ, TEST_RUN_ENV, None)
         .ok()?
         .value
         .and_then(|v| String::from_utf8(v).ok())
@@ -863,7 +860,7 @@ mod tests {
         let token = reg.token.clone();
         let mut child = Command::new("sleep")
             .arg("30")
-            .env(MARKER_ENV, token.as_str())
+            .env(TEST_RUN_ENV, token.as_str())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

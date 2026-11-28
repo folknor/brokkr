@@ -28,6 +28,10 @@ use crate::bench::lua::{self, Abort, CallOptions, CallOutcome, HandleRef, Word};
 use crate::bench::policy::{Calls, Declared};
 use crate::bench::resources::{self, Handle, Resources};
 use crate::bench::store;
+use crate::child_env::{
+    HOTPATH_METRICS_SERVER_OFF_ENV, HOTPATH_OUTPUT_FORMAT_ENV, HOTPATH_OUTPUT_PATH_ENV,
+    MARKER_FIFO_ENV,
+};
 use crate::error::DevError;
 use crate::launch::probed::Program;
 use crate::output::child::Ending;
@@ -1305,7 +1309,7 @@ impl<'a> CallEnvironment<'a> {
     }
 
     fn marker(&self) -> (&str, &OsStr) {
-        (crate::sidecar::MARKER_FIFO_ENV, self.fifo.as_os_str())
+        (MARKER_FIFO_ENV, self.fifo.as_os_str())
     }
 
     fn additions(&self) -> impl Iterator<Item = (&str, &OsStr)> {
@@ -1461,9 +1465,9 @@ fn utf8_report(path: &Path) -> Result<&str, Abort> {
 /// producer.
 fn hotpath_env(report: &str) -> [(&'static str, &str); 3] {
     [
-        ("HOTPATH_METRICS_SERVER_OFF", "true"),
-        ("HOTPATH_OUTPUT_FORMAT", "json"),
-        ("HOTPATH_OUTPUT_PATH", report),
+        (HOTPATH_METRICS_SERVER_OFF_ENV, "true"),
+        (HOTPATH_OUTPUT_FORMAT_ENV, "json"),
+        (HOTPATH_OUTPUT_PATH_ENV, report),
     ]
 }
 

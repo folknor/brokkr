@@ -659,7 +659,7 @@ fn harness_crashes(stdout: &str, stderr: &str) -> Vec<String> {
             // Under harness isolation cargo names its runner - brokkr, then
             // the shim marker (`test_runner::harness_shim::RUNNER_ARG`) -
             // and the harness comes after it.
-            if words.next() == Some("__brokkr_harness_shim") {
+            if words.next() == Some(super::harness_shim::RUNNER_ARG) {
                 exe = words.next()?;
             }
             let name = Path::new(exe).file_name()?.to_str()?;
