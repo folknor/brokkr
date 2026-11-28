@@ -26,7 +26,7 @@ use crate::db::paths::{results_db_path, sidecar_db_path};
 use crate::error::DevError;
 use crate::output;
 use crate::request::{SidecarQuery, SidecarView};
-use crate::sidecar_fmt::{CompareSide, Process, print_compare_timeline, validate_timeline_args};
+use crate::sidecar_fmt::{CompareSide, Process, print_compare_timeline};
 use source::Source;
 
 /// A compact, current list of sidecar view selectors for results output.
@@ -145,26 +145,6 @@ fn warn_capture_loss(id: &db::RunId, selection: &str) {
     ));
 }
 
-fn validate_uuid_args(view: &SidecarView) -> Result<(), DevError> {
-    use db::like::require_prefix;
-
-    match view {
-        SidecarView::Compare { uuids: (a, b) } => {
-            for value in [a, b] {
-                require_prefix(value.split('/').next().unwrap_or_default(), "uuid")?;
-            }
-            Ok(())
-        }
-        SidecarView::Summary { uuid }
-        | SidecarView::Samples { uuid }
-        | SidecarView::Markers { uuid }
-        | SidecarView::Durations { uuid }
-        | SidecarView::Counters { uuid }
-        | SidecarView::Stalls { uuid }
-        | SidecarView::Stat { uuid } => require_prefix(uuid, "uuid"),
-    }
-}
-
 /// The stores a query resolves against: the typed ones, and the bench store
 /// the project's script-bench runs live in, locally or on the configured
 /// results server.
@@ -179,11 +159,6 @@ pub(crate) fn cmd_sidecar(
     project: &str,
     q: &SidecarQuery,
 ) -> Result<(), DevError> {
-    // Malformed filters fail before anything is printed: `--where`/`--fields`
-    // used to fail open (a bad condition printed every sample, an unknown
-    // field silently vanished), which reads as a real answer.
-    validate_timeline_args(q)?;
-    validate_uuid_args(&q.view)?;
     // litehtml's `.brokkr/results.db` is its mechanical database, another
     // schema: it has no typed runs, only script-bench runs.
     let typed = if project == crate::project::Project::Litehtml.name() {
@@ -210,7 +185,7 @@ pub(crate) fn cmd_sidecar(
         | SidecarView::Durations { uuid }
         | SidecarView::Counters { uuid }
         | SidecarView::Stalls { uuid }
-        | SidecarView::Stat { uuid } => uuid,
+        | SidecarView::Stat { uuid, .. } => uuid,
     };
     with_resolved(&stores, uuid, q, |src| match &q.view {
         SidecarView::Summary { .. } => views::phase_summary(src, q),
@@ -219,13 +194,7 @@ pub(crate) fn cmd_sidecar(
         SidecarView::Durations { .. } => views::durations(src, q),
         SidecarView::Counters { .. } => views::counters(src, q),
         SidecarView::Stalls { .. } => views::stalls(src, q),
-        SidecarView::Stat { .. } => {
-            let field = q
-                .stat
-                .as_deref()
-                .ok_or_else(|| DevError::Usage("sidecar stat view requires a field".into()))?;
-            views::stat(src, field, q)
-        }
+        SidecarView::Stat { field, .. } => views::stat(src, field, q),
         SidecarView::Compare { .. } => Ok(()),
     })
 }
@@ -599,38 +568,25 @@ mod tests {
 
     #[test]
     #[allow(clippy::unwrap_used)]
-    fn blank_uuid_operands_are_refused_before_opening_stores() {
-        let root = crate::test_scratch::scratch("sidecar-cmd", "invalid-prefix");
-        let results = results_db_path(&root);
-        std::fs::create_dir_all(results.parent().unwrap()).unwrap();
-        std::fs::write(results, "invalid database contents").unwrap();
-        let config = crate::config::load_user_only().unwrap();
-        for view in [
-            SidecarView::Summary { uuid: "  ".into() },
-            SidecarView::Compare {
-                uuids: ("/0".into(), "abc".into()),
-            },
-            SidecarView::Compare {
-                uuids: ("abc".into(), " /0/1".into()),
-            },
+    fn blank_uuid_operands_are_refused_at_request_construction() {
+        use crate::cli::{Cli, Command};
+        use clap::Parser;
+
+        for operands in [
+            &["  "][..],
+            &["--compare", "/0", "abc"],
+            &["--compare", "abc", " /0/1"],
         ] {
-            let query = SidecarQuery {
-                view,
-                stat: None,
-                human: false,
-                run: None,
-                child: None,
-                phase: None,
-                grep: None,
-                call: None,
-                range: None,
-                where_cond: None,
-                fields: Vec::new(),
-                every: None,
-                head: None,
-                tail: None,
+            let argv = ["brokkr", "sidecar"]
+                .into_iter()
+                .chain(operands.iter().copied());
+            let cli = Cli::try_parse_from(argv).unwrap();
+            let Command::Sidecar(args) = cli.command else {
+                unreachable!();
             };
-            let error = cmd_sidecar(&config, &root, "pbfhogg", &query).unwrap_err();
+            let Err(error) = SidecarQuery::try_from(args) else {
+                unreachable!();
+            };
             assert!(error.to_string().contains("empty uuid prefix"), "{error}");
         }
     }

@@ -1333,7 +1333,7 @@ impl Attempt<'_> {
         keep: usize,
     ) -> Result<store::RunDocument, DevError> {
         let uuid = crate::db::generate_uuid()?;
-        let mut document = self.document(commit, &uuid, unix_ms());
+        let mut document = self.document(commit, &uuid);
         // Every module the preflight or an iteration asked for, loaded or
         // not, is stored with its source once the attempt is decided.
         let mut modules = self.preflight_modules.clone();
@@ -1413,12 +1413,9 @@ impl Attempt<'_> {
 
     /// The document as the attempt starts it: identity, conditions and the
     /// build asked for, its outcome interrupted until something decides it.
-    fn document(
-        &self,
-        commit: &crate::git::Commit,
-        uuid: &str,
-        started_unix_ms: i64,
-    ) -> store::RunDocument {
+    fn document(&self, commit: &crate::git::Commit, uuid: &str) -> store::RunDocument {
+        let (started_unix_ms, previous_command) =
+            crate::history::HistoryDb::at_bench_start(unix_ms);
         let live = self.detection.build_root.as_path();
         let subject = crate::git::commit_subject(live, commit).ok();
         // A `--commit` worktree counts as clean; the live tree is read again
@@ -1446,7 +1443,7 @@ impl Attempt<'_> {
                 cpu_governor: crate::host::cpu::collect().governor,
                 avail_memory_mb: crate::host::memory::host_available_mib(),
                 captured_env,
-                previous_command: crate::bench::host_trace::previous_command(),
+                previous_command,
                 fstrim_timer_unix_ms: crate::bench::host_trace::fstrim_timer_unix_ms(),
             },
             build: store::Build {

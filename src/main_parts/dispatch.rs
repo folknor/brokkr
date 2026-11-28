@@ -58,12 +58,9 @@ pub(super) fn run(
         .map(|d| &d.project_root)
         .or_else(|| fallback_roots.as_ref().map(|roots| &roots.0));
     let project = detection.map(|d| d.project.clone());
-    init_project_state(
-        &cli.command,
-        spec.config,
-        reads_only,
-        state_root.map(project::ProjectRoot::as_path),
-    );
+    if spec.initializes_project_state(&cli.command, reads_only) {
+        init_project_state(state_root.map(project::ProjectRoot::as_path));
+    }
     let lock_policy = spec.lock_for(reads_only);
     let _log = match spec.run_log_for(reads_only) {
         Some(kind) => {
@@ -78,7 +75,7 @@ pub(super) fn run(
     };
     let mut _lock = match lock_policy {
         cli::LockPolicy::None => None,
-        cli::LockPolicy::Blocking | cli::LockPolicy::NonBlocking => {
+        cli::LockPolicy::Blocking => {
             let Some(project_root) = state_root else {
                 return Err(DevError::Internal(
                     "locking commands resolve a state root".to_owned(),
@@ -101,10 +98,7 @@ pub(super) fn run(
                 // worktree commands and tracked on the hold.
                 tree: None,
             };
-            Some(lockfile::acquire_for_command(
-                &ctx,
-                lock_policy == cli::LockPolicy::NonBlocking,
-            )?)
+            Some(lockfile::acquire_for_command(&ctx)?)
         }
     };
     // A fresh hold's maintenance phase, before the command does anything:
@@ -401,38 +395,11 @@ pub(super) fn run(
     }
 }
 
-fn init_project_state(
-    command: &Command,
-    config: cli::ConfigNeed,
-    reads_only: bool,
-    root: Option<&std::path::Path>,
-) {
-    // The catalogue's mode governs the hold and run log. These queries also
-    // need no marker: visual queries can finish an import only when project
-    // state already exists, and results marks write to the bench store.
-    if reads_only
-        || config == cli::ConfigNeed::None
-        || matches!(
-            command,
-            Command::Wc(_)
-                | Command::Results(_)
-                | Command::Sidecar(_)
-                | Command::Invalidate(cli::InvalidateCmd { force: false, .. })
-                | Command::List
-                | Command::Report(_)
-                | Command::VisualStatus
-                | Command::Outline(_)
-                | Command::Crit(cli::CritCmd {
-                    baselines: true,
-                    ..
-                })
-        )
-    {
-        return;
-    }
-    // Publish before the first writer (including run-log activation).
-    // Writers across the crate still resolve their own paths and handle I/O
-    // errors, so marker setup remains best effort.
+fn init_project_state(root: Option<&std::path::Path>) {
+    // Attempt publication before the first writer, including run-log setup.
+    // Writers own their I/O and failures. Requiring an initialized state
+    // handle here would make an ignore-marker failure fatal even if the
+    // command can write to its own destination.
     if let Some(root) = root {
         let state = crate::clean::layout::ProjectState::new(root);
         if let Err(e) = state.ensure_self_ignored() {
@@ -461,6 +428,8 @@ fn cargo_tree_needs_lock(dir: &std::path::Path, policy: &crate::tree_policy::Tre
 
 /// Refuse retired flags before creating state, opening a log or taking a hold.
 fn validate_before_dispatch(command: &Command) -> Result<(), DevError> {
+    // The hidden spellings keep the documented pointer to elivagar-devkit
+    // for old invocations. They must never enter the clean handler.
     if let Command::Clean(clean) = command
         && (clean.archives || clean.keep.is_some())
     {
@@ -677,69 +646,9 @@ fn run_project(
             };
             results_cmd::cmd_results(dev_config, project_root, &rq)
         }
-        Command::Sidecar(cli::SidecarCmd {
-            query,
-            samples,
-            markers,
-            durations,
-            counters,
-            stalls,
-            stat,
-            compare,
-            human,
-            run,
-            child,
-            phase,
-            grep,
-            call,
-            range,
-            r#where,
-            fields,
-            every,
-            head,
-            tail,
-        }) => {
-            let view = if let Some(values) = compare {
-                crate::request::SidecarView::Compare {
-                    uuids: crate::request::compare_pair(values, "--compare")?,
-                }
-            } else {
-                let uuid = query.ok_or_else(|| {
-                    DevError::Usage("sidecar requires a UUID unless --compare is used".into())
-                })?;
-                if samples {
-                    crate::request::SidecarView::Samples { uuid }
-                } else if markers {
-                    crate::request::SidecarView::Markers { uuid }
-                } else if durations {
-                    crate::request::SidecarView::Durations { uuid }
-                } else if counters {
-                    crate::request::SidecarView::Counters { uuid }
-                } else if stalls {
-                    crate::request::SidecarView::Stalls { uuid }
-                } else if stat.is_some() {
-                    crate::request::SidecarView::Stat { uuid }
-                } else {
-                    crate::request::SidecarView::Summary { uuid }
-                }
-            };
-            let sq = SidecarQuery {
-                view,
-                stat,
-                human,
-                run,
-                child,
-                phase,
-                grep,
-                call,
-                range,
-                where_cond: r#where,
-                fields,
-                every: every.map(std::num::NonZeroUsize::get),
-                head,
-                tail,
-            };
-            sidecar_cmd::cmd_sidecar(dev_config, project_root, project.name(), &sq)
+        Command::Sidecar(args) => {
+            let query = SidecarQuery::try_from(args)?;
+            sidecar_cmd::cmd_sidecar(dev_config, project_root, project.name(), &query)
         }
         Command::Invalidate(cli::InvalidateCmd {
             uuid,
@@ -947,7 +856,9 @@ mod tests {
                     .is_ok_and(BenchRequest::reads_only),
                 _ => cli::CommandSpec::reads_only(&command),
             };
-            init_project_state(&command, id.spec().config, reads_only, Some(&root));
+            if id.spec().initializes_project_state(&command, reads_only) {
+                init_project_state(Some(&root));
+            }
             assert!(
                 matches!(
                     std::fs::symlink_metadata(state.root()),
@@ -959,12 +870,12 @@ mod tests {
 
         let command = Cli::try_parse_from(["brokkr", "clean"])?.command;
         let reads_only = cli::CommandSpec::reads_only(&command);
-        init_project_state(
-            &command,
-            cli::CommandId::Clean.spec().config,
-            reads_only,
-            Some(&root),
-        );
+        if cli::CommandId::Clean
+            .spec()
+            .initializes_project_state(&command, reads_only)
+        {
+            init_project_state(Some(&root));
+        }
         assert!(state.self_ignore_file().is_file());
         Ok(())
     }

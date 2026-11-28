@@ -95,8 +95,8 @@ struct LockState {
     draining: bool,
     /// The workload children brokkr published under the lock, one slot per
     /// spawning thread so concurrent lanes do not overwrite each other, each
-    /// paired with its starttime token (captured when recorded; empty if
-    /// unreadable, which fails verification closed). Updated by the harness
+    /// paired with its starttime token when procfs can identify the child.
+    /// A missing token fails verification closed. Updated by the harness
     /// each iteration of a bench run; cleared by the orchestrator after the
     /// captured runner returns. A slot left behind is harmless to a recycled
     /// PID: `--hard` signals only a generation whose starttime still matches.
@@ -106,7 +106,7 @@ struct LockState {
 }
 
 /// A tracked process slot keeps a usable PID for diagnostics and an optional
-/// typed generation token for signalling. Unreadable start ticks are `None`,
+/// typed generation token for signalling. Missing start ticks are `None`,
 /// never an empty string that each caller must remember to reject.
 #[derive(Debug, Clone)]
 struct TrackedProcess {
@@ -117,9 +117,15 @@ struct TrackedProcess {
 impl TrackedProcess {
     fn capture(pid: u32) -> Option<Self> {
         let pid = Pid::new(pid)?;
-        let start = crate::process::ProcStat::read(pid)
-            .ok()
-            .map(|stat| stat.start());
+        // A child PID is local to the caller. An ancestor's procfs can use
+        // that number for a different process, so leave its start unknown.
+        let start = if crate::process::procfs_is_own_namespace() {
+            crate::process::ProcStat::read(pid)
+                .ok()
+                .map(|stat| stat.start())
+        } else {
+            None
+        };
         Some(Self { pid, start })
     }
 
@@ -311,7 +317,7 @@ impl LockGuard {
     }
 
     /// Record the PID of the child process currently running under the lock
-    /// (with its starttime identity token), and rewrite the lock file so
+    /// and its starttime token if available. Rewrite the lock file so
     /// concurrent `brokkr lock` invocations can see it.
     ///
     /// One slot per calling thread: a second call from the same thread
@@ -581,25 +587,12 @@ pub(crate) fn acquire_without_tree(ctx: &LockContext<'_>) -> Result<LockGuard, D
 /// Dispatch's acquisition for a locked command, without the tree policy: a
 /// fresh hold carries the maintenance phase
 /// ([`LockGuard::take_maintenance`]) dispatch consumes before the command
-/// runs. `nonblocking` refuses a lock another process holds at once, with the
-/// typed busy refusal, instead of waiting; re-entry into this process's own
-/// live hold still succeeds. Only the guard that acquired a fresh hold
-/// receives the phase.
-pub(crate) fn acquire_for_command(
-    ctx: &LockContext<'_>,
-    nonblocking: bool,
-) -> Result<LockGuard, DevError> {
+/// runs. It waits for a foreign holder; re-entry into this process's own live
+/// hold succeeds at once. Only the guard that acquired a fresh hold receives
+/// the phase.
+pub(crate) fn acquire_for_command(ctx: &LockContext<'_>) -> Result<LockGuard, DevError> {
     let path = lock_path()?;
-    hold_protocol::acquire_at_with(
-        &path,
-        ctx,
-        &hold_protocol::HOST_EFFECTS_FOR_COMMAND,
-        if nonblocking {
-            hold_protocol::FlockWait::NonBlocking
-        } else {
-            hold_protocol::FlockWait::Block
-        },
-    )
+    hold_protocol::acquire_at(&path, ctx, &hold_protocol::HOST_EFFECTS_FOR_COMMAND)
 }
 
 /// This process's live hold, as one more guard on it, whatever the stop

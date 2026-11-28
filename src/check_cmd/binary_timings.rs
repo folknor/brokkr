@@ -50,8 +50,8 @@
 // cost already removed, so it is gone.
 //
 // WHAT "ADVISORY" MEANS HERE. History never decides which tests are selected
-// or how a test's result is judged, and a missing, unreadable or old-format
-// file is read as empty and never fails a run. But a bad allocation can
+// or how a test's result is judged. Missing, unreadable and invalid history
+// all fall back to empty, with the reason in the run log. A bad allocation can
 // lengthen the test phase, and the phase ceiling judges the lengthened phase,
 // so a stale estimate is a performance input that can still reach a timeout.
 //
@@ -93,15 +93,44 @@ fn store_path(state_root: &Path) -> std::path::PathBuf {
     crate::clean::layout::ProjectState::new(state_root).parallel_timings_file()
 }
 
-/// Read the recorded times, or an empty store.
-///
-/// Every failure path yields an empty store rather than an error, including
-/// the per-binary format an older brokkr wrote, which no longer parses.
-pub(crate) fn timings_load(state_root: &Path) -> Store {
-    std::fs::read_to_string(store_path(state_root))
-        .ok()
-        .and_then(|text| toml::from_str(&text).ok())
-        .unwrap_or_default()
+enum TimingHistory {
+    Loaded(Store),
+    Missing,
+    Unreadable(std::io::Error),
+    Invalid(toml::de::Error),
+}
+
+impl TimingHistory {
+    fn read(path: &Path) -> Self {
+        match std::fs::read_to_string(path) {
+            Ok(text) => match toml::from_str(&text) {
+                Ok(store) => Self::Loaded(store),
+                Err(error) => Self::Invalid(error),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::Missing,
+            Err(error) => Self::Unreadable(error),
+        }
+    }
+
+    fn or_empty(self, path: &Path, scope: &str, effect: &str) -> Store {
+        let reason = match self {
+            Self::Loaded(store) => return store,
+            Self::Missing => "file is missing".to_owned(),
+            Self::Unreadable(error) => format!("could not read: {error}"),
+            Self::Invalid(error) => format!("invalid timing data: {error}"),
+        };
+        output::detail(&format!(
+            "test timings for {scope} at {}: {reason}\n  {effect}",
+            output::path(path)
+        ));
+        Store::new()
+    }
+}
+
+/// Read the recorded times, logging any fallback the allocator has to use.
+pub(crate) fn timings_load(state_root: &Path, lane: &str) -> Store {
+    let path = store_path(state_root);
+    TimingHistory::read(&path).or_empty(&path, lane, "allocating from test counts")
 }
 
 /// One binary of a plan as the allocator sees it: its measurement key and the
@@ -197,7 +226,10 @@ pub(crate) struct Observed {
 /// complete - unselected, ignored, unstarted, hung - keeps its record. Names
 /// unobserved for [`RETENTION_SECS`] are then dropped store-wide.
 pub(crate) fn timings_record(state_root: &Path, entry: &str, observed: &[Observed], now: u64) {
-    let mut store = timings_load(state_root);
+    let path = store_path(state_root);
+    let mut store = TimingHistory::read(&path).or_empty(
+        &path, entry, "merging observations into an empty history",
+    );
     let entries = store.entry(entry.to_owned()).or_default();
     for binary in observed {
         if binary.completed.is_empty() {
@@ -211,22 +243,23 @@ pub(crate) fn timings_record(state_root: &Path, entry: &str, observed: &[Observe
     }
     expire(&mut store, now);
 
-    let path = store_path(state_root);
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    if std::fs::create_dir_all(parent).is_err() {
-        return;
-    }
-    // Timings are advisory. Replace the store entry at the atomic tier.
-    if let Ok(text) = toml::to_string(&store)
-        && let Err(error) = crate::atomic_write::replace_no_follow(&path, text.as_bytes(), None)
-    {
-        crate::output::warn(&format!(
-            "could not record test timings in {}: {error}",
-            crate::output::path(&path)
+    if let Err(reason) = write_timings(&path, &store) {
+        output::detail(&format!(
+            "could not record test timings for {entry} in {}: {reason}",
+            output::path(&path)
         ));
     }
+}
+
+fn write_timings(path: &Path, store: &Store) -> Result<(), String> {
+    let parent = path.parent().ok_or_else(|| "timing store has no parent directory".to_owned())?;
+    std::fs::create_dir_all(parent)
+        .map_err(|error| format!("could not create the directory: {error}"))?;
+    let text = toml::to_string(store).map_err(|error| format!("could not serialize: {error}"))?;
+    // Atomic publication stages each write at its own name. The brokkr lock
+    // protects the read/merge/write transaction across sweeps and invocations.
+    crate::atomic_write::replace_no_follow_logged(path, text.as_bytes())
+        .map_err(|error| format!("could not replace the store: {error}"))
 }
 
 /// Drop names unobserved for [`RETENTION_SECS`], then any binary or entry
@@ -384,7 +417,7 @@ mod binary_timings_tests {
             completed: vec![("unit".into(), ms(7)), ("unit".into(), ms(8))],
         };
         timings_record(&root, "e", &[plain], 200);
-        let got = &timings_load(&root)["e"]["k"];
+        let got = &timings_load(&root, "e")["e"]["k"];
         assert_eq!(got["slow"], TestCost { us: 9_000_000, seen: 100 });
         assert_eq!(got["unit"], TestCost { us: 8_000, seen: 200 });
     }
@@ -408,7 +441,7 @@ mod binary_timings_tests {
         };
         timings_record(&root, "e", &[sample], 200);
 
-        let got = &timings_load(&root)["e"]["k"];
+        let got = &timings_load(&root, "e")["e"]["k"];
         assert_eq!(got["slow"], TestCost { us: 9_000, seen: 100 });
         assert_eq!(got["unit"], TestCost { us: 8_000, seen: 200 });
         assert_eq!(std::fs::read_link(&partial).unwrap(), sentinel);
@@ -424,7 +457,7 @@ mod binary_timings_tests {
         timings_record(&root, "e", &[Observed { key: "gone".into(), completed: vec![("t".into(), ms(1))] }], 0);
         let later = RETENTION_SECS + 1;
         timings_record(&root, "e", &[Observed { key: "live".into(), completed: vec![("t".into(), ms(1))] }], later);
-        let store = timings_load(&root);
+        let store = timings_load(&root, "e");
         assert!(!store["e"].contains_key("gone"));
         assert!(store["e"].contains_key("live"));
     }

@@ -191,7 +191,6 @@ impl BackgroundScripts {
         if skipped || entries.is_empty() {
             return Self { state: std::cell::RefCell::new(BackgroundState::Inert) };
         }
-        let deadline = Phase::ScriptCheck.ceiling();
         // Background entries may coordinate with one another. Queuing them
         // behind a concurrency cap can prevent a peer from ever starting.
         let running: Vec<_> = entries
@@ -199,7 +198,7 @@ impl BackgroundScripts {
             .map(|check| {
                 let (owned, root) = (check.clone(), project_root.to_path_buf());
                 let handle = std::thread::Builder::new()
-                    .spawn(move || crate::script_check::run_one(&owned, &root, deadline));
+                    .spawn(move || conventions::run_script_entry(&owned, &root));
                 (check.clone(), handle)
             })
             .collect();

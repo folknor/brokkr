@@ -118,7 +118,7 @@ impl LiveRunLog {
 }
 
 /// Advance over UTF-8 continuation bytes at a retention boundary. Logs
-/// below the cap preserve their original bytes, including raw replay.
+/// below the cap preserve their original bytes.
 fn log_boundary(bytes: &[u8], mut offset: usize) -> usize {
     let end = offset.saturating_add(3);
     while offset < end && bytes.get(offset).is_some_and(|byte| *byte & 0xc0 == 0x80) {

@@ -247,7 +247,7 @@ where
             return Err(error);
         }
     };
-    let reaper = crate::shutdown::GroupReaper::register(leader_pid);
+    let reaper = handle.register_reaper();
     let (Some(stdout_pipe), Some(stderr_pipe)) = (child.stdout.take(), child.stderr.take()) else {
         abandon(&mut child);
         return Err(DevError::Build(format!("{program} output was not piped")));
@@ -470,9 +470,13 @@ pub(crate) fn run_listing(
         crate::cargo_env::SpawnProfile::Plain,
     )?;
     let pgid = child.id();
-    let reaper = crate::shutdown::GroupReaper::register(pgid);
+    let pidfd = crate::process::pidfd::open_own(pgid).ok().map(Arc::new);
+    let reaper = crate::shutdown::GroupReaper::register(pgid, pidfd.as_ref().map(Arc::clone));
+    let kill_group = || {
+        crate::process::pidfd::signal_owned_group(pgid, pidfd.as_deref(), libc::SIGKILL).ok();
+    };
     let (Some(stdout_pipe), Some(stderr_pipe)) = (child.stdout.take(), child.stderr.take()) else {
-        crate::process::signal_process_group(pgid, libc::SIGKILL).ok();
+        kill_group();
         child.wait().ok();
         return Err(DevError::Build(format!("{program} output was not piped")));
     };
@@ -489,7 +493,7 @@ pub(crate) fn run_listing(
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if context.stop.is_requested() {
-                    crate::process::signal_process_group(pgid, libc::SIGKILL).ok();
+                    kill_group();
                     child.wait().ok();
                     drop(reaper);
                     cancel.store(true, Ordering::Release);
@@ -498,7 +502,7 @@ pub(crate) fn run_listing(
                     return Err(DevError::Interrupted);
                 }
                 if start.elapsed() >= wall {
-                    crate::process::signal_process_group(pgid, libc::SIGKILL).ok();
+                    kill_group();
                     timed_out = true;
                     break child.wait().map_err(spawn_err)?;
                 }

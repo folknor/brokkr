@@ -97,8 +97,8 @@ Reported by: process-and-reservations, test-runner.
 ## PROC-010 - Group signalling and pidfd wrappers have diverged
 
 Sites: `src/lock_cmd.rs`, `src/test_runner/leader.rs`, `src/process/pidfd.rs`, `src/process/reap.rs`, `src/output/child.rs`, `src/shutdown.rs`.
-Lock kill rechecks a leader, then uses numeric `kill(-pgid)` with a documented reuse race. The test supervisor uses pidfd group signals where supported. `GroupReaper` registers a bare PGID, silently gives up after 256, and a handler can use a number after it's reusable. The own-child pidfd casts `u32` to signed, the verified one range-checks and collapses failures, and captured supervision falls back silently and warns without PID or program. `kill_descendants` returns a count and drops failures, and `PidfdRefusal::OpenFailed` drops errno. The defects are in `bugs.md`.
-Enforcement: shared capability detection, typed signal outcomes, a valid process-group type, and a supervisor that owns both handle and reap.
+One syscall site per pidfd operation, a capped-free registry of owned group registrations, verified group pidfds in hard kill and reported errno are in. The supervisor now signals groups through `pidfd::signal_owned_group` and labels its pidfd warning. The numeric group fallback keeps its reuse race on older kernels and under syscall filters, by design, and the `AcquireRefusal::Busy` and `QueueBusy` variants are still built outside tests through the metadata refusal mapping.
+Enforcement: none beyond the documented fallback.
 Reported by: lock, process-and-reservations, test-runner.
 
 ## PROC-011 - Signal dispositions have two writers
@@ -280,16 +280,9 @@ Reported by: check-orchestration, test-runner.
 ## PROC-044 - Deadline semantics hide different policies behind equal numbers
 
 Sites: `src/check_cmd/binaries.rs`, `src/check_cmd/nextest_lane.rs`, `src/output/child.rs`, `src/test_runner/procgroup.rs`, `src/test_cmd/plan.rs`, `src/test_runner/deadline.rs`, `src/check_cmd/conventions.rs`, `docs/commands/check.hygiene.md`.
-Direct listings use the 20 s test ceiling as a process wall deadline, while test bodies use it as a lifecycle clock. A Cargo prebuild refreshes its five-minute idle timer on any output. Serial scripts get the remaining budget minus ten seconds with a one-second floor that can exceed what's left, named checks get a fresh allowance per entry, and background ones each get the full ceiling. A process that reported its final suite and then wedges is still on the 20 s no-completion clock during teardown, where the guide describes a five-minute idle window (`observe_suite_end` only clears `in_suite`).
-Enforcement: typed absolute deadlines with refresh events and an injected clock, and one scheduler for script entries.
+Listings and Cargo preparation now have their own named constants, the supervisor uses absolute monotonic cutoffs, and one launcher applies the script budgets. Nextest launches its listing children with no per-child deadline, so the phase watchdog is the only bound, and a libtest suite summary deliberately leaves the no-completion clock armed, since a running test can print the same record.
+Enforcement: an opt-in per-listing wall deadline in nextest; that change belongs in nextest.
 Reported by: check-orchestration, test-runner, convention-gates.
-
-## PROC-045 - Failures and evidence degrade quietly
-
-Sites: `src/check_cmd/binary_timings.rs`, `src/check_cmd/prepare.rs`, `src/check_cmd/coverage.rs`, `src/check_cmd/phase.rs`, `src/test_cmd/run.rs`, `src/test_runner/procgroup.rs`, `src/test_cmd/focused.rs`, `src/check_cmd/diagnostics.rs`.
-Timing-store reads collapse missing, unreadable and invalid TOML into an empty history, and writes and cleanup can be silent. The fixed `.partial` name depends on external serialisation. An auxiliary existence listing discards failures and marks liveness unknown. Advisory liveness skips nextest, unattributable lanes and lanes with libtest flags, and a green run doesn't say which filters went unjudged. Plan persistence failure prints as an error even on a passing run. Focused accounting-open failure errors and continues. Drain cutoff warns without harness, stream or iteration. Discovery can print a second generic failure before the real one. Grouped diagnostic errors lose sweep and resolution identity.
-Enforcement: typed evidence states with lane, reason and effect, and level chosen by effect.
-Reported by: check-orchestration, test-runner.
 
 ## Test runner
 
@@ -354,8 +347,8 @@ Reported by: convention-gates, config-cli-startup, visual-projects.
 ## PROC-058 - Manifest and dependency rules use local heuristics
 
 Sites: `src/manifest.rs`, `src/dependency_rules.rs`, `src/config_parts/parser.rs`, `src/cargo/metadata.rs`, `src/deps/publish_cycle.rs`, `docs/brokkr.toml.conventions.md`.
-Version alignment keys on the dependency key, not the effective package, takes the first versioned declaration, ignores other kinds and targets, and `version_key` takes the first numeric fragment (`>=1.2, <2` gives `1.2`, `>=1, <2` is unclassified). `[lints] workspace` and bin/example flags inspect explicit tables, so auto-discovered targets escape. Machete `ignored` values of the wrong shape are skipped. An empty `[manifest]` still parses files and can fail, though documented as inert. Polarity is checked in both parser and phase. Unknown wire kinds are refused by dependency rules and skipped by publication cycles. A mixed wildcard `from` ignores the other names. Repeated names repeat findings, `except` can remove every candidate silently, the green count is the workspace package count, selector errors omit the rule label, and a later bad selector discards earlier violations. The first-workspace defect is in `bugs.md`.
-Enforcement: Cargo-compatible requirement parsing, Cargo target facts where a rule means a target, typed polarity, and rules resolved before evaluation. Changing what existing configs accept needs approval.
+Requirement parsing is Cargo-compatible, an empty `[manifest]` skips the scan, malformed machete values are reported, and rules resolve selectors first, deduplicate, label errors and keep violations from rules that resolved. Kept on purpose, since changing them changes what configs accept: alignment keys on the authored dependency key and first comparator, target checks read authored tables rather than Cargo-discovered targets, and mixed wildcards and fully excepted selections stay valid. Polarity is still stored as two optional fields.
+Enforcement: config-contract approval for target-fact rules and typed polarity in the schema.
 Reported by: convention-gates.
 
 ## PROC-059 - Gate diagnostics are assembled per gate

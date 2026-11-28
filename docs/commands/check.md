@@ -153,7 +153,7 @@ many times a session and pays for every green line on every run, so a green
 run prints only what can change what you do next. A five-sweep run reads:
 
 ```text
-[run]     gremlins, textlint (94 rules, 1043 files), manifest, script-check (14 checks), dependency rules (21 rules, 17 workspace packages), publish cycle: ok in 0.6s
+[run]     gremlins, textlint (94 rules, 1043 files), manifest, script-check (14 checks), dependency rules (21 rules, 17 checked workspace packages), publish cycle: ok in 0.6s
 [run]     clippy: ok (5 sweeps) in 1m12s
 [run]     rustdoc: ok (4 sweeps) in 58.0s
 [run]     script-check: ok (2 checks)
@@ -249,7 +249,8 @@ package part says what the run selected:
 
 Every failure site has its own context. The diagnostic phases report after
 all their sweeps ran, and a parallel lane after its join, so no ambient
-"current sweep" could say which one a failure belongs to.
+"current sweep" could say which one a failure belongs to. An error from a
+grouped clippy or rustdoc invocation names its sweep and Cargo resolution.
 
 A failure whose site printed its own findings (gremlins, lint diagnostics,
 the test failure list, a coverage worksheet) ends in `check failed in ...`
@@ -304,6 +305,10 @@ narration a green run doesn't print:
 - the `[lints]` sink or why the plain-sweep destination probe refused it
 - per-unit counts, and build and fan-out times
 - the parallel plan and each sweep's slowest binary
+- the reason for estimated test costs when the timing history can't be read,
+  and any failure to record new timings
+- the sweep, filters and reason when a partial check can't judge liveness
+- why a partial `check` or a `test` continued without an execution record
 - the roll-call
 
 brokkr writes each event to the file as it happens, so a watchdog-killed or
@@ -859,11 +864,10 @@ directory. The shell must exit normally and the selected output must
 match `expect`. brokkr accepts any numeric exit code. If a signal kills
 the shell, the entry fails.
 
-Each entry runs in its own process group under a deadline: whatever is left
-of the `script_check` phase ceiling, less ten seconds for the report. brokkr
-kills a hung script, pipeline and all, and fails that entry
-(`killed after ...`, with the output so far) instead of letting the phase
-watchdog end the whole run. A killed entry never passes, whatever it printed
+Each entry runs in its own process group. See `brokkr man hygiene` for the
+foreground, named and background budgets. When the entry's own deadline
+fires, brokkr kills its group and fails that entry (`killed after ...`, with
+the output captured so far). A killed entry never passes, whatever it printed
 first.
 
 brokkr retains at most 1 MiB per stream. For each selected stream, brokkr
@@ -913,6 +917,9 @@ dev-dependency". A rule with `allow` instead of `forbid` inverts the
 polarity: every in-scope direct dependency not on the list is a violation,
 which keeps a leaf boundary closed as new crates appear.
 
+A bad selector fails the phase. brokkr also reports violations from rules
+whose selectors resolve.
+
 ## publish_cycle
 
 The publish_cycle phase is the last convention phase, after
@@ -941,6 +948,9 @@ two exclusions:
   close a cycle. One that names a version does, and the finding names it,
   since deleting the `version` key usually fixes things without restructuring.
 - `publish = false` members are excluded outright.
+
+An unrecognized Cargo dependency kind on a local edge between publishable
+members fails with a metadata error.
 
 See `brokkr man deps` for the full rationale.
 

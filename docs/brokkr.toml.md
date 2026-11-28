@@ -320,7 +320,9 @@ in the resolved view's `host` table, with `output` resolved and defaulted to
 `data/tilegen` (`brokkr man bench-config`).
 
 **verify_reference_budget.** This host key is retired: a host that sets it
-loads, and nothing reads the value. It bounded pbfhogg's verify reference
+loads, and no command acts on the value. The value must still be a valid byte
+size, the key still counts as host content, and a script bench can still read
+it from the composed config. It bounded pbfhogg's verify reference
 cache, which no command writes. `brokkr clean` removes a leftover cache.
 
 ## worktree_keep
@@ -443,7 +445,7 @@ pin, brokkr keeps the current file and discards the saved copy with a warning.
 
 The routine move aside is identical on every run, so a command
 that keeps a run log (`check`, `test`, measured runs, `crit`) records it only
-there. Any other command prints it as a quiet-gated `[run]` line.
+there. Any other command prints it as a `[run]` line.
 
 **Worktrees.** A `--commit` build runs in a separate checkout that may have
 its own committed pin. brokkr re-points the disable there for the build, so
@@ -525,7 +527,8 @@ interpretation of rustc's command line. The values are `build.rustflags`,
   naming any `include` or response file it saw as places the flag might live
   instead.
 - When a removal empties every matching target table, cargo falls through to
-  `build.rustflags`. brokkr warns when the source a host build uses changed.
+  `build.rustflags`. brokkr names the tree and both sources when it can
+  determine that a host build switched rustflags sources.
 
 **Config errors.** brokkr rejects a non-array value, empty entries, entries
 that aren't strings or string arrays, and two entries naming the same flag.
@@ -534,16 +537,19 @@ key. Under `include`, the including file's list replaces an included one,
 like any plain value.
 
 **What is promised about the file.** brokkr moves the original, never copies
-it, and every move is a rename that won't replace an existing file. An editor
-saving the config during the window is never lost: brokkr finds a file it
-didn't install and stops with a refusal naming every file present, changing
-nothing. The installed copy starts with a `# brokkr strip_rustflags v1` line
-naming hashes of the original and of itself. That line is how a later run
-tells its own untouched install from an edit.
+it, and every move is a rename that won't replace an existing file. brokkr
+preserves a concurrent replacement of the live path. A recovery conflict lists
+the paths that remain. The temporary copy preserves mode bits and inherits
+other new-file metadata. The installed copy starts with a
+`# brokkr strip_rustflags v1` line naming hashes of the original and of
+itself. That line is how a later run tells its own untouched install from an
+edit.
 
 The next brokkr run in that tree puts back a run that died mid-window,
 whatever `brokkr.toml` says by then. brokkr puts a `--commit` worktree back
-before checking its cleanliness for reuse. Three names next to the file are
+before checking its cleanliness for reuse. A symlinked `.cargo` directory
+works. After an interruption, recover through a checkout path that still
+reaches the directory holding the sidecars. Three names next to the file are
 brokkr's own while it works: `FILE.brokkr-original`, `FILE.brokkr-installing`
 and `FILE.brokkr-displaced`. Changing those by hand, or writing through a
 descriptor an editor had open on the file before the window, is outside what
@@ -581,7 +587,8 @@ The rules for entries:
   point in time. An edit between builds changes what the second gets.
   Detecting an edit during a build is the command's job.
 - **What counts.** Every cargo brokkr launches itself that may build code,
-  except a launch probe. Commands that run no build script include
+  except a launch probe or the `cargo run` that follows its captured build.
+  The captured build and launching `cargo run` share one evaluation. Commands that run no build script include
   `metadata`, `clean`, `tree`, `locate-project`, `pkgid`, `version`, `help`,
   and `fmt`. brokkr skips evaluation for Cargo's own `--version` and
   `--help`, including help for a built-in subcommand named directly, such
@@ -608,9 +615,10 @@ The rules for entries:
   not UTF-8, more than one line or has a control character, or output that
   didn't close. Failure to read Cargo configuration during the conflict
   check also fails the spawn. brokkr prints the first failure once, with
-  the command, directory and stderr for evaluation failures. brokkr refuses
-  later cargo invocations that need evaluation and exits non-zero even if
-  the caller handled the failed build and carried on.
+  the command, directory and stderr for evaluation failures. brokkr checks
+  for a recorded failure before and after preparing each cargo invocation
+  that needs evaluation, and again as it spawns that cargo. The command exits non-zero even if a caller
+  handled the failed build and carried on.
 - **Build inputs, not test environment.** brokkr sets the value on cargo, so
   build scripts and rustc see it, and a test `cargo test` runs inherits it.
   The lanes that execute test binaries directly don't set it. Tests must not
@@ -622,7 +630,7 @@ The rules for entries:
   environment, which never has the per-invocation value; and in the table
   form a missing `command`, a blank or absolute `if_exists`, or any other
   key.
-- **Refused per invocation.** brokkr checks for a cargo config `[env]` entry
+- **Refused per evaluation.** brokkr checks for a cargo config `[env]` entry
   for the name in the config chain and in each `--config` argument. The check
   follows `-C` and also reads the package's config chain for `install --path`.
   `force = true` there would replace what brokkr hands cargo, and a plain
@@ -641,12 +649,13 @@ if_exists = "scripts/source_identity.py"
 ```
 
 `if_exists` is relative to the directory the command would run in, checked
-per cargo invocation. A directory counts; a dangling symlink doesn't. Where
+per evaluation. A directory counts; a dangling symlink doesn't. Where
 nothing exists there, such as a commit from before the script arrived,
 brokkr doesn't run the command. It removes the name from that cargo's
 environment, inherited value included, so the build sees the variable
 absent. That is the state a plain `cargo` leaves it in, which its build
-scripts must handle anyway. The run log says so
+scripts must handle anyway. A typo that names a missing path has the same
+effect. The run log records the missing path
 (`cargo_env NAME unset: PATH does not exist in DIR`), or the console when no
 run log is open.
 
@@ -657,7 +666,7 @@ fails still fails. A plain string entry applies to every tree. Under
 command never inherits another layer's `if_exists`.
 
 **Logging and scope.** brokkr writes the values to the run log, one line per
-variable per cargo invocation
+variable per evaluation
 (`cargo_env NAME=value (12ms in DIR, for cargo test)`). The user-wide config
 layer rejects the table: what a project's build scripts read is the
 project's to say.

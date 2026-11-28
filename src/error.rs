@@ -110,11 +110,19 @@ pub enum AcquireRefusal {
     },
     /// A non-blocking acquisition found the lock held. `holder` is the
     /// holder's recorded command, when its record could be read.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "only the test-only non-blocking acquire builds it")
+    )]
     Busy {
         holder: Option<String>,
     },
     /// A non-blocking acquisition found a queued waiter ahead of it, or
     /// admission busy, so taking the lock would pass a waiter.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "only the test-only non-blocking acquire builds it")
+    )]
     QueueBusy,
     InsideCompilation {
         marker: &'static str,
@@ -127,6 +135,10 @@ pub enum AcquireRefusal {
         path: PathBuf,
         source: io::Error,
     },
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "only the test-only non-blocking acquire builds it")
+    )]
     LockFlock {
         source: io::Error,
     },

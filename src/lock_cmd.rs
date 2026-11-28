@@ -5,12 +5,14 @@
 //! kill` cancels its [`KillScope`]'s queued commands, then stops the holder
 //! when it is in scope, and lists the scope's serves as left running.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::error::{DevError, LockError};
 use crate::lockfile;
 use crate::output;
+use crate::process::pidfd::{GroupDelivery, ProcessGroup};
 
 pub(crate) fn cmd_lock() -> Result<(), DevError> {
     let holder = holder_status();
@@ -843,12 +845,10 @@ fn hard_kill_signal(
         }
         Ok(_) => {}
     }
-    // Every descendant leading a group of its own, read before any signal:
-    // a child spawned after the record was read, or between its spawn and
-    // its stamp, is recorded nowhere, and the descendant sweep below kills
-    // its leader alone. Its group's members that left the tree are then
-    // swept like a recorded leader's.
-    let unrecorded_leaders = unrecorded_group_leaders(info.pid, targets);
+    // Capture the whole tree before killing any recorded child. Those
+    // signals can reparent a descendant that left its parent's group.
+    let mut retained = hard_kill_census(holder, &mut failed);
+    let unrecorded_leaders = unrecorded_group_leaders(&retained, targets);
 
     // Kill children first, then brokkr - otherwise there's a brief window
     // where brokkr is dead but the tool it was measuring is still alive
@@ -856,12 +856,13 @@ fn hard_kill_signal(
     // live child with no owner).
     for target in targets {
         let delivery = signal_target(target, libc::SIGKILL);
-        let kind = if target.pg_leader { "PG" } else { "PID" };
+        let kind = if target.group.is_some() { "PG" } else { "PID" };
         // Undelivered, or delivered to the leader alone (its pgid lookup was
         // lost, or it leads no group): either way no group signal went out,
         // so the member sweep covers its group once it is gone. A process
         // that led no group leaves no members carrying its pid as pgid.
-        if matches!(delivery, Ok(false)) || (matches!(delivery, Ok(true)) && !target.pg_leader) {
+        if matches!(delivery, Ok(false)) || (matches!(delivery, Ok(true)) && target.group.is_none())
+        {
             leaderless.push((target.role, target.pid, target.process.identity().start()));
         }
         report_kill_delivery(
@@ -876,12 +877,17 @@ fn hard_kill_signal(
     // Then everything else beneath brokkr. The recorded child is only the
     // process brokkr published: a test binary under cargo, a rustc under a
     // build, or a parallel lane's binaries are recorded nowhere, and a parent-
-    // death signal reaches only a direct child - so without this walk a hard
-    // kill orphaned them. Two sweeps for a child forked mid-walk; with brokkr
-    // stopped, nothing restarts them. The holder's identity was verified from
-    // this namespace above, so its pid is meaningful to our `/proc`.
-    let swept =
-        crate::shutdown::kill_descendants(info.pid) + crate::shutdown::kill_descendants(info.pid);
+    // death signal reaches only a direct child. Keep both fresh sweeps for
+    // later forks and include descendants that reparented after the first
+    // census. A process that escaped before a census saw it needs separate
+    // ownership evidence, such as the group sweep below.
+    let first_census = hard_kill_census(holder, &mut failed);
+    let still_beneath: HashSet<_> = first_census.iter().copied().collect();
+    retained.retain(|identity| !still_beneath.contains(identity));
+    retained.extend(first_census);
+    let mut swept = hard_kill_descendants(retained, &mut failed);
+    let second_census = hard_kill_census(holder, &mut failed);
+    swept += hard_kill_descendants(second_census, &mut failed);
     if swept > 0 {
         output::lock_msg(&format!(
             "SIGKILL sent to {} beneath brokkr",
@@ -913,15 +919,44 @@ fn hard_kill_signal(
     }
 }
 
-/// The descendants of `holder` that lead a process group of their own and
+fn hard_kill_census(
+    holder: &KillTarget,
+    failed: &mut Vec<String>,
+) -> Vec<crate::process::ProcIdentity> {
+    match crate::shutdown::descendants(holder.process.identity()) {
+        Ok(targets) => targets,
+        Err(error) => {
+            failed.push(format!(
+                "scan descendants of brokkr PID {}: {error}",
+                holder.pid
+            ));
+            Vec::new()
+        }
+    }
+}
+
+fn hard_kill_descendants(
+    targets: Vec<crate::process::ProcIdentity>,
+    failed: &mut Vec<String>,
+) -> usize {
+    crate::shutdown::signal_descendants(targets, |identity, error| {
+        failed.push(format!(
+            "SIGKILL descendant PID {}: {error}",
+            identity.pid().get()
+        ));
+    })
+}
+
+/// The observed descendants that lead a process group of their own and
 /// are not among the recorded `targets`, each re-read under the identity the
 /// walk saw, so a reused pid never lends its group to an old start time.
 fn unrecorded_group_leaders(
-    holder: u32,
+    descendants: &[crate::process::ProcIdentity],
     targets: &[KillTarget],
 ) -> Vec<crate::process::ProcIdentity> {
-    crate::shutdown::descendants(holder)
-        .into_iter()
+    descendants
+        .iter()
+        .copied()
         .filter(|identity| {
             !targets
                 .iter()
@@ -993,21 +1028,17 @@ struct KillTarget {
     pid: u32,
     process: crate::process::VerifiedProcess,
     /// `getpgid(pid) == pid` for a tracked child: spawns that called
-    /// `process_group(0)` become their own PG leader, and `kill(-pid, ...)`
-    /// sweeps the whole group (rustc, sæhrimnir's helpers, etc.).
-    /// Non-leaders inherit brokkr's PG, where a group kill would target
-    /// brokkr's own PG (catastrophic), so they get a single-process pidfd
-    /// signal. Always false for the brokkr holder itself: brokkr *is*
-    /// normally its own PG leader (`shutdown::isolate_process_group`), and a
-    /// group signal at it would sweep its children too - defeating the
-    /// cooperative-SIGTERM path, whose whole point is that brokkr's handler
-    /// shuts the workload down itself.
-    pg_leader: bool,
+    /// `process_group(0)` become their own PG leader and a group signal
+    /// sweeps the whole group.
+    /// An inherited group may include brokkr, so non-leaders get a
+    /// single-process signal. The holder gets a single-process signal so
+    /// its SIGTERM handler can shut the workload down cooperatively.
+    group: Option<ProcessGroup>,
 }
 
 /// Preflight the brokkr holder. Same authentication as any target, but the
 /// holder is always signalled through its pidfd alone, never as a process
-/// group (see `pg_leader`).
+/// group.
 fn preflight_holder(info: &lockfile::LockInfo) -> Result<KillTarget, String> {
     let identity = info.process_identity().ok_or_else(|| {
         format!(
@@ -1026,7 +1057,7 @@ fn preflight_holder(info: &lockfile::LockInfo) -> Result<KillTarget, String> {
             )
         })?;
     let mut holder = preflight_identity("brokkr", info.pid, identity, &boot)?;
-    holder.pg_leader = false;
+    holder.group = None;
     Ok(holder)
 }
 
@@ -1188,25 +1219,20 @@ fn preflight_identity(
             crate::process::PidfdRefusal::Unverified => {
                 format!("{role} PID {pid}: identity could not be verified from this namespace")
             }
-            crate::process::PidfdRefusal::OpenFailed(_) => {
-                format!(
-                    "{role} PID {pid}: could not open a pidfd (process gone or namespace-isolated)"
-                )
+            crate::process::PidfdRefusal::OpenFailed(errno) => {
+                let error = std::io::Error::from_raw_os_error(errno);
+                format!("{role} PID {pid}: could not open a pidfd ({error})")
             }
             crate::process::PidfdRefusal::IdentityChanged => {
                 format!("{role} PID {pid}: process changed identity during verification")
             }
         })?;
-    let pgid = unsafe { libc::getpgid(pid.cast_signed()) };
-    // Cast guarded by `pgid > 0`; `cast_unsigned` is the documented
-    // i32->u32 conversion that clippy doesn't flag (mirrors the
-    // pid.cast_signed() pattern we use for the inverse direction).
-    let pg_leader = pgid > 0 && pgid.cast_unsigned() == pid;
+    let group = ProcessGroup::new(pid).filter(ProcessGroup::is_leader);
     Ok(KillTarget {
         role,
         pid,
         process,
-        pg_leader,
+        group,
     })
 }
 
@@ -1214,18 +1240,22 @@ fn preflight_identity(
 /// was already gone, `Err` a real failure (EPERM, say) - reported, never
 /// counted as delivered.
 ///
-/// Non-leaders are signalled through the pidfd, which is race-free against
-/// PID recycling. PG leaders need `kill(-pid, ...)` to sweep the group and
-/// process-group IDs have no pidfd-equivalent handle, so the leader is
-/// re-verified immediately before the group kill (starttime unchanged, i.e.
-/// same generation); the sliver between that check and the kill is a
-/// documented residual race we accept.
+/// Use the verified pidfd for the process or its group. If the group syscall
+/// is unavailable, recheck the generation immediately before the numeric
+/// fallback. The number can still be recycled between that check and kill.
 fn signal_target(target: &KillTarget, signal: libc::c_int) -> std::io::Result<bool> {
-    if target.pg_leader {
+    if let Some(group) = target.group {
+        match target.process.signal_group(signal) {
+            Ok(GroupDelivery::Sent) => return Ok(true),
+            Ok(GroupDelivery::Gone) => return Ok(false),
+            Ok(GroupDelivery::Unavailable) | Err(_) => {}
+        }
+        // Keep the working numeric send when a sandbox blocks the pidfd
+        // syscall. This process does not own the leader's wait lifecycle.
         if !crate::process::identity_matches(target.process.identity()) {
             return Ok(false);
         }
-        return crate::process::signal_process_group(target.pid, signal);
+        return group.signal_numeric(signal);
     }
     target.process.send_signal(signal)
 }

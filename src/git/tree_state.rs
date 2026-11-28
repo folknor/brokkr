@@ -6,8 +6,8 @@
 //! prose-only test and its unstaged diagnostic priority. brokkr's own edits
 //! are recognized, not counted as dirt: toolchain sidecar names come from
 //! `toolchain::moved_paths`, and a filtered cargo config is exempt only when
-//! `cargo_config_strip::verifies` it as brokkr's untouched install over an
-//! original equal to `HEAD`.
+//! its v1 marker verifies it as brokkr's untouched install over an original
+//! equal to `HEAD`.
 
 use std::collections::HashSet;
 use std::os::unix::fs::PermissionsExt;
@@ -398,6 +398,16 @@ fn matches_head_blob(root: &Path, original: &Path, moved: &Path, deadline: ReadD
     let Ok(actual) = actual else {
         return false;
     };
+    matches_head_bytes(root, original, mode, &actual, deadline)
+}
+
+fn matches_head_bytes(
+    root: &Path,
+    original: &Path,
+    mode: &str,
+    actual: &[u8],
+    deadline: ReadDeadline,
+) -> bool {
     let Ok(tree) = run_read(
         root,
         "ls-tree HEAD",
@@ -467,27 +477,27 @@ fn unchanged_cargo_config_strips(
     entries: &[Entry],
     deadline: ReadDeadline,
 ) -> HashSet<PathBuf> {
-    use crate::cargo_config_strip::transaction::{BASES, DISPLACED, INSTALLING, ORIGINAL};
+    use crate::cargo_config_strip::transaction::{BASES, Names, verified_original};
     let mut unchanged = HashSet::new();
+    let cargo_dir = root.join(".cargo");
     for base in BASES {
-        let live = PathBuf::from(".cargo").join(base);
-        let original = PathBuf::from(".cargo").join(format!("{base}{ORIGINAL}"));
-        if entry_status(entries, &live) != Some((b' ', b'M'))
-            || !untracked_sidecar(root, entries, &original, deadline)
+        let relative = Names::new(Path::new(".cargo"), base);
+        if entry_status(entries, &relative.live) != Some((b' ', b'M'))
+            || !untracked_sidecar(root, entries, &relative.original, deadline)
         {
             continue;
         }
-        if [INSTALLING, DISPLACED]
-            .iter()
-            .any(|suffix| root.join(".cargo").join(format!("{base}{suffix}")).exists())
-        {
+        let Some((bytes, mode)) = verified_original(&Names::new(&cargo_dir, base)) else {
             continue;
-        }
-        if matches_head_blob(root, &live, &original, deadline)
-            && crate::cargo_config_strip::verifies(&root.join(&live), &root.join(&original))
-        {
-            unchanged.insert(live);
-            unchanged.insert(original);
+        };
+        let git_mode = if mode & 0o100 != 0 {
+            "100755"
+        } else {
+            "100644"
+        };
+        if matches_head_bytes(root, &relative.live, git_mode, &bytes, deadline) {
+            unchanged.insert(relative.live);
+            unchanged.insert(relative.original);
         }
     }
     unchanged

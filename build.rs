@@ -13,6 +13,12 @@
 //! with no `.git`, or no `git` on PATH) so a release never fails to build for
 //! lack of git metadata. The build time is formatted here rather than by
 //! `date`, and honours `SOURCE_DATE_EPOCH` for reproducible builds.
+//!
+//! These reads run before the runtime child supervisor is built. A runtime
+//! probe would describe the checkout that invokes the resulting binary.
+//! Cargo builds from source archives and installs outside brokkr also need
+//! this entry point. Bounding its Git reads requires a build-time child
+//! runner that can drain pipes and terminate children and their descendants.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};

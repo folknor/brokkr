@@ -1,4 +1,4 @@
-//! Parsed digest values and cached file/tree hashing.
+//! Parsed digest values, streamed xxh3 and cached file/tree hashing.
 //!
 //! Parsed XXH128 and SHA-256 values, the file and tree digest distinction,
 //! and a stamp-keyed hash cache. On a miss a file is read through one
@@ -493,6 +493,27 @@ fn hash_file_cached(
     Ok(digest)
 }
 
+/// The default read size for brokkr's streamed XXH128 file digests.
+pub(crate) const FILE_HASH_BUFFER_BYTES: usize = 64 * 1024;
+
+/// Hash a byte stream. The callback reads into the buffer and returns zero
+/// at EOF. Keeping reads with the caller preserves its limits, byte
+/// accounting and error handling. The caller chooses the digest width.
+pub(crate) fn hash_stream<E>(
+    buffer_bytes: usize,
+    mut read: impl FnMut(&mut [u8]) -> Result<usize, E>,
+) -> Result<Xxh3, E> {
+    let mut hasher = Xxh3::new();
+    let mut buf = vec![0_u8; buffer_bytes];
+    loop {
+        let n = read(&mut buf)?;
+        if n == 0 {
+            return Ok(hasher);
+        }
+        hasher.update(&buf[..n]);
+    }
+}
+
 /// Hash `path` through one open descriptor, refusing a file that changed
 /// while it was read: its stamp read from the descriptor before and after
 /// must agree, and the path must still name that file. Nothing a refused
@@ -503,15 +524,7 @@ fn hash_file_stable(path: &Path) -> Result<(Xxh128, FileStamp), DevError> {
     let mut file = std::fs::File::open(path)?;
     let opened = file.metadata()?;
     let before = FileStamp::of(&opened);
-    let mut hasher = Xxh3::new();
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
+    let hasher = hash_stream(FILE_HASH_BUFFER_BYTES, |buf| file.read(buf))?;
     let after = FileStamp::of(&file.metadata()?);
     // An inode number is unique on its device alone: the path must name the
     // same (device, inode) the descriptor reads.
@@ -533,17 +546,7 @@ pub fn compute_file_digest(path: &Path) -> Result<FileDigest, DevError> {
 
 fn hash_file(path: &Path) -> Result<Xxh128, DevError> {
     let mut file = std::fs::File::open(path)?;
-    let mut hasher = Xxh3::new();
-    let mut buf = vec![0u8; 64 * 1024];
-
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-
+    let hasher = hash_stream(FILE_HASH_BUFFER_BYTES, |buf| file.read(buf))?;
     Ok(Xxh128(hasher.digest128().to_be_bytes()))
 }
 
@@ -656,23 +659,18 @@ fn read_historical_file_digest(
         ))?;
     let before = FileStamp::of(&opened);
     let mut reader = file.take(max_bytes.saturating_add(1));
-    let mut hasher = Xxh3::new();
-    let mut buf = vec![0_u8; 64 * 1024];
     let mut seen = 0_u64;
-    loop {
+    let hasher = hash_stream(FILE_HASH_BUFFER_BYTES, |buf| {
         check_deadline()?;
         let n = reader
-            .read(&mut buf)
+            .read(buf)
             .map_err(historical_io("cannot read the file"))?;
-        if n == 0 {
-            break;
-        }
         seen += n as u64;
         if seen > max_bytes {
             return Err(HistoricalDigestError::TooLarge(max_bytes));
         }
-        hasher.update(&buf[..n]);
-    }
+        Ok(n)
+    })?;
 
     check_deadline()?;
     let after = reader

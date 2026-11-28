@@ -18,6 +18,7 @@ use crate::error::{DevError, EXIT_SUCCESS};
 use crate::launch::{Prepared, Receipt};
 use crate::output;
 use crate::output::child::PassthroughOutput;
+use crate::process::spawn::CargoInputs;
 
 // Script benches use the same fallback when they have no profile of their own.
 pub(crate) use crate::build_purpose::profile as build_profile;
@@ -248,6 +249,7 @@ pub fn cmd_run(
     let Some(target) = resolve_target(&discovered, cfg, name)? else {
         return Ok(());
     };
+    let lock = lock.ok_or_else(|| DevError::Internal("run requires the brokkr lock".into()))?;
 
     let purpose = crate::build_purpose::Purpose::Run;
     let shape = crate::build_purpose::resolve(crate::build_purpose::Request {
@@ -285,12 +287,13 @@ pub fn cmd_run(
     let mut build_args: Vec<String> = vec!["build".into(), "--color=never".into()];
     build_args.extend(selection.iter().cloned());
     build_args.push("--message-format=json".into());
-    // Held across the handoff: the prebuild's own guard drops when it
-    // returns, and a stop landing between the two cargos must still be seen.
+    // Cover evaluation, preflight and the handoff between the two cargos.
     let _interrupts = crate::shutdown::SigtermGuard::install();
+    let inputs = CargoInputs::prepare(&build_args, build_root, &env)?;
+    let launch = prepare_launch(build_root, run_dir, &inputs)?;
     crate::build::cargo_captured(
         &build_args,
-        &env,
+        crate::build::CargoCaptureEnv::Prepared(&inputs),
         build_root,
         "cargo build failed",
         crate::build::CompilerWarnings::LeaveToRun,
@@ -299,11 +302,19 @@ pub fn cmd_run(
         return Err(DevError::Interrupted);
     }
 
-    let prepared = prepare_launch(build_root, run_dir, &env)?;
     let mut cargo_args: Vec<String> = vec!["run".into(), "--quiet".into()];
-    if let Some(prepared) = &prepared {
-        cargo_args.extend(prepared.config_args());
-    }
+    let prepared = match launch {
+        RunLaunch::ThroughHelper(prepared) => {
+            cargo_args.extend(prepared.config_args());
+            Some(prepared)
+        }
+        RunLaunch::Plain(why) => {
+            output::run_msg(&format!(
+                "{why}, so brokkr cannot place its launch helper; launching with plain cargo run"
+            ));
+            None
+        }
+    };
     cargo_args.extend(selection);
     if !args.is_empty() {
         cargo_args.push("--".into());
@@ -312,24 +323,35 @@ pub fn cmd_run(
     // The program's own exit code is the command's: cargo has nothing of its
     // own to add once the program ran, so echoing it as a brokkr error and
     // exiting 1 only lost the code.
-    let ended = run_cargo_with_env(&cargo_args, &env, Some(build_root), lock);
+    let arg_refs: Vec<&str> = cargo_args.iter().map(String::as_str).collect();
+    let ended = output::child::run_passthrough_full_env(
+        Path::new("cargo"),
+        &arg_refs,
+        build_root,
+        inputs.env(),
+        lock,
+    );
     finish_run(&target.name, ended, prepared.as_ref())
 }
 
-/// The launch plan for [`cmd_run`]'s `cargo run`, or `None` for a plain run
-/// whose preflight blocked: plain cargo run still launches it correctly,
-/// cargo doing all of it in the live tree, where the program runs anyway.
-/// `--commit` refuses instead, since its program must run elsewhere.
+/// The launch that preflight admitted. The plain fallback uses Cargo's
+/// runner and only applies when the build and launch directories agree.
+enum RunLaunch {
+    ThroughHelper(Prepared),
+    Plain(String),
+}
+
 fn prepare_launch(
     build_root: &Path,
     run_dir: &Path,
-    env: &[(String, String)],
-) -> Result<Option<crate::launch::Prepared>, DevError> {
+    inputs: &CargoInputs,
+) -> Result<RunLaunch, DevError> {
     use crate::launch::runner::Preflight;
-    let env_refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    // This validates the admitted environment and the current Cargo config.
+    // Cargo reads the config files again on launch, after the captured build.
     match crate::launch::runner::preflight(
         build_root,
-        crate::rustflags::EffectiveEnv::new(&env_refs),
+        crate::rustflags::EffectiveEnv::full(inputs.env()),
     )? {
         Preflight::Ready {
             triple,
@@ -344,14 +366,9 @@ fn prepare_launch(
                 runner,
                 ..crate::launch::Plan::default()
             };
-            crate::launch::Prepared::new(&plan, &triple, string).map(Some)
+            Prepared::new(&plan, &triple, string).map(RunLaunch::ThroughHelper)
         }
-        Preflight::Blocked(why) if build_root == run_dir => {
-            output::run_msg(&format!(
-                "{why}, so brokkr cannot place its launch helper; launching with plain cargo run"
-            ));
-            Ok(None)
-        }
+        Preflight::Blocked(why) if build_root == run_dir => Ok(RunLaunch::Plain(why)),
         Preflight::Blocked(why) => Err(DevError::Refused(format!(
             "run --commit launches through cargo with brokkr's runner override, which this \
              cargo configuration would defeat: {why}"
@@ -879,7 +896,7 @@ pub fn cmd_install(
         );
         crate::build::cargo_captured(
             &cargo_args,
-            &shape.env,
+            crate::build::CargoCaptureEnv::Evaluate(&shape.env),
             build_root,
             &format!("cargo install failed for {}", package.name),
             crate::build::CompilerWarnings::Print,
@@ -965,28 +982,16 @@ pub(crate) fn run_cargo(
     args: &[String],
     lock: Option<&crate::lockfile::LockGuard>,
 ) -> Result<i32, DevError> {
-    run_cargo_with_env(args, &[], None, lock)
-        .map(|out| out.ending.exit_code().unwrap_or(EXIT_SUCCESS))
-}
-
-/// The supervisor's outcome and elapsed time. `cwd`
-/// is where cargo runs, which picks its config chain; `None` keeps brokkr's.
-fn run_cargo_with_env(
-    args: &[String],
-    env: &[(String, String)],
-    cwd: Option<&Path>,
-    lock: Option<&crate::lockfile::LockGuard>,
-) -> Result<PassthroughOutput, DevError> {
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let env_refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     output::run_passthrough_in(
         "cargo",
         &arg_refs,
-        cwd,
-        &env_refs,
+        None,
+        &[],
         output::SpawnProfile::Cargo { phase: None },
         lock,
     )
+    .map(|out| out.ending.exit_code().unwrap_or(EXIT_SUCCESS))
 }
 
 #[cfg(test)]

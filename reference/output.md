@@ -13,12 +13,9 @@ operator messages use the console printers. The channel owns:
 - prefix framing
 - run-log teeing
 - clearing and redrawing the terminal status line
-- quiet filtering
 
 `output::result_msg` and `output::result_forced` share one result renderer.
-Quiet progress still reaches an open run log. Forced results stay visible
-when the result can't be retrieved from storage. Warnings and errors are
-never quiet-suppressed.
+Use `output::detail` for details that belong only in an open run log.
 
 ## Streams
 
@@ -30,7 +27,7 @@ Examples include `brokkr build`, `brokkr man`, `brokkr results UUID --json`,
 `brokkr run`, `brokkr sidecar` and `brokkr deps --json`. These commands call
 `console::reserve_stdout` at startup, before any lock is taken. From then on:
 
-- every prefixed line and raw replay goes to stderr
+- every line through the console renderer goes to stderr
 - the transient status line is off
 - command data still goes to stdout
 

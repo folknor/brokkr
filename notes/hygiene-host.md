@@ -102,8 +102,8 @@ Reported by: cargo-integration, lock, config-cli-startup, host-fs-output, worktr
 ## HOST-017 - Project state is initialised before the read-only decision
 
 Sites: `src/main_parts/dispatch.rs`, `src/clean/layout.rs`.
-The marker is now published atomically, refused through a symlinked `.brokkr`, and its warning names the absolute path; read-only commands are classified first. Setup stays best-effort because downstream writers resolve their own paths. Visual queries can still finish a legacy import when project state exists, `outline` can populate the per-user Node cache, and `docs/commands/output-channels.md` still says every config-reading command creates `.brokkr/`.
-Enforcement: an initialised `ProjectState` capability for mutating commands.
+Command exceptions now live in `CommandSpec::initializes_project_state`, the output guide is corrected, and setup stays best-effort on purpose (commented). Visual `list`, `report` and `visual-status` can still finish a legacy import (`src/visual/db.rs`), and `outline` can populate the per-user Node cache (`src/litehtml/cmd.rs`).
+Enforcement: read-only visual queries that refuse rather than import.
 Reported by: config-cli-startup, host-fs-output, visual-projects, worktree-clean-git-deps.
 
 ## HOST-018 - Atomic replacement's ownership and metadata policy is implicit
@@ -189,12 +189,6 @@ Some couplings are unchecked: the client's 330 s attempt against a 20 s read win
 Enforcement: typed policy catalogues per owner (purpose, unit, default, override) that generate the index and expose effective values. Inject clocks and sleepers. A source rule against new policy literals at call sites. Assert the relationships between coupled values.
 Reported by: all thirteen scopes.
 
-## HOST-035 - Five hand-written xxh3 streaming loops remain
-
-Sites: `src/preflight/digest.rs`, `src/bench/external.rs`, `src/test_runner/plan.rs`.
-The xxh3 `std` feature is now on and the build stamp streams through `io::copy`, but preflight digests, bench artifact hashing and test-plan hashing still keep five manual read loops.
-Enforcement: one streaming helper.
-Reported by: wave 10 fixer (lateral).
 
 ## HOST-037 - Two ProcDirectory types and two PackageSource types
 
@@ -203,17 +197,11 @@ Sites: `src/sidecar.rs`, `src/process/inflight.rs`, `src/check_cmd/`, `src/cargo
 Enforcement: one `process::ProcDirectory` with both checks, and rename the check-side type.
 Reported by: wave 10 reconciler (lateral).
 
-## HOST-036 - The results guide speaks of pairing with a new row
-
-Sites: `docs/commands/results.md`.
-The historical arm-key examples still describe pairing with a "new row", which no longer matches how typed history is written.
-Enforcement: reword the examples.
-Reported by: wave 10 fixer (lateral).
 
 ## HOST-031 - Production-dead output and config paths
 
 Sites: `src/output/console.rs`, `reference/output.md`, `src/config_parts/schema.rs`, `src/config_parts/parser.rs`, `src/cli/visibility.rs`, `src/main_parts/dispatch.rs`.
-`QUIET` starts false and its only setter is compiled for tests, yet production branches consult it. `hotpath_msg`, `sidecar_forced` and the raw stdout replay wrappers are test-only. `LockPolicy::NonBlocking` has no producer. `ProfileDef.description` has no consumer. `verify_reference_budget` is parsed, counts toward host nonemptiness and can overflow host width, though the verify command is retired. Hidden `clean --archives` and `--keep` only lead to a refusal. Live compatibility work still happens through `[clippy]`, `skip_test`, `skip_phases = ["install_feature"]`, `--variant`, retired project tables, host `port`, `output` and `tilegen`.
-Enforcement: reachability checks for internal variants, and accepted compatibility spellings marked in one schema layer. Removing any accepted key needs config-contract approval.
+The quiet switch, test-only output helpers and `LockPolicy::NonBlocking` are gone, and the two dead config fields are marked in the schema. The lower-level lock API still takes a nonblocking flag dispatch always passes `false` for, and the nonblocking error variants remain. Accepted compatibility keys (`ProfileDef.description`, `verify_reference_budget`, `[clippy]`, `skip_test`, the retired clean flags and project tables) stay, since removing any needs config-contract approval.
+Enforcement: drop the nonblocking flag and gate its variants to tests.
 Reported by: host-fs-output, config-cli-startup, worktree-clean-git-deps.
 

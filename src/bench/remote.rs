@@ -12,6 +12,7 @@
 //! short of the server's own connection deadline, so a server that is not
 //! stuck always answers or closes first.
 
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use super::publication::{self, Admission, Attempt, Policy};
@@ -31,6 +32,18 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 const _: () = assert!(ATTEMPT_TIMEOUT.as_secs() > wire::CONNECTION_DEADLINE.as_secs());
 const _: () = assert!(CONNECT_TIMEOUT.as_secs() < ATTEMPT_TIMEOUT.as_secs());
+
+// Keep ureq's environment precedence, bypass matching, and environment-origin
+// flag. Rebuilding a proxy by hand would lose some of that behavior. The
+// first client captures it lazily: brokkr never sets or removes a proxy
+// variable in its own process, so a startup capture would read the same
+// values and only add work to commands that never reach the server.
+static ENV_PROXY: LazyLock<Option<ureq::Proxy>> = LazyLock::new(ureq::Proxy::try_from_env);
+
+/// Fix the proxy settings for this invocation on the first call.
+pub(crate) fn proxy_from_environment() -> Option<ureq::Proxy> {
+    LazyLock::force(&ENV_PROXY).clone()
+}
 
 /// What one exchange came to.
 enum Exchange {
@@ -64,6 +77,7 @@ impl Client {
 
     pub(crate) fn with_policies(server: &ResultsServer, read: Policy, publish: Policy) -> Self {
         let config = ureq::Agent::config_builder()
+            .proxy(proxy_from_environment())
             // Every status is an answer to classify, not an error.
             .http_status_as_error(false)
             // A request is never re-sent elsewhere, a publication least of all.
@@ -133,6 +147,18 @@ impl Client {
     /// and speaks this brokkr's protocol. It proves reachability, not that a
     /// publication will be stored.
     pub(crate) fn probe(&self) -> Result<(), DevError> {
+        let route = match self.agent.config().proxy() {
+            None => "direct (no proxy configured)",
+            Some(proxy) if proxy.is_no_proxy(&self.server.endpoint) => {
+                "direct (proxy bypass matches)"
+            }
+            Some(proxy) => match proxy.protocol() {
+                ureq::ProxyProtocol::Http => "HTTP CONNECT proxy",
+                ureq::ProxyProtocol::Https => "HTTPS CONNECT proxy",
+                _ => "configured proxy protocol unsupported by this build",
+            },
+        };
+        crate::output::detail(&format!("results server {} route: {route}", self.shown()));
         let body = self.retried(|| get_identity(&self.agent, &self.server, true))?;
         let identity = wire::Identity::decode(&body).map_err(|error| self.named(error))?;
         if !identity.matches_protocol() {
@@ -150,6 +176,7 @@ impl Client {
     /// retries against a server that is down.
     pub(crate) fn identity_once(server: &ResultsServer) -> Result<Vec<u8>, String> {
         let config = ureq::Agent::config_builder()
+            .proxy(proxy_from_environment())
             .http_status_as_error(false)
             .max_redirects(0)
             .timeout_connect(Some(Duration::from_secs(3)))
@@ -318,8 +345,8 @@ fn classify_refusal(status: u16, body: &[u8]) -> Failure {
     }
     let message = format!("HTTP {status} without an error envelope");
     if (400..500).contains(&status) {
-        // Refused before any brokkr server ran it: by the proxy in front, or
-        // by the HTTP layer itself on malformed HTTP.
+        // Treat a bare 4xx as an early refusal. This assumes intermediaries
+        // preserve the upstream result once they forward a write.
         Failure {
             unapplied: true,
             retry: matches!(status, 408 | 429),

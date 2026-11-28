@@ -109,6 +109,11 @@ wildcard as `req = "*"`. For an ambiguous dev edge, the phase reads the
 member's manifest and follows workspace inheritance before checking for a
 version.
 
+An unknown declared dependency kind on a local edge between publishable
+members produces a metadata contract error. The kind controls whether the
+edge survives publication. The shared metadata decoder still preserves
+unknown kinds for consumers that can use them without that decision.
+
 The walk reports one cycle per back edge and prunes on a visited set, so a
 back edge into an already-finished member is never examined and the list
 can be partial. That is a deliberate trade. Exhaustive enumeration means

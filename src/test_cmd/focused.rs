@@ -35,6 +35,7 @@ use serde_json::Value;
 use crate::check_cmd::{DirectRuntime, TestBinary};
 use crate::error::DevError;
 use crate::test_runner;
+use crate::test_runner::ceilings::LISTING_WALL_TIMEOUT;
 
 /// One entry a harness reported in discovery.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,7 +138,7 @@ pub(crate) fn eligibility(binaries: &[TestBinary]) -> Result<Eligibility<'_>, De
 }
 
 /// List one prebuilt harness through JSON discovery, under cargo's launch
-/// envelope and the per-test wall ceiling.
+/// envelope and the listing wall limit.
 ///
 /// Every way the listing can fail to prove itself is an error naming the
 /// command: a nonzero exit, a timeout, output that did not close after exit
@@ -147,7 +148,14 @@ pub(super) fn discover(
     runtime: &DirectRuntime,
     env: &[(&str, &str)],
 ) -> Result<Vec<Listed>, DevError> {
-    let (cwd, envelope) = runtime.envelope(binary, env)?;
+    let (cwd, envelope) = runtime.envelope(binary, env).map_err(|error| {
+        DevError::Build(format!(
+            "could not prepare discovery for {}: {error}\ncommand: {} {}",
+            binary.label(),
+            binary.executable,
+            DISCOVERY_ARGS.join(" ")
+        ))
+    })?;
     let env_pairs: Vec<(&str, &str)> = envelope
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -156,17 +164,23 @@ pub(super) fn discover(
         "{} {} (cwd {})",
         binary.executable,
         DISCOVERY_ARGS.join(" "),
-        cwd.display()
+        crate::output::path(&cwd)
     );
     let run = test_runner::run_listing(
         &binary.executable,
         &DISCOVERY_ARGS,
         &cwd,
         &env_pairs,
-        test_runner::TEST_TIMEOUT,
+        LISTING_WALL_TIMEOUT,
         &test_runner::RunContext::process(),
     )
-    .inspect_err(|_| crate::output::run_msg(&command))?;
+    .map_err(|error| match error {
+        DevError::Interrupted => DevError::Interrupted,
+        other => DevError::Build(format!(
+            "could not list the tests in {}: {other}\ncommand: {command}",
+            binary.label()
+        )),
+    })?;
     let fail = |why: String| {
         let stderr = String::from_utf8_lossy(&run.stderr);
         DevError::Build(format!(
@@ -183,7 +197,7 @@ pub(super) fn discover(
         return Err(fail(format!(
             "the listing ran past {}s and was killed - a libtest listing answers at once, so a \
              static constructor or a custom harness is doing work (or hanging) first",
-            test_runner::TEST_TIMEOUT.as_secs()
+            LISTING_WALL_TIMEOUT.as_secs()
         )));
     }
     if run.unsettled {

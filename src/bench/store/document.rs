@@ -70,8 +70,8 @@ pub struct Conditions {
     pub avail_memory_mb: Option<i64>,
     /// The captured environment, credential values already redacted.
     pub captured_env: BTreeMap<String, String>,
-    /// The newest row of this user's command history when the run started:
-    /// the latest brokkr command to complete, as far as that file knows.
+    /// The latest eligible completion in this user's command history
+    /// snapshot, taken just before the run starts.
     /// Absent when not recorded or the history held none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_command: Option<PreviousCommand>,
@@ -87,7 +87,7 @@ pub struct Conditions {
 #[serde(deny_unknown_fields)]
 pub struct PreviousCommand {
     pub command: String,
-    /// When its row was written, at its end, to the second.
+    /// The command's recorded completion time, to the second.
     pub ended_unix_s: i64,
     pub elapsed_ms: Option<i64>,
 }

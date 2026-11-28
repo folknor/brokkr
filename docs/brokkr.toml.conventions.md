@@ -844,25 +844,30 @@ The keys:
 - **`package_field_order`** (a list; empty means off): the required relative
   order of `[package]` keys.
 - **`lints_workspace_required`** (default `false`): a crate with a `[lib]` or
-  `[[bin]]` target must set `[lints] workspace = true`.
+  `[[bin]]` table must set `[lints] workspace = true`.
 - **`bin_doc_false`, `bin_test_false`** (default `false`): every `[[bin]]`
   must set `doc = false` or `test = false`; a missing or `true` flag is a
   violation.
 - **`example_doc_false`** (default `false`): every `[[example]]` must set
   `doc = false`.
 - **`cargo_machete_ignored_declared`** (default `false`): each
-  `[package.metadata.cargo-machete] ignored` entry must name a declared
-  dependency.
+  `[package.metadata.cargo-machete] ignored` value must be an array of
+  strings. Each string must name a declared dependency.
 - **`[[manifest.version_align]]`**: repeatable groups, shown below.
 - **`[manifest.adapter_group]`**: a workspace-level boundary, shown below.
 
-Each `[[manifest.version_align]]` entry lists `crates` whose version
-requirements must agree at `granularity`, `"minor"` (the default) or
-`"major"`. When two or more listed dependency keys have version
-requirements, brokkr compares every version it finds for those keys across
-package, target and workspace dependency tables. It reads bare strings,
-version fields and inherited workspace requirements in regular and inline
-TOML tables.
+Each `[[manifest.version_align]]` entry lists dependency keys in `crates`.
+Use the key written in the manifest, including an alias if you renamed the
+dependency. When brokkr can compare versions for at least two listed keys,
+it compares every declaration for those keys across package, target and
+workspace dependency tables.
+
+brokkr parses each requirement and compares the major or minor version of
+its first comparator, according to `granularity`. Minor is the default and
+treats an omitted minor as zero, so `">=1, <2"` has the key `1.0`. A
+requirement without a numeric comparator, such as `"*"`, supplies no key.
+brokkr reads bare strings, version fields and inherited requirements in
+regular and inline TOML tables.
 
 For inheritance, brokkr uses the manifest's own workspace, the root named
 by `package.workspace` within the project, or the nearest ancestor
@@ -899,9 +904,12 @@ forbidden_in = ["nautilus-core", "nautilus-model"]
 The section and target-shape checks skip a `cargo-fuzz = true` crate, which
 matches a standalone fuzz workspace. Those checks are `section_order`,
 `crate_type_order`, `package_field_order`, `lints_workspace_required` and the
-bin and example flags. The dependency-content checks, `sort_dependencies`,
+bin and example flags. The target-shape checks use the tables you declare
+in each manifest, including inline target entries. Targets Cargo discovers
+from source paths alone are outside their scope. The dependency-content
+checks, `sort_dependencies`,
 `cargo_machete_ignored_declared` and `version_align`, apply to every
-manifest.
+  manifest.
 
 A matched manifest that isn't valid UTF-8 or doesn't parse as TOML is one
 `unparseable` violation for that file. It isn't a skip, which would pass
@@ -1120,7 +1128,8 @@ The keys:
 - **`from`** (required): a workspace package name, or an array of names,
   whose direct dependency list is checked. The wildcard `"*"` means every
   workspace package; use it to ban an external crate across the whole
-  workspace.
+  workspace. An array containing `"*"` selects the whole workspace and
+  skips lookup of the other names. Repeated names select a package once.
 - **`forbid`**: a package name, or an array of names, that may not appear in
   those direct dependencies. It can name workspace or external crates.
 - **`allow`**: the inverse polarity, the package names that are the *only*
@@ -1131,7 +1140,8 @@ The keys:
 - **`except`** (optional): workspace packages to drop from the `from` set.
   With `from = "*"` it says "no crate may depend on X, except these". Every
   entry must match a package `from` selects; brokkr refuses unmatched
-  entries.
+  entries. If the exceptions cover the entire selection, the rule checks
+  zero packages.
 - **`kinds`** (optional): the dependency kinds the rule applies to,
   `normal`, `dev` or `build`, as a string or array. Empty, the default, means
   every kind, so the rule never silently stops catching a kind.
@@ -1142,9 +1152,10 @@ The keys:
   non-optional dependencies, so it says "if this crate is present it must be
   `optional = true`".
 
-The phase refuses on the first bad `from` or `except` name. `brokkr check
---audit` lists every bad name across all rules (see
-`brokkr man check audit`).
+The phase refuses on the first bad `from` or `except` name, giving the rule
+name or its position in the array. It also reports violations from rules
+whose selectors resolve. `brokkr check --audit` lists every bad name across
+all rules. See `brokkr man check audit`.
 
 `kinds` and `optional` both scope the *same* present-dependency match, and
 absence is never a violation. So manifest conventions follow directly from

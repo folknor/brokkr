@@ -53,11 +53,23 @@ Sites: `src/test_runner/run.rs`, `src/test_runner/events.rs`.
 `run.rs` discards harness acceptor thread panics. The observation sink returns no write acknowledgment, so emitting a doctest decline before replying fixes call order but cannot prove the journal write succeeded.
 Reported by: wave 10 fixer (lateral).
 
-## BUG-142 - A dangling symlink at the bench scratch path escapes the preview warning
+## BUG-156 - The watchdog reads process age by numeric PID
 
-Sites: `src/bench/runner/host.rs`.
-The scratch probe follows symlinks and treats `NotFound` as clear, so a dangling symlink at the container path passes the preview.
-Reported by: wave 9 fixer (lateral).
+Sites: `src/check_cmd/watchdog.rs`.
+The process-age helper says it reads `/proc/self/stat` but looks up the numeric PID, which an ancestor procfs can resolve to a different process.
+Reported by: wave 11 fixer (lateral).
+
+## BUG-157 - Listing and sluggrs drains lose failures
+
+Sites: `src/sluggrs/cmd.rs`, `src/test_runner/procgroup.rs`, `src/check_cmd/binaries.rs`, `src/test_cmd/focused.rs`.
+Sluggrs propagates capture errors out of the snapshot loop, so a drain fault aborts the run instead of recording one `ERROR` row. Direct listing drains discard read failures, so a reader can stop without flagging incomplete capture, and the drain cutoff in `join_drains` warns without naming harness or stream (labelled handles need `run.rs` and `harness_shim.rs` changed together). `run_listing` can return on a wait error before cancelling and joining its drains.
+Reported by: wave 11 fixers (lateral).
+
+## BUG-158 - Sidecar compare skips the second operand check, and a dangling scratch ancestor passes the preview
+
+Sites: `src/sidecar_cmd/mod.rs`, `src/bench/runner/host.rs`.
+If the first compare side resolves to no data, the handler returns before checking a malformed `/ITER/CHILD` suffix on the second. The bench scratch preview now catches a dangling container symlink but not a dangling ancestor of it.
+Reported by: wave 11 fixers (lateral).
 
 ## Convention gates
 
@@ -89,11 +101,35 @@ Sites: `src/lock/cgroup.rs`.
 Setup now tries other mounts of a verified parent after access and path errors, and counts distinct PIDs. Other entry errors and post-migration verification failures still end the search, and the alias probes are synchronous with unmeasured cost.
 Reported by: wave 8 fixer (lateral).
 
-## BUG-149 - Child start identity skips the namespace check, and the measure guide states a retired pipe limit
+## BUG-159 - Publication cycles can hide an edge whose inherited declaration vanished
 
-Sites: `src/lock/mod.rs`, `docs/commands/measure.md`.
-`src/lock/mod.rs` captures a child's start identity by numeric PID without the namespace check the sidecar sampler now does. The measure guide describes a 16 MiB pipe limit for measurements, while the only live bench path spools both streams.
-Reported by: wave 10 fixer (lateral).
+Sites: `src/deps/publish_cycle.rs`.
+The check errors when a wildcard dev dependency is missing from the member manifest, but treats a missing inherited declaration in the workspace manifest as versionless, so a file changed after metadata collection can hide an edge.
+Reported by: wave 11 fixer (lateral).
+
+## BUG-160 - Host stamps and history Git reads can disagree in time
+
+Sites: `src/bench/results/host.rs`, `src/history_cmd.rs`.
+The separately sampled `fstrim.timer` stamp can still show a negative age. History reads HEAD and dirtiness separately after the command releases its guards, so a concurrent checkout can pair a commit with another tree's cleanliness.
+Reported by: wave 11 fixer (lateral).
+
+## BUG-161 - Cargo env evaluation drops stderr on deadline, and warm-up can lose the first diagnostic
+
+Sites: `src/cargo_env.rs`, `src/check_cmd/prepare.rs`.
+The evaluator's deadline branch discards captured stderr. Check's warm-up can capture the first diagnostic and drop it if shutdown arrives before the outcome is saved.
+Reported by: wave 11 fixer (lateral).
+
+## BUG-162 - Outline prepares its cache first and can mix install output into data
+
+Sites: `src/litehtml/cmd.rs`, `src/main_parts/bootstrap.rs`.
+`outline` prepares the Node cache before checking that its input exists, and startup omits it from stdout reservation, so a cold-cache install message can interleave with outline data.
+Reported by: wave 11 fixer (lateral).
+
+## BUG-163 - Leftover cgroup sweep and leaderless kills are only partly bounded
+
+Sites: `src/lock/cgroup.rs`, `src/lock_cmd.rs`, `src/serve/supervisor.rs`.
+`sweep_leftovers` has its own depth limit and no width limit. `kill_leaderless_group` takes two `/proc` snapshots per candidate group and discards member pidfd-open failures. The serve supervisor's every-ending group-kill comment omits its wait-error branch, which kills only the direct child.
+Reported by: wave 11 fixer (lateral).
 
 ## BUG-151 - Serve stop discards signal errors and can collide on a token
 
@@ -104,7 +140,7 @@ Reported by: wave 10 fixer (lateral).
 ## BUG-144 - Descendant signal errors and wide cgroup trees
 
 Sites: `src/shutdown.rs`, `src/lock/cgroup.rs`.
-The descendant sweep discards signal errors while counting deliveries, so they never reach hard kill's aggregate, and a child that reparents outside brokkr's tree before the second walk escapes both. The cgroup membership walk caps PID rows and depth but has no directory-count cap for a wide tree of empty groups.
+Hard kill now keeps descendant identities through reparenting, reports signal errors and the cgroup walk budgets 4,096 directories. A process that leaves before any census sees it can still escape unless the group-and-launch-token sweep finds it, and the check watchdog still reports only a best-effort count.
 Reported by: wave 9 fixers (lateral).
 
 ## Host and output
@@ -135,10 +171,11 @@ Sites: `src/bench/mod.rs`.
 Overlap validation runs after suite execution, so a dual-purpose file can already have run as a test when the overlap is reported, and the check compares paths, missing hard-link aliases.
 Reported by: wave 9 fixer (lateral).
 
-## BUG-147 - Worktree completion collapses a HEAD read failure
+## BUG-147 - The build script's Git reads run unsupervised
 
-Sites: `src/worktree.rs`, `build.rs`.
-`complete_at` collapses any HEAD read failure into an incomplete slot, so a later clean status read can lead to stale replacement. The root `build.rs` has five Git reads outside the runtime supervisor.
+Sites: `build.rs`.
+Worktree completion now stops on a HEAD read failure. The root `build.rs` still makes five direct Git reads (short HEAD, status, absolute and common Git dir, symbolic HEAD) because the runtime supervisor doesn't exist while Cargo builds it.
+Enforcement: a shared capture core Cargo can compile independently, with one Git budget and bounded draining.
 Reported by: wave 9 fixer (lateral).
 
 ## Worktree, deps and crit
@@ -150,12 +187,6 @@ The fixture generator recursively deletes an existing output directory. Host pro
 Reported by: wave 10 fixer (lateral).
 
 ## Visual projects and datasets
-
-## BUG-154 - Grouped visual children return truncated output quietly
-
-Sites: `src/output/child.rs`.
-`run_captured_in_group` returns only the captured streams and drops `output_cut` and the drain issues, so a litehtml or sluggrs child whose pipe stayed open past the drain grace returns truncated output with no sign of it.
-Reported by: wave 10 reconciler (lateral).
 
 ## BUG-155 - Gate-only entries outside fixture lint can be unreachable silently
 

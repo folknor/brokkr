@@ -10,22 +10,15 @@
 //! while the leader is unreaped, and is skipped after.
 
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::process::{Child, ExitStatus};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::process::pidfd::{self, PidfdWait};
+use crate::process::pidfd::{self, GroupDelivery, PidfdWait, ProcessGroup};
 
 use super::evidence::{ProcDir, Root};
-
-/// `PIDFD_SIGNAL_PROCESS_GROUP` from `linux/pidfd.h`.
-const PIDFD_SIGNAL_PROCESS_GROUP: libc::c_uint = 1 << 2;
-
-/// Set once a group pidfd signal with a valid signal came back `EINVAL`: this
-/// kernel predates the flag, and every later send takes the numeric path.
-static GROUP_PIDFD_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
 
 /// Supervised group leaders this process has spawned and not yet reaped. A
 /// proxy for how many test groups brokkr had running: it counts an exited
@@ -70,7 +63,7 @@ pub(crate) struct LeaderHandle {
     /// reused pid is never read as the leader. Opening it takes no lock of
     /// the target's. `None` when the open failed.
     dir: Option<Arc<ProcDir>>,
-    pidfd: Option<OwnedFd>,
+    pidfd: Option<Arc<OwnedFd>>,
     /// A failed poll disables exit waits through the pidfd. Group signalling
     /// can still use it.
     poll_failed: AtomicBool,
@@ -88,7 +81,7 @@ impl LeaderHandle {
         Self {
             pgid,
             dir: ProcDir::open(pgid).ok().map(Arc::new),
-            pidfd: pidfd::open_own(pgid).ok(),
+            pidfd: pidfd::open_own(pgid).ok().map(Arc::new),
             poll_failed: AtomicBool::new(false),
             reaped: Mutex::new(false),
         }
@@ -111,31 +104,22 @@ impl LeaderHandle {
         self.pgid
     }
 
+    pub(crate) fn register_reaper(&self) -> crate::shutdown::GroupReaper {
+        crate::shutdown::GroupReaper::register(self.pgid, self.pidfd.as_ref().map(Arc::clone))
+    }
+
     pub(crate) fn signal_group(&self, signal: libc::c_int) -> SignalOutcome {
-        if let Some(fd) = &self.pidfd
-            && !GROUP_PIDFD_UNSUPPORTED.load(Ordering::Relaxed)
-        {
-            // SAFETY: a valid pidfd, a null siginfo (the kernel fills a
-            // SI_USER one) and a flag word; no other pointers.
-            let ret = unsafe {
-                libc::syscall(
-                    libc::SYS_pidfd_send_signal,
-                    fd.as_raw_fd(),
-                    signal,
-                    std::ptr::null::<libc::siginfo_t>(),
-                    PIDFD_SIGNAL_PROCESS_GROUP,
-                )
-            };
-            if ret == 0 {
-                return SignalOutcome::Sent;
-            }
-            let error = io::Error::last_os_error();
-            match error.raw_os_error() {
-                Some(libc::ESRCH) => return SignalOutcome::Gone,
-                // Every caller passes a valid signal, so EINVAL is the flag
-                // this kernel does not know.
-                Some(libc::EINVAL) => GROUP_PIDFD_UNSUPPORTED.store(true, Ordering::Relaxed),
-                _ => return SignalOutcome::Failed(error.to_string()),
+        let Some(group) = ProcessGroup::new(self.pgid) else {
+            return SignalOutcome::Failed("invalid process group ID".into());
+        };
+        if let Some(fd) = &self.pidfd {
+            match pidfd::signal_group(fd, signal) {
+                Ok(GroupDelivery::Sent) => return SignalOutcome::Sent,
+                Ok(GroupDelivery::Gone) => return SignalOutcome::Gone,
+                Ok(GroupDelivery::Unavailable) => {}
+                Err(errno) => {
+                    return SignalOutcome::Failed(io::Error::from_raw_os_error(errno).to_string());
+                }
             }
         }
         let reaped = self
@@ -145,7 +129,7 @@ impl LeaderHandle {
         if *reaped {
             return SignalOutcome::SkippedReaped;
         }
-        match crate::process::signal_process_group(self.pgid, signal) {
+        match group.signal_numeric(signal) {
             Ok(true) => SignalOutcome::Sent,
             Ok(false) => SignalOutcome::Gone,
             Err(e) => SignalOutcome::Failed(e.to_string()),
@@ -220,7 +204,7 @@ mod tests {
         let leader = LeaderHandle {
             pgid: 0,
             dir: None,
-            pidfd: Some(writer.into()),
+            pidfd: Some(Arc::new(writer.into())),
             poll_failed: AtomicBool::new(false),
             reaped: Mutex::new(true), // There is no child to count or reap.
         };

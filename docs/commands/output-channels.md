@@ -27,20 +27,22 @@ Both live under the project root's `.brokkr/`, never a `--commit`
 worktree's. `brokkr man measure sidecar` has the sidecar's sampling and
 marker protocol.
 
-The `.brokkr/` directory ignores itself. A config-reading command that may
-write project state creates it with a `.gitignore` of `*` before its first
-write, left alone if one is already there. Read-only invocations and pure
-queries (`wc`, `results`, `sidecar`, `visual-status`, `crit --baselines`,
-and the like) leave it alone. The setup is best effort: a failure warns and
-the command continues. So its logs, journals and databases stay out of `git status` and out of a
-`git add -A`, even in a repo whose own `.gitignore` never mentions it. A
-project that commits its `results.db` keeps doing so: git keeps tracking a
-tracked file whatever an ignore rule says, and the first add is `git add -f`.
+Before commands such as `check`, a bench run or `clean` write project state,
+brokkr tries to set up `.brokkr/.gitignore` with `*`. It preserves an existing
+marker and continues with a warning if setup fails. The marker keeps new
+state files out of `git status` and `git add -A`. Git still tracks files you
+already committed.
+
+Queries such as `wc`, `results`, `sidecar` and `crit --baselines` skip marker
+setup, as do previews such as `clean --dry-run` and `bench --dry-run`.
+If `.brokkr/results.db` contains legacy visual tables, `list`, `report` and
+`visual-status` can import them into the subject's visual database.
+`outline` can populate the per-user Node.js script cache.
 
 ## Console output
 
 The prefixed printers (`[build]`, `[run]`, `[lock]`, `[strays]`, `[guard]`,
-`[bench]`, `[verify]`, `[sidecar]`, `[dry-run]`, ...) all go through one
+`[bench]`, `[sidecar]`, `[dry-run]`, ...) all go through one
 renderer, which keeps a drawn status line intact. Commands such as `check`,
 `test`, `brokkr bench` and `crit` also tee output to
 `.brokkr/check-logs/KIND-MS.log`. See "Run log" in `brokkr man check` for
@@ -66,9 +68,9 @@ Lines go to stdout, with these exceptions on stderr:
   including `build`, `run`, `install --names`, `man`, `sidecar`, `deps --json`
   and `results UUID --json`
 
-Quiet mode hides progress on the console and sends it to the open run log.
-Warnings, errors, requested test verdicts and lock, guard and stray actions
-stay visible. Non-fatal bookkeeping failures are warnings.
+Some details, such as the reason for skipping a diagnostic with an unknown
+severity, go only to an open run log. Non-fatal bookkeeping failures are
+warnings.
 
 JSON, query tables, outline and other data output keep their exact bytes and
 streams. Formatting for operator prose doesn't touch data:

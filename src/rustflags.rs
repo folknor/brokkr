@@ -612,16 +612,11 @@ pub(crate) fn read_inline_includes(
 /// own probe (`get_file_path`): the extensionless legacy `config` when it can
 /// be opened, else `config.toml` when it exists. The probe is cargo's, not a
 /// regular-file test: a directory at either spelling is selected and then
-/// fails to read, as cargo fails; an unopenable legacy file is passed over,
-/// as cargo passes over it; and opening a FIFO at `config` blocks, as it
-/// blocks cargo. Callers that write the file apply their own checks.
+/// fails to read, as cargo fails. An unopenable legacy file is passed over.
+/// The legacy probe is nonblocking. Callers that write the file check the
+/// selected entry's own type before reading it.
 pub(crate) fn selected_config_file(dir: &Path) -> Option<PathBuf> {
-    let legacy = dir.join("config");
-    if std::fs::File::open(&legacy).is_ok() {
-        return Some(legacy);
-    }
-    let modern = dir.join("config.toml");
-    modern.exists().then_some(modern)
+    crate::cargo_config_strip::selected_config_file(dir)
 }
 
 /// Load `path` (as reached, never canonicalized) and its includes into `out`,

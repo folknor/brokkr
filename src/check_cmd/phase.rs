@@ -1043,9 +1043,18 @@ fn run_prepare_phase(a: &BuildPhaseArgs<'_>, certifying: bool) -> Result<Prepare
             Some(p)
         }
         Err(e) => {
-            // The run goes on without a record, and says so: its stop, if it
-            // has one, cannot be reported from it.
-            output::error(&format!("prepare: the plan could not be persisted: {e}"));
+            let record_dir = crate::clean::layout::ProjectState::new(a.state_root)
+                .accounting_dir()
+                .join(&prep.plan.run_id);
+            let line = format!(
+                "prepare: could not open run accounting at {}: {e}",
+                output::path(&record_dir)
+            );
+            if certifying {
+                output::error(&line);
+            } else {
+                output::detail(&format!("{line}\n  continuing without an execution record"));
+            }
             None
         }
     };
@@ -1057,9 +1066,9 @@ fn run_prepare_phase(a: &BuildPhaseArgs<'_>, certifying: bool) -> Result<Prepare
             output::count(executions, "expected execution"),
             fmt_wall(phase_elapsed())
         );
-        // A certifying run states what it planned; any other run's inventory
-        // is bookkeeping, for the log.
-        if certifying {
+        // A certifying run states what it persisted. The in-memory inventory
+        // also goes to the log if the execution record could not open.
+        if certifying && paths.is_some() {
             output::run_msg(&line);
         } else {
             output::detail(&line);

@@ -1188,8 +1188,8 @@ more `[[check]]` entries. Its fields are:
 - `include_ignored`
 - `test_threads`
 - `env`
-- `isolation`, `lanes`, `certifies`, `skip_phases`, `extends`,
-  `description`: see below
+- `isolation`, `lanes`, `certifies`, `skip_phases`, `extends`: see below
+- `description`: optional string metadata that leaves test selection unchanged
 
 `extends = "OTHER"` walks the chain with cycle detection. Collections are
 replaced, with the child winning, and `env` merges key by key.

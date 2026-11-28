@@ -1,28 +1,20 @@
-//! Installing and removing the filtered cargo config, by rename only.
+//! Installing and removing the filtered Cargo config by no-clobber rename.
 //!
-//! For the selected file `F` in a tree's `.cargo` directory, three names are
-//! reserved and brokkr-owned: `F.brokkr-original` (S, the original object
-//! moved off `F`), `F.brokkr-installing` (T, scratch that only ever leaves by
-//! a no-clobber rename onto `F`) and `F.brokkr-displaced` (D, whatever object
-//! was on `F` when a restore began, potentially user data). Every move is
-//! `renameat2(RENAME_NOREPLACE)`, so no move ever replaces an object; the only
-//! object brokkr ever deletes without moving is one it has just verified as
-//! its own install, or its own scratch inside a non-conflict branch.
+//! Each base name uses three reserved sidecars: the moved original, scratch
+//! on its way to the live name, and the live object moved away for inspection
+//! during restore. The names and v1 marker are the on-disk recovery protocol.
+//! Recovery works without the policy that installed the copy.
 //!
-//! The installed file is self-verifying: its first line names the hash of
-//! the original it was filtered from and the hash of the rest of itself, and
-//! its mode equals the original's. Recovery is therefore independent of the
-//! current policy, and runs the same way whether called before a new
-//! install, at the end of a locked window, before a worktree is admitted for
-//! reuse, or from the watchdog's backstop.
-//!
-//! What is promised: a competing pathname replacement of `F` (an editor
-//! saving) is never lost - it ends in a conflict that preserves every object.
-//! What is not: writes through a descriptor already open on an inode brokkr
-//! moved, and any external change to the reserved names.
+//! A directory descriptor pins the target of .cargo for an in-process edit,
+//! even when .cargo is a symlink. Crash recovery finds the sidecars through
+//! the directory's path. If that spelling is redirected after a crash, use
+//! a checkout path that still reaches the directory holding the sidecars.
+//! Edits through an already open descriptor and changes to reserved names
+//! are outside the transaction's pathname replacement guarantee.
 
-use std::io::Write as _;
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::fs::{File, Metadata, Permissions};
+use std::io::{self, Read as _, Write as _};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,17 +22,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::error::DevError;
 use crate::output;
 
-/// The two names cargo reads in a `.cargo` directory, legacy first.
-pub const BASES: [&str; 2] = ["config", "config.toml"];
-pub const ORIGINAL: &str = ".brokkr-original";
-pub const INSTALLING: &str = ".brokkr-installing";
-pub const DISPLACED: &str = ".brokkr-displaced";
+use super::directory::{Directory, same_inode};
+
+/// The two names Cargo reads in a .cargo directory, legacy first.
+pub(crate) const BASES: [&str; 2] = ["config", "config.toml"];
+pub(crate) const ORIGINAL: &str = ".brokkr-original";
+const INSTALLING: &str = ".brokkr-installing";
+const DISPLACED: &str = ".brokkr-displaced";
 const MARKER: &str = "# brokkr strip_rustflags v1 ";
 
-/// Serializes every install, restore and recovery in this process, and lets
-/// the watchdog's backstop take the transaction away from a stuck main thread.
+/// Serializes installs and restores in this process, including watchdog recovery.
 static TXN: Mutex<()> = Mutex::new(());
-/// Set by the backstop once it owns [`TXN`] for good.
 static TAKEN_OVER: AtomicBool = AtomicBool::new(false);
 
 fn txn() -> Option<std::sync::MutexGuard<'static, ()>> {
@@ -50,19 +42,22 @@ fn txn() -> Option<std::sync::MutexGuard<'static, ()>> {
     (!TAKEN_OVER.load(Ordering::SeqCst)).then_some(guard)
 }
 
-struct Names {
-    live: PathBuf,
-    original: PathBuf,
-    installing: PathBuf,
-    displaced: PathBuf,
+#[derive(Debug)]
+pub(crate) struct Names {
+    pub(crate) live: PathBuf,
+    pub(crate) original: PathBuf,
+    pub(crate) installing: PathBuf,
+    pub(crate) displaced: PathBuf,
 }
 
-fn names(cargo_dir: &Path, base: &str) -> Names {
-    Names {
-        live: cargo_dir.join(base),
-        original: cargo_dir.join(format!("{base}{ORIGINAL}")),
-        installing: cargo_dir.join(format!("{base}{INSTALLING}")),
-        displaced: cargo_dir.join(format!("{base}{DISPLACED}")),
+impl Names {
+    pub(crate) fn new(cargo_dir: &Path, base: &str) -> Self {
+        Self {
+            live: cargo_dir.join(base),
+            original: cargo_dir.join(format!("{base}{ORIGINAL}")),
+            installing: cargo_dir.join(format!("{base}{INSTALLING}")),
+            displaced: cargo_dir.join(format!("{base}{DISPLACED}")),
+        }
     }
 }
 
@@ -74,274 +69,390 @@ fn marker_line(original: &[u8], body: &[u8]) -> String {
     format!("{MARKER}original={} body={}\n", hash(original), hash(body))
 }
 
-fn io_error(context: &str, error: &std::io::Error) -> DevError {
-    DevError::Io(std::io::Error::new(
-        error.kind(),
-        format!("{context}: {error}"),
-    ))
+fn io_error(context: &str, error: &io::Error) -> DevError {
+    DevError::Io(io::Error::new(error.kind(), format!("{context}: {error}")))
 }
 
-fn exists(path: &Path) -> Result<bool, DevError> {
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(io_error(
-            &format!("cannot inspect {}", crate::output::path(path)),
-            &e,
+pub(super) fn open_dir(path: &Path) -> Result<Option<Directory>, DevError> {
+    match Directory::open(path) {
+        Ok(dir) => Ok(Some(dir)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io_error(
+            &format!("cannot open Cargo config directory {}", output::path(path)),
+            &error,
         )),
     }
 }
 
-/// `rename(from, to)` that fails rather than replace an existing `to`.
-pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
-    use std::os::unix::ffi::OsStrExt as _;
-    let from_c = std::ffi::CString::new(from.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "nul in path"))?;
-    let to_c = std::ffi::CString::new(to.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "nul in path"))?;
-    // SAFETY: both pointers are valid NUL-terminated strings for the call.
-    let rc = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            from_c.as_ptr(),
-            libc::AT_FDCWD,
-            to_c.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
+fn stat(dir: &Directory, path: &Path) -> Result<Option<libc::stat>, DevError> {
+    dir.stat(path, false)
+        .map_err(|error| io_error(&format!("cannot inspect {}", output::path(path)), &error))
 }
 
-fn mv(from: &Path, to: &Path) -> Result<(), DevError> {
-    rename_noreplace(from, to).map_err(|e| {
+fn exists(dir: &Directory, path: &Path) -> Result<bool, DevError> {
+    Ok(stat(dir, path)?.is_some())
+}
+
+/// Move an object without replacing the destination. Also used by toolchain
+/// pinning and the stores, which supply their own path anchors.
+pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    super::directory::rename_noreplace(from, to)
+}
+
+fn mv(dir: &Directory, from: &Path, to: &Path) -> Result<(), DevError> {
+    dir.rename(from, to).map_err(|error| {
         io_error(
             &format!(
                 "cargo config strip: cannot move {} to {}",
-                crate::output::path(from),
-                crate::output::path(to)
+                output::path(from),
+                output::path(to)
             ),
-            &e,
+            &error,
         )
     })
 }
 
-fn remove(path: &Path) -> Result<(), DevError> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(io_error(
-            &format!(
-                "cargo config strip: cannot remove {}",
-                crate::output::path(path)
-            ),
-            &e,
-        )),
+fn remove(dir: &Directory, path: &Path) -> Result<(), DevError> {
+    dir.remove(path).map_err(|error| {
+        io_error(
+            &format!("cargo config strip: cannot remove {}", output::path(path)),
+            &error,
+        )
+    })
+}
+
+fn current(dir: &Directory, path: &Path, meta: &Metadata) -> Result<bool, DevError> {
+    dir.still_names(path, meta)
+        .map_err(|error| io_error(&format!("cannot inspect {}", output::path(path)), &error))
+}
+
+/// Keep the descriptor open through the operation using the bytes and mode,
+/// so a replacement cannot be mistaken for this inode after its number is reused.
+struct Regular {
+    _file: File,
+    meta: Metadata,
+    bytes: Vec<u8>,
+}
+
+impl Regular {
+    fn mode(&self) -> u32 {
+        self.meta.permissions().mode() & 0o7777
+    }
+
+    fn text(&self, path: &Path) -> Result<&str, DevError> {
+        std::str::from_utf8(&self.bytes).map_err(|_| {
+            DevError::Config(format!("Cargo config {} is not UTF-8", output::path(path)))
+        })
     }
 }
 
-/// Remove scratch brokkr just created, on a path already failing: a leftover
-/// is only noise, since recovery discards it in the next non-conflict pass.
-fn discard_scratch(path: &Path) {
-    if let Err(error) = remove(path) {
-        output::warn(&error.to_string());
-    }
-}
-
-/// A regular file's bytes and permission bits, or `None` for anything else.
-fn regular(path: &Path) -> Result<Option<(Vec<u8>, u32)>, DevError> {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(io_error(
-                &format!("cannot inspect {}", crate::output::path(path)),
-                &e,
-            ));
-        }
+fn regular(dir: &Directory, path: &Path) -> Result<Option<Regular>, DevError> {
+    let Some(before) = stat(dir, path)? else {
+        return Ok(None);
     };
-    if !meta.file_type().is_file() {
+    if before.st_mode & libc::S_IFMT != libc::S_IFREG {
         return Ok(None);
     }
-    let bytes = std::fs::read(path)
-        .map_err(|e| io_error(&format!("cannot read {}", crate::output::path(path)), &e))?;
-    Ok(Some((bytes, meta.permissions().mode() & 0o7777)))
-}
-
-/// Whether `candidate` is brokkr's untouched install over `original`: its
-/// marker names `original`'s hash and the hash of its own body, and its mode
-/// is `original`'s.
-fn installed_over(candidate: &Path, original: &[u8], mode: u32) -> Result<bool, DevError> {
-    let Some((bytes, candidate_mode)) = regular(candidate)? else {
-        return Ok(false);
-    };
-    let Some(newline) = bytes.iter().position(|b| *b == b'\n') else {
-        return Ok(false);
-    };
-    let (line, body) = bytes.split_at(newline + 1);
-    Ok(candidate_mode == mode && line == marker_line(original, body).as_bytes())
-}
-
-/// [`installed_over`] for two paths, for the git exemption: `live` is an
-/// untouched install over the object at `original`.
-pub fn verifies(live: &Path, original: &Path) -> bool {
-    match regular(original) {
-        Ok(Some((bytes, mode))) => installed_over(live, &bytes, mode).unwrap_or(false),
-        _ => false,
+    let read_error = |error| io_error(&format!("cannot read {}", output::path(path)), &error);
+    // NOFOLLOW and NONBLOCK handle a link or FIFO swapped in after stat.
+    let mut file = dir
+        .open_file(path, libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .map_err(read_error)?;
+    let meta = file.metadata().map_err(read_error)?;
+    if !meta.is_file() || !same_inode(&before, &meta) {
+        return Err(changed(path));
     }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(read_error)?;
+    let meta = file.metadata().map_err(read_error)?;
+    if !current(dir, path, &meta)? {
+        return Err(changed(path));
+    }
+    Ok(Some(Regular {
+        _file: file,
+        meta,
+        bytes,
+    }))
 }
 
-fn is_marked(path: &Path) -> Result<bool, DevError> {
-    Ok(regular(path)?.is_some_and(|(bytes, _)| bytes.starts_with(MARKER.as_bytes())))
+fn changed(path: &Path) -> DevError {
+    DevError::Refused(format!(
+        "strip_rustflags: {} changed while brokkr was inspecting it",
+        output::path(path)
+    ))
 }
 
-fn conflict(cargo_dir: &Path, base: &str) -> DevError {
-    let n = names(cargo_dir, base);
+fn require_regular(dir: &Directory, path: &Path) -> Result<Regular, DevError> {
+    if let Some(file) = regular(dir, path)? {
+        return Ok(file);
+    }
+    let Some(meta) = stat(dir, path)? else {
+        return Err(changed(path));
+    };
+    let shown = output::path(path);
+    let description = if meta.st_mode & libc::S_IFMT == libc::S_IFLNK {
+        "a symlink"
+    } else {
+        "not a regular file"
+    };
+    Err(DevError::Refused(format!(
+        "strip_rustflags: {shown} is {description}; brokkr only edits a regular file"
+    )))
+}
+
+pub(super) fn read_config(dir: &Directory, path: &Path) -> Result<String, DevError> {
+    Ok(require_regular(dir, path)?.text(path)?.to_owned())
+}
+
+/// Read the candidate once and verify its bytes and mode against the v1 marker.
+fn installed_over(
+    dir: &Directory,
+    candidate: &Path,
+    original: &Regular,
+) -> Result<Option<Regular>, DevError> {
+    let Some(candidate) = regular(dir, candidate)? else {
+        return Ok(None);
+    };
+    let Some(newline) = candidate.bytes.iter().position(|b| *b == b'\n') else {
+        return Ok(None);
+    };
+    let (line, body) = candidate.bytes.split_at(newline + 1);
+    let verified = candidate.mode() == original.mode()
+        && line == marker_line(&original.bytes, body).as_bytes();
+    Ok(verified.then_some(candidate))
+}
+
+/// Verify the Git exemption and give the caller the same original bytes and
+/// mode the marker was checked against.
+pub(crate) fn verified_original(n: &Names) -> Option<(Vec<u8>, u32)> {
+    let dir = Directory::open(n.live.parent()?).ok()?;
+    if exists(&dir, &n.installing).ok()? || exists(&dir, &n.displaced).ok()? {
+        return None;
+    }
+    let original = regular(&dir, &n.original).ok()??;
+    let live = installed_over(&dir, &n.live, &original).ok()??;
+    if !current(&dir, &n.original, &original.meta).ok()?
+        || !current(&dir, &n.live, &live.meta).ok()?
+        || !dir.still_at_path().ok()?
+    {
+        return None;
+    }
+    let mode = original.mode();
+    Some((original.bytes, mode))
+}
+
+#[cfg(test)]
+fn verifies(live: &Path, original: &Path) -> bool {
+    let Some(dir) = live.parent().and_then(|dir| Directory::open(dir).ok()) else {
+        return false;
+    };
+    regular(&dir, original)
+        .ok()
+        .flatten()
+        .is_some_and(|original| installed_over(&dir, live, &original).is_ok_and(|f| f.is_some()))
+}
+
+fn is_marked(dir: &Directory, path: &Path) -> Result<bool, DevError> {
+    Ok(regular(dir, path)?.is_some_and(|file| file.bytes.starts_with(MARKER.as_bytes())))
+}
+
+fn conflict(dir: &Directory, n: &Names) -> DevError {
     let present: Vec<String> = [
-        (&n.live, "the file cargo reads"),
+        (&n.live, "the file Cargo reads"),
         (&n.original, "the original brokkr moved aside"),
-        (&n.installing, "brokkr scratch"),
+        (&n.installing, "the reserved scratch name"),
         (
             &n.displaced,
             "the object on the live path when a restore began",
         ),
     ]
     .iter()
-    .filter(|(path, _)| exists(path).unwrap_or(true))
-    .map(|(path, role)| format!("{} ({role})", crate::output::path(path)))
+    .filter(|(path, _)| exists(dir, path).unwrap_or(true))
+    .map(|(path, role)| format!("{} ({role})", output::path(path)))
     .collect();
     DevError::Refused(format!(
         "strip_rustflags: {} is in a state brokkr will not resolve on its own, so \
          nothing was changed. Present: {}. Keep the content you want at {}, delete the other \
          brokkr-reserved files, then rerun",
-        crate::output::path(&n.live),
+        output::path(&n.live),
         present.join(", "),
-        crate::output::path(&n.live),
+        output::path(&n.live),
     ))
 }
 
-/// Put one name's transaction back to its original, whatever state a run
-/// left it in. Policy-independent; the caller holds [`TXN`].
-fn recover_name(cargo_dir: &Path, base: &str) -> Result<(), DevError> {
-    let n = names(cargo_dir, base);
+/// Put one name's transaction back to its original. The caller holds TXN.
+fn recover_name(dir: &Directory, n: &Names) -> Result<(), DevError> {
     let (live, original, displaced) = (
-        exists(&n.live)?,
-        exists(&n.original)?,
-        exists(&n.displaced)?,
+        exists(dir, &n.live)?,
+        exists(dir, &n.original)?,
+        exists(dir, &n.displaced)?,
     );
     let resolved = match (live, original, displaced) {
         (false, false, false) => true,
-        // A filtered copy whose original is gone cannot be undone here.
-        (true, false, false) => !is_marked(&n.live)?,
-        // Moved aside, never installed (or restored halfway): the original
-        // inode goes back; it is the only copy, so nothing can be lost.
+        (true, false, false) => !is_marked(dir, &n.live)?,
         (false, true, false) => {
-            mv(&n.original, &n.live)?;
+            mv(dir, &n.original, &n.live)?;
             true
         }
-        (true, true, false) => restore_installed(&n)?,
-        (false, true, true) => resume_restore(&n)?,
-        (true, false, true) => discard_displaced(&n)?,
+        (true, true, false) => restore_installed(dir, n)?,
+        (false, true, true) => resume_restore(dir, n)?,
+        (true, false, true) => discard_displaced(dir, n)?,
         (true, true, true) | (false, false, true) => false,
     };
     if !resolved {
-        return Err(conflict(cargo_dir, base));
+        return Err(conflict(dir, n));
     }
-    // Scratch is only ever discarded once the rest was resolved.
-    remove(&n.installing)
+    // An interrupted v1 write may leave an empty or partial regular scratch
+    // file. Requiring a complete marker here would strand those transactions.
+    // Keep v1 recovery's reserved-name cleanup after resolving the other paths.
+    remove(dir, &n.installing)
 }
 
-/// The installed state: displace the live file, and only when it is brokkr's
-/// untouched install put the original back and drop it. `false` is a
-/// conflict, with every object kept.
-fn restore_installed(n: &Names) -> Result<bool, DevError> {
-    let Some((bytes, mode)) = regular(&n.original)? else {
+fn restore_installed(dir: &Directory, n: &Names) -> Result<bool, DevError> {
+    let Some(original) = regular(dir, &n.original)? else {
         return Ok(false);
     };
-    if !installed_over(&n.live, &bytes, mode)? {
+    let Some(live) = installed_over(dir, &n.live, &original)? else {
+        return Ok(false);
+    };
+    mv(dir, &n.live, &n.displaced)?;
+    if !current(dir, &n.displaced, &live.meta)? {
+        // A competing save won before the rename. Put it back without clobbering.
+        mv(dir, &n.displaced, &n.live)?;
         return Ok(false);
     }
-    mv(&n.live, &n.displaced)?;
-    if !installed_over(&n.displaced, &bytes, mode)? {
-        // Replaced between the check and the move: put it back.
-        mv(&n.displaced, &n.live)?;
+    restore_displaced(dir, n, &original)
+}
+
+fn resume_restore(dir: &Directory, n: &Names) -> Result<bool, DevError> {
+    let Some(original) = regular(dir, &n.original)? else {
+        return Ok(false);
+    };
+    restore_displaced(dir, n, &original)
+}
+
+fn restore_displaced(dir: &Directory, n: &Names, original: &Regular) -> Result<bool, DevError> {
+    let Some(displaced) = installed_over(dir, &n.displaced, original)? else {
+        mv(dir, &n.displaced, &n.live)?;
+        return Ok(false);
+    };
+    if !current(dir, &n.original, &original.meta)? {
         return Ok(false);
     }
-    mv(&n.original, &n.live)?;
-    remove(&n.displaced)?;
+    mv(dir, &n.original, &n.live)?;
+    if !current(dir, &n.live, &original.meta)? {
+        return Ok(false);
+    }
+    remove_verified(dir, &n.displaced, &displaced.meta)
+}
+
+fn discard_displaced(dir: &Directory, n: &Names) -> Result<bool, DevError> {
+    let Some(original) = regular(dir, &n.live)? else {
+        return Ok(false);
+    };
+    let Some(displaced) = installed_over(dir, &n.displaced, &original)? else {
+        return Ok(false);
+    };
+    if !current(dir, &n.live, &original.meta)? {
+        return Ok(false);
+    }
+    remove_verified(dir, &n.displaced, &displaced.meta)
+}
+
+fn remove_verified(dir: &Directory, path: &Path, meta: &Metadata) -> Result<bool, DevError> {
+    // Linux has no conditional unlink by inode. This check detects a change
+    // before unlink. Nobody else may write the reserved name between the two.
+    if !current(dir, path, meta)? {
+        return Ok(false);
+    }
+    remove(dir, path)?;
     Ok(true)
 }
 
-/// A restore interrupted after displacing the live file: finish it when the
-/// displaced object is brokkr's install, else put that object back.
-fn resume_restore(n: &Names) -> Result<bool, DevError> {
-    let Some((bytes, mode)) = regular(&n.original)? else {
-        return Ok(false);
-    };
-    if installed_over(&n.displaced, &bytes, mode)? {
-        mv(&n.original, &n.live)?;
-        remove(&n.displaced)?;
-        Ok(true)
-    } else {
-        mv(&n.displaced, &n.live)?;
-        Ok(false)
+fn discard_scratch(dir: &Directory, path: &Path, meta: &Metadata) {
+    if let Err(error) = remove_verified(dir, path, meta) {
+        output::warn(&error.to_string());
     }
 }
 
-/// A restore interrupted before dropping the displaced install: drop it only
-/// when it verifies over the restored original.
-fn discard_displaced(n: &Names) -> Result<bool, DevError> {
-    let Some((bytes, mode)) = regular(&n.live)? else {
-        return Ok(false);
-    };
-    if !installed_over(&n.displaced, &bytes, mode)? {
-        return Ok(false);
+fn write_scratch(
+    dir: &Directory,
+    path: &Path,
+    original: &Regular,
+    body: &str,
+) -> Result<(File, Metadata), DevError> {
+    let shown = output::path(path);
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
+    let mut file = dir.open_file(path, flags).map_err(|error| {
+        io_error(
+            &format!("cargo config strip: cannot create {shown}"),
+            &error,
+        )
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|error| io_error(&format!("cannot inspect {shown}"), &error))?;
+    let written = (|| -> io::Result<()> {
+        file.write_all(marker_line(&original.bytes, body.as_bytes()).as_bytes())?;
+        file.write_all(body.as_bytes())?;
+        // The moved original retains its owner, ACLs and extended attributes.
+        // The transient copy inherits new-file metadata from this directory.
+        // Assigning the original's owner or security attributes can require
+        // privileges beyond reading and renaming it.
+        file.set_permissions(Permissions::from_mode(original.mode()))?;
+        file.sync_all()
+    })();
+    if let Err(error) = written {
+        discard_scratch(dir, path, &meta);
+        return Err(io_error(
+            &format!("cargo config strip: cannot write {shown}"),
+            &error,
+        ));
     }
-    remove(&n.displaced)?;
-    Ok(true)
+    Ok((file, meta))
 }
 
-/// Whether `dir`'s `.cargo` holds anything recovery would act on: a reserved
-/// name, or a live file carrying brokkr's marker. For a lock-free command
-/// deciding whether it must take the lock (whose activation recovers) before
-/// reading the tree's cargo config. An unreadable state counts as leftovers.
+/// Whether a locked activation must inspect a reserved name or marker.
+/// An unreadable state counts as leftovers.
 pub fn has_leftovers(dir: &Path) -> bool {
-    let cargo_dir = dir.join(".cargo");
+    let dir = match open_dir(&dir.join(".cargo")) {
+        Ok(Some(dir)) => dir,
+        Ok(None) => return false,
+        Err(_) => return true,
+    };
     BASES.iter().any(|base| {
-        let n = names(&cargo_dir, base);
+        let n = Names::new(&dir.path, base);
         [&n.original, &n.installing, &n.displaced]
             .iter()
-            .any(|path| exists(path).unwrap_or(true))
-            || is_marked(&n.live).unwrap_or(true)
+            .any(|path| exists(&dir, path).unwrap_or(true))
+            || is_marked(&dir, &n.live).unwrap_or(true)
     })
 }
 
-/// Recover every reserved name in `dir`'s `.cargo`, before anything selects or
-/// reads the file cargo will use.
+fn recover_names(dir: &Directory) -> impl Iterator<Item = DevError> + '_ {
+    BASES
+        .into_iter()
+        .filter_map(|base| recover_name(dir, &Names::new(&dir.path, base)).err())
+}
+
+/// Recover both reserved name sets before anything reads the tree's Cargo config.
 pub fn recover(dir: &Path) -> Result<(), DevError> {
-    let cargo_dir = dir.join(".cargo");
-    if !exists(&cargo_dir)? {
-        return Ok(());
-    }
     let Some(_guard) = txn() else {
         return Err(DevError::Interrupted);
     };
-    let mut first = None;
-    for base in BASES {
-        if let Err(error) = recover_name(&cargo_dir, base) {
-            first.get_or_insert(error);
-        }
+    let Some(dir) = open_dir(&dir.join(".cargo"))? else {
+        return Ok(());
+    };
+    let mut failures = recover_names(&dir);
+    match (failures.next(), failures.next()) {
+        (None, _) => Ok(()),
+        (Some(error), None) => Err(error),
+        (Some(legacy), Some(modern)) => Err(DevError::Refused(format!("{legacy}\n{modern}"))),
     }
-    first.map_or(Ok(()), Err)
 }
 
-/// The watchdog's backstop: take [`TXN`] away from a main thread that did not
-/// unwind, recover `dirs`, and keep the mutex until the process exits so the
-/// main thread can never resume a transaction underneath. Gives up quietly
-/// when the mutex stays busy; next-run recovery handles any state left.
+/// Take TXN away from a main thread that did not unwind. If it stays busy,
+/// next-run recovery handles any state left behind.
 pub fn take_over_and_recover(dirs: &[PathBuf]) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     let guard = loop {
@@ -358,21 +469,26 @@ pub fn take_over_and_recover(dirs: &[PathBuf]) {
     };
     TAKEN_OVER.store(true, Ordering::SeqCst);
     for dir in dirs {
-        let cargo_dir = dir.join(".cargo");
-        for base in BASES {
-            if let Err(error) = recover_name(&cargo_dir, base) {
-                output::error_forced(&error.to_string());
+        // The backstop has checkout paths, as next-run recovery does. The
+        // foreground guard owns the descriptor used for a normal restore.
+        match open_dir(&dir.join(".cargo")) {
+            Ok(Some(dir)) => {
+                for error in recover_names(&dir) {
+                    output::error_forced(&error.to_string());
+                }
             }
+            Ok(None) => {}
+            Err(error) => output::error_forced(&error.to_string()),
         }
     }
     std::mem::forget(guard);
 }
 
-/// A filtered config in place. Dropping it restores the original.
+/// A filtered config in place. Drop restores through the same directory.
 #[derive(Debug)]
 pub struct Installed {
-    cargo_dir: PathBuf,
-    base: String,
+    dir: Directory,
+    names: Names,
 }
 
 impl Drop for Installed {
@@ -380,121 +496,106 @@ impl Drop for Installed {
         let Some(_guard) = txn() else {
             return;
         };
-        if let Err(error) = recover_name(&self.cargo_dir, &self.base) {
+        if let Err(error) = recover_name(&self.dir, &self.names) {
             output::warn(&error.to_string());
         }
     }
 }
 
-/// Install `filter(original)` over the selected file `live`. `filter` is run
-/// on the bytes actually moved off `live`; `None` from it (no match, or the
-/// object changed under the pre-scan) restores the original and installs
-/// nothing.
-pub fn install(
-    live: &Path,
-    filter: impl Fn(&str) -> Result<Option<String>, DevError>,
+/// Apply filter to the actual file moved aside, and install the returned body.
+/// Returning None restores the original without installing anything.
+pub(super) fn install_selected(
+    dir: Directory,
+    n: Names,
+    filter: impl FnOnce(&str) -> Result<Option<String>, DevError>,
 ) -> Result<Option<Installed>, DevError> {
-    let shown = crate::output::path(live);
-    let cargo_dir = live
-        .parent()
-        .ok_or_else(|| DevError::Internal(format!("{shown} has no parent")))?;
-    let base = live
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| DevError::Internal(format!("{shown} has no file name")))?;
-    let n = names(cargo_dir, base);
     let Some(_guard) = txn() else {
         return Err(DevError::Interrupted);
     };
-    rename_noreplace(&n.live, &n.original).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::AlreadyExists {
-            conflict(cargo_dir, base)
+    let shown = output::path(&n.live);
+    if !dir.still_at_path().unwrap_or(false) {
+        return Err(changed(&dir.path));
+    }
+    if exists(&dir, &n.installing)? || exists(&dir, &n.displaced)? {
+        return Err(conflict(&dir, &n));
+    }
+    // The first no-clobber move is itself the capability check. On a mount
+    // without RENAME_NOREPLACE it fails before we write scratch or move anything.
+    // Checking against an existing target cannot establish filesystem support.
+    dir.rename(&n.live, &n.original).map_err(|error| {
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            conflict(&dir, &n)
         } else {
             io_error(
                 &format!("cargo config strip: cannot move {shown} aside"),
-                &e,
+                &error,
             )
         }
     })?;
-    // From here every exit either installs or puts the original back.
     let put_back = |error: DevError| -> DevError {
-        match rename_noreplace(&n.original, &n.live) {
+        match dir.rename(&n.original, &n.live) {
             Ok(()) => error,
-            Err(_) => conflict(cargo_dir, base),
+            Err(_) => conflict(&dir, &n),
         }
     };
-    let (bytes, mode) = match regular(&n.original) {
-        Ok(Some(found)) => found,
-        Ok(None) => return Err(put_back(conflict(cargo_dir, base))),
-        Err(error) => return Err(put_back(error)),
-    };
-    let text = match std::str::from_utf8(&bytes) {
-        Ok(text) => text,
-        Err(_) => {
-            return Err(put_back(DevError::Config(format!(
-                "Cargo config {} is not UTF-8",
-                crate::output::path(&n.live)
-            ))));
-        }
-    };
-    let body = match filter(text) {
-        Ok(Some(body)) => body,
-        Ok(None) => {
-            mv(&n.original, &n.live)?;
+    let original = require_regular(&dir, &n.original).map_err(put_back)?;
+    let text = original.text(&n.live).map_err(put_back)?;
+    let body = match filter(text).map_err(put_back)? {
+        Some(body) => body,
+        None => {
+            mv(&dir, &n.original, &n.live)?;
             return Ok(None);
         }
-        Err(error) => return Err(put_back(error)),
     };
-    let mut installed = marker_line(&bytes, body.as_bytes()).into_bytes();
-    installed.extend_from_slice(body.as_bytes());
-    let written = (|| -> std::io::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(&n.installing)?;
-        file.write_all(&installed)?;
-        // The umask may have narrowed the creation mode.
-        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
-        file.sync_all()
-    })();
-    if let Err(e) = written {
-        // An existing scratch name is not ours to remove.
-        if e.kind() != std::io::ErrorKind::AlreadyExists {
-            discard_scratch(&n.installing);
+    let (_scratch, meta) =
+        write_scratch(&dir, &n.installing, &original, &body).map_err(put_back)?;
+    let publish = || -> Result<(), DevError> {
+        if !current(&dir, &n.installing, &meta)? || !current(&dir, &n.original, &original.meta)? {
+            return Err(conflict(&dir, &n));
         }
-        return Err(put_back(io_error(
-            &format!(
-                "cargo config strip: cannot write {}",
-                crate::output::path(&n.installing)
-            ),
-            &e,
-        )));
+        mv(&dir, &n.installing, &n.live)
+    };
+    if let Err(error) = publish() {
+        discard_scratch(&dir, &n.installing, &meta);
+        return Err(put_back(error));
     }
-    if let Err(e) = rename_noreplace(&n.installing, &n.live) {
-        discard_scratch(&n.installing);
-        if e.kind() == std::io::ErrorKind::AlreadyExists {
-            // Something new took the live path; keep it and the original.
-            return Err(conflict(cargo_dir, base));
+    match current(&dir, &n.live, &meta) {
+        Ok(true) => {}
+        Ok(false) => return Err(put_back(changed(&n.live))),
+        Err(error) => {
+            recover_name(&dir, &n)?;
+            return Err(error);
         }
-        return Err(put_back(io_error(
-            &format!("cargo config strip: cannot install {shown}"),
-            &e,
-        )));
+    }
+    if !dir.still_at_path().unwrap_or(false) {
+        recover_name(&dir, &n)?;
+        return Err(changed(&dir.path));
     }
     // Durability beyond process death is best effort.
-    if let Ok(dir) = std::fs::File::open(cargo_dir)
-        && let Err(e) = dir.sync_all()
-    {
+    if let Err(error) = dir.sync() {
         output::warn(&format!(
-            "cargo config strip: cannot sync {}: {e}",
-            crate::output::path(cargo_dir)
+            "cargo config strip: cannot sync {}: {error}",
+            output::path(&dir.path)
         ));
     }
-    Ok(Some(Installed {
-        cargo_dir: cargo_dir.to_owned(),
-        base: base.to_owned(),
-    }))
+    Ok(Some(Installed { dir, names: n }))
+}
+
+#[cfg(test)]
+fn install(
+    live: &Path,
+    filter: impl FnOnce(&str) -> Result<Option<String>, DevError>,
+) -> Result<Option<Installed>, DevError> {
+    let cargo_dir = live.parent().ok_or_else(|| changed(live))?;
+    let base = live
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| changed(live))?;
+    install_selected(
+        Directory::open(cargo_dir)?,
+        Names::new(cargo_dir, base),
+        filter,
+    )
 }
 
 #[cfg(test)]

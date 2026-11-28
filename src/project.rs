@@ -208,6 +208,9 @@ pub struct Detection {
     /// `brokkr.toml`), recorded once at startup so later consumers (`env`,
     /// `crit`'s dirty check) never recompose.
     pub config_sources: ConfigSources,
+    /// Keep this command's cargo environment state alive through dispatch
+    /// and final status selection. Fixture loads leave it inactive.
+    _cargo_env: Option<std::sync::Arc<crate::cargo_env::Invocation>>,
 }
 
 /// Locate the `brokkr.toml` governing `cwd`: the file in `cwd` itself, or
@@ -257,15 +260,17 @@ pub(crate) fn detect_optional(
     let Some(config_dir) = find_config_dir_with(&cwd, skipped) else {
         return Ok(None);
     };
-    let detection = Detection::load(config_dir, cwd)?;
-    crate::cargo_env::install(&detection.config.cargo_env);
+    let mut detection = Detection::load(config_dir, cwd)?;
+    detection._cargo_env = Some(crate::cargo_env::Invocation::activate(
+        &detection.config.cargo_env,
+    ));
     Ok(Some(detection))
 }
 
 impl Detection {
     /// The project whose `brokkr.toml` is in `config_dir`, built from `cwd`:
     /// what [`detect_optional`] finds, without reading the working directory
-    /// or installing `[cargo_env]`, so a test can detect a fixture project.
+    /// or activating `[cargo_env]`, so callers can load a fixture project.
     pub(crate) fn load(config_dir: PathBuf, cwd: PathBuf) -> Result<Self, DevError> {
         let (project, config, project_config, config_sources) =
             config::load_with_sources(&config_dir)?;
@@ -276,6 +281,7 @@ impl Detection {
             project_root: ProjectRoot(config_dir),
             build_root: BuildRoot::live(cwd),
             config_sources,
+            _cargo_env: None,
         })
     }
 }

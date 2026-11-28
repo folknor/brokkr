@@ -7,9 +7,9 @@ use crate::output;
 use crate::request::SidecarQuery;
 use crate::sidecar::Sample;
 use crate::sidecar_fmt::{
-    CallStreams, TimelineFilters, print_call_timelines, print_counters, print_field_stat,
-    print_marker_durations, print_phase_summary, resolve_phase_range, sidecar_marker_json,
-    sidecar_sample_json_projected, stream_markers,
+    CallStreams, print_call_timelines, print_counters, print_field_stat, print_marker_durations,
+    print_phase_summary, resolve_phase_range, sidecar_marker_json, sidecar_sample_json_projected,
+    stream_markers,
 };
 
 /// A view whose answer is one process timeline: concatenated runs would make
@@ -122,7 +122,6 @@ fn filtered_samples(
     q: &SidecarQuery,
 ) -> Result<Option<FilteredSamples>, DevError> {
     sample_call_needs_phase(q)?;
-    let filters = TimelineFilters::parse(q)?;
     let run_filter = src.run_filter(q.run.as_deref())?;
     src.check_call(run_filter, q.call.as_deref())?;
     let (samples, runs) = src.samples(run_filter)?;
@@ -130,7 +129,7 @@ fn filtered_samples(
     if samples.is_empty() {
         return Ok(None);
     }
-    let indices = filters.indices(&samples, window);
+    let indices = q.filters.indices(&samples, window);
     Ok(Some(FilteredSamples {
         samples,
         runs,

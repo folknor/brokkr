@@ -32,6 +32,8 @@
 //! This phase uses declared dependency paths to identify workspace edges.
 //! It reads the manifests when Cargo metadata cannot distinguish a
 //! versionless dev-dependency from an explicit wildcard.
+//! An unrecognized kind on a possible publication edge prevents a verdict
+//! because the kind determines whether that edge survives publication.
 //!
 //! The enumeration is **not exhaustive**, by choice - see
 //! [`INVENTORY_CAVEAT`], which every report prints. Exhaustiveness would
@@ -39,7 +41,7 @@
 //! Johnson's-algorithm implementation, and buys nothing for gating; the
 //! caveat covers the scoping case that the missing cycles would mislead.
 
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -205,7 +207,7 @@ fn analyze<'a>(
     // Publishable workspace members, by package name. `publish` is
     // `Some([])` for `publish = false`, `Some([registry, ...])` for an
     // allow-list, `None` for the unrestricted default.
-    let mut publishable: HashMap<&str, &super::CargoPackage> = HashMap::new();
+    let mut publishable: BTreeMap<&str, &super::CargoPackage> = BTreeMap::new();
     for pkg in &metadata.packages {
         if !metadata.is_member(&pkg.id) {
             continue;
@@ -252,7 +254,9 @@ fn analyze<'a>(
                     continue;
                 }
                 super::DependencyKind::Dev => PublishedEdge::DevVersioned,
-                super::DependencyKind::Unknown => continue,
+                super::DependencyKind::Unknown => {
+                    return Err(dep.unknown_kind_error(name, "checking publication cycles"));
+                }
             };
             if let Some(slot) = out.iter_mut().find(|(t, _)| t == target) {
                 // Prefer the structural kind in the report: a normal edge
@@ -268,15 +272,12 @@ fn analyze<'a>(
         edges.insert(name, out);
     }
 
-    let mut roots: Vec<&str> = publishable.keys().copied().collect();
-    roots.sort_unstable();
-
     let mut seen: HashSet<Vec<&str>> = HashSet::new();
     let mut events = Vec::new();
     let mut stack: Vec<&str> = Vec::new();
     let mut on_stack: HashSet<&str> = HashSet::new();
     let mut visited: HashSet<&str> = HashSet::new();
-    for root in roots {
+    for root in publishable.keys().copied() {
         walk(
             root,
             &edges,

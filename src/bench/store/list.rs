@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::StoreError;
 use super::document::RunDocument;
 use super::marks::{self, MarkView, Revision};
+use super::search::{CommitPrefix, Substring};
 
 /// Which runs a listing selects. Every condition ANDs; an empty filter
 /// selects every run of the project.
@@ -90,14 +91,16 @@ fn pairing_algorithm(key: &str) -> Option<String> {
 /// One `--grep` term's match: true when the term appears in any invocation
 /// source. Binds one parameter, numbered `n`.
 fn grep_expr(n: usize) -> String {
+    let term = Substring::Sensitive(n);
+    let brokkr = term.argv("runs.argv");
+    let child = term.argv("c.argv");
+    let env = term.matches("e.key || '=' || e.value");
     format!(
-        "(EXISTS (SELECT 1 FROM json_each(runs.argv) a WHERE instr(a.value, ?{n}) > 0)
-          OR EXISTS (SELECT 1 FROM json_each(runs.captured_env) e
-                     WHERE instr(e.key || '=' || e.value, ?{n}) > 0)
-          OR EXISTS (SELECT 1 FROM children c, json_each(c.argv) a
-                     WHERE c.run_id = runs.id AND instr(a.value, ?{n}) > 0)
+        "({brokkr}
+          OR EXISTS (SELECT 1 FROM json_each(runs.captured_env) e WHERE {env})
+          OR EXISTS (SELECT 1 FROM children c WHERE c.run_id = runs.id AND {child})
           OR EXISTS (SELECT 1 FROM children c, json_each(c.env) e
-                     WHERE c.run_id = runs.id AND instr(e.key || '=' || e.value, ?{n}) > 0))"
+                     WHERE c.run_id = runs.id AND {env}))"
     )
 }
 
@@ -164,7 +167,7 @@ fn candidates(
     }
     if let Some(prefix) = &filter.commit_prefix {
         let n = bind(&mut params, prefix.to_ascii_lowercase());
-        clauses.push(format!("substr(git_commit, 1, length(?{n})) = ?{n}"));
+        clauses.push(CommitPrefix::Full(n).matches("git_commit"));
     }
     for (name, value) in &filter.env {
         let k = bind(&mut params, name.clone());

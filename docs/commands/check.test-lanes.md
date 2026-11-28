@@ -242,7 +242,9 @@ run: the sum of the recorded durations of the tests it will execute
 (`.brokkr/parallel-timings.toml`). A run that leaves tests out, such as a
 plain check skipping a gate's `#[ignore]`d tests, doesn't overwrite their
 records. A tree with no history weights by test count, so measuring a budget
-change there takes two runs. The budget forms:
+change there takes two runs. If the file is missing, unreadable or invalid,
+brokkr logs the reason it used test counts. It also logs failed timing
+writes. The budget forms:
 
 - **`parallel = {}`**: the cache-domain budget with topology fallbacks
   (`brokkr env`'s `parallel:` line)
@@ -466,8 +468,10 @@ use up to 64 MiB. The journal beside it writes observations as they happen,
 with a 128 MiB total limit and a 1 MiB limit per record. A watchdog stop can
 leave a marker beside the journal.
 
-If the plan exceeds its limit, brokkr reports that it could not open the
-accounting record. If a journal write fails or exceeds a limit, brokkr
+If the plan exceeds its limit or accounting fails to open for another
+reason, a complete claim reports the error and stops before tests run. A
+partial check or `brokkr test` logs the reason and continues without an
+execution record. If a journal write fails or exceeds a limit, brokkr
 reports the failure and the journal stays incomplete. A complete claim
 requires both a persisted plan and a complete journal.
 
@@ -1078,7 +1082,7 @@ brokkr judges every prepared lane, whether or not the test phase reached it:
 a filter's liveness is a property of what the lane selects, which the plan
 knows before anything runs. A filter one of whose sweeps couldn't be prepared
 is unknown rather than dead, since the unlisted sweep may be where it
-matches, and isn't reported.
+matches.
 
 Resolving filters against libtest's own enumeration is a correctness choice.
 Deriving test names by parsing Rust source would have to learn every
@@ -1100,10 +1104,10 @@ A failed test phase stays the run's verdict, and the dead filters print
 beside it.
 
 There's no policy universe there, so the evidence is each lane's own. A lane
-whose sweep has a `skip` or `only` takes two additional listings of each of
-its binaries, with no filters: the same two a universe takes. brokkr reports
-a filter only where that evidence is sound. The filter is unknown, and
-silent, when any sweep it applies to is:
+judged for `skip` or `only` takes two additional listings of each of its
+binaries, with no filters. A dead filter requires sound evidence from every
+sweep it applies to. brokkr logs the sweep, filters and reason when a sweep
+is unjudged:
 
 - not attempted by this invocation (a CLI `-p` that leaves it out), couldn't
   be prepared, or has no inventory (a serial lane whose harnesses can't be

@@ -1,25 +1,12 @@
 //! Prefixed console output (`[build]`, `[bench]`, `[run]`, `[error]` and the
-//! rest), the quiet switch, run-log teeing and the status line. The channel
-//! contract is `reference/output.md`.
+//! rest), run-log teeing and the status line. The channel contract is
+//! `reference/output.md`.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::run_log::LiveRunLog;
-
-// --- Quiet mode ---
-
-static QUIET: AtomicBool = AtomicBool::new(false);
-
-#[cfg(test)]
-pub fn set_quiet(q: bool) {
-    QUIET.store(q, Ordering::Relaxed);
-}
-
-pub fn is_quiet() -> bool {
-    QUIET.load(Ordering::Relaxed)
-}
 
 // --- Prefixed output ---
 // Every prefixed printer goes through `emit_text`, so each line reaches the run
@@ -33,13 +20,6 @@ pub fn is_quiet() -> bool {
 // The prefix is "[tag]" padded to 10 columns, so messages align for the usual
 // short tags; a longer tag ("[download]") is followed by one space and
 // overflows the column rather than being cut.
-//
-// Quiet mode split: `run_msg`, `download_msg` and the lock, strays and guard
-// printers always print because they represent user-facing actions that should
-// be visible even in non-verbose mode. The others (`build_msg`, `bench_msg`,
-// `result_msg`) are suppressed in quiet mode because they are
-// internal progress messages. `verify_msg` prints live. Hotpath
-// interpretation notes, errors and warnings are never suppressed.
 
 // --- Run log and status line ---
 // `brokkr check` tees every line it prints - plus the narration it no longer
@@ -67,9 +47,9 @@ static STATUS_ENABLED: AtomicBool = AtomicBool::new(false);
 /// carries only command data or inherited program output.
 static STDOUT_RESERVED: AtomicBool = AtomicBool::new(false);
 
-/// Reserve stdout for a command's data. Send prefixed lines and raw replay
-/// to stderr and disable the status line. Set once at startup so a caller
-/// capturing stdout (`bin=$(brokkr build NAME)`) sees only the command data.
+/// Reserve stdout for a command's data. Send console lines to stderr and
+/// disable the status line. Set once at startup so a caller capturing stdout
+/// (`bin=$(brokkr build NAME)`) sees only the command data.
 pub fn reserve_stdout() {
     STDOUT_RESERVED.store(true, Ordering::Relaxed);
     STATUS_ENABLED.store(false, Ordering::Relaxed);
@@ -171,8 +151,8 @@ pub fn detail(msg: &str) {
     log_write(&prefixed("[run]     ", msg), false);
 }
 
-/// [`detail`] when a run log is open; otherwise a quiet-gated `[run]` console
-/// line. For narration from shared code (the lock's toolchain move, `--commit`
+/// Use [`detail`] with an open run log or a `[run]` console line otherwise.
+/// For narration from shared code (the lock's toolchain move, `--commit`
 /// worktrees) that also runs under commands with no run log, where a
 /// log-only line would vanish.
 pub fn detail_or_console(msg: &str) {
@@ -182,8 +162,8 @@ pub fn detail_or_console(msg: &str) {
         .is_some();
     if open {
         detail(msg);
-    } else if !is_quiet() {
-        emit("[run]     ", msg);
+    } else {
+        run_msg(msg);
     }
 }
 
@@ -324,16 +304,6 @@ fn emit(prefix: &str, msg: &str) {
     emit_text(Stream::Out, &prefixed(prefix, msg));
 }
 
-/// Quiet hides progress on the console, while retaining it in the run log.
-fn emit_progress(prefix: &str, msg: &str) {
-    let text = prefixed(prefix, msg);
-    if is_quiet() {
-        log_write(&text, false);
-    } else {
-        emit_text(Stream::Out, &text);
-    }
-}
-
 /// The prefix for `tag` (brackets included): padded to the 10-column prefix
 /// field, and always followed by a space even when the tag is wider.
 fn tag_prefix(tag: &str) -> String {
@@ -362,34 +332,13 @@ pub fn plain(msg: &str) {
     emit("", msg);
 }
 
-/// Replay captured stdout without adding or removing bytes.
-#[cfg(test)]
-pub fn raw_stdout(text: &str) {
-    raw_stdout_bytes(text.as_bytes());
-}
-
-/// Raw pipe chunks retain arbitrary bytes, including split UTF-8 sequences.
-#[cfg(test)]
-pub fn raw_stdout_bytes(bytes: &[u8]) {
-    emit_bytes(Stream::Out, bytes);
-}
-
-#[cfg(test)]
-fn emit_bytes(stream: Stream, bytes: &[u8]) {
-    log_write_bytes(bytes, false, false);
-    let mut r = RENDER
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    render(&mut r, stream, bytes);
-}
-
-/// Test narration is the requested command result, visible in quiet mode too.
+/// Narration for the test command, including its verdicts.
 pub fn test_msg(msg: &str) {
     emit_tag("[test]", msg);
 }
 
 pub fn build_msg(msg: &str) {
-    emit_progress("[build]   ", msg);
+    emit("[build]   ", msg);
 }
 
 pub fn run_msg(msg: &str) {
@@ -397,35 +346,17 @@ pub fn run_msg(msg: &str) {
 }
 
 pub fn result_msg(msg: &str) {
-    emit_result(msg, false);
+    emit("[result]  ", msg);
 }
 
-/// A result which cannot be retrieved later must remain visible in quiet mode.
-pub fn result_forced(msg: &str) {
-    emit_result(msg, true);
-}
-
-fn emit_result(msg: &str, forced: bool) {
-    let text = prefixed("[result]  ", msg);
-    if !forced && is_quiet() {
-        log_write(&text, false);
-    } else {
-        emit_text(Stream::Out, &text);
-    }
-}
+/// Result narration for callers reporting a result that cannot be retrieved.
+pub use result_msg as result_forced;
 
 pub fn bench_msg(msg: &str) {
-    emit_progress(&tag_prefix("[bench]"), msg);
+    emit_tag("[bench]", msg);
 }
 
-/// Interpretation notes must remain visible even on a quiet measured run.
-#[cfg(test)]
-pub fn hotpath_msg(msg: &str) {
-    emit_tag("[hotpath]", msg);
-}
-
-/// A planned action under `--dry-run`, tagged `[dry-run]` rather than `[run]`
-/// (it is not a run). Not quiet-gated, like [`run_msg`].
+/// A planned action under `--dry-run`, tagged `[dry-run]`.
 pub fn dry_run_msg(msg: &str) {
     emit_tag("[dry-run]", msg);
 }
@@ -452,26 +383,11 @@ pub fn guard_msg(msg: &str) {
 
 /// Sidecar narration stays off its query data stream on stdout.
 pub fn sidecar_msg(msg: &str) {
-    let text = prefixed(&tag_prefix("[sidecar]"), msg);
-    if is_quiet() {
-        log_write(&text, false);
-    } else {
-        emit_text(Stream::Err, &text);
-    }
-}
-
-/// The line that alone names a sidecar session with no results row, visible
-/// in quiet mode: like an unretrievable [`result_forced`] result, nothing
-/// else will show its id again. Measured runs are quiet by default.
-#[cfg(test)]
-pub fn sidecar_forced(msg: &str) {
     emit_text(Stream::Err, &prefixed(&tag_prefix("[sidecar]"), msg));
 }
 
-/// Requested sidecar provenance remains visible in quiet mode.
-pub fn sidecar_info(msg: &str) {
-    emit_text(Stream::Err, &prefixed(&tag_prefix("[sidecar]"), msg));
-}
+/// Sidecar narration for requested provenance.
+pub use sidecar_msg as sidecar_info;
 
 /// A warning in sidecar provenance, kept off the query data stream.
 pub fn sidecar_warn(msg: &str) {
@@ -531,7 +447,6 @@ pub fn capture_errors<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
 }
 
 /// Print an error message. Multi-line messages get each line prefixed.
-/// Errors are NEVER suppressed by quiet mode.
 pub fn error(msg: &str) {
     if msg.is_empty() {
         return;
@@ -548,9 +463,7 @@ pub fn error(msg: &str) {
 }
 
 /// Print a warning message. Multi-line messages get each line prefixed.
-/// Warnings are NEVER suppressed by quiet mode. They stay on stdout during
-/// `check --json` too: that flag appends its JSON summary as the last line; it
-/// does not make stdout JSON-only.
+/// `check --json` keeps ordinary warnings on stdout before its JSON summary.
 pub fn warn(msg: &str) {
     if !msg.is_empty() {
         emit("[warn]    ", msg);
@@ -850,26 +763,20 @@ mod channel_tests {
     }
 
     /// Exercise the real stdout/stderr and run-log boundary in an isolated
-    /// process, so parallel unit tests cannot mutate the renderer or quiet flag.
+    /// process, so parallel unit tests cannot mutate the renderer.
     #[test]
-    fn messages_log_quiet_progress_and_preserve_raw_streams() {
+    fn messages_reach_console_and_run_log() {
         const CHILD_LOG: &str = "BROKKR_OUTPUT_CHANNEL_TEST_LOG";
         if let Some(path) = std::env::var_os(CHILD_LOG) {
             open_run_log(std::fs::File::create(path).unwrap());
-            set_quiet(true);
-            build_msg("hidden build");
-            bench_msg("hidden bench");
-            result_msg("hidden result");
-            sidecar_msg("hidden sidecar");
             result_forced("unretrievable result");
-            sidecar_forced("unstored session");
             warn("visible warning");
-            set_quiet(false);
             for printer in [
+                build_msg,
+                bench_msg,
                 lock_msg,
                 strays_msg,
                 guard_msg,
-                hotpath_msg,
                 litehtml_msg,
                 sluggrs_msg,
                 deps_msg,
@@ -889,13 +796,16 @@ mod channel_tests {
                 let _busy = RENDER.lock().unwrap();
                 warn_forced("renderer busy during shutdown");
             }
-            raw_stdout("raw stdout without newline");
             close_run_log();
             return;
         }
         let path = crate::test_scratch::scratch_path("output", "channel-log");
         let captured = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "output::console::channel_tests::messages_log_quiet_progress_and_preserve_raw_streams", "--nocapture"])
+            .args([
+                "--exact",
+                "output::console::channel_tests::messages_reach_console_and_run_log",
+                "--nocapture",
+            ])
             .env(CHILD_LOG, &path)
             .output()
             .unwrap();
@@ -903,30 +813,18 @@ mod channel_tests {
         let stdout = String::from_utf8(captured.stdout).unwrap();
         let stderr = String::from_utf8(captured.stderr).unwrap();
         let log = std::fs::read_to_string(path).unwrap();
-        for text in [
-            "hidden build",
-            "hidden bench",
-            "hidden result",
-            "hidden sidecar",
-        ] {
-            assert!(log.contains(text), "quiet lost from log: {text}");
-            assert!(!stdout.contains(text) && !stderr.contains(text));
-        }
         assert!(stdout.contains("[result]  unretrievable result\n"));
         assert!(stdout.contains("[warn]    visible warning\n"));
         assert!(stdout.contains("\r\x1b[2K[test]    clears status\n"));
-        assert_eq!(log.matches("logged action").count(), 11);
+        assert_eq!(log.matches("logged action").count(), 12);
         assert!(!log.contains('\x1b'));
         assert!(stderr.contains("[sidecar] query provenance\n"));
-        assert!(stderr.contains("[sidecar] unstored session\n"));
-        assert!(log.contains("[sidecar] unstored session\n"));
+        assert!(log.contains("[sidecar] query provenance\n"));
         assert!(stderr.contains("[warn]    late bookkeeping\n"));
         assert!(log.contains("[warn]    late bookkeeping\n"));
         assert!(log.contains("[warn]    renderer busy during shutdown\n"));
         assert!(!stdout.contains("renderer busy during shutdown"));
         assert!(stderr.contains("[warn]    renderer busy during shutdown\n"));
-        assert!(stdout.contains("raw stdout without newline"));
-        assert!(log.ends_with("raw stdout without newline"));
     }
 
     #[test]

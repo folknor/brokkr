@@ -13,14 +13,18 @@
 //!
 //! - [`helper`]: the embedded static helper and its copy on disk.
 //! - [`runner`]: the preflight that proves the runner override wins.
-//! - [`Prepared`]: one launch's plan file, receipt and `--config` argument.
+//! - [`Prepared`]: one launch's plan file, receipt, failure channel and
+//!   `--config` argument.
 //!
 //! `docs/commands/run.md` ("How a program is launched") is the contract.
 
 use std::ffi::{OsStr, OsString};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
+use std::os::fd::AsRawFd as _;
+use std::os::linux::net::SocketAddrExt as _;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 
 use crate::error::DevError;
@@ -70,13 +74,14 @@ pub(crate) struct PeerPlan {
 }
 
 /// One prepared launch: the plan on disk, where its receipt will appear, and
-/// the `--config` argument that makes cargo run the helper. Both files are
-/// removed when it drops.
+/// the `--config` argument that makes cargo run the helper. Dropping it closes
+/// the failure channel and removes both files.
 #[derive(Debug)]
 pub(crate) struct Prepared {
     plan: PathBuf,
     receipt: PathBuf,
     config_arg: String,
+    failures: Option<FailureChannel>,
 }
 
 /// Evidence the helper recorded for this invocation.
@@ -132,6 +137,7 @@ impl Prepared {
         let config_arg = runner_config(triple, &helper, protocol::PLAN_MODE, &plan_path, string)?;
         write_plan(&plan_path, &receipt, &encode(plan)?)?;
         Ok(Self {
+            failures: FailureChannel::bind(&plan_path),
             plan: plan_path,
             receipt,
             config_arg,
@@ -143,8 +149,11 @@ impl Prepared {
         ["--config".into(), self.config_arg.clone()]
     }
 
-    /// Read the receipt once cargo has returned.
+    /// Classify the helper's evidence once cargo has returned.
     pub(crate) fn receipt(&self) -> Result<Receipt, DevError> {
+        if let Some(failure) = self.failures.as_ref().and_then(FailureChannel::read) {
+            return Ok(failure);
+        }
         match std::fs::read(&self.receipt) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Receipt::Missing),
             Err(e) => Err(DevError::Internal(format!(
@@ -158,6 +167,64 @@ impl Prepared {
                 ))
             }),
         }
+    }
+}
+
+/// Independent helper failure evidence. The abstract address needs no file
+/// and Cargo need not preserve an extra descriptor. The on-disk receipt is
+/// still usable if socket creation or delivery is unavailable.
+#[derive(Debug)]
+struct FailureChannel(UnixListener);
+
+impl FailureChannel {
+    fn bind(plan: &Path) -> Option<Self> {
+        let name = protocol::failure_socket_name(plan.as_os_str().as_bytes())?;
+        let addr = SocketAddr::from_abstract_name(name).ok()?;
+        let listener = UnixListener::bind_addr(&addr).ok()?;
+        listener.set_nonblocking(true).ok()?;
+        Some(Self(listener))
+    }
+
+    fn read(&self) -> Option<Receipt> {
+        // The helper has exited and its byte is ready. Bound this in case an
+        // unrelated local client is also connecting to the abstract address.
+        for _ in 0..16 {
+            let (mut stream, _) = self.0.accept().ok()?;
+            if !same_user(&stream) || stream.set_nonblocking(true).is_err() {
+                continue;
+            }
+            let mut byte = [0];
+            if stream.read_exact(&mut byte).is_ok() {
+                match byte[0] {
+                    protocol::SETUP_FAILURE => return Some(Receipt::SetupFailed),
+                    protocol::EXEC_FAILURE => return Some(Receipt::ExecFailed),
+                    _ => {}
+                }
+            }
+        }
+        None
+    }
+}
+
+fn same_user(stream: &UnixStream) -> bool {
+    let mut credentials = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let Ok(mut len) = libc::socklen_t::try_from(std::mem::size_of::<libc::ucred>()) else {
+        return false;
+    };
+    // SAFETY: the socket and both output pointers are live for the call.
+    unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut credentials).cast(),
+            &mut len,
+        ) == 0
+            && credentials.uid == libc::geteuid()
     }
 }
 
@@ -378,6 +445,7 @@ mod tests {
             plan: root.join("id.plan"),
             receipt: root.join("id.plan.receipt"),
             config_arg: String::new(),
+            failures: None,
         };
         assert_eq!(prepared.receipt().unwrap(), Receipt::Missing);
         for (bytes, state) in [

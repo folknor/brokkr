@@ -9,6 +9,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use rusqlite::Connection;
 
+use crate::bench::store::{PreviousCommand, search::Substring};
 use crate::db::like;
 use crate::error::DevError;
 use crate::git::ShortCommit;
@@ -22,6 +23,9 @@ const SCHEMA_VERSION: i64 = 3;
 /// `elapsed_ms` is the whole invocation, lock queue included; `lock_wait_ms`
 /// is the part of it spent queued for the global lock, NULL on rows written
 /// before it was recorded.
+///
+/// Other brokkr binaries on this host use the timestamp default. This writer
+/// binds the command's completion time.
 const CREATE_TABLE: &str = "\
     CREATE TABLE IF NOT EXISTS history (
         id              INTEGER PRIMARY KEY,
@@ -39,6 +43,10 @@ const CREATE_TABLE: &str = "\
 
 const SELECT_COLUMNS: &str = "id, timestamp, project, command, elapsed_ms, exit_status, \
      commit_hash, dirty, kernel, avail_memory_mb, lock_wait_ms";
+
+/// Clamp negative durations, retain NULL for old rows without an elapsed
+/// time, and keep the result an integer even if subtraction overflows.
+const OWN_TIME_SQL: &str = "CAST(MAX(elapsed_ms - COALESCE(lock_wait_ms, 0), 0) AS INTEGER)";
 
 const CREATE_INDEXES: &str = "\
     CREATE INDEX IF NOT EXISTS idx_history_timestamp ON history(timestamp);
@@ -169,10 +177,11 @@ impl HistoryDb {
     pub fn insert(&self, row: &HistoryRow) -> Result<(), StoreError> {
         let commit_hash = row.commit_hash.as_ref().map(ShortCommit::as_str);
         self.conn.execute(
-            "INSERT INTO history (project, command, elapsed_ms, exit_status, \
+            "INSERT INTO history (timestamp, project, command, elapsed_ms, exit_status, \
                 commit_hash, dirty, kernel, avail_memory_mb, lock_wait_ms) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             VALUES (datetime(?1, 'unixepoch'), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             rusqlite::params![
+                row.ended_unix_s,
                 row.project,
                 row.command,
                 row.elapsed_ms,
@@ -187,32 +196,44 @@ impl HistoryDb {
         Ok(())
     }
 
-    /// The newest row: the latest command to complete, its end to the
-    /// second (a row is written when its command ends).
-    pub fn latest(&self) -> Result<Option<crate::bench::store::PreviousCommand>, DevError> {
-        use rusqlite::OptionalExtension;
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT command, CAST(strftime('%s', timestamp) AS INTEGER), elapsed_ms
-                 FROM history ORDER BY id DESC LIMIT 1",
-                [],
+    /// Pin a snapshot before sampling the run's start clock. A command
+    /// written after the start cannot enter the snapshot, even if its end
+    /// falls in the same second or the wall clock has moved backward.
+    pub(crate) fn at_bench_start(clock_ms: impl FnOnce() -> i64) -> (i64, Option<PreviousCommand>) {
+        let db = Self::open().ok();
+        let snapshot = db
+            .as_ref()
+            .and_then(|db| db.conn.unchecked_transaction().ok())
+            .filter(|tx| {
+                // A deferred transaction takes its snapshot on the first read.
+                tx.query_row("SELECT MAX(id) FROM history", [], |_| Ok(()))
+                    .is_ok()
+            });
+        let started = clock_ms();
+        let previous = snapshot.and_then(|tx| {
+            tx.query_row(
+                "SELECT command, unixepoch(timestamp), elapsed_ms FROM history
+                 WHERE timestamp <= datetime(?1, 'unixepoch') AND unixepoch(timestamp) <= ?1
+                 ORDER BY timestamp DESC, id DESC LIMIT 1",
+                [started.div_euclid(1_000)],
                 |row| {
-                    Ok(crate::bench::store::PreviousCommand {
+                    Ok(PreviousCommand {
                         command: row.get(0)?,
                         ended_unix_s: row.get(1)?,
                         elapsed_ms: row.get(2)?,
                     })
                 },
             )
-            .optional()?)
+            .ok()
+        });
+        (started, previous)
     }
 
     /// Look up a single entry by row id. Returns `Ok(None)` when the id
     /// doesn't exist.
     pub fn get_by_id(&self, id: i64) -> Result<Option<HistoryEntry>, DevError> {
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT {SELECT_COLUMNS} FROM history WHERE id = ?1"
+            "SELECT {SELECT_COLUMNS}, {OWN_TIME_SQL} FROM history WHERE id = ?1"
         ))?;
         let mut rows = stmt.query([id])?;
         match rows.next()? {
@@ -226,9 +247,9 @@ impl HistoryDb {
         let mut clauses = Vec::new();
         let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
 
-        if let Some(ref cmd) = filter.command {
+        if let Some(cmd) = filter.command.as_ref().filter(|cmd| !cmd.is_empty()) {
             params.push(Box::new(like::contains_pattern(cmd)));
-            clauses.push(format!("command LIKE ?{} {}", params.len(), like::ESCAPE));
+            clauses.push(Substring::AsciiInsensitive(params.len()).argv_or_joined("command"));
         }
         if let Some(ref project) = filter.project {
             params.push(Box::new(project.clone()));
@@ -261,10 +282,7 @@ impl HistoryDb {
             params.push(Box::new(slow_ms));
             // The command's own time, as the listing shows it: a run that
             // was only slow to get the lock is not a slow command.
-            clauses.push(format!(
-                "elapsed_ms - COALESCE(lock_wait_ms, 0) >= ?{}",
-                params.len()
-            ));
+            clauses.push(format!("{OWN_TIME_SQL} >= ?{}", params.len()));
         }
 
         let where_clause = if clauses.is_empty() {
@@ -279,8 +297,9 @@ impl HistoryDb {
             format!(" LIMIT {}", filter.limit)
         };
 
-        let sql =
-            format!("SELECT {SELECT_COLUMNS} FROM history{where_clause} ORDER BY id DESC{limit}");
+        let sql = format!(
+            "SELECT {SELECT_COLUMNS}, {OWN_TIME_SQL} FROM history{where_clause} ORDER BY id DESC{limit}"
+        );
 
         let param_refs: Vec<&dyn rusqlite::types::ToSql> =
             params.iter().map(AsRef::as_ref).collect();
@@ -308,6 +327,7 @@ fn entry_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntry> {
         kernel: row.get(8)?,
         avail_memory_mb: row.get(9)?,
         lock_wait_ms: row.get(10)?,
+        run_ms: row.get(11)?,
     })
 }
 
@@ -317,6 +337,7 @@ fn entry_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntry> {
 
 /// Row data for insertion.
 pub struct HistoryRow {
+    pub ended_unix_s: i64,
     pub project: Option<String>,
     pub command: String,
     pub elapsed_ms: i64,
@@ -344,13 +365,13 @@ pub struct HistoryEntry {
     pub avail_memory_mb: Option<i64>,
     /// `None` on rows written before the wait was recorded.
     pub lock_wait_ms: Option<i64>,
+    /// The command's own time. Computed by the same expression as `--slow`.
+    run_ms: Option<i64>,
 }
 
 impl HistoryEntry {
-    /// The command's own time: the whole invocation less its lock queue.
     fn run_ms(&self) -> Option<i64> {
-        self.elapsed_ms
-            .map(|ms| ms.saturating_sub(self.lock_wait_ms.unwrap_or(0)).max(0))
+        self.run_ms
     }
 
     /// The lock queue time, when there was any.
@@ -1078,6 +1099,7 @@ mod tests {
 
     fn make_row(command: &str, exit_status: i32) -> HistoryRow {
         HistoryRow {
+            ended_unix_s: 0,
             project: Some("pbfhogg".into()),
             command: command.into(),
             elapsed_ms: 1234,

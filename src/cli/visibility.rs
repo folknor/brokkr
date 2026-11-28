@@ -4,7 +4,7 @@
 //! policy, worktree selection, disk gate, default mode, run log and tool
 //! probes; `COMMANDS` lists every `CommandId` so registry checks can prove
 //! the catalogue complete. Dispatch decides `reads_only` once per invocation
-//! and feeds it to `lock_for`, `run_log_for` and tree selection. A read-only
+//! and feeds it to project state, lock, run-log and tree selection. A read-only
 //! invocation skips the standard command hold and run log. An invocation
 //! that queries Cargo may still need a hold to apply or recover tree edits.
 //!
@@ -33,7 +33,6 @@ pub(crate) enum ConfigNeed {
 pub(crate) enum LockPolicy {
     None,
     Blocking,
-    NonBlocking,
 }
 
 #[derive(Clone, Copy)]
@@ -142,6 +141,36 @@ pub(crate) fn visible_to(vis: &Visibility, project: &Project) -> bool {
     }
 }
 impl CommandSpec {
+    /// Whether dispatch sets up the project-local state directory. This
+    /// policy is about creating the directory and its marker. Results marks
+    /// use the bench store, visual queries import only from existing project
+    /// state, and outline uses a per-user runtime cache.
+    pub(crate) fn initializes_project_state(
+        &self,
+        command: &super::Command,
+        reads_only: bool,
+    ) -> bool {
+        use super::Command;
+
+        !reads_only
+            && self.config != ConfigNeed::None
+            && !matches!(
+                command,
+                Command::Wc(_)
+                    | Command::Results(_)
+                    | Command::Sidecar(_)
+                    | Command::Invalidate(super::InvalidateCmd { force: false, .. })
+                    | Command::List
+                    | Command::Report(_)
+                    | Command::VisualStatus
+                    | Command::Outline(_)
+                    | Command::Crit(super::CritCmd {
+                        baselines: true,
+                        ..
+                    })
+            )
+    }
+
     /// Whether dispatch takes the standard command hold. Modes that only
     /// read config and inputs skip it. A
     /// `brokkr bench --dry-run` builds and stores nothing, so a queue of them

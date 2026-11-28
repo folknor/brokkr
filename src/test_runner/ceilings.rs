@@ -1,13 +1,16 @@
-//! Time bounds for test execution, from inner clocks to outer watchdogs:
-//! every bound from the per-test cap to the check ceiling, with compile-time
-//! assertions that each inner bound expires before the next outer one.
+//! Time bounds for test preparation and execution, from child clocks to the
+//! outer watchdogs. Compile-time assertions check the ordering of the budgets.
 use std::time::Duration;
 
 /// Hard per-test cap. Lost lifecycle events may blur attribution but never
 /// excuse a run with no completed test for longer than this bound.
 pub(crate) const TEST_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) const MAX_TEST_TIMEOUT: Duration = Duration::from_secs(280);
-/// No test in flight: bounds compilation, startup and teardown wedges.
+/// Wall budget for one direct listing process, including its startup.
+pub(crate) const LISTING_WALL_TIMEOUT: Duration = Duration::from_secs(20);
+/// Captured Cargo preparation: time since launch or the last output read.
+pub(crate) const CARGO_OUTPUT_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// Libtest execution: time with no test in flight or stricter active clock.
 pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 pub(crate) const SOURCE_PHASE_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 pub(crate) const BUILD_PHASE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -25,6 +28,8 @@ const _: () = {
     assert!(TEST_TIMEOUT.as_secs() < SOURCE_PHASE_TIMEOUT.as_secs());
     assert!(TEST_TIMEOUT.as_secs() < MAX_TEST_TIMEOUT.as_secs());
     assert!(MAX_TEST_TIMEOUT.as_secs() < IDLE_TIMEOUT.as_secs());
+    assert!(LISTING_WALL_TIMEOUT.as_secs() < TEST_PHASE_TIMEOUT.as_secs());
+    assert!(CARGO_OUTPUT_IDLE_TIMEOUT.as_secs() < TEST_PHASE_TIMEOUT.as_secs());
     assert!(IDLE_TIMEOUT.as_secs() <= BUILD_PHASE_TIMEOUT.as_secs());
     assert!(BUILD_PHASE_TIMEOUT.as_secs() < TEST_PHASE_TIMEOUT.as_secs());
     assert!(TEST_PHASE_TIMEOUT.as_secs() < CHECK_CEILING.as_secs());

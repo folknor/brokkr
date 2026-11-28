@@ -656,6 +656,11 @@ pub(crate) fn assemble_nextest_lane(
     )
     .map_err(|e| DevError::Build(format!("nextest artifact resolution: {e}")))?;
     let env_map = EnvironmentMap::new(&cargo_configs);
+    // The engine owns both listing processes for each binary (all and ignored).
+    // Its slow-timeout applies to test execution. TestList::new takes no child
+    // deadline, so the prepare phase watchdog bounds the listing. A finer limit
+    // needs engine support to kill and reap its listing children and settle
+    // their pipes while preserving the engine's wrapper and environment setup.
     let test_list = TestList::new(
         &ctx,
         test_artifacts,

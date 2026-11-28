@@ -1,5 +1,5 @@
-//! `[cargo_env]`: environment variables brokkr computes, fresh, for every
-//! cargo it launches.
+//! `[cargo_env]`: environment variables brokkr computes, fresh, for each
+//! cargo build it launches.
 //!
 //! ```toml
 //! [cargo_env]
@@ -20,10 +20,12 @@
 //!
 //! What the contract is, precisely:
 //!
-//! - **Per invocation.** Nothing is cached: a source edit between two cargo
-//!   invocations of one run changes the value the second one gets. Each
-//!   evaluation is a point-in-time reading; an edit during the build itself is
-//!   the command's to detect, not brokkr's.
+//! - **Per evaluation.** Separate builds evaluate independently, so a source
+//!   edit between two builds of one run changes the value the second one
+//!   gets. A launch probe and the `cargo run` following a captured build
+//!   reuse their build's evaluation. Each evaluation is a point-in-time
+//!   reading; an edit during the build itself is the command's to detect, not
+//!   brokkr's.
 //! - **cargo launched directly by brokkr.** A cargo a script check, a test or a
 //!   build script runs is outside it, as is the `cargo --version` probe in
 //!   `env.rs`. Invocations that run no build script skip the evaluation
@@ -40,7 +42,7 @@
 //!   or another.
 //! - **Applicability.** `NAME = { command = "...", if_exists = "path" }`
 //!   applies only to a tree in which `path`, relative to cargo's launch
-//!   directory, exists; checked per invocation. Where it does not, the
+//!   directory, exists; checked per evaluation. Where it does not, the
 //!   command is not run and the name is removed from that cargo's
 //!   environment, so the build sees the variable absent - the state a plain
 //!   `cargo` gives it, which its build scripts must already handle. A path
@@ -52,8 +54,9 @@
 //!   is empty, too long, not UTF-8, multi-line or carries a control character,
 //!   or output that did not close cleanly, fails that cargo spawn. A failure
 //!   checking cargo configuration for conflicting values also fails the spawn.
-//!   The first failure is recorded process-wide ([`seal`]), so later launches
-//!   that need evaluation are refused and the command exits non-zero.
+//!   Cargo preparation checks for a recorded failure before and after
+//!   evaluation, and the returned `Admission` checks again at spawn.
+//!   [`seal`] propagates the first failure to the command result.
 //! - **Build inputs, not test environment.** The value is set on cargo, so its
 //!   build scripts and rustc see it, and a test `cargo test` runs inherits it
 //!   incidentally. The direct-execution lanes do not set it: tests must not
@@ -69,7 +72,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 pub use crate::check_cmd::Phase;
@@ -107,17 +110,21 @@ pub struct Entry {
     pub if_exists: Option<PathBuf>,
 }
 
-/// The configured entries, by name (sorted - entries are independent, so the
-/// order is only what makes evaluation deterministic).
-static REGISTRY: Mutex<Vec<(String, Entry)>> = Mutex::new(Vec::new());
+/// The detected project owns this invocation. Its prepared Cargo commands
+/// retain the same state so they can check it even after freezing their env.
+pub(crate) struct Invocation {
+    entries: BTreeMap<String, Entry>,
+    failed: FailureState,
+}
 
-/// The active check phase and its start time. Process launch code also needs
-/// this context to tag Cargo environment failures, so the shared clock lives
-/// with the lower-level Cargo launch policy rather than in the check command.
+/// The CLI dispatches one command. Until its launch callers pass the state
+/// explicitly, resolve it through this weak reference. Detection fixtures
+/// can load config without publishing a command here.
+static ACTIVE: Mutex<Weak<Invocation>> = Mutex::new(Weak::new());
+
+/// The watchdog also needs the clock for check runs without project config.
+/// The launch caller copies the phase into its profile for failure attribution.
 static PHASE_CLOCK: Mutex<Option<(Phase, Instant)>> = Mutex::new(None);
-
-/// The first Cargo environment failure of this process, with its `check` phase.
-static FAILED: FailureState = FailureState(Mutex::new(None));
 
 #[derive(Default)]
 struct FailureState(Mutex<Option<FailureRecord>>);
@@ -128,23 +135,51 @@ struct FailureRecord {
     phase: Option<Phase>,
 }
 
-/// Install the project's `[cargo_env]` entries. Called by project detection;
-/// detection of one checkout installs the same entries however often it runs.
-pub fn install(entries: &BTreeMap<String, Entry>) {
-    let mut reg = REGISTRY
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *reg = entries
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
+impl Invocation {
+    pub(crate) fn activate(entries: &BTreeMap<String, Entry>) -> Arc<Self> {
+        let invocation = Arc::new(Self {
+            entries: entries.clone(),
+            failed: FailureState::default(),
+        });
+        *ACTIVE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(&invocation);
+        invocation
+    }
 }
 
-fn snapshot() -> Vec<(String, Entry)> {
-    REGISTRY
+fn active_invocation() -> Option<Arc<Invocation>> {
+    ACTIVE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
+        .upgrade()
+}
+
+/// Admission follows the evaluated inputs, including across an environment
+/// freeze. A plain child or a Cargo invocation that skips evaluation has no
+/// failure state to consult.
+#[derive(Clone, Default)]
+pub(crate) struct Admission(Option<Arc<Invocation>>);
+
+impl std::fmt::Debug for Admission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Admission").finish_non_exhaustive()
+    }
+}
+
+impl Admission {
+    /// Hold the failure lock only for the actual spawn. Recording a failure
+    /// and starting Cargo then have one order. Child supervision and launch
+    /// callbacks belong outside this closure.
+    pub(crate) fn at_spawn<T>(&self, spawn: impl FnOnce() -> T) -> Result<T, DevError> {
+        let failure = self.0.as_ref().map(|invocation| invocation.failed.lock());
+        if failure.as_deref().is_some_and(Option::is_some) {
+            return Err(DevError::CargoEnv(REPORTED.into()));
+        }
+        let result = spawn();
+        drop(failure);
+        Ok(result)
+    }
 }
 
 /// Recover the copied clock on poison to preserve Cargo failure attribution
@@ -184,7 +219,7 @@ pub(crate) fn current_phase() -> Option<Phase> {
 
 /// The phase a recorded failure happened in, if one is recorded.
 pub fn failure() -> Option<(String, Option<Phase>)> {
-    FAILED.failure()
+    active_invocation()?.failed.failure()
 }
 
 /// The command's result with any recorded failure folded in: a run that
@@ -200,13 +235,14 @@ pub fn seal(result: Result<(), DevError>) -> Result<(), DevError> {
 /// Set every entry's value on a cargo selected by the spawn caller, with
 /// `args` in `cwd` (the process's own when `None`) over `env`. A no-op for the
 /// plain spawn profile, invocations that run no build script, and no entries.
-pub fn apply(
+/// Retain the returned admission with the prepared command until it spawns.
+pub(crate) fn apply(
     cmd: &mut Command,
     profile: SpawnProfile,
     args: &[&str],
     cwd: Option<&Path>,
     env: &[(&str, &str)],
-) -> Result<(), DevError> {
+) -> Result<Admission, DevError> {
     apply_unsetting(cmd, profile, args, cwd, env, &[])
 }
 
@@ -217,28 +253,39 @@ pub(crate) fn apply_unsetting(
     cwd: Option<&Path>,
     env: &[(&str, &str)],
     unset: &[&str],
-) -> Result<(), DevError> {
+) -> Result<Admission, DevError> {
     let SpawnProfile::Cargo { phase } = profile else {
-        return Ok(());
+        return Ok(Admission::default());
     };
-    let entries = snapshot();
-    if entries.is_empty() {
-        return Ok(());
-    }
+    let Some(invocation) = active_invocation().filter(|active| !active.entries.is_empty()) else {
+        return Ok(Admission::default());
+    };
     let prefix = CargoPrefix::parse(args);
     if !prefix.needs_evaluation() {
-        return Ok(());
+        return Ok(Admission::default());
     }
-    if failure().is_some() {
-        // Refused for the rest of the run; the failure was printed once,
-        // when it was recorded.
-        return Err(DevError::CargoEnv(REPORTED.into()));
-    }
+    let admission = Admission(Some(Arc::clone(&invocation)));
+    admission.at_spawn(|| ())?;
+    prepare(cmd, &invocation, &prefix, cwd, env, unset, phase)?;
+    admission.at_spawn(|| ())?;
+    Ok(admission)
+}
+
+fn prepare(
+    cmd: &mut Command,
+    invocation: &Invocation,
+    prefix: &CargoPrefix<'_>,
+    cwd: Option<&Path>,
+    env: &[(&str, &str)],
+    unset: &[&str],
+    phase: Option<Phase>,
+) -> Result<(), DevError> {
+    let failed = &invocation.failed;
     let dir: PathBuf = match cwd {
         Some(d) => d.to_path_buf(),
         None => std::env::current_dir().map_err(|error| {
-            FAILED.record(
-                format!("could not determine the cargo launch directory: {error}"),
+            failed.record(
+                &format!("could not determine the cargo launch directory: {error}"),
                 phase,
             )
         })?,
@@ -246,10 +293,12 @@ pub(crate) fn apply_unsetting(
     // Every configured name, applicable to this tree or not: a cargo config
     // `[env]` entry would hand cargo a value for a skipped name too, and the
     // evaluator must not read a stale value of any of them.
-    let names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
+    let names: Vec<&str> = invocation.entries.keys().map(String::as_str).collect();
     let effective_env = EffectiveEnv::unsetting(env, unset);
-    FAILED.check_config(config_conflict(&names, &dir, &prefix, effective_env), phase)?;
-    for (name, entry) in &entries {
+    // The config chain depends on this launch directory, environment and
+    // arguments. Only the launch caller knows all three.
+    failed.check_config(config_conflict(&names, &dir, prefix, effective_env), phase)?;
+    for (name, entry) in &invocation.entries {
         if crate::shutdown::is_shutdown_requested() {
             return Err(DevError::Interrupted);
         }
@@ -270,8 +319,8 @@ pub(crate) fn apply_unsetting(
                 continue;
             }
             Err(why) => {
-                return Err(FAILED.record(
-                    format!("{name}: if_exists {why} (in {})", output::path(&dir)),
+                return Err(failed.record(
+                    &format!("{name}: if_exists {why} (in {})", output::path(&dir)),
                     phase,
                 ));
             }
@@ -289,8 +338,8 @@ pub(crate) fn apply_unsetting(
             }
             Err(Failure::Interrupted) => return Err(DevError::Interrupted),
             Err(Failure::Failed(why)) => {
-                return Err(FAILED.record(
-                    format!(
+                return Err(failed.record(
+                    &format!(
                         "{name}: `{command}` (in {}) {why}",
                         crate::output::path(&dir)
                     ),
@@ -310,6 +359,8 @@ pub(crate) fn apply_unsetting(
 /// directory counts; a dangling symlink does not). A path whose existence
 /// cannot be determined fails rather than reading as absent - a permissions
 /// fault must not silently unset the variable.
+/// A missing path is valid in any checkout, including the live tree. Load
+/// time has no information to distinguish a typo from an optional input.
 fn applies(entry: &Entry, dir: &Path) -> Result<bool, String> {
     let Some(guard) = &entry.if_exists else {
         return Ok(true);
@@ -324,10 +375,14 @@ fn applies(entry: &Entry, dir: &Path) -> Result<bool, String> {
 const REPORTED: &str = "cargo_env failed";
 
 impl FailureState {
-    fn failure(&self) -> Option<(String, Option<Phase>)> {
+    fn lock(&self) -> MutexGuard<'_, Option<FailureRecord>> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn failure(&self) -> Option<(String, Option<Phase>)> {
+        self.lock()
             .as_ref()
             .map(|record| (record.message.clone(), record.phase))
     }
@@ -339,10 +394,10 @@ impl FailureState {
     ) -> Result<(), DevError> {
         match result {
             Ok(None) => Ok(()),
-            Ok(Some(conflict)) => Err(self.record(conflict, phase)),
+            Ok(Some(conflict)) => Err(self.record(&conflict, phase)),
             Err(DevError::Interrupted) => Err(DevError::Interrupted),
             Err(error) => Err(self.record(
-                format!("could not check cargo configuration: {error}"),
+                &format!("could not check cargo configuration: {error}"),
                 phase,
             )),
         }
@@ -350,14 +405,15 @@ impl FailureState {
 
     /// Print the first failure so callers can propagate or tolerate the error
     /// without losing its detail or printing it again.
-    fn record(&self, message: String, phase: Option<Phase>) -> DevError {
-        let mut failed = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fn record(&self, message: &str, phase: Option<Phase>) -> DevError {
+        let mut failed = self.lock();
         if failed.is_none() {
+            *failed = Some(FailureRecord {
+                message: message.to_owned(),
+                phase,
+            });
+            drop(failed);
             output::error(&format!("cargo_env: {message}"));
-            *failed = Some(FailureRecord { message, phase });
         }
         DevError::CargoEnv(REPORTED.into())
     }

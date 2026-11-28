@@ -716,14 +716,14 @@ impl BuildRecipe {
         cmd.args(&refs)
             .current_dir(&self.root)
             .envs(&self.overrides);
-        crate::cargo_env::apply(
+        let admission = crate::cargo_env::apply(
             &mut cmd,
             SpawnProfile::Cargo { phase: None },
             &refs,
             Some(&self.root),
             &self.env_pairs()?,
         )?;
-        let env = spawn::freeze_env(cmd);
+        let env = spawn::freeze_env(cmd, admission);
         let probe = crate::launch::probed::Probe::prepare(&self.root, &env, self.inline_rustflags)?;
         Ok(ProbedRecipe {
             build: self,
@@ -821,6 +821,12 @@ pub(crate) enum CompilerWarnings {
     LeaveToRun,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum CargoCaptureEnv<'a> {
+    Evaluate(&'a [(String, String)]),
+    Prepared(&'a crate::process::spawn::CargoInputs),
+}
+
 /// `cargo` with `args` (built `--color=never --message-format=json`) in
 /// `project_root`, its output captured: `run`'s prebuild and `install`.
 ///
@@ -830,25 +836,49 @@ pub(crate) enum CompilerWarnings {
 /// says.
 pub(crate) fn cargo_captured(
     args: &[String],
-    env: &[(String, String)],
+    env: CargoCaptureEnv<'_>,
     project_root: &Path,
     failure: &str,
     compiler: CompilerWarnings,
 ) -> Result<(), DevError> {
+    use crate::process::spawn::ChildPolicy;
+    use crate::shutdown::ChildIsolation;
+
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let env_refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     output::build_msg(&format!("cargo {}", arg_refs.join(" ")));
     with_published_cargo(None, |publish| {
         let start = Instant::now();
-        let captured = output::run_captured_observed(
-            "cargo",
-            &arg_refs,
-            project_root,
-            &env_refs,
-            Some(publish),
-            crate::shutdown::ChildIsolation::Inherit,
-            output::SpawnProfile::Cargo { phase: None },
-        )?;
+        let isolation = ChildIsolation::Inherit;
+        let captured = match env {
+            CargoCaptureEnv::Evaluate(env) => {
+                let env_refs: Vec<(&str, &str)> =
+                    env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                output::run_captured_observed(
+                    "cargo",
+                    &arg_refs,
+                    project_root,
+                    &env_refs,
+                    Some(publish),
+                    isolation,
+                    output::SpawnProfile::Cargo { phase: None },
+                )?
+            }
+            CargoCaptureEnv::Prepared(inputs) => {
+                let cmd = ChildPolicy::full_env(
+                    "cargo",
+                    &arg_refs,
+                    Some(project_root),
+                    inputs.env(),
+                    isolation,
+                );
+                output::child::run_captured_full_env(
+                    cmd,
+                    Some(publish),
+                    isolation,
+                    output::child::ChildOptions::CARGO,
+                )?
+            }
+        };
         if !captured.success() {
             dump_compiler_messages(&captured.stdout);
             dump_build_stderr(&captured.stderr);

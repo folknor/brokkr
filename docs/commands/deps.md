@@ -224,6 +224,10 @@ close a cycle. For a dev-dependency with a wildcard requirement, brokkr reads
 the manifest, including the workspace declaration when inherited. An
 explicit `version = "*"` counts as a version.
 
+An unrecognized Cargo dependency kind on a local edge between publishable
+members prevents the phase from determining whether that edge is published.
+brokkr reports a metadata error for that edge.
+
 Two exclusions follow from how publication works:
 
 - **Version-less dev-dependencies don't count.** Cargo strips a dev-dep

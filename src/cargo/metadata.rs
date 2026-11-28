@@ -1162,6 +1162,15 @@ pub(crate) struct PackageDep {
     pub(crate) req: String,
 }
 
+impl PackageDep {
+    pub(crate) fn unknown_kind_error(&self, from: &str, operation: &str) -> DevError {
+        DevError::ContractViolation(format!(
+            "cargo metadata returned an unrecognized dependency kind for {from} -> {} while {operation}",
+            self.name,
+        ))
+    }
+}
+
 #[derive(Clone, Deserialize, Default)]
 pub(crate) struct CargoResolve {
     #[serde(default)]

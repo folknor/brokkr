@@ -1,7 +1,7 @@
 //! Console rendering and child-process supervision.
 //!
-//! The two halves live in `console` (prefixed messages, the quiet switch, the
-//! run log, the status line) and `child` (the one supervisor every captured,
+//! The two halves live in `console` (prefixed messages, the run log, the
+//! status line) and `child` (the one supervisor every captured,
 //! sidecar and passthrough child runs under, and its typed [`Ending`]). Both
 //! are re-exported here, so `output::run_msg` and `output::run_captured` stay
 //! the call paths. Operator messages use these printers, which preserve the
@@ -10,11 +10,9 @@
 //! do late bookkeeping warnings after a possible JSON trailer. Forced shutdown
 //! messages attempt logging and rendering with bounded mutex waits.
 //!
-//! Quiet progress is logged but hidden on the console. Errors, warnings,
-//! requested test verdicts and user-facing lock/guard/stray actions stay visible.
-//! `[result]` framing belongs to console, including unretrievable quiet results.
-//! Data printers keep their exact streams and bytes with function-scoped Clippy
-//! exceptions. `paths` renders a project path for an operator line
+//! The console owns `[result]` framing and supports log-only detail lines.
+//! Data printers keep their exact streams and bytes with function-scoped
+//! Clippy exceptions. `paths` renders a project path for an operator line
 //! (`output::path`), relative to the invocation directory. See
 //! `reference/output.md` for the channel contract.
 

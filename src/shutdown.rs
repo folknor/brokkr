@@ -37,10 +37,10 @@
 //! `crate::process::spawn` checks it before the fork and just before exec.
 //!
 //! `brokkr kill --hard` bypasses this entirely: it SIGSTOPs the brokkr PID,
-//! SIGKILLs the recorded child PID and every identity-checked descendant of
-//! brokkr ([`kill_descendants`], so a test binary under cargo is not
-//! orphaned), then the brokkr PID. Scratch is left in whatever state the tool
-//! left it (follow up with `brokkr clean`). Against a brokkr SIGKILLed by
+//! SIGKILLs the recorded child PID and brokkr's observed, identity-checked
+//! descendants ([`signal_descendants`]), then the brokkr PID. Scratch remains
+//! in whatever state the tool left it (follow up with `brokkr clean`).
+//! Against a brokkr SIGKILLed by
 //! anything else (the OOM killer) there are two backstops: a test runner's
 //! direct child carries a parent-death signal ([`die_with_parent`]), and
 //! everything below it carries the run's token and is reaped at the next
@@ -48,8 +48,11 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, Ordering};
+use std::os::fd::OwnedFd;
+use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crate::process::pidfd::{self, GroupDelivery, ProcessGroup};
 
 /// The shutdown protocol's complete state. The guard-scoped request is reset
 /// when the outermost guard leaves; a committed stop survives that transition.
@@ -615,26 +618,27 @@ impl ChildIsolation<'_> {
 // Outside a guard, while any group is registered, SIGINT/SIGTERM run a handler
 // that SIGKILLs every registered group and then re-raises the signal under the
 // default action - brokkr dies exactly as it would have, taking its test groups
-// with it. Everything either handler does (`kill`, `signal`, `raise`, atomic
-// loads) is async-signal-safe.
+// with it. Both handlers use atomics and async-signal-safe syscall paths.
 //
 // What this cannot cover is brokkr being SIGKILLed: no handler runs.
 // `brokkr kill --hard` walks brokkr's process tree itself
-// ([`kill_descendants`]) before killing brokkr, which reaches a test binary
+// ([`signal_descendants`]) before killing brokkr, which reaches a test binary
 // under cargo. For anything else (the OOM killer) [`die_with_parent`] takes
 // the direct child down at once, and what sits below it - the test binary
 // under cargo - is reaped by the next fresh hold through the token every
 // test process carries (`crate::test_orphans`).
 // ---------------------------------------------------------------------------
 
-/// Slots for concurrently registered groups. A parallel sweep registers one per
-/// in-flight binary, bounded by its budget; a registration beyond the table is
-/// simply not covered (the pre-existing behaviour), never an error.
-const REAP_SLOTS: usize = 256;
+/// Writers hold the signal controller mutex. Handlers read the links without
+/// that mutex, so an unlinked node remains alive until active readers leave.
+static REAP_GROUPS: AtomicPtr<RegisteredGroup> = AtomicPtr::new(std::ptr::null_mut());
+static REAP_READERS: AtomicUsize = AtomicUsize::new(0);
 
-/// Registered process-group ids; `0` marks a free slot. Read by the signal
-/// handler, so atomics only.
-static REAP_PGIDS: [AtomicI32; REAP_SLOTS] = [const { AtomicI32::new(0) }; REAP_SLOTS];
+struct RegisteredGroup {
+    group: ProcessGroup,
+    pidfd: Option<Arc<OwnedFd>>,
+    next: AtomicPtr<Self>,
+}
 
 /// The signals the reaper handles: the same pair [`SigtermGuard`] covers.
 const REAPED_SIGNALS: [libc::c_int; 2] = [libc::SIGINT, libc::SIGTERM];
@@ -758,10 +762,30 @@ fn kill_registered_groups() {
     // errors from kill(2) from replacing the interrupted call's error.
     let errno = unsafe { libc::__errno_location() };
     let saved = unsafe { *errno };
-    for slot in &REAP_PGIDS {
-        let pgid = slot.load(Ordering::SeqCst);
-        let _ = crate::process::signal_process_group_raw(pgid, libc::SIGKILL);
+    REAP_READERS.fetch_add(1, Ordering::SeqCst);
+    let mut current = REAP_GROUPS.load(Ordering::SeqCst);
+    while !current.is_null() {
+        // SAFETY: the reader count keeps this node and its fd alive. The
+        // SeqCst announcement precedes any read of a link to this node.
+        let entry = unsafe { &*current };
+        let delivery = entry
+            .pidfd
+            .as_deref()
+            .map(|fd| pidfd::signal_group(fd, libc::SIGKILL));
+        if !matches!(
+            delivery,
+            Some(Ok(GroupDelivery::Sent | GroupDelivery::Gone))
+        ) {
+            // Preserve kill(2) coverage if pidfd open or send is blocked,
+            // including by a syscall filter. Without a group-capable fd,
+            // the handler cannot lock against reap: it can interrupt the
+            // thread performing the wait. The numeric path retains the race
+            // between reap, unregister and a handler that read the old link.
+            entry.group.kill_numeric_in_handler();
+        }
+        current = entry.next.load(Ordering::SeqCst);
     }
+    REAP_READERS.fetch_sub(1, Ordering::SeqCst);
     unsafe {
         *errno = saved;
     }
@@ -783,48 +807,72 @@ extern "C" fn reap_and_die(sig: libc::c_int) {
 }
 
 /// A registered test process group, killed if brokkr is interrupted while it
-/// lives. Hold it for exactly as long as the group's leader is un-reaped: drop
-/// it right after `wait`, so the id cannot be recycled into an unrelated group
-/// while still registered.
+/// lives. Drop it as soon as the leader has been reaped to keep the numeric
+/// fallback window short on hosts that cannot signal the group by pidfd.
 pub struct GroupReaper {
-    slot: Option<usize>,
+    entry: *mut RegisteredGroup,
 }
 
 impl GroupReaper {
-    /// Register `pgid` (the leader's pid of a child spawned with
-    /// `process_group(0)`). Best effort: a full table or an out-of-range id
-    /// registers nothing.
-    pub fn register(pgid: u32) -> Self {
-        let Ok(pgid) = i32::try_from(pgid) else {
-            return Self { slot: None };
+    /// Register a child spawned with `process_group(0)` while it is unreaped.
+    /// Pass the supervisor's pidfd when it already opened one.
+    pub(crate) fn register(pgid: u32, pidfd: Option<Arc<OwnedFd>>) -> Self {
+        let Some(group) = ProcessGroup::new(pgid) else {
+            return Self {
+                entry: std::ptr::null_mut(),
+            };
         };
-        if pgid <= 1 {
-            return Self { slot: None };
-        }
         let mut signals = signal_controller();
-        let slot = REAP_PGIDS
-            .iter()
-            .position(|s| s.load(Ordering::SeqCst) == 0);
-        if let Some(i) = slot {
-            signals.groups += 1;
-            if signals.groups == 1 && signals.guards == 0 {
-                signals.apply();
-            }
-            REAP_PGIDS[i].store(pgid, Ordering::SeqCst);
+        signals.groups += 1;
+        if signals.groups == 1 && signals.guards == 0 {
+            signals.apply();
         }
-        Self { slot }
+        let entry = Box::into_raw(Box::new(RegisteredGroup {
+            group,
+            pidfd,
+            next: AtomicPtr::new(REAP_GROUPS.load(Ordering::SeqCst)),
+        }));
+        REAP_GROUPS.store(entry, Ordering::SeqCst);
+        Self { entry }
     }
 }
 
 impl Drop for GroupReaper {
     fn drop(&mut self) {
-        let Some(i) = self.slot else { return };
+        if self.entry.is_null() {
+            return;
+        }
         let mut signals = signal_controller();
-        REAP_PGIDS[i].store(0, Ordering::SeqCst);
+        let mut link = &REAP_GROUPS;
+        loop {
+            let current = link.load(Ordering::SeqCst);
+            if current.is_null() {
+                // Registration always links its node. Still release the
+                // count and the allocation if it is somehow unreachable.
+                break;
+            }
+            // SAFETY: the controller mutex prevents another writer from
+            // removing a node reachable from the head.
+            let entry = unsafe { &*current };
+            if current == self.entry {
+                link.store(entry.next.load(Ordering::SeqCst), Ordering::SeqCst);
+                break;
+            }
+            link = &entry.next;
+        }
         signals.groups -= 1;
         if signals.groups == 0 && signals.guards == 0 {
             signals.apply();
         }
+        drop(signals);
+        // Any handler that could still have reached the removed node entered
+        // before the unlink. Handlers entering after this zero cannot see it.
+        while REAP_READERS.load(Ordering::SeqCst) != 0 {
+            std::thread::yield_now();
+        }
+        // SAFETY: this guard owns the allocation, its link is gone and no
+        // reader can still reference the node or reuse the fd after close.
+        drop(unsafe { Box::from_raw(self.entry) });
     }
 }
 
@@ -891,58 +939,69 @@ fn check_parent_death(
 /// Every live process whose parent chain reaches `root`, deepest first, each
 /// carrying the typed identity read with its parent PID. Deepest first so a
 /// leaf dies before its parent can notice and respawn it. `root` is excluded.
-pub fn descendants(root: u32) -> Vec<crate::process::ProcIdentity> {
+pub(crate) fn descendants(
+    root: crate::process::ProcIdentity,
+) -> io::Result<Vec<crate::process::ProcIdentity>> {
     let mut children: HashMap<u32, Vec<crate::process::ProcIdentity>> = HashMap::new();
-    let Ok(snapshot) = crate::process::ProcTable::snapshot() else {
-        return Vec::new();
-    };
-    for (_, stat) in snapshot.iter() {
+    let snapshot = crate::process::ProcTable::snapshot()?;
+    let mut root_seen = false;
+    for (&pid, stat) in snapshot.iter() {
+        if pid == root.pid() {
+            root_seen = stat.identity() == root;
+            continue;
+        }
         let parent = stat.parent().map_or(0, crate::process::Pid::get);
         children.entry(parent).or_default().push(stat.identity());
     }
     let mut out = Vec::new();
-    let mut stack: Vec<(u32, Option<crate::process::ProcIdentity>)> = vec![(root, None)];
-    // Bounded: a consistent snapshot has no parent cycle, but an inconsistent
-    // one (a pid reused mid-scan) could, and a bound costs nothing.
-    while let Some((pid, identity)) = stack.pop() {
-        if out.len() > 65_536 {
-            break;
-        }
-        if let Some(identity) = identity {
+    if root_seen {
+        let mut stack = children.remove(&root.pid().get()).unwrap_or_default();
+        while let Some(identity) = stack.pop() {
             out.push(identity);
-        }
-        if let Some(kids) = children.remove(&pid) {
-            stack.extend(
-                kids.into_iter()
-                    .map(|identity| (identity.pid().get(), Some(identity))),
-            );
+            if out.len() == 65_536 {
+                break;
+            }
+            if let Some(kids) = children.remove(&identity.pid().get()) {
+                stack.extend(kids);
+            }
         }
     }
     out.reverse();
-    out
+    Ok(out)
 }
 
-/// SIGKILL every descendant of `root` (see [`descendants`]), deepest first.
-/// Each signal is identity-checked: it is sent only if the pid still carries
-/// the starttime recorded by the walk, so a pid that exited and was reused
-/// between the read and the signal is left alone - the rule `stray::kill`
-/// applies. Returns how many processes were signalled.
-///
-/// Not atomic containment: a process can fork between the walk and the
-/// signal. Callers that must not leave such a straggler call this twice (the
-/// second walk sees the children of anything the first missed), or freeze the
-/// root first so nothing new is started from it.
-pub fn kill_descendants(root: u32) -> usize {
+/// SIGKILL a retained census in descendant-before-parent order. Each signal
+/// verifies the process generation again, so reparenting by itself neither
+/// loses a target nor makes a recycled PID eligible. Report actual delivery
+/// errors separately from the count of successful signals.
+pub(crate) fn signal_descendants(
+    targets: Vec<crate::process::ProcIdentity>,
+    mut report_failure: impl FnMut(crate::process::ProcIdentity, io::Error),
+) -> usize {
     let mut killed = 0usize;
-    for identity in descendants(root) {
-        if matches!(
-            crate::process::kill_verified(identity, libc::SIGKILL),
-            Ok(crate::process::Delivery::Signalled)
-        ) {
-            killed += 1;
+    for identity in targets {
+        match crate::process::kill_verified(identity, libc::SIGKILL) {
+            Ok(crate::process::Delivery::Signalled) => killed += 1,
+            Ok(crate::process::Delivery::Exited | crate::process::Delivery::Unverified) => {}
+            Err(error) => report_failure(identity, error),
         }
     }
     killed
+}
+
+/// The watchdog's best-effort self sweep. Its backstop owns exit and its
+/// timeout diagnostics report the count, even when procfs is incomplete.
+pub(crate) fn kill_descendants(root: u32) -> usize {
+    if !crate::process::procfs_is_own_namespace() {
+        return 0;
+    }
+    let Ok(row) = crate::process::ProcStat::read_self() else {
+        return 0;
+    };
+    if row.identity().pid().get() != root {
+        return 0;
+    }
+    descendants(row.identity()).map_or(0, |targets| signal_descendants(targets, |_, _| {}))
 }
 
 #[cfg(test)]
@@ -1010,7 +1069,7 @@ mod tests {
             let reap = reap_and_die as *const () as usize;
             // Use an out-of-kernel-range PGID so this test owns no real group.
             let guard = SigtermGuard::install();
-            let group = GroupReaper::register(0x3fff_fff1);
+            let group = GroupReaper::register(0x3fff_fff1, None);
             let inner = SigtermGuard::install();
             assert_eq!(disposition(libc::SIGINT), coop);
             assert_eq!(disposition(libc::SIGTERM), coop);
@@ -1066,7 +1125,12 @@ mod tests {
         if grandparent == 0 {
             return; // init as parent: no grandparent to walk from
         }
-        let found = descendants(grandparent);
+        let identity_of = |pid: u32| {
+            crate::process::ProcStat::read(crate::process::Pid::new(pid).unwrap())
+                .unwrap()
+                .identity()
+        };
+        let found = descendants(identity_of(grandparent)).unwrap();
         let mine = found
             .iter()
             .find(|identity| identity.pid().get() == me)
@@ -1077,8 +1141,12 @@ mod tests {
     #[test]
     fn descendants_exclude_the_root() {
         let me = std::process::id();
+        let root = crate::process::ProcStat::read(crate::process::Pid::new(me).unwrap())
+            .unwrap()
+            .identity();
         assert!(
-            !descendants(me)
+            !descendants(root)
+                .unwrap()
                 .iter()
                 .any(|identity| identity.pid().get() == me)
         );
@@ -1141,27 +1209,35 @@ mod tests {
         drop(guard);
     }
 
-    /// A registration occupies a slot for exactly its guard's lifetime, and
+    /// A registration stays linked for exactly its guard's lifetime, and
     /// ids that would turn the handler's `kill(-pgid)` into a broadcast are
     /// refused outright.
     #[test]
     fn a_registration_lives_exactly_as_long_as_its_guard() {
-        // An id no live test will ever register, so a concurrent test's own
-        // registrations cannot confuse the count.
-        let pgid: i32 = 0x3fff_fff1;
-        let count = || {
-            REAP_PGIDS
-                .iter()
-                .filter(|s| s.load(Ordering::SeqCst) == pgid)
-                .count()
+        // Use a group number outside the kernel PID range so other tests'
+        // live children cannot match it.
+        let pgid = 0x3fff_fff0;
+        let target = ProcessGroup::new(pgid).unwrap();
+        let contains = || {
+            let _signals = signal_controller();
+            let mut current = REAP_GROUPS.load(Ordering::SeqCst);
+            while !current.is_null() {
+                // SAFETY: the controller mutex pins the nodes in the list.
+                let entry = unsafe { &*current };
+                if entry.group == target {
+                    return true;
+                }
+                current = entry.next.load(Ordering::SeqCst);
+            }
+            false
         };
         {
-            let _r = GroupReaper::register(u32::try_from(pgid).unwrap());
-            assert_eq!(count(), 1);
+            let _registration = GroupReaper::register(pgid, None);
+            assert!(contains());
         }
-        assert_eq!(count(), 0);
-        assert!(GroupReaper::register(0).slot.is_none());
-        assert!(GroupReaper::register(1).slot.is_none());
-        assert!(GroupReaper::register(u32::MAX).slot.is_none());
+        assert!(!contains());
+        assert!(GroupReaper::register(0, None).entry.is_null());
+        assert!(GroupReaper::register(1, None).entry.is_null());
+        assert!(GroupReaper::register(u32::MAX, None).entry.is_null());
     }
 }

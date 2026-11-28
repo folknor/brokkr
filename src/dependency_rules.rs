@@ -7,8 +7,9 @@
 //!
 //! The rules read the shared Cargo metadata and `DependencyKind`.
 //! `selector_findings` lists every bad `from` or `except` for
-//! `check --audit` through the same per-rule resolver the phase refuses
-//! with.
+//! `check --audit` through the phase's resolver. The phase resolves all
+//! selectors before checking edges and keeps findings from valid rules
+//! alongside the first refusal.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -30,12 +31,47 @@ pub struct DependencyViolation {
     pub optional: bool,
 }
 
-enum RulePolarity<'a> {
+pub(crate) enum RulePolarity<'a> {
     Forbid(BTreeSet<&'a str>),
     Allow(BTreeSet<&'a str>),
 }
 
 impl<'a> RulePolarity<'a> {
+    pub(crate) fn from_config(rule: &'a DependencyRule, label: &str) -> Result<Self, DevError> {
+        let polarity = match (&rule.forbid, &rule.allow) {
+            (Some(names), None) => Self::Forbid(names.iter().map(String::as_str).collect()),
+            (None, Some(names)) => Self::Allow(names.iter().map(String::as_str).collect()),
+            (Some(_), Some(_)) => {
+                return Err(DevError::Config(format!(
+                    "[[dependency_rule]] {label} sets both `forbid` and `allow`; a rule has one polarity"
+                )));
+            }
+            (None, None) => {
+                return Err(DevError::Config(format!(
+                    "[[dependency_rule]] {label} needs `forbid` or `allow`"
+                )));
+            }
+        };
+        let (field, names) = match &polarity {
+            Self::Forbid(names) => {
+                if names.is_empty() {
+                    return Err(DevError::Config(format!(
+                        "[[dependency_rule]] {label} has empty `forbid` list"
+                    )));
+                }
+                ("forbid", names)
+            }
+            // Empty allow means no dependencies are permitted.
+            Self::Allow(names) => ("allow", names),
+        };
+        if names.iter().any(|name| name.trim().is_empty()) {
+            return Err(DevError::Config(format!(
+                "[[dependency_rule]] {label} has blank string in `{field}`"
+            )));
+        }
+        Ok(polarity)
+    }
+
     fn violates(&self, name: &str) -> bool {
         match self {
             Self::Forbid(names) => names.contains(name),
@@ -44,28 +80,18 @@ impl<'a> RulePolarity<'a> {
     }
 }
 
-fn rule_polarity(rule: &DependencyRule) -> Result<RulePolarity<'_>, DevError> {
-    match (&rule.forbid, &rule.allow) {
-        (Some(forbidden), None) => Ok(RulePolarity::Forbid(
-            forbidden.iter().map(String::as_str).collect(),
-        )),
-        (None, Some(allowed)) => Ok(RulePolarity::Allow(
-            allowed.iter().map(String::as_str).collect(),
-        )),
-        (Some(_), Some(_)) => Err(DevError::Config(
-            "[[dependency_rule]] sets both `forbid` and `allow`; a rule has one polarity".into(),
-        )),
-        (None, None) => Err(DevError::Config(
-            "[[dependency_rule]] needs `forbid` or `allow`".into(),
-        )),
-    }
+pub(crate) fn rule_label(rule: &DependencyRule, index: usize) -> String {
+    rule.name
+        .as_deref()
+        .map_or_else(|| format!("#{}", index + 1), |name| format!("{name:?}"))
 }
 
 #[derive(Debug)]
 pub struct DependencyReport {
     pub rules: usize,
-    pub packages: usize,
+    pub checked_packages: usize,
     pub violations: Vec<DependencyViolation>,
+    pub refusal: Option<DevError>,
 }
 
 pub fn check(project_root: &Path, rules: &[DependencyRule]) -> Result<DependencyReport, DevError> {
@@ -75,132 +101,165 @@ pub fn check(project_root: &Path, rules: &[DependencyRule]) -> Result<Dependency
         &[],
         None,
     )?;
-    check_metadata(&metadata, rules)
+    evaluate_metadata(&metadata, rules)
 }
 
-pub fn check_metadata(
+#[cfg(test)]
+fn check_metadata(
     metadata: &CargoMetadata,
     rules: &[DependencyRule],
 ) -> Result<DependencyReport, DevError> {
-    let workspace_packages: Vec<&CargoPackage> = metadata
-        .packages
-        .iter()
-        .filter(|pkg| metadata.is_member(&pkg.id))
-        .collect();
-    let by_name: BTreeMap<&str, &CargoPackage> = workspace_packages
-        .iter()
-        .map(|pkg| (pkg.name.as_str(), *pkg))
-        .collect();
+    let mut report = evaluate_metadata(metadata, rules)?;
+    match report.refusal.take() {
+        Some(error) => Err(error),
+        None => Ok(report),
+    }
+}
 
-    let mut violations = Vec::new();
-    for rule in rules {
-        // The parser enforces one polarity; materialize it as an enum here too
-        // so malformed direct input cannot become a silent no-op.
-        // An edge is judged by `dep.name`, the real package name - never the
-        // rename key - so `foo = { package = "bar" }` can't dodge either list.
-        let polarity = rule_polarity(rule)?;
-
-        // The kind filter, parsed at config load. Empty = every kind.
-        let kinds = &rule.kinds;
-
-        // The first selector error is the refusal, as it always was.
-        let from_pkgs = resolve_selectors(rule, &workspace_packages, &by_name)
-            .map_err(|errors| DevError::Config(errors.into_iter().next().unwrap_or_default()))?;
-
-        for pkg in from_pkgs {
-            for dep in &pkg.dependencies {
-                if !polarity.violates(dep.name.as_str()) {
-                    continue;
+fn evaluate_metadata(
+    metadata: &CargoMetadata,
+    rules: &[DependencyRule],
+) -> Result<DependencyReport, DevError> {
+    let workspace = WorkspacePackages::new(metadata);
+    let mut resolved = Vec::new();
+    let mut refusal = None;
+    for (index, rule) in rules.iter().enumerate() {
+        let label = rule_label(rule, index);
+        let polarity = RulePolarity::from_config(rule, &label)?;
+        match workspace.resolve(rule, &label) {
+            Ok(packages) => resolved.push((rule, polarity, packages)),
+            Err(errors) => {
+                if let Some(error) = errors.into_iter().next() {
+                    refusal.get_or_insert(DevError::Config(error));
                 }
-                let dep_kind = dep.kind;
-                // `kinds` scopes to specific kinds (empty = all); `optional`
-                // scopes to a specific optional flag (unset = either).
-                if let Some(want) = rule.optional
-                    && dep.optional != want
-                {
-                    continue;
-                }
-                if !kinds.is_empty() {
-                    if dep_kind == DependencyKind::Unknown {
-                        return Err(DevError::ContractViolation(format!(
-                            "cargo metadata returned an unrecognized dependency kind for {} -> {} \
-                             while applying a `kinds` filter",
-                            pkg.name, dep.name,
-                        )));
-                    }
-                    // An unknown metadata kind is an error under an explicit
-                    // filter; otherwise it could silently evade the rule.
-                    if !kinds.contains(&dep_kind) {
-                        continue;
-                    }
-                }
-                violations.push(DependencyViolation {
-                    rule: rule.name.clone(),
-                    from: pkg.name.clone(),
-                    to: dep.name.clone(),
-                    alias: dep.rename.clone(),
-                    kind: dep_kind,
-                    target: dep.target.clone(),
-                    optional: dep.optional,
-                });
             }
+        }
+    }
+
+    let mut checked = BTreeSet::new();
+    let mut violations = Vec::new();
+    for (rule, polarity, packages) in resolved {
+        for pkg in packages {
+            checked.insert(pkg.name.as_str());
+            check_package(pkg, rule, &polarity, &mut violations, &mut refusal);
         }
     }
 
     Ok(DependencyReport {
         rules: rules.len(),
-        packages: workspace_packages.len(),
+        checked_packages: checked.len(),
         violations,
+        refusal,
     })
 }
 
-/// One rule's `from` set, `except` applied, or every selector error in it.
-///
-/// `"*"` anywhere in `from` expands to every workspace package and the other
-/// names are not looked up; otherwise each name must be a workspace package.
-/// Every `except` must name a package `from` selected, so a typo cannot
-/// silently leave the intended package in scope. It is judged against the
-/// `from` names that did resolve, so a missing `from` name cannot hide a bad
-/// `except`; missing `from` names come first, as the phase's refusal.
-fn resolve_selectors<'m>(
+fn check_package(
+    pkg: &CargoPackage,
     rule: &DependencyRule,
-    workspace: &[&'m CargoPackage],
-    by_name: &BTreeMap<&str, &'m CargoPackage>,
-) -> Result<Vec<&'m CargoPackage>, Vec<String>> {
-    let mut errors = Vec::new();
-    let candidates: Vec<&CargoPackage> = if rule.from.iter().any(|f| f == "*") {
-        workspace.to_vec()
-    } else {
-        let mut pkgs = Vec::new();
-        for from in &rule.from {
-            match by_name.get(from.as_str()) {
-                Some(pkg) => pkgs.push(*pkg),
-                None => errors.push(format!(
-                    "[[dependency_rule]] references package '{from}' in `from`, \
-                     but cargo metadata has no workspace package with that name"
-                )),
+    polarity: &RulePolarity<'_>,
+    violations: &mut Vec<DependencyViolation>,
+    refusal: &mut Option<DevError>,
+) {
+    for dep in &pkg.dependencies {
+        // Cargo gives the package name and the manifest rename separately.
+        if !polarity.violates(&dep.name) || rule.optional.is_some_and(|want| dep.optional != want) {
+            continue;
+        }
+        if !rule.kinds.is_empty() {
+            // A kind filter needs a known kind to decide this edge. With
+            // every kind in scope, the decision only needs the name and
+            // optional flag.
+            if dep.kind == DependencyKind::Unknown {
+                refusal.get_or_insert_with(|| {
+                    dep.unknown_kind_error(&pkg.name, "applying a `kinds` filter")
+                });
+                continue;
+            }
+            if !rule.kinds.contains(&dep.kind) {
+                continue;
             }
         }
-        pkgs
-    };
-    errors.extend(
-        rule.except
-            .iter()
-            .filter(|name| !candidates.iter().any(|pkg| pkg.name == **name))
-            .map(|name| {
-                format!(
-                    "[[dependency_rule]] except entry {name:?} matches no package selected by `from`"
-                )
-            }),
-    );
-    if !errors.is_empty() {
-        return Err(errors);
+        violations.push(DependencyViolation {
+            rule: rule.name.clone(),
+            from: pkg.name.clone(),
+            to: dep.name.clone(),
+            alias: dep.rename.clone(),
+            kind: dep.kind,
+            target: dep.target.clone(),
+            optional: dep.optional,
+        });
     }
-    let except: BTreeSet<&str> = rule.except.iter().map(String::as_str).collect();
-    Ok(candidates
-        .into_iter()
-        .filter(|pkg| !except.contains(pkg.name.as_str()))
-        .collect())
+}
+
+struct WorkspacePackages<'a> {
+    all: Vec<&'a CargoPackage>,
+    by_name: BTreeMap<&'a str, &'a CargoPackage>,
+}
+
+impl<'a> WorkspacePackages<'a> {
+    fn new(metadata: &'a CargoMetadata) -> Self {
+        let all: Vec<_> = metadata
+            .packages
+            .iter()
+            .filter(|pkg| metadata.is_member(&pkg.id))
+            .collect();
+        let by_name = all.iter().map(|pkg| (pkg.name.as_str(), *pkg)).collect();
+        Self { all, by_name }
+    }
+
+    /// One rule's `from` set with `except` applied, or every selector error.
+    fn resolve(
+        &self,
+        rule: &DependencyRule,
+        label: &str,
+    ) -> Result<Vec<&'a CargoPackage>, Vec<String>> {
+        let mut errors = Vec::new();
+        let mut selected = BTreeSet::new();
+        // The union with "*" already contains the entire workspace. Preserve
+        // existing mixed selectors, including spare names for other trees.
+        let candidates = if rule.from.iter().any(|name| name == "*") {
+            selected.extend(self.by_name.keys().copied());
+            self.all.clone()
+        } else {
+            let mut pkgs = Vec::new();
+            let mut seen = BTreeSet::new();
+            for from in &rule.from {
+                if !seen.insert(from.as_str()) {
+                    continue;
+                }
+                match self.by_name.get(from.as_str()) {
+                    Some(pkg) => {
+                        selected.insert(pkg.name.as_str());
+                        pkgs.push(*pkg);
+                    }
+                    None => errors.push(format!(
+                        "[[dependency_rule]] {label} references package '{from}' in `from`, \
+                         but cargo metadata has no workspace package with that name"
+                    )),
+                }
+            }
+            pkgs
+        };
+        // Check against the names that did resolve so a missing `from` cannot
+        // hide a bad `except`. Preserve the authored order of the first error.
+        let mut except = BTreeSet::new();
+        for name in &rule.except {
+            if except.insert(name.as_str()) && !selected.contains(name.as_str()) {
+                errors.push(format!(
+                    "[[dependency_rule]] {label} except entry {name:?} matches no package selected by `from`"
+                ));
+            }
+        }
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        // A valid exception set may exhaust the scope, for example when a
+        // shared wildcard rule exempts the only package in this workspace.
+        Ok(candidates
+            .into_iter()
+            .filter(|pkg| !except.contains(pkg.name.as_str()))
+            .collect())
+    }
 }
 
 /// Every selector error across `rules`, for `brokkr check --audit`: the
@@ -208,18 +267,11 @@ fn resolve_selectors<'m>(
 /// the first. Names in `forbid`/`allow` matching no dependency are not
 /// findings - absence is never a violation.
 pub fn selector_findings(metadata: &CargoMetadata, rules: &[DependencyRule]) -> Vec<String> {
-    let workspace: Vec<&CargoPackage> = metadata
-        .packages
-        .iter()
-        .filter(|pkg| metadata.is_member(&pkg.id))
-        .collect();
-    let by_name: BTreeMap<&str, &CargoPackage> = workspace
-        .iter()
-        .map(|pkg| (pkg.name.as_str(), *pkg))
-        .collect();
+    let workspace = WorkspacePackages::new(metadata);
     rules
         .iter()
-        .filter_map(|rule| resolve_selectors(rule, &workspace, &by_name).err())
+        .enumerate()
+        .filter_map(|(index, rule)| workspace.resolve(rule, &rule_label(rule, index)).err())
         .flatten()
         .collect()
 }

@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::preflight::digest::hash_stream;
+
 /// xxh3-64 of a file's contents, hex, streamed: the identity a plan records
 /// for an executable, and checks again before it runs. Counted under
 /// [`HashSite::Other`]; production callers name their site through
@@ -32,16 +34,7 @@ pub(crate) fn hash_file_at(site: HashSite, path: &Path) -> std::io::Result<Strin
     let mut read = 0_u64;
     let result = (|| {
         let mut file = fs::File::open(path)?;
-        let mut hasher = xxhash_rust::xxh3::Xxh3::new();
-        let mut buf = vec![0_u8; 1 << 20];
-        loop {
-            let n = file.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            read += n as u64;
-            hasher.update(&buf[..n]);
-        }
+        let hasher = hash_stream(1 << 20, |buf| file.read(buf).inspect(|&n| read += n as u64))?;
         Ok(format!("{:016x}", hasher.digest()))
     })();
     HASH_STATS[site as usize].add(read, started.elapsed());

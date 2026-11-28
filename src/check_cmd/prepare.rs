@@ -335,10 +335,17 @@ pub(crate) struct PreparedBinary {
     /// once in test mode, so their records are expected.
     pub(crate) benchmarks: Vec<String>,
     /// Every test the binary holds, unfiltered, for a non-certifying run's
-    /// filter-liveness judgement ([`existence_listing`]). `None` where it was
-    /// not taken or could not be: that binary's lane is then unknown, never
-    /// dead.
-    pub(crate) existence: Option<Existence>,
+    /// filter-liveness judgement ([`existence_listing`]). `None` means no
+    /// listing was attempted. A failed listing retains its reason. Either
+    /// leaves the lane's filter liveness unknown.
+    pub(crate) existence: Option<Result<Existence, ExistenceFailure>>,
+}
+
+/// Why one of the two auxiliary listings could not supply liveness evidence.
+#[derive(Debug, Clone)]
+pub(crate) struct ExistenceFailure {
+    pub(crate) flag: &'static str,
+    pub(crate) detail: String,
 }
 
 /// One binary's unfiltered listing: every test name, and the `#[ignore]`d
@@ -633,29 +640,36 @@ fn wants_existence(certifying: bool, sweep: &PlannedSweep, libtest_extra: &[Stri
 
 /// One binary's unfiltered listing, the same two listings a certifying
 /// universe takes (`--include-ignored --list`, `--ignored --list`). Auxiliary:
-/// any failure is held back and yields `None`, which makes the lane's filters
-/// unknown and never touches its execution inventory. An interrupt still
-/// propagates.
+/// a failure is held back as evidence for the lane's unknown liveness. The
+/// execution inventory stays usable. An interrupt still propagates.
 fn existence_listing(
     binary: &TestBinary,
     env_refs: &[(&str, &str)],
     runtime: &DirectRuntime,
-) -> Result<Option<Existence>, DevError> {
-    let (listed, _held) = output::capture_errors(|| -> Result<Option<Existence>, DevError> {
-        let Some(all) = binary_list(binary, &["--include-ignored"], env_refs, runtime)? else {
-            return Ok(None);
-        };
-        let Some(ignored) = binary_list(binary, &["--ignored"], env_refs, runtime)? else {
-            return Ok(None);
-        };
-        Ok(Some(Existence { all: all.tests, ignored: ignored.tests.into_iter().collect() }))
-    });
-    match listed {
-        Ok(existence) => Ok(existence),
-        Err(DevError::Interrupted) => Err(DevError::Interrupted),
-        Err(_) if crate::shutdown::is_shutdown_requested() => Err(DevError::Interrupted),
-        Err(_) => Ok(None),
-    }
+) -> Result<Result<Existence, ExistenceFailure>, DevError> {
+    let list = |flag: &'static str| {
+        let (listed, mut held) =
+            output::capture_errors(|| binary_list(binary, &[flag], env_refs, runtime));
+        match listed {
+            Ok(Some(listing)) => return Ok(Ok(listing)),
+            Err(DevError::Interrupted) => return Err(DevError::Interrupted),
+            _ if crate::shutdown::is_shutdown_requested() => return Err(DevError::Interrupted),
+            Err(error) => held.push(error.to_string()),
+            Ok(None) => {}
+        }
+        if held.is_empty() {
+            held.push("no complete listing returned".into());
+        }
+        Ok(Err(ExistenceFailure { flag, detail: held.join("\n") }))
+    };
+    let all = match list("--include-ignored")? {
+        Ok(listing) => listing,
+        Err(failure) => return Ok(Err(failure)),
+    };
+    Ok(list("--ignored")?.map(|ignored| Existence {
+        all: all.tests,
+        ignored: ignored.tests.into_iter().collect(),
+    }))
 }
 
 /// List one binary under a lane's filters: its selected names (qualified skips
@@ -694,7 +708,7 @@ fn list_binary(
         selected.push(t);
     }
     let hash = digests.of(&binary.executable, HashSite::Listing)?;
-    let existence = if existence { existence_listing(binary, env_refs, runtime)? } else { None };
+    let existence = if existence { Some(existence_listing(binary, env_refs, runtime)?) } else { None };
     Ok(Some(PreparedBinary {
         unit: BinaryUnit::of(binary),
         binary: binary.clone(),
@@ -3294,7 +3308,10 @@ mod prepare_tests {
             fn lane(&mut self, s: &PlannedSweep, a: &Attempt) -> Result<PreparedLane, DevError> {
                 let mut p = self.0.lane(s, a)?;
                 for b in p.resolutions.iter_mut().flat_map(|r| r.binaries.iter_mut()) {
-                    b.existence = Some(Existence { all: vec!["a".into(), "slow".into()], ignored: BTreeSet::new() });
+                    b.existence = Some(Ok(Existence {
+                        all: vec!["a".into(), "slow".into()],
+                        ignored: BTreeSet::new(),
+                    }));
                 }
                 Ok(p)
             }

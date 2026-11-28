@@ -427,7 +427,8 @@ pub(crate) fn probe_agent() -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .max_redirects(0)
-        // The declared endpoint, not whatever the environment routes it to.
+        // Verify the deployment's declared route. The install hook's proxy
+        // environment can route to a different server from the restarted one.
         .proxy(None)
         .max_idle_connections(0)
         .max_idle_connections_per_host(0)

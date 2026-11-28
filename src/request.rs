@@ -1,8 +1,11 @@
 //! The resolved requests of the `results` and `sidecar` commands
 //! ([`ResultsQuery`], [`SidecarQuery`]), built from the parsed CLI.
 
-use crate::db::QueryFilter;
+use crate::cli::SidecarCmd;
+use crate::db::{QueryFilter, like::require_prefix};
 use crate::error::DevError;
+use crate::sidecar_fmt::{TimelineFilters, sample_field};
+
 /// One selected result view after the CLI's mutually-exclusive selectors and
 /// fixed-width compare operands have been resolved.
 pub(crate) enum ResultsView {
@@ -44,15 +47,13 @@ pub(crate) enum SidecarView {
     Durations { uuid: String },
     Counters { uuid: String },
     Stalls { uuid: String },
-    Stat { uuid: String },
+    Stat { uuid: String, field: &'static str },
     Compare { uuids: (String, String) },
 }
 
-/// Query parameters for the `sidecar` command.
+/// The validated request for the `sidecar` command.
 pub(crate) struct SidecarQuery {
     pub(crate) view: SidecarView,
-    /// The stat field is also kept here for timeline-filter validation.
-    pub(crate) stat: Option<String>,
     pub(crate) human: bool,
     pub(crate) run: Option<String>,
     /// `--child`: the child of each selected iteration of a script-bench run.
@@ -63,12 +64,66 @@ pub(crate) struct SidecarQuery {
     /// One call stream; `None` is the process stream plus, where the view
     /// shows them, every call stream.
     pub(crate) call: Option<String>,
-    pub(crate) range: Option<String>,
-    pub(crate) where_cond: Option<String>,
+    pub(crate) filters: TimelineFilters,
     pub(crate) fields: Vec<String>,
-    pub(crate) every: Option<usize>,
-    pub(crate) head: Option<usize>,
-    pub(crate) tail: Option<usize>,
+}
+
+impl TryFrom<SidecarCmd> for SidecarQuery {
+    type Error = DevError;
+
+    fn try_from(args: SidecarCmd) -> Result<Self, Self::Error> {
+        // Validate timeline options before accessing history, including when
+        // neither store contains the requested run.
+        let filters = TimelineFilters::parse(&args)?;
+        for field in &args.fields {
+            if field != "t" {
+                sample_field("--fields", field)?;
+            }
+        }
+        let stat = args
+            .stat
+            .as_deref()
+            .map(|field| sample_field("--stat", field))
+            .transpose()?;
+        let view = if let Some(values) = args.compare {
+            let uuids = compare_pair(values, "--compare")?;
+            for value in [&uuids.0, &uuids.1] {
+                require_prefix(value.split('/').next().unwrap_or_default(), "uuid")?;
+            }
+            SidecarView::Compare { uuids }
+        } else {
+            let uuid = args.query.ok_or_else(|| {
+                DevError::Usage("sidecar requires a UUID unless --compare is used".into())
+            })?;
+            require_prefix(&uuid, "uuid")?;
+            if args.samples {
+                SidecarView::Samples { uuid }
+            } else if args.markers {
+                SidecarView::Markers { uuid }
+            } else if args.durations {
+                SidecarView::Durations { uuid }
+            } else if args.counters {
+                SidecarView::Counters { uuid }
+            } else if args.stalls {
+                SidecarView::Stalls { uuid }
+            } else if let Some(field) = stat {
+                SidecarView::Stat { uuid, field }
+            } else {
+                SidecarView::Summary { uuid }
+            }
+        };
+        Ok(Self {
+            view,
+            human: args.human,
+            run: args.run,
+            child: args.child,
+            phase: args.phase,
+            grep: args.grep,
+            call: args.call,
+            filters,
+            fields: args.fields,
+        })
+    }
 }
 
 /// Fixed-width comparison operands while argv is still at the CLI boundary.

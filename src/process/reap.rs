@@ -2,9 +2,9 @@
 //! boundary the stray reap and the orphan reap share.
 
 use std::collections::{HashMap, HashSet};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 
-use super::{BootId, Pid, ProcIdentity, ProcStat};
+use super::{BootId, ProcIdentity, ProcStat, identity_matches, pidfd};
 
 /// Why an identity could not be bound to a pidfd.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,11 +35,11 @@ impl VerifiedProcess {
         {
             return Err(PidfdRefusal::Unverified);
         }
-        if !matches_now(identity) {
+        if !identity_matches(identity) {
             return Err(PidfdRefusal::Unverified);
         }
-        let pidfd = pidfd_open_errno(identity.pid()).map_err(PidfdRefusal::OpenFailed)?;
-        if !matches_now(identity) {
+        let pidfd = pidfd::open(identity.pid().get()).map_err(PidfdRefusal::OpenFailed)?;
+        if !identity_matches(identity) {
             return Err(PidfdRefusal::IdentityChanged);
         }
         Ok(Self { identity, pidfd })
@@ -50,7 +50,14 @@ impl VerifiedProcess {
     }
 
     pub fn send_signal(&self, signal: libc::c_int) -> std::io::Result<bool> {
-        pidfd_send_signal(&self.pidfd, signal)
+        pidfd::signal_process(&self.pidfd, signal)
+    }
+
+    pub(crate) fn signal_group(
+        &self,
+        signal: libc::c_int,
+    ) -> Result<pidfd::GroupDelivery, libc::c_int> {
+        pidfd::signal_group(&self.pidfd, signal)
     }
 
     pub fn into_pidfd(self) -> OwnedFd {
@@ -69,8 +76,15 @@ pub enum Delivery {
 /// Bind a process identity to a pidfd and deliver a signal through that fd.
 /// A process that could not be verified is reported without sending a signal.
 pub fn kill_verified(identity: ProcIdentity, signal: libc::c_int) -> std::io::Result<Delivery> {
-    let Ok(process) = VerifiedProcess::open(identity, None) else {
-        return Ok(Delivery::Unverified);
+    let process = match VerifiedProcess::open(identity, None) {
+        Ok(process) => process,
+        Err(PidfdRefusal::OpenFailed(libc::ESRCH)) => return Ok(Delivery::Exited),
+        Err(PidfdRefusal::OpenFailed(errno)) => {
+            return Err(std::io::Error::from_raw_os_error(errno));
+        }
+        Err(PidfdRefusal::Unverified | PidfdRefusal::IdentityChanged) => {
+            return Ok(Delivery::Unverified);
+        }
     };
     process.send_signal(signal).map(|sent| {
         if sent {
@@ -79,32 +93,6 @@ pub fn kill_verified(identity: ProcIdentity, signal: libc::c_int) -> std::io::Re
             Delivery::Exited
         }
     })
-}
-
-/// Send a signal through an already owned pidfd. `Ok(false)` means ESRCH.
-pub fn pidfd_send_signal(pidfd: &OwnedFd, signal: libc::c_int) -> std::io::Result<bool> {
-    // SAFETY: the pidfd is owned and live; a null siginfo is permitted.
-    let ret = unsafe {
-        libc::syscall(
-            libc::SYS_pidfd_send_signal,
-            pidfd.as_raw_fd(),
-            signal,
-            std::ptr::null::<libc::siginfo_t>(),
-            0u32,
-        )
-    };
-    if ret == 0 {
-        return Ok(true);
-    }
-    let err = std::io::Error::last_os_error();
-    if err.raw_os_error() == Some(libc::ESRCH) {
-        return Ok(false);
-    }
-    Err(err)
-}
-
-fn matches_now(identity: ProcIdentity) -> bool {
-    ProcStat::read(identity.pid()).is_ok_and(|stat| stat.identity() == identity)
 }
 
 /// What can be proved about a recorded process generation from here.
@@ -133,26 +121,11 @@ pub fn generation(identity: ProcIdentity) -> Generation {
     match ProcStat::read(identity.pid()) {
         Ok(stat) if stat.identity() == identity => Generation::Present,
         Ok(_) => Generation::Gone,
-        Err(_) => match pidfd_open_errno(identity.pid()) {
+        Err(_) => match pidfd::open(identity.pid().get()) {
             Err(libc::ESRCH) => Generation::Gone,
             _ => Generation::Unknown,
         },
     }
-}
-
-fn pidfd_open_errno(pid: Pid) -> Result<OwnedFd, libc::c_int> {
-    let pid = libc::pid_t::try_from(pid.get()).map_err(|_| libc::EINVAL)?;
-    // SAFETY: `pidfd_open` takes scalar arguments and returns a new fd.
-    let ret = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
-    let Ok(fd) = i32::try_from(ret) else {
-        return Err(libc::EINVAL);
-    };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error()
-            .raw_os_error()
-            .unwrap_or(libc::EINVAL));
-    }
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 /// Shared process-tree exclusions for reapers.
@@ -204,7 +177,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
-    use crate::process::StartTicks;
+    use crate::process::{Pid, StartTicks};
 
     /// This process is present; its pid under other start ticks is a gone
     /// generation; a pid no process has is gone by `ESRCH`.

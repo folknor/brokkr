@@ -1,6 +1,6 @@
 //! Implementation of the `history` command and best-effort history recording.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::error::DevError;
 use crate::git;
@@ -52,6 +52,7 @@ pub(crate) fn cmd_history(q: HistoryQuery) -> Result<(), DevError> {
 /// durable storage and kept as a JSON argv so boundaries survive spaces.
 pub(crate) fn record_history(
     argv: &[String],
+    ended_at: SystemTime,
     elapsed_ms: u64,
     exit_code: i32,
     detection: Option<&project::Detection>,
@@ -64,6 +65,7 @@ pub(crate) fn record_history(
     }
 
     let inner = || -> Result<(), history::StoreError> {
+        let ended_unix_s = completion_unix_s(ended_at).map_err(history::StoreError::Other)?;
         let db = history::HistoryDb::open_typed()?;
         let command = serde_json::to_string(&history::redact_argv(argv)).map_err(|error| {
             history::StoreError::Other(DevError::Internal(format!(
@@ -80,12 +82,12 @@ pub(crate) fn record_history(
         let kernel = host::kernel::kernel_version();
         let avail_memory_mb = host::memory::host_available_mib();
 
-        #[allow(clippy::cast_possible_wrap)]
-        let elapsed = elapsed_ms as i64;
+        let elapsed = i64::try_from(elapsed_ms).unwrap_or(i64::MAX);
         let lock_wait_ms =
             i64::try_from(crate::lockfile::total_lock_wait().as_millis()).unwrap_or(i64::MAX);
 
         db.insert(&history::HistoryRow {
+            ended_unix_s,
             project: project_name,
             command,
             elapsed_ms: elapsed,
@@ -109,6 +111,18 @@ pub(crate) fn record_history(
         // Keep late bookkeeping off stdout, which may end in a JSON trailer.
         Err(e) => crate::output::warn_forced(&format!("history: failed to write history: {e}")),
     }
+}
+
+fn completion_unix_s(ended_at: SystemTime) -> Result<i64, DevError> {
+    let seconds = match ended_at.duration_since(UNIX_EPOCH) {
+        Ok(duration) => i128::from(duration.as_secs()),
+        Err(error) => {
+            let duration = error.duration();
+            -i128::from(duration.as_secs()) - i128::from(duration.subsec_nanos() != 0)
+        }
+    };
+    i64::try_from(seconds)
+        .map_err(|_| DevError::Internal("command completion time is out of range".into()))
 }
 
 fn git_provenance(detection: &project::Detection) -> (Option<git::ShortCommit>, Option<bool>) {

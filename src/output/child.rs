@@ -309,6 +309,7 @@ pub fn run_captured_with_env(
 /// Capture a bounded command in its own process group. Keep a shutdown guard
 /// in scope so terminal interrupts still reach the group. At the wall limit
 /// the supervisor stops the leader and any descendants that share its group.
+/// The wall runner rejects incomplete drains before returning either stream.
 pub(crate) fn run_captured_in_group(
     program: &str,
     args: &[&str],
@@ -438,7 +439,9 @@ const DEADLINE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 #[derive(Clone, Copy)]
 pub(crate) enum ChildLimit {
     None,
+    /// Time from the caller's launch instant.
     Wall(Duration),
+    /// Time from launch or the latest read from either captured pipe.
     Idle(Duration),
 }
 
@@ -785,22 +788,26 @@ pub(crate) enum Wake {
 
 /// Wait until `next_tick`, waking early if the pidfd reports the exit, and
 /// return the exit observation ([`observe_end`]) when it does. A wait already
-/// past its tick still checks the pidfd once. A pidfd that fails is dropped,
-/// and the rest of the wait, and every later one, is a plain sleep.
+/// past its tick still checks the pidfd once. A pidfd that fails is dropped
+/// from waiting, and the rest of the wait, and every later one, is a plain
+/// sleep. The caller keeps the descriptor itself for group signals.
 fn wait_for_tick(
-    pidfd: &mut Option<std::os::fd::OwnedFd>,
+    pidfd: &mut Option<&std::os::fd::OwnedFd>,
+    who: (&str, u32),
     next_tick: Instant,
     start: Instant,
 ) -> Option<(Duration, Option<crate::boot_clock::BootInstant>)> {
     use crate::process::pidfd::{PidfdWait, wait};
-    while let Some(fd) = pidfd.as_ref() {
+    while let Some(fd) = *pidfd {
         match wait(fd, next_tick.saturating_duration_since(Instant::now())) {
             PidfdWait::Exited => return Some(observe_end(start)),
             PidfdWait::TimedOut => return None,
             PidfdWait::Interrupted => {}
             PidfdWait::Failed(error) => {
+                let (label, pid) = who;
                 super::console::warn(&format!(
-                    "pidfd wait failed ({error}); this child's exit is found on the next tick"
+                    "pidfd wait failed for {label} (PID {pid}): {error}; checking exit on the \
+                     next tick"
                 ));
                 *pidfd = None;
             }
@@ -811,6 +818,7 @@ fn wait_for_tick(
 }
 
 #[allow(clippy::too_many_arguments)] // the supervisor's whole contract, one call
+#[allow(clippy::too_many_lines)] // one tick loop; its endings share the loop's locals
 fn supervise_child_capped(
     mut child: std::process::Child,
     label: &str,
@@ -826,18 +834,38 @@ fn supervise_child_capped(
     let last_output_ms = Arc::new(AtomicU64::new(0));
     let (stdout_thread, stderr_thread) = start_drains(&mut child, start, options, &last_output_ms);
 
-    let expired = || match limit {
+    // An unrepresentable deadline includes the Duration::MAX sentinel used
+    // by callers that leave the wall bound to an outer watchdog.
+    let wall_deadline = match limit {
+        ChildLimit::Wall(duration) => start.checked_add(duration),
+        ChildLimit::None | ChildLimit::Idle(_) => None,
+    };
+    let expired_at = |now: Instant| match limit {
         ChildLimit::None => None,
-        ChildLimit::Wall(deadline) => (start.elapsed() >= deadline).then_some(deadline),
+        ChildLimit::Wall(duration) => wall_deadline
+            .filter(|deadline| now >= *deadline)
+            .map(|_| duration),
         ChildLimit::Idle(idle) => {
             let last = Duration::from_millis(last_output_ms.load(Ordering::Relaxed));
-            (start.elapsed().saturating_sub(last) >= idle).then_some(idle)
+            start
+                .checked_add(last.saturating_add(idle))
+                .filter(|deadline| now >= *deadline)
+                .map(|_| idle)
         }
     };
 
     // Our own unreaped child, so its pid cannot be recycled under the open.
-    // Without a pidfd, exit is found on the tick, as before.
-    let mut pidfd = crate::process::pidfd::open_own(child.id()).ok();
+    // Without a pidfd, exit is found on the tick, as before. The owned
+    // descriptor outlives a failed wait so group signals can still use it.
+    let child_pid = child.id();
+    let group_fd = crate::process::pidfd::open_own(child_pid)
+        .inspect_err(|error| {
+            super::console::detail(&format!(
+                "could not open a pidfd for {label} (PID {child_pid}): {error}"
+            ));
+        })
+        .ok();
+    let mut pidfd = group_fd.as_ref();
     // When the pidfd reported the exit: the wall, rather than the tick that
     // reaps it.
     let mut exit_at = None;
@@ -854,11 +882,11 @@ fn supervise_child_capped(
         if let Some(marker) = observe(wake) {
             let ending = stop_at_marker(
                 &mut child,
-                isolation,
+                (isolation, group_fd.as_ref()),
                 &options,
-                start,
+                wall_deadline,
                 limit,
-                expired(),
+                expired_at(Instant::now()),
                 marker,
             );
             child_elapsed = Some(observe_end(start));
@@ -866,8 +894,13 @@ fn supervise_child_capped(
         }
 
         if crate::shutdown::is_shutdown_requested() {
-            let ending =
-                terminate_and_wait(&mut child, isolation, true, &options, Ending::Interrupted);
+            let ending = terminate_and_wait(
+                &mut child,
+                (isolation, group_fd.as_ref()),
+                true,
+                &options,
+                Ending::Interrupted,
+            );
             child_elapsed = Some(observe_end(start));
             break ending;
         }
@@ -884,10 +917,10 @@ fn supervise_child_capped(
                 });
             }
             Ok(None) => {
-                if let Some(duration) = expired() {
+                if let Some(duration) = expired_at(Instant::now()) {
                     let ending = terminate_and_wait(
                         &mut child,
-                        isolation,
+                        (isolation, group_fd.as_ref()),
                         false,
                         &options,
                         Ending::Deadline(duration),
@@ -899,7 +932,7 @@ fn supervise_child_capped(
             Err(error) => {
                 terminate_child(
                     &mut child,
-                    isolation,
+                    (isolation, group_fd.as_ref()),
                     false,
                     options.sigterm_grace,
                     options.poll_interval,
@@ -917,7 +950,7 @@ fn supervise_child_capped(
             pidfd = None;
         }
         next_tick += options.poll_interval;
-        exit_at = wait_for_tick(&mut pidfd, next_tick, start);
+        exit_at = wait_for_tick(&mut pidfd, (label, child_pid), next_tick, start);
     };
 
     let drains = vec![stdout_thread, stderr_thread];
@@ -1125,9 +1158,9 @@ fn deadline_capture_without_incomplete_output(
 /// overdue.
 fn stop_at_marker(
     child: &mut std::process::Child,
-    isolation: ChildIsolation<'_>,
+    isolation: Signalling<'_>,
     options: &ChildOptions,
-    start: Instant,
+    wall_deadline: Option<Instant>,
     limit: ChildLimit,
     expired: Option<Duration>,
     marker: String,
@@ -1140,17 +1173,13 @@ fn stop_at_marker(
     let Some(grace) = options.stop_grace else {
         return terminate_and_wait(child, isolation, false, options, Ending::StopMarker(marker));
     };
-    let ceiling = match limit {
-        ChildLimit::Wall(duration) => Some((start, duration)),
-        ChildLimit::None | ChildLimit::Idle(_) => None,
-    };
     let grace_ended = terminate_child(
         child,
         isolation,
         true,
         grace,
         options.poll_interval,
-        ceiling,
+        wall_deadline,
     );
     let ending = match (grace_ended, limit) {
         (Grace::Ceiling, ChildLimit::Wall(duration)) => Ending::Deadline(duration),
@@ -1169,7 +1198,7 @@ fn stop_at_marker(
 /// itself failed.
 fn terminate_and_wait(
     child: &mut std::process::Child,
-    isolation: ChildIsolation<'_>,
+    isolation: Signalling<'_>,
     forward_term: bool,
     options: &ChildOptions,
     ending: Ending,
@@ -1200,23 +1229,24 @@ fn terminate_and_wait(
 /// what keeps a lease holder's paths. When the leader's state cannot be
 /// read, no group signal is sent.
 ///
-/// `ceiling`, a launch instant and the wall limit from it, cuts the grace
-/// short where it would run past the limit. The return says how the grace
-/// ended, read once more at its end so a leader exiting between two polls
-/// is not taken for one still running.
+/// `ceiling` cuts the grace short where it would run past the wall deadline.
+/// The final read distinguishes an exited leader from one still running.
+///
+/// Group signals go through the leader's pidfd where the kernel supports
+/// group delivery, with the numeric group signal as the fallback.
 fn terminate_child(
     child: &mut std::process::Child,
-    isolation: ChildIsolation<'_>,
+    (isolation, pidfd): Signalling<'_>,
     forward_term: bool,
     sigterm_grace: Duration,
     poll_interval: Duration,
-    ceiling: Option<(Instant, Duration)>,
+    ceiling: Option<Instant>,
 ) -> Grace {
     let pid = child.id();
     let mut ended = Grace::Elapsed;
     if forward_term {
         if isolation.is_process_group() {
-            crate::process::signal_process_group(pid, libc::SIGTERM).ok();
+            crate::process::pidfd::signal_owned_group(pid, pidfd, libc::SIGTERM).ok();
         } else {
             crate::process::signal_pid(pid, libc::SIGTERM).ok();
         }
@@ -1224,8 +1254,8 @@ fn terminate_child(
         // Which bound ends the grace is settled once, at the SIGTERM, before
         // a late wake could saturate both to zero and lose their order.
         let (bound, at_ceiling) = match ceiling {
-            Some((start, limit)) => {
-                let room = limit.saturating_sub(term_sent.saturating_duration_since(start));
+            Some(deadline) => {
+                let room = deadline.saturating_duration_since(term_sent);
                 if room <= sigterm_grace {
                     (room, true)
                 } else {
@@ -1258,11 +1288,15 @@ fn terminate_child(
         }
     }
     if isolation.is_process_group() {
-        crate::process::signal_process_group(pid, libc::SIGKILL).ok();
+        crate::process::pidfd::signal_owned_group(pid, pidfd, libc::SIGKILL).ok();
     }
     child.kill().ok();
     ended
 }
+
+/// How a supervisor reaches its child's group: the isolation it was spawned
+/// under, and the leader's pidfd when one could be opened.
+type Signalling<'a> = (ChildIsolation<'a>, Option<&'a std::os::fd::OwnedFd>);
 
 /// Supervise a long-lived process-group leader with no output of brokkr's to
 /// capture (`brokkr serve`'s server, its streams on a file) until it exits on
@@ -1280,8 +1314,16 @@ pub(crate) fn supervise_group_leader(
     isolation: ChildIsolation<'_>,
     grace: Duration,
 ) -> Ending {
+    const LABEL: &str = "serve group leader";
     let pid = child.id();
-    let mut pidfd = crate::process::pidfd::open_own(pid).ok();
+    let group_fd = crate::process::pidfd::open_own(pid)
+        .inspect_err(|error| {
+            super::console::detail(&format!(
+                "could not open a pidfd for {LABEL} (PID {pid}): {error}"
+            ));
+        })
+        .ok();
+    let mut pidfd = group_fd.as_ref();
     let reap = |child: &mut std::process::Child, ending: Option<Ending>| match child.wait() {
         Ok(status) => ending.unwrap_or_else(|| {
             Ending::from_status(&status).unwrap_or_else(|| {
@@ -1294,7 +1336,7 @@ pub(crate) fn supervise_group_leader(
         if crate::shutdown::is_shutdown_requested() {
             terminate_child(
                 &mut child,
-                isolation,
+                (isolation, group_fd.as_ref()),
                 true,
                 grace,
                 DEADLINE_POLL_INTERVAL,
@@ -1305,7 +1347,12 @@ pub(crate) fn supervise_group_leader(
         match leader_exited(pid) {
             Ok(true) => {
                 if isolation.is_process_group() {
-                    crate::process::signal_process_group(pid, libc::SIGKILL).ok();
+                    crate::process::pidfd::signal_owned_group(
+                        pid,
+                        group_fd.as_ref(),
+                        libc::SIGKILL,
+                    )
+                    .ok();
                 }
                 return reap(&mut child, None);
             }
@@ -1316,7 +1363,7 @@ pub(crate) fn supervise_group_leader(
             }
         }
         let next = Instant::now() + DEADLINE_POLL_INTERVAL;
-        if wait_for_tick(&mut pidfd, next, Instant::now()).is_some() {
+        if wait_for_tick(&mut pidfd, (LABEL, pid), next, Instant::now()).is_some() {
             // The exit is read on the next round, through `leader_exited`.
             pidfd = None;
         }
@@ -1864,7 +1911,7 @@ mod tests {
         let started = Instant::now();
         let ending = terminate_and_wait(
             &mut child,
-            isolation,
+            (isolation, None),
             true,
             &ChildOptions {
                 sigterm_grace: Duration::from_secs(20),

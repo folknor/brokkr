@@ -113,7 +113,7 @@ fn parse_dev_config(table: &toml::Table, sources: &ConfigSources) -> Result<DevC
     let header = parse_header(table)?;
     let textlint = parse_textlint(table)?;
     let script_checks = parse_script_checks(table)?;
-    let manifest = parse_manifest(table)?;
+    let manifest = parse_manifest(table)?.filter(crate::manifest::enabled);
     let rustdoc = parse_rustdoc(table)?;
     let deps = parse_deps(table)?;
     let lints = parse_lints(table)?;
@@ -507,7 +507,7 @@ fn parse_rustdoc(
         .map_err(|e: toml::de::Error| DevError::Config(format!("[rustdoc]: {e}")))
 }
 
-/// Parse the optional `[manifest]` section. Absent -> `None`.
+/// Parse the optional `[manifest]` section. Validate even inactive selectors.
 fn parse_manifest(
     table: &toml::map::Map<String, toml::Value>,
 ) -> Result<Option<ManifestConfig>, DevError> {
@@ -1226,6 +1226,8 @@ fn parse_host_config(section: &str, value: &toml::Value) -> Result<HostConfig, D
             || drives.scratch.is_some()
             || drives.target.is_some()
     });
+    // A retired verify_reference_budget still counts as host content after
+    // typed validation above.
     if hc.data.is_none()
         && hc.scratch.is_none()
         && hc.output.is_none()
@@ -1412,61 +1414,26 @@ fn parse_dependency_rules(
         .map_err(|e: toml::de::Error| DevError::Config(format!("[[dependency_rule]]: {e}")))?;
 
     for (idx, rule) in rules.iter().enumerate() {
-        let label = rule
-            .name
-            .as_deref()
-            .map_or_else(|| format!("#{}", idx + 1), |name| format!("{name:?}"));
+        let label = crate::dependency_rules::rule_label(rule, idx);
         if rule.name.as_deref().is_some_and(|name| name.trim().is_empty()) {
             return Err(DevError::Config(format!(
                 "[[dependency_rule]] {label} has empty `name`"
             )));
         }
-        validate_non_empty_string_list("from", &rule.from, &label)?;
-        match (&rule.forbid, &rule.allow) {
-            (Some(forbid), None) => validate_non_empty_string_list("forbid", forbid, &label)?,
-            // An empty `allow` is legal: it means "no in-scope dependencies".
-            (None, Some(allow)) => {
-                if allow.iter().any(|v| v.trim().is_empty()) {
-                    return Err(DevError::Config(format!(
-                        "[[dependency_rule]] {label} has blank string in `allow`"
-                    )));
-                }
-            }
-            (Some(_), Some(_)) => {
-                return Err(DevError::Config(format!(
-                    "[[dependency_rule]] {label} sets both `forbid` and `allow`; \
-                     a rule has one polarity"
-                )));
-            }
-            (None, None) => {
-                return Err(DevError::Config(format!(
-                    "[[dependency_rule]] {label} needs `forbid` or `allow`"
-                )));
-            }
+        if rule.from.is_empty() {
+            return Err(DevError::Config(format!(
+                "[[dependency_rule]] {label} has empty `from` list"
+            )));
         }
+        if rule.from.iter().any(|value| value.trim().is_empty()) {
+            return Err(DevError::Config(format!(
+                "[[dependency_rule]] {label} has blank string in `from`"
+            )));
+        }
+        crate::dependency_rules::RulePolarity::from_config(rule, &label)?;
     }
 
     Ok(rules)
-}
-
-fn validate_non_empty_string_list(
-    field: &str,
-    values: &[String],
-    label: &str,
-) -> Result<(), DevError> {
-    if values.is_empty() {
-        return Err(DevError::Config(format!(
-            "[[dependency_rule]] {label} has empty `{field}` list"
-        )));
-    }
-    for value in values {
-        if value.trim().is_empty() {
-            return Err(DevError::Config(format!(
-                "[[dependency_rule]] {label} has blank string in `{field}`"
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// Shortest test-name substring a `skip` / `only` filter may carry.

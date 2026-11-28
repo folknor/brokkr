@@ -27,8 +27,8 @@ Reported by: bench.
 ## STORE-004 - Measured children have two environment models
 
 Sites: `src/bench/runner/host.rs`, `src/bench/lua.rs`, `src/serve.rs`, `src/launch/probed.rs`.
-The built snapshot uses Cargo's frozen environment, while an external child inherits the live one. `call_environment()` applies hotpath additions and user overrides in opposite orders for the two cases, so call overrides win for FIFO destinations and built-snapshot hotpath settings, while generated settings win for external programs. Lua masks this for explicit `HOTPATH_*` on marked calls, but inherited or frozen values still affect unmarked calls. Evidence records the explicit additions, not the effective environment. The hotpath names also cross into the instrumented program. See also `hygiene-process.md` (child-environment keys).
-Enforcement: one child-environment builder that owns precedence and a redacted provenance projection, with the two bases as explicit inputs.
+One builder now owns call additions and their redacted evidence, with no reachable collision between Lua overrides and the generated keys. Kept, because changing them changes what existing benches measure: snapshots use Cargo's recorded base and external programs the live one; external launch forces `CARGO_CACHE_RUSTC_INFO=0` while snapshots honour an explicit value; unmarked calls still see inherited or frozen `HOTPATH_*`; marked calls pass the report destination through the environment, so descendants share it. Evidence records requested additions, not the effective environment.
+Enforcement: an effective-provenance allowlist, and a per-process hotpath destination on the producer side.
 Reported by: bench, results-server-and-stores.
 
 ## STORE-005 - Real and virtual hosts diverge on completion and capture
@@ -78,8 +78,8 @@ Reported by: launch-and-install, bench, results-server-and-stores, config-cli-st
 ## STORE-014 - Proxy policy is ambient
 
 Sites: `src/bench/remote.rs`, `src/bin/results_server/deploy.rs`.
-The ureq agent takes the first usable `ALL_PROXY`, `HTTPS_PROXY` or `HTTP_PROXY` (either case), and `NO_PROXY` wins over `no_proxy` even when empty. Deploy disables proxying, so a shell can redirect publication while deploy verifies the direct endpoint. The write-certainty argument assumes a particular transport.
-Enforcement: resolve proxy policy from the startup environment, report the effective route, and test direct, proxied and bypassed requests.
+Both client builders now take one proxy snapshot with ureq's precedence and the probe logs the selected route without credentials; deploy still verifies directly by design. The snapshot is not yet taken at startup, ureq reparses the environment before the snapshot applies, a bare 4xx is still read as proof a write was unapplied (now commented), and the direct, proxied and bypassed cases have no runtime test.
+Enforcement: startup capture and route tests.
 Reported by: bench, results-server-and-stores.
 
 ## STORE-015 - Publication certainty rests on transport assumptions
@@ -119,18 +119,11 @@ A delete can commit results, fail on sidecar, stop partway through a set and nev
 Enforcement: import typed history into one owned store, or a durable recovery record with defined reader snapshots. Schema coverage tests from the foreign-key graph.
 Reported by: results-server-and-stores, worktree-clean-git-deps.
 
-## STORE-024 - Query strings mean different things per store
-
-Sites: `src/db/query.rs`, `src/bench/store/list.rs`, `src/history.rs`.
-Typed commit search matches in both directions for abbreviated commits, while bench search matches a full-SHA prefix. Typed grep searches serialised invocation strings, including JSON, while bench grep searches decoded argv and child env. History's command substring searches serialised JSON.
-Enforcement: a shared semantic filter representation with the abbreviated-commit case as a legacy adapter.
-Reported by: results-server-and-stores.
-
 ## STORE-026 - History embeds ambient facts
 
 Sites: `src/history.rs`, `src/bench/runner/mod.rs`, `src/main_parts/bootstrap.rs`.
-SQLite supplies `datetime('now')`, and `latest` means the greatest rowid, with no cutoff at bench start, so a concurrent completion or clock step gives a negative "ago" or a command that finished after the reported start. The slow filter subtracts lock wait in SQL while display clamps separately. History is recorded even for read-only commands.
-Enforcement: supply the clock and completed command identity at the boundary, with one own-time expression.
+Writers now supply the completion clock, bench takes a history snapshot before its start and picks the latest eligible completion, and one SQL expression drives both `--slow` and own time. Read-only invocations are still logged, on purpose, so the global log keeps the sequence of commands between measurements.
+Enforcement: none beyond that decision.
 Reported by: results-server-and-stores.
 
 ## STORE-028 - Results write roots can escape their owner
@@ -163,12 +156,6 @@ The sampler now pins the child's process directory after a namespace check and c
 Enforcement: optional sample fields.
 Reported by: results-server-and-stores, worktree-clean-git-deps.
 
-## STORE-033 - Sidecar view options are validated in stages
-
-Sites: `src/cli/schema.rs`, `src/sidecar_fmt.rs`, `src/sidecar_cmd/views.rs`, `src/main_parts/dispatch.rs`.
-Ranges are now checked before history access, clap rejects a zero stride and `--run` with `--compare`, and samples and stats share typed predicates. The handler still takes a raw request, so `--where` and `--range` parse once for validation and again for rendering (`src/request.rs`, `src/sidecar_cmd/mod.rs`). The `--stat` renderer emits plain text while help calls it JSONL.
-Enforcement: carry the parsed request through the handler.
-Reported by: results-server-and-stores.
 
 ## STORE-034 - Typed provenance opens historical paths on today's host
 

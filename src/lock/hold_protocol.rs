@@ -19,7 +19,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, TryLockError, Weak};
+#[cfg(test)]
+use std::sync::TryLockError;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use super::record::{read_lock_contents, rewrite_from_state};
@@ -195,9 +197,12 @@ pub(super) fn acquire_at(
 }
 
 /// Whether a fresh acquisition waits for a foreign holder or refuses at once.
+/// No command refuses at once; the nonblocking path stays under test so the
+/// busy refusal and queue admission keep their coverage.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum FlockWait {
     Block,
+    #[cfg(test)]
     NonBlocking,
 }
 
@@ -237,6 +242,7 @@ pub(super) fn acquire_at_with(
         FlockWait::Block => gate
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner),
+        #[cfg(test)]
         FlockWait::NonBlocking => match gate.try_lock() {
             Ok(guard) => guard,
             Err(TryLockError::Poisoned(error)) => error.into_inner(),
@@ -312,6 +318,7 @@ pub(super) fn acquire_at_with(
             flocked.ticket = Some(ticket);
             flocked.waited = waited;
         }
+        #[cfg(test)]
         FlockWait::NonBlocking => try_flock(flocked.fd.as_raw_fd(), path)?,
     }
     // A stop accepted while this thread waited on the flock.
@@ -772,6 +779,7 @@ fn waiter_record(ctx: &LockContext<'_>) -> super::queue::WaiterRecord {
 /// when its record can be read; a waiter ahead, or admission busy, is
 /// [`AcquireRefusal::QueueBusy`]. Without a queue directory nobody can be
 /// waiting, so the try is plain.
+#[cfg(test)]
 fn try_flock(fd: RawFd, path: &Path) -> Result<(), DevError> {
     let mut try_lock = || exclusive_try(fd);
     let outcome = match super::queue_dir_for(path) {

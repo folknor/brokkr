@@ -1,4 +1,4 @@
-//! Exit waits on a pidfd for a child the caller itself owns.
+//! Linux pidfd syscalls, exit waits and process-group signalling.
 //!
 //! A pidfd turns readable when its process exits, so a waiter wakes at the
 //! exit rather than at the next poll. The child supervisor uses it between
@@ -9,18 +9,124 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::Duration;
 
-/// An unverified pidfd for a process the caller owns: its own child, not yet
-/// reaped. The caller holding the unreaped child is what keeps the pid from
-/// being recycled while it opens, so no identity check is needed.
+/// Open a pidfd for a process the caller owns, such as itself or an unreaped
+/// child. Ownership keeps the PID from being recycled during the open.
 pub(crate) fn open_own(pid: u32) -> io::Result<OwnedFd> {
-    // SAFETY: a plain syscall with no pointer arguments.
-    let ret = unsafe { libc::syscall(libc::SYS_pidfd_open, pid.cast_signed(), 0_u32) };
-    if ret < 0 {
-        return Err(io::Error::last_os_error());
+    open(pid).map_err(io::Error::from_raw_os_error)
+}
+
+/// Open without checking identity. Callers targeting an observed process
+/// must check its generation on both sides of this syscall.
+pub(super) fn open(pid: u32) -> Result<OwnedFd, libc::c_int> {
+    let pid = libc::pid_t::try_from(pid).map_err(|_| libc::EINVAL)?;
+    if pid <= 0 {
+        return Err(libc::EINVAL);
     }
-    let fd = RawFd::try_from(ret).map_err(|_| io::Error::other("pidfd out of range"))?;
+    // SAFETY: a plain syscall with no pointer arguments.
+    let ret = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0_u32) };
+    if ret < 0 {
+        return Err(errno());
+    }
+    let fd = RawFd::try_from(ret).map_err(|_| libc::EOVERFLOW)?;
     // SAFETY: a successful pidfd_open returns a fresh fd we uniquely own.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// A group number that can be negated without using kill(2)'s special targets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProcessGroup(libc::pid_t);
+
+impl ProcessGroup {
+    pub(crate) fn new(pgid: u32) -> Option<Self> {
+        let pgid = libc::pid_t::try_from(pgid).ok()?;
+        (pgid > 1).then_some(Self(pgid))
+    }
+
+    pub(crate) fn is_leader(&self) -> bool {
+        // SAFETY: the validated number is a positive pid_t.
+        (unsafe { libc::getpgid(self.0) }) == self.0
+    }
+
+    /// The caller must establish that this number still names its group.
+    pub(crate) fn signal_numeric(self, signal: libc::c_int) -> io::Result<bool> {
+        super::signal_process_group(self.0.cast_unsigned(), signal)
+    }
+
+    /// Send the shutdown handler's legacy numeric fallback without allocation.
+    pub(crate) fn kill_numeric_in_handler(self) {
+        let _ = super::signal_process_group_raw(self.0, libc::SIGKILL);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum GroupDelivery {
+    Sent,
+    Gone,
+    Unavailable,
+}
+
+/// Signal the group identified by the pid object behind the fd, even when the
+/// leader has exited. The fd must name a leader visible to the caller and
+/// the caller must supply a valid signal number.
+/// Keep this allocation-free for the shutdown signal handler.
+pub(crate) fn signal_group(
+    fd: &OwnedFd,
+    signal: libc::c_int,
+) -> Result<GroupDelivery, libc::c_int> {
+    const PIDFD_SIGNAL_PROCESS_GROUP: libc::c_uint = 1 << 2;
+    match send(fd, signal, PIDFD_SIGNAL_PROCESS_GROUP) {
+        Ok(true) => Ok(GroupDelivery::Sent),
+        Ok(false) => Ok(GroupDelivery::Gone),
+        // With a valid signal and a visible leader, EINVAL rejects the flag.
+        // Check each call because a syscall filter can differ across threads.
+        Err(libc::EINVAL | libc::ENOSYS) => Ok(GroupDelivery::Unavailable),
+        Err(error) => Err(error),
+    }
+}
+
+/// Signal a group whose leader the caller still holds unreaped. Preserve the
+/// numeric send if the pidfd path is missing or the sandbox rejects it.
+pub(crate) fn signal_owned_group(
+    pgid: u32,
+    fd: Option<&OwnedFd>,
+    signal: libc::c_int,
+) -> io::Result<bool> {
+    let group =
+        ProcessGroup::new(pgid).ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+    match fd.map(|fd| signal_group(fd, signal)) {
+        Some(Ok(GroupDelivery::Sent)) => Ok(true),
+        Some(Ok(GroupDelivery::Gone)) => Ok(false),
+        _ => group.signal_numeric(signal),
+    }
+}
+
+pub(super) fn signal_process(fd: &OwnedFd, signal: libc::c_int) -> io::Result<bool> {
+    send(fd, signal, 0).map_err(io::Error::from_raw_os_error)
+}
+
+fn send(fd: &OwnedFd, signal: libc::c_int, flags: libc::c_uint) -> Result<bool, libc::c_int> {
+    // SAFETY: a live fd, a null siginfo (the kernel supplies it) and scalars.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            fd.as_raw_fd(),
+            signal,
+            std::ptr::null::<libc::siginfo_t>(),
+            flags,
+        )
+    };
+    if ret == 0 {
+        return Ok(true);
+    }
+    match errno() {
+        libc::ESRCH => Ok(false),
+        error => Err(error),
+    }
+}
+
+fn errno() -> libc::c_int {
+    // SAFETY: libc supplies this thread's readable errno slot.
+    unsafe { *libc::__errno_location() }
 }
 
 /// How one bounded wait on a pidfd ended.

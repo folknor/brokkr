@@ -305,14 +305,18 @@ Three details decide whether "20 seconds" means 20 seconds:
   observations. No counter can say why a test hung: a thread parked in a
   futex may wait on a starved worker.
 - **The watchdog's group signals cannot reach a reused number.** The
-  leader's pidfd is opened at spawn, before any reap. Both signals go
-  through `pidfd_send_signal` with `PIDFD_SIGNAL_PROCESS_GROUP` (Linux 6.9
-  and later), which signals the group of that pid object. On an older
-  kernel the fallback is a numeric group signal, sent under a lock that
-  every reap also takes, and only while the leader is unreaped. After the
-  reap the signal is skipped and the report says so. The shutdown
-  reaper's numeric group kill is outside this: its signal handler takes
-  no lock, and its registration outlives the leader's reap by a moment.
+  leader's pidfd is opened at spawn, before any reap. When available,
+  `pidfd_send_signal` with `PIDFD_SIGNAL_PROCESS_GROUP` (Linux 6.9 and later)
+  signals the group of that PID object. The watchdog's numeric fallback
+  takes the same lock as every reap and sends only while the leader is
+  unreaped. After reap the report records that brokkr skipped the signal.
+
+The shutdown reaper shares the leader's pidfd where the runner already owns
+one. The handler walks the registered groups without locking or allocation.
+Removing a registration keeps its descriptor open until active readers
+leave. If opening or signalling through the pidfd fails, the handler keeps
+the numeric group send. That fallback can race a reap and PID reuse because
+the handler can interrupt the thread that holds the reap lock.
 
 The shared-stream, shim and parallel libtest watchdogs use one deadline
 verdict and one collect, stop, collect, kill sequence. The verdict prefers
@@ -402,12 +406,20 @@ bounds live in `src/test_runner/ceilings.rs`. Every lane enforces the same
 | isolated lane | 20s | caller's selected test name |
 | nextest lane | 20s (engine `slow-timeout`, `terminate-after = 1`) | engine, process-per-test |
 
+Direct listings use `LISTING_WALL_TIMEOUT` (20s from launch). Captured Cargo
+preparation uses `CARGO_OUTPUT_IDLE_TIMEOUT` (5 min since launch or the last
+read from either stream). Nextest enumeration relies on the active phase
+watchdog.
+
 Two further clocks bound what the per-test cap can't charge to any test:
 
 - **Idle ceiling** (5 min, `IDLE_TIMEOUT`): no test is in flight at all, so
   there is no budget to spend. The motivating case is cargo parked on
   `Blocking waiting for file lock on build directory` because another cargo
-  held the target lock, with no test ever announced.
+  held the target lock, with no test ever announced. A suite summary leaves
+  the no-completion clock armed because a running test can emit the same
+  record. The shim retires a harness tracker when it observes process exit
+  and owns the idle gap between harnesses.
 - **Wall backstop** (30 min, `SWEEP_WALL_TIMEOUT`): a wedge neither clock
   above can attribute. The 15 min `test` phase ceiling always fires first, in
   `check` and in `brokkr test` per sweep and per iteration, so this bound
@@ -454,6 +466,15 @@ At expiry, the backstop sends its final notice on a worker and gives tree
 restoration and history recording a shared 5s cleanup window. It then
 exits with status 124 through `_exit`, bypassing exit hooks and standard
 stream flushes. A blocked diagnostic can be lost at exit.
+
+### Cargo config recovery
+
+The `strip_rustflags` transaction pins the target of `.cargo` for
+installation and normal restore. The watchdog and next-run recovery reopen
+it by checkout path and try both Cargo config names. The first no-clobber
+rename checks filesystem support before brokkr writes scratch. Recovery
+still recognizes the v1 marker and sidecar names, including partial scratch
+at the reserved name.
 
 ## Strays
 
@@ -583,8 +604,11 @@ records the PID and start ticks from the same row as its parent. The reaper
 rechecks that generation before selection and signals through a verified
 pidfd. A bare PID isn't an identity: between the scan and
 the signal the process can exit and the number be reused, and the reaper
-would then kill something it never classified. The lock file pairs every
-recorded PID with its starttime and the holder's boot id for the same reason.
+would then kill something it never classified. The lock file records the
+holder's boot ID and any available start ticks for each PID. The holder reads
+a child's start ticks only when procfs numbers processes in the holder's PID
+namespace. A child whose start ticks are unavailable keeps its PID and an
+empty token.
 
 ### Hard kill verification
 
@@ -604,10 +628,20 @@ processes. The holder's own slot writers prune by the same positive rule,
 never by a zombie state, since a zombie thread-group leader can still have
 running threads.
 
-A process-group leader is re-verified and then signalled by `kill(-pgid)`,
-since a group has no pidfd. The kernel keeps a PID number allocated while any
-task uses it as a pgid. The residual sliver needs the whole group gone and a
-recycled PID that became a group leader in between, and we accept it.
+A recorded process-group leader gets a group signal through its verified
+pidfd when the kernel and sandbox support that call. The numeric fallback
+re-verifies the leader just before `kill(-pgid)`. The kernel keeps the
+number allocated while a task uses it as a PGID. Reuse in the fallback
+requires the group to disappear and another leader to take the number
+between verification and delivery.
+
+Hard kill retains a census of descendant identities before signalling the
+recorded children. It combines those identities with the first of two fresh
+sweeps, so targets that reparented remain eligible and the sweeps can find
+new descendants. The command adds failed pidfd opens and signal sends to
+its error report and still attempts later targets. A process that leaves
+the tree before a census observes it requires independent evidence, such
+as the launch token and group membership described under "Launch token".
 
 ### Where the reap runs
 
@@ -700,11 +734,11 @@ never has one acquisition's authorization and another's cohort. `brokkr lock`
 uses it to find the holder's processes wherever they reparented
 (`src/lock/collector.rs`).
 
-The launch token is mostly for reporting. Its one signalling use is
-`kill --hard` on a recorded process group whose leader has exited
-(`src/lock_cmd.rs`): a member is SIGKILLed only when its environment carries
-the hold's acquisition, and it is then pinned to a pidfd and its group
-re-read before the signal. Elsewhere it is inert:
+The launch token is mostly for reporting. Hard kill uses it when sweeping
+survivors of a group whose leader was recorded or seen in the first census
+(`src/lock_cmd.rs`). A member must carry the hold's acquisition in its
+environment. Brokkr verifies its identity with a pidfd and rechecks its group
+before sending SIGKILL. Elsewhere the token is inert:
 
 - neither reaper reads it
 - the watchdog doesn't select by it, and `kill --hard` signals a live
@@ -1010,6 +1044,12 @@ for, which is the failure the per-acquisition nonce exists to prevent.
 4. test and service parent-death and orphan policy
 5. the hold capability, last
 
+The `cargo_env` step returns an `Admission` that travels with the prepared
+command, or with the frozen environment of a captured build and its launch.
+The spawn checks it under the failure lock, so a failure recorded by another
+thread refuses a cargo that has not yet started. A plain child and a direct
+snapshot executable carry none.
+
 The output runners use that policy, and its rendered environment feeds
 nextest's generated config. Direct `Command` construction in other subsystems
 is outside this choke point. Don't assume those paths carry the hold
@@ -1162,7 +1202,7 @@ values aren't copied here:
 | Area | Tunable owners |
 | --- | --- |
 | Child output and supervision | `STATUS_WIDTH` in `src/output/console.rs`. Deadline polling, output-drain settling, capture limits and the forwarded SIGTERM budget are in `src/output/child.rs`. |
-| Lock acquisition and status service | lock polling and compile-lease drain policy in `src/lock/hold_protocol.rs`; request size, service polling, and request/reply budgets in `src/lock/service.rs`; stable lock-record read retries in `src/lock/record.rs` |
+| Lock acquisition and status service | lock polling and compile-lease drain policy in `src/lock/hold_protocol.rs`; request size, service polling, and request/reply budgets in `src/lock/service.rs`; stable lock-record read retries in `src/lock/record.rs`; cgroup member scan bounds for PID rows, depth and directories in `src/lock/cgroup.rs` |
 | Guard protocol | handshake probe budget in `src/guard.rs`; protocol fields shared with `src/bin/rustc_guard.rs` |
 | Process cleanup | ancestry and descendant depth limits in `src/stray.rs`; orphan grace and reap policy in `src/test_orphans.rs`; child OOM adjustment in `src/oom.rs` |
 | User-facing defaults | worktree retention in `src/worktree_record.rs`; short config-filter rejection in `src/config_parts/parser.rs`; `brokkr wc` default in `src/wc.rs`; man section-index threshold in `src/man.rs` |
@@ -2149,7 +2189,9 @@ share the machine with a compile. The passes are:
    serial lane with doctests, a lane forwarding libtest args, and any binary
    without evidence. Dead filters are kept on `ProfilePrep`, not the plan,
    whose policy universe stays empty. Once the test phase ends they are
-   reported, and fail a green phase as `coverage` findings.
+   reported, and fail a green phase as `coverage` findings. For each sweep
+   left unjudged, the run log names the sweep, its affected filters and the
+   reason.
 
 A lane that narrows nothing by name (no filter, skip or forwarded libtest arg)
 and names no target explicitly also names, in the run log only and once per
@@ -2224,6 +2266,10 @@ config dir, before the first test executes. One writer appends observations
 to `journal.jsonl` as they happen, one JSON line each. The journal keeps its
 first write failure and reports it at close. A journal without a closing
 line was cut short, and the audit says so.
+
+A failure to open the record stops a complete claim before tests, with the
+error on the console. A partial `check` and `brokkr test` write the cause to
+the run log and go on without the record.
 
 ### Unpreparable lanes
 

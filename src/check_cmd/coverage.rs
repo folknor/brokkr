@@ -592,39 +592,23 @@ pub(crate) fn advisory_dead_filters(
 ) -> Vec<DeadFilterRecord> {
     let mut ledger = FilterLedger::default();
     for (lane_idx, sweep) in sweeps.iter().enumerate().map(|(i, sweep)| (LaneIdx::new(i), sweep)) {
-        if sweep.lane_filters().filters.is_empty() {
+        let filters = sweep.lane_filters();
+        if filters.filters.is_empty() {
             continue;
         }
-        let prepared = lanes
-            .get(lane_idx)
-            .and_then(Option::as_ref)
-            .filter(|p| p.unavailable.is_none() && p.prepare_failed.is_none());
-        let judgeable = match (prepared, selection.attempt(lane_idx)) {
-            (Some(prepared), Some(_)) => {
-                matches!(lane_kind(sweep), LaneKind::Serial | LaneKind::Parallel | LaneKind::Isolated)
-                    && !runs_doctests(sweep)
-                    && prepared.libtest_extra.is_empty()
-                    && prepared
-                        .resolutions
-                        .iter()
-                        .flat_map(|r| r.binaries.iter())
-                        .all(|b| b.unlisted.is_none() && b.existence.is_some())
+        match advisory_candidates(sweep, selection, lanes, lane_idx, runs_doctests(sweep)) {
+            Ok(binaries) => ledger.judge_lane(sweep, binaries),
+            Err(gap) => {
+                ledger.record_all_unknown(sweep);
+                let labels: Vec<_> = filters.filters.iter()
+                    .map(|f| format!("{} in {}", f.label(), f.origin.display()))
+                    .collect();
+                output::detail(&format!(
+                    "filter liveness for sweep '{}': unjudged ({})\n  {}",
+                    sweep.label, labels.join(", "), gap.reason()
+                ));
             }
-            _ => false,
-        };
-        let Some(prepared) = prepared.filter(|_| judgeable) else {
-            ledger.record_all_unknown(sweep);
-            continue;
-        };
-        let binaries = prepared
-            .resolutions
-            .iter()
-            .flat_map(|r| r.binaries.iter())
-            .filter_map(|b| {
-                b.existence.as_ref().map(|e| binary_names(&b.unit.package, &e.all, &e.ignored))
-            })
-            .collect();
-        ledger.judge_lane(sweep, binaries);
+        }
     }
     ledger
         .dead()
@@ -635,6 +619,99 @@ pub(crate) fn advisory_dead_filters(
             label: dead.label.into(),
         })
         .collect()
+}
+
+/// A lane whose evidence cannot establish whether its configured filters match.
+enum FilterEvidenceGap<'a> {
+    NotAttempted(Option<String>),
+    NotPrepared,
+    PreparationFailed(&'a str),
+    Unavailable(&'a UnavailableReason),
+    Nextest,
+    Doctests,
+    ForwardedLibtest,
+    IncompleteListings(Vec<String>),
+}
+
+impl FilterEvidenceGap<'_> {
+    fn reason(&self) -> String {
+        match self {
+            Self::NotAttempted(Some(reason)) => format!("lane was not attempted ({reason})"),
+            Self::NotAttempted(None) => "lane was not attempted".into(),
+            Self::NotPrepared => "lane was not prepared".into(),
+            Self::PreparationFailed(message) => format!("preparation failed: {message}"),
+            Self::Unavailable(reason) => reason.to_string(),
+            Self::Nextest => "nextest's filtered inventory does not establish existence".into(),
+            Self::Doctests => "the lane's filters also apply to unlisted doctests".into(),
+            Self::ForwardedLibtest => "forwarded libtest arguments can change filter matching".into(),
+            Self::IncompleteListings(missing) => missing.join("\n  "),
+        }
+    }
+}
+
+fn advisory_candidates<'a>(
+    sweep: &PlannedSweep,
+    selection: &PhaseSelection,
+    lanes: &'a Lanes<Option<PreparedLane>>,
+    lane_idx: LaneIdx,
+    runs_doctests: bool,
+) -> Result<Vec<LaneBinaryNames>, FilterEvidenceGap<'a>> {
+    if selection.attempt(lane_idx).is_none() {
+        return Err(FilterEvidenceGap::NotAttempted(
+            selection.entry(lane_idx).and_then(LaneEntry::skip_reason),
+        ));
+    }
+    let prepared = lanes.get(lane_idx).and_then(Option::as_ref)
+        .ok_or(FilterEvidenceGap::NotPrepared)?;
+    if let Some(failure) = &prepared.prepare_failed {
+        return Err(FilterEvidenceGap::PreparationFailed(&failure.message));
+    }
+    if let Some(reason) = &prepared.unavailable {
+        return Err(FilterEvidenceGap::Unavailable(reason));
+    }
+    // Nextest's filtered listing can omit the testcases in a skipped suite.
+    // Libtest's default substring rule also cannot judge unlisted doctests or
+    // arbitrary forwarded arguments. Keep these lanes unknown in the ledger.
+    match lane_kind(sweep) {
+        LaneKind::Nextest => return Err(FilterEvidenceGap::Nextest),
+        LaneKind::DocOnly => return Err(FilterEvidenceGap::Doctests),
+        LaneKind::Serial | LaneKind::Parallel | LaneKind::Isolated => {}
+    }
+    if runs_doctests {
+        return Err(FilterEvidenceGap::Doctests);
+    }
+    if !prepared.libtest_extra.is_empty() {
+        return Err(FilterEvidenceGap::ForwardedLibtest);
+    }
+
+    let mut binaries = Vec::new();
+    let mut missing = Vec::new();
+    for resolution in &prepared.resolutions {
+        for binary in &resolution.binaries {
+            let reason = match (&binary.unlisted, &binary.existence) {
+                (Some(why), _) => format!("harness could not be listed: {why}"),
+                (None, Some(Ok(e))) => {
+                    binaries.push(binary_names(&binary.unit.package, &e.all, &e.ignored));
+                    continue;
+                }
+                (None, Some(Err(failure))) => {
+                    format!("{} --list failed: {}", failure.flag, failure.detail)
+                }
+                (None, None) => "unfiltered listing was not attempted".into(),
+            };
+            let id = binary.unit.id();
+            let scope = resolution.resolution.as_ref().map_or_else(
+                || "combined resolution".to_owned(),
+                |pkg| format!("package resolution '{pkg}'"),
+            );
+            missing.push(format!("{id} ({scope}): {reason}"));
+        }
+    }
+    if missing.is_empty() {
+        Ok(binaries)
+    } else {
+        Err(FilterEvidenceGap::IncompleteListings(missing))
+    }
 }
 
 /// One `ShapeRecord` per enumerated shape resolution, in first-seen order.
@@ -1061,10 +1138,10 @@ mod coverage_tests {
                 selected: Vec::new(),
                 ignored: BTreeSet::new(),
                 benchmarks: Vec::new(),
-                existence: existence.map(|all| super::Existence {
+                existence: existence.map(|all| Ok(super::Existence {
                     all: all.iter().map(|n| (*n).to_owned()).collect(),
                     ignored: BTreeSet::new(),
-                }),
+                })),
             }],
         });
         let mut lanes = super::Lanes::from_sweeps(std::slice::from_ref(sweep), |_, _| None);

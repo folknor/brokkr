@@ -10,7 +10,7 @@ use crate::{
     check_cmd, cli, config, context, deps, history_cmd, man, output, project, runnables, shutdown,
     test_runner, wc,
 };
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 /// Parse argv, with subcommands that don't apply to the detected project
 /// hidden from `--help`.
@@ -224,7 +224,10 @@ pub(crate) fn main() {
     // common interactive-foreground case; see `shutdown::isolate_process_group`.
     shutdown::isolate_process_group();
 
-    // The clean preview inventories state without creating or updating it.
+    // The global invocation log keeps the commands that ran between
+    // measurements, including readers. A command's project hold policy does
+    // not determine this log's coverage. The history reader skips recording
+    // itself, and the clean preview and audit promise to leave state alone.
     let record_history = audit.is_none()
         && !matches!(
             cli.command,
@@ -242,12 +245,19 @@ pub(crate) fn main() {
         (_, Some(check)) => run_audit_command(check, detection.as_ref()),
         (_, None) => run(cli, detection.as_ref(), &invocation),
     });
+    let ended_at = record_history.then(SystemTime::now);
     let elapsed_ms = duration_ms(start.elapsed());
 
     let verdict = ProcessVerdict::from_result(&result);
 
-    if record_history {
-        history_cmd::record_history(&raw_args, elapsed_ms, verdict.code(), detection.as_ref());
+    if let Some(ended_at) = ended_at {
+        history_cmd::record_history(
+            &raw_args,
+            ended_at,
+            elapsed_ms,
+            verdict.code(),
+            detection.as_ref(),
+        );
     }
 
     // A measured attempt discards its scratch on interrupt under its hold.

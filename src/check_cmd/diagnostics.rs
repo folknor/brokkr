@@ -598,15 +598,15 @@ fn run_per_build_shape(
     };
     // Record every completed chain before an interrupt can return early from
     // the result pass below. Other target-dir chains may already have run.
-    for (j, (_, outcome)) in outcomes.iter().enumerate() {
+    for (j, outcome) in &outcomes {
         if outcome.is_some() {
-            let sweep_index = jobs[j].0;
+            let sweep_index = jobs[*j].0;
             reach(sweep_index);
             reached[sweep_index] = true;
         }
     }
     ran.active_sweep_count = reached.into_iter().filter(|was_reached| *was_reached).count();
-    for (_, outcome) in outcomes {
+    for (j, outcome) in outcomes {
         let Some(outcome) = outcome else { continue };
         match outcome {
             Ok(r) => ran.results.push(r),
@@ -615,15 +615,45 @@ fn run_per_build_shape(
             // A run that could not be made is the phase's failure, but not
             // a reason to lose what the other runs found: the first is
             // returned beside the results, any further one printed here.
-            Err(e) if ran.error.is_some() => {
-                if e.rendering_policy() != crate::error::RenderingPolicy::AlreadyPrinted {
-                    output::error(&e.to_string());
+            Err(error) => {
+                let (sweep_index, run) = jobs[j];
+                let error = diagnostic_job_error(phase, &sweeps[sweep_index], run, error);
+                if ran.error.is_none() {
+                    ran.error = Some(error);
+                } else if error.rendering_policy() != crate::error::RenderingPolicy::AlreadyPrinted {
+                    output::error(&error.to_string());
                 }
             }
-            Err(e) => ran.error = Some(e),
         }
     }
     Ok(ran)
+}
+
+/// Keep a grouped failure tied to the job that produced it, even when several
+/// package resolutions share a sweep label. A silent exit keeps its code and
+/// an interrupt stays an interrupt.
+fn diagnostic_job_error(
+    phase: Phase,
+    sweep: &PlannedSweep,
+    run: &ResolutionRun,
+    error: DevError,
+) -> DevError {
+    if matches!(error, DevError::ExitCode(_) | DevError::Interrupted) {
+        return error;
+    }
+    let label = phase_sweep_tag(phase, &sweep.label);
+    let resolution = run.resolution.as_ref().map_or_else(
+        || "combined resolution".to_owned(),
+        |pkg| format!("package resolution '{pkg}'"),
+    );
+    if error.rendering_policy() == crate::error::RenderingPolicy::AlreadyPrinted {
+        // The cause was emitted by the failing operation. Add its job context
+        // here and keep the original rendering policy at the phase boundary.
+        output::error(&format!("{label} ({resolution}): invocation failed"));
+        error
+    } else {
+        DevError::Refused(format!("{label} ({resolution}): {error}"))
+    }
 }
 
 /// What a per-build-shape phase's cargo runs produced: every run's result,

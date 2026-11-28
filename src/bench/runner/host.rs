@@ -14,6 +14,7 @@
 //! (`crate::bench::host_trace`) is read around each sample.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -86,7 +87,7 @@ pub(super) struct IterationSetup<'a> {
     pub(super) inputs: &'a [PathBuf],
     /// `config()`'s table.
     pub(super) config: Arc<lua::Value>,
-    /// The snapshot every child runs.
+    /// The snapshot used by calls without `program`.
     pub(super) program: &'a Program,
     /// The live project root, every child's working directory.
     pub(super) cwd: &'a Path,
@@ -371,7 +372,14 @@ pub(super) fn container_obstacle(container: &Path) -> Option<String> {
     let why = match std::fs::metadata(container) {
         Ok(metadata) if metadata.is_dir() => return None,
         Ok(_) => "the path names a non-directory".to_owned(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A link to a directory works. If following the path found
+            // nothing, check whether the container name itself is a link.
+            if !std::fs::symlink_metadata(container).is_ok_and(|meta| meta.is_symlink()) {
+                return None;
+            }
+            "the path names a dangling symlink".to_owned()
+        }
         Err(error) => error.to_string(),
     };
     Some(format!(
@@ -842,13 +850,7 @@ impl IterationHost {
         let (call_stdout, call_stderr, stderr_spool) = child_streams(&mut admitted)?;
         let report = admitted.report().map(Path::to_path_buf);
         let report_str = report.as_deref().map(utf8_report).transpose()?;
-        let fifo_path = fifo.path().to_string_lossy().into_owned();
-        let env = call_environment(
-            call,
-            &fifo_path,
-            report_str.as_deref(),
-            executable.is_some(),
-        );
+        let fifo_path = fifo.path().to_path_buf();
         let arg_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         // Prepared after admission and before the launch instant, so its
         // cost is inside the block but outside the child's wall.
@@ -863,6 +865,12 @@ impl IterationHost {
                 return Err(abort);
             }
         };
+        let base = if executable.is_some() {
+            EnvironmentBase::Live
+        } else {
+            EnvironmentBase::Frozen(&self.program.env)
+        };
+        let env = CallEnvironment::new(base, &call.env, &fifo_path, report_str);
         // Both clocks, just before the spawn: the wall's start and the child
         // clock's zero. An unreadable boot clock refuses the launch rather
         // than stamping the child on the wrong clock.
@@ -880,9 +888,7 @@ impl IterationHost {
                 args: &arg_refs,
                 cwd: &self.cwd,
                 env: &env,
-                fifo: fifo.path(),
                 guard: &guard,
-                frozen: executable.is_none().then_some(&self.program.env),
             },
             stdin.map_or_else(std::process::Stdio::null, std::process::Stdio::from),
             std::process::Stdio::from(call_stdout),
@@ -938,7 +944,16 @@ impl IterationHost {
         let mut open = open;
         let finished = admitted.finish_observed(&mut || open.pump());
         let run = open.finish(finished.is_ok());
-        self.keep_child(program_str, argv, &env, pid, start.at, &run, executable);
+        let recorded_env = env.recorded();
+        self.keep_child(
+            program_str,
+            argv,
+            recorded_env,
+            pid,
+            start.at,
+            &run,
+            executable,
+        );
         if let Some(child) = self.children.last_mut() {
             child.cache = cache;
         }
@@ -1062,24 +1077,20 @@ impl IterationHost {
         &mut self,
         program: String,
         argv: &[String],
-        env: &[(&str, &str)],
+        env: BTreeMap<String, String>,
         pid: u32,
         start: Instant,
         run: &crate::sidecar::SidecarRunResult,
         executable: Option<store::Executable>,
     ) {
         let origin = self.offset(start);
-        let added: BTreeMap<String, String> = env
-            .iter()
-            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-            .collect();
         let evidence = evidence::evidence(&run.data);
         let fits = self.budget.sidecar.spend(&evidence);
         debug_assert!(fits, "capture exceeded the budget it received");
         self.children.push(store::Child {
             program,
             argv: crate::history::redact_secret_argv(argv),
-            env: evidence::redacted_env(&added),
+            env,
             pid: Some(pid),
             origin_offset_us: origin,
             wall_us: i64::try_from(run.elapsed.as_micros()).unwrap_or(i64::MAX),
@@ -1242,24 +1253,60 @@ fn child_streams(
     Ok((stdout, stderr, spool))
 }
 
-fn call_environment<'a>(
-    call: &'a Declared,
-    fifo: &'a str,
-    report: Option<&'a str>,
-    external: bool,
-) -> Vec<(&'a str, &'a str)> {
-    let mut env = vec![(crate::sidecar::MARKER_FIFO_ENV, fifo)];
-    let overrides = call
-        .env
-        .iter()
-        .map(|(name, value)| (name.as_str(), value.as_str()));
-    let hotpath = report.map(hotpath_env).into_iter().flatten();
-    if external {
-        env.extend(overrides.chain(hotpath));
-    } else {
-        env.extend(hotpath.chain(overrides));
+/// The base is part of the call contract. A reference program inherits
+/// brokkr's environment, while a snapshot needs Cargo's recorded environment
+/// (including its runtime library paths).
+enum EnvironmentBase<'a> {
+    Live,
+    Frozen(&'a crate::launch::probed::FrozenEnv),
+}
+
+/// The additions a measured call makes over either base. The FIFO stays in
+/// filesystem bytes until the evidence is rendered as text.
+struct CallEnvironment<'a> {
+    base: EnvironmentBase<'a>,
+    text: Vec<(&'a str, &'a str)>,
+    fifo: &'a Path,
+}
+
+impl<'a> CallEnvironment<'a> {
+    fn new(
+        base: EnvironmentBase<'a>,
+        overrides: &'a [(String, String)],
+        fifo: &'a Path,
+        report: Option<&'a str>,
+    ) -> Self {
+        // Lua reserves BROKKR_* and also HOTPATH_* beside a hotpath stage.
+        // The generated keys therefore have the same precedence over either
+        // base. An unmarked call can use HOTPATH_* like any other user key.
+        let text = overrides
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .chain(report.map(hotpath_env).into_iter().flatten())
+            .collect();
+        Self { base, text, fifo }
     }
-    env
+
+    fn marker(&self) -> (&str, &OsStr) {
+        (crate::sidecar::MARKER_FIFO_ENV, self.fifo.as_os_str())
+    }
+
+    fn additions(&self) -> impl Iterator<Item = (&str, &OsStr)> {
+        self.text
+            .iter()
+            .map(|&(name, value)| (name, OsStr::new(value)))
+            .chain(std::iter::once(self.marker()))
+    }
+
+    /// Record the call additions. Base variables and process-policy stamps
+    /// can contain private values and do not belong in this evidence.
+    fn recorded(&self) -> BTreeMap<String, String> {
+        let added = self
+            .additions()
+            .map(|(name, value)| (name.to_owned(), value.to_string_lossy().into_owned()))
+            .collect();
+        evidence::redacted_env(&added)
+    }
 }
 
 /// One call's child as it is launched.
@@ -1267,12 +1314,8 @@ struct Launch<'a> {
     program: &'a Path,
     args: &'a [&'a str],
     cwd: &'a Path,
-    env: &'a [(&'a str, &'a str)],
-    /// The actual path in the child's environment. The stored environment is text.
-    fifo: &'a Path,
+    env: &'a CallEnvironment<'a>,
     guard: &'a crate::shutdown::SigtermGuard,
-    /// A built snapshot has a cargo record. An external program inherits.
-    frozen: Option<&'a crate::launch::probed::FrozenEnv>,
 }
 
 /// Spawn a call's child in its own process group, stdout and stderr each to
@@ -1288,16 +1331,13 @@ fn spawn_child(
     let policy = crate::process::spawn::ChildPolicy::plain();
     let isolation = crate::shutdown::ChildIsolation::ProcessGroup(launch.guard);
     let cwd = Some(launch.cwd);
-    let fifo_key = crate::sidecar::MARKER_FIFO_ENV;
-    if let Some(frozen) = launch.frozen {
-        // The reservation's orphan marker is an explicit call addition,
-        // applied before the call's own keys.
-        let mut env = frozen.with_additions(
-            crate::test_orphans::child_env()
-                .into_iter()
-                .chain(launch.env.iter().copied()),
-        );
-        env.insert(fifo_key.into(), launch.fifo.as_os_str().to_owned());
+    if let EnvironmentBase::Frozen(frozen) = &launch.env.base {
+        // Full-env spawn transfers the reservation with its supplied
+        // environment. Exact spawn stamps the orphan token when it
+        // transfers the reservation.
+        let orphan: Option<(&str, &OsStr)> =
+            crate::test_orphans::child_env().map(|(key, value)| (key, OsStr::new(value)));
+        let env = frozen.with_additions(orphan.into_iter().chain(launch.env.additions()));
         let mut command = crate::process::spawn::ChildPolicy::full_env(
             launch.program,
             launch.args,
@@ -1311,8 +1351,11 @@ fn spawn_child(
     let program = launch.program.to_str().ok_or_else(|| {
         DevError::Refused("the resolved external program path is not UTF-8".into())
     })?;
-    let mut command = policy.exact(program, launch.args, cwd, launch.env, isolation)?;
-    command.env(fifo_key, launch.fifo.as_os_str());
+    // Keep textual additions before the exact launch's policy. In particular,
+    // its CARGO_CACHE_RUSTC_INFO stamp takes precedence over a script value.
+    let mut command = policy.exact(program, launch.args, cwd, &launch.env.text, isolation)?;
+    let (name, value) = launch.env.marker();
+    command.env(name, value);
     command.stdin(stdin).stdout(stdout).stderr(stderr);
     crate::process::spawn::spawn_exact(command).map_err(|error| match error {
         crate::process::spawn::ExactSpawnError::Setup(error) => error,
@@ -1372,9 +1415,9 @@ fn stored_report_size_can_exceed_the_raw_size() -> Result<(), String> {
     Ok(())
 }
 
-/// The report path as the child is told it.
-fn utf8_report(path: &Path) -> Result<String, Abort> {
-    path.to_str().map(str::to_owned).ok_or_else(|| {
+/// Hotpath reads its destination as UTF-8 with `std::env::var`.
+fn utf8_report(path: &Path) -> Result<&str, Abort> {
+    path.to_str().ok_or_else(|| {
         Abort::Failed(format!(
             "the report path {} is not UTF-8",
             crate::output::path(path)

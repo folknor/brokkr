@@ -59,6 +59,7 @@ const PREFIX: &str = "brokkr-";
 const OWNER_ATTR: &CStr = c"user.brokkr.acquisition-v1";
 const MAX_MEMBER_PIDS: usize = 65_536;
 const MAX_MEMBER_DEPTH: usize = 8;
+const MAX_MEMBER_DIRS: usize = 4_096;
 /// A failed restore makes the process ineligible for another migration.
 static STRANDED: AtomicBool = AtomicBool::new(false);
 
@@ -418,7 +419,8 @@ impl CgroupView {
             pids: Vec::new(),
             complete: true,
         };
-        collect_pids(self.dir.as_raw_fd(), 0, &mut out);
+        let mut remaining_dirs = MAX_MEMBER_DIRS - 1; // Count the root.
+        collect_pids(self.dir.as_raw_fd(), 0, &mut remaining_dirs, &mut out);
         // A PID can recur within one cgroup.procs read or across groups as
         // processes move. Count it once, while charging every occurrence to
         // the scan limit.
@@ -428,7 +430,7 @@ impl CgroupView {
     }
 }
 
-fn collect_pids(dir: RawFd, depth: usize, out: &mut CgroupMembers) {
+fn collect_pids(dir: RawFd, depth: usize, remaining_dirs: &mut usize, out: &mut CgroupMembers) {
     match open_file_at(dir, "cgroup.procs", libc::O_RDONLY) {
         Ok(file) => out.complete &= append_member_pids(BufReader::new(file), &mut out.pids),
         Err(_) => out.complete = false,
@@ -441,12 +443,14 @@ fn collect_pids(dir: RawFd, depth: usize, out: &mut CgroupMembers) {
         return;
     };
     for child in children {
-        if depth == MAX_MEMBER_DEPTH {
+        if depth == MAX_MEMBER_DEPTH || *remaining_dirs == 0 {
             out.complete = false;
             return;
         }
+        // Empty groups and unreadable entries also cost traversal work.
+        *remaining_dirs -= 1;
         match child.and_then(|name| open_dir(dir, &name)) {
-            Ok(fd) => collect_pids(fd.as_raw_fd(), depth + 1, out),
+            Ok(fd) => collect_pids(fd.as_raw_fd(), depth + 1, remaining_dirs, out),
             Err(_) => out.complete = false,
         }
         if out.pids.len() == MAX_MEMBER_PIDS {

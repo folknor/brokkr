@@ -12,7 +12,7 @@ mod compare;
 mod filters;
 
 pub(crate) use compare::{CompareSide, print_compare_timeline};
-pub(crate) use filters::{TimelineFilters, validate_timeline_args};
+pub(crate) use filters::{TimelineFilters, sample_field};
 
 /// What is known of the process a view reads, which decides how its stream
 /// is bounded and rendered (`docs/commands/measure.md`, Script-bench

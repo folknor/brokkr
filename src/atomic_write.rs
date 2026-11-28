@@ -64,10 +64,33 @@ pub(crate) fn replace_no_follow(
     contents: &[u8],
     mode: Option<u32>,
 ) -> std::io::Result<()> {
+    replace_no_follow_with_log_policy(path, contents, mode, false)
+}
+
+/// The same replacement with best-effort durability and cleanup failures
+/// sent to the run log. The caller still handles publication errors.
+pub(crate) fn replace_no_follow_logged(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    replace_no_follow_with_log_policy(path, contents, None, true)
+}
+
+fn replace_no_follow_with_log_policy(
+    path: &Path,
+    contents: &[u8],
+    mode: Option<u32>,
+    log_only: bool,
+) -> std::io::Result<()> {
     let mut staged = Staged::with_suffix(path, &per_process_suffix(), false)?;
     staged.mode = TargetMode::Explicit(mode);
+    staged.log_cleanup_failure = log_only;
     let file = staged.write_new(contents)?;
-    staged.finish(Some(file))
+    staged.finish_with_reporter(
+        Some(file),
+        if log_only {
+            crate::output::detail
+        } else {
+            crate::output::warn
+        },
+    )
 }
 
 /// Atomically restore a symlink entry with its original link text.
@@ -87,7 +110,7 @@ pub(crate) fn replace_symlink(path: &Path, link: &Path) -> std::io::Result<()> {
         drop(clear_at(&dir, &tmp_name));
     }
     renamed?;
-    DirSync::sync(&dir).warn_if_failed(&staged.target, &staged.dir);
+    DirSync::sync(&dir).report_if_failed(&staged.target, &staged.dir, crate::output::warn);
     Ok(())
 }
 
@@ -220,6 +243,7 @@ pub(crate) struct Staged {
     /// Skip pathname cleanup when `tmp` belongs to another writer or cleanup
     /// uses a directory descriptor.
     leave_tmp: bool,
+    log_cleanup_failure: bool,
 }
 
 enum TargetMode {
@@ -247,9 +271,9 @@ impl DirSync {
         }
     }
 
-    fn warn_if_failed(self, target: &Path, dir: &Path) {
+    fn report_if_failed(self, target: &Path, dir: &Path, report: fn(&str)) {
         if let Self::Failed(e) = self {
-            crate::output::warn(&format!(
+            report(&format!(
                 "{} was replaced, but syncing {} failed: {e}; whether the new contents \
                  survive a crash is unconfirmed",
                 crate::output::path(target),
@@ -310,6 +334,7 @@ impl Staged {
             mode: TargetMode::Inherit,
             committed: false,
             leave_tmp: false,
+            log_cleanup_failure: false,
         })
     }
 
@@ -330,8 +355,12 @@ impl Staged {
     /// The atomic tier's commit, of the temp file `file` when this module
     /// filled it, else of the one at the temp name.
     fn finish(self, file: Option<File>) -> std::io::Result<()> {
+        self.finish_with_reporter(file, crate::output::warn)
+    }
+
+    fn finish_with_reporter(self, file: Option<File>, report: fn(&str)) -> std::io::Result<()> {
         let (target, dir) = (self.target.clone(), self.dir.clone());
-        self.publish(file)?.warn_if_failed(&target, &dir);
+        self.publish(file)?.report_if_failed(&target, &dir, report);
         Ok(())
     }
 
@@ -424,7 +453,15 @@ impl Drop for Staged {
         if self.committed || self.leave_tmp {
             return;
         }
-        drop(std::fs::remove_file(&self.tmp)); // gate: brokkr's own file
+        if let Err(error) = clear(&self.tmp)
+            && self.log_cleanup_failure
+        {
+            crate::output::detail(&format!(
+                "could not remove the temporary file {} for {}: {error}",
+                crate::output::path(&self.tmp),
+                crate::output::path(&self.target)
+            ));
+        }
     }
 }
 

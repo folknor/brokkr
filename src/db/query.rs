@@ -8,6 +8,7 @@ use super::{
     Distribution, HotpathData, HotpathFunction, HotpathThread, KvPair, KvValue, Percentile,
     Quantity, QueryFilter, RunId, StoredRow,
 };
+use crate::bench::store::search::{CommitPrefix, Substring};
 use crate::error::DevError;
 use crate::git::ShortCommit;
 use rusqlite::OptionalExtension;
@@ -181,8 +182,8 @@ impl ResultsDb {
 /// before [`crate::git::SHORT_HASH_LEN`] pinned it - so a one-directional
 /// "stored starts with query" match made a full or longer hash from `git log`
 /// find nothing on a row recorded at 7. The reverse direction ("query starts
-/// with stored") is bounded below by git's minimum abbreviation, 4, so a row
-/// with an empty or truncated commit cannot match every query.
+/// with stored") requires a hexadecimal abbreviation at least four digits
+/// wide. Legacy labels such as `unknown` retain their literal forward match.
 pub(super) fn commit_match_expr(pattern: usize, raw: usize) -> String {
     commit_match_expr_on("[commit]", pattern, raw)
 }
@@ -191,11 +192,7 @@ pub(super) fn commit_match_expr(pattern: usize, raw: usize) -> String {
 /// it `git_commit`. One definition, so `invalidate --commit` selects the same
 /// runs in both databases.
 pub(super) fn commit_match_expr_on(column: &str, pattern: usize, raw: usize) -> String {
-    format!(
-        "({column} LIKE ?{pattern} {ESCAPE} \
-          OR (length({column}) >= 4 \
-              AND substr(?{raw}, 1, length({column})) = lower({column})))"
-    )
+    CommitPrefix::Legacy { pattern, raw }.matches(column)
 }
 
 /// The two bindings [`commit_match_expr`] reads, in its argument order.
@@ -375,14 +372,12 @@ fn read_wall(
 }
 
 /// One `--grep` term's match expression: true when the term appears anywhere in
-/// the row's invocation. Binds three params, appended to `params`.
+/// the row's invocation. Appends one parameter to `params`.
 ///
 /// "Invocation" is the three places a user can put something when launching a
-/// run: the brokkr argv (`brokkr_args`), the subprocess argv (`cli_args`), and
-/// the env assignments that prefix the command line. The env lives in run_kv
-/// under `env.<NAME>` rather than in any argv column, so it needs the EXISTS
-/// subquery - without it `--grep LAYER_STATS` missed rows that plainly ran with
-/// `ELIVAGAR_LAYER_STATS=1`, since an env var is never echoed into argv.
+/// run: the brokkr argv (`brokkr_args`), the joined subprocess argv
+/// (`cli_args`), and the env assignments that prefix the command line. The env
+/// lives in run_kv under `env.<NAME>`, so it needs the EXISTS subquery.
 ///
 /// Each captured var is matched as the `NAME=VALUE` text the user would have
 /// typed, with the storage-level `env.` prefix stripped: `--grep LAYER_STATS`
@@ -396,19 +391,17 @@ fn read_wall(
 /// NULL rather than 0, which would drop rows from the negated clause.
 fn grep_match_expr(params: &mut Vec<String>, term: &str) -> String {
     params.push(term.to_owned());
-    let i = params.len();
-    params.push(term.to_owned());
-    let j = params.len();
-    params.push(term.to_owned());
-    let k = params.len();
+    let term = Substring::Sensitive(params.len());
+    let child = term.matches("COALESCE(cli_args, '')");
+    let brokkr = term.argv_or_joined("brokkr_args");
+    let env = term.matches(
+        "substr(run_kv.key, 5) || '=' || COALESCE(run_kv.value_text, \
+         run_kv.value_int, run_kv.value_real, '')",
+    );
     format!(
-        "(instr(COALESCE(cli_args, ''), ?{i}) > 0 \
-          OR instr(COALESCE(brokkr_args, ''), ?{j}) > 0 \
+        "({child} OR {brokkr} \
           OR EXISTS (SELECT 1 FROM run_kv WHERE run_kv.run_id = runs.id \
-             AND run_kv.key LIKE 'env.%' \
-             AND instr(substr(run_kv.key, 5) || '=' \
-                       || COALESCE(run_kv.value_text, run_kv.value_int, \
-                                   run_kv.value_real, ''), ?{k}) > 0))"
+             AND run_kv.key LIKE 'env.%' AND {env}))"
     )
 }
 

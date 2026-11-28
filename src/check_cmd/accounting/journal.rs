@@ -467,7 +467,7 @@ pub(crate) fn accounting_open(
     let generation = watchdog_generation(WATCHDOG_SLOT.load(Ordering::Relaxed))
         .wrapping_add(WATCHDOG_GENERATION_STEP);
     let prepared = (|| -> io::Result<_> {
-        crate::atomic_write::replace_no_follow(&plan_path, &body.bytes, None)?;
+        crate::atomic_write::replace_no_follow_logged(&plan_path, &body.bytes)?;
         let mut journal = JournalFile {
             file: File::create_new(&journal_path)?,
             path: journal_path.clone(),
@@ -485,7 +485,10 @@ pub(crate) fn accounting_open(
         Err(e) => {
             drop(slot);
             if let Err(cleanup) = std::fs::remove_dir_all(&dir) {
-                output::warn(&format!("could not remove incomplete accounting run {}: {cleanup}", output::path(&dir)));
+                output::detail(&format!(
+                    "could not remove incomplete accounting run {}: {cleanup}",
+                    output::path(&dir)
+                ));
             }
             return Err(e.into());
         }

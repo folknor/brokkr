@@ -30,7 +30,8 @@ pub(crate) fn bench_iterations_container(scratch_dir: &Path) -> PathBuf {
     scratch_dir.join("bench-iterations")
 }
 
-/// The project-local `.brokkr` root and its named stores.
+/// The project-local `.brokkr` root and its named stores. Constructing this
+/// layout does no I/O, so a query can name stores on a fresh checkout.
 #[derive(Debug, Clone)]
 pub(crate) struct ProjectState {
     root: PathBuf,
@@ -51,9 +52,10 @@ impl ProjectState {
         self.root.join(SELF_IGNORE_NAME)
     }
 
-    /// Publish a complete self-ignore marker before project-state writers
-    /// run. A marker already there may be operator-owned, including an
-    /// empty file or symlink, so leave its contents and location alone.
+    /// Publish a complete self-ignore marker. This sets up Git ignores only.
+    /// Each writer still opens its own store and handles I/O there. A marker
+    /// already there may be operator-owned, including an empty file or
+    /// symlink, so leave its contents and location alone.
     pub(crate) fn ensure_self_ignored(&self) -> io::Result<()> {
         match fs::create_dir(&self.root) {
             Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),

@@ -26,6 +26,26 @@ pub(crate) const MERGE: &[u8] = b"merge";
 pub(crate) const RECEIPT_ARRIVED: &[u8] = b"arrived\n";
 pub(crate) const RECEIPT_EXEC: &[u8] = b"exec\n";
 pub(crate) const RECEIPT_FAILED: &[u8] = b"failed\n";
+pub(crate) const SETUP_FAILURE: u8 = b's';
+pub(crate) const EXEC_FAILURE: u8 = b'x';
+
+const FAILURE_SOCKET_PREFIX: &[u8] = b"brokkr-launch-";
+pub(crate) const FAILURE_SOCKET_LEN: usize = FAILURE_SOCKET_PREFIX.len() + 32;
+
+/// The abstract Linux socket name derived from a brokkr-owned plan name.
+pub(crate) fn failure_socket_name(plan: &[u8]) -> Option<[u8; FAILURE_SOCKET_LEN]> {
+    let token = plan
+        .rsplit(|&byte| byte == b'/')
+        .next()?
+        .strip_suffix(b".plan")?;
+    if token.len() != 32 || !token.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let mut name = [0; FAILURE_SOCKET_LEN];
+    name[..FAILURE_SOCKET_PREFIX.len()].copy_from_slice(FAILURE_SOCKET_PREFIX);
+    name[FAILURE_SOCKET_PREFIX.len()..].copy_from_slice(token);
+    Some(name)
+}
 
 /// Linux's ceiling on argv and envp, including pointers and strings.
 pub(crate) const EXEC_BUDGET: usize = 6 * 1024 * 1024;

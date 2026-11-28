@@ -16,7 +16,7 @@ use crate::error::DevError;
 
 /// The clause that must follow `LIKE ?N` whenever `?N` is bound to a pattern
 /// from this module.
-pub(crate) const ESCAPE: &str = "ESCAPE '\\'";
+pub(crate) use crate::bench::store::search::LIKE_ESCAPE as ESCAPE;
 
 fn escape(term: &str) -> String {
     let mut out = String::with_capacity(term.len());

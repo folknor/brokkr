@@ -13,9 +13,9 @@ The sibling command `brokkr sidecar` queries the profiler store
 
 ## Stores and schemas
 
-`results` and `sidecar` open existing stores read-only and don't create
-databases. The mark flags of `results` (see Marks) are its one write, to an
-existing bench store.
+`results` and `sidecar` open existing measurement stores read-only and don't
+create them. The mark flags of `results` (see Marks) write to an existing
+bench store. Both commands can record a row in global command history.
 
 A read of a store on an older schema runs the store's migrations on a
 private in-memory copy and queries that, leaving the file untouched, so an
@@ -83,8 +83,9 @@ with each wall. An index that cannot be read as an integer appears as `?`.
 Every filter narrows the table, and they all AND together:
 
 - **`--commit HASH`**: prefix match on the recorded commit, in both
-  directions (4 or more digits). The recorded hash may start with what you
-  typed, or what you typed may start with the recorded hash.
+  directions. A stored commit matches a literal prefix. A stored hexadecimal
+  abbreviation of at least four digits also matches the start of a longer
+  query.
 - **`--command SUB`**: substring, so `check` matches `check-refs` and
   `check-ids`.
 - **`--mode SUB`**: substring; the exact values are `bench`, `hotpath` and
@@ -142,8 +143,9 @@ which spans three sources at once:
 - the brokkr argv (`brokkr_args`)
 - each captured env var, rendered as `NAME=VALUE`
 
-New `brokkr_args` values are JSON arrays, keeping spaces and punctuation
-inside each argument; older rows keep their original joined string.
+Each term matches within one decoded argument when `brokkr_args` holds
+structured argv. Joined subprocess argv and older joined brokkr argv are
+searched as stored.
 
 The third source is the point. An arm gated by an environment variable
 appears in no argv at all, so `--grep LAYER_STATS` is the only way to select
@@ -262,13 +264,13 @@ Rows with no `arm_key` use their exact stored invocation string and pair
 only when that spelling matches.
 
 Rows stored before the positional boundary and the JSON form keep the key
-they were given: stripped across the whole argv and space-joined. Where such
-a row's child argv held a stripped spelling or a token with whitespace, two
-things follow. It no longer pairs with a new row of the same invocation, and
-it can still pair with a new row of a different one: an old
-`stage -- quick -v` keyed as `stage -- quick` pairs a new `stage -- quick`.
-Reading a row's `arm_key` beside its `brokkr_args` shows which case it is;
-the argv alone doesn't, since the positional boundary isn't stored.
+they were given. brokkr stripped options across the whole argv and joined
+the remaining tokens with spaces. If the child argv held a stripped option
+or a token with whitespace, the two formats can give the same invocation
+different keys. They can also give different invocations the same key. For
+example, a stored `stage -- quick -v` row keyed as `stage -- quick` can pair
+with a stored `stage -- quick` row with that same key. Read `arm_key` beside
+`brokkr_args` to check the key, since the row stores no positional boundary.
 
 ### Qualifiers
 
@@ -278,9 +280,8 @@ qualifier. A qualified row stores `["qualified-v1", ARGV_KEY, QUALIFIER]`
 (JSON) as its `arm_key` and pairs only with rows that have the same
 qualifier. An unqualified row's key is the argv key alone.
 
-brokkr no longer produces typed pbfhogg or elivagar rows, but stored ones
-keep their qualifiers and the migration behavior below. Historical pbfhogg
-rows are qualified by these, joined by `;` in this order:
+Stored pbfhogg and elivagar typed rows retain their qualifiers. brokkr
+joined these pbfhogg qualifiers with `;` in this order:
 
 - **`ids=...`**: a dataset's `getid_ids` or `getparents_ids`, when it
   differs from the built-in list.
@@ -293,8 +294,8 @@ rows are qualified by these, joined by `;` in this order:
 - **`strategy=...`**: the strategy, when one argv ran every strategy
   (`--strategy all`, which is `extract`'s default, or the suite).
 
-An extract row from before the bbox and strategy qualifiers has neither, so
-it doesn't pair with a newer row that does.
+An extract row from before the bbox and strategy qualifiers has neither,
+so its key differs from a stored row that has either qualifier.
 
 Other historical rows are qualified this way:
 
@@ -312,8 +313,8 @@ Other historical rows are qualified this way:
   `preset=NAME`, ahead of the command's own qualifier and joined to it by
   `;`. That covers the `inspect`, `cat`, `tags-filter`, `getid` and `diff`
   families, the preset named after the command included. A preset with no
-  sibling has only the command's qualifier, so giving one a sibling re-keys
-  it.
+  sibling stores only the command's qualifier. The same preset therefore
+  has different keys in rows with and without sibling presets.
 - **Blob filters**: a suite blob-filter row has its sub-command
   (`command=cat-way`, `command=inspect-tags-way` and so on).
 - **Cells**: a pbfhogg `read`, `write` or `merge` row, the suite's included,
@@ -331,9 +332,9 @@ none. It pairs only with other such rows, which mix the forms or blocks of
 their day.
 
 Preset and blob-filter rows from before their qualifiers shared one key per
-command or input, and `--compare` kept whichever was stored last. Those rows
-aren't migrated: an older unqualified row of a shared command pairs with
-nothing newer, and older rows pair among themselves as before.
+command or input. `--compare` still selects the latest row for each such
+key on each side. Those rows keep their unqualified keys and pair with
+other stored rows that share them.
 
 Cell rows from before the cell qualifier shared one key per invocation. The
 v27 results.db migration qualifies the older rows whose recorded `cli_args`
@@ -341,12 +342,12 @@ proves the cell. It folds the qualifier onto the key they already compared
 under (their `arm_key`, or `brokkr_args` where that is NULL), so those cells
 stop colliding.
 
-An old cell row pairs with a new one only where their unqualified keys
-already matched, which a row whose key still holds `--commit X` never does.
-A row whose `cli_args` is missing, quoted or of an unrecognised shape stays
-unqualified. A read, write or merge row stored under `--hotpath` or
-`--alloc` before those modes profiled these cells has no profile, and
-qualifying it doesn't give it one.
+A migrated cell row can pair with a stored qualified row when their base
+keys already match. If one base still includes `--commit X`, it differs
+from a base that dropped the option. A row whose `cli_args` is missing,
+quoted or of an unrecognised shape stays unqualified. A read, write or
+merge row stored under `--hotpath` or `--alloc` before those modes profiled
+these cells has no profile, and qualifying it doesn't give it one.
 
 ### What the key covers
 
@@ -355,11 +356,10 @@ included. What the measured program does with a setting nobody passed is
 that revision's default. A default that changes between two commits is part
 of the code a comparison compares, even where it changes output.
 
-The exception is a choice brokkr holds constant as a workload axis, as it
-does pbfhogg's digest form, which it resolves before the run and names in the
-row. A bare pbfhogg `inspect --tags`, which moved from counting pairs to
-counting keys, is such a default; only an explicit expression names its pair
-workload.
+Stored pbfhogg digest rows record the resolved form as part of the workload.
+A bare pbfhogg `inspect --tags` leaves the revision's default in effect.
+That default moved from counting pairs to counting keys. An explicit
+expression names the pair-counting workload.
 
 The key doesn't cover these, and neither do the host-condition annotations:
 
@@ -589,9 +589,9 @@ The block's run-level fields are these, in order:
   wall is that call's, said so, with the block's wall beside it in the
   iteration lines and the child flagged `(measured)`.
 - **Host and conditions**.
-- **`history`**: the last brokkr command in your history before the run and
-  how long before the run it ended, and how long before the run
-  `fstrim.timer` last fired.
+- **`history`**: the latest eligible command from the history snapshot at
+  run start, its age, and when `fstrim.timer` last fired. The display omits
+  a recorded command whose end follows the run start.
 - **Captured env**.
 - **Build**: as asked for and as resolved, with the root `Cargo.lock`'s
   source and its digest after the build (`brokkr man run`, `--commit`).

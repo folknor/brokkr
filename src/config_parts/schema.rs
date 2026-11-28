@@ -104,7 +104,7 @@ pub struct DevConfig {
     pub textlint: Vec<TextlintRule>,
     /// `[manifest]` config: native structural `Cargo.toml` conventions
     /// (dependency ordering, ...) run by `brokkr check`. `None` when the
-    /// project has no `[manifest]` section. See [`ManifestConfig`].
+    /// project enables no manifest check. See [`ManifestConfig`].
     pub manifest: Option<ManifestConfig>,
     /// `[rustdoc]` config: its presence turns on `brokkr check`'s `rustdoc`
     /// phase. `None` when the project has no `[rustdoc]` section. See
@@ -1715,10 +1715,9 @@ pub struct QuarantineEntry {
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileDef {
-    /// Human-readable description (parsed for completeness; brokkr does
-    /// not surface it today, but a future `brokkr profiles` listing
-    /// command will use it).
-    #[allow(dead_code)]
+    /// Accepted string metadata. This field does not shape test selection
+    /// or execution. Script benches can still read the composed value.
+    #[allow(dead_code, reason = "accepted profile metadata")]
     pub description: Option<String>,
     /// The claim this profile's green makes; permissions derive from it
     /// (see [`Certifies`]). Deliberately NOT inherited through `extends`
@@ -2080,9 +2079,8 @@ impl DevConfig {
 pub struct HostConfig {
     pub data: Option<String>,
     pub scratch: Option<String>,
-    /// elivagar's durable tilegen output store. brokkr reads nothing from it;
-    /// elivagar's own tools read it from the resolved view, which defaults
-    /// it to `data/tilegen`.
+    /// elivagar's durable tilegen output store. The parser accepts it as
+    /// host content, and the resolved view defaults it to `data/tilegen`.
     pub output: Option<String>,
     pub target: Option<String>,
     /// How many persistent `--commit` worktrees to keep for this project
@@ -2092,9 +2090,9 @@ pub struct HostConfig {
     /// is this times the number of projects in play, which is why it is a
     /// growth damper rather than a bound.
     pub worktree_keep: Option<std::num::NonZeroUsize>,
-    /// Retired: it bounded pbfhogg's verify reference cache, which no
-    /// command writes any more. Still accepted so a config that sets it loads;
-    /// nothing reads it.
+    /// Retired pbfhogg verify cache budget. Its presence counts toward a
+    /// nonempty host and its value keeps the original byte-size validation.
+    /// Script benches can still read the composed string.
     pub verify_reference_budget: Option<ByteSize>,
     /// A port for the project's own tools: nidhogg's read it from the
     /// composed config. No built-in command reads it; a script bench sees it
@@ -2113,8 +2111,8 @@ pub struct HostConfig {
     pub tilegen: toml::Table,
 }
 
-/// A byte count parsed from a config string: raw bytes, or an `M`/`G`
-/// (MiB/GiB) suffix.
+/// The accepted syntax for `verify_reference_budget`: raw bytes or an
+/// `M`/`G` (MiB/GiB) suffix. Validation retains the platform-size bound.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ByteSize(usize);
 

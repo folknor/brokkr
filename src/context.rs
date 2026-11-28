@@ -193,11 +193,8 @@ where
                 output::warn(&format!("worktree bookkeeping: {e}"));
             }
             // The one line naming the commit. Neutral wording: this serves
-            // `run`, `crit` and the measured commands alike. Quiet-gated like
-            // the bench narration it replaces.
-            if !output::is_quiet() {
-                output::run_msg(&format!("commit {} ({})", wt.commit(), wt.subject()));
-            }
+            // `run`, `crit` and the measured commands alike.
+            output::run_msg(&format!("commit {} ({})", wt.commit(), wt.subject()));
             // The worktree is a checkout of `hash`, which carries its own
             // committed toolchain pin and cargo config. Apply the tree policy
             // to it for the closure. Safe as a bare guard here (unlike the

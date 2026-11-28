@@ -12,6 +12,7 @@ use crate::error::DevError;
 use crate::rustc_text::{self, Block, BlockKind, Level};
 use crate::{dependency_rules, globs, gremlins, output, scope};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// One check invocation's working-tree snapshot, loaded the first time a
 /// convention scanner or skipped-scope audit needs it. Lazy so a run whose
@@ -445,7 +446,33 @@ fn report_findings<T>(
 /// How much of the phase ceiling a script-check entry leaves unspent: room for
 /// the kill, the drain and the failure report before the phase watchdog would
 /// fire on top of it.
-const SCRIPT_CHECK_MARGIN: std::time::Duration = std::time::Duration::from_secs(10);
+const SCRIPT_CHECK_MARGIN: Duration = Duration::from_secs(10);
+const MIN_SCRIPT_CHECK_BUDGET: Duration = Duration::from_secs(1);
+
+/// Launch one entry under the policy for its stage and invocation.
+pub(super) fn run_script_entry(
+    check: &ScriptCheck,
+    project_root: &Path,
+) -> Result<crate::script_check::Outcome, DevError> {
+    let ceiling = Phase::ScriptCheck.ceiling();
+    let budget = if check.stage == Stage::Background {
+        // Background peers can depend on starting together. Each has a wall
+        // clock from its own launch, independent of the foreground stage.
+        ceiling
+    } else {
+        match phase_time_left() {
+            // The active watchdog owns the end of the phase. With a second
+            // or less, there is no reporting window for a child-local kill.
+            Some(left) if left <= MIN_SCRIPT_CHECK_BUDGET => Duration::MAX,
+            Some(left) => left
+                .saturating_sub(SCRIPT_CHECK_MARGIN)
+                .max(MIN_SCRIPT_CHECK_BUDGET),
+            // The named check has no phase clock and starts afresh per entry.
+            None => ceiling.saturating_sub(SCRIPT_CHECK_MARGIN),
+        }
+    };
+    crate::script_check::run_one(check, project_root, budget)
+}
 
 /// The `[[script_check]]` phase for one [`Stage`]: run the configured commands
 /// that named this stage and assert each one's output matches its sentinel.
@@ -467,16 +494,7 @@ pub(super) fn run_script_checks(
     let total = checks.len();
     let mut failures: Vec<(&ScriptCheck, crate::script_check::Outcome)> = Vec::new();
     for check in checks {
-        // Each entry gets what is left of the phase's ceiling, less a margin
-        // for reporting, so a hung script is killed and fails as *that entry*
-        // - its output shown, the rest of the stage still run - rather than
-        // letting the phase watchdog end the whole run. Outside a phase clock
-        // (`check --script NAME`) the phase ceiling itself is the bound.
-        let budget = phase_time_left().unwrap_or_else(|| Phase::ScriptCheck.ceiling());
-        let deadline = budget
-            .saturating_sub(SCRIPT_CHECK_MARGIN)
-            .max(std::time::Duration::from_secs(1));
-        let outcome = crate::script_check::run_one(check, project_root, deadline)?;
+        let outcome = run_script_entry(check, project_root)?;
         // Printed as each entry finishes, so a later entry's spawn error or
         // the phase watchdog cannot swallow a disclosure already earned.
         print_script_notes(check, &outcome);
@@ -527,7 +545,7 @@ pub(super) fn report_script_stage(
         msg.push_str(&check.name);
         match (outcome.timed_out, outcome.signal) {
             (Some(deadline), _) => msg.push_str(&format!(
-                ": killed after {} (its share of the script_check phase ceiling), output so far:\n",
+                ": killed after {} (its script_check budget), output so far:\n",
                 fmt_wall(deadline)
             )),
             (None, Some(signal)) => msg.push_str(&format!(
@@ -723,28 +741,34 @@ pub(super) fn run_dependency_rules(
     );
     let report = dependency_rules::check(project_root, rules)?;
 
-    if report.violations.is_empty() {
+    if report.violations.is_empty() && report.refusal.is_none() {
         phase_ok(
             Phase::DependencyRules.label(),
             Some(format!(
                 "{}, {}",
                 output::count(report.rules, "rule"),
-                output::count(report.packages, "workspace package"),
+                output::count(report.checked_packages, "checked workspace package"),
             )),
         );
         return Ok(());
     }
 
-    let total = report.violations.len();
-    let mut msg = format!("dependency rules: {}\n", output::count(total, "violation"));
-    for violation in &report.violations {
-        msg.push_str("  ");
-        msg.push_str(&dependency_rules::format_violation(violation));
-        msg.push('\n');
+    // Violations from rules whose selectors resolved are shown even when
+    // another rule's selector refused; the refusal decides the error.
+    let findings = if report.violations.is_empty() {
+        Ok(())
+    } else {
+        report_findings(
+            "dependency rules",
+            "dependency rules failed",
+            &report.violations,
+            dependency_rules::format_violation,
+        )
+    };
+    match report.refusal {
+        Some(error) => Err(error),
+        None => findings,
     }
-    output::error(msg.trim_end());
-
-    Err(DevError::Reported("dependency rules failed".into()))
 }
 
 /// The `publish_cycle` phase: refuse a dependency cycle among publishable

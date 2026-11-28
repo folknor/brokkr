@@ -11,6 +11,7 @@ use crate::profile::PlannedSweep;
 use crate::project::Project;
 use crate::rustflags;
 use crate::test_runner;
+use crate::test_runner::ceilings::CARGO_OUTPUT_IDLE_TIMEOUT;
 
 use super::focused;
 use super::verdict::{Outcome, RunReport};
@@ -442,12 +443,13 @@ pub(super) fn plan_focused(
     let mut listed: Vec<(&check_cmd::TestBinary, Vec<String>)> = Vec::new();
     for b in &split.eligible {
         let names = focused::discover(b, &runtime, env)
-            .inspect_err(|_| {
-                output::error(&format!(
-                    "test {}: discovery failed for {}",
-                    shape.sweep.label,
-                    b.label()
-                ));
+            // The detailed error names the harness and command; prefix the
+            // sweep so it is one line, not a second generic console line.
+            .map_err(|error| match error {
+                DevError::Build(msg) => {
+                    DevError::Build(format!("test {}: {msg}", shape.sweep.label))
+                }
+                other => other,
             })?
             .into_iter()
             .map(|l| l.name)
@@ -637,25 +639,12 @@ pub(super) fn run_pre_build(
     Ok(None)
 }
 
-/// Run one captured cargo invocation outside the libtest runner (the sweep
-/// pre-build, the `--timeout` enumeration) under [`test_runner::IDLE_TIMEOUT`].
-///
-/// These used to run with no deadline at all, which recreated exactly the hang
-/// the idle ceiling was written for: a cargo parked on "Blocking waiting for
-/// file lock on build directory" behind another cargo, for as long as that
-/// cargo lived.
-///
-/// An *idle* bound, as the libtest runner's is: five minutes with no output
-/// on either stream, every `Compiling ...` line restarting the clock. A cold
-/// build of any length that keeps reporting progress runs to completion; a
-/// cargo parked on a lock prints its one "Blocking" line and then nothing,
-/// and is killed. A wall bound here killed legitimately long cold builds.
-/// Total wall time is bounded by the `test` phase ceiling `run` arms, which
-/// covers the `--timeout` enumeration too. Overrunning the idle bound stops
-/// the command, as any blown budget does. The child runs in its own process
-/// group (so the kill takes rustc with it), which the command's
-/// `SigtermGuard` makes safe: an interrupt is forwarded to the group by the
-/// runner's flag poll.
+/// Capture Cargo during sweep preparation under the output inactivity limit.
+/// A read on either stream restarts [`CARGO_OUTPUT_IDLE_TIMEOUT`]. This gives
+/// a cold build room to report progress and bounds a silent lock wait without
+/// relying on Cargo's wording or message format. The `test` phase watchdog
+/// bounds wall time. Cargo runs in its own process group so the deadline or
+/// an interrupt can reach rustc too.
 pub(super) fn cargo_with_deadline(
     args: &[&str],
     project_root: &Path,
@@ -669,7 +658,7 @@ pub(super) fn cargo_with_deadline(
         args,
         project_root,
         env,
-        test_runner::IDLE_TIMEOUT,
+        CARGO_OUTPUT_IDLE_TIMEOUT,
         crate::shutdown::ChildIsolation::ProcessGroup(&signal_guard),
         output::SpawnProfile::Cargo {
             phase: crate::check_cmd::current_phase(),
@@ -689,7 +678,7 @@ fn check_cargo_capture(
             "{what} (`cargo {}`) printed nothing for {}s and was killed - cargo parked on \
              a build-directory lock held by another cargo looks exactly like this\n{}",
             args.join(" "),
-            test_runner::IDLE_TIMEOUT.as_secs(),
+            CARGO_OUTPUT_IDLE_TIMEOUT.as_secs(),
             stderr.trim_end()
         )));
     }

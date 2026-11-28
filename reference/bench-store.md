@@ -91,10 +91,12 @@ A document's identity is:
 Its conditions are the kernel, the CPU governor, available memory and the
 captured environment, plus two host facts. Each is omitted when absent:
 
-- **`previous_command`**: the newest row of your command history when the
-  run started (`{command, ended_unix_s, elapsed_ms}`). The time is the
-  row's own end, to the second, so it names the latest brokkr command to
-  complete as far as that file knows.
+- **`previous_command`**: the command with the latest completion time in a
+  history snapshot taken just before the run starts. brokkr skips rows
+  with a completion time after the run starts and breaks ties by greatest
+  row ID. Completion times have one-second precision. Older writers stored
+  the time the row was inserted. The stored fields are `{command,
+  ended_unix_s, elapsed_ms}`.
 - **`fstrim_timer_unix_ms`**: the mtime of systemd's `fstrim.timer` stamp.
   It records a timer firing, never a completed trim.
 

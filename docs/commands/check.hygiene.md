@@ -38,19 +38,27 @@ Those builds are every lane's `cargo test --no-run`, cold on a fresh store. A
 ceiling that fires in `prepare` leaves an explicitly incomplete plan
 (`plan_complete = false`), never a partial one passed off as whole.
 
-The per-child deadlines bound one invocation each: the 20s hung-test watchdog
-and the captured runner's deadline. Nothing else bounds a phase or the run as
-a whole, and one clippy invocation was observed holding the lock for 1h15m.
-Clippy's five minutes is set against that hang, not its normal cost: warm, the
-largest consuming workspace finishes clippy in about 20s.
+The child clocks apply inside these outer ceilings. Each harness listing
+brokkr launches directly gets its own 20s wall limit from launch. Nextest
+manages its listing processes under the active phase ceiling and applies
+its per-test cap during execution.
+
+Clippy's five-minute ceiling covers hangs. One clippy invocation held the
+lock for 1h15m. Warm, the largest consuming workspace finishes in about 20s.
 
 The phase clock restarts at every phase entry, so a `script_check` stage that
 runs three times gets five minutes each time. When the watchdog fires, the
 JSON summary uses the expired clock for both `failed_phase` and
 `termination.scope`. A whole-run ceiling sets `failed_phase` to `null` and
-`termination.scope` to `"run"`. A `background` script check gets its own
-`script_check` ceiling measured from its start and is also bound by the
-whole-run ceiling.
+`termination.scope` to `"run"`.
+
+Foreground script checks share the `script_check` phase ceiling for their
+stage. Each entry gets the time remaining less 10s for cleanup and reporting,
+with a 1s minimum. When 1s or less remains, the phase watchdog alone bounds
+the entry. With `check --script NAME`, each selected entry gets a fresh wall
+limit of 4 minutes 50 seconds. A `background` entry gets the full 5-minute
+`script_check` ceiling from its own start and is also bound by the whole-run
+ceiling.
 
 The same phase ceilings bound the two commands that share `check`'s
 pipelines, with no whole-run ceiling:
@@ -119,26 +127,16 @@ readers fail closed on the stale metadata exactly as after a hard kill.
 
 ### Idle ceiling
 
-The libtest runner has a third clock, the 5-minute idle ceiling, shared by
-`check`'s test phase and `brokkr test`. The 20s per-test watchdog ages a test
-only after libtest announces it. So it's blind to everything around the
-tests: the compile and link inside `cargo test`, and the binary's teardown
-after the last result.
+The libtest runner's 5-minute idle ceiling bounds a group with no test in
+flight when no earlier clock fires. This covers cargo compiling or waiting
+for a build-directory lock before execution starts. When the idle ceiling
+fires, the watchdog kills the group. Its hung-test report names
+`(no test in flight)` and includes the usual `/proc` snapshot.
 
-When no test has been in flight for five minutes, the watchdog kills the
-process group led by cargo or by a directly run test binary. It reports the
-killed group through the hung-test path, blamed as `(no test in flight)`,
-with the usual `/proc` snapshot. The cargo-led case is the one it was built
-for: cargo parked on `Blocking waiting for file lock on build directory`,
-because a rust-analyzer `cargo check` held the target lock for over an hour,
-with nothing for the per-test clock to age.
-
-`brokkr test`'s sweep pre-build and its `--timeout` enumeration run outside
-the libtest runner. They get the same five minutes as an output-inactivity
-bound: every chunk cargo prints (each `Compiling ...` line) restarts it. So a
-long cold build that keeps reporting progress is never killed, while a cargo
-parked on a lock is. Their total wall time falls under the `test` phase
-ceiling.
+`brokkr test` gives captured Cargo commands in sweep preparation a 5-minute
+output inactivity limit. A read from either stdout or stderr restarts it.
+Cargo waiting silently on a lock can hit this limit. The `test` phase
+ceiling bounds total wall time even during a build that keeps printing.
 
 A `brokkr test -N` repeat run has no whole-run ceiling. Each iteration is
 bounded by the idle clock, the per-test one and the `test` phase ceiling.
@@ -166,15 +164,17 @@ Two measurements enforce the per-test cap, because a test can hide in two
 ways:
 
 1. **A test brokkr is watching** runs past 20s.
-2. **Nothing completes** for 20s while a suite is under way. A lost start
-   record produces this case: with no start, nothing is in flight to age, so
-   without this clock the only bound would be the five-minute idle ceiling.
-   Once a suite announces itself, brokkr must see a completion at least every
-   20s. If it doesn't, either a test is over budget or its records were lost,
-   and the budget is blown either way.
+2. **No new test progress** appears for 20s after execution begins. This
+   covers a lost start record when brokkr has no test in flight to time.
+   A suite start, a test name's first start and its first result refresh
+   the clock within a suite.
 
-Before any suite announces itself there's no test to bill, so that window
-belongs to the idle ceiling instead.
+Before execution announces itself, the idle ceiling covers the quiet window.
+Once execution starts, the no-completion clock stays armed for as long as the
+runner tracks the live process. A test can print a suite summary itself, so
+the summary alone cannot end that clock. It can fire during teardown or
+between suites on Cargo's shared stream. When the shim observes a harness
+exit, the idle ceiling covers a gap with no other active stream.
 
 ### Timeout reports
 
@@ -212,20 +212,18 @@ snapshots still being written, stay until `brokkr clean`.
 
 The three clocks mean:
 
-- **Per-test timeout**: a test exceeded its cap (normally 20s), or a suite
-  made no progress for that long after a start record was lost. Cargo build
-  time is excluded. A shared harness's named test is a suspect; only an
-  invocation resolved to one exact test gives a verified name.
+- **Per-test timeout**: a test exceeded its cap (normally 20s), or an active
+  stream went that long without new test progress. A shared harness's named
+  test is a suspect. An invocation resolved to one exact test gives a
+  verified name.
 - **Wall deadline**: the run's authoritative bound. It's measured from a
   clock nothing the tests print can reach, so unlike the per-test cap, output
   that swallows a libtest record can't mislead it. No offender is named,
   because expiry says nothing about which test caused it. The tests in flight
   are listed as unverified context: "in flight when the deadline expired" is
   not "caused the timeout".
-- **Idle ceiling**: no test in flight for the idle window. Cargo wedged
-  before the first test or after the last, covering the compile, link and
-  teardown the per-test cap can't see. A build-directory lock held by another
-  cargo (a rust-analyzer `cargo check`, say) looks exactly like this.
+- **Idle ceiling**: no test in flight for the idle window. A build-directory
+  lock held by another cargo can cause this before the first test event.
 
 ### Stopping per lane
 
@@ -290,6 +288,11 @@ beneath brokkr. If it leads a group of its own, that group's members that
 left brokkr's tree are swept the same way. A group whose leader already
 exited or left the tree is reachable only through the record.
 
+Hard kill retains descendant identities before signalling recorded children.
+It includes those identities in the first of two fresh sweeps, even if they
+reparent. It reports descendant signalling errors after attempting the
+remaining targets.
+
 A cooperative stop admits no new launch. Once the holder accepts it, every
 launch is refused, before its fork or by the child itself as its last step
 before the exec, and the command unwinds as interrupted. A child that passed
@@ -337,7 +340,8 @@ line. The lines mean:
   `brokkr-ACQUISITION_ID` cgroup since entry. This includes the holder and
   work by processes that have since exited or reparented. The member count
   is a bounded sample of distinct PIDs across the group and its
-  descendants. When enumeration hits a limit or can't read part of
+  descendants. The sample visits at most 4,096 directories, including the
+  hold's group. When enumeration hits a limit or can't read part of
   the group, the line adds `(membership sample incomplete)`.
 - **`last marker`** is the latest marker observed among the hold's open
   sidecar captures, with how long ago. Closing a capture removes its
@@ -355,7 +359,7 @@ another mount of that parent. Other entry errors end the search, as does a
 failure to verify membership after migration.
 
 If brokkr skips cgroup accounting, it records the reason in the run log, or
-prints it when no log is open and quiet mode is off. If the search exhausts
+prints it when no log is open. If the search exhausts
 the matching writable mounts, the reason lists each one rejected, with its
 reason. Setup failures warn with the failed operation and its reason. The
 command continues with process sampling.

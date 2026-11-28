@@ -572,9 +572,11 @@ The README's "Sidecar conventions" section has the emitter-side contract.
 
 ## Rendering
 
-`brokkr sidecar` prints JSONL by default for every view, for machine and LLM
-consumption. Pass `--human` for fixed-width tables. Both formats use stdout.
-Operator output goes to stderr, including warnings, errors and notices for
+The default view and the duration, counter, stall and compare views of
+`brokkr sidecar` print JSONL, for machine and LLM consumption. Pass `--human`
+to render them as fixed-width tables. `--samples` and `--markers` always
+print JSONL. `--stat` always prints a text summary. Query data goes to
+stdout. Operator output goes to stderr, including warnings, errors and notices for
 empty queries.
 
 - **The provenance header** goes to stderr, so it never contaminates the
@@ -751,6 +753,8 @@ clean after-an-interrupt`).
 `brokkr kill --hard` runs no handler. It SIGKILLs an in-scope holder's
 recorded child and every identity-checked descendant of
 brokkr, then brokkr. Nothing is flushed; follow up with `brokkr clean`.
+brokkr records a child's start time only when procfs uses brokkr's PID
+namespace.
 
 It signals by PID, so it refuses unless the holder shares the caller's PID
 and time namespaces, the same check as the SIGTERM fallback. Against a
@@ -805,30 +809,26 @@ The run warns about the following causes of incomplete capture.
 - the marker or counter limit
 - the sample limit
 - the call-id census limit
-- cut child output
 
 The run stores capture-loss flags and a census overflow flag with each
 affected child's sidecar data.
 `brokkr sidecar` warns when a selected trajectory is incomplete. For typed
-sessions, it names the UUID and each affected run index in the selection.
+sessions, it also warns about stored flags for cut child output. It names
+the UUID and each affected run index in the selection.
 With `--run all`, it uses the stored flags even if the session's run count
 is missing or too low. A flag with an invalid index produces a warning for
 the session as a whole.
 
 ### Child output
 
-The shared child supervisor also bounds captured stdout and stderr, per
-stream:
+brokkr spools a measured child's stdout and stderr to the iteration
+directory. The script receives bounded previews and can read the spools
+during the iteration (see `brokkr man bench binary`).
 
-- 16 MiB for ordinary commands and sidecar measurements
-- 128 MiB for Cargo output
-
-The `[cargo_env]` evaluator and `script_check` have smaller
-contract-specific limits. The supervisor keeps reading after a limit, so the
-child can't block on a full pipe. A captured command that exceeds its limit
-fails with a capture error rather than returning partial bytes to a result
-parser. A sidecar measurement keeps the bounded bytes, marks its trajectory
-incomplete, and fails that iteration when a child stream exceeds its limit.
+Ordinary commands that capture output keep up to 16 MiB per stream, and
+Cargo captures keep up to 128 MiB. The `[cargo_env]` evaluator and
+`script_check` set smaller limits. The supervisor keeps draining a pipe
+after it reaches its limit and reports a capture error to the caller.
 
 ## Hotpath JSON
 

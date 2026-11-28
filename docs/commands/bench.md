@@ -896,10 +896,9 @@ Lua's formatting.
 local r = binary("cat", input, { jobs = 4, output = output("out.pbf") })
 ```
 
-The child runs in the live project root, under `--commit` too. brokkr adds
-the marker FIFO (`BROKKR_MARKER_FIFO`), reservation marker and any hotpath
-settings to the recorded environment. A `binary_with` call's `env` entries
-apply last, key by key. Stdin is empty unless `binary_with` gives one.
+The child runs in the live project root, under `--commit` too. brokkr sets
+a fresh `BROKKR_MARKER_FIFO` and passes the reservation's orphan marker
+when registered. Stdin is empty unless `binary_with` gives one.
 Stdout and stderr are each written in full to a spool in the iteration
 directory. The result is a table:
 
@@ -960,8 +959,11 @@ never runs a call with less declared than meant.
 match `[A-Za-z_][A-Za-z0-9_]*`, and `BROKKR_*` is refused, since it is
 brokkr's own channel to a child, the marker FIFO among it. Values are
 strings or finite numbers, written as an argv number is, with no NUL.
-brokkr stores them with the child, beside `BROKKR_MARKER_FIFO`, redacted as
-credentials are.
+Call entries override the base environment (see Build). For an external
+program, the launch policy sets `CARGO_CACHE_RUSTC_INFO=0` after applying
+entries from the call. For an iteration child, brokkr stores the call's
+entries, its marker FIFO and any generated hotpath settings, with
+credentials redacted.
 
 **`reads`, `writes`** are lists of handles the call reads or writes. They
 override what passing a handle gives it, and declare a handle the argv
@@ -1067,6 +1069,8 @@ A call marked `hotpath = STAGE` gets three variables, in every run,
 
 An instrumented build then never starts hotpath's metrics server or prints
 its table. The script never holds the report's path as a handle.
+An unmarked call uses the `HOTPATH_*` values from its base environment or
+its `env` option.
 
 Once the call has finished, its child reaped and nothing it started still
 holding its reservation, brokkr judges the report whatever the exit, and
@@ -1278,9 +1282,10 @@ brokkr refuses a `scratch` inside the project's `.brokkr/` unless it is
 removes by fixed name, such as a tool install or cache under the data dir,
 is a misplacement the protections don't cover.
 
-Before the build, and during `--dry-run`, brokkr warns if it sees a file or
-another filesystem obstacle at the iteration container path. A preflight or
-build can prepare scratch, and lease conflicts can change before an iteration
+Before the build, and during `--dry-run`, brokkr warns about filesystem
+obstacles at the iteration container path, including a dangling symlink.
+A symlink to a directory can serve as the container. A preflight or build
+can prepare scratch, and lease conflicts can change before an iteration
 starts. brokkr creates the container and checks lease admission at the start
 of each iteration. Both steps must succeed before `bench()` runs. If either
 fails, brokkr records a failed iteration. The scratch filesystem must
@@ -1397,8 +1402,9 @@ It also stores the cell before it on this host. Every iteration records
 itself in a per-user cursor beside the brokkr lock as it starts, and again
 once released. The next one, in any project, arm or invocation, then names
 its predecessor whether or not that run was ever published, or says the
-predecessor never recorded an end. The run also keeps the newest row of the
-command history and when `fstrim.timer` last fired.
+predecessor never recorded an end. The run also records the latest eligible
+completion from a command-history snapshot taken before the run starts, and
+when `fstrim.timer` last fired.
 
 `brokkr results UUID` shows for each iteration:
 

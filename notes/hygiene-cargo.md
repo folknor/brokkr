@@ -125,8 +125,8 @@ Reported by: convention-gates, cargo-integration, test-runner, worktree-clean-gi
 ## CARGO-017 - Cargo config stripping has gaps at its boundary
 
 Sites: `src/cargo_config_strip/transaction.rs`, `src/cargo_config_strip/mod.rs`, `src/rustflags.rs`, `src/git/tree_state.rs`.
-Recovery and Git cleanliness share reserved suffixes but build the names separately. A symlinked config file is rejected, but a symlinked `.cargo` directory isn't. The legacy selector opens before checking type. Installation needs Linux `renameat2(RENAME_NOREPLACE)` and has no preflight for it. The filtered inode copies mode bits only. `regular` checks metadata and reads the path separately. Recovery deletes a file at the scratch name based on the reservation, which doesn't prove who created it. Directory-open failure during sync is silent, while sync failure warns. The success count comes from the first scan while install runs a second. The source-change warning omits the tree and reports `undecided` as a source. Recovery keeps only the first failure across the two names.
-Enforcement: prefer a brokkr-owned checkout or private Cargo config. Otherwise one descriptor-relative transaction with identity checks and fault tests.
+The transaction now pins the `.cargo` directory, reads bytes and mode from one verified inode, shares names with Git cleanliness, reports both config names on recovery and counts the bytes actually installed. Still open, all deliberate and commented: after a crash, recovery still recognises scratch by its reserved name, since a marker would strand valid v1 leftovers; the temporary copy keeps mode bits only; the first no-clobber move is the filesystem-support check; watchdog and next-run recovery reopen `.cargo` by checkout path. The read-only audit in `src/tree_policy.rs` still checks by pathname, then reads.
+Enforcement: anonymous staging where supported.
 Reported by: convention-gates, cargo-integration, config-cli-startup.
 
 ## CARGO-018 - Tree policy edits the user's checkout under a lifetime set by convention
@@ -139,16 +139,16 @@ Reported by: convention-gates, cargo-integration, lock, config-cli-startup, host
 ## CARGO-019 - [cargo_env] admission is process-global and timing-dependent
 
 Sites: `src/project.rs`, `src/cargo_env.rs`, `docs/brokkr.toml.md`.
-Project detection installs a global registry, and the spawn path owns a global phase clock and a sticky first failure. Concurrent spawns can both pass the failure check before either fails, and a successful one can spawn after the other sealed the run. The failure path prints while holding `FAILED`, and config-walk errors escape through `?` before becoming sticky. That differs from the documented run-wide refusal. A misspelled `if_exists` unsets the variable and carries on. Static definitions and conflicts are first validated on the build that uses them. See also `bugs.md` (help scan, evaluation order) and `hygiene-process.md` (value exposure).
-Enforcement: a command-owned context with explicit admission at spawn, typed preparation failures, and event emission outside the lock. Validate static definitions at planning.
+The invocation now owns the entries and first failure, records it before printing outside the mutex, and admission is checked at spawn. The process-wide lookup is a weak reference and the phase clock stays global, used by the watchdog and process-group runner. A missing `if_exists` path stays a per-invocation skip (refusing at load would need config-contract approval).
+Enforcement: pass command and phase state explicitly through callers.
 Reported by: cargo-integration, launch-and-install, config-cli-startup, check-orchestration.
 
-## CARGO-020 - Plain run evaluates build inputs twice and checks its runner late
+## CARGO-020 - Cargo rereads its config after preflight
 
-Sites: `src/runnables.rs`, `src/build.rs`, `src/process/spawn.rs`, `docs/brokkr.toml.md`.
-The captured build and the quiet run each evaluate `[cargo_env]`, so a changing generator can force a rebuild that's counted in the runtime and launch a different artifact. Probed build and probe evaluate once. Plain run validates its runner after the captured build against the caller's env pairs, not the computed ones. A blocked `--commit` or failed host probe surfaces only after compilation.
-Enforcement: freeze each leg's inputs before preflight, and require a successful preflight value at spawn.
-Reported by: launch-and-install.
+Sites: `src/runnables.rs`.
+Plain run now evaluates once and checks its runner before compiling. Cargo still rereads its config after preflight, so a config edit during compilation can invalidate the runner decision.
+Enforcement: a Cargo-owned launch record naming the selected runner.
+Reported by: wave 11 fixer (lateral).
 
 ## CARGO-022 - Artifact selection reinterprets Cargo after it builds
 
@@ -174,8 +174,8 @@ Reported by: launch-and-install, cargo-integration, config-cli-startup, host-fs-
 ## CARGO-026 - The launch receipt conflates arrival, exec and exit
 
 Sites: `src/launch/helper_main.rs`, `src/runnables.rs`.
-The receipt now distinguishes arrival, readiness to exec, setup failure and exec failure, and is classified before the runtime line. The exit-101 missing-receipt fallback stays so Cargo's rebuild exit code survives. A receipt can still be missing before the helper records arrival, and a failed failure-marker write followed by a failed truncate can leave the exec marker.
-Enforcement: a setup-failure channel independent of the receipt file.
+The helper now also reports setup and exec failure over a local socket that the parent prefers to the file, and the exit-101 fallback stays. A failure before the helper identifies plan mode, or a stale exec marker when both receipt writes and socket delivery fail, still reads as before.
+Enforcement: none short of a Cargo-owned launch record.
 Reported by: launch-and-install.
 
 ## CARGO-027 - "Full environment" has three meanings

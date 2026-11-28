@@ -250,7 +250,7 @@ impl Worktree {
 
         // Reuse path: if a worktree already exists here and its HEAD matches
         // the requested commit, skip remove + re-add.
-        if reused_legacy || (stale && complete_at(&slot, &checkout, &full_hash)) {
+        if reused_legacy || (stale && has_checkout && complete_at(&slot, &checkout, &full_hash)?) {
             // The caller names the commit once; reuse vs cut is log narration.
             // `detail_or_console`: `run`, `verify` and `sync` take `--commit`
             // without opening a run log.
@@ -267,11 +267,9 @@ impl Worktree {
             });
         }
 
-        // Stale (different commit, an unfinished cut, git lost track of the
-        // dir, or HEAD could not be read at all). A failed `rev-parse` is not
-        // proof of staleness - it can be transient - so replacement goes
-        // through the same dirty rule eviction obeys. An unreadable checkout
-        // also refuses replacement, with the status error as the reason.
+        // A missing checkout, interrupted cut or different commit makes the
+        // slot stale. Replacement of a checkout goes through the same dirty
+        // rule eviction obeys, with a status failure refusing replacement.
         if stale && has_checkout && crate::git::TreeState::read_worktree(&checkout)?.for_deletion()
         {
             return Err(DevError::Refused(format!(
@@ -345,9 +343,10 @@ fn reusable_legacy_slot(
         let slot = dir.join(id);
         if std::fs::symlink_metadata(&slot).is_ok_and(|meta| meta.is_dir()) {
             let checkout = checkout_in(git_root, &slot);
-            if let Some(repo) = legacy_git_dir(&checkout)?
+            if std::fs::symlink_metadata(&checkout).is_ok_and(|meta| meta.is_dir())
+                && let Some(repo) = legacy_git_dir(&checkout)?
                 && repo == git_common_dir(git_root)?
-                && complete_at(&slot, &checkout, commit)
+                && complete_at(&slot, &checkout, commit)?
             {
                 return Ok(Some(slot));
             }
@@ -356,14 +355,19 @@ fn reusable_legacy_slot(
     Ok(None)
 }
 
-fn complete_at(slot: &Path, checkout: &Path, commit: &crate::git::Commit) -> bool {
-    std::fs::symlink_metadata(checkout).is_ok_and(|meta| meta.is_dir())
-        && matches!(
-            std::fs::symlink_metadata(slot.join(CUTTING_MARK)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound
-        )
-        && crate::git::head(checkout, crate::git::ReadDeadline::Standard)
-            .is_ok_and(|head| &head == commit)
+fn complete_at(
+    slot: &Path,
+    checkout: &Path,
+    commit: &crate::git::Commit,
+) -> Result<bool, DevError> {
+    match std::fs::symlink_metadata(slot.join(CUTTING_MARK)) {
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    // A later clean status cannot establish the missing commit identity.
+    let head = crate::git::head(checkout, crate::git::ReadDeadline::Standard)?;
+    Ok(&head == commit)
 }
 
 /// Permit a missing directory or a real one without following its final link.

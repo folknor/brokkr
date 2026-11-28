@@ -203,8 +203,12 @@ pub(crate) fn iteration_lines(iteration: &Iteration) -> Vec<String> {
 /// The run's host history lines, for the context block.
 pub(crate) fn condition_lines(conditions: &Conditions, started_unix_ms: i64) -> Vec<String> {
     let mut lines = Vec::new();
-    if let Some(prev) = &conditions.previous_command {
-        let ago = started_unix_ms / 1_000 - prev.ended_unix_s;
+    let started_unix_s = started_unix_ms.div_euclid(1_000);
+    // Older documents could capture history after their recorded start.
+    if let Some(prev) = &conditions.previous_command
+        && prev.ended_unix_s <= started_unix_s
+    {
+        let ago = started_unix_s.saturating_sub(prev.ended_unix_s);
         lines.push(format!(
             "last brokkr command in this user's history, ended about {ago} s before: {}",
             prev.command

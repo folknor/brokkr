@@ -579,8 +579,8 @@ pub(super) struct TestInventory {
 
 impl TestInventory {
     /// Prepare the plan and open the journal, before the first test runs. A
-    /// run whose plan cannot be persisted goes on without a record, and says
-    /// so: its stop cannot be reported from it.
+    /// run whose plan cannot be persisted logs the cause and goes on without
+    /// the execution record used for diagnostic continuation.
     pub(super) fn open(
         ready: &[ReadySweep<'_>],
         cx: &SweepContext<'_>,
@@ -627,8 +627,8 @@ impl TestInventory {
                 })
             }
             Err(e) => {
-                output::error(&format!(
-                    "test: could not open run accounting at {}: {e}; continuing without an execution record",
+                output::detail(&format!(
+                    "test: could not open run accounting at {}: {e}\n  continuing without an execution record",
                     output::path(&record_dir)
                 ));
                 None

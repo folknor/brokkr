@@ -450,6 +450,8 @@ const BACKSTOP_CLEANUP_BUDGET: std::time::Duration = std::time::Duration::from_s
 /// Exit directly after a best-effort cleanup. The kernel releases the flock,
 /// and lockfile readers fail closed on the stale record.
 fn backstop_exit() -> ! {
+    let ended_at = std::time::SystemTime::now();
+    let elapsed_ms = process_age_ms();
     run_backstop_cleanup(
         BACKSTOP_CLEANUP_BUDGET,
         || {
@@ -458,10 +460,16 @@ fn backstop_exit() -> ! {
                 UNWIND_GRACE.as_secs(),
             ));
         },
-        || {
+        move || {
             crate::tree_policy::restore_active_hold();
             let raw_args: Vec<String> = std::env::args().skip(1).collect();
-            crate::history_cmd::record_history(&raw_args, process_age_ms(), WATCHDOG_EXIT_CODE, None);
+            crate::history_cmd::record_history(
+                &raw_args,
+                ended_at,
+                elapsed_ms,
+                WATCHDOG_EXIT_CODE,
+                None,
+            );
         },
     );
     // SAFETY: _exit takes only the status code. It bypasses exit hooks and

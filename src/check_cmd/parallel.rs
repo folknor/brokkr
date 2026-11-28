@@ -435,7 +435,7 @@ fn run_parallel_sweep(
         .collect();
     // The store is keyed by entry name, not the lane-qualified label, so
     // `default` and `tier1/default` share the same measurements.
-    let history = timings_load(state_root);
+    let history = timings_load(state_root, &sweep.label);
     let recorded = history.get(&sweep.entry_name);
     let allocation_inputs: Vec<AllocInput<'_>> = counted
         .iter()

@@ -391,9 +391,9 @@ pub(super) struct TestTracker {
     /// because no input has touched it. Once an event arrives, output can reset
     /// the window and the idle clock becomes advisory like the per-test one.
     pub(super) ever_observed: bool,
-    /// Whether a suite has announced itself, i.e. test execution has begun.
-    /// From that point the per-test cap applies to the whole run, not only to
-    /// tests brokkr happens to be watching.
+    /// Whether this stream has reported that execution began. From then
+    /// until the runner retires its tracker, the no-completion clock covers
+    /// tests whose start events might have been lost.
     pub(super) executing: bool,
     /// When brokkr last saw *new* lifecycle progress: a suite announcing itself,
     /// or the first sighting of a test starting or completing. Bounded by the
@@ -514,31 +514,37 @@ impl TestTracker {
     /// A suite reported its summary, so the next suite-started record is a real
     /// boundary. See [`Self::observe_suite_start`].
     pub(super) fn observe_suite_end(&mut self) {
+        // A live test can print the same summary. Disarming the no-completion
+        // clock here would give a test whose start was lost the idle window.
+        // The runner can retire a tracker when its process actually exits.
         self.in_suite = false;
     }
 
     /// How long until the soonest thing this tracker bounds comes due, so the
     /// watchdog can wake exactly then rather than one poll interval late.
-    ///
-    /// `None` when nothing is pending: no test in flight and execution not begun,
-    /// where only the caller's ceilings apply.
     pub(super) fn next_deadline(&self, timeout: Duration) -> Option<Duration> {
+        let now = Instant::now();
         let oldest_in_flight = self
             .current
             .values()
-            .map(|started| timeout.saturating_sub(started.elapsed()))
+            .map(|started| timeout.saturating_sub(now.saturating_duration_since(*started)))
             .min();
         let no_progress = self
             .executing
-            .then(|| timeout.saturating_sub(self.last_progress.elapsed()));
+            .then(|| timeout.saturating_sub(now.saturating_duration_since(self.last_progress)));
         let idle = self
-            .current
-            .is_empty()
-            .then(|| IDLE_TIMEOUT.saturating_sub(self.idle_since.elapsed()));
+            .idle_elapsed_at(now)
+            .map(|elapsed| IDLE_TIMEOUT.saturating_sub(elapsed));
         [oldest_in_flight, no_progress, idle]
             .into_iter()
             .flatten()
             .min()
+    }
+
+    fn idle_elapsed_at(&self, now: Instant) -> Option<Duration> {
+        self.current
+            .is_empty()
+            .then(|| now.saturating_duration_since(self.idle_since))
     }
 
     /// What has blown its budget, if anything.
@@ -561,12 +567,13 @@ impl TestTracker {
     /// ceiling covers that window instead (cargo wedged on a build-directory
     /// lock, say).
     pub(super) fn timed_out(&self, timeout: Duration) -> Option<Expiry> {
+        let now = Instant::now();
         // 1. A test we can see, over budget. Prefer this: it can be named.
         let watched = self
             .current
             .iter()
             .filter_map(|(name, started)| {
-                let elapsed = started.elapsed();
+                let elapsed = now.saturating_duration_since(*started);
                 (elapsed >= timeout).then(|| (name.clone(), elapsed))
             })
             .max_by_key(|(_, elapsed)| *elapsed);
@@ -576,18 +583,16 @@ impl TestTracker {
 
         // 2. Execution under way and nothing completing.
         if self.executing {
-            let elapsed = self.last_progress.elapsed();
+            let elapsed = now.saturating_duration_since(self.last_progress);
             if elapsed >= timeout {
                 return Some(Expiry::NoCompletion { elapsed });
             }
         }
 
         // 3. Nothing running yet: the idle window.
-        if self.current.is_empty() {
-            let elapsed = self.idle_since.elapsed();
-            return (elapsed >= IDLE_TIMEOUT).then_some(Expiry::Idle { elapsed });
-        }
-        None
+        self.idle_elapsed_at(now)
+            .filter(|elapsed| *elapsed >= IDLE_TIMEOUT)
+            .map(|elapsed| Expiry::Idle { elapsed })
     }
 }
 
@@ -689,24 +694,12 @@ pub(super) fn watchdog_loop_with_timing(
         // which is not what a hard cap means. Capped by `poll` so a test that
         // starts mid-sleep has its deadline read promptly; the end of the run
         // rings `done` and wakes the sleep at once.
-        let (tracked, idle_left) = tracker.lock().ok().map_or((None, None), |t| {
-            (
-                t.next_deadline(timeout),
-                t.current
-                    .is_empty()
-                    .then(|| IDLE_TIMEOUT.saturating_sub(t.idle_since.elapsed())),
-            )
-        });
+        let tracked = tracker.lock().ok().and_then(|t| t.next_deadline(timeout));
         let until_deadline = tracked
             .into_iter()
             .chain(ceilings.wall.map(|w| w.saturating_sub(started.elapsed())))
             .min();
-        // The baseline looks at the idle clock too, which the sleep leaves to
-        // the poll cap.
-        presampler.tick(
-            leader.dir(),
-            until_deadline.into_iter().chain(idle_left).min(),
-        );
+        presampler.tick(leader.dir(), until_deadline);
         if done.sleep(until_deadline.map_or(poll, |d| d.min(poll))) {
             return;
         }
@@ -716,7 +709,7 @@ pub(super) fn watchdog_loop_with_timing(
             |t| {
                 (
                     vec![DeadlineReading::from_tracker(&t, timeout).of(harness)],
-                    t.current.is_empty().then(|| t.idle_since.elapsed()),
+                    t.idle_elapsed_at(Instant::now()),
                 )
             },
         );

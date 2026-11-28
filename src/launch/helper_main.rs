@@ -24,7 +24,8 @@
 //!   makes `EXE` absolute against the starting directory and changes to it.
 //!   Execs the plan's runner with `EXE ARGS...` as its arguments, or `EXE`
 //!   itself with `argv[0]` as cargo gave it. The receipt records entry into the
-//!   exec phase and a separate failure marker if the helper errors out.
+//!   exec phase. On failure the helper reports the phase over a local socket
+//!   as well as in the receipt.
 //! - `brokkr-launch --probe OUT EXE ARGS...`: cargo's runner for a probe.
 //!   Writes the working directory, the executable path and the complete
 //!   environment cargo gave it to `OUT`, then exits 0 without running
@@ -68,6 +69,8 @@ mod helper {
         pub const READ: usize = 0;
         pub const WRITE: usize = 1;
         pub const CLOSE: usize = 3;
+        pub const SOCKET: usize = 41;
+        pub const CONNECT: usize = 42;
         pub const EXECVE: usize = 59;
         pub const FTRUNCATE: usize = 77;
         pub const GETCWD: usize = 79;
@@ -88,6 +91,8 @@ mod helper {
         pub const WRITE: usize = 64;
         pub const READLINKAT: usize = 78;
         pub const EXIT_GROUP: usize = 94;
+        pub const SOCKET: usize = 198;
+        pub const CONNECT: usize = 203;
         pub const EXECVE: usize = 221;
     }
 
@@ -200,6 +205,51 @@ mod helper {
 
     /// The receipt's descriptor once created, so a failure can be recorded.
     static mut RECEIPT: Option<usize> = None;
+    static mut FAILURE_SOCKET: Option<[u8; protocol::FAILURE_SOCKET_LEN]> = None;
+    static mut FAILURE_PHASE: u8 = protocol::SETUP_FAILURE;
+
+    fn report_failure() {
+        // SAFETY: the single-threaded plan mode initializes the socket name
+        // before creating the receipt, and changes phase before any exec.
+        let Some(name) = (unsafe { *(&raw const FAILURE_SOCKET) }) else {
+            return;
+        };
+        const AF_UNIX: u16 = 1;
+        const SOCK_STREAM: usize = 1;
+        const SOCK_NONBLOCK: usize = 0o4000;
+        #[repr(C)]
+        struct Address {
+            family: u16,
+            abstract_name: [u8; protocol::FAILURE_SOCKET_LEN + 1],
+        }
+        let mut addr = Address {
+            family: AF_UNIX,
+            abstract_name: [0; protocol::FAILURE_SOCKET_LEN + 1],
+        };
+        addr.abstract_name[1..].copy_from_slice(&name);
+        // SAFETY: Linux socket takes a family, flags and protocol.
+        let fd = unsafe {
+            syscall3(
+                nr::SOCKET,
+                usize::from(AF_UNIX),
+                SOCK_STREAM | SOCK_NONBLOCK | O_CLOEXEC,
+                0,
+            )
+        };
+        let Ok(fd) = usize::try_from(fd) else {
+            return;
+        };
+        // The leading NUL selects the abstract namespace. No trailing NUL
+        // or struct padding belongs to the name the kernel looks up.
+        let len = core::mem::size_of::<u16>() + addr.abstract_name.len();
+        // SAFETY: the address is initialized through len and fd is our socket.
+        if unsafe { syscall3(nr::CONNECT, fd, (&raw const addr) as usize, len) } == 0 {
+            // SAFETY: single-threaded, as above.
+            write_all(fd, &[unsafe { *(&raw const FAILURE_PHASE) }]);
+        }
+        // SAFETY: fd is ours and never inherited by the target.
+        unsafe { syscall3(nr::CLOSE, fd, 0, 0) };
+    }
 
     /// Record the failure where possible, explain it on stderr and exit 127.
     fn die(what: &[u8], detail: &[u8], errno: isize) -> ! {
@@ -208,7 +258,9 @@ mod helper {
             && !write_all(fd, protocol::RECEIPT_FAILED)
         {
             // Invalidate the receipt if we cannot record a failure. If this
-            // fails too, the parent may still see only the exec marker.
+            // also fails, only the independent report can disprove a stale
+            // exec marker. An exit code cannot do that: the target can exit
+            // with any code the helper could use.
             // SAFETY: the receipt descriptor was opened for writing.
             let result = unsafe { syscall3(nr::FTRUNCATE, fd, 0, 0) };
             write_all(2, protocol::HELPER_NAME.as_bytes());
@@ -233,6 +285,7 @@ mod helper {
             write_all(2, b")");
         }
         write_all(2, b"\n");
+        report_failure();
         exit(127)
     }
 
@@ -833,6 +886,8 @@ mod helper {
         {
             die(b"cannot write the exec marker to the receipt", b"", 0);
         }
+        // SAFETY: single-threaded; only plan mode has a failure socket name.
+        unsafe { *(&raw mut FAILURE_PHASE) = protocol::EXEC_FAILURE };
         if name.contains(&b'/') {
             let r = exec_file(program);
             die(b"cannot execute", name, r);
@@ -874,6 +929,9 @@ mod helper {
     }
 
     fn begin_receipt(plan: &[u8]) {
+        // SAFETY: single-threaded and only initialized in plan mode. A setup
+        // failure can now be reported even if the receipt cannot be created.
+        unsafe { *(&raw mut FAILURE_SOCKET) = protocol::failure_socket_name(plan) };
         let path = sibling_path(plan, protocol::RECEIPT_SUFFIX);
         let receipt = create(path, b"cannot create the receipt");
         if !write_all(receipt, protocol::RECEIPT_ARRIVED) {
@@ -993,7 +1051,8 @@ mod helper {
         // The executable's own file name picks the mode, before any argument
         // is read: a peer is exactly a copy not named brokkr-launch, and its
         // caller chooses argv[0] and every argument, so neither may turn a
-        // peer into the probe or plan mode and skip its plan.
+        // peer into the probe or plan mode and skip its plan. A plan's
+        // failure channel can only be identified after this check.
         let me = self_path();
         if me.rsplit(|&b| b == b'/').next() != Some(protocol::HELPER_NAME.as_bytes()) {
             peer_mode(me, args.get(1..).unwrap_or(&[]), envp);

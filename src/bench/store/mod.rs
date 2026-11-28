@@ -27,6 +27,7 @@ mod marks;
 mod read;
 pub(crate) mod schedule;
 mod schema;
+pub(crate) mod search;
 pub mod wire;
 mod write;
 

@@ -26,6 +26,15 @@ brokkr no longer reads or writes the local `bench.db`; runs already in it
 stay there. Without the key, nothing changes: brokkr keeps its own local
 store.
 
+Bench publication, history reads and `brokkr --version` use the process's
+proxy environment. brokkr uses the first proxy value it can parse from
+`ALL_PROXY`, `all_proxy`, `HTTPS_PROXY`, `https_proxy`, `HTTP_PROXY` and
+`http_proxy`, in that order. `NO_PROXY` takes precedence over `no_proxy`,
+even when empty.
+These bypass rules match against the server's host. The bench run log
+records the selected route, including when a bypass rule matches or the
+selected proxy protocol is unavailable in this build.
+
 A configured server that can't be reached fails the command after retrying
 for a bounded time; there is no offline spool. Before building anything,
 `brokkr bench` checks that the endpoint identifies itself as a
@@ -211,11 +220,11 @@ The restart command's output is deploy's own. A command that leaves a
 process behind holding it, one that daemonizes without closing its output,
 keeps the caller's pipe open after deploy exits; `systemctl` doesn't.
 
-Deploy reads the digest of its own executable and runs `restart`. It then
-probes `url` with a fresh random probe each time, without proxies or
-redirects, until an answer made for that probe reports the same build. On a
-host without the file, it prints that there is nothing to deploy and exits
-0, touching nothing.
+Deploy reads the digest of its own executable and runs `restart`. It
+probes `url` with a fresh random value each time until the reply echoes
+that value and reports the same build. Deploy bypasses the process's proxy
+settings and disables redirects. On a host without the file, it prints
+that there is nothing to deploy and exits 0, touching nothing.
 
 Exit status `0` means the restart command succeeded and, within the
 deadline, the endpoint answered a fresh probe with this executable's digest.

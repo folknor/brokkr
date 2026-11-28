@@ -24,6 +24,7 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 use super::store::ExecutableIdentity;
+use crate::preflight::digest::{FILE_HASH_BUFFER_BYTES, hash_stream};
 
 /// Why an external program could not be started: what was being done, and
 /// what went wrong.
@@ -158,17 +159,9 @@ fn digest(path: &Path) -> Result<String, String> {
     if !meta.is_file() {
         return Err("it is not a regular file".to_owned());
     }
-    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(|e| format!("cannot read it: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
+    let hasher = hash_stream(FILE_HASH_BUFFER_BYTES, |buf| {
+        file.read(buf).map_err(|e| format!("cannot read it: {e}"))
+    })?;
     Ok(format!("{:032x}", hasher.digest128()))
 }
 

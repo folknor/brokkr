@@ -28,7 +28,7 @@ use std::time::Instant;
 
 use super::{
     Attempt, BenchArgs, Destination, Target, check_measurement, find, freeze, hold_inputs, host,
-    iteration_container, not_run, preflight_arms, publish_arm, unix_ms, validate,
+    iteration_container, not_run, preflight_arms, publish_arm, validate,
 };
 use crate::bench::{lua, params, store, view};
 use crate::config::bench::Bench;
@@ -676,7 +676,7 @@ fn build_all(
         let attempt = run.attempt(&recipe);
         let uuid = crate::db::generate_uuid()?;
         let started = Instant::now();
-        let mut document = attempt.document(commit, &uuid, unix_ms());
+        let mut document = attempt.document(commit, &uuid);
         if let Some(program) = attempt.build_into(commit, tree, keep, &mut document) {
             made.push(Some(Built {
                 program,
@@ -821,7 +821,7 @@ fn cell(
     let attempt = run.attempt(recipe);
     let commit = &run.planned.commits[recipe.commit];
     let uuid = crate::db::generate_uuid()?;
-    let mut document = attempt.document(commit, &uuid, unix_ms());
+    let mut document = attempt.document(commit, &uuid);
     document.build = built.build.clone();
     document.dirty = built.dirty;
     document.schedule = Some(run.schedule(slot, store::Phase::Measure));

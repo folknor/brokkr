@@ -214,8 +214,8 @@ pub(crate) fn read_unless_cancelled<R: Read + std::os::fd::AsRawFd>(
     }
 }
 
-/// How long the output drains get to reach EOF on their own once the child
-/// has exited.
+/// Grace for the listing and test output drains to reach EOF after the child
+/// exits. It starts after the child clocks stop and reads do not refresh it.
 pub(super) const DRAIN_GRACE: Duration = Duration::from_secs(2);
 
 /// Join a run's output drains after its child exited. They normally reach EOF

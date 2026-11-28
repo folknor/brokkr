@@ -49,20 +49,24 @@ makes every resolution brokkr makes an explicit one.
 
 brokkr captures the build's output. Before the run, it runs a `cargo build
 --color=never --message-format=json` of the same selection with its output
-held back, announced by one `[build]` line and closed by a `done in` line,
-both suppressed in quiet mode. A failing build prints its diagnostics and a
+held back, announced by one `[build]` line and closed by a `done in` line.
+A failing build prints its diagnostics and a
 closing `cargo build failed` line and exits 1, as under `--commit`. A
 successful one prints only the warnings the quiet run wouldn't: build-script
 `cargo::warning` lines and cargo's own, such as an unused `[patch]`. brokkr
 leaves compiler warnings to the run, which replays a local crate's warnings
 from cargo's cache, so each prints once.
 
+Before the captured build, brokkr evaluates `[cargo_env]` once for the
+target and checks the runner using that environment. Both cargo invocations
+reuse the evaluated values and removals.
+
 The run then finds every unit fresh and compiles nothing, as a rule. Cargo
 revalidates its inputs, so a file saved during the build makes it rebuild,
 and that rebuild prints cargo's quiet output, uncaptured.
 
 When the launch returns an exit code, `run` reads any expected receipt
-before printing `[run] NAME finished after X (exit CODE)`, in quiet mode too.
+before printing `[run] NAME finished after X (exit CODE)`.
 See How a program is launched for receipt failures. On the plain path and
 under `--commit`, the time covers the quiet `cargo run`, including its
 freshness check and any rebuild that check starts. Under `--with` the time
@@ -169,9 +173,11 @@ interrupted writes.
 
 brokkr puts each launch's plan and receipt under `~/.brokkr/launch/plans/`,
 outside the source and target trees, and removes both when the launch ends.
-The helper records arrival after identifying its mode and plan path. It
-records entry into the exec phase and adds a failure marker if setup or
-execution fails. A configured runner decides whether to execute the target.
+The helper records arrival after identifying its mode and plan path. The
+receipt records entry into the exec phase and any setup or exec failure.
+The helper also reports failures over a local socket when it can. That
+report takes precedence over the receipt. A configured runner decides
+whether to execute the target.
 
 If cargo exits 101 with an expected receipt missing, brokkr reports the
 missing receipt and passes through 101, the code cargo uses for a failed
@@ -198,9 +204,10 @@ reports for the host. brokkr asks it as cargo does: with the build's
 rustflags, through any configured rustc wrappers, and with cargo config
 `[env]` applied. It asks only when a `cfg()` runner exists.
 
-For plain `run` and `run --commit`, brokkr checks the runner override after
-the captured build and before the launching `cargo run`. These configurations
-would defeat the override or make cargo refuse:
+For plain `run` and `run --commit`, brokkr checks the runner override
+before the captured build. Cargo reads its configuration again when it
+launches. These configurations would defeat the override or make cargo
+refuse:
 
 - `CARGO_TARGET_TRIPLE_RUNNER` set for the host
 - `target-applies-to-host` in a cargo config file
@@ -255,7 +262,8 @@ removes them. brokkr then runs the binary from the directory you invoked
 
 Worktrees live in `~/.brokkr/worktrees/CHECKOUT_KEY/SLOT_ID/`. New slots use
 the full commit ID, and brokkr reuses an abbreviated slot only after
-checking its full commit ID. Each slot holds the checkout and a symlink
+checking its full commit ID. If Git cannot read a candidate checkout's HEAD,
+brokkr stops before replacing the checkout or enforcing retention. Each slot holds the checkout and a symlink
 for each sibling named by a relative path dependency in the commit's
 manifests. For example, `../pbfhogg` resolves to the live sibling.
 Absolute paths keep their authored destinations. brokkr refuses a
@@ -558,7 +566,7 @@ not by target.
 
 Each `cargo install` runs with `--color=never --message-format=json` and
 its output captured, as `run`'s build is. A `[build]` line announces it and
-a `done in` line closes it, both suppressed in quiet mode. A failure prints
+a `done in` line closes it. A failure prints
 cargo's diagnostics and a closing `cargo install failed for PACKAGE` line,
 and exits 1. A success prints the compiler warnings, build-script
 `cargo::warning` lines and cargo's own warnings, a `PATH` hint among them,

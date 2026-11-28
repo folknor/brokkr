@@ -321,6 +321,7 @@ impl Ticket {
 /// `Ok(None)` a waiter is ahead or the mutex is busy. The directory is created
 /// if missing: an empty queue is decided under the mutex like any other,
 /// since a waiter may be creating it at the same moment.
+#[cfg(test)]
 pub(super) fn admit_nonblocking(
     dir: &Path,
     try_lock: &mut dyn FnMut() -> io::Result<bool>,

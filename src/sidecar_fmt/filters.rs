@@ -2,24 +2,9 @@
 
 use std::num::NonZeroUsize;
 
+use crate::cli::SidecarCmd;
 use crate::error::DevError;
-use crate::request::SidecarQuery;
 use crate::sidecar::{SAMPLE_FIELDS, Sample};
-
-/// Store selection receives a raw request. Validate it before store access,
-/// then reconstruct the typed filters from that request in the sample view.
-pub(crate) fn validate_timeline_args(q: &SidecarQuery) -> Result<(), DevError> {
-    TimelineFilters::parse(q)?;
-    for field in &q.fields {
-        if field != "t" {
-            sample_field("--fields", field)?;
-        }
-    }
-    if let Some(field) = &q.stat {
-        sample_field("--stat", field)?;
-    }
-    Ok(())
-}
 
 pub(crate) struct TimelineFilters {
     range: Option<TimeRange>,
@@ -30,17 +15,15 @@ pub(crate) struct TimelineFilters {
 }
 
 impl TimelineFilters {
-    pub(crate) fn parse(q: &SidecarQuery) -> Result<Self, DevError> {
-        let predicate = q.where_cond.as_deref().map(Predicate::parse).transpose()?;
-        let range = q.range.as_deref().map(TimeRange::parse).transpose()?;
-        let every = NonZeroUsize::new(q.every.unwrap_or(1))
-            .ok_or_else(|| DevError::Usage("--every requires a number greater than zero".into()))?;
+    pub(crate) fn parse(args: &SidecarCmd) -> Result<Self, DevError> {
+        let predicate = args.r#where.as_deref().map(Predicate::parse).transpose()?;
+        let range = args.range.as_deref().map(TimeRange::parse).transpose()?;
         Ok(Self {
             range,
             predicate,
-            every,
-            head: q.head,
-            tail: q.tail,
+            every: args.every.unwrap_or(NonZeroUsize::MIN),
+            head: args.head,
+            tail: args.tail,
         })
     }
 
@@ -121,7 +104,7 @@ impl TimeRange {
     }
 }
 
-fn sample_field(flag: &str, name: &str) -> Result<&'static str, DevError> {
+pub(crate) fn sample_field(flag: &str, name: &str) -> Result<&'static str, DevError> {
     SAMPLE_FIELDS
         .iter()
         .find(|field| field.name == name)
@@ -198,38 +181,23 @@ impl Predicate {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use crate::request::SidecarView;
+    use crate::cli::{Cli, Command};
     use crate::sidecar_fmt::timeline_arg_tests::zero_sample;
+    use clap::Parser;
 
     #[test]
-    fn pre_store_validation_checks_ranges_and_stride() {
-        let mut query = SidecarQuery {
-            view: SidecarView::Samples { uuid: "abc".into() },
-            stat: None,
-            human: false,
-            run: None,
-            child: None,
-            phase: None,
-            grep: None,
-            call: None,
-            range: Some("2..1".into()),
-            where_cond: None,
-            fields: Vec::new(),
-            every: None,
-            head: None,
-            tail: None,
+    fn pre_store_validation_checks_ranges() {
+        let argv = ["brokkr", "sidecar", "abc", "--samples", "--range", "2..1"];
+        let cli = Cli::try_parse_from(argv).unwrap();
+        let Command::Sidecar(mut args) = cli.command else {
+            unreachable!();
         };
         assert!(matches!(
-            validate_timeline_args(&query),
+            TimelineFilters::parse(&args),
             Err(DevError::Config(msg)) if msg.contains("--range")
         ));
-        query.range = Some("1..2".into());
-        assert!(validate_timeline_args(&query).is_ok());
-        query.every = Some(0);
-        assert!(matches!(
-            validate_timeline_args(&query),
-            Err(DevError::Usage(msg)) if msg.contains("--every")
-        ));
+        args.range = Some("1..2".into());
+        assert!(TimelineFilters::parse(&args).is_ok());
     }
 
     #[test]

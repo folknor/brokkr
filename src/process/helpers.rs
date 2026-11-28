@@ -31,9 +31,9 @@ pub fn signal_pid(pid: u32, signal: libc::c_int) -> std::io::Result<bool> {
 /// Signal a process group by PGID. `Ok(false)` means the group has exited.
 /// PGIDs must be greater than one.
 ///
-/// This is for groups whose membership and lifetime the caller controls. A
-/// process group has no pidfd-equivalent handle, so callers that target a
-/// recorded group leader must verify its identity immediately before calling.
+/// This is the numeric path for callers that control the group's lifetime.
+/// A caller targeting a recorded leader should try the pidfd group signal
+/// first and verify the leader immediately before using this fallback.
 pub fn signal_process_group(pgid: u32, signal: libc::c_int) -> std::io::Result<bool> {
     let pgid = checked_pid(pgid)?;
     let ret = signal_process_group_raw(pgid, signal).ok_or_else(|| {

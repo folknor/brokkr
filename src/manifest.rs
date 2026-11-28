@@ -261,6 +261,20 @@ pub(crate) fn validate_config(cfg: &ManifestConfig) -> Result<(), DevError> {
     validate_granularity(cfg)
 }
 
+pub(crate) fn enabled(cfg: &ManifestConfig) -> bool {
+    cfg.sort_dependencies
+        || !cfg.section_order.is_empty()
+        || !cfg.crate_type_order.is_empty()
+        || !cfg.package_field_order.is_empty()
+        || cfg.lints_workspace_required
+        || cfg.bin_doc_false
+        || cfg.bin_test_false
+        || cfg.example_doc_false
+        || cfg.cargo_machete_ignored_declared
+        || !cfg.version_align.is_empty()
+        || cfg.adapter_group.is_some()
+}
+
 pub(crate) struct Selectors<'a> {
     pub(crate) selection: globs::Selection<'a>,
     pub(crate) shape_exclude: globs::Selector<'a>,
@@ -294,6 +308,12 @@ pub(crate) fn scan_report(
     tree: &crate::scope::TreeSnapshot,
     cfg: &ManifestConfig,
 ) -> Result<ManifestScan, DevError> {
+    if !enabled(cfg) {
+        return Ok(ManifestScan {
+            violations: Vec::new(),
+            files: 0,
+        });
+    }
     let selectors = selectors(cfg)?;
     validate_granularity(cfg)?;
 
@@ -681,29 +701,17 @@ fn check_document(
     Ok(())
 }
 
-/// The alignment key of a version requirement at `granularity`: `"^54.1.2"` is
-/// `"54.1"` at minor, `"54"` at major. `None` if it does not start with a
-/// number (a git/path dep, say).
+/// Project the first written Cargo comparator onto the requested granularity.
+/// This is a declaration convention. Comparing intersections of allowed
+/// versions would change the meaning of existing groups (including carets).
 fn version_key(req: &str, granularity: &str) -> Option<String> {
-    let digits = req.trim_start_matches(|c: char| !c.is_ascii_digit());
-    let mut parts = digits.split('.');
-    let major = parts.next().filter(|s| !s.is_empty())?;
-    if !major.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
+    let requirement = semver::VersionReq::parse(req).ok()?;
+    let comparator = requirement.comparators.first()?;
+    let major = comparator.major;
     if granularity == "major" {
         return Some(major.to_string());
     }
-    let minor: String = parts
-        .next()
-        .unwrap_or("0")
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
-    Some(format!(
-        "{major}.{}",
-        if minor.is_empty() { "0" } else { &minor }
-    ))
+    Some(format!("{major}.{}", comparator.minor.unwrap_or(0)))
 }
 
 /// The version requirement of a dependency item - a bare `"1.2"` string or the
@@ -751,14 +759,24 @@ fn resolved_dep_version<'a>(
 fn check_cargo_machete(rel: &Path, doc: &DocumentMut, out: &mut Vec<ManifestViolation>) {
     let Some(ignored) = doc
         .get("package")
-        .and_then(Item::as_table)
+        .and_then(Item::as_table_like)
         .and_then(|p| p.get("metadata"))
-        .and_then(Item::as_table)
+        .and_then(Item::as_table_like)
         .and_then(|m| m.get("cargo-machete"))
-        .and_then(Item::as_table)
+        .and_then(Item::as_table_like)
         .and_then(|c| c.get("ignored"))
-        .and_then(Item::as_array)
     else {
+        return;
+    };
+    let array = ignored.as_array();
+    if array.is_none_or(|array| array.iter().any(|entry| entry.as_str().is_none())) {
+        out.push(ManifestViolation {
+            file: rel.to_path_buf(),
+            rule: "cargo-machete-ignored",
+            message: "cargo-machete `ignored` must be an array of dependency names".into(),
+        });
+    }
+    let Some(ignored) = array else {
         return;
     };
     let declared: std::collections::BTreeSet<String> = ManifestDeps::new(doc)
@@ -800,7 +818,8 @@ fn check_version_align(
             if present.contains(name) {
                 continue;
             }
-            // Version groups refer to dependency keys, including renamed keys.
+            // Authored keys let a group select one alias of a package without
+            // including every declaration of the same package.
             let mut versions = BTreeSet::new();
             for spec in deps.tables().filter_map(|table| table.table.get(name)) {
                 if let Some(key) = resolved_dep_version(spec, name, workspace_deps)?
@@ -871,20 +890,36 @@ fn order_violations<'a>(
     out
 }
 
-/// Require `[lints] workspace = true` whenever the crate ships a `[lib]` or
-/// `[[bin]]` target.
-fn check_lints_workspace(rel: &Path, doc: &DocumentMut, out: &mut Vec<ManifestViolation>) {
-    let has_lib = doc.get("lib").is_some();
-    let has_bin = doc
-        .get("bin")
+fn target_tables<'a>(doc: &'a DocumentMut, key: &str) -> impl Iterator<Item = &'a dyn TableLike> {
+    let item = doc.get(key);
+    let tables = item
         .and_then(Item::as_array_of_tables)
-        .is_some_and(|a| !a.is_empty());
+        .into_iter()
+        .flatten()
+        .map(|table| table as &dyn TableLike);
+    let inline = item
+        .and_then(Item::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(toml_edit::Value::as_inline_table)
+        .map(|table| table as &dyn TableLike);
+    tables.chain(inline)
+}
+
+/// Require workspace lint inheritance when the manifest declares a `[lib]`
+/// or `[[bin]]` table.
+fn check_lints_workspace(rel: &Path, doc: &DocumentMut, out: &mut Vec<ManifestViolation>) {
+    // This opt-in rule checks authored target tables in selected manifests,
+    // including files outside Cargo's workspace. Target discovery would
+    // expand that scope and require a Cargo query for each independent workspace.
+    let has_lib = doc.get("lib").is_some();
+    let has_bin = target_tables(doc, "bin").next().is_some();
     if !has_lib && !has_bin {
         return;
     }
     let ok = doc
         .get("lints")
-        .and_then(Item::as_table)
+        .and_then(Item::as_table_like)
         .and_then(|t| t.get("workspace"))
         .and_then(Item::as_bool)
         == Some(true);
@@ -899,29 +934,21 @@ fn check_lints_workspace(rel: &Path, doc: &DocumentMut, out: &mut Vec<ManifestVi
 
 /// `[[bin]]` must set `doc`/`test` false and `[[example]]` must set `doc` false,
 /// per the enabled toggles. A missing or `true` flag is a violation.
+/// The toggle applies to authored tables, where the flag can be set.
 fn check_bin_example_flags(
     rel: &Path,
     doc: &DocumentMut,
     cfg: &ManifestConfig,
     out: &mut Vec<ManifestViolation>,
 ) {
-    let flag_false = |t: &Table, key: &str| t.get(key).and_then(Item::as_bool) == Some(false);
-    let name_of = |t: &Table| {
-        t.get("name")
-            .and_then(Item::as_str)
-            .unwrap_or("?")
-            .to_string()
-    };
     let mut require = |kind: &str, key: &'static str, rule: &'static str| {
-        let Some(arr) = doc.get(kind).and_then(Item::as_array_of_tables) else {
-            return;
-        };
-        for t in arr {
-            if !flag_false(t, key) {
+        for table in target_tables(doc, kind) {
+            if table.get(key).and_then(Item::as_bool) != Some(false) {
+                let name = table.get("name").and_then(Item::as_str).unwrap_or("?");
                 out.push(ManifestViolation {
                     file: rel.to_path_buf(),
                     rule,
-                    message: format!("[[{kind}]] `{}` must set `{key} = false`", name_of(t)),
+                    message: format!("[[{kind}]] `{name}` must set `{key} = false`"),
                 });
             }
         }

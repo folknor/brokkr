@@ -21,12 +21,13 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::ops::{Deref, DerefMut};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 pub(crate) use crate::lockfile::observe::EXEC_ENV;
 
-use crate::cargo_env::{self, Phase, SpawnProfile as CargoProfile};
+use crate::cargo_env::{self, Admission, Phase, SpawnProfile as CargoProfile};
 use crate::error::DevError;
 use crate::shutdown::ChildIsolation;
 
@@ -44,12 +45,104 @@ pub(crate) struct ChildPolicy {
     kind: ChildKind,
 }
 
-pub(crate) type FullEnv = BTreeMap<OsString, OsString>;
+/// A complete environment, with admission retained for a prepared Cargo
+/// recipe. Plain snapshots and decoded environments carry no admission.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FullEnv {
+    values: BTreeMap<OsString, OsString>,
+    admission: Admission,
+    // Cargo inputs are shared across spawns. Their launch cohorts are per
+    // child, unlike the ownership values that belong to a program snapshot.
+    stamp_launch: bool,
+}
+
+impl FullEnv {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl Deref for FullEnv {
+    type Target = BTreeMap<OsString, OsString>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.values
+    }
+}
+
+impl DerefMut for FullEnv {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.values
+    }
+}
+
+impl<'a> IntoIterator for &'a FullEnv {
+    type Item = (&'a OsString, &'a OsString);
+    type IntoIter = std::collections::btree_map::Iter<'a, OsString, OsString>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.values.iter()
+    }
+}
+
+impl FromIterator<(OsString, OsString)> for FullEnv {
+    fn from_iter<T: IntoIterator<Item = (OsString, OsString)>>(iter: T) -> Self {
+        Self {
+            values: iter.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+}
+
+#[cfg(test)]
+impl<const N: usize> From<[(OsString, OsString); N]> for FullEnv {
+    fn from(values: [(OsString, OsString); N]) -> Self {
+        values.into_iter().collect()
+    }
+}
+
+#[cfg(test)]
+impl PartialEq for FullEnv {
+    fn eq(&self, other: &Self) -> bool {
+        self.values == other.values
+    }
+}
+
+/// Preserve the admission across the caller's command and stream setup.
+pub(crate) struct PreparedCommand {
+    inner: Command,
+    admission: Admission,
+}
+
+impl From<Command> for PreparedCommand {
+    fn from(inner: Command) -> Self {
+        Self {
+            inner,
+            admission: Admission::default(),
+        }
+    }
+}
+
+impl Deref for PreparedCommand {
+    type Target = Command;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl DerefMut for PreparedCommand {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
 
 /// A command whose environment is supplied in full, including any brokkr
 /// variables its caller explicitly adds.
 pub(crate) struct FullEnvCommand {
     pub(crate) inner: Command,
+    admission: Admission,
+    stamp_launch: bool,
 }
 
 impl ChildPolicy {
@@ -126,7 +219,7 @@ impl ChildPolicy {
         cwd: Option<&Path>,
         env: &[(&str, &str)],
         isolation: ChildIsolation<'_>,
-    ) -> Result<Command, DevError> {
+    ) -> Result<PreparedCommand, DevError> {
         self.command_unsetting(program, args, cwd, env, &[], isolation)
     }
 
@@ -141,7 +234,7 @@ impl ChildPolicy {
         env: &[(&str, &str)],
         unset: &[&str],
         isolation: ChildIsolation<'_>,
-    ) -> Result<Command, DevError> {
+    ) -> Result<PreparedCommand, DevError> {
         let mut cmd = Command::new(program);
         cmd.args(args);
         if let Some(cwd) = cwd {
@@ -151,7 +244,7 @@ impl ChildPolicy {
             cmd.env(name, value);
         }
 
-        cargo_env::apply_unsetting(&mut cmd, self.cargo, args, cwd, env, unset)?;
+        let admission = cargo_env::apply_unsetting(&mut cmd, self.cargo, args, cwd, env, unset)?;
         self.apply_runtime_policy(&mut cmd);
         for name in unset {
             cmd.env_remove(name);
@@ -161,7 +254,10 @@ impl ChildPolicy {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
-        Ok(cmd)
+        Ok(PreparedCommand {
+            inner: cmd,
+            admission,
+        })
     }
 
     /// [`ChildPolicy::command`] for [`spawn_exact`]: `program` an absolute
@@ -177,7 +273,7 @@ impl ChildPolicy {
         isolation: ChildIsolation<'_>,
     ) -> Result<ExactCommand, DevError> {
         self.command(program, args, cwd, env, isolation)
-            .map(|inner| ExactCommand { inner })
+            .map(|command| ExactCommand { command })
     }
 
     /// Clear inheritance and keep the plain child's non-environment policy.
@@ -199,7 +295,11 @@ impl ChildPolicy {
             inner.process_group(0);
         }
         crate::oom::protect_child(&mut inner);
-        FullEnvCommand { inner }
+        FullEnvCommand {
+            inner,
+            admission: env.admission.clone(),
+            stamp_launch: env.stamp_launch,
+        }
     }
 
     /// Apply capability and lifecycle policy after the caller finishes its
@@ -246,29 +346,38 @@ impl ChildPolicy {
 /// ([`LaunchGuard`]): refused before the fork, and again by the child as the
 /// last step before its exec, as [`DevError::Interrupted`].
 pub(crate) fn spawn(
-    mut command: Command,
+    command: impl Into<PreparedCommand>,
     on_spawn: Option<&dyn Fn(u32)>,
 ) -> Result<std::process::Child, DevError> {
-    stamp(&mut command);
-    spawn_command(command, on_spawn)
+    let PreparedCommand {
+        mut inner,
+        admission,
+    } = command.into();
+    stamp(&mut inner);
+    spawn_command(inner, &admission, on_spawn)
 }
 
 pub(crate) fn spawn_full_env(
     mut command: FullEnvCommand,
     on_spawn: Option<&dyn Fn(u32)>,
 ) -> Result<std::process::Child, DevError> {
-    inherit_reservation(&mut command.inner);
-    spawn_command(command.inner, on_spawn)
+    if command.stamp_launch {
+        stamp(&mut command.inner);
+    } else {
+        inherit_reservation(&mut command.inner);
+    }
+    spawn_command(command.inner, &command.admission, on_spawn)
 }
 
 fn spawn_command(
     mut command: Command,
+    admission: &Admission,
     on_spawn: Option<&dyn Fn(u32)>,
 ) -> Result<std::process::Child, DevError> {
     let program = command.get_program().to_string_lossy().into_owned();
     let gate = LaunchGuard::arm(&mut command, &program)?;
-    let child = command
-        .spawn()
+    let child = admission
+        .at_spawn(|| command.spawn())?
         .map_err(|error| gate.classify(DevError::Spawn { program, error }))?;
     if let Some(on_spawn) = on_spawn {
         on_spawn(child.id());
@@ -533,18 +642,53 @@ fn stamp_launch_context(command: &mut Command) {
 
 /// Retain all inputs of a prepared Cargo command, including policy stamps
 /// and explicit unsets, so its build and probe spawn from the same value.
-pub(crate) fn freeze_env(mut command: Command) -> FullEnv {
+pub(crate) fn freeze_env(mut command: Command, admission: Admission) -> FullEnv {
     crate::hold::stamp(&mut command);
     stamp_launch_context(&mut command);
-    let mut env: FullEnv = std::env::vars_os().collect();
+    collect_env(&command, admission, false)
+}
+
+/// The environment a captured build and its launching Cargo invocation share.
+/// Evaluation uses the build's arguments and does not run again at launch.
+pub(crate) struct CargoInputs(FullEnv);
+
+impl CargoInputs {
+    pub(crate) fn prepare(
+        args: &[String],
+        cwd: &Path,
+        env: &[(String, String)],
+    ) -> Result<Self, DevError> {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let cmd = ChildPolicy::cargo(None).command(
+            "cargo",
+            &args,
+            Some(cwd),
+            &env,
+            ChildIsolation::Inherit,
+        )?;
+        Ok(Self(collect_env(&cmd.inner, cmd.admission, true)))
+    }
+
+    pub(crate) fn env(&self) -> &FullEnv {
+        &self.0
+    }
+}
+
+fn collect_env(command: &Command, admission: Admission, stamp_launch: bool) -> FullEnv {
+    let mut values: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
     for (name, value) in command.get_envs() {
         if let Some(value) = value {
-            env.insert(name.to_owned(), value.to_owned());
+            values.insert(name.to_owned(), value.to_owned());
         } else {
-            env.remove(name);
+            values.remove(name);
         }
     }
-    env
+    FullEnv {
+        values,
+        admission,
+        stamp_launch,
+    }
 }
 
 /// Why [`spawn_exact`] started nothing.
@@ -572,7 +716,10 @@ pub(crate) fn spawn_exact(command: ExactCommand) -> Result<std::process::Child, 
     use std::os::fd::AsRawFd as _;
     use std::os::unix::process::CommandExt as _;
 
-    let mut command = command.inner;
+    let PreparedCommand {
+        inner: mut command,
+        admission,
+    } = command.command;
     let program = command.get_program().to_string_lossy().into_owned();
     let setup = |error: std::io::Error| {
         ExactSpawnError::Setup(DevError::Spawn {
@@ -599,7 +746,9 @@ pub(crate) fn spawn_exact(command: ExactCommand) -> Result<std::process::Child, 
             Err(std::io::Error::last_os_error())
         });
     }
-    let spawned = command.spawn();
+    let spawned = admission
+        .at_spawn(|| command.spawn())
+        .map_err(ExactSpawnError::Setup)?;
     drop(writer);
     spawned.map_err(|error| classify_exact_failure(read_marker(&reader), error, setup))
 }
@@ -630,27 +779,27 @@ fn classify_exact_failure(
 /// program, which is what `spawn_exact` passes to `execve`. A variable added
 /// here (a byte-valued path such as the marker FIFO) sits outside the policy.
 pub(crate) struct ExactCommand {
-    inner: Command,
+    command: PreparedCommand,
 }
 
 impl ExactCommand {
     pub(crate) fn env(&mut self, name: &str, value: &OsStr) -> &mut Self {
-        self.inner.env(name, value);
+        self.command.env(name, value);
         self
     }
 
     pub(crate) fn stdin(&mut self, stdio: Stdio) -> &mut Self {
-        self.inner.stdin(stdio);
+        self.command.stdin(stdio);
         self
     }
 
     pub(crate) fn stdout(&mut self, stdio: Stdio) -> &mut Self {
-        self.inner.stdout(stdio);
+        self.command.stdout(stdio);
         self
     }
 
     pub(crate) fn stderr(&mut self, stdio: Stdio) -> &mut Self {
-        self.inner.stderr(stdio);
+        self.command.stderr(stdio);
         self
     }
 }
@@ -921,7 +1070,7 @@ mod exact_tests {
             stopper.join().unwrap();
 
             let mut exact = exact("/bin/sh", &args, &dir);
-            let stopper = park_before_stop(&mut exact.inner, || {
+            let stopper = park_before_stop(&mut exact.command.inner, || {
                 // SAFETY: a guarded SIGINT to this test subprocess.
                 assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
             });

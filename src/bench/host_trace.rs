@@ -18,9 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use crate::bench::store::{
-    Cell, Cursor, Device, DeviceCounters, DeviceLayer, PreviousCommand, Reading,
-};
+use crate::bench::store::{Cell, Cursor, Device, DeviceCounters, DeviceLayer, Reading};
 use crate::host::memory::ProcMeminfo;
 
 /// How often the sampler reads, as the sidecar samples a child.
@@ -263,15 +261,6 @@ pub(crate) fn fstrim_timer_unix_ms() -> Option<i64> {
         .ok()?;
     let since = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
     i64::try_from(since.as_millis()).ok()
-}
-
-/// The newest row of this user's command history.
-pub(crate) fn previous_command() -> Option<PreviousCommand> {
-    crate::history::HistoryDb::open()
-        .ok()?
-        .latest()
-        .ok()
-        .flatten()
 }
 
 /// What a window of readings shows: sampled gauges, and device deltas

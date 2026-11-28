@@ -13,6 +13,7 @@
 // process-isolated lane's; the sequential lane still executes through cargo.
 
 use crate::executable_artifact::package_name_from_id;
+use crate::test_runner::ceilings::LISTING_WALL_TIMEOUT;
 
 /// One test executable and its owning package, from the build's artifact
 /// stream.
@@ -508,9 +509,9 @@ pub(crate) fn is_feature_unification_refusal(stderr: &str, has_rustc_errors: boo
 /// (it links libstd dynamically, and `--list` dies on a missing `libstd-*.so`
 /// without it).
 ///
-/// Bounded like a test, by [`crate::test_runner::TEST_TIMEOUT`]; one that
-/// overruns fails enumeration the way a failed listing does. `Ok(None)` means
-/// the listing failed and was already reported.
+/// The listing gets its own wall limit, [`LISTING_WALL_TIMEOUT`], measured
+/// from process launch. `Ok(None)` means the listing failed and was already
+/// reported.
 fn binary_list(
     binary: &TestBinary,
     libtest_args: &[&str],
@@ -528,7 +529,7 @@ fn binary_list(
         &args,
         &cwd,
         &env,
-        crate::test_runner::TEST_TIMEOUT,
+        LISTING_WALL_TIMEOUT,
         &crate::test_runner::RunContext::process(),
     )?;
     if run.unsettled {
@@ -553,7 +554,7 @@ fn binary_list(
         output::error(&format!(
             "the listing ran past {}s and was killed - a libtest `--list` answers at once, so a \
              static constructor or a custom harness is doing work (or hanging) before it lists",
-            crate::test_runner::TEST_TIMEOUT.as_secs()
+            LISTING_WALL_TIMEOUT.as_secs()
         ));
         return Ok(None);
     }
@@ -563,6 +564,10 @@ fn binary_list(
             "failing command: {} {}",
             binary.executable,
             args.join(" ")
+        ));
+        output::error(&format!(
+            "the listing exited unsuccessfully ({})",
+            captured.status
         ));
         output::error(&String::from_utf8_lossy(&captured.stderr));
         return Ok(None);
