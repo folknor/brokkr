@@ -37,6 +37,11 @@ reads the ones that apply to it:
   in a dellingr project, whatever it holds, unvalidated and with a warning,
   and stays in the composed config a script's `config()` sees. dellingr
   benchmarks through `[bench.*]` (`brokkr man bench-config`).
+- **`[ratatoskr]`**: retired with `brokkr service`, `sync` and `mock-serve`.
+  It still loads in a ratatoskr project, whatever it holds, subtables
+  included, unvalidated and with a warning, and stays in the composed config
+  a script's `config()` sees. ratatoskr runs its harness, sync benches and
+  gates through its own in-tree tools.
 
 pbfhogg uses script benches and generic commands (`docs/projects/pbfhogg.md`).
 
@@ -131,14 +136,15 @@ config-driven rest.
 **Overriding the path.** `BROKKR_USER_CONFIG=/path/to/file` reads the layer
 from somewhere else. `BROKKR_USER_CONFIG=` (set, empty) switches it off
 entirely, `results_server` included, for a CI job that must see only the
-project's own rules. An absent file isn't an error. A file that exists but
-doesn't parse is, because silently ignoring it would let one typo switch off
-every rule you wrote.
+project's own rules. If the override names a missing file, brokkr warns and
+continues without the user layer. A missing default file is silent. An
+unreadable or malformed file fails config loading.
 
-`brokkr env` prints a `user cfg:` line with the resolved path and how many
-entries of each kind the layer contributed, since a rule from outside the
-tree is otherwise invisible from inside it. When `results_server` is set, it
-also prints a `bench runs:` line naming the server.
+`brokkr env` prints a `user cfg:` line with the path used during config
+loading and the entry counts for a loaded layer. It reports `absent` if the
+file was missing. The line appears when config loading had a path to try.
+When `results_server` is set, `brokkr env` also prints a `bench runs:` line
+naming the server.
 
 ## results_server
 
@@ -281,6 +287,9 @@ host's options. `[host.NAME]` is also accepted and lets a hostname use a
 reserved section name, such as `[host.test]`. A host table must set at least
 one supported option, and brokkr rejects unknown fields inside one.
 
+brokkr matches the kernel hostname as UTF-8. A command that needs the name
+for host paths or run records reports the error if it can't read the name.
+
 When host sections exist but none names this machine, defaults apply
 silently on ordinary commands, since a config shared across machines is
 normal. `brokkr env` warns and lists the configured hostnames, which is where
@@ -289,11 +298,11 @@ interprets any table with a valid host shape as a host, even if its name
 resembles a misspelled section. `[pbfhogg]` is an ordinary hostname section;
 a `[pbfhogg.library]` table fails to load as an unknown host field.
 
-Datasets are host-scoped; there is no global `[datasets]` section. Paths
-resolve from the host config, then the defaults (`data/`, `data/scratch/`),
-from the config alone. Only `brokkr env`'s storage report reads `target`, and
-it falls back to cargo's target dir when the key is absent. Builds and
-`brokkr clean` always use cargo's.
+Datasets belong to a host. The `data` and `scratch` paths are relative to
+the project root when written as relative paths. The defaults are `data`
+and `data/scratch`. A custom `data` leaves the scratch default in place.
+Only `brokkr env`'s storage report reads `target`. It uses cargo's target
+dir when the key is absent. Builds and `brokkr clean` use cargo's target dir.
 
 **Host features.** brokkr adds a host's `features` to these builds:
 
@@ -312,12 +321,11 @@ the composed config (nidhogg's do). No built-in command reads it; a script
 bench sees it in the resolved view's `host` table (`brokkr man
 bench-config`).
 
-**elivagar's host keys.** `output` (elivagar's durable tilegen output store)
-and `[HOST.tilegen.NAME]` blocks are elivagar's own. brokkr reads neither,
-but accepts both so an elivagar host loads. A tilegen block is an opaque
-table with any contents, and counts as host content. A script bench sees both
-in the resolved view's `host` table, with `output` resolved and defaulted to
-`data/tilegen` (`brokkr man bench-config`).
+**elivagar's host keys.** Elivagar uses `output` for its durable tilegen
+store and `[HOST.tilegen.NAME]` for tilegen settings. A tilegen block
+accepts any table contents and counts as host content. A script bench sees
+both in the resolved view's `host` table. Relative `output` resolves against
+the project root and defaults to `data/tilegen` (`brokkr man bench-config`).
 
 **verify_reference_budget.** This host key is retired: a host that sets it
 loads, and no command acts on the value. The value must still be a valid byte

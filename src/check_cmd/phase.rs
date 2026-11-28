@@ -1017,7 +1017,13 @@ fn run_prepare_phase(a: &BuildPhaseArgs<'_>, certifying: bool) -> Result<Prepare
     // relinks where a later build replaced its files or a build script reruns
     // - hashed straight after, and listed, with nothing else compiling. The
     // background script checks may compile, so they are joined in between.
-    let builds = build_profile(&inputs, a.tested(), &a.selections.test, a.extra_args, a.serial_builds);
+    // Raw serial-lane overrides can make the shape and support builds use
+    // different roots, or share an intermediate directory across sweeps.
+    // Keep that warm-up in one chain. In particular the workspace metadata
+    // query cannot represent forwarded `--config` or `--manifest-path`.
+    let serial_builds = a.serial_builds
+        || ForwardedArgs::parse(a.extra_args).changes_build_directories();
+    let builds = build_profile(&inputs, a.tested(), &a.selections.test, a.extra_args, serial_builds);
     a.background.join()?;
     let mut preparer = CargoPreparer::new(inputs, a.extra_args, builds);
     let prep = prepare_profile(a.tested(), &a.selections.test, a.doctests, certifying, &mut preparer);

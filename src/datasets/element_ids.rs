@@ -1,12 +1,10 @@
 //! Per-dataset OSM element ID lists: the `getid_ids` and `getparents_ids`
 //! keys of a `[<host>.datasets.<name>]` block.
 //!
-//! The getid and getparents benchmarks request a fixed ID list. The built-in
-//! lists exist in Denmark; a dataset elsewhere names its own so its bench
-//! times a real selection. Each entry is a kind letter (`n`, `w` or `r`) and a
-//! non-negative 64-bit ID, the domain pbfhogg getid accepts. The list is parsed
-//! at config load and rendered in one canonical spelling, so the argv and the
-//! results pairing identity never depend on how the config spelled an ID.
+//! The built-in getid and getparents benchmarks are retired. Keep their
+//! existing load-time validation for shared configs. Each entry is a kind
+//! letter (`n`, `w` or `r`) and a non-negative 64-bit ID. Compare IDs by
+//! parsed value so different decimal spellings still collide.
 
 use serde::{Deserialize, Deserializer, de};
 
@@ -48,7 +46,6 @@ impl std::fmt::Display for ElementId {
 }
 
 /// A non-empty, duplicate-free list of element IDs, in configured order.
-/// Order is kept: it is the argv order, and nothing proves it cannot matter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ElementIdList(Vec<ElementId>);
 

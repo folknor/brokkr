@@ -19,6 +19,9 @@
 //! read-only file is refused although the kernel would answer it. It is
 //! asked before and again after the scan, so eligibility lost at either end
 //! is caught; that permissions stay as they are in between is assumed.
+//! A UID from fstat alone cannot add an ownership proof. Mount and user
+//! mappings affect the comparison, and a stacked filesystem can map a
+//! backing file distinct from the descriptor passed to mmap.
 
 use std::fs::File;
 use std::os::fd::AsRawFd as _;
@@ -182,21 +185,11 @@ fn unestablished(mode: CacheMode, bytes: u64, found: u64) -> Option<String> {
     }
 }
 
-/// The prerequisites of preparing `file` in `mode` that brokkr can detect
-/// without preparing it: its residency is observable, a mapping of it can be
-/// queried, and for cold, its filesystem is not one whose pages are its
-/// storage. Passing them is not support: the preparation establishes and
-/// checks everything again.
-pub(crate) fn prerequisites(file: &File, mode: CacheMode) -> Result<(), String> {
+/// Check the descriptor and scan primitives both modes use. The execution
+/// scan decides cold or warm. A filesystem type alone cannot rule out a
+/// cold file with no data pages, such as an empty or sparse tmpfs file.
+pub(crate) fn prerequisites(file: &File, _mode: CacheMode) -> Result<(), String> {
     observable(file).map_err(reason)?;
-    if mode == CacheMode::Cold
-        && let Some(kind) = page_storage(file)?
-    {
-        return Err(format!(
-            "it is on {kind}, whose pages are its storage: it cannot be advised out of the page \
-             cache"
-        ));
-    }
     let len = size(file).map_err(reason)?;
     let page = page_size().map_err(reason)?;
     if len > 0 {
@@ -259,27 +252,6 @@ fn page_size() -> Result<u64, Failure> {
         .ok()
         .filter(|p| *p > 0)
         .ok_or_else(|| Failure::Failed("the page size is unknown".to_owned()))
-}
-
-/// The filesystem `file` is on when its pages are its storage.
-fn page_storage(file: &File) -> Result<Option<&'static str>, String> {
-    // SAFETY: zeroed is a valid statfs to be filled.
-    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
-    // SAFETY: a valid descriptor and a statfs to fill.
-    if unsafe { libc::fstatfs(file.as_raw_fd(), &raw mut stat) } != 0 {
-        return Err(format!(
-            "cannot inspect its filesystem: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    /// linux/magic.h's, which the libc crate does not carry.
-    const RAMFS_MAGIC: i64 = 0x8584_58f6;
-    #[allow(clippy::unnecessary_cast)] // f_type's width differs by target.
-    Ok(match stat.f_type as i64 {
-        x if x == libc::TMPFS_MAGIC as i64 => Some("tmpfs"),
-        RAMFS_MAGIC => Some("ramfs"),
-        _ => None,
-    })
 }
 
 /// Write back what is dirty, then advise the whole file out of the cache.

@@ -12,9 +12,9 @@
 //! registry check judges `bench_lib` entries by it too. The scan holds
 //! each directory open and reads modules through the inspected entries.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
 use super::{lua, registry};
@@ -101,16 +101,12 @@ impl Library {
     /// swapped for a link (or a FIFO) while the scan runs is never followed
     /// or read.
     pub(crate) fn read(dir: &Path) -> Result<Self, DevError> {
-        let root = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
-            .open(dir)
-            .map_err(|e| {
-                DevError::Config(format!(
-                    "bench_lib {} cannot be read as a directory: {e}",
-                    crate::output::path(dir)
-                ))
-            })?;
+        let root = open_root(dir).map_err(|e| {
+            DevError::Config(format!(
+                "bench_lib {} cannot be read as a directory: {e}",
+                crate::output::path(dir)
+            ))
+        })?;
         let mut library = Self {
             dir: dir.to_path_buf(),
             location: std::fs::canonicalize(registry::descriptor_path(&root)),
@@ -121,7 +117,25 @@ impl Library {
         // demand would let an edit change what later iterations see.
         // Compile before timing, since the first require can be in bench().
         // The compiler limits each source without a library-wide cap.
-        collect(&root, dir, Path::new(""), &mut library)?;
+        collect(
+            &root,
+            dir,
+            Path::new(""),
+            &mut library.incomplete,
+            &mut |entry, path, module, _| {
+                let source = registry::read_pinned(entry)?;
+                let compiled = lua::load_script(&source, Some(&path.display().to_string()), None);
+                library.modules.insert(
+                    module,
+                    Module {
+                        path: path.to_path_buf(),
+                        source,
+                        compiled,
+                    },
+                );
+                Ok(())
+            },
+        )?;
         Ok(library)
     }
 
@@ -142,11 +156,40 @@ impl Library {
     }
 }
 
+fn open_root(dir: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(dir)
+}
+
+/// Index module inodes without reading Lua. Discovery problems are left to
+/// the library check or to the first contract case that loads this library.
+/// A probe of an unused library has no separate verdict in `bench --test`.
+pub(super) fn module_identities(dir: &Path, identities: &mut BTreeSet<(u64, u64)>) {
+    let Ok(root) = open_root(dir) else {
+        return;
+    };
+    let _result = collect(
+        &root,
+        dir,
+        Path::new(""),
+        &mut Vec::new(),
+        &mut |_, _, _, meta| {
+            if meta.nlink() > 1 {
+                identities.insert(super::file_identity(meta));
+            }
+            Ok(())
+        },
+    );
+}
+
 fn collect(
     dir: &std::fs::File,
     shown: &Path,
     prefix: &Path,
-    library: &mut Library,
+    issues: &mut Vec<Incomplete>,
+    visit: &mut impl FnMut(&std::fs::File, &Path, String, &std::fs::Metadata) -> std::io::Result<()>,
 ) -> Result<(), DevError> {
     let unreadable = |path: &Path, e: std::io::Error| {
         DevError::Config(format!(
@@ -155,13 +198,11 @@ fn collect(
         ))
     };
     let (names, failures) = registry::list(dir).map_err(|e| unreadable(shown, e))?;
-    library
-        .incomplete
-        .extend(failures.into_iter().map(|problem| Incomplete {
-            path: shown.to_path_buf(),
-            problem,
-            scope: IssueScope::Directory,
-        }));
+    issues.extend(failures.into_iter().map(|problem| Incomplete {
+        path: shown.to_path_buf(),
+        problem,
+        scope: IssueScope::Directory,
+    }));
     for name in names.iter().filter_map(|name| name.to_str()) {
         // Judged by name before anything is opened: an entry that could be
         // neither a module nor a directory of them (a README, a socket) is
@@ -175,7 +216,7 @@ fn collect(
         let entry = match registry::pin_at(dir, OsStr::new(name)) {
             Ok(entry) => entry,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                library.incomplete.push(Incomplete {
+                issues.push(Incomplete {
                     path,
                     problem: "vanished while the directory was read".into(),
                     scope: if directory {
@@ -191,7 +232,7 @@ fn collect(
         let relative = prefix.join(name);
         let meta = entry.metadata().map_err(|e| unreadable(&path, e))?;
         if meta.is_dir() && directory {
-            collect(&entry, &path, &relative, library)?;
+            collect(&entry, &path, &relative, issues, visit)?;
             continue;
         }
         if !meta.is_file() {
@@ -200,29 +241,19 @@ fn collect(
         let Some(module) = module_name(&relative) else {
             continue;
         };
-        let source = match registry::read_pinned(&entry) {
-            Ok(source) => source,
+        match visit(&entry, &path, module, &meta) {
+            Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => {
                 // The compiler already refuses this source size. Keep the
                 // error demand-scoped without reading or storing a prefix.
-                library.incomplete.push(Incomplete {
+                issues.push(Incomplete {
                     path,
                     problem: e.to_string(),
                     scope: IssueScope::ObservedModule,
                 });
-                continue;
             }
             Err(e) => return Err(unreadable(&path, e)),
-        };
-        let compiled = lua::load_script(&source, Some(&path.display().to_string()), None);
-        library.modules.insert(
-            module,
-            Module {
-                path,
-                source,
-                compiled,
-            },
-        );
+        }
     }
     Ok(())
 }

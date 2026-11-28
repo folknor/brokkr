@@ -5,7 +5,7 @@
 //! With no topic, list what is available; with a topic, render it (colour
 //! auto-disabled when stdout is not a TTY or `NO_COLOR` is set).
 //!
-//! A long doc is addressed one section at a time: `brokkr man config
+//! A long doc is addressed one section at a time: `brokkr man conventions
 //! script_check` renders that `##` section alone, and bare `brokkr man
 //! <topic>` on a doc past [`INDEX_MIN_SECTIONS`] lists its sections instead of
 //! dumping the whole file (`--full` forces the dump). Slugs come from the
@@ -201,7 +201,10 @@ const TOPICS: &[Topic] = &[
     },
 ];
 
-/// The topics available in `project`, in table order.
+/// The topics available in `project`, in table order. A repository-wide
+/// citation check needs the unfiltered catalogue and the relevant project's
+/// visibility. A `man` invocation in the current project answers only what
+/// that project's reader can open.
 fn visible(project: Option<&Project>) -> Vec<&'static Topic> {
     TOPICS
         .iter()

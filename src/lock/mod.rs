@@ -52,6 +52,7 @@ mod lock_probe {
     include!("../lock_tokens.rs");
 }
 
+pub(crate) use hold_protocol::shell_quote;
 pub(crate) use lock_probe::protocol::{
     CAPABILITY_ENV, GUARD_HANDSHAKE_PREFIX, GUARD_INFO_ARG, GUARD_PROTOCOL, LEASE_MARKER_ENV,
 };
@@ -281,13 +282,7 @@ impl LockGuard {
     /// lock held: only `crate::fstrim` hands one to a child, which it reaps
     /// before the hold can drop.
     pub(crate) fn duplicate_flock(&self) -> std::io::Result<OwnedFd> {
-        // SAFETY: a valid descriptor this hold owns for its whole life.
-        let fd = unsafe { libc::fcntl(self.inner.fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 10) };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: fcntl just returned this descriptor, owned by nobody else.
-        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        crate::process::exec_fd::duplicate_for_child(std::os::fd::AsFd::as_fd(&self.inner.fd))
     }
 
     /// Take the phase from the fresh [`acquire_for_command`] guard once.
@@ -437,11 +432,16 @@ impl Drop for TreeRegistration {
 /// builds it serialises. If `$HOME` is unset or empty there is no defensible
 /// default, so this errors rather than inventing a cwd-relative one.
 fn lock_path() -> Result<PathBuf, DevError> {
-    let path = crate::user_dirs::lock_file_at(lock_home().as_deref()).ok_or_else(|| {
+    crate::user_dirs::lock_file_at(lock_home().as_deref()).ok_or_else(|| {
         DevError::Lock(LockError::from(
             "$HOME is not set or is empty - cannot locate the brokkr lock",
         ))
-    })?;
+    })
+}
+
+/// Directory creation belongs to acquisition, including compile leases.
+fn prepare_lock_path() -> Result<PathBuf, DevError> {
+    let path = lock_path()?;
     let dir = path.parent().ok_or_else(|| {
         DevError::Lock(LockError::from("cannot resolve the brokkr lock directory"))
     })?;
@@ -501,7 +501,7 @@ pub(crate) fn test_hold(
     project_root: &crate::project::ProjectRoot,
     build_root: &crate::project::BuildRoot,
 ) -> LockGuard {
-    let path = lock_path().unwrap_or_else(|e| panic!("the test lock path: {e}"));
+    let path = prepare_lock_path().unwrap_or_else(|e| panic!("the test lock path: {e}"));
     acquire_at(
         &path,
         &LockContext {
@@ -556,7 +556,7 @@ pub(crate) fn test_hold(
 /// refusal, a drain timeout and lock infrastructure failures without parsing
 /// the message.
 pub fn acquire(ctx: &LockContext<'_>) -> Result<LockGuard, DevError> {
-    let path = lock_path()?;
+    let path = prepare_lock_path()?;
     acquire_at(&path, ctx, &HOST_EFFECTS)
 }
 
@@ -580,7 +580,7 @@ fn add_lock_wait(waited: std::time::Duration) {
 /// policy. Worktree execution uses this because its own tree is activated
 /// explicitly after the checkout exists.
 pub(crate) fn acquire_without_tree(ctx: &LockContext<'_>) -> Result<LockGuard, DevError> {
-    let path = lock_path()?;
+    let path = prepare_lock_path()?;
     acquire_at(&path, ctx, &HOST_EFFECTS_WITHOUT_TREE)
 }
 
@@ -591,7 +591,7 @@ pub(crate) fn acquire_without_tree(ctx: &LockContext<'_>) -> Result<LockGuard, D
 /// hold succeeds at once. Only the guard that acquired a fresh hold receives
 /// the phase.
 pub(crate) fn acquire_for_command(ctx: &LockContext<'_>) -> Result<LockGuard, DevError> {
-    let path = lock_path()?;
+    let path = prepare_lock_path()?;
     hold_protocol::acquire_at(&path, ctx, &hold_protocol::HOST_EFFECTS_FOR_COMMAND)
 }
 
@@ -741,6 +741,8 @@ pub(crate) fn current_hold_cgroup_parent() -> std::io::Result<Option<OwnedFd>> {
 /// hold exists. `Some([])` is meaningful: the live hold intentionally edits
 /// nothing, so a watchdog must not fall back to the command's armed path.
 pub(crate) fn current_hold_tree_dirs() -> Option<Vec<PathBuf>> {
+    // Recovery only needs the registry key. Directory I/O belongs to the
+    // acquisition path and could stall before the watchdog reaches its wait.
     let path = lock_path().ok()?;
     let mut held = held_registry();
     held.retain(|w| w.strong_count() > 0);
@@ -773,28 +775,34 @@ pub(crate) fn current_hold_tree_dirs() -> Option<Vec<PathBuf>> {
 /// old inode is flocked would let the next acquirer lock a *fresh* inode,
 /// silently splitting the serialization the lock exists to provide.
 pub fn status() -> Result<Option<LockInfo>, DevError> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
     let path = lock_path()?;
-
-    if !path.try_exists()? {
-        return Ok(None);
-    }
-
-    let c_path = path_to_cstring(&path)?;
-    let fd = open_lock_file(&c_path)?;
+    // Opening directly makes disappearance equivalent to an absent lock.
+    // Linux flock permits a shared probe on a read-only file description.
+    // Nonblocking open keeps an unexpected FIFO from stalling the probe.
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(DevError::Lock(LockError::from(format!(
+                "failed to open lock file: {e}"
+            ))));
+        }
+    };
+    let fd = file.as_raw_fd();
 
     // Shared probes conflict only with a real exclusive holder, so a status
     // query cannot briefly become the exclusive holder and make the rustc
     // guard refuse an otherwise idle compile.
     match lock_probe::try_shared(fd) {
-        Ok(true) => {
-            // SAFETY: valid fd from open_lock_file, unique ownership.
-            let _close = unsafe { OwnedFd::from_raw_fd(fd) };
-            return Ok(None);
-        }
+        Ok(true) => return Ok(None),
         Ok(false) => {}
         Err(err) => {
-            // SAFETY: valid fd from open_lock_file, unique ownership.
-            let _close = unsafe { OwnedFd::from_raw_fd(fd) };
             return Err(DevError::Lock(LockError::from(format!(
                 "could not probe the lock: {err}"
             ))));
@@ -803,8 +811,6 @@ pub fn status() -> Result<Option<LockInfo>, DevError> {
 
     // Someone holds it. Read the contents.
     let info = read_lock_contents(fd);
-    // SAFETY: valid fd from open_lock_file, unique ownership.
-    let _close = unsafe { OwnedFd::from_raw_fd(fd) };
 
     let Some(info) = info else {
         // Could not parse - report as unknown holder.
@@ -844,6 +850,7 @@ pub(crate) fn confirms_release(info: Option<&LockInfo>, previous: Option<&AcqId>
 }
 
 /// Open (or create) the lock file, returning the raw fd.
+#[cfg(test)]
 fn open_lock_file(c_path: &std::ffi::CString) -> Result<RawFd, DevError> {
     open_lock_file_raw(c_path).map_err(|source| {
         DevError::Lock(LockError::from(format!(
@@ -876,8 +883,8 @@ fn open_lock_file_raw(c_path: &std::ffi::CString) -> std::io::Result<RawFd> {
 /// that an exclusive flock was obtained on *this inode*, so a fresh inode at
 /// the same path would silently split the exclusion in two.
 pub fn compile_lock_path() -> Result<PathBuf, DevError> {
-    // `lock_path` first: it creates the shared directory and owns the error.
-    lock_path()?;
+    // Acquisition creates the shared directory before opening the lease.
+    prepare_lock_path()?;
     crate::user_dirs::compile_lock_at(lock_home().as_deref()).ok_or_else(|| {
         DevError::Lock(LockError::from(
             "$HOME is not set or is empty - cannot locate the compile lock",

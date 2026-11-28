@@ -3,11 +3,8 @@
 //!
 //! The stray reap (`src/stray.rs`) kills cargo-family processes after the
 //! fact; this is the prevention side. Enrolled user-wide by `brokkr guard
-//! --install` as `build.rustc-wrapper` in `$CARGO_HOME/config.toml`, so every
-//! cargo this user runs - rust-analyzer's, an agent harness's, a hand-typed
-//! one, absolute path or not - funnels each rustc invocation through here.
-//! Cargo probes `rustc -vV` through the wrapper before building anything, so
-//! a refused build dies at startup, before a single crate compiles.
+//! --install` as `build.rustc-wrapper` in `$CARGO_HOME/config.toml`. When
+//! Cargo selects that setting, it sends both probes and compiles here.
 //!
 //! The wrapper is uniform on purpose: brokkr's own cargo goes through it too,
 //! and the gate is decided at runtime, never by unsetting the wrapper. The
@@ -33,9 +30,12 @@
 //!
 //! Self-contained: no clap, no history row, no brokkr crate (the package has
 //! no lib target). It reads nothing from `/proc`: process ancestry plays no
-//! part in the decision (see the note above [`lock_is_held`]).
+//! part in the decision (see the note above [`probe_hold`]).
 
-use std::os::unix::io::RawFd;
+use std::ffi::{OsStr, OsString};
+use std::fmt;
+use std::io;
+use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -44,9 +44,18 @@ mod lock_probe {
     include!("../lock_probe.rs");
 }
 
+#[allow(dead_code)] // The fixture generator uses the encoder, but only the holder decodes full records.
 mod lock_record {
     include!("../lock_record.rs");
+    include!("../lock_record_codec.rs");
 }
+
+#[path = "rustc_guard/decision_probe.rs"]
+mod decision_probe;
+
+#[allow(dead_code)] // The guard clears a flag; the launcher's duplication goes unused here.
+#[path = "../process/exec_fd.rs"]
+mod exec_fd;
 
 use lock_probe::protocol;
 use lock_probe::{AuthHash, Nonce};
@@ -69,17 +78,8 @@ fn main() {
         );
         std::process::exit(2);
     };
-    let rest: Vec<std::ffi::OsString> = args.collect();
-
-    // The version handshake, recognized before anything else - no lease, no
-    // lock probe, no environment reads - so a probing brokkr gets an answer
-    // even when the lock infrastructure is wedged. An OLD guard reaching this
-    // point instead treats the flag as the executable to wrap and dies at
-    // `exec` with status 127, which the prober reads as "stale".
-    // `brokkr guard` and locked-command startup read the version and wire
-    // fields from the same included lock protocol source as this binary.
-    if real == protocol::GUARD_INFO_ARG && rest.is_empty() {
-        println!("{}", protocol::guard_handshake());
+    let rest: Vec<OsString> = args.collect();
+    if real == protocol::GUARD_INFO_ARG && report_info(&rest) {
         return;
     }
 
@@ -110,8 +110,13 @@ fn main() {
     }
 
     let lease = match decide() {
-        Decision::Admitted(lease) => Some(lease),
-        Decision::Idle(lease) => Some(lease),
+        Decision::Admitted(lease) | Decision::Idle(lease) => Some(lease),
+        // Keep the share for the next acquisition. An inconclusive probe has
+        // always been silent, including when no holder has created its file.
+        Decision::Unverified {
+            lease,
+            cause: _cause,
+        } => Some(lease),
         Decision::Override => None,
         Decision::Unleased(why) => {
             // Fail open, and say so. This execution is outside the exclusion
@@ -155,13 +160,33 @@ fn main() {
     // Tell any brokkr started from inside this compilation - a proc macro that
     // shells out - to refuse a fresh hold rather than deadlock waiting to drain
     // the very lease its own ancestor is holding.
-    if let Some(lease) = lease {
+    if lease.is_some() {
+        // The marker also warns a child whose own copy of the fd was closed:
+        // its waiting ancestor may still have a copy. The environment and
+        // the fd can be scrubbed independently, so this cannot prove ancestry.
         cmd.env(protocol::LEASE_MARKER_ENV, "1");
-        // The descriptor must outlive this process so the exec'd compiler holds
-        // the share for its whole run.
-        lease.leak();
     }
+    // Keep the lease in scope through exec. The compiler inherits the fd on
+    // success, and the kernel closes it on exit if exec fails.
     exec_compiler(cmd);
+}
+
+// Answer the handshake and fixture request without accessing the live
+// lock infrastructure. An old guard treats the flag as the wrapped
+// executable and ordinarily reports an exec failure (127).
+#[allow(clippy::print_stdout, clippy::print_stderr)] // Guard protocol output.
+fn report_info(args: &[OsString]) -> bool {
+    match args {
+        [] => println!("{}", protocol::guard_handshake()),
+        [arg] if arg == OsStr::new(decision_probe::ARG) => {
+            if let Err(error) = decision_probe::emit() {
+                eprintln!("brokkr-rustc-guard: could not write decision fixtures: {error}");
+                std::process::exit(2);
+            }
+        }
+        _ => return false,
+    }
+    true
 }
 
 // Successful exec leaves cargo observing rustc's own exit or signal. A
@@ -176,17 +201,23 @@ fn exec_compiler(mut cmd: Command) -> ! {
     std::process::exit(127);
 }
 
-/// The published capability hash for the live hold, or `None` when the lock file
-/// is unreadable or malformed.
+/// The published capability hash, or `None` for an explicitly empty field.
 ///
-/// Read while holding the shared compile lease, so the value cannot be
-/// republished under us. Parsed first-occurrence-wins, matching the writer's
-/// format: identity and `auth` are emitted first and byte-identical across a
-/// holder's rewrites, so a torn read cannot blend two holders' capabilities.
-fn read_auth(path: Option<&Path>) -> Option<AuthHash> {
-    let bytes = std::fs::read(path?).ok()?;
-    let fields = lock_record::fields(&bytes)?;
-    AuthHash::parse(fields.get(lock_record::AUTH)?)
+/// Read while holding the shared compile lease, which blocks publication of a
+/// new capability. Parse first-occurrence-wins, matching the writer's format.
+/// A holder emits identity and `auth` first and keeps them byte-identical
+/// across its rewrites after capability publication.
+fn read_auth(path: &Path) -> Result<Option<AuthHash>, AuthReadError> {
+    let bytes = std::fs::read(path)
+        .map_err(|source| AuthReadError::Io(ProtocolIo::at(Operation::ReadAuth, path, source)))?;
+    let fields = lock_record::fields(&bytes).ok_or(AuthReadError::Encoding)?;
+    match fields.get(lock_record::AUTH) {
+        Some(&"") => Ok(None),
+        Some(value) => AuthHash::parse(value)
+            .map(Some)
+            .ok_or(AuthReadError::InvalidHash),
+        None => Err(AuthReadError::MissingField),
+    }
 }
 
 /// The two paths the admission decision reads. Supplying them separately from
@@ -194,36 +225,32 @@ fn read_auth(path: Option<&Path>) -> Option<AuthHash> {
 /// isolated lock files without mutating process-global variables.
 #[derive(Debug)]
 struct ProtocolPaths {
-    lock_file: Option<PathBuf>,
-    compile_lock: Option<PathBuf>,
+    lock_file: PathBuf,
+    compile_lock: PathBuf,
 }
 
 impl ProtocolPaths {
-    fn from_home(home: Option<&Path>) -> Self {
-        Self {
-            lock_file: user_dirs::lock_file_at(home),
-            compile_lock: user_dirs::compile_lock_at(home),
-        }
+    fn from_home(home: Option<&Path>) -> Option<Self> {
+        Some(Self {
+            lock_file: user_dirs::lock_file_at(home)?,
+            compile_lock: user_dirs::compile_lock_at(home)?,
+        })
     }
 }
 
 /// The lease this compilation holds, kept alive across `exec`.
 ///
-/// Dropping this releases the share, so it is deliberately leaked on the
-/// admitted path: the descriptor must outlive the guard and be held by the
-/// compiler itself, which is what makes a drain wait for real compilation
-/// rather than for a wrapper that has already gone.
-struct Lease(RawFd);
+/// Closing the file releases the share once the last inherited reference is
+/// gone. A detached helper can keep it open past rustc's exit. Binding it to
+/// rustc's lifetime would require a separate supervisor that can survive
+/// wrapper exec and preserve Cargo's direct exit and signal semantics.
+struct Lease {
+    _file: std::fs::File,
+}
 
 impl Lease {
     /// Take a shared lease on the compile lock and make it survive `exec`.
-    ///
-    /// `None` on any infrastructure failure - the file cannot be opened, the
-    /// kernel refuses the lock, `CLOEXEC` cannot be cleared. All three mean
-    /// this execution will not participate in the protocol, and the caller
-    /// fails open: see [`decide`].
-    fn take(path: Option<&Path>) -> Option<Self> {
-        let path = path?;
+    fn take(path: &Path) -> Result<Self, ProtocolIo> {
         // Created if absent, and never unlinked or replaced by anyone: the
         // drain's proof is an exclusive flock on this *inode*, so a fresh inode
         // at the same path would split the exclusion in two.
@@ -233,13 +260,12 @@ impl Lease {
             .create(true)
             .truncate(false)
             .open(path)
-            .ok()?;
-        use std::os::fd::{AsRawFd, IntoRawFd};
+            .map_err(|source| ProtocolIo::at(Operation::OpenLease, path, source))?;
+        let fd = file.as_raw_fd();
         // SAFETY: flock on an fd owned by `file`, live for the call.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) } != 0 {
-            return None;
+        if unsafe { libc::flock(fd, libc::LOCK_SH) } != 0 {
+            return Err(ProtocolIo::last(Operation::FlockLease, path));
         }
-        let fd = file.into_raw_fd();
         // Clear CLOEXEC so the exec'd compiler inherits the share. flock
         // records live on the open file description, so the lock rides through
         // exec and is released by the kernel when the last holder of that
@@ -249,36 +275,95 @@ impl Lease {
         // compiler believing it leased when it did not, which is precisely the
         // overlap the lease exists to prevent. Release and let the caller fail
         // open explicitly instead.
-        // SAFETY: fd is open and owned by us until `exec` or `release`.
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFD);
-            if flags == -1 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == -1 {
-                libc::flock(fd, libc::LOCK_UN);
-                libc::close(fd);
-                return None;
-            }
-        }
-        Some(Self(fd))
-    }
-
-    /// Keep the descriptor open past this process, so the compiler we are about
-    /// to `exec` holds the share for its whole run.
-    ///
-    /// The default is [`Drop`] releasing it, so every path that does *not* admit
-    /// gives the lease back without having to remember to - a refused guard must
-    /// never sit on a share and delay the drain it just lost to.
-    fn leak(self) {
-        std::mem::forget(self);
+        exec_fd::clear_close_on_exec_with(fd, |step, source| {
+            let operation = match step {
+                exec_fd::FlagOperation::Read => Operation::GetLeaseFlags,
+                exec_fd::FlagOperation::Write => Operation::SetLeaseFlags,
+            };
+            ProtocolIo::at(operation, path, source)
+        })?;
+        Ok(Self { _file: file })
     }
 }
 
-impl Drop for Lease {
-    fn drop(&mut self) {
-        // SAFETY: fd is ours and still open; this type is not copyable and
-        // `leak` is the only way to skip this.
-        unsafe {
-            libc::flock(self.0, libc::LOCK_UN);
-            libc::close(self.0);
+enum Operation {
+    OpenLease,
+    FlockLease,
+    GetLeaseFlags,
+    SetLeaseFlags,
+    ReadAuth,
+    OpenHold,
+    ProbeHold,
+}
+
+struct ProtocolIo {
+    operation: Operation,
+    path: PathBuf,
+    source: io::Error,
+}
+
+impl ProtocolIo {
+    fn at(operation: Operation, path: &Path, source: io::Error) -> Self {
+        Self {
+            operation,
+            path: path.to_owned(),
+            source,
+        }
+    }
+
+    fn last(operation: Operation, path: &Path) -> Self {
+        Self::at(operation, path, io::Error::last_os_error())
+    }
+}
+
+impl fmt::Display for ProtocolIo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let action = match self.operation {
+            Operation::OpenLease => "open the compile lease",
+            Operation::FlockLease => "take the shared compile flock",
+            Operation::GetLeaseFlags => "get compile lease descriptor flags",
+            Operation::SetLeaseFlags => "clear close-on-exec on the compile lease",
+            Operation::ReadAuth => "read the brokkr lock record",
+            Operation::OpenHold => "open the brokkr lock",
+            Operation::ProbeHold => "probe the brokkr lock with a shared flock",
+        };
+        write!(
+            f,
+            "could not {action} ({:?}): {}",
+            self.path.as_os_str(),
+            self.source
+        )
+    }
+}
+
+enum LeaseFailure {
+    NoHome,
+    Io(ProtocolIo),
+}
+
+impl fmt::Display for LeaseFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoHome => f.write_str("HOME is unset or empty"),
+            Self::Io(error) => fmt::Display::fmt(error, f),
+        }
+    }
+}
+
+enum AuthReadError {
+    Io(ProtocolIo),
+    Encoding,
+    MissingField,
+    InvalidHash,
+}
+
+impl fmt::Display for AuthReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => fmt::Display::fmt(error, f),
+            Self::Encoding => f.write_str("the brokkr lock record is not UTF-8"),
+            Self::MissingField => f.write_str("the brokkr lock record has no auth field"),
+            Self::InvalidHash => f.write_str("the brokkr lock record has an invalid auth hash"),
         }
     }
 }
@@ -322,6 +407,10 @@ const EARLY_PRINTS: &[&str] = &[
     "stack-protector-strategies",
     "supported-crate-types",
 ];
+
+// The decision probe passes this to a stand-in compiler without querying the
+// toolchain. The source-level classifier tests pin the literal rustc spelling.
+const VERSION_PROBE_ARGS: &[&str] = &["-vV"];
 
 /// Long options (`--opt value` / `--opt=value`) a probe legitimately carries
 /// and that cannot, by themselves, request codegen or output.
@@ -463,7 +552,7 @@ fn classify(args: &[std::ffi::OsString]) -> Invocation {
 enum Decision {
     /// The human escape hatch. Outside the exclusion guarantee by design.
     Override,
-    /// Leased and the capability matched the live hold.
+    /// Leased, with a matching published capability and a held flock.
     Admitted(Lease),
     /// No hold is active; carry the lease into the compiler so a hold that
     /// starts after this decision drains this compilation before protected work.
@@ -475,29 +564,55 @@ enum Decision {
     /// IDE check) in flight at hold start now blocks the drain; the holder
     /// bounds that by reaping strays after a short first window
     /// (`DRAIN_REAP_AFTER` in `src/lock/hold_protocol.rs`), and those compilers were
-    /// going to be reaped after the drain regardless. Leases only exist for
-    /// compiles that started before the hold: once the flock is held, a new
-    /// compile sees the hold and is refused or admitted by capability.
+    /// going to be reaped after the drain regardless.
     Idle(Lease),
+    /// The lease is live but the hold probe could not establish liveness.
+    Unverified { lease: Lease, cause: ProtocolIo },
     /// The lease could not be established at all. Fails open, and this
     /// execution is outside the exclusion guarantee.
-    Unleased(&'static str),
+    Unleased(LeaseFailure),
     /// A hold is active and this process does not carry its capability.
-    Refused { lease: Lease, why: &'static str },
+    Refused { lease: Lease, why: Refusal },
+}
+
+enum Refusal {
+    Starting,
+    Auth(AuthReadError),
+    NoCapability,
+    InvalidCapability,
+    OtherHold,
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Starting => {
+                f.write_str("a brokkr hold is starting up and is not admitting compilers yet")
+            }
+            Self::Auth(error) => write!(f, "a brokkr hold is active but {error}"),
+            Self::NoCapability => f.write_str("this process carries no brokkr capability"),
+            Self::InvalidCapability => {
+                f.write_str("this process carries an invalid brokkr capability")
+            }
+            Self::OtherHold => {
+                f.write_str("this process carries a capability for a different hold")
+            }
+        }
+    }
 }
 
 fn decide() -> Decision {
     let home = user_dirs::home();
     let paths = ProtocolPaths::from_home(home.as_deref());
-    decide_with(&paths, |key| std::env::var_os(key))
+    decide_with(paths.as_ref(), |key| std::env::var_os(key))
 }
 
 /// The guard's admission decision, with filesystem locations and environment
 /// lookup supplied by the caller. Production passes the current user's lock
 /// paths and `var_os`; tests pass scratch paths and a fixed lookup table.
-fn decide_with<F>(paths: &ProtocolPaths, mut env: F) -> Decision
+fn decide_with<F>(paths: Option<&ProtocolPaths>, mut env: F) -> Decision
 where
-    F: FnMut(&str) -> Option<std::ffi::OsString>,
+    F: FnMut(&str) -> Option<OsString>,
 {
     // First, and before any lease: a hatch that needs working lock
     // infrastructure is useless exactly when it is needed.
@@ -508,13 +623,21 @@ where
     // Lease first, then check. Taking the share before reading the capability
     // is what makes the read meaningful: a new hold cannot republish the
     // capability without the exclusive lock this share excludes, so the value
-    // we read cannot change under us. Reading first and locking second is the
-    // stale-read race that sank two earlier designs.
-    let Some(lease) = Lease::take(paths.compile_lock.as_deref()) else {
-        return Decision::Unleased("the compile lease could not be taken");
+    // we read precedes any new protected work. A handoff can still replace
+    // the record with a draining marker. Reading first and locking second
+    // would allow a handoff to finish before we take the share.
+    // The holder owns creation of the state directory. Creating it here
+    // could turn a formerly unleased fail-open into a refusal or a wait if
+    // another hold acquires the newly reachable files first.
+    let Some(paths) = paths else {
+        return Decision::Unleased(LeaseFailure::NoHome);
+    };
+    let lease = match Lease::take(&paths.compile_lock) {
+        Ok(lease) => lease,
+        Err(error) => return Decision::Unleased(LeaseFailure::Io(error)),
     };
 
-    let published = read_auth(paths.lock_file.as_deref());
+    let published = read_auth(&paths.lock_file);
 
     // The flock is the sole authority on whether a hold exists, and it is
     // consulted *last* so it has the final word - the window between reading the
@@ -526,31 +649,39 @@ where
     // perfectly well-formed capability that matches nobody. Deciding on the
     // record alone refused every compile on the machine until something
     // rewrote the file. A leftover record is inert; only a live flock is a hold.
-    if !lock_is_held(paths.lock_file.as_deref()) {
-        return Decision::Idle(lease);
+    match probe_hold(&paths.lock_file) {
+        Ok(false) => return Decision::Idle(lease),
+        Err(cause) => return Decision::Unverified { lease, cause },
+        Ok(true) => {}
     }
 
     // A hold is active. An empty `auth` means it is still draining and admitting
     // nobody; a non-empty one must match the capability we carry.
-    let Some(published) = published else {
-        return Decision::Refused {
-            lease,
-            why: "a brokkr hold is starting up and is not admitting compilers yet",
-        };
-    };
-    match env(protocol::CAPABILITY_ENV).and_then(|nonce| nonce.into_string().ok()) {
-        Some(nonce) if Nonce::parse(&nonce).is_some_and(|nonce| nonce.auth_hash() == published) => {
-            Decision::Admitted(lease)
+    let published = match published {
+        Ok(Some(published)) => published,
+        Ok(None) => {
+            return Decision::Refused {
+                lease,
+                why: Refusal::Starting,
+            };
         }
-        Some(_) => Decision::Refused {
-            lease,
-            why: "this process carries a capability for a different hold",
+        Err(error) => {
+            return Decision::Refused {
+                lease,
+                why: Refusal::Auth(error),
+            };
+        }
+    };
+    let inherited = env(protocol::CAPABILITY_ENV).filter(|nonce| !nonce.is_empty());
+    let why = match inherited.as_deref() {
+        None => Refusal::NoCapability,
+        Some(nonce) => match nonce.to_str().and_then(Nonce::parse) {
+            Some(nonce) if nonce.auth_hash() == published => return Decision::Admitted(lease),
+            Some(_) => Refusal::OtherHold,
+            None => Refusal::InvalidCapability,
         },
-        None => Decision::Refused {
-            lease,
-            why: "this process carries no brokkr capability",
-        },
-    }
+    };
+    Decision::Refused { lease, why }
 }
 
 // The `/proc` ancestry walk that used to admit "anything under a process named
@@ -568,25 +699,16 @@ where
 /// conflict with each other, only with brokkr's exclusive hold; non-blocking,
 /// so the probe conflicts rather than queues. The fd drops (and any
 /// momentary shared hold releases) before the caller execs. A missing file
-/// or unset/empty `$HOME` reads as not held.
-fn lock_is_held(path: Option<&Path>) -> bool {
-    let Some(path) = path else {
-        return false;
-    };
-    let Ok(file) = std::fs::File::open(path) else {
-        return false;
-    };
-    use std::os::fd::AsRawFd;
+/// or syscall failure leaves the hold unverified.
+fn probe_hold(path: &Path) -> Result<bool, ProtocolIo> {
+    let file = std::fs::File::open(path)
+        .map_err(|source| ProtocolIo::at(Operation::OpenHold, path, source))?;
     // The same shared probe as `lockfile::status`: a status query can hold a
     // compatible shared lock but can never make this guard mistake an idle
     // interval for a live brokkr hold.
-    match lock_probe::try_shared(file.as_raw_fd()) {
-        Ok(acquired) => !acquired,
-        // Only EWOULDBLOCK demonstrates a conflicting owner. Every other
-        // flock failure says nothing about whether brokkr is running, and this
-        // guard fails open when lock infrastructure cannot answer.
-        Err(_) => false,
-    }
+    lock_probe::try_shared(file.as_raw_fd())
+        .map(|acquired| !acquired)
+        .map_err(|source| ProtocolIo::at(Operation::ProbeHold, path, source))
 }
 
 #[cfg(test)]
@@ -732,7 +854,7 @@ mod decision_tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{Decision, Nonce, ProtocolPaths, decide_with, lock_record, protocol};
+    use super::{Decision, Nonce, ProtocolPaths, Refusal, decide_with, lock_record, protocol};
 
     static NEXT_SCRATCH: AtomicU64 = AtomicU64::new(0);
     const NONCE: &str = "0123456789abcdef0123456789abcdef";
@@ -755,16 +877,18 @@ mod decision_tests {
 
         fn paths(&self, auth: Option<&str>) -> ProtocolPaths {
             let lock_file = self.0.join(protocol::LOCK_FILE);
-            let record = auth
-                .map(|auth| format!("{}={auth}\n", lock_record::AUTH))
-                .unwrap_or_default();
-            fs::write(&lock_file, record).unwrap();
+            let record = lock_record::Record {
+                auth: auth.unwrap_or_default().to_owned(),
+                draining: auth.is_none(),
+                ..lock_record::Record::default()
+            };
+            fs::write(&lock_file, record.encode()).unwrap();
 
             let compile_lock = self.0.join(protocol::COMPILE_LOCK_FILE);
             File::create(&compile_lock).unwrap();
             ProtocolPaths {
-                lock_file: Some(lock_file),
-                compile_lock: Some(compile_lock),
+                lock_file,
+                compile_lock,
             }
         }
     }
@@ -783,7 +907,7 @@ mod decision_tests {
     }
 
     fn decide_with_vars(paths: &ProtocolPaths, variables: &HashMap<String, OsString>) -> Decision {
-        decide_with(paths, |name| variables.get(name).cloned())
+        decide_with(Some(paths), |name| variables.get(name).cloned())
     }
 
     fn hold_exclusive(path: &Path) -> File {
@@ -800,13 +924,9 @@ mod decision_tests {
 
     #[test]
     fn override_is_checked_before_lock_infrastructure() {
-        let paths = ProtocolPaths {
-            lock_file: None,
-            compile_lock: None,
-        };
         let variables = vars(&[(protocol::CARGO_OVERRIDE_ENV, "1")]);
         assert!(matches!(
-            decide_with_vars(&paths, &variables),
+            decide_with(None, |name| variables.get(name).cloned()),
             Decision::Override
         ));
     }
@@ -815,8 +935,8 @@ mod decision_tests {
     fn missing_compile_lease_fails_open() {
         let scratch = Scratch::new();
         let paths = ProtocolPaths {
-            lock_file: None,
-            compile_lock: Some(scratch.0.join("missing/compile.lock")),
+            lock_file: scratch.0.join(protocol::LOCK_FILE),
+            compile_lock: scratch.0.join("missing").join(protocol::COMPILE_LOCK_FILE),
         };
         let variables = HashMap::new();
         assert!(matches!(
@@ -840,16 +960,13 @@ mod decision_tests {
     fn an_active_hold_without_a_published_hash_refuses() {
         let scratch = Scratch::new();
         let paths = scratch.paths(None);
-        let lock = hold_exclusive(paths.lock_file.as_deref().unwrap());
+        let lock = hold_exclusive(&paths.lock_file);
         let variables = HashMap::new();
         match decide_with_vars(&paths, &variables) {
-            Decision::Refused { lease, why } => {
-                assert_eq!(
-                    why,
-                    "a brokkr hold is starting up and is not admitting compilers yet"
-                );
-                drop(lease);
-            }
+            Decision::Refused {
+                lease,
+                why: Refusal::Starting,
+            } => drop(lease),
             _ => panic!("an active hold without a hash should refuse"),
         }
         drop(lock);
@@ -860,7 +977,7 @@ mod decision_tests {
         let auth = Nonce::parse(NONCE).unwrap().auth_hash();
         let scratch = Scratch::new();
         let paths = scratch.paths(Some(auth.as_str()));
-        let lock = hold_exclusive(paths.lock_file.as_deref().unwrap());
+        let lock = hold_exclusive(&paths.lock_file);
 
         let matching = vars(&[(protocol::CAPABILITY_ENV, NONCE)]);
         match decide_with_vars(&paths, &matching) {
@@ -870,13 +987,10 @@ mod decision_tests {
 
         let different = vars(&[(protocol::CAPABILITY_ENV, OTHER_NONCE)]);
         match decide_with_vars(&paths, &different) {
-            Decision::Refused { lease, why } => {
-                assert_eq!(
-                    why,
-                    "this process carries a capability for a different hold"
-                );
-                drop(lease);
-            }
+            Decision::Refused {
+                lease,
+                why: Refusal::OtherHold,
+            } => drop(lease),
             _ => panic!("a different capability should be refused"),
         }
         drop(lock);
@@ -886,7 +1000,7 @@ mod decision_tests {
     fn empty_manual_override_does_not_bypass_a_live_hold() {
         let scratch = Scratch::new();
         let paths = scratch.paths(None);
-        let lock = hold_exclusive(paths.lock_file.as_deref().unwrap());
+        let lock = hold_exclusive(&paths.lock_file);
         let variables = vars(&[(protocol::CARGO_OVERRIDE_ENV, "")]);
         match decide_with_vars(&paths, &variables) {
             Decision::Refused { lease, .. } => drop(lease),

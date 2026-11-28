@@ -5,14 +5,14 @@
 //! inheritable for one child. [`ReadHold`] reserves a run's inputs for
 //! reading with no child. Iterations also use the private-directory helper.
 
-use std::cell::RefCell;
 use std::io;
-use std::os::fd::RawFd;
+use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
 
 use super::paths::Spelled;
 use super::store::{Access, Disposition, Lease, Resource};
 use crate::error::DevError;
+use crate::process::spawn::SpawnLease;
 
 /// The spelling in stored typed benchmark `cli_args`. The history migration
 /// and the legacy launch fixtures both use it.
@@ -38,7 +38,7 @@ pub(crate) struct LaunchSpec {
 impl LaunchSpec {
     /// Admit a child with no declared resources. Still scan under the gate
     /// to reclaim free leases and refuse when a lease cannot be established.
-    pub(crate) fn admit_child(program: &Path) -> Result<Launched, DevError> {
+    pub(crate) fn admit_child() -> Result<Launched, DevError> {
         let store = super::store().ok_or_else(|| {
             DevError::Config("$HOME is not set: the launch lease store has nowhere to live".into())
         })?;
@@ -47,9 +47,6 @@ impl LaunchSpec {
         let lease = store
             .create(Vec::new())
             .map_err(|e| io_error("cannot create a launch lease", e))?;
-        if let Some(fd) = lease.fd() {
-            arm(fd, program);
-        }
         Ok(Launched {
             #[cfg(test)]
             args: Vec::new(),
@@ -75,17 +72,14 @@ impl LaunchSpec {
         }
     }
 
-    /// Admit one launch of `program` with `args` in `cwd`: refuse when an
-    /// existing reservation conflicts, make the lease and the private
-    /// directory, and arm the lease descriptor for the next spawn of
-    /// `program` on this thread. `disposable` are files the launcher adds to
-    /// this one launch beside the argv (a profiler's report, at a fresh
-    /// path): written by the child and removed with the lease, by its release
-    /// or by a later scan, like the private directory.
+    /// Admit one launch with `args` in `cwd`. Refuse when an existing
+    /// reservation conflicts, then make the lease and private directory.
+    /// The launcher adds fresh `disposable` paths, such as a profiler
+    /// report, to the lease. The child writes them and the lease's release
+    /// or a later scan removes them along with the private directory.
     #[cfg(test)]
     pub(crate) fn launch(
         &self,
-        program: &Path,
         args: &[String],
         cwd: &Path,
         disposable: &[PathBuf],
@@ -174,9 +168,6 @@ impl LaunchSpec {
                 .collect(),
             None => args.to_vec(),
         };
-        if let Some(fd) = lease.fd() {
-            arm(fd, program);
-        }
         Ok(Launched {
             args,
             lease: Some(lease),
@@ -184,8 +175,9 @@ impl LaunchSpec {
     }
 }
 
-/// One admitted launch. Release it with [`Launched::finish`] once its child
-/// has been reaped (or never spawned).
+/// One admitted launch. The spawn takes ownership and returns it with the
+/// child, or with the spawn error. Release it after reaping the child or
+/// after a failure to start.
 #[derive(Debug)]
 pub(crate) struct Launched {
     #[cfg(test)]
@@ -213,14 +205,17 @@ impl Launched {
         let Some(lease) = self.lease.take() else {
             return Ok(());
         };
-        if let Some(fd) = lease.fd() {
-            disarm(fd);
-        }
         let _serial = super::serialize()
             .map_err(|e| io_error("the launch could not release its lease", e))?;
         lease
             .release()
             .map_err(|e| io_error("the launch could not release its lease", e))
+    }
+}
+
+impl SpawnLease for Launched {
+    fn child_fd(&self) -> Option<BorrowedFd<'_>> {
+        self.lease.as_ref().and_then(Lease::fd)
     }
 }
 
@@ -438,85 +433,16 @@ fn mount_identity(path: &Path) -> io::Result<MountIdentity> {
     })
 }
 
-// ---------------------------------------------------------------------------
-// The descriptor handoff
-// ---------------------------------------------------------------------------
-
-struct Armed {
-    fd: RawFd,
-    program: PathBuf,
-}
-
-thread_local! {
-    /// The lease descriptor the next spawn of its program on this thread
-    /// inherits. Thread-local, so a spawn on another thread cannot take it.
-    static ARMED: RefCell<Option<Armed>> = const { RefCell::new(None) };
-}
-
-pub(super) fn arm(fd: RawFd, program: &Path) {
-    ARMED.with(|slot| {
-        *slot.borrow_mut() = Some(Armed {
-            fd,
-            program: program.to_path_buf(),
-        });
-    });
-}
-
-/// Clear the slot if it still holds `fd`, a lease about to be released whose
-/// child was never spawned; another lease armed since is left armed.
-pub(super) fn disarm(fd: RawFd) {
-    ARMED.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        if slot.as_ref().is_some_and(|armed| armed.fd == fd) {
-            *slot = None;
-        }
-    });
-}
-
-/// The lease descriptor armed for `program`, taken: the spawn choke point
-/// makes it inheritable for that one child. `None` for any other program.
-pub(crate) fn take_armed(program: &std::ffi::OsStr) -> Option<RawFd> {
-    ARMED.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        if slot
-            .as_ref()
-            .is_some_and(|armed| armed.program.as_os_str() == program)
-        {
-            slot.take().map(|armed| armed.fd)
-        } else {
-            None
-        }
-    })
-}
-
-/// Make `fd` survive the exec of `cmd`'s child only, keeping its other
-/// descriptor flags. A failure aborts that spawn.
-pub(crate) fn inherit_in_child(cmd: &mut std::process::Command, fd: RawFd) {
-    use std::os::unix::process::CommandExt as _;
-    // SAFETY: fcntl is async-signal-safe and touches only the child's copy of
-    // the descriptor table between fork and exec.
-    unsafe {
-        cmd.pre_exec(move || {
-            let flags = libc::fcntl(fd, libc::F_GETFD);
-            if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
     /// The full cycle against a real child spawned through the choke point
-    /// (`process::spawn::spawn`): the launch makes the private directory and
-    /// substitutes it; with the parent's own descriptor closed, only the
-    /// child's inherited one can keep the lease held, and a conflicting launch
-    /// is refused while it runs; the release after it exits removes the
-    /// directory.
+    /// (`process::spawn::spawn_reserved_for_test`). The lease substitutes
+    /// its private directory. Once the parent closes its descriptor, the
+    /// child keeps a conflicting launch from starting. Release after the
+    /// child exits removes the directory.
     #[test]
     fn a_launch_lends_its_lease_to_the_child_and_releases_after_it() {
         let _serial = crate::test_scratch::process_global_lock();
@@ -535,21 +461,18 @@ mod tests {
             "sh".to_owned(),
             PRIVATE_DIR_PLACEHOLDER.to_owned(),
         ];
-        let mut launched = spec.launch(program, &args, &root, &[]).unwrap();
+        let launched = spec.launch(&args, &root, &[]).unwrap();
         let dir = PathBuf::from(&launched.args[3]);
         assert!(dir.starts_with(&root) && dir.is_dir(), "{}", dir.display());
         let mut cmd = std::process::Command::new(program);
         cmd.args(&launched.args);
-        let mut child = crate::process::spawn::spawn(cmd, None).unwrap();
-        assert!(
-            take_armed(program.as_os_str()).is_none(),
-            "the spawn took the descriptor"
-        );
+        let child = crate::process::spawn::spawn_reserved_for_test(cmd, launched).unwrap();
+        let (mut child, mut launched) = child.into_parts_for_test();
         launched.close_own_hold_for_test();
 
         let rival = LaunchSpec::new(root.clone(), vec![out.clone()], Vec::new(), None);
         assert!(
-            rival.launch(program, &[], &root, &[]).is_err(),
+            rival.launch(&[], &root, &[]).is_err(),
             "the child's inherited descriptor alone keeps the lease held"
         );
 
@@ -559,13 +482,7 @@ mod tests {
         );
         launched.finish().unwrap();
         assert!(!dir.exists(), "released after the child exited");
-        assert!(
-            rival
-                .launch(program, &[], &root, &[])
-                .unwrap()
-                .finish()
-                .is_ok()
-        );
+        assert!(rival.launch(&[], &root, &[]).unwrap().finish().is_ok());
     }
 
     /// A disposable file the launcher names is reserved while the launch
@@ -575,27 +492,14 @@ mod tests {
         let _serial = crate::test_scratch::process_global_lock();
         let root = crate::test_scratch::scratch("reservations", "launch-extra");
         let report = root.join("report.json");
-        let program = Path::new("/bin/true");
         let spec = LaunchSpec::new(root.clone(), Vec::new(), Vec::new(), None);
         let launched = spec
-            .launch(program, &[], &root, std::slice::from_ref(&report))
+            .launch(&[], &root, std::slice::from_ref(&report))
             .unwrap();
         std::fs::write(&report, b"{}").unwrap();
         let err = super::super::guard::remove_file(&report).unwrap_err();
         assert!(super::super::guard::is_refusal(&err), "{err}");
         launched.finish().unwrap();
         assert!(!report.exists(), "removed with the lease");
-    }
-
-    #[test]
-    fn an_armed_descriptor_goes_only_to_its_own_program() {
-        arm(42, Path::new("/x/pbfhogg"));
-        assert_eq!(take_armed(std::ffi::OsStr::new("/x/osmium")), None);
-        assert_eq!(take_armed(std::ffi::OsStr::new("/x/pbfhogg")), Some(42));
-        assert_eq!(
-            take_armed(std::ffi::OsStr::new("/x/pbfhogg")),
-            None,
-            "taken once"
-        );
     }
 }

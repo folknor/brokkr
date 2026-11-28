@@ -1473,17 +1473,25 @@ include_ignored = false
             ..Default::default()
         };
         // --release (Some(false)) beats `[test] debug = true`.
-        assert!(!resolve_debug(Some(false), Some(&debug_cfg), None));
+        assert_eq!(
+            resolve_profile(Some(false), Some(&debug_cfg), None),
+            SweepProfile::Release
+        );
         // --debug (Some(true)) holds even when config says release.
-        assert!(resolve_debug(
-            Some(true),
-            Some(&TestConfig::default()),
-            None
-        ));
+        assert_eq!(
+            resolve_profile(Some(true), Some(&TestConfig::default()), None),
+            SweepProfile::Dev
+        );
         // The CLI also beats a sweep's own pinned profile - the
         // per-invocation answer is the most specific one there is.
-        assert!(resolve_debug(Some(true), None, Some(SweepProfile::Release)));
-        assert!(!resolve_debug(Some(false), None, Some(SweepProfile::Dev)));
+        assert_eq!(
+            resolve_profile(Some(true), None, Some(SweepProfile::Release)),
+            SweepProfile::Dev
+        );
+        assert_eq!(
+            resolve_profile(Some(false), None, Some(SweepProfile::Dev)),
+            SweepProfile::Release
+        );
     }
 
     #[test]
@@ -1496,18 +1504,16 @@ include_ignored = false
             debug: true,
             ..Default::default()
         };
-        assert!(!resolve_debug(
-            None,
-            Some(&debug_cfg),
-            Some(SweepProfile::Release)
-        ));
+        assert_eq!(
+            resolve_profile(None, Some(&debug_cfg), Some(SweepProfile::Release)),
+            SweepProfile::Release
+        );
         // And the mirror: brokkr's own default is release, so a sweep that
         // pins dev (for compile speed) gets dev with no flag either.
-        assert!(resolve_debug(
-            None,
-            Some(&TestConfig::default()),
-            Some(SweepProfile::Dev)
-        ));
+        assert_eq!(
+            resolve_profile(None, Some(&TestConfig::default()), Some(SweepProfile::Dev)),
+            SweepProfile::Dev
+        );
     }
 
     #[test]
@@ -1517,11 +1523,17 @@ include_ignored = false
             ..Default::default()
         };
         // No CLI flag, no sweep profile: `[test] debug = true` decides.
-        assert!(resolve_debug(None, Some(&debug_cfg), None));
+        assert_eq!(
+            resolve_profile(None, Some(&debug_cfg), None),
+            SweepProfile::Dev
+        );
         // No CLI flag, config defaults to release.
-        assert!(!resolve_debug(None, Some(&TestConfig::default()), None));
+        assert_eq!(
+            resolve_profile(None, Some(&TestConfig::default()), None),
+            SweepProfile::Release
+        );
         // No CLI flag, no `[test]` section at all -> release.
-        assert!(!resolve_debug(None, None, None));
+        assert_eq!(resolve_profile(None, None, None), SweepProfile::Release);
     }
 
     #[test]
@@ -1662,7 +1674,6 @@ include_ignored = false
         hung.reason = TimeoutReason::Watched;
         hung.attribution = Attribution::Suspect {
             name: "tests::hang".into(),
-            stale: false,
         };
         assert!(
             hung_test_tag(&shape, &hung).is_none(),

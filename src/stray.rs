@@ -17,8 +17,11 @@ use std::path::{Path, PathBuf};
 use crate::error::{DevError, EXIT_FAILURE};
 use crate::output;
 pub(crate) use crate::process::ReaperExemptions;
-use crate::process::{ProcIdentity, ProcStat};
+use crate::process::{ProcIdentity, ProcStat, REAP_SAMPLE_LIMIT, ReapFailures};
 
+// Classification must reach a proven ancestry boundary. Expansion is a
+// separate best-effort policy: stop following a root after 64 edges while
+// retaining the independently classified roots deeper in the tree.
 const ANCESTRY_DEPTH_LIMIT: usize = 256;
 const DESCENDANT_DEPTH_LIMIT: usize = 64;
 
@@ -270,6 +273,8 @@ fn read_proc() -> Result<HashMap<u32, ProcEntry>, ScanRefusal> {
         return Err(ScanRefusal::ProcNamespace);
     }
     let snapshot = crate::process::ProcTable::snapshot().map_err(ScanRefusal::Proc)?;
+    // An incomplete unrelated row cannot block all stray cleanup. A target
+    // still needs its own verified ancestry and current blocking evidence.
     let table: HashMap<_, _> = snapshot
         .iter()
         .map(|(&pid, stat)| {
@@ -531,19 +536,23 @@ fn collect_descendants(
 
 #[derive(Default)]
 struct ReapReport<'a> {
+    roots_signalled: usize,
     strays_signalled: Vec<&'a Stray>,
     descendants_signalled: usize,
     gone: usize,
-    not_signalled: usize,
+    failures: ReapFailures,
 }
 
 impl ReapReport<'_> {
     fn sent(&self) -> usize {
-        self.strays_signalled.len() + self.descendants_signalled
+        self.roots_signalled + self.descendants_signalled
     }
 }
 
 fn kill<'a>(strays: &'a [Stray], scope: ReapScope<'_>) -> Result<ReapReport<'a>, ScanRefusal> {
+    // Selection and delivery use different points in time. The manual list
+    // may take time to print, and an automatic root may have entered a
+    // protected tree or stopped blocking the hold while we checked its fds.
     let table = read_proc()?;
     let ownership = current_ownership(&table)?;
     let fresh: HashMap<_, _> = classify(&table, ownership)
@@ -562,7 +571,9 @@ fn kill<'a>(strays: &'a [Stray], scope: ReapScope<'_>) -> Result<ReapReport<'a>,
         } else if crate::process::generation(stray.identity) == crate::process::Generation::Gone {
             report.gone += 1;
         } else {
-            report.not_signalled += 1;
+            report
+                .failures
+                .record(|| format!("PID {} no longer qualifies for the reap", stray.pid));
         }
     }
     if targets.is_empty() {
@@ -590,13 +601,18 @@ fn kill<'a>(strays: &'a [Stray], scope: ReapScope<'_>) -> Result<ReapReport<'a>,
         match signal(identity, stray.map(|s| s.comm.as_str())) {
             SignalResult::Sent => {
                 if let Some(stray) = stray {
-                    report.strays_signalled.push(stray);
+                    report.roots_signalled += 1;
+                    if report.strays_signalled.len() < REAP_SAMPLE_LIMIT {
+                        report.strays_signalled.push(stray);
+                    }
                 } else {
                     report.descendants_signalled += 1;
                 }
             }
             SignalResult::Gone => report.gone += 1,
-            SignalResult::Unsent => report.not_signalled += 1,
+            SignalResult::Unsent(reason) => report
+                .failures
+                .record(|| format!("PID {}: {reason}", identity.pid().get())),
         }
     }
     Ok(report)
@@ -605,31 +621,39 @@ fn kill<'a>(strays: &'a [Stray], scope: ReapScope<'_>) -> Result<ReapReport<'a>,
 enum SignalResult {
     Sent,
     Gone,
-    Unsent,
+    Unsent(String),
 }
 
 fn signal(identity: ProcIdentity, expected_comm: Option<&str>) -> SignalResult {
     let pid = identity.pid();
-    if let Ok(stat) = ProcStat::read(pid) {
-        if stat.identity() != identity {
-            return SignalResult::Gone;
+    let reason = match ProcStat::read(pid) {
+        Ok(stat) => {
+            if stat.identity() != identity {
+                return SignalResult::Gone;
+            }
+            if expected_comm.is_some_and(|comm| comm != stat.comm())
+                || protection(pid.get(), stat.comm()) != Protection::None
+                || !same_user(Path::new(&format!("/proc/{}", pid.get())))
+            {
+                return SignalResult::Unsent(
+                    "process name, ownership or protection changed".into(),
+                );
+            }
+            match crate::process::kill_verified(identity, libc::SIGKILL) {
+                Ok(crate::process::Delivery::Signalled) => return SignalResult::Sent,
+                Ok(crate::process::Delivery::Exited) => return SignalResult::Gone,
+                Ok(crate::process::Delivery::Unverified) => {
+                    "could not verify process identity".into()
+                }
+                Err(error) => error.to_string(),
+            }
         }
-        if expected_comm.is_some_and(|comm| comm != stat.comm())
-            || protection(pid.get(), stat.comm()) != Protection::None
-            || !same_user(Path::new(&format!("/proc/{}", pid.get())))
-        {
-            return SignalResult::Unsent;
-        }
-        match crate::process::kill_verified(identity, libc::SIGKILL) {
-            Ok(crate::process::Delivery::Signalled) => return SignalResult::Sent,
-            Ok(crate::process::Delivery::Exited) => return SignalResult::Gone,
-            _ => {}
-        }
-    }
+        Err(error) => error.to_string(),
+    };
     if crate::process::generation(identity) == crate::process::Generation::Gone {
         SignalResult::Gone
     } else {
-        SignalResult::Unsent
+        SignalResult::Unsent(reason)
     }
 }
 
@@ -648,16 +672,20 @@ fn reap_line(report: &ReapReport<'_>) -> String {
     }
     let mut line = format!(
         "SIGKILL sent to {}",
-        output::count(report.strays_signalled.len(), "stray cargo process")
+        output::count(report.roots_signalled, "stray cargo process")
     );
     if !comms.is_empty() {
-        let comms = comms
+        let mut comms = comms
             .into_iter()
             .map(|(comm, n)| {
                 let comm = crate::lockfile::observe::sanitize(comm);
                 if n > 1 { format!("{comm} x{n}") } else { comm }
             })
             .collect::<Vec<_>>();
+        let omitted = report.roots_signalled - report.strays_signalled.len();
+        if omitted > 0 {
+            comms.push(format!("{omitted} more"));
+        }
         line.push_str(&format!(
             " ({}) started by {}",
             comms.join(", "),
@@ -673,25 +701,41 @@ fn reap_line(report: &ReapReport<'_>) -> String {
     if report.gone > 0 {
         line.push_str(&format!(", {} already gone", report.gone));
     }
-    if report.not_signalled > 0 {
+    if report.failures.count() > 0 {
         line.push_str(&format!(
-            ", {} could not be signalled",
-            report.not_signalled
+            ", {} could not be signalled ({})",
+            report.failures.count(),
+            report.failures
         ));
     }
     line
 }
 
 fn reap_automatically(scope: ReapScope<'_>) -> bool {
-    if let Ok(strays) = find(scope)
-        && !strays.is_empty()
-        && let Ok(report) = kill(&strays, scope)
-        && report.sent() > 0
-    {
-        output::strays_msg(&reap_line(&report));
-        return true;
+    let strays = match find(scope) {
+        Ok(strays) if strays.is_empty() => return false,
+        Ok(strays) => strays,
+        Err(error) => {
+            output::detail(&DevError::from(error).to_string());
+            return false;
+        }
+    };
+    match kill(&strays, scope) {
+        Ok(report) if report.sent() > 0 => {
+            output::strays_msg(&reap_line(&report));
+            true
+        }
+        Ok(report) => {
+            if report.failures.count() > 0 {
+                output::detail(&reap_line(&report));
+            }
+            false
+        }
+        Err(error) => {
+            output::detail(&DevError::from(error).to_string());
+            false
+        }
     }
-    false
 }
 
 /// Only visible Cargo directory locks and build-script artifacts in the
@@ -749,7 +793,7 @@ pub fn cmd_strays(kill_them: bool) -> Result<(), DevError> {
     if kill_them {
         let report = kill(&strays, ReapScope::Host)?;
         output::strays_msg(&reap_line(&report));
-        if report.not_signalled > 0 {
+        if report.failures.count() > 0 {
             return Err(DevError::ExitCode(EXIT_FAILURE));
         }
     } else {
@@ -1009,6 +1053,7 @@ mod tests {
         ]);
         let strays = classify(&t, foreign());
         let line = reap_line(&ReapReport {
+            roots_signalled: strays.len(),
             strays_signalled: strays.iter().collect(),
             ..ReapReport::default()
         });

@@ -50,14 +50,18 @@ missing or fails, never error the run, as the ccu phases do.
 and reverse Normal-kind adjacency. brokkr deserializes the subset deps
 needs with no extra crate dependency. A resolving query requires a graph
 with valid package and node references. The `--no-deps` query has workspace
-facts and no resolve graph. Both queries validate the paths that brokkr
-uses before indexing the snapshot.
+facts and a null resolve field. Both queries validate the paths that
+brokkr uses and distinguish a missing package source from Cargo's null
+for local packages. Live resolved edges require both kind and target
+fields. Cargo uses null for the Normal kind and for an unconditional edge.
 
 The snapshot parses package sources once and shares them with host
 projections. Git and path audits and focus read the same `PackageSource`.
 The unknown case retains the raw source string, as does the Git focus label.
-Dependency rules read declared dependency kinds separately. Fixture lint
-uses the wire source string to compare lock identities and report origins.
+Dependency rules read declared dependency kinds separately. An omitted
+declared kind maps to Unknown. Fixture lint uses the shared package
+classification for path checks and the wire source string for lock
+identities and origin diagnostics.
 
 Focus enumerates simple reverse Normal paths with per-path ancestry so
 converging routes stay visible. Each route stops at its first member. The
@@ -70,11 +74,21 @@ Duplicate detection computes Normal reachability once before grouping
 packages by name and version. Its workspace-anchor walk visits each
 nonmember once because its output is a set of anchors.
 
-Host-filtered views are projected from the same resolving snapshot using
-its target selectors. A cfg selector the host evaluator can't decide is
-kept, so filtering errs toward showing an edge. `src/cargo/rustc.rs` owns the
-cached host, release and commit parse from the rustc selected in the project
-directory.
+Deps loads one resolving snapshot. The shared projection walks reachable
+nodes from the workspace members and evaluates each distinct selector once.
+It follows edges with a retained kind and builds one graph index from the
+result. The projection records undecided selectors so the report can
+identify retained uncertain edges. Cargo resolves features before emitting
+its own target-filtered graph, so the in-process view can differ from a
+separate Cargo query.
+
+`src/cargo/rustc.rs` caches successful version probes. The cache key samples
+the working directory, visible compiler and wrapper executables, and
+toolchain pin. The metadata key also samples ancestor manifests and Cargo
+config entry points, plus ancestor lockfiles for locked queries. These
+stat-only checks avoid resolving config includes or walking package trees
+on a cache hit. Use fresh queries where an operation changes inputs during
+one invocation.
 
 `workspace_dep` reads manifests with the `toml_edit`-based `ManifestDeps`
 walker in `src/manifest.rs`, the same one the `[manifest]` convention checks
@@ -107,7 +121,9 @@ workspace target. For different path spellings, the walk compares cached
 canonical directory paths. Cargo encodes both an omitted requirement and an explicit
 wildcard as `req = "*"`. For an ambiguous dev edge, the phase reads the
 member's manifest and follows workspace inheritance before checking for a
-version.
+version. If the member declaration or its inherited workspace declaration is
+missing, brokkr reports a metadata contract error: assuming either answer
+would invent the edge's verdict.
 
 An unknown declared dependency kind on a local edge between publishable
 members produces a metadata contract error. The kind controls whether the
@@ -125,7 +141,8 @@ after each fix make the loop sound.
 `brokkr check`'s `publish_cycle` phase calls the same function and renderer,
 so the two commands can't disagree about a tree. Keep it one function.
 
-`scripts/publish-cycle-fixture.py` writes a throwaway workspace in either
-shape for manual end-to-end checks. Run the audit from outside an active
-brokkr command. A script check holds the global lock, and the lock protocol
-refuses a child command that requires the same lock.
+`scripts/publish-cycle-fixture.py` creates a new throwaway workspace in either
+shape for manual end-to-end checks. Choose an unused output path for each
+shape. Run the audit from outside an active brokkr command. A script check
+holds the global lock, and the lock protocol refuses a child command that
+requires the same lock.

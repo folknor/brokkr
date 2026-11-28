@@ -112,7 +112,10 @@ pub enum AcquireRefusal {
     /// holder's recorded command, when its record could be read.
     #[cfg_attr(
         not(test),
-        allow(dead_code, reason = "only the test-only non-blocking acquire builds it")
+        allow(
+            dead_code,
+            reason = "only the test-only non-blocking acquire builds it"
+        )
     )]
     Busy {
         holder: Option<String>,
@@ -121,7 +124,10 @@ pub enum AcquireRefusal {
     /// admission busy, so taking the lock would pass a waiter.
     #[cfg_attr(
         not(test),
-        allow(dead_code, reason = "only the test-only non-blocking acquire builds it")
+        allow(
+            dead_code,
+            reason = "only the test-only non-blocking acquire builds it"
+        )
     )]
     QueueBusy,
     InsideCompilation {
@@ -137,7 +143,10 @@ pub enum AcquireRefusal {
     },
     #[cfg_attr(
         not(test),
-        allow(dead_code, reason = "only the test-only non-blocking acquire builds it")
+        allow(
+            dead_code,
+            reason = "only the test-only non-blocking acquire builds it"
+        )
     )]
     LockFlock {
         source: io::Error,

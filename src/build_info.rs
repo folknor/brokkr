@@ -73,23 +73,20 @@ pub(crate) fn sample(package_dir: &Path) -> Result<Option<Stamp>, DevError> {
         return Ok(None);
     };
     let toplevel = PathBuf::from(std::ffi::OsStr::from_bytes(&toplevel));
-    let Some(sha) = git_line(
-        &toplevel,
-        &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
-        // Git's quiet exit 1 covers both unborn and other unresolvable HEADs.
-        // Leave the install unstamped because Git supplies no commit to name.
-        |ending, stderr| ending == ProcessEnding::Code(1) && stderr.is_empty(),
-    )?
-    else {
+    let Some(sha) = install_head(&toplevel)? else {
         return Ok(None);
     };
-    let state = TreeState::read_for_install(&toplevel).ok_or_else(|| {
-        DevError::Build(format!(
-            "cannot read git status of {} for the build stamp",
+    let state = TreeState::read_for_install(&toplevel)?;
+    let dirty = state.for_install();
+    // Install can take action on an inconsistent observation before it
+    // publishes a bin. Guard both the status read and the checks of HEAD blobs.
+    if install_head(&toplevel)?.as_deref() != Some(sha.as_slice()) {
+        return Err(DevError::Build(format!(
+            "checkout moved while sampling the build stamp in {}; retry install",
             crate::output::path(&toplevel)
-        ))
-    })?;
-    let stamp = BuildStamp::from_commit(&sha, !state.for_install()).ok_or_else(|| {
+        )));
+    }
+    let stamp = BuildStamp::from_commit(&sha, !dirty).ok_or_else(|| {
         DevError::Build(format!(
             "git returned an invalid commit id for HEAD of {}: {:?}",
             crate::output::path(&toplevel),
@@ -99,6 +96,16 @@ pub(crate) fn sample(package_dir: &Path) -> Result<Option<Stamp>, DevError> {
     Ok(Some(Stamp {
         content: format!("{stamp}\n"),
     }))
+}
+
+fn install_head(toplevel: &Path) -> Result<Option<Vec<u8>>, DevError> {
+    git_line(
+        toplevel,
+        &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+        // Git's quiet exit 1 covers both unborn and other unresolvable HEADs.
+        // Leave the install unstamped because Git supplies no commit to name.
+        |ending, stderr| ending == ProcessEnding::Code(1) && stderr.is_empty(),
+    )
 }
 
 /// Read Git's line as bytes so checkout paths retain their original names.
@@ -128,6 +135,7 @@ fn git_line(
                 stderr.trim()
             )));
         }
+        Err(DevError::Interrupted) => return Err(DevError::Interrupted),
         Err(error) => {
             return Err(DevError::Build(format!(
                 "cannot run git {operation} in {} for the build stamp: {error}",

@@ -141,7 +141,7 @@ fn run_test_phase(
         );
         // A failed finish vetoes accounting even if the observation stream
         // happened to contain passing terminals for all planned tests.
-        tap.record(JournalRecord::LaneFinished { lane: i, passed: matches!(lane, Ok(true)) });
+        tap.finish(matches!(lane, Ok(true)));
         // A green run never printed this sweep's shape, so a failure leaving
         // the lane - a red test, or any error: a pre-build, a lane refusal, a
         // spawn failure - names it here, once, whatever path it took.
@@ -267,6 +267,7 @@ fn build_lane_support(
     env: &LaneEnv,
     owners: &OwnerIndex,
 ) -> Result<Vec<SupportArtifact>, DevError> {
+    let support_args = ForwardedArgs::parse(a.extra_args).support_config_args(sweep, &env.config_args);
     let mut support: Vec<SupportArtifact> = Vec::new();
     for req in a.attempt.support() {
         support.extend(run_sweep_pre_build(
@@ -274,7 +275,7 @@ fn build_lane_support(
             sweep,
             req,
             &env.env,
-            &env.config_args,
+            &support_args,
             owners,
             a.commands,
         )?);
@@ -301,7 +302,8 @@ fn run_test_lane(
     timings: Option<&mut Vec<TestTiming>>,
 ) -> Result<bool, DevError> {
     let sweep = a.sweep;
-    refuse_target_sweep_args(sweep, &ForwardedArgs::parse(a.extra_args))?;
+    let forwarded = ForwardedArgs::parse(a.extra_args);
+    refuse_target_sweep_args(sweep, &forwarded)?;
     // A lane whose up-front preparation failed has no inventory and is not
     // prepared a second time: preparing lists (executes) every binary, so a
     // retry would run each listing twice in one invocation. A lane that needs a
@@ -342,14 +344,24 @@ fn run_test_lane(
     // `cargo test` is ever reached.
     let env = match prepared {
         Some(p) => p.env.clone(),
-        None => lane_env(&inputs, sweep)?,
+        None => lane_env(&inputs, sweep, &forwarded)?,
     };
     let kind = lane_kind(sweep);
     let needs_selection = matches!(kind, LaneKind::Parallel | LaneKind::Isolated | LaneKind::Nextest);
-    // Decided once per lane: the route below and every run of the lane read
-    // the same answer, so a lane routed to verify at the shim gets the shim.
+    // Preparation used this Cargo config snapshot for its shim decision.
+    // Reuse it for the route and the launch so a second discovery cannot
+    // change the answer between listing and execution.
+    let decide_shim = || {
+        if sweep.lane_exec().threads().is_some_and(crate::profile::Threads::is_cargo_mediated) {
+            SerialShim::CargoThreaded
+        } else if let Some(reason) = serial_shim_fallback_with_config(&forwarded, &env.launch_config) {
+            SerialShim::Unavailable(reason)
+        } else {
+            SerialShim::Attach
+        }
+    };
     let shim = matches!(kind, LaneKind::Serial | LaneKind::DocOnly)
-        .then(|| SerialShim::decide(a.project_root, sweep, a.extra_args, &env.env));
+        .then(decide_shim);
     // A stop during the reads ends the lane as a stop, not as drift.
     let snapshot_holds = |p: &PreparedLane| -> Result<bool, DevError> {
         match p.snapshot.as_ref() {
@@ -480,7 +492,7 @@ fn run_test_lane(
             timings,
             prepared,
             gated_support.as_deref(),
-            &shim.unwrap_or_else(|| SerialShim::decide(a.project_root, sweep, a.extra_args, &env.env)),
+            &shim.unwrap_or_else(decide_shim),
             tap,
         ),
     }

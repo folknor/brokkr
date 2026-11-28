@@ -10,10 +10,10 @@
 //! and the library excuse an entry from registration only, never a bench
 //! from placement.
 //!
-//! A bench's script is judged by its [`Location`] at check time, the one
-//! identity both directions and [`super::test_overlaps`] compare: the
-//! loaded `script_file` keeps its joined spelling when its directory did not
-//! resolve at load, and that directory may exist by the time the check runs.
+//! A bench's script is judged by its [`Location`] at check time. The loaded
+//! `script_file` keeps its joined spelling when its directory did not resolve
+//! at load, and that directory may exist by the time the check runs. Contract
+//! test overlap checks that location and also compares file identity.
 //!
 //! An entry is its location, the canonical directory it sits in plus its
 //! name as spelled, never what it links to: a link `alias.lua` to a
@@ -665,8 +665,10 @@ mod tests {
             [("inline".to_owned(), scratch.join("brokkr.toml"))]
         );
         // The overlap of a test with a bench is judged by the same location.
+        let test = root.join("fam/dotted.lua");
+        let held = std::fs::File::open(&test).unwrap();
         let overlaps =
-            super::super::test_overlaps(&[root.join("fam/dotted.lua")], &benches, &BTreeSet::new());
+            super::super::TestOverlaps::new(&benches, BTreeSet::new()).findings(&test, &held);
         assert_eq!(
             overlaps,
             [ScriptFinding {

@@ -23,10 +23,7 @@
 //! table does outrank it, the injection is inert and the phase renders as
 //! before - slower, never wrong.
 //!
-//! The first probe to reach the cache still uses the legacy tool lookup
-//! and the phase's deadline. Changing the selection can activate flag
-//! placement that refuses a string-valued rustdocflags setting, or add
-//! rendering to a previously lint-only run.
+//! The probe runs under the rustdoc phase's deadline.
 
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
@@ -71,6 +68,11 @@ impl Capability {
 /// Whether the first probe listed `--check`. `env` supplies that probe's
 /// explicit `RUSTDOC`, ahead of the process's own.
 pub fn supported(project_root: &Path, env: &[(String, String)]) -> bool {
+    // Cargo also resolves CARGO_BUILD_RUSTDOC and build.rustdoc. Keep the
+    // first answer from this lookup for compatibility: probing Cargo's tool
+    // can enable --check where it was previously off, invoking flag placement
+    // that refuses a string-valued build.rustdocflags. A change to tool
+    // selection and caching would need an explicit opt-in.
     static CACHE: OnceLock<Capability> = OnceLock::new();
     let capability = CACHE.get_or_init(|| {
         let program = env
@@ -127,27 +129,21 @@ fn help_lists_check(help: &str) -> bool {
 /// for real docs: a plain `cargo doc` carries different rustdocflags, so its
 /// fingerprint differs and it renders over it.
 ///
-/// Not every reported unit ran under `--check`, and that is accepted, not a
-/// gap. Under `--target` cargo hands a host unit (a proc-macro crate's doc
-/// unit) no rustdocflags from any source - they have no host counterpart,
-/// and `target-applies-to-host` reaches host units only when no target is
-/// requested - so it renders, as it would under a plain `cargo doc --target`;
-/// the same holds for any unit when the injection was inert. The
-/// fingerprint argument above does not cover such a unit, since a plain
-/// `cargo doc` can share its flags; what covers it is that it rendered. Its
-/// real `index.html` lives where cargo put it, so either this path is that
-/// page, present and so never replaced, with only its mtime rewound (at worst
-/// a redundant re-documentation next run), or this path misses it (cargo
-/// documents a host unit into the host doc dir, not `<triple>/doc`) and the
-/// placeholder is a stray file that unit never uses as its output. Skipping
-/// such units would change nothing cargo judges, so they are stamped too.
+/// Cargo reports the artifact of a doc unit without its effective rustdoc
+/// mode or expected path. With `--target`, a host proc-macro doc unit runs
+/// without rustdocflags and writes to the host doc directory. A unit whose
+/// injected flags were shadowed can render too. A stamp preserves the
+/// contents of a rendered page it finds, but still changes its mtime.
+/// Keep the shared target to reuse the sweep's builds under the phase deadline.
+/// Cargo would need to report each unit's lint-only mode and output path,
+/// or own freshness for lint-only doc units, to give us exact evidence.
 ///
-/// Cargo's artifact message for a doc unit carries `"filenames": []`, so the
-/// path is rebuilt the way cargo names it: `<doc_dir>/<crate>/index.html`,
-/// the crate being the target name with `-` as `_`. Use the triple subdir
-/// for a `[[check]] target` sweep. A wrong guess (an
-/// ambient `build.target` triple also moves docs there) leaves the unit dirty -
-/// the slow direction, never the wrong one.
+/// For a doc artifact with `"filenames": []`, infer
+/// `<doc_dir>/<crate>/index.html` using the target name with `-` as `_`.
+/// Use the triple subdirectory for an explicit `[[check]] target` sweep.
+/// Host units and ambient `build.target` can put the real output elsewhere.
+/// Such a guess can leave a stray placeholder or touch another page of the
+/// same name, and does not make the intended unit fresh.
 pub fn stamp_outputs(stdout: &str, target_dir: &Path, triple: Option<&str>, started: SystemTime) {
     let names = documented_targets(stdout);
     if names.is_empty() {
@@ -252,30 +248,37 @@ fn stamp_index(dir: &File, started: SystemTime) -> io::Result<()> {
 const PLACEHOLDER: &str = "<!-- placeholder written by brokkr's rustdoc lint run (rustdoc --check \
 renders nothing); run cargo doc to render this crate's documentation -->\n";
 
-/// The target names of the units cargo actually ran (not fresh), from its
-/// `--message-format=json` stream. With `--no-deps` every artifact cargo
-/// reports for a run is a doc unit; dependencies are only checked, and those
-/// arrive as `build-script-executed` or fresh check artifacts.
+/// The target names of doc units that ran. Under `cargo doc --no-deps`,
+/// require the doc-unit artifact shape with an explicitly empty file list.
 fn documented_targets(stdout: &str) -> Vec<String> {
+    use crate::cargo_json::{CargoEvent, cargo_lines};
+
     let mut out = Vec::new();
-    for line in stdout.lines() {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        if v.get("reason").and_then(serde_json::Value::as_str) != Some("compiler-artifact")
-            || v.get("fresh").and_then(serde_json::Value::as_bool) != Some(false)
+    for line in cargo_lines(stdout) {
+        // A stamp writes to disk. Keep the original JSON whitespace rule
+        // even though diagnostic ingestion accepts other leading whitespace.
+        if !line
+            .text
+            .trim_start_matches([' ', '\t', '\r'])
+            .starts_with('{')
         {
             continue;
         }
-        let doc = v
+        let CargoEvent::CompilerArtifact(record) = line.event else {
+            continue;
+        };
+        if record.get("fresh").and_then(serde_json::Value::as_bool) != Some(false) {
+            continue;
+        }
+        let doc = record
             .get("target")
             .and_then(|t| t.get("doc"))
             .and_then(serde_json::Value::as_bool);
-        let name = v
+        let name = record
             .get("target")
             .and_then(|t| t.get("name"))
             .and_then(serde_json::Value::as_str);
-        let no_outputs = v
+        let no_outputs = record
             .get("filenames")
             .and_then(serde_json::Value::as_array)
             .is_some_and(Vec::is_empty);

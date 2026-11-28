@@ -8,6 +8,11 @@ use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
+// The results server decodes the install stamp and sends the full ID.
+#[allow(dead_code)]
+#[path = "git/provenance.rs"]
+pub(crate) mod provenance;
+
 /// The on-disk section name, also used in the installer's objcopy command.
 pub(crate) const SECTION: &str = ".brokkr.build_info";
 /// Opening this path keeps the running inode readable after replacement.
@@ -15,7 +20,8 @@ pub(crate) const RUNNING_EXE: &str = "/proc/self/exe";
 
 const MAX_STAMP_LEN: usize = b"sha ".len() + 64 + b" clean y\n".len();
 
-/// Install-time provenance for one checkout.
+/// Install-time provenance for one checkout. The ELF and server formats
+/// describe a completed observation as a full ID and a known clean bit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BuildStamp {
     commit: String,
@@ -24,7 +30,7 @@ pub(crate) struct BuildStamp {
 
 impl BuildStamp {
     pub(crate) fn from_commit(commit: &[u8], clean: bool) -> Option<Self> {
-        if !matches!(commit.len(), 40 | 64) || !commit.iter().all(u8::is_ascii_hexdigit) {
+        if !provenance::valid_object_id(commit) {
             return None;
         }
         Some(Self {

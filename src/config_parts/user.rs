@@ -27,17 +27,23 @@
 #[cfg(not(test))]
 const USER_CONFIG_ENV: &str = "BROKKR_USER_CONFIG";
 
-/// Path to the user-wide config: `$XDG_CONFIG_HOME/brokkr/brokkr.toml`,
-/// falling back to `$HOME/.config/brokkr/brokkr.toml`.
-///
-/// `None` means there is no user-wide layer to look for: either
-/// `BROKKR_USER_CONFIG` is set to the empty string (an explicit opt-out), or
-/// neither `XDG_CONFIG_HOME` nor `HOME` is set, which is a sandbox, not an
-/// error. An empty or relative `XDG_CONFIG_HOME` counts as unset, per the XDG
-/// spec (`user_dirs`) - taken literally it would read a config out of the cwd.
-#[cfg(not(test))]
-pub fn user_config_path() -> Option<PathBuf> {
-    user_config_path_from_override(std::env::var_os(USER_CONFIG_ENV))
+/// Why composition proceeded without a user config layer.
+#[derive(Debug, Clone)]
+#[cfg_attr(test, allow(dead_code))] // Fixture composition skips ambient user config.
+pub(crate) enum UserConfigAbsence {
+    Disabled,
+    NoConfigDirectory,
+    MissingDefault(PathBuf),
+    MissingOverride(PathBuf),
+}
+
+impl UserConfigAbsence {
+    pub(crate) fn missing_path(&self) -> Option<&Path> {
+        match self {
+            Self::MissingDefault(path) | Self::MissingOverride(path) => Some(path),
+            Self::Disabled | Self::NoConfigDirectory => None,
+        }
+    }
 }
 
 /// Resolve an already-read override. Kept separate so tests can cover the
@@ -137,14 +143,28 @@ fn refuse_project_results_server(layers: &[(PathBuf, toml::Table)]) -> Result<()
 /// project config. Keeping it raw lets presets and named entries resolve with
 /// the project layers that sit above it.
 #[cfg(not(test))]
-fn load_user_table() -> Result<Option<(PathBuf, toml::Table)>, DevError> {
+fn load_user_table() -> Result<UserConfigRead, DevError> {
     let override_path = std::env::var_os(USER_CONFIG_ENV);
     let explicit = override_path.is_some();
-    read_user_table(
-        user_config_path_from_override(override_path),
-        explicit,
-        crate::output::startup_warn,
-    )
+    let Some(path) = user_config_path_from_override(override_path) else {
+        let absence = if explicit {
+            UserConfigAbsence::Disabled
+        } else {
+            UserConfigAbsence::NoConfigDirectory
+        };
+        return Ok(UserConfigRead::Absent(absence));
+    };
+    match read_user_table(Some(path.clone()), explicit, crate::output::startup_warn)? {
+        Some(layer) => Ok(UserConfigRead::Loaded(layer)),
+        None if explicit => Ok(UserConfigRead::Absent(UserConfigAbsence::MissingOverride(path))),
+        None => Ok(UserConfigRead::Absent(UserConfigAbsence::MissingDefault(path))),
+    }
+}
+
+#[cfg(not(test))]
+enum UserConfigRead {
+    Loaded((PathBuf, toml::Table)),
+    Absent(UserConfigAbsence),
 }
 
 fn read_user_table(

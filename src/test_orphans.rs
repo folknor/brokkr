@@ -33,8 +33,7 @@
 //! Every fresh hold of the global lock runs [`reap_after_lock`], beside the
 //! stray reap: each `.lock` file whose flock can be taken belongs to a dead
 //! brokkr, and every process whose environment carries that token is SIGKILLed,
-//! newest first (a child always starts after its parent, so newest-first is
-//! leaves-first without walking the tree), each checked against the starttime
+//! leaves first, each checked against the starttime
 //! read with it. The file is removed only once a rescan finds no carrier left,
 //! so a process forked between the scan and the signal is caught next time
 //! rather than forgotten.
@@ -57,7 +56,7 @@
 //!
 //! Exempt, whatever token they carry: this process, its ancestors and its
 //! descendants. This is the same process-tree boundary used by the stray
-//! reaper ([`crate::stray::ReaperExemptions`]). The mark is inherited, so a
+//! reaper ([`crate::process::ReaperExemptions`]). The mark is inherited, so a
 //! brokkr started from inside a test carries the outer run's token in its own
 //! environment - and so does every non-test child it starts. If the outer
 //! brokkr is the one that died, the reap must not kill the brokkr running it,
@@ -67,9 +66,13 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use crate::pending_lock::{self, LockAccess::ReadOnly, PENDING_EXT, open_lock, try_exclusive};
+use crate::process::{
+    Delivery, Generation, MARKER_REAP_PASSES, MARKER_SETTLE_BUDGET, ProcIdentity,
+    REAP_SAMPLE_LIMIT, ReapFailures, generation, kill_verified, settle_identified,
+};
 use crate::{lockfile::RunToken, output};
 
 /// The environment variable carrying the owning brokkr's token.
@@ -77,15 +80,6 @@ pub const MARKER_ENV: &str = "BROKKR_TEST_RUN";
 
 /// A registered, flocked liveness file.
 const LIVE_EXT: &str = "lock";
-
-/// Scan-and-kill rounds per reap. A parent forked a child after the first scan
-/// is caught by the second; beyond that the file stays for the next reap.
-const REAP_PASSES: usize = 3;
-
-/// How long a pass waits for the processes it signalled to finish dying. A
-/// SIGKILLed process is normally gone in milliseconds; one stuck in
-/// uninterruptible sleep is not, and the reap is not worth blocking on it.
-const SETTLE_BUDGET: Duration = Duration::from_secs(1);
 
 /// This process's registration: the token its test children carry and the
 /// open file whose flock proves it is alive. Never dropped - the flock must
@@ -208,12 +202,25 @@ struct DeadRun {
 
 /// Claim every dead registration under `dir` and sweep eligible `.pending`
 /// files on the way. No child ever carries a pending token.
-fn claim_dead(dir: &Path) -> Vec<DeadRun> {
+fn claim_dead(dir: &Path, failures: &mut ReapFailures) -> Vec<DeadRun> {
     let mut dead = Vec::new();
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return dead;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                failures.record(|| format!("read {}: {error}", output::path(dir)));
+            }
+            return dead;
+        }
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                failures.record(|| format!("list {}: {error}", output::path(dir)));
+                continue;
+            }
+        };
         let name = entry.file_name();
         let Some((stem, ext)) = name.to_str().and_then(|n| n.split_once('.')) else {
             continue;
@@ -224,15 +231,18 @@ fn claim_dead(dir: &Path) -> Vec<DeadRun> {
         let path = entry.path();
         match ext {
             LIVE_EXT => {
-                let Ok(file) = open_lock(&path, ReadOnly) else {
-                    continue;
-                };
-                if matches!(try_exclusive(&file), Ok(true)) {
-                    dead.push(DeadRun {
+                match open_lock(&path, ReadOnly)
+                    .and_then(|file| try_exclusive(&file).map(|claimed| claimed.then_some(file)))
+                {
+                    Ok(Some(file)) => dead.push(DeadRun {
                         token,
                         path,
                         _flock: file,
-                    });
+                    }),
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                        failures.record(|| format!("claim {}: {error}", output::path(&path)));
+                    }
+                    _ => {}
                 }
             }
             PENDING_EXT => pending_lock::sweep_pending(&path, ReadOnly, SystemTime::now),
@@ -259,8 +269,8 @@ struct ProcRow {
 struct Orphan {
     pid: u32,
     comm: String,
-    identity: crate::process::ProcIdentity,
-    token: RunToken,
+    identity: ProcIdentity,
+    depth: usize,
 }
 
 /// The [`MARKER_ENV`] value in a procfs environment block, first occurrence
@@ -315,42 +325,33 @@ fn read_table_at(procfs: &Path) -> std::io::Result<HashMap<u32, ProcRow>> {
 }
 
 /// Every process carrying a dead token, excluding `me`, its ancestors and its
-/// descendants, newest first. Pure over the table so the selection is
+/// descendants. Pure over the table so the selection is
 /// unit-testable.
 fn select(table: &HashMap<u32, ProcRow>, dead: &HashSet<RunToken>, me: u32) -> Vec<Orphan> {
-    let exemptions = crate::process::ReaperExemptions::from_parent_pairs(
-        me,
-        table.iter().map(|(&pid, row)| (pid, row.ppid)),
-    );
-    let mut out: Vec<Orphan> = table
+    let mut selected: Vec<_> = table
         .iter()
         .filter_map(|(&pid, row)| {
-            let token = row
-                .token
+            row.token
                 .as_deref()
                 .and_then(RunToken::parse)
                 .filter(|t| dead.contains(t))?;
-            if exemptions.contains(pid) {
-                return None;
-            }
             let process_pid = crate::process::Pid::new(pid)?;
             Some(Orphan {
                 pid,
                 comm: row.comm.clone(),
-                identity: crate::process::ProcIdentity::new(process_pid, row.start),
-                token,
+                identity: ProcIdentity::new(process_pid, row.start),
+                depth: 0,
             })
         })
         .collect();
-    // A child starts after its parent, so newest first is leaves first: a
-    // test binary dies before a surviving parent could notice and react.
-    out.sort_by(|a, b| {
-        b.identity
-            .start()
-            .cmp(&a.identity.start())
-            .then(a.pid.cmp(&b.pid))
-    });
-    out
+    if !selected.is_empty() && me != u32::MAX {
+        let exemptions = crate::process::ReaperExemptions::from_parent_pairs(
+            me,
+            table.iter().map(|(&pid, row)| (pid, row.ppid)),
+        );
+        selected.retain(|orphan| !exemptions.contains(orphan.pid));
+    }
+    selected
 }
 
 /// A process exit can remove an intermediate parent even from a snapshot
@@ -359,57 +360,100 @@ fn select(table: &HashMap<u32, ProcRow>, dead: &HashSet<RunToken>, me: u32) -> V
 fn require_ancestry(
     table: &HashMap<u32, ProcRow>,
     roots: impl IntoIterator<Item = u32>,
-) -> std::io::Result<()> {
-    let mut checked = HashSet::from([0]);
-    let mut trail = HashSet::new();
+) -> std::io::Result<HashMap<u32, Option<usize>>> {
+    let mut depths = HashMap::from([(0, Some(0))]);
+    let mut trail = Vec::new();
     for mut pid in roots {
-        while !checked.contains(&pid) {
-            let Some(row) = table.get(&pid).filter(|_| trail.insert(pid)) else {
+        let mut depth = loop {
+            if let Some(&Some(depth)) = depths.get(&pid) {
+                break depth;
+            }
+            let Some(row) = table
+                .get(&pid)
+                .filter(|_| depths.insert(pid, None).is_none())
+            else {
                 return Err(std::io::Error::other(format!(
                     "incomplete parent chain at PID {pid}"
                 )));
             };
+            trail.push(pid);
             pid = row.ppid;
+        };
+        while let Some(pid) = trail.pop() {
+            depth += 1;
+            depths.insert(pid, Some(depth));
         }
-        checked.extend(trail.drain());
     }
-    Ok(())
+    Ok(depths)
 }
 
-/// SIGKILL `pid` if it still has the starttime it was selected with.
-fn sigkill_verified(identity: crate::process::ProcIdentity) -> bool {
-    matches!(
-        crate::process::kill_verified(identity, libc::SIGKILL),
-        Ok(crate::process::Delivery::Signalled)
-    )
+fn order_targets(
+    table: &HashMap<u32, ProcRow>,
+    targets: &mut [Orphan],
+    me: u32,
+) -> std::io::Result<()> {
+    let roots = targets
+        .iter()
+        .map(|orphan| orphan.pid)
+        .chain((me != u32::MAX).then_some(me));
+    let depths = require_ancestry(table, roots)?;
+    // Start ticks can tie. The verified parent chains put even a descendant
+    // reached through an unmarked parent ahead of its root.
+    for orphan in &mut *targets {
+        orphan.depth = depths.get(&orphan.pid).copied().flatten().unwrap_or(0);
+    }
+    targets.sort_unstable_by_key(|orphan| {
+        (
+            std::cmp::Reverse(orphan.depth),
+            std::cmp::Reverse(orphan.identity.start()),
+            orphan.pid,
+        )
+    });
+    Ok(())
 }
 
 /// What one reap did.
 #[derive(Debug, Default)]
 struct ReapReport {
-    /// The comm of every process signalled.
+    /// Total signalled and a bounded sample of command names.
+    kill_count: usize,
     killed: Vec<String>,
     /// Carriers still visible after the last pass; their files stay.
     survivors: usize,
     /// A failed scan leaves all claimed registrations for the next hold.
     scan_error: Option<std::io::Error>,
+    failures: ReapFailures,
 }
 
-/// Whether the signalled process is still present and neither a zombie nor
-/// dead. A zombie's environment reads empty, so it no longer counts as a
-/// carrier anyway; this only decides how long [`settle`] waits.
-fn is_running(identity: crate::process::ProcIdentity) -> bool {
-    crate::process::ProcStat::read(identity.pid())
-        .is_ok_and(|stat| stat.identity() == identity && !matches!(stat.state(), 'Z' | 'X'))
-}
-
-/// Wait, briefly, for signalled processes to finish dying, so the rescan that
-/// decides whether a file may be removed does not see a process mid-exit.
-fn settle(processes: &[crate::process::ProcIdentity]) {
-    let deadline = std::time::Instant::now() + SETTLE_BUDGET;
-    while processes.iter().copied().any(is_running) && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
+fn signal_targets(
+    targets: &[Orphan],
+    signalled: &mut HashSet<ProcIdentity>,
+    report: &mut ReapReport,
+) -> Vec<ProcIdentity> {
+    let mut this_pass = Vec::new();
+    for orphan in targets {
+        match kill_verified(orphan.identity, libc::SIGKILL) {
+            Ok(Delivery::Signalled) => {
+                this_pass.push(orphan.identity);
+                if signalled.insert(orphan.identity) {
+                    report.kill_count += 1;
+                    if report.killed.len() < REAP_SAMPLE_LIMIT {
+                        report.killed.push(orphan.comm.clone());
+                    }
+                }
+            }
+            Ok(Delivery::Unverified) if generation(orphan.identity) != Generation::Gone => {
+                report
+                    .failures
+                    .record(|| format!("verify orphan PID {}: identity unavailable", orphan.pid));
+            }
+            Err(error) => report
+                .failures
+                .record(|| format!("SIGKILL orphan PID {}: {error}", orphan.pid)),
+            Ok(Delivery::Exited | Delivery::Unverified) => {}
+        }
     }
+    this_pass
 }
 
 /// Claim the dead registrations under `dir`, kill their carriers, and remove
@@ -422,7 +466,7 @@ fn reap_in(
     mut scan: impl FnMut() -> std::io::Result<HashMap<u32, ProcRow>>,
 ) -> ReapReport {
     let mut report = ReapReport::default();
-    let dead = claim_dead(dir);
+    let dead = claim_dead(dir, &mut report.failures);
     if dead.is_empty() {
         return report;
     }
@@ -438,28 +482,16 @@ fn reap_in(
                 return report;
             }
         };
-        let remaining = select(&table, &tokens, me);
-        if remaining.is_empty() || pass == REAP_PASSES {
+        let mut remaining = select(&table, &tokens, me);
+        if remaining.is_empty() || pass == MARKER_REAP_PASSES {
             break (table, remaining);
         }
-        let roots = remaining
-            .iter()
-            .map(|orphan| orphan.pid)
-            .chain((me != u32::MAX).then_some(me));
-        if let Err(error) = require_ancestry(&table, roots) {
+        if let Err(error) = order_targets(&table, &mut remaining, me) {
             report.scan_error = Some(error);
             return report;
         }
-        let mut this_pass = Vec::new();
-        for orphan in &remaining {
-            if sigkill_verified(orphan.identity) {
-                this_pass.push(orphan.identity);
-                if signalled.insert(orphan.identity) {
-                    report.killed.push(orphan.comm.clone());
-                }
-            }
-        }
-        settle(&this_pass);
+        let this_pass = signal_targets(&remaining, &mut signalled, &mut report);
+        settle_identified(&this_pass, MARKER_SETTLE_BUDGET);
         pass += 1;
     };
     // Any visible carrier keeps its token's file, including an exempt ancestor
@@ -475,14 +507,23 @@ fn reap_in(
         .filter(|token| tokens.contains(token))
         .collect();
     for run in &dead {
-        if !alive.contains(&run.token) {
-            drop(std::fs::remove_file(&run.path));
+        // The flock answers across namespaces, while this census only sees
+        // locally visible carriers. The token-only registration predates any
+        // observation scope. Holding every unverifiable empty registration
+        // would grow the scan on each hold, so retirement remains local.
+        if !alive.contains(&run.token)
+            && let Err(error) = std::fs::remove_file(&run.path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            report
+                .failures
+                .record(|| format!("remove {}: {error}", output::path(&run.path)));
         }
     }
     report
 }
 
-/// The reap's one-line report: comm counts, no pids (everything named is dead).
+/// The reap's one-line report, with counts and a sample of signalled names.
 fn reap_line(report: &ReapReport) -> String {
     let mut comms: Vec<(&str, usize)> = Vec::new();
     for c in &report.killed {
@@ -491,19 +532,23 @@ fn reap_line(report: &ReapReport) -> String {
             None => comms.push((c, 1)),
         }
     }
-    let comms: Vec<String> = comms
+    let mut comms: Vec<String> = comms
         .iter()
         .map(|(c, n)| {
             if *n > 1 {
-                format!("{c} x{n}")
+                format!("{} x{n}", crate::lockfile::observe::sanitize(c))
             } else {
-                (*c).to_owned()
+                crate::lockfile::observe::sanitize(c)
             }
         })
         .collect();
+    let omitted = report.kill_count - report.killed.len();
+    if omitted > 0 {
+        comms.push(format!("{omitted} more"));
+    }
     let mut line = format!(
         "SIGKILL sent to {} ({}) that outlived the brokkr run that started them",
-        output::count(report.killed.len(), "orphaned test process"),
+        output::count(report.kill_count, "orphaned test process"),
         comms.join(", "),
     );
     if report.survivors > 0 {
@@ -528,6 +573,9 @@ pub fn reap_after_lock() {
     }
     let Some(dir) = runs_dir() else { return };
     let report = reap_in(&dir, std::process::id(), read_table);
+    if report.failures.count() > 0 {
+        output::detail(&format!("orphan cleanup: {}", report.failures));
+    }
     if let Some(error) = &report.scan_error {
         output::warn(&format!(
             "could not complete the process scan for orphan cleanup ({error}); \
@@ -544,6 +592,7 @@ pub fn reap_after_lock() {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+    use std::time::Duration;
 
     fn row(ppid: u32, comm: &str, starttime: u64, token: Option<&str>) -> ProcRow {
         ProcRow {
@@ -640,10 +689,9 @@ mod tests {
             (61, row(60, "cargo", 610, Some(LIVE))),
             (62, row(61, "other_test-9a", 620, Some(LIVE))),
         ]);
-        let picked: Vec<u32> = select(&table, &dead_set(), 999_999)
-            .iter()
-            .map(|o| o.pid)
-            .collect();
+        let mut targets = select(&table, &dead_set(), u32::MAX);
+        order_targets(&table, &mut targets, u32::MAX).unwrap();
+        let picked: Vec<u32> = targets.iter().map(|orphan| orphan.pid).collect();
         assert_eq!(picked, vec![51, 50]);
     }
 
@@ -679,7 +727,7 @@ mod tests {
         // Retried for the fork window described in the end-to-end test below.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let dead = loop {
-            let dead = claim_dead(&dir);
+            let dead = claim_dead(&dir, &mut ReapFailures::default());
             if !dead.is_empty() || std::time::Instant::now() >= deadline {
                 break dead;
             }
@@ -794,7 +842,7 @@ mod tests {
         std::fs::write(&pending, "").unwrap();
         let foreign = dir.join("notes.lock");
         std::fs::write(&foreign, "").unwrap();
-        assert!(claim_dead(&dir).is_empty());
+        assert!(claim_dead(&dir, &mut ReapFailures::default()).is_empty());
         assert!(
             pending.exists(),
             "a pending file inside its grace period is a registration in flight"
@@ -869,9 +917,10 @@ mod tests {
     #[test]
     fn the_reap_line_counts_comms_and_names_survivors() {
         let report = ReapReport {
+            kill_count: 3,
             killed: vec!["my_crate-3f2a".into(), "sh".into(), "sh".into()],
             survivors: 1,
-            scan_error: None,
+            ..ReapReport::default()
         };
         assert_eq!(
             reap_line(&report),

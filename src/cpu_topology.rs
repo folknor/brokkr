@@ -18,9 +18,9 @@
 //! - The first allowed CPU with a usable cache entry whose `level` is 3
 //!   identifies an L3 domain. Its `shared_cpu_list` is intersected with the
 //!   allowed set.
-//! - `topology/core_id`, paired with `topology/physical_package_id` since a
-//!   core id is unique only within a package, collapses SMT siblings onto
-//!   their physical core.
+//! - `topology/core_cpus_list` (or `thread_siblings_list` on older kernels)
+//!   collapses SMT siblings onto their physical core. The default probe
+//!   uses package and core IDs when the sibling masks are unusable.
 //!
 //! A detected domain supplies `brokkr env`'s `l3 domain:` line. The
 //! `parallel:` line reports the resolved budget, including fallbacks, and
@@ -111,10 +111,13 @@ fn read_trimmed(path: &Path) -> Option<String> {
 
 /// Collapse a set of logical CPUs onto their distinct physical cores.
 ///
-/// Keyed on `(physical_package_id, core_id)`: `core_id` is only unique within
-/// a package, so a two-socket box would otherwise fold socket 1's core 0 into
-/// socket 0's.
+/// Sibling masks distinguish cores even when two dies reuse IDs. Retain the
+/// package/core count when masks are missing or disagree, preserving the
+/// existing default in those cases. That fallback can merge reused IDs.
 fn physical_cores_at(cpu_root: &Path, logical: &BTreeSet<u32>) -> usize {
+    if let Some(count) = sibling_groups(logical, |cpu| read_siblings(cpu_root, cpu)) {
+        return count;
+    }
     let mut cores: BTreeSet<(String, String)> = BTreeSet::new();
     for cpu in logical {
         let topo = cpu_root.join(format!("cpu{cpu}/topology"));

@@ -8,6 +8,9 @@ use std::path::Path;
 
 use super::{Pid, ProcIdentity, StartTicks};
 
+// Bound both the shutdown and diagnostic walks over one procfs census.
+const MAX_DESCENDANTS: usize = 65_536;
+
 /// The identity and fields brokkr consumes from one `/proc/<pid>/stat` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcStat {
@@ -23,7 +26,7 @@ pub struct ProcStat {
     major_faults: u64,
     num_threads: u64,
     virtual_bytes: u64,
-    rss_pages: u64,
+    rss_pages: Option<u64>,
 }
 
 impl ProcStat {
@@ -86,7 +89,7 @@ impl ProcStat {
         let num_threads = fields.get(17)?.parse().ok()?;
         let start = StartTicks::new(fields.get(19)?.parse().ok()?);
         let virtual_bytes = fields.get(20)?.parse().ok()?;
-        let rss_pages = fields.get(21).and_then(|v| v.parse().ok()).unwrap_or(0);
+        let rss_pages = fields.get(21).and_then(|v| v.parse().ok());
         Some(Self {
             identity: ProcIdentity::new(pid, start),
             comm,
@@ -151,8 +154,8 @@ impl ProcStat {
         self.virtual_bytes
     }
 
-    /// Resident set size in pages (`rss`, field 24).
-    pub const fn rss_pages(&self) -> u64 {
+    /// Resident set size in pages (`rss`, field 24), if the stat row has it.
+    pub const fn rss_pages(&self) -> Option<u64> {
         self.rss_pages
     }
 }
@@ -224,6 +227,45 @@ impl ProcTable {
 
     pub fn iter(&self) -> impl Iterator<Item = (&Pid, &ProcStat)> {
         self.rows.iter()
+    }
+
+    pub(crate) fn get(&self, pid: Pid) -> Option<&ProcStat> {
+        self.rows.get(&pid)
+    }
+
+    /// Descendants in preorder, with siblings oldest first and direct
+    /// children at depth zero. Reverse the result for leaf-first signalling.
+    pub(crate) fn descendants(&self, root: Pid) -> Vec<(usize, &ProcStat)> {
+        let mut children = HashMap::<Pid, Vec<&ProcStat>>::new();
+        for (&pid, stat) in &self.rows {
+            if pid != root
+                && let Some(parent) = stat.parent()
+            {
+                children.entry(parent).or_default().push(stat);
+            }
+        }
+        let mut stack = vec![(None, root, 0)];
+        let mut out = Vec::new();
+        while let Some((row, pid, depth)) = stack.pop() {
+            if let Some(row) = row {
+                out.push((depth - 1, row));
+                if out.len() == MAX_DESCENDANTS {
+                    break;
+                }
+            }
+            // Each PID has only one row and each child list is consumed
+            // once. Excluding the root row also prevents a census cycle
+            // involving the root from revisiting it.
+            if let Some(mut kids) = children.remove(&pid) {
+                kids.sort_unstable_by_key(|row| (row.start(), row.identity().pid()));
+                stack.extend(
+                    kids.into_iter()
+                        .rev()
+                        .map(|row| (Some(row), row.identity().pid(), depth + 1)),
+                );
+            }
+        }
+        out
     }
 }
 

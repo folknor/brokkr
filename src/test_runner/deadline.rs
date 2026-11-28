@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use super::evidence::{self, LIVE_ALLOWANCE, Pass, Presampler, Root, STOP_ALLOWANCE};
 use super::hung::{Candidate, Filed, Gathered, record_hung_test};
 use super::leader::LeaderHandle;
-use super::{KillCause, Leader, ObsEvent, RunContext, StreamTap};
+use super::{KillCause, Leader, ObsEvent, StreamTap};
 
 /// Why the shared deadline machinery declared a run over budget. This carries
 /// the clock that fired; test naming and confidence live in `Attribution`.
@@ -33,7 +33,7 @@ pub(crate) enum Attribution {
     /// A caller resolved the only test this process could execute.
     Exact { name: String },
     /// A stream reported this name, but its records can be missing or forged.
-    Suspect { name: String, stale: bool },
+    Suspect { name: String },
     /// No test can be named from the available evidence.
     None,
 }
@@ -144,7 +144,6 @@ impl Ceilings {
 // caller because a shim session owns the gap between successive harnesses.
 pub(super) struct DeadlineReading {
     pub(super) expiry: Option<Expiry>,
-    pub(super) stale: bool,
     pub(super) in_flight: Vec<String>,
     /// The verified process this tracker's stream belongs to, by pid and
     /// start time, when brokkr knows it: a direct test binary, or a shim peer
@@ -157,7 +156,6 @@ impl DeadlineReading {
     pub(super) fn from_tracker(t: &TestTracker, timeout: Duration) -> Self {
         Self {
             expiry: t.timed_out(timeout),
-            stale: !t.ever_observed,
             in_flight: t.current.keys().cloned().collect(),
             harness: None,
         }
@@ -193,10 +191,7 @@ impl Ceilings {
                 Expiry::Watched { test, elapsed } => {
                     let attribution = match &self.shape {
                         WallShape::OneTest { name } => Attribution::Exact { name: name.clone() },
-                        WallShape::SharedHarness => Attribution::Suspect {
-                            name: test.clone(),
-                            stale: reading.stale,
-                        },
+                        WallShape::SharedHarness => Attribution::Suspect { name: test.clone() },
                     };
                     return Some(DeadlineVerdict {
                         reason: TimeoutReason::Watched,
@@ -296,7 +291,6 @@ pub(super) struct Enforcement<'a> {
     pub(super) presampler: Presampler,
     pub(super) hung: &'a Mutex<Option<HungTest>>,
     pub(super) tap: Option<&'a StreamTap>,
-    pub(super) context: &'a RunContext,
 }
 
 /// Collect, stop, collect, kill, then record. Once the verdict fires both
@@ -323,16 +317,6 @@ pub(super) fn enforce_deadline(verdict: DeadlineVerdict, e: Enforcement<'_>) {
             cause: kill_of(&verdict.reason),
             test: verdict.attribution.test_name().map(str::to_owned),
         });
-    }
-    if matches!(
-        &verdict.attribution,
-        Attribution::Suspect { stale: true, .. }
-    ) {
-        e.context.warn(
-            "no libtest lifecycle event was ever observed, so the test named below is \
-             brokkr's best guess at which one burned the budget - the budget itself \
-             was still exceeded.",
-        );
     }
     let gathered = Gathered {
         verdict_at,
@@ -384,13 +368,6 @@ pub(crate) struct HungTest {
 pub(super) struct TestTracker {
     pub(super) current: HashMap<String, Instant>,
     pub(super) completed: Vec<(String, Duration)>,
-    /// Whether any lifecycle event has ever been observed.
-    ///
-    /// While this is false nothing has been parsed, so `idle_since` still holds
-    /// the run's start and the idle measurement is plain wall time - trustworthy
-    /// because no input has touched it. Once an event arrives, output can reset
-    /// the window and the idle clock becomes advisory like the per-test one.
-    pub(super) ever_observed: bool,
     /// Whether this stream has reported that execution began. From then
     /// until the runner retires its tracker, the no-completion clock covers
     /// tests whose start events might have been lost.
@@ -422,7 +399,6 @@ impl Default for TestTracker {
         Self {
             current: HashMap::new(),
             completed: Vec::new(),
-            ever_observed: false,
             executing: false,
             last_progress: Instant::now(),
             seen: HashSet::new(),
@@ -451,7 +427,6 @@ impl TestTracker {
         let first_sighting = self.seen.insert(name.clone());
         self.current.entry(name).or_insert_with(Instant::now);
         self.idle_since = Instant::now();
-        self.ever_observed = true;
         self.executing = true;
         if first_sighting {
             self.last_progress = Instant::now();
@@ -473,7 +448,6 @@ impl TestTracker {
             self.completed.push((name.to_owned(), started.elapsed()));
         }
         self.idle_since = Instant::now();
-        self.ever_observed = true;
         self.executing = true;
         // Once per name, for the forgery reason above.
         if first_completion {
@@ -641,7 +615,6 @@ pub(super) fn watchdog_loop(
     ceilings: Ceilings,
     started: Instant,
     tap: Option<StreamTap>,
-    context: RunContext,
 ) {
     watchdog_loop_with_timing(
         state_root,
@@ -654,7 +627,6 @@ pub(super) fn watchdog_loop(
         WATCHDOG_POLL,
         started,
         tap.as_ref(),
-        &context,
     );
 }
 
@@ -677,7 +649,6 @@ pub(super) fn watchdog_loop_with_timing(
     started: Instant,
     // Where the verdict is reported, before the kill it causes.
     tap: Option<&StreamTap>,
-    context: &RunContext,
 ) {
     let timeout = ceilings.per_test;
     evidence::ensure_dispatcher();
@@ -733,7 +704,6 @@ pub(super) fn watchdog_loop_with_timing(
                 presampler,
                 hung: &hung,
                 tap,
-                context,
             },
         );
         return;

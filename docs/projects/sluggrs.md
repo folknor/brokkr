@@ -59,9 +59,10 @@ When `visual` reads a valid embedded approval, it remembers publication in
 the local store. See `brokkr man visual statuses` for how a missing image
 affects the result.
 
-Brokkr exempts the approved PNG and its staging file from the visual
-cleanliness check, so a pending commit or interrupted approval doesn't make
-the tree read as dirty for visual commands.
+Brokkr exempts the approved PNG and its staging file under your sluggrs
+project directory from the measurement cleanliness check. You can approve
+more images before committing an earlier approval, or retry an interrupted
+approval that left a staging file.
 
 ## Snapshot store
 

@@ -1,294 +1,261 @@
 #!/usr/bin/env python3
-"""Build this checkout's guard and exercise its admission paths in a scratch HOME.
+"""Exercise this checkout's guard against isolated records emitted by its Rust codec.
 
-The guard resolves both lock files under `$HOME/.brokkr`, so pointing HOME at a
-temporary directory inside this checkout's `.brokkr` lets us hold the exclusive
-lock and publish authorization records by hand, without touching the real lock
-or needing a live brokkr. The probe never uses the system temporary directory.
-Its Cargo build uses a persistent subdirectory of Cargo's resolved target
-directory, separate from the target tree used by check and test.
-
-Covers every path except the admitted one: matching the published hash requires
-computing xxh3_128, which is what the guard itself does, so asserting it here
-would only restate the implementation. The admit path is covered end to end by
-`brokkr check` succeeding while brokkr holds its own lock - if it did not, no
-build on this machine would work.
+The pre-test script check supplies the build's outer deadline and process
+group. The script builds the guard in a project-local cache because script
+checks have no declared binary artifact inputs. The guard and fixture
+subprocesses each have a separate short timeout.
 
 Usage: python3 scripts/guard-decision-probe.py
 """
 
+import contextlib
 import fcntl
-import hashlib
 import json
 import os
 import pathlib
+import selectors
+import shutil
 import subprocess
 import sys
-import tempfile
+import time
 
-root = pathlib.Path(__file__).resolve().parents[1]
-project_state = root / ".brokkr"
-system_tmp = pathlib.Path("/tmp").resolve()
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+CACHE = ROOT / ".brokkr" / "guard-decision-probe"
+GUARD_BIN = "brokkr-rustc-guard"
+CASE_TIMEOUT = 30
+SHORT_OUTPUT_CAP = 64 * 1024
+BUILD_JSON_CAP = 16 * 1024 * 1024
 
 
-def ensure_project_state_safe():
-    resolved_state = project_state.resolve()
-    try:
-        resolved_state.relative_to(system_tmp)
-    except ValueError:
-        return
-    raise SystemExit("project state resolves inside /tmp; refusing to write there")
+def capture(argv, env, owner, *, timeout, stdout_cap=SHORT_OUTPUT_CAP):
+    """Bound retained output without letting bytes on either pipe block the child."""
+    with subprocess.Popen(
+        argv, cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, pass_fds=(owner,),
+    ) as child:
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(child.stdout, selectors.EVENT_READ, stdout_cap)
+                selector.register(child.stderr, selectors.EVENT_READ, SHORT_OUTPUT_CAP)
+                streams = {child.stdout: bytearray(), child.stderr: bytearray()}
+                deadline = None if timeout is None else time.monotonic() + timeout
+                while selector.get_map():
+                    left = None if deadline is None else deadline - time.monotonic()
+                    if left is not None and left <= 0:
+                        raise subprocess.TimeoutExpired(argv, timeout)
+                    for key, _ in selector.select(left):
+                        block = os.read(key.fd, 65536)
+                        if not block:
+                            selector.unregister(key.fileobj)
+                            continue
+                        retained = streams[key.fileobj]
+                        retained.extend(block[:max(0, key.data + 1 - len(retained))])
+
+                left = None if deadline is None else max(0, deadline - time.monotonic())
+                status = child.wait(timeout=left)
+        except BaseException:
+            child.kill()
+            raise
+
+    stdout, stderr = streams[child.stdout], streams[child.stderr]
+    if len(stderr) > SHORT_OUTPUT_CAP:
+        stderr[SHORT_OUTPUT_CAP:] = b"\n[stderr truncated by guard decision probe]\n"
+    if len(stdout) > stdout_cap:
+        raise ValueError(f"{argv[0]} exceeded the probe's stdout limit ({stdout_cap} bytes)")
+    return status, bytes(stdout), stderr.decode(errors="replace")
 
 
 def cargo_records(stdout):
     """Read Cargo's JSON records, ignoring only plainly non-JSON output."""
     for line_number, line in enumerate(stdout.splitlines(), start=1):
-        candidate = line.lstrip()
-        if not candidate.startswith(("{", "[")):
+        if not line.lstrip().startswith((b"{", b"[")):
             continue
         try:
             record = json.loads(line)
-        except json.JSONDecodeError as error:
+        except (UnicodeError, ValueError) as error:
             raise ValueError(
                 f"malformed cargo JSON on stdout line {line_number}: {error}"
             ) from error
-        if not isinstance(record, dict):
-            raise ValueError(
-                f"malformed cargo JSON on stdout line {line_number}: record is not an object"
-            )
-        if not isinstance(record.get("reason"), str):
+        if not isinstance(record, dict) or not isinstance(record.get("reason"), str):
             raise ValueError(
                 f"malformed cargo JSON on stdout line {line_number}: missing string reason"
             )
         yield line_number, record
 
 
-def resolved_cargo_target_dir(cargo_env):
-    result = subprocess.run(
-        ["cargo", "metadata", "--locked", "--format-version=1", "--no-deps"],
-        cwd=root,
-        env=cargo_env,
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0:
-        print("FAILED: could not resolve Cargo's target directory")
-        if result.stderr:
-            print(result.stderr, file=sys.stderr, end="")
-        return None
-    try:
-        metadata = json.loads(result.stdout)
-    except json.JSONDecodeError as error:
-        print(f"FAILED: malformed cargo metadata JSON: {error}")
-        return None
-    target_dir = metadata.get("target_directory") if isinstance(metadata, dict) else None
-    if not isinstance(target_dir, str) or not target_dir:
-        print("FAILED: cargo metadata did not report a target directory")
-        return None
-    return pathlib.Path(target_dir)
-
-
-def build_guard():
-    """Build and return the executable reported for this tree's guard target."""
-    # Keep this probe's artifacts out of the check and test target trees. The
-    # persistent path keeps the first build warm on later check runs.
-    cargo_env = dict(os.environ)
-    cargo_env["CARGO_CACHE_RUSTC_INFO"] = "0"
-    target_root = resolved_cargo_target_dir(cargo_env)
-    if target_root is None:
-        return None
-    checkout_key = hashlib.sha256(str(root.resolve()).encode()).hexdigest()[:16]
-    target_dir = target_root / "brokkr-guard-decision-probe" / checkout_key
-    target_dir.mkdir(parents=True, exist_ok=True)
-    cargo_env["CARGO_TARGET_DIR"] = str(target_dir)
-    result = subprocess.run(
-        [
-            "cargo",
-            "build",
-            "--locked",
-            "--bin",
-            "brokkr-rustc-guard",
-            "--message-format=json-render-diagnostics",
-        ],
-        cwd=root,
-        env=cargo_env,
-        capture_output=True,
-        text=True,
-    )
-
+def guard_artifact(stdout):
     executable = None
-    try:
-        for line_number, message in cargo_records(result.stdout):
-            if message["reason"] != "compiler-artifact":
-                if message.get("executable") is not None:
-                    raise ValueError(
-                        f"unexpected cargo JSON record {message['reason']!r} with an executable "
-                        f"on stdout line {line_number}"
-                    )
-                continue
-            target = message.get("target")
-            if not isinstance(target, dict) or not isinstance(target.get("name"), str):
-                raise ValueError(
-                    f"malformed compiler-artifact on cargo stdout line {line_number}: "
-                    "missing target name"
-                )
-            if "executable" not in message:
-                raise ValueError(
-                    f"malformed compiler-artifact on cargo stdout line {line_number}: "
-                    "missing executable field"
-                )
-            reported = message["executable"]
-            if reported is not None and (
-                not isinstance(reported, str) or not reported
-            ):
-                raise ValueError(
-                    f"malformed compiler-artifact on cargo stdout line {line_number}: "
-                    "executable is not a non-empty string or null"
-                )
-            if target["name"] != "brokkr-rustc-guard" or reported is None:
-                continue
-            if executable is not None and executable != reported:
-                raise ValueError(
-                    "cargo reported multiple brokkr-rustc-guard executables"
-                )
-            executable = reported
-    except ValueError as error:
-        print(f"FAILED: {error}")
-        if result.returncode != 0 and result.stderr:
-            print(result.stderr, file=sys.stderr, end="")
-        return None
+    for line_number, message in cargo_records(stdout):
+        if message["reason"] != "compiler-artifact":
+            if message.get("executable") is not None:
+                raise ValueError(f"unexpected executable on cargo stdout line {line_number}")
+            continue
 
-    if result.returncode != 0:
-        print("FAILED: could not build this tree's brokkr-rustc-guard")
-        if result.stderr:
-            print(result.stderr, file=sys.stderr, end="")
-        return None
+        target = message.get("target")
+        if not isinstance(target, dict) or not isinstance(target.get("name"), str):
+            raise ValueError(f"missing artifact target name on cargo stdout line {line_number}")
+        if "executable" not in message:
+            raise ValueError(f"missing artifact executable on cargo stdout line {line_number}")
+        reported = message["executable"]
+        if reported is not None and (not isinstance(reported, str) or not reported):
+            raise ValueError(f"invalid artifact executable on cargo stdout line {line_number}")
+        if target["name"] == GUARD_BIN and reported is not None:
+            if executable is not None and executable != reported:
+                raise ValueError(f"cargo reported multiple {GUARD_BIN} executables")
+            executable = reported
 
     if executable is None:
-        print("FAILED: cargo did not report the brokkr-rustc-guard executable")
-        return None
-
-    guard = pathlib.Path(executable).resolve()
-    if not os.access(guard, os.X_OK):
-        print(f"FAILED: built guard is not executable: {guard}")
-        return None
-    return str(guard)
+        raise ValueError(f"cargo did not report the {GUARD_BIN} executable")
+    guard = pathlib.Path(executable).resolve(strict=True)
+    if not guard.is_file() or not os.access(guard, os.X_OK):
+        raise ValueError(f"built guard is not executable: {guard}")
+    return guard
 
 
-guard = build_guard()
-if guard is None:
-    sys.exit(1)
-real = "/usr/bin/true"
+def build_guard(cache, owner):
+    env = dict(os.environ)
+    env["CARGO_CACHE_RUSTC_INFO"] = "0"
+    env["CARGO_TARGET_DIR"] = str(cache / "target")
+    env["CARGO_BUILD_BUILD_DIR"] = str(cache / "build")
+    # Match the script-check build budget. A private Cargo timeout or process
+    # group would compete with brokkr's supervision of the command's tree.
+    code, stdout, stderr = capture(
+        ["cargo", "build", "--locked", "--bin", GUARD_BIN,
+         "--message-format=json-render-diagnostics"],
+        env, owner, timeout=None, stdout_cap=BUILD_JSON_CAP,
+    )
+    if code:
+        raise ValueError(f"could not build this tree's guard (exit {code})\n{stderr}")
+    return guard_artifact(stdout)
 
 
-def scratch_home():
-    ensure_project_state_safe()
-    project_state.mkdir(parents=True, exist_ok=True)
-    return tempfile.TemporaryDirectory(prefix="guard-decision-", dir=project_state)
+def lease_blocks_exclusive(path):
+    try:
+        probe = path.open("r+b")
+    except FileNotFoundError:
+        return False
+    with probe:
+        try:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        return False
 
-failures = []
+
+def observe_compiler(compile_lock, lease_env):
+    # This executable runs after guard exec. A separately opened fd only
+    # conflicts if an actual shared flock is still held.
+    print(json.dumps({
+        "args": sys.argv[1:],
+        "marker": bool(os.environ.get(lease_env)),
+        "leased": lease_blocks_exclusive(pathlib.Path(compile_lock)),
+    }))
 
 
-def run(label, *, auth, hold_lock, env_extra, expect_pass, rustc_args=()):
-    with scratch_home() as home:
-        bd = pathlib.Path(home) / ".brokkr"
-        bd.mkdir()
-        lock = bd / "brokkr.lock"
-        if auth is None:
-            lock.write_text("")
-        else:
-            lock.write_text(f"pid=1\nstarttime=1\nboot_id=b\nauth={auth}\ndraining=0\n")
+def remove_home(home):
+    try:
+        shutil.rmtree(home)
+    except FileNotFoundError:
+        pass
+
+
+def run_case(guard, plan, case, home, owner):
+    lock_file = home / plan["lock_file"]
+    compile_lock = home / plan["compile_lock"]
+    home.mkdir(mode=0o700)
+    try:
+        if case["state_dir"]:
+            lock_file.parent.mkdir(parents=True, exist_ok=True)
+            compile_lock.parent.mkdir(parents=True, exist_ok=True)
+        if case["record"] is not None:
+            lock_file.write_text(case["record"], encoding="utf-8")
+
+        compiler = home / "compiler-observer"
+        compiler.write_text(
+            "#!/usr/bin/env python3\nimport runpy\n"
+            f"runpy.run_path({str(pathlib.Path(__file__).resolve())!r})"
+            f"['observe_compiler']({str(compile_lock)!r}, {plan['lease_env']!r})\n",
+            encoding="utf-8",
+        )
+        compiler.chmod(0o700)
 
         env = dict(os.environ)
-        env["HOME"] = home
-        env.pop("BROKKR_HOLD_NONCE", None)
-        env.pop("BROKKR_CARGO", None)
-        env.update(env_extra)
+        env[plan["home_env"]] = str(home)
+        env.pop(plan["lease_env"], None)
+        for key, value in (
+            ("capability_env", case["capability"]),
+            ("override_env", case["override_value"]),
+        ):
+            if value is None:
+                env.pop(plan[key], None)
+            else:
+                env[plan[key]] = value
 
-        held = None
-        if hold_lock:
-            held = open(lock, "a+b")
-            fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        try:
-            r = subprocess.run(
-                [guard, real, *rustc_args], env=env, capture_output=True, text=True, timeout=30
+        with contextlib.ExitStack() as resources:
+            if case["held"]:
+                holder = resources.enter_context(lock_file.open("r+b"))
+                fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            status, stdout, stderr = capture(
+                [guard, compiler, *case["args"]], env, owner, timeout=CASE_TIMEOUT,
             )
-        finally:
-            if held:
-                held.close()
-
-        passed = r.returncode == 0
-        ok = passed == expect_pass
-        verdict = "ok" if ok else "MISMATCH"
-        got = "passed" if passed else f"refused({r.returncode})"
-        print(f"[{verdict}] {label}: expected {'pass' if expect_pass else 'refuse'}, got {got}")
-        if not ok:
-            failures.append(label)
-            print(f"         stderr: {r.stderr.strip()}")
+            verify_case(case, status, stdout, stderr)
+            if lease_blocks_exclusive(compile_lock):
+                raise ValueError("compile lease still held after the child exited")
+    finally:
+        remove_home(home)
 
 
-# An idle machine must compile. This is the case that, done wrong, bricks every
-# build on the host.
-run("idle, no lock held", auth=None, hold_lock=False, env_extra={}, expect_pass=True)
-run("idle, stale record left behind", auth="deadbeef", hold_lock=False, env_extra={}, expect_pass=True)
+def verify_case(case, status, stdout, stderr):
+    if status != case["exit"]:
+        raise ValueError(f"expected exit {case['exit']}, got {status}\n{stderr}")
+    diagnostic = case["diagnostic"]
+    if (diagnostic is None and stderr) or (diagnostic is not None and diagnostic not in stderr):
+        raise ValueError(f"unexpected stderr: {stderr!r}")
+    leased = case["lease"]
+    if leased is None:
+        if stdout:
+            raise ValueError(f"refused compiler produced stdout: {stdout!r}")
+        return
+    expected = {"args": case["args"], "marker": leased, "leased": leased}
+    actual = json.loads(stdout)
+    if actual != expected:
+        raise ValueError(f"expected compiler observation {expected!r}, got {actual!r}")
 
-# A hold that has not published a capability yet is draining, and admits nobody.
-run("hold draining, empty auth", auth="", hold_lock=True, env_extra={}, expect_pass=False)
 
-# A hold with a capability admits only processes carrying it.
-run("hold active, no capability", auth="deadbeef", hold_lock=True, env_extra={}, expect_pass=False)
-run(
-    "hold active, capability for another hold",
-    auth="deadbeef",
-    hold_lock=True,
-    env_extra={"BROKKR_HOLD_NONCE": "0" * 32},
-    expect_pass=False,
-)
+def main():
+    cache = CACHE.resolve()
+    system_tmp = pathlib.Path("/tmp").resolve()
+    if cache == system_tmp or system_tmp in cache.parents:
+        raise ValueError("project cache resolves inside /tmp")
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Keep one scratch name per checkout. A surviving child inherits the
+    # ownership flock, so the next probe can recover a hard-stopped run only
+    # after its child has let go. Never remove or replace the ownership file.
+    with (cache / "run.lock").open("a+b") as owner:
+        fcntl.flock(owner, fcntl.LOCK_EX)
+        home = cache / "home"
+        remove_home(home)
+        fd = owner.fileno()
+        guard = build_guard(cache, fd)
+        code, stdout, stderr = capture(
+            [guard, "--brokkr-guard-info", "--decision-probe"], os.environ, fd,
+            timeout=CASE_TIMEOUT,
+        )
+        if code or stderr:
+            raise ValueError(f"guard fixture generation failed (exit {code})\n{stderr}")
+        plan = json.loads(stdout)
+        for case in plan["cases"]:
+            try:
+                run_case(guard, plan, case, home, fd)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                raise ValueError(f"{case['label']}: {error}") from error
+            print(f"[ok] {case['label']}")
+    print("all guard decision paths behaved as specified")
 
-# Compiler-information queries are admitted even against a hold that would
-# refuse a compile: a refused probe is PERSISTED by cargo in
-# target/.rustc_info.json and replayed against correctly-stamped cargos later
-# (the 2026-09-10 piners incident). The same argv with a source file is a
-# compile again.
-run(
-    "hold active, no capability, -vV query",
-    auth="deadbeef",
-    hold_lock=True,
-    env_extra={},
-    expect_pass=True,
-    rustc_args=("-vV",),
-)
-run(
-    "hold active, no capability, cargo target probe",
-    auth="deadbeef",
-    hold_lock=True,
-    env_extra={},
-    expect_pass=True,
-    rustc_args=(
-        "-", "--crate-name", "___", "--print=file-names", "--crate-type", "bin",
-        "--print=sysroot", "--print=cfg", "-Wwarnings",
-    ),
-)
-run(
-    "hold active, no capability, compile-continuing print stays refused",
-    auth="deadbeef",
-    hold_lock=True,
-    env_extra={},
-    expect_pass=False,
-    rustc_args=("lib.rs", "--print=link-args"),
-)
 
-# The human hatch bypasses the protocol, by design.
-run(
-    "hold active, BROKKR_CARGO override",
-    auth="deadbeef",
-    hold_lock=True,
-    env_extra={"BROKKR_CARGO": "1"},
-    expect_pass=True,
-)
-
-print()
-if failures:
-    print(f"FAILED: {len(failures)} case(s): {', '.join(failures)}")
-    sys.exit(1)
-print("all guard decision paths behaved as specified")
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        sys.exit(f"FAILED: {error}")

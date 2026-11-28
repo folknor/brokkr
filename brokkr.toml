@@ -53,9 +53,9 @@ message = "reference/ isn't shipped with brokkr man; say what the reader needs h
 # docs/ is how brokkr is used; source paths and internal type names are no
 # use to its reader and belong in reference/ or a code comment
 # (reference/how-to-write-docs.md). A script, not a textlint pattern, because
-# the module and type lists are read from src/ on every run, so a new module
-# or type is covered the moment it exists. docs/ quotes consumer projects' own
-# src/ paths in config examples; the script's header says what passes.
+# the module and type lists come from Git-visible files under src/ on every
+# run. docs/ quotes consumer projects' own src/ paths in config examples.
+# The script's header says what passes.
 [[script_check]]
 name = "docs-no-source-paths"
 command = "python3 scripts/check-docs-source-paths.py"
@@ -147,9 +147,9 @@ pattern = '\bcrate::|\b(?:tokio|hyper|hyper_util|http_body_util|ureq)::'
 paths = ["src/bench/store/**/*.rs"]
 message = "the bench store reaches no brokkr module and no HTTP crate; put brokkr-specific code in src/bench/evidence.rs, server HTTP in src/bin/results_server/ and client HTTP in src/bench/remote.rs"
 
-# The probe builds this tree's guard in its own persistent target dir and gives
-# each invocation a private HOME and private lock files. It does not touch the
-# live lock or need `brokkr install`.
+# The probe builds this tree's guard in the checkout's
+# `.brokkr/guard-decision-probe/` cache and exercises Rust-encoded records in a
+# private HOME.
 [[script_check]]
 name = "rustc-guard-decision-probe"
 command = "python3 scripts/guard-decision-probe.py"

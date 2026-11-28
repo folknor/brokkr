@@ -4,8 +4,7 @@
 docs/ says how brokkr is used; source paths belong in reference/ or a code
 comment (reference/how-to-write-docs.md). docs/ also quotes consumer
 projects' own src/ paths in config examples, so a bare `src/` cannot be
-refused. The module list is read from brokkr's own src/ at run time, so a
-new module is covered the moment it exists:
+refused. The module list comes from Git-visible files under brokkr's src/:
 
 - `crate::` and `DevError::` are always refused.
 - `src/NAME...` is refused when NAME is a top-level brokkr module (a file
@@ -29,9 +28,9 @@ import pathlib
 import re
 import sys
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-SRC = ROOT / "src"
-DOCS = ROOT / "docs"
+# Keep running the gate from adding files to its own inventory.
+sys.dont_write_bytecode = True
+from convention_inventory import ROOT, visible_paths
 
 # Module names a consumer project's tree plausibly has too. A path into one
 # of these is refused only when it names a deeper file brokkr really has.
@@ -44,51 +43,55 @@ GENERIC = {
 
 RUST_PATH = re.compile(r"\b(?:crate|DevError)::")
 SRC_PATH = re.compile(r"\bsrc/([A-Za-z0-9_]+)((?:/[A-Za-z0-9_.-]+)*)")
+# brokkr owns a Rust syntax view, but its standalone script checks have no
+# access to it. The type-name heuristic reads raw source until that view is
+# available. A second Rust lexer here would create a separate language policy.
 TYPE_DEF = re.compile(r"\b(?:struct|enum|trait|type)\s+([A-Z][A-Za-z0-9]*[a-z0-9][A-Z][A-Za-z0-9]*)")
 TICKED_TYPE = re.compile(r"`([A-Z][A-Za-z0-9]*)(?:::\w+)*`")
 
 
-def types():
+def types(sources):
     names = set()
-    for p in SRC.rglob("*.rs"):
-        names.update(TYPE_DEF.findall(p.read_text(encoding="utf-8")))
+    for path in sources:
+        if path.suffix == ".rs":
+            names.update(TYPE_DEF.findall((ROOT / path).read_text(encoding="utf-8")))
     return names
 
 
-def modules():
-    names = set()
-    for p in SRC.iterdir():
-        if p.is_dir():
-            names.add(p.name)
-        elif p.suffix == ".rs":
-            names.add(p.stem)
-    return names - GENERIC
-
-
-def refused(top, rest, distinctive):
+def refused(top, rest, distinctive, entries):
     if top in distinctive:
         return True
     if top in GENERIC and rest:
-        return (SRC / (top + rest)).exists()
+        return pathlib.Path("src", top + rest) in entries
     return False
 
 
 def main():
-    distinctive = modules()
-    internal = types()
+    paths = visible_paths()
+    sources = [path for path in paths if path.parts[0] == "src"]
+    entries = set(sources)
+    entries.update(parent for path in sources for parent in path.parents if parent.parts)
+    distinctive = {
+        path.parts[1] if len(path.parts) > 2 else path.stem
+        for path in sources
+        if len(path.parts) > 2 or path.suffix == ".rs"
+    } - GENERIC
+    internal = types(sources)
     hits = 0
-    for path in sorted(DOCS.rglob("*.md")):
-        text = path.read_text(encoding="utf-8")
+    for path in paths:
+        if path.parts[0] != "docs" or path.suffix != ".md":
+            continue
+        text = (ROOT / path).read_text(encoding="utf-8")
         for lineno, line in enumerate(text.splitlines(), 1):
             found = [m.group(0) for m in RUST_PATH.finditer(line)]
             for m in SRC_PATH.finditer(line):
                 rest = m.group(2).rstrip(".")
-                if refused(m.group(1), rest, distinctive):
+                if refused(m.group(1), rest, distinctive, entries):
                     found.append(m.group(0).rstrip("."))
             found += [m.group(0) for m in TICKED_TYPE.finditer(line) if m.group(1) in internal]
             for what in found:
                 hits += 1
-                print(f"{path.relative_to(ROOT)}:{lineno}: {what}")
+                print(f"{path}:{lineno}: {what}")
     if hits:
         print("docs/ says how brokkr is used; move source paths to reference/ or a code comment")
     print(f"{hits} source paths in docs/")

@@ -30,42 +30,81 @@
 //! - **stop** commits the process to stopping: under the service's `live`
 //!   mutex it sets the sticky stop flag (`crate::shutdown::commit_stop`, which
 //!   no guard clears and which every acquisition and admission path checks),
-//!   writes `accepted`, and then sends this process a `SIGTERM` for the
-//!   handler's immediate effects. `accepted` means that commitment was made
+//!   releases the mutex, writes `accepted`, and then sends this process a
+//!   `SIGTERM` for the handler's immediate effects. Repeated requests return
+//!   that commitment without another signal. `accepted` means it was made
 //!   while this acquisition was live. It is not a promise of termination: a
 //!   phase that neither polls the flag nor has a handler installed takes
 //!   `SIGTERM`'s default action, exactly as a numeric `brokkr kill` always did
 //!   there - which is why the answer is written before the signal.
 //!
 //! Release never waits long on the service. The service thread owns the
-//! listener and holds no reference to the lock guard; release flips `live` (a
-//! mutex only ever held for a check, an atomic store, one short reply write
-//! under the connection's deadline and one `kill(2)`), unlinks the path and
-//! moves on. The thread notices within one poll and exits. Every connection is
-//! served under absolute deadlines for the whole request and the whole reply.
+//! listener and holds no reference to the lock guard. Release flips `live`,
+//! unlinks the path and moves on. A separate worker builds and writes status
+//! replies, leaving the listener free to commit stops. Each request and reply
+//! has an absolute deadline.
 
-use std::io::{self, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::error::{AcquireRefusal, DevError, LockError};
-use crate::lockfile::AcqId;
 use crate::lockfile::collector::Collector;
 use crate::lockfile::observe::Observed;
 use crate::lockfile::report::Extension;
+use crate::lockfile::{AcqId, LockInfo};
 
 /// Longest request line accepted. `stop <32 hex>` is 37 bytes.
 const MAX_REQUEST: usize = 256;
+/// Accept other commands while a peer is sending an incomplete request.
+const MAX_PENDING_REQUESTS: usize = 16;
 /// Whole-request and whole-reply budgets for one connection.
 const IO_DEADLINE: Duration = Duration::from_secs(1);
 /// How often the service rechecks `live` while idle.
 const POLL: Duration = Duration::from_millis(50);
 /// A client's budget for one exchange.
 const CLIENT_DEADLINE: Duration = Duration::from_secs(2);
+/// Vendored clients use this fixed receive limit. Stop fits inside it. New
+/// status readers also budget space for the holder's full legacy identity.
+const REPLY_ALLOWANCE: usize = 64 * 1024;
+
+const STATUS: &str = "status";
+const STOP: &str = "stop";
+const OK: &str = "ok";
+const ACCEPTED: &str = "accepted";
+const GONE: &str = "gone";
+const BUSY: &str = "busy";
+const SIGNAL_ERROR: &str = "signal_error=";
+
+#[derive(Clone, Copy)]
+enum Verb {
+    Status,
+    Stop,
+}
+
+impl Verb {
+    fn parse(wire: &str) -> Option<Self> {
+        match wire {
+            STATUS => Some(Self::Status),
+            STOP => Some(Self::Stop),
+            _ => None,
+        }
+    }
+
+    fn wire(self) -> &'static str {
+        match self {
+            Self::Status => STATUS,
+            Self::Stop => STOP,
+        }
+    }
+}
 
 /// What the holder states about itself that never changes over the hold.
 #[derive(Clone, Default)]
@@ -99,6 +138,9 @@ pub struct Snapshot {
 struct Shared {
     id: AcqId,
     live: Mutex<bool>,
+    /// Only the control thread handles stops. It records the result before
+    /// accepting another request, so a retry never delivers a second signal.
+    stop_result: OnceLock<Option<String>>,
     identity: Identity,
     snapshot: Mutex<Snapshot>,
     started: Instant,
@@ -116,7 +158,7 @@ pub struct Service {
 }
 
 /// `~/.brokkr/lock`, created 0700.
-fn socket_dir() -> Result<PathBuf, DevError> {
+fn prepare_socket_dir() -> Result<PathBuf, DevError> {
     let dir = crate::user_dirs::socket_dir().ok_or_else(|| {
         DevError::Lock(LockError::acquisition(AcquireRefusal::SocketDirectory {
             reason: "$HOME is not set or is empty - cannot place the lock socket".into(),
@@ -142,7 +184,9 @@ fn socket_path(dir: &Path, id: &AcqId) -> PathBuf {
 /// through a symlink.
 pub fn sweep_leftovers() {
     use std::os::unix::fs::FileTypeExt;
-    let Ok(dir) = socket_dir() else { return };
+    let Some(dir) = crate::user_dirs::socket_dir() else {
+        return;
+    };
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return;
     };
@@ -167,7 +211,7 @@ impl Service {
         // Map the launch gate before any stop can be accepted, so committing
         // one never waits on a launcher mapping it first.
         crate::shutdown::launch_gate();
-        let path = socket_path(&socket_dir()?, id);
+        let path = socket_path(&prepare_socket_dir()?, id);
         // `bind` refuses an existing path; a collision on a fresh 128-bit id is
         // a bug, not something to unlink over.
         let listener = UnixListener::bind(&path).map_err(|source| {
@@ -177,11 +221,15 @@ impl Service {
             }))
         })?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).ok();
-        listener.set_nonblocking(true)?;
+        if let Err(e) = listener.set_nonblocking(true) {
+            std::fs::remove_file(&path).ok();
+            return Err(e.into());
+        }
         let observed = Arc::new(Observed::new(id.clone()));
         let shared = Arc::new(Shared {
             id: id.clone(),
             live: Mutex::new(true),
+            stop_result: OnceLock::new(),
             identity,
             snapshot: Mutex::new(Snapshot {
                 draining: true,
@@ -191,16 +239,26 @@ impl Service {
             collector: Arc::new(Collector::new(Arc::clone(&observed))),
             observed,
         });
+        // Keep at most one report queued behind the one in progress. A
+        // stalled procfs read or report peer cannot consume more workers.
+        let (reports, pending) = mpsc::sync_channel(1);
         let serving = Arc::clone(&shared);
         let spawned = thread::Builder::new()
             .name("brokkr-lock-service".into())
-            .spawn(move || serve(&listener, &serving));
+            .spawn(move || serve(&listener, &serving, &reports));
         if let Err(e) = spawned {
             std::fs::remove_file(&path).ok();
             return Err(DevError::Lock(LockError::acquisition(
                 AcquireRefusal::ServiceThread { source: e },
             )));
         }
+        // The control thread gets the first slot. If reporting cannot start,
+        // its receiver closes and status answers busy while stop still works.
+        let reporting = Arc::clone(&shared);
+        thread::Builder::new()
+            .name("brokkr-lock-status".into())
+            .spawn(move || serve_status(&pending, &reporting))
+            .ok();
         Ok(Self { shared, path })
     }
 
@@ -239,15 +297,35 @@ fn is_live(shared: &Shared) -> bool {
 
 /// The service loop. Exits as soon as `live` is false; owns the listener, so
 /// the socket closes with it.
-fn serve(listener: &UnixListener, shared: &Shared) {
+fn serve(listener: &UnixListener, shared: &Shared, reports: &SyncSender<StatusJob>) {
     unblock_sigterm();
+    let mut pending = Vec::with_capacity(MAX_PENDING_REQUESTS);
     while is_live(shared) {
-        match listener.accept() {
-            Ok((stream, _)) => handle(&stream, shared),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(POLL),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => thread::sleep(POLL),
+        for _ in pending.len()..MAX_PENDING_REQUESTS {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    if stream.set_nonblocking(true).is_ok() {
+                        pending.push(PendingRequest::new(stream));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
         }
+        let mut next = 0;
+        while next < pending.len() {
+            match pending[next].read_line() {
+                Ok(None) => next += 1,
+                Ok(Some(line)) => {
+                    let request = pending.remove(next);
+                    if request.stream.set_nonblocking(false).is_ok() {
+                        handle(request.stream, &line, shared, reports);
+                    }
+                }
+                Err(_) => drop(pending.remove(next)),
+            }
+        }
+        thread::sleep(POLL);
     }
 }
 
@@ -263,26 +341,47 @@ fn unblock_sigterm() {
     }
 }
 
-fn handle(stream: &UnixStream, shared: &Shared) {
-    if stream.set_nonblocking(false).is_err() {
-        return;
-    }
-    let Some(line) = read_line(stream, Instant::now() + IO_DEADLINE) else {
-        return;
-    };
+fn handle(stream: UnixStream, line: &str, shared: &Shared, reports: &SyncSender<StatusJob>) {
     let deadline = Instant::now() + IO_DEADLINE;
-    let (verb, id) = line.split_once(' ').unwrap_or((&line, ""));
+    let (verb, id) = line.split_once(' ').unwrap_or((line, ""));
     if AcqId::parse(id).as_ref() != Some(&shared.id) || !is_live(shared) {
-        write_all(stream, b"gone\n", deadline);
+        write_head(&stream, GONE, deadline).ok();
         return;
     }
-    match verb {
-        "status" => {
-            write_all(stream, status_reply(shared).as_bytes(), deadline);
+    match Verb::parse(verb) {
+        Some(Verb::Status) => {
+            if let Err(TrySendError::Full(job) | TrySendError::Disconnected(job)) =
+                reports.try_send(StatusJob { stream, deadline })
+            {
+                write_head(&job.stream, BUSY, deadline).ok();
+            }
         }
-        "stop" => stop(stream, shared, deadline),
-        _ => {
-            write_all(stream, b"error unknown request\n", deadline);
+        Some(Verb::Stop) => stop(&stream, shared, deadline),
+        None => {
+            write_head(&stream, "error unknown request", deadline).ok();
+        }
+    }
+}
+
+struct StatusJob {
+    stream: UnixStream,
+    deadline: Instant,
+}
+
+fn serve_status(pending: &Receiver<StatusJob>, shared: &Shared) {
+    while let Ok(job) = pending.recv() {
+        if !is_live(shared) {
+            write_head(&job.stream, GONE, job.deadline).ok();
+            break;
+        }
+        if job.deadline > Instant::now() {
+            let mut out = BufWriter::new(DeadlineWriter {
+                stream: &job.stream,
+                deadline: job.deadline,
+            });
+            write_status(shared, &mut out)
+                .and_then(|()| out.flush())
+                .ok();
         }
     }
 }
@@ -324,38 +423,96 @@ fn stop_with(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !*live {
         drop(live);
-        write_all(stream, b"gone\n", deadline);
+        write_head(stream, GONE, deadline).ok();
         return;
     }
+    if let Some(result) = shared.stop_result.get() {
+        drop(live);
+        write_head(stream, ACCEPTED, deadline).ok();
+        write_signal_error(stream, result.as_deref(), deadline);
+        return;
+    }
+    // Serialize the commitment with release. It is process-wide and survives
+    // release, so replies and the signal need no acquisition mutex.
     commit();
-    write_all(stream, b"accepted\n", deadline);
-    let signal_error = signal_self();
     drop(live);
-    if let Some(e) = signal_error {
-        let line = format!(
-            "signal_error={}\n",
-            crate::lockfile::escape_value(&e.to_string())
-        );
-        write_all(stream, line.as_bytes(), deadline);
+    write_head(stream, ACCEPTED, deadline).ok();
+    let result = shared
+        .stop_result
+        .get_or_init(|| signal_self().map(|e| e.to_string()));
+    write_signal_error(stream, result.as_deref(), deadline);
+}
+
+fn write_signal_error(stream: &UnixStream, error: Option<&str>, deadline: Instant) {
+    if let Some(error) = error {
+        let line = format!("{SIGNAL_ERROR}{}\n", crate::lockfile::escape_value(error));
+        write_all(stream, line.as_bytes(), deadline).ok();
     }
 }
 
-fn status_reply(shared: &Shared) -> String {
+fn write_status(shared: &Shared, out: &mut impl Write) -> io::Result<()> {
     let Ok(snapshot) = shared.snapshot.try_lock().map(|s| *s) else {
-        return "busy\n".into();
+        return writeln!(out, "{BUSY}");
     };
     let own_cpu = self_cpu();
-    HolderStatus {
-        identity: shared.identity.clone(),
-        snapshot,
-        held: shared.started.elapsed(),
-        cpu: own_cpu.map(|cpu| Duration::from_secs(cpu.as_secs())),
-        rss_kb: self_rss_kb(),
-        threads: None,
-        own_cpu,
-        ext: Some(extension(shared)),
+    let own_rss = self_rss_kb();
+    let id = &shared.identity;
+    writeln!(out, "{OK}")?;
+    write_text_field(out, STATUS_PROJECT, &id.project)?;
+    writeln!(out, "{STATUS_CONFIGURED}={}", u8::from(id.configured))?;
+    for (key, value) in [
+        (STATUS_COMMAND, &id.command),
+        (STATUS_ARGS, &id.args),
+        (STATUS_ROOT, &id.root),
+        (STATUS_PID_NS, &id.pid_ns),
+        (STATUS_TIME_NS, &id.time_ns),
+        (STATUS_CODEX_THREAD, &id.codex_thread),
+        (STATUS_CODEX_SESSION, &id.codex_session),
+    ] {
+        write_text_field(out, key, value)?;
     }
-    .encode()
+    writeln!(
+        out,
+        "{STATUS_HELD_SECS}={}",
+        shared.started.elapsed().as_secs()
+    )?;
+    write_number_field(out, STATUS_CPU_SECS, own_cpu.map(|cpu| cpu.as_secs()))?;
+    write_number_field(out, STATUS_RSS_KB, own_rss)?;
+    writeln!(out, "{STATUS_THREADS}=")?;
+    writeln!(out, "{STATUS_DRAINING}={}", u8::from(snapshot.draining))?;
+    if let Some((run, total)) = snapshot.progress {
+        writeln!(out, "{STATUS_PROGRESS}={run}/{total}")?;
+    } else {
+        writeln!(out, "{STATUS_PROGRESS}=")?;
+    }
+    writeln!(out, "{STATUS_CHILD}={}", u8::from(snapshot.has_child))?;
+    writeln!(out, "{STATUS_MOCKS}={}", snapshot.mocks)?;
+    write_number_field(out, STATUS_OWN_CPU_MS, own_cpu.map(|cpu| cpu.as_millis()))?;
+    out.write_all(extension(shared).encode().as_bytes())
+}
+
+fn write_number_field<T: std::fmt::Display>(
+    out: &mut impl Write,
+    key: &str,
+    value: Option<T>,
+) -> io::Result<()> {
+    match value {
+        Some(value) => writeln!(out, "{key}={value}"),
+        None => writeln!(out, "{key}="),
+    }
+}
+
+fn write_text_field(out: &mut impl Write, key: &str, value: &str) -> io::Result<()> {
+    write!(out, "{key}=")?;
+    // Identity fields can contain a large config key or invocation. Keep
+    // their full legacy values and escape one bounded UTF-8 slice at a time.
+    let mut start = 0;
+    for (end, _) in value.char_indices().step_by(1024).skip(1) {
+        out.write_all(crate::lockfile::escape_value(&value[start..end]).as_bytes())?;
+        start = end;
+    }
+    out.write_all(crate::lockfile::escape_value(&value[start..]).as_bytes())?;
+    out.write_all(b"\n")
 }
 
 /// The report extension: activities and marker from memory, the cached
@@ -404,49 +561,101 @@ fn self_cpu() -> Option<Duration> {
     ))
 }
 
-/// Read one `\n`-terminated line under an absolute deadline.
-fn read_line(mut stream: &UnixStream, deadline: Instant) -> Option<String> {
-    let mut buf = Vec::with_capacity(64);
-    let mut byte = [0_u8; 64];
-    loop {
-        let left = deadline.checked_duration_since(Instant::now())?;
-        if left.is_zero() {
-            return None;
-        }
-        stream.set_read_timeout(Some(left)).ok()?;
-        match stream.read(&mut byte) {
-            Ok(0) => break,
-            Ok(n) => {
-                buf.extend_from_slice(&byte[..n]);
-                if buf.contains(&b'\n') || buf.len() >= MAX_REQUEST {
-                    break;
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
-        }
+fn time_left(deadline: Instant) -> io::Result<Duration> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        Err(io::ErrorKind::TimedOut.into())
+    } else {
+        Ok(left)
     }
-    let text = String::from_utf8(buf).ok()?;
-    Some(text.lines().next().unwrap_or("").trim().to_owned())
 }
 
-/// Write everything under an absolute deadline; give up silently past it.
-fn write_all(mut stream: &UnixStream, mut bytes: &[u8], deadline: Instant) -> bool {
-    while !bytes.is_empty() {
-        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-            return false;
-        };
-        if left.is_zero() || stream.set_write_timeout(Some(left)).is_err() {
-            return false;
-        }
-        match stream.write(bytes) {
-            Ok(0) => return false,
-            Ok(n) => bytes = &bytes[n..],
+fn timed_read(mut stream: &UnixStream, buf: &mut [u8], deadline: Instant) -> io::Result<usize> {
+    loop {
+        stream.set_read_timeout(Some(time_left(deadline)?))?;
+        match stream.read(buf) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => return false,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            result => return result,
         }
     }
-    true
+}
+
+struct PendingRequest {
+    stream: UnixStream,
+    deadline: Instant,
+    buf: [u8; MAX_REQUEST],
+    used: usize,
+}
+
+impl PendingRequest {
+    fn new(stream: UnixStream) -> Self {
+        Self {
+            stream,
+            deadline: Instant::now() + IO_DEADLINE,
+            buf: [0; MAX_REQUEST],
+            used: 0,
+        }
+    }
+
+    /// Keep only the first, LF-terminated request, including under fragmentation.
+    fn read_line(&mut self) -> io::Result<Option<String>> {
+        while self.used < self.buf.len() {
+            time_left(self.deadline)?;
+            let n = match self.stream.read(&mut self.buf[self.used..]) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            let end = self.used + n;
+            if let Some(lf) = self.buf[self.used..end]
+                .iter()
+                .position(|&byte| byte == b'\n')
+            {
+                let line =
+                    std::str::from_utf8(&self.buf[..self.used + lf]).map_err(io::Error::other)?;
+                return Ok(Some(line.trim().to_owned()));
+            }
+            self.used = end;
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "request is too large",
+        ))
+    }
+}
+
+/// Write everything under an absolute deadline.
+fn write_all(stream: &UnixStream, bytes: &[u8], deadline: Instant) -> io::Result<()> {
+    DeadlineWriter { stream, deadline }.write_all(bytes)
+}
+
+struct DeadlineWriter<'a> {
+    stream: &'a UnixStream,
+    deadline: Instant,
+}
+
+impl Write for DeadlineWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.stream
+            .set_write_timeout(Some(time_left(self.deadline)?))?;
+        match self.stream.write(bytes) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(io::ErrorKind::TimedOut.into()),
+            result => result,
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn write_head(stream: &UnixStream, head: &str, deadline: Instant) -> io::Result<()> {
+    write_all(stream, format!("{head}\n").as_bytes(), deadline)
 }
 
 // ---------------------------------------------------------------------------
@@ -472,6 +681,26 @@ const STATUS_PROGRESS: &str = "progress";
 const STATUS_CHILD: &str = "child";
 const STATUS_MOCKS: &str = "mocks";
 const STATUS_OWN_CPU_MS: &str = "own_cpu_ms";
+const STATUS_FIELDS: [&str; 18] = [
+    STATUS_PROJECT,
+    STATUS_CONFIGURED,
+    STATUS_COMMAND,
+    STATUS_ARGS,
+    STATUS_ROOT,
+    STATUS_PID_NS,
+    STATUS_TIME_NS,
+    STATUS_CODEX_THREAD,
+    STATUS_CODEX_SESSION,
+    STATUS_HELD_SECS,
+    STATUS_CPU_SECS,
+    STATUS_RSS_KB,
+    STATUS_THREADS,
+    STATUS_DRAINING,
+    STATUS_PROGRESS,
+    STATUS_CHILD,
+    STATUS_MOCKS,
+    STATUS_OWN_CPU_MS,
+];
 
 /// The typed answer the holder returns to `status`.
 pub struct HolderStatus {
@@ -481,6 +710,10 @@ pub struct HolderStatus {
     pub cpu: Option<Duration>,
     pub rss_kb: Option<u64>,
     /// Status decoders expect the key. An empty value means unavailable.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "legacy status field, validated on decode")
+    )]
     pub threads: Option<u64>,
     /// The holder's own CPU at millisecond resolution (`own_cpu_ms`, absent
     /// from older holders, which send whole seconds only).
@@ -491,78 +724,12 @@ pub struct HolderStatus {
 }
 
 impl HolderStatus {
-    fn encode(&self) -> String {
-        let mut out = String::from("ok\n");
-        let mut field = |key: &str, value: &str| {
-            out.push_str(key);
-            out.push('=');
-            out.push_str(&crate::lockfile::escape_value(value));
-            out.push('\n');
-        };
-        field(STATUS_PROJECT, &self.identity.project);
-        field(
-            STATUS_CONFIGURED,
-            if self.identity.configured { "1" } else { "0" },
-        );
-        field(STATUS_COMMAND, &self.identity.command);
-        field(STATUS_ARGS, &self.identity.args);
-        field(STATUS_ROOT, &self.identity.root);
-        field(STATUS_PID_NS, &self.identity.pid_ns);
-        field(STATUS_TIME_NS, &self.identity.time_ns);
-        field(STATUS_CODEX_THREAD, &self.identity.codex_thread);
-        field(STATUS_CODEX_SESSION, &self.identity.codex_session);
-        field(STATUS_HELD_SECS, &self.held.as_secs().to_string());
-        field(
-            STATUS_CPU_SECS,
-            &self
-                .cpu
-                .map_or_else(String::new, |cpu| cpu.as_secs().to_string()),
-        );
-        field(
-            STATUS_RSS_KB,
-            &self
-                .rss_kb
-                .map_or_else(String::new, |value| value.to_string()),
-        );
-        field(
-            STATUS_THREADS,
-            &self
-                .threads
-                .map_or_else(String::new, |value| value.to_string()),
-        );
-        field(
-            STATUS_DRAINING,
-            if self.snapshot.draining { "1" } else { "0" },
-        );
-        field(
-            STATUS_PROGRESS,
-            &self
-                .snapshot
-                .progress
-                .map(|(run, total)| format!("{run}/{total}"))
-                .unwrap_or_default(),
-        );
-        field(
-            STATUS_CHILD,
-            if self.snapshot.has_child { "1" } else { "0" },
-        );
-        field(STATUS_MOCKS, &self.snapshot.mocks.to_string());
-        field(
-            STATUS_OWN_CPU_MS,
-            &self
-                .own_cpu
-                .map_or_else(String::new, |cpu| cpu.as_millis().to_string()),
-        );
-        if let Some(ext) = &self.ext {
-            out.push_str(&ext.encode());
-        }
-        out
-    }
-
-    fn decode(lines: &[&str]) -> Option<Self> {
+    fn decode(lines: std::str::Lines<'_>) -> Option<Self> {
         let mut fields: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
-        for line in lines {
-            if let Some((key, value)) = line.split_once('=') {
+        for line in lines.clone() {
+            if let Some((key, value)) = line.split_once('=')
+                && STATUS_FIELDS.contains(&key)
+            {
                 fields
                     .entry(key)
                     .or_insert_with(|| crate::lockfile::unescape_value(value));
@@ -587,18 +754,20 @@ impl HolderStatus {
             .and_then(|raw| raw.parse::<u64>().ok())
             .map(Duration::from_millis);
         let ext = Extension::decode(lines);
+        let configured = value(STATUS_CONFIGURED) != Some("0");
+        let mut text = |key| fields.remove(key);
 
         Some(Self {
             identity: Identity {
-                project: value(STATUS_PROJECT)?.to_owned(),
-                configured: value(STATUS_CONFIGURED) != Some("0"),
-                command: value(STATUS_COMMAND)?.to_owned(),
-                args: value(STATUS_ARGS)?.to_owned(),
-                root: value(STATUS_ROOT)?.to_owned(),
-                pid_ns: value(STATUS_PID_NS)?.to_owned(),
-                time_ns: value(STATUS_TIME_NS)?.to_owned(),
-                codex_thread: value(STATUS_CODEX_THREAD)?.to_owned(),
-                codex_session: value(STATUS_CODEX_SESSION)?.to_owned(),
+                project: text(STATUS_PROJECT)?,
+                configured,
+                command: text(STATUS_COMMAND)?,
+                args: text(STATUS_ARGS)?,
+                root: text(STATUS_ROOT)?,
+                pid_ns: text(STATUS_PID_NS)?,
+                time_ns: text(STATUS_TIME_NS)?,
+                codex_thread: text(STATUS_CODEX_THREAD)?,
+                codex_session: text(STATUS_CODEX_SESSION)?,
             },
             snapshot: Snapshot {
                 draining,
@@ -648,9 +817,8 @@ pub enum Reply {
     /// The holder answered `status`, but its fields did not match the status
     /// schema this client understands.
     InvalidStatus(String),
-    /// The request never reached the holder: the socket is missing or
-    /// refused, or the holder did not take the request in time. Says nothing
-    /// about liveness - the flock does.
+    /// The request was never sent in full, because connect or write failed.
+    /// The flock remains the authority on the holder's liveness.
     NoAnswer(String),
     /// The request was delivered, but no well-formed answer came back: the
     /// connection closed empty, the reply timed out (a SIGSTOPped holder,
@@ -659,64 +827,147 @@ pub enum Reply {
     Unconfirmed(String),
 }
 
-/// Send one request to the holder of acquisition `id`.
-pub fn request(id: &str, verb: &str) -> Reply {
+/// Ask the holder named by a record to report what it is doing.
+pub(crate) fn request_status(info: &LockInfo) -> Reply {
+    // The project key has no config size limit. The socket publishes the
+    // same immutable identity as the record, so budget from the identity we
+    // already read. Leave room for argv and environment at the Linux exec
+    // limit even if the trailing args field was read mid-publication.
+    const EXEC_TEXT_ALLOWANCE: usize = 4 * 6 * 1024 * 1024;
+    let limit = [&info.project, &info.command, &info.project_root]
+        .into_iter()
+        .fold(REPLY_ALLOWANCE + EXEC_TEXT_ALLOWANCE, |limit, value| {
+            let escaped = value.bytes().fold(value.len(), |len, byte| {
+                len.saturating_add(2 * usize::from(matches!(byte, b'%' | b'\n' | b'\r')))
+            });
+            limit.saturating_add(escaped)
+        });
+    request(&info.acq_id, Verb::Status, limit)
+}
+
+/// Ask the named holder to commit to stopping.
+pub(crate) fn request_stop(id: &str) -> Reply {
+    request(id, Verb::Stop, REPLY_ALLOWANCE)
+}
+
+fn request(id: &str, verb: Verb, limit: usize) -> Reply {
     let Some(id) = AcqId::parse(id) else {
         return Reply::NoAnswer("the lock file names no valid acquisition id".into());
     };
-    let dir = match socket_dir() {
-        Ok(d) => d,
-        Err(e) => return Reply::NoAnswer(e.to_string()),
+    let Some(dir) = crate::user_dirs::socket_dir() else {
+        return Reply::NoAnswer(
+            "$HOME is not set or is empty - cannot locate the lock socket".into(),
+        );
     };
     let path = socket_path(&dir, &id);
-    let stream = match UnixStream::connect(&path) {
+    let deadline = Instant::now() + CLIENT_DEADLINE;
+    let stream = match connect(&path, deadline) {
         Ok(s) => s,
         Err(e) => return Reply::NoAnswer(format!("cannot reach the holder's socket: {e}")),
     };
-    let deadline = Instant::now() + CLIENT_DEADLINE;
-    if !write_all(
-        &stream,
-        format!("{verb} {}\n", id.as_str()).as_bytes(),
-        deadline,
-    ) {
-        return Reply::NoAnswer("the holder did not take the request in time".into());
+    let line = format!("{} {}\n", verb.wire(), id.as_str());
+    if let Err(e) = write_all(&stream, line.as_bytes(), deadline) {
+        return Reply::NoAnswer(format!("cannot send the holder's request: {e}"));
     }
-    let Some(text) = read_reply(&stream, deadline) else {
+    match read_reply(&stream, deadline, limit) {
+        Ok(text) => match (verb, parse_reply(&text)) {
+            (Verb::Stop, Reply::Status(_) | Reply::InvalidStatus(_) | Reply::Busy) => {
+                Reply::Unconfirmed("the holder returned status to a stop request".into())
+            }
+            (_, reply) => reply,
+        },
         // For a stop, a lost reply means the outcome is unknown, not refused.
-        return Reply::Unconfirmed("no reply from the holder in time".into());
-    };
-    parse_reply(&text)
+        Err(e) => Reply::Unconfirmed(format!("cannot read the holder's reply: {e}")),
+    }
 }
 
-fn read_reply(mut stream: &UnixStream, deadline: Instant) -> Option<String> {
+/// Linux pathname sockets return EAGAIN when a nonblocking connect finds a
+/// full listener backlog. Retry until the same deadline used by the exchange.
+/// Path resolution itself still depends on the filesystem serving `$HOME`.
+fn connect(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: zero is a valid initial value, including the terminating NUL.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.len() >= address.sun_path.len() || bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid Unix socket path",
+        ));
+    }
+    address.sun_family = libc::sa_family_t::try_from(libc::AF_UNIX).map_err(io::Error::other)?;
+    // SAFETY: the paths do not overlap and the size check leaves a NUL byte.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            address.sun_path.as_mut_ptr().cast(),
+            bytes.len(),
+        );
+    }
+    let addr_len = libc::socklen_t::try_from(
+        std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1,
+    )
+    .map_err(io::Error::other)?;
+    // SAFETY: fixed socket domain/type with the default protocol.
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: socket returned an owned descriptor above.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    loop {
+        time_left(deadline)?;
+        // SAFETY: fd is owned and address is a valid, sized sockaddr_un.
+        let result =
+            unsafe { libc::connect(fd.as_raw_fd(), (&raw const address).cast(), addr_len) };
+        if result == 0 {
+            let stream = UnixStream::from(fd);
+            stream.set_nonblocking(false)?;
+            return Ok(stream);
+        }
+        let error = io::Error::last_os_error();
+        match error.kind() {
+            io::ErrorKind::Interrupted => {}
+            io::ErrorKind::WouldBlock => thread::sleep(POLL.min(time_left(deadline)?)),
+            _ => return Err(error),
+        }
+    }
+}
+
+fn read_reply(stream: &UnixStream, deadline: Instant, limit: usize) -> io::Result<String> {
     let mut buf = Vec::new();
     let mut chunk = [0_u8; 1024];
     loop {
-        let left = deadline.checked_duration_since(Instant::now())?;
-        if left.is_zero() {
-            return None;
+        let n = timed_read(stream, &mut chunk, deadline)?;
+        if n == 0 {
+            break;
         }
-        stream.set_read_timeout(Some(left)).ok()?;
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                buf.extend_from_slice(&chunk[..n]);
-                if buf.len() > 64 * 1024 {
-                    return None;
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
+        if n > limit - buf.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "reply is too large",
+            ));
         }
+        let needed = buf.len() + n;
+        if needed > buf.capacity() {
+            let capacity = buf.capacity().saturating_mul(2).min(limit).max(needed);
+            buf.reserve_exact(capacity - buf.len());
+        }
+        buf.extend_from_slice(&chunk[..n]);
     }
-    String::from_utf8(buf).ok()
+    String::from_utf8(buf).map_err(io::Error::other)
 }
 
 fn parse_reply(text: &str) -> Reply {
     let mut lines = text.lines();
     let head = lines.next().unwrap_or("");
     match head.split_once(' ').map_or(head, |(h, _)| h) {
-        "ok" => match HolderStatus::decode(&lines.collect::<Vec<_>>()) {
+        OK => match HolderStatus::decode(lines) {
             Some(status) => Reply::Status(Box::new(status)),
             None => {
                 Reply::InvalidStatus("the holder returned a missing or invalid status field".into())
@@ -724,14 +975,14 @@ fn parse_reply(text: &str) -> Reply {
         },
         // A current holder reports a failed self-signal on its own line, after
         // `accepted`; an older one appended it to the head.
-        "accepted" => Reply::Accepted {
+        ACCEPTED => Reply::Accepted {
             signal_error: std::iter::once(head)
                 .chain(lines)
-                .find_map(|line| line.split_once("signal_error="))
+                .find_map(|line| line.split_once(SIGNAL_ERROR))
                 .map(|(_, e)| crate::lockfile::unescape_value(e)),
         },
-        "gone" => Reply::Gone,
-        "busy" => Reply::Busy,
+        GONE => Reply::Gone,
+        BUSY => Reply::Busy,
         "" => Reply::Unconfirmed("the holder closed the connection without replying".into()),
         other => Reply::Unconfirmed(format!("unexpected reply from the holder: {other:?}")),
     }
@@ -804,6 +1055,7 @@ mod tests {
         Shared {
             id,
             live: Mutex::new(true),
+            stop_result: OnceLock::new(),
             identity: Identity::default(),
             snapshot: Mutex::new(Snapshot::default()),
             started: Instant::now(),
@@ -829,7 +1081,9 @@ mod tests {
         let shared = shared();
         let activity = shared.observed.open(None, "verify merge").unwrap();
         shared.observed.set_progress(activity, 2, 9);
-        let text = status_reply(&shared);
+        let mut bytes = Vec::new();
+        write_status(&shared, &mut bytes).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
         let Reply::Status(new) = parse_reply(&text) else {
             panic!("status");
         };
@@ -906,7 +1160,7 @@ mod tests {
             || Some(io::Error::from_raw_os_error(libc::EPERM)),
         );
         drop(server);
-        let text = read_reply(&client, Instant::now() + IO_DEADLINE).unwrap();
+        let text = read_reply(&client, Instant::now() + IO_DEADLINE, REPLY_ALLOWANCE).unwrap();
         assert!(matches!(
             parse_reply(&text),
             Reply::Accepted {
@@ -924,7 +1178,7 @@ mod tests {
             || panic!("a dead service must not signal"),
         );
         drop(server);
-        let text = read_reply(&client, Instant::now() + IO_DEADLINE).unwrap();
+        let text = read_reply(&client, Instant::now() + IO_DEADLINE, REPLY_ALLOWANCE).unwrap();
         assert!(matches!(parse_reply(&text), Reply::Gone));
     }
 
@@ -947,7 +1201,7 @@ mod tests {
             has_child: true,
             mocks: 1,
         });
-        let Reply::Status(s) = request(id.as_str(), "status") else {
+        let Reply::Status(s) = request(id.as_str(), Verb::Status, REPLY_ALLOWANCE) else {
             panic!("status")
         };
         assert_eq!(s.identity.project, "p");
@@ -956,12 +1210,12 @@ mod tests {
         assert!(!s.snapshot.draining);
         let other = mint_id().unwrap();
         assert!(matches!(
-            request(other.as_str(), "status"),
+            request(other.as_str(), Verb::Status, REPLY_ALLOWANCE),
             Reply::NoAnswer(_)
         ));
         drop(service);
         assert!(matches!(
-            request(id.as_str(), "status"),
+            request(id.as_str(), Verb::Status, REPLY_ALLOWANCE),
             Reply::NoAnswer(_) | Reply::Gone
         ));
     }

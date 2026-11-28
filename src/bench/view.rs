@@ -106,33 +106,22 @@ pub(crate) fn build(composed: &toml::Table, hostname: &str, project_root: &Path)
         table.insert(key.clone(), value.clone());
     }
     let mut files = BTreeMap::new();
-    let (prefix, section) = selected_host(composed, hostname);
+    let (prefix, section) = crate::config::raw_host_section(composed, hostname);
     let has_section = section.is_some();
-    let section = section.cloned().unwrap_or_default();
-    let dir = |key: &str, default: &str| {
-        resolve(
-            project_root,
-            section
-                .get(key)
-                .and_then(toml::Value::as_str)
-                .unwrap_or(default),
-        )
-    };
-    let data_dir = dir("data", "data");
-    let mut host = section.clone();
-    host.remove("datasets");
-    for (key, default) in [
-        ("data", "data"),
-        ("scratch", "data/scratch"),
-        ("output", "data/tilegen"),
-    ] {
-        host.insert(key.into(), path_value(&dir(key, default)));
-    }
-    host.insert("name".into(), toml::Value::String(hostname.to_owned()));
-    let mut datasets = match section.get("datasets") {
-        Some(toml::Value::Table(datasets)) => datasets.clone(),
+    let dirs = crate::config::HostDataPaths::from_raw(section);
+    let data_dir = dirs.data_dir(project_root);
+    let mut host = section.cloned().unwrap_or_default();
+    let mut datasets = match host.remove("datasets") {
+        Some(toml::Value::Table(datasets)) => datasets,
         _ => toml::Table::new(),
     };
+    host.insert("data".into(), path_value(&data_dir));
+    host.insert(
+        "scratch".into(),
+        path_value(&dirs.scratch_dir(project_root)),
+    );
+    host.insert("output".into(), path_value(&dirs.output_dir(project_root)));
+    host.insert("name".into(), toml::Value::String(hostname.to_owned()));
     for (name, dataset) in &mut datasets {
         let toml::Value::Table(dataset) = dataset else {
             continue;
@@ -152,29 +141,6 @@ pub(crate) fn build(composed: &toml::Table, hostname: &str, project_root: &Path)
         files,
         hostname: hostname.to_owned(),
         has_section,
-    }
-}
-
-/// The host section for `hostname` and its path in the composed table.
-fn selected_host<'a>(
-    composed: &'a toml::Table,
-    hostname: &str,
-) -> (Segments, Option<&'a toml::Table>) {
-    if let Some(section) = composed
-        .get("host")
-        .and_then(toml::Value::as_table)
-        .and_then(|hosts| hosts.get(hostname))
-        .and_then(toml::Value::as_table)
-    {
-        return (vec!["host".into(), hostname.to_owned()], Some(section));
-    }
-    match composed.get(hostname) {
-        Some(value @ toml::Value::Table(section))
-            if crate::config::is_host_key(hostname, value) =>
-        {
-            (vec![hostname.to_owned()], Some(section))
-        }
-        _ => (vec![hostname.to_owned()], None),
     }
 }
 

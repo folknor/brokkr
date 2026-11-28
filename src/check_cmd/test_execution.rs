@@ -198,13 +198,6 @@ pub(crate) struct SupportArtifact {
     pub(crate) executable: String,
 }
 
-/// Extract the support executables and their Cargo package ids.
-/// The focused test caller consumes a plain vector. Propagating malformed
-/// records there requires a result at its pre-build call site.
-pub(crate) fn support_artifacts(stdout: &str, _requested_package: &str) -> Vec<SupportArtifact> {
-    collect_support_artifacts(stdout.lines())
-}
-
 fn collect_support_artifacts<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<SupportArtifact> {
     #[derive(serde::Deserialize)]
     struct Artifact {
@@ -242,7 +235,7 @@ fn collect_support_artifacts<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<Su
 }
 
 /// Require an authoritative build stream before using any support artifacts.
-fn checked_support_artifacts(stdout: &str, package: &str) -> Result<Vec<SupportArtifact>, DevError> {
+pub(crate) fn checked_support_artifacts(stdout: &str, package: &str) -> Result<Vec<SupportArtifact>, DevError> {
     let mut stream = ArtifactStream::default();
     let finished = stdout
         .lines()
@@ -257,6 +250,17 @@ fn checked_support_artifacts(stdout: &str, package: &str) -> Result<Vec<SupportA
         "incomplete support artifact stream for package '{package}': \
          expected valid artifact records and a successful build-finished record"
     )))
+}
+
+/// The first Cargo build status on stdout is authoritative. Output after it
+/// can come from a test and must not replace it.
+pub(crate) fn cargo_build_status<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+) -> Option<Result<bool, ()>> {
+    lines.into_iter().find_map(|line| match CargoRecord::parse(line) {
+        Some(CargoRecord::BuildFinished(status)) => Some(status),
+        _ => None,
+    })
 }
 
 /// A shared uplift path can hold only one support executable at launch.
@@ -380,31 +384,6 @@ pub(crate) enum SerialShim {
     Unavailable(String),
 }
 
-impl SerialShim {
-    pub(crate) fn decide(
-        root: &Path,
-        sweep: &PlannedSweep,
-        extra_args: &[String],
-        // The lane's final env (`LaneEnv::env`); the sweep's env re-applied
-        // over it below is already in it.
-        env: &[(String, String)],
-    ) -> Self {
-        if sweep.lane_exec().threads().is_some_and(crate::profile::Threads::is_cargo_mediated) {
-            return Self::CargoThreaded;
-        }
-        match serial_shim_fallback(
-            root,
-            &ForwardedArgs::parse(extra_args),
-            env,
-            &sweep.env,
-            sweep.target().is_some(),
-        ) {
-            Some(reason) => Self::Unavailable(reason),
-            None => Self::Attach,
-        }
-    }
-}
-
 /// The target-kind args a serial or doc-only lane's `cargo test` carries. A
 /// doc-only sweep runs doctests and nothing else - `--doc` is cargo's
 /// exclusive doctest pseudo-target, and forwarded or configured selectors were
@@ -444,7 +423,10 @@ pub(crate) fn lane_selects_only_doctests(sweep: &PlannedSweep, forwarded: &Forwa
 /// `test_runner::harness_shim`), which is only safe when cargo would execute host
 /// binaries directly: an override would silently drop a configured runner or
 /// rustdoc, and a non-host target never reaches a host runner at all. Anything
-/// ambiguous takes the first-failure path rather than guessing.
+/// ambiguous takes the first-failure path rather than guessing. Lanes decide
+/// through [`serial_shim_fallback_with_config`] on their prepared snapshot;
+/// this rediscovering form serves the fixtures.
+#[cfg(test)]
 fn serial_shim_fallback(
     root: &Path,
     forwarded: &ForwardedArgs,
@@ -1051,6 +1033,12 @@ fn run_one_test_sweep(
 
     let stdout = String::from_utf8_lossy(&captured.stdout);
     let stderr = String::from_utf8_lossy(&captured.stderr);
+
+    if !captured.success() && cargo_build_status(stdout.lines()) == Some(Ok(false)) {
+        // A lane can run several resolutions. Remember the build failure
+        // now and let the lane owner write the single closing record.
+        observe.tap.note_build_failure(Resolution::from_option(run.resolution.as_deref()));
+    }
 
     // A blown time budget stops brokkr; it does not merely fail a sweep.
     //

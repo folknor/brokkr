@@ -28,10 +28,10 @@
 
 use std::io::Write as _;
 
-/// The line protocol's version. Keep the stdout grammar in step with the
-/// caller's protocol fixtures. Sharing it needs a standalone source file
-/// so neither binary imports the other's process code.
-const PROTOCOL: u32 = 1;
+#[path = "../fstrim_wire.rs"]
+#[allow(dead_code, reason = "only the caller decodes the wire lines")]
+mod wire;
+use wire::{EXIT_FAILED, EXIT_OK, Line, PROBE, Stage, TRIM, VERSION as PROTOCOL};
 
 const CAP_SYS_ADMIN: u32 = 21;
 const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
@@ -70,8 +70,8 @@ fn main() {
         std::process::exit(refuse("arguments must be valid UTF-8"));
     };
     let code = match args.as_slice() {
-        ["--probe"] => probe(),
-        ["--trim", protocol, ppid, dir, lock] => {
+        [PROBE] => probe(),
+        [TRIM, protocol, ppid, dir, lock] => {
             match (
                 protocol.parse::<u32>(),
                 ppid.parse(),
@@ -85,12 +85,14 @@ fn main() {
                 _ => refuse("arguments are a protocol, a parent pid and two descriptor numbers"),
             }
         }
-        _ => refuse("usage: brokkr-fstrim --probe | --trim PROTOCOL PPID DIR_FD LOCK_FD"),
+        _ => refuse(&format!(
+            "usage: brokkr-fstrim {PROBE} | {TRIM} PROTOCOL PPID DIR_FD LOCK_FD"
+        )),
     };
     std::process::exit(code);
 }
 
-fn line(text: &str) {
+fn line(text: Line<'_>) {
     let mut out = std::io::stdout().lock();
     // A closed stdout leaves the caller nothing to read; the exit code still
     // says how the run ended.
@@ -99,7 +101,7 @@ fn line(text: &str) {
 }
 
 fn refuse(why: &str) -> i32 {
-    line(&format!("refused {why}"));
+    line(Line::Refused(why));
     2
 }
 
@@ -155,9 +157,9 @@ fn time_stage(
         })
 }
 
-fn report_stage_failure(stage: &str, failure: StageError) -> i32 {
+fn report_stage_failure(stage: Stage, failure: StageError) -> i32 {
     match failure {
-        StageError::Syscall(errno) => line(&format!("{stage} failed {errno}")),
+        StageError::Syscall(errno) => line(Line::Failed(stage, errno)),
         StageError::Clock { when, error } => {
             // Leave this stage unreported in protocol 1. Stderr gives the
             // clock error without putting a syscall failure on the wire.
@@ -168,7 +170,7 @@ fn report_stage_failure(stage: &str, failure: StageError) -> i32 {
             .ok();
         }
     }
-    1
+    EXIT_FAILED
 }
 
 /// Whether CAP_SYS_ADMIN is in this process's effective set.
@@ -184,19 +186,19 @@ fn has_sys_admin() -> Option<bool> {
 }
 
 fn probe() -> i32 {
-    line(&format!("brokkr-fstrim {PROTOCOL}"));
+    line(Line::Version(PROTOCOL));
     match has_sys_admin() {
         Some(true) => {
-            line("cap_sys_admin effective");
-            0
+            line(Line::CapEffective);
+            EXIT_OK
         }
         Some(false) => {
-            line("cap_sys_admin absent");
-            1
+            line(Line::CapAbsent);
+            EXIT_FAILED
         }
         None => {
-            line(&format!("cap_sys_admin unknown {}", errno()));
-            1
+            line(Line::CapUnknown(errno()));
+            EXIT_FAILED
         }
     }
 }
@@ -221,7 +223,7 @@ fn trim(ppid: i32, dir: i32, lock: i32) -> i32 {
             return refuse("parent gone");
         }
     }
-    line(&format!("brokkr-fstrim {PROTOCOL}"));
+    line(Line::Version(PROTOCOL));
     if has_sys_admin() != Some(true) {
         return refuse("cap_sys_admin is not effective");
     }
@@ -244,18 +246,19 @@ fn trim(ppid: i32, dir: i32, lock: i32) -> i32 {
         return refuse(&format!("fstype 0x{:x}", sfs.f_type));
     }
     match holds_flock(lock) {
-        Some(true) => line("lock held"),
-        _ => line("lock unverified"),
+        Some(true) => line(Line::LockHeld),
+        _ => line(Line::LockUnverified),
     }
     // SAFETY: f_fsid is two plain ints however libc names its fields.
     let fsid: [i32; 2] = unsafe { std::mem::transmute(sfs.f_fsid) };
-    line(&format!(
-        "target {}:{} {:08x}{:08x}",
-        libc::major(st.st_dev),
-        libc::minor(st.st_dev),
-        fsid[0].cast_unsigned(),
-        fsid[1].cast_unsigned()
-    ));
+    line(Line::Target {
+        device: &format!("{}:{}", libc::major(st.st_dev), libc::minor(st.st_dev)),
+        fsid: &format!(
+            "{:08x}{:08x}",
+            fsid[0].cast_unsigned(),
+            fsid[1].cast_unsigned()
+        ),
+    });
 
     match time_stage(now_ns, || {
         // SAFETY: syncfs on a descriptor validated above.
@@ -264,8 +267,8 @@ fn trim(ppid: i32, dir: i32, lock: i32) -> i32 {
         }
         Ok(())
     }) {
-        Ok(ns) => line(&format!("sync ok {ns}")),
-        Err(failure) => return report_stage_failure("sync", failure),
+        Ok(ns) => line(Line::SyncOk(ns)),
+        Err(failure) => return report_stage_failure(Stage::Sync, failure),
     }
 
     let mut range = FstrimRange {
@@ -280,10 +283,13 @@ fn trim(ppid: i32, dir: i32, lock: i32) -> i32 {
         }
         Ok(())
     }) {
-        Ok(ns) => line(&format!("trim ok {} {ns}", range.len)),
-        Err(failure) => return report_stage_failure("trim", failure),
+        Ok(ns) => line(Line::TrimOk {
+            bytes: range.len,
+            ns,
+        }),
+        Err(failure) => return report_stage_failure(Stage::Trim, failure),
     }
-    0
+    EXIT_OK
 }
 
 #[cfg(test)]

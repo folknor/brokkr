@@ -26,6 +26,12 @@ and retain their spelling as history keys and artifact directory names.
 The six persisted statuses share one set of spellings. Litehtml computes
 `STALE` when it displays a historical result for a different comparison.
 
+Store version 6 records a structured reason on each new item error. The row
+keys identify the run and item. The reason records the phase, path, and any
+known exit code or signal. It holds at most 8 KiB of text. Older rows still
+read without a reason. Live output and `report` render failures through
+`VisualConsole`.
+
 Visual runs store the full commit ID. Approval propagates Git status errors
 and checks `HEAD` on either side of the cleanliness read. The measurement
 policy exempts config files. Litehtml checks width and reference identity
@@ -75,7 +81,10 @@ diagnostic can name where it stopped. Chrome talks over the DevTools pipe
 and keeps its profile in capture staging, so the pipe closing when the
 supervisor stops Node asks Chrome to shut down. Capture enforces the layout
 byte limit before taking the dump from Chrome, and publication, digest
-verification and scoring all bound their reads.
+verification and scoring all bound their reads. The litehtml store retains
+a bounded tail of successful capture stderr with the run and fixture.
+`report` displays that tail beneath the fixture row. Private phase markers
+are excluded from stream diagnostics.
 
 The `prepare` command lock serializes image cache writes. The script clears
 interrupted staging files by their cache filename pattern on startup.
@@ -111,8 +120,9 @@ The sluggrs code is split across these modules:
 
 - **`src/sluggrs/cmd.rs`**: snapshot rendering, approval and status commands.
   Its approved-image path helper also defines git's measurement-cleanliness
-  exemption, so rendering, approval and dirty-tree checks share one layout.
-  A change to where approvals live goes through that helper.
+  exemption. Git matches that layout relative to the resolved sluggrs
+  project root when it lies within the checkout. A change to where approvals
+  live goes through that helper.
 - **`src/sluggrs/db.rs`**: the sluggrs adapter for its versioned snapshot
   store. Snapshot tables live in `.brokkr/sluggrs-visual.db`, and brokkr
   imports existing `snapshot_*` rows from `.brokkr/results.db` on first open,

@@ -370,9 +370,24 @@ fn applies(entry: &Entry, dir: &Path) -> Result<bool, String> {
         .map_err(|e| format!("{} could not be checked: {e}", crate::output::path(guard)))
 }
 
-/// The label every `[cargo_env]` error carries: the detail is printed once,
-/// when the first failure is recorded, and never again.
+/// The label every `[cargo_env]` error carries. Only the first failure's
+/// detail is printed.
 const REPORTED: &str = "cargo_env failed";
+const FAILURE_PREFIX: &str = "cargo_env: ";
+
+/// Publish the invocation's first diagnostic when a caller has held it back
+/// with lane-local errors. Only the capture that owns the diagnostic can
+/// replay it. Removing that line keeps the lane from reporting it again.
+pub(crate) fn replay_captured_failure(held: &mut Vec<String>) {
+    if !held.is_empty()
+        && let Some((message, _)) = failure()
+        && let Some(index) = held
+            .iter()
+            .position(|line| line.strip_prefix(FAILURE_PREFIX) == Some(message.as_str()))
+    {
+        output::error(&held.remove(index));
+    }
+}
 
 impl FailureState {
     fn lock(&self) -> MutexGuard<'_, Option<FailureRecord>> {
@@ -413,7 +428,7 @@ impl FailureState {
                 phase,
             });
             drop(failed);
-            output::error(&format!("cargo_env: {message}"));
+            output::error(&format!("{FAILURE_PREFIX}{message}"));
         }
         DevError::CargoEnv(REPORTED.into())
     }
@@ -784,9 +799,6 @@ fn evaluate(
         DevError::Interrupted => Failure::Interrupted,
         other => Failure::Failed(format!("could not be started or waited on: {other}")),
     })?;
-    if capture.captured.ending.is_deadline() {
-        return Err(Failure::Failed("was killed after 30s".into()));
-    }
     let mut stderr = capture.captured.stderr;
     let stderr_was_cut = stderr.len() > STDERR_LIMIT;
     stderr.truncate(STDERR_LIMIT);
@@ -801,6 +813,9 @@ fn evaluate(
             format!("{why}; stderr:\n{}", stderr_text.trim_end())
         }
     };
+    if capture.captured.ending.is_deadline() {
+        return Err(Failure::Failed(with_stderr("was killed after 30s".into())));
+    }
     if capture.output_cut {
         return Err(Failure::Failed(with_stderr(
             "output did not close cleanly after the command exited".into(),

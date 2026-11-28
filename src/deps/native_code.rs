@@ -21,11 +21,9 @@
 //! compile / supply-chain heads-up, not a "you broke something" smell,
 //! so it doesn't drive the exit code.
 //!
-//! Runs on the host-filtered metadata (same as `duplicate_version`),
-//! so crates that exist only for inactive targets (e.g. wasm-only
-//! `sqlite-wasm-rs`) don't show up on a native host. Workspace members
-//! are skipped - this phase is about *dependencies*, and a workspace
-//! member building native code is the user's own first-party choice.
+//! Uses the same target projection as `duplicate_version`. A retained edge
+//! with an undecided selector can contribute an event. Workspace members
+//! are skipped - this phase describes dependencies.
 //!
 //! Limitation: a build script that shells out to a compiler directly
 //! (not via `cc`/`cmake`/...) is invisible here. The `links` signal

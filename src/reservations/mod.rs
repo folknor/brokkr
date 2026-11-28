@@ -63,18 +63,17 @@ pub(crate) use guard::{is_refusal, mutate, remove_dir_all, remove_file, remove_r
 pub(crate) use iteration::{
     Call, ITERATION_DIR_PREFIX, Iteration, NameArea, Names, Preview, Spool, open_input,
 };
-pub(crate) use launch::{
-    LaunchSpec, PRIVATE_DIR_PLACEHOLDER, ReadHold, hold_reads, inherit_in_child, take_armed,
-};
+pub(crate) use launch::{LaunchSpec, PRIVATE_DIR_PLACEHOLDER, ReadHold, hold_reads};
 pub(crate) use store::Access;
 
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// Reclaim free leases with their private directories. Return one line for
 /// each lease kept, saying why (`brokkr clean` prints them).
 pub(crate) fn reclaim() -> Vec<String> {
     let Some(store) = store() else {
+        // A home from another realm would not identify leases we can reclaim.
         return Vec::new();
     };
     let _serial = match serialize() {
@@ -104,6 +103,13 @@ pub(crate) fn reclaim() -> Vec<String> {
             "launch lease {id} is free but could not be reclaimed ({why}); {}",
             lease_removal(root, id)
         ),
+    }));
+    lines.extend(scan.residue.iter().map(|(id, ext, error)| {
+        let path = root.join(format!("{id}.{ext}"));
+        format!(
+            "free lease residue at {} could not be removed ({error}); kept",
+            crate::output::path(&path)
+        )
     }));
     lines
 }
@@ -187,8 +193,10 @@ static SERIAL: Mutex<()> = Mutex::new(());
 /// exclusive flock on the store's serial lock, so a scan, an admission, a
 /// release and the gated mutation that follows it are atomic across brokkr
 /// processes too, including ones that do not hold the global brokkr lock (a
-/// staged write in `brokkr guard --install`). Without a store - `$HOME`
-/// unset - no lease can exist anywhere, and the mutex alone is taken.
+/// staged write in `brokkr guard --install`). Without a configured home,
+/// the mutex alone preserves the local mutation gate. This invocation
+/// cannot create leases, and a process with another home is outside the
+/// reservation realm.
 pub(super) struct Serial {
     // Declared first: the flock is released before the mutex.
     _flock: Option<std::fs::File>,
@@ -215,15 +223,18 @@ fn serialize() -> std::io::Result<Serial> {
     })
 }
 
-/// The lease store: the per-user one, or in unit tests one scratch store for
-/// the whole test process, so no test reads or reclaims real leases.
-fn store() -> Option<store::Store> {
+/// Resolve the reservation realm once, including an absent home. The first
+/// successful open pins its directory for the rest of this invocation.
+fn store() -> Option<&'static store::Store> {
+    static STORE: OnceLock<Option<store::Store>> = OnceLock::new();
+    STORE.get_or_init(invocation_store).as_ref()
+}
+
+fn invocation_store() -> Option<store::Store> {
     #[cfg(test)]
     {
-        static TEST_STORE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-        let root = TEST_STORE
-            .get_or_init(|| crate::test_scratch::scratch("reservations", "process-store"));
-        Some(store::Store::at(root.clone(), root.clone()))
+        let root = crate::test_scratch::scratch("reservations", "process-store");
+        Some(store::Store::at(root.clone(), root))
     }
     #[cfg(not(test))]
     {

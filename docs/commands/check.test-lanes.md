@@ -213,8 +213,9 @@ The sweep builds once, then fans out by executing the prebuilt test binaries
 directly, never re-entering cargo. What runs is exactly what the prebuild
 built, on every selection shape, `test_exclude_packages` included. brokkr
 reproduces cargo's launch contract for each binary: cwd, loader path,
-`[env]`, build-script env, `CARGO_PKG_*` and `CARGO_BIN_EXE_*`. It doesn't set
-`OUT_DIR`, which cargo never gives a test. Direct execution refuses a bin
+`[env]`, build-script env, `CARGO_PKG_*` and `CARGO_BIN_EXE_*`. The
+prebuild's generated `OUT_DIR` is a compile-time input. A supplied runtime
+`OUT_DIR` can reach the test. Direct execution refuses a bin
 target with conflicting runtime executable paths. The lane also applies
 these rules:
 
@@ -474,6 +475,11 @@ partial check or `brokkr test` logs the reason and continues without an
 execution record. If a journal write fails or exceeds a limit, brokkr
 reports the failure and the journal stays incomplete. A complete claim
 requires both a persisted plan and a complete journal.
+
+If a libtest run loses stderr, brokkr names the affected pipe in the run log
+and marks the accounting incomplete. The test results still come from
+stdout and the process status. Brokkr rejects a listing if reading either
+pipe fails or a pipe stays open past the drain grace.
 
 A support build inventory requires valid artifact records and a successful
 build-finished record.

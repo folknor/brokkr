@@ -14,26 +14,39 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use super::{CargoMetadata, CargoPackage, PackageId, load_metadata};
+use super::{CargoMetadata, CargoPackage, PackageId, load_metadata, project_metadata, render};
+use crate::cargo::metadata::Projection;
 use crate::error::DevError;
 use crate::output;
 
-pub(super) fn run_focus(project_root: &Path, spec: &str, json: bool) -> Result<(), DevError> {
+pub(super) fn run_focus(
+    project_root: &Path,
+    spec: &str,
+    target: Option<&str>,
+    json: bool,
+) -> Result<(), DevError> {
     let (name, version) = parse_spec(spec)?;
-    let rustc = crate::cargo::rustc::load(project_root)?;
     let unfiltered = load_metadata(project_root)?;
-    let host_md = unfiltered.filtered_for_platform(&rustc.host);
+    let (projected, projection) = project_metadata(project_root, &unfiltered, target)?;
 
-    if has_exact_match(&host_md, name, version) {
-        return emit_traces(&host_md, &exact_predicate(name, version), None, json);
+    if has_exact_match(&projected, name, version) {
+        return emit_traces(
+            &projected,
+            &exact_predicate(name, version),
+            None,
+            Some(&projection),
+            json,
+        );
     }
 
     if has_exact_match(&unfiltered, name, version) {
-        let note = format!("{spec}: not in host-filtered graph; showing all-target chains");
+        let view = if target.is_some() { "target" } else { "host" };
+        let note = format!("{spec}: not in {view}-filtered graph; showing all-target chains");
         return emit_traces(
             &unfiltered,
             &exact_predicate(name, version),
             Some(&note),
+            None,
             json,
         );
     }
@@ -54,13 +67,14 @@ pub(super) fn run_focus(project_root: &Path, spec: &str, json: bool) -> Result<(
         "no exact match for {spec:?}; showing {match_count} substring match{}",
         if match_count == 1 { "" } else { "es" }
     );
-    emit_traces(&unfiltered, &predicate, Some(&note), json)
+    emit_traces(&unfiltered, &predicate, Some(&note), None, json)
 }
 
 fn emit_traces(
     md: &CargoMetadata,
     predicate: &dyn Fn(&CargoPackage) -> bool,
     prefix_note: Option<&str>,
+    projection: Option<&Projection>,
     json: bool,
 ) -> Result<(), DevError> {
     let mut targets: Vec<&CargoPackage> = md.packages.iter().filter(|p| predicate(p)).collect();
@@ -72,8 +86,13 @@ fn emit_traces(
     });
 
     let reachable = md.normal_reachable_from_members();
-    if !json && let Some(note) = prefix_note {
-        output::deps_msg(note);
+    if !json {
+        if let Some(note) = prefix_note {
+            output::deps_msg(note);
+        }
+        if let Some(projection) = projection {
+            render::render_projection(projection);
+        }
     }
     for p in targets {
         let source = md.source(&p.id).ok_or_else(|| {
@@ -86,9 +105,11 @@ fn emit_traces(
             let t = ChainTrace {
                 krate: &p.name,
                 version: &p.version,
+                package_id: &p.id,
                 source: &source,
                 manifest_path,
                 prefix_note,
+                projection,
                 chains: chains.iter().map(|chain| chain.labels.as_slice()).collect(),
                 chain_package_ids: chains
                     .iter()
@@ -103,6 +124,8 @@ fn emit_traces(
             output::try_data_stdout(&line)?;
             continue;
         }
+        // Keep the source and manifest complete. Long URLs and paths remain
+        // distinguishable in redirected reports without a terminal width.
         let chain_label = output::count(chains.len(), "chain");
         output::deps_msg(&format!(
             "{} {}  source={}  manifest={}  ({chain_label})",
@@ -124,14 +147,17 @@ struct ChainTrace<'a> {
     #[serde(rename = "crate")]
     krate: &'a str,
     version: &'a str,
+    package_id: &'a PackageId,
     source: &'a str,
     /// Manifest path in cargo metadata's spelling.
     manifest_path: &'a Path,
-    /// Why focus mode fell back from an exact host-graph match, when it did.
+    /// Why focus mode fell back from an exact projected-graph match.
     /// Included in JSON so consumers can distinguish an exact result from a
     /// result selected by an all-target or substring fallback.
     #[serde(skip_serializing_if = "Option::is_none")]
     prefix_note: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    projection: Option<&'a Projection>,
     /// Chains ordered workspace member first, target last.
     chains: Vec<&'a [String]>,
     /// Cargo's opaque IDs, in the same chain and hop order as `chains`.
@@ -306,9 +332,11 @@ mod tests {
         let trace = ChainTrace {
             krate: "x",
             version: "1.0.0",
+            package_id: &PackageId::from("x"),
             source: "crates.io",
             manifest_path: Path::new("/home/folk/Cargo.toml"),
             prefix_note: Some("x: not in host-filtered graph; showing all-target chains"),
+            projection: None,
             chains: Vec::new(),
             chain_package_ids: Vec::new(),
         };
@@ -325,9 +353,11 @@ mod tests {
         let trace = ChainTrace {
             krate: "x",
             version: "1.0.0",
+            package_id: &PackageId::from("x"),
             source: "crates.io",
             manifest_path: Path::new("/home/folk/Cargo.toml"),
             prefix_note: None,
+            projection: None,
             chains: Vec::new(),
             chain_package_ids: Vec::new(),
         };

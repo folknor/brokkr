@@ -79,12 +79,44 @@ fn build_dir_configured(
     }
 }
 
-/// The directory a sweep's cargo invocations write: its isolated target dir,
-/// else the shared one. Canonicalized where it exists, so two spellings of
-/// one directory are one group.
+/// The directory a sweep writes when scheduled under the workspace answer.
 fn target_dir_key(sweep: &PlannedSweep, meta_target_dir: &Path) -> PathBuf {
-    let dir = isolated_target_dir(sweep, meta_target_dir).unwrap_or_else(|| meta_target_dir.to_path_buf());
-    std::fs::canonicalize(&dir).unwrap_or(dir)
+    isolated_target_dir(sweep, meta_target_dir).unwrap_or_else(|| meta_target_dir.to_path_buf())
+}
+
+/// Resolve the lane's Cargo environment before assigning a concurrent chain.
+/// An unavailable metadata answer leaves an empty key, making the phase one
+/// chain while the original Cargo command retains its own diagnostics.
+fn target_dir_key_with_env(project_root: &Path, sweep: &PlannedSweep, workspace_target: &Path) -> PathBuf {
+    crate::build_purpose::environment::check_target_base(project_root, sweep, workspace_target)
+        .map_or_else(|_| PathBuf::new(), |base| target_dir_key(sweep, &base))
+}
+
+/// Resolve through symlinked ancestors even when Cargo has not created the
+/// last few components yet. A dangling symlink, inaccessible parent or
+/// unknown `..` step leaves the scheduler without a safe key.
+fn canonical_build_key(dir: &Path) -> Option<PathBuf> {
+    if dir.as_os_str().is_empty() {
+        return None;
+    }
+    let dir = std::path::absolute(dir).ok()?;
+    let mut parent = dir.as_path();
+    loop {
+        match parent.canonicalize() {
+            Ok(resolved) => return Some(resolved.join(dir.strip_prefix(parent).ok()?)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Distinguish a missing component from a dangling symlink.
+                match parent.symlink_metadata() {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        parent.file_name()?;
+                        parent = parent.parent()?;
+                    }
+                    _ => return None,
+                }
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 /// Run `work(i)` for every index in `items`: items sharing a key run one after
@@ -92,18 +124,26 @@ fn target_dir_key(sweep: &PlannedSweep, meta_target_dir: &Path) -> PathBuf {
 /// threads. Every item runs whatever an earlier one returned - except after a
 /// stop (`Interrupted`, or the shutdown flag), which ends its chain; the rest
 /// of that chain is `None`. Results come back in the order of `items`.
-/// `serial` (the run's [`resolve_serial_builds`] answer) makes every item one
-/// chain.
+/// The run's `serial` policy or an unknown directory identity makes every
+/// item one chain.
 fn run_grouped<T: Send>(
     items: &[(usize, PathBuf)],
     serial: bool,
     work: &(dyn Fn(usize) -> Result<T, DevError> + Sync),
 ) -> Vec<(usize, Option<Result<T, DevError>>)> {
-    let mut chains: Vec<(PathBuf, Vec<usize>)> = Vec::new();
-    for (pos, (_, key)) in items.iter().enumerate() {
-        match chains.iter_mut().find(|(k, _)| serial || k == key) {
+    // Opaque writes outside Cargo's directories are covered by the explicit
+    // serial_builds setting. The scheduler can only identify Cargo's paths.
+    let keys: Option<Vec<_>> = if serial {
+        None
+    } else {
+        items.iter().map(|(_, dir)| canonical_build_key(dir)).collect()
+    };
+    let mut chains: Vec<(Option<&PathBuf>, Vec<usize>)> = Vec::new();
+    for (pos, _) in items.iter().enumerate() {
+        let key = keys.as_ref().map(|keys| &keys[pos]);
+        match chains.iter_mut().find(|(k, _)| *k == key) {
             Some((_, chain)) => chain.push(pos),
-            None => chains.push((key.clone(), vec![pos])),
+            None => chains.push((key, vec![pos])),
         }
     }
     let mut slots: Vec<Option<Result<T, DevError>>> = items.iter().map(|_| None).collect();
@@ -137,16 +177,18 @@ fn run_grouped<T: Send>(
             let mut handles = Vec::new();
             let mut inline = Vec::new();
             let run_chain = &run_chain;
-            // Independent chains normally start together, as serial_builds
-            // documents. On thread exhaustion the caller can run a whole
-            // chain serially without moving its work onto another target dir.
-            for (key, chain) in &chains {
+            // The documented start-together policy also lets opaque build
+            // scripts in different chains coordinate. Queuing whole chains
+            // behind a fixed worker cap can strand a script waiting for a
+            // peer that has not started. On thread exhaustion the caller
+            // still has a best-effort fallback.
+            for (_, chain) in &chains {
                 match std::thread::Builder::new().spawn_scoped(scope, move || run_chain(chain)) {
                     Ok(handle) => handles.push(handle),
                     Err(error) => {
                         output::warn(&format!(
                             "build worker for {} could not start: {error}. Running its chain inline",
-                            output::path(key)
+                            output::path(&items[chain[0]].1)
                         ));
                         inline.push(chain);
                     }

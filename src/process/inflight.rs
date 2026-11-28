@@ -53,7 +53,15 @@ pub(crate) struct LockBlocker {
 /// The live descendants of `root`, parents before their children and
 /// siblings oldest first, and the identified lock waits for `root` itself.
 pub(crate) fn subtree(root: u32) -> (Vec<InFlight>, Vec<LockWait>) {
-    subtree_at(Path::new("/proc"), root)
+    // A procfs mounted by an ancestor namespace can number brokkr
+    // differently. The real caller requests its own tree.
+    let Ok(own) = ProcStat::read_self() else {
+        return (Vec::new(), Vec::new());
+    };
+    if root != std::process::id() {
+        return (Vec::new(), Vec::new());
+    }
+    subtree_at(Path::new("/proc"), own.identity().pid().get())
 }
 
 fn subtree_at(procfs: &Path, root: u32) -> (Vec<InFlight>, Vec<LockWait>) {
@@ -66,38 +74,20 @@ fn subtree_at(procfs: &Path, root: u32) -> (Vec<InFlight>, Vec<LockWait>) {
     let uptime = uptime_secs(procfs);
     let hz = super::clock_ticks_per_second();
 
-    let stats: HashMap<_, _> = table.iter().map(|(&pid, stat)| (pid, stat)).collect();
     let lock_waits = |process: &ProcDirectory| {
         requests_by_pid
             .get(&process.pid)
             .into_iter()
             .flatten()
-            .map(|request| lock_wait(procfs, process, request, &stats))
+            .map(|request| lock_wait(procfs, process, request, &table))
             .collect::<Vec<_>>()
     };
 
-    let mut children: HashMap<u32, Vec<&ProcStat>> = HashMap::new();
-    for (_, stat) in table.iter() {
-        children
-            .entry(stat.parent().map_or(0, Pid::get))
-            .or_default()
-            .push(stat);
-    }
-    for kids in children.values_mut() {
-        kids.sort_by_key(|stat| (stat.start(), stat.identity().pid().get()));
-    }
-
+    let Some(root) = Pid::new(root) else {
+        return (Vec::new(), Vec::new());
+    };
     let mut out = Vec::new();
-    let mut stack: Vec<(usize, &ProcStat)> = children
-        .get(&root)
-        .map(|kids| kids.iter().rev().map(|stat| (0, *stat)).collect())
-        .unwrap_or_default();
-    // Bounded like `shutdown::descendants`: an inconsistent snapshot (a pid
-    // reused mid-scan) could hold a cycle.
-    while let Some((depth, stat)) = stack.pop() {
-        if out.len() > 65_536 {
-            break;
-        }
+    for (depth, stat) in table.descendants(root) {
         let pid = stat.identity().pid().get();
         let age_secs = match (uptime, hz) {
             (Some(up), Some(hz)) => Some(up.saturating_sub(stat.start().get() / hz)),
@@ -115,12 +105,9 @@ fn subtree_at(procfs: &Path, root: u32) -> (Vec<InFlight>, Vec<LockWait>) {
             command,
             waits_on: process.as_ref().map(lock_waits).unwrap_or_default(),
         });
-        if let Some(kids) = children.get(&pid) {
-            stack.extend(kids.iter().rev().map(|kid| (depth + 1, *kid)));
-        }
     }
-    let own_waits = Pid::new(root)
-        .and_then(|pid| stats.get(&pid))
+    let own_waits = table
+        .get(root)
         .and_then(|stat| ProcDirectory::open(procfs, stat.identity()))
         .as_ref()
         .map(lock_waits)
@@ -223,11 +210,11 @@ fn lock_wait(
     procfs: &Path,
     process: &ProcDirectory,
     request: &LockRequest,
-    stats: &HashMap<Pid, &ProcStat>,
+    stats: &ProcTable,
 ) -> LockWait {
     let blocker = request.blocker.map(|(pid, queued)| {
         let command = stats
-            .get(&pid)
+            .get(pid)
             .and_then(|stat| ProcDirectory::open(procfs, stat.identity()))
             .and_then(|blocker| blocker.command_line())
             .unwrap_or_else(|| "?".to_owned());

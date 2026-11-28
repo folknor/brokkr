@@ -163,7 +163,8 @@ fn run_one_diagnostic_cargo(
     // has no preflight, would otherwise get one here. rustc reports a missing
     // standard library itself wherever a crate needs one, as in clippy.
     let mut env_prefix = String::new();
-    let doc_check = phase == Phase::Rustdoc && crate::rustdoc_check::supported(project_root, &env_owned);
+    let doc_check =
+        phase == Phase::Rustdoc && crate::rustdoc_check::supported(project_root, &env_owned);
     if phase == Phase::Rustdoc {
         let extra: &[&str] = if doc_check { &crate::rustdoc_check::FLAGS } else { &[] };
         if let Some((key, value)) = crate::build_purpose::environment::place_sweep_rustdocflags(
@@ -190,11 +191,11 @@ fn run_one_diagnostic_cargo(
     let started = std::time::SystemTime::now();
     let captured = output::run_cargo(&arg_refs, project_root, &env_refs, Some(phase))?;
     let stdout = String::from_utf8_lossy(&captured.stdout).into_owned();
-    if doc_check {
+    if doc_check && captured.success() {
         // The sweep's isolated target dir when it has one (its env points
-        // cargo there), else the one cargo metadata reports. Keep the shared
-        // build layout and stamp units that completed even if Cargo failed
-        // elsewhere. Artifact messages do not say which units used --check.
+        // cargo there), else the one cargo metadata reports. A failed Cargo
+        // invocation can leave partial documentation. Artifact messages alone
+        // give no assurance about the mode or output path of each unit.
         let target_dir = match meta_target_dir {
             Some(dir) => Ok(
                 crate::build_purpose::environment::isolated_target_dir(sweep, dir)
@@ -255,7 +256,7 @@ fn run_clippy_phase(
     // metadata failure must not replace a refusal already decided.
     selection.check_refusal()?;
     let info = build::project_info(Some(project_root))?;
-    let mut ran = run_per_build_shape(Phase::Clippy, reporter, &info, sweeps, selection, reach, serial_builds, |sweep, run, dir| {
+    let mut ran = run_per_build_shape(Phase::Clippy, project_root, reporter, &info, sweeps, selection, reach, serial_builds, |sweep, run, dir| {
         run_one_clippy(project_root, sweep, run, lints, dir, reporter)
     })?;
     let active_sweep_count = ran.active_sweep_count;
@@ -370,7 +371,7 @@ fn run_rustdoc_phase(
     // own, so documenting it re-reports another sweep's diagnostics under a
     // second label - and may not dedupe, when it inherits from config what the
     // sibling passes on argv. The selection marks it not applicable.
-    let mut ran = run_per_build_shape(Phase::Rustdoc, reporter, &info, sweeps, selection, reach, serial_builds, |sweep, run, dir| {
+    let mut ran = run_per_build_shape(Phase::Rustdoc, project_root, reporter, &info, sweeps, selection, reach, serial_builds, |sweep, run, dir| {
         let args = doc_args(sweep, run, cfg);
         run_one_diagnostic_cargo(Phase::Rustdoc, project_root, sweep, &args, run, dir, reporter)
     })?;
@@ -514,6 +515,7 @@ fn report_diagnostic_phase(
 #[allow(clippy::too_many_arguments)]
 fn run_per_build_shape(
     phase: Phase,
+    project_root: &Path,
     reporter: Reporter,
     info: &build::ProjectInfo,
     sweeps: &[PlannedSweep],
@@ -584,7 +586,15 @@ fn run_per_build_shape(
     let keyed: Vec<(usize, PathBuf)> = jobs
         .iter()
         .enumerate()
-        .map(|(j, (i, _))| (j, target_dir_key(&sweeps[*i], &info.target_dir)))
+        .map(|(j, (i, _))| {
+            // One chain anyway: skip the per-lane metadata probe.
+            let key = if serial_builds {
+                target_dir_key(&sweeps[*i], &info.target_dir)
+            } else {
+                target_dir_key_with_env(project_root, &sweeps[*i], &info.target_dir)
+            };
+            (j, key)
+        })
         .collect();
     let outcomes = run_grouped(&keyed, serial_builds, &|j| {
         let (i, run) = jobs[j];
@@ -711,7 +721,11 @@ fn announce_test_allows(
         .collect();
     // The sink can differ per sweep (a `rustflags` sweep exports an env var and
     // so always lands in the env layer); report the plain-sweep shape explicitly.
-    let destination = rustflags::allow_destination(project_root, allow_flags);
+    // One config snapshot answers both the destination and whether it may
+    // be inert.
+    let placement = rustflags::plain_allow_placement(project_root, allow_flags);
+    let may_be_inert = placement.as_ref().is_ok_and(|(_, inert)| *inert);
+    let destination = placement.map(|(destination, _)| destination);
     // One clause, not a second line: that a sited entry widens here is a
     // property of the phase, not news about any particular entry, so it does
     // not earn a line of its own - let alone one per entry.
@@ -734,7 +748,7 @@ fn announce_test_allows(
         .filter(|s| s.rustflags.is_empty())
         .map(|s| s.label.as_str())
         .collect();
-    if !plain.is_empty() && rustflags::sink_may_be_inert(project_root) {
+    if !plain.is_empty() && may_be_inert {
         output::warn(&format!(
             "[lints] allows ride `{}` for the test, coverage and install builds of {}, but a \
              `target.*.rustflags` table in the cargo config has a selector brokkr cannot \
@@ -1237,7 +1251,7 @@ fn failed_run_streams(r: &SweepResult, keep: &dyn Fn(&Diagnostic) -> bool) -> St
     } else {
         out.push_str(&stderr_without_manifest_lints(&r.stderr));
     }
-    for text in r.stdout.lines().filter_map(|l| failed_stdout_line(l, keep)) {
+    for text in cargo_json::cargo_lines(&r.stdout).filter_map(|line| failed_stdout_line(line, keep)) {
         out.push_str(&text);
         out.push('\n');
     }
@@ -1307,23 +1321,20 @@ fn is_self_contained(text: &str, has_header: bool) -> bool {
 /// is already in the diagnostic list.
 /// Parsed rather than prefix-matched, so a tool line that merely starts with
 /// `{` survives.
-fn failed_stdout_line(line: &str, keep: &dyn Fn(&Diagnostic) -> bool) -> Option<String> {
-    use serde_json::Value;
-    let record = match cargo_json::parse_cargo_json_line(line, 1) {
-        Ok(Some(record)) => record,
-        Ok(None) => return Some(line.to_owned()),
-        Err(_) => return None,
-    };
-    let Some(reason) = record.get("reason").and_then(Value::as_str) else {
-        return Some(line.to_owned());
-    };
-    if reason != "compiler-message" {
-        return None;
+fn failed_stdout_line(
+    line: cargo_json::CargoLine<'_>,
+    keep: &dyn Fn(&Diagnostic) -> bool,
+) -> Option<String> {
+    use cargo_json::CargoEvent;
+    match &line.event {
+        CargoEvent::OtherOutput => return Some(line.text.to_owned()),
+        CargoEvent::CompilerMessage(_) => {}
+        _ => return None,
     }
     // The list's own reading of the record: an event it keeps is already
     // shown, and one it parses to nothing is summary noise (`aborting due
     // to ...`).
-    let diagnostic = cargo_json::parse_cargo_diagnostics(line).into_iter().next()?;
+    let diagnostic = line.into_diagnostic()?;
     if !is_error_level(&diagnostic) || keep(&diagnostic) {
         return None;
     }

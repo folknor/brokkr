@@ -11,6 +11,7 @@ use crate::config::{
 use crate::error::DevError;
 use crate::rustc_text::{self, Block, BlockKind, Level};
 use crate::{dependency_rules, globs, gremlins, output, scope};
+use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -87,21 +88,25 @@ pub(super) fn run_gremlins(
     let total = found.len();
     let displayed = tree_order(found, tree, |g| g.path.as_ref());
 
-    let mut msg = format!("gremlins: {total} found\n");
-    for g in &displayed {
-        msg.push_str("  ");
-        msg.push_str(&gremlins::format_one(g));
-        msg.push('\n');
-    }
-    if scan.fixable > 0 {
-        msg.push_str(
-            "  hint: rerun with `brokkr check --fix-gremlins` for built-in replacements\n",
-        );
-    }
-    if scan.fixable < total {
-        msg.push_str("  hint: repair invalid UTF-8 and scan-only bans by hand\n");
-    }
-    output::error(msg.trim_end());
+    print_gate_error(
+        Phase::Gremlins,
+        None,
+        format_args!("{total} found"),
+        |msg| {
+            for g in &displayed {
+                push_finding_line(msg, gremlins::format_one(g));
+            }
+            if scan.fixable > 0 {
+                push_finding_line(
+                    msg,
+                    "hint: rerun with `brokkr check --fix-gremlins` for built-in replacements",
+                );
+            }
+            if scan.fixable < total {
+                push_finding_line(msg, "hint: repair invalid UTF-8 and scan-only bans by hand");
+            }
+        },
+    );
     Err(DevError::Reported("gremlins found".into()))
 }
 
@@ -156,7 +161,7 @@ pub(super) fn run_header(
     }
 
     report_findings(
-        "header",
+        Phase::Header,
         "header check failed",
         &tree_order(violations, tree, |v| v.file.as_path()),
         |v| crate::header::format_one(v, &expected),
@@ -205,7 +210,7 @@ pub(super) fn run_textlint(tree: &LazyTree<'_>, rules: &[TextlintRule]) -> Resul
                 .map(crate::textlint::format_one),
         )
         .collect();
-    let reported = report_findings("textlint", "textlint failed", &lines, Clone::clone);
+    let reported = report_findings(Phase::Textlint, "textlint failed", &lines, Clone::clone);
     // The findings are printed; the classifier's error, not the synthetic
     // `Reported`, is the failure, so its kind and its own message survive.
     match classifier_error {
@@ -238,7 +243,7 @@ pub(super) fn run_manifest(
     }
 
     report_findings(
-        "manifest",
+        Phase::Manifest,
         "manifest check failed",
         &tree_order(violations, tree, |v| v.file.as_path()),
         crate::manifest::format_one,
@@ -248,9 +253,9 @@ pub(super) fn run_manifest(
 /// The `bench` phase: read and compile every `[bench.*]` script and resolve
 /// its global names, running none of it, with `bench_scripts` set refuse
 /// every `.lua` under it no bench names, and with `bench_tests` set run every
-/// contract test. Inert when the config declares none of a bench, the
-/// registry or the tests. Every bench is checked, so one run names every
-/// broken script.
+/// contract test that passes discovery and overlap checks. Inert without a
+/// bench, registry or test suite. Every bench is checked, so one run names
+/// every broken script.
 pub(super) fn run_bench(set: super::Benches<'_>) -> Result<(), DevError> {
     if !set.active() {
         phase_inert(Phase::Bench);
@@ -333,7 +338,7 @@ pub(super) fn run_bench(set: super::Benches<'_>) -> Result<(), DevError> {
         return Ok(());
     }
     report_findings(
-        "bench",
+        Phase::Bench,
         "bench scripts failed the check",
         &findings,
         ToString::to_string,
@@ -425,21 +430,44 @@ pub(super) fn manifest_scope(
     out
 }
 
-/// The shared finding block for file convention scans. Scanners own the
-/// finding type and green counts; this owns the uncapped display and failure.
+/// Emit one gate failure through the console and run log in one write to the
+/// renderer. Each producer keeps the evidence it understands, including typed
+/// file locations where available and already bounded subprocess captures.
+/// There is no second line cap here: finding lines form the failure report.
+pub(super) fn print_gate_error(
+    phase: Phase,
+    entry: Option<&str>,
+    summary: impl Display,
+    append: impl FnOnce(&mut String),
+) {
+    let label = phase.label();
+    let mut msg = match entry {
+        Some(entry) => format!("{label} {entry}: {summary}\n"),
+        None => format!("{label}: {summary}\n"),
+    };
+    append(&mut msg);
+    output::error(msg.trim_end());
+}
+
+fn push_finding_line(msg: &mut String, line: impl Display) {
+    msg.push_str("  ");
+    msg.push_str(&line.to_string());
+    msg.push('\n');
+}
+
+/// The common counted failure for convention scans.
 fn report_findings<T>(
-    phase: &str,
+    phase: Phase,
     failure: &str,
     findings: &[T],
     render: impl Fn(&T) -> String,
 ) -> Result<(), DevError> {
-    let mut msg = format!("{phase}: {}\n", output::count(findings.len(), "violation"));
-    for finding in findings {
-        msg.push_str("  ");
-        msg.push_str(&render(finding));
-        msg.push('\n');
-    }
-    output::error(msg.trim_end());
+    let count = output::count(findings.len(), "violation");
+    print_gate_error(phase, None, count, |msg| {
+        for finding in findings {
+            push_finding_line(msg, render(finding));
+        }
+    });
     Err(DevError::Reported(failure.into()))
 }
 
@@ -539,36 +567,40 @@ pub(super) fn report_script_stage(
         ));
     }
 
-    let mut msg = format!("script-check: {} failed\n", failures.len());
-    for (check, outcome) in failures {
-        msg.push_str("  ");
-        msg.push_str(&check.name);
-        match (outcome.timed_out, outcome.signal) {
-            (Some(deadline), _) => msg.push_str(&format!(
-                ": killed after {} (its script_check budget), output so far:\n",
-                fmt_wall(deadline)
-            )),
-            (None, Some(signal)) => msg.push_str(&format!(
-                ": shell killed by signal {signal}, output so far:\n"
-            )),
-            (None, None) if outcome.selected_drain_failed(check.stream) => msg.push_str(
-                ": selected output capture incomplete, output so far:\n",
-            ),
-            (None, None) if outcome.selected_truncated(check.stream) => msg.push_str(&format!(
-                ": {} exceeded the capture limit, so the match cannot be proven; retained prefix:\n",
-                stream_label(check.stream)
-            )),
-            (None, None) => msg.push_str(&format!(
-                ": {} did not match {:?}\n",
-                stream_label(check.stream),
-                check.expect
-            )),
-        }
-        append_script_failure(&mut msg, check, outcome);
-    }
-    output::error(msg.trim_end());
+    print_gate_error(
+        Phase::ScriptCheck,
+        None,
+        format_args!("{} failed", failures.len()),
+        |msg| {
+            for (check, outcome) in failures {
+                let reason = script_failure_reason(check, outcome);
+                push_finding_line(msg, format_args!("{}: {reason}", check.name));
+                append_script_failure(msg, check, outcome);
+            }
+        },
+    );
 
     Err(DevError::Reported("script-check failed".into()))
+}
+
+fn script_failure_reason(check: &ScriptCheck, outcome: &crate::script_check::Outcome) -> String {
+    // A numeric exit is eligible to pass under the script-check contract.
+    // The sentinel and capture state supply the reason for a failed match.
+    let stream = stream_label(check.stream);
+    match (outcome.timed_out, outcome.signal) {
+        (Some(deadline), _) => format!(
+            "killed after {} (its script_check budget), output so far:",
+            fmt_wall(deadline)
+        ),
+        (None, Some(signal)) => format!("shell killed by signal {signal}, output so far:"),
+        (None, None) if outcome.selected_drain_failed(check.stream) => {
+            "selected output capture incomplete, output so far:".to_owned()
+        }
+        (None, None) if outcome.selected_truncated(check.stream) => format!(
+            "{stream} exceeded the capture limit, so the match cannot be proven; retained prefix:"
+        ),
+        (None, None) => format!("{stream} did not match {:?}", check.expect),
+    }
 }
 
 /// Render one failing script-check's captured output.
@@ -759,7 +791,7 @@ pub(super) fn run_dependency_rules(
         Ok(())
     } else {
         report_findings(
-            "dependency rules",
+            Phase::DependencyRules,
             "dependency rules failed",
             &report.violations,
             dependency_rules::format_violation,
@@ -805,24 +837,21 @@ pub(super) fn run_publish_cycle(project_root: &Path, commands: bool) -> Result<(
         return Ok(());
     }
 
-    let mut msg = format!(
-        "publish cycle: {}\n",
-        output::count(cycles.len(), "cargo publication cycle")
-    );
-    for cycle in &cycles {
-        for line in crate::deps::publish_cycle_lines(cycle) {
-            msg.push_str("  ");
-            msg.push_str(&line);
-            msg.push('\n');
+    let count = output::count(cycles.len(), "cargo publication cycle");
+    print_gate_error(Phase::PublishCycle, None, count, |msg| {
+        for cycle in &cycles {
+            for line in crate::deps::publish_cycle_lines(cycle) {
+                push_finding_line(msg, line);
+            }
         }
-    }
-    // Never let the list read as the complete inventory: the fix someone
-    // picks depends on knowing whether anything else is still entangled.
-    // Point at `deps` too - scoping a fix is investigation, and that is
-    // the command for it.
-    msg.push_str(&format!("  {}\n", crate::deps::PUBLISH_CYCLE_CAVEAT));
-    msg.push_str("  `brokkr deps` reports these alongside the rest of the dependency picture\n");
-    output::error(msg.trim_end());
+        // The analysis reports witnesses. Its caveat and the command for
+        // investigating the full dependency picture belong with the witnesses.
+        push_finding_line(msg, crate::deps::PUBLISH_CYCLE_CAVEAT);
+        push_finding_line(
+            msg,
+            "`brokkr deps` reports these alongside the rest of the dependency picture",
+        );
+    });
 
     Err(DevError::Reported("publish cycle failed".into()))
 }

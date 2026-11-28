@@ -5,7 +5,7 @@
 //! kill` cancels its [`KillScope`]'s queued commands, then stops the holder
 //! when it is in scope, and lists the scope's serves as left running.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -122,9 +122,9 @@ fn holder_status() -> Result<(), DevError> {
     // from the host, from a sibling sandbox, from anywhere the socket is.
     let mut unanswered = "it records no control socket".to_owned();
     if !info.acq_id.is_empty() {
-        match crate::lock_service::request(&info.acq_id, "status") {
+        match crate::lock_service::request_status(&info) {
             crate::lock_service::Reply::Status(s) => {
-                let s = fresher_status(&info.acq_id, s);
+                let s = fresher_status(&info, s);
                 print_holder_status(&info, &s);
                 return Ok(());
             }
@@ -228,7 +228,7 @@ fn print_observed_processes(info: &lockfile::LockInfo, holder: crate::process::P
     // uninspectable process from before it is not counted as possibly its.
     let sample = lockfile::collector::sample(&lockfile::collector::SampleSpec {
         acq,
-        root: holder.pid().get(),
+        root: Some(holder.pid().get()),
         pids_meaningful: true,
         observed: None,
         began_ticks: Some(holder.start().get()),
@@ -255,7 +255,7 @@ fn print_observed_processes(info: &lockfile::LockInfo, holder: crate::process::P
 /// collection the holder serves from cache, so a second request a moment
 /// later gets a current sample. Keeps the first reply when the second fails.
 fn fresher_status(
-    acq_id: &str,
+    info: &lockfile::LockInfo,
     first: Box<crate::lock_service::HolderStatus>,
 ) -> Box<crate::lock_service::HolderStatus> {
     let Some(ext) = &first.ext else {
@@ -266,7 +266,7 @@ fn fresher_status(
         return first;
     }
     std::thread::sleep(lockfile::collector::SAMPLE_GAP + std::time::Duration::from_millis(250));
-    match crate::lock_service::request(acq_id, "status") {
+    match crate::lock_service::request_status(info) {
         crate::lock_service::Reply::Status(second)
             if second.identity.args == first.identity.args =>
         {
@@ -684,7 +684,7 @@ fn kill_graceful(info: &lockfile::LockInfo) -> Result<(), DevError> {
     let unanswered = if info.acq_id.is_empty() {
         "the holder records no control socket".to_owned()
     } else {
-        match crate::lock_service::request(&info.acq_id, "stop") {
+        match crate::lock_service::request_stop(&info.acq_id) {
             Reply::Accepted { signal_error: None } => {
                 output::lock_msg(&format!("stop accepted, cleanup in progress: {label}"));
                 return Ok(());
@@ -798,7 +798,7 @@ fn preflight_recorded(
     let mut skipped = Vec::new();
     // Recorded processes whose own generation is gone (or goes before its
     // signal lands): a group they led may still have live members, which
-    // only `kill_leaderless_group` reaches once they leave brokkr's tree.
+    // only `kill_leaderless_groups` reaches once they leave brokkr's tree.
     let mut leaderless = Vec::new();
     for (role, pid, starttime) in recorded {
         if provably_gone(info, pid, starttime) {
@@ -847,8 +847,19 @@ fn hard_kill_signal(
     }
     // Capture the whole tree before killing any recorded child. Those
     // signals can reparent a descendant that left its parent's group.
-    let mut retained = hard_kill_census(holder, &mut failed);
-    let unrecorded_leaders = unrecorded_group_leaders(&retained, targets);
+    let initial = hard_kill_census(holder, &mut failed);
+    let recorded: HashSet<_> = targets
+        .iter()
+        .map(|target| target.process.identity())
+        .collect();
+    let mut retained = Vec::with_capacity(initial.len());
+    let mut unrecorded_leaders = Vec::new();
+    for row in initial {
+        if row.leads_group && !recorded.contains(&row.identity) {
+            unrecorded_leaders.push(("child", row.identity.pid().get(), row.identity.start()));
+        }
+        retained.push(row.identity);
+    }
 
     // Kill children first, then brokkr - otherwise there's a brief window
     // where brokkr is dead but the tool it was measuring is still alive
@@ -861,8 +872,7 @@ fn hard_kill_signal(
         // lost, or it leads no group): either way no group signal went out,
         // so the member sweep covers its group once it is gone. A process
         // that led no group leaves no members carrying its pid as pgid.
-        if matches!(delivery, Ok(false)) || (matches!(delivery, Ok(true)) && target.group.is_none())
-        {
+        if !matches!(delivery, Ok(true)) || target.group.is_none() {
             leaderless.push((target.role, target.pid, target.process.identity().start()));
         }
         report_kill_delivery(
@@ -870,9 +880,6 @@ fn hard_kill_signal(
             &delivery,
             &mut failed,
         );
-    }
-    for &(role, pgid, leader_start) in &leaderless {
-        kill_leaderless_group(info, role, pgid, leader_start, &mut failed);
     }
     // Then everything else beneath brokkr. The recorded child is only the
     // process brokkr published: a test binary under cargo, a rustc under a
@@ -882,27 +889,25 @@ fn hard_kill_signal(
     // census. A process that escaped before a census saw it needs separate
     // ownership evidence, such as the group sweep below.
     let first_census = hard_kill_census(holder, &mut failed);
-    let still_beneath: HashSet<_> = first_census.iter().copied().collect();
+    let still_beneath: HashSet<_> = first_census.iter().map(|row| row.identity).collect();
     retained.retain(|identity| !still_beneath.contains(identity));
-    retained.extend(first_census);
+    retained.extend(first_census.into_iter().map(|row| row.identity));
     let mut swept = hard_kill_descendants(retained, &mut failed);
     let second_census = hard_kill_census(holder, &mut failed);
-    swept += hard_kill_descendants(second_census, &mut failed);
+    swept += hard_kill_descendants(
+        second_census.into_iter().map(|row| row.identity),
+        &mut failed,
+    );
     if swept > 0 {
         output::lock_msg(&format!(
             "SIGKILL sent to {} beneath brokkr",
             output::count(swept, "process")
         ));
     }
-    for identity in unrecorded_leaders {
-        kill_leaderless_group(
-            info,
-            "child",
-            identity.pid().get(),
-            identity.start(),
-            &mut failed,
-        );
-    }
+    leaderless.extend(unrecorded_leaders);
+    // Give all known leaders both descendant passes to stop them before
+    // looking for reparented members. Both member scans cover every group.
+    kill_leaderless_groups(info, leaderless, &mut failed);
     report_kill_delivery(
         &format!("SIGKILL brokkr PID {}", info.pid),
         &signal_target(holder, libc::SIGKILL),
@@ -922,7 +927,7 @@ fn hard_kill_signal(
 fn hard_kill_census(
     holder: &KillTarget,
     failed: &mut Vec<String>,
-) -> Vec<crate::process::ProcIdentity> {
+) -> Vec<crate::shutdown::Descendant> {
     match crate::shutdown::descendants(holder.process.identity()) {
         Ok(targets) => targets,
         Err(error) => {
@@ -936,7 +941,7 @@ fn hard_kill_census(
 }
 
 fn hard_kill_descendants(
-    targets: Vec<crate::process::ProcIdentity>,
+    targets: impl IntoIterator<Item = crate::process::ProcIdentity>,
     failed: &mut Vec<String>,
 ) -> usize {
     crate::shutdown::signal_descendants(targets, |identity, error| {
@@ -945,27 +950,6 @@ fn hard_kill_descendants(
             identity.pid().get()
         ));
     })
-}
-
-/// The observed descendants that lead a process group of their own and
-/// are not among the recorded `targets`, each re-read under the identity the
-/// walk saw, so a reused pid never lends its group to an old start time.
-fn unrecorded_group_leaders(
-    descendants: &[crate::process::ProcIdentity],
-    targets: &[KillTarget],
-) -> Vec<crate::process::ProcIdentity> {
-    descendants
-        .iter()
-        .copied()
-        .filter(|identity| {
-            !targets
-                .iter()
-                .any(|target| target.process.identity() == *identity)
-                && crate::process::ProcStat::read(identity.pid()).is_ok_and(|stat| {
-                    stat.identity() == *identity && stat.group() == Some(identity.pid())
-                })
-        })
-        .collect()
 }
 
 const TASK_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
@@ -1100,10 +1084,9 @@ fn provably_gone(info: &lockfile::LockInfo, pid: u32, starttime: &str) -> bool {
     })
 }
 
-/// SIGKILL the surviving members of a group a recorded child or mock led,
-/// once that leader is gone: members reparented away from brokkr are beyond
-/// the descendant sweep, and with the leader's generation gone there is no
-/// identity to re-verify before a `kill(-pgid)`.
+/// SIGKILL surviving members of candidate groups after descendant cleanup.
+/// Reparented members may be outside the holder's tree, and a leader that
+/// has exited cannot anchor a numeric group signal.
 ///
 /// No group signal is sent. The pgid number stays allocated while any member
 /// lives, but once every member has exited it can be reused by an unrelated
@@ -1114,69 +1097,115 @@ fn provably_gone(info: &lockfile::LockInfo, pid: u32, starttime: &str) -> bool {
 /// under the hold inherits, which a stranger's group cannot hold by accident.
 /// The member is then pinned to a pidfd under the recorded boot and its group
 /// re-read before the signal, so PID reuse during the walk cannot redirect
-/// it. A member whose environment cannot be read (another user, `hidepid`)
-/// or that exec'd with a cleared one is left alone. Two sweeps, for a member
-/// forked mid-walk; failures join `failed`.
-fn kill_leaderless_group(
+/// it. Two sweeps can catch a member forked during the first walk.
+fn kill_leaderless_groups(
     info: &lockfile::LockInfo,
-    role: &'static str,
-    pgid: u32,
-    leader_start: crate::process::StartTicks,
+    candidates: Vec<Leaderless>,
     failed: &mut Vec<String>,
 ) {
-    if info.acq_id.is_empty() {
+    use crate::process::ProcTable;
+
+    if info.acq_id.is_empty() || candidates.is_empty() {
         return;
     }
     let Some(boot) = crate::process::BootId::new(&info.boot_id) else {
         return;
     };
+    let mut groups = BTreeMap::new();
+    for (role, pgid, start) in candidates {
+        let group = groups.entry(pgid).or_insert((role, start, 0usize));
+        // If a PGID occurs twice, a member eligible under either row must
+        // still be considered. Neither row substitutes for the launch token.
+        if start < group.1 {
+            *group = (role, start, 0);
+        }
+    }
     let exclude = [info.pid, std::process::id()];
-    let mut killed = 0usize;
-    for _ in 0..2 {
-        let Ok(table) = crate::process::ProcTable::snapshot() else {
-            break;
+    for pass in 1..=2 {
+        let table = match ProcTable::snapshot() {
+            Ok(table) => table,
+            Err(error) => {
+                failed.push(format!("scan leaderless groups (pass {pass}): {error}"));
+                continue;
+            }
         };
+        if let Some(reason) = table.incomplete() {
+            // An unreadable unrelated row is common with filtered procfs.
+            // Positive member evidence remains usable for this pass.
+            output::detail(&format!("scan leaderless groups (pass {pass}): {reason}"));
+        }
         for (pid, row) in table.iter() {
-            if exclude.contains(&pid.get()) || !in_leaderless_group(row, pgid, leader_start) {
-                continue;
-            }
-            let path = format!("/proc/{}/environ", pid.get());
-            // Signalling requires positive evidence of the acquisition marker.
-            let marker = crate::process::environ_value(
-                Path::new(&path),
-                crate::process::spawn::EXEC_ENV,
-                None,
-            )
-            .ok()
-            .and_then(|entry| entry.value);
-            if !marked_for(marker.as_deref(), &info.acq_id) {
-                continue;
-            }
-            let Ok(member) = crate::process::VerifiedProcess::open(row.identity(), Some(&boot))
-            else {
+            let Some(pgid) = row.group().map(crate::process::Pid::get) else {
                 continue;
             };
-            let still_member = crate::process::ProcStat::read(*pid).is_ok_and(|now| {
-                now.identity() == row.identity() && in_leaderless_group(&now, pgid, leader_start)
-            });
-            if !still_member {
+            let Some((role, leader_start, killed)) = groups.get_mut(&pgid) else {
+                continue;
+            };
+            if exclude.contains(&pid.get()) || row.start() < *leader_start {
                 continue;
             }
-            match member.send_signal(libc::SIGKILL) {
-                Ok(true) => killed += 1,
+            match kill_leaderless_member(row, pgid, *leader_start, &info.acq_id, &boot) {
+                Ok(true) => *killed += 1,
                 Ok(false) => {}
-                Err(e) => failed.push(format!(
-                    "SIGKILL {role} PG {pgid} member PID {}: {e}",
+                Err(error) => failed.push(format!(
+                    "SIGKILL {role} PG {pgid} member PID {}: {error}",
                     pid.get()
                 )),
             }
         }
     }
-    if killed > 0 {
-        output::lock_msg(&format!(
-            "SIGKILL sent to {} left in {role} PG {pgid} after its leader exited",
-            output::count(killed, "process")
-        ));
+    for (pgid, (role, _, killed)) in groups {
+        if killed > 0 {
+            output::lock_msg(&format!(
+                "SIGKILL sent to {} left in {role} PG {pgid} after its leader exited",
+                output::count(killed, "process")
+            ));
+        }
+    }
+}
+
+fn kill_leaderless_member(
+    row: &crate::process::ProcStat,
+    pgid: u32,
+    leader_start: crate::process::StartTicks,
+    acquisition: &str,
+    boot: &crate::process::BootId,
+) -> Result<bool, String> {
+    use crate::process::{Generation, PidfdRefusal, ProcStat, VerifiedProcess};
+
+    let pid = row.identity().pid();
+    let path = format!("/proc/{}/environ", pid.get());
+    // An unreadable marker cannot establish membership in this acquisition.
+    let marker =
+        crate::process::environ_value(Path::new(&path), crate::process::spawn::EXEC_ENV, None)
+            .ok()
+            .and_then(|entry| entry.value);
+    if !marked_for(marker.as_deref(), acquisition) {
+        return Ok(false);
+    }
+    let member = match VerifiedProcess::open(row.identity(), Some(boot)) {
+        Ok(member) => member,
+        Err(PidfdRefusal::OpenFailed(libc::ESRCH)) => return Ok(false),
+        Err(error) => {
+            if crate::process::generation(row.identity()) == Generation::Gone {
+                return Ok(false);
+            }
+            return Err(error.to_string());
+        }
+    };
+    match ProcStat::read(pid) {
+        Ok(now)
+            if now.identity() == row.identity()
+                && in_leaderless_group(&now, pgid, leader_start) =>
+        {
+            member
+                .send_signal(libc::SIGKILL)
+                .map_err(|error| error.to_string())
+        }
+        Err(error) if !ProcStat::is_missing(&error) => {
+            Err(format!("recheck group membership: {error}"))
+        }
+        _ => Ok(false),
     }
 }
 

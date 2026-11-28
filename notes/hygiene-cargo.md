@@ -27,8 +27,8 @@ Reported by: check-orchestration, test-runner, cargo-integration, launch-and-ins
 ## CARGO-002 - CARGO_BUILD_TARGET has several resolution rules
 
 Sites: `src/rustflags.rs`, `src/build.rs`, `src/launch/runner.rs`, `src/test_runner/run.rs`.
-Launch admission treats presence, even empty or non-UTF-8, as an ambient target and refuses direct execution. The rustflags sink parses a comma-separated string and falls through to config or host when nothing is usable. `--no-build` documents Cargo's whitespace splitting, config-array merging and canonical JSON-target stems, while rustflags placement takes a lexical stem. The runner's own argv scan takes the first `--target`.
-Enforcement: one target value with absent, configured, invalid and unresolved states. A precedence matrix with Cargo parity fixtures.
+Rustflags and launch preflight share the target variable and config lookup. Placement still splits the env value by commas ahead of config arrays, takes lexical JSON stems and expands `host-tuple` through rustc; moving to Cargo's rules can move injections for configs that combine `CARGO_BUILD_TARGET` with a `build.target` array (none found in local configs). The test runner's first `--target` argv scan stays.
+Enforcement: Cargo's resolution with a parity matrix, after config-contract review.
 Reported by: test-runner, cargo-integration.
 
 ## CARGO-003 - Cargo config is read through several views
@@ -41,8 +41,8 @@ Reported by: cargo-integration, launch-and-install, lock, config-cli-startup, co
 ## CARGO-004 - Rustflags resolver, injector and explanation are separate
 
 Sites: `src/rustflags.rs`, `src/config_parts/check.rs`.
-Placement and provenance now share ordered target-flag resolution and environment decoding, and the plain-sweep notice is derived from the rendered argument. An unknown matching selector can still prove the target layer live while preventing a complete recorded argv, and the check log describes the plain-sweep placement only.
-Enforcement: one placement result with tokens, order, provenance and uncertainty.
+One placement plan serves injection, lint allows and the plain-sweep notice. An unknown matching selector still proves the target layer live while preventing a complete recorded argv, and the check notice stays a plain-sweep advisory.
+Enforcement: report actual placements per distinct sweep configuration.
 Reported by: cargo-integration.
 
 ## CARGO-005 - Rustc argument grammar is implemented three times
@@ -52,47 +52,26 @@ Cfg extraction keeps an operand-taking list. Strip groups `-C` and `-Z` and keep
 Enforcement: a shared argument grammar where the boundary permits, an argv corpus test, and a text rule against new standalone option tables.
 Reported by: convention-gates, cargo-integration, lock.
 
-## CARGO-006 - Cargo [env] has two applicators
-
-Sites: `src/target_platform.rs` (`CargoProbe`), `src/check_cmd/direct_runtime.rs`.
-Both implement forced values and hole filling. The direct runtime builds an overlay and rereads inherited `LD_LIBRARY_PATH` for each binary's envelope. It says Cargo-owned values apply last, then appends build-script variables that can overwrite them.
-Enforcement: one environment builder that records inherited, forced, generated and removed values, tested against a Cargo-mediated launch.
-Reported by: cargo-integration.
-
 ## CARGO-007 - The direct launch envelope reimplements Cargo's
 
 Sites: `src/check_cmd/direct_runtime.rs`, `src/check_cmd/test_phase.rs`.
-It reconstructs `[env]`, package and build-script variables, `CARGO_BIN_EXE_*`, loader paths and `CARGO`. Package metadata is loaded with no overrides while the rest uses the sweep env. `CARGO` comes from a PATH search, rustup proxy detection by device and inode, and a silent fallback to the hit or bare `cargo`. `LD_LIBRARY_PATH` reimplements last-explicit-wins with a UTF-8-only fallback and lexical containment, and deduplicates an inherited prefix. Comments promise `OUT_DIR` is absent, but an inherited one is never removed. The runtime serial shim rediscovers launch config after preparation used a snapshot.
-Enforcement: prefer a Cargo-produced launch envelope. Where reconstruction stays, add parity fixtures per supported toolchain.
+Serial execution uses the lane's prepared config snapshot and `CARGO` shares the executable lookup. Package metadata, build-script assignments, runtime bin paths and loader paths are still reconstructed, kept so current test environments stay the same (commented).
+Enforcement: a Cargo-owned launch record from `cargo test --no-run`; that change belongs in Cargo.
 Reported by: check-orchestration, test-runner, cargo-integration.
 
 ## CARGO-008 - Nextest is a second Cargo config interpreter
 
 Sites: `src/check_cmd/nextest_lane.rs`.
-Nextest canonicalises symlinked config files before reading relative values, and rejects an `[env]` entry split across files that Cargo can merge. Brokkr repeats the reserved-key removal list before rendering `ChildPolicy`. It writes a generated env file holding real values and capability material, mode 0600, which can survive an abnormal exit. Naming uses a PID and sequence loop with no attempt bound. Config removal errors are discarded. Listing gets no deadline from this caller, and the synthesised timeout truncates fractions with a one-second floor. The terminal reporter writes outside brokkr's renderer and its timeout line can omit the binary target.
-Enforcement: hand the adapter the resolved env and runner, expose reserved keys from the policy owner, and add parity fixtures or early refusal for symlinks and split tables.
+Generated config files are bounded and removed after use, and timeouts name the test. Nextest itself canonicalises config paths, needs `value` before merging split `[env]` entries, reads runner variables from the process environment, has no per-listing deadline and drops live progress in writer mode (commented at the sites).
+Enforcement: upstream nextest changes.
 Reported by: check-orchestration, test-runner.
 
 ## CARGO-009 - Metadata and rustc caches block and key on partial context
 
 Sites: `src/cargo/metadata.rs`, `src/cargo/rustc.rs`, `src/build.rs`, `src/test_code/graph.rs`, `src/runnables.rs`.
-Both caches now synchronise per key, retry failures, key on inherited environment and overrides, share the worktree target override and name command and directory on error. A successful snapshot still survives an in-place change of executable, config or tree, since a full key needs those identities from the launch and worktree owners. The feature oracle separately memoises errors (`src/build_purpose/features.rs`), and a bench-discovery comment still describes failure caching (`src/runnables.rs`).
-Enforcement: executable, config and tree identity in the key.
+Probe and metadata keys include cheap file identities and the feature oracle caches successes only. Cargo config includes, off-ancestor manifests, auto-discovered targets, unlocked lockfile edits and executables behind proxies or wrappers stay outside the key (documented at the cache sites).
+Enforcement: identity from the launch and worktree owners.
 Reported by: convention-gates, cargo-integration, launch-and-install, test-runner, worktree-clean-git-deps.
-
-## CARGO-010 - Metadata decoding turns missing facts into valid-looking facts
-
-Sites: `src/cargo/metadata.rs`, `src/check_cmd/fixture_lint/lock.rs`, `src/check_cmd/fixture_lint/mod.rs`.
-Live metadata now validates paths and graph references, fixture seeding tells absence from read failure, and unknown resolved kinds keep their spelling. Unrecognised source prefixes still land in the registry bucket, and the shared policy enums were not widened (dependency-rule and deps callers would change).
-Enforcement: an unknown source case, and spellings derived from one enum.
-Reported by: convention-gates, cargo-integration, worktree-clean-git-deps.
-
-## CARGO-011 - Cargo JSON and diagnostics have several decoders
-
-Sites: `src/cargo_json.rs`, `src/cargo_filter.rs`, `src/build.rs`, `src/check_cmd/binaries.rs`, `src/check_cmd/member_check.rs`, `src/rustdoc_check.rs`, `src/check_cmd/diagnostics.rs`, `src/diagnostic.rs`.
-Test inventory, support builds, member-check, rustdoc stamps, fixture lint and shared diagnostics decode overlapping artifact fields separately. A malformed line is flagged only if it starts exactly `{"reason":`, and a record without a string `reason` is dropped. Errors can attach the whole line. Unknown levels go to detail with only a stdout line number. `src/build.rs` copies the field checks, renders every non-warning level as an error, has a private 12-column status parser, and filters failure stderr by first word. Successful generic builds and probes skip the warning replay. Check failure replay reparses lines using line 1 as the synthetic input. `OwnerIndex` collapses `..` lexically and can classify a path as external from its spelling. Member-check reads English Cargo failure text for package-mode support. Completion-record defects are in `bugs.md`.
-Enforcement: one streaming event decoder with unknown, malformed and complete states, typed projections per consumer, and cross-consumer transcript fixtures.
-Reported by: check-orchestration, convention-gates, cargo-integration, launch-and-install, host-fs-output.
 
 ## CARGO-012 - Target and build-dir isolation pins only one directory on many paths
 
@@ -104,8 +83,8 @@ Reported by: convention-gates, cargo-integration, launch-and-install, worktree-c
 ## CARGO-013 - The check scheduler's target dir can differ from Cargo's
 
 Sites: `src/check_cmd/concurrency.rs`, `src/check_cmd/phase.rs`, `src/build_purpose/environment.rs`, `src/check_cmd/selection.rs`.
-The scheduling key comes from metadata obtained without the lane env. A lane setting `CARGO_HOME` changes the config chain and can change `build.target-dir`. A forwarded serial `--target-dir` moves the build while the support build and `BROKKR_TEST_BIN_DIR` keep the original. Grouping canonicalises existing paths and falls back to the spelling on failure, so aliases can land in separate chains, and each key gets its own thread with no pool. Build scripts writing outside `OUT_DIR` are delegated to `serial_builds`.
-Enforcement: resolve root and build dir once with admitted CLI overrides, use a bounded worker pool, and treat unknown write sets conservatively.
+The scheduler resolves aliased and missing target dirs and serialises on unknown identity or forwarded write-directory overrides. Forwarded `--config` and `--manifest-path` still change only the test command's scope, because the metadata wrapper cannot resolve those contexts.
+Enforcement: ordered `--config` and `--manifest-path` inputs in the metadata query.
 Reported by: check-orchestration.
 
 ## CARGO-014 - Plan, build, listing and execution observe configuration separately
@@ -178,13 +157,6 @@ The helper now also reports setup and exec failure over a local socket that the 
 Enforcement: none short of a Cargo-owned launch record.
 Reported by: launch-and-install.
 
-## CARGO-027 - "Full environment" has three meanings
-
-Sites: `src/launch/helper_main.rs`, `src/launch/probed.rs`, `src/serve.rs`.
-Helper inherit mode keeps untouched raw env entries. The probe parser rejects malformed or duplicate entries. Peer merge drops malformed entries and takes the first duplicate. Serve's saved environment shares part of the probe decoder with a different envelope.
-Enforcement: one documented OS environment model with shared validation, and the ingress differences expressed as policy.
-Reported by: launch-and-install.
-
 ## CARGO-028 - Jobserver and ownership variables share string-level handling
 
 Sites: `src/launch/probed.rs`, `src/serve.rs`, `src/process/spawn.rs`, `src/main_parts/bootstrap.rs`.
@@ -212,13 +184,6 @@ Sites: `src/install_step/mod.rs`, `src/install_step/tree.rs`, `src/install_step/
 Config rejects absolute, `.` and `..` sources, but an intermediate symlink can take `copy.from` outside the project, and containment isn't rechecked after canonicalisation. Destinations follow symlinked parents and overlap guards compare pathnames. The registry owner is project name plus step name, so two checkouts collide and a rename creates a foreign claim. Recovery trusts stored roles, container names and fingerprints. Staging, fingerprinting and cleanup reopen by name, the no-follow-open check is written twice, and `Allocated` recovery has no recorded identity. `renameat2` and directory fsync are discovered during publication. `recover_all` warns and returns success, `same_dir` discards I/O errors, and some errors lack operation and path. Tree copy recurses with no bound. Settled claims stay after the destination is gone.
 Enforcement: typed relative grants, descriptor-relative containment, validated journal records, a structured recovery report, and filesystem fault fixtures.
 Reported by: launch-and-install.
-
-## CARGO-032 - Two answers to "which commit, and was it clean?"
-
-Sites: `build.rs`, `src/build_info.rs`, `src/git/tree_state.rs`, `src/git.rs`, `src/version_cmd.rs`, `src/visual/engine.rs`.
-`build.rs` runs plain porcelain with a nine-character minimum. Install takes a full commit with `TreeState::for_install`, forcing submodule reporting and excluding brokkr's own mutations. `--version` shortens to eight characters while the git module defines nine, and visual approval stamps nine. `build.rs` rerun hints cover a loose HEAD ref, index, `packed-refs` and selected paths, and assume Git on PATH. The build-script status defect is in `bugs.md`.
-Enforcement: one provenance vocabulary with observation time, dirt policy and an `Unknown` cause, sharing the codec and width across the build-script boundary.
-Reported by: launch-and-install, visual-projects.
 
 ## CARGO-034 - Companion binary discovery has several owners
 
@@ -279,8 +244,8 @@ Reported by: worktree-clean-git-deps.
 ## CARGO-042 - Worktree lockfile provenance is inferred apart from Cargo
 
 Sites: `src/worktree_lock.rs`, `src/git/tree_state.rs`, `docs/commands/run.md`.
-Seeding scans manifests and ancestors itself. Unreadable ancestors become "no workspace", `resolver.lockfile-path` is invisible, and placement assumes no workspace manifest above the container. `present` refuses symlinks while `digest` follows them. The seed lands as an untracked `Cargo.lock`, which reuse accepts and retention may count as dirt.
-Enforcement: one Cargo-derived lock location and a typed provenance record for admission, hashing and deletion.
+Unreadable ancestor manifests leave resolution to Cargo and lock reads refuse symlinks. Cargo metadata omits the effective lockfile path, and retention still counts a status-visible untracked lock as dirt.
+Enforcement: an effective lockfile path from Cargo.
 Reported by: worktree-clean-git-deps.
 
 ## CARGO-043 - Worktree retention and removal depend on call order
@@ -289,13 +254,6 @@ Sites: `src/context.rs`, `src/worktree_record.rs`, `src/worktree.rs`, `src/reser
 `create`, `purge_all`, `enforce` and `Store::touch` take no hold capability. The read-modify-write of `worktrees.toml` depends on the wrapper. Eviction ignores active-tree information when its lookup returns `None`. Removal deletes the target first, then calls Git under both reservation serial locks, and every Git error leads on to filesystem deletion, while the `git worktree prune` result is discarded. Retention runs only on a cut, per checkout, can skip dirty or unreadable slots forever, and has no byte budget. LRU uses wall seconds. Purging leaves bookkeeping behind.
 Enforcement: a worktree manager with typed hold and use leases, a journalled removal, and bounded subprocesses outside the reservation lock.
 Reported by: worktree-clean-git-deps, process-and-reservations, config-cli-startup.
-
-## CARGO-045 - Tree-state policies differ between consumers
-
-Sites: `src/globs.rs`, `src/git/tree_state.rs`.
-Markdown recognition, submodule dirt and `.brokkr` handling are now shared, the toolchain reuse shapes need matching committed bytes and mode, and one blob verifier serves toolchain and Cargo config. The untracked root `Cargo.lock` allowance stays because older slots have no ownership marker. The approved-image exemption still matches `snapshots/*/approved.png` in every project, since scoping it needs the resolved project identity and config root passed through its callers.
-Enforcement: pass project context to the exemption.
-Reported by: worktree-clean-git-deps, visual-projects.
 
 ## CARGO-046 - LFS admission speaks with more certainty than it has
 
@@ -328,8 +286,8 @@ Reported by: worktree-clean-git-deps.
 ## CARGO-050 - Deps graph projection has its own view of the host
 
 Sites: `src/deps/mod.rs`, `src/cargo/metadata.rs`, `src/deps/duplicate_version.rs`, `src/deps/focus.rs`.
-It projects with the triple from `rustc` on PATH, retains unknown `cfg` expressions without saying the projection is partial, and uses the in-process view for native code too. Focus and duplicate blame inherit the lossy BFS. Focus headers and chains have no width limit and can omit source identity. Defects are in `bugs.md`.
-Enforcement: target selection as an explicit audit input, projection uncertainty in the model, and differential fixtures against Cargo.
+Full deps and focus share a target input defaulting to Cargo's configured compiler, and projection keeps undecided edges. There is no CLI target selection, no live Cargo differential coverage, and feature resolution stays one snapshot.
+Enforcement: differential fixtures against Cargo.
 Reported by: worktree-clean-git-deps, cargo-integration.
 
 ## CARGO-051 - Deps source classification is split among renderers
@@ -346,30 +304,9 @@ Sites: `src/crit_cmd/mod.rs`, `src/crit_cmd/discover.rs`, `src/crit_cmd/stamp.rs
 Enforcement: resolve a full commit once, a package/target-keyed store of immutable completed measurements, and versioned typed provenance captured from the effective launch.
 Reported by: worktree-clean-git-deps, cargo-integration.
 
-## CARGO-054 - Rustdoc capability probe and launch resolution disagree
-
-Sites: `src/rustdoc_check.rs`, `src/rustflags.rs`, `src/check_cmd/diagnostics.rs`.
-The probe now returns supported, unsupported or failed with a logged reason and shares flags with execution. It keeps the first-probe process cache, the legacy lookup and the phase deadline, because probing the launch-resolved tool could enable `--check` on a green sweep and trip the existing refusal for string-valued `build.rustdocflags`.
-Enforcement: resolve and probe the launch tool behind an explicit opt-in.
-Reported by: check-orchestration, convention-gates.
-
-## CARGO-055 - Rustdoc freshness stamps write into Cargo's doc tree
-
-Sites: `src/check_cmd/diagnostics.rs`, `src/rustdoc_check.rs`, `src/target_namespace.rs`.
-Stamping now pins the target directory, skips symlinks and multiply linked files, creates placeholders exclusively and reports failures. It still uses inferred paths and can stamp reported units after a failed Cargo run or when `--check` was inert. Target reuse stays because a separate target can force cold builds under the five-minute ceiling.
-Enforcement: stamp only units Cargo reported as built with `--check`.
-Reported by: check-orchestration, convention-gates.
-
 ## CARGO-056 - Fixture lint state and isolation
 
 Sites: `src/check_cmd/fixture_lint/mod.rs`, `src/check_cmd/fixture_lint/walk.rs`, `src/config_parts/parser.rs`, `src/check_cmd/phase.rs`, `src/atomic_write.rs`, `docs/brokkr.toml.conventions.md`.
 Expectations and inventory are now checked before Cargo work, the walks are bounded and compared both ways, and each variant gets one typed invocation. Still open: seeding stays in the checkout, with rollback state in memory, so a hard exit can leave the seed; metadata resolves once under the base environment and `[cargo_env]` keeps precedence over variant values; a gate-only fixture can still load without a complete profile; fixture lint pins `CARGO_TARGET_DIR` but a configured `CARGO_BUILD_BUILD_DIR` stays shared; `--commands` omits the locked fixture metadata launch.
 Enforcement: a brokkr-owned fixture workspace under project state.
 Reported by: convention-gates, cargo-integration, host-fs-output.
-
-## CARGO-057 - The profile selector reaches the rustflags prefix through clean
-
-Sites: `src/profile.rs`, `src/clean/layout.rs`, `src/target_namespace.rs`.
-The rustflags key codec and prefix now live in `src/target_namespace.rs`, but the profile selector still reaches the prefix through `clean::layout`.
-Enforcement: take the prefix from its owner.
-Reported by: wave 9 fixer (lateral).

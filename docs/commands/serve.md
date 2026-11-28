@@ -47,7 +47,8 @@ loads a library from there after a later build changed it, or after a
 `--commit` worktree was evicted, gets what is there then, or nothing.
 
 The detached supervisor starts the server directly with the saved
-environment. It carries none of the probe's ties to the lock: no compile
+environment. The saved file follows the assignment rules in How a program
+is launched in `brokkr man run`. It carries none of the probe's ties to the lock: no compile
 capability, no launch cohort and no harness artefact directory, since the
 server outlives the hold it was started under. The peer launcher's merge
 works against this saved environment (see `--with` in `brokkr man run`). brokkr adds the generation's `BROKKR_SERVE` token to both the
@@ -129,8 +130,10 @@ takes the lock.
 `brokkr serve --stop` stops the current project's one live serve. It refuses,
 listing them, when the project has none or several. `--stop WHICH` stops the
 serve named WHICH in the current project, or the one in any project whose
-listed id starts with WHICH (four characters at least). A WHICH matching two
-serves refuses.
+listed id starts with WHICH (four characters at least). A full token that
+matches a live serve takes precedence over a name. Other ambiguous matches
+list the full tokens. `--stop id:TOKEN` selects that exact generation, even
+when its token is also a serve name. An expired `id:TOKEN` matches no serve.
 
 A stop takes no lock. It resolves WHICH once, to one generation, and acts on
 that generation only, so a stop racing a replacement never stops the
@@ -143,8 +146,9 @@ then does this:
 2. Waits up to the serve's grace for the server to exit (`--grace SECS` at
    the start, default 5). The grace must fit in an unsigned 64-bit
    millisecond count.
-3. Sends the group SIGKILL, at once if the server exited sooner, and reaps
-   it.
+3. Attempts group SIGKILL, at once if the server exited sooner, and reaps
+   the server. If waiting fails, group delivery requires a pidfd known to
+   name the server and kernel support for signalling the group through it.
 4. SIGKILLs any process still carrying the serve's token, and exits.
 
 brokkr SIGKILLs a supervisor that still holds its flock after the grace plus
@@ -154,21 +158,24 @@ to confirm release after SIGKILL, and time for carrier cleanup and
 retirement. The waits share one budget of the grace plus 23 seconds.
 Filesystem and process-table calls can take longer. A supervisor ignores a
 repeated SIGTERM, so two stops never turn a graceful shutdown into a kill.
+When the supervisor's flock stays held, stop reports any pidfd verification
+or signal failure. When carriers remain, it reports a sample of their PIDs
+and any delivery failures.
 
 `brokkr kill` doesn't stop a serve. Once its start has returned, a serve
 isn't the lock holder, and kill cancels commands. Kill lists its scope's live
-serves as left running, each with the `brokkr serve --stop TOKEN` that stops
+serves as left running, each with the `brokkr serve --stop id:TOKEN` that stops
 it (`brokkr man hygiene`).
 
 ## Guarantees
 
 While a serve's supervisor runs, every measurement refuses, strictly. The
-supervisor gives up the serve's flock only after three things:
+supervisor keeps the serve's flock through three cleanup steps:
 
-- its server has been reaped
-- the server's process group has been SIGKILLed
-- it has swept the processes still carrying the serve's token (SIGKILL, then
-  a rescan)
+- attempts to reap the server
+- attempts to SIGKILL the server's process group
+- a sweep of the processes still carrying the serve's token (SIGKILL, then a
+  rescan)
 
 What that sweep couldn't see or finish is left to the cleanup below.
 

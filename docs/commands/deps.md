@@ -50,17 +50,26 @@ records instead. The summary has these fields:
 - `phase_outcomes`: every phase as `ran` or `skipped`, with a `reason` on a
   skipped phase, for example
   `{"phase":"stale","status":"skipped","reason":"..."}`
+- `projection`: the target triple, or null if unavailable, in `target`.
+  The `undecided_selectors` array lists the distinct selectors brokkr retained
+  because it could not evaluate them.
 
 A shared-tool failure reports every phase that relies on `ccu` as skipped
 (see outdated).
 
 ## Data source
 
-The full audit loads unfiltered metadata and projects a host-filtered
-graph using the host triple from `rustc -vV` in the project directory.
-Focus mode searches that graph first and uses the original snapshot for
-fallbacks. The snapshot contains packages, workspace membership, declared
-dependencies and resolve edges. Network checks shell out to `ccu`.
+The full audit loads unfiltered metadata and projects a graph for the host
+of Cargo's configured compiler in the project directory. brokkr queries
+that compiler for configuration facts fixed by the target triple. It
+retains edges whose selectors are undecided and reports their count in
+text output. If the compiler probe cannot supply a triple or its facts,
+selectors that need those facts stay undecided.
+
+Focus mode searches the projected graph first and uses the original
+snapshot for fallbacks. A projection filters existing resolve edges.
+Cargo can resolve a different set of features in a target-specific query.
+Network checks shell out to `ccu`.
 
 brokkr runs `cargo metadata` with `--locked`, which is what makes the
 command audit `Cargo.lock`. Without it, cargo re-resolves whenever the
@@ -115,11 +124,13 @@ Two chains can have identical names and versions even when Cargo resolves
 them through different packages. When their labels match, text includes
 Cargo's package IDs at the hops where the routes differ.
 
-Each JSON record has the same `source` and uses Cargo's absolute path in
+Each JSON record has the same `source`, Cargo's `package_id` and the absolute
 `manifest_path`. The `chains` array holds the compact name and version
 labels in workspace-to-target order. Read the corresponding chain and hop
 in `chain_package_ids` to distinguish routes with identical labels. An
 optional `prefix_note` explains an all-target or substring fallback.
+Records from the projected graph include the `projection` object described
+in Output.
 
 Resolution falls back in three steps:
 
@@ -222,7 +233,9 @@ same-name dependency from a different source does not establish a workspace
 edge. The phase uses unfiltered metadata so a target-specific dependency can
 close a cycle. For a dev-dependency with a wildcard requirement, brokkr reads
 the manifest, including the workspace declaration when inherited. An
-explicit `version = "*"` counts as a version.
+explicit `version = "*"` counts as a version. If the member declaration or
+its inherited workspace declaration is missing, brokkr reports a metadata
+contract error.
 
 An unrecognized Cargo dependency kind on a local edge between publishable
 members prevents the phase from determining whether that edge is published.
@@ -320,10 +333,9 @@ have no suffix. The event's `reason` records which signals apply:
 brokkr computes `reason` from `links` and `toolchains` and keeps it in the
 JSON event for consumers.
 
-The phase runs on the host-filtered metadata, like `duplicate_version`, so
-wasm-only native bundlers (`sqlite-wasm-rs`) don't appear on a native host.
-It skips workspace members, since first-party native code is your own
-choice, not a dependency smell.
+The phase uses the same projected metadata as `duplicate_version`. Edges
+with undecided selectors can contribute native-code events. The phase
+skips workspace members.
 
 The phase is informational, like `outdated` and `stale`. Native code is a
 portability, cross-compile and supply-chain heads-up, not a defect, so it

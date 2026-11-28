@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::DevError;
 use crate::output;
-use crate::rustflags::EffectiveEnv;
+use crate::rustflags::{ConfigEnvEntry, EffectiveEnv};
 
 /// The first cargo that runs doctests for a `--target` other than the host
 /// unconditionally (`doctest-xcompile`, stabilized in 1.89). Older ones skip
@@ -160,6 +160,28 @@ impl TargetSpec {
     }
 }
 
+/// The explicit child environment after applying an already merged Cargo
+/// `[env]` layer. An empty or non-UTF-8 inherited value counts as present.
+/// For a complete base the caller applies these pairs to that base. Otherwise
+/// the child inherits brokkr's environment. The last pair for a key wins.
+pub(crate) fn cargo_config_env(
+    env: EffectiveEnv<'_>,
+    config_env: &[ConfigEnvEntry],
+) -> Vec<(String, String)> {
+    let mut pairs: Vec<_> = env
+        .pairs()
+        .iter()
+        .map(|&(key, value)| (key.to_owned(), value.to_owned()))
+        .collect();
+    pairs.extend(
+        config_env
+            .iter()
+            .filter(|entry| entry.force || !env.contains(&entry.key))
+            .map(|entry| (entry.key.clone(), entry.value.clone())),
+    );
+    pairs
+}
+
 /// How cargo itself queries its compiler: the selected rustc behind the
 /// configured rustc wrapper (outer) and workspace wrapper (inner), with cargo
 /// config `[env]` applied (a forced entry overrides, a plain one fills a
@@ -177,7 +199,7 @@ impl CargoProbe {
         root: &Path,
         env: EffectiveEnv<'_>,
         files: &[(PathBuf, toml::Table)],
-        config_env: &[crate::rustflags::ConfigEnvEntry],
+        config_env: &[ConfigEnvEntry],
     ) -> Self {
         let mut chain: Vec<String> = [
             wrapper(
@@ -202,17 +224,7 @@ impl CargoProbe {
         .flatten()
         .collect();
         chain.push(compiler(root, env, files));
-        let mut pairs: Vec<(String, String)> = env
-            .pairs()
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect();
-        for entry in config_env {
-            if entry.force || !env.contains(&entry.key) {
-                pairs.retain(|(k, _)| k != &entry.key);
-                pairs.push((entry.key.clone(), entry.value.clone()));
-            }
-        }
+        let pairs = cargo_config_env(env, config_env);
         Self {
             root: root.to_path_buf(),
             chain,

@@ -97,6 +97,12 @@ pub(super) const HEARTBEAT_GRACE: Duration = Duration::from_secs(1);
 /// Join attempts before a waiter gives up and refuses.
 const JOIN_ATTEMPTS: usize = 3;
 
+/// Linux argv plus environment can reach 6 MiB, and quoting/escaping can
+/// expand argv up to fourfold. Leave room for paths and configured scope too.
+/// An oversized record is unreadable but its flock still identifies a waiter.
+/// Publishers write complete records for sibling queue readers.
+const MAX_RECORD_BYTES: u64 = 32 * 1024 * 1024;
+
 const PID: &str = "pid";
 const STARTTIME: &str = "starttime";
 const BOOT_ID: &str = "boot_id";
@@ -593,7 +599,7 @@ pub fn list(dir: &Path) -> io::Result<Vec<Entry>> {
             // Through the descriptor already open: the record is immutable,
             // and its name can go (a claim, another kill's rename) at any
             // moment without making it unreadable.
-            Ok(false) => read_all(&file)
+            Ok(false) => read_record(&file)
                 .map_err(|e| format!("cannot read its record: {e}"))
                 .and_then(|bytes| {
                     WaiterRecord::decode(&bytes).ok_or_else(|| "its record does not decode".into())
@@ -627,10 +633,18 @@ pub fn list(dir: &Path) -> io::Result<Vec<Entry>> {
     Ok(out)
 }
 
-fn read_all(mut file: &File) -> io::Result<Vec<u8>> {
+fn read_record(file: &File) -> io::Result<Vec<u8>> {
     use std::io::Read as _;
+    let oversized = || io::Error::new(io::ErrorKind::InvalidData, "waiter record exceeds 32 MiB");
+    if file.metadata()?.len() > MAX_RECORD_BYTES {
+        return Err(oversized());
+    }
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    // Check the actual read as well, in case the file grew after metadata().
+    file.take(MAX_RECORD_BYTES + 1).read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_RECORD_BYTES {
+        return Err(oversized());
+    }
     Ok(bytes)
 }
 

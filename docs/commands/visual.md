@@ -61,8 +61,11 @@ Litehtml checks that the configured HTML path exists before each fixture's
 capture. An absent or uninspectable path produces a fixture `ERROR`.
 
 A sluggrs renderer has a 30-minute wall limit per snapshot, and a timeout
+records one `ERROR` row. An incomplete capture of its stdout or stderr also
 records one `ERROR` row. See `brokkr man litehtml` for the litehtml child
-limits.
+limits. Brokkr prints the reason for each item failure and stores it with
+the row for `report`. A failed child that exits or is killed by a signal
+includes bounded tails of its available diagnostic streams.
 
 ### Completion
 
@@ -126,7 +129,8 @@ Both projects need a completed render to approve a baseline.
 
 `approve` requires a clean git tree under the measurement policy. That
 policy exempts untracked `.brokkr/` state, prose, the root and included
-config files, and sluggrs approval images and their staging files. You can
+config files, and sluggrs approval images and their staging files under the
+resolved sluggrs project directory. You can
 approve several sluggrs images before committing them.
 
 The latest eligible result must come from a run recorded as clean at the
@@ -152,8 +156,9 @@ Use the full ID or a unique prefix, including the short ID shown by
 
 A run with zero rows still shows its metadata and completion diagnostic.
 Litehtml also shows the width and reference ID for each scored fixture.
-Older scored rows show 800px and an unrecorded reference. Litehtml prints
-fixture error reasons during the run.
+Older scored rows show 800px and an unrecorded reference. Both projects show
+stored reasons beneath failed rows. Litehtml also shows any retained stderr
+from a successful Chrome capture beneath its fixture's row.
 
 ## visual-status
 
@@ -396,6 +401,13 @@ offline (`node scripts/litehtml-prepare/smoke.js`) once that package's
 dependencies are installed, including the rejection of unknown options for
 all three subcommands. It isn't part of `brokkr test` or `brokkr check`.
 
+`prepare` and `html-extract` stage regular-file output beside its
+destination and rename it into place after a complete write. An
+interruption can leave the staging file and preserves the previous HTML
+until the rename. A destination symlink stays in place and brokkr publishes
+to its target. Other hard links to the previous file keep the previous
+bytes. Streams such as pipes and devices use a direct write.
+
 ## html-extract
 
 `html-extract INPUT.html [--selector S | --from S --to S] OUTPUT.html`
@@ -414,4 +426,5 @@ in the full email.
 overview of prepared HTML: sections, image dimensions, text previews and
 suggested CSS selectors for `html-extract`. `--depth` limits ordinary rows.
 Deeper sections still appear, with their selectors when you pass
-`--selectors`.
+`--selectors`. Brokkr checks the input path before setting up the script
+cache. The outline goes to stdout and operator messages go to stderr.

@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::config::ResolvedPaths;
-use crate::context::bootstrap_config;
 use crate::datasets::status::DatasetStatus;
 use crate::error::{ChildFailureKind, DevError, ProcessEnding};
 use crate::git::{self, ReadDeadline};
@@ -97,11 +96,12 @@ pub(crate) fn cmd_env(
     sources: &crate::config::ConfigSources,
 ) -> Result<(), DevError> {
     let interrupts = crate::shutdown::SigtermGuard::install();
-    let paths = bootstrap_config(dev_config, project_root)?;
-    let target_dir =
-        resolve_target_dir(dev_config, &paths.hostname, project_root.as_path(), || {
-            cargo_target_dir(build_root.as_path())
-        });
+    let hostname = crate::config::hostname()?;
+    let host = crate::config::select_host(dev_config, &hostname);
+    let paths = host.resolve_paths(&hostname, project_root.as_path());
+    let target_dir = resolve_target_dir(dev_config, &hostname, project_root.as_path(), || {
+        cargo_target_dir(build_root.as_path())
+    });
     if crate::shutdown::is_shutdown_requested() {
         return Err(DevError::Interrupted);
     }
@@ -123,7 +123,7 @@ pub(crate) fn cmd_env(
     }
     print_fstrim(&crate::fstrim::env_status());
     crate::health::print_env(project_root.as_path());
-    if let Some(note) = crate::config::unmatched_host_note(dev_config, &paths.hostname) {
+    if let Some(note) = host.unmatched_note(&hostname) {
         output::warn(&format!(
             "{note}. Host-specific settings are ignored and defaults apply."
         ));
@@ -205,27 +205,12 @@ fn collect_user_config(sources: &crate::config::ConfigSources) -> Option<UserCon
             results_server: user.results_server.as_ref().map(|s| s.shown.clone()),
         }),
         None => Some(UserConfigStatus {
-            // Composition records only loaded layers. Recover the display
-            // path here without opening the file a second time.
-            path: configured_user_config_path()?,
+            path: sources.user_config_absence()?.missing_path()?.to_path_buf(),
             present: false,
             textlint: 0,
             script_checks: 0,
             results_server: None,
         }),
-    }
-}
-
-/// Fixture tests must not consult or race the developer's process environment.
-/// An explicitly injected test layer is reported through `ConfigSources`.
-fn configured_user_config_path() -> Option<PathBuf> {
-    #[cfg(not(test))]
-    {
-        crate::config::user_config_path()
-    }
-    #[cfg(test)]
-    {
-        None
     }
 }
 

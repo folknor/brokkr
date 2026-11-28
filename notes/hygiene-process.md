@@ -50,20 +50,6 @@ The sweep validator rejects the nonce, lease marker and cache switch. Nextest fi
 Enforcement: define each key once with ownership, empty-value meaning, inheritance and removal rules. Render it per engine and test every launch mode with missing, empty, inherited and explicit values. A text rule for raw key spellings.
 Reported by: test-runner, launch-and-install, lock, process-and-reservations, results-server-and-stores, config-cli-startup, worktree-clean-git-deps, bench.
 
-## PROC-003 - Executable lookup has several owners
-
-Sites: `src/bench/runner/preflight.rs`, `src/bench/runner/host.rs`, `src/bench/external.rs`, `src/process/spawn.rs`, `src/launch/helper_main.rs`, `src/check_cmd/direct_runtime.rs`.
-Bench preflight and measured calls each pick the first explicit `PATH`, then `std::env::var("PATH").ok()`: empty searches the child cwd, and unset or non-UTF-8 fails lookup, while the spawned child can still inherit a byte-valued PATH. The launch helper falls back to `/bin:/usr/bin`. `freeze_env` and `Exact::of` each rebuild environment-plus-overrides. Exact spawn's "absolute path" contract is a comment on a `&str`. The resolver uses `access(X_OK)` and then opens to digest, and execution opens again, so the recorded digest can describe a different file. Shebang interpreters aren't part of the digest. Hashing happens before the child clock starts.
-Enforcement: resolve once from an explicit OS-string env and cwd, use an absolute executable type, and a descriptor-backed exec where provenance is promised.
-Reported by: process-and-reservations, bench.
-
-## PROC-004 - Launch lease handoff goes through a thread-local slot
-
-Sites: `src/reservations/launch.rs`, `src/process/spawn.rs`, `src/bench/runner/host.rs`.
-Admission arms a thread-local slot with a raw fd and a program spelling. Another admission overwrites it, an intervening launch of the same program consumes it, and another thread misses it or leaves a stale fd. Spawn succeeds with no matching slot. Bench evidence decorates `children.last_mut()` after push.
-Enforcement: an owned single-use lease passed into the command, a child handle that owns release, and a per-call evidence builder.
-Reported by: process-and-reservations, bench.
-
 ## PROC-005 - Publication and child tracking depend on call order
 
 Sites: `src/build.rs`, `src/output/child.rs`, `src/maintenance.rs`, `src/lock/mod.rs`, `src/lock/activity.rs`.
@@ -90,8 +76,8 @@ Reported by: process-and-reservations, lock.
 ## PROC-009 - Reapers repeat traversal and retry policy
 
 Sites: `src/stray.rs`, `src/shutdown.rs`, `src/process/inflight.rs`, `src/test_orphans.rs`, `src/serve/carriers.rs`, `src/check_cmd/watchdog.rs`, `src/lock/hold_protocol.rs`.
-Stray selection walks 256 ancestors, expansion stops at 64, shutdown at 65,536 rows, and the in-flight report has its own copy of that bound with no visited set. The watchdog and hard kill do two sweeps, and serve and orphans do three passes with a one-second settle. Orphan settling polls bare PIDs every 5 ms and orders by start ticks, which can tie for parent and child. Signal, identity, flock, unlink and enumeration errors are mostly discarded, and the summary lists unbounded names without PIDs or reasons. The sweep runs on every fresh hold and delays all lock users. The orphan census sees only the local PID namespace, while its flock answers across namespaces.
-Enforcement: one indexed snapshot, explicit traversal and retry policies, stable identities through settle, and a bounded typed report.
+Shutdown and the in-flight report share one bounded descendant walk, orphan ordering no longer ties and reap summaries keep samples. A free flock proves owner death while an empty local census can miss an out-of-namespace carrier and retire its token-only registration.
+Enforcement: a namespace-aware carrier census.
 Reported by: process-and-reservations, test-runner.
 
 ## PROC-010 - Group signalling and pidfd wrappers have diverged
@@ -131,13 +117,6 @@ Lock and compile-lock opens follow symlinks and don't check file type or owner, 
 Enforcement: a private state-directory descriptor with validated descriptor-relative opens, one layout value for lock, queue, compile lock and socket, and a short host-local runtime dir for endpoints.
 Reported by: lock.
 
-## PROC-019 - Lock inspection has write authority
-
-Sites: `src/lock/mod.rs`, `src/lock/service.rs`, `src/main_parts/bootstrap.rs`, `src/lock/hold_protocol.rs`.
-`status()` creates the state directory and opens the lock with `O_CREAT | O_RDWR` after an `exists()` check, so it can recreate a vanished lock and needs write access to inspect. The client creates and chmods the socket directory through the server's helper. `lock`, `kill` and `guard` record history. Even recovery's lookup calls `lock_path()`, which can create directories and block before its bounded wait.
-Enforcement: read-only opens and lookup-only socket paths for observation, and a read-only filesystem test.
-Reported by: lock.
-
 ## PROC-020 - Queue order and liveness rest on mtime and a mutex over I/O
 
 Sites: `src/lock/queue.rs`, `src/lock/hold_protocol.rs`, `docs/commands/check.hygiene.md`.
@@ -162,8 +141,8 @@ Reported by: lock.
 ## PROC-023 - The socket protocol is stringly typed with incomplete bounds
 
 Sites: `src/lock/service.rs`, `src/lock/report.rs`, `src/shutdown.rs`.
-Callers and server repeat `status` and `stop`, and reply tokens and `x1.*` keys are spelled on both ends. `read_line` accepts EOF termination, can exceed 256 bytes by a chunk, and can reject a valid first line over later invalid UTF-8. The 24 KiB extension limit leaves argv, root and ids unbounded, so a valid reply can exceed the client's 64 KiB. One service thread handles everything, the client's deadline starts after a blocking `connect`, and status does synchronous `/proc/self` reads first, so a slow status delays stop. `stop_with` holds `live` over the reply write and self-signal, and every stop sends SIGTERM again. Write, UTF-8, size and timeout failures collapse to generic text.
-Enforcement: typed request and reply variants, a whole-frame limit before allocation, idempotent per-acquisition stop off the reporting path, and fragmentation tests.
+Requests are typed and bounded, stop commits once and replays its outcome, and client errors are distinguished. Pathname resolution during `connect` and the fixed 64 KiB receive ceiling in the vendored clients remain.
+Enforcement: a short runtime socket, once the sibling clients move.
 Reported by: lock.
 
 ## PROC-024 - The workload cgroup works on a subset of hosts
@@ -180,18 +159,11 @@ Status reads one Cargo-home document, but Cargo's wrapper chain also consults pr
 Enforcement: report enrolment and effective selection from Cargo's resolved context, a stable per-user lock identity, and real-toolchain fixtures for the wrapper composition.
 Reported by: lock, cargo-integration.
 
-## PROC-026 - Compile participation degrades silently
-
-Sites: `src/bin/rustc_guard.rs`, `src/lock/hold_protocol.rs`, `reference/check-internals.md`.
-Lease-open, flock and fd-flag failures collapse into one warning with no path or errno. A failure probing `brokkr.lock` after taking the lease becomes `Idle`. A missing lease directory permits unleased compiles. An unreadable auth record reads as a starting hold, and an empty nonce as another hold. The recursion marker is ambient text while the lease is a descriptor, so closing one without the other gives a false refusal or a drain that waits on its own ancestor. A retained descriptor can outlive the compiler in a detached helper.
-Enforcement: keep fail-open as a typed result with evidence for each case, and track leases by acquisition through a supervision interface.
-Reported by: lock.
-
 ## PROC-027 - The Python guard probe has drifted from the protocol
 
 Sites: `scripts/guard-decision-probe.py`, `src/lock_probe.rs`, `src/bin/rustc_guard.rs`, `src/target_namespace.rs`.
-It hardcodes the HOME layout, record keys, env names, cache setting, binary name and sample argv. Its "active" `auth=deadbeef` is shorter than the 32-character `AuthHash`, so the stale-auth and wrong-capability cases never exercise a valid hash, and any nonzero exit counts as refusal. Query cases run `/usr/bin/true`. It needs Python, `fcntl` and a host build, writes a persistent checkout-keyed dir under Cargo's target root, has no subprocess timeout, captures unbounded output, and can leave its scratch HOME after a hard stop.
-Enforcement: generate fixtures with the Rust encoder, assert exact exit and lease outcomes, and put artifacts under a brokkr-owned cache.
+Replaced by 14 Rust-generated cases with exact exit and flock checks and a checkout-local cache. The runner still needs Python and `fcntl` and a pre-test host build with no separate deadline when run directly.
+Enforcement: a script-check host-bin prerequisite built under the hold.
 Reported by: convention-gates, lock.
 
 ## PROC-028 - Retired lock fields still travel
@@ -199,13 +171,6 @@ Reported by: convention-gates, lock.
 Sites: `src/lock/mod.rs`, `src/lock_record_codec.rs`, `src/lock/service.rs`, `src/lock_protocol.rs`, `src/guard.rs`.
 The in-memory mock list and `codex_session` and `threads` collection are gone, but the socket keys `mocks`, `codex_session` and `threads` and the lockfile's empty `mock_pids` and `codex_session` stay, because brokkr snapshots vendored in elivagar, nidhogg, pbfhogg and piners require them, and hard kill still verifies mock identities from older records.
 Enforcement: drop the wire keys once those sibling snapshots no longer decode them.
-Reported by: lock.
-
-## PROC-029 - Lock observation has several definitions of unknown
-
-Sites: `src/lock/collector.rs`, `src/lock/report.rs`, `src/lock/service.rs`, `src/lock_cmd.rs`.
-Guessed tick rates, the double CPU read, unbounded fallback rows and the anonymous stop and waiter diagnostics are fixed. Procfs membership stays best-effort, and older readers still show legacy zero placeholders for unavailable numeric fields, since the wire keys are shared with sibling decoders.
-Enforcement: typed known, unknown and truncated observations in one bounded report model, with one renderer.
 Reported by: lock.
 
 ## Reservations
@@ -216,13 +181,6 @@ Sites: `src/reservations/mod.rs`, `src/reservations/store.rs`, `src/reservations
 `Store::scan`, `create_tied` and `Lease::release_with` don't require a `Serial` token. The process mutex is taken before the 120 s flock loop with no timeout, and both locks can be held across scans, fsyncs, recursive removal, `git worktree remove`, release polling and an arbitrary observer. The host sampler holds its stop mutex while reading procfs and sysfs. The `reserved-mutations-through-the-gate` rule scans `atomic_write.rs` and bench code for three `fs::` spellings and accepts a marker in place of proof, so it can't see truncating opens, descriptor writes, other spellings, child mutations, or removals in clean or worktree.
 Enforcement: make the transaction a required capability, and claim operands briefly before doing blocking work as the claim holder. Put destructive operations behind types that carry a reservation or a private-directory capability.
 Reported by: process-and-reservations, bench.
-
-## PROC-032 - The per-user store is resolved repeatedly
-
-Sites: `src/reservations/store.rs`, `src/reservations/mod.rs`, `src/reservations/guard.rs`.
-`Store::user` reads home for the durability anchor and again through `brokkr_state_dir` for the root, and `serialize` resolves the store separately from its callers. Lease creation refuses without a home, while mutation and clean reclamation proceed without a store on the assumption nobody else opened it.
-Enforcement: pin one state root and reservation realm per invocation.
-Reported by: process-and-reservations.
 
 ## PROC-033 - Path resolution can approve a different path than the one used
 
@@ -245,13 +203,6 @@ Records are now read as capped regular files through a pinned store directory, w
 Enforcement: the serial lock on the same pinned root.
 Reported by: process-and-reservations.
 
-## PROC-037 - Iteration I/O has partial commits and copied policy
-
-Sites: `src/reservations/iteration.rs`, `src/bench/runner/host.rs`.
-Preflight `open_input` and `open_admitted` repeat flags, symlink translation and regular-file checks. Three inode checks turn inspection errors into "replaced". `write_file` unlinks the old entry before the new write completes. Scratch claims its name before admission succeeds, and call setup bumps its index and pins spools before the borrow is published. Preview returns a short result when a spool shrank, while tail refuses. Pending and temp cleanup drop errors, and bench spawn failure paths drop `finish()` results.
-Enforcement: one owned-directory I/O API that commits after admission, and joint preview and tail semantics.
-Reported by: process-and-reservations, bench.
-
 ## PROC-039 - Writes can escape the reservation boundary
 
 Sites: `src/bench/runner/mod.rs`, `reference/bench-resources.md`, `src/clean.rs`, `src/worktree.rs`, `src/reservations/guard.rs`, `src/bench/runner/host.rs`.
@@ -260,13 +211,6 @@ Enforcement: reservation-owned scratch on the configured filesystem, clean remov
 Reported by: process-and-reservations, bench.
 
 ## fstrim
-
-## PROC-040 - The fstrim protocol is spelled in both binaries
-
-Sites: `src/fstrim.rs`, `src/bin/fstrim_helper.rs`, `src/bench/store/document.rs`, `src/bench/runner/mod.rs`, `src/bench/runner/host.rs`, `src/bench/host_trace.rs`, `src/lock/mod.rs`, `docs/commands/fstrim.md`.
-Both binaries now use libc's ext magic, the caller validates probe replies with a 3 s probe deadline, live endings are typed, the CLI takes path bytes, `.` and `..` are refused, and helper stderr is reported. Still open: protocol words and version are spelled in both binaries (pinned by comments and parser fixtures, not a shared source); the fd floor and close-on-exec edits are repeated across fstrim, lock, reservation launch, detached spawn and the rustc guard; bench checks the scratch filesystem and retained iterations only at reset, with an unbounded name list; the runner compares a stored `interrupted` string, needs a UTF-8 child name and drops two reset timestamp errors; the host trace reads a fixed systemd timer stamp.
-Enforcement: a standalone wire source both binaries include, and bench prerequisites checked before the build.
-Reported by: launch-and-install, lock, process-and-reservations, bench, config-cli-startup, host-fs-output, worktree-clean-git-deps.
 
 ## Check runner
 
@@ -296,8 +240,8 @@ Reported by: test-runner.
 ## PROC-049 - Focused rechecks leave execution ownership split
 
 Sites: `src/test_cmd/plan.rs`, `src/test_cmd/run.rs`, `reference/check-internals.md`.
-Focused `test` builds and discovers every sweep, then rebuilds each before running. The saved envelope survives a recheck that compares artifacts and fingerprints but not the full launch config.
-Enforcement: a run-owned immutable launch closure (executables, support binaries, runtime libs, environment) held for the iteration.
+Rechecks compare build inputs and each harness's cwd and environment. Executable paths and loader directories stay mutable during an iteration.
+Enforcement: an immutable launch closure, if worth its cost.
 Reported by: test-runner.
 
 ## PROC-050 - The harness shim has host and locking assumptions
@@ -313,13 +257,6 @@ Sites: `src/test_code/graph.rs`, `src/test_code/cfg.rs`, `src/test_code/facts.rs
 `Reader` injects text, but module existence, canonicalisation and ambiguity checks hit the live filesystem, so reachability and masks can come from different observations. Any canonicalisation error counts as absent, test-context read failures vanish, and standalone read or parse errors give empty masks, which can leave an `only` rule with nothing selected and no cause. It walks literal `#[path]` and `include!` edges outside the checkout, disables bare `#[test]` proofs globally on any shadowing, ignores `cfg_attr`-introduced cfg for production absence, and has no visit, byte or nesting budget.
 Enforcement: one immutable source graph through an injected resolver with absent, unreadable, unsupported and parsed states, bounded traversal, and differential fixtures against rustc.
 Reported by: test-runner, convention-gates.
-
-## PROC-053 - Statically redundant branches in the runner
-
-Sites: `src/test_runner/deadline.rs`, `src/test_cmd/verdict.rs`, `src/test_cmd/focused.rs`, `src/test_cmd/plan.rs`.
-`Attribution::Suspect { stale: true }` can't happen through the only production insertion, which sets `ever_observed` at once under the same mutex. `disagrees_with_discovery` has an `Incomplete` branch its caller guards out. `focused::matches` has an exact branch that every caller passes `false` to. `resolve_debug` is test-only. Whole-suite and name matching each spell substring matching.
-Enforcement: remove unreachable variants and make the invalid states unrepresentable.
-Reported by: test-runner.
 
 ## Convention gates
 
@@ -351,18 +288,11 @@ Requirement parsing is Cargo-compatible, an empty `[manifest]` skips the scan, m
 Enforcement: config-contract approval for target-fact rules and typed polarity in the schema.
 Reported by: convention-gates.
 
-## PROC-059 - Gate diagnostics are assembled per gate
-
-Sites: `src/check_cmd/conventions.rs`, `src/check_cmd/fixture_lint/mod.rs`, `src/cargo_config_strip/mod.rs`.
-Gremlins, dependency rules and publication cycles each build their finding block beside the generic `report_findings`. Fixtures have their own green line, error prefix, location format and argv joiner. Script errors add their own stream and status text. Fixture errors bypass `output::path` for primary spans. One-shot successes and failed path probes range from silent to detail to warning.
-Enforcement: phase, gate identity, typed location, severity and subprocess evidence carried into one renderer with console bounds.
-Reported by: convention-gates.
-
 ## PROC-060 - Repo-local gate scripts are unwired or heuristic
 
 Sites: `scripts/check-man-citations.py`, `scripts/check-docs-source-paths.py`, `brokkr.toml`, `src/man.rs`.
-`check-man-citations.py` is tracked, has no caller, runs the installed `brokkr` and knows one citation syntax, and the man tests check slugs but not citations. Nothing rules out manual use. `check-docs-source-paths.py` walks `src/` and `docs/` itself with its own extension rules, a fixed allowlist and a type-definition regex that also reads comments and strings, and its sentinel is authored separately in `brokkr.toml`.
-Enforcement: citation checks through the in-tree topic and section resolver, and the common inventory plus a Rust syntax view for the source-path rule.
+Both checkers share one Git-visible inventory and the source-path gate is wired. The man-citation checker stays opt-in: against the installed binary it reports project-visibility refusals and an unknown `library` topic.
+Enforcement: citation checks through the in-tree resolver with the citing project's visibility.
 Reported by: convention-gates.
 
 ## Serve
@@ -373,7 +303,6 @@ Sites: `src/serve.rs`, `src/serve/registry.rs`, `src/serve/carriers.rs`.
 Listing calls `outstanding`, which sweeps abandoned processes and retires entries, so an ordinary read can reconcile and kill. Stop reconciles every generation before selecting one, and lock reporting only looks. Fresh-hold warnings use raw entries, so they can warn about retired generations and skip errors. Readers take the same flock that establishes supervision, so a probe can be mistaken for a supervisor. A free record that parses badly is retired as an interrupted publication. Intent accepts arbitrary paths, a loosely parsed boolean and a token independent of the filename, and retirement removes files via the stored path. Publication and retirement hold the registry flock through `sync_data` or recursive removal, and publish discards its rollback error. Refusal hints give a bare name, which is ambiguous across roots, and a short id that can collide. `.lock` is repeated, and phase strings and record fields are hand-written and parsed. The persisted `with` field is written and parsed but unused by launch.
 Enforcement: one typed registry state machine with an atomic intent commit, an explicit corruption state, a separate ownership handle, and paths derived from verified roots.
 Reported by: worktree-clean-git-deps.
-
 
 ## PROC-063 - Serve lifecycle budgets and its log
 

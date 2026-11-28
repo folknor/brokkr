@@ -125,15 +125,24 @@ pub(super) fn run(metadata: &CargoMetadata) -> Result<Vec<PublishCycleEvent>, De
             .and_then(Item::as_bool)
             == Some(true)
         {
+            let path = Path::new(&metadata.workspace_root).join("Cargo.toml");
             if workspace.is_none() {
-                let path = Path::new(&metadata.workspace_root).join("Cargo.toml");
                 workspace = Some(read_manifest(&path).map_err(DevError::Config)?);
             }
-            return Ok(workspace
+            // A missing declaration cannot distinguish an explicit wildcard
+            // from a versionless dependency in the earlier metadata.
+            let Some(inherited) = workspace
                 .as_ref()
                 .and_then(|doc| ManifestDeps::workspace_table(doc.as_table()))
                 .and_then(|table| table.get(key))
-                .is_some_and(has_version));
+            else {
+                return Err(DevError::ContractViolation(format!(
+                    "cargo metadata dev-dependency {key:?} inherited by {} missing from {}",
+                    crate::output::path(Path::new(&pkg.manifest_path)),
+                    crate::output::path(&path)
+                )));
+            };
+            return Ok(has_version(inherited));
         }
         Ok(has_version(spec))
     })

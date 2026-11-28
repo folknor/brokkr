@@ -138,7 +138,15 @@ impl Observed {
     }
 
     pub(crate) fn set_progress(&self, id: u64, done: u64, total: u64) {
-        self.edit(id, |a| a.progress = Some((done, total)));
+        self.edit(id, |a| {
+            // Workers can publish their completion counts out of order.
+            // Keep the comparison and write under the activity mutex.
+            if a.progress.is_none_or(|(previous, previous_total)| {
+                total != previous_total || done >= previous
+            }) {
+                a.progress = Some((done, total));
+            }
+        });
     }
 
     pub(crate) fn narrate_activity(&self, id: u64, text: &str) {

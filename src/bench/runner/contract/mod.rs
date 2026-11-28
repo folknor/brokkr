@@ -124,7 +124,7 @@ pub(crate) struct SuiteRun {
     pub(crate) execution: Vec<ScriptFinding>,
 }
 
-/// Run each test through the descriptor discovery inspected. A stop ends the run.
+/// Check each held descriptor for overlap before running it. A stop ends the run.
 pub(crate) fn run_files(context: Context, dir: &Path) -> Result<SuiteRun, DevError> {
     let session = Arc::new(Session {
         context,
@@ -137,10 +137,21 @@ pub(crate) fn run_files(context: Context, dir: &Path) -> Result<SuiteRun, DevErr
         .filter_map(|bench| bench.library.as_deref())
         .chain(context.library.as_deref())
         .collect();
+    let overlaps = crate::bench::TestOverlaps::new(&context.benches, libraries);
+    let mut execution = Vec::new();
     let mut cases = Vec::new();
-    let (paths, discovery) =
-        registry::discover_tests(dir, |file, held| run_file(&session, file, held, &mut cases))?;
-    let mut execution = crate::bench::test_overlaps(&paths, &context.benches, &libraries);
+    let (paths, discovery) = registry::discover_tests(dir, |file, held| {
+        if crate::shutdown::should_unwind() {
+            return Err(DevError::Interrupted);
+        }
+        let conflicts = overlaps.findings(file, held);
+        if conflicts.is_empty() {
+            run_file(&session, file, held, &mut cases)?;
+        } else {
+            execution.extend(conflicts);
+        }
+        Ok(())
+    })?;
     execution.extend(cases);
     Ok(SuiteRun {
         paths,
@@ -155,9 +166,6 @@ fn run_file(
     held: &std::fs::File,
     findings: &mut Vec<ScriptFinding>,
 ) -> Result<(), DevError> {
-    if crate::shutdown::should_unwind() {
-        return Err(DevError::Interrupted);
-    }
     let finding = |problem: String| ScriptFinding {
         owner: FindingOwner::Test,
         file: file.to_path_buf(),

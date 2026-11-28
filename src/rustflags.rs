@@ -37,8 +37,9 @@
 //!
 //! Rustdoc's flags follow the identical rule with the key spelled
 //! `rustdocflags` (`CARGO_ENCODED_RUSTDOCFLAGS`, `RUSTDOCFLAGS`, the target
-//! tables, `build.rustdocflags`) - cargo resolves both through one function
-//! parametrised by the kind - so every decision here takes a [`FlagKind`].
+//! tables, `build.rustdocflags`) on Cargo 1.97 and later. Cargo 1.96 and
+//! earlier skip cfg-table `rustdocflags`; see [`PlacementPlan`] for the
+//! placement policy. Every decision here takes a [`FlagKind`].
 //! Brokkr adds to rustdocflags twice: the rustdoc phase's lint-only `--check`
 //! (`rustdoc_check.rs`), and the `--cfg` / `--check-cfg` entries of a sweep's
 //! `rustflags` ([`cfg_args`]), which cargo never hands to rustdoc on its own.
@@ -55,6 +56,13 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+
+pub(crate) const BUILD_TARGET_ENV: &str = "CARGO_BUILD_TARGET";
+
+/// Raw `build.target` from one layer, including values Cargo may reject.
+pub(crate) fn build_target_value(doc: &toml::Table) -> Option<&toml::Value> {
+    doc.get("build")?.as_table()?.get("target")
+}
 
 /// Which of cargo's two extra-flag families a decision is about. Cargo reads
 /// both by the same four-source rule; only the names differ.
@@ -468,8 +476,16 @@ impl CargoLaunchConfig {
         let build_target = if target.is_some() {
             None
         } else {
-            env.source("CARGO_BUILD_TARGET")
-                .or_else(|| config_source(&files, "build", "target"))
+            // Direct launches need to detect any input, even one Cargo may
+            // ignore or reject. This source is for the refusal message.
+            env.source(BUILD_TARGET_ENV).or_else(|| {
+                files.iter().find_map(|(path, doc)| {
+                    build_target_value(doc).map(|_| Source {
+                        origin: SourceOrigin::Config(path.clone()),
+                        key: "build.target".into(),
+                    })
+                })
+            })
         };
         // The serial shim needs the source to avoid replacing a configured
         // tool. The diagnostic phase has a separate legacy capability probe.
@@ -994,24 +1010,42 @@ impl Sink {
     pub fn is_env(self) -> bool {
         matches!(self, Self::EncodedEnv | Self::Env)
     }
+
+    fn config_key(self, kind: FlagKind) -> String {
+        match self {
+            Self::TargetConfig => format!("target.\"cfg(all())\".{}", kind.key()),
+            Self::BuildConfig => format!("build.{}", kind.key()),
+            Self::EncodedEnv | Self::Env => unreachable!("environment sink has no config key"),
+        }
+    }
 }
 
-/// Describe the plain-sweep destination from the rendered flags.
-pub(crate) fn allow_destination(
+/// The plain-sweep destination and whether it may be inert, from one config
+/// snapshot. It may be inert when the plan fell through to `build.rustflags`
+/// on a guess: if an undecided target table matches, cargo reads it instead
+/// and the injected flags do nothing.
+pub(crate) fn plain_allow_placement(
     build_root: &Path,
     flags: &[String],
-) -> Result<Option<String>, crate::error::DevError> {
+) -> Result<(Option<String>, bool), crate::error::DevError> {
     let cargo_env = EffectiveEnv::new(&[]);
-    let (env_flags, args) = plumbing(build_root, false, None, cargo_env, flags)?;
-    if let Some(arg) = args.get(1) {
-        // The key comes first; a flag value may itself contain `=[`.
-        return Ok(arg
-            .split_once("=[")
-            .map(|(key, _)| format!("--config {key}")));
-    }
-    Ok(RustflagsEnv::from(cargo_env)
-        .compose(env_flags)?
-        .map(|(key, _)| key))
+    let plan = PlacementPlan::resolve(
+        FlagKind::Rustc,
+        build_root,
+        None,
+        cargo_env,
+        flags,
+        PlacementPolicy::LintAllows {
+            sweep_sets_rustflags: false,
+        },
+    )?;
+    let destination = match plan.destination {
+        FlagDestination::Env(env) => env.compose(plan.additions)?.map(|(key, _)| key),
+        FlagDestination::Config(key) => {
+            (!plan.additions.is_empty()).then(|| format!("--config {key}"))
+        }
+    };
+    Ok((destination, !plan.certain))
 }
 
 /// Where brokkr's flags of one kind go, and whether that answer is proven.
@@ -1025,12 +1059,10 @@ pub(crate) struct SinkDecision {
     /// refused ([`SinkDecision::refuse_string_destination`]). Only set for
     /// a config sink over a chain that was read.
     pub(crate) string_destination: Option<PathBuf>,
-    /// False when the layer was chosen on a guess: some flagged target table
-    /// could not be judged (an unmodelled `cfg(...)`, a bare triple with no
-    /// host triple, a value of an unexpected shape), the configured triples
-    /// disagree about the live layer, or the config chain could not be read.
-    /// The guess is always [`Sink::BuildConfig`], the direction that can be
-    /// inert but never demotes the project's own flags.
+    /// Whether every platform is known to use this layer. A known nonempty
+    /// target contribution proves the layer live even if another selector's
+    /// flags or position cannot be determined. An uncertain layer uses
+    /// [`Sink::BuildConfig`], which preserves the project's own flags.
     pub(crate) certain: bool,
 }
 
@@ -1052,10 +1084,7 @@ impl SinkDecision {
         else {
             return Ok(());
         };
-        let key = match self.sink {
-            Sink::TargetConfig => format!("target.\"cfg(all())\".{}", kind.key()),
-            _ => format!("build.{}", kind.key()),
-        };
+        let key = self.sink.config_key(kind);
         Err(crate::error::DevError::Refused(format!(
             "{} sets `{key}` as a string; brokkr adds its flags there as `--config {key}=[...]`, \
              which cargo refuses to merge with a string - write it as an array",
@@ -1101,15 +1130,14 @@ impl SinkDecision {
 /// triples whose target source is live rather than destructive for the rest.
 /// `cargo_env` also selects the config chain (`CARGO_HOME`) and carries the
 /// target-table env spellings.
-pub(crate) fn decide(
-    kind: FlagKind,
+fn decide(
+    env: &RustflagsEnv,
     build_root: &Path,
     sweep_sets_env: bool,
     target: Option<&crate::target_platform::TargetFacts>,
     cargo_env: EffectiveEnv<'_>,
 ) -> SinkDecision {
-    let env = RustflagsEnv::for_kind(kind, cargo_env);
-    if let Some(sink) = env_sink(sweep_sets_env, &env) {
+    if let Some(sink) = env_sink(sweep_sets_env, env) {
         return SinkDecision {
             sink,
             last_cfg: None,
@@ -1132,9 +1160,9 @@ pub(crate) fn decide(
             };
         }
     };
-    let decided = decide_config_layer(kind, build_root, target, cargo_env, &files);
+    let decided = decide_config_layer(env.kind, build_root, target, cargo_env, &files);
     SinkDecision {
-        string_destination: string_destination(kind, decided.sink, &files),
+        string_destination: string_destination(env.kind, decided.sink, &files),
         ..decided
     }
 }
@@ -1337,6 +1365,71 @@ fn env_sink(sweep_sets_env: bool, env: &RustflagsEnv) -> Option<Sink> {
     }
 }
 
+enum PlacementPolicy {
+    General,
+    LintAllows { sweep_sets_rustflags: bool },
+}
+
+enum FlagDestination {
+    Env(RustflagsEnv),
+    Config(String),
+}
+
+/// The selected destination and the ordered additions that will reach it.
+/// Consumers can render the same config key for Cargo or for the run log.
+struct PlacementPlan<'a> {
+    destination: FlagDestination,
+    additions: &'a [String],
+    certain: bool,
+}
+
+impl<'a> PlacementPlan<'a> {
+    fn resolve(
+        kind: FlagKind,
+        build_root: &Path,
+        target: Option<&crate::target_platform::TargetFacts>,
+        cargo_env: EffectiveEnv<'_>,
+        additions: &'a [String],
+        policy: PlacementPolicy,
+    ) -> Result<Self, crate::error::DevError> {
+        let env = RustflagsEnv::for_kind(kind, cargo_env);
+        let sweep_sets_env = matches!(
+            policy,
+            PlacementPolicy::LintAllows {
+                sweep_sets_rustflags: true
+            }
+        );
+        let decision = decide(&env, build_root, sweep_sets_env, target, cargo_env);
+        let destination = if decision.sink.is_env() {
+            FlagDestination::Env(env)
+        } else if let (PlacementPolicy::LintAllows { .. }, Some(selector)) =
+            (policy, &decision.last_cfg)
+        {
+            FlagDestination::Config(format!("target.{}.{}", toml_string(selector), kind.key()))
+        } else {
+            // A final cfg key can differ between targets, be a string, or
+            // depend on unknown facts. The existing fallback preserves the
+            // per-target flags, but a later cfg key can override an allow.
+            // One env value would replace every target's list, and replacing
+            // a string key would change how its project flags merge.
+            //
+            // Benches keep the config keys the result-store validator accepts.
+            // Rustdoc uses the same target fallback on Cargo 1.97 and later.
+            // Earlier Cargo ignores the cfg key, even if an exact-target
+            // rustdocflags key established that the target layer is live.
+            // A version-aware change needs the Cargo used by this invocation
+            // and a placement that preserves its exact-target flags.
+            decision.refuse_string_destination(kind, additions)?;
+            FlagDestination::Config(decision.sink.config_key(kind))
+        };
+        Ok(Self {
+            destination,
+            additions,
+            certain: decision.certain,
+        })
+    }
+}
+
 /// Where one cargo invocation's added flags of a kind ended up: an env pair
 /// to set (the live env source's value with the additions appended) or
 /// `--config` arguments, and whether the layer is proven ([`SinkDecision`]).
@@ -1359,19 +1452,22 @@ pub(crate) fn place(
     cargo_env: EffectiveEnv<'_>,
     additions: &[String],
 ) -> Result<Placement, crate::error::DevError> {
-    let decision = decide(kind, build_root, false, target, cargo_env);
-    if decision.sink.is_env() {
-        return Ok(Placement {
-            env: RustflagsEnv::for_kind(kind, cargo_env).compose(additions)?,
-            args: Vec::new(),
-            certain: decision.certain,
-        });
-    }
-    decision.refuse_string_destination(kind, additions)?;
+    let plan = PlacementPlan::resolve(
+        kind,
+        build_root,
+        target,
+        cargo_env,
+        additions,
+        PlacementPolicy::General,
+    )?;
+    let (env, args) = match plan.destination {
+        FlagDestination::Env(env) => (env.compose(plan.additions)?, Vec::new()),
+        FlagDestination::Config(key) => (None, config_args_at(&key, plan.additions)),
+    };
     Ok(Placement {
-        env: None,
-        args: config_args_for(kind, decision.sink, additions),
-        certain: decision.certain,
+        env,
+        args,
+        certain: plan.certain,
     })
 }
 
@@ -1545,44 +1641,36 @@ pub(crate) fn plumbing<'a>(
     cargo_env: EffectiveEnv<'_>,
     allow_flags: &'a [String],
 ) -> Result<(&'a [String], Vec<String>), crate::error::DevError> {
-    let decision = decide(
+    let plan = PlacementPlan::resolve(
         FlagKind::Rustc,
         build_root,
-        sweep_sets_rustflags,
         target,
         cargo_env,
-    );
-    if decision.sink.is_env() {
-        Ok((allow_flags, Vec::new()))
-    } else {
-        if let Some(selector) = &decision.last_cfg {
-            let key = format!("target.{}.rustflags", toml_string(selector));
-            return Ok((&[], config_args_at(&key, allow_flags)));
-        }
-        // A final key can differ between targets, be a string, or depend on
-        // unknown cfg facts. Keep the original key in those cases. Moving to
-        // an env source would replace Cargo's per-target flag lists.
-        decision.refuse_string_destination(FlagKind::Rustc, allow_flags)?;
-        Ok((&[], config_args(decision.sink, allow_flags)))
-    }
+        allow_flags,
+        PlacementPolicy::LintAllows {
+            sweep_sets_rustflags,
+        },
+    )?;
+    Ok(match plan.destination {
+        FlagDestination::Env(_) => (plan.additions, Vec::new()),
+        FlagDestination::Config(key) => (&[], config_args_at(&key, plan.additions)),
+    })
 }
 
 /// The `--config` arguments for `flags`, or empty for an env sink (where the
 /// caller appends to the env value instead).
-pub fn config_args(sink: Sink, flags: &[String]) -> Vec<String> {
+#[cfg(test)]
+fn config_args(sink: Sink, flags: &[String]) -> Vec<String> {
     config_args_for(FlagKind::Rustc, sink, flags)
 }
 
 /// [`config_args`] for either flag kind.
-pub(crate) fn config_args_for(kind: FlagKind, sink: Sink, flags: &[String]) -> Vec<String> {
-    if flags.is_empty() || sink.is_env() {
+#[cfg(test)]
+fn config_args_for(kind: FlagKind, sink: Sink, flags: &[String]) -> Vec<String> {
+    if sink.is_env() {
         return Vec::new();
     }
-    let key = match sink {
-        Sink::TargetConfig => format!("target.\"cfg(all())\".{}", kind.key()),
-        _ => format!("build.{}", kind.key()),
-    };
-    config_args_at(&key, flags)
+    config_args_at(&sink.config_key(kind), flags)
 }
 
 fn config_args_at(key: &str, flags: &[String]) -> Vec<String> {
@@ -1606,13 +1694,15 @@ fn target_rustflags_env_var(triple: &str) -> String {
     FlagKind::Rustc.target_env_var(triple)
 }
 
-/// Cargo's configured target names drive `CARGO_TARGET_<triple>_RUSTFLAGS`.
-/// Respect `CARGO_BUILD_TARGET` or `build.target`; if neither is present,
-/// Cargo builds for the host. `build.target` merges across the chain as cargo
-/// merges it (an array appends, a string replaces); `None` is a definition
-/// brokkr cannot model - a string and an array for the key, which cargo
-/// refuses, or a value of another shape - and callers take their uncertain
-/// side rather than guess the host.
+/// Approximate the target keys for the existing rustflags placement. Cargo
+/// appends whitespace-split env entries to a configured array, treats a
+/// scalar as one target, and uses the canonical stem for JSON targets. This
+/// approximation takes the env list first, splits on commas, and uses a
+/// lexical stem. It also uses rustc's host for `host-tuple`, which Cargo
+/// expands to its own host. Changing these rules can move the injection
+/// between flag layers for valid configs and change a bench's inputs.
+/// Launch admission uses the shared input lookup and needs only presence.
+/// `None` here means the legacy placement cannot interpret the config shape.
 fn target_triples_for_sink(
     build_root: &Path,
     files: &[(PathBuf, toml::Table)],
@@ -1620,7 +1710,7 @@ fn target_triples_for_sink(
 ) -> Option<Vec<String>> {
     let host = host_triple_for(build_root);
     if let Some(targets) = cargo_env
-        .get_os("CARGO_BUILD_TARGET")
+        .get_os(BUILD_TARGET_ENV)
         .and_then(|value| value.into_string().ok())
         .and_then(|value| parse_target_values(&value, host.as_deref()))
     {
@@ -1629,11 +1719,7 @@ fn target_triples_for_sink(
     let mut merged: Option<Vec<String>> = None;
     let mut was_string: Option<bool> = None;
     for (_, doc) in files.iter().rev() {
-        let Some(value) = doc
-            .get("build")
-            .and_then(toml::Value::as_table)
-            .and_then(|build| build.get("target"))
-        else {
+        let Some(value) = build_target_value(doc) else {
             continue;
         };
         let is_string = matches!(value, toml::Value::String(_));
@@ -1691,23 +1777,6 @@ fn target_key_triple(value: &str, host: Option<&str>) -> Option<String> {
     )
 }
 
-/// Whether [`decide`]'s answer for a plain sweep (one exporting no `rustflags`)
-/// might be inert: it fell through to `build.rustflags` on a guess
-/// ([`SinkDecision::certain`]). If an undecided target table does match,
-/// cargo reads it instead and the injected flags do nothing. The fall-through
-/// is the deliberate safe direction; this is how the caller finds out it was
-/// taken on a guess.
-pub fn sink_may_be_inert(build_root: &Path) -> bool {
-    !decide(
-        FlagKind::Rustc,
-        build_root,
-        false,
-        None,
-        EffectiveEnv::new(&[]),
-    )
-    .certain
-}
-
 /// The rustc host selected from the current working directory. A failure here
 /// degrades the bare-triple check to "no match", never to a wrong match.
 pub(crate) fn host_triple() -> Option<String> {
@@ -1738,6 +1807,7 @@ pub(crate) fn eval_cfg(expr: &str) -> Option<bool> {
 }
 
 /// Evaluate a cargo `cfg(...)` selector against a known host triple.
+#[cfg(test)]
 pub(crate) fn eval_cfg_for_host(expr: &str, host: Option<&str>) -> Option<bool> {
     eval_cfg_on(expr, Platform::Host(host))
 }

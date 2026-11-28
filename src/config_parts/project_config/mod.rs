@@ -9,11 +9,7 @@
 //! the parsed variant, so handlers match on it instead of re-checking
 //! presence.
 
-pub mod dellingr;
 pub mod litehtml;
-pub mod mogwai;
-pub mod piners;
-pub mod ratatoskr;
 pub mod sluggrs;
 
 use crate::error::DevError;
@@ -30,47 +26,94 @@ impl ProjectConfig {
     /// Parse only the section owned by this project and reject any known
     /// project section attached to a different project identity.
     pub(crate) fn parse(project: &Project, table: &toml::Table) -> Result<Self, DevError> {
-        reject_foreign_sections(project, table)?;
-        match project {
-            Project::Litehtml => Ok(Self::Litehtml(litehtml::parse(table)?)),
-            Project::Sluggrs => Ok(Self::Sluggrs(sluggrs::parse(table)?)),
-            Project::Ratatoskr => {
-                self::ratatoskr::note_retired(table);
+        for section in PROJECT_SECTIONS {
+            if table.contains_key(section.key) && project != &section.owner {
+                return Err(DevError::Config(format!(
+                    "[{}] belongs to project \"{}\" (current project: \"{}\")",
+                    section.key,
+                    section.owner.name(),
+                    project.name(),
+                )));
+            }
+        }
+        let Some(section) = PROJECT_SECTIONS
+            .iter()
+            .find(|section| project == &section.owner)
+        else {
+            return Ok(Self::Generic);
+        };
+        let value = table.get(section.key);
+        match section.handler {
+            SectionHandler::Active(parse) => parse(value),
+            SectionHandler::Retired(warning) => {
+                // Raw values, even non-tables, stay visible through config()
+                // and from paths. The warning is the only action on this key.
+                if value.is_some() {
+                    crate::output::warn(warning);
+                }
                 Ok(Self::Generic)
             }
-            Project::Piners => {
-                self::piners::note_retired(table);
-                Ok(Self::Generic)
-            }
-            Project::Dellingr => {
-                self::dellingr::note_retired(table);
-                Ok(Self::Generic)
-            }
-            Project::Mogwai => {
-                self::mogwai::note_retired(table);
-                Ok(Self::Generic)
-            }
-            _ => Ok(Self::Generic),
         }
     }
 }
 
-fn reject_foreign_sections(project: &Project, table: &toml::Table) -> Result<(), DevError> {
-    for (section, owner) in [
-        ("litehtml", Project::Litehtml),
-        ("sluggrs", Project::Sluggrs),
-        ("ratatoskr", Project::Ratatoskr),
-        ("piners", Project::Piners),
-        ("dellingr", Project::Dellingr),
-        ("mogwai", Project::Mogwai),
-    ] {
-        if table.contains_key(section) && project != &owner {
-            return Err(DevError::Config(format!(
-                "[{section}] belongs to project \"{}\" (current project: \"{}\")",
-                owner.name(),
-                project.name(),
-            )));
-        }
-    }
-    Ok(())
+pub(crate) struct ProjectSection {
+    pub(crate) key: &'static str,
+    owner: Project,
+    handler: SectionHandler,
 }
+
+#[derive(Clone, Copy)]
+enum SectionHandler {
+    Active(fn(Option<&toml::Value>) -> Result<ProjectConfig, DevError>),
+    Retired(&'static str),
+}
+
+/// Project section names belong here alongside the acceptance rule. Host
+/// detection and the config reference can use the same names.
+pub(crate) const PROJECT_SECTIONS: &[ProjectSection] = &[
+    ProjectSection {
+        key: "litehtml",
+        owner: Project::Litehtml,
+        handler: SectionHandler::Active(|value| {
+            litehtml::parse(value).map(ProjectConfig::Litehtml)
+        }),
+    },
+    ProjectSection {
+        key: "sluggrs",
+        owner: Project::Sluggrs,
+        handler: SectionHandler::Active(|value| sluggrs::parse(value).map(ProjectConfig::Sluggrs)),
+    },
+    ProjectSection {
+        key: "ratatoskr",
+        owner: Project::Ratatoskr,
+        handler: SectionHandler::Retired(
+            "[ratatoskr] is retired with brokkr service, sync and mock-serve: brokkr no longer \
+             validates or requires it, scripts still see it; it can be removed",
+        ),
+    },
+    ProjectSection {
+        key: "piners",
+        owner: Project::Piners,
+        handler: SectionHandler::Retired(
+            "[piners] is retired with brokkr corpus and corpus-results: brokkr no longer \
+             validates it, scripts still see it; piners runs its corpus through its own tool",
+        ),
+    },
+    ProjectSection {
+        key: "dellingr",
+        owner: Project::Dellingr,
+        handler: SectionHandler::Retired(
+            "[dellingr] is retired with the brokkr dellingr driver: brokkr no longer validates \
+             it, scripts still see it; dellingr benchmarks through [bench.*] (brokkr man bench)",
+        ),
+    },
+    ProjectSection {
+        key: "mogwai",
+        owner: Project::Mogwai,
+        handler: SectionHandler::Retired(
+            "[mogwai] is retired with the brokkr mogwai command: brokkr no longer validates \
+             it, scripts still see it; mogwai benchmarks through [bench.*] (brokkr man bench)",
+        ),
+    },
+];

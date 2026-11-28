@@ -31,7 +31,6 @@
 use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::Arc;
 
 use crate::cargo::metadata::{CargoMetadata, Query};
 use crate::error::DevError;
@@ -244,7 +243,7 @@ pub(crate) fn project(
 /// subprocess.
 pub(crate) struct FeatureOracle<'a> {
     root: Option<&'a Path>,
-    snapshot: OnceCell<Result<WorkspaceFeatures, Arc<DevError>>>,
+    snapshot: OnceCell<WorkspaceFeatures>,
 }
 
 impl<'a> FeatureOracle<'a> {
@@ -279,21 +278,21 @@ impl<'a> FeatureOracle<'a> {
     pub(crate) fn fixed(ws: WorkspaceFeatures) -> Self {
         Self {
             root: None,
-            snapshot: OnceCell::from(Ok(ws)),
+            snapshot: OnceCell::from(ws),
         }
     }
 
     pub(crate) fn get(&self) -> Result<&WorkspaceFeatures, DevError> {
-        let snap = self.snapshot.get_or_init(|| match self.root {
-            Some(root) => crate::cargo::metadata::load(root, Query::workspace(), &[], None)
-                .map(|metadata| WorkspaceFeatures::from_metadata(&metadata))
-                .map_err(Arc::new),
-            None => Err(Arc::new(DevError::Build(
-                "no workspace metadata is available".to_owned(),
-            ))),
-        });
-        snap.as_ref()
-            .map_err(|error| crate::cargo::metadata::clone_error(error.as_ref()))
+        if let Some(snapshot) = self.snapshot.get() {
+            return Ok(snapshot);
+        }
+        let root = self
+            .root
+            .ok_or_else(|| DevError::Build("no workspace metadata is available".to_owned()))?;
+        let metadata = crate::cargo::metadata::load(root, Query::workspace(), &[], None)?;
+        Ok(self
+            .snapshot
+            .get_or_init(|| WorkspaceFeatures::from_metadata(&metadata)))
     }
 }
 

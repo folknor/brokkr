@@ -95,6 +95,9 @@ fn gated<T>(
 
 /// The refusals of every gated operation, under the caller's mutex.
 pub(super) fn refuse(targets: &[&Path], trees: &[&Path]) -> io::Result<()> {
+    // A broken realm fails serialization or inventory. A missing home
+    // keeps the mutex-only gate and the backup check, since this invocation
+    // has no lease realm to scan.
     if let Some(store) = super::store() {
         refuse_overlaps(&store.scan(), targets)?;
     }
@@ -215,7 +218,7 @@ mod tests {
                 )],
                 retained: None,
             }],
-            unknown: Vec::new(),
+            ..Scan::default()
         };
         let refused = refuse_overlaps(&scan, &[&input]).unwrap_err();
         assert!(is_refusal(&refused), "{refused}");
@@ -236,8 +239,8 @@ mod tests {
             "an unrelated path"
         );
         let unknown = Scan {
-            reservations: Vec::new(),
             unknown: vec![("y".into(), "unreadable".into())],
+            ..Scan::default()
         };
         assert!(
             refuse_overlaps(&unknown, &[&root.join("other.pbf")]).is_err(),

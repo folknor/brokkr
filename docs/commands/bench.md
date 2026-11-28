@@ -78,7 +78,8 @@ collide with a param. brokkr's options are:
   lock.
 
 Every run that reaches its build, `--commit` or not, stores where its lock
-came from and its digest after the build in `build.lockfile`.
+came from in `build.lockfile`, with its digest after the build for a regular
+lockfile in a managed layout.
 
 After NAME come the bench's params, `--NAME VALUE` or `--NAME=VALUE`, and
 `--help` or `-h` where a param's name could stand. How they bind against
@@ -422,8 +423,9 @@ A contract test runs a bench's real script against scripted fixtures and
 asserts what it did: the argv it built, which config key it read, that it
 honours a stop marker, what record and verdict it leaves, why it fails.
 There is no build, no data, no child process and no store. The test files
-are Lua. brokkr runs each regular `.lua` file it discovers under the
-directory `bench_tests` names (`brokkr man bench-config`, `bench_tests`).
+are Lua. brokkr discovers regular `.lua` files under the directory
+`bench_tests` names and skips overlaps as described in `brokkr man
+bench-config bench_tests`.
 The `bench` phase of `brokkr check` and `brokkr bench --test` both run them.
 The latter takes no lock. A suite loads each bench script and the library
 on first use. Later calls, across test files too, reuse the compiled sources
@@ -906,9 +908,11 @@ directory. The result is a table:
 - **`signal`**: that signal.
 - **`stdout`, `stderr`**: the first MiB of each, exact bytes.
 - **`stdout_truncated`, `stderr_truncated`**: whether there was more. A
-  truncated preview fails nothing.
+  truncated preview fails nothing: the cap is by design. An incomplete read
+  of the observed range fails the call.
 - **`stderr_tail`**: the last MiB of stderr, exact bytes, or the whole of
-  it, as `stderr` is, when there was no more.
+  it, as `stderr` is, when there was no more. `stderr` and `stderr_tail`
+  read against one observed size.
 - **`program`**: the executable's file name.
 - **`stdout_file`, `stderr_file`**: handles on the spools holding the
   child's whole stdout and stderr. Pass one to another call (read), as its
@@ -1019,17 +1023,19 @@ helper of its still running is ended.
 **`program`** is an external program to run in place of the built
 executable, everything else about the call unchanged: its borrow, spool,
 marker FIFO, sidecar and options. brokkr looks a name without `/` up on the
-child's own `PATH`, the call's `env` override else brokkr's, where a
-relative or empty entry means the project root. A name with `/` is a path
-from the project root. The first regular file this user may execute wins,
-and brokkr launches the child by that absolute path, never looked up again
-and never through a shell.
+child's `PATH`. The call's `env` overrides the inherited value. An unset
+or non-UTF-8 `PATH` leaves no search directories. Relative entries use the
+project root and an empty entry means that root. A name with `/` is a path
+relative to the project root if it isn't absolute. The first regular file
+this user may execute wins. Its absolute path must be UTF-8. brokkr
+executes that path without a second `PATH` lookup or shell fallback.
 
-brokkr stores that path and the file's digest as read at launch, or why it
-couldn't be read, so `brokkr results --compare` names a `lua5.4` that
-changed between two runs. A program that can't be found or started fails the
-iteration naming it: a measured block whose program is missing is a failed
-measurement, and a preflight checks presence beforehand (see Preflight).
+Before the child clock starts, brokkr reads the file and records its digest
+or why it couldn't be read. `brokkr results --compare` uses this observation
+to name a `lua5.4` that changed between runs. The file at the path can
+change between that read and exec. For a script, the digest covers the script
+file alone. A program that can't be found or started fails the iteration
+naming it. A preflight checks presence beforehand (see Preflight).
 Comparing against a reference implementation is the use case:
 `binary_with({program = "lua5.4"}, script)` beside `binary(script)`.
 
@@ -1139,9 +1145,10 @@ or onto an input for `write`, and opens the file without following a link.
   a later child replaced is refused. `read` refuses a file past 16 MiB, the
   most a script's string holds, and `filesize` a size past 2^53.
 - `write` takes an output only, since an input and a spool's handle are
-  read-only for the run. It removes whatever the name holds, refusing a
-  directory, and creates the file afresh, so it cuts an output a child
-  hard-linked to another file rather than writing through it.
+  read-only for the run. It fills a fresh file and atomically renames it
+  over the output, refusing a directory. A file a child hard-linked to the
+  output keeps its contents, since `write` never writes through the old
+  name.
 - A scratch handle names a directory, which none of them takes.
 
 ## Page cache
@@ -1207,9 +1214,9 @@ What this establishes is narrow:
 
 `page_cache(path, mode)`, inside `preflight()` alone, checks what brokkr can
 detect beforehand of a bound input. `path` is the string `params` gives; any
-other path is a script error. It opens the file as an iteration would, asks
-the same observability condition, maps and queries it once, and for `"cold"`
-refuses tmpfs and ramfs, whose pages are their storage. It returns nil when
+other path is a script error. It opens the file as an iteration would,
+checks observability, and maps and queries a page when the file has data to
+map. Preparation checks the requested state at call time. It returns nil when
 the conditions hold and the reason otherwise, for the script to `fail()`
 with. It prepares and reads nothing, and passing it isn't support: the call
 establishes and checks everything again.
@@ -1402,9 +1409,12 @@ It also stores the cell before it on this host. Every iteration records
 itself in a per-user cursor beside the brokkr lock as it starts, and again
 once released. The next one, in any project, arm or invocation, then names
 its predecessor whether or not that run was ever published, or says the
-predecessor never recorded an end. The run also records the latest eligible
+predecessor never recorded an end. A same-boot predecessor's ending counts
+only when both iterations saw the same boot-clock offsets, so a time
+namespace can't fake a gap. The run also records the latest eligible
 completion from a command-history snapshot taken before the run starts, and
-when `fstrim.timer` last fired.
+when `fstrim.timer` last fired, read from the system timer's persistent
+stamp.
 
 `brokkr results UUID` shows for each iteration:
 

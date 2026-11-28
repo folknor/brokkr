@@ -9,7 +9,7 @@ use super::path_dependency::PathDependencyEvent;
 use super::phase::{Phase, PhaseStatus};
 use super::publish_cycle::{self, PublishCycleEvent};
 use super::workspace_dep::UnusedWorkspaceDepEvent;
-use crate::cargo::metadata::GitRef;
+use crate::cargo::metadata::{GitRef, Projection};
 use crate::error::DevError;
 use crate::output;
 
@@ -42,6 +42,9 @@ fn outdated_phase_ran(events: &[DepsEvent]) -> bool {
 }
 
 pub(super) fn render_text(events: &[DepsEvent]) {
+    if let Some(DepsEvent::Summary(summary)) = events.last() {
+        render_projection(&summary.projection);
+    }
     let mut dups = Vec::new();
     let mut gits = Vec::new();
     let mut paths = Vec::new();
@@ -118,6 +121,14 @@ pub(super) fn render_text(events: &[DepsEvent]) {
         }
     }
     render_footer(events, &incomplete, &skipped);
+}
+
+pub(super) fn render_projection(projection: &Projection) {
+    if !projection.undecided_selectors.is_empty() {
+        let target = projection.target.as_deref().unwrap_or("unknown host");
+        let count = output::count(projection.undecided_selectors.len(), "undecided selector");
+        output::deps_msg(&format!("target projection for {target} retained {count}"));
+    }
 }
 
 fn render_footer(

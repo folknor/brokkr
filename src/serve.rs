@@ -22,9 +22,9 @@
 //!
 //! While a generation's supervisor executes its protocol, the generation's
 //! flock is held and every measurement refuses; the supervisor gives the
-//! flock up only after its server has been reaped, its process group
-//! SIGKILLed and its carriers swept. That part is strict: measurement checks
-//! run under the global hold, and generations are published only under it.
+//! flock up only after attempting to reap its server, SIGKILL its process
+//! group, and sweep its carriers. The flock exclusion is strict: measurement
+//! checks and generation publication both run under the global hold.
 //!
 //! After the supervisor is gone - it exited, or something SIGKILLed it - the
 //! generation stays outstanding until a carrier scan in its namespace finds
@@ -158,10 +158,7 @@ impl Outstanding {
             Standing::Abandoned(left) => format!(
                 "supervisor gone, {} left ({})",
                 output::count(left.len(), "process"),
-                left.iter()
-                    .map(|c| format!("{} {}", c.comm, c.identity.pid().get()))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                carriers::describe_sample(left)
             ),
             Standing::Unknown(why) => format!("unknown: {why}"),
         };
@@ -370,7 +367,7 @@ pub(crate) fn kill_report(in_scope: &dyn Fn(bool, &str, &Path) -> bool) -> Vec<S
             })
             .map(|o| {
                 format!(
-                    "{} left running; `brokkr serve --stop {}` stops it",
+                    "{} left running; `brokkr serve --stop id:{}` stops it",
                     o.describe(),
                     o.token.as_str()
                 )
@@ -426,13 +423,23 @@ pub(crate) fn cmd_stop(which: Option<&str>, root: Option<&Path>) -> Result<(), D
         |o: &&Outstanding| root.is_some_and(|r| o.intent.as_ref().is_some_and(|i| i.root == r));
     let chosen: Vec<&Outstanding> = match which {
         None => live.iter().filter(in_project).collect(),
-        Some(w) => live
-            .iter()
-            .filter(|o| {
-                (in_project(o) && o.intent.as_ref().is_some_and(|i| i.name == w))
-                    || (w.len() >= 4 && o.token.as_str().starts_with(w))
-            })
-            .collect(),
+        Some(w) => {
+            // An exact token takes precedence over a name. Keep accepting
+            // hex-shaped names when no such token is live. The explicit ID
+            // form cannot fall back to a name after a generation has gone.
+            if let Some(id) = w.strip_prefix("id:") {
+                live.iter().filter(|o| o.token.as_str() == id).collect()
+            } else if let Some(exact) = live.iter().find(|o| o.token.as_str() == w) {
+                vec![exact]
+            } else {
+                live.iter()
+                    .filter(|o| {
+                        (in_project(o) && o.intent.as_ref().is_some_and(|i| i.name == w))
+                            || (w.len() >= 4 && o.token.as_str().starts_with(w))
+                    })
+                    .collect()
+            }
+        }
     };
     let one = match chosen.as_slice() {
         [one] => *one,
@@ -471,6 +478,8 @@ fn with_listing_refs(mut what: String, live: &[&Outstanding]) -> String {
     for one in live {
         what.push_str("\n  ");
         what.push_str(&one.describe());
+        what.push_str(" id:");
+        what.push_str(one.token.as_str());
     }
     what
 }
@@ -521,20 +530,27 @@ fn stop_from(dir: &Path, token: &RunToken, started: Instant) -> Result<(), DevEr
             Deadline::new(started, supervisor_budget),
         )?;
     }
-    match carriers::sweep_until(token.as_str(), carriers::Exempt::Family, Some(deadline)) {
+    let (scanned, failures) =
+        carriers::sweep_until(token.as_str(), carriers::Exempt::Family, Some(deadline));
+    let delivery = if failures.count() == 0 {
+        String::new()
+    } else {
+        format!(
+            "; {} ({failures})",
+            output::count(failures.count(), "delivery failure")
+        )
+    };
+    match scanned {
         Scan::Known(left) if left.is_empty() => retire_stopped(dir, token, Some(&intent), deadline),
         Scan::Known(left) => {
             let own = left.iter().any(|c| c.exempt);
             Err(DevError::Refused(format!(
                 "{}/{}: its supervisor is gone but {} still carry its token ({}){}; it stays \
-                 outstanding",
+                 outstanding{delivery}",
                 intent.project,
                 intent.name,
                 output::count(left.len(), "process"),
-                left.iter()
-                    .map(|c| format!("{} {}", c.comm, c.identity.pid().get()))
-                    .collect::<Vec<_>>()
-                    .join(", "),
+                carriers::describe_sample(&left),
                 if own {
                     ", this command among them or its own ancestors - a served program cannot \
                      wait for its own end"
@@ -544,7 +560,7 @@ fn stop_from(dir: &Path, token: &RunToken, started: Instant) -> Result<(), DevEr
             )))
         }
         Scan::Unknown(why) => Err(DevError::Refused(format!(
-            "{}/{}: its supervisor is gone but what is left cannot be checked: {why}",
+            "{}/{}: its supervisor is gone but what is left cannot be checked: {why}{delivery}",
             intent.project, intent.name
         ))),
     }
@@ -599,39 +615,71 @@ fn stop_supervisor(
         }
     };
     let boot = crate::process::BootId::new(&intent.boot_id);
-    let supervisor = crate::process::VerifiedProcess::open(state.supervisor, boot.as_ref()).ok();
-    if let Some(process) = &supervisor {
-        process.send_signal(libc::SIGTERM).ok();
-    }
+    let held_error = |reason: &str| {
+        DevError::Refused(format!(
+            "the supervisor of {}/{} (PID {}) still holds its flock; it stays outstanding{reason}",
+            intent.project,
+            intent.name,
+            state.supervisor.pid().get()
+        ))
+    };
+    let confirm_release = |until, reason: &str| {
+        wait_free(dir, token, until).map_err(|error| {
+            if reason.is_empty() {
+                error
+            } else {
+                DevError::Refused(format!("{error}{reason}"))
+            }
+        })
+    };
+    let supervisor = match crate::process::VerifiedProcess::open(state.supervisor, boot.as_ref()) {
+        Ok(process) => process,
+        Err(error) => {
+            // A concurrent stop can free the flock while identity is being
+            // read. The flock, including release by an older supervisor,
+            // remains the confirmation that cleanup can proceed.
+            let budget = deadline.started.elapsed().saturating_add(KILL_WAIT);
+            let release = Deadline::new(deadline.started, budget.min(deadline.budget));
+            let reason = format!("; {error}");
+            if confirm_release(release, &reason)? {
+                return Ok(());
+            }
+            return Err(held_error(&reason));
+        }
+    };
+    let term_error = supervisor
+        .send_signal(libc::SIGTERM)
+        .err()
+        .map(|error| format!("; SIGTERM failed ({error})"));
     let grace = intent.grace + STOP_MARGIN;
     let term_budget = deadline.started.elapsed().saturating_add(grace);
     let term_deadline = Deadline::new(
         deadline.started,
         term_budget.min(deadline.budget - KILL_WAIT),
     );
-    if wait_free(dir, token, term_deadline)? {
+    if confirm_release(term_deadline, term_error.as_deref().unwrap_or_default())? {
         return Ok(());
     }
-    if let Some(process) = &supervisor {
-        output::serve_msg(&format!(
-            "the supervisor of {}/{} did not finish within {}; sending SIGKILL",
-            intent.project,
-            intent.name,
-            output::format_duration(grace)
-        ));
-        process.send_signal(libc::SIGKILL).ok();
-    }
-    let kill_budget = deadline.started.elapsed().saturating_add(KILL_WAIT);
-    let kill_deadline = Deadline::new(deadline.started, kill_budget.min(deadline.budget));
-    if wait_free(dir, token, kill_deadline)? {
-        return Ok(());
-    }
-    Err(DevError::Refused(format!(
-        "the supervisor of {}/{} (PID {}) still holds its flock; it stays outstanding",
+    output::serve_msg(&format!(
+        "the supervisor of {}/{} did not release its flock within {}{}; sending SIGKILL",
         intent.project,
         intent.name,
-        state.supervisor.pid().get()
-    )))
+        output::format_duration(grace),
+        term_error.as_deref().unwrap_or_default()
+    ));
+    let kill = supervisor.send_signal(libc::SIGKILL);
+    let kill_budget = deadline.started.elapsed().saturating_add(KILL_WAIT);
+    let kill_deadline = Deadline::new(deadline.started, kill_budget.min(deadline.budget));
+    let mut reason = term_error.unwrap_or_default();
+    match kill {
+        Ok(true) => {}
+        Ok(false) => reason.push_str("; SIGKILL found the supervisor already exited"),
+        Err(error) => reason.push_str(&format!("; SIGKILL failed ({error})")),
+    }
+    if confirm_release(kill_deadline, &reason)? {
+        return Ok(());
+    }
+    Err(held_error(&reason))
 }
 
 /// Wait for the entry's flock to free within the current stop deadline.
@@ -821,7 +869,8 @@ pub(crate) fn start(mut req: StartRequest<'_>) -> Result<(), DevError> {
                 crate::output::path(&log)
             ));
             output::serve_msg(&format!(
-                "stop it with `brokkr serve --stop {name}`; measurements refuse until then"
+                "stop it with `brokkr serve --stop id:{}`; measurements refuse until then",
+                token.as_str()
             ));
             Ok(())
         }
@@ -829,7 +878,7 @@ pub(crate) fn start(mut req: StartRequest<'_>) -> Result<(), DevError> {
             if let Err(stop_error) = stop(&dir, &token) {
                 output::error(&format!(
                     "could not take the failed serve down: {stop_error}\n\
-                     retry with `brokkr serve --stop {}`",
+                     retry with `brokkr serve --stop id:{}`",
                     token.as_str()
                 ));
             }
@@ -913,8 +962,9 @@ fn prepare_generation(
     // Freezing the runtime would require a file manifest beyond the
     // environment probe. Rewriting Cargo's library paths changes loader
     // behavior, and leasing shared target directories blocks other builds.
-    // The saved environment, which every start of this generation's server
-    // uses, is the peer plan's base.
+    // `launch.env` stores the composed server environment as a map of unique
+    // OS assignments. The supervisor uses it as the entire server environment
+    // and the peer plan uses it as its base.
     if let Some((peer, dir)) = &peer {
         probed::place_peer(peer, dir, &env)?;
     }

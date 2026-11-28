@@ -64,6 +64,9 @@ pub struct ConfigSources {
     /// The user layer's effective contribution after higher layers shadow
     /// named entries.
     user_layer: Option<UserLayerSources>,
+    /// The lookup outcome when no user file was read. Synthetic compositions
+    /// leave it unset because they have no ambient user lookup.
+    user_config_absence: Option<UserConfigAbsence>,
     /// The composed table itself, as every section was parsed from it; set
     /// by [`load_with_sources`], empty otherwise. A script-bench run stores
     /// it as the configuration it ran under.
@@ -102,6 +105,10 @@ impl ConfigSources {
     /// The user-wide config's effective contribution, if its file was read.
     pub fn user_layer(&self) -> Option<&UserLayerSources> {
         self.user_layer.as_ref()
+    }
+
+    pub(crate) fn user_config_absence(&self) -> Option<&UserConfigAbsence> {
+        self.user_config_absence.as_ref()
     }
 
     /// The file that supplied the value at `path`, and the directory a
@@ -162,8 +169,23 @@ pub fn compose_user_only() -> Result<(toml::Table, ConfigSources), DevError> {
     compose_layers(None)
 }
 
+#[cfg(not(test))]
 fn compose_layers(root: Option<&Path>) -> Result<(toml::Table, ConfigSources), DevError> {
-    compose_layers_with(selected_user_table()?, root)
+    match load_user_table()? {
+        UserConfigRead::Loaded(layer) => compose_layers_with(Some(layer), root),
+        UserConfigRead::Absent(absence) => {
+            let (table, mut sources) = compose_layers_with(None, root)?;
+            sources.user_config_absence = Some(absence);
+            Ok((table, sources))
+        }
+    }
+}
+
+/// Fixtures omit the ambient user config so the developer's file cannot
+/// affect their results. Tests that need a user layer inject it directly.
+#[cfg(test)]
+fn compose_layers(root: Option<&Path>) -> Result<(toml::Table, ConfigSources), DevError> {
+    compose_layers_with(None, root)
 }
 
 /// [`compose_layers`] with the user layer given rather than read, so tests
@@ -251,20 +273,6 @@ fn compose_layers_with(
         drop_orphaned_user_presets(&mut merged, &sources);
     }
     Ok((merged, sources))
-}
-
-/// Select the normal user file in production. Unit tests run with no user
-/// layer so a developer's XDG config cannot alter fixture loads; user-layer
-/// merging is tested through `merge_into` directly.
-#[cfg(not(test))]
-fn selected_user_table() -> Result<Option<(PathBuf, toml::Table)>, DevError> {
-    load_user_table()
-}
-
-#[cfg(test)]
-#[allow(clippy::unnecessary_wraps)] // mirrors the production signature
-fn selected_user_table() -> Result<Option<(PathBuf, toml::Table)>, DevError> {
-    Ok(None)
 }
 
 /// Silently remove `[textlint_preset.*]` tables that only the user layer

@@ -87,7 +87,7 @@ struct Fixture {
 }
 
 fn fail(name: &str, msg: &str) {
-    output::error(&format!("fixture-lint {name}: {msg}"));
+    super::conventions::print_gate_error(Phase::FixtureLint, Some(name), msg, |_| {});
 }
 
 /// Let cargo resolve a seeded lock once, unlocked, to add fixture entries
@@ -98,8 +98,9 @@ fn resolve_seed(
     env: &[(&str, &str)],
     commands: bool,
 ) -> Result<bool, DevError> {
-    let args = crate::cargo::metadata::Query::resolving().cargo_args();
-    cargo_line(commands, &format!("cargo {}", args.join(" ")));
+    let query = crate::cargo::metadata::Query::resolving();
+    cargo_line(commands, &query.display());
+    let args = query.cargo_args();
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let prep = output::run_cargo(&arg_refs, dir, env, Some(Phase::FixtureLint))?;
     if prep.success() {
@@ -600,7 +601,11 @@ impl<'a> FixtureInvocation<'a> {
     }
 
     fn run(&self, args: &[String]) -> Result<output::CapturedOutput, DevError> {
-        cargo_line(self.commands, &format!("cargo {}", args.join(" ")));
+        let shown: Vec<String> = args
+            .iter()
+            .map(|arg| crate::lockfile::shell_quote(std::ffi::OsStr::new(arg)))
+            .collect();
+        cargo_line(self.commands, &format!("cargo {}", shown.join(" ")));
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let mut env = self.base_env.to_vec();
         env.extend(
@@ -705,7 +710,7 @@ fn fixture_warnings(
             });
             let at = d.site.as_ref().map_or_else(
                 || "no span".to_owned(),
-                |s| format!("{}:{}", s.file.display(), s.line.unwrap_or(0)),
+                |s| format!("{}:{}", output::path(&s.file), s.line.unwrap_or(0)),
             );
             Some(manifest::Observed {
                 file,

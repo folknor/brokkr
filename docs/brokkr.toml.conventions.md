@@ -665,16 +665,15 @@ run.
 
 A `gate` entry defined in the project's own config, its `brokkr.toml` or an
 include, is a **load error** when no `[test.profiles.*]` declares `certifies =
-"complete"`. That entry could never run in any check, and nothing would say
-so. Add a complete profile, or set `when = "off"`. To change an include's
-entry, repeat the whole entry under the same name: shadowing replaces the
-entry, it doesn't merge keys.
+"complete"`. Add a complete profile, or set `when = "off"` and run it on
+demand with `--script`. To change an include's entry, repeat the whole entry
+under the same name. brokkr replaces the included entry in full.
 
 Entries from the user-wide config are exempt from that load error. That file
-reaches every project, gate or not, and trees with no `brokkr.toml`, and a
-project can't edit it. Such an entry runs under a complete claim, like a
-project's own. On every other run it is logged as not run, including every
-run in a project with no complete profile.
+reaches every project, including trees without a `brokkr.toml`. Such an
+entry runs under a complete claim. Other runs log it as not run. In a
+project without a complete profile, `brokkr check --audit` reports the
+entry as a finding (see `brokkr man check audit`).
 
 ### note
 
@@ -1092,7 +1091,9 @@ overrides, and their effect shows in the resolved packages that are compared.
 `[member_check]`, independent of `-p`. The default `when = "gate"` runs
 only under a profile that declares `certifies = "complete"`. Set
 `when = "always"` to run the fixture outside a complete claim. A partial
-profile may name `fixture_lint` in `skip_phases`.
+profile may name `fixture_lint` in `skip_phases`. To see gate-only fixtures
+that no profile admits, run `brokkr check --audit` (see
+`brokkr man check audit`).
 
 Two checks stay in the project as script checks, since both only read files:
 

@@ -53,6 +53,21 @@ macro_rules! putln {
 
 /// The extension's version key.
 const VERSION_KEY: &str = "x1";
+const ACTS: &str = "x1.acts";
+const ACTS_OMITTED: &str = "x1.acts_omitted";
+const ACT: &str = "x1.act";
+const NARRATION: &str = "x1.narration";
+const MARKER: &str = "x1.marker";
+const COLLECTING: &str = "x1.collecting";
+const SAMPLE: &str = "x1.sample";
+const SAMPLE_FACTS: &str = "x1.sample_facts";
+const PROC: &str = "x1.proc";
+const CGROUP: &str = "x1.cgroup";
+const CGROUP_MEMBERS_COMPLETE: &str = "x1.cgroup_members_complete";
+const PROC_INVENTORY: &str = "x1.proc_inventory";
+const RSS_MISSING: &str = "x1.rss_missing";
+const PROC_RSS_MISSING: &str = "x1.proc_rss_missing";
+
 /// Most bytes the extension may add to a reply.
 const EXT_BUDGET: usize = 24 * 1024;
 /// The same process rows fit with or without the holder's activity lines.
@@ -96,6 +111,7 @@ pub(crate) struct SampleView {
     /// The PIDs mean the same thing to the holder's `/proc` as to the
     /// holder itself (its procfs numbers its own namespace).
     pub(crate) pids_meaningful: bool,
+    pub(crate) inventory: Inventory,
     pub(crate) observed: usize,
     pub(crate) omitted: usize,
     pub(crate) unreadable: usize,
@@ -103,10 +119,40 @@ pub(crate) struct SampleView {
     /// observed process (omitted rows included).
     pub(crate) cpu_milli_total: u64,
     pub(crate) rss_kb_total: u64,
+    /// Observed processes whose RSS is unavailable, including omitted rows.
+    pub(crate) rss_missing: usize,
     /// Counts made before clipping. Absent from legacy samples.
     pub(crate) counts: Option<SampleCounts>,
     pub(crate) rows: Vec<ProcRow>,
     pub(crate) cgroup: Option<CgroupRow>,
+}
+
+/// Coverage of the visible procfs scan. Even a scan that finishes can miss
+/// processes hidden by the mount, namespaces, or mutable membership evidence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Inventory {
+    #[default]
+    Observed,
+    Partial,
+    Unavailable,
+}
+
+impl Inventory {
+    fn wire(self) -> Option<&'static str> {
+        match self {
+            Self::Observed => None,
+            Self::Partial => Some("partial"),
+            Self::Unavailable => Some("unavailable"),
+        }
+    }
+
+    fn decode(value: &str) -> Option<Self> {
+        match value {
+            "partial" => Some(Self::Partial),
+            "unavailable" => Some(Self::Unavailable),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -123,7 +169,7 @@ pub(crate) struct ProcRow {
     pub(crate) via: String,
     pub(crate) cpu_milli: Option<u64>,
     pub(crate) cpu_ms: Option<u64>,
-    pub(crate) rss_kb: u64,
+    pub(crate) rss_kb: Option<u64>,
     pub(crate) age_ms: Option<u64>,
     pub(crate) state: char,
     pub(crate) read_bytes: Option<u64>,
@@ -176,21 +222,27 @@ impl SampleView {
 }
 
 fn proc_line(r: &ProcRow) -> String {
-    format!(
-        "x1.proc={}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+    // Legacy decoders require numbers in the CPU time, RSS and age columns.
+    // Additive availability fields qualify their zeroes for newer readers.
+    let mut line = format!(
+        "{PROC}={}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
         r.pid,
         r.ppid,
         text(&r.via),
         opt(r.cpu_milli),
         r.cpu_ms.unwrap_or_default(),
-        r.rss_kb,
+        r.rss_kb.unwrap_or_default(),
         r.age_ms.unwrap_or_default(),
         if r.state.is_control() { '?' } else { r.state },
         opt(r.read_bytes),
         opt(r.write_bytes),
         text(r.launched.as_deref().unwrap_or("")),
         text(&r.argv),
-    )
+    );
+    if r.rss_kb.is_none() {
+        putln!(line, "{PROC_RSS_MISSING}={}", r.pid);
+    }
+    line
 }
 
 impl Extension {
@@ -198,23 +250,25 @@ impl Extension {
     pub(crate) fn encode(&self) -> String {
         let mut out = format!("{VERSION_KEY}=1\n");
         if self.collecting {
-            out.push_str("x1.collecting=1\n");
+            putln!(out, "{COLLECTING}=1");
         }
         let fits = |out: &str, line: &str| out.len() + line.len() <= ACTIVITY_BUDGET;
         if let Some((n, age)) = &self.narration {
-            let line = format!("x1.narration={age}\t{}\n", text(n));
+            let line = format!("{NARRATION}={age}\t{}\n", text(n));
             if fits(&out, &line) {
                 out.push_str(&line);
             }
         }
         if let Some((m, age)) = &self.marker {
-            let line = format!("x1.marker={age}\t{}\n", text(m));
+            let line = format!("{MARKER}={age}\t{}\n", text(m));
             if fits(&out, &line) {
                 out.push_str(&line);
             }
         }
         match &self.activities {
-            None => out.push_str("x1.acts=busy\n"),
+            None => {
+                putln!(out, "{ACTS}=busy");
+            }
             Some(rows) => {
                 let mut omitted =
                     self.activities_omitted + rows.len().saturating_sub(MAX_ACTIVITY_ROWS);
@@ -222,7 +276,7 @@ impl Extension {
                     let (done, total) =
                         a.progress.map_or((None, None), |(d, t)| (Some(d), Some(t)));
                     let line = format!(
-                        "x1.act={}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                        "{ACT}={}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                         a.id,
                         opt(a.parent),
                         a.elapsed_ms,
@@ -238,7 +292,7 @@ impl Extension {
                     }
                 }
                 if omitted > 0 {
-                    putln!(out, "x1.acts_omitted={omitted}");
+                    putln!(out, "{ACTS_OMITTED}={omitted}");
                 }
             }
         }
@@ -254,7 +308,7 @@ impl Extension {
         let omitted = s.omitted + (s.rows.len() - rows.len());
         putln!(
             out,
-            "x1.sample={}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{SAMPLE}={}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             s.age_ms,
             s.interval_ms,
             u8::from(s.pids_meaningful),
@@ -264,12 +318,18 @@ impl Extension {
             s.cpu_milli_total,
             s.rss_kb_total,
         );
+        if let Some(inventory) = s.inventory.wire() {
+            putln!(out, "{PROC_INVENTORY}={inventory}");
+        }
+        if s.rss_missing > 0 {
+            putln!(out, "{RSS_MISSING}={}", s.rss_missing);
+        }
         if let Some(counts) = s.counts {
             // Keep the existing numeric columns readable by x1 clients.
             // CPU time and age availability each apply to the entire sample.
             putln!(
                 out,
-                "x1.sample_facts={}\t{}\t{}\t{}\t{}",
+                "{SAMPLE_FACTS}={}\t{}\t{}\t{}\t{}",
                 counts.zombies,
                 counts.cpu_rated,
                 u8::from(s.rows.first().is_some_and(|r| r.cpu_ms.is_some())),
@@ -283,7 +343,7 @@ impl Extension {
         if let Some(c) = &s.cgroup {
             putln!(
                 out,
-                "x1.cgroup={}\t{}\t{}\t{}\t{}\t{}",
+                "{CGROUP}={}\t{}\t{}\t{}\t{}\t{}",
                 clip(&c.name),
                 c.since_entry_ms,
                 c.cpu_usec.unwrap_or_default(),
@@ -292,7 +352,7 @@ impl Extension {
                 c.members,
             );
             if let Some(complete) = c.members_complete {
-                putln!(out, "x1.cgroup_members_complete={}", u8::from(complete));
+                putln!(out, "{CGROUP_MEMBERS_COMPLETE}={}", u8::from(complete));
             }
         }
     }
@@ -300,7 +360,7 @@ impl Extension {
     /// Decode the `x1.*` lines of a reply. `None` when there is no extension
     /// or any extension line is malformed - the caller then renders the legacy
     /// status alone.
-    pub(crate) fn decode(lines: &[&str]) -> Option<Self> {
+    pub(crate) fn decode<'a>(lines: impl IntoIterator<Item = &'a str>) -> Option<Self> {
         let mut ext = Self::default();
         let mut seen_version = false;
         let mut activities = Vec::new();
@@ -309,30 +369,43 @@ impl Extension {
         let mut cgroup = None;
         let mut cgroup_members_complete = None;
         let mut sample_facts = None;
+        let mut inventory = None;
+        let mut rss_missing = None;
+        let mut proc_rss_missing = std::collections::HashSet::<u32>::new();
+        let mut bytes = 0;
         for line in lines {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
             };
+            if key != VERSION_KEY && !key.starts_with("x1.") {
+                continue;
+            }
+            bytes += line.len() + 1;
+            if bytes > EXT_BUDGET {
+                return None;
+            }
             if key == VERSION_KEY {
                 seen_version = value == "1";
                 continue;
             }
-            let Some(field) = key.strip_prefix("x1.") else {
-                continue;
-            };
-            let parts: Vec<&str> = value.split('\t').collect();
-            match field {
-                "acts" => activities_busy = true,
-                "acts_omitted" => ext.activities_omitted = num(value)?,
-                "act" => activities.push(decode_activity(&parts)?),
-                "narration" => ext.narration = Some(decode_aged(&parts)?),
-                "marker" => ext.marker = Some(decode_aged(&parts)?),
-                "collecting" => ext.collecting = value == "1",
-                "sample" => ext.sample = Some(decode_sample(&parts)?),
-                "sample_facts" => sample_facts = Some(decode_sample_facts(&parts)?),
-                "proc" => rows.push(decode_proc(&parts)?),
-                "cgroup" => cgroup = Some(decode_cgroup(&parts)?),
-                "cgroup_members_complete" => cgroup_members_complete = Some(decode_flag(value)?),
+            let parts = || value.splitn(13, '\t').collect::<Vec<_>>();
+            match key {
+                ACTS => activities_busy = true,
+                ACTS_OMITTED => ext.activities_omitted = num(value)?,
+                ACT => activities.push(decode_activity(&parts())?),
+                NARRATION => ext.narration = Some(decode_aged(&parts())?),
+                MARKER => ext.marker = Some(decode_aged(&parts())?),
+                COLLECTING => ext.collecting = value == "1",
+                SAMPLE => ext.sample = Some(decode_sample(&parts())?),
+                SAMPLE_FACTS => sample_facts = Some(decode_sample_facts(&parts())?),
+                PROC => rows.push(decode_proc(&parts())?),
+                CGROUP => cgroup = Some(decode_cgroup(&parts())?),
+                CGROUP_MEMBERS_COMPLETE => cgroup_members_complete = Some(decode_flag(value)?),
+                PROC_INVENTORY => inventory = Some(Inventory::decode(value)?),
+                RSS_MISSING => rss_missing = Some(num(value)?),
+                PROC_RSS_MISSING => {
+                    proc_rss_missing.insert(num(value)?);
+                }
                 _ => {}
             }
         }
@@ -344,6 +417,13 @@ impl Extension {
             cgroup.as_mut()?.members_complete = Some(complete);
         }
         if let Some(sample) = ext.sample.as_mut() {
+            sample.inventory = inventory.unwrap_or_default();
+            sample.rss_missing = rss_missing.unwrap_or_default();
+            for row in &mut rows {
+                if proc_rss_missing.contains(&row.pid) {
+                    row.rss_kb = None;
+                }
+            }
             if let Some((counts, cpu_known, age_known, cgroup_cpu_known)) = sample_facts {
                 sample.counts = Some(counts);
                 for row in &mut rows {
@@ -356,7 +436,13 @@ impl Extension {
             }
             sample.rows = rows;
             sample.cgroup = cgroup;
-        } else if !rows.is_empty() || cgroup.is_some() || sample_facts.is_some() {
+        } else if !rows.is_empty()
+            || cgroup.is_some()
+            || sample_facts.is_some()
+            || inventory.is_some()
+            || rss_missing.is_some()
+            || !proc_rss_missing.is_empty()
+        {
             return None;
         }
         Some(ext)
@@ -410,11 +496,13 @@ fn decode_sample(p: &[&str]) -> Option<SampleView> {
         age_ms: num(p[0])?,
         interval_ms: num(p[1])?,
         pids_meaningful: p[2] == "1",
+        inventory: Inventory::Observed,
         observed: num(p[3])?,
         omitted: num(p[4])?,
         unreadable: num(p[5])?,
         cpu_milli_total: num(p[6])?,
         rss_kb_total: num(p[7])?,
+        rss_missing: 0,
         counts: None,
         rows: Vec::new(),
         cgroup: None,
@@ -454,7 +542,7 @@ fn decode_proc(p: &[&str]) -> Option<ProcRow> {
         via: p[2].to_owned(),
         cpu_milli: opt_num(p[3])?,
         cpu_ms: Some(num(p[4])?),
-        rss_kb: num(p[5])?,
+        rss_kb: Some(num(p[5])?),
         age_ms: Some(num(p[6])?),
         state: p[7].chars().next().unwrap_or('?'),
         read_bytes: opt_num(p[8])?,
@@ -538,7 +626,12 @@ pub(crate) fn render(ext: &Extension, show_pids: bool) -> Vec<String> {
         out.push(format!("last status: {text} ({} ago)", dur_ms(*age)));
     }
     match &ext.sample {
-        Some(sample) => render_sample(sample, show_pids, &mut out),
+        Some(sample) => {
+            render_sample(sample, show_pids, &mut out);
+            if let Some(cgroup) = &sample.cgroup {
+                render_cgroup(cgroup, &mut out);
+            }
+        }
         None if ext.collecting => {
             out.push("processes: the first sample is still being collected; ask again".into());
         }
@@ -633,6 +726,13 @@ fn tree_order<'a>(rows: &[&'a ProcRow]) -> Vec<(&'a ProcRow, usize)> {
 }
 
 fn render_sample(s: &SampleView, show_pids: bool, out: &mut Vec<String>) {
+    if s.inventory == Inventory::Unavailable {
+        out.push(format!(
+            "processes: procfs unavailable (sampled {} ago)",
+            dur_ms(s.age_ms)
+        ));
+        return;
+    }
     let rate = match s.counts {
         Some(counts) if counts.cpu_rated == 0 && s.observed > 0 => "CPU rate n/a".into(),
         Some(counts) if counts.cpu_rated < s.observed => format!(
@@ -643,13 +743,29 @@ fn render_sample(s: &SampleView, show_pids: bool, out: &mut Vec<String>) {
         ),
         _ => cores(s.cpu_milli_total),
     };
+    let rss = if s.rss_missing > 0 && s.rss_missing >= s.observed {
+        "n/a".into()
+    } else {
+        bytes(s.rss_kb_total.saturating_mul(1024))
+    };
     let mut head = format!(
         "processes: {} observed (sampled {} ago over {}): {rate}, summed RSS {}",
         s.observed,
         dur_ms(s.age_ms),
         dur_ms(s.interval_ms),
-        bytes(s.rss_kb_total.saturating_mul(1024)),
+        rss,
     );
+    if s.rss_missing > 0 && s.rss_missing < s.observed {
+        put!(
+            head,
+            " ({}/{} RSS values available)",
+            s.observed - s.rss_missing,
+            s.observed
+        );
+    }
+    if s.inventory == Inventory::Partial {
+        head.push_str(", procfs scan incomplete");
+    }
     // An exited child its parent has not reaped yet has no memory, no CPU
     // rate and no command line: a row for it is noise, a count is enough.
     let kept_zombies = s.rows.iter().filter(|r| r.state == 'Z').count();
@@ -675,7 +791,7 @@ fn render_sample(s: &SampleView, show_pids: bool, out: &mut Vec<String>) {
             None => "CPU rate n/a".into(),
         });
         facts.push(format!("CPU {}", observed_duration(r.cpu_ms)));
-        facts.push(format!("RSS {}", bytes(r.rss_kb.saturating_mul(1024))));
+        facts.push(format!("RSS {}", observed_rss(r.rss_kb)));
         facts.push(format!("up {}", observed_duration(r.age_ms)));
         if r.state != 'R' && r.state != 'S' {
             facts.push(format!("state {}", r.state));
@@ -697,25 +813,30 @@ fn render_sample(s: &SampleView, show_pids: bool, out: &mut Vec<String>) {
     if omitted > 0 {
         out.push(format!("  ... and {omitted} more not shown"));
     }
-    if let Some(c) = &s.cgroup {
-        let mut line = format!(
-            "cgroup {}: CPU {} since entry {} ago",
-            c.name,
-            observed_duration(c.cpu_usec.map(|us| us / 1000)),
-            dur_ms(c.since_entry_ms)
-        );
-        if let Some(m) = c.cpu_milli {
-            put!(line, ", now {}", cores(m));
-        }
-        if let Some(mem) = c.memory_bytes {
-            put!(line, ", charged memory {}", bytes(mem));
-        }
-        put!(line, ", {} member process(es)", c.members);
-        if c.members_complete == Some(false) {
-            line.push_str(" (membership sample incomplete)");
-        }
-        out.push(line);
+}
+
+fn observed_rss(kb: Option<u64>) -> String {
+    kb.map_or_else(|| "n/a".into(), |kb| bytes(kb.saturating_mul(1024)))
+}
+
+fn render_cgroup(c: &CgroupRow, out: &mut Vec<String>) {
+    let mut line = format!(
+        "cgroup {}: CPU {} since entry {} ago",
+        c.name,
+        observed_duration(c.cpu_usec.map(|us| us / 1000)),
+        dur_ms(c.since_entry_ms)
+    );
+    if let Some(m) = c.cpu_milli {
+        put!(line, ", now {}", cores(m));
     }
+    if let Some(mem) = c.memory_bytes {
+        put!(line, ", charged memory {}", bytes(mem));
+    }
+    put!(line, ", {} member process(es)", c.members);
+    if c.members_complete == Some(false) {
+        line.push_str(" (membership sample incomplete)");
+    }
+    out.push(line);
 }
 
 #[cfg(test)]
@@ -750,11 +871,13 @@ mod tests {
                 age_ms: 100,
                 interval_ms: 250,
                 pids_meaningful: true,
+                inventory: Inventory::Observed,
                 observed: 1,
                 omitted: 0,
                 unreadable: 2,
                 cpu_milli_total: 980,
                 rss_kb_total: 4096,
+                rss_missing: 0,
                 counts: Some(SampleCounts {
                     zombies: 0,
                     cpu_rated: 1,
@@ -765,7 +888,7 @@ mod tests {
                     via: "TD".into(),
                     cpu_milli: Some(980),
                     cpu_ms: Some(12_000),
-                    rss_kb: 4096,
+                    rss_kb: Some(4096),
                     age_ms: Some(5_000),
                     state: 'R',
                     read_bytes: Some(10),
@@ -792,7 +915,7 @@ mod tests {
         let ext = sample_ext();
         let encoded = ext.encode();
         let lines: Vec<&str> = encoded.lines().collect();
-        let back = Extension::decode(&lines).unwrap();
+        let back = Extension::decode(lines.iter().copied()).unwrap();
         let mut want = ext;
         want.activities.as_mut().unwrap()[1].narration = Some("step with tab".into());
         assert_eq!(back, want);
@@ -811,7 +934,7 @@ mod tests {
 
         let encoded = ext.encode();
         let lines: Vec<_> = encoded.lines().collect();
-        let decoded = Extension::decode(&lines).unwrap();
+        let decoded = Extension::decode(lines.iter().copied()).unwrap();
         let report = render(&decoded, true).join("\n");
         assert!(report.contains("CPU rate n/a"));
         assert!(report.contains("CPU n/a"));
@@ -822,7 +945,7 @@ mod tests {
             .into_iter()
             .filter(|line| !line.starts_with("x1.sample_facts="))
             .collect();
-        let old = Extension::decode(&legacy).unwrap().sample.unwrap();
+        let old = Extension::decode(legacy).unwrap().sample.unwrap();
         assert!(old.counts.is_none());
         assert_eq!(old.rows[0].cpu_ms, Some(0));
         assert_eq!(old.rows[0].age_ms, Some(0));
@@ -835,7 +958,7 @@ mod tests {
         sample.cgroup.as_mut().unwrap().cpu_usec = Some(0);
         sample.counts.as_mut().unwrap().cpu_rated = 1;
         let encoded = ext.encode();
-        let decoded = Extension::decode(&encoded.lines().collect::<Vec<_>>()).unwrap();
+        let decoded = Extension::decode(encoded.lines()).unwrap();
         let report = render(&decoded, true).join("\n");
         assert!(!report.contains("n/a"));
         assert!(report.contains("0% of a core, CPU 0ms"));
@@ -872,7 +995,7 @@ mod tests {
         assert_eq!(sample.rows.len() + sample.omitted, sample.observed);
 
         let encoded = ext.encode();
-        let decoded = Extension::decode(&encoded.lines().collect::<Vec<_>>()).unwrap();
+        let decoded = Extension::decode(encoded.lines()).unwrap();
         assert!(decoded.activities_omitted > 0);
         assert_eq!(decoded.sample, ext.sample);
         let report = render(&decoded, true).join("\n");
@@ -933,13 +1056,13 @@ mod tests {
 
     #[test]
     fn no_version_line_means_no_extension() {
-        assert!(Extension::decode(&["x1.act=1\t\t0\t\t\tl\t"]).is_none());
-        assert!(Extension::decode(&["cpu_secs=3"]).is_none());
+        assert!(Extension::decode(["x1.act=1\t\t0\t\t\tl\t"]).is_none());
+        assert!(Extension::decode(["cpu_secs=3"]).is_none());
     }
 
     #[test]
     fn a_malformed_line_drops_the_whole_extension() {
-        assert!(Extension::decode(&["x1=1", "x1.act=nope"]).is_none());
+        assert!(Extension::decode(["x1=1", "x1.act=nope"]).is_none());
     }
 
     #[test]
@@ -951,7 +1074,7 @@ mod tests {
         ext.sample.as_mut().unwrap().rows = vec![big; 1000];
         let encoded = ext.encode();
         assert!(encoded.len() <= EXT_BUDGET, "{}", encoded.len());
-        let back = Extension::decode(&encoded.lines().collect::<Vec<_>>()).unwrap();
+        let back = Extension::decode(encoded.lines()).unwrap();
         let s = back.sample.unwrap();
         assert_eq!(s.rows.len() + s.omitted, 1000);
     }
@@ -976,7 +1099,7 @@ mod tests {
         ext.marker = Some((wide, 1));
         let encoded = ext.encode();
         assert!(encoded.len() <= EXT_BUDGET, "{}", encoded.len());
-        let back = Extension::decode(&encoded.lines().collect::<Vec<_>>()).unwrap();
+        let back = Extension::decode(encoded.lines()).unwrap();
         assert_eq!(back.activities.unwrap().len() + back.activities_omitted, 64);
     }
 

@@ -4,14 +4,10 @@ use super::*;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-
-fn test_context() -> RunContext {
-    RunContext::new(StopSignal::new(|| false), |_| {})
-}
 
 fn hung(reason: TimeoutReason, attribution: Attribution, elapsed: u64, ceiling: u64) -> HungTest {
     HungTest {
@@ -120,8 +116,15 @@ fn a_leaked_pipe_holder_does_not_hang_the_drain_join() {
     let drain = thread::spawn(move || drain_libtest_json(pipe, &b, &t, &c, None, |_| {}));
     child.wait().expect("sh exits");
     let started = Instant::now();
+    join_drains(
+        vec![procgroup::Drain {
+            label: "test stdout".into(),
+            thread: drain,
+        }],
+        &cancel,
+    );
     assert!(
-        join_drains(vec![drain], &cancel, &test_context()),
+        cancel.load(Ordering::Acquire),
         "the leaked holder kept the pipe open"
     );
     assert!(started.elapsed() < DRAIN_GRACE + Duration::from_secs(2));
@@ -139,7 +142,10 @@ fn a_leaked_pipe_holder_does_not_hang_the_drain_join() {
 fn collecting_sink() -> (ObservationSink, Arc<Mutex<Vec<Observation>>>) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let seen_t = Arc::clone(&seen);
-    let sink: ObservationSink = Arc::new(move |o| seen_t.lock().unwrap().push(o));
+    let sink: ObservationSink = Arc::new(move |o| {
+        seen_t.lock().unwrap().push(o);
+        true
+    });
     (sink, seen)
 }
 
@@ -159,7 +165,13 @@ fn drained_end(script: &str) -> (Option<StreamEnd>, String) {
     let (b, t, c) = (Arc::clone(&buf), Arc::clone(&tracker), Arc::clone(&cancel));
     let drain = thread::spawn(move || drain_libtest_json(pipe, &b, &t, &c, Some(tap), |_| {}));
     child.wait().expect("sh exits");
-    join_drains(vec![drain], &cancel, &test_context());
+    join_drains(
+        vec![procgroup::Drain {
+            label: "test stdout".into(),
+            thread: drain,
+        }],
+        &cancel,
+    );
     let end = seen.lock().unwrap().iter().find_map(|o| match o.event {
         ObsEvent::StreamEnded { end } => Some(end),
         _ => None,
@@ -375,7 +387,6 @@ fn ringing_the_doorbell_wakes_a_sleeping_watchdog() {
                 Duration::from_secs(3600),
                 Instant::now(),
                 None,
-                &test_context(),
             );
         })
     };
@@ -464,7 +475,6 @@ fn the_wall_deadline_fires_with_no_events_at_all() {
         Duration::from_millis(5),
         Instant::now(),
         None,
-        &test_context(),
     );
     child.wait().ok();
 
@@ -612,7 +622,6 @@ fn an_expired_per_test_cap_kills_even_with_the_wall_far_away() {
     let tracker = Arc::new(Mutex::new(TestTracker {
         current: HashMap::from([("a::apparently_overdue".to_owned(), long_ago)]),
         completed: Vec::new(),
-        ever_observed: true,
         executing: true,
         last_progress: Instant::now(),
         seen: HashSet::new(),
@@ -640,7 +649,6 @@ fn an_expired_per_test_cap_kills_even_with_the_wall_far_away() {
         Duration::from_millis(5),
         Instant::now(),
         None,
-        &test_context(),
     );
     child.wait().ok();
 
@@ -658,7 +666,6 @@ fn an_expired_per_test_cap_kills_even_with_the_wall_far_away() {
         hung.attribution,
         Attribution::Suspect {
             name: "a::apparently_overdue".to_owned(),
-            stale: false,
         },
         "a shared stream name is a suspect, not exact attribution"
     );
@@ -695,7 +702,6 @@ fn watchdog_kills_process_group_and_writes_snapshot() {
     let tracker = Arc::new(Mutex::new(TestTracker {
         current: HashMap::from([("watchdog::hangs".to_owned(), started)]),
         completed: Vec::new(),
-        ever_observed: true,
         executing: true,
         last_progress: Instant::now(),
         seen: HashSet::new(),
@@ -721,7 +727,6 @@ fn watchdog_kills_process_group_and_writes_snapshot() {
         Duration::from_millis(5),
         Instant::now(),
         None,
-        &test_context(),
     );
     child.wait().ok();
 
@@ -781,7 +786,6 @@ fn hung_shell(name: &str, kind: Leader) -> (u32, HungTest) {
         Duration::from_millis(5),
         Instant::now(),
         None,
-        &test_context(),
     );
     child.wait().ok();
     let report = hung.lock().unwrap().clone().expect("hung result");

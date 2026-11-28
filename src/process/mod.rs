@@ -1,5 +1,6 @@
 //! Shared process identity, `/proc` snapshots and verified signalling.
 
+pub(crate) mod exec_fd;
 mod helpers;
 mod identity;
 pub(crate) mod inflight;
@@ -14,6 +15,9 @@ pub use self::identity::{BootId, HostScope, NsInode, Pid, ProcIdentity, StartTic
 pub use self::reap::{
     Delivery, Generation, PidfdRefusal, ReaperExemptions, VerifiedProcess, generation,
     kill_verified,
+};
+pub(crate) use self::reap::{
+    MARKER_REAP_PASSES, MARKER_SETTLE_BUDGET, REAP_SAMPLE_LIMIT, ReapFailures, settle_identified,
 };
 pub use self::table::{ProcStat, ProcTable};
 

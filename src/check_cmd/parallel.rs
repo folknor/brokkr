@@ -69,7 +69,7 @@
 //
 // Cargo does more than exec a test binary, though: it launches it with a cwd
 // and environment contract (package-root cwd, loader path, `[env]` config,
-// OUT_DIR, CARGO_PKG_*, runtime CARGO_BIN_EXE_*). `DirectRuntime`
+// build-script environment, CARGO_PKG_*, runtime CARGO_BIN_EXE_*). `DirectRuntime`
 // (direct_runtime.rs) reconstructs that contract from cargo metadata and the
 // prebuild's own artifact stream; a configured target runner - a wrapper
 // direct execution would silently bypass - refuses the lane at resolution

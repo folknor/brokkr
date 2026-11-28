@@ -18,9 +18,9 @@
 //! 3. Spawn the server as its own process-group leader, dying with the
 //!    supervisor (parent-death SIGKILL), with the stored launch environment
 //!    and a merged output pipe drained into the generation log.
-//! 4. Supervise it until it exits or a stop arrives; either way its group is
-//!    SIGKILLed while the leader is still an unreaped child
-//!    (`output::child::supervise_group_leader`).
+//! 4. Supervise it until it exits or a stop arrives. Send SIGKILL to the
+//!    group before reaping the leader, using only the retained pidfd if
+//!    waiting failed (`output::child::supervise_group_leader`).
 //! 5. Sweep the generation's remaining carriers, finish the log, record
 //!    the ending, and exit, freeing the flock.
 

@@ -13,196 +13,280 @@ use crate::rustc_text::Level;
 
 // --- Parsing ---
 
-/// Parse cargo `--message-format=json` stdout into diagnostics.
-///
-/// Cargo may interleave plain-text output, which is ignored. A JSON-shaped
-/// line must be a valid cargo record: malformed records and malformed
-/// `compiler-message` entries become error diagnostics with the original
-/// line attached. Other known cargo record kinds are skipped.
-///
-#[allow(clippy::too_many_lines)] // JSON walk - splitting just shuffles match arms
-pub fn parse_cargo_diagnostics(stdout: &str) -> Vec<Diagnostic> {
-    let mut events = Vec::new();
+/// One cargo `--message-format=json` record on stdout, classified by its
+/// `reason`. The single decoder of cargo's `build-finished` terminator, shared
+/// by the artifact stream and `brokkr test`'s doc-run classifier.
+pub(crate) enum CargoRecord {
+    /// The recognized terminator, with `Err` for an unreadable `success`.
+    BuildFinished(Result<bool, ()>),
+    /// Any other cargo record, by reason.
+    Other(String),
+}
 
-    for (line_index, line) in stdout.lines().enumerate() {
-        let line_number = line_index + 1;
-        let val = match parse_cargo_json_line(line, line_number) {
-            Ok(Some(val)) => val,
-            Ok(None) => continue,
-            Err(error) => {
-                events.push(Diagnostic::new(Level::Error, None, error));
-                continue;
-            }
-        };
-        // An object without a string `reason` is not a cargo record: a
-        // `cargo test` stdout also carries libtest's JSON events and whatever
-        // the tests print. Cargo documents that new record kinds may appear,
-        // so any reason other than `compiler-message` is skipped.
-        let Some(reason) = val.get("reason").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        if reason != "compiler-message" {
-            continue;
+impl CargoRecord {
+    /// Read just the build evidence fields. The typed reader rejects
+    /// duplicate fields and skips unused fields without materializing them.
+    /// The diagnostic reader uses a JSON value, which collapses duplicates
+    /// and applies a nesting limit to extensions the build reader skips.
+    pub(crate) fn parse(line: &str) -> Option<Self> {
+        #[derive(serde::Deserialize)]
+        struct Record {
+            reason: String,
         }
-        let Some(msg) = val.get("message").and_then(serde_json::Value::as_object) else {
-            events.push(malformed_compiler_message(
-                line_number,
-                "missing object `message`",
-                line,
-            ));
-            continue;
-        };
+        let record = serde_json::from_str::<Record>(line).ok()?;
+        if record.reason != "build-finished" {
+            return Some(Self::Other(record.reason));
+        }
+        #[derive(serde::Deserialize)]
+        struct Finished {
+            success: bool,
+        }
+        Some(Self::BuildFinished(
+            serde_json::from_str::<Finished>(line)
+                .map(|r| r.success)
+                .map_err(|_| ()),
+        ))
+    }
+}
 
-        let Some(level_name) = msg.get("level").and_then(serde_json::Value::as_str) else {
-            events.push(malformed_compiler_message(
-                line_number,
-                "missing string `message.level`",
-                line,
-            ));
-            continue;
+/// The required target identity in the test and member inventory projections.
+#[derive(serde::Deserialize)]
+pub(crate) struct ArtifactTarget {
+    pub(crate) name: String,
+    pub(crate) kind: Vec<String>,
+}
+
+/// A line of cargo stdout interpreted as a diagnostic or artifact record.
+/// Output from programs run by cargo can share this stream.
+pub(crate) struct CargoLine<'a> {
+    pub(crate) number: usize,
+    pub(crate) text: &'a str,
+    pub(crate) event: CargoEvent,
+}
+
+pub(crate) enum CargoEvent {
+    OtherOutput,
+    Malformed(String),
+    CompilerMessage(serde_json::Value),
+    CompilerArtifact(serde_json::Value),
+    /// A reason-tagged record outside these projections, including new kinds.
+    OtherRecord,
+}
+
+pub(crate) fn cargo_lines(stdout: &str) -> impl Iterator<Item = CargoLine<'_>> {
+    stdout.lines().enumerate().map(|(index, text)| {
+        let number = index + 1;
+        let event = match parse_cargo_json_line(text, number) {
+            Ok(Some(record)) => match record.get("reason").and_then(serde_json::Value::as_str) {
+                Some("compiler-message") => CargoEvent::CompilerMessage(record),
+                Some("compiler-artifact") => CargoEvent::CompilerArtifact(record),
+                Some(_) => CargoEvent::OtherRecord,
+                // libtest JSON and arbitrary test output share cargo's stdout.
+                None => CargoEvent::OtherOutput,
+            },
+            Ok(None) => CargoEvent::OtherOutput,
+            Err(error) => CargoEvent::Malformed(error),
         };
-        let Some(message) = msg.get("message").and_then(serde_json::Value::as_str) else {
-            events.push(malformed_compiler_message(
-                line_number,
-                "missing string `message.message`",
-                line,
-            ));
-            continue;
-        };
-        if message.is_empty() {
-            events.push(malformed_compiler_message(
+        CargoLine {
+            number,
+            text,
+            event,
+        }
+    })
+}
+
+/// The header shared by structured findings and rustc's rendered messages.
+/// Each caller decides which severities to display and how to report malformed
+/// headers. A rendered message can still be useful with an empty summary.
+pub(crate) struct CompilerMessage<'a> {
+    pub(crate) level: &'a str,
+    pub(crate) text: &'a str,
+    pub(crate) rendered: Option<&'a str>,
+    package_id: Option<&'a str>,
+    fields: &'a serde_json::Map<String, serde_json::Value>,
+}
+
+impl<'a> CompilerMessage<'a> {
+    pub(crate) fn parse(record: &'a serde_json::Value) -> Result<Self, &'static str> {
+        use serde_json::Value;
+        let fields = record
+            .get("message")
+            .and_then(Value::as_object)
+            .ok_or("missing object `message`")?;
+        let level = fields
+            .get("level")
+            .and_then(Value::as_str)
+            .ok_or("missing string `message.level`")?;
+        let text = fields
+            .get("message")
+            .and_then(Value::as_str)
+            .ok_or("missing string `message.message`")?;
+        Ok(Self {
+            level,
+            text,
+            rendered: fields.get("rendered").and_then(Value::as_str),
+            package_id: record.get("package_id").and_then(Value::as_str),
+            fields,
+        })
+    }
+}
+
+/// Parse cargo `--message-format=json` stdout into structured diagnostics.
+/// Other output and record kinds are ignored. Malformed compiler messages
+/// and undecodable cargo-shaped records retain the original line.
+pub fn parse_cargo_diagnostics(stdout: &str) -> Vec<Diagnostic> {
+    cargo_lines(stdout)
+        .filter_map(CargoLine::into_diagnostic)
+        .collect()
+}
+
+impl CargoLine<'_> {
+    pub(crate) fn into_diagnostic(self) -> Option<Diagnostic> {
+        match self.event {
+            CargoEvent::CompilerMessage(record) => {
+                project_diagnostic(&record, self.number, self.text)
+            }
+            CargoEvent::Malformed(error) => Some(Diagnostic::new(Level::Error, None, error)),
+            _ => None,
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)] // Keep the compiler-message projection together.
+fn project_diagnostic(
+    record: &serde_json::Value,
+    line_number: usize,
+    line: &str,
+) -> Option<Diagnostic> {
+    let message_record = match CompilerMessage::parse(record) {
+        Ok(message) if !message.text.is_empty() => message,
+        Ok(_) => {
+            return Some(malformed_compiler_message(
                 line_number,
                 "empty `message.message`",
                 line,
             ));
-            continue;
         }
-        let level = match level_name {
-            "warning" => Level::Warning,
-            "error" | "error: internal compiler error" => Level::Error,
-            "note" | "help" | "failure-note" => continue,
-            // A future severity is a schema extension, not a malformed cargo
-            // record. Cargo's exit status still reports any fatal diagnostic.
-            _ => {
-                crate::output::detail(&format!(
-                    "cargo stdout line {line_number}: skipped diagnostic level {level_name:?}"
-                ));
-                continue;
-            }
-        };
-
-        // Only the levels a finding is reported at. rustc also emits top-level
-        // `failure-note` messages ("For more information about this error,
-        // try `rustc --explain E0027`") and could emit bare `note`/`help`;
-        // `check` counts every diagnostic it keeps as an error, so those would
-        // surface as phantom errors.
-        let code = msg
-            .get("code")
-            .and_then(|c| c.get("code"))
-            .and_then(|v| v.as_str())
-            .map(std::string::ToString::to_string);
-
-        let message = message.to_owned();
-
-        // Whether this compiler-message carries any spans. rustc's summary
-        // and meta-noise messages ("N warnings emitted", "generated N
-        // warnings", "aborting due to N previous errors") always arrive with
-        // an empty `spans` array and a null `code`.
-        let spans_empty = msg
-            .get("spans")
-            .and_then(|s| s.as_array())
-            .is_none_or(Vec::is_empty);
-
-        // A location-less, uncoded summary is not a finding. Use the same
-        // classifier as the text readers so the JSON path cannot inflate the
-        // lint count with compiler and cargo bookkeeping.
-        if spans_empty
-            && code.is_none()
-            && matches!(
-                crate::rustc_text::classify_diagnostic(level, &message),
-                crate::rustc_text::BlockKind::FailureSummary
-                    | crate::rustc_text::BlockKind::CargoStatus
-                    | crate::rustc_text::BlockKind::Progress
-            )
-        {
-            continue;
+        Err(reason) => return Some(malformed_compiler_message(line_number, reason, line)),
+    };
+    let level_name = message_record.level;
+    let level = match level_name {
+        "warning" => Level::Warning,
+        "error" | "error: internal compiler error" => Level::Error,
+        "note" | "help" | "failure-note" => return None,
+        // A future severity is a schema extension. Count only known findings
+        // and leave the disposition of a fatal diagnostic to cargo's status.
+        _ => {
+            let package = message_record
+                .package_id
+                .map_or_else(String::new, |id| format!(" ({id:?})"));
+            crate::output::detail(&format!(
+                "cargo stdout line {line_number}{package}: skipped diagnostic level {level_name:?}"
+            ));
+            return None;
         }
+    };
+    let msg = message_record.fields;
+    let message = message_record.text;
+    let code = msg
+        .get("code")
+        .and_then(|c| c.get("code"))
+        .and_then(|v| v.as_str())
+        .map(std::string::ToString::to_string);
 
-        // Primary span for file/line/column.
-        let primary_span = msg
-            .get("spans")
-            .and_then(|s| s.as_array())
-            .and_then(|spans| {
-                spans
-                    .iter()
-                    .find(|s| s.get("is_primary") == Some(&serde_json::Value::Bool(true)))
-            });
+    // Whether this compiler-message carries any spans. rustc's summary
+    // and meta-noise messages ("N warnings emitted", "generated N
+    // warnings", "aborting due to N previous errors") always arrive with
+    // an empty `spans` array and a null `code`.
+    let spans_empty = msg
+        .get("spans")
+        .and_then(|s| s.as_array())
+        .is_none_or(Vec::is_empty);
 
-        let site = match primary_span {
-            Some(span) => (
-                span.get("file_name")
-                    .and_then(|v| v.as_str())
-                    .map(std::path::PathBuf::from),
-                span.get("line_start").and_then(serde_json::Value::as_u64),
-                span.get("column_start").and_then(serde_json::Value::as_u64),
-            ),
-            None => (None, None, None),
-        };
-        let site = site.0.map(|file| crate::diagnostic::Site {
-            file,
-            line: site.1,
-            column: site.2,
-        });
-        let primary_label = primary_span.and_then(|span| {
-            span.get("label")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(std::string::ToString::to_string)
-        });
-
-        // Child diagnostics: their level and message. The "expected/found"
-        // detail is scraped from any child; a link failure's cause is in its
-        // `note` children, where rustc puts the linker's own output.
-        let children: Vec<(String, String)> = msg
-            .get("children")
-            .and_then(|c| c.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|child| {
-                        let message = child.get("message")?.as_str()?;
-                        let level = child.get("level").and_then(|v| v.as_str()).unwrap_or("");
-                        Some((level.to_owned(), message.to_owned()))
-                    })
-                    .filter(|(_, child_msg)| !child_msg.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        // JSON supplies the code separately and attaches linker notes to
-        // their diagnostic. Bracketed prose and later Cargo summaries never
-        // supply either field.
-        let detail = if is_link_failure(&message) {
-            linker_detail(
-                children
-                    .iter()
-                    .filter(|(level, _)| level == "note")
-                    .map(|(_, message)| message.as_str()),
-            )
-        } else {
-            let messages: Vec<String> = children.into_iter().map(|(_, m)| m).collect();
-            detail_from_json(primary_label.as_deref(), &messages)
-        };
-        let mut diagnostic = Diagnostic::new(level, code, message);
-        diagnostic.site = site;
-        diagnostic.detail = detail;
-        diagnostic.package_id = val
-            .get("package_id")
-            .and_then(|v| v.as_str())
-            .map(std::string::ToString::to_string);
-        events.push(diagnostic);
+    // A location-less, uncoded summary is not a finding. Use the same
+    // classifier as the text readers so the JSON path cannot inflate the
+    // lint count with compiler and cargo bookkeeping.
+    if spans_empty
+        && code.is_none()
+        && matches!(
+            crate::rustc_text::classify_diagnostic(level, message),
+            crate::rustc_text::BlockKind::FailureSummary
+                | crate::rustc_text::BlockKind::CargoStatus
+                | crate::rustc_text::BlockKind::Progress
+        )
+    {
+        return None;
     }
 
-    events
+    // Primary span for file/line/column.
+    let primary_span = msg
+        .get("spans")
+        .and_then(|s| s.as_array())
+        .and_then(|spans| {
+            spans
+                .iter()
+                .find(|s| s.get("is_primary") == Some(&serde_json::Value::Bool(true)))
+        });
+
+    let site = match primary_span {
+        Some(span) => (
+            span.get("file_name")
+                .and_then(|v| v.as_str())
+                .map(std::path::PathBuf::from),
+            span.get("line_start").and_then(serde_json::Value::as_u64),
+            span.get("column_start").and_then(serde_json::Value::as_u64),
+        ),
+        None => (None, None, None),
+    };
+    let site = site.0.map(|file| crate::diagnostic::Site {
+        file,
+        line: site.1,
+        column: site.2,
+    });
+    let primary_label = primary_span.and_then(|span| {
+        span.get("label")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(std::string::ToString::to_string)
+    });
+
+    // Child diagnostics: their level and message. The "expected/found"
+    // detail is scraped from any child; a link failure's cause is in its
+    // `note` children, where rustc puts the linker's own output.
+    let children: Vec<(String, String)> = msg
+        .get("children")
+        .and_then(|c| c.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|child| {
+                    let message = child.get("message")?.as_str()?;
+                    let level = child.get("level").and_then(|v| v.as_str()).unwrap_or("");
+                    Some((level.to_owned(), message.to_owned()))
+                })
+                .filter(|(_, child_msg)| !child_msg.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // JSON supplies the code separately and attaches linker notes to
+    // their diagnostic. Bracketed prose and later Cargo summaries never
+    // supply either field.
+    let detail = if is_link_failure(message) {
+        linker_detail(
+            children
+                .iter()
+                .filter(|(level, _)| level == "note")
+                .map(|(_, message)| message.as_str()),
+        )
+    } else {
+        let messages: Vec<String> = children.into_iter().map(|(_, m)| m).collect();
+        detail_from_json(primary_label.as_deref(), &messages)
+    };
+    let mut diagnostic = Diagnostic::new(level, code, message.to_owned());
+    diagnostic.site = site;
+    diagnostic.detail = detail;
+    diagnostic.package_id = message_record.package_id.map(str::to_owned);
+    Some(diagnostic)
 }
 
 /// Parse cargo's line-delimited record shape. The same stdout can carry text
@@ -212,6 +296,8 @@ pub fn parse_cargo_diagnostics(stdout: &str) -> Vec<Diagnostic> {
 /// record we could not decode. Retain the original line in the error: even
 /// valid rustc diagnostics can exceed serde_json's nesting limit through a
 /// macro expansion backtrace, and the compiler's message is still in the line.
+/// Keep the exact prefix check for broken JSON. A wider heuristic could turn
+/// unrelated stdout that happens to look like JSON into a build failure.
 pub(crate) fn parse_cargo_json_line(
     line: &str,
     line_number: usize,

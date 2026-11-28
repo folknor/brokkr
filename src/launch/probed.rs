@@ -1,5 +1,8 @@
 //! Cargo's recorded launch environment and the executable it identified.
 //! A direct launch uses the record only after checking freshness and bytes.
+//! The probe and saved serve files both decode into a map of unique OS
+//! assignments. Reject an entry that the map could only store by dropping
+//! it or choosing among duplicates. Each file has its own framing.
 
 use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Write as _};
@@ -239,12 +242,9 @@ impl Record {
 }
 
 fn insert_entry(env: &mut FullEnv, entry: &[u8]) -> Option<()> {
-    let equal = entry.iter().position(|&byte| byte == b'=')?;
-    if equal == 0 {
-        return None;
-    }
-    let key = OsStr::from_bytes(&entry[..equal]);
-    let value = OsStr::from_bytes(&entry[equal + 1..]);
+    let (key, value) = protocol::split_env_assignment(entry)?;
+    let key = OsStr::from_bytes(key);
+    let value = OsStr::from_bytes(value);
     env.insert(key.to_owned(), value.to_owned())
         .is_none()
         .then_some(())
@@ -310,7 +310,8 @@ fn same_bytes(mut left: impl BufRead, mut right: impl BufRead) -> std::io::Resul
     }
 }
 
-/// Write the complete environment privately, before publishing a serve.
+/// Save the composed server launch map privately before publishing a serve.
+/// The detached supervisor uses this map as its entire child environment.
 pub(crate) fn save_env(path: &Path, env: &FullEnv) -> Result<(), DevError> {
     write_private(path, &encode_env(env)?)
 }
@@ -325,7 +326,7 @@ fn encode_env(env: &FullEnv) -> Result<Vec<u8>, DevError> {
     let mut bytes = ENV_MAGIC.to_vec();
     for (key, value) in env {
         let (key, value) = (key.as_bytes(), value.as_bytes());
-        if key.is_empty() || key.contains(&b'=') || key.contains(&0) || value.contains(&0) {
+        if !protocol::valid_env_key(key) || key.contains(&0) || value.contains(&0) {
             return Err(DevError::Refused(
                 "the launch environment has an invalid entry".into(),
             ));

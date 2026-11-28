@@ -89,7 +89,9 @@ A document's identity is:
 - brokkr's version and argv
 
 Its conditions are the kernel, the CPU governor, available memory and the
-captured environment, plus two host facts. Each is omitted when absent:
+captured environment, plus two host facts. brokkr records a governor when
+every visible CPUFreq policy reports the same one. The host facts are
+optional.
 
 - **`previous_command`**: the command with the latest completion time in a
   history snapshot taken just before the run starts. brokkr skips rows
@@ -97,8 +99,9 @@ captured environment, plus two host facts. Each is omitted when absent:
   row ID. Completion times have one-second precision. Older writers stored
   the time the row was inserted. The stored fields are `{command,
   ended_unix_s, elapsed_ms}`.
-- **`fstrim_timer_unix_ms`**: the mtime of systemd's `fstrim.timer` stamp.
-  It records a timer firing, never a completed trim.
+- **`fstrim_timer_unix_ms`** records the mtime of the persistent stamp for
+  the system `fstrim.timer`. It shows a timer firing. A completed trim
+  needs its own evidence.
 
 The `runs` columns are `previous_command` and `fstrim_timer_unix_ms`
 (schema step 11).
@@ -119,9 +122,10 @@ run, or an older document without the field.
 
 - `source` is one of `live`, `tracked`, `seeded`, `retained`, `fresh` or
   `unmanaged`, observed before the build.
-- `digest` is its xxh3-128, read once the build succeeded. It's absent
-  with no file, with a failed or unfinished build, and always for an
-  `unmanaged` layout.
+- `digest` is its xxh3-128, read from a regular file after a successful
+  build. It is absent if the file is missing, is a symlink or another
+  non-regular file, or cannot be read. It is also absent for a failed or
+  unfinished build or an `unmanaged` layout.
 
 The `runs` column is `lockfile` (schema step 10), NULL when not recorded.
 
@@ -252,8 +256,8 @@ reset was recorded, which is every earlier iteration.
 The host trace is absent, and omitted, for an iteration never admitted and
 for every iteration stored without the field. Every time in it is
 `CLOCK_BOOTTIME` in microseconds, read straight after the observation it
-stamps, so one boot's readings order and subtract across iterations, runs
-and projects. The trace holds:
+stamps. Readings with the same boot and clock offset order and subtract
+across iterations, runs and projects. The trace holds:
 
 - the boot id
 - the block device sampled for the iteration container, absent with no
@@ -273,7 +277,8 @@ and projects. The trace holds:
   whether that release completed. When it didn't, brokkr left the
   directory to a later scan, and cleanup I/O may follow.
 - the periodic readings between, every 100 ms from a thread of their own,
-  independent of any child
+  independent of any child. If the thread fails, the trace keeps its
+  boundary readings and the run log records the sampling failure.
 - `capped` when the run's 100 000 periodic readings ran out. brokkr keeps
   the boundary readings and cursor past the cap, a few hundred bytes per
   iteration.
@@ -316,9 +321,13 @@ release, the iteration replaces it with `ended`, carrying its device and
 `released` reading. When that reading's boot clock read failed, there is
 no stamp to end on, so the `in_progress` entry stays and brokkr warns.
 
-So `previous` names the last cell to start or end on the host, whatever its
-project, destination or publication. `in_progress` means that cell never
-recorded its end, so the gap and what happened in it are unknown.
+`previous` can name the last cell in any project or publication destination,
+including a cell whose run was never published. `in_progress` means that
+cell never recorded its end, so the gap and what happened in it are unknown.
+The local cursor also carries the writer's boot clock offset. The writer
+omits a same-boot ending when the offsets differ or either offset is
+unavailable. This includes a legacy cursor with no offset. Stored run
+documents carry the predecessor admitted when the run was written.
 
 A failed in-progress write is recorded as `cursor_written` false, and
 brokkr removes the older entry, so a later cell finds none rather than
@@ -331,7 +340,8 @@ predecessor's `released` reading to this `start`. With no `start` reading,
 it still names the predecessor and calls the gap unknown. It's derived,
 never stored, under three rules:
 
-- elapsed time only within one boot
+- elapsed time only within one boot, with matching offsets checked by the
+  live writer
 - device deltas only when both sides name one device with one `diskseq`
 - no deltas across a counter regression
 

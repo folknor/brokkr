@@ -23,7 +23,8 @@ resource, since what it uses is the owner's to remove. The child inherits
 the borrow's descriptor and nothing else of the store's, as a reserved
 child inherits its launch lease. The spawn choke point makes the descriptor
 inheritable for that one child, with the parent-death signal and the orphan
-token.
+token. The spawned child's handle holds the borrow through supervision and
+passes it to release after the child is reaped.
 
 A borrow's release gives up brokkr's own copy and tests that no process
 holds it any more. That test is the call's completion, the point after
@@ -58,8 +59,14 @@ lease files for inspection and reclaims no paths from them. The free lease
 does not block admission on its own. A held borrow whose owner record
 cannot be established still blocks admission.
 
-The scan reads records through an open descriptor for the store directory.
-It accepts regular files up to 64 MiB and requires absolute resource paths.
+brokkr reads `HOME` once for the reservation realm and pins the store
+directory on its first successful open. The serial flock, lease
+publication, scans, and release use that directory. If the advertised name
+stops reaching it, the reservation operation fails. With no home, brokkr
+cannot create leases, and gated mutations still use the process mutex.
+
+The scan accepts regular records up to 64 MiB and requires absolute
+resource paths.
 Version 1 reads as untied. Version 2 records the owner and borrow ties, and
 version 3 records private directory allocation. A held borrow must name an
 owner in the scan and may reserve paths without owning them.
@@ -77,6 +84,8 @@ The lease and orphan stores share lock publication and cleanup
 final name. A scan can remove a pending file when its
 modification time is at least 60s from the current clock in either direction
 and the scan can take its flock.
+Explicit reclamation reports pending locks and temporary records it could
+inspect but could not remove. This free residue does not block admission.
 
 The borrow names let a scan clear what a power loss can leave:
 
@@ -131,9 +140,14 @@ there fail, rather than write somewhere the reservations don't name.
 
 A spool, and a scratch directory, is admitted as a write through the same
 three steps before brokkr creates it, so a sibling borrow still reserving
-the area refuses it. The read-only veto resolves each input as the caller
-spelled it at admission, not its recorded form, whose `..` were folded
-textually. An input that no longer resolves refuses the admission.
+the area refuses it. brokkr records the scratch name only after publishing
+and checking the directory. It records the call index and pins the spools
+only once both spools, any report, and the borrow are ready. On failure
+brokkr tries to remove the entries it can still identify as its own.
+
+The read-only veto resolves each input as the caller spelled it at admission,
+not its recorded form, whose `..` were folded textually. An input that no
+longer resolves refuses the admission.
 
 ## brokkr's own file access
 
@@ -169,12 +183,11 @@ resolved it. The operations:
   with no admission: the read hold already covers it.
 - **Writing**: `write()`, an output only. It's admitted as a write, so the
   read-only veto refuses a name a child turned into a link onto an input.
-  Then, through `out/`'s held descriptor, brokkr unlinks whatever entry the
-  name holds (a directory is refused), creates the file with
-  `O_CREAT | O_EXCL | O_NOFOLLOW`, and checks the path names what it made.
-  Removing a name never writes the inode it named, so an output a child
-  hard-linked to an input is cut from it, its contents untouched. A child
-  recreating the name in between makes the exclusive create fail.
+  brokkr fills a fresh sibling through `out/`'s held descriptor, then
+  atomically renames it over the output. A directory is refused. The
+  previous entry remains until publication, and only its name is removed
+  when the rename succeeds. A hard link onto an input leaves that input's
+  contents untouched. brokkr verifies the advertised path after publication.
 
 The boundary is the namespace's, as for creations. A child moving a held
 directory or replacing a name while brokkr works is detected afterwards,
@@ -274,10 +287,11 @@ with a path is undeclared, as a literal path is in an iteration.
 ## Preflight children
 
 A preflight runs before any build and outside any iteration. Each child
-inherits its own lease, armed for that spawn, with an empty resource list.
-Admission scans the store to reclaim free leases and refuses if the scan
-cannot account for a lease. The child dies with brokkr and has the orphan
-token, as any armed launch does.
+gets its own lease, with an empty resource list: preflight passes that
+lease to the spawn choke point, which lends its descriptor to that one
+child. Admission scans the store to reclaim free leases and refuses if the
+scan cannot account for a lease. The child dies with brokkr and has the
+orphan token, as any reserved launch does.
 
 The lease's release after the child is reaped is the call's completion, as
 a borrow's is: a descendant still holding the lease past the release window
@@ -300,12 +314,12 @@ end even when the release failed. The stored capture then says the call
 was still held, so what it holds is what was there, not the final
 contents.
 
-A preview reads a spool's first bytes, and a tail its last as of one
-observation of its size, through the spool's own descriptor, never its
-path. A file that shrank before the range was read fails the read, and the
-stored tail is then unreadable; brokkr never passes a shorter range off as
-the end. Truncating a preview fails nothing. Feeding a result onward passes
-a spool, a read-only handle, as an argument or as the next call's stdin.
+A preview reads a spool's first bytes, and a tail its last. Both read an
+exact range based on an observed size through the spool's descriptor. If a
+shrink leaves that range unreadable, the read fails. A failed tail read
+records the tail as unreadable. A preview shorter than the spool by design
+remains valid. Feeding a result onward passes a spool, a read-only handle,
+as an argument or as the next call's stdin.
 
 The runner previews the first MiB of each spool and, of stderr, the last
 MiB as well; the script sees those and both spools' handles. The store
@@ -369,7 +383,9 @@ project state root (`.brokkr/`) other than `STATE_ROOT/bench-iterations`,
 the place a `scratch = ".brokkr"` gives. Every other directory there is one
 brokkr removes or prunes by fixed name outside the gate. The comparison is
 lexical, `..` folded, so it's a diagnostic for that one misplacement, not
-the guarantee.
+the guarantee. Filesystem probes and iteration placement use the configured
+scratch path, so the kernel follows symlinks before processing later `..`
+components.
 
 The placement meets one obligation: every brokkr operation whose operand
 names the container, or one of its ancestors, by path, goes through the

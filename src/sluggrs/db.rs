@@ -3,6 +3,7 @@
 use crate::clean::layout::ProjectState;
 use crate::error::DevError;
 use crate::visual::db::{self, DbSubject, SnapshotBaseline, SnapshotRender, VisualDb};
+use crate::visual::failure::VisualFailure;
 use crate::visual::status::Status;
 
 pub(crate) type RunSummary = db::RunSummary;
@@ -39,6 +40,7 @@ impl SnapshotDb {
         self.inner.insert_run(run_id, commit, dirty, adapter_name)
     }
 
+    #[cfg(test)]
     pub fn insert_result(
         &self,
         run_id: &str,
@@ -50,6 +52,15 @@ impl SnapshotDb {
             .insert_result(run_id, snapshot_id, pixel_diff_pct, None, status, None)
     }
 
+    pub fn insert_failure(
+        &self,
+        run_id: &str,
+        snapshot_id: &str,
+        failure: &VisualFailure,
+    ) -> Result<(), DevError> {
+        self.inner.insert_failure(run_id, snapshot_id, failure)
+    }
+
     pub fn insert_render(
         &self,
         run_id: &str,
@@ -57,9 +68,10 @@ impl SnapshotDb {
         score: Option<f64>,
         status: Status,
         render: &SnapshotRender,
+        failure: Option<&VisualFailure>,
     ) -> Result<(), DevError> {
         self.inner
-            .insert_snapshot_render(run_id, snapshot_id, score, status, render)
+            .insert_snapshot_render(run_id, snapshot_id, score, status, render, failure)
     }
 
     pub fn render(
@@ -176,6 +188,7 @@ mod tests {
                     backend: backend.into(),
                     input_digest: None,
                 },
+                None,
             )
             .unwrap();
             let render = db.render("run", id).unwrap().unwrap();

@@ -202,11 +202,13 @@ pub(super) fn prepare_sweep<'s>(
         jobs: cx.jobs,
         profile,
     };
-    let (focused, runtime_fingerprint) = if sweep.lane_exec.is_doc_only() {
+    // Hash after the last build, which may have re-uplifted support binaries,
+    // and before starting a harness's listing code.
+    let (focused, runtime_fingerprint, support_fingerprint) = if sweep.lane_exec.is_doc_only() {
         if timeout.is_some() {
             return Err(doc_only_timeout_refusal(sweep));
         }
-        (None, Vec::new())
+        (None, Vec::new(), check_cmd::support_fingerprint(&support)?)
     } else {
         // Lines that belong to one sweep say which, when several run.
         let label = cx.multi.then_some(sweep.label.as_str());
@@ -216,6 +218,7 @@ pub(super) fn prepare_sweep<'s>(
             return Ok(SweepOutcome::Done(RunReport::bare(Outcome::BuildFailed)));
         };
         let fingerprint = index.fingerprint()?;
+        let support_fingerprint = check_cmd::support_fingerprint(&support)?;
         let plan = plan_focused(
             &shape,
             name,
@@ -226,11 +229,8 @@ pub(super) fn prepare_sweep<'s>(
             project_root,
             label,
         )?;
-        (Some(plan), fingerprint)
+        (Some(plan), fingerprint, support_fingerprint)
     };
-    // Hashed after every build the sweep did: the pre-builds can be re-uplifted
-    // by the test build, and the file the tests read is whichever landed last.
-    let support_fingerprint = check_cmd::support_fingerprint(&support)?;
     Ok(SweepOutcome::Ready(Box::new(ReadySweep {
         sweep,
         attempt: attempt.clone(),
@@ -406,23 +406,18 @@ pub(super) fn plan_focused(
     // Direct execution would bypass a configured runner or misread a cross
     // build; refuse before running anything. Reuse that validated snapshot for
     // the launch envelope instead of reading config again.
-    let target = check_cmd::resolve_sweep_target(project_root, shape.sweep)?;
-    let launch_config = crate::rustflags::CargoLaunchConfig::discover_for(
-        project_root,
-        crate::rustflags::EffectiveEnv::new(env),
-        target
-            .as_ref()
-            .map(crate::target_platform::SweepTarget::facts),
-    )?;
-    check_cmd::refuse_configured_runner_with_config(&launch_config)?;
-    check_cmd::refuse_target_runner(shape.sweep, &launch_config)?;
-    let runtime = check_cmd::DirectRuntime::load_with_config(
-        project_root,
-        env,
-        index,
-        launch_config,
-        target,
-    )?;
+    let runtime = focused_runtime(shape.sweep, project_root, env, index)?;
+    let mut artifacts = Vec::with_capacity(binaries.len());
+    for b in binaries {
+        let hash = test_runner::hash_file(Path::new(&b.executable))
+            .map_err(|e| DevError::Build(format!("could not hash {}: {e}", b.executable)))?;
+        artifacts.push(check_cmd::PlannedArtifact::new(
+            None,
+            check_cmd::BinaryUnit::of(b),
+            b.executable.clone(),
+            hash,
+        ));
+    }
     // `exclude_tests` leaves its targets out of the search; the prebuild's
     // artifacts (and so the re-verification) still hold every harness built.
     let searched_binaries: Vec<check_cmd::TestBinary> =
@@ -440,9 +435,9 @@ pub(super) fn plan_focused(
             labels.join(", ")
         ));
     }
-    let mut listed: Vec<(&check_cmd::TestBinary, Vec<String>)> = Vec::new();
+    let mut listed = Vec::new();
     for b in &split.eligible {
-        let names = focused::discover(b, &runtime, env)
+        let discovery = focused::discover(b, &runtime, env)
             // The detailed error names the harness and command; prefix the
             // sweep so it is one line, not a second generic console line.
             .map_err(|error| match error {
@@ -450,17 +445,17 @@ pub(super) fn plan_focused(
                     DevError::Build(format!("test {}: {msg}", shape.sweep.label))
                 }
                 other => other,
-            })?
-            .into_iter()
-            .map(|l| l.name)
-            .collect();
-        listed.push((b, names));
+            })?;
+        listed.push((*b, discovery));
     }
 
     // A sweep that selects its targets was configured to be a subset, so a
     // name matching all of it is what that configuration permits - the
     // refusal guards the package-wide search only.
-    let every: Vec<String> = listed.iter().flat_map(|(_, n)| n.iter().cloned()).collect();
+    let every: Vec<String> = listed
+        .iter()
+        .flat_map(|(_, discovery)| discovery.names.iter().cloned())
+        .collect();
     if shape.sweep.lane_filters().targets.is_empty() && matches_whole_suite(&every, name) {
         return Err(DevError::Config(format!(
             "`{name}` matches all {} tests in package `{}` (sweep '{}'): brokkr test is for one \
@@ -474,40 +469,37 @@ pub(super) fn plan_focused(
     }
 
     let searched = listed.len();
-    let hits: Vec<(&check_cmd::TestBinary, Vec<String>)> = listed
-        .into_iter()
-        .filter_map(|(b, names)| {
-            let m: Vec<String> = names
-                .into_iter()
-                .filter(|t| focused::matches(t, name, false))
-                .collect();
-            (!m.is_empty()).then_some((b, m))
-        })
-        .collect();
-
     // Under `--timeout`, every matched (harness, test) is its own process,
     // run `--exact` on its full name: the raised cap is then always one
     // test's, and a blown one is charged to exactly that test.
     let mut runs = Vec::new();
-    for (b, m) in &hits {
-        let (cwd, envelope) = runtime.envelope(b, env)?;
+    let mut labels = Vec::new();
+    for (b, discovery) in listed {
+        let focused::Discovery { names, cwd, env } = discovery;
+        let matches: Vec<String> = names
+            .into_iter()
+            .filter(|t| focused::matches(t, name))
+            .collect();
+        if matches.is_empty() {
+            continue;
+        }
+        labels.push(b.label());
         let run = |names: Vec<String>, exact: Option<String>| HarnessRun {
             label: b.label(),
             program: b.executable.clone(),
             cwd: cwd.clone(),
-            env: envelope.clone(),
+            env: env.clone(),
             names,
             unit: check_cmd::BinaryUnit::of(b),
             exact,
         };
         if timeout {
-            runs.extend(m.iter().map(|t| run(vec![t.clone()], Some(t.clone()))));
+            runs.extend(matches.into_iter().map(|t| run(vec![t.clone()], Some(t))));
         } else {
-            runs.push(run(m.clone(), None));
+            runs.push(run(matches, None));
         }
     }
-    if !hits.is_empty() {
-        let labels: Vec<String> = hits.iter().map(|(b, _)| b.label()).collect();
+    if !labels.is_empty() {
         let one_each = if timeout && runs.len() > 1 {
             format!(
                 "; {} under --timeout, one process each",
@@ -519,21 +511,10 @@ pub(super) fn plan_focused(
         output::test_msg(&format!(
             "{}{} of {} {} a match: {}{one_each}",
             sweep_prefix(label),
-            hits.len(),
+            labels.len(),
             output::count(searched, "harness"),
-            if hits.len() == 1 { "holds" } else { "hold" },
+            if labels.len() == 1 { "holds" } else { "hold" },
             labels.join(", ")
-        ));
-    }
-    let mut artifacts = Vec::with_capacity(binaries.len());
-    for b in binaries {
-        let hash = test_runner::hash_file(Path::new(&b.executable))
-            .map_err(|e| DevError::Build(format!("could not hash {}: {e}", b.executable)))?;
-        artifacts.push(check_cmd::PlannedArtifact::new(
-            None,
-            check_cmd::BinaryUnit::of(b),
-            b.executable.clone(),
-            hash,
         ));
     }
     Ok(FocusedPlan {
@@ -623,10 +604,12 @@ pub(super) fn run_pre_build(
         })?;
 
     if captured.success() {
-        return Ok(Some(check_cmd::support_artifacts(
+        return check_cmd::checked_support_artifacts(
             &String::from_utf8_lossy(&captured.stdout),
             package,
-        )));
+        )
+        .map(Some)
+        .inspect_err(|_| output::run_msg(&line));
     }
     output::run_msg(&line);
 
@@ -926,7 +909,26 @@ pub(super) const WHOLE_SUITE_FLOOR: usize = 5;
 /// what discovery found across the package's eligible harnesses, benchmarks
 /// included.
 pub(super) fn matches_whole_suite(listed: &[String], name: &str) -> bool {
-    listed.len() >= WHOLE_SUITE_FLOOR && listed.iter().all(|t| t.contains(name))
+    listed.len() >= WHOLE_SUITE_FLOOR && listed.iter().all(|t| focused::matches(t, name))
+}
+
+pub(super) fn focused_runtime(
+    sweep: &PlannedSweep,
+    project_root: &Path,
+    env: &[(&str, &str)],
+    index: check_cmd::BuildRuntimeIndex,
+) -> Result<check_cmd::DirectRuntime, DevError> {
+    let target = check_cmd::resolve_sweep_target(project_root, sweep)?;
+    let launch_config = crate::rustflags::CargoLaunchConfig::discover_for(
+        project_root,
+        crate::rustflags::EffectiveEnv::new(env),
+        target
+            .as_ref()
+            .map(crate::target_platform::SweepTarget::facts),
+    )?;
+    check_cmd::refuse_configured_runner_with_config(&launch_config)?;
+    check_cmd::refuse_target_runner(sweep, &launch_config)?;
+    check_cmd::DirectRuntime::load_with_config(project_root, env, index, launch_config, target)
 }
 
 /// A sweep's environment pairs and the cargo args that ride with them.
@@ -1053,16 +1055,6 @@ fn profile_inputs(
         sweep: sweep_profile,
         configured: test_cfg.map(|t| t.debug),
     }
-}
-
-/// The resolved profile as the dev/release boolean some callers compare.
-#[cfg(test)]
-pub(super) fn resolve_debug(
-    profile_override: Option<bool>,
-    test_cfg: Option<&crate::config::TestConfig>,
-    sweep_profile: Option<crate::config::SweepProfile>,
-) -> bool {
-    resolve_profile(profile_override, test_cfg, sweep_profile) == SweepProfile::Dev
 }
 
 /// Resolve the cargo package name in precedence order:

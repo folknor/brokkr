@@ -146,28 +146,25 @@ pub(crate) fn collect_clean_approval(
     subject: &str,
     build_root: &Path,
     included_config_files: &[std::path::PathBuf],
+    approved_baseline_root: Option<&Path>,
 ) -> Result<GitInfo, DevError> {
-    let deadline = git::ReadDeadline::Standard;
-    let commit = git::head(build_root, deadline)?;
-    let state = git::TreeState::read_measurement_with_deadline(
-        build_root,
-        included_config_files,
-        deadline,
-    )?;
-    if state.for_measurement_with_deadline(deadline) {
-        return Err(DevError::Verify(format!(
+    let (commit, cleanliness) =
+        git::observe_measurement(build_root, included_config_files, approved_baseline_root)?;
+    match cleanliness {
+        git::Cleanliness::Clean => Ok(GitInfo {
+            commit,
+            is_clean: true,
+        }),
+        git::Cleanliness::Dirty => Err(DevError::Verify(format!(
             "{subject} approve requires a clean git tree"
-        )));
+        ))),
+        git::Cleanliness::Unknown(git::MeasurementUnknown::CheckoutMoved) => {
+            Err(DevError::Verify(format!(
+                "the checkout moved while checking {subject} approval provenance; retry approval"
+            )))
+        }
+        git::Cleanliness::Unknown(git::MeasurementUnknown::Git(error)) => Err(error),
     }
-    if git::head(build_root, deadline)? != commit {
-        return Err(DevError::Verify(format!(
-            "the checkout moved while checking {subject} approval provenance; retry approval"
-        )));
-    }
-    Ok(GitInfo {
-        commit,
-        is_clean: true,
-    })
 }
 
 /// Keep results available when we cannot certify that the checkout stayed
@@ -176,11 +173,13 @@ pub(crate) fn visual_checkout_changed(
     initial: &GitInfo,
     build_root: &Path,
     included_config_files: &[std::path::PathBuf],
+    approved_baseline_root: Option<&Path>,
 ) -> Result<bool, DevError> {
     if !initial.is_clean {
         return Ok(false);
     }
-    match git::collect_with_config_paths(build_root, included_config_files) {
+    match git::collect_with_config_paths(build_root, included_config_files, approved_baseline_root)
+    {
         Ok(current) => Ok(!current.is_clean || current.commit != initial.commit),
         Err(DevError::Interrupted) => Err(DevError::Interrupted),
         Err(error) => {

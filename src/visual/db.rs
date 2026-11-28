@@ -13,6 +13,7 @@ use rusqlite::{Connection, OptionalExtension, Row};
 use crate::clean::layout::ProjectState;
 use crate::error::DevError;
 
+use super::failure::VisualFailure;
 use super::status::Status;
 
 #[derive(Clone, Copy)]
@@ -155,6 +156,8 @@ pub(crate) struct ResultRow {
     /// row, a row written before the store recorded it, and every sluggrs row.
     pub(crate) viewport_width: Option<u32>,
     pub(crate) reference_id: Option<String>,
+    pub(crate) failure: Option<VisualFailure>,
+    pub(crate) capture_stderr: Option<String>,
 }
 
 pub(crate) struct SnapshotRender {
@@ -345,6 +348,42 @@ impl VisualDb {
         Ok(())
     }
 
+    pub(crate) fn insert_failure(
+        &self,
+        run_id: &str,
+        subject_id: &str,
+        failure: &VisualFailure,
+    ) -> Result<(), DevError> {
+        self.conn.execute(
+            &format!(
+                "INSERT INTO {} (run_id, {}, status, failure) VALUES (?1, ?2, ?3, ?4)",
+                self.layout.results, self.layout.id,
+            ),
+            rusqlite::params![
+                run_id,
+                subject_id,
+                Status::Error.as_str(),
+                serde_json::to_string(failure)?,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Capture finishes before rendering. Attach the advisory to the run
+    /// now and display it once there is a fixture result to put it under.
+    pub(crate) fn record_capture_stderr(
+        &self,
+        run_id: &str,
+        fixture_id: &str,
+        stderr: &str,
+    ) -> Result<(), DevError> {
+        self.conn.execute(
+            "INSERT INTO mechanical_capture_notes (run_id, fixture_id, stderr) VALUES (?1, ?2, ?3)",
+            [run_id, fixture_id, stderr],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn get_approval(&self, subject_id: &str) -> Result<Option<Approval>, DevError> {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {}, pixel_diff_pct, {}, {} \
@@ -407,12 +446,13 @@ impl VisualDb {
         pixel_diff_pct: Option<f64>,
         status: Status,
         render: &SnapshotRender,
+        failure: Option<&VisualFailure>,
     ) -> Result<(), DevError> {
         self.conn.execute(
             "INSERT INTO snapshot_results
              (run_id, snapshot_id, pixel_diff_pct, status, output_digest, adapter_name, backend,
-              input_digest)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+              input_digest, failure)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             rusqlite::params![
                 run_id,
                 snapshot_id,
@@ -422,6 +462,7 @@ impl VisualDb {
                 render.adapter,
                 render.backend,
                 render.input_digest,
+                failure.map(serde_json::to_string).transpose()?,
             ],
         )?;
         Ok(())
@@ -571,12 +612,18 @@ impl VisualDb {
     }
 
     pub(crate) fn run_results(&self, run_id: &str) -> Result<Vec<ResultRow>, DevError> {
+        let capture_stderr = if self.layout.is_litehtml() {
+            "(SELECT stderr FROM mechanical_capture_notes n
+              WHERE n.run_id = r.run_id AND n.fixture_id = r.fixture_id)"
+        } else {
+            "NULL"
+        };
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT run_id, {}, pixel_diff_pct, {}, status, {} \
-             FROM {} WHERE run_id = ?1",
+            "SELECT r.run_id, r.{}, r.pixel_diff_pct, {}, r.status, {}, r.failure, {capture_stderr} \
+             FROM {} r WHERE r.run_id = ?1",
             self.layout.id,
-            self.layout.element_column(),
-            self.layout.reference_columns(""),
+            self.layout.qualified_element_column("r"),
+            self.layout.reference_columns("r."),
             self.layout.results,
         ))?;
         let rows = stmt.query_map(rusqlite::params![run_id], map_result_row)?;
@@ -603,7 +650,7 @@ impl VisualDb {
     ) -> Result<Option<ResultRow>, DevError> {
         // Exclude unfinished runs. NULL marks runs from before tracking.
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT r.run_id, r.{}, r.pixel_diff_pct, {}, r.status, {} \
+            "SELECT r.run_id, r.{}, r.pixel_diff_pct, {}, r.status, {}, NULL, NULL \
              FROM {} r JOIN {} runs ON runs.run_id = r.run_id \
              WHERE r.{} = ?1 AND (runs.completed IS NULL OR runs.completed = 1) \
              ORDER BY runs.timestamp DESC, runs.rowid DESC LIMIT 1",
@@ -630,7 +677,8 @@ impl VisualDb {
 /// `src/litehtml/db.rs`).
 /// 4 tracks sluggrs completion, render identity and baseline publication.
 /// 5 records the declared inputs of each sluggrs render; older rows keep NULL.
-const SCHEMA_VERSION: i64 = 5;
+/// 6 records structured failures and litehtml capture stderr.
+const SCHEMA_VERSION: i64 = 6;
 const LEGACY_IMPORT: &str = "results-db-visual-v1";
 
 struct LegacyRun {
@@ -726,7 +774,7 @@ fn initialize(conn: &Connection, layout: &Layout) -> Result<(), DevError> {
             run_id TEXT NOT NULL REFERENCES {}(run_id), \
             {} TEXT NOT NULL, \
             pixel_diff_pct REAL{result_element}, \
-            status TEXT NOT NULL{result_reference}, \
+            status TEXT NOT NULL{result_reference}, failure TEXT, \
             PRIMARY KEY (run_id, {})\
         );\
         CREATE TABLE IF NOT EXISTS {} (\
@@ -743,6 +791,12 @@ fn initialize(conn: &Connection, layout: &Layout) -> Result<(), DevError> {
 
 /// Adds every column and table a store created by an older layout lacks.
 fn add_missing_columns(conn: &Connection, layout: &Layout) -> Result<(), DevError> {
+    if !crate::db::store::column_exists(conn, layout.results, "failure")? {
+        conn.execute_batch(&format!(
+            "ALTER TABLE {} ADD COLUMN failure TEXT",
+            layout.results
+        ))?;
+    }
     if layout.is_sluggrs() && !crate::db::store::column_exists(conn, layout.runs, "adapter_name")? {
         conn.execute_batch(&format!(
             "ALTER TABLE {} ADD COLUMN adapter_name TEXT",
@@ -772,6 +826,14 @@ fn add_missing_columns(conn: &Connection, layout: &Layout) -> Result<(), DevErro
         ))?;
     }
     if layout.is_litehtml() {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS mechanical_capture_notes (
+                run_id TEXT NOT NULL REFERENCES mechanical_runs(run_id),
+                fixture_id TEXT NOT NULL,
+                stderr TEXT NOT NULL,
+                PRIMARY KEY (run_id, fixture_id)
+            );",
+        )?;
         for (table, column, kind) in [
             (layout.results, "viewport_width", "INTEGER"),
             (layout.results, "reference_id", "TEXT"),
@@ -1104,6 +1166,17 @@ fn map_run_summary(row: &Row<'_>) -> rusqlite::Result<RunSummary> {
 }
 
 fn map_result_row(row: &Row<'_>) -> rusqlite::Result<ResultRow> {
+    let failure = row
+        .get::<_, Option<String>>(7)?
+        .map(|json| serde_json::from_str(&json))
+        .transpose()
+        .map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                7,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?;
     Ok(ResultRow {
         run_id: row.get(0)?,
         subject_id: row.get(1)?,
@@ -1112,6 +1185,8 @@ fn map_result_row(row: &Row<'_>) -> rusqlite::Result<ResultRow> {
         status: row.get(4)?,
         viewport_width: row.get(5)?,
         reference_id: row.get(6)?,
+        failure,
+        capture_stderr: row.get(8)?,
     })
 }
 

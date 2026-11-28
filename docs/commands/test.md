@@ -90,10 +90,10 @@ the rest but left out of the search. Then:
    listing cut short, reads like a real, smaller listing. A JSON listing
    opens with a `discovery` record and closes with a `completed` record
    whose counts must agree with what it listed. A listing that fails, times
-   out (20s), leaves its output open after exiting, or never completes stops
-   the run with the command that produced it. brokkr never reads it as a
-   harness with no match. Listings run one at a time because concurrent
-   listing would run every harness's static constructors at once.
+   out (20s), loses either output stream, or never completes stops the run
+   with the command that produced it. brokkr never reads it as a harness
+   with no match. Listings run one at a time because concurrent listing
+   would run every harness's static constructors at once.
 2. **Matching.** brokkr applies libtest's own rule to the discovered names:
    the full name contains `NAME`, or equals it under `--exact`.
 3. **Execution.** Only the harnesses that hold a match run, each as its own
@@ -220,6 +220,9 @@ For doc-only sweeps, brokkr uses cargo's build status to identify
 `BUILD FAILED` even when the launch banner is absent. If cargo exits
 unsuccessfully without a build status, launch banner or test activity,
 brokkr can still infer a build failure from stderr error diagnostics.
+If the build succeeded or tests reported activity and the launch banner
+is missing, brokkr recovers filtered diagnostics from stderr. Those
+diagnostics go to the run log and also print on failure.
 
 There are no `sweep:` header lines. Every line that belongs to one sweep
 names it (`SWEEP: 44 harnesses built in 3.9s`, `SWEEP: 1 of 85 harnesses
@@ -262,8 +265,10 @@ its match line and the `PASS` footer.
 brokkr builds and discovers every sweep before the first test runs. Just
 before each sweep runs, brokkr builds it again and holds it to that record,
 since another sweep's build may have overwritten shared outputs, and
-discovery itself ran each harness's code. The second build is silent unless
-it fails or finds drift. A failure prints its command beside the
+discovery itself ran each harness's code. Brokkr also checks each matched
+harness's working directory and reconstructed Cargo environment against
+the listing. The recheck is silent unless it fails or finds drift.
+A failure prints its command beside the
 diagnostics, or names the sweep for an error before cargo reports. Drift
 re-prepares the sweep with full narration. Neither build prints cargo's
 warnings on success.

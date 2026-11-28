@@ -29,25 +29,18 @@ The shared lock and state resolver (also compiled into the rustc guard) accepts 
 Enforcement: resolve an absolute account context once and give each intentional policy a name. Run the same environment matrix across all binaries. Changing the live lock path needs coordinating with the guard.
 Reported by: lock, process-and-reservations, results-server-and-stores, config-cli-startup, host-fs-output, worktree-clean-git-deps, visual-projects, launch-and-install.
 
-## HOST-003 - An explicit user-config path that doesn't exist is silently dropped
-
-Sites: `src/config_parts/user.rs`, `src/env.rs`.
-An explicit missing path now warns and `env` reports loaded layers from startup provenance. `ConfigSources` still does not record why a layer was absent, so `env` resolves the path again to display absence.
-Enforcement: record the absence reason in `ConfigSources`.
-Reported by: host-fs-output.
-
 ## HOST-004 - Hostname observation is hidden in the config parser
 
 Sites: `src/config_parts/parser.rs`, `src/env.rs`, `src/bench/view.rs`, `../elivagar/crates/devkit/src/config.rs`, `../pbfhogg/crates/devkit/src/datasets.rs`.
-`gethostname` is cached for the whole process, failure included, with a fixed 256-byte buffer, no errno, and UTF-8 required. Host features silently become empty on failure, context bootstrap propagates the failure, and an unmatched host falls back silently in ordinary commands but warns in `env`. Elivagar reads `/proc/sys/kernel/hostname` instead, and pbfhogg requires a known host where brokkr defaults to an empty registry. `HostConfig.features` says "all builds", but the manual limits which build paths inherit features.
-Enforcement: a host adapter that reports the selected table and the reason for any fallback. Conformance fixtures for standalone consumers. Sibling sides filed as elivagar#15 and pbfhogg#86.
+One cached hostname read lives in `src/host/hostname.rs` with the OS error, and host selection distinguishes match, empty and unmatched. Sibling conformance fixtures and the host-features schema comment remain.
+Enforcement: shared fixtures with the elivagar and pbfhogg devkits.
 Reported by: config-cli-startup, host-fs-output, visual-projects.
 
 ## HOST-005 - Host data paths are resolved by three readers
 
 Sites: `src/config_parts/parser.rs`, `src/bench/view.rs`, `src/bench/runner/mod.rs`, `../elivagar/crates/devkit/src/config.rs`.
-The typed resolver and the bench Lua view each pick the host section and spell `data` and `data/scratch`. The view and elivagar each default `data/tilegen`. The runner lexically folds the scratch path before opening it while the Lua view keeps the original components, so a symlink followed by `..` can reach different directories. The view also prefers the explicit namespace on a raw table, which matters when a stored view is reconstructed outside current validation. A host `target` changes the path `env` displays while Cargo and clean use Cargo's target.
-Enforcement: resolve the host and its named path roles once, with provenance, and build the Lua projection from that. A symlink fixture. The elivagar side is filed as elivagar#15.
+`data`, `scratch` and `output` resolve through one owner with the Lua projection unchanged, and the runner keeps the configured scratch spelling. A symlink fixture and sibling path parity are open.
+Enforcement: a symlink fixture and shared fixtures with the sibling devkits.
 Reported by: bench, config-cli-startup, visual-projects.
 
 ## HOST-006 - Startup OS inputs are captured in several places
@@ -189,14 +182,12 @@ Some couplings are unchecked: the client's 330 s attempt against a 20 s read win
 Enforcement: typed policy catalogues per owner (purpose, unit, default, override) that generate the index and expose effective values. Inject clocks and sleepers. A source rule against new policy literals at call sites. Assert the relationships between coupled values.
 Reported by: all thirteen scopes.
 
-
 ## HOST-037 - Two ProcDirectory types and two PackageSource types
 
 Sites: `src/sidecar.rs`, `src/process/inflight.rs`, `src/check_cmd/`, `src/cargo/metadata.rs`.
 `ProcDirectory` exists in both the sidecar (namespace check, `openat` with `O_NOFOLLOW`) and the lock-wait snapshot (`ProcStat` identity, reads through `/proc/self/fd`). Separately, `check_cmd::PackageSource` and `cargo::metadata::PackageSource` are unrelated types with one name.
 Enforcement: one `process::ProcDirectory` with both checks, and rename the check-side type.
 Reported by: wave 10 reconciler (lateral).
-
 
 ## HOST-031 - Production-dead output and config paths
 

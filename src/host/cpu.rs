@@ -45,7 +45,7 @@ pub(crate) fn collect() -> CpuInfo {
         threads,
         frequency_range: read_freq_range(),
         boost: read_boost(),
-        governor: read_trimmed("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"),
+        governor: governor(),
     }
 }
 
@@ -92,9 +92,25 @@ fn read_boost() -> Option<String> {
     None
 }
 
-fn read_trimmed(path: &str) -> Option<String> {
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+/// One host-wide value only when the visible CPUFreq policies agree.
+pub(crate) fn governor() -> Option<String> {
+    let mut common = None;
+    for policy in std::fs::read_dir("/sys/devices/system/cpu/cpufreq").ok()? {
+        let policy = policy.ok()?;
+        let name = policy.file_name();
+        if !name
+            .to_str()
+            .and_then(|name| name.strip_prefix("policy"))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        {
+            continue;
+        }
+        let current = std::fs::read_to_string(policy.path().join("scaling_governor")).ok()?;
+        let current = current.trim();
+        if current.is_empty() || common.as_deref().is_some_and(|saved| saved != current) {
+            return None;
+        }
+        common.get_or_insert_with(|| current.to_owned());
+    }
+    common
 }

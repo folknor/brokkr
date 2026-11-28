@@ -414,7 +414,8 @@ fn render_in_flight(
         out.push_str(&format!("\n  brokkr itself {}", render_wait(wait)));
     }
     for row in rows {
-        let indent = "  ".repeat(row.depth + 1);
+        // Bound each row's indentation even for a deliberately deep tree.
+        let indent = "  ".repeat((row.depth + 1).min(16));
         let age = row
             .age_secs
             .map(|secs| format!(" {}", output::format_duration(std::time::Duration::from_secs(secs))))
@@ -501,8 +502,9 @@ fn run_backstop_cleanup(
 // process age is nowhere near u64's range, so neither cast can bite.
 #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn process_age_ms() -> u64 {
-    let ticks = crate::process::proc_starttime(std::process::id())
-        .map(|ticks| ticks.get() as f64);
+    let ticks = crate::process::ProcStat::read_self()
+        .ok()
+        .map(|stat| stat.start().get() as f64);
     let uptime = std::fs::read_to_string("/proc/uptime")
         .ok()
         .and_then(|s| s.split_whitespace().next().and_then(|u| u.parse::<f64>().ok()));

@@ -205,7 +205,7 @@ pub(super) fn make_stderr_forwarder(
         let want = if is_cargo_running_line(line) {
             in_test_phase = true;
             false
-        } else if line.trim_start().starts_with("Doc-tests ") {
+        } else if is_cargo_doctest_line(line) {
             in_test_phase = true;
             true
         } else if in_test_phase {
@@ -231,6 +231,31 @@ pub(super) fn make_stderr_forwarder(
     }
 }
 
+pub(super) fn is_cargo_doctest_line(line: &str) -> bool {
+    line.trim_start().starts_with("Doc-tests ")
+}
+
+/// Recover diagnostic blocks filtered before a missing launch banner.
+/// Cargo and rustdoc share stderr, and build status arrives on a different
+/// pipe. Replay after a failed run so a scheduling race between the drains
+/// cannot expose compiler warnings on a successful one.
+pub(super) fn suppressed_stderr_diagnostics<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+) -> String {
+    let mut in_block = false;
+    let mut diagnostics = Vec::new();
+    for line in lines {
+        let in_diagnostic = in_block || starts_compile_diagnostic(line);
+        if !keep_stderr_compile_line(line, &mut in_block)
+            && in_diagnostic
+            && !is_test_phase_noise(line)
+        {
+            diagnostics.push(line);
+        }
+    }
+    diagnostics.join("\n")
+}
+
 /// Pure-noise lines in the test phase of stderr: the backtrace hint
 /// (brokkr's footer already carries the panic message/location) and
 /// cargo's rerun suggestion (brokkr *is* the rerun tool).
@@ -240,12 +265,9 @@ pub(super) fn is_test_phase_noise(line: &str) -> bool {
         || t.starts_with("error: test failed, to rerun pass")
 }
 
-/// True for a genuine rustc compile error on stderr. Excludes cargo's
-/// test-failure line (`error: test failed, to rerun pass ...`) - that
-/// signals a *test* failure/crash, not a build failure, and a hard-crashing
-/// test (SIGABRT/stack-overflow) that never prints `test result:` must not be
-/// mislabeled `BUILD FAILED`. Cargo emits "test failed" (no "run"), so match
-/// that substring, mirroring `is_test_phase_noise`.
+/// Recognize a Cargo or rustc error diagnostic in the pre-build fallback.
+/// Cargo's "test failed" diagnostic identifies an execution failure even
+/// when a crash prevents libtest from writing a result.
 pub(super) fn stderr_indicates_compile_error(line: &str) -> bool {
     let t = line.trim_start();
     t.starts_with("error[") || (t.starts_with("error:") && !t.contains("test failed"))
@@ -319,10 +341,7 @@ pub(super) fn keep_stderr_compile_line(line: &str, in_block: &mut bool) -> bool 
         }
         return false;
     }
-    if trimmed.starts_with("warning:")
-        || trimmed.starts_with("error:")
-        || trimmed.starts_with("error[")
-    {
+    if starts_compile_diagnostic(trimmed) {
         *in_block = true;
         return false;
     }
@@ -345,6 +364,11 @@ pub(super) fn keep_stderr_compile_line(line: &str, in_block: &mut bool) -> bool 
         return false;
     }
     true
+}
+
+fn starts_compile_diagnostic(line: &str) -> bool {
+    let line = line.trim_start();
+    line.starts_with("warning:") || line.starts_with("error:") || line.starts_with("error[")
 }
 
 #[cfg(test)]

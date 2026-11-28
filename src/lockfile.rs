@@ -14,4 +14,4 @@ pub(crate) use self::lock::{
 pub(crate) use self::lock::{
     activity, cell_cursor_path, collector, observe, queue, queue_dir, report, total_lock_wait,
 };
-pub(crate) use self::lock::{escape_value, unescape_value};
+pub(crate) use self::lock::{escape_value, shell_quote, unescape_value};

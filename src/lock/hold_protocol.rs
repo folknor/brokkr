@@ -269,10 +269,11 @@ pub(super) fn acquire_at_with(
     // an exclusive compile lease that its own waiting parent is holding a share
     // of. Refusing loses that build; blocking loses the machine.
     //
-    // The marker is a convention, not a kernel fact: scrubbing the environment
-    // drops it while leaving the inherited descriptor open, and a helper can
-    // retain it after closing its own. It is the conservative direction in both
-    // cases - a refusal, never a hang.
+    // The marker is a convention, not a kernel fact. Dropping the marker can
+    // let a fresh acquisition wait until the compile drain times out. Keeping
+    // the marker can cause a conservative refusal after the last lease
+    // descriptor closes. Closing this process's descriptor alone cannot
+    // establish that a waiting ancestor released its copy.
     if crate::hold::inside_admitted_compilation() {
         return Err(DevError::Lock(LockError::acquisition(
             AcquireRefusal::InsideCompilation {
@@ -987,7 +988,7 @@ fn current_invocation_args() -> String {
         .join(" ")
 }
 
-fn shell_quote(arg: &std::ffi::OsStr) -> String {
+pub(crate) fn shell_quote(arg: &std::ffi::OsStr) -> String {
     use std::os::unix::ffi::OsStrExt as _;
 
     if let Some(word) = arg.to_str().filter(|s| !s.chars().any(char::is_control)) {

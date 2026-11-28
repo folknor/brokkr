@@ -27,9 +27,9 @@
 //!   exec phase. On failure the helper reports the phase over a local socket
 //!   as well as in the receipt.
 //! - `brokkr-launch --probe OUT EXE ARGS...`: cargo's runner for a probe.
-//!   Writes the working directory, the executable path and the complete
-//!   environment cargo gave it to `OUT`, then exits 0 without running
-//!   anything.
+//!   Writes the working directory, the executable path and the raw envp
+//!   entries cargo gave it to `OUT`, then exits 0 without running anything.
+//!   The parent validates the entries before using them as a map.
 //! - any other name (a copy placed as a `--with` peer's `BROKKR_WITH_EXE`):
 //!   reads `SELF.brokkr-plan` beside its own path and execs the plan's `exe`,
 //!   passing its own arguments through, with the plan's `set` environment
@@ -479,7 +479,8 @@ mod helper {
         len
     }
 
-    /// The key of `KEY=VALUE`, or the whole entry when it has no `=`.
+    /// Inherit mode also replaces a bare entry whose bytes match a set key.
+    /// Other raw entries pass through without map validation.
     fn key_of(entry: &[u8]) -> &[u8] {
         match entry.iter().position(|&b| b == b'=') {
             Some(i) => &entry[..i],
@@ -497,8 +498,8 @@ mod helper {
 
     /// A `KEY=VALUE` plan value as an entry; the key must not be empty.
     fn assignment(tag: &[u8], value: &'static [u8], idx: usize) -> Ent {
-        match value.iter().position(|&b| b == b'=') {
-            Some(key) if key > 0 => Ent::new(value.as_ptr(), key, idx),
+        match protocol::split_env_assignment(value) {
+            Some((key, _)) => Ent::new(value.as_ptr(), key.len(), idx),
             _ => die(b"a plan assignment is not KEY=VALUE", tag, 0),
         }
     }
@@ -593,7 +594,7 @@ mod helper {
                 }
                 protocol::SET => push_assign(&mut plan, false, assignment(tag, value, idx)),
                 protocol::BASE => push_assign(&mut plan, true, assignment(tag, value, idx)),
-                protocol::KEEP | protocol::PIN if value.is_empty() || value.contains(&b'=') => {
+                protocol::KEEP | protocol::PIN if !protocol::valid_env_key(value) => {
                     die(b"a plan key is empty or contains `=`", tag, 0)
                 }
                 protocol::KEEP => {
@@ -708,8 +709,10 @@ mod helper {
             }
             // SAFETY: as above.
             let bytes = unsafe { cstr(entry) };
-            if key_of(bytes) == key && bytes.len() > key.len() {
-                return bytes.get(key.len() + 1..);
+            if let Some((name, value)) = protocol::split_env_assignment(bytes)
+                && name == key
+            {
+                return Some(value);
             }
             i += 1;
         }
@@ -748,9 +751,8 @@ mod helper {
         field!(envp)[n] = core::ptr::null();
     }
 
-    /// The live environment as the caller's own lookups see it: entries that
-    /// are variables (`KEY=VALUE`, the key not empty), the first of each key
-    /// only, sorted by key.
+    /// Model the caller's variable lookups for the peer merge. Skip malformed
+    /// tokens and keep the first assignment for each key, sorted by key.
     fn live_map(live: *const *const u8) -> usize {
         let table = field!(live);
         let mut n = 0;
@@ -763,13 +765,11 @@ mod helper {
             }
             // SAFETY: as above.
             let bytes = unsafe { cstr(entry) };
-            if let Some(key) = bytes.iter().position(|&b| b == b'=')
-                && key > 0
-            {
+            if let Some((key, _)) = protocol::split_env_assignment(bytes) {
                 if n == table.len() {
                     die(b"too many environment entries", b"", 0);
                 }
-                table[n] = Ent::new(entry, key, i);
+                table[n] = Ent::new(entry, key.len(), i);
                 n += 1;
             }
             i += 1;
@@ -893,7 +893,10 @@ mod helper {
             die(b"cannot execute", name, r);
         }
         // glibc's execvp default for an unset PATH, which cargo's own spawn
-        // of the runner would use.
+        // of the runner would use. Runner lookup tests candidates by
+        // executing them, preserving that execvp behavior: a missing
+        // interpreter moves on to the next entry, and ENOEXEC takes the
+        // shell fallback.
         let search = env_value(field!(envp).as_ptr(), b"PATH").unwrap_or(b"/bin:/usr/bin");
         let mut last = ENOENT;
         // Without a directory change a relative entry stays relative, as glibc

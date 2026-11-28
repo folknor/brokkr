@@ -4,8 +4,11 @@
 // parallel.rs's module header for why cargo re-entry is unsound): after
 // the prebuild, each test binary is executed directly. Cargo does more
 // than exec a test binary, though - it launches it with a contract of cwd and
-// environment that real tests depend on - and this module is that contract,
-// reconstructed from the same sources cargo derives it from:
+// environment that real tests depend on. `cargo test --no-run` reports the
+// artifacts and build-script outputs but omits the per-test launch record.
+// A second cargo invocation can rebuild the artifacts, or resolve another
+// root unit set. Keep the reconstruction tied to the prebuild that supplied
+// the executables:
 //
 // - cwd = the owning package's root (a fixture test opening
 //   `tests/fixtures/x.json` passes under cargo, fails from the workspace root)
@@ -21,22 +24,21 @@
 //   metadata (unset manifest fields are EMPTY strings, not absent vars -
 //   cargo's documented behaviour)
 // - `cargo::rustc-env` values from the prebuild's `build-script-executed`
-//   messages, keyed by full package id. Not `OUT_DIR`: cargo exports it to
-//   build scripts and rustdoc only, never to a test process it launches, so a
-//   runtime `std::env::var("OUT_DIR")` is an error under cargo and must be one
-//   here (the compile-time `env!("OUT_DIR")` is baked into the binary anyway)
+//   messages, keyed by full package id
 // - runtime `CARGO_BIN_EXE_<name>` for the package's own bins (cargo 1.94+
 //   exposes these to the test process at runtime, not only via `env!`)
 // - `CARGO` = the cargo executable itself, resolved through rustup when rustup
 //   is the `cargo` on PATH: cargo exports its own resolved path, not the proxy
 //
-// Cargo-owned values are applied LAST, so a sweep's `[[check]] env` cannot
-// forge `CARGO_PKG_NAME` or `OUT_DIR` - matching cargo, where the caller's
-// environment does not override what cargo sets per package.
+// The order is caller and sweep environment, Cargo config `[env]`, package
+// and Cargo variables, build-script values, bin paths, then the loader path.
+// A build script can replace a package variable. Changing that order would
+// change the values tests already see on a collision.
 //
 // What is deliberately NOT reproduced:
-// - `CARGO_TARGET_TMPDIR`: compile-time only (`env!`) per cargo's contract;
-//   runtime reads are not part of the documented execution environment.
+// - Generated `OUT_DIR` and `CARGO_TARGET_TMPDIR` are compile-time inputs
+//   for a test. Values from the caller, config or build-script assignments
+//   still reach the test.
 // - Target runners (`[target.<triple>].runner`): a configured runner means
 //   direct execution would silently bypass a wrapper (qemu, wine, valgrind),
 //   so the direct-execution lanes REFUSE at resolution time instead - see
@@ -192,9 +194,9 @@ impl DirectRuntime {
         })
     }
 
-    /// The cwd and environment for one test binary, layered onto `env_refs`
-    /// (the sweep/project env). Returned env is complete: pass it as the
-    /// child's explicit env additions over brokkr's inherited environment.
+    /// The cwd and explicit environment overlay for one test binary,
+    /// including `env_refs` (the sweep/project env). The child still inherits
+    /// brokkr's process environment.
     ///
     /// Fails when the package's build script ran more than once in this build
     /// with different `rustc-env` output: the stream does not say which run the
@@ -213,24 +215,11 @@ impl DirectRuntime {
             binary.manifest_dir.clone()
         };
 
-        let mut env: Vec<(String, String)> = env_refs
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect();
         let effective_env = rustflags::EffectiveEnv::new(env_refs);
+        let mut env = crate::target_platform::cargo_config_env(effective_env, &self.launch_config.env);
 
-        // Cargo config [env]: force overrides, plain entries only fill holes -
-        // cargo's own rule. The entries are already merged per key across
-        // the chain, as cargo merges them, so each key appears once.
-        for entry in &self.launch_config.env {
-            if entry.force || !effective_env.contains(&entry.key) {
-                env.push((entry.key.clone(), entry.value.clone()));
-            }
-        }
-
-        // Cargo-owned per-package values, applied last so nothing above can
-        // forge them (later entries win when the child env is applied in
-        // order).
+        // Package variables win over the caller and config. Build-script
+        // assignments follow them, preserving the direct lane's precedence.
         env.push(("CARGO".into(), self.cargo.clone()));
         env.push((
             "CARGO_MANIFEST_DIR".into(),
@@ -274,18 +263,28 @@ impl DirectRuntime {
             }
         }
 
+        // Brokkr's environment stops changing after startup. Read the inherited
+        // fallback once for all listings and runs. The overlay is UTF-8, so an
+        // inherited non-UTF-8 tail has always been omitted. Passing its bytes
+        // through could make the loader find different libraries.
+        static INHERITED_LOADER_PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
         let existing = env
             .iter()
             .rev()
             .find(|(k, _)| k == "LD_LIBRARY_PATH")
-            .map(|(_, v)| v.clone())
-            .or_else(|| std::env::var("LD_LIBRARY_PATH").ok());
+            .map(|(_, v)| v.as_str())
+            .or_else(|| {
+                INHERITED_LOADER_PATH
+                    .get_or_init(|| std::env::var("LD_LIBRARY_PATH").ok())
+                    .as_deref()
+            });
         let libdir = match &self.target {
             Some(roots) => roots.libdir_for(&root_output(Path::new(&binary.executable)), &self.libdir)?,
             None => &self.libdir,
         };
         let search = cargo_search_path(binary, &self.linked_paths, libdir);
-        env.push(("LD_LIBRARY_PATH".into(), join_dylib_path(search, existing.as_deref())));
+        let loader_path = join_dylib_path(search, existing);
+        env.push(("LD_LIBRARY_PATH".into(), loader_path));
 
         Ok((cwd, env))
     }
@@ -331,9 +330,10 @@ fn root_output(executable: &Path) -> PathBuf {
     executable.parent().map_or_else(PathBuf::new, Path::to_path_buf)
 }
 
-/// The loader path cargo builds for a test executable, before the inherited
-/// value: link-search dirs inside the output dir (sorted), the output dir, the
-/// deps dirs, the toolchain libdir.
+/// The loader path before the inherited value. Cargo filters link-search
+/// paths by their directory components. Canonicalizing here would change
+/// which paths tests receive, and a build script can report a directory
+/// that does not exist yet.
 fn cargo_search_path(binary: &TestBinary, linked_paths: &[String], libdir: &str) -> Vec<String> {
     let exe = Path::new(&binary.executable);
     let root = root_output(exe);
@@ -353,9 +353,8 @@ fn cargo_search_path(binary: &TestBinary, linked_paths: &[String], libdir: &str)
     search
 }
 
-/// Append the inherited loader path, as cargo does - except that an inherited
-/// value already starting with cargo's own entries (brokkr run under cargo, or
-/// a nested run) is used as is, rather than doubled.
+/// Append the loader path tail. Like cargo, keep a value that already starts
+/// with the computed prefix as is, so nested runs preserve their search path.
 fn join_dylib_path(search: Vec<String>, existing: Option<&str>) -> String {
     let existing: Vec<String> = existing
         .filter(|e| !e.is_empty())
@@ -378,18 +377,20 @@ fn join_dylib_path(search: Vec<String>, existing: Option<&str>) -> String {
 /// way the proxy resolves it - from the project root, under the sweep's env, so
 /// a toolchain file or a `RUSTUP_TOOLCHAIN` the build saw is the one named. An
 /// inherited `CARGO` is not trusted: it names whatever cargo launched brokkr,
-/// which is not the one brokkr runs.
+/// which is not the one brokkr runs. Without a Cargo launch record the PATH
+/// hit (or bare `cargo`) is the fallback. Wrappers may select a different
+/// executable internally. Keep the fallback for callers that already use
+/// the current `CARGO` value.
 fn cargo_program(project_root: &Path, env: rustflags::EffectiveEnv<'_>) -> String {
     let path_var = env.get_os("PATH");
-    // The search `Command` does: the first EXECUTABLE `cargo`, a relative
-    // entry taken against where cargo is launched (`project_root`), and the
-    // result made absolute - a harness runs from its package directory, where
-    // a relative `CARGO` would name another file or none.
-    let Some(hit) = path_var.as_deref().and_then(|paths| {
-        std::env::split_paths(paths)
-            .map(|dir| project_root.join(dir).join("cargo"))
-            .find(|c| is_executable_file(c))
-    }) else {
+    // A candidate probe: the first executable `cargo`, a relative entry
+    // taken against where cargo is launched (`project_root`), and the result
+    // made absolute - a harness runs from its package directory, where a
+    // relative `CARGO` would name another file or none. A missing
+    // interpreter can make a real exec skip this candidate, and the prebuild
+    // supplies no launch record to say which one Cargo ran.
+    let Ok(hit) = crate::process::spawn::lookup_executable("cargo", project_root, path_var.as_deref())
+    else {
         return "cargo".into();
     };
     // The rustup proven to be the proxy is the one asked - not whichever
@@ -413,22 +414,6 @@ fn cargo_program(project_root: &Path, env: rustflags::EffectiveEnv<'_>) -> Strin
     hit.display().to_string()
 }
 
-/// A regular file this process may execute, which is what process launch
-/// requires of a PATH candidate before it moves on to the next. `access(2)`
-/// rather than the mode bits: an execute bit for someone else (`0641` on a
-/// file this user owns) is not one for this user.
-fn is_executable_file(path: &Path) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
-        return false;
-    }
-    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-        return false;
-    };
-    // SAFETY: a valid NUL-terminated path for the call's duration.
-    unsafe { libc::access(c.as_ptr(), libc::X_OK) == 0 }
-}
-
 /// Whether `cargo` is rustup's proxy: the same file (device and inode, through
 /// any symlink) as the `rustup` in its directory. rustup installs its proxies
 /// as hard links to itself.
@@ -445,6 +430,10 @@ fn is_rustup_proxy(cargo: &Path) -> bool {
 
 /// Every workspace member's manifest facts, keyed by full package id.
 fn workspace_pkg_meta(project_root: &Path) -> Result<HashMap<String, PkgRuntimeMeta>, DevError> {
+    // Keep the workspace metadata query under the invocation's environment.
+    // Switching it to the lane's PATH, CARGO_HOME or rustup settings can
+    // select another metadata provider and change the generated package
+    // values, or require a toolchain that the existing query never used.
     let metadata = crate::cargo::metadata::load(
         project_root,
         crate::cargo::metadata::Query::workspace(),

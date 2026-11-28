@@ -24,6 +24,7 @@ use crate::bench::external;
 use crate::bench::lua::{self, Abort, CallOptions, CallOutcome, HandleRef, Word};
 use crate::error::DevError;
 use crate::output::child::Ending;
+use crate::process::spawn::{ChildPolicy, ExactSpawnError};
 
 /// The builtins' side for one arm's preflight.
 pub(super) struct PreflightHost {
@@ -50,103 +51,105 @@ impl PreflightHost {
         env: &[(String, String)],
         deadline: Option<std::time::Duration>,
     ) -> Result<CallOutcome, Abort> {
-        let path = env
-            .iter()
-            .find(|(n, _)| n == "PATH")
-            .map(|(_, v)| v.clone())
-            .or_else(|| std::env::var("PATH").ok());
-        let program = match external::resolve(name, &self.cwd, path.as_deref()) {
+        let resolved = match external::ResolvedProgram::resolve(name, &self.cwd, env) {
             Ok(program) => program,
             Err(error) => {
                 return Ok(not_started(name, error.operation, None, error.to_string()));
             }
         };
-        let program_str = program.to_str().map(str::to_owned).ok_or_else(|| {
+        let program = resolved.path.as_path();
+        let program_str = program.to_str().ok_or_else(|| {
             Abort::Failed(format!(
                 "cannot start {name}: {} is not UTF-8",
-                crate::output::path(&program)
+                crate::output::path(program)
             ))
         })?;
         // The hold before the lease, which it would otherwise have to release.
         let hold = super::host::launch_hold()?;
-        let lease = crate::reservations::LaunchSpec::admit_child(&program)
+        let lease = crate::reservations::LaunchSpec::admit_child()
             .map_err(|e| Abort::Machinery(format!("cannot admit {name}: {e}")))?;
         let env: Vec<(&str, &str)> = env.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
         let arg_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let guard = crate::shutdown::SigtermGuard::install();
-        let command = crate::process::spawn::ChildPolicy::plain().exact(
-            &program_str,
+        let command = ChildPolicy::plain().exact(
+            &resolved.path,
             &arg_refs,
             Some(&self.cwd),
             &env,
+            resolved.inherited,
             crate::shutdown::ChildIsolation::ProcessGroup(&guard),
         );
         let start = Instant::now();
-        let child = command
-            .map_err(crate::process::spawn::ExactSpawnError::Setup)
-            .and_then(|mut command| {
+        let child = match command {
+            Ok(mut command) => {
                 command
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped());
-                crate::process::spawn::spawn_exact(command)
-            });
+                command.spawn_reserved(lease)
+            }
+            Err(error) => Err((ExactSpawnError::Setup(error), lease)),
+        };
         let child = match child {
             Ok(child) => child,
-            Err(error) => {
+            Err((error, lease)) => {
                 drop(guard);
                 // Never spawned: the lease has no holder to wait for.
                 drop(lease.finish());
-                return match error {
-                    crate::process::spawn::ExactSpawnError::Exec(error)
-                        if refuses_program(&error) =>
-                    {
-                        Ok(not_started(
-                            name,
-                            "execute",
-                            error.raw_os_error(),
-                            format!("execute: {program_str}: {error}"),
-                        ))
-                    }
-                    crate::process::spawn::ExactSpawnError::Exec(error) => Err(Abort::Machinery(
-                        format!("cannot start {name}: execute: {error}"),
-                    )),
-                    // The launch gate refused it under a committed stop.
-                    crate::process::spawn::ExactSpawnError::Setup(DevError::Interrupted) => {
-                        Err(Abort::Interrupted)
-                    }
-                    crate::process::spawn::ExactSpawnError::Setup(error) => {
-                        Err(Abort::Machinery(format!("cannot start {name}: {error}")))
-                    }
-                };
+                return start_failed(name, program_str, &error);
             }
         };
-        if let Some(hold) = &hold {
-            hold.set_child_pid(child.id());
-        }
-        let run = crate::output::child::supervise_child(
-            child,
-            name,
-            start,
-            deadline.map_or(
-                crate::output::child::ChildLimit::None,
-                crate::output::child::ChildLimit::Wall,
-            ),
-            crate::shutdown::ChildIsolation::ProcessGroup(&guard),
-            crate::output::child::ChildOptions {
-                capture_cap: crate::output::child::CaptureCap {
-                    stdout: PREVIEW_BYTES,
-                    stderr: PREVIEW_BYTES,
-                },
-                ..crate::output::child::ChildOptions::DEFAULT
+        let (run, released) = child.supervise(
+            |child| {
+                if let Some(hold) = &hold {
+                    hold.set_child_pid(child.id());
+                }
+                let run = crate::output::child::supervise_child(
+                    child,
+                    name,
+                    start,
+                    deadline.map_or(
+                        crate::output::child::ChildLimit::None,
+                        crate::output::child::ChildLimit::Wall,
+                    ),
+                    crate::shutdown::ChildIsolation::ProcessGroup(&guard),
+                    crate::output::child::ChildOptions {
+                        capture_cap: crate::output::child::CaptureCap {
+                            stdout: PREVIEW_BYTES,
+                            stderr: PREVIEW_BYTES,
+                        },
+                        ..crate::output::child::ChildOptions::DEFAULT
+                    },
+                    |_| None,
+                );
+                if let Some(hold) = &hold {
+                    hold.clear_child_pid();
+                }
+                drop(guard);
+                run
             },
-            |_| None,
+            |lease, _| lease.finish(),
         );
-        if let Some(hold) = &hold {
-            hold.clear_child_pid();
+        finished(name, program, run, released)
+    }
+}
+
+fn start_failed(name: &str, program: &str, error: &ExactSpawnError) -> Result<CallOutcome, Abort> {
+    match error {
+        ExactSpawnError::Exec(error) if refuses_program(error) => Ok(not_started(
+            name,
+            "execute",
+            error.raw_os_error(),
+            format!("execute: {program}: {error}"),
+        )),
+        ExactSpawnError::Exec(error) => Err(Abort::Machinery(format!(
+            "cannot start {name}: execute: {error}"
+        ))),
+        // The launch gate refused it under a committed stop.
+        ExactSpawnError::Setup(DevError::Interrupted) => Err(Abort::Interrupted),
+        ExactSpawnError::Setup(error) => {
+            Err(Abort::Machinery(format!("cannot start {name}: {error}")))
         }
-        drop(guard);
-        finished(name, &program, run, lease.finish())
     }
 }
 

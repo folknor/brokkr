@@ -59,7 +59,9 @@ const PREFIX: &str = "brokkr-";
 const OWNER_ATTR: &CStr = c"user.brokkr.acquisition-v1";
 const MAX_MEMBER_PIDS: usize = 65_536;
 const MAX_MEMBER_DEPTH: usize = 8;
-const MAX_MEMBER_DIRS: usize = 4_096;
+const MAX_WALK_DIRS: usize = 4_096;
+// Setup runs on the lock path. Keep the existing five levels below the parent.
+const MAX_LEFTOVER_DEPTH: usize = 5;
 /// A failed restore makes the process ineligible for another migration.
 static STRANDED: AtomicBool = AtomicBool::new(false);
 
@@ -168,7 +170,8 @@ fn setup(acq: &AcqId) -> Result<(HoldCgroup, CgroupView), SetupError> {
     select_parent(&mounts, &group, |path| {
         let (parent, identity) = check_parent(path, uid, original)?;
         if original.is_none() {
-            sweep_leftovers(parent.as_raw_fd(), 0);
+            let mut remaining_dirs = MAX_WALK_DIRS - 1; // Count the parent.
+            sweep_leftovers(parent.as_raw_fd(), 0, &mut remaining_dirs);
             original = Some(identity);
         } else {
             // The alias identifies the verified parent. Read our own
@@ -419,7 +422,7 @@ impl CgroupView {
             pids: Vec::new(),
             complete: true,
         };
-        let mut remaining_dirs = MAX_MEMBER_DIRS - 1; // Count the root.
+        let mut remaining_dirs = MAX_WALK_DIRS - 1; // Count the root.
         collect_pids(self.dir.as_raw_fd(), 0, &mut remaining_dirs, &mut out);
         // A PID can recur within one cgroup.procs read or across groups as
         // processes move. Count it once, while charging every occurrence to
@@ -473,13 +476,20 @@ fn append_member_pids(reader: impl BufRead, out: &mut Vec<u32>) -> bool {
     complete && out.len() < MAX_MEMBER_PIDS
 }
 
-/// Remove marked leftover groups under `dir`, bottom-up.
-fn sweep_leftovers(dir: RawFd, depth: usize) {
-    if depth > 4 {
+/// Remove marked leftover groups under `dir`, bottom-up. Charge every
+/// directory entry we could descend into, including unowned or unreadable
+/// entries, so a wide delegated parent cannot monopolize lock setup.
+fn sweep_leftovers(dir: RawFd, depth: usize, remaining_dirs: &mut usize) {
+    if depth == MAX_LEFTOVER_DEPTH || *remaining_dirs == 0 {
         return;
     }
-    let Ok(children) = subdirs(dir) else { return };
-    for child in children.flatten() {
+    let Ok(mut children) = subdirs(dir) else {
+        return;
+    };
+    while *remaining_dirs > 0 {
+        let Some(child) = children.next() else { break };
+        *remaining_dirs -= 1;
+        let Ok(child) = child else { continue };
         let Some(id) = child.to_str().and_then(|name| name.strip_prefix(PREFIX)) else {
             continue;
         };
@@ -493,7 +503,7 @@ fn sweep_leftovers(dir: RawFd, depth: usize) {
         if !has_owner_marker(child_fd, id.as_bytes()) {
             continue;
         }
-        sweep_leftovers(child_fd, depth + 1);
+        sweep_leftovers(child_fd, depth + 1, remaining_dirs);
         if let Ok(name) = CString::new(child.as_encoded_bytes()) {
             remove_group(dir, &name);
         }

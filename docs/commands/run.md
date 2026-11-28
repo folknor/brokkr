@@ -164,6 +164,10 @@ under the same process ID. So signals, process groups and the PID that
 `brokkr lock` reports all reach the program, or your runner, as they would
 under `cargo run`.
 
+The helper forwards inherited environment entries byte for byte, in order.
+For each key the launch plan sets, the helper replaces every entry for that
+key, including a bare entry with the same name.
+
 The helper is a small static executable with no ELF interpreter, so an
 `LD_PRELOAD` or library path in the program's launch environment can't run
 inside it. brokkr carries it built in and writes it to
@@ -228,8 +232,15 @@ checks the runner override before building a target for a launch probe.
 After building, it asks `cargo run` to invoke the helper in probe mode. The
 probe uses the build's directory, selection and environment, including the
 values already computed by `[cargo_env]`. The helper records the executable,
-working directory and full launch environment under
+working directory and every environment entry it receives under
 `~/.brokkr/launch/probes/`, then exits. brokkr removes the record after use.
+
+A direct launch uses a map of `KEY=VALUE` assignments. The first `=`
+separates the nonempty key from the value, which may be empty. Both retain
+their original bytes. brokkr refuses a probe with a malformed assignment or
+a repeated key. A saved `serve` environment follows the same assignment
+rules and stores the composed server environment separately from its cwd
+and executable.
 
 A direct launch refuses if cargo selects a runner or if brokkr can't prove
 its probe override applies. A build that injects rustflags through
@@ -312,10 +323,13 @@ brokkr never touches a lockfile the commit tracks. With no live lock, the
 worktree keeps the one it holds, or cargo resolves afresh. brokkr manages
 only the conventional layout, where each side's root `Cargo.toml` is its own
 workspace root: a `[workspace]` table, or a `[package]` naming no other
-workspace, with no directory above it declaring one. It doesn't detect a
-`resolver.lockfile-path` override. The run log says which case applied, and
-a script bench stores it with the file's digest after the build (`brokkr
-man results`).
+workspace, with no directory above it declaring one. If brokkr can't read or
+parse an ancestor manifest, it leaves lockfile resolution to Cargo. Reuse
+allows an untracked root lockfile. Automatic retention still counts it as a
+change when Git reports it. It doesn't detect a `resolver.lockfile-path`
+override. The run log says which case applied, and a script bench stores it,
+with the file's digest after the build for a regular lockfile in a managed
+layout (`brokkr man results`).
 
 Without `--commit` you would hand-roll the A/B with a second
 `CARGO_TARGET_DIR` or a tarball of the old source, and those leftovers pile
@@ -375,8 +389,8 @@ program with:
 A variable the caller set to exactly its starting value reads as
 untouched. Removing a variable only the peer's record holds is not
 expressible: launch `BROKKR_WITH_ARTIFACT` with an environment of your own
-for that. Where the caller's environment names a variable twice, the first
-entry counts, as a lookup in the caller would see it.
+for that. The peer launcher skips malformed caller entries and uses the
+first assignment for each key, as a lookup in the caller would.
 
 Two kinds of variable are exempt from the merge. `MAKEFLAGS`, `MFLAGS` and
 `CARGO_MAKEFLAGS` are the caller's live values, or absent. The variables
@@ -604,12 +618,13 @@ at run time. The project needs `objcopy` (binutils) on `PATH`.
 brokkr samples the commit and the clean bit once per package, under the
 lock and before the first cargo runs. It samples at the git top level of the
 package's own directory, which need not be the directory you ran install
-from. Clean follows the record rule `check` uses for invocation records,
-with two differences: submodule changes always count, whatever git config
-says, and a tracked file under `.brokkr` counts too. brokkr's own verified
-tree edits during the locked window, such as a moved toolchain pin or a
-filtered cargo config, don't count, since they are the project's configured
-install policy at that commit. `install` also refuses to run when
+from. brokkr checks HEAD before and after reading status. If HEAD moves
+during that sample, install stops before it publishes any binaries.
+Submodule changes, prose, config files and tracked files under `.brokkr`
+count as changes. Untracked `.brokkr` state and verified edits brokkr makes
+under the lock, such as a moved toolchain pin or a filtered cargo config,
+are exempt, since they are the project's configured install policy at that
+commit. `install` also refuses to run when
 `brokkr.toml` or a file it includes changed while it waited for the lock, so
 a moved checkout can't pair one commit's stamp with another's plan.
 
@@ -626,9 +641,10 @@ an error reading the
 checkout, brokkr fails before installing any package. If brokkr cannot write
 a stamp after installing a bin, it fails the command and names the bin.
 
-`brokkr --version` prints brokkr's own stamp and protocol. If the build
-finds its commit but cannot read Git status, it adds `-unknown` to the
-short hash in the banner.
+`brokkr --version` prints brokkr's own stamp and protocol. The banner shows
+the first nine hex digits of the commit as the build script saw it, with
+`-dirty` for changes Git reports, and `-unknown` when the script resolves
+HEAD but can't confirm its status.
 
 The `shipped:` lines read the guard and results server beside the running
 brokkr. Which guard Cargo uses depends on that invocation's config and

@@ -590,11 +590,12 @@ The block's run-level fields are these, in order:
   iteration lines and the child flagged `(measured)`.
 - **Host and conditions**.
 - **`history`**: the latest eligible command from the history snapshot at
-  run start, its age, and when `fstrim.timer` last fired. The display omits
-  a recorded command whose end follows the run start.
+  run start, its age, and when `fstrim.timer` last fired. The display skips
+  either entry when its timestamp follows the run start.
 - **Captured env**.
 - **Build**: as asked for and as resolved, with the root `Cargo.lock`'s
-  source and its digest after the build (`brokkr man run`, `--commit`).
+  source and, for a regular lockfile in a managed layout, its digest after
+  the build (`brokkr man run`, `--commit`).
 - **`rustflags`**: for a bench with `rustflags` (`brokkr man bench`, The
   build): the resolved tokens and how they were injected (the env variable
   and the whole value cargo received, or the `--config` arguments), or that

@@ -153,11 +153,14 @@ passes `--config` at the live `target."cfg(all())".rustdocflags` or
 `build.rustdocflags` layer. A unit that cargo gives no rustflags gets none of
 these either, such as a proc-macro crate under a `target` sweep.
 
-One case is unsupported. When a `target.*.rustdocflags` table in the cargo
-config has a selector brokkr can't evaluate, the flags go in
-`build.rustdocflags` on a guess, and the run warns once per sweep. If that
-table applies, rustdoc runs without the cfg. Setting `RUSTDOCFLAGS` in the
-sweep's `env` makes the placement exact.
+Cargo 1.97 and later read cfg-table `rustdocflags`. On earlier versions,
+rustdoc receives none of the flags brokkr adds at
+`target."cfg(all())".rustdocflags`.
+
+When a `target.*.rustdocflags` table in the cargo config has a selector brokkr
+can't evaluate, the flags go in `build.rustdocflags` on a guess, and the run
+warns once per sweep. If that table applies, rustdoc runs without the cfg.
+Setting `RUSTDOCFLAGS` in the sweep's `env` makes the placement exact.
 
 ### feature_unification
 
@@ -669,8 +672,9 @@ launch contract:
 - `CARGO_PKG_*`
 - runtime `CARGO_BIN_EXE_*`
 
-`OUT_DIR` isn't set, since cargo gives it to build scripts and rustdoc, never
-to a test. Direct execution is described in `brokkr man check`.
+The prebuild's generated `OUT_DIR` is a compile-time input. At runtime,
+`OUT_DIR` can come from the environment, cargo config or a build-script
+`rustc-env` assignment. See `brokkr man check` for direct execution.
 
 With no cargo re-entry, the lane is sound on every selection shape,
 `test_exclude_packages` included, and takes cargo's build lock only once.
@@ -798,6 +802,9 @@ can't run on. `brokkr env` prints a detected domain's core count on its
 `l3 domain:` line. When the domain is unavailable, the line reads
 `not detected` and brokkr counts physical cores across the affinity set
 for the default budget.
+
+The default budget groups CPUs by their SMT sibling masks. If a mask is
+unusable or the masks disagree, brokkr counts by package and core IDs.
 
 brokkr also caps the default budget by the cgroup v2 `cpu.max` quotas in the
 calling thread's group and its visible ancestors: quota divided by period,

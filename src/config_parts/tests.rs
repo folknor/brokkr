@@ -33,7 +33,11 @@ mod tests {
             .join(" ");
         let documented: Vec<&str> = list.split('`').skip(1).step_by(2).collect();
         let documented_set: std::collections::BTreeSet<_> = documented.iter().copied().collect();
-        let parser_set: std::collections::BTreeSet<_> = SECTIONS.iter().copied().collect();
+        let parser_set: std::collections::BTreeSet<_> = SECTIONS
+            .iter()
+            .copied()
+            .chain(project_config::PROJECT_SECTIONS.iter().map(|section| section.key))
+            .collect();
         assert_eq!(documented.len(), documented_set.len(), "duplicate documented key");
         assert_eq!(documented_set, parser_set, "config reference key universe drifted");
     }

@@ -2,6 +2,8 @@
 // sections, textlint presets, script checks, `[[check]]`, `[test]` profiles
 // and quarantine, install steps and datasets. `include!`d into `config.rs`.
 
+pub(crate) use crate::host::hostname::hostname;
+
 /// The obligations a profile claim places on config validation and check
 /// execution. Keep the complete-claim policy here so parsers and phases ask
 /// the same named question instead of interpreting `Certifies::Complete`
@@ -61,24 +63,6 @@ pub fn load(
     let config = parse_dev_config(&root, &sources)?;
     refuse_gate_scripts_without_gate(&config, sources.user_layer().map(|u| &u.script_check_names))?;
     Ok((project, config, project_config))
-}
-
-/// Describe host sections that all belong to other machines, or `None` when
-/// there are none or one matches `hostname`. Resolution deliberately falls
-/// back to defaults then - a config shared across machines (and CI) is the
-/// normal case - so this is reported where host data is inspected
-/// (`brokkr env`, a missing dataset) rather than on every config load, where
-/// it would be a standing warning on every command of every other machine.
-pub fn unmatched_host_note(config: &DevConfig, hostname: &str) -> Option<String> {
-    if config.hosts.is_empty() || config.hosts.contains_key(hostname) {
-        return None;
-    }
-    let mut configured = config.hosts.keys().map(String::as_str).collect::<Vec<_>>();
-    configured.sort_unstable();
-    Some(format!(
-        "no host section matches this machine ({hostname:?}); configured host sections: {}",
-        configured.join(", ")
-    ))
 }
 
 /// Parse a normal config from the user-wide layer alone, for a check run in a
@@ -1092,17 +1076,13 @@ fn parse_capture_env(
 
 /// Top-level keys owned by brokkr rather than hostnames. Composition consumes
 /// `include` before this parser sees the merged table; it stays here so the
-/// parser and the config reference share one key universe.
+/// parser and the config reference share one key universe. Project-owned
+/// sections are reserved too; their names live with their acceptance rule in
+/// `project_config::PROJECT_SECTIONS`.
 pub(crate) const SECTIONS: &[&str] = &[
     "project",
     "include",
     "host",
-    "litehtml",
-    "sluggrs",
-    "ratatoskr",
-    "piners",
-    "dellingr",
-    "mogwai",
     "dependency_rule",
     "check",
     "test",
@@ -1199,10 +1179,36 @@ fn parse_hosts(
 /// section. A script bench's resolved view (`crate::bench::view`) drops
 /// exactly these.
 pub(crate) fn is_host_key(key: &str, value: &toml::Value) -> bool {
-    if SECTIONS.contains(&key) {
+    if SECTIONS.contains(&key)
+        || project_config::PROJECT_SECTIONS
+            .iter()
+            .any(|section| section.key == key)
+    {
         return false;
     }
     value.is_table() || !VALUE_KEYS.contains(&key)
+}
+
+/// Select the raw host table and retain its key path for bench pin provenance.
+/// Stored run configs can predate current validation. For those tables the
+/// explicit namespace still wins, and other raw host fields stay available.
+pub(crate) fn raw_host_section<'a>(
+    composed: &'a toml::Table,
+    hostname: &str,
+) -> (Vec<String>, Option<&'a toml::Table>) {
+    if let Some(section) = composed
+        .get("host")
+        .and_then(toml::Value::as_table)
+        .and_then(|hosts| hosts.get(hostname))
+        .and_then(toml::Value::as_table)
+    {
+        return (vec!["host".into(), hostname.to_owned()], Some(section));
+    }
+    let section = composed
+        .get(hostname)
+        .filter(|value| is_host_key(hostname, value))
+        .and_then(toml::Value::as_table);
+    (vec![hostname.to_owned()], section)
 }
 
 /// Judge one host section as a config load judges `[host.<name>]`: its
@@ -2782,78 +2788,120 @@ fn matches_capture(name: &str, patterns: &[String]) -> bool {
 
 /// Return the default cargo features configured for the current host.
 pub fn host_features(config: &DevConfig) -> Vec<String> {
+    // Features are optional on callers that can build without a host name.
+    // Commands that need host paths or a recorded name return the read error.
     let Ok(name) = hostname() else {
         return Vec::new();
     };
-    config
-        .hosts
-        .get(&name)
+    select_host(config, &name)
+        .configured()
         .map(|h| h.features.clone())
         .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
-// Hostname
+// Host selection and paths
 // ---------------------------------------------------------------------------
 
-/// Get the current hostname via `libc::gethostname()`. Cached for the
-/// life of the process - the hostname doesn't change under us and the
-/// FFI call gets hit from the hot path (harness bootstrap, history
-/// init, host-feature resolution).
-pub fn hostname() -> Result<String, DevError> {
-    use std::sync::OnceLock;
-    static CACHED: OnceLock<Result<String, String>> = OnceLock::new();
-    CACHED
-        .get_or_init(|| {
-            let mut buf = [0u8; 256];
-            let ret = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
-            if ret != 0 {
-                return Err("gethostname failed".to_owned());
-            }
-            let len = buf
-                .iter()
-                .position(|&b| b == 0)
-                .ok_or_else(|| "hostname not null-terminated".to_owned())?;
-            String::from_utf8(buf[..len].to_vec())
-                .map_err(|e| format!("hostname is not utf-8: {e}"))
-        })
-        .clone()
-        .map_err(DevError::Config)
+/// The selected validated host, or why its settings use the defaults.
+pub(crate) enum HostSelection<'a> {
+    Matched(&'a HostConfig),
+    NoSections,
+    Unmatched(&'a HashMap<String, HostConfig>),
 }
 
-// ---------------------------------------------------------------------------
-// Path resolution
-// ---------------------------------------------------------------------------
-
-/// Resolve host-specific paths from config, with defaults for unknown hosts.
-/// Config alone: no cargo query, so it holds whatever state the code tree is
-/// in. The cargo target dir is not among them ([`host_target_dir`]).
-pub fn resolve_paths(config: &DevConfig, hostname: &str, project_root: &Path) -> ResolvedPaths {
-    let host = config.hosts.get(hostname);
-
-    let data_rel = host.and_then(|h| h.data.as_deref()).unwrap_or("data");
-
-    let scratch_rel = host
-        .and_then(|h| h.scratch.as_deref())
-        .unwrap_or("data/scratch");
-
-    let data_dir = resolve_relative(project_root, data_rel);
-    let scratch_dir = resolve_relative(project_root, scratch_rel);
-
-    let drives = host.and_then(|h| h.drives.clone());
-
-    let features = host.map(|h| h.features.clone()).unwrap_or_default();
-
-    let datasets = host.map(|h| h.datasets.clone()).unwrap_or_default();
-
-    ResolvedPaths {
-        hostname: hostname.to_owned(),
-        data_dir,
-        scratch_dir,
-        drives,
-        features,
-        datasets,
+pub(crate) fn select_host<'a>(config: &'a DevConfig, hostname: &str) -> HostSelection<'a> {
+    match config.hosts.get(hostname) {
+        Some(host) => HostSelection::Matched(host),
+        None if config.hosts.is_empty() => HostSelection::NoSections,
+        None => HostSelection::Unmatched(&config.hosts),
     }
+}
+
+impl<'a> HostSelection<'a> {
+    fn configured(&self) -> Option<&'a HostConfig> {
+        match self {
+            Self::Matched(host) => Some(*host),
+            Self::NoSections | Self::Unmatched(_) => None,
+        }
+    }
+
+    /// `env` asks for this note. Ordinary commands use the defaults quietly
+    /// because sharing config across hosts, including CI, is expected.
+    pub(crate) fn unmatched_note(&self, hostname: &str) -> Option<String> {
+        let Self::Unmatched(hosts) = self else {
+            return None;
+        };
+        let mut configured = hosts.keys().map(String::as_str).collect::<Vec<_>>();
+        configured.sort_unstable();
+        Some(format!(
+            "no host section matches this machine ({hostname:?}); configured host sections: {}",
+            configured.join(", ")
+        ))
+    }
+
+    pub(crate) fn resolve_paths(&self, hostname: &str, project_root: &Path) -> ResolvedPaths {
+        let host = self.configured();
+        let dirs = HostDataPaths::from_validated(host);
+        ResolvedPaths {
+            hostname: hostname.to_owned(),
+            data_dir: dirs.data_dir(project_root),
+            scratch_dir: dirs.scratch_dir(project_root),
+            drives: host.and_then(|h| h.drives.clone()),
+            features: host.map(|h| h.features.clone()).unwrap_or_default(),
+            datasets: host.map(|h| h.datasets.clone()).unwrap_or_default(),
+        }
+    }
+}
+
+/// Data paths as configured, with absence kept until a role's default is applied.
+/// Live commands start with a validated host. The bench view starts with the
+/// raw table so it can also project stored configurations and opaque values.
+pub(crate) struct HostDataPaths<'a> {
+    data: Option<&'a str>,
+    scratch: Option<&'a str>,
+    output: Option<&'a str>,
+}
+
+impl<'a> HostDataPaths<'a> {
+    fn from_validated(host: Option<&'a HostConfig>) -> Self {
+        Self {
+            data: host.and_then(|h| h.data.as_deref()),
+            scratch: host.and_then(|h| h.scratch.as_deref()),
+            output: host.and_then(|h| h.output.as_deref()),
+        }
+    }
+
+    pub(crate) fn from_raw(host: Option<&'a toml::Table>) -> Self {
+        let path = |key: &str| host.and_then(|h| h.get(key)).and_then(toml::Value::as_str);
+        Self {
+            data: path("data"),
+            scratch: path("scratch"),
+            output: path("output"),
+        }
+    }
+
+    // These paths are anchored independently at the project root. Preserve
+    // their components so the filesystem can follow a link before `..`.
+    pub(crate) fn data_dir(&self, root: &Path) -> PathBuf {
+        root.join(self.data.unwrap_or("data"))
+    }
+
+    pub(crate) fn scratch_dir(&self, root: &Path) -> PathBuf {
+        // Bench scripts read this spelling through config().host.scratch.
+        // Filesystem callers need the same components when they open it.
+        root.join(self.scratch.unwrap_or("data/scratch"))
+    }
+
+    pub(crate) fn output_dir(&self, root: &Path) -> PathBuf {
+        root.join(self.output.unwrap_or("data/tilegen"))
+    }
+}
+
+/// Resolve host-specific paths from config alone. A command that needs a
+/// Cargo target directory queries the checkout it acts on separately.
+pub fn resolve_paths(config: &DevConfig, hostname: &str, project_root: &Path) -> ResolvedPaths {
+    select_host(config, hostname).resolve_paths(hostname, project_root)
 }
 
 /// The host section's `target` (relative to `project_root`), else `cargo`,
@@ -2865,8 +2913,9 @@ pub fn host_target_dir(
     project_root: &Path,
     cargo: &Path,
 ) -> PathBuf {
-    match config.hosts.get(hostname).and_then(|h| h.target.as_deref()) {
-        Some(t) => resolve_relative(project_root, t),
+    let host = select_host(config, hostname).configured();
+    match host.and_then(|h| h.target.as_deref()) {
+        Some(t) => project_root.join(t),
         None => cargo.to_path_buf(),
     }
 }
@@ -2884,17 +2933,6 @@ pub fn all_dataset_keys(config: &DevConfig) -> Vec<String> {
         }
     }
     keys.into_iter().collect()
-}
-
-/// Resolve a potentially relative path against a base directory.
-/// Absolute paths are returned as-is.
-fn resolve_relative(base: &Path, rel: &str) -> PathBuf {
-    let p = Path::new(rel);
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        base.join(p)
-    }
 }
 
 #[cfg(test)]

@@ -1302,13 +1302,11 @@ type Signalling<'a> = (ChildIsolation<'a>, Option<&'a std::os::fd::OwnedFd>);
 /// capture (`brokkr serve`'s server, its streams on a file) until it exits on
 /// its own or a stop is requested.
 ///
-/// Every ending sends the group SIGKILL while the leader is still an unreaped
-/// child, so the pgid cannot name a recycled group: an own exit is observed
-/// with `WNOWAIT` first, and a stop goes through [`terminate_child`]'s SIGTERM,
-/// `grace`, SIGKILL. That is escalation, not a barrier, exactly as there: a
-/// killed member may outlive the leader's reap for a moment, and one that left
-/// the group is out of reach. `isolation` must be the process group the child
-/// was spawned into.
+/// An own exit is observed with `WNOWAIT` before the group SIGKILL, and a
+/// stop goes through [`terminate_child`]'s SIGTERM, `grace`, SIGKILL.
+/// If the wait fails, address the group only through a pidfd known to name
+/// this child. A killed member may outlive the leader's reap for a moment.
+/// Members that left the group remain for the serve carrier sweep.
 pub(crate) fn supervise_group_leader(
     mut child: std::process::Child,
     isolation: ChildIsolation<'_>,
@@ -1324,6 +1322,24 @@ pub(crate) fn supervise_group_leader(
         })
         .ok();
     let mut pidfd = group_fd.as_ref();
+    let mut observed_child = false;
+    let kill_group_after_wait_error = |observed_child| {
+        // A wait error loses the invariant behind numeric group signalling.
+        // Before using the pidfd, establish that the PID still named our
+        // child after we opened it. An inherited auto-reap disposition can
+        // otherwise let an early exit recycle it before pidfd_open.
+        if isolation.is_process_group()
+            && let Some(fd) = &group_fd
+            && (observed_child
+                || (crate::process::procfs_is_own_namespace()
+                    && crate::process::Pid::new(pid)
+                        .and_then(|pid| crate::process::ProcStat::read(pid).ok())
+                        .and_then(|stat| stat.parent())
+                        .is_some_and(|parent| parent.get() == std::process::id())))
+        {
+            crate::process::pidfd::signal_group(fd, libc::SIGKILL).ok();
+        }
+    };
     let reap = |child: &mut std::process::Child, ending: Option<Ending>| match child.wait() {
         Ok(status) => ending.unwrap_or_else(|| {
             Ending::from_status(&status).unwrap_or_else(|| {
@@ -1334,7 +1350,7 @@ pub(crate) fn supervise_group_leader(
     };
     loop {
         if crate::shutdown::is_shutdown_requested() {
-            terminate_child(
+            let grace_end = terminate_child(
                 &mut child,
                 (isolation, group_fd.as_ref()),
                 true,
@@ -1342,6 +1358,9 @@ pub(crate) fn supervise_group_leader(
                 DEADLINE_POLL_INTERVAL,
                 None,
             );
+            if grace_end == Grace::Unknown {
+                kill_group_after_wait_error(observed_child);
+            }
             return reap(&mut child, Some(Ending::Interrupted));
         }
         match leader_exited(pid) {
@@ -1356,8 +1375,9 @@ pub(crate) fn supervise_group_leader(
                 }
                 return reap(&mut child, None);
             }
-            Ok(false) => {}
+            Ok(false) => observed_child = true,
             Err(()) => {
+                kill_group_after_wait_error(observed_child);
                 child.kill().ok();
                 return reap(&mut child, None);
             }

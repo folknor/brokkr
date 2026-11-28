@@ -65,9 +65,9 @@ impl SluggrsConfig {
     }
 }
 
-/// Parse the required `[sluggrs]` section from the root table.
-pub(crate) fn parse(table: &toml::Table) -> Result<SluggrsConfig, DevError> {
-    let value = table.get("sluggrs").ok_or_else(|| {
+/// Parse and validate the required `[sluggrs]` section.
+pub(crate) fn parse(value: Option<&toml::Value>) -> Result<SluggrsConfig, DevError> {
+    let value = value.ok_or_else(|| {
         DevError::Config("missing required [sluggrs] section in brokkr.toml".into())
     })?;
     let config: SluggrsConfig = value
@@ -89,7 +89,7 @@ mod tests {
 
     fn parse_str(body: &str) -> Result<SluggrsConfig, DevError> {
         let table: toml::Table = toml::from_str(body).unwrap();
-        parse(&table)
+        parse(table.get("sluggrs"))
     }
 
     const BASE: &str = "[sluggrs]\nwidth = 64\nheight = 64\npixel_diff_threshold = 0.5\n\

@@ -246,6 +246,8 @@ impl SweepProfile {
 
 /// Stable key suffix for sweeps with the same configured rustflags tokens.
 /// An empty list adds no rustflags isolation.
+/// The suffix addresses the sweep recipe. Cargo fingerprints the effective
+/// compiler flags inside that directory, including placement and lint allows.
 pub fn rustflags_target_key(rustflags: &[String]) -> Option<String> {
     (!rustflags.is_empty())
         .then(|| crate::target_namespace::RustflagsKeyDomain::Sweep.key(rustflags))

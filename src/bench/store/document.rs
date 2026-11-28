@@ -484,8 +484,8 @@ pub enum ResetStage {
 }
 
 /// One iteration's host trace. Every time is `CLOCK_BOOTTIME` in
-/// microseconds, read just after the observation it stamps, so readings of
-/// one boot order and subtract across iterations and runs.
+/// microseconds, read just after the observation it stamps. Readings order
+/// and subtract across iterations and runs on the same boot and clock offset.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostTrace {
@@ -494,7 +494,8 @@ pub struct HostTrace {
     /// The block device sampled for the iteration's scratch; absent when it
     /// could not be resolved, and then no reading carries device counters.
     pub device: Option<Device>,
-    /// The cell cursor as this iteration found it before writing its own.
+    /// The predecessor seen before this iteration wrote its own cursor.
+    /// The live writer omits a same-boot ending with an unproven clock offset.
     pub previous: Option<Cursor>,
     /// Whether this iteration's in-progress cursor was written. When not,
     /// a later cell that names an earlier one as its predecessor may be

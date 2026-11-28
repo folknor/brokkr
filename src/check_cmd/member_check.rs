@@ -229,16 +229,11 @@ fn scan_artifacts(stdout: &str, package_id: &str) -> ArtifactScan {
     struct Artifact {
         reason: String,
         package_id: String,
-        target: ArtifactTarget,
+        target: cargo_json::ArtifactTarget,
         #[serde(default)]
         features: Vec<String>,
         #[serde(default)]
         profile: Option<ArtifactProfile>,
-    }
-    #[derive(serde::Deserialize)]
-    struct ArtifactTarget {
-        name: String,
-        kind: Vec<String>,
     }
     #[derive(serde::Deserialize)]
     struct ArtifactProfile {
@@ -460,10 +455,9 @@ fn probe_missing_bin(
     let events = cargo_json::parse_cargo_diagnostics(&stdout);
     let errors: Vec<_> = events.iter().filter(|d| d.is_error()).collect();
 
-    // Cargo's target-selection refusal, and it must name THIS target -
-    // a `requires the features` line about some other target is not an
-    // answer to the question asked. If cargo ever rephrases this, the
-    // match fails and the bin fails closed rather than being waived.
+    // Cargo reports missing required features in stderr without a structured
+    // target-selection reason. Require the probed bin's name and the known
+    // refusal text. If cargo rephrases it, the bin fails closed.
     if errors.is_empty()
         && stderr.contains("requires the features")
         && stderr.contains(&format!("`{bin}`"))

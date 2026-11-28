@@ -3,6 +3,7 @@
 use crate::clean::layout::ProjectState;
 use crate::error::DevError;
 use crate::visual::db::{self, DbSubject, VisualDb};
+use crate::visual::failure::VisualFailure;
 use crate::visual::status::Status;
 
 pub(crate) type Approval = db::Approval;
@@ -46,6 +47,24 @@ impl MechanicalDb {
         Ok(Self {
             inner: VisualDb::open(state, DbSubject::Litehtml)?,
         })
+    }
+
+    pub fn insert_failure(
+        &self,
+        run_id: &str,
+        fixture_id: &str,
+        failure: &VisualFailure,
+    ) -> Result<(), DevError> {
+        self.inner.insert_failure(run_id, fixture_id, failure)
+    }
+
+    pub fn record_capture_stderr(
+        &self,
+        run_id: &str,
+        fixture_id: &str,
+        stderr: &str,
+    ) -> Result<(), DevError> {
+        self.inner.record_capture_stderr(run_id, fixture_id, stderr)
     }
 
     /// Open litehtml's visual store for queries (`list`, `report`,

@@ -1,47 +1,65 @@
 #!/usr/bin/env python3
-"""Resolve every `brokkr man TOPIC SECTION` citation in the tree.
+"""Resolve literal, backticked brokkr man commands in the tree.
 
-Scans docs/, reference/, src/, README.md and AGENTS.md for the literal
-phrase, runs each distinct citation through the installed brokkr, and
-prints the ones that fail. Exit status is the number of failures, capped.
+Scans docs/, reference/, src/, README.md and AGENTS.md. Runs each distinct
+command and prints the ones that fail. Pass --brokkr with a binary built
+from this checkout to verify its docs. The default is brokkr on PATH.
+Exit status is the number of failures, capped.
 Topics are project-filtered, so a citation of another project's topic fails
 here as unavailable; the failure reason says which kind of failure it is.
 """
 
-import pathlib
+import argparse
+import bisect
 import re
 import subprocess
 import sys
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-PATTERN = re.compile(r"brokkr man ([a-z][a-z-]*) ([a-z_][a-z0-9_-]*)")
-SCAN = ["docs", "reference", "src", "README.md", "AGENTS.md"]
+sys.dont_write_bytecode = True
+from convention_inventory import ROOT, visible_paths
+
+# A literal command may wrap in Markdown or across Rust comment lines.
+SPACE = r"(?:[ \t]+|\n[ \t]*(?://[!/]?[ \t]*)?)"
+CITATION = re.compile(
+    rf"`brokkr{SPACE}man{SPACE}([a-z][a-z0-9-]*)"
+    rf"((?:{SPACE}(?:[a-z_][a-z0-9_-]*|--full))*)`"
+)
+WORD = re.compile(r"--full|[a-z_][a-z0-9_-]*")
 
 
 def files():
-    for entry in SCAN:
-        path = ROOT / entry
-        if path.is_file():
+    for path in visible_paths():
+        top = path.parts[0]
+        if (top in {"docs", "reference", "src"} and path.suffix in {".md", ".rs"}) or (
+            len(path.parts) == 1 and top in {"README.md", "AGENTS.md"}
+        ):
             yield path
-        elif path.is_dir():
-            for p in sorted(path.rglob("*")):
-                if p.suffix in (".md", ".rs") and p.is_file():
-                    yield p
+
+
+def citations(text):
+    line_breaks = [match.start() for match in re.finditer("\n", text)]
+    for match in CITATION.finditer(text):
+        command = (match.group(1), *WORD.findall(match.group(2)))
+        yield command, bisect.bisect_left(line_breaks, match.start()) + 1
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--brokkr", default="brokkr", help="binary to run")
+    args = parser.parse_args()
     seen = {}
     for path in files():
-        text = path.read_text(encoding="utf-8")
-        for lineno, line in enumerate(text.splitlines(), 1):
-            for m in PATTERN.finditer(line):
-                key = (m.group(1), m.group(2))
-                seen.setdefault(key, []).append(f"{path.relative_to(ROOT)}:{lineno}")
+        text = (ROOT / path).read_text(encoding="utf-8")
+        for command, lineno in citations(text):
+            seen.setdefault(command, []).append(f"{path}:{lineno}")
 
     failures = 0
-    for (topic, section), sites in sorted(seen.items()):
+    # The installed binary can lag the checkout, and one project cannot see
+    # every topic. Keep this opt-in until brokkr can resolve current-tree
+    # citations across its topic catalogue without rendering them.
+    for command, sites in sorted(seen.items()):
         proc = subprocess.run(
-            ["brokkr", "man", topic, section],
+            [args.brokkr, "man", *command],
             capture_output=True,
             text=True,
             cwd=ROOT,
@@ -49,7 +67,7 @@ def main():
         if proc.returncode != 0:
             failures += 1
             reason = (proc.stderr or proc.stdout).strip().splitlines()
-            print(f"FAIL {topic} {section}: {reason[-1] if reason else 'no output'}")
+            print(f"FAIL {' '.join(command)}: {reason[-1] if reason else 'no output'}")
             for site in sites:
                 print(f"    {site}")
     print(f"{len(seen)} citations, {failures} failing")

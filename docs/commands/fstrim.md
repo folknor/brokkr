@@ -65,9 +65,10 @@ sudo install -D -o root -g "$(id -gn)" -m 0750 \
 sudo setcap cap_sys_admin+ep /usr/local/libexec/brokkr-fstrim
 ```
 
-Repeat both steps after an upgrade that changes the helper's protocol.
-The `fstrim:` row of `brokkr env` reports the helper's probe result,
-including a protocol mismatch.
+An installed helper works with brokkr releases that speak its protocol.
+Repeat both steps after an upgrade that changes that protocol. The
+`fstrim:` row of `brokkr env` reports the helper's probe result, including
+a protocol mismatch.
 
 The mode `0750` and your group decide who may run the helper. Anyone who
 can run it can sync and trim any ext4 filesystem they can open a

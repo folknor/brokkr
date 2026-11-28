@@ -22,8 +22,10 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::ops::{Deref, DerefMut};
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 
 pub(crate) use crate::lockfile::observe::EXEC_ENV;
 
@@ -59,6 +61,21 @@ pub(crate) struct FullEnv {
 impl FullEnv {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn inherited() -> Self {
+        std::env::vars_os().collect()
+    }
+
+    /// Overlay explicit changes, including unsets, on the captured base.
+    fn apply(&mut self, command: &Command) {
+        for (name, value) in command.get_envs() {
+            if let Some(value) = value {
+                self.values.insert(name.to_owned(), value.to_owned());
+            } else {
+                self.values.remove(name);
+            }
+        }
     }
 }
 
@@ -145,6 +162,96 @@ pub(crate) struct FullEnvCommand {
     stamp_launch: bool,
 }
 
+/// A path that neither exec nor the child cwd can reinterpret as a lookup.
+#[derive(Debug)]
+pub(crate) struct AbsoluteExecutable(PathBuf);
+
+impl AbsoluteExecutable {
+    pub(crate) fn new(path: PathBuf) -> Option<Self> {
+        path.is_absolute().then_some(Self(path))
+    }
+
+    pub(crate) fn as_path(&self) -> &Path {
+        &self.0
+    }
+}
+
+/// Find the first regular, executable file using the caller's cwd and PATH.
+/// A slash bypasses PATH. Callers supply their own policy for an unset PATH.
+/// This probes candidates without executing them, so the kernel still
+/// decides whether the selected file and its interpreter can run.
+pub(crate) fn lookup_executable(
+    name: &str,
+    cwd: &Path,
+    path: Option<&OsStr>,
+) -> Result<PathBuf, String> {
+    if name.contains('/') {
+        let candidate = cwd.join(name);
+        check_executable(&candidate)
+            .map_err(|why| format!("{}: {why}", crate::output::path(&candidate)))?;
+        return Ok(candidate);
+    }
+    let Some(path) = path else {
+        return Err(format!("{name} cannot be looked up: the child has no PATH"));
+    };
+    let mut refused = Vec::new();
+    for entry in std::env::split_paths(path) {
+        let candidate = cwd.join(entry).join(name);
+        match check_executable(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(ExecutableRefusal::Absent) => {}
+            Err(why) => refused.push(format!("{} {why}", crate::output::path(&candidate))),
+        }
+    }
+    let mut reason = format!("{name} is not on PATH ({})", path.to_string_lossy());
+    if !refused.is_empty() {
+        reason.push_str(&format!("; found but not runnable: {}", refused.join(", ")));
+    }
+    Err(reason)
+}
+
+enum ExecutableRefusal {
+    Absent,
+    NotRegular,
+    NotExecutable,
+    Unreadable(std::io::Error),
+}
+
+impl std::fmt::Display for ExecutableRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Absent => f.write_str("does not exist"),
+            Self::NotRegular => f.write_str("is not a regular file"),
+            Self::NotExecutable => f.write_str("is not executable by this user"),
+            Self::Unreadable(e) => write!(f, "cannot be inspected: {e}"),
+        }
+    }
+}
+
+fn check_executable(candidate: &Path) -> Result<(), ExecutableRefusal> {
+    let meta = match std::fs::metadata(candidate) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ExecutableRefusal::Absent);
+        }
+        Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => {
+            return Err(ExecutableRefusal::Absent);
+        }
+        Err(e) => return Err(ExecutableRefusal::Unreadable(e)),
+    };
+    if !meta.is_file() {
+        return Err(ExecutableRefusal::NotRegular);
+    }
+    let Ok(path) = std::ffi::CString::new(candidate.as_os_str().as_bytes()) else {
+        return Err(ExecutableRefusal::Absent);
+    };
+    // SAFETY: a valid C string for the call's duration.
+    if unsafe { libc::access(path.as_ptr(), libc::X_OK) } != 0 {
+        return Err(ExecutableRefusal::NotExecutable);
+    }
+    Ok(())
+}
+
 impl ChildPolicy {
     pub(crate) const fn plain() -> Self {
         Self {
@@ -180,6 +287,15 @@ impl ChildPolicy {
             CargoProfile::Cargo { phase } => Self::cargo(phase),
         }
     }
+
+    /// Every key [`Self::render_env`] can write, including ones a particular
+    /// rendering leaves out: an engine's own config must not set them.
+    pub(crate) const EXTERNAL_TEST_POLICY_KEYS: &[&str] = &[
+        crate::hold::CAPABILITY_ENV,
+        crate::hold::RUSTC_INFO_CACHE_ENV,
+        crate::test_orphans::MARKER_ENV,
+        EXEC_ENV,
+    ];
 
     /// The brokkr-owned environment carried by this policy. Used when a
     /// subprocess engine, such as nextest, constructs the child itself.
@@ -260,20 +376,20 @@ impl ChildPolicy {
         })
     }
 
-    /// [`ChildPolicy::command`] for [`spawn_exact`]: `program` an absolute
-    /// path to execute as it is. What the caller may still set is only the
-    /// three streams, so nothing `spawn_exact` cannot reproduce in its own
-    /// `execve` (a cleared environment, an `arg0`) can reach it.
+    /// [`ChildPolicy::command`] for [`spawn_exact`], with the inherited
+    /// environment captured by the caller at executable lookup. The caller
+    /// can still set streams and add variables.
     pub(crate) fn exact(
         self,
-        program: &str,
+        program: &AbsoluteExecutable,
         args: &[&str],
         cwd: Option<&Path>,
         env: &[(&str, &str)],
+        inherited: FullEnv,
         isolation: ChildIsolation<'_>,
     ) -> Result<ExactCommand, DevError> {
-        self.command(program, args, cwd, env, isolation)
-            .map(|command| ExactCommand { command })
+        self.command(program.as_path(), args, cwd, env, isolation)
+            .map(|command| ExactCommand { command, inherited })
     }
 
     /// Clear inheritance and keep the plain child's non-environment policy.
@@ -353,7 +469,7 @@ pub(crate) fn spawn(
         mut inner,
         admission,
     } = command.into();
-    stamp(&mut inner);
+    stamp_launch_context(&mut inner);
     spawn_command(inner, &admission, on_spawn)
 }
 
@@ -362,9 +478,7 @@ pub(crate) fn spawn_full_env(
     on_spawn: Option<&dyn Fn(u32)>,
 ) -> Result<std::process::Child, DevError> {
     if command.stamp_launch {
-        stamp(&mut command.inner);
-    } else {
-        inherit_reservation(&mut command.inner);
+        stamp_launch_context(&mut command.inner);
     }
     spawn_command(command.inner, &command.admission, on_spawn)
 }
@@ -407,7 +521,6 @@ impl LaunchGuard {
     /// Refuse a launch during a stop, else register the child's gate
     /// as the command's last `pre_exec` step.
     fn arm(command: &mut Command, program: &str) -> Result<Self, DevError> {
-        use std::os::fd::AsRawFd as _;
         use std::os::unix::process::CommandExt as _;
         let (permit, reader, writer) = gate_parts(program)?;
         let signal = writer.as_raw_fd();
@@ -510,7 +623,6 @@ fn retry_marker_write(mut write: impl FnMut() -> std::io::Result<()>) -> std::io
 /// has returned, the child's marker is in the pipe or never will be. EOF
 /// and an empty non-blocking pipe both mean the child left no marker.
 fn read_marker(reader: &std::os::fd::OwnedFd) -> std::io::Result<Option<u8>> {
-    use std::os::fd::AsRawFd as _;
     let mut byte = [0u8; 1];
     loop {
         // SAFETY: a valid one-byte buffer and a borrowed descriptor.
@@ -541,9 +653,8 @@ pub(crate) const HOLD_BOUND_ENV: &[&str] = &[
 ];
 
 /// Spawn a process meant to outlive the current hold: the `brokkr serve`
-/// supervisor (`crate::serve`). It bypasses [`stamp`] entirely, so no launch
-/// cohort, capability or armed reservation reaches it, and the caller must not
-/// have applied a runtime policy (no parent-death, no orphan token). Before it
+/// supervisor (`crate::serve`). It bypasses [`stamp_launch_context`] and
+/// the caller supplies a command without runtime policy. Before it
 /// execs, the child leaves brokkr's session and process group (`setsid`), so
 /// no terminal signal and no group signal of brokkr's reaches it, and, where
 /// the hold runs inside its own accounting cgroup, moves into the holder's
@@ -556,7 +667,6 @@ pub(crate) fn spawn_detached(
     mut command: Command,
     keep: std::os::fd::RawFd,
 ) -> Result<std::process::Child, DevError> {
-    use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt as _;
 
     let program = command.get_program().to_string_lossy().into_owned();
@@ -577,10 +687,7 @@ pub(crate) fn spawn_detached(
             if libc::setsid() < 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            let flags = libc::fcntl(keep, libc::F_GETFD);
-            if flags < 0 || libc::fcntl(keep, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
+            super::exec_fd::clear_close_on_exec(keep)?;
             if let Some(dir) = cgroup_fd {
                 let procs = libc::openat(
                     dir,
@@ -610,24 +717,75 @@ pub(crate) fn spawn_detached(
     Ok(child)
 }
 
-/// Transfer an armed reservation without changing the command environment.
-fn inherit_reservation(command: &mut Command) -> bool {
-    // A reserved launch (`crate::reservations`): this child, and only this
-    // one, inherits the lease, requires a parent-death signal, and carries
-    // the orphan token so the next fresh hold can reap surviving descendants.
-    if let Some(fd) = crate::reservations::take_armed(command.get_program()) {
-        crate::reservations::inherit_in_child(command, fd);
-        crate::shutdown::die_with_parent(command);
-        return true;
-    }
-    false
+/// A reservation that can lend its descriptor to one child.
+pub(crate) trait SpawnLease {
+    fn child_fd(&self) -> Option<BorrowedFd<'_>>;
 }
 
-fn stamp(command: &mut Command) {
-    if inherit_reservation(command) {
-        crate::test_orphans::stamp(command);
+/// The spawned child and the lease to release after supervising it.
+#[derive(Debug)]
+pub(crate) struct ReservedChild<L> {
+    child: Child,
+    lease: L,
+}
+
+impl<L> ReservedChild<L> {
+    /// Supervise the child through reaping, then release its lease. The
+    /// release can use the supervisor's state, for example to drain a FIFO.
+    pub(crate) fn supervise<R, F>(
+        self,
+        supervise: impl FnOnce(Child) -> R,
+        finish: impl FnOnce(L, &mut R) -> F,
+    ) -> (R, F) {
+        let mut run = supervise(self.child);
+        let finished = finish(self.lease, &mut run);
+        (run, finished)
     }
-    stamp_launch_context(command);
+
+    #[cfg(test)]
+    pub(crate) fn into_parts_for_test(self) -> (Child, L) {
+        (self.child, self.lease)
+    }
+}
+
+fn spawn_with_lease<L: SpawnLease, E>(
+    lease: L,
+    setup_error: impl FnOnce(DevError) -> E,
+    spawn: impl FnOnce(RawFd) -> Result<Child, E>,
+) -> Result<ReservedChild<L>, (E, L)> {
+    let Some(fd) = lease.child_fd() else {
+        let error = DevError::Internal("a reserved launch has no lease descriptor".into());
+        return Err((setup_error(error), lease));
+    };
+    // The lease stays owned here until the command's spawn returns.
+    match spawn(fd.as_raw_fd()) {
+        Ok(child) => Ok(ReservedChild { child, lease }),
+        Err(error) => Err((error, lease)),
+    }
+}
+
+fn inherit_reservation(command: &mut Command, fd: RawFd) {
+    use std::os::unix::process::CommandExt as _;
+
+    // SAFETY: fcntl is async-signal-safe and touches only the child's copy
+    // of the descriptor table. spawn_with_lease owns the lease until
+    // the command's spawn returns.
+    unsafe {
+        command.pre_exec(move || super::exec_fd::clear_close_on_exec(fd));
+    }
+    crate::shutdown::die_with_parent(command);
+    crate::test_orphans::stamp(command);
+}
+
+#[cfg(test)]
+pub(crate) fn spawn_reserved_for_test<L: SpawnLease>(
+    mut command: Command,
+    lease: L,
+) -> Result<ReservedChild<L>, (DevError, L)> {
+    spawn_with_lease(lease, std::convert::identity, |fd| {
+        inherit_reservation(&mut command, fd);
+        spawn(command, None)
+    })
 }
 
 fn stamp_launch_context(command: &mut Command) {
@@ -676,19 +834,11 @@ impl CargoInputs {
 }
 
 fn collect_env(command: &Command, admission: Admission, stamp_launch: bool) -> FullEnv {
-    let mut values: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
-    for (name, value) in command.get_envs() {
-        if let Some(value) = value {
-            values.insert(name.to_owned(), value.to_owned());
-        } else {
-            values.remove(name);
-        }
-    }
-    FullEnv {
-        values,
-        admission,
-        stamp_launch,
-    }
+    let mut env = FullEnv::inherited();
+    env.apply(command);
+    env.admission = admission;
+    env.stamp_launch = stamp_launch;
+    env
 }
 
 /// Why [`spawn_exact`] started nothing.
@@ -713,13 +863,16 @@ pub(crate) enum ExactSpawnError {
 /// gate ([`LaunchGuard`]) runs just before that write and marks its refusal
 /// with a byte of its own, which is [`DevError::Interrupted`].
 pub(crate) fn spawn_exact(command: ExactCommand) -> Result<std::process::Child, ExactSpawnError> {
-    use std::os::fd::AsRawFd as _;
     use std::os::unix::process::CommandExt as _;
 
+    let ExactCommand {
+        command,
+        mut inherited,
+    } = command;
     let PreparedCommand {
         inner: mut command,
         admission,
-    } = command.command;
+    } = command;
     let program = command.get_program().to_string_lossy().into_owned();
     let setup = |error: std::io::Error| {
         ExactSpawnError::Setup(DevError::Spawn {
@@ -727,8 +880,9 @@ pub(crate) fn spawn_exact(command: ExactCommand) -> Result<std::process::Child, 
             error,
         })
     };
-    stamp(&mut command);
-    let exact = Exact::of(&command).map_err(setup)?;
+    stamp_launch_context(&mut command);
+    inherited.apply(&command);
+    let exact = Exact::of(&command, &inherited).map_err(setup)?;
     // The launch gate ([`LaunchGuard`]) shares this pipe: a refusal writes
     // its own byte where the exec stage writes `x`.
     let (permit, reader, writer) = gate_parts(&program).map_err(ExactSpawnError::Setup)?;
@@ -780,9 +934,20 @@ fn classify_exact_failure(
 /// here (a byte-valued path such as the marker FIFO) sits outside the policy.
 pub(crate) struct ExactCommand {
     command: PreparedCommand,
+    inherited: FullEnv,
 }
 
 impl ExactCommand {
+    pub(crate) fn spawn_reserved<L: SpawnLease>(
+        mut self,
+        lease: L,
+    ) -> Result<ReservedChild<L>, (ExactSpawnError, L)> {
+        spawn_with_lease(lease, ExactSpawnError::Setup, |fd| {
+            inherit_reservation(&mut self.command, fd);
+            spawn_exact(self)
+        })
+    }
+
     pub(crate) fn env(&mut self, name: &str, value: &OsStr) -> &mut Self {
         self.command.env(name, value);
         self
@@ -804,6 +969,18 @@ impl ExactCommand {
     }
 }
 
+impl FullEnvCommand {
+    pub(crate) fn spawn_reserved<L: SpawnLease>(
+        mut self,
+        lease: L,
+    ) -> Result<ReservedChild<L>, (DevError, L)> {
+        spawn_with_lease(lease, std::convert::identity, |fd| {
+            inherit_reservation(&mut self.inner, fd);
+            spawn_full_env(self, None)
+        })
+    }
+}
+
 /// The program, argv and environment of a command as C strings, with the
 /// pointer arrays `execve` takes, made before the fork so the child
 /// allocates nothing.
@@ -821,27 +998,18 @@ unsafe impl Send for Exact {}
 unsafe impl Sync for Exact {}
 
 impl Exact {
-    fn of(command: &Command) -> std::io::Result<Self> {
-        use std::os::unix::ffi::OsStrExt as _;
+    fn of(command: &Command, env: &FullEnv) -> std::io::Result<Self> {
         let c = |bytes: &[u8]| {
             std::ffi::CString::new(bytes)
                 .map_err(|_| std::io::Error::other("an argument or variable holds a NUL byte"))
         };
-        let mut env: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString> =
-            std::env::vars_os().collect();
-        for (name, value) in command.get_envs() {
-            match value {
-                Some(value) => env.insert(name.to_owned(), value.to_owned()),
-                None => env.remove(name),
-            };
-        }
         let mut strings = vec![c(command.get_program().as_bytes())?];
         strings.push(c(command.get_program().as_bytes())?);
         for arg in command.get_args() {
             strings.push(c(arg.as_bytes())?);
         }
         let argc = strings.len() - 1;
-        for (name, value) in &env {
+        for (name, value) in env {
             let mut pair = name.as_bytes().to_vec();
             pair.push(b'=');
             pair.extend_from_slice(value.as_bytes());
@@ -916,8 +1084,6 @@ mod exact_tests {
 
     #[test]
     fn marker_writes_preserve_the_byte_and_a_permanent_errno() {
-        use std::os::fd::AsRawFd as _;
-
         let (reader, writer) = std::io::pipe().unwrap();
         write_marker(writer.as_raw_fd(), GATE_REFUSED).unwrap();
         drop(writer);
@@ -959,12 +1125,14 @@ mod exact_tests {
     }
 
     fn exact(program: &str, args: &[&str], cwd: &Path) -> ExactCommand {
+        let program = AbsoluteExecutable::new(program.into()).unwrap();
         let mut command = ChildPolicy::plain()
             .exact(
-                program,
+                &program,
                 args,
                 Some(cwd),
                 &[("BROKKR_EXACT_TEST", "set")],
+                FullEnv::inherited(),
                 ChildIsolation::Inherit,
             )
             .unwrap();
@@ -1001,7 +1169,7 @@ mod exact_tests {
     /// Socket timeouts bound a test failure on either side of the handshake.
     fn park_before_stop(command: &mut Command, stop: fn()) -> std::thread::JoinHandle<()> {
         use std::io::{Read as _, Write as _};
-        use std::os::fd::{AsRawFd as _, OwnedFd};
+        use std::os::fd::OwnedFd;
         use std::os::unix::net::UnixStream;
         use std::os::unix::process::CommandExt as _;
 

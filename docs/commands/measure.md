@@ -699,7 +699,8 @@ acquisition. It sets a sticky stop flag that no guard clears and that refuses
 every further lock acquisition and build admission. It answers `accepted`,
 then sends itself SIGTERM. The answer goes first, because outside a guard
 that SIGTERM kills the holder at once. "Accepted" means that commitment, not
-completed termination.
+completed termination. A retry on the same live acquisition reports the same
+commitment and signal result without sending another signal.
 
 Because nothing crosses a PID namespace, this works from the host against a
 sandboxed holder and between sibling sandboxes. Codex and Claude Code run

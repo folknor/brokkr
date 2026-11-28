@@ -15,7 +15,7 @@
 // planner existed, and the audit collects the same lines instead.
 //
 // The audit's own findings live here too: `[[check]]` entries no lane
-// references, gate-only fixture lints no complete profile runs, package
+// references, gate-only entries no complete profile admits, package
 // selectors naming no workspace package, and absent `[lints] allow_exact`
 // paths.
 
@@ -328,7 +328,7 @@ pub(crate) fn cmd_check_audit(plan_inputs: &PlanInputs<'_>, a: &AuditInputs<'_>)
         output::run_msg(&line);
     }
     findings.extend(unreferenced_check_entries(plan_inputs.check_entries, plan_inputs.test_cfg));
-    findings.extend(unreachable_gate_fixture_lints(plan_inputs.gated.fixture_lints, plan_inputs.test_cfg));
+    report_unreachable_gate_entries(plan_inputs, &mut findings);
     let packages = audit_branch(&mut findings, "package selectors", || {
         workspace_selector_findings(root, a.dependency_rules, plan_inputs.quarantine, policy_block)
     })?;
@@ -639,23 +639,41 @@ fn unreferenced_check_entries(entries: &[CheckEntry], test_cfg: Option<&TestConf
         .collect()
 }
 
-/// Gate-only `[[fixture_lint]]` entries when no `[test.profiles]` entry
-/// certifies complete: only a complete claim runs them, so none ever does.
-fn unreachable_gate_fixture_lints(
-    entries: &[crate::config::FixtureLint],
-    test_cfg: Option<&TestConfig>,
-) -> Vec<String> {
-    let complete = test_cfg.is_some_and(|test| {
-        test.profiles.values().any(|profile| Claim::new(profile.certifies).enumerates_universe())
+/// Cadence reachability over the configured profiles. The parser already
+/// refuses a project-owned gate script in this case. User-wide scripts are
+/// valid across projects, so disclose them only in this project's audit.
+fn report_unreachable_gate_entries(i: &PlanInputs<'_>, findings: &mut Vec<String>) {
+    use crate::config::Cadence;
+
+    let complete = i.test_cfg.is_some_and(|test| {
+        test.profiles.values().any(|profile| Claim::new(profile.certifies).runs(Cadence::Gate))
     });
     if complete {
-        return Vec::new();
+        return;
     }
-    entries
-        .iter()
-        .filter(|entry| entry.when == crate::config::Cadence::Gate)
-        .map(|entry| format!("[[fixture_lint]] {:?}: no complete profile admits this gate-only entry", entry.name))
-        .collect()
+    let mut report = |key: &str, name: Option<&str>, when: Cadence| {
+        if when == Cadence::Gate {
+            let entry = name.map_or_else(|| key.to_owned(), |name| format!("{key} {name:?}"));
+            findings.push(format!("{entry}: no complete profile admits this gate-only entry"));
+        }
+    };
+    for entry in i.gated.fixture_lints {
+        report("[[fixture_lint]]", Some(&entry.name), entry.when);
+    }
+    if let Some(entry) = i.gated.member_check {
+        let key = if entry.only.is_some() {
+            "[bin] install_feature_check"
+        } else {
+            "[member_check]"
+        };
+        report(key, None, entry.when);
+    }
+    for entry in i.lint_sweeps {
+        report("[[lint_sweep]]", Some(&entry.name), entry.when);
+    }
+    for entry in i.script_checks {
+        report("[[script_check]]", Some(&entry.name), entry.when);
+    }
 }
 
 /// Package selectors that name no workspace package: every

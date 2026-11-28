@@ -412,22 +412,26 @@ fn publish_arm(
 /// every other directory there is one brokkr wipes or prunes by fixed name,
 /// outside the reservation gate (`reference/bench-resources.md`, Placement
 /// and cleanup). Compared lexically, `..` folded: a diagnostic for the one
-/// misplacement cheap to detect exactly, not the placement guarantee.
+/// misplacement cheap to detect exactly, not the placement guarantee. The
+/// returned container keeps the configured spelling.
 /// Report filesystem obstacles as observed now. The preflight or build can
 /// still prepare the directory, so only the placement rule refuses early.
 fn iteration_container(detection: &Detection, hostname: &str) -> Result<PathBuf, DevError> {
     let root = detection.project_root.as_path();
     let scratch = crate::config::resolve_paths(&detection.config, hostname, root).scratch_dir;
-    let container = fold(&crate::clean::layout::bench_iterations_container(&scratch));
+    // The configured spelling places the iterations, so the kernel follows
+    // a symlink before a later `..`; only the placement rule folds it.
+    let container = crate::clean::layout::bench_iterations_container(&scratch);
+    let folded_container = fold(&container);
     let state = crate::clean::layout::ProjectState::new(root);
     let (state_root, allowed) = (fold(state.root()), fold(&state.bench_iterations_dir()));
-    if container != allowed && container.starts_with(&state_root) {
+    if folded_container != allowed && folded_container.starts_with(&state_root) {
         return Err(DevError::Config(format!(
             "host {hostname}'s scratch {} puts bench iterations at {}, inside brokkr's state \
              root {}, where brokkr removes directories by fixed name: point scratch elsewhere, \
              or at {} itself",
             crate::output::path(&scratch),
-            crate::output::path(&container),
+            crate::output::path(&folded_container),
             crate::output::path(&state_root),
             crate::output::path(&state_root)
         )));
@@ -725,8 +729,9 @@ fn reap_confirmed(document: &store::RunDocument) -> Result<(), DevError> {
 }
 
 /// The pinned trim helper when any arm's `fstrim()` answered true, probed
-/// before anything is built: a host that cannot trim refuses the
-/// invocation here rather than failing its first iteration.
+/// before anything is built. The scratch path and retained-iteration scan
+/// belong to reset admission. Preflight or the build can prepare the path
+/// or release a directory that it still contains now.
 fn trim_helper(trims: &[bool]) -> Result<Option<crate::fstrim::Helper>, DevError> {
     if !trims.contains(&true) {
         return Ok(None);
@@ -1378,11 +1383,12 @@ impl Attempt<'_> {
                         })
                         .collect()
                 });
+                let source = build_root.lock_source();
                 document.build.lockfile = Some(store::Lockfile {
-                    source: lock_source(build_root.lock_source()),
+                    source: lock_source(source),
                     digest: None,
                 });
-                program = self.execute(build_root.as_path(), commit, document);
+                program = self.execute(build_root.as_path(), source, commit, document);
                 Ok(())
             },
         );
@@ -1440,7 +1446,7 @@ impl Attempt<'_> {
             argv: self.argv.clone(),
             conditions: store::Conditions {
                 kernel: crate::host::kernel::collect().version,
-                cpu_governor: crate::host::cpu::collect().governor,
+                cpu_governor: crate::host::cpu::governor(),
                 avail_memory_mb: crate::host::memory::host_available_mib(),
                 captured_env,
                 previous_command,
@@ -1486,12 +1492,13 @@ impl Attempt<'_> {
     fn execute(
         &self,
         build_root: &Path,
+        source: crate::worktree_lock::Source,
         commit: &crate::git::Commit,
         document: &mut store::RunDocument,
     ) -> Option<crate::launch::probed::Program> {
         let profile = self.profile();
         let features = document.build.features.clone();
-        let program = match self.build(build_root, &profile, &features, document) {
+        let program = match self.build(build_root, source, &profile, &features, document) {
             Ok(program) => program,
             Err(error) => {
                 document.outcome =
@@ -1569,6 +1576,7 @@ impl Attempt<'_> {
         !crate::git::TreeState::read_for_measurement(
             self.detection.build_root.as_path(),
             &self.detection.config.included_config_files,
+            crate::git::sluggrs_baseline_root(self.detection),
         )
         .is_some_and(|state| !state.for_measurement())
     }
@@ -1582,6 +1590,7 @@ impl Attempt<'_> {
     fn build(
         &self,
         build_root: &Path,
+        source: crate::worktree_lock::Source,
         profile: &crate::build::RustProfile,
         features: &[String],
         document: &mut store::RunDocument,
@@ -1622,10 +1631,7 @@ impl Attempt<'_> {
         // The bytes cargo built against, read once it succeeded: a seed may
         // have been amended to fit the manifests.
         if let Some(lock) = &mut document.build.lockfile {
-            lock.digest = crate::worktree_lock::digest(
-                build_root,
-                lock.source != store::LockSource::Unmanaged,
-            );
+            lock.digest = crate::worktree_lock::digest(build_root, source);
         }
         document.build.resolved = Some(store::ResolvedBuild {
             bin: built.target.clone(),

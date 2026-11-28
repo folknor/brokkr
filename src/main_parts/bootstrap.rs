@@ -138,6 +138,7 @@ fn reserves_stdout(command: &Command) -> bool {
             | Command::Results(cli::ResultsCmd { json: true, .. })
             | Command::Sidecar(_)
             | Command::Deps(cli::DepsCmd { json: true, .. })
+            | Command::Outline(_)
     )
 }
 
@@ -224,14 +225,20 @@ pub(crate) fn main() {
     // common interactive-foreground case; see `shutdown::isolate_process_group`.
     shutdown::isolate_process_group();
 
-    // The global invocation log keeps the commands that ran between
-    // measurements, including readers. A command's project hold policy does
-    // not determine this log's coverage. The history reader skips recording
-    // itself, and the clean preview and audit promise to leave state alone.
+    // Keep recovery and inspection independent of history I/O. Lock and
+    // bare guard only inspect, and kill's authority is for cancellation and
+    // signalling. Guard enrolment and removal are administrative writes.
     let record_history = audit.is_none()
         && !matches!(
             cli.command,
-            Command::History(_) | Command::Clean(cli::CleanCmd { dry_run: true, .. })
+            Command::History(_)
+                | Command::Clean(cli::CleanCmd { dry_run: true, .. })
+                | Command::Lock
+                | Command::Kill(_)
+                | Command::Guard(cli::GuardCmd {
+                    install: false,
+                    remove: false,
+                })
         );
 
     // Handlers return errors rather than exiting: all command-owned guards

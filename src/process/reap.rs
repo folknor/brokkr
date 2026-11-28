@@ -3,8 +3,63 @@
 
 use std::collections::{HashMap, HashSet};
 use std::os::fd::OwnedFd;
+use std::time::{Duration, Instant};
 
 use super::{BootId, ProcIdentity, ProcStat, identity_matches, pidfd};
+
+/// The two token-based reapers retry forks from an earlier census and always
+/// rescan before retiring a registration. They share a per-pass settle limit.
+pub(crate) const MARKER_REAP_PASSES: usize = 3;
+pub(crate) const MARKER_SETTLE_BUDGET: Duration = Duration::from_secs(1);
+pub(crate) const REAP_SAMPLE_LIMIT: usize = 8;
+
+/// Wait for the selected generations to finish dying. Keeping all of their
+/// pidfds open could exhaust the descriptor table and prevent later signals.
+/// The start ticks are checked on every poll, and this never sends a signal.
+pub(crate) fn settle_identified(processes: &[ProcIdentity], budget: Duration) {
+    const POLL: Duration = Duration::from_millis(5);
+    let started = Instant::now();
+    while started.elapsed() < budget
+        && processes.iter().any(|identity| {
+            ProcStat::read(identity.pid()).is_ok_and(|stat| {
+                stat.identity() == *identity && !matches!(stat.state(), 'Z' | 'X')
+            })
+        })
+    {
+        std::thread::sleep(POLL.min(budget.saturating_sub(started.elapsed())));
+    }
+}
+
+/// Counts every failure while retaining a fixed number of diagnostic samples.
+#[derive(Default, Debug)]
+pub(crate) struct ReapFailures {
+    count: usize,
+    samples: Vec<String>,
+}
+
+impl ReapFailures {
+    pub(crate) fn record(&mut self, describe: impl FnOnce() -> String) {
+        self.count += 1;
+        if self.samples.len() < REAP_SAMPLE_LIMIT {
+            self.samples.push(describe());
+        }
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.count
+    }
+}
+
+impl std::fmt::Display for ReapFailures {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.samples.join(", "))?;
+        let omitted = self.count - self.samples.len();
+        if omitted > 0 {
+            write!(f, ", {omitted} more")?;
+        }
+        Ok(())
+    }
+}
 
 /// Why an identity could not be bound to a pidfd.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,6 +70,20 @@ pub enum PidfdRefusal {
     OpenFailed(libc::c_int),
     /// The PID changed generation while the pidfd was being opened.
     IdentityChanged,
+}
+
+impl std::fmt::Display for PidfdRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unverified => f.write_str("could not verify the process identity"),
+            Self::OpenFailed(errno) => write!(
+                f,
+                "could not open a pidfd ({})",
+                std::io::Error::from_raw_os_error(*errno)
+            ),
+            Self::IdentityChanged => f.write_str("process changed identity during verification"),
+        }
+    }
 }
 
 /// A process identity pinned to its kernel pidfd.

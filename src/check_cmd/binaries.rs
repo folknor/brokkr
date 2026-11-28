@@ -12,6 +12,7 @@
 // full cargo launch envelope - see direct_runtime.rs - and so is the
 // process-isolated lane's; the sequential lane still executes through cargo.
 
+pub(crate) use crate::cargo_json::CargoRecord;
 use crate::executable_artifact::package_name_from_id;
 use crate::test_runner::ceilings::LISTING_WALL_TIMEOUT;
 
@@ -121,8 +122,9 @@ impl BuildRuntimeIndex {
     /// What the launch envelope is built from, as sorted lines a plan can
     /// hold and compare: every build script run's `out_dir`, `rustc-env`
     /// pairs and link-search dirs, and every support bin behind runtime
-    /// `CARGO_BIN_EXE_<name>` with the xxh3 of its content. Two equal
-    /// fingerprints give the same envelope for every binary. The contents of
+    /// `CARGO_BIN_EXE_<name>` with the xxh3 of its content. Equal
+    /// fingerprints cover the Cargo build-stream inputs. The launch envelope
+    /// also depends on Cargo config, package metadata and loader paths. The contents of
     /// the link-search directories are outside the fingerprint. Cargo names
     /// directories, and a recursive hash would include unrelated files and
     /// still miss libraries resolved through the inherited loader path.
@@ -276,7 +278,8 @@ fn parse_test_binaries(stdout: &str) -> (Vec<TestBinary>, BuildRuntimeIndex, boo
 }
 
 /// Incremental cargo artifact decoder. Keep only facts used by the inventory
-/// and launch envelope, and stop at cargo's terminal record.
+/// and launch envelope, and stop at cargo's terminal record. The inventory
+/// validates its own required fields before it can certify a build.
 #[derive(Default)]
 struct ArtifactStream {
     binaries: Vec<TestBinary>,
@@ -284,39 +287,11 @@ struct ArtifactStream {
     malformed: bool,
 }
 
-/// One cargo `--message-format=json` record on stdout, classified by its
-/// `reason`. The single decoder of cargo's `build-finished` terminator, shared
-/// by the artifact stream and `brokkr test`'s doc-run classifier.
-pub(crate) enum CargoRecord {
-    /// The terminator: its `success`, or `Err` when the record is malformed.
-    BuildFinished(Result<bool, ()>),
-    /// Any other cargo record, by reason.
-    Other(String),
-}
-
-impl CargoRecord {
-    /// `None` for a line that is not a reason-tagged JSON record (cargo also
-    /// permits plain text on stdout).
-    pub(crate) fn parse(line: &str) -> Option<Self> {
-        #[derive(serde::Deserialize)]
-        struct Record {
-            reason: String,
-        }
-        let record = serde_json::from_str::<Record>(line).ok()?;
-        if record.reason != "build-finished" {
-            return Some(Self::Other(record.reason));
-        }
-        #[derive(serde::Deserialize)]
-        struct Finished {
-            success: bool,
-        }
-        Some(Self::BuildFinished(serde_json::from_str::<Finished>(line).map(|r| r.success).map_err(|_| ())))
-    }
-}
-
 impl ArtifactStream {
     /// Return the build status, or a malformed-record error, at the terminator.
     fn line(&mut self, line: &str) -> Option<Result<bool, ()>> {
+        // Only apply inventory rules after decoding a reason. Guessing from
+        // a broken line could reject a build over unrelated stdout.
         match CargoRecord::parse(line)? {
             CargoRecord::BuildFinished(status) => Some(status),
             CargoRecord::Other(reason) => {
@@ -337,7 +312,7 @@ impl ArtifactStream {
             #[serde(default)]
             manifest_path: Option<String>,
             #[serde(default)]
-            target: Option<ArtifactTarget>,
+            target: Option<cargo_json::ArtifactTarget>,
             #[serde(default)]
             profile: Option<ArtifactProfile>,
             #[serde(default)]
@@ -361,11 +336,6 @@ impl ArtifactStream {
             }
         }
 
-        #[derive(serde::Deserialize)]
-        struct ArtifactTarget {
-            name: String,
-            kind: Vec<String>,
-        }
         #[derive(serde::Deserialize)]
         struct ArtifactProfile {
             test: bool,
@@ -480,6 +450,10 @@ fn toolchain_libdir(
 /// Absence of rustc diagnostics is necessary (a real compile failure always
 /// has them) and nowhere near sufficient: cargo fails before rustc for
 /// manifest, resolution and config reasons unrelated to these flags.
+///
+/// Cargo writes option rejections to stderr before there is a structured
+/// build result. Keep the known spellings until Cargo exposes a stable code
+/// for the feature-unification rejection.
 ///
 /// Wrong in the safe direction by construction: an unrecognised rejection
 /// reads as an ordinary build failure.

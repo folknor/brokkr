@@ -1024,6 +1024,47 @@ function loadFixtureHtml(input, sourceCodeLocationInfo = false) {
 	return cheerio.load(html, { decodeEntities: false, sourceCodeLocationInfo });
 }
 
+function writeFixtureHtml(output, html) {
+	fs.mkdirSync(path.dirname(output), { recursive: true });
+	// Follow final symlinks as writeFile does, even if the target is absent.
+	let target = output;
+	let stat = fs.lstatSync(target, { throwIfNoEntry: false });
+	for (let links = 0; stat?.isSymbolicLink(); links++) {
+		if (links === 40) throw new Error(`too many symbolic links: ${output}`);
+		const link = fs.readlinkSync(target);
+		// Keep ".." for the filesystem to resolve across parent symlinks.
+		target = path.isAbsolute(link) ? link : `${path.dirname(target)}${path.sep}${link}`;
+		stat = fs.lstatSync(target, { throwIfNoEntry: false });
+	}
+	// Device and pipe destinations have stream semantics. Replacing their
+	// directory entries would destroy the destination.
+	if (stat && !stat.isFile()) {
+		fs.writeFileSync(target, html, "utf-8");
+		return;
+	}
+	if (stat) fs.accessSync(target, fs.constants.W_OK);
+
+	const staged = `${path.dirname(target)}${path.sep}.brokkr-html-${crypto.randomBytes(12).toString("hex")}.part`;
+	const fd = fs.openSync(staged, "wx", stat ? 0o600 : 0o666);
+	try {
+		try {
+			fs.writeFileSync(fd, html, "utf-8");
+			if (stat) fs.fchmodSync(fd, stat.mode & 0o777);
+			fs.fsyncSync(fd);
+		} finally {
+			fs.closeSync(fd);
+		}
+		fs.renameSync(staged, target);
+	} catch (error) {
+		try {
+			fs.unlinkSync(staged);
+		} catch {
+			// Preserve the write or publication error.
+		}
+		throw error;
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Prepare command
 // ---------------------------------------------------------------------------
@@ -1148,9 +1189,7 @@ async function cmdPrepare(input, output, opts) {
 	}
 
 	// 8. Pretty-print and write output.
-	const result = prettyPrint($);
-	fs.mkdirSync(path.dirname(output), { recursive: true });
-	fs.writeFileSync(output, result, "utf-8");
+	writeFixtureHtml(output, prettyPrint($));
 }
 
 // ---------------------------------------------------------------------------
@@ -1279,15 +1318,11 @@ function cmdExtract(input, output, opts) {
 			process.exit(1);
 		}
 
-		const result = buildExtractedDoc($, siblings.slice(fromIndex, toIndex + 1));
-		fs.mkdirSync(path.dirname(output), { recursive: true });
-		fs.writeFileSync(output, result, "utf-8");
+		writeFixtureHtml(output, buildExtractedDoc($, siblings.slice(fromIndex, toIndex + 1)));
 	} else if (opts.selector) {
 		// Single element extraction: --selector
 		const target = resolveOne($, opts.selector, "--selector");
-		const result = buildExtractedDoc($, target.toArray());
-		fs.mkdirSync(path.dirname(output), { recursive: true });
-		fs.writeFileSync(output, result, "utf-8");
+		writeFixtureHtml(output, buildExtractedDoc($, target.toArray()));
 	} else {
 		process.stderr.write("error: --selector or --from/--to is required\n");
 		process.exit(1);

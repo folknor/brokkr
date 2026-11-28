@@ -6,7 +6,7 @@ use std::path::Path;
 
 use crate::test_runner::{
     ExecutionFailure, ExecutionOutcome, KillCause, LaneVerdict, ObsEvent, ProtocolIssue, StreamEnd,
-    StreamOutcome, StreamSource, TestResult, lane_verdict,
+    StderrCaptureLoss, StreamOutcome, StreamSource, TestResult, lane_verdict,
 };
 use super::journal::{
     JournalReader, JournalRecord, StreamOrigin, Termination, TerminationCause, TerminationScope,
@@ -393,6 +393,7 @@ struct StreamState {
     stream_id: u64,
     lane: usize,
     origin: Option<StreamOrigin>,
+    stderr_loss: Option<StderrCaptureLoss>,
     kills: Vec<Termination>,
     reported_unattributed: bool,
     /// A decline record rather than a rustdoc stream: nothing ran on it.
@@ -631,7 +632,7 @@ fn reconcile_records(
     let mut first_termination: Option<Termination> = None;
     let mut spawn_failures: Vec<(usize, StreamOrigin)> = Vec::new();
     let mut failed_lanes = BTreeSet::new();
-    let mut build_failed = BTreeSet::new();
+    let mut build_failed = BTreeMap::new();
     // Per lane, whether it finished with nothing yet recorded that stopped
     // it - decided when its `LaneFinished` arrives, so a termination a later
     // lane caused does not reach back and unsettle a carrier that had ended.
@@ -670,6 +671,10 @@ fn reconcile_records(
                 st.lane = *lane;
                 if st.origin.is_none() {
                     st.origin = Some(origin.clone());
+                }
+                if let ObsEvent::StderrCaptureLost { reason } = event {
+                    st.stderr_loss = Some(*reason);
+                    return;
                 }
                 let (resolution, unit) = match origin {
                     StreamOrigin::Binary { resolution, unit, .. } => (resolution.clone(), unit.clone()),
@@ -782,7 +787,8 @@ fn reconcile_records(
                     | ObsEvent::Exited { .. }
                     | ObsEvent::Killed { .. }
                     | ObsEvent::RunFailed { .. }
-                    | ObsEvent::DoctestDeclined { .. } => {}
+                    | ObsEvent::DoctestDeclined { .. }
+                    | ObsEvent::StderrCaptureLost { .. } => {}
                     ObsEvent::AttributionRefused { refusal } => {
                         anomaly(
                             AnomalyKind::AttributionError,
@@ -851,9 +857,9 @@ fn reconcile_records(
                     || streams.values().any(|s| s.lane == *lane && !s.kills.is_empty());
                 lane_finished_clean.insert(*lane, !stopped);
             }
-            JournalRecord::LaneBuildFailed { lane } => {
+            JournalRecord::LaneBuildFailed { lane, resolutions } => {
                 failed_lanes.insert(*lane);
-                build_failed.insert(*lane);
+                build_failed.insert(*lane, resolutions.clone());
                 lane_finished_clean.insert(*lane, false);
             }
             JournalRecord::Opened { .. }
@@ -996,6 +1002,9 @@ fn reconcile_records(
             .map_or_else(|| format!("lane {}", st.lane), |l| l.label.clone());
         let observed = reduced(st, &lane_outcomes);
         let suffix = || name.as_ref().map_or_else(String::new, |n| format!(" ({n})"));
+        if let Some(reason) = st.stderr_loss {
+            truncated_streams.push(format!("{label}: stream {id}{} stderr {reason}", suffix()));
+        }
         match observed.and_then(StreamOutcome::end) {
             Some(StreamEnd::Cancelled) => truncated_streams.push(format!(
                 "{label}: stream {id}{} was cut short - brokkr stopped reading with the pipe open",
@@ -1154,7 +1163,13 @@ fn reconcile_records(
                     let detail = my_streams
                         .iter()
                         .find_map(|s| stream_kill(s))
-                        .or_else(|| build_failed.contains(&lane).then_some(Detail::BuildFailed))
+                        .or_else(|| {
+                            build_failed.get(&lane).is_some_and(|resolutions| {
+                                resolutions.as_ref().is_none_or(|rs| {
+                                    rs.contains(&key.resolution)
+                                })
+                            }).then_some(Detail::BuildFailed)
+                        })
                         .or_else(wider)
                         .or_else(|| {
                             my_streams.iter().find_map(|s| match reduced(s, &lane_outcomes)
@@ -1301,7 +1316,7 @@ mod tests {
             ],
             ..AccountingPlan::default()
         };
-        let build = JournalRecord::LaneBuildFailed { lane: 0 };
+        let build = JournalRecord::LaneBuildFailed { lane: 0, resolutions: None };
         let mut records = vec![
             serde_json::from_str(&serde_json::to_string(&build)?)?,
             serde_json::from_str(r#"{"record":"lane_finished","lane":1,"passed":false}"#)?,

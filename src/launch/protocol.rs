@@ -52,6 +52,20 @@ pub(crate) const EXEC_BUDGET: usize = 6 * 1024 * 1024;
 /// Room for a peer's two environments, plus the paths and tags.
 pub(crate) const PLAN_MAX: usize = 2 * EXEC_BUDGET + 64 * 1024;
 
+/// An environment key in a NUL-free token. Callers writing raw bytes also
+/// check for NUL before framing the token.
+pub(crate) fn valid_env_key(key: &[u8]) -> bool {
+    !key.is_empty() && !key.contains(&b'=')
+}
+
+/// Split a NUL-free OS environment token at its first `=`. Keys are nonempty
+/// and values may be empty. Both may contain non-UTF-8 bytes. The caller
+/// decides how to handle malformed tokens or repeated keys at its boundary.
+pub(crate) fn split_env_assignment(entry: &[u8]) -> Option<(&[u8], &[u8])> {
+    let equal = entry.iter().position(|&byte| byte == b'=')?;
+    (equal != 0).then_some((&entry[..equal], &entry[equal + 1..]))
+}
+
 #[derive(Debug)]
 pub(crate) enum RecordError {
     Magic,

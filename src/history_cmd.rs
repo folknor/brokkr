@@ -137,13 +137,22 @@ fn git_provenance(detection: &project::Detection) -> (Option<git::ShortCommit>, 
     let dirty = git::TreeState::read_measurement_with_deadline(
         root,
         detection.config_sources.included(),
+        git::sluggrs_baseline_root(detection),
         deadline,
     )
     .ok()
     .filter(|_| !deadline.expired() && !crate::shutdown::is_shutdown_requested())
     .and_then(|state| {
         let dirty = state.for_measurement_with_deadline(deadline);
-        (!deadline.expired() && !crate::shutdown::is_shutdown_requested()).then_some(dirty)
+        // The command's guards have dropped. Compare full HEADs around the
+        // status and blob reads before storing their dirtiness with a hash.
+        // This detects checkout movement that persists to the second read.
+        // A checkout that moves away and back, or edits under the same HEAD,
+        // can still race this best-effort sample.
+        (git::head(root, deadline).is_ok_and(|after| after == commit)
+            && !deadline.expired()
+            && !crate::shutdown::is_shutdown_requested())
+        .then_some(dirty)
     });
     (Some(commit.short()), dirty)
 }

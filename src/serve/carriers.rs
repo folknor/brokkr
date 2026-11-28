@@ -17,7 +17,10 @@
 use std::io;
 use std::path::Path;
 
-use crate::process::{Pid, ProcIdentity, ProcStat, ProcTable};
+use crate::process::{
+    Delivery, Generation, MARKER_REAP_PASSES, MARKER_SETTLE_BUDGET, Pid, ProcIdentity, ProcStat,
+    ProcTable, REAP_SAMPLE_LIMIT, ReapFailures, generation, kill_verified, settle_identified,
+};
 
 use super::Deadline;
 
@@ -70,13 +73,6 @@ fn scan_at(procfs: &Path, token: &str, exempt: Exempt) -> Scan {
     if let Some(reason) = table.incomplete() {
         return Scan::Unknown(reason.to_owned());
     }
-    let me = std::process::id();
-    let exemptions = crate::process::ReaperExemptions::from_parent_pairs(
-        me,
-        table
-            .iter()
-            .map(|(pid, stat)| (pid.get(), stat.parent().map_or(0, Pid::get))),
-    );
     let mut out = Vec::new();
     for (pid, stat) in table.iter() {
         let path = procfs.join(format!("{}/environ", pid.get()));
@@ -109,29 +105,63 @@ fn scan_at(procfs: &Path, token: &str, exempt: Exempt) -> Scan {
         out.push(Carrier {
             identity: stat.identity(),
             comm: stat.comm().to_owned(),
-            exempt: exempt == Exempt::Family && exemptions.contains(pid.get()),
+            exempt: false,
         });
+    }
+    if exempt == Exempt::Family && !out.is_empty() {
+        let exemptions = crate::process::ReaperExemptions::from_parent_pairs(
+            std::process::id(),
+            table
+                .iter()
+                .map(|(pid, stat)| (pid.get(), stat.parent().map_or(0, Pid::get))),
+        );
+        for carrier in &mut out {
+            carrier.exempt = exemptions.contains(carrier.identity.pid().get());
+        }
     }
     Scan::Known(out)
 }
 
-/// Scan-and-SIGKILL passes before a sweep reports what is left.
-const PASSES: usize = 3;
-/// How long a pass waits for what it signalled to finish dying.
-const SETTLE: std::time::Duration = std::time::Duration::from_secs(1);
+pub(super) fn describe_sample(carriers: &[Carrier]) -> String {
+    let mut names: Vec<_> = carriers
+        .iter()
+        .take(REAP_SAMPLE_LIMIT)
+        .map(|c| {
+            format!(
+                "{} {}",
+                crate::lockfile::observe::sanitize(&c.comm),
+                c.identity.pid().get()
+            )
+        })
+        .collect();
+    let omitted = carriers.len().saturating_sub(REAP_SAMPLE_LIMIT);
+    if omitted > 0 {
+        names.push(format!("{omitted} more"));
+    }
+    names.join(", ")
+}
 
 /// SIGKILL every non-exempt carrier of `token`, each through a pidfd opened
 /// between two verifications of its starttime, rescanning between passes so
 /// a child forked meanwhile is caught next round; return the final scan.
 pub(crate) fn sweep(token: &str, exempt: Exempt) -> Scan {
-    sweep_until(token, exempt, None)
+    let (scan, failures) = sweep_until(token, exempt, None);
+    if failures.count() > 0 {
+        crate::output::detail(&format!("serve carrier cleanup: {failures}"));
+    }
+    scan
 }
 
-pub(super) fn sweep_until(token: &str, exempt: Exempt, limit: Option<Deadline>) -> Scan {
+pub(super) fn sweep_until(
+    token: &str,
+    exempt: Exempt,
+    limit: Option<Deadline>,
+) -> (Scan, ReapFailures) {
+    let mut failures = ReapFailures::default();
     let mut last = scan(token, exempt);
-    for _ in 0..PASSES {
+    for _ in 0..MARKER_REAP_PASSES {
         let Scan::Known(carriers) = &last else {
-            return last;
+            break;
         };
         let targets: Vec<ProcIdentity> = carriers
             .iter()
@@ -139,28 +169,33 @@ pub(super) fn sweep_until(token: &str, exempt: Exempt, limit: Option<Deadline>) 
             .map(|c| c.identity)
             .collect();
         if targets.is_empty() {
-            return last;
+            break;
         }
-        for identity in &targets {
-            crate::process::kill_verified(*identity, libc::SIGKILL).ok();
-        }
-        let room = limit.map_or(SETTLE, |deadline| SETTLE.min(deadline.remaining()));
-        let settle = Deadline::new(std::time::Instant::now(), room);
-        while !settle.remaining().is_zero() {
-            if !targets.iter().any(|id| {
-                ProcStat::read(id.pid())
-                    .is_ok_and(|s| s.start() == id.start() && !matches!(s.state(), 'Z' | 'X'))
-            }) {
-                break;
+        for &identity in &targets {
+            match kill_verified(identity, libc::SIGKILL) {
+                Ok(Delivery::Unverified) if generation(identity) != Generation::Gone => {
+                    failures.record(|| {
+                        format!(
+                            "verify carrier PID {}: identity unavailable",
+                            identity.pid().get()
+                        )
+                    });
+                }
+                Err(error) => failures
+                    .record(|| format!("SIGKILL carrier PID {}: {error}", identity.pid().get())),
+                Ok(_) => {}
             }
-            settle.sleep(std::time::Duration::from_millis(5));
         }
+        let room = limit.map_or(MARKER_SETTLE_BUDGET, |deadline| {
+            MARKER_SETTLE_BUDGET.min(deadline.remaining())
+        });
+        settle_identified(&targets, room);
         last = scan(token, exempt);
         if limit.is_some_and(|deadline| deadline.remaining().is_zero()) {
             break;
         }
     }
-    last
+    (last, failures)
 }
 
 #[cfg(test)]

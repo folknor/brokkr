@@ -338,7 +338,8 @@ message is visible even for a deeply nested macro backtrace.
 A failed nextest pre-build prints the rendered compiler errors instead, with
 their notes and help, and omits that build's warning-level messages. The
 one-line form keeps a thirty-error run readable; a gate that turns into a
-scroll gets read as one.
+scroll gets read as one. Nextest writes its live reporter to stderr. A brokkr
+timeout line names the package, binary target and test.
 
 ### Diagnostic order
 
@@ -612,8 +613,9 @@ The audit prints each finding as a warning:
   `extends` or `lanes`, reported only where profiles exist. It isn't dead:
   without a `default_profile` a bare check and `brokkr test` select every
   entry, and `brokkr clippy --sweep` replays any entry.
-- A `[[fixture_lint]]` entry with `when = "gate"` when no `[test.profiles]`
-  entry certifies `complete`, so no run admits it.
+- Gate-only `[member_check]`, `[bin] install_feature_check`,
+  `[[fixture_lint]]`, `[[lint_sweep]]` and user-wide `[[script_check]]`
+  entries when no `[test.profiles]` entry certifies `complete`.
 - Every `[[dependency_rule]]` `from` name that isn't a workspace package, and
   every `except` name that `from` doesn't select. The audit lists all of them,
   where the dependency-rules phase refuses on the first. Names in `forbid` and
@@ -837,10 +839,11 @@ inline or whose `script_file` lies outside that directory. It refuses every
 contract-test file or an exemption. Each of these findings names the bench or
 the file, without a line (see `brokkr man bench-config bench_scripts`).
 
-With `bench_tests` set, it runs every contract-test file under that directory
-against virtual hosts, with no build, data or child process. Each failed case
-is a finding naming the file and the case (see
-`brokkr man bench contract-tests`).
+With `bench_tests` set, it runs the contract tests under that directory
+against virtual hosts, with no build, data or child process. brokkr reports
+and skips each test file that also serves as a bench script or library
+module, including hard links. Each failed case is a finding naming both
+the file and the case (see `brokkr man bench contract-tests`).
 
 The phase also runs on a markdown-only tree. A partial profile can skip it as
 `bench` in `skip_phases`. The schema is in `brokkr man bench-config`.
@@ -1010,7 +1013,9 @@ error per run on a large multi-crate graph:
 
 The phase runs one cargo per build shape, or one per package under package
 mode. brokkr groups these runs by the target directory they write: the shared
-one, or a sweep's isolated `unify-*` or `rustflags-*` dir. Runs sharing a
+directory Cargo resolves under the sweep's environment, or a sweep's isolated
+`unify-*` or `rustflags-*` dir. brokkr resolves symlinked ancestors even
+when Cargo has yet to create the directory. Runs sharing a
 directory go one after another in configured order, since cargo would only
 queue them on its build-dir lock; the groups run concurrently. Every run is
 made and the verdict is decided once all are in, as for a serial phase, so a
@@ -1027,6 +1032,10 @@ Three things make it one group:
   `[[lint_sweep]]` `env` included
 - Cargo config brokkr can't fully inspect; the Cargo invocation then reports
   the unreadable or invalid config files (see `brokkr man sweeps`)
+
+A directory whose identity brokkr can't resolve makes the phase one group
+too. Forwarded `--target-dir`, `--config` or `--manifest-path` also makes
+test preparation use one group.
 
 ### Manifest lints
 
@@ -1202,9 +1211,10 @@ a second label. It can't always be deduped either, since a carrier that
 inherits feature unification from `.cargo/config.toml` differs on argv from a
 sibling that passes it.
 
-On a nightly rustdoc that supports it, the phase lints without rendering
-(`-Zunstable-options --check`), detected automatically; no key controls it.
-The reported lints are the same.
+If the first rustdoc capability probe finds `--check`, brokkr requests
+lint-only mode with `-Zunstable-options --check`. The reported lints are the
+same. After Cargo exits successfully, brokkr may write freshness
+placeholders into the sweep's doc directory.
 
 Output goes through clippy's formatter: one
 `error[LINT] FILE:LINE:COL MESSAGE` line per diagnostic, merged across

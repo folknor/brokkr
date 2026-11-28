@@ -149,6 +149,7 @@ pub fn run(args: &CritArgs, detection: Option<&crate::project::Detection>) -> Re
         (None, Some(_)) => Some(resolve_baseline_name(
             build_root.as_path(),
             &included_config_files,
+            detection.and_then(crate::git::sluggrs_baseline_root),
             args,
             pinned_commit.as_ref(),
         )?),
@@ -460,6 +461,7 @@ fn check_environments(home: &Path, a: &str, b: &str, lenient: bool) -> Result<()
 fn resolve_baseline_name(
     build_root: &Path,
     included_config_files: &[PathBuf],
+    approved_baseline_root: Option<&Path>,
     args: &CritArgs,
     pinned_commit: Option<&crate::git::Commit>,
 ) -> Result<String, DevError> {
@@ -471,7 +473,7 @@ fn resolve_baseline_name(
         return Ok(commit.as_str().to_owned());
     }
     let commit = crate::git::resolve_commit(build_root, "HEAD")?;
-    if is_dirty(build_root, included_config_files)? {
+    if is_dirty(build_root, included_config_files, approved_baseline_root)? {
         return Err(DevError::Preflight(vec![
             format!(
                 "the tree has uncommitted changes, so '{}' would not \
@@ -487,17 +489,25 @@ fn resolve_baseline_name(
 
 /// True when a source or build-input change keeps a commit from naming the
 /// measured binary. The shared tree snapshot also ignores prose, config
-/// outputs, approved baselines, and an unchanged toolchain pin moved aside by
-/// brokkr.
-fn is_dirty(build_root: &Path, included_config_files: &[PathBuf]) -> Result<bool, DevError> {
-    crate::git::TreeState::read_for_measurement(build_root, included_config_files)
-        .map(|state| state.for_measurement())
-        .ok_or_else(|| {
-            DevError::Preflight(vec![format!(
-                "could not determine git status for {}",
-                crate::output::path(build_root)
-            )])
-        })
+/// outputs, sluggrs approvals, and an unchanged toolchain pin moved aside
+/// by brokkr.
+fn is_dirty(
+    build_root: &Path,
+    included_config_files: &[PathBuf],
+    approved_baseline_root: Option<&Path>,
+) -> Result<bool, DevError> {
+    crate::git::TreeState::read_for_measurement(
+        build_root,
+        included_config_files,
+        approved_baseline_root,
+    )
+    .map(|state| state.for_measurement())
+    .ok_or_else(|| {
+        DevError::Preflight(vec![format!(
+            "could not determine git status for {}",
+            crate::output::path(build_root)
+        )])
+    })
 }
 
 /// Print the recorded baselines and the environment each was taken under.
@@ -615,7 +625,7 @@ mod tests {
             args: Vec::new(),
         };
         for commit in [&first, &second] {
-            let name = resolve_baseline_name(Path::new("."), &[], &args, Some(commit))
+            let name = resolve_baseline_name(Path::new("."), &[], None, &args, Some(commit))
                 .expect("automatic baseline name");
             assert_eq!(name, commit.as_str());
         }

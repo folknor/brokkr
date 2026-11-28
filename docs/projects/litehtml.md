@@ -125,10 +125,11 @@ hash of the package, the lockfile and the script contents.
 
 pnpm installs the dependencies there with `--frozen-lockfile`, once per key.
 In a litehtml project, `brokkr env` reports the pnpm version or the probe
-failure. The install runs under an exclusive lock on a file in that directory, because
-the cache is per user and runs in two trees can race. It has a 10-minute wall
-bound. A failed or timed-out install removes the partial `node_modules` and
-reports pnpm's stderr.
+failure. The install runs under an exclusive lock on a file in that
+directory, because the cache is per user and runs in two trees can race.
+It has a 10-minute wall bound. Brokkr removes partial `node_modules` after
+an install failure and reports the deadline or the child failure. A
+nonzero exit or signal includes bounded tails of pnpm's diagnostic output.
 
 brokkr materializes the Chrome capture script in the same versioned
 directory. The script then resolves the Puppeteer the package pins from that

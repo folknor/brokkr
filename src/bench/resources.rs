@@ -198,18 +198,16 @@ impl Resources {
         })
     }
 
-    /// Admit one call of `program` declaring `access` ([`call_access`]'s
+    /// Admit one call declaring `access` ([`call_access`]'s
     /// answer for the call), with `stdin` read; with `report`, an empty
     /// hotpath report made for it (`Call::report`).
     pub(crate) fn call(
         &mut self,
-        program: &Path,
         access: &[(PathBuf, Access)],
         stdin: Option<&Handle>,
         report: bool,
     ) -> Result<Call, DevError> {
-        self.iteration
-            .call(program, access, stdin.map(Handle::path), report)
+        self.iteration.call(access, stdin.map(Handle::path), report)
     }
 
     /// A finished call's hotpath report, `None` when it holds more than
@@ -414,10 +412,9 @@ mod tests {
         let scratch = resources.scratch("s").unwrap();
         assert!(scratch.path().is_dir() && !out.path().exists());
         assert_eq!(scratch.default_access(), Access::Write);
-        let sh = Path::new("/bin/true");
         let access = call_access(&[&input, &out], &[], &[], None).unwrap();
         let spool = resources
-            .call(sh, &access, None, false)
+            .call(&access, None, false)
             .unwrap()
             .finish()
             .unwrap();
@@ -425,7 +422,7 @@ mod tests {
         assert!(call_access(&[], &[], &[&spool], None).is_err());
         let access = call_access(&[&spool], &[&out], &[], None).unwrap();
         resources
-            .call(sh, &access, None, false)
+            .call(&access, None, false)
             .unwrap()
             .finish()
             .unwrap();

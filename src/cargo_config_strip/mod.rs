@@ -31,6 +31,8 @@ pub use transaction::{Installed, has_leftovers, recover, take_over_and_recover};
 
 /// The shared read-only Cargo selector, also used by rustflags discovery.
 pub(crate) fn selected_config_file(cargo_dir: &Path) -> Option<PathBuf> {
+    // This probe supplies optional source attribution. The locked edit below
+    // uses the fallible transaction probe when it must act on the directory.
     let dir = directory::Directory::open(cargo_dir).ok()?;
     Some(cargo_dir.join(dir.selected_config()?))
 }
@@ -73,6 +75,9 @@ pub fn activate(dir: &Path, specs: &[StripSpec]) -> Result<Option<Installed>, De
     if installed.is_some() {
         let removed: usize = scan.counts.iter().sum();
         let noun = if removed == 1 { "match" } else { "matches" };
+        // A successful state change belongs in the run log, with a console
+        // fallback for locked commands that have no log. Only an unapplied
+        // request or a demonstrated change of effective source is a warning.
         output::detail_or_console(&format!(
             "cargo config: strip_rustflags removed {removed} {noun} from {file}"
         ));

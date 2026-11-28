@@ -6,7 +6,7 @@
 //! `0.1.0 (abc123def 2026-07-12 12:34:56 UTC)`, with a `-dirty` suffix on the
 //! hash when the tree carried uncommitted changes at build time. This is what
 //! makes a stale installed `brokkr` self-evident: `brokkr --version` names the
-//! exact commit it was built from instead of the static `0.1.0`.
+//! abbreviated commit observed when the build script ran.
 //!
 //! Kept dependency-light: shells `git` directly rather than pulling crates, and
 //! falls back to `unknown` outside a checkout (e.g. a `cargo install` tarball
@@ -30,12 +30,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[path = "src/civil_date.rs"]
 mod civil_date;
 
+#[path = "src/git/provenance.rs"]
+mod provenance;
+
 // The build script uses only the output name from the shared protocol.
 #[allow(dead_code)]
 #[path = "src/launch/protocol.rs"]
 mod launch_protocol;
 
 use civil_date::{SECONDS_PER_DAY, unix_date_parts};
+use provenance::{Cleanliness, short_commit, valid_object_id};
 
 /// Run `cmd args`, returning trimmed stdout, or `None` on failure / empty
 /// output (so a missing `git` or a non-repo build degrades cleanly).
@@ -155,37 +159,69 @@ fn launch_helper() {
     println!("cargo::rustc-env=BROKKR_LAUNCH_HELPER={}", out.display());
 }
 
+/// Git emits branch headers before changed paths. Compare the full ID
+/// reported alongside status with the one the script already observed.
+fn build_status_dirty(commit: &str, status: &[u8]) -> Result<bool, &'static str> {
+    let status = status
+        .strip_suffix(b"\0")
+        .ok_or("git status returned incomplete output")?;
+    let mut observed = None;
+    let mut dirty = false;
+    for record in status.split(|byte| *byte == 0) {
+        if let Some(id) = record.strip_prefix(b"# branch.oid ") {
+            observed = Some(id);
+        } else if !record.starts_with(b"# ") {
+            dirty = true;
+            break;
+        }
+    }
+    match observed {
+        Some(id) if id == commit.as_bytes() => Ok(dirty),
+        Some(_) => Err("HEAD moved while reading git status"),
+        None => Err("git status returned no commit ID"),
+    }
+}
+
 fn main() {
     launch_helper();
     // `--version` can still name the release when Git cannot resolve HEAD.
     // Keep the hash unknown so source archives and unborn checkouts build.
-    let hash =
-        capture("git", &["rev-parse", "--short=9", "HEAD"]).unwrap_or_else(|| "unknown".to_owned());
-
-    // A successful status with empty output means clean. On failure, keep
-    // the known commit and mark its working tree status as unknown.
-    let hash = if hash == "unknown" {
-        hash
-    } else {
-        match Command::new("git")
-            .args(["status", "--porcelain", "-z"])
-            .output()
-        {
-            Ok(out) if out.status.success() && out.stdout.is_empty() => hash,
-            Ok(out) if out.status.success() => format!("{hash}-dirty"),
-            Ok(out) => {
-                println!(
-                    "cargo:warning=cannot read git status for brokkr's version ({})",
+    let commit = capture("git", &["rev-parse", "--verify", "HEAD^{commit}"])
+        .filter(|id| valid_object_id(id.as_bytes()));
+    let hash = commit.as_deref().map_or_else(
+        || "unknown".to_owned(),
+        |id| {
+            // This banner describes plain Git status at build-script time.
+            // A direct Cargo build has no resolved brokkr policy or locked
+            // tree edits to verify. Git's configured submodule policy applies.
+            let dirty = match Command::new("git")
+                .args([
+                    "status",
+                    "--porcelain=v2",
+                    "--branch",
+                    "--no-ahead-behind",
+                    "-z",
+                ])
+                .output()
+            {
+                Ok(out) if out.status.success() => match build_status_dirty(id, &out.stdout) {
+                    Ok(dirty) => Cleanliness::from_dirty(dirty),
+                    Err(cause) => Cleanliness::Unknown(format!("{cause} for brokkr's version")),
+                },
+                Ok(out) => Cleanliness::Unknown(format!(
+                    "cannot read git status for brokkr's version ({})",
                     out.status
-                );
-                format!("{hash}-unknown")
+                )),
+                Err(error) => Cleanliness::Unknown(format!(
+                    "cannot run git status for brokkr's version: {error}"
+                )),
+            };
+            if let Cleanliness::Unknown(cause) = &dirty {
+                println!("cargo:warning={cause}");
             }
-            Err(e) => {
-                println!("cargo:warning=cannot run git status for brokkr's version: {e}");
-                format!("{hash}-unknown")
-            }
-        }
-    };
+            format!("{}{}", short_commit(id), dirty.suffix())
+        },
+    );
 
     let semver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "unknown".to_owned());
 
@@ -211,6 +247,9 @@ fn main() {
     //
     // Declaring any rerun-if-changed replaces cargo's default of rerunning on
     // every package file change, which is why the source inputs are listed.
+    // These hints cover Git's ordinary files backend. Cargo receives no ref
+    // dependency from Git, and Git discovery continues to use the build's PATH
+    // so a source archive can build with no Git installation at all.
     if let Some(git_dir) = capture("git", &["rev-parse", "--absolute-git-dir"]) {
         let git_dir = PathBuf::from(git_dir);
         rerun_if_exists(&git_dir.join("HEAD"));

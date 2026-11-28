@@ -298,6 +298,73 @@ impl ForwardedArgs {
         })
     }
 
+    /// A single valid-looking `--target-dir` operand in a lane that admits it.
+    /// Cargo diagnoses duplicates or missing operands on the original argv.
+    pub(crate) fn support_target_dir(&self, sweep: &PlannedSweep) -> Option<&Path> {
+        if sweep.target().is_some()
+            || !matches!(
+                sweep.lane_exec(),
+                LaneExec::Serial { .. } | LaneExec::DocOnly { .. }
+            )
+        {
+            return None;
+        }
+        let mut options = self.unsupported_options_named("--target-dir");
+        let tokens = options.next()?;
+        if options.next().is_some() {
+            return None;
+        }
+        let value = if let Some((_, value)) = tokens[0].split_once('=') {
+            value
+        } else {
+            let value = tokens.get(1)?;
+            if value.starts_with('-') {
+                return None;
+            }
+            value.as_str()
+        };
+        (!value.is_empty()).then(|| Path::new(value))
+    }
+
+    /// Support builds take only the artifact-root override from the test
+    /// argv. Package selection, platform, and config stay the support build's
+    /// own, and the test command still takes the user's original argv.
+    pub(crate) fn support_config_args<'a>(
+        &self,
+        sweep: &PlannedSweep,
+        args: &'a [String],
+    ) -> std::borrow::Cow<'a, [String]> {
+        let Some(dir) = self.support_target_dir(sweep) else {
+            return std::borrow::Cow::Borrowed(args);
+        };
+        let mut args = args.to_vec();
+        args.push(format!("--target-dir={}", dir.display()));
+        std::borrow::Cow::Owned(args)
+    }
+
+    /// Forwarded options that can change either write directory. A scheduler
+    /// that also runs support builds must account for both invocations.
+    pub(crate) fn changes_build_directories(&self) -> bool {
+        ["--target-dir", "--config", "--manifest-path"]
+            .iter()
+            .any(|name| self.unsupported_options_named(name).next().is_some())
+    }
+
+    fn unsupported_options_named<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> impl Iterator<Item = &'a [String]> {
+        self.classified.iter().filter_map(move |arg| {
+            let ForwardedCargoArg::Unsupported(tokens) = arg else {
+                return None;
+            };
+            let head = tokens[0]
+                .split_once('=')
+                .map_or(tokens[0].as_str(), |(head, _)| head);
+            (head == name).then_some(tokens.as_slice())
+        })
+    }
+
     /// Cargo argv that rides the prebuild or reproduction command after
     /// target selectors have already narrowed the plan.
     pub(crate) fn cargo_without_targets(&self) -> Vec<String> {

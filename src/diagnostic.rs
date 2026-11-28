@@ -112,6 +112,11 @@ impl OwnerIndex {
     }
 
     fn classify_path(&self, path: &Path, manifest: bool) -> Owner {
+        // Path-only diagnostics have no Cargo package ID to match. Compiler
+        // spans can name remapped or generated files, so filesystem
+        // canonicalization is not a reliable replacement. This fallback
+        // compares reported spellings and can classify symlink aliases or
+        // paths containing `..` differently from a filesystem lookup.
         let base = if manifest {
             &self.workspace_root
         } else {

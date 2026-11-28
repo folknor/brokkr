@@ -75,13 +75,12 @@ When a ceiling fires, brokkr kills the run's processes the way `brokkr kill
 whichever runner is polling the shutdown flag, and a run that has overrun by
 this much is the one whose runner may not be polling.
 
-The watchdog thread SIGKILLs every descendant of the brokkr process found in
-`/proc`, each checked against its starttime first. Test children are spawned
-into their own process groups, and not all of them are published to the
-lockfile. So neither a group signal nor the lockfile's published children
-would reach them all. The watchdog keeps sweeping while the run unwinds.
-`[error]` lines on stderr say which ceiling fired and how many processes the
-initial sweeps killed, so a `--json` trailer stays the last line of stdout.
+The watchdog thread walks up to 65,536 descendants per `/proc` census and
+attempts SIGKILL after verifying each process's starttime. Some test children
+lead process groups that the lock record omits. The watchdog
+keeps sweeping while the run unwinds. `[error]` lines on stderr name the
+ceiling and count successful SIGKILL sends in the two initial sweeps. A
+`--json` trailer stays the last line of stdout.
 
 The kill doesn't wait for diagnostics. The journal's stop marker, the console
 lines and the in-flight listing each run on their own worker thread beside
@@ -275,12 +274,11 @@ up to one second for its threads to stop. A debugger stop counts too. If
 hard kill can't confirm the stop by then, it reports the timeout, continues
 sending SIGKILL, and exits 1.
 
-Such a recorded process may have led a process group, or been killed without
-a group signal: it exited before the signal arrived, or was signalled through
-its pidfd alone. Either way, its group's surviving members are SIGKILLed one
-by one. Each is killed only if it has the hold's launch cohort (`BROKKR_EXEC`)
-and still sits in that group: a group number is reused once its members are
-all gone, so a group signal could reach a stranger.
+Hard kill sweeps surviving group members if the recorded leader has already
+exited or group delivery did not complete. Two passes each scan all candidate
+groups together. Each signal targets one member verified by pidfd, with the
+hold's launch cohort (`BROKKR_EXEC`) and matching group membership. Hard kill
+reports member verification and delivery failures after trying all targets.
 
 A child missing from the record kill read, because brokkr started it after
 the read or had not recorded it yet, is found by the walk while it lives
@@ -326,7 +324,10 @@ a sandboxed holder and between sandboxes. A typical report looks like this:
 ```
 
 The long lines are wrapped here; brokkr prints each `[lock]` entry on one
-line. The lines mean:
+line. `brokkr lock` only looks: it opens the lock file read-only, creates no
+state directory, and reads a missing lock file as `no active lock`. Neither
+`lock`, `kill` nor bare `guard` writes a `brokkr history` row. The lines
+mean:
 
 - **The first line is brokkr itself.** Its CPU and RSS are the holder's own,
   mostly a process waiting on its children. The work is in the lines below.
@@ -364,11 +365,11 @@ the matching writable mounts, the reason lists each one rejected, with its
 reason. Setup failures warn with the failed operation and its reason. The
 command continues with process sampling.
 
-Setup sweeps once, through the first verified parent, for leftover `brokkr-*` groups in the parent, but only those
-carrying brokkr's ownership attribute for the acquisition in their name.
-Where the cgroup filesystem refuses user xattrs, it sweeps by name alone.
-Otherwise an unmarked group, such as one a crash during setup left, can
-remain.
+Setup sweeps once through the first verified parent for leftover `brokkr-*`
+groups. It visits up to 4,096 directories, including the parent, and descends
+up to five levels below it. Brokkr removes a group only when its ownership
+attribute matches the acquisition in its name or the filesystem refuses
+user xattrs. Groups beyond the sweep limits can remain for later holds.
 
 The holder never waits on `brokkr lock`: the socket serves the latest sample
 and starts a fresh one. `brokkr lock` asks once more half a second later when
@@ -416,6 +417,11 @@ The figures on a row follow these rules:
 - Unavailable CPU time, CPU rate and process age appear as `n/a`. If only some
   CPU rates are available, the header gives their sum and their count.
 - The cgroup line shows `CPU n/a` if its cumulative CPU counter is unavailable.
+- A row whose RSS can't be read shows `RSS n/a`. When only some RSS values
+  are available, the header gives their sum and their count, and `summed RSS
+  n/a` when none are.
+- The header adds `procfs scan incomplete` for a partial `/proc` scan, and
+  reads `procfs unavailable` when none could be taken.
 - The summed RSS counts shared pages once per process.
 - IO counters include children the process has already waited for.
 - PIDs are printed only when they mean the same thing to you as to the
@@ -463,7 +469,8 @@ holder too. A waiter whose cancel committed but which hasn't yet let go shows
 as `queued, cancelled`.
 
 Waiter records must be regular files. An unreadable waiter record shows its
-token in a warning. A queue read error
+token in a warning. A live record over 32 MiB counts as unreadable. A queue
+read error
 also appears as a warning.
 
 Then `brokkr lock` prints one `serve:` line per live `brokkr serve` server,
@@ -511,7 +518,7 @@ In the scope, kill does three things, in order:
    stop it (`--project NAME`, or `--all`).
 3. **Serves are listed, not stopped.** A `brokkr serve` whose start returned
    holds no lock and is no command in flight. Kill prints each of the scope's
-   live serves as left running, with the `brokkr serve --stop TOKEN` that
+   live serves as left running, with the `brokkr serve --stop id:TOKEN` that
    stops it. A serve still starting holds the lock and is stopped like any
    holder, taking the server it was starting down with it.
 
@@ -537,6 +544,9 @@ was stopped or cancelled, including when there was nothing to stop. It exits
 After the holder commits to stopping, a failed self-`SIGTERM` prints a warning.
 The commitment still takes effect when the holder next checks it.
 
+A read-only state directory still lets kill stop the holder over its socket.
+Cancelling a queued command needs permission to rename its waiter record.
+
 ## Strays
 
 brokkr assumes every cargo on a development host runs through it. A cargo
@@ -560,9 +570,9 @@ points:
 A cargo elsewhere on the host, or a rustc left running by a dead cargo, is
 not reaped automatically. Use `brokkr strays --kill` for those.
 
-brokkr kills leaves first, and prints one `[strays]` line naming what it
-killed, who started it, and how many descendants went with it. The reap
-follows these rules:
+brokkr kills leaves first and prints one `[strays]` line with signal totals
+and a bounded sample of command and starter names. Failed deliveries include
+a sample of PIDs and reasons. The reap follows these rules:
 
 - This brokkr, its ancestors and its descendants are always spared, as is
   work owned by a verified lock holder.
@@ -575,6 +585,8 @@ follows these rules:
 A second reap at the same point kills orphaned test processes. These are
 tests left running by a brokkr that died without a handler (the OOM killer).
 The reap finds them by the run token every test child has, not by name.
+It signals leaves first and rescans for survivors before removing each
+registration. The scan covers processes visible in the reaper's namespace.
 If procfs uses a different PID namespace, the scan fails, or a relevant
 parent chain has a gap, the reap keeps the run registrations for the next
 hold.
@@ -613,7 +625,9 @@ The guard follows these rules:
   them.
 - The guarantee is conditional. Compiles that take part in the lease protocol
   are excluded from protected work, but `BROKKR_CARGO` and a guard whose lock
-  files are unreachable (it fails open) can overlap it.
+  files are unreachable (it fails open) can overlap it. If the guard can take
+  a lease but can't verify the holder, it compiles silently and keeps the
+  lease. If it can't take the lease, its warning gives the cause.
 - Enrolling costs one full rebuild per target dir, once. The wrapper is part
   of cargo's fingerprint, which is also why brokkr never bypasses it for its
   own builds.

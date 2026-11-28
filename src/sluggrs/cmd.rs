@@ -10,9 +10,10 @@ use crate::cli::VisualArgs;
 use crate::config::project_config::sluggrs::{SluggrsConfig, SluggrsSnapshot};
 use crate::error::DevError;
 use crate::git;
-use crate::output;
+use crate::output::{self, VisualConsole};
 use crate::visual::db::{SnapshotBaseline, SnapshotRender};
 use crate::visual::engine::{self, Subject, SubjectItem, SummaryOptions};
+use crate::visual::failure::{Phase, VisualFailure, check_child};
 use crate::visual::{compare, status};
 
 use super::db::SnapshotDb;
@@ -311,28 +312,6 @@ struct SnapshotMeta {
     backend: String,
 }
 
-fn print_render_diagnostics(snapshot_id: &str, stderr: &[u8], stdout: &[u8]) {
-    output::sluggrs_msg(&format!(
-        "  ERROR: rendering snapshot '{snapshot_id}' failed"
-    ));
-    let stderr = String::from_utf8_lossy(stderr);
-    if stderr.trim().is_empty() {
-        output::sluggrs_msg("    renderer produced no stderr output");
-    } else {
-        output::sluggrs_msg("    stderr:");
-        for line in stderr.lines() {
-            output::sluggrs_msg(&format!("      {line}"));
-        }
-    }
-    let stdout = String::from_utf8_lossy(stdout);
-    if !stdout.trim().is_empty() {
-        output::sluggrs_msg("    stdout:");
-        for line in stdout.lines() {
-            output::sluggrs_msg(&format!("      {line}"));
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Per-snapshot test
 // ---------------------------------------------------------------------------
@@ -350,7 +329,21 @@ fn run_snapshot(
     run_id: &str,
 ) -> Result<SnapshotOutcome, DevError> {
     let snap_dir = snapshot_dir(project_root, &snapshot.id);
-    std::fs::create_dir_all(&snap_dir)?;
+    let record_error = |failure: &VisualFailure| -> Result<SnapshotOutcome, DevError> {
+        VisualConsole::Sluggrs.failure(&snapshot.id, failure);
+        db.insert_failure(run_id, &snapshot.id, failure)?;
+        Ok(SnapshotOutcome {
+            pixel_diff_pct: None,
+            status: status::Status::Error,
+        })
+    };
+    if let Err(error) = std::fs::create_dir_all(&snap_dir) {
+        return record_error(&VisualFailure::from_error(
+            Phase::Setup,
+            &snap_dir,
+            error.into(),
+        )?);
+    }
 
     let output_png = snap_dir.join("output.png");
     let approved_png = approved_baseline_path(project_root, &snapshot.id);
@@ -389,80 +382,99 @@ fn run_snapshot(
         match std::fs::remove_file(stale) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+            Err(error) => {
+                return record_error(&VisualFailure::new(
+                    Phase::Setup,
+                    stale,
+                    format!("cannot remove previous output: {error}"),
+                ));
+            }
         }
     }
 
-    let error_outcome = || -> Result<SnapshotOutcome, DevError> {
-        db.insert_result(run_id, &snapshot.id, None, status::Status::Error)?;
-        Ok(SnapshotOutcome {
-            pixel_diff_pct: None,
-            status: status::Status::Error,
-        })
-    };
     if let Err(error) = compare::validate_fixed_png_request(config.width, config.height) {
-        output::sluggrs_msg(&format!("  ERROR: {} ({error})", snapshot.id));
-        return error_outcome();
+        return record_error(&VisualFailure::from_error(Phase::Setup, &snap_dir, error)?);
     }
 
     output::sluggrs_msg(&format!("  rendering {}", snapshot.id));
     let input_digest = fonts.fingerprint(project_root, config);
-    let captured = output::child::run_captured_in_group(
+    let captured = match output::child::run_captured_in_group(
         &binary_str,
         &args,
         project_root,
         &[],
         SNAPSHOT_DEADLINE,
-    )?;
-    if let output::Ending::Deadline(limit) = &captured.ending {
-        output::sluggrs_msg(&format!(
-            "  ERROR: {} (renderer exceeded its {} deadline)",
-            snapshot.id,
-            output::format_duration(*limit),
-        ));
-        return error_outcome();
+    ) {
+        Ok(captured) => captured,
+        Err(error) => {
+            // The supervisor rejects incomplete streams. Record the fault
+            // for this snapshot and never parse partial renderer metadata.
+            return record_error(&VisualFailure::from_error(Phase::Renderer, binary, error)?);
+        }
+    };
+
+    if let Err(error) = check_child(
+        &captured.ending,
+        "renderer",
+        &captured.stderr,
+        &captured.stdout,
+    ) {
+        return record_error(&VisualFailure::from_error(Phase::Renderer, binary, error)?);
     }
 
-    if !captured.success() {
-        print_render_diagnostics(&snapshot.id, &captured.stderr, &captured.stdout);
-        return error_outcome();
-    }
-
+    let record_child_output_error = |mut failure: VisualFailure| {
+        failure.exit_code = captured.code();
+        record_error(&failure)
+    };
     let meta = match parse_snapshot_metadata(&captured.stdout) {
         Ok(meta) => meta,
         Err(error) => {
-            output::sluggrs_msg(&format!("  ERROR: {} ({error})", snapshot.id));
-            return error_outcome();
+            return record_child_output_error(VisualFailure::from_error(
+                Phase::RendererMetadata,
+                binary,
+                error,
+            )?);
         }
     };
-    let bytes = match read_image(&output_png) {
+    let bytes = match output::with_absolute_paths(|| read_image(&output_png)) {
         Ok(Some(bytes)) => bytes,
         Ok(None) => {
-            output::sluggrs_msg(&format!("  ERROR: {} (output.png is missing)", snapshot.id));
-            return error_outcome();
+            return record_child_output_error(VisualFailure::new(
+                Phase::RendererOutput,
+                &output_png,
+                "output.png is missing".into(),
+            ));
         }
         Err(error) => {
-            output::sluggrs_msg(&format!(
-                "  ERROR: {} (cannot read output.png: {error})",
-                snapshot.id
+            return record_child_output_error(VisualFailure::new(
+                Phase::RendererOutput,
+                &output_png,
+                format!("cannot read output.png: {error}"),
             ));
-            return error_outcome();
         }
     };
     let output_digest = image_digest(&bytes);
-    let image = match compare::decode_png_reader(Cursor::new(bytes), &output_png) {
+    let image =
+        output::with_absolute_paths(|| compare::decode_png_reader(Cursor::new(bytes), &output_png));
+    let image = match image {
         Ok(image) => image,
         Err(error) => {
-            output::sluggrs_msg(&format!("  ERROR: {} ({error})", snapshot.id));
-            return error_outcome();
+            return record_child_output_error(VisualFailure::from_error(
+                Phase::RendererOutput,
+                &output_png,
+                error,
+            )?);
         }
     };
     if (image.width, image.height) != (config.width, config.height) {
-        output::sluggrs_msg(&format!(
-            "  ERROR: {} (output.png is {}x{}, requested {}x{})",
-            snapshot.id, image.width, image.height, config.width, config.height
+        return record_child_output_error(VisualFailure::new(
+            Phase::RendererOutput,
+            &output_png,
+            format!(
+                "output.png is {}x{}, requested {}x{}",
+                image.width, image.height, config.width, config.height
+            ),
         ));
-        return error_outcome();
     }
     // The child opens the font files itself. Matching reads on both sides
     // detect changes that persist across the render, but an exact receipt
@@ -471,7 +483,7 @@ fn run_snapshot(
         .filter(|before| fonts.fingerprint(project_root, config).as_ref() == Some(before));
 
     let policy = config.comparison_policy();
-    let comparison = (|| -> Result<_, DevError> {
+    let comparison = output::with_absolute_paths(|| -> Result<_, DevError> {
         let Some((baseline, approved)) = read_baseline_for_run(db, &snapshot.id, &approved_png)?
         else {
             return Ok(None);
@@ -479,9 +491,9 @@ fn run_snapshot(
         let pixels =
             compare::compare_decoded(&image, &baseline, &diff_png, policy.pixel_fuzz_percent)?;
         Ok(Some((pixels.diff_pct, approved)))
-    })();
+    });
 
-    let (pixel_diff_pct, status) = match comparison {
+    let (pixel_diff_pct, status, failure) = match comparison {
         Ok(Some((diff, approved))) => {
             let status = status::determine_status(&status::StatusInput {
                 pixel_diff_pct: diff,
@@ -497,18 +509,19 @@ fn run_snapshot(
                     element: None,
                 },
             });
-            (Some(diff), status)
+            (Some(diff), status, None)
         }
         Ok(None) => {
             output::sluggrs_msg(&format!(
                 "    no approved baseline for {} - run `brokkr approve {}`",
                 snapshot.id, snapshot.id
             ));
-            (None, status::Status::NoBaseline)
+            (None, status::Status::NoBaseline, None)
         }
         Err(error) => {
-            output::sluggrs_msg(&format!("  ERROR: {} ({error})", snapshot.id));
-            (None, status::Status::Error)
+            let failure = VisualFailure::from_error(Phase::PixelComparison, &approved_png, error)?;
+            VisualConsole::Sluggrs.failure(&snapshot.id, &failure);
+            (None, status::Status::Error, Some(failure))
         }
     };
 
@@ -523,6 +536,7 @@ fn run_snapshot(
             backend: meta.backend,
             input_digest,
         },
+        failure.as_ref(),
     )?;
     Ok(SnapshotOutcome {
         pixel_diff_pct,
@@ -573,6 +587,7 @@ impl Subject for SnapshotRunner<'_> {
             self.git_info,
             self.build_root,
             self.included_config_files,
+            Some(self.project_root),
         )?;
         self.db.finish_run(self.run_id, changed)?;
         engine::print_run_summary(
@@ -602,7 +617,8 @@ pub(crate) fn test(
     args: &VisualArgs,
 ) -> Result<(), DevError> {
     let db = open_db(project_root)?;
-    let git_info = git::collect_with_config_paths(build_root, included_config_files)?;
+    let git_info =
+        git::collect_with_config_paths(build_root, included_config_files, Some(project_root))?;
     let snapshots = resolve_snapshots(sluggrs_config, args.fixture.as_deref(), args.all)?;
 
     let binary = build_snapshot_binary(build_root)?;
@@ -680,7 +696,12 @@ pub(crate) fn approve(
     if snapshots.is_empty() {
         return Ok(());
     }
-    let git_info = engine::collect_clean_approval("sluggrs", build_root, included_config_files)?;
+    let git_info = engine::collect_clean_approval(
+        "sluggrs",
+        build_root,
+        included_config_files,
+        Some(project_root),
+    )?;
     let db = open_db(project_root)?;
     let mut paths = HashSet::new();
     let mut prepared = Vec::with_capacity(snapshots.len());
@@ -934,6 +955,9 @@ pub(crate) fn report(project_root: &Path, run_id: &str) -> Result<(), DevError> 
             "  {:<25} {:<9} {}{device}",
             row.subject_id, px, row.status,
         ));
+        if let Some(failure) = &row.failure {
+            VisualConsole::Sluggrs.failure(&row.subject_id, failure);
+        }
     }
 
     Ok(())

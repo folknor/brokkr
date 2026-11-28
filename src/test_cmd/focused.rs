@@ -15,10 +15,10 @@
 //! a listing either proves itself complete or is an error - never an empty
 //! answer standing in for a failed one.
 //!
-//! Matching is libtest's own rule, applied here to the discovered names: the
-//! full name contains the filter, or equals it under `--exact`
-//! (`library/test/src/lib.rs`, `filter_tests`). Benchmarks are matchable,
-//! because under `cargo test` libtest runs them as tests.
+//! Discovery matches the filter as a substring of a full name
+//! (`library/test/src/lib.rs`, `filter_tests`). Under `--timeout` each match
+//! then runs separately under its full name with `--exact`. Benchmarks are
+//! matchable because under `cargo test` libtest runs them as tests.
 //!
 //! `harness = false` targets are excluded, identified from the owning package's
 //! manifest - cargo's metadata and artifact records carry no harness flag. Such
@@ -137,17 +137,23 @@ pub(crate) fn eligibility(binaries: &[TestBinary]) -> Result<Eligibility<'_>, De
     Ok(out)
 }
 
+/// The names a prebuilt harness listed and the inputs used to launch it.
+pub(super) struct Discovery {
+    pub(super) names: Vec<String>,
+    pub(super) cwd: PathBuf,
+    pub(super) env: Vec<(String, String)>,
+}
+
 /// List one prebuilt harness through JSON discovery, under cargo's launch
 /// envelope and the listing wall limit.
 ///
-/// Every way the listing can fail to prove itself is an error naming the
-/// command: a nonzero exit, a timeout, output that did not close after exit
-/// (possibly truncated), or a stream without a complete discovery sequence.
+/// A failed process, timeout or incomplete capture or discovery sequence
+/// reports the command and cause.
 pub(super) fn discover(
     binary: &TestBinary,
     runtime: &DirectRuntime,
     env: &[(&str, &str)],
-) -> Result<Vec<Listed>, DevError> {
+) -> Result<Discovery, DevError> {
     let (cwd, envelope) = runtime.envelope(binary, env).map_err(|error| {
         DevError::Build(format!(
             "could not prepare discovery for {}: {error}\ncommand: {} {}",
@@ -213,7 +219,16 @@ pub(super) fn discover(
     }
     let stdout = std::str::from_utf8(&run.stdout)
         .map_err(|_| fail("the listing was not valid UTF-8".into()))?;
-    parse_discovery(stdout).map_err(fail)
+    let names = parse_discovery(stdout)
+        .map_err(fail)?
+        .into_iter()
+        .map(|listed| listed.name)
+        .collect();
+    Ok(Discovery {
+        names,
+        cwd,
+        env: envelope,
+    })
 }
 
 /// Parse a libtest JSON discovery stream into its entries.
@@ -296,14 +311,10 @@ fn parse_discovery(stdout: &str) -> Result<Vec<Listed>, String> {
     Ok(entries)
 }
 
-/// libtest's filter rule: the full name contains the filter, or equals it
-/// under `--exact`.
-pub(super) fn matches(name: &str, filter: &str, exact: bool) -> bool {
-    if exact {
-        name == filter
-    } else {
-        name.contains(filter)
-    }
+/// Match the invocation's substring against the discovered full name.
+/// `--timeout` turns each match into an exact launch afterward.
+pub(super) fn matches(name: &str, filter: &str) -> bool {
+    name.contains(filter)
 }
 
 #[cfg(test)]
@@ -394,9 +405,9 @@ mod tests {
 
     #[test]
     fn matching_is_libtests_contains_or_equals() {
-        assert!(matches("mod::emergency_reap", "reap", false));
-        assert!(!matches("mod::emergency_reap", "reap", true));
-        assert!(matches("mod::emergency_reap", "mod::emergency_reap", true));
+        assert!(matches("mod::emergency_reap", "reap"));
+        assert!(!matches("mod::emergency_reap", "reaper"));
+        assert!(matches("mod::emergency_reap", "mod::emergency_reap"));
     }
 
     fn binary(kind: &str, target: &str) -> TestBinary {

@@ -35,7 +35,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::observe::{EXEC_ENV, Observed, parse_exec, sanitize};
-use super::report::{CgroupRow, ProcRow, SampleCounts, SampleView};
+use super::report::{CgroupRow, Inventory, ProcRow, SampleCounts, SampleView};
 
 /// Time between a sample's two scans.
 pub(crate) const SAMPLE_GAP: Duration = Duration::from_millis(250);
@@ -50,8 +50,9 @@ const MAX_CMDLINE: u64 = 4096;
 pub(crate) struct SampleSpec<'a> {
     /// The acquisition id whose token marks members, if known.
     pub(crate) acq: Option<&'a str>,
-    /// The holder: excluded from rows, root of the descendant walk.
-    pub(crate) root: u32,
+    /// The holder in this procfs, when known. Excluded from the rows and
+    /// used as the root of the descendant walk.
+    pub(crate) root: Option<u32>,
     /// PIDs from `/proc` mean what they mean to the holder.
     pub(crate) pids_meaningful: bool,
     /// The holder's observation table, for launch labels.
@@ -91,6 +92,7 @@ impl CpuReading {
 
 struct Scan {
     members: HashMap<(u32, u64), (Seen, String)>,
+    inventory: Inventory,
     unreadable: usize,
     /// The cgroup inventory this pass read, as (count, complete), when it
     /// enumerated the group.
@@ -139,13 +141,14 @@ pub(crate) fn sample(spec: &SampleSpec<'_>) -> SampleView {
     let second = scan(spec, cgroup, cutoff);
     let cg_second = cgroup.and_then(|c| c.cpu_usec().map(|u| (u, Instant::now())));
 
-    let page_kb = page_size() / 1024;
+    let page_kb = page_size_kb();
     let uptime_ms = uptime_ms();
 
     let mut rows = Vec::new();
     let mut counts = SampleCounts::default();
     let mut cpu_total = 0u64;
     let mut rss_total = 0u64;
+    let mut rss_missing = 0;
     for ((pid, start), (seen, via)) in second.members {
         let rate = clk.and_then(|clk| first.get(&(pid, start))?.rate_for(&seen, clk));
         let Some(row) = describe(pid, &seen, via, rate, clk, page_kb, uptime_ms, spec) else {
@@ -156,7 +159,11 @@ pub(crate) fn sample(spec: &SampleSpec<'_>) -> SampleView {
             cpu_total = cpu_total.saturating_add(rate);
         }
         counts.zombies += usize::from(row.state == 'Z');
-        rss_total = rss_total.saturating_add(row.rss_kb);
+        if let Some(kb) = row.rss_kb {
+            rss_total = rss_total.saturating_add(kb);
+        } else {
+            rss_missing += 1;
+        }
         rows.push(row);
     }
     rows.sort_by(|a, b| {
@@ -166,37 +173,44 @@ pub(crate) fn sample(spec: &SampleSpec<'_>) -> SampleView {
             .then(b.age_ms.cmp(&a.age_ms))
             .then(a.pid.cmp(&b.pid))
     });
-    let cgroup_row = cgroup.map(|c| {
-        let cpu_milli = cgroup_cpu_milli(cg_first, cg_second);
-        let (members, complete) = second.cgroup_members.unwrap_or_else(|| {
-            let inventory = c.members();
-            (inventory.pids.len(), inventory.complete)
-        });
-        CgroupRow {
-            name: c.name.clone(),
-            since_entry_ms: millis(c.entered.elapsed()),
-            cpu_usec: cg_second.map(|(u, _)| u),
-            cpu_milli,
-            memory_bytes: c.memory_bytes(),
-            members_complete: Some(complete),
-            members,
-        }
-    });
     let mut sample = SampleView {
         age_ms: 0,
         interval_ms: millis(started.elapsed()),
         pids_meaningful: spec.pids_meaningful,
+        inventory: second.inventory,
         observed: rows.len(),
         omitted: 0,
         unreadable: second.unreadable,
         cpu_milli_total: cpu_total,
         rss_kb_total: rss_total,
+        rss_missing,
         counts: Some(counts),
         rows,
-        cgroup: cgroup_row,
+        cgroup: cgroup.map(|c| cgroup_row(c, cg_first, cg_second, second.cgroup_members)),
     };
     sample.bound_rows();
     sample
+}
+
+fn cgroup_row(
+    cgroup: &super::cgroup::CgroupView,
+    first: Option<(u64, Instant)>,
+    second: Option<(u64, Instant)>,
+    membership: Option<(usize, bool)>,
+) -> CgroupRow {
+    let (members, complete) = membership.unwrap_or_else(|| {
+        let inventory = cgroup.members();
+        (inventory.pids.len(), inventory.complete)
+    });
+    CgroupRow {
+        name: cgroup.name.clone(),
+        since_entry_ms: millis(cgroup.entered.elapsed()),
+        cpu_usec: second.map(|(u, _)| u),
+        cpu_milli: cgroup_cpu_milli(first, second),
+        memory_bytes: cgroup.memory_bytes(),
+        members_complete: Some(complete),
+        members,
+    }
 }
 
 fn cgroup_cpu_milli(first: Option<(u64, Instant)>, second: Option<(u64, Instant)>) -> Option<u64> {
@@ -226,12 +240,17 @@ fn millis(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// One pass over `/proc`.
-fn scan(
-    spec: &SampleSpec<'_>,
-    cgroup: Option<&super::cgroup::CgroupView>,
-    cutoff: Option<u64>,
-) -> Scan {
+#[derive(Default)]
+struct Census {
+    stats: HashMap<u32, Seen>,
+    children: HashMap<u32, Vec<u32>>,
+    unreadable: Vec<(u32, u64)>,
+    inventory: Inventory,
+}
+
+/// Read the visible procfs rows and check the environments that can carry
+/// this acquisition's token.
+fn census(spec: &SampleSpec<'_>) -> Census {
     let my_uid = unsafe { libc::geteuid() };
     let mut stats: HashMap<u32, Seen> = HashMap::new();
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -241,13 +260,21 @@ fn scan(
     // Membership totals describe observations. Failed procfs reads can hide
     // processes, so this scan is unsuitable as proof for a reaper.
     let Ok(entries) = std::fs::read_dir("/proc") else {
-        return Scan {
-            members: HashMap::new(),
-            unreadable: 0,
-            cgroup_members: None,
+        return Census {
+            inventory: Inventory::Unavailable,
+            ..Census::default()
         };
     };
-    for entry in entries.flatten() {
+    let mut inventory = if spec.root.is_some() {
+        Inventory::Observed
+    } else {
+        Inventory::Partial
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            inventory = Inventory::Partial;
+            continue;
+        };
         let Some(pid) = entry
             .file_name()
             .to_str()
@@ -257,12 +284,25 @@ fn scan(
             continue;
         };
         let at = Instant::now();
-        let Ok(stat) = crate::process::ProcStat::read(pid) else {
-            continue;
+        let stat = match crate::process::ProcStat::read(pid) {
+            Ok(stat) => stat,
+            Err(error) => {
+                if !crate::process::ProcStat::is_missing(&error) {
+                    inventory = Inventory::Partial;
+                }
+                continue;
+            }
         };
         let parent = stat.parent().map_or(0, crate::process::Pid::get);
         children.entry(parent).or_default().push(pid.get());
-        let same_user = entry.metadata().is_ok_and(|m| m.uid() == my_uid);
+        let same_user = match entry.metadata() {
+            Ok(metadata) => metadata.uid() == my_uid,
+            Err(error) if crate::process::ProcStat::is_missing(&error) => false,
+            Err(_) => {
+                inventory = Inventory::Partial;
+                false
+            }
+        };
         let token = match spec.acq {
             Some(_) if same_user && stat.state() != 'Z' => {
                 let path = format!("/proc/{}/environ", pid.get());
@@ -280,6 +320,26 @@ fn scan(
         stats.insert(pid.get(), Seen { stat, token, at });
     }
 
+    Census {
+        stats,
+        children,
+        unreadable,
+        inventory,
+    }
+}
+
+/// One pass over `/proc`.
+fn scan(
+    spec: &SampleSpec<'_>,
+    cgroup: Option<&super::cgroup::CgroupView>,
+    cutoff: Option<u64>,
+) -> Scan {
+    let Census {
+        mut stats,
+        children,
+        unreadable,
+        mut inventory,
+    } = census(spec);
     let mut via: HashMap<u32, String> = HashMap::new();
     if let Some(acq) = spec.acq {
         for (pid, seen) in &stats {
@@ -293,32 +353,17 @@ fn scan(
             }
         }
     }
-    let mut stack = vec![spec.root];
-    let mut visited = HashSet::new();
-    while let Some(pid) = stack.pop() {
-        if !visited.insert(pid) || visited.len() > 65_536 {
-            continue;
-        }
-        if let Some(kids) = children.get(&pid) {
-            for kid in kids {
-                via.entry(*kid).or_default().push('D');
-                stack.push(*kid);
-            }
-        }
-    }
-    let mut cgroup_members = None;
-    if spec.pids_meaningful
-        && let Some(cg) = cgroup
+    if let Some(root) = spec.root
+        && !mark_descendants(root, &children, &mut via)
     {
-        let inventory = cg.members();
-        cgroup_members = Some((inventory.pids.len(), inventory.complete));
-        for pid in inventory.pids {
-            if stats.contains_key(&pid) {
-                via.entry(pid).or_default().push('C');
-            }
-        }
+        inventory = Inventory::Partial;
     }
-    via.remove(&spec.root);
+    let cgroup_members = cgroup
+        .filter(|_| spec.pids_meaningful)
+        .map(|cg| mark_cgroup(cg, &stats, &mut via));
+    if let Some(root) = spec.root {
+        via.remove(&root);
+    }
     let unreadable = count_unreadable(spec.root, cutoff, &unreadable, &via);
     let members = via
         .into_iter()
@@ -329,9 +374,50 @@ fn scan(
         .collect();
     Scan {
         members,
+        inventory,
         unreadable,
         cgroup_members,
     }
+}
+
+/// Add the descendants and return true if the walk completes within its limit.
+fn mark_descendants(
+    root: u32,
+    children: &HashMap<u32, Vec<u32>>,
+    via: &mut HashMap<u32, String>,
+) -> bool {
+    let mut stack = vec![root];
+    let mut visited = HashSet::new();
+    while let Some(pid) = stack.pop() {
+        if !visited.insert(pid) {
+            continue;
+        }
+        if visited.len() > 65_536 {
+            return false;
+        }
+        if let Some(kids) = children.get(&pid) {
+            for kid in kids {
+                via.entry(*kid).or_default().push('D');
+                stack.push(*kid);
+            }
+        }
+    }
+    true
+}
+
+fn mark_cgroup(
+    cgroup: &super::cgroup::CgroupView,
+    stats: &HashMap<u32, Seen>,
+    via: &mut HashMap<u32, String>,
+) -> (usize, bool) {
+    let inventory = cgroup.members();
+    let count = inventory.pids.len();
+    for pid in inventory.pids {
+        if stats.contains_key(&pid) {
+            via.entry(pid).or_default().push('C');
+        }
+    }
+    (count, inventory.complete)
 }
 
 /// How many uninspectable environments could still be the hold's. Only one
@@ -341,7 +427,7 @@ fn scan(
 /// token minted by it. When the hold's start is unavailable in ticks, use
 /// the holder's own start if known.
 fn count_unreadable(
-    root: u32,
+    root: Option<u32>,
     cutoff: Option<u64>,
     unreadable: &[(u32, u64)],
     members: &HashMap<u32, String>,
@@ -349,7 +435,7 @@ fn count_unreadable(
     unreadable
         .iter()
         .filter(|(pid, start)| {
-            *pid != root && !members.contains_key(pid) && cutoff.is_none_or(|c| *start >= c)
+            Some(*pid) != root && !members.contains_key(pid) && cutoff.is_none_or(|c| *start >= c)
         })
         .count()
 }
@@ -363,7 +449,7 @@ fn describe(
     via: String,
     rate: Option<u64>,
     clk: Option<u64>,
-    page_kb: u64,
+    page_kb: Option<u64>,
     uptime_ms: Option<u64>,
     spec: &SampleSpec<'_>,
 ) -> Option<ProcRow> {
@@ -415,7 +501,9 @@ fn describe(
         via,
         cpu_milli: rate,
         cpu_ms: to_ms(cpu_ticks(&seen.stat)),
-        rss_kb: seen.stat.rss_pages().saturating_mul(page_kb),
+        rss_kb: page_kb
+            .zip(seen.stat.rss_pages())
+            .map(|(kb, pages)| pages.saturating_mul(kb)),
         age_ms,
         state: seen.stat.state(),
         read_bytes,
@@ -478,10 +566,13 @@ fn cmdline(pid: u32) -> Option<String> {
     Some(sanitize(&joined).chars().take(300).collect())
 }
 
-fn page_size() -> u64 {
+fn page_size_kb() -> Option<u64> {
     // SAFETY: constant selector.
     let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    u64::try_from(size).unwrap_or(4096).max(1024)
+    u64::try_from(size)
+        .ok()
+        .map(|bytes| bytes / 1024)
+        .filter(|kb| *kb != 0)
 }
 
 fn uptime_ms() -> Option<u64> {
@@ -494,14 +585,16 @@ fn uptime_ms() -> Option<u64> {
 /// with `getpid` - when it does not, `/proc` belongs to another PID namespace
 /// and its numbers are shown to nobody. The start from the same row gives the
 /// unreadable count a cutoff even when the tick rate or uptime is unknown.
-fn holder_view() -> (u32, bool, Option<u64>) {
+fn holder_view() -> (Option<u32>, bool, Option<u64>) {
     let own = std::process::id();
     match crate::process::ProcStat::read_self() {
         Ok(stat) => {
             let seen = stat.identity().pid().get();
-            (seen, seen == own, Some(stat_start(&stat)))
+            (Some(seen), seen == own, Some(stat_start(&stat)))
         }
-        Err(_) => (own, false, None),
+        // Without /proc/self, getpid() may name someone else in this mount.
+        // The token can still identify members without a descendant root.
+        Err(_) => (None, false, None),
     }
 }
 
@@ -665,7 +758,7 @@ mod tests {
             acq: Some(acq),
             // No such process: nothing is a descendant, so only the token
             // can have found the child.
-            root: u32::MAX,
+            root: Some(u32::MAX),
             pids_meaningful: true,
             observed: None,
             began_ticks: None,
@@ -690,7 +783,7 @@ mod tests {
             .unwrap();
         let view = sample(&SampleSpec {
             acq: None,
-            root: std::process::id(),
+            root: Some(std::process::id()),
             pids_meaningful: true,
             observed: None,
             began_ticks: None,

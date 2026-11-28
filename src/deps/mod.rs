@@ -11,8 +11,10 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::cargo::metadata::{self, Query};
+use crate::cargo::metadata::{self, Projection, Query};
 use crate::error::DevError;
+use crate::rustflags::{self, CargoLaunchConfig, EffectiveEnv, Platform};
+use crate::target_platform::{CargoProbe, TargetFacts};
 
 mod ccu;
 mod duplicate_version;
@@ -57,6 +59,7 @@ struct SummaryEvent {
     phases_run: Vec<Phase>,
     findings: usize,
     phase_outcomes: Vec<PhaseSummary>,
+    projection: Projection,
 }
 
 // --- Entry point ---
@@ -73,23 +76,36 @@ pub struct DepsArgs {
 }
 
 pub fn run(project_root: &Path, args: &DepsArgs) -> Result<(), DevError> {
+    // The CLI entry uses the compiler's host. Both report modes take their
+    // projection input through the same audit entry point. An explicit
+    // triple would be a new user-facing `deps --target` option, so the CLI
+    // stays host-only until one is approved.
+    run_for_target(project_root, args, None)
+}
+
+/// An explicit triple selects the projection. An absent triple selects the
+/// host of Cargo's configured compiler in the audited directory.
+pub(crate) fn run_for_target(
+    project_root: &Path,
+    args: &DepsArgs,
+    target: Option<&str>,
+) -> Result<(), DevError> {
     // One guard for the whole audit: its `cargo metadata` calls and the ccu
     // network client all poll the flag, so a `brokkr kill` ends the audit as
     // `Interrupted` instead of killing brokkr mid-child.
     let _interrupts = crate::shutdown::SigtermGuard::install();
     if let Some(spec) = args.focus.as_deref() {
-        return run_focus(project_root, spec, args.json);
+        return run_focus(project_root, spec, target, args.json);
     }
 
     let metadata = load_metadata(project_root)?;
-    let rustc = crate::cargo::rustc::load(project_root)?;
-    let host_metadata = metadata.filtered_for_platform(&rustc.host);
-    // duplicate_version uses host-filtered metadata so transitive crates
+    let (projected, projection) = project_metadata(project_root, &metadata, target)?;
+    // duplicate_version uses projected metadata so transitive crates
     // brought in only for inactive targets (e.g. wasmparser -> hashbrown
     // 0.15.5 on a linux host) don't show up as bogus duplicates.
     let mut outcomes = vec![PhaseOutcome::ran(
         Phase::DuplicateVersion,
-        duplicate_version::run(&host_metadata)
+        duplicate_version::run(&projected)
             .into_iter()
             .map(DepsEvent::DuplicateVersion)
             .collect(),
@@ -125,12 +141,12 @@ pub fn run(project_root: &Path, args: &DepsArgs) -> Result<(), DevError> {
             .map(DepsEvent::UnusedWorkspaceDep)
             .collect(),
     ));
-    // native_code uses host-filtered metadata like duplicate_version so
-    // wasm-only native bundlers (e.g. sqlite-wasm-rs) don't show up on a
-    // native host.
+    // Native-code and duplicate-version diagnostics share the same view of
+    // active edges. A single-target snapshot has no build-unit context for
+    // host tools or target-specific feature unification.
     outcomes.push(PhaseOutcome::ran(
         Phase::NativeCode,
-        native_code::run(&host_metadata)
+        native_code::run(&projected)
             .into_iter()
             .map(DepsEvent::NativeDependency)
             .collect(),
@@ -154,6 +170,7 @@ pub fn run(project_root: &Path, args: &DepsArgs) -> Result<(), DevError> {
         phases_run,
         findings,
         phase_outcomes,
+        projection,
     }));
 
     if args.json {
@@ -168,6 +185,54 @@ pub fn run(project_root: &Path, args: &DepsArgs) -> Result<(), DevError> {
         return Err(DevError::ExitCode(1));
     }
     Ok(())
+}
+
+fn project_metadata(
+    root: &Path,
+    metadata: &CargoMetadata,
+    target: Option<&str>,
+) -> Result<(CargoMetadata, Projection), DevError> {
+    let env = EffectiveEnv::new(&[]);
+    let probes = (|| {
+        let files = rustflags::read_config_files_under(root, env)?;
+        let triple = match target {
+            Some(triple) => triple.to_owned(),
+            None => {
+                let config_env = if files.iter().any(|(_, file)| file.contains_key("env")) {
+                    CargoLaunchConfig::discover(root, env)?.env
+                } else {
+                    Vec::new()
+                };
+                CargoProbe::new(root, env, &files, &config_env).host_triple()?
+            }
+        };
+        let facts = TargetFacts::query(root, &triple, env, &files);
+        Ok((triple, facts))
+    })();
+    let (triple, facts) = match probes {
+        Ok((_, Err(DevError::Interrupted))) | Err(DevError::Interrupted) => {
+            return Err(DevError::Interrupted);
+        }
+        Ok((triple, Ok(facts))) => (Some(triple), Some(facts)),
+        Ok((triple, Err(error))) => {
+            crate::output::detail(&format!("dependency audit target cfg unavailable: {error}"));
+            (Some(triple), None)
+        }
+        Err(error) => {
+            crate::output::detail(&format!(
+                "dependency audit compiler probe unavailable: {error}"
+            ));
+            (target.map(str::to_owned), None)
+        }
+    };
+    // A successful metadata query remains usable when the extra compiler
+    // probe fails. Mark cfg selectors undecided instead of substituting the
+    // architecture or cfg values brokkr itself was compiled with.
+    let platform = facts.as_ref().map_or_else(
+        || Platform::Unknown(triple.as_deref().unwrap_or_default()),
+        Platform::Target,
+    );
+    Ok(metadata.filtered_for_platform(triple.as_deref(), platform))
 }
 
 /// Audit the lockfile with a resolving `--locked` query. Cargo can still

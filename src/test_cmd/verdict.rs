@@ -12,8 +12,9 @@ use crate::output;
 use crate::test_runner::{self, LaneVerdict};
 
 use super::display::{
-    LineSink, RepeatState, flush_sink, is_cargo_running_line, make_stderr_forwarder,
-    make_stdout_forwarder, stderr_indicates_compile_error,
+    LineSink, RepeatState, flush_sink, is_cargo_doctest_line, is_cargo_running_line,
+    make_stderr_forwarder, make_stdout_forwarder, stderr_indicates_compile_error,
+    suppressed_stderr_diagnostics,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -346,7 +347,26 @@ pub(super) fn run_one(
     let wall = output::format_duration(test_wall);
 
     let verdict = test_runner::lane_verdict(&run.outcome);
+    let build_status = (!direct)
+        .then(|| check_cmd::cargo_build_status(stdout_lines.iter().copied()))
+        .flatten();
+    let unannounced_stderr = (!direct
+        && (build_status == Some(Ok(true)) || run.outcome.has_test_activity())
+        && !stderr_lines.iter().copied().any(cargo_launch_banner))
+    .then(|| suppressed_stderr_diagnostics(stderr_lines.iter().copied()));
+    let replay_stderr = |show: bool| {
+        if let Some(diagnostics) = unannounced_stderr.as_deref().map(str::trim_end)
+            && !diagnostics.is_empty()
+        {
+            if show {
+                output::error(diagnostics);
+            } else {
+                output::detail(diagnostics);
+            }
+        }
+    };
     if verdict == LaneVerdict::BudgetBlown {
+        replay_stderr(true);
         if let Some(hung) = &run.hung {
             return Ok(report_hung(shape, hung, &wall, cwd, repeat_state, sink));
         }
@@ -361,7 +381,7 @@ pub(super) fn run_one(
     if !direct
         && !run.captured.ending.success()
         && !run.outcome.has_test_activity()
-        && cargo_build_failed(&stdout_lines, &stderr_lines)
+        && cargo_build_failed(build_status, &stderr_lines)
     {
         // One call: `first_sighting` records the signature, so asking twice
         // would answer `true` then `false` and suppress the block it just
@@ -442,6 +462,7 @@ pub(super) fn run_one(
         // printed in full on an earlier run - the footer carries the list.
         let first = repeat_state.first_sighting(&failure_set_key(&failures));
         flush_sink(sink, !first);
+        replay_stderr(first);
         print_fail_footer(tag, shape.test_tag, &wall, &failures);
         return Ok(RunReport {
             outcome: Outcome::Fail,
@@ -471,6 +492,7 @@ pub(super) fn run_one(
     //   say what it means rather than rely on a flag elsewhere staying put.
     if verdict == LaneVerdict::Pass && run.outcome.terminal_count() == 0 {
         flush_sink(sink, false);
+        replay_stderr(false);
         return Ok(RunReport::bare(Outcome::NoMatch));
     }
 
@@ -486,10 +508,12 @@ pub(super) fn run_one(
     if verdict == LaneVerdict::Incomplete {
         let reason = run.outcome.incomplete_reason();
         flush_sink(sink, false);
+        replay_stderr(true);
         return Ok(report_incomplete(tag, target, &wall, &reason, &run.outcome));
     }
 
     flush_sink(sink, false);
+    replay_stderr(false);
     output::test_msg(&format!("PASS {tag} ({wall})"));
     std::io::stdout().flush().ok();
     Ok(RunReport::bare(Outcome::Pass))
@@ -514,29 +538,26 @@ fn test_stdout_forwarder(
 }
 
 /// Cargo puts the build status before rustdoc output on the same pipe.
-/// Early Cargo errors can precede that record. Without it, or a launch
-/// banner, the remaining stderr heuristic cannot identify who wrote an
-/// error before rustdoc reported any test activity.
-fn cargo_build_failed(stdout_lines: &[&str], stderr_lines: &[&str]) -> bool {
-    let status = stdout_lines
-        .iter()
-        .find_map(|line| match check_cmd::CargoRecord::parse(line) {
-            Some(check_cmd::CargoRecord::BuildFinished(Ok(success))) => Some(success),
-            _ => None,
-        });
-    if let Some(succeeded) = status {
+/// Cargo can exit before emitting that record (for example, on argument or
+/// workspace errors). Keep the stderr fallback for that path so those failures
+/// retain their build diagnostics and footer. A complete typed replacement
+/// needs Cargo to emit an outcome for failures before build initialization.
+fn cargo_build_failed(status: Option<Result<bool, ()>>, stderr_lines: &[&str]) -> bool {
+    if let Some(Ok(succeeded)) = status {
         return !succeeded;
     }
-    let reached_launch = stderr_lines.iter().any(|line| {
-        let trimmed = line.trim_start();
-        trimmed.starts_with("Finished ")
-            || trimmed.starts_with("Doc-tests ")
-            || is_cargo_running_line(line)
-    });
+    let reached_launch = stderr_lines
+        .iter()
+        .copied()
+        .any(|line| line.trim_start().starts_with("Finished ") || cargo_launch_banner(line));
     !reached_launch
         && stderr_lines
             .iter()
             .any(|line| stderr_indicates_compile_error(line))
+}
+
+fn cargo_launch_banner(line: &str) -> bool {
+    is_cargo_doctest_line(line) || is_cargo_running_line(line)
 }
 
 /// Every completed test's wall, then the test a blown budget killed: its
@@ -905,9 +926,18 @@ mod tests {
         let passed = r#"{"reason":"build-finished","success":true}"#;
         let failed = r#"{"reason":"build-finished","success":false}"#;
         let error = "error[E0425]: cannot find value";
-        assert!(cargo_build_failed(&[failed], &[]));
-        assert!(!cargo_build_failed(&[passed], &[error]));
-        assert!(!cargo_build_failed(&[passed, failed], &[error]));
+        assert!(cargo_build_failed(
+            check_cmd::cargo_build_status([failed]),
+            &[]
+        ));
+        assert!(!cargo_build_failed(
+            check_cmd::cargo_build_status([passed]),
+            &[error]
+        ));
+        assert!(!cargo_build_failed(
+            check_cmd::cargo_build_status([passed, failed]),
+            &[error],
+        ));
     }
 
     #[test]
@@ -918,15 +948,15 @@ mod tests {
             "   Doc-tests my_crate",
             "     Running unittests src/lib.rs (/target/debug/deps/my_crate)",
         ] {
-            assert!(!cargo_build_failed(&[], &[marker, error]));
-            assert!(!cargo_build_failed(&[], &[error, marker]));
+            assert!(!cargo_build_failed(None, &[marker, error]));
+            assert!(!cargo_build_failed(None, &[error, marker]));
         }
         assert!(cargo_build_failed(
-            &[],
+            None,
             &["   Compiling my_crate v0.1.0", error]
         ));
         assert!(!cargo_build_failed(
-            &[],
+            None,
             &["error: test failed, to rerun pass `--doc`"]
         ));
     }

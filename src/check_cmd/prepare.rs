@@ -116,7 +116,11 @@ pub(crate) fn universe_selectors(sweeps: &[PlannedSweep]) -> UniverseSelectors {
     out
 }
 
-pub(crate) fn lane_env(inputs: &LaneInputs<'_>, sweep: &PlannedSweep) -> Result<LaneEnv, DevError> {
+pub(crate) fn lane_env(
+    inputs: &LaneInputs<'_>,
+    sweep: &PlannedSweep,
+    forwarded: &ForwardedArgs,
+) -> Result<LaneEnv, DevError> {
     let target = resolve_sweep_target(inputs.project_root, sweep)?;
     let facts = target.as_ref().map(crate::target_platform::SweepTarget::facts);
     // A lint allow reaches this build through exactly one layer, and which
@@ -136,12 +140,16 @@ pub(crate) fn lane_env(inputs: &LaneInputs<'_>, sweep: &PlannedSweep) -> Result<
     // Dev unless the sweep pinned a profile: BROKKR_TEST_BIN_DIR must name the
     // directory this sweep's own pre-build wrote into.
     let profile_dir = sweep.cargo_profile().target_subdir();
-    let project_env = sweep_runtime_env(
+    // The target root Cargo resolves under this lane's env, or a serial
+    // lane's forwarded `--target-dir`, decides the runtime lookup directories.
+    let project_env = crate::build_purpose::environment::check_runtime_env(
+        inputs.project_root,
         sweep,
         inputs.project.as_ref(),
         inputs.target_dir,
         profile_dir,
         env_allows,
+        forwarded.support_target_dir(sweep),
     )?;
     let mut env = merged_env(&sweep.env, &project_env);
     let mut config_args = allow_args;
@@ -825,7 +833,7 @@ fn prepare_lane_from(
 ) -> Result<PreparedLane, DevError> {
     let forwarded = ForwardedArgs::parse(extra_args);
     refuse_target_sweep_args(sweep, &forwarded)?;
-    let env = lane_env(inputs, sweep)?;
+    let env = lane_env(inputs, sweep, &forwarded)?;
     let kind = if lane_selects_only_doctests(sweep, &forwarded) {
         LaneKind::DocOnly
     } else {
@@ -983,7 +991,7 @@ struct Unattributable {
 ///   on one stream with no per-harness isolation; the parallel-binaries lane
 ///   (`parallel = { budget = N }`) runs them concurrently AND attributably.
 /// - A shape where the shim cannot be installed (a configured runner, a cross
-///   target, a configured rustdoc - `serial_shim_fallback`) leaves every
+///   target, a configured rustdoc - `serial_shim_fallback_with_config`) leaves every
 ///   harness on cargo's one stream.
 fn serial_unattributable(
     sweep: &PlannedSweep,
@@ -1988,7 +1996,15 @@ pub(crate) fn build_profile(
         .iter()
         .enumerate()
         .filter(|(i, _)| selection.attempt(LaneIdx::new(*i)).is_some())
-        .map(|(i, s)| (i, target_dir_key(s, inputs.target_dir)))
+        .map(|(i, s)| {
+            // One chain anyway: skip the per-lane metadata probe.
+            let key = if serial_builds {
+                target_dir_key(s, inputs.target_dir)
+            } else {
+                target_dir_key_with_env(inputs.project_root, s, inputs.target_dir)
+            };
+            (i, key)
+        })
         .collect();
     let universes: std::sync::Mutex<UniverseWarmed> = std::sync::Mutex::new(UniverseWarmed::new());
     let outcomes = run_grouped(&keyed, serial_builds, &|i| {
@@ -1996,7 +2012,13 @@ pub(crate) fn build_profile(
         let Some(attempt) = selection.attempt(LaneIdx::new(i)) else {
             return Err(DevError::Build(format!("sweep '{}' is not attempted", sweep.label)));
         };
-        let (built, held) = output::capture_errors(|| build_lane(inputs, sweep, attempt, extra_args, Some(&universes)));
+        let (built, mut held) = output::capture_errors(|| {
+            build_lane(inputs, sweep, attempt, extra_args, Some(&universes))
+        });
+        // This failure already applies to the invocation. Print its detail
+        // while it is still available even if shutdown skips the inventory.
+        // The remaining errors belong to their lane's preparation outcome.
+        crate::cargo_env::replay_captured_failure(&mut held);
         if matches!(built, Err(DevError::Interrupted)) || crate::shutdown::is_shutdown_requested() {
             return Err(DevError::Interrupted);
         }
@@ -2026,7 +2048,7 @@ fn build_lane(
     let universes = warm_universes;
     let forwarded = ForwardedArgs::parse(extra_args);
     refuse_target_sweep_args(sweep, &forwarded)?;
-    let env = lane_env(inputs, sweep)?;
+    let env = lane_env(inputs, sweep, &forwarded)?;
     let kind = if lane_selects_only_doctests(sweep, &forwarded) {
         LaneKind::DocOnly
     } else {
@@ -2047,6 +2069,7 @@ fn build_lane(
             drop(build_universe(inputs, sweep, run, &env));
         }
     }
+    let support_args = forwarded.support_config_args(sweep, &env.config_args);
     let mut support = Vec::new();
     for req in attempt.support() {
         support.extend(run_sweep_pre_build(
@@ -2054,7 +2077,7 @@ fn build_lane(
             sweep,
             req,
             &env.env,
-            &env.config_args,
+            &support_args,
             inputs.owners,
             inputs.commands,
         )?);
@@ -2328,11 +2351,12 @@ pub(crate) fn prepare_profile(
         };
         // On a non-certifying run, hold preparation output and let the lane
         // report its failure when it runs instead of listing twice.
-        let (attempted, held) = if certifying {
+        let (attempted, mut held) = if certifying {
             (attempt(preparer), Vec::new())
         } else {
             output::capture_errors(|| attempt(preparer))
         };
+        crate::cargo_env::replay_captured_failure(&mut held);
         let prepared = match attempted {
             Ok(prepared) => {
                 if !held.is_empty() {

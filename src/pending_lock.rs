@@ -66,8 +66,7 @@ pub(crate) fn publish_with(
         )));
     }
     if let Err(error) = prepare(&mut file) {
-        drop(fs::remove_file(pending));
-        return Err(PublishError::Failed(error));
+        return Err(PublishError::Failed(rollback_error(pending, &file, error)));
     }
     // The pending name may already be gone if a sweep won the flock first.
     // Clean up other rename failures while we still hold the flock.
@@ -75,10 +74,22 @@ pub(crate) fn publish_with(
         if error.kind() == io::ErrorKind::NotFound {
             return Err(PublishError::Raced(error));
         }
-        drop(fs::remove_file(pending));
-        return Err(PublishError::Failed(error));
+        return Err(PublishError::Failed(rollback_error(pending, &file, error)));
     }
     Ok(file)
+}
+
+fn rollback_error(path: &Path, file: &File, error: io::Error) -> io::Error {
+    let cleanup = file
+        .metadata()
+        .and_then(|metadata| remove_same(path, &metadata));
+    match cleanup {
+        Ok(()) => error,
+        Err(cleanup) => io::Error::new(
+            error.kind(),
+            format!("{error}; cannot remove the pending lock: {cleanup}"),
+        ),
+    }
 }
 
 /// Open a regular file without following a final symlink or blocking on a
@@ -131,6 +142,17 @@ fn try_flock(file: &File, operation: libc::c_int) -> io::Result<bool> {
 /// Best effort. Check age before flocking so a sweep leaves fresh publishers
 /// alone.
 pub(crate) fn sweep_pending(path: &Path, access: LockAccess, now: impl FnOnce() -> SystemTime) {
+    drop(try_sweep_pending(path, access, now));
+}
+
+/// Sweep an aged, unlocked pending file. Report an unlink failure after the
+/// identity check, so an inventory can report free residue without treating it
+/// as possibly held. The routine sweeps can keep their best-effort behavior.
+pub(crate) fn try_sweep_pending(
+    path: &Path,
+    access: LockAccess,
+    now: impl FnOnce() -> SystemTime,
+) -> io::Result<()> {
     sweep_if(path, access, |metadata| {
         let Ok(modified) = metadata.modified() else {
             return false;
@@ -142,27 +164,42 @@ pub(crate) fn sweep_pending(path: &Path, access: LockAccess, now: impl FnOnce() 
             Err(ahead) => ahead.duration(),
         };
         distance >= PENDING_GRACE
-    });
+    })
 }
 
 /// Best-effort removal of a published record whose exclusive flock is free.
 pub(crate) fn sweep_unlocked(path: &Path, access: LockAccess) {
-    sweep_if(path, access, |_| true);
+    drop(sweep_if(path, access, |_| true));
 }
 
-fn sweep_if(path: &Path, access: LockAccess, eligible: impl FnOnce(&Metadata) -> bool) {
+fn sweep_if(
+    path: &Path,
+    access: LockAccess,
+    eligible: impl FnOnce(&Metadata) -> bool,
+) -> io::Result<()> {
     let Ok(file) = open_lock(path, access) else {
-        return;
+        return Ok(());
     };
     let Ok(metadata) = file.metadata() else {
-        return;
+        return Ok(());
     };
     // Hold the flock through removal of the same file we inspected.
-    if eligible(&metadata)
-        && matches!(try_exclusive(&file), Ok(true))
-        && let Ok(named) = fs::symlink_metadata(path)
+    if eligible(&metadata) && matches!(try_exclusive(&file), Ok(true)) {
+        return remove_same(path, &metadata);
+    }
+    Ok(())
+}
+
+fn remove_same(path: &Path, metadata: &Metadata) -> io::Result<()> {
+    if let Ok(named) = fs::symlink_metadata(path)
         && (named.dev(), named.ino()) == (metadata.dev(), metadata.ino())
     {
-        drop(fs::remove_file(path));
+        match fs::remove_file(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    } else {
+        // Without an inode match there is no authority to unlink the name.
+        Ok(())
     }
 }

@@ -50,6 +50,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(test)]
 use super::hash_file;
+use super::procgroup::Drain;
 use super::{
     AttributionRefusal, BuildGate, Ceilings, Doorbell, GATE_PENDING_BOUND, GateState, HashSite,
     HungTest, JsonReconstructor, ObsEvent, ObservationSink, RunContext, StreamEnd, StreamSource,
@@ -236,16 +237,30 @@ struct SessionState {
 #[derive(Default)]
 struct Admissions {
     harnesses: Vec<Arc<Harness>>,
-    drains: Vec<thread::JoinHandle<()>>,
+    drains: Vec<Drain<()>>,
 }
 
 fn accept_connections(listener: UnixListener, state: &Arc<SessionState>) {
-    let mut workers = Vec::<thread::JoinHandle<()>>::new();
+    // Workers are joined even if the acceptor itself unwinds.
+    thread::scope(|scope| accept_scoped(listener, state, scope));
+}
+
+fn accept_scoped<'scope>(
+    listener: UnixListener,
+    state: &Arc<SessionState>,
+    scope: &'scope thread::Scope<'scope, '_>,
+) {
+    let mut workers = Vec::<thread::ScopedJoinHandle<'scope, ()>>::new();
     let failure = loop {
         if !state.accepting.load(Ordering::Acquire) {
             break None;
         }
-        workers.retain(|worker| !worker.is_finished());
+        while let Some(index) = workers
+            .iter()
+            .position(thread::ScopedJoinHandle::is_finished)
+        {
+            join_admission(state, workers.swap_remove(index));
+        }
         if workers.len() == MAX_ADMISSIONS {
             thread::sleep(Duration::from_millis(10));
             continue;
@@ -261,7 +276,7 @@ fn accept_connections(listener: UnixListener, state: &Arc<SessionState>) {
         };
         let deadline = Instant::now() + HELLO_TIMEOUT;
         let worker_state = Arc::clone(state);
-        match thread::Builder::new().spawn(move || {
+        match thread::Builder::new().spawn_scoped(scope, move || {
             if let Err(refusal) = accept_before(&stream, &worker_state, deadline) {
                 refuse(&stream, &refusal, &worker_state);
             }
@@ -274,15 +289,23 @@ fn accept_connections(listener: UnixListener, state: &Arc<SessionState>) {
     // stops further connects, including when accept itself fails.
     drop(listener);
     if let Some((operation, error)) = failure {
-        acceptor_failed(state, operation, &error);
+        acceptor_failed(
+            state,
+            format!("harness listener could not {operation}: {error}"),
+        );
     }
     for worker in workers {
-        worker.join().ok();
+        join_admission(state, worker);
     }
 }
 
-fn acceptor_failed(state: &SessionState, operation: &str, error: &io::Error) {
-    let detail = format!("harness listener could not {operation}: {error}");
+fn join_admission(state: &SessionState, worker: thread::ScopedJoinHandle<'_, ()>) {
+    if worker.join().is_err() {
+        acceptor_failed(state, "harness admission worker panicked".into());
+    }
+}
+
+fn acceptor_failed(state: &SessionState, detail: String) {
     output::detail(&detail);
     if state.strict.is_some()
         && let Some(sink) = &state.sink
@@ -296,6 +319,7 @@ fn acceptor_failed(state: &SessionState, operation: &str, error: &io::Error) {
 pub(super) struct Session {
     paths: SessionPaths,
     listener: Cell<Option<UnixListener>>,
+    acceptor: Cell<Option<thread::JoinHandle<()>>>,
     state: Arc<SessionState>,
 }
 
@@ -338,6 +362,7 @@ impl Session {
         Ok(Self {
             paths,
             listener: Cell::new(Some(listener)),
+            acceptor: Cell::new(None),
             state: Arc::new(SessionState {
                 cargo_pid: AtomicU32::new(0),
                 admissions: Mutex::new(Admissions::default()),
@@ -365,12 +390,18 @@ impl Session {
         self.state.cargo_pid.store(pid, Ordering::Release);
     }
 
-    /// Stop accepting and give every output drain the shared grace interval
-    /// to reach EOF. The common join helper cancels and joins any drain whose
-    /// pipe a leaked descendant still holds open.
+    /// Stop accepting, then join every admission and its registered drain.
+    /// A leaked descriptor gets the shared drain grace interval to close.
     pub(super) fn finish(&self) {
         self.state.accepting.store(false, Ordering::Release);
         self.stop_watchdog();
+        if self
+            .acceptor
+            .take()
+            .is_some_and(|acceptor| acceptor.join().is_err())
+        {
+            acceptor_failed(&self.state, "harness listener thread panicked".into());
+        }
         let drains = {
             let mut admissions = self
                 .state
@@ -379,7 +410,7 @@ impl Session {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             std::mem::take(&mut admissions.drains)
         };
-        super::procgroup::join_drains(drains, &self.state.drain_cancel, &self.state.context);
+        super::procgroup::join_drains(drains, &self.state.drain_cancel);
     }
 
     pub(super) fn stop_watchdog(&self) {
@@ -401,15 +432,16 @@ impl Session {
         }
     }
 
-    pub(super) fn run_acceptor(&self) -> Result<thread::JoinHandle<()>, DevError> {
+    pub(super) fn run_acceptor(&self) -> Result<(), DevError> {
         let listener = self
             .listener
             .take()
             .ok_or_else(|| io::Error::other("the harness acceptor already owns the listener"))?;
         let state = Arc::clone(&self.state);
-        thread::Builder::new()
-            .spawn(move || accept_connections(listener, &state))
-            .map_err(DevError::Io)
+        let acceptor =
+            thread::Builder::new().spawn(move || accept_connections(listener, &state))?;
+        self.acceptor.set(Some(acceptor));
+        Ok(())
     }
 
     pub(super) fn totals(&self) -> (Vec<(String, Duration)>, Vec<String>) {
@@ -439,7 +471,6 @@ impl Session {
         primary: Option<StreamTap>,
     ) -> thread::JoinHandle<()> {
         let state = Arc::clone(&self.state);
-        let context = self.state.context.clone();
         let ceilings = ceilings.clone();
         let timeout = ceilings.per_test;
         super::evidence::ensure_dispatcher();
@@ -532,7 +563,6 @@ impl Session {
                             presampler,
                             hung: &hung,
                             tap: charged,
-                            context: &context,
                         },
                     );
                     return;
@@ -903,11 +933,16 @@ fn accept_before(
     {
         return Err(Refusal::SessionClosing);
     }
-    // Record an authenticated rustdoc for an opted-out library before
-    // telling it to exit successfully.
+    // A strict decline waives execution, so only an acknowledged journal
+    // append may let rustdoc exit successfully.
     if let Some(package) = declined {
-        if let Some(sink) = s.sink.as_ref() {
-            StreamTap::new(sink, StreamSource::Rustdoc).emit(ObsEvent::DoctestDeclined { package });
+        if !s.sink.as_ref().is_some_and(|sink| {
+            StreamTap::new(sink, StreamSource::Rustdoc)
+                .emit_acknowledged(ObsEvent::DoctestDeclined { package })
+        }) {
+            return Err(Refusal::SessionIo(io::Error::other(
+                "could not append the rustdoc decline to the accounting journal",
+            )));
         }
         return send_verdict(stream, DECLINE, None).map_err(Refusal::SessionIo);
     }
@@ -942,6 +977,7 @@ fn hand_off_pipe(
     identity: ProcIdentity,
 ) -> Result<(), Refusal> {
     let (reader, writer) = pipe().map_err(Refusal::SessionIo)?;
+    let label = format!("{} stdout", source.describe());
     let harness = Arc::new(Harness {
         pidfd,
         admitted: AtomicBool::new(false),
@@ -980,7 +1016,10 @@ fn hand_off_pipe(
             })
             .map_err(Refusal::SessionIo)?;
         admissions.harnesses.push(Arc::clone(&harness));
-        admissions.drains.push(handle);
+        admissions.drains.push(Drain {
+            label,
+            thread: handle,
+        });
     }
     if !s.accepting.load(Ordering::Acquire) || (s.strict.is_some() && s.context.stop.is_requested())
     {
@@ -1627,7 +1666,10 @@ mod tests {
     fn collecting_sink() -> (ObservationSink, Arc<Mutex<Vec<super::super::Observation>>>) {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let seen_t = Arc::clone(&seen);
-        let sink: ObservationSink = Arc::new(move |o| seen_t.lock().expect("sink").push(o));
+        let sink: ObservationSink = Arc::new(move |o| {
+            seen_t.lock().expect("sink").push(o);
+            true
+        });
         (sink, seen)
     }
 
@@ -1753,7 +1795,7 @@ mod tests {
     fn release(state: &SessionState) {
         state.accepting.store(false, Ordering::Release);
         let drains = std::mem::take(&mut state.admissions.lock().expect("admissions").drains);
-        super::super::procgroup::join_drains(drains, &state.drain_cancel, &state.context);
+        super::super::procgroup::join_drains(drains, &state.drain_cancel);
     }
 
     /// Under a strict session a cargo child that fails the handshake is an

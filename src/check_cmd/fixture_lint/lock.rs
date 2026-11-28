@@ -25,7 +25,7 @@ use std::io::{self, Read};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use crate::cargo::metadata::{CargoMetadata, CargoPackage, PackageId};
+use crate::cargo::metadata::{CargoMetadata, PackageId, PackageSource};
 use crate::error::DevError;
 
 enum SavedLock {
@@ -214,10 +214,6 @@ fn canonical(path: &str) -> PathBuf {
     p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
 }
 
-fn package<'a>(meta: &'a CargoMetadata, id: &PackageId) -> Option<&'a CargoPackage> {
-    meta.packages.iter().find(|p| &p.id == id)
-}
-
 /// The path-identity failures of a fixture resolve against the main one.
 pub(super) fn path_failures(
     main: &CargoMetadata,
@@ -228,7 +224,12 @@ pub(super) fn path_failures(
     let main_paths: BTreeSet<(&str, &str, PathBuf)> = main
         .packages
         .iter()
-        .filter(|p| p.source.is_none())
+        .filter(|p| {
+            matches!(
+                main.source(&p.id),
+                Some(PackageSource::Member | PackageSource::Path)
+            )
+        })
         .map(|p| {
             (
                 p.name.as_str(),
@@ -237,11 +238,13 @@ pub(super) fn path_failures(
             )
         })
         .collect();
-    for p in fixture
-        .packages
-        .iter()
-        .filter(|p| p.source.is_none() && &p.id != root)
-    {
+    for p in fixture.packages.iter().filter(|p| {
+        &p.id != root
+            && matches!(
+                fixture.source(&p.id),
+                Some(PackageSource::Member | PackageSource::Path)
+            )
+    }) {
         let key = (
             p.name.as_str(),
             p.version.as_str(),
@@ -263,7 +266,7 @@ pub(super) fn path_failures(
         .map(|p| (p.name.as_str(), canonical(&p.manifest_path)))
         .collect();
     for id in fixture.direct_dependency_ids(root) {
-        let Some(p) = package(fixture, id) else {
+        let Some(p) = fixture.package(id) else {
             continue;
         };
         let Some(member) = members.get(p.name.as_str()) else {
@@ -271,6 +274,8 @@ pub(super) fn path_failures(
         };
         let got = canonical(&p.manifest_path);
         if &got != member {
+            // Preserve Cargo's wire spelling in identity diagnostics, as in
+            // the raw name, version and source comparison of the lockfiles.
             failures.push(format!(
                 "the fixture depends on {} from {} - not the workspace member at {}",
                 p.name,

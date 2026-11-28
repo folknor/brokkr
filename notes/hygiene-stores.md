@@ -55,8 +55,8 @@ Reported by: bench.
 ## STORE-009 - Bench host state assumes the lock and one clock
 
 Sites: `src/bench/host_trace.rs`, `src/bench/runner/host.rs`, `src/process/identity.rs`, `src/host/cpu.rs`, `src/bench/cache.rs`.
-`write_cursor` and `clear_cursor` assume the caller holds the lock, write a fixed `.json.tmp`, and the reader maps missing, permission and corrupt to `None`. A failed start write tries to remove its predecessor and doesn't report it if that also fails. Bench rereads the boot id and a subset of meminfo. It records CPU 0's governor as the host's. Device attribution needs `st_dev`, `/sys/dev/block` and optional `diskseq`, so overlay and tmpfs lose it. The fstrim timer reading is a fixed systemd stamp path. Sampler spawn and join failures become empty readings. Page-cache operations need `faccessat2` with descriptor flags and working `mmap`/`mincore`, and require write permission even where ownership would let the kernel answer truthfully. Cold prerequisites reject tmpfs while preparation reaches its own judgment.
-Enforcement: put the cursor API on the lock guard with typed outcomes, an injected host-observation provider with reasoned availability, and one page-cache adapter shared by preflight and execution.
+The cursor has a lock-holding owner with typed outcomes, sampler failures reach the run log and the governor is recorded only when policies agree. Device attribution still needs a block device, timer evidence is the system timer's stamp, and a stacked filesystem can give `mincore` a different backing file from the one access-checked.
+Enforcement: investigate stacked-filesystem warm evidence.
 Reported by: bench, results-server-and-stores.
 
 ## STORE-011 - Bench diagnostics lose context or disagree on level
@@ -156,7 +156,6 @@ The sampler now pins the child's process directory after a namespace check and c
 Enforcement: optional sample fields.
 Reported by: results-server-and-stores, worktree-clean-git-deps.
 
-
 ## STORE-034 - Typed provenance opens historical paths on today's host
 
 Sites: `src/sidecar_fmt.rs`, `src/preflight/digest.rs`.
@@ -208,13 +207,6 @@ Litehtml children now have wall limits with phase attribution, image transfers a
 Enforcement: same-frame capture, renderer-side limits in the sibling tools, and browser fidelity fixtures.
 Reported by: visual-projects.
 
-## STORE-044 - Visual messages bypass event semantics
-
-Sites: `src/output/console.rs`, `src/litehtml/cmd.rs`, `src/sluggrs/cmd.rs`.
-Both tags use unconditional `emit_tag`, so progress shows in quiet mode. `ERROR` and `note` are hand-written per backend. Install errors hand-format durations. Offender links are built from `fixtures/...` instead of the path renderer, so they're wrong when invoked below the config root. Capture success stderr is discarded, and failure paths vary between full stderr, full stdout and stderr, and a generic message.
-Enforcement: one renderer with a persisted bounded structured reason (run, item, phase, path, exit or signal).
-Reported by: visual-projects.
-
 ## Datasets
 
 ## STORE-045 - Dataset paths and identity have several owners
@@ -222,11 +214,4 @@ Reported by: visual-projects.
 Sites: `src/datasets/status.rs`, `src/bench/view.rs`, `src/clean/layout.rs`, `src/config_parts/parser.rs`, `src/config_parts/schema.rs`, `src/bench/params.rs`, `../pbfhogg/crates/devkit/src/registry.rs`, `../pbfhogg/crates/devkit/src/selection.rs`, `docs/brokkr.toml.datasets.md`.
 Inventory enumerates file kinds, the bench view walks raw TOML, and cleanup reconstructs PBF and OSC paths itself, including the `base` sentinel and an old OSC fallback. Brokkr accepts a whitespace-only file name and arbitrary OSC keys, while pbfhogg trims and needs canonical sequences. The `Bbox` invariant is split between a public parser and `FromStr`, and pbfhogg has its own with a different range policy. `path` and `xxh128` are independently optional, so a pin with no path loads and does nothing. "Under data" is only documentation. Inventory rehashes aliases, has no work budget, conflates unreadable with absent, and keeps only the first line of errors. Validation defects are in `bugs.md`.
 Enforcement: one typed registry (file, tree, sequence, bounds and pin types) used by inventory, binding, cleanup and standalone consumers, with shared config fixtures. The devkit parser divergence is filed as pbfhogg#86.
-Reported by: visual-projects.
-
-## STORE-047 - Retired project and dataset config paths
-
-Sites: `src/config_parts/project_config/mod.rs`, `src/config_parts/project_config/piners.rs` (and the other retired adapters), `src/config_parts/schema.rs`, `src/datasets/element_ids.rs`, `../elivagar/crates/devkit/src/tilegen.rs`.
-Each retired project module only probes its key and warns, with ownership spelled separately in `ProjectConfig::parse` and the foreign-section table, and the values still reach scripts. `PbfExpect`, pair expectations and element id lists have no production reader. `data_dir` has no built-in consumer but reaches scripts. PMTiles, `locations_on_ways` and `force_sorted` have external consumers.
-Enforcement: one project-section catalogue that supplies acceptance, visibility, the warning and the docs, and an explicit compatibility boundary for validation-only fields.
 Reported by: visual-projects.

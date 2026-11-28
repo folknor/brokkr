@@ -54,6 +54,24 @@ pub(crate) enum StreamEnd {
     Cancelled,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum StderrCaptureLoss {
+    ReadError,
+    Cancelled,
+    DrainPanicked,
+}
+
+impl std::fmt::Display for StderrCaptureLoss {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ReadError => "ended in a read error",
+            Self::Cancelled => "was cut short with the pipe open",
+            Self::DrainPanicked => "drain panicked",
+        })
+    }
+}
+
 /// A test's terminal record. libtest states the first three; the engine lane
 /// also reports a timed-out test and one its own cancellation killed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -157,7 +175,7 @@ impl AttributionRefusal {
                 format!("a cargo child failed harness authentication: {detail}")
             }
             Self::SessionIo { detail } => {
-                format!("the harness session could not create or deliver its output pipe: {detail}")
+                format!("the harness session failed: {detail}")
             }
             Self::UnplannedExecutable { executable } => {
                 format!("a harness ran an executable this run did not plan: {executable}")
@@ -220,6 +238,11 @@ pub(crate) enum ObsEvent {
     StreamEnded {
         end: StreamEnd,
     },
+    /// Diagnostic capture was incomplete. Stderr has no test lifecycle
+    /// records of its own, and losing it does not change stdout's evidence.
+    StderrCaptureLost {
+        reason: StderrCaptureLoss,
+    },
     /// The launched process's exit status, alongside the stream's end.
     Exited {
         code: Option<i32>,
@@ -254,7 +277,9 @@ pub(crate) struct Observation {
     pub(crate) event: ObsEvent,
 }
 
-pub(crate) type ObservationSink = Arc<dyn Fn(Observation) + Send + Sync>;
+/// Returns whether the sink accepted the observation. A journal sink accepts
+/// a record only after its append succeeds.
+pub(crate) type ObservationSink = Arc<dyn Fn(Observation) -> bool + Send + Sync>;
 
 static NEXT_STREAM: AtomicU64 = AtomicU64::new(1);
 
@@ -282,10 +307,14 @@ impl StreamTap {
     }
 
     pub(crate) fn emit(&self, event: ObsEvent) {
+        self.emit_acknowledged(event);
+    }
+
+    pub(super) fn emit_acknowledged(&self, event: ObsEvent) -> bool {
         (self.sink)(Observation {
             stream: self.stream,
             source: self.source.clone(),
             event,
-        });
+        })
     }
 }

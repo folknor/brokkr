@@ -117,19 +117,17 @@ fn decide(
     if env.get_os(&exact_var).is_some() {
         return Preflight::Blocked(format!("{exact_var} is set"));
     }
-    if env.get_os("CARGO_BUILD_TARGET").is_some() {
-        return Preflight::Blocked("CARGO_BUILD_TARGET is set".into());
+    // The override assumes Cargo's host layout. Any target input blocks it,
+    // including an empty or non-Unicode environment value.
+    if env.contains(rustflags::BUILD_TARGET_ENV) {
+        return Preflight::Blocked(format!("{} is set", rustflags::BUILD_TARGET_ENV));
     }
     for (path, doc) in files {
         let shown = crate::output::path(path);
         if doc.contains_key("target-applies-to-host") {
             return Preflight::Blocked(format!("{shown} sets `target-applies-to-host`"));
         }
-        if doc
-            .get("build")
-            .and_then(toml::Value::as_table)
-            .is_some_and(|build| build.contains_key("target"))
-        {
+        if rustflags::build_target_value(doc).is_some() {
             return Preflight::Blocked(format!("{shown} sets `build.target`"));
         }
     }

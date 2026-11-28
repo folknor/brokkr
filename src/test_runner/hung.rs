@@ -726,7 +726,6 @@ pub(crate) fn format_hung_test(hung: &HungTest, cwd: &Path) -> String {
     };
     let named = |name: &str| match &hung.attribution {
         Attribution::Exact { .. } => format!("test {name}"),
-        Attribution::Suspect { stale: true, .. } => format!("test {name} (best guess)"),
         Attribution::Suspect { .. } => format!("test {name} (suspect)"),
         Attribution::None => "an unnamed test".to_owned(),
     };

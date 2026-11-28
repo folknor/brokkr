@@ -37,7 +37,7 @@ pub(crate) use deadline::{
 };
 pub(crate) use events::{
     AttributionRefusal, ExecutionFailure, KillCause, ObsEvent, Observation, ObservationSink,
-    StreamEnd, StreamSource, StreamTap, TestResult, next_stream_id,
+    StderrCaptureLoss, StreamEnd, StreamSource, StreamTap, TestResult, next_stream_id,
 };
 #[cfg(test)]
 pub(crate) use harness_shim::is_session_dir_name;

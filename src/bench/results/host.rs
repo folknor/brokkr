@@ -214,10 +214,13 @@ pub(crate) fn condition_lines(conditions: &Conditions, started_unix_ms: i64) -> 
             prev.command
         ));
     }
-    if let Some(at) = conditions.fstrim_timer_unix_ms {
+    // The timer stamp is sampled separately and may already be newer.
+    if let Some(at) = conditions.fstrim_timer_unix_ms
+        && at <= started_unix_ms
+    {
         lines.push(format!(
             "fstrim.timer last triggered {} before (a timer firing, not a trim of scratch)",
-            seconds((started_unix_ms - at).saturating_mul(1_000))
+            seconds(started_unix_ms.saturating_sub(at).saturating_mul(1_000))
         ));
     }
     lines

@@ -34,15 +34,17 @@ use std::collections::BTreeSet;
 use std::ffi::{CString, OsStr};
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsRawFd as _, FromRawFd as _};
+use std::os::fd::{AsRawFd as _, BorrowedFd, FromRawFd as _};
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::{FileExt as _, MetadataExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
-use super::launch::{arm, conflict, disarm, io_error, make_private_dir};
+use super::launch::{conflict, io_error, make_private_dir};
 use super::paths::Spelled;
-use super::store::{Access, Disposition, Lease, Resource, Tie};
+use super::store::{Access, Disposition, Lease, Resource, Tie, descriptor_path, identity_of};
+use crate::cargo_config_strip::transaction::rename_noreplace;
 use crate::error::DevError;
+use crate::process::spawn::SpawnLease;
 
 /// The iteration directory's name prefix; a 128-bit random token follows.
 pub(crate) const ITERATION_DIR_PREFIX: &str = ".brokkr-iteration-";
@@ -88,8 +90,131 @@ impl Area {
 #[derive(Debug)]
 struct AreaDir {
     area: Area,
+    path: PathBuf,
     file: File,
     identity: (u64, u64),
+}
+
+impl AreaDir {
+    fn create(&self, name: String, access: libc::c_int) -> io::Result<PendingEntry<'_>> {
+        let file = open_at(&self.file, &name, access | libc::O_CREAT | libc::O_EXCL)?;
+        PendingEntry::new(self, name, file)
+    }
+
+    fn mkdir(&self, name: String) -> io::Result<PendingEntry<'_>> {
+        mkdir_at(&self.file, &name)?;
+        // If opening fails, the lease reclaims the staging directory with
+        // the iteration. Without an open inode we cannot safely unlink it.
+        let file = open_dir_at(&self.file, &name)?;
+        PendingEntry::new(self, name, file)
+    }
+
+    fn pinned_path(&self, name: &str) -> PathBuf {
+        descriptor_path(&self.file).join(name)
+    }
+}
+
+/// An entry created after admission. Roll back its name on failure while
+/// the descriptor still pins the inode, before leaving the serial section.
+struct PendingEntry<'a> {
+    // Drop the rollback guard before closing the descriptor that pins it.
+    rollback: EntryRollback<'a>,
+    file: File,
+}
+
+impl<'a> PendingEntry<'a> {
+    fn new(dir: &'a AreaDir, name: String, file: File) -> io::Result<Self> {
+        let meta = file.metadata()?;
+        Ok(Self {
+            rollback: EntryRollback {
+                dir,
+                name,
+                identity: identity_of(&meta),
+                directory: meta.is_dir(),
+                keep: false,
+            },
+            file,
+        })
+    }
+
+    fn verify(&self) -> Result<(), DevError> {
+        verify_name(
+            &self.rollback.dir.path.join(&self.rollback.name),
+            self.rollback.identity,
+            "the entry this iteration just made",
+        )
+    }
+
+    fn pin(&self) -> Result<File, DevError> {
+        self.file.try_clone().map_err(|e| {
+            let path = self.rollback.dir.path.join(&self.rollback.name);
+            io_error(
+                &format!("cannot pin spool {}", crate::output::path(&path)),
+                e,
+            )
+        })
+    }
+
+    fn publish(&mut self, name: &str) -> io::Result<()> {
+        let dir = self.rollback.dir;
+        let source = dir.pinned_path(&self.rollback.name);
+        let target = dir.pinned_path(name);
+        if identity_of(&std::fs::symlink_metadata(&source)?) != self.rollback.identity {
+            return Err(io::Error::other("the staging entry was replaced"));
+        }
+        if self.rollback.directory {
+            rename_noreplace(&source, &target)?;
+        } else {
+            // The file is disposable with the iteration. This needs atomic
+            // visibility through the held directory, without the fsync and
+            // permission carry-over of a durable state-file replacement.
+            std::fs::rename(&source, &target)?;
+        }
+        self.rollback.name = name.to_owned();
+        Ok(())
+    }
+
+    fn commit(mut self) -> File {
+        self.rollback.keep = true;
+        self.file
+    }
+}
+
+struct EntryRollback<'a> {
+    dir: &'a AreaDir,
+    name: String,
+    identity: (u64, u64),
+    directory: bool,
+    keep: bool,
+}
+
+impl Drop for EntryRollback<'_> {
+    fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
+        let path = self.dir.pinned_path(&self.name);
+        let removed = std::fs::symlink_metadata(&path).and_then(|meta| {
+            // Keep a replacement. This check and unlink are separate
+            // syscalls, within the same namespace boundary as publication.
+            if identity_of(&meta) != self.identity {
+                return Ok(());
+            }
+            if self.directory {
+                std::fs::remove_dir(&path)
+            } else {
+                std::fs::remove_file(&path)
+            }
+        });
+        if let Err(e) = removed
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            crate::output::warn(&format!(
+                "cannot roll back {}: {e}",
+                crate::output::path(&self.dir.path.join(&self.name))
+            ));
+        }
+    }
 }
 
 /// The areas a script names entries in: `output()` and `scratch()`.
@@ -118,6 +243,12 @@ pub(crate) struct Names {
 
 impl Names {
     pub(crate) fn claim(&mut self, area: NameArea, name: &str) -> Result<(), DevError> {
+        let key = self.available(area, name)?;
+        self.given.insert(key);
+        Ok(())
+    }
+
+    fn available(&self, area: NameArea, name: &str) -> Result<(NameArea, String), DevError> {
         let one_component = !name.is_empty()
             && name != "."
             && name != ".."
@@ -129,13 +260,14 @@ impl Names {
                 area.name()
             )));
         }
-        if !self.given.insert((area, name.to_owned())) {
+        let key = (area, name.to_owned());
+        if self.given.contains(&key) {
             return Err(DevError::Config(format!(
                 "{}/{name} was already given out in this iteration",
                 area.name()
             )));
         }
-        Ok(())
+        Ok(key)
     }
 }
 
@@ -151,7 +283,7 @@ pub(crate) struct Iteration {
     /// admission (a recorded lexical form has its `..` folded already).
     inputs: Vec<PathBuf>,
     /// The output and scratch names given out, so none is given twice.
-    given: Names,
+    names: Names,
     /// Every spool made, read-only to every later call, each with a
     /// descriptor kept open until the iteration ends: it pins the inode, so
     /// the identity a later open of the spool is checked against cannot be
@@ -174,9 +306,7 @@ impl Iteration {
     /// as a launch is. The caller must place it where every brokkr removal
     /// that can reach it goes through the gate (`reference/bench-resources.md`).
     pub(crate) fn admit(location: &Path, inputs: &[PathBuf]) -> Result<Self, DevError> {
-        let store = super::store().ok_or_else(|| {
-            DevError::Config("$HOME is not set: the launch lease store has nowhere to live".into())
-        })?;
+        let store = iteration_store()?;
         let _serial = super::serialize().map_err(|e| io_error("cannot admit an iteration", e))?;
         let scan = store.scan();
         let mut resources = Vec::new();
@@ -205,7 +335,7 @@ impl Iteration {
                 identity,
                 areas,
                 inputs: inputs.to_vec(),
-                given: Names::default(),
+                names: Names::default(),
                 spools: Vec::new(),
                 calls: 0,
             }),
@@ -237,7 +367,7 @@ impl Iteration {
     /// A fresh output path under `out/`, not created: the child writing it
     /// makes it. `name` is one path component, given once per iteration.
     pub(crate) fn output(&mut self, name: &str) -> Result<PathBuf, DevError> {
-        self.claim(Area::Out, name)?;
+        self.names.claim(NameArea::Out, name)?;
         Ok(self.dir.join(Area::Out.name()).join(name))
     }
 
@@ -246,68 +376,53 @@ impl Iteration {
     /// creation is a write admitted as a call's would be, so a sibling
     /// borrow still reserving `scratch/` refuses it.
     pub(crate) fn scratch(&mut self, name: &str) -> Result<PathBuf, DevError> {
-        self.claim(Area::Scratch, name)?;
-        let store = super::store().ok_or_else(|| {
-            DevError::Config("$HOME is not set: the launch lease store has nowhere to live".into())
-        })?;
+        let claim = self.names.available(NameArea::Scratch, name)?;
+        let store = iteration_store()?;
         let _serial = super::serialize().map_err(|e| io_error("cannot make scratch", e))?;
         let area = self.verified(Area::Scratch)?;
-        let path = self.dir.join(Area::Scratch.name()).join(name);
+        let path = area.path.join(name);
         self.admit_declared(
-            &store,
+            store,
             &[Resource::new(
                 &spell(&path)?,
                 Access::Write,
                 Disposition::Reserve,
             )],
         )?;
-        let made = mkdir_at(&area.file, name)
-            .and_then(|()| open_dir_at(&area.file, name))
-            .map_err(|e| io_error(&format!("cannot make scratch directory {name}"), e))?;
-        names_inode(&path, &made)?;
+        let failed = |e| io_error(&format!("cannot make scratch directory {name}"), e);
+        let stage = staging_name(name).map_err(failed)?;
+        let mut made = area.mkdir(stage).map_err(failed)?;
+        self.verified(Area::Scratch)?;
+        made.publish(name).map_err(failed)?;
+        self.verified(Area::Scratch)?;
+        made.verify()?;
+        drop(made.commit());
+        self.names.given.insert(claim);
         Ok(path)
     }
 
-    /// Admit one call of `program` declaring `resources` (absolute paths,
-    /// each with the access this call needs) and make its stdout spool.
+    /// Admit one call declaring `resources` (absolute paths,
+    /// each with the access this call needs) and make its spools.
     /// `stdin`, one of `resources` declared for reading, is opened as
     /// [`Iteration::open_file`] opens a file, against the same admission and
-    /// inside the same critical section. The borrow's descriptor is armed
-    /// for the next spawn of `program` on this thread; pass [`Call::stdout`]
-    /// as the child's stdout and [`Call::take_stdin`] as its stdin. With
+    /// inside the same critical section. Pass the call to the reserved
+    /// spawn, with [`Call::stdout`] and [`Call::stderr`] as its spools and
+    /// [`Call::take_stdin`] as its stdin. With
     /// `report`, an empty hotpath report is made under `profile/`, named as
     /// the spool is and declared written as the spool is (`Call::report`).
     pub(crate) fn call(
         &mut self,
-        program: &Path,
         resources: &[(PathBuf, Access)],
         stdin: Option<&Path>,
         report: bool,
     ) -> Result<Call, DevError> {
-        let store = super::store().ok_or_else(|| {
-            DevError::Config("$HOME is not set: the launch lease store has nowhere to live".into())
-        })?;
+        let store = iteration_store()?;
         let _serial = super::serialize().map_err(|e| io_error("cannot admit a call", e))?;
         let name = self.calls.to_string();
         let spool_path = self.dir.join(Area::Stdout.name()).join(&name);
         let stderr_path = self.dir.join(Area::Stderr.name()).join(&name);
-        // Spelled once: the admission judges stdin as this, and it is opened
-        // as this.
-        let stdin = match stdin {
-            Some(path) => {
-                if !resources
-                    .iter()
-                    .any(|(p, a)| p == path && *a == Access::Read)
-                {
-                    return Err(DevError::Internal(format!(
-                        "stdin {} is not declared read by its call",
-                        crate::output::path(path)
-                    )));
-                }
-                Some((path, spell(path)?))
-            }
-            None => None,
-        };
+        let report_path = report.then(|| self.dir.join(Area::Profile.name()).join(&name));
+        let stdin = stdin.map(|path| spell_stdin(path, resources)).transpose()?;
         let mut declared = Vec::new();
         for (path, access) in resources {
             let spelled = match &stdin {
@@ -316,51 +431,27 @@ impl Iteration {
             };
             declared.push(Resource::new(&spelled, *access, Disposition::Reserve));
         }
-        // The child writes its spools through stdout and stderr: implicit
-        // writes.
-        for path in [&spool_path, &stderr_path] {
+        for path in [&spool_path, &stderr_path].into_iter().chain(&report_path) {
             declared.push(Resource::new(
                 &spell(path)?,
                 Access::Write,
                 Disposition::Reserve,
             ));
         }
-        let report_path = if report {
-            let path = self.dir.join(Area::Profile.name()).join(&name);
-            declared.push(Resource::new(
-                &spell(&path)?,
-                Access::Write,
-                Disposition::Reserve,
-            ));
-            Some(path)
-        } else {
-            None
-        };
-        self.admit_declared(&store, &declared)?;
+        self.admit_declared(store, &declared)?;
         let stdin = match &stdin {
             Some((path, spelled)) => Some(self.open_admitted(path, spelled)?),
             None => None,
         };
-        self.calls += 1;
-        let file = self.make_spool(Area::Stdout, &name, &spool_path)?;
-        let stderr = self.make_spool(Area::Stderr, &name, &stderr_path)?;
-        if let Some(path) = &report_path {
-            // Made empty and closed: the child writes it by path, and a
-            // report still empty after the call is one nothing wrote.
-            let profile = self.verified(Area::Profile)?;
-            let made = open_at(
-                &profile.file,
-                &name,
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
-            )
-            .map_err(|e| {
-                io_error(
-                    &format!("cannot make report {}", crate::output::path(path)),
-                    e,
-                )
-            })?;
-            names_inode(path, &made)?;
-        }
+        let stdout = self.create_call_file(Area::Stdout, &name, libc::O_RDWR)?;
+        let stderr = self.create_call_file(Area::Stderr, &name, libc::O_RDWR)?;
+        let stdout_pin = stdout.pin()?;
+        let stderr_pin = stderr.pin()?;
+        // The child opens the initially empty report by path.
+        let report = report_path
+            .as_ref()
+            .map(|_| self.create_call_file(Area::Profile, &name, libc::O_WRONLY))
+            .transpose()?;
         let owner = self
             .lease
             .as_ref()
@@ -368,9 +459,22 @@ impl Iteration {
         let borrow = store
             .create_borrow(declared, owner)
             .map_err(|e| io_error("cannot create a borrow lease", e))?;
-        if let Some(fd) = borrow.fd() {
-            arm(fd, program);
-        }
+        // Everything fallible has completed. Keep the files and publish
+        // both pins and the index together before handing back the call.
+        let file = stdout.commit();
+        let stderr = stderr.commit();
+        drop(report.map(PendingEntry::commit));
+        self.spools.extend([
+            PinnedSpool {
+                path: spool_path.clone(),
+                file: stdout_pin,
+            },
+            PinnedSpool {
+                path: stderr_path.clone(),
+                file: stderr_pin,
+            },
+        ]);
+        self.calls += 1;
         Ok(Call {
             lease: Some(borrow),
             spool: Some(Spool {
@@ -386,32 +490,24 @@ impl Iteration {
         })
     }
 
-    /// Make the spool `name` in `area` at `path`, exclusively through the
-    /// area's descriptor, and pin it: from now on it is read-only to every
-    /// later call, admitted or not.
-    fn make_spool(&mut self, area: Area, name: &str, path: &Path) -> Result<File, DevError> {
-        let file = open_at(
-            &self.verified(area)?.file,
-            name,
-            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
-        )
-        .map_err(|e| {
+    fn create_call_file(
+        &self,
+        area: Area,
+        name: &str,
+        access: libc::c_int,
+    ) -> Result<PendingEntry<'_>, DevError> {
+        let dir = self.verified(area)?;
+        let file = dir.create(name.to_owned(), access).map_err(|e| {
             io_error(
-                &format!("cannot make spool {}", crate::output::path(path)),
+                &format!(
+                    "cannot create {}",
+                    crate::output::path(&dir.path.join(name))
+                ),
                 e,
             )
         })?;
-        let pin = file.try_clone().map_err(|e| {
-            io_error(
-                &format!("cannot pin spool {}", crate::output::path(path)),
-                e,
-            )
-        })?;
-        self.spools.push(PinnedSpool {
-            path: path.to_path_buf(),
-            file: pin,
-        });
-        names_inode(path, &file)?;
+        self.verified(area)?;
+        file.verify()?;
         Ok(file)
     }
 
@@ -421,27 +517,23 @@ impl Iteration {
     /// opened against that admission without following a link, and refused
     /// unless it is a regular file.
     pub(crate) fn open_file(&mut self, path: &Path) -> Result<File, DevError> {
-        let store = super::store().ok_or_else(|| {
-            DevError::Config("$HOME is not set: the launch lease store has nowhere to live".into())
-        })?;
+        let store = iteration_store()?;
         let _serial = super::serialize().map_err(|e| io_error("cannot open a file", e))?;
         let spelled = spell(path)?;
         self.admit_declared(
-            &store,
+            store,
             &[Resource::new(&spelled, Access::Read, Disposition::Reserve)],
         )?;
         self.open_admitted(path, &spelled)
     }
 
     /// Replace the output at `path` (`write()`) with `contents`, admitted as
-    /// a call writing it would be. Through `out/`'s held descriptor: whatever
-    /// entry the name holds is removed first, a directory refused, and the
-    /// file is created afresh, exclusively and without following a link, so
-    /// an entry a child made a hard link to another file is cut, never
-    /// written through.
+    /// a call writing it would be. Fill a fresh file through `out/`'s held
+    /// descriptor, then rename it over the output. A directory is refused,
+    /// and links at the output name only lose that name.
     pub(crate) fn write_file(&mut self, path: &Path, contents: &[u8]) -> Result<(), DevError> {
         let name = match self.place(path) {
-            Some((Area::Out, name)) => name.to_owned(),
+            Some((Area::Out, name)) => name,
             _ => {
                 return Err(DevError::Config(format!(
                     "{} is not an output of this iteration: only an output's file is written",
@@ -449,12 +541,10 @@ impl Iteration {
                 )));
             }
         };
-        let store = super::store().ok_or_else(|| {
-            DevError::Config("$HOME is not set: the launch lease store has nowhere to live".into())
-        })?;
+        let store = iteration_store()?;
         let _serial = super::serialize().map_err(|e| io_error("cannot write a file", e))?;
         self.admit_declared(
-            &store,
+            store,
             &[Resource::new(
                 &spell(path)?,
                 Access::Write,
@@ -464,9 +554,12 @@ impl Iteration {
         let area = self.verified(Area::Out)?;
         let failed =
             |e: io::Error| io_error(&format!("cannot write {}", crate::output::path(path)), e);
-        match unlink_at(&area.file, &name) {
+        let stage = staging_name(name).map_err(failed)?;
+        let mut made = area.create(stage, libc::O_WRONLY).map_err(failed)?;
+        io::Write::write_all(&mut made.file, contents).map_err(failed)?;
+        self.verified(Area::Out)?;
+        match made.publish(name) {
             Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) if e.raw_os_error() == Some(libc::EISDIR) => {
                 return Err(DevError::Config(format!(
                     "{} is a directory: write() writes a file",
@@ -475,14 +568,11 @@ impl Iteration {
             }
             Err(e) => return Err(failed(e)),
         }
-        let mut file = open_at(
-            &area.file,
-            &name,
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
-        )
-        .map_err(failed)?;
-        io::Write::write_all(&mut file, contents).map_err(failed)?;
-        names_inode(path, &file)
+        // Rename committed the new bytes. A later inspection failure
+        // cannot restore the old entry, so leave the published file in place.
+        made.rollback.keep = true;
+        self.verified(Area::Out)?;
+        made.verify()
     }
 
     /// Where `path` sits in the iteration directory, if it is one entry of
@@ -503,63 +593,37 @@ impl Iteration {
     /// fails the open. Displacement is detected, not prevented: what a
     /// child does to the namespace meanwhile can only make the open fail.
     fn open_admitted(&self, path: &Path, spelled: &Spelled) -> Result<File, DevError> {
-        let failed = |e: io::Error| {
-            if e.raw_os_error() == Some(libc::ELOOP) {
-                DevError::Config(format!(
-                    "{} is a link, which brokkr does not follow",
-                    crate::output::path(path)
-                ))
-            } else {
-                io_error(&format!("cannot open {}", crate::output::path(path)), e)
-            }
-        };
-        let flags = libc::O_RDONLY | libc::O_NONBLOCK;
-        let file = match self.place(path) {
-            Some((Area::Scratch, _)) => {
-                return Err(DevError::Config(format!(
-                    "{} is a scratch directory, not a file",
-                    crate::output::path(path)
-                )));
-            }
+        match self.place(path) {
+            Some((Area::Scratch, _)) => Err(DevError::Config(format!(
+                "{} is a scratch directory, not a file",
+                crate::output::path(path)
+            ))),
             Some((area, name)) => {
                 let dir = self.verified(area)?;
-                let file = open_at(&dir.file, name, flags).map_err(failed)?;
+                let (file, identity) = open_regular(path, |flags| open_at(&dir.file, name, flags))?;
                 if area.spools() {
-                    self.check_spool(path, &file)?;
+                    self.check_spool(path, identity)?;
                 }
                 // After the open too: an area moved since it was verified
                 // makes the advertised path name something else.
                 self.verified(area)?;
-                still_names(path, &file)?;
-                file
+                verify_name(path, identity, "the file brokkr opened there")?;
+                Ok(file)
             }
-            None => {
-                let file = open_resolved(&spelled.resolved, flags).map_err(failed)?;
-                still_names(&spelled.resolved, &file)?;
-                file
-            }
-        };
-        let meta = file.metadata().map_err(failed)?;
-        if !meta.is_file() {
-            return Err(DevError::Config(format!(
-                "{} is not a regular file",
-                crate::output::path(path)
-            )));
+            None => open_resolved_input(path, spelled),
         }
-        Ok(file)
     }
 
     /// Fail unless `file`, opened at the spool path `path`, is the spool
     /// this iteration made there.
-    fn check_spool(&self, path: &Path, file: &File) -> Result<(), DevError> {
+    fn check_spool(&self, path: &Path, identity: (u64, u64)) -> Result<(), DevError> {
         let pinned = self.spools.iter().find(|s| s.path == path).ok_or_else(|| {
             DevError::Config(format!(
                 "{} is no spool of this iteration",
                 crate::output::path(path)
             ))
         })?;
-        let (a, b) = (file.metadata()?, pinned.file.metadata()?);
-        if (a.dev(), a.ino()) == (b.dev(), b.ino()) {
+        if identity == identity_of(&pinned.file.metadata()?) {
             Ok(())
         } else {
             Err(DevError::Config(format!(
@@ -618,20 +682,6 @@ impl Iteration {
         }
     }
 
-    fn claim(&mut self, area: Area, name: &str) -> Result<(), DevError> {
-        let named = match area {
-            Area::Out => NameArea::Out,
-            Area::Scratch => NameArea::Scratch,
-            other => {
-                return Err(DevError::Internal(format!(
-                    "{} names are brokkr's own, never claimed",
-                    other.name()
-                )));
-            }
-        };
-        self.given.claim(named, name)
-    }
-
     /// The area's descriptor, once the iteration directory and the area are
     /// still where their paths say: a displaced one fails the creation.
     fn verified(&self, area: Area) -> Result<&AreaDir, DevError> {
@@ -640,17 +690,8 @@ impl Iteration {
             .iter()
             .find(|a| a.area == area)
             .ok_or_else(|| DevError::Internal(format!("no {} area", area.name())))?;
-        let path = self.dir.join(area.name());
-        for (path, identity) in [(&self.dir, self.identity), (&path, dir.identity)] {
-            let found = std::fs::symlink_metadata(path)
-                .map(|m| m.is_dir() && (m.dev(), m.ino()) == identity)
-                .unwrap_or(false);
-            if !found {
-                return Err(DevError::Config(format!(
-                    "{} is no longer the directory this iteration made: something replaced it",
-                    crate::output::path(path)
-                )));
-            }
+        for (path, identity) in [(&self.dir, self.identity), (&dir.path, dir.identity)] {
+            verify_name(path, identity, "the directory this iteration made")?;
         }
         Ok(dir)
     }
@@ -734,9 +775,6 @@ impl Call {
         let Some(lease) = self.lease.take() else {
             return Ok(());
         };
-        if let Some(fd) = lease.fd() {
-            disarm(fd);
-        }
         let _serial =
             super::serialize().map_err(|e| io_error("the call could not release its borrow", e))?;
         lease
@@ -749,11 +787,14 @@ impl Call {
     #[cfg(test)]
     pub(crate) fn abandon_for_test(mut self) {
         if let Some(mut lease) = self.lease.take() {
-            if let Some(fd) = lease.fd() {
-                disarm(fd);
-            }
             lease.close_own_for_test();
         }
+    }
+}
+
+impl SpawnLease for Call {
+    fn child_fd(&self) -> Option<BorrowedFd<'_>> {
+        self.lease.as_ref().and_then(Lease::fd)
     }
 }
 
@@ -790,25 +831,19 @@ impl Spool {
     }
 
     /// The first `limit` bytes, read through the spool's own descriptor
-    /// (never the path, which a child may have replaced), and whether the
-    /// spool holds more. Truncation is a fact about the preview, not a
-    /// failure.
+    /// (never the path, which a child may have replaced). The truncated flag
+    /// reports bytes outside the preview's range. An incomplete read of
+    /// that range is an error.
     pub(crate) fn preview(&self, limit: usize) -> io::Result<Preview> {
-        let len = self.file.metadata()?.len();
-        let take = usize::try_from(len).unwrap_or(usize::MAX).min(limit);
-        let mut bytes = vec![0; take];
-        let mut at = 0;
-        while at < take {
-            let offset = u64::try_from(at).unwrap_or(u64::MAX);
-            let n = self.file.read_at(&mut bytes[at..], offset)?;
-            if n == 0 {
-                break;
-            }
-            at += n;
-        }
-        bytes.truncate(at);
+        self.preview_at(limit, self.size()?)
+    }
+
+    /// Read the head at a size already observed for this spool's tail.
+    pub(crate) fn preview_at(&self, limit: usize, size: u64) -> io::Result<Preview> {
+        let take = usize::try_from(size).unwrap_or(usize::MAX).min(limit);
+        let bytes = self.read_range(0, take, size)?;
         Ok(Preview {
-            truncated: len > u64::try_from(at).unwrap_or(u64::MAX),
+            truncated: size > u64::try_from(take).unwrap_or(u64::MAX),
             bytes,
         })
     }
@@ -818,26 +853,30 @@ impl Spool {
     /// coherent snapshot; a file that shrank before the range was read is an
     /// error, never a shorter tail passed off as the end.
     pub(crate) fn tail(&self, limit: usize) -> io::Result<Tail> {
-        let size = self.file.metadata()?.len();
+        let size = self.size()?;
         let take = usize::try_from(size).unwrap_or(usize::MAX).min(limit);
         let start = size - u64::try_from(take).unwrap_or(size);
-        let mut bytes = vec![0; take];
-        let mut at = 0;
-        while at < take {
-            let offset = start + u64::try_from(at).unwrap_or(u64::MAX);
-            let n = self.file.read_at(&mut bytes[at..], offset)?;
-            if n == 0 {
-                return Err(io::Error::other(format!(
-                    "the spool shrank below the {size} bytes observed while its end was read"
-                )));
-            }
-            at += n;
-        }
+        let bytes = self.read_range(start, take, size)?;
         Ok(Tail {
             bytes,
             size,
             cut: start > 0,
         })
+    }
+
+    fn read_range(&self, start: u64, take: usize, size: u64) -> io::Result<Vec<u8>> {
+        let mut bytes = vec![0; take];
+        self.file.read_exact_at(&mut bytes, start).map_err(|e| {
+            if e.kind() == io::ErrorKind::UnexpectedEof {
+                io::Error::new(
+                    e.kind(),
+                    format!("the spool shrank while reading a range of its observed {size} bytes"),
+                )
+            } else {
+                e
+            }
+        })?;
+        Ok(bytes)
     }
 }
 
@@ -857,26 +896,61 @@ pub(crate) struct Tail {
 /// a regular file. Nothing is admitted: the run already holds its read hold
 /// on every bound input.
 pub(crate) fn open_input(path: &Path) -> Result<File, DevError> {
-    let spelled = spell(path)?;
-    let file =
-        open_resolved(&spelled.resolved, libc::O_RDONLY | libc::O_NONBLOCK).map_err(|e| {
-            if e.raw_os_error() == Some(libc::ELOOP) {
-                DevError::Config(format!(
-                    "{} is a link, which brokkr does not follow",
-                    crate::output::path(path)
-                ))
-            } else {
-                io_error(&format!("cannot open {}", crate::output::path(path)), e)
-            }
-        })?;
-    still_names(&spelled.resolved, &file)?;
-    if !file.metadata()?.is_file() {
+    open_resolved_input(path, &spell(path)?)
+}
+
+fn open_resolved_input(path: &Path, spelled: &Spelled) -> Result<File, DevError> {
+    let (file, identity) = open_regular(path, |flags| open_resolved(&spelled.resolved, flags))?;
+    verify_name(&spelled.resolved, identity, "the file brokkr opened there")?;
+    Ok(file)
+}
+
+fn open_regular(
+    path: &Path,
+    open: impl FnOnce(libc::c_int) -> io::Result<File>,
+) -> Result<(File, (u64, u64)), DevError> {
+    let failed = |e: io::Error| {
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            DevError::Config(format!(
+                "{} is a link, which brokkr does not follow",
+                crate::output::path(path)
+            ))
+        } else {
+            io_error(&format!("cannot open {}", crate::output::path(path)), e)
+        }
+    };
+    let file = open(libc::O_RDONLY | libc::O_NONBLOCK).map_err(failed)?;
+    let meta = file.metadata().map_err(failed)?;
+    if !meta.is_file() {
         return Err(DevError::Config(format!(
             "{} is not a regular file",
             crate::output::path(path)
         )));
     }
-    Ok(file)
+    Ok((file, identity_of(&meta)))
+}
+
+fn iteration_store() -> Result<&'static super::store::Store, DevError> {
+    super::store().ok_or_else(|| {
+        DevError::Config("$HOME is not set: the launch lease store has nowhere to live".into())
+    })
+}
+
+/// Use one spelling for the stdin's declaration and its admitted open.
+fn spell_stdin<'a>(
+    path: &'a Path,
+    resources: &[(PathBuf, Access)],
+) -> Result<(&'a Path, Spelled), DevError> {
+    if !resources
+        .iter()
+        .any(|(p, access)| p == path && *access == Access::Read)
+    {
+        return Err(DevError::Internal(format!(
+            "stdin {} is not declared read by its call",
+            crate::output::path(path)
+        )));
+    }
+    Ok((path, spell(path)?))
 }
 
 /// Spell an absolute path.
@@ -950,56 +1024,50 @@ fn lay_out(dir: &Path, identity: (u64, u64)) -> io::Result<Vec<AreaDir>> {
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(dir)?;
-    let meta = root.metadata()?;
-    if (meta.dev(), meta.ino()) != identity {
+    if identity_of(&root.metadata()?) != identity {
         return Err(io::Error::other("it was replaced before it was laid out"));
     }
     let mut areas = Vec::new();
     for area in Area::ALL {
         mkdir_at(&root, area.name())?;
         let file = open_dir_at(&root, area.name())?;
-        let meta = file.metadata()?;
+        let identity = identity_of(&file.metadata()?);
         areas.push(AreaDir {
             area,
+            path: dir.join(area.name()),
             file,
-            identity: (meta.dev(), meta.ino()),
+            identity,
         });
     }
     root.sync_all()?;
     Ok(areas)
 }
 
-/// Fail unless `path` names the inode `made` was opened on.
-fn names_inode(path: &Path, made: &File) -> Result<(), DevError> {
-    let made = made.metadata()?;
-    let named = std::fs::symlink_metadata(path)
-        .map(|m| (m.dev(), m.ino()) == (made.dev(), made.ino()))
-        .unwrap_or(false);
-    if named {
+/// Compare the final entry without following a link. Only a successful
+/// inspection of a different inode establishes replacement.
+fn verify_name(path: &Path, identity: (u64, u64), expected: &str) -> Result<(), DevError> {
+    let found = std::fs::symlink_metadata(path)
+        .map_err(|e| io_error(&format!("cannot inspect {}", crate::output::path(path)), e))?;
+    if identity_of(&found) == identity {
         Ok(())
     } else {
         Err(DevError::Config(format!(
-            "{} does not name what this iteration just made there: something replaced it",
+            "{} no longer names {expected}: something replaced it",
             crate::output::path(path)
         )))
     }
 }
 
-/// Fail unless `path`, read without following a link at its end, names the
-/// inode `opened` was opened on: a name replaced while brokkr opened it.
-fn still_names(path: &Path, opened: &File) -> Result<(), DevError> {
-    let opened = opened.metadata()?;
-    let named = std::fs::symlink_metadata(path)
-        .map(|m| (m.dev(), m.ino()) == (opened.dev(), opened.ino()))
-        .unwrap_or(false);
-    if named {
-        Ok(())
+/// Independent of the destination's length so any supported output or
+/// scratch name can be published. Creation is exclusive at the staging name.
+fn staging_name(target: &str) -> io::Result<String> {
+    let id = crate::lockfile::RunToken::try_mint()?;
+    let name = format!(".brokkr-stage-{}", id.as_str());
+    Ok(if name == target {
+        format!("{name}-")
     } else {
-        Err(DevError::Config(format!(
-            "{} no longer names the file brokkr opened there: something replaced it",
-            crate::output::path(path)
-        )))
-    }
+        name
+    })
 }
 
 fn c_name(name: impl AsRef<OsStr>) -> io::Result<CString> {
@@ -1039,18 +1107,6 @@ fn open_at(parent: &File, name: impl AsRef<OsStr>, flags: libc::c_int) -> io::Re
 
 fn open_dir_at(parent: &File, name: impl AsRef<OsStr>) -> io::Result<File> {
     open_at(parent, name, libc::O_RDONLY | libc::O_DIRECTORY)
-}
-
-/// `unlinkat` below `parent`, never following a link and never removing a
-/// directory (`EISDIR`).
-fn unlink_at(parent: &File, name: impl AsRef<OsStr>) -> io::Result<()> {
-    let name = c_name(name)?;
-    // SAFETY: as for `mkdir_at`.
-    if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
 }
 
 /// Open the absolute, already resolved `path` one component at a time from

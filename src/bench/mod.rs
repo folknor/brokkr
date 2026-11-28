@@ -42,7 +42,10 @@ mod view;
 mod wire_tests;
 
 use crate::config::bench::{Bench, BenchScript};
+use std::cell::OnceCell;
 use std::collections::BTreeSet;
+use std::fs::{File, Metadata};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 /// What a static-check finding belongs to.
@@ -96,46 +99,123 @@ pub(crate) fn check_registry(
     registry::check(registry, benches, tests, library_modules)
 }
 
-/// Every contract-test file that is also a bench's `script_file` or a module
-/// one of `libraries` loads: one file cannot be both a test and what it
-/// tests, each run in a different State by different rules.
-pub(crate) fn test_overlaps(
-    tests: &[PathBuf],
-    benches: &std::collections::BTreeMap<String, Bench>,
-    libraries: &std::collections::BTreeSet<&Path>,
-) -> Vec<ScriptFinding> {
-    let libraries: Vec<PathBuf> = libraries
-        .iter()
-        .filter_map(|dir| std::fs::canonicalize(dir).ok())
-        .collect();
-    let mut findings = Vec::new();
-    for test in tests {
+/// The script and module files a test must not execute as a suite. Compare
+/// the held test descriptor with explicit scripts (which follow links) and
+/// with regular files the module loader admits (which skips links).
+/// Source identities reflect the probes made during the suite. The loader
+/// still opens its sources on first use, so a concurrent replace can change
+/// what that later open sees. Pinning the test keeps its own identity stable.
+struct TestOverlaps<'a> {
+    scripts: Vec<ScriptLocation<'a>>,
+    libraries: BTreeSet<&'a Path>,
+    library_roots: Vec<PathBuf>,
+    module_identities: OnceCell<BTreeSet<(u64, u64)>>,
+}
+
+struct ScriptLocation<'a> {
+    name: &'a str,
+    path: PathBuf,
+    identity: Option<(u64, u64)>,
+}
+
+impl<'a> TestOverlaps<'a> {
+    fn new(
+        benches: &'a std::collections::BTreeMap<String, Bench>,
+        libraries: BTreeSet<&'a Path>,
+    ) -> Self {
+        let scripts = benches
+            .values()
+            .filter_map(|bench| match &bench.script {
+                BenchScript::File { path, .. } => {
+                    let identity = std::fs::metadata(path)
+                        .ok()
+                        .filter(Metadata::is_file)
+                        .as_ref()
+                        .map(file_identity);
+                    Some(ScriptLocation {
+                        name: &bench.name,
+                        path: registry::location(path).path,
+                        identity,
+                    })
+                }
+                BenchScript::Inline { .. } => None,
+            })
+            .collect();
+        let library_roots = libraries
+            .iter()
+            .filter_map(|dir| std::fs::canonicalize(dir).ok())
+            .collect();
+        Self {
+            scripts,
+            libraries,
+            library_roots,
+            module_identities: OnceCell::new(),
+        }
+    }
+
+    fn findings(&self, test: &Path, held: &File) -> Vec<ScriptFinding> {
+        let meta = match held.metadata() {
+            Ok(meta) => meta,
+            Err(error) => {
+                return vec![ScriptFinding {
+                    owner: FindingOwner::Test,
+                    file: test.to_path_buf(),
+                    problem: format!("cannot identify the inspected file: {error}"),
+                }];
+            }
+        };
         let finding = |problem: String| ScriptFinding {
             owner: FindingOwner::Test,
-            file: test.clone(),
+            file: test.to_path_buf(),
             problem,
         };
-        // By the script's location now, as the registry judges it: the
-        // loaded path keeps a spelling its directory did not resolve to.
-        if let Some(bench) = benches.values().find(|bench| {
-            matches!(&bench.script, BenchScript::File { path, .. }
-                if registry::location(path).path == *test)
-        }) {
+        let mut findings = Vec::new();
+        let by_path = self
+            .scripts
+            .iter()
+            .find(|script| script.path.as_path() == test);
+        let identity = file_identity(&meta);
+        let matching_script = by_path.or_else(|| {
+            self.scripts
+                .iter()
+                .find(|script| script.identity == Some(identity))
+        });
+        if let Some(script) = matching_script {
+            let name = script.name;
             findings.push(finding(format!(
-                "is [bench.{}]'s script_file: a test file is never a bench script",
-                bench.name
+                "is [bench.{name}]'s script_file: a test file is never a bench script"
             )));
         }
-        if libraries.iter().any(|lib| {
-            test.strip_prefix(lib)
-                .is_ok_and(|relative| library::module_name(relative).is_some())
-        }) {
+        if self.is_module(test, &meta) {
             findings.push(finding(
                 "is a bench_lib module: keep test files out of the library".into(),
             ));
         }
+        findings
     }
-    findings
+
+    fn is_module(&self, test: &Path, meta: &Metadata) -> bool {
+        let module_path = self.library_roots.iter().any(|lib| {
+            test.strip_prefix(lib)
+                .is_ok_and(|relative| library::module_name(relative).is_some())
+        });
+        if module_path || meta.nlink() <= 1 {
+            return module_path;
+        }
+        self.module_identities
+            .get_or_init(|| {
+                let mut identities = BTreeSet::new();
+                for lib in &self.libraries {
+                    library::module_identities(lib, &mut identities);
+                }
+                identities
+            })
+            .contains(&file_identity(meta))
+    }
+}
+
+fn file_identity(meta: &Metadata) -> (u64, u64) {
+    (meta.dev(), meta.ino())
 }
 
 /// Read the `bench_lib` directory `dir` and check every module in it: it

@@ -3,10 +3,10 @@
 //! before it on this host.
 //!
 //! Every reading is stamped with `CLOCK_BOOTTIME`, read just after it, so
-//! readings of one boot order and subtract across iterations, arms and
-//! invocations. The device is the block device holding the iteration
-//! container, resolved through sysfs; counters are cumulative and only a
-//! reader derives deltas, never across a boot or a device instance change.
+//! readings with the same boot and clock offset order and subtract across
+//! iterations, arms and invocations. The device is the block device holding
+//! the iteration container, resolved through sysfs. Counters are cumulative.
+//! Readers derive deltas within one boot and one device instance.
 //!
 //! A [`Sampler`] thread reads between the readings taken before `bench()`
 //! and after it, under the run-wide [`RUN_READINGS`] budget. The cursor is
@@ -14,9 +14,13 @@
 //! The reader's derivations, [`window`] and [`gap`], live here so
 //! `brokkr results` and the sidecar phase views derive them alike.
 
+use std::io::{self, Read as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
 
 use crate::bench::store::{Cell, Cursor, Device, DeviceCounters, DeviceLayer, Reading};
 use crate::host::memory::ProcMeminfo;
@@ -27,13 +31,6 @@ const INTERVAL: Duration = crate::sidecar::DEFAULT_MEASUREMENT_TUNABLES.sample_i
 /// The periodic readings one run may keep across its iterations.
 pub(crate) const RUN_READINGS: usize = 100_000;
 
-pub(crate) fn boot_id() -> Option<String> {
-    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-}
-
 /// The block device holding `path`: the whole disk when the filesystem is
 /// on a partition, else the filesystem's own node. `None` for a filesystem
 /// with no single block device behind its `st_dev` (btrfs, overlay, tmpfs).
@@ -41,6 +38,8 @@ pub(crate) fn resolve_device(path: &Path) -> Option<Device> {
     use std::os::unix::fs::MetadataExt;
     let dev = std::fs::metadata(path).ok()?.dev();
     let (major, minor) = (libc::major(dev), libc::minor(dev));
+    // A synthetic filesystem can span several backing stores or have no
+    // device at all. Keep memory readings without guessing a backing disk.
     if major == 0 {
         return None;
     }
@@ -173,18 +172,30 @@ impl Sampler {
                         capped = true;
                     }
                 }
-            })
-            .ok();
+            });
+        let thread = match thread {
+            Ok(thread) => Some(thread),
+            Err(error) => {
+                crate::output::detail(&format!("host trace sampler did not start: {error}"));
+                None
+            }
+        };
         Self { stop, thread }
     }
 
     /// Stop and join: the readings kept and whether any were dropped.
     pub(crate) fn finish(mut self) -> (Vec<Reading>, bool) {
         self.signal();
-        self.thread
-            .take()
-            .and_then(|t| t.join().ok())
-            .unwrap_or_default()
+        // Boundary readings still describe the iteration when periodic
+        // sampling fails. The document has no sampler-status field.
+        match self.thread.take().map(std::thread::JoinHandle::join) {
+            Some(Ok(result)) => result,
+            Some(Err(_)) => {
+                crate::output::detail("host trace sampler did not return its readings");
+                (Vec::new(), false)
+            }
+            None => (Vec::new(), false),
+        }
     }
 
     fn signal(&self) {
@@ -202,59 +213,195 @@ impl Drop for Sampler {
     }
 }
 
-/// Where the cursor lives: beside the global lock, which every writer of it
-/// holds.
-fn cursor_path() -> Option<PathBuf> {
-    crate::lockfile::cell_cursor_path()
+/// Host state shared by consecutive cells under the global lock. The guard
+/// stays live through release, including when the command is stopping.
+pub(crate) struct CellCursor {
+    _hold: crate::lockfile::LockGuard,
+    path: PathBuf,
+    boot_offset: Option<(i64, u32)>,
 }
 
-/// The cursor as it stands; `None` when there is none or it does not read.
-pub(crate) fn read_cursor() -> Option<Cursor> {
-    let text = std::fs::read_to_string(cursor_path()?).ok()?;
-    serde_json::from_str(&text).ok()
+/// This envelope belongs to the local cursor only. A stored run embeds the
+/// cursor evidence with its existing schema, after the writer checks it.
+#[derive(Deserialize, Serialize)]
+struct CursorFile {
+    boot_offset: Option<(i64, u32)>,
+    cursor: Cursor,
 }
 
-/// Replace the cursor whole for the next cell's host trace.
-pub(crate) fn write_cursor(cursor: &Cursor) -> Result<(), String> {
-    let path = cursor_path().ok_or("no home to keep the bench cell cursor in")?;
-    write_cursor_at(&path, cursor)
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PersistedCursor {
+    Scoped(CursorFile),
+    Legacy(Cursor),
 }
 
-fn write_cursor_at(path: &Path, cursor: &Cursor) -> Result<(), String> {
+impl CellCursor {
+    fn locked() -> io::Result<Self> {
+        let hold = crate::lockfile::live_hold()
+            .ok_or_else(|| io::Error::other("no brokkr lock is held for the bench cell cursor"))?;
+        let path = crate::lockfile::cell_cursor_path()
+            .ok_or_else(|| io::Error::other("no home to keep the bench cell cursor in"))?;
+        Ok(Self {
+            _hold: hold,
+            path,
+            boot_offset: boot_clock_offset(),
+        })
+    }
+
+    /// Read the predecessor and publish this cell before its reset or sample.
+    pub(crate) fn begin(cell: &Cell) -> (Option<Self>, Option<Cursor>, bool) {
+        let cursor = match Self::locked() {
+            Ok(cursor) => cursor,
+            Err(error) => {
+                crate::output::warn(&format!("bench cell cursor not written: {error}"));
+                return (None, None, false);
+            }
+        };
+        let previous = match cursor.read(cell.boot_id.as_deref()) {
+            Ok(previous) => previous,
+            Err(error) => {
+                crate::output::detail(&format!("bench cell cursor could not be read: {error}"));
+                None
+            }
+        };
+        let written = match cursor.write(Cursor::InProgress { cell: cell.clone() }) {
+            Ok(()) => true,
+            Err(error) => {
+                let cleanup = match cursor.clear() {
+                    Ok(()) => "the older entry was cleared".to_owned(),
+                    Err(error) => format!("could not clear the older entry ({error})"),
+                };
+                crate::output::warn(&format!(
+                    "bench cell cursor not written: {error}; {cleanup}"
+                ));
+                false
+            }
+        };
+        (Some(cursor), previous, written)
+    }
+
+    /// Publish the release observation, or keep the in-progress entry when
+    /// the boot clock could not stamp the release.
+    pub(crate) fn end(&self, ended: Option<Cursor>) {
+        match ended.map(|cursor| self.write(cursor)) {
+            Some(Ok(())) => {}
+            Some(Err(error)) => {
+                crate::output::warn(&format!("bench cell cursor not written: {error}"));
+            }
+            None => {
+                crate::output::warn(
+                    "bench cell cursor not ended: the boot clock could not be read",
+                );
+            }
+        }
+    }
+
+    /// A missing file or an ending with an unproven clock gives no
+    /// predecessor. Read and decode failures remain distinct I/O errors.
+    fn read(&self, boot_id: Option<&str>) -> io::Result<Option<Cursor>> {
+        // Replacement writes a regular file. A damaged state entry must
+        // not wait for a FIFO writer or follow a link to unrelated data.
+        let mut file = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(&self.path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "not a regular file",
+            ));
+        }
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
+        let (cursor, offset) = match serde_json::from_str(&text)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+        {
+            PersistedCursor::Scoped(file) => (file.cursor, file.boot_offset),
+            PersistedCursor::Legacy(cursor) => (cursor, None),
+        };
+        // A time namespace can change CLOCK_BOOTTIME without changing the
+        // boot ID. Keep unended and other-boot predecessors, whose readings
+        // cannot produce a gap, without requiring an offset for them.
+        if let Cursor::Ended { cell, .. } = &cursor
+            && boot_id.is_some()
+            && cell.boot_id.as_deref() == boot_id
+            && (offset.is_none() || offset != self.boot_offset)
+        {
+            return Ok(None);
+        }
+        Ok(Some(cursor))
+    }
+
+    fn write(&self, cursor: Cursor) -> io::Result<()> {
+        write_cursor_at(
+            &self.path,
+            &CursorFile {
+                boot_offset: self.boot_offset,
+                cursor,
+            },
+        )
+    }
+
+    /// Clear a failed cell's stale predecessor, reporting a removal error
+    /// so the caller can say that the older entry may still be there.
+    fn clear(&self) -> io::Result<()> {
+        let removed = std::fs::remove_file(&self.path); // gate: brokkr's own state, no launch uses it
+        match removed {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+}
+
+fn boot_clock_offset() -> Option<(i64, u32)> {
+    let offsets = std::fs::read_to_string("/proc/thread-self/timens_offsets").ok()?;
+    for line in offsets.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        if fields.next() == Some("boottime") {
+            let seconds = fields.next()?.parse().ok()?;
+            let nanos = fields.next()?.parse().ok()?;
+            return (fields.next().is_none() && nanos < 1_000_000_000).then_some((seconds, nanos));
+        }
+    }
+    None
+}
+
+fn write_cursor_at(path: &Path, cursor: &impl Serialize) -> io::Result<()> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(dir)?;
     }
-    let bytes = serde_json::to_vec(cursor).map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec(cursor)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     // Diagnostic state uses the atomic tier. Replace the cursor entry itself.
-    crate::atomic_write::replace_no_follow(path, &bytes, None).map_err(|e| e.to_string())
-}
-
-/// Remove the cursor, so no later cell names an older one across this one:
-/// whether none is left.
-pub(crate) fn clear_cursor() -> bool {
-    let Some(path) = cursor_path() else {
-        return false;
-    };
-    let removed = std::fs::remove_file(path); // gate: brokkr's own state, no launch uses it
-    match removed {
-        Ok(()) => true,
-        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-    }
+    crate::atomic_write::replace_no_follow(path, &bytes, None)
 }
 
 /// Which iteration a cursor names.
 pub(crate) fn cell(run: &str, project: &str, bench: &str, iteration: usize) -> Cell {
+    // A running invocation stays on one kernel. Reuse the shared boot ID
+    // reader and keep its answer across cells.
+    static BOOT_ID: LazyLock<Option<crate::process::BootId>> =
+        LazyLock::new(crate::process::local_boot_id);
     Cell {
         run: run.to_owned(),
         project: project.to_owned(),
         bench: bench.to_owned(),
         iteration: u32::try_from(iteration).unwrap_or(u32::MAX),
-        boot_id: boot_id(),
+        boot_id: BOOT_ID.as_ref().map(|id| id.as_str().to_owned()),
     }
 }
 
 /// When `fstrim.timer` last triggered: its persistent stamp's mtime.
 pub(crate) fn fstrim_timer_unix_ms() -> Option<i64> {
+    // This field observes the standard persistent system timer stamp.
+    // Other schedulers and nonpersistent timers have no equivalent stamp.
+    // This is wall-clock provenance, independent of the cell's boot clock.
     let modified = std::fs::metadata("/var/lib/systemd/timers/stamp-fstrim.timer")
         .ok()?
         .modified()

@@ -46,7 +46,6 @@
 //! everything below it carries the run's token and is reaped at the next
 //! fresh hold (`crate::test_orphans`).
 
-use std::collections::HashMap;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
@@ -936,38 +935,32 @@ fn check_parent_death(
 // binary under cargo is recorded nowhere - so both walk `/proc`.
 // ---------------------------------------------------------------------------
 
-/// Every live process whose parent chain reaches `root`, deepest first, each
-/// carrying the typed identity read with its parent PID. Deepest first so a
-/// leaf dies before its parent can notice and respawn it. `root` is excluded.
-pub(crate) fn descendants(
-    root: crate::process::ProcIdentity,
-) -> io::Result<Vec<crate::process::ProcIdentity>> {
-    let mut children: HashMap<u32, Vec<crate::process::ProcIdentity>> = HashMap::new();
+/// One descendant observed in the shutdown census.
+pub(crate) struct Descendant {
+    pub(crate) identity: crate::process::ProcIdentity,
+    pub(crate) leads_group: bool,
+}
+
+/// Processes whose parent chains reach `root`, in child-before-parent order.
+/// Identity and group both come from the same census. `root` is excluded.
+pub(crate) fn descendants(root: crate::process::ProcIdentity) -> io::Result<Vec<Descendant>> {
     let snapshot = crate::process::ProcTable::snapshot()?;
-    let mut root_seen = false;
-    for (&pid, stat) in snapshot.iter() {
-        if pid == root.pid() {
-            root_seen = stat.identity() == root;
-            continue;
-        }
-        let parent = stat.parent().map_or(0, crate::process::Pid::get);
-        children.entry(parent).or_default().push(stat.identity());
+    if snapshot
+        .get(root.pid())
+        .map(crate::process::ProcStat::identity)
+        != Some(root)
+    {
+        return Ok(Vec::new());
     }
-    let mut out = Vec::new();
-    if root_seen {
-        let mut stack = children.remove(&root.pid().get()).unwrap_or_default();
-        while let Some(identity) = stack.pop() {
-            out.push(identity);
-            if out.len() == 65_536 {
-                break;
-            }
-            if let Some(kids) = children.remove(&identity.pid().get()) {
-                stack.extend(kids);
-            }
-        }
-    }
-    out.reverse();
-    Ok(out)
+    Ok(snapshot
+        .descendants(root.pid())
+        .into_iter()
+        .rev()
+        .map(|(_, stat)| Descendant {
+            identity: stat.identity(),
+            leads_group: stat.group() == Some(stat.identity().pid()),
+        })
+        .collect())
 }
 
 /// SIGKILL a retained census in descendant-before-parent order. Each signal
@@ -975,7 +968,7 @@ pub(crate) fn descendants(
 /// loses a target nor makes a recycled PID eligible. Report actual delivery
 /// errors separately from the count of successful signals.
 pub(crate) fn signal_descendants(
-    targets: Vec<crate::process::ProcIdentity>,
+    targets: impl IntoIterator<Item = crate::process::ProcIdentity>,
     mut report_failure: impl FnMut(crate::process::ProcIdentity, io::Error),
 ) -> usize {
     let mut killed = 0usize;
@@ -991,6 +984,8 @@ pub(crate) fn signal_descendants(
 
 /// The watchdog's best-effort self sweep. Its backstop owns exit and its
 /// timeout diagnostics report the count, even when procfs is incomplete.
+/// Keep diagnostic writes off this repeat loop so they cannot get between
+/// attempts to stop descendants during the unwind window.
 pub(crate) fn kill_descendants(root: u32) -> usize {
     if !crate::process::procfs_is_own_namespace() {
         return 0;
@@ -1001,7 +996,9 @@ pub(crate) fn kill_descendants(root: u32) -> usize {
     if row.identity().pid().get() != root {
         return 0;
     }
-    descendants(row.identity()).map_or(0, |targets| signal_descendants(targets, |_, _| {}))
+    descendants(row.identity()).map_or(0, |targets| {
+        signal_descendants(targets.into_iter().map(|row| row.identity), |_, _| {})
+    })
 }
 
 #[cfg(test)]
@@ -1131,11 +1128,11 @@ mod tests {
                 .identity()
         };
         let found = descendants(identity_of(grandparent)).unwrap();
-        let mine = found
-            .iter()
-            .find(|identity| identity.pid().get() == me)
-            .unwrap();
-        assert_eq!(Some(mine.start()), crate::process::proc_starttime(me),);
+        let mine = found.iter().find(|d| d.identity.pid().get() == me).unwrap();
+        assert_eq!(
+            Some(mine.identity.start()),
+            crate::process::proc_starttime(me),
+        );
     }
 
     #[test]
@@ -1148,7 +1145,7 @@ mod tests {
             !descendants(root)
                 .unwrap()
                 .iter()
-                .any(|identity| identity.pid().get() == me)
+                .any(|d| d.identity.pid().get() == me)
         );
     }
 

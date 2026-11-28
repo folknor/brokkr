@@ -11,7 +11,7 @@ use crate::error::DevError;
 use crate::lockfile::RunToken;
 use crate::output;
 use crate::test_runner::{KillCause, ObsEvent, Observation, ObservationSink, StreamSource};
-use super::super::watchdog_fired;
+use super::super::{Resolution, watchdog_fired};
 use super::plan::{AccountingPlan, BinaryUnit};
 
 // ----- the journal -----
@@ -155,9 +155,13 @@ pub(crate) enum JournalRecord {
         lane: usize,
         passed: bool,
     },
-    /// The lane's build failed before it could run its tests.
+    /// The lane's build failed before it could run some or all of its tests.
     LaneBuildFailed {
         lane: usize,
+        /// Serial lanes can attempt several independent builds. A focused
+        /// rebuild failure or a legacy record applies to the whole lane.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolutions: Option<BTreeSet<Resolution>>,
     },
     /// The lane's plan stopped describing what it ran: an earlier lane's build
     /// replaced its artifacts between the plan and the lane (only a run that
@@ -656,13 +660,13 @@ pub(crate) fn journal_append(rec: &JournalRecord) {
     append_for_run(rec, None);
 }
 
-fn append_for_run(rec: &JournalRecord, generation: Option<u64>) {
+fn append_for_run(rec: &JournalRecord, generation: Option<u64>) -> bool {
     let mut slot = JOURNAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(journal) = slot.as_mut() else {
-        return;
+        return false;
     };
     if generation.is_some_and(|generation| generation != journal.generation) {
-        return;
+        return false;
     }
     if watchdog_claimed(watchdog_slot_fd(WATCHDOG_SLOT.load(Ordering::Acquire))) {
         journal.record_watchdog();
@@ -672,6 +676,7 @@ fn append_for_run(rec: &JournalRecord, generation: Option<u64>) {
     } else {
         journal.record(rec);
     }
+    journal.failed.is_none()
 }
 
 /// Detach the watchdog and write the main journal's closing record. A
@@ -887,7 +892,7 @@ fn validate_lane(
     let lane = match record {
         JournalRecord::LaneStarted { lane }
         | JournalRecord::LaneFinished { lane, .. }
-        | JournalRecord::LaneBuildFailed { lane }
+        | JournalRecord::LaneBuildFailed { lane, .. }
         | JournalRecord::LaneSuperseded { lane, .. }
         | JournalRecord::Observed { lane, .. }
         | JournalRecord::ObservedWithSignal { lane, .. }
@@ -991,6 +996,7 @@ pub(crate) struct LaneTap {
 #[derive(Default)]
 struct TapState {
     first_termination: Option<Termination>,
+    failed_builds: BTreeSet<Resolution>,
     /// Bounded by the lane's planned binaries: only attributed streams add.
     seen_units: BTreeSet<BinaryUnit>,
 }
@@ -1009,7 +1015,11 @@ impl LaneTap {
     }
 
     pub(crate) fn record(&self, rec: JournalRecord) {
-        append_for_run(&rec, Some(self.generation));
+        self.record_acknowledged(rec);
+    }
+
+    fn record_acknowledged(&self, rec: JournalRecord) -> bool {
+        let appended = append_for_run(&rec, Some(self.generation));
         if let Ok(mut s) = self.state.lock() {
             match rec {
                 JournalRecord::Terminated(t) if s.first_termination.is_none() => {
@@ -1021,6 +1031,27 @@ impl LaneTap {
                 _ => {}
             }
         }
+        appended
+    }
+
+    pub(crate) fn note_build_failure(&self, resolution: Resolution) {
+        if let Ok(mut state) = self.state.lock() {
+            state.failed_builds.insert(resolution);
+        }
+    }
+
+    /// A build failure closes the lane in the journal. Write exactly one
+    /// finish, after all its resolutions have had a chance to run.
+    pub(crate) fn finish(&self, passed: bool) {
+        let lane = self.lane();
+        let failed_builds = self.state.lock()
+            .map(|mut state| std::mem::take(&mut state.failed_builds))
+            .unwrap_or_default();
+        self.record(if !passed && !failed_builds.is_empty() {
+            JournalRecord::LaneBuildFailed { lane, resolutions: Some(failed_builds) }
+        } else {
+            JournalRecord::LaneFinished { lane, passed }
+        });
     }
 
     pub(crate) fn terminate(&self, scope: TerminationScope, cause: TerminationCause, test: Option<String>) {
@@ -1098,7 +1129,7 @@ impl LaneTap {
                 }
                 event => JournalRecord::Observed { lane: tap.lane, stream: o.stream, origin, event },
             };
-            tap.record(rec);
+            tap.record_acknowledged(rec)
         })
     }
 }

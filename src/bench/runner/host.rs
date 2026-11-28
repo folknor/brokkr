@@ -22,6 +22,7 @@ use std::time::Instant;
 
 use super::PREVIEW_BYTES;
 use crate::bench::evidence;
+use crate::bench::external::{self, ResolvedProgram};
 use crate::bench::host_trace;
 use crate::bench::lua::{self, Abort, CallOptions, CallOutcome, HandleRef, Word};
 use crate::bench::policy::{Calls, Declared};
@@ -30,6 +31,7 @@ use crate::bench::store;
 use crate::error::DevError;
 use crate::launch::probed::Program;
 use crate::output::child::Ending;
+use crate::process::spawn::{ChildPolicy, ExactSpawnError, ReservedChild};
 
 /// `since()`'s answers for one run: the commit under test, the live repo
 /// that knows every commit, and each sha's answer once asked.
@@ -120,14 +122,17 @@ pub(super) struct ResetTarget<'a> {
     cursor_written: bool,
 }
 
-/// Every other `.brokkr-iteration-` entry in the container, read through
-/// the pinned descriptor `container`, names compared as bytes. A listing
-/// that fails, or an entry that does not read, is an error, never a pass.
-fn retained_iterations(container: &OwnedFd, own: &std::ffi::OsStr) -> Result<Vec<String>, String> {
+/// The first other `.brokkr-iteration-` entry in the container, read
+/// through the pinned descriptor `container`, names compared as bytes;
+/// `None` once the listing is exhausted. A listing that fails, or an entry
+/// that does not read, is an error, never a pass.
+fn retained_iterations(
+    container: &OwnedFd,
+    own: &std::ffi::OsStr,
+) -> Result<Option<std::ffi::OsString>, String> {
     use std::os::unix::ffi::OsStrExt as _;
     let at = format!("/proc/self/fd/{}", container.as_raw_fd());
     let entries = std::fs::read_dir(&at).map_err(|e| format!("cannot list the container: {e}"))?;
-    let mut retained = Vec::new();
     for entry in entries {
         let name = entry
             .map_err(|e| format!("cannot list the container: {e}"))?
@@ -137,10 +142,10 @@ fn retained_iterations(container: &OwnedFd, own: &std::ffi::OsStr) -> Result<Vec
                 .as_bytes()
                 .starts_with(crate::reservations::ITERATION_DIR_PREFIX.as_bytes())
         {
-            retained.push(name.to_string_lossy().into_owned());
+            return Ok(Some(name));
         }
     }
-    Ok(retained)
+    Ok(None)
 }
 
 /// Sync and trim the filesystem holding the iteration directory, which
@@ -148,14 +153,20 @@ fn retained_iterations(container: &OwnedFd, own: &std::ffi::OsStr) -> Result<Vec
 /// record holds, completed or not. A refusal of brokkr's own (no cursor to
 /// name it, another iteration's directory still in the container, a
 /// directory replaced since admission, another filesystem, no hold) is a
-/// record with `refused` set and no stage run.
-fn reset_iteration(helper: &crate::fstrim::Helper, at: &ResetTarget<'_>) -> store::Reset {
-    let boot = || {
-        crate::boot_clock::BootInstant::now()
-            .ok()
-            .map(crate::boot_clock::BootInstant::as_us)
+/// record with `refused` set and no stage run. The flag says whether the
+/// reset was interrupted, read from the helper's ending rather than from
+/// the stored text.
+fn reset_iteration(helper: &crate::fstrim::Helper, at: &ResetTarget<'_>) -> (store::Reset, bool) {
+    let boot = |boundary: &str| match crate::boot_clock::BootInstant::now() {
+        Ok(now) => Some(now.as_us()),
+        Err(error) => {
+            crate::output::detail(&format!(
+                "reset {boundary} not stamped: the boot clock could not be read: {error}"
+            ));
+            None
+        }
     };
-    let started = boot();
+    let started = boot("start");
     let refused = |why: String| store::Reset {
         procedure: store::RESET_TRIM_V1.to_owned(),
         path: at.dir.display().to_string(),
@@ -172,73 +183,76 @@ fn reset_iteration(helper: &crate::fstrim::Helper, at: &ResetTarget<'_>) -> stor
         ending: "not started".to_owned(),
         completed: false,
         started_us: started,
-        ended_us: boot(),
+        ended_us: boot("end"),
     };
+    let refuse = |why: String| (refused(why), false);
     if !at.cursor_written {
-        return refused(
+        return refuse(
             "the cell cursor could not be written, so a trim killed now would go unnamed"
                 .to_owned(),
         );
     }
     let container = match crate::fstrim::open_target(at.container) {
         Ok(container) => container,
-        Err(why) => return refused(why),
+        Err(why) => return refuse(why),
     };
     // Blocks another iteration's directory still holds are not free to
     // trim: a reset over them would not be the reset it records.
     let own = at.dir.file_name().unwrap_or_default();
     match retained_iterations(&container.dir, own) {
-        Err(why) => return refused(why),
-        Ok(retained) if !retained.is_empty() => {
-            return refused(format!(
+        Err(why) => return refuse(why),
+        Ok(Some(retained)) => {
+            return refuse(format!(
                 "an earlier iteration's directory is still in {}: {}; its blocks are not free \
                  to trim (brokkr clean reclaims it once nothing holds it)",
                 crate::output::path(at.container),
-                retained.join(", ")
+                retained.to_string_lossy()
             ));
         }
-        Ok(_) => {}
+        Ok(None) => {}
     }
     // The iteration as the scanned container holds it, so the directory
     // trimmed through sits in the container whose entries were checked.
-    let target = match own
-        .to_str()
-        .ok_or_else(|| format!("{} is not UTF-8", at.dir.display()))
-        .and_then(|name| crate::fstrim::open_target_at(&container.dir, name, at.dir))
-    {
+    let target = match crate::fstrim::open_target_at(&container.dir, own, at.dir) {
         Ok(target) => target,
-        Err(why) => return refused(why),
+        Err(why) => return refuse(why),
     };
     match crate::fstrim::open_target(at.container) {
         Ok(now) if (now.dev, now.ino) == (container.dev, container.ino) => {}
         Ok(_) => {
-            return refused(format!(
+            return refuse(format!(
                 "{} was replaced while the trim was being prepared",
                 crate::output::path(at.container)
             ));
         }
-        Err(why) => return refused(why),
+        Err(why) => return refuse(why),
     }
     if (target.dev, target.ino) != at.identity {
-        return refused("the iteration directory was replaced since it was admitted".to_owned());
+        return refuse("the iteration directory was replaced since it was admitted".to_owned());
     }
     if container.dev != target.dev {
-        return refused(format!(
+        return refuse(format!(
             "the iteration directory is not on the scratch filesystem of {}",
             crate::output::path(at.container)
         ));
     }
     let hold = match crate::lockfile::live_hold() {
         Some(hold) => hold,
-        None => return refused("no brokkr lock is held to trim under".to_owned()),
+        None => return refuse("no brokkr lock is held to trim under".to_owned()),
     };
     match crate::fstrim::trim(helper, &target.dir, &hold) {
-        Ok(trim) => trim.to_reset(at.dir, started, boot()),
-        Err(DevError::Interrupted) => store::Reset {
-            ending: "interrupted".to_owned(),
-            ..refused("stopped before the helper started".to_owned())
-        },
-        Err(error) => refused(error.to_string()),
+        Ok(trim) => (
+            trim.to_reset(at.dir, started, boot("end")),
+            trim.interrupted(),
+        ),
+        Err(DevError::Interrupted) => (
+            store::Reset {
+                ending: "interrupted".to_owned(),
+                ..refused("stopped before the helper started".to_owned())
+            },
+            true,
+        ),
+        Err(error) => refuse(error.to_string()),
     }
 }
 
@@ -298,11 +312,11 @@ fn sample_unless_reset_failed(
 }
 
 /// How an iteration whose reset did not complete ends, before `bench()`.
-fn reset_outcome(reset: &store::Reset) -> Option<store::IterationOutcome> {
+fn reset_outcome(reset: &store::Reset, interrupted: bool) -> Option<store::IterationOutcome> {
     if reset.completed {
         return None;
     }
-    if reset.ending == "interrupted" || crate::shutdown::should_unwind() {
+    if interrupted || crate::shutdown::should_unwind() {
         return Some(store::IterationOutcome::Interrupted);
     }
     let why = match (&reset.refused, &reset.malformed) {
@@ -413,6 +427,16 @@ fn open_resources(container: &Path, inputs: &[PathBuf]) -> Result<Resources, Dev
     Resources::open(container, inputs)
 }
 
+/// The iteration's result when its directory could not be admitted.
+fn unadmitted_result(
+    container: &Path,
+    error: &DevError,
+    since: Since,
+    budget: Budget,
+) -> (store::Iteration, Since, Budget, BTreeSet<String>) {
+    (unadmitted(container, error), since, budget, BTreeSet::new())
+}
+
 /// Run one iteration: its owner lease, a fresh Lua state, the sample, the
 /// release. Returns the document's iteration, the `since` answers, the
 /// budget left and the library modules the sample asked for.
@@ -425,10 +449,7 @@ pub(super) fn run_iteration(
     // The real creation and admission therefore use the path at iteration time.
     let resources = match open_resources(setup.container, setup.inputs) {
         Ok(resources) => resources,
-        Err(error) => {
-            let unadmitted = unadmitted(setup.container, &error);
-            return (unadmitted, since, budget, BTreeSet::new());
-        }
+        Err(error) => return unadmitted_result(setup.container, &error, since, budget),
     };
     let dir = resources.dir().to_path_buf();
     let identity = resources.dir_identity();
@@ -455,7 +476,10 @@ pub(super) fn run_iteration(
             })
         },
     );
-    let reset_failed = reset.as_ref().and_then(reset_outcome);
+    let (reset, reset_interrupted) = reset.map_or((None, false), |(r, i)| (Some(r), i));
+    let reset_failed = reset
+        .as_ref()
+        .and_then(|reset| reset_outcome(reset, reset_interrupted));
     if let Some(reset) = reset.as_ref().filter(|r| r.completed) {
         announce_reset(setup.index, setup.container, reset);
     }
@@ -513,10 +537,8 @@ pub(super) fn run_iteration(
     };
     // A record extracted is kept when only the --hotpath requirement failed
     // the iteration: it is the script's account of what it saw.
-    let record = match (&outcome, profile_failed) {
-        (store::IterationOutcome::Completed { .. }, _) | (_, true) => sample.record,
-        _ => None,
-    };
+    let keep = profile_failed || matches!(outcome, store::IterationOutcome::Completed { .. });
+    let record = if keep { sample.record } else { None };
     (
         store::Iteration {
             outcome,
@@ -540,6 +562,8 @@ pub(super) fn run_iteration(
 struct TraceStart {
     device: Option<store::Device>,
     cell: store::Cell,
+    /// Held through release; `None` when no cursor could be opened.
+    cursor: Option<host_trace::CellCursor>,
     previous: Option<store::Cursor>,
     cursor_written: bool,
     /// `None` when the boot clock could not be read.
@@ -581,18 +605,10 @@ impl TraceStart {
             reading,
             release_completed,
         });
-        match ended.map(|cursor| host_trace::write_cursor(&cursor)) {
-            Some(Ok(())) => {}
-            Some(Err(error)) => {
-                crate::output::warn(&format!("bench cell cursor not written: {error}"));
-            }
-            // No stamp to end on: the in-progress entry stays, so the next
-            // cell reads this one's end as unknown, which it is.
-            None => {
-                crate::output::warn(
-                    "bench cell cursor not ended: the boot clock could not be read",
-                );
-            }
+        // No stamp to end on: the in-progress entry stays, so the next cell
+        // reads this one's end as unknown, which it is.
+        if let Some(cursor) = &self.cursor {
+            cursor.end(ended);
         }
         let mut trace = store::HostTrace {
             boot_id: self.cell.boot_id,
@@ -636,26 +652,9 @@ impl TraceStart {
         between: impl FnOnce(bool) -> R,
     ) -> (Self, R) {
         let device = host_trace::resolve_device(container);
-        let previous = host_trace::read_cursor();
-        let cursor_written =
-            match host_trace::write_cursor(&store::Cursor::InProgress { cell: cell.clone() }) {
-                Ok(()) => true,
-                Err(error) => {
-                    // The older entry must not outlive this cell unseen: a
-                    // later one would take it as its predecessor across
-                    // whatever this one does.
-                    let cleared = host_trace::clear_cursor();
-                    crate::output::warn(&format!(
-                        "bench cell cursor not written: {error}{}",
-                        if cleared {
-                            "; the older entry was removed"
-                        } else {
-                            ""
-                        }
-                    ));
-                    false
-                }
-            };
+        // A failed write clears the older entry, which must not outlive this
+        // cell unseen: a later one would take it as its predecessor.
+        let (cursor, previous, cursor_written) = host_trace::CellCursor::begin(&cell);
         let ran = between(cursor_written);
         let start = host_trace::read(device.as_ref());
         let sampler = host_trace::Sampler::start(device.clone(), budget);
@@ -663,6 +662,7 @@ impl TraceStart {
             Self {
                 device,
                 cell,
+                cursor,
                 previous,
                 cursor_written,
                 start,
@@ -813,15 +813,6 @@ impl IterationHost {
         })
     }
 
-    /// What a call launches: the snapshot, or its `program` resolved, with
-    /// that executable as observed.
-    fn target(&self, call: &Declared) -> Result<(PathBuf, Option<store::Executable>), Abort> {
-        match &call.program {
-            None => Ok((self.program.path.clone(), None)),
-            Some(name) => external_program(name, &self.cwd, &call.env).map(|(p, e)| (p, Some(e))),
-        }
-    }
-
     /// Launch one child and wait for it and its borrow; its evidence is kept
     /// whatever happens after the spawn.
     #[allow(clippy::too_many_lines)] // One launch in its order: admit, prepare, spawn, keep.
@@ -831,7 +822,18 @@ impl IterationHost {
         // The hold first, before any lease, spool or cache is made for a
         // launch it would refuse.
         let hold = launch_hold()?;
-        let (program, executable) = self.target(call)?;
+        let (external, executable) = match &call.program {
+            None => (None, None),
+            Some(name) => {
+                let (program, evidence) = external_program(name, &self.cwd, &call.env)?;
+                (Some(program), Some(evidence))
+            }
+        };
+        let program = external
+            .as_ref()
+            .map_or(self.program.path.as_path(), |program| {
+                program.path.as_path()
+            });
         let program_str = program.to_string_lossy().into_owned();
         let short = program
             .file_name()
@@ -839,12 +841,7 @@ impl IterationHost {
         let fifo = self.marker_fifo()?;
         let mut admitted = self
             .resources()?
-            .call(
-                &program,
-                &call.access,
-                call.stdin.as_ref(),
-                call.hotpath.is_some(),
-            )
+            .call(&call.access, call.stdin.as_ref(), call.hotpath.is_some())
             .map_err(|e| failed("the call was refused", &e))?;
         let stdin = admitted.take_stdin();
         let (call_stdout, call_stderr, stderr_spool) = child_streams(&mut admitted)?;
@@ -861,30 +858,29 @@ impl IterationHost {
             Ok(cache) => cache,
             Err(abort) => {
                 // Never spawned: the borrow has no holder to wait for.
-                drop(admitted.finish());
+                finish_unspawned(admitted);
                 return Err(abort);
             }
         };
-        let base = if executable.is_some() {
-            EnvironmentBase::Live
-        } else {
-            EnvironmentBase::Frozen(&self.program.env)
+        let target = match external {
+            Some(program) => LaunchTarget::External(program),
+            None => LaunchTarget::Snapshot(&self.program),
         };
-        let env = CallEnvironment::new(base, &call.env, &fifo_path, report_str);
+        let env = CallEnvironment::new(&call.env, &fifo_path, report_str);
         // Both clocks, just before the spawn: the wall's start and the child
         // clock's zero. An unreadable boot clock refuses the launch rather
         // than stamping the child on the wrong clock.
         let start = match crate::boot_clock::RunStart::now() {
             Ok(start) => start,
             Err(error) => {
-                drop(admitted.finish());
+                finish_unspawned(admitted);
                 return Err(failed("the boot clock could not be read", &error));
             }
         };
         let guard = crate::shutdown::SigtermGuard::install();
         let child = spawn_child(
-            &Launch {
-                program: &program,
+            Launch {
+                target,
                 args: &arg_refs,
                 cwd: &self.cwd,
                 env: &env,
@@ -893,13 +889,15 @@ impl IterationHost {
             stdin.map_or_else(std::process::Stdio::null, std::process::Stdio::from),
             std::process::Stdio::from(call_stdout),
             std::process::Stdio::from(call_stderr),
+            admitted,
         );
         let child = match child {
             Ok(child) => child,
-            Err(error) => {
+            Err(refused) => {
+                let (error, admitted) = *refused;
                 drop(guard);
                 // Never spawned: the borrow has no holder to wait for.
-                drop(admitted.finish());
+                finish_unspawned(admitted);
                 // The launch gate refused it under a committed stop.
                 if matches!(error, DevError::Interrupted) {
                     return Err(Abort::Interrupted);
@@ -907,45 +905,47 @@ impl IterationHost {
                 return Err(failed(&format!("cannot start {short}"), &error));
             }
         };
-        let pid = child.id();
-        if let Some(hold) = &hold {
-            hold.set_child_pid(pid);
-        }
-        let sampler = crate::sidecar::ProcSidecarSampler::for_child(&child);
-        let open = crate::sidecar::supervise_sidecar(
-            child,
-            fifo,
-            self.children.len(),
-            start,
-            call.stop_at
-                .as_deref()
-                .map(crate::sidecar::StopRequest::exact),
-            // A marked call stopped at a marker is asked to stop, so an
-            // instrumented build unwinds and writes its report.
-            call.hotpath.is_some().then_some(STOP_REPORT_GRACE),
-            // A ceiling on the child's lifetime from `start`, the stop's
-            // grace included.
-            call.deadline,
-            // Neither stream is piped: both go to their spools, so nothing
-            // is drained and the cap binds nothing.
-            crate::output::child::CaptureCap {
-                stdout: PREVIEW_BYTES,
-                stderr: PREVIEW_BYTES,
+        let ((pid, open), finished) = child.supervise(
+            |child| {
+                let pid = child.id();
+                if let Some(hold) = &hold {
+                    hold.set_child_pid(pid);
+                }
+                let sampler = crate::sidecar::ProcSidecarSampler::for_child(&child);
+                let open = crate::sidecar::supervise_sidecar(
+                    child,
+                    fifo,
+                    self.children.len(),
+                    start,
+                    call.stop_at
+                        .as_deref()
+                        .map(crate::sidecar::StopRequest::exact),
+                    // A marked call stopped at a marker is asked to stop, so an
+                    // instrumented build unwinds and writes its report.
+                    call.hotpath.is_some().then_some(STOP_REPORT_GRACE),
+                    // A ceiling on the child's lifetime from `start`, the stop's
+                    // grace included.
+                    call.deadline,
+                    // Both streams go to spools, so the pipe cap binds nothing.
+                    crate::output::child::CaptureCap {
+                        stdout: PREVIEW_BYTES,
+                        stderr: PREVIEW_BYTES,
+                    },
+                    sampler,
+                );
+                if let Some(hold) = &hold {
+                    hold.clear_child_pid();
+                }
+                drop(guard);
+                (pid, open)
             },
-            sampler,
+            // Drain while descendants may still write, up to the borrow's
+            // release window. A failed release marks possible unread records.
+            |admitted, (_, open)| admitted.finish_observed(&mut || open.pump()),
         );
-        if let Some(hold) = &hold {
-            hold.clear_child_pid();
-        }
-        drop(guard);
-        // The borrow's release waits for every holder; meanwhile the FIFO is
-        // drained while descendants may still write. A failed release
-        // closes the capture and marks possible unread records.
-        let mut open = open;
-        let finished = admitted.finish_observed(&mut || open.pump());
         let run = open.finish(finished.is_ok());
         let recorded_env = env.recorded();
-        self.keep_child(
+        let mut child = self.child_evidence(
             program_str,
             argv,
             recorded_env,
@@ -954,17 +954,18 @@ impl IterationHost {
             &run,
             executable,
         );
-        if let Some(child) = self.children.last_mut() {
-            child.cache = cache;
-        }
-        self.mark_measured(call.measured);
-        let stderr = self.keep_stderr(&stderr_spool, finished.is_ok());
+        child.cache = cache;
+        child.measured = call.measured;
+        let stderr = self.keep_stderr(&mut child, &stderr_spool, finished.is_ok());
         // Judged after every launch that was reaped, whatever its exit, and
         // stored on the child before anything below can end the call.
         let projection = match (&call.hotpath, &report) {
-            (Some(stage), Some(path)) => Some(self.keep_capture(stage, path, finished.is_ok())),
+            (Some(stage), Some(path)) => {
+                Some(self.keep_capture(&mut child, stage, path, finished.is_ok()))
+            }
             _ => None,
         };
+        self.children.push(child);
         let spool = finished.map_err(|e| {
             // An overdue child's kill explains the rest, so it is named first.
             let how = match &run.data.ending {
@@ -984,11 +985,17 @@ impl IterationHost {
         Ok(outcome)
     }
 
-    /// The last child's capture under `stage`, its occurrence counted
+    /// This child's capture under `stage`, its occurrence counted
     /// whatever becomes of it: read from `path` when the call's borrow was
     /// released (`released`), else unreadable, since something may still
     /// write it. Returns what the script sees.
-    fn keep_capture(&mut self, stage: &str, path: &Path, released: bool) -> lua::Capture {
+    fn keep_capture(
+        &mut self,
+        child: &mut store::Child,
+        stage: &str,
+        path: &Path,
+        released: bool,
+    ) -> lua::Capture {
         let seen = self.stages.entry(stage.to_owned()).or_insert(0);
         *seen += 1;
         let occurrence = *seen;
@@ -1007,22 +1014,21 @@ impl IterationHost {
                 },
             )
         };
-        if let Some(child) = self.children.last_mut() {
-            child.hotpath = Some(store::HotpathCapture {
-                stage: stage.to_owned(),
-                occurrence,
-                outcome,
-            });
-        }
+        child.hotpath = Some(store::HotpathCapture {
+            stage: stage.to_owned(),
+            occurrence,
+            outcome,
+        });
         shown
     }
 
-    /// The last child's stderr, snapshotted from its spool: what the store
+    /// This child's stderr, snapshotted from its spool: what the store
     /// keeps, set on the child whatever is read, and what the script sees,
     /// its first and last MiB, or why they could not be read. `released`
     /// is whether the call's borrow was released first.
     fn keep_stderr(
         &mut self,
+        child: &mut store::Child,
         spool: &crate::reservations::Spool,
         released: bool,
     ) -> Result<(crate::reservations::Preview, Vec<u8>), String> {
@@ -1056,24 +1062,19 @@ impl IterationHost {
                 }
             }
         };
-        if let Some(child) = self.children.last_mut() {
-            child.stderr = Some(capture);
-        }
+        child.stderr = Some(capture);
         let tail = tail.map_err(|e| e.to_string())?;
-        let head = spool.preview(PREVIEW_BYTES).map_err(|e| e.to_string())?;
+        // Both ranges use the size the tail observed, so a head read that
+        // fails after it still leaves the tail recorded above.
+        let head = spool
+            .preview_at(PREVIEW_BYTES, tail.size)
+            .map_err(|e| e.to_string())?;
         Ok((head, tail.bytes))
-    }
-
-    /// Mark the last child as the iteration's measured call.
-    fn mark_measured(&mut self, measured: bool) {
-        if let Some(child) = self.children.last_mut() {
-            child.measured = measured;
-        }
     }
 
     /// A spawned child's evidence, for the document.
     #[allow(clippy::too_many_arguments)] // One child's whole evidence, each part its own.
-    fn keep_child(
+    fn child_evidence(
         &mut self,
         program: String,
         argv: &[String],
@@ -1082,12 +1083,12 @@ impl IterationHost {
         start: Instant,
         run: &crate::sidecar::SidecarRunResult,
         executable: Option<store::Executable>,
-    ) {
+    ) -> store::Child {
         let origin = self.offset(start);
         let evidence = evidence::evidence(&run.data);
         let fits = self.budget.sidecar.spend(&evidence);
         debug_assert!(fits, "capture exceeded the budget it received");
-        self.children.push(store::Child {
+        store::Child {
             program,
             argv: crate::history::redact_secret_argv(argv),
             env,
@@ -1105,7 +1106,7 @@ impl IterationHost {
                 launch_us: run.boot.launch.as_us(),
                 interval_us: run.boot.interval.map(crate::boot_clock::BootElapsed::as_us),
             }),
-        });
+        }
     }
 
     /// `at` from the start of the block, in microseconds.
@@ -1234,6 +1235,14 @@ fn no_written_alias(
     Ok(())
 }
 
+/// Finish a call that never spawned: the borrow has no holder to wait for.
+/// A failed finish is warned about; the caller's abort stays the result.
+fn finish_unspawned(call: crate::reservations::Call) {
+    if let Err(error) = call.finish() {
+        crate::output::warn(&error.to_string());
+    }
+}
+
 /// The descriptors a call's child writes its stdout and stderr through, and
 /// its stderr spool, kept apart from the call so it is read whether or not
 /// the borrow's release succeeds.
@@ -1253,29 +1262,15 @@ fn child_streams(
     Ok((stdout, stderr, spool))
 }
 
-/// The base is part of the call contract. A reference program inherits
-/// brokkr's environment, while a snapshot needs Cargo's recorded environment
-/// (including its runtime library paths).
-enum EnvironmentBase<'a> {
-    Live,
-    Frozen(&'a crate::launch::probed::FrozenEnv),
-}
-
 /// The additions a measured call makes over either base. The FIFO stays in
 /// filesystem bytes until the evidence is rendered as text.
 struct CallEnvironment<'a> {
-    base: EnvironmentBase<'a>,
     text: Vec<(&'a str, &'a str)>,
     fifo: &'a Path,
 }
 
 impl<'a> CallEnvironment<'a> {
-    fn new(
-        base: EnvironmentBase<'a>,
-        overrides: &'a [(String, String)],
-        fifo: &'a Path,
-        report: Option<&'a str>,
-    ) -> Self {
+    fn new(overrides: &'a [(String, String)], fifo: &'a Path, report: Option<&'a str>) -> Self {
         // Lua reserves BROKKR_* and also HOTPATH_* beside a hotpath stage.
         // The generated keys therefore have the same precedence over either
         // base. An unmarked call can use HOTPATH_* like any other user key.
@@ -1284,7 +1279,7 @@ impl<'a> CallEnvironment<'a> {
             .map(|(name, value)| (name.as_str(), value.as_str()))
             .chain(report.map(hotpath_env).into_iter().flatten())
             .collect();
-        Self { base, text, fifo }
+        Self { text, fifo }
     }
 
     fn marker(&self) -> (&str, &OsStr) {
@@ -1309,9 +1304,16 @@ impl<'a> CallEnvironment<'a> {
     }
 }
 
+/// A snapshot uses Cargo's recorded environment, including its loader paths.
+/// An external program uses the inherited environment captured at lookup.
+enum LaunchTarget<'a> {
+    Snapshot(&'a Program),
+    External(ResolvedProgram),
+}
+
 /// One call's child as it is launched.
 struct Launch<'a> {
-    program: &'a Path,
+    target: LaunchTarget<'a>,
     args: &'a [&'a str],
     cwd: &'a Path,
     env: &'a CallEnvironment<'a>,
@@ -1323,47 +1325,54 @@ struct Launch<'a> {
 /// never through libc's `/bin/sh` fallback
 /// (`crate::process::spawn::spawn_exact`).
 fn spawn_child(
-    launch: &Launch<'_>,
+    launch: Launch<'_>,
     stdin: std::process::Stdio,
     stdout: std::process::Stdio,
     stderr: std::process::Stdio,
-) -> Result<std::process::Child, DevError> {
-    let policy = crate::process::spawn::ChildPolicy::plain();
+    admitted: crate::reservations::Call,
+) -> Result<ReservedChild<crate::reservations::Call>, Box<(DevError, crate::reservations::Call)>> {
     let isolation = crate::shutdown::ChildIsolation::ProcessGroup(launch.guard);
     let cwd = Some(launch.cwd);
-    if let EnvironmentBase::Frozen(frozen) = &launch.env.base {
-        // Full-env spawn transfers the reservation with its supplied
-        // environment. Exact spawn stamps the orphan token when it
-        // transfers the reservation.
-        let orphan: Option<(&str, &OsStr)> =
-            crate::test_orphans::child_env().map(|(key, value)| (key, OsStr::new(value)));
-        let env = frozen.with_additions(orphan.into_iter().chain(launch.env.additions()));
-        let mut command = crate::process::spawn::ChildPolicy::full_env(
-            launch.program,
-            launch.args,
-            cwd,
-            &env,
-            isolation,
-        );
-        command.inner.stdin(stdin).stdout(stdout).stderr(stderr);
-        return crate::process::spawn::spawn_full_env(command, None);
+    match launch.target {
+        LaunchTarget::Snapshot(program) => {
+            let env = program.env.with_additions(launch.env.additions());
+            let mut command =
+                ChildPolicy::full_env(&program.path, launch.args, cwd, &env, isolation);
+            command.inner.stdin(stdin).stdout(stdout).stderr(stderr);
+            command.spawn_reserved(admitted).map_err(Box::new)
+        }
+        LaunchTarget::External(program) => {
+            // Policy runs after the textual additions. In particular, its
+            // CARGO_CACHE_RUSTC_INFO stamp takes precedence over a script value.
+            let command = ChildPolicy::plain().exact(
+                &program.path,
+                launch.args,
+                cwd,
+                &launch.env.text,
+                program.inherited,
+                isolation,
+            );
+            let mut command = match command {
+                Ok(command) => command,
+                Err(error) => return Err(Box::new((error, admitted))),
+            };
+            let (name, value) = launch.env.marker();
+            command.env(name, value);
+            command.stdin(stdin).stdout(stdout).stderr(stderr);
+            command
+                .spawn_reserved(admitted)
+                .map_err(|(error, admitted)| {
+                    let error = match error {
+                        ExactSpawnError::Setup(error) => error,
+                        ExactSpawnError::Exec(error) => DevError::Spawn {
+                            program: format!("{} (execute)", program.path.as_path().display()),
+                            error,
+                        },
+                    };
+                    Box::new((error, admitted))
+                })
+        }
     }
-    let program = launch.program.to_str().ok_or_else(|| {
-        DevError::Refused("the resolved external program path is not UTF-8".into())
-    })?;
-    // Keep textual additions before the exact launch's policy. In particular,
-    // its CARGO_CACHE_RUSTC_INFO stamp takes precedence over a script value.
-    let mut command = policy.exact(program, launch.args, cwd, &launch.env.text, isolation)?;
-    let (name, value) = launch.env.marker();
-    command.env(name, value);
-    command.stdin(stdin).stdout(stdout).stderr(stderr);
-    crate::process::spawn::spawn_exact(command).map_err(|error| match error {
-        crate::process::spawn::ExactSpawnError::Setup(error) => error,
-        crate::process::spawn::ExactSpawnError::Exec(error) => DevError::Spawn {
-            program: format!("{program} (execute)"),
-            error,
-        },
-    })
 }
 
 /// The external program `name` names for a child in `cwd` whose call adds
@@ -1371,27 +1380,24 @@ fn spawn_child(
 /// its file observed. A program that cannot be resolved fails the call, so
 /// the iteration: a measured block whose program is missing is a failed
 /// measurement, and presence is the preflight's to decide.
-pub(super) fn external_program(
+fn external_program(
     name: &str,
     cwd: &Path,
     env: &[(String, String)],
-) -> Result<(PathBuf, store::Executable), Abort> {
-    let path = env
-        .iter()
-        .find(|(n, _)| n == "PATH")
-        .map(|(_, v)| v.clone())
-        .or_else(|| std::env::var("PATH").ok());
-    let resolved = crate::bench::external::resolve(name, cwd, path.as_deref())
+) -> Result<(ResolvedProgram, store::Executable), Abort> {
+    let resolved = ResolvedProgram::resolve(name, cwd, env)
         .map_err(|e| Abort::Failed(format!("cannot start {name}: {e}")))?;
-    let shown = resolved.to_str().ok_or_else(|| {
+    let path = resolved.path.as_path();
+    let shown = path.to_str().ok_or_else(|| {
         Abort::Failed(format!(
             "cannot start {name}: {} is not UTF-8",
-            crate::output::path(&resolved)
+            crate::output::path(path)
         ))
     })?;
     let executable = store::Executable {
         path: shown.to_owned(),
-        identity: crate::bench::external::observe(&resolved),
+        // Observe before RunStart so hashing stays outside the child's wall.
+        identity: external::observe(path),
     };
     Ok((resolved, executable))
 }

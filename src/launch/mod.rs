@@ -313,7 +313,7 @@ fn encode(plan: &Plan) -> Result<Vec<u8>, DevError> {
         push(protocol::CWD, cwd.as_os_str())?;
     }
     let entry = |key: &OsStr, value: &OsStr| -> Result<OsString, DevError> {
-        if key.is_empty() || key.as_bytes().contains(&b'=') {
+        if !protocol::valid_env_key(key.as_bytes()) {
             return Err(DevError::Internal(format!(
                 "launch variable name {key:?} is empty or contains `=`"
             )));

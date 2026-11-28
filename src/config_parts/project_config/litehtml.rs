@@ -203,9 +203,9 @@ impl LitehtmlConfig {
     }
 }
 
-/// Parse the required `[litehtml]` section from the root table.
-pub(crate) fn parse(table: &toml::Table) -> Result<LitehtmlConfig, DevError> {
-    let value = table.get("litehtml").ok_or_else(|| {
+/// Parse and validate the required `[litehtml]` section.
+pub(crate) fn parse(value: Option<&toml::Value>) -> Result<LitehtmlConfig, DevError> {
+    let value = value.ok_or_else(|| {
         DevError::Config("missing required [litehtml] section in brokkr.toml".into())
     })?;
     let config: LitehtmlConfig = value
@@ -244,7 +244,7 @@ mod tests {
 
     fn parse_str(body: &str) -> Result<LitehtmlConfig, DevError> {
         let table: toml::Table = toml::from_str(body).unwrap();
-        parse(&table)
+        parse(table.get("litehtml"))
     }
 
     const BASE: &str = "[litehtml]\nmode = \"default\"\npixel_diff_threshold = 1.0\n\

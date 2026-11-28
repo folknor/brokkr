@@ -28,9 +28,10 @@
 use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd as _, AsRawFd, BorrowedFd};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -38,7 +39,7 @@ use serde::{Deserialize, Serialize};
 use crate::cargo_config_strip::transaction::rename_noreplace;
 use crate::pending_lock::{
     self,
-    LockAccess::{ReadOnly, ReadWrite},
+    LockAccess::{ReadOnly, ReadWrite, ReadWriteCreate},
     PENDING_EXT, open_lock, try_exclusive,
 };
 
@@ -361,6 +362,9 @@ pub(crate) struct Scan {
     pub(crate) reservations: Vec<Reservation>,
     /// Leases whose resources cannot be established.
     pub(crate) unknown: Vec<(String, Unknown)>,
+    /// Free publication residue that could not be removed. Report this
+    /// through explicit reclamation, without making admission noisy.
+    pub(super) residue: Vec<(String, &'static str, io::Error)>,
 }
 
 #[derive(Debug)]
@@ -408,12 +412,19 @@ pub(crate) struct Store {
     /// durably reachable, the user's home for the per-user store.
     anchor: PathBuf,
     root: PathBuf,
+    /// The serial lock and all lease files are opened below this directory.
+    /// Leases share the pin with the store that admitted them.
+    pinned: Arc<OnceLock<File>>,
 }
 
 impl Store {
     /// The store in `root`, below `anchor`.
     pub(crate) fn at(anchor: PathBuf, root: PathBuf) -> Self {
-        Self { anchor, root }
+        Self {
+            anchor,
+            root,
+            pinned: Arc::new(OnceLock::new()),
+        }
     }
 
     /// The per-user store, beside the global lock and the compile lease.
@@ -421,7 +432,7 @@ impl Store {
     #[cfg_attr(test, allow(dead_code))]
     pub(crate) fn user() -> Option<Self> {
         let home = crate::user_dirs::home()?;
-        let root = crate::user_dirs::brokkr_state_dir()?.join("launch-leases");
+        let root = crate::user_dirs::brokkr_state_dir_at(Some(&home))?.join("launch-leases");
         Some(Self::at(home, root))
     }
 
@@ -435,10 +446,10 @@ impl Store {
 
     /// Called under the serial lock. Include the other lease kind and
     /// record-only residue, which share this token namespace.
-    fn ensure_unused_id(&self, id: &str) -> io::Result<()> {
+    fn ensure_unused_id(root: &Path, id: &str) -> io::Result<()> {
         for kind in [Kind::Durable, Kind::Borrow] {
             for ext in [kind.lock(), kind.record(), kind.tmp()] {
-                match std::fs::symlink_metadata(self.path(id, ext)) {
+                match std::fs::symlink_metadata(lease_path(root, id, ext)) {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e),
                     Ok(_) => {
@@ -459,20 +470,27 @@ impl Store {
     /// waiting out its window), then fails rather than hang outside every
     /// time ceiling. A store directory made here is made durably.
     pub(crate) fn serial_lock(&self) -> io::Result<File> {
-        if !self.root.is_dir() {
-            self.ensure_root()?;
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-            .open(self.root.join(".serial"))?;
+        let root = match self.pin_root() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.ensure_root()?;
+                self.pin_root()?
+            }
+            result => result?,
+        };
+        let lock = descriptor_path(root).join(".serial");
+        let file = open_lock(&lock, ReadWriteCreate)?;
         let deadline = Instant::now() + SERIAL_WAIT;
         loop {
             if try_exclusive(&file)? {
+                // A new process opens the advertised names. Refuse a split
+                // realm if either changed while we waited for exclusion.
+                self.verify_root(root)?;
+                if identity_of(&std::fs::symlink_metadata(&lock)?) != identity_of(&file.metadata()?)
+                {
+                    return Err(io::Error::other(
+                        "the launch lease store's serial lock changed",
+                    ));
+                }
                 return Ok(file);
             }
             if Instant::now() >= deadline {
@@ -492,7 +510,40 @@ impl Store {
     /// not lose the store while a private directory it names survives on
     /// another filesystem.
     fn ensure_root(&self) -> io::Result<()> {
+        if let Some(root) = self.pinned.get() {
+            self.verify_root(root)?;
+        }
         crate::atomic_write::create_dir_all_durable(&self.anchor, &self.root)
+    }
+
+    /// Pin the first successfully opened directory. Keep following a
+    /// configured symlink to the store, but refuse when it leads elsewhere.
+    fn pin_root(&self) -> io::Result<&File> {
+        let root = match self.pinned.get() {
+            Some(root) => root,
+            None => {
+                let root = open_directory(&self.root, 0)?;
+                self.pinned.get_or_init(|| root)
+            }
+        };
+        self.verify_root(root)?;
+        Ok(root)
+    }
+
+    fn verify_root(&self, root: &File) -> io::Result<()> {
+        let metadata = std::fs::metadata(&self.root).map_err(|e| {
+            io::Error::other(format!(
+                "cannot inspect the pinned launch lease store at {}: {e}",
+                crate::output::path(&self.root)
+            ))
+        })?;
+        if identity_of(&metadata) != identity_of(&root.metadata()?) {
+            return Err(io::Error::other(format!(
+                "the pinned launch lease store at {} was replaced",
+                crate::output::path(&self.root)
+            )));
+        }
+        Ok(())
     }
 
     /// Create a lease holding `resources`: the lock file, created under a
@@ -520,30 +571,35 @@ impl Store {
         }
         validate_resources(&resources)?;
         let kind = Kind::of(&tie);
-        match kind {
-            Kind::Durable => self.ensure_root()?,
-            // Its owner made the store durably; a borrow needs it to exist.
-            Kind::Borrow => std::fs::create_dir_all(&self.root)?,
+        if kind == Kind::Durable {
+            self.ensure_root()?;
         }
+        // A borrow's owner already made the store durably.
+        if kind == Kind::Borrow && self.pinned.get().is_none() {
+            // Raw store callers can also create a borrow without an owner.
+            std::fs::create_dir_all(&self.root)?;
+        }
+        let root = self.pin_root()?;
+        let pinned = descriptor_path(root);
         let id = crate::lockfile::RunToken::mint()
             .ok_or_else(|| io::Error::other("no entropy for a lease id"))?
             .as_str()
             .to_owned();
-        let pending = self.path(&id, PENDING_EXT);
-        let lock_path = self.path(&id, kind.lock());
-        self.ensure_unused_id(&id)?;
+        let pending = lease_path(&pinned, &id, PENDING_EXT);
+        let lock_path = lease_path(&pinned, &id, kind.lock());
+        Self::ensure_unused_id(&pinned, &id)?;
         let file = pending_lock::publish(&pending, &lock_path, publish_lock).map_err(|e| {
             if e.kind() == io::ErrorKind::WouldBlock {
                 io::Error::other(format!(
                     "a freshly created lease {} is locked by someone else",
-                    crate::output::path(&pending)
+                    crate::output::path(&self.path(&id, PENDING_EXT))
                 ))
             } else {
                 e
             }
         })?;
         if kind == Kind::Durable {
-            sync_dir(&self.root)?;
+            root.sync_all()?;
         }
         let lease = Lease {
             store: self.clone(),
@@ -553,7 +609,7 @@ impl Store {
             tie,
             private_pins: None,
         };
-        if let Err(e) = lease.publish() {
+        if let Err(mut e) = lease.publish() {
             // Nothing the record would describe exists yet. A record that did
             // reach its name - or may have, when it cannot be inspected - stays
             // with its lock, for the next scan to reclaim; only a lease whose
@@ -561,11 +617,16 @@ impl Store {
             // which no reader needs, goes whole, its lock last.
             match kind {
                 Kind::Durable => {
-                    if absent(&self.path(&lease.id, kind.record())) {
-                        drop(std::fs::remove_file(&lock_path));
+                    if absent(&lease_path(&pinned, &lease.id, kind.record()))
+                        && let Err(cleanup) = remove_if_present(&lock_path)
+                    {
+                        e = io::Error::new(
+                            e.kind(),
+                            format!("{e}; cannot remove its lock: {cleanup}"),
+                        );
                     }
                 }
-                Kind::Borrow => self.remove_borrow_or_warn(&self.root, &lease.id),
+                Kind::Borrow => self.remove_borrow_or_warn(&pinned, &lease.id),
             }
             return Err(e);
         }
@@ -577,7 +638,10 @@ impl Store {
         resources: Vec<Resource>,
         owner: &Lease,
     ) -> io::Result<Lease> {
-        if owner.tie != Tie::Owner || owner.file.is_none() || owner.store.root != self.root {
+        if owner.tie != Tie::Owner
+            || owner.file.is_none()
+            || !Arc::ptr_eq(&owner.store.pinned, &self.pinned)
+        {
             return Err(io::Error::other(
                 "a borrow needs a held owner in the same lease store",
             ));
@@ -602,7 +666,7 @@ impl Store {
         let Some(root) = self.inventory_root(&mut scan) else {
             return scan;
         };
-        let pinned = descriptor_path(&root);
+        let pinned = descriptor_path(root);
         let inventory = self.classify(&pinned, &mut scan);
         for free in inventory.free {
             match owner_kept(&free.id, &free.recorded.tie, &inventory.pins, &scan) {
@@ -626,8 +690,8 @@ impl Store {
         scan
     }
 
-    fn inventory_root(&self, scan: &mut Scan) -> Option<File> {
-        match open_directory(&self.root, 0) {
+    fn inventory_root(&self, scan: &mut Scan) -> Option<&File> {
+        match self.pin_root() {
             Ok(root) => Some(root),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => {
@@ -694,11 +758,13 @@ impl Store {
             }
         }
         for id in pendings {
-            pending_lock::sweep_pending(
+            if let Err(e) = pending_lock::try_sweep_pending(
                 &lease_path(root, &id, PENDING_EXT),
                 ReadWrite,
                 SystemTime::now,
-            );
+            ) {
+                scan.residue.push((id, PENDING_EXT, e));
+            }
         }
         for id in &ids {
             Self::classify_one(root, id, scan, &mut inventory);
@@ -731,8 +797,9 @@ impl Store {
         for id in temps {
             if absent(&lease_path(root, &id, LOCK_EXT))
                 && absent(&lease_path(root, &id, PENDING_EXT))
+                && let Err(e) = remove_if_present(&lease_path(root, &id, TMP_EXT))
             {
-                drop(std::fs::remove_file(lease_path(root, &id, TMP_EXT)));
+                scan.residue.push((id, TMP_EXT, e));
             }
         }
         inventory.resolve_owners(scan);
@@ -756,8 +823,9 @@ impl Store {
             Ok(true) => match read_record(root, id, Kind::Durable) {
                 Ok(None) => {
                     // Never published: nothing it would name was created.
-                    drop(std::fs::remove_file(lease_path(root, id, TMP_EXT)));
-                    if let Err(e) = remove_synced(&lock_path, root) {
+                    if let Err(e) = remove_if_present(&lease_path(root, id, TMP_EXT)) {
+                        scan.residue.push((id.to_owned(), TMP_EXT, e));
+                    } else if let Err(e) = remove_synced(&lock_path, root) {
                         scan.unknown.push((
                             id.to_owned(),
                             Unknown::Free(format!("its lock cannot be removed: {e}")),
@@ -974,8 +1042,8 @@ impl Lease {
     }
 
     /// The descriptor a child inherits.
-    pub(crate) fn fd(&self) -> Option<std::os::fd::RawFd> {
-        self.file.as_ref().map(AsRawFd::as_raw_fd)
+    pub(crate) fn fd(&self) -> Option<BorrowedFd<'_>> {
+        self.file.as_ref().map(File::as_fd)
     }
 
     pub(crate) fn resources(&self) -> &[Resource] {
@@ -1104,7 +1172,9 @@ impl Lease {
         let text = serde_json::to_vec(&record).map_err(io::Error::other)?;
         check_record_size(text.len() as u64)?;
         let kind = Kind::of(&self.tie);
-        let tmp = self.store.path(&self.id, kind.tmp());
+        let root = self.store.pin_root()?;
+        let pinned = descriptor_path(root);
+        let tmp = lease_path(&pinned, &self.id, kind.tmp());
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1120,14 +1190,19 @@ impl Lease {
         });
         drop(file);
         // A concurrent reader sees a whole record or none.
-        let written =
-            written.and_then(|()| std::fs::rename(&tmp, self.store.path(&self.id, kind.record())));
+        let written = written
+            .and_then(|()| std::fs::rename(&tmp, lease_path(&pinned, &self.id, kind.record())));
         if let Err(e) = written {
-            drop(std::fs::remove_file(&tmp));
-            return Err(e);
+            return Err(match remove_if_present(&tmp) {
+                Ok(()) => e,
+                Err(cleanup) => io::Error::new(
+                    e.kind(),
+                    format!("{e}; cannot remove its temporary record: {cleanup}"),
+                ),
+            });
         }
         match kind {
-            Kind::Durable => sync_dir(&self.store.root),
+            Kind::Durable => root.sync_all(),
             Kind::Borrow => Ok(()),
         }
     }
@@ -1148,12 +1223,7 @@ impl Lease {
     pub(crate) fn release_with(mut self, wait: &mut dyn FnMut()) -> io::Result<()> {
         drop(self.file.take());
         let kind = Kind::of(&self.tie);
-        let root = match open_directory(&self.store.root, 0) {
-            Ok(root) => root,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
-        };
-        let pinned = descriptor_path(&root);
+        let pinned = descriptor_path(self.store.pin_root()?);
         let lock_path = lease_path(&pinned, &self.id, kind.lock());
         let deadline = Instant::now() + RELEASE_WINDOW;
         loop {
@@ -1196,7 +1266,7 @@ fn lease_path(root: &Path, id: &str, ext: &str) -> PathBuf {
     root.join(format!("{id}.{ext}"))
 }
 
-fn descriptor_path(file: &File) -> PathBuf {
+pub(super) fn descriptor_path(file: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
@@ -1214,7 +1284,7 @@ fn open_private_parent(path: &Path) -> io::Result<File> {
     open_directory(parent, libc::O_NOFOLLOW)
 }
 
-fn identity_of(meta: &std::fs::Metadata) -> (u64, u64) {
+pub(super) fn identity_of(meta: &std::fs::Metadata) -> (u64, u64) {
     (meta.dev(), meta.ino())
 }
 
@@ -1230,7 +1300,12 @@ fn publish_lock(pending: &Path, final_path: &Path) -> io::Result<()> {
             ) =>
         {
             std::fs::hard_link(pending, final_path)?;
-            drop(std::fs::remove_file(pending));
+            // The final name already holds the flocked inode. A pending
+            // unlink failure stays for the age-and-flock sweep, which
+            // reports removal failures when reclaiming the store.
+            if let Err(e) = remove_if_present(pending) {
+                crate::output::detail(&format!("could not remove the published pending lock: {e}"));
+            }
             Ok(())
         }
         result => result,
@@ -1240,13 +1315,16 @@ fn publish_lock(pending: &Path, final_path: &Path) -> io::Result<()> {
 /// Remove a free borrow's files, unsynced, with the lock last.
 fn remove_borrow(root: &Path, id: &str) -> io::Result<()> {
     for ext in [BORROW_TMP_EXT, BORROW_RECORD_EXT, BORROW_LOCK_EXT] {
-        match std::fs::remove_file(lease_path(root, id, ext)) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
+        remove_if_present(&lease_path(root, id, ext))?;
     }
     Ok(())
+}
+
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 /// Remove private resources first. Any failure keeps the record and lock

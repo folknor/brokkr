@@ -1,7 +1,7 @@
 // The lock file's full record codec: every key, emission order and value
-// escaping. Included by `lockfile` alone, inside the same module as
-// `lock_record.rs`; the standalone rustc guard includes only that file, since
-// it reads `auth` and nothing else and would carry this half as dead code.
+// escaping. Included inside the same module as `lock_record.rs`. The lock
+// holder uses the full codec. The standalone guard reads only `auth` during
+// compilation and uses the encoder to generate isolated admission fixtures.
 
 const PID: &str = "pid";
 const STARTTIME: &str = "starttime";

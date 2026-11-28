@@ -3,8 +3,9 @@
 //! `place_sweep_rustdocflags`, which puts a sweep's cfg rustflags into
 //! rustdocflags for the rustdoc phase and every test-lane invocation.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use crate::error::DevError;
 use crate::profile::PlannedSweep;
 use crate::project::Project;
 
@@ -71,6 +72,48 @@ pub(crate) fn isolated_target_dir(
         .then(|| location.target_dir(meta_target_dir))
 }
 
+/// The base to use for check's target placement, retaining the workspace
+/// base for brokkr's explicitly isolated lanes. For a shared lane whose env
+/// can change Cargo's directory or the Cargo executable, ask Cargo itself.
+/// Metadata caches successful answers for each environment and launch root.
+/// A brokkr worktree uses metadata's shared target policy. Hand-built Cargo
+/// commands there still need the same worktree pin as metadata.
+pub(crate) fn check_target_base(
+    project_root: &Path,
+    sweep: &PlannedSweep,
+    workspace_target: &Path,
+) -> Result<PathBuf, DevError> {
+    const TARGET_INPUTS: &[&str] = &[
+        "CARGO_HOME",
+        "CARGO_TARGET_DIR",
+        "CARGO_BUILD_TARGET_DIR",
+        "HOME",
+        "PATH",
+        "RUSTUP_HOME",
+        "RUSTUP_TOOLCHAIN",
+    ];
+    if sweep.target_location().is_isolated()
+        || !sweep
+            .env
+            .keys()
+            .any(|name| TARGET_INPUTS.contains(&name.as_str()))
+    {
+        return Ok(workspace_target.to_owned());
+    }
+    let env: Vec<_> = sweep
+        .env
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    let metadata = crate::cargo::metadata::load(
+        project_root,
+        crate::cargo::metadata::Query::workspace(),
+        &env,
+        None,
+    )?;
+    Ok(PathBuf::from(&metadata.target_directory))
+}
+
 /// Compose a sweep's `rustflags` with any inherited flags into the env pair to
 /// export. Appends to an inherited `CARGO_ENCODED_RUSTFLAGS` (0x1f-separated)
 /// when present - cargo ignores `RUSTFLAGS` once the encoded form is set - else
@@ -111,7 +154,15 @@ pub(crate) fn sweep_cargo_env(
     meta_target_dir: &Path,
     allow_flags: &[String],
 ) -> Result<Vec<(String, String)>, crate::error::DevError> {
-    resolve_sweep_env(false, sweep, None, meta_target_dir, "debug", allow_flags)
+    resolve_sweep_env(
+        false,
+        sweep,
+        None,
+        meta_target_dir,
+        "debug",
+        allow_flags,
+        None,
+    )
 }
 
 /// The full base env for one sweep's test/pre-build cargo runs: `build_test_env`
@@ -137,6 +188,44 @@ pub(crate) fn sweep_runtime_env(
         meta_target_dir,
         profile_dir,
         allow_flags,
+        None,
+    )
+}
+
+/// Compose check's test and support-build environment with the target root
+/// Cargo actually uses. A serial `--target-dir` stays on argv for the test
+/// and support builds and determines the runtime lookup directories here.
+/// The support build keeps its own manifest and config scope, so forwarding
+/// either of those on the test command can still give it a different root.
+pub(crate) fn check_runtime_env(
+    project_root: &Path,
+    sweep: &PlannedSweep,
+    project: Option<&Project>,
+    workspace_target: &Path,
+    profile_dir: &str,
+    allow_flags: &[String],
+    target_override: Option<&Path>,
+) -> Result<Vec<(String, String)>, DevError> {
+    let target_override = target_override.map(|dir| project_root.join(dir));
+    let base = if target_override.is_some() {
+        workspace_target.to_owned()
+    } else {
+        match check_target_base(project_root, sweep, workspace_target) {
+            Ok(base) => base,
+            Err(DevError::Interrupted) => return Err(DevError::Interrupted),
+            // A probe is supplementary. Leave reporting to the build when a
+            // wrapper or invalid configuration prevents Cargo from answering it.
+            Err(_) => workspace_target.to_owned(),
+        }
+    };
+    resolve_sweep_env(
+        true,
+        sweep,
+        project,
+        &base,
+        profile_dir,
+        allow_flags,
+        target_override.as_deref(),
     )
 }
 
@@ -147,9 +236,12 @@ fn resolve_sweep_env(
     meta_target_dir: &Path,
     profile_dir: &str,
     allow_flags: &[String],
+    target_override: Option<&Path>,
 ) -> Result<Vec<(String, String)>, crate::error::DevError> {
     let isolated = isolated_target_dir(sweep, meta_target_dir);
-    let effective = isolated.as_deref().unwrap_or(meta_target_dir);
+    let effective = target_override
+        .or(isolated.as_deref())
+        .unwrap_or(meta_target_dir);
     // A target sweep's own artifacts land under `<target dir>/<triple>/`;
     // `BROKKR_TEST_BIN_DIR` names that directory. Host units cargo builds
     // alongside (build scripts, proc-macro test harnesses) stay outside it,

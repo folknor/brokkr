@@ -17,14 +17,20 @@ operator messages use the console printers. The channel owns:
 `output::result_msg` and `output::result_forced` share one result renderer.
 Use `output::detail` for details that belong only in an open run log.
 
+`VisualConsole` renders litehtml and sluggrs progress under their project
+tags and gives item failure diagnostics error priority in an open run log.
+The visual store keeps the diagnostic with its run and item so `report`
+can render it through the same channel.
+
 ## Streams
 
 Operator messages default to stdout. Sidecar query provenance, including its
 errors and warnings, goes to stderr so query data on stdout stays parseable.
 
 Some commands reserve stdout for data or for a program's inherited output.
-Examples include `brokkr build`, `brokkr man`, `brokkr results UUID --json`,
-`brokkr run`, `brokkr sidecar` and `brokkr deps --json`. These commands call
+Examples include `brokkr build`, `brokkr man`, `brokkr outline`,
+`brokkr results UUID --json`, `brokkr run`, `brokkr sidecar` and
+`brokkr deps --json`. These commands call
 `console::reserve_stdout` at startup, before any lock is taken. From then on:
 
 - every line through the console renderer goes to stderr
@@ -117,6 +123,6 @@ invocation cwd, so its relative lines stay resolvable.
 ## Cargo diagnostic levels
 
 brokkr treats an unknown cargo diagnostic level as a schema extension. It
-skips such a diagnostic as a finding and records the level and stdout line
-number through `output::detail` in an open run log. Cargo's exit status still
+skips such a diagnostic as a finding and records the level, stdout line
+number and package ID when Cargo reports one through `output::detail` in an open run log. Cargo's exit status still
 decides failure.

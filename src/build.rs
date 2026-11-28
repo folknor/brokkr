@@ -583,6 +583,8 @@ impl BuiltArtifact {
                 dump_build_stderr(&captured.stderr);
                 return Err(DevError::Reported("cargo launch probe failed".into()));
             }
+            // A successful probe verifies freshness and the launch record.
+            // Keep cached warning replay quiet on this path.
             recipe.probe.finish(
                 &captured.stdout,
                 &recipe.build.root.join(&self.path),
@@ -796,6 +798,8 @@ fn finish_build(
         dump_build_stderr(&captured.stderr);
         return Err(DevError::Reported("cargo build failed".into()));
     }
+    // Keep the generic success path quiet. Explicit warning replay for
+    // install and the run prebuild belongs to cargo_captured's caller policy.
     let executable = crate::executable_artifact::find(&captured.stdout, selector)?;
     let built = BuiltArtifact {
         path: executable.path,
@@ -932,18 +936,17 @@ fn prebuild_warnings(stderr: &[u8]) -> String {
     kept.join("\n").trim().to_owned()
 }
 
-/// A cargo status line: a verb right-aligned to cargo's 12 columns, a space,
-/// then what it acted on. The alignment is what tells it from a warning's
-/// continuation line that happens to start with the same word.
+/// The candidate status verb in cargo's 12-column field. The alignment
+/// keeps diagnostic prose starting with the same word in the report.
+fn aligned_status(line: &str) -> Option<&str> {
+    let (head, rest) = line.split_at_checked(12)?;
+    rest.strip_prefix(' ')?;
+    Some(head.trim_start())
+}
+
 fn is_progress_line(line: &str) -> bool {
-    let Some((head, _)) = line.split_at_checked(12) else {
-        return false;
-    };
-    if !line[12..].starts_with(' ') {
-        return false;
-    }
     matches!(
-        Some(head.trim_start()),
+        aligned_status(line),
         Some(
             "Compiling"
                 | "Fresh"
@@ -1004,11 +1007,11 @@ fn is_warning_summary(line: &str) -> bool {
 ///
 /// That layout is cargo's only while no build target is configured. Any
 /// `CARGO_BUILD_TARGET` (even empty) or cargo-config `build.target` is
-/// refused instead of resolved: cargo merges an env value into a configured
-/// array, splits it on whitespace, expands `host-tuple` to its own host and
-/// names a JSON target's directory after the canonicalized file's stem, so a
-/// reimplementation names a file cargo did not write. Omitting `--no-build`
-/// takes the path from cargo's own report.
+/// refused. This lookup has no Cargo artifact report to verify a target path.
+/// Cargo keeps a scalar target as one value. A configured array also takes
+/// whitespace-split env entries. Cargo uses its own host for `host-tuple` and
+/// the canonical file stem for JSON targets. Omitting `--no-build` takes the
+/// path from Cargo's report.
 ///
 /// Which bin is chosen from declared identity before the file is looked at,
 /// so a leftover file never settles a choice (see [`resolve_bin_name`]). The
@@ -1171,8 +1174,9 @@ fn resolve_bin_name(metadata: &CargoMetadata, package: Option<&str>) -> Result<S
 /// error details (file, line, message) as JSON to stdout - stderr only contains
 /// the "Compiling…" progress lines and the final summary.
 ///
-/// Warnings go through [`output::warn`] and everything else through
-/// [`output::error`]: a failed build's lints are not the failure.
+/// Warnings go through [`output::warn`]. Keep rustc's original rendered text
+/// for every other level on the error channel, which participates in held
+/// failure replay. This includes top-level notes that explain an error.
 fn dump_compiler_messages(stdout: &[u8]) {
     for (is_warning, rendered) in rendered_diagnostics(stdout) {
         if is_warning {
@@ -1195,57 +1199,38 @@ pub(crate) fn dump_compiler_errors(stdout: &[u8]) {
 /// The rendered `compiler-message` diagnostics in cargo's JSON stdout, in
 /// order, each paired with whether its level is `warning`.
 fn rendered_diagnostics(stdout: &[u8]) -> Vec<(bool, String)> {
+    use crate::cargo_json::{CargoEvent, CompilerMessage, cargo_lines};
+
     let text = String::from_utf8_lossy(stdout);
     let mut out = Vec::new();
-    for (line_index, line) in text.lines().enumerate() {
-        let line_number = line_index + 1;
-        let val = match crate::cargo_json::parse_cargo_json_line(line, line_number) {
-            Ok(Some(val)) => val,
-            Ok(None) => continue,
-            Err(error) => {
+    for line in cargo_lines(&text) {
+        let record = match line.event {
+            CargoEvent::CompilerMessage(record) => record,
+            CargoEvent::Malformed(error) => {
                 out.push((false, error));
                 continue;
             }
+            _ => continue,
         };
-        // Not a cargo record, or one of the record kinds that carries no
-        // diagnostic (cargo may add new kinds).
-        if val.get("reason").and_then(serde_json::Value::as_str) != Some("compiler-message") {
-            continue;
-        }
-        let Some(message) = val.get("message").and_then(serde_json::Value::as_object) else {
-            out.push((
-                false,
-                format!(
-                    "malformed compiler-message on cargo stdout line {line_number}: missing object `message`"
-                ),
-            ));
-            continue;
-        };
-        let Some(level) = message.get("level").and_then(serde_json::Value::as_str) else {
-            out.push((
-                false,
-                format!(
-                    "malformed compiler-message on cargo stdout line {line_number}: missing string `message.level`"
-                ),
-            ));
-            continue;
-        };
-        let Some(message_text) = message.get("message").and_then(serde_json::Value::as_str) else {
-            out.push((
-                false,
-                format!(
-                    "malformed compiler-message on cargo stdout line {line_number}: missing string `message.message`"
-                ),
-            ));
-            continue;
+        let message = match CompilerMessage::parse(&record) {
+            Ok(message) => message,
+            Err(reason) => {
+                out.push((
+                    false,
+                    format!(
+                        "malformed compiler-message on cargo stdout line {}: {reason}",
+                        line.number
+                    ),
+                ));
+                continue;
+            }
         };
         let rendered = message
-            .get("rendered")
-            .and_then(serde_json::Value::as_str)
+            .rendered
             .filter(|rendered| !rendered.trim().is_empty())
             .map(|rendered| rendered.trim_end().to_owned())
-            .unwrap_or_else(|| format!("{level}: {message_text}"));
-        out.push((level == "warning", rendered));
+            .unwrap_or_else(|| format!("{}: {}", message.level, message.text));
+        out.push((message.level == "warning", rendered));
     }
     out
 }
@@ -1262,13 +1247,15 @@ fn dump_build_stderr(stderr: &[u8]) {
     }
 }
 
-/// `stderr` without the `Compiling`/`Fresh`/`Finished` progress lines.
+/// `stderr` without aligned `Compiling`, `Fresh` and `Finished` lines.
 fn filtered_build_stderr(stderr: &[u8]) -> String {
     String::from_utf8_lossy(stderr)
         .lines()
-        .filter(|l| {
-            let first = l.split_whitespace().next();
-            !matches!(first, Some("Compiling" | "Fresh" | "Finished"))
+        .filter(|line| {
+            !matches!(
+                aligned_status(line),
+                Some("Compiling" | "Fresh" | "Finished")
+            )
         })
         .collect::<Vec<_>>()
         .join("\n")

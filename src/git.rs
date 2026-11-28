@@ -6,6 +6,8 @@ use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
 
+pub(crate) use crate::elf_section::provenance::{Cleanliness, SHORT_HASH_LEN};
+use crate::elf_section::provenance::{short_commit, valid_object_id};
 use crate::error::DevError;
 
 mod command;
@@ -16,12 +18,6 @@ pub(crate) use command::{
     visible_paths,
 };
 pub(crate) use tree_state::TreeState;
-
-/// Width of the abbreviated commit shown in messages and stored in measurements.
-///
-/// Full object ids key new worktree slots and automatic Criterion labels,
-/// since a fixed-width prefix can name more than one commit.
-pub const SHORT_HASH_LEN: usize = 9;
 
 /// A full Git commit object id. Only SHA-1 (40 hex digits) and SHA-256
 /// (64 hex digits) object ids are accepted.
@@ -35,7 +31,7 @@ impl Commit {
 
     /// The fixed-width abbreviation used for display and result provenance.
     pub fn short(&self) -> ShortCommit {
-        ShortCommit(self.0[..SHORT_HASH_LEN].to_owned())
+        ShortCommit(short_commit(&self.0).to_owned())
     }
 }
 
@@ -43,7 +39,7 @@ impl FromStr for Commit {
     type Err = String;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        if !matches!(value.len(), 40 | 64) || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        if !valid_object_id(value.as_bytes()) {
             return Err(format!(
                 "commit id must be 40 or 64 hexadecimal characters; got {value:?}"
             ));
@@ -222,28 +218,68 @@ pub struct GitInfo {
     pub is_clean: bool,
 }
 
+/// The resolved project directory is the only source of sluggrs approvals.
+pub(crate) fn sluggrs_baseline_root(detection: &crate::project::Detection) -> Option<&Path> {
+    (detection.project == crate::project::Project::Sluggrs)
+        .then(|| detection.project_root.as_path())
+}
+
+pub(crate) enum MeasurementUnknown {
+    Git(DevError),
+    CheckoutMoved,
+}
+
+/// Observe measurement provenance at the time the caller samples it. A
+/// dirty status already rules out a clean observation. To certify a clean
+/// one, check HEAD again after status and any committed-blob reads.
+pub(crate) fn observe_measurement(
+    build_root: &Path,
+    included_config_files: &[std::path::PathBuf],
+    approved_baseline_root: Option<&Path>,
+) -> Result<(Commit, Cleanliness<MeasurementUnknown>), DevError> {
+    let deadline = ReadDeadline::Standard;
+    let commit = head(build_root, deadline)?;
+    let cleanliness = (|| -> Result<Cleanliness<MeasurementUnknown>, DevError> {
+        let state = TreeState::read_measurement_with_deadline(
+            build_root,
+            included_config_files,
+            approved_baseline_root,
+            deadline,
+        )?;
+        Ok(if state.for_measurement_with_deadline(deadline) {
+            Cleanliness::Dirty
+        } else if head(build_root, deadline)? == commit {
+            Cleanliness::Clean
+        } else {
+            Cleanliness::Unknown(MeasurementUnknown::CheckoutMoved)
+        })
+    })();
+    match cleanliness {
+        Ok(cleanliness) => Ok((commit, cleanliness)),
+        Err(DevError::Interrupted) => Err(DevError::Interrupted),
+        Err(error) => Ok((commit, Cleanliness::Unknown(MeasurementUnknown::Git(error)))),
+    }
+}
+
 /// Collect git information using the already-resolved paths of included
 /// brokkr configuration files. Paths are absolute as recorded by config
 /// composition. Callers with a `Detection` should pass its composition
-/// sources rather than asking git to parse config again.
+/// sources. `approved_baseline_root` comes from the resolved sluggrs project.
 pub(crate) fn collect_with_config_paths(
     workspace_root: &Path,
     included_config_files: &[std::path::PathBuf],
+    approved_baseline_root: Option<&Path>,
 ) -> Result<GitInfo, DevError> {
-    let deadline = ReadDeadline::Standard;
-    let commit = head(workspace_root, deadline)?;
-    let check = || -> Result<bool, DevError> {
-        let state = TreeState::read_measurement(workspace_root, included_config_files)?;
-        Ok(!state.for_measurement() && head(workspace_root, deadline)? == commit)
-    };
-    let is_clean = match check() {
-        Ok(is_clean) => is_clean,
-        Err(DevError::Interrupted) => return Err(DevError::Interrupted),
-        Err(error) => {
-            crate::output::detail(&error.to_string());
-            false
-        }
-    };
-
-    Ok(GitInfo { commit, is_clean })
+    let (commit, cleanliness) = observe_measurement(
+        workspace_root,
+        included_config_files,
+        approved_baseline_root,
+    )?;
+    if let Cleanliness::Unknown(MeasurementUnknown::Git(error)) = &cleanliness {
+        crate::output::detail(&error.to_string());
+    }
+    Ok(GitInfo {
+        commit,
+        is_clean: matches!(cleanliness, Cleanliness::Clean),
+    })
 }

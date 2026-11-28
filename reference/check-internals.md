@@ -430,8 +430,10 @@ One more bound applies after the clocks stop: **output drain grace** (2s,
 same join policy. After cargo, or a directly run test binary, exits, the
 drains get that long to reach EOF. A process the tests left running that
 inherited a pipe can keep it open indefinitely. Past the grace, brokkr
-cancels and joins the drains, warns that capture stopped, and goes on with
-what arrived.
+cancels and joins the drains. The run log names the executable or shim
+stream and the pipe for each drain still open at the cutoff. A direct
+listing needs both pipes to reach EOF before brokkr uses it. On a listing
+wait error, brokkr cancels and joins both drains before returning the error.
 
 brokkr signals nothing at that point: the run's process group may already be
 gone and its id reused. A leaked process with the run token is reaped at the
@@ -687,10 +689,10 @@ The reap works in four steps:
 
 1. It opens each `.lock` as a regular file, without following a final
    symlink. A flock it can take marks a dead registration.
-2. It SIGKILLs every process whose `/proc/PID/environ` has that token, newest
-   first, each checked against its starttime. A child starts after its
-   parent, so newest first is leaves first.
-3. It rescans, and deletes the file once no carrier is left.
+2. It sends SIGKILL through a verified pidfd to processes carrying that
+   token (`/proc/PID/environ`), in descendant-before-parent order.
+3. It makes up to three signal passes, each with up to 1s for the targets
+   to settle, and deletes the file once a census finds no visible carrier.
 4. A file whose carriers survive stays for the next reap.
 
 Registration and the sweep of abandoned `.pending` files follow the rule
@@ -849,10 +851,13 @@ The guard decides in this order:
    working lock infrastructure is useless exactly when it is needed.
 2. The guard takes the lease and reads the record.
 3. A flock probe of `brokkr.lock` has the final word on whether a hold exists
-   at all. Not held passes, whatever the file says, and the guard keeps the
-   shared lease through `exec` so a later hold drains this compilation.
-4. Held with an empty `auth` refuses: a hold is starting up.
-5. Held with a non-empty `auth` admits only a matching capability.
+   at all. A verified idle flock passes, whatever the file says, and so does
+   a probe that fails to establish a holder; both keep the shared lease
+   through `exec` so a later hold drains this compilation.
+4. Held with an empty `auth` refuses: a hold is starting up. An unreadable or
+   malformed `auth` under a confirmed hold is a refusal of its own.
+5. Held with a non-empty `auth` admits only a matching capability. An empty
+   capability nonce counts as missing.
 
 The flock probe is last on purpose. Deciding from the record alone is a bug
 that a probe run found. Abnormal termination leaves metadata behind while the
@@ -979,9 +984,12 @@ admits (`BROKKR_COMPILE_LEASE`), and a brokkr that finds that mark refuses a
 
 Nested (re-entrant) acquisition in the same process is unaffected, since that
 check comes first. Refusing loses that build; blocking loses the machine. The
-mark is a convention, not a kernel fact. Scrubbing the environment drops it
-while leaving the descriptor open, and a helper can keep it after closing its
-own descriptor. Both fail toward a refusal rather than a hang.
+mark is a convention, not a kernel fact. Dropping it, as a scrubbed
+environment does while the descriptor stays open, can let a fresh
+acquisition wait until the compile drain times out. Keeping it after the
+last lease descriptor closes can cause a conservative refusal. Closing this
+process's descriptor alone can't establish that a waiting ancestor released
+its copy.
 
 ### Descendants of the holder
 
@@ -1065,9 +1073,16 @@ catch. The capability goes by the engine's documented route instead. Each
 `[env]` entries from the sweep and the shared child policy. The engine applies
 them to every process it spawns, including the rustc-info cache disable.
 
-brokkr removes the file after eager discovery, including on failure, and
-concurrent callers without a hold can't replace another reader's environment.
-The synthesized nextest profile uses the same private-file lifecycle.
+brokkr creates each private file exclusively and tries up to 128 names. It
+removes both generated files, the env file and the synthesized nextest
+profile, after their eager reads, including on failure, and warns if removal
+fails. Store maintenance removes generated files left by an abnormal exit.
+Concurrent callers without a hold can't replace another reader's
+environment.
+
+Nextest reads Cargo config files itself. It anchors relative values at the
+canonicalized config path and requires `value` in each `[env]` entry before
+merging. It reads runner variables from brokkr's process environment.
 
 It's a file rather than CLI `--config` expressions because the engine's CLI
 parser accepts neither shape that can express `force`. Inline tables are
@@ -1089,19 +1104,25 @@ guard binary is missing. It works with no `brokkr.toml`. The flags:
 ### The decision probe
 
 `scripts/guard-decision-probe.py` builds this checkout's `brokkr-rustc-guard`
-in a persistent `brokkr-guard-decision-probe` subdirectory of cargo's resolved
-target directory. The build is keyed by checkout path and kept separate from
-check and test artifacts. The probe covers the capability paths against a
-scratch `$HOME`:
+in the checkout's `.brokkr/guard-decision-probe/` cache, kept separate from
+check and test artifacts. A later run reclaims the single scratch `$HOME`
+there under an ownership flock. The guard itself generates the cases
+(`--brokkr-guard-info --decision-probe`), encoding their lock records with
+the holder's own codec, so no case can carry a record the holder would never
+write. The cases cover the capability paths:
 
 - an idle machine
 - a stale record left by a crash
 - a draining hold
-- a mismatched capability
-- no capability
+- matching, mismatched, stale and missing capabilities
 - the `BROKKR_CARGO` hatch
-- query admission against a refusing hold, with its compile-continuing-print
-  counterexample
+- query admission against a refusing hold, with a compiler stand-in that
+  records the argv and lease state it sees
+
+Each case checks the exact exit code, the forwarded argv, the lease marker,
+and real flock contention after `exec` and after exit. Captures are bounded.
+The probe's host build runs under the enclosing script check's deadline;
+run directly, it has no separate build deadline.
 
 The `rustc-guard-decision-probe` script check runs it at the `pre-test`
 stage, so it doesn't depend on the binary `brokkr install` installed. Run it
@@ -1132,8 +1153,10 @@ complete refuses the acquisition: a waiter never waits unrecorded, since a
 kill could neither see nor cancel it.
 
 The queue opens waiter records and `admit.lock` as regular files, without
-following final symlinks or waiting on FIFOs. A sweep checks that the name
-still refers to the file it locked before removing it. A pending file is
+following final symlinks or waiting on FIFOs. A contended waiter record is
+size-checked first and read through its descriptor up to a fixed cap; a
+record over it stays visible as an unreadable live waiter. A sweep checks
+that the name still refers to the file it locked before removing it. A pending file is
 eligible when its modification time differs from the current time by at
 least 60s in either direction.
 
@@ -1143,6 +1166,13 @@ that lets a stale place be passed. The index orders tickets by numeric
 sequence and then token. Retirement removes the exact filename the index
 read, including unpadded sequence spellings. The module docs under `src/lock/` state
 that protocol.
+
+Observation never creates lock state. The holder probe opens the existing
+`brokkr.lock` read-only for a shared-flock test, and a missing file reads as
+idle. The holder's control socket tracks a bounded number of partial requests
+at once while one reporting worker streams status, with one status job
+queued behind it. A stop commits once per acquisition, answers before it
+signals, and replays the same commitment and signal outcome to a retry.
 
 ### Cancellation
 
@@ -1202,9 +1232,9 @@ values aren't copied here:
 | Area | Tunable owners |
 | --- | --- |
 | Child output and supervision | `STATUS_WIDTH` in `src/output/console.rs`. Deadline polling, output-drain settling, capture limits and the forwarded SIGTERM budget are in `src/output/child.rs`. |
-| Lock acquisition and status service | lock polling and compile-lease drain policy in `src/lock/hold_protocol.rs`; request size, service polling, and request/reply budgets in `src/lock/service.rs`; stable lock-record read retries in `src/lock/record.rs`; cgroup member scan bounds for PID rows, depth and directories in `src/lock/cgroup.rs` |
+| Lock acquisition and status service | lock polling and compile-lease drain policy in `src/lock/hold_protocol.rs`; request size, service polling, and request/reply budgets in `src/lock/service.rs`; the waiter record size limit in `src/lock/queue.rs`; the status extension budget in `src/lock/report.rs`; stable lock-record read retries in `src/lock/record.rs`; cgroup member scan bounds for PID rows, depth and directories in `src/lock/cgroup.rs` |
 | Guard protocol | handshake probe budget in `src/guard.rs`; protocol fields shared with `src/bin/rustc_guard.rs` |
-| Process cleanup | ancestry and descendant depth limits in `src/stray.rs`; orphan grace and reap policy in `src/test_orphans.rs`; child OOM adjustment in `src/oom.rs` |
+| Process cleanup | ancestry and descendant depth limits in `src/stray.rs`; orphan grace and target selection in `src/test_orphans.rs`; signal retry, settle and sample limits in `src/process/reap.rs`; the shutdown and diagnostic process row limit in `src/process/table.rs`; child OOM adjustment in `src/oom.rs` |
 | User-facing defaults | worktree retention in `src/worktree_record.rs`; short config-filter rejection in `src/config_parts/parser.rs`; `brokkr wc` default in `src/wc.rs`; man section-index threshold in `src/man.rs` |
 | Check/test accounting limits | Plan, journal, record and retention limits in `src/check_cmd/accounting/journal.rs` |
 
@@ -1265,13 +1295,17 @@ follows.
 
 The rustdoc phase reads rustdoc's diagnostics and never the site it renders,
 and rendering (pages, search index, static files) is most of a `cargo doc`'s
-time. brokkr probes once per run whether the rustdoc cargo will run lists
-`--check` in its `-Z unstable-options --help`, which a nightly does
-(`src/rustdoc_check.rs`). If it does, the phase adds
-`-Zunstable-options --check`, which runs the same analysis and lints and
-writes nothing. A toolchain without it renders as before; no key sets this
-either way. The lints reported are the same: a probe with one each of the
-default-on `rustdoc::` lints got identical warnings from both modes.
+time. The first probe in the process (`src/rustdoc_check.rs`) uses the
+sweep's explicit `RUSTDOC`, the process's `RUSTDOC`, or `rustdoc` on `PATH`,
+in that order. It runs under the phase deadline. If the tool's
+`-Z unstable-options --help` lists `--check`, which a nightly does, brokkr
+adds `-Zunstable-options --check`, which runs the same analysis and lints and
+writes nothing. A toolchain without it renders as before. Probing the tool
+selected by `CARGO_BUILD_RUSTDOC` or `build.rustdoc` could activate flag
+placement on a sweep that renders today, and placement can refuse a
+string-valued `build.rustdocflags`. The lints reported are the same: a probe
+with one each of the default-on `rustdoc::` lints got identical warnings
+from both modes.
 
 The flags go in cargo's rustdocflags, which cargo resolves by the same
 one-source rule as rustflags. brokkr places them with the same decision
@@ -1283,6 +1317,9 @@ layer rule):
 - Otherwise they go in as `--config` at `target."cfg(all())".rustdocflags` or
   `build.rustdocflags`, whichever is live, merged after the project's own
   entries.
+
+Cargo 1.97 and later read cfg-table `rustdocflags`. Earlier versions ignore
+the `target."cfg(all())".rustdocflags` injection.
 
 Where the layer is a guess and a target table does outrank it, the injection
 is inert: the phase renders, slower but correct. `--commands` shows the
@@ -1297,23 +1334,20 @@ warns once per sweep.
 
 Cargo judges a doc unit up to date by its output,
 `target/doc/CRATE/index.html`, which `--check` never writes. On its own,
-every run would therefore re-document every member, changed or not. After
-each run, the phase creates a placeholder there (only if absent) for each unit
-cargo ran. It sets the placeholder's mtime to the moment before cargo was
-launched, so an unchanged member stays fresh and a source edited mid-run is
-still newer. A fresh unit's diagnostics are replayed from cargo's cache, so a
-warning keeps failing the phase on an unchanged rerun.
+every run would therefore re-document every member, changed or not.
 
-For a unit that ran under `--check`, a plain `cargo doc` passes different
-rustdocflags, so its fingerprint differs and it renders over the placeholder.
-Not every stamped unit ran under `--check`. Under a target sweep, cargo hands a
-host unit (a proc-macro crate's doc unit) no rustdocflags at all, and an inert
-injection reaches no unit, so those render. We accept that. A rendered unit
-has its real page, so the stamp either finds it present and only rewinds its
-mtime, or misses it. It misses for a host unit documented into the host doc
-dir rather than `TARGET/TRIPLE/doc`, and leaves a placeholder that unit never
-uses as its output. A wrong path guess (a `build.target` triple moves docs
-under `TARGET/TRIPLE/doc`) leaves the unit dirty: slow, never wrong.
+After a successful Cargo invocation that requested lint-only mode, brokkr
+stamps non-fresh doc artifacts with an empty `filenames` list. It infers the
+`index.html` path, creates a placeholder only if absent, and sets the page's
+mtime to the moment before Cargo started, so an unchanged member stays fresh
+and a source edited mid-run is still newer. Cargo replays cached diagnostics
+for fresh units, so a warning keeps failing the phase on an unchanged rerun.
+
+Artifact records omit the effective rustdoc mode and expected path. Host
+units and ambient `build.target` can put the page elsewhere. An inferred path
+can leave a stray placeholder or adjust the mtime of another page with the
+same name. The phase shares the sweep's target to reuse compilation under its
+deadline.
 
 ### Sweep tags
 
@@ -1569,8 +1603,9 @@ The listener accepts connections independently of their admission work,
 with up to eight workers. An admission registers its drain before delivering
 the descriptor. Shutdown takes the same registration list. Socket writes
 occur outside its mutex, and the drain starts reporting after delivery
-succeeds. A terminal listener error closes the listening socket and goes
-to the run log and, in a strict session, to the attribution journal.
+succeeds. The session joins its listener and all admission workers before
+joining the drains. A listener error or panic and an admission worker panic
+go to the run log and, in a strict session, to the attribution journal.
 
 A harness that died with its suite open has that suite closed for it: its
 real failures rendered, and the in-flight test printed as a **suspect** only.
@@ -1632,9 +1667,10 @@ library rustdoc can test, by canonical manifest directory, built from
 library:
 
 - A library whose manifest leaves `doctest` on gets its pipe.
-- A library whose manifest sets `doctest = false` is **declined**. The decline
-  is journaled first, then the shim exits 0 without running rustdoc, since an
-  explicit `cargo test --doc` would test it regardless.
+- A library whose manifest sets `doctest = false` is **declined**. The shim
+  exits 0 without running rustdoc after the accounting writer acknowledges
+  the decline append. An unavailable or failed append refuses the connection.
+  An explicit `cargo test --doc` would otherwise test the library.
 - A directory the table doesn't hold, or none at all, is refused as an
   attribution error. Only a positively identified library may be either run
   or declined.
@@ -1790,7 +1826,8 @@ contract per binary (`src/check_cmd/direct_runtime.rs`, read against cargo's
   the file that supplied `value`.
 - **Package variables**: `CARGO_PKG_*`, `CARGO_MANIFEST_DIR` and
   `CARGO_MANIFEST_PATH` from cargo metadata. Absent manifest fields export as
-  empty, matching cargo.
+  empty, matching cargo. The package query runs under the invocation's
+  environment, not the lane's.
 - **Build-script `rustc-env` values**, from the prebuild's
   `build-script-executed` messages.
 - **`CARGO_BIN_EXE_NAME`** at runtime, for the package's own bins. Direct
@@ -1798,14 +1835,20 @@ contract per binary (`src/check_cmd/direct_runtime.rs`, read against cargo's
   executable paths in the artifact stream.
 - **`CARGO`**: the cargo executable itself, resolved through rustup when
   rustup is the `cargo` on PATH, since cargo exports its own path, not the
-  proxy's.
+  proxy's. The lookup probes `PATH` candidates from the project root; with no
+  usable candidate it falls back to bare `cargo`.
 
-The envelope does **not** include `OUT_DIR`. Cargo exports it to build
-scripts and rustdoc only, never to a test process it launches, so a runtime
-read of it fails under cargo and must fail here too. `CARGO_TARGET_TMPDIR` is
-deliberately not reproduced at runtime either: cargo's contract makes it
-compile-time (`env!`) only. Cargo-owned values are applied last, so a sweep's
-`env` can't forge them.
+The layers apply in this order, each over the last: the caller's and the
+sweep's environment, `[env]`, Cargo and package values, `rustc-env`, the bin
+paths, and the composed loader path. A build script's `rustc-env` can
+therefore replace `CARGO`, `CARGO_MANIFEST_*` or `CARGO_PKG_*`, as tests
+relying on it expect. The loader path composes over the last explicit
+`LD_LIBRARY_PATH` in the lane's environment, else over the inherited one,
+which is used only when it is UTF-8.
+
+The prebuild's generated `OUT_DIR` and `CARGO_TARGET_TMPDIR` are compile-time
+inputs (`env!`), not launch variables. A value the caller or sweep supplies
+for either can still reach the test.
 
 A package whose build script ran more than once in the build with different
 `rustc-env` output refuses the envelope: built for two targets, say, or under
@@ -2005,7 +2048,9 @@ budget forms are:
 - **Unset** (`parallel = {}`): the physical cores in one last-level cache
   domain that the calling thread may use. The probe falls back to the physical
   cores in the affinity set when no usable domain is found, then to logical
-  parallelism if no usable physical count is available. `brokkr env` shows
+  parallelism if no usable physical count is available. Both default count
+  paths use SMT sibling masks when usable and package and core IDs
+  otherwise. `brokkr env` shows
   the effective budget on `parallel:` and marks an unavailable `l3 domain:`
   as `not detected`.
 - **`budget = "cores"`**: every allowed physical core, counted as distinct SMT
@@ -2150,8 +2195,9 @@ any `--include-ignored`, since libtest refuses the two together.
 
 Preparation has a build stage (`build_profile`), followed by lane inventory
 and policy passes in `prepare_profile` (`src/check_cmd/prepare.rs`). A listing
-is binary execution under the same 20s wall limit as a test, and must never
-share the machine with a compile. The passes are:
+is binary execution. The direct-listing deadline and nextest's phase
+deadline apply during inventory, and listing never overlaps compilation. The
+passes are:
 
 1. **Build (warm-up).** Every attempted lane's builds run, grouped by target
    directory as the clippy phase groups them: one chain per directory in
@@ -2159,8 +2205,13 @@ share the machine with a compile. The passes are:
    parallel. Under a complete claim a lane's universe builds first, then its
    `build_packages` support builds, then its shape. Nothing is hashed, listed
    or executed in this step. A lane whose build fails here is reported in step
-   2 and not built again. The `background` script checks are joined at the end
-   of this step.
+   2 and not built again. The warm-up reports the first `[cargo_env]` failure
+   as soon as the attempt returns, even if shutdown skips inventory. Grouping
+   keys each lane by the target directory Cargo resolves under its
+   environment; forwarded `--target-dir`, `--config` or `--manifest-path`
+   makes warm-up one chain. A serial lane's explicit `--target-dir` also
+   supplies the support-build argument and the runtime lookup directory. The
+   `background` script checks are joined at the end of this step.
 2. **Inventory.** Lane by lane in configured order, with nothing else running.
    See "The lane snapshot" for what this step reads and checks. Each lane ends
    this pass with one inventory disposition: `prepared` (including any
@@ -2266,6 +2317,10 @@ config dir, before the first test executes. One writer appends observations
 to `journal.jsonl` as they happen, one JSON line each. The journal keeps its
 first write failure and reports it at close. A journal without a closing
 line was cut short, and the audit says so.
+
+A lane build-failure record can name the failed Cargo resolutions. The
+reader assigns `build_failed` to unobserved executions in those resolutions.
+Older records and focused rebuild failures apply to the whole lane.
 
 A failure to open the record stops a complete claim before tests, with the
 error on the console. A partial `check` and `brokkr test` write the cause to
@@ -2474,6 +2529,10 @@ Each kind of termination resolves the executions it touches:
   attribution to a binary harness or a doctest, except for a doctest
   decline. An unread tail could contain a duplicate, an unplanned test or
   the suite total.
+- **Stderr capture loss** is recorded separately. The runner logs the pipe
+  failure or cutoff and preserves the test verdict from stdout and the
+  process status. The accounting record is incomplete because diagnostics
+  could be missing.
 
 ### Anomalies
 
@@ -2760,18 +2819,27 @@ requests a JSON `build-finished` record from cargo. It suppresses cargo's
 machine records on stdout through that record and keeps rendered compiler
 diagnostics on stderr. If cargo exits unsuccessfully without a build status,
 a launch banner or test activity, brokkr falls back to stderr error
-diagnostics.
+diagnostics. Cargo can fail before it emits a build status. If the build
+succeeded or the runner observed test activity, but no launch banner
+arrived, brokkr recovers filtered diagnostic blocks from the capture. They
+go to the run log and also print on failure. Cargo and rustdoc share stderr,
+so the recovered blocks can include compiler diagnostics.
 
 Preparing every sweep up front must not let one sweep's build stand in for
 another's. Two feature sweeps sharing a `build_packages` executable would
 otherwise run the first sweep's tests against the second sweep's CLI. So each
 sweep is built **again** immediately before it runs: its support builds, then
 its test build, a no-op that re-uplifts its support binaries. The rebuild is
-held to the sweep's prepared record: harness content, runtime index and
-support executables. If the rebuild fails, the journal records each planned
-iteration's build failure. Replay gives the executions it blocked the
-`unobserved` outcome with `build_failed` detail. A doc-only build failure
-gets the same lane record, with no individual doctests to account for.
+held to the sweep's prepared record: build environment and arguments,
+harness content, runtime index, support executables, and each matched
+harness's reconstructed working directory and environment. Preparation
+hashes the artifacts after the last build and before running listing code.
+Both commands require valid support artifact records and a successful Cargo
+build status before recording support executables. If the rebuild fails,
+the journal records each planned iteration's build failure. Replay gives
+the executions it blocked the `unobserved` outcome with `build_failed`
+detail. A doc-only build failure gets the same lane record, with no
+individual doctests to account for.
 
 If it differs, the plan is superseded, as a partial `check` lane's is:
 
@@ -2789,10 +2857,16 @@ The cost per sweep, on top of the sweep itself, is:
 - a full content hash of **every test executable the build produced**, once
   when the sweep is prepared and once more at the recheck. That covers all of
   them, not only the harnesses holding a match, `harness = false` targets
-  included.
+  included
+- for a focused direct launch, a fresh read of Cargo config, package
+  metadata and loader paths to reconstruct the launch environment
 
 On a package with large harnesses, the hashing is read time proportional to
 their total size, paid twice per sweep.
+
+Test processes use the original executable and support paths. Loader search
+directories can reference shared libraries outside Cargo's artifact stream.
+The recheck verifies the launch inputs brokkr can reconstruct at sweep entry.
 
 ## Parallel allocator rationale
 

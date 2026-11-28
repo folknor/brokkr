@@ -26,44 +26,14 @@ Reported by: wave 1 fixer (lateral).
 ## BUG-007 - Build-error scan falls back to stderr text before Cargo's status record
 
 Sites: `src/test_cmd/verdict.rs`, `src/test_cmd/display.rs`.
-Doc-only runs now use Cargo's `build-finished` status. An unsuccessful exit with no build status, launch banner or test activity still classifies from stderr text, since Cargo can fail before emitting the record. The live stderr forwarder for doc-only runs still depends on launch banners and can suppress rustdoc diagnostics when no banner appears.
+A missing doc-only banner no longer loses diagnostics. The stderr heuristic remains when Cargo exits with no usable status, banner or test activity, since Cargo can fail before emitting its record.
 Reported by: test-runner.
-
-## BUG-123 - Support-build inventory check and stderr-only loss
-
-Sites: `src/test_cmd/plan.rs`, `src/test_runner/procgroup.rs`, `src/test_runner/run.rs`, `src/check_cmd/test_execution.rs`.
-`check` now rejects malformed support-build artifact records, but the focused `brokkr test` caller still takes a plain vector. Losing stderr alone escapes typed completeness accounting, because the observation tap represents stdout and a separate capture status needs runner and accounting wiring (a comment at the drain says so). The serial `check` path detects a typed build failure but still writes a generic lane finish.
-Reported by: wave 4 and 5 fixers (lateral).
 
 ## BUG-132 - Collector's unreadable-process count can include older processes
 
 Sites: `src/lock/collector.rs`.
 The holder-side sampler now cuts at the hold's start in raw ticks. When only the holder process's start is known, processes started between process start and hold start can count, and with neither start known, older processes can count too.
 Reported by: wave 5 reviewer (lateral).
-
-## BUG-148 - Parallel progress counts can go backward
-
-Sites: `src/check_cmd/parallel.rs`, `src/lock/observe.rs`.
-Two workers can publish progress out of order: one reads `done = 1`, pauses, and overwrites the `done = 2` its peer published, so `brokkr lock` briefly shows the count going backward.
-Reported by: wave 10 fixer (lateral).
-
-## BUG-153 - Acceptor panics and observation writes go unacknowledged
-
-Sites: `src/test_runner/run.rs`, `src/test_runner/events.rs`.
-`run.rs` discards harness acceptor thread panics. The observation sink returns no write acknowledgment, so emitting a doctest decline before replying fixes call order but cannot prove the journal write succeeded.
-Reported by: wave 10 fixer (lateral).
-
-## BUG-156 - The watchdog reads process age by numeric PID
-
-Sites: `src/check_cmd/watchdog.rs`.
-The process-age helper says it reads `/proc/self/stat` but looks up the numeric PID, which an ancestor procfs can resolve to a different process.
-Reported by: wave 11 fixer (lateral).
-
-## BUG-157 - Listing and sluggrs drains lose failures
-
-Sites: `src/sluggrs/cmd.rs`, `src/test_runner/procgroup.rs`, `src/check_cmd/binaries.rs`, `src/test_cmd/focused.rs`.
-Sluggrs propagates capture errors out of the snapshot loop, so a drain fault aborts the run instead of recording one `ERROR` row. Direct listing drains discard read failures, so a reader can stop without flagging incomplete capture, and the drain cutoff in `join_drains` warns without naming harness or stream (labelled handles need `run.rs` and `harness_shim.rs` changed together). `run_listing` can return on a wait error before cancelling and joining its drains.
-Reported by: wave 11 fixers (lateral).
 
 ## BUG-158 - Sidecar compare skips the second operand check, and a dangling scratch ancestor passes the preview
 
@@ -75,12 +45,6 @@ Reported by: wave 11 fixers (lateral).
 
 ## Cargo integration and launch
 
-## BUG-023 - Injected lint allows can still lose to a later -D on fallback
-
-Sites: `src/rustflags.rs`.
-Test lint allows now go to the final matching cfg key when every target provably shares it. Unknown selectors, differing final keys and string-valued final keys keep the `cfg(all())` fallback, where a later `-D` can still win. Bench placement keeps its existing keys because the result-store validator accepts only those. Separately, Cargo skips cfg-table `rustdocflags` while brokkr models them as active.
-Reported by: cargo-integration.
-
 ## BUG-037 - Some data and notice writes stay best-effort
 
 Sites: `src/output/console.rs`, `src/main_parts/bootstrap.rs`.
@@ -89,53 +53,23 @@ Reported by: launch-and-install, results-server-and-stores, config-cli-startup, 
 
 ## Lock, process and reservations
 
-## BUG-143 - Queue listing reads a waiter record unbounded
-
-Sites: `src/lock/queue.rs`.
-Queue listing reads a contended regular waiter record to EOF with no size limit.
-Reported by: wave 9 fixer (lateral).
-
 ## BUG-137 - Cgroup setup ends its mount search on some errors
 
 Sites: `src/lock/cgroup.rs`.
 Setup now tries other mounts of a verified parent after access and path errors, and counts distinct PIDs. Other entry errors and post-migration verification failures still end the search, and the alias probes are synchronous with unmeasured cost.
 Reported by: wave 8 fixer (lateral).
 
-## BUG-159 - Publication cycles can hide an edge whose inherited declaration vanished
-
-Sites: `src/deps/publish_cycle.rs`.
-The check errors when a wildcard dev dependency is missing from the member manifest, but treats a missing inherited declaration in the workspace manifest as versionless, so a file changed after metadata collection can hide an edge.
-Reported by: wave 11 fixer (lateral).
-
 ## BUG-160 - Host stamps and history Git reads can disagree in time
 
 Sites: `src/bench/results/host.rs`, `src/history_cmd.rs`.
-The separately sampled `fstrim.timer` stamp can still show a negative age. History reads HEAD and dirtiness separately after the command releases its guards, so a concurrent checkout can pair a commit with another tree's cleanliness.
-Reported by: wave 11 fixer (lateral).
-
-## BUG-161 - Cargo env evaluation drops stderr on deadline, and warm-up can lose the first diagnostic
-
-Sites: `src/cargo_env.rs`, `src/check_cmd/prepare.rs`.
-The evaluator's deadline branch discards captured stderr. Check's warm-up can capture the first diagnostic and drop it if shutdown arrives before the outcome is saved.
+History brackets its status read with HEAD reads and results omit future timer stamps. A checkout that changes before sampling, moves away and back, or changes files under one HEAD still escapes.
 Reported by: wave 11 fixer (lateral).
 
 ## BUG-162 - Outline prepares its cache first and can mix install output into data
 
 Sites: `src/litehtml/cmd.rs`, `src/main_parts/bootstrap.rs`.
-`outline` prepares the Node cache before checking that its input exists, and startup omits it from stdout reservation, so a cold-cache install message can interleave with outline data.
+Outline now checks its input first and reserves stdout. `prepare` and `html-extract` still initialise the cache before checking their input paths.
 Reported by: wave 11 fixer (lateral).
-
-## BUG-163 - Leftover cgroup sweep and leaderless kills are only partly bounded
-
-Sites: `src/lock/cgroup.rs`, `src/lock_cmd.rs`, `src/serve/supervisor.rs`.
-`sweep_leftovers` has its own depth limit and no width limit. `kill_leaderless_group` takes two `/proc` snapshots per candidate group and discards member pidfd-open failures. The serve supervisor's every-ending group-kill comment omits its wait-error branch, which kills only the direct child.
-Reported by: wave 11 fixer (lateral).
-
-## BUG-151 - Serve stop discards signal errors and can collide on a token
-
-Sites: `src/serve.rs`.
-Stop discards pidfd open and signal errors, and a full stop token can collide with another serve's name.
-Reported by: wave 10 fixer (lateral).
 
 ## BUG-144 - Descendant signal errors and wide cgroup trees
 
@@ -148,7 +82,7 @@ Reported by: wave 9 fixers (lateral).
 ## BUG-128 - Physical-core count can undercount on multi-die packages
 
 Sites: `src/cpu_topology.rs`.
-The default physical-core counter keys on package and core id, so it undercounts when dies in one package reuse core ids.
+Both default counts prefer SMT sibling masks. The package and core fallback can still undercount when masks are missing or disagree and dies reuse ids.
 Reported by: wave 5 fixer (lateral).
 
 ## Bench, stores and results
@@ -165,12 +99,6 @@ Sites: `src/db/migrate.rs`, `src/db/sidecar.rs`.
 The v2 hotpath importer recognises only reports with a `functions_timing` or `functions_alloc` key, so a threads-only report loses its summary. The v2 JSON migration drops row-decoding errors with `filter_map(Result::ok)`, skipping both `extra` and `metadata` for that row. The shared sidecar index decoder maps negative indices to zero in the clock-outlier and other evidence readers.
 Reported by: wave 9 fixer (lateral).
 
-## BUG-146 - Bench overlap validation runs after the suite
-
-Sites: `src/bench/mod.rs`.
-Overlap validation runs after suite execution, so a dual-purpose file can already have run as a test when the overlap is reported, and the check compares paths, missing hard-link aliases.
-Reported by: wave 9 fixer (lateral).
-
 ## BUG-147 - The build script's Git reads run unsupervised
 
 Sites: `build.rs`.
@@ -180,22 +108,70 @@ Reported by: wave 9 fixer (lateral).
 
 ## Worktree, deps and crit
 
-## BUG-152 - The publication fixture generator deletes its output tree, and host projection indexes twice
-
-Sites: `scripts/publish-cycle-fixture.py`, `src/cargo/metadata.rs`.
-The fixture generator recursively deletes an existing output directory. Host projection builds temporary and final graph indexes, revisiting target selectors.
-Reported by: wave 10 fixer (lateral).
-
 ## Visual projects and datasets
 
-## BUG-155 - Gate-only entries outside fixture lint can be unreachable silently
+## BUG-164 - Cargo env evaluation kills a group after reaping its leader
 
-Sites: `src/check_cmd/check_plan.rs`.
-`check --audit` now reports a gate-only `[[fixture_lint]]` no complete profile admits, but the same gap applies to `[member_check]`, `[[lint_sweep]]` and script checks with `when = "gate"`.
-Reported by: wave 10 reconciler (lateral).
+Sites: `src/cargo_env.rs`, `src/output/child.rs`.
+The evaluator sends a numeric process-group SIGKILL after the capture runner has reaped the shell, which can target a reused group id.
+Reported by: wave 12 fixer (lateral).
 
-## BUG-150 - Prepare and extract write HTML in place
+## BUG-165 - An old rustdoc placeholder can stop a later refresh
 
-Sites: `scripts/litehtml-prepare/prepare.js`.
-`prepare` and `html-extract` write directly to the destination, so an interruption during the final write can leave partial HTML. Reference publication already stages its output.
-Reported by: wave 10 fixer (lateral).
+Sites: `src/rustdoc_check.rs`.
+Cargo includes an expected output in `filenames` when it already exists, so an old placeholder can make a later `--check` run skip refreshing its mtime and leave the doc unit dirty.
+Reported by: wave 12 fixer (lateral).
+
+## BUG-166 - Target facts accept an empty cfg report
+
+Sites: `src/target_platform.rs`.
+`TargetFacts::query_with` accepts an empty successful cfg report, and the parser treats missing values for recognised keys as false, which can turn a failed probe into a definite selector decision.
+Reported by: wave 12 fixer (lateral).
+
+## BUG-167 - Holder and guard reads of the lock file are unbounded or can block
+
+Sites: `src/lock/record.rs`, `src/bin/rustc_guard.rs`.
+The holder-record reader reads the whole record twice per stability attempt with no byte cap. A FIFO at `brokkr.lock` can block the guard's auth read before its nonblocking flock probe.
+Reported by: wave 12 fixers (lateral).
+
+## BUG-168 - Fingerprints and drift messages carry build-script environment values
+
+Sites: `src/check_cmd/binaries.rs`, `src/check_cmd/prepare.rs`.
+The runtime index includes build-script environment values in fingerprint strings, and drift messages can print them.
+Reported by: wave 12 fixer (lateral).
+
+## BUG-169 - Supervisor and serve lose wait detail and scan widely
+
+Sites: `src/output/child.rs`, `src/serve.rs`, `src/test_runner/run.rs`.
+`leader_exited` erases the original `waitid` errno. Serve inspects the whole registry before resolving an explicit id, so each abandoned generation can cost a carrier census. The main test runner joins its drains after a wait error but lacks the listing path's group cleanup.
+Reported by: wave 12 fixers (lateral).
+
+## BUG-170 - Stat-only stamps and fallback paths can name the wrong thing
+
+Sites: `src/cargo/metadata.rs`, `src/reservations/guard.rs`, `src/reservations/launch.rs`, `src/reservations/store.rs`.
+The stat-only cache stamp can pick an earlier `PATH` candidate with any execute bit that Cargo's spawn would skip. Reservation guard and launch fall back to `/` when `current_dir()` fails, and private-parent inspection flattens errors.
+Reported by: wave 12 fixers (lateral).
+
+## BUG-171 - Build-time and runtime provenance reads still race or decode lossily
+
+Sites: `build.rs`, `src/crit_cmd/mod.rs`, `src/history_cmd.rs`.
+The build script trims and lossily decodes Git directory paths used by rerun hints. Criterion's automatic baseline naming reads HEAD only before status.
+Reported by: wave 12 fixer (lateral).
+
+## BUG-172 - Runner preflight reads Cargo config several times, and serve saves jobserver strings
+
+Sites: `src/launch/runner.rs`, `src/serve.rs`.
+Launch preflight reads the Cargo config chain twice, and a cfg runner can cause a third read, so one decision can combine file versions. Serve's saved environment can include live jobserver strings its detached supervisor lacks descriptors for.
+Reported by: wave 12 fixers (lateral).
+
+## BUG-173 - A sidecar comment cites a missing topic, and the contract comment omits fstrim
+
+Sites: `src/sidecar.rs`, `src/bench/runner/contract/mod.rs`.
+`src/sidecar.rs` cites a `library` topic absent from the catalogue. The contract runner comment says contract tests run only `validate` and `preflight`, though the lifecycle also invokes `fstrim()`.
+Reported by: wave 12 fixer (lateral).
+
+## BUG-174 - Bench result views show eight-digit commits
+
+Sites: `src/bench/results/mod.rs`.
+The results views' private `short_commit` shows eight hex digits while the banner, stamps and visual records now use nine.
+Reported by: wave 12 reconciler (lateral).

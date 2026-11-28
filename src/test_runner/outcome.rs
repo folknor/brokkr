@@ -150,6 +150,11 @@ impl ExecutionOutcome {
     }
 
     pub(crate) fn observe_event(&mut self, stream: u64, source: StreamSource, event: &ObsEvent) {
+        // Accounting tracks diagnostic capture separately. The live test
+        // verdict still follows the test records and process status.
+        if matches!(event, ObsEvent::StderrCaptureLost { .. }) {
+            return;
+        }
         let test_event = matches!(
             event,
             ObsEvent::SuiteStarted { .. }
@@ -427,7 +432,9 @@ impl StreamOutcome {
                 self.suites_finished += 1;
             }
             // A decline alone is policy evidence. It opens no stdout pipe.
-            ObsEvent::SlowWarning { .. } | ObsEvent::DoctestDeclined { .. } => {}
+            ObsEvent::SlowWarning { .. }
+            | ObsEvent::DoctestDeclined { .. }
+            | ObsEvent::StderrCaptureLost { .. } => {}
         }
     }
 

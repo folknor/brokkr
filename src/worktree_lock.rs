@@ -11,15 +11,20 @@
 //! manifests; a seed only equalizes the starting bytes.
 //!
 //! Only the conventional layout is managed: the root `Cargo.toml` is its own
-//! workspace root (a `[workspace]` table, or a `[package]` naming no other
-//! workspace with no ancestor directory declaring one) on both sides, and the lock is the default `Cargo.lock` beside
-//! it. A `resolver.lockfile-path` override is not detected.
+//! workspace root (a `[workspace]` table, or a standalone `[package]`) on
+//! both sides. Cargo metadata reports the workspace root, but no stable
+//! pre-resolution interface reports the effective lockfile path. The
+//! conventional seed keeps existing slots usable without dependency
+//! resolution. A `resolver.lockfile-path` override is outside that rule.
 
+use std::fs::{File, OpenOptions};
+use std::io::{self, ErrorKind, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use crate::error::DevError;
 
-const LOCK: &str = "Cargo.lock";
+pub(crate) const ROOT_LOCKFILE: &str = "Cargo.lock";
 
 /// The seed's staging file, in the slot beside the checkout: on the same
 /// filesystem, so the rename is atomic, and outside the checkout, so a
@@ -46,7 +51,7 @@ pub enum Source {
 /// Whether `root/Cargo.toml` is its own workspace root, so its lock is
 /// `root/Cargo.lock`. A missing or unreadable manifest is not.
 pub fn conventional(root: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(root.join("Cargo.toml")) else {
+    let Ok(text) = read_manifest(&root.join("Cargo.toml")) else {
         return false;
     };
     let Ok(manifest) = text.parse::<toml::Table>() else {
@@ -56,21 +61,46 @@ pub fn conventional(root: &Path) -> bool {
         return true;
     }
     // A package naming no workspace may still be an implicit member of one
-    // above it, whose lock cargo uses instead; any ancestor declaring a
-    // workspace makes the layout unmanaged rather than guessed at.
+    // above it. Scan above the slot container too. An uncertain ancestor
+    // makes seeding unsafe, so leave that layout to Cargo.
     manifest
         .get("package")
         .and_then(toml::Value::as_table)
         .is_some_and(|package| !package.contains_key("workspace"))
-        && !root.ancestors().skip(1).any(declares_workspace)
+        && !root.ancestors().skip(1).any(may_declare_workspace)
 }
 
-/// Whether `dir/Cargo.toml` has a `[workspace]` table.
-fn declares_workspace(dir: &Path) -> bool {
-    std::fs::read_to_string(dir.join("Cargo.toml"))
-        .ok()
-        .and_then(|text| text.parse::<toml::Table>().ok())
-        .is_some_and(|manifest| manifest.contains_key("workspace"))
+/// A manifest we cannot inspect cannot establish standalone layout. A
+/// dangling manifest symlink is distinct from an absent manifest.
+fn may_declare_workspace(dir: &Path) -> bool {
+    let path = dir.join("Cargo.toml");
+    match read_manifest(&path) {
+        Ok(text) => text
+            .parse::<toml::Table>()
+            .map_or(true, |manifest| manifest.contains_key("workspace")),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            !matches!(path.symlink_metadata(), Err(e) if e.kind() == ErrorKind::NotFound)
+        }
+        Err(_) => true,
+    }
+}
+
+/// Preserve Cargo.toml symlinks to files while keeping a FIFO from blocking
+/// the layout check, including a replacement between stat and open.
+fn read_manifest(path: &Path) -> io::Result<String> {
+    if !path.metadata()?.is_file() {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(text)
 }
 
 /// The live tree's lock source: [`Source::Live`] for the conventional
@@ -88,13 +118,39 @@ pub fn live(root: &Path) -> Source {
 fn present(path: &Path) -> Result<bool, DevError> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_file() => Ok(true),
-        Ok(_) => Err(DevError::Refused(format!(
-            "{} is not a regular file; refusing to use it as a lockfile",
-            crate::output::path(path)
-        ))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Ok(_) => Err(invalid_lock(path)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.into()),
     }
+}
+
+fn invalid_lock(path: &Path) -> DevError {
+    DevError::Refused(format!(
+        "{} is not a regular file; refusing to use it as a lockfile",
+        crate::output::path(path)
+    ))
+}
+
+/// Open the same kind of file that seeding admits. Protect the open as
+/// well as the metadata probe: another writer can replace the leaf.
+fn open_lock(path: &Path) -> Result<Option<File>, DevError> {
+    if !present(path)? {
+        return Ok(None);
+    }
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err(invalid_lock(path)),
+        Err(e) => return Err(e.into()),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(invalid_lock(path));
+    }
+    Ok(Some(file))
 }
 
 /// Whether the commit checked out at `checkout` tracks its root lock.
@@ -102,7 +158,7 @@ fn tracked(checkout: &Path) -> Result<bool, DevError> {
     let stdout = crate::git::run(
         checkout,
         "ls-tree",
-        ["ls-tree", "--name-only", "HEAD", "--", LOCK],
+        ["ls-tree", "--name-only", "HEAD", "--", ROOT_LOCKFILE],
     )?;
     Ok(!stdout.is_empty())
 }
@@ -118,32 +174,30 @@ pub fn seed(live_root: &Path, slot: &Path, checkout: &Path) -> Result<Source, De
     if tracked(checkout)? {
         return Ok(Source::Tracked);
     }
-    let dest = checkout.join(LOCK);
+    let dest = checkout.join(ROOT_LOCKFILE);
     let held = present(&dest)?;
-    let live_lock = live_root.join(LOCK);
-    if !present(&live_lock)? {
+    let live_lock = live_root.join(ROOT_LOCKFILE);
+    let Some(mut source) = open_lock(&live_lock)? else {
         return Ok(if held {
             Source::Retained
         } else {
             Source::Fresh
         });
-    }
-    let bytes = std::fs::read(&live_lock)?;
+    };
     // The shared writer stages beside Cargo.lock, inside the checkout. An
     // interrupted seed there could make the next pristine check refuse reuse.
     // Stage in the slot and create the file exclusively to avoid following links.
     let staging = slot.join(STAGING);
     match std::fs::remove_file(&staging) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
         _ => {}
     }
     {
-        use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
+        let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&staging)?;
-        file.write_all(&bytes)?;
+        std::io::copy(&mut source, &mut file)?;
         file.sync_all()?;
     }
     std::fs::rename(&staging, &dest)?;
@@ -151,17 +205,27 @@ pub fn seed(live_root: &Path, slot: &Path, checkout: &Path) -> Result<Source, De
 }
 
 /// The xxh3-128 digest of `root/Cargo.lock` once a build there succeeded:
-/// `None` for an unmanaged layout (`managed` false), whose root file cargo
-/// may not have read, a missing file, or a read that failed, which is warned
-/// about rather than failing the build it describes.
-pub fn digest(root: &Path, managed: bool) -> Option<String> {
-    if !managed {
+/// `None` for an unmanaged layout, an absent or non-regular lockfile, or a
+/// failed read. Read errors are warned about without failing the build.
+pub fn digest(root: &Path, source: Source) -> Option<String> {
+    if source == Source::Unmanaged {
         return None;
     }
-    let path = root.join(LOCK);
-    match std::fs::read(&path) {
-        Ok(bytes) => Some(format!("{:032x}", xxhash_rust::xxh3::xxh3_128(&bytes))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+    let path = root.join(ROOT_LOCKFILE);
+    let read = || -> Result<Option<String>, DevError> {
+        let Some(mut file) = open_lock(&path)? else {
+            return Ok(None);
+        };
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(Some(format!(
+            "{:032x}",
+            xxhash_rust::xxh3::xxh3_128(&bytes)
+        )))
+    };
+    match read() {
+        Ok(digest) => digest,
+        Err(DevError::Refused(_)) => None,
         Err(e) => {
             crate::output::warn(&format!(
                 "lockfile: cannot read {}: {e}",
@@ -222,18 +286,18 @@ mod tests {
     #[test]
     fn digest_is_absent_for_an_unmanaged_layout_or_a_missing_file() {
         let dir = tree("digest", "[workspace]\n");
-        assert_eq!(digest(&dir, true), None);
-        std::fs::write(dir.join(LOCK), b"version = 4\n").expect("lock");
-        assert_eq!(digest(&dir, false), None);
-        let d = digest(&dir, true).expect("digest");
+        assert_eq!(digest(&dir, Source::Live), None);
+        std::fs::write(dir.join(ROOT_LOCKFILE), b"version = 4\n").expect("lock");
+        assert_eq!(digest(&dir, Source::Unmanaged), None);
+        let d = digest(&dir, Source::Live).expect("digest");
         assert_eq!(d.len(), 32);
     }
 
     #[test]
     fn a_lock_path_that_is_not_a_regular_file_is_refused() {
         let dir = tree("present", "[workspace]\n");
-        assert!(!present(&dir.join(LOCK)).expect("missing"));
-        std::fs::create_dir(dir.join(LOCK)).expect("dir");
-        assert!(present(&dir.join(LOCK)).is_err());
+        assert!(!present(&dir.join(ROOT_LOCKFILE)).expect("missing"));
+        std::fs::create_dir(dir.join(ROOT_LOCKFILE)).expect("dir");
+        assert!(present(&dir.join(ROOT_LOCKFILE)).is_err());
     }
 }

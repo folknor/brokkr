@@ -5,8 +5,8 @@
 
 use crate::bench::store::wire;
 use crate::build_info::companions;
+use crate::elf_section::provenance::{Cleanliness, short_commit};
 use crate::elf_section::{self, BuildStamp};
-use crate::git::SHORT_HASH_LEN;
 use crate::output;
 
 pub(crate) fn print_version() {
@@ -129,12 +129,8 @@ fn server_line(local: Option<&BuildStamp>) {
 
 /// Show the standard commit abbreviation with `-dirty` for an unclean stamp.
 fn short_stamp(stamp: &BuildStamp) -> String {
-    let short = &stamp.commit()[..SHORT_HASH_LEN];
-    if stamp.is_clean() {
-        short.to_owned()
-    } else {
-        format!("{short}-dirty")
-    }
+    let cleanliness = Cleanliness::<()>::from_dirty(!stamp.is_clean());
+    format!("{}{}", short_commit(stamp.commit()), cleanliness.suffix())
 }
 
 fn different_commit(local: Option<&BuildStamp>, other: &BuildStamp) -> bool {

@@ -1807,7 +1807,8 @@ pub struct PbfEntry {
     pub locations_on_ways: bool,
     #[serde(default)]
     pub force_sorted: bool,
-    /// Accepted and validated for config compatibility; unused by brokkr.
+    /// Load-time validation for the retired built-in corpus. Retain the
+    /// schema and its verdict checks for existing composed configs.
     #[serde(default)]
     pub expect: PbfExpect,
 }
@@ -1832,10 +1833,8 @@ pub enum DiffVerdict {
     Differs,
 }
 
-/// `[..pbf.<variant>.expect]`: accepted for compatibility and unused.
-/// Expected answers on one PBF file. Handwritten;
-/// it follows the effective composed entry, so an `include` override of
-/// `file` alone keeps the expectations declared for the file it replaced.
+/// `[..pbf.<variant>.expect]` validates legacy per-file verdicts on load.
+/// Include composition keeps them when only `file` is overridden.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 #[allow(dead_code)]
@@ -1887,10 +1886,8 @@ impl FromStr for DigestPair {
     }
 }
 
-/// `[..datasets.<name>.expect]`: accepted for compatibility and unused.
-/// Expected answers about pairs of this
-/// dataset's PBF files, addressed by content so a rotation or a replaced
-/// snapshot can never retarget one.
+/// `[..datasets.<name>.expect]` validates legacy verdicts on load.
+/// Each pair addresses two PBF files by content, independent of their names.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 #[allow(dead_code)]
@@ -1979,10 +1976,10 @@ pub struct Dataset {
     /// Validated longitude/latitude bounds in
     /// `lon_min,lat_min,lon_max,lat_max` order.
     pub bbox: Option<Bbox>,
-    /// Accepted and validated for compatibility; unused former getid selection.
+    /// Load-time validation for the retired built-in getid selection.
     #[serde(default)]
     pub getid_ids: Option<ElementIdList>,
-    /// Accepted and validated for compatibility; unused former getparents selection.
+    /// Load-time validation for the retired built-in getparents selection.
     #[serde(default)]
     pub getparents_ids: Option<ElementIdList>,
     /// Retired: the ingested-store directory the retired nidhogg commands
@@ -2009,7 +2006,7 @@ pub struct Dataset {
     /// because it's the CLI sentinel for the legacy top-level data.
     #[serde(default)]
     pub snapshot: HashMap<String, Snapshot>,
-    /// Accepted and validated for compatibility; unused former pair expectations.
+    /// Load-time validation for the retired built-in pair expectations.
     #[serde(default)]
     pub expect: DatasetExpect,
     /// A plain out-of-git input: one path, one digest, no variant structure.
@@ -2099,7 +2096,7 @@ pub struct HostConfig {
     /// in the resolved view.
     pub port: Option<u16>,
     pub drives: Option<DriveConfig>,
-    /// Cargo features to enable by default for all build commands on this host.
+    /// Cargo features for measured-request builds, passthrough, and script benches on this host.
     #[serde(default)]
     pub features: Vec<String>,
     #[serde(default)]

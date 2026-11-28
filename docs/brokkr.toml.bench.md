@@ -94,10 +94,9 @@ PARAMS` binds an invocation and runs its `validate()` (`brokkr man bench`,
 Dry run), so the checks a script puts there run without a build.
 
 Contract tests cover the rest of a script's behaviour. With `bench_tests`
-set, the phase runs every test file under it, each driving the real script
-against scripted fixtures (`brokkr man bench`, Contract tests). The code a
-test reaches therefore runs on every check, and each failed case is a
-finding naming its file.
+set, the phase runs its suite, each test driving the real script against
+scripted fixtures (`brokkr man bench`, Contract tests). Each failed case is
+a finding naming its file.
 
 The phase is inert in a config without benches, `bench_scripts` or
 `bench_tests`. A partial profile skips it by naming `bench` in
@@ -717,9 +716,9 @@ contract tests (`brokkr man bench`, Contract tests):
 bench_tests = "../benches/tests"
 ```
 
-Every regular `.lua` file below the directory is a test file. `brokkr
-check`'s `bench` phase runs them, and with the key set the phase runs even
-with no bench declared. `brokkr bench --test` runs them alone. brokkr
+Every regular `.lua` file below the directory is a candidate. `brokkr
+check` runs the suite in its `bench` phase, even with no bench declared.
+`brokkr bench --test` runs the suite on its own. brokkr
 resolves the key against the directory of the config file that set it, as
 `bench_lib` is, and refuses a blank value or one that isn't a string. Unset,
 nothing is tested.
@@ -735,9 +734,11 @@ uses:
 brokkr reads and compiles each test through the file it inspected during
 discovery. The registry accounts for those same paths.
 
-Both commands report a test file whose path is a bench's `script_file` or
-a `bench_lib` module. They check for module paths even if you declare no
-benches or `bench_scripts` directory.
+Both commands report and skip a test file that doubles as a bench's
+`script_file` or a `bench_lib` module, including hard links. A `script_file`
+that follows a symbolic link to the test also counts as overlap. brokkr
+checks library modules even when you declare no benches or `bench_scripts`
+directory.
 A `[bench_tests]` table is a hostname section.
 
 ## Reserved names

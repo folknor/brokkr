@@ -400,11 +400,45 @@ pub fn sidecar_error(msg: &str) {
 }
 
 pub fn litehtml_msg(msg: &str) {
-    emit_tag("[litehtml]", msg);
+    VisualConsole::Litehtml.message(msg);
 }
 
 pub fn sluggrs_msg(msg: &str) {
-    emit_tag("[sluggrs]", msg);
+    VisualConsole::Sluggrs.message(msg);
+}
+
+/// Both visual backends keep their tagged progress visible. Display a
+/// failure with log error priority while retaining the same project tag.
+pub(crate) enum VisualConsole {
+    Litehtml,
+    Sluggrs,
+}
+
+impl VisualConsole {
+    fn prefix(&self) -> String {
+        tag_prefix(match self {
+            Self::Litehtml => "[litehtml]",
+            Self::Sluggrs => "[sluggrs]",
+        })
+    }
+
+    fn message(&self, msg: &str) {
+        emit(&self.prefix(), msg);
+    }
+
+    pub(crate) fn note(&self, msg: &str) {
+        self.message(&format!("  note: {msg}"));
+    }
+
+    pub(crate) fn failure(&self, item: &str, failure: &crate::visual::failure::VisualFailure) {
+        let path = super::path(std::path::Path::new(&failure.path));
+        let reason = &failure.reason;
+        let line = format!(
+            "  ERROR {item} ({} at {path}): {reason}",
+            failure.phase.label()
+        );
+        emit_text_with_priority(Stream::Out, &prefixed(&self.prefix(), &line), true);
+    }
 }
 
 /// `brokkr install`'s `[[install]]` steps, announced like its cargo runs.

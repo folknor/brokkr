@@ -35,17 +35,32 @@ pub(crate) fn load_selected(
 
 /// As [`load_selected`], through a wrapper chain as cargo runs it: `chain`'s
 /// first word is spawned with the rest, then `-vV`, as arguments.
-/// Reuse a successful report only for the same root, command and environment.
-/// Callers changing the toolchain on disk need a fresh [`query_chain`].
+/// Reuse a successful report for the same root, command, environment and
+/// visible executable identities. A rustup proxy or wrapper can dispatch to
+/// another file without changing its own identity. Callers editing those
+/// inputs need a fresh [`query_chain`].
 pub(crate) fn load_chain(
     root: &Path,
     chain: &[String],
     env: &[(&str, &str)],
 ) -> Result<Arc<RustcInfo>, DevError> {
-    let key = (ProbeContext::new(root, env), chain.to_vec());
+    let key = (
+        ProbeContext::new(root, env, chain.iter().map(String::as_str)),
+        chain.to_vec(),
+    );
     CACHE.get_or_init(ProbeCache::new).get_or_probe(key, || {
         query_chain(chain, |program, args| {
             output::run_captured_with_env(program, args, root, env)
+        })
+        .map_err(|error| match error {
+            DevError::Build(message) => {
+                DevError::Build(format!("{message} in {}", output::path(root)))
+            }
+            DevError::Spawn { program, error } => DevError::Spawn {
+                program: format!("{program} in {}", output::path(root)),
+                error,
+            },
+            other => other,
         })
     })
 }
@@ -63,7 +78,7 @@ pub(crate) fn query_chain(
     let mut args: Vec<&str> = prefix.iter().map(String::as_str).collect();
     args.push("-vV");
     let captured = spawn(program, &args)?;
-    parse_captured(program, &captured)
+    parse_captured(&chain.join(" "), &captured)
 }
 
 pub(crate) fn parse_captured(
@@ -90,11 +105,12 @@ pub(crate) fn parse_captured(
     }
 
     Ok(RustcInfo {
-        host: host.ok_or_else(|| {
+        host: host.filter(|value| !value.is_empty()).ok_or_else(|| {
             DevError::Build(format!("{program} -vV did not report a host triple"))
         })?,
         release: release
+            .filter(|value| !value.is_empty())
             .ok_or_else(|| DevError::Build(format!("{program} -vV did not report a release")))?,
-        commit_hash,
+        commit_hash: commit_hash.filter(|value| !value.is_empty()),
     })
 }

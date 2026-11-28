@@ -7,11 +7,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::harness_shim;
+use super::procgroup::Drain;
 use super::{
     BuildGate, Ceilings, Doorbell, ExecutionOutcome, HungTest, KillCause, LeaderHandle, ObsEvent,
-    Observation, ObservationSink, RunContext, StreamSource, StreamTap, StrictPlan, TestTracker,
-    WATCHDOG_POLL, clone_buffer, clone_hung, drain_libtest_json, drain_stderr, drain_to_buffer,
-    join_drains, spawn_cargo_process_group, spawn_process_group, watchdog_loop,
+    Observation, ObservationSink, RunContext, StderrCaptureLoss, StreamEnd, StreamSource,
+    StreamTap, StrictPlan, TestTracker, WATCHDOG_POLL, clone_buffer, clone_hung,
+    drain_libtest_json, drain_stderr, drain_to_buffer, join_drains, spawn_cargo_process_group,
+    spawn_process_group, watchdog_loop,
 };
 use crate::error::DevError;
 use crate::output::{CapturedOutput, Ending};
@@ -149,9 +151,9 @@ where
         if let Ok(mut reduced) = outcome_sink.lock() {
             reduced.observe(&observation);
         }
-        if let Some(downstream) = &downstream {
-            downstream(observation);
-        }
+        downstream
+            .as_ref()
+            .is_some_and(|downstream| downstream(observation))
     });
     let primary_source = if launch == Launch::Cargo {
         StreamSource::Cargo
@@ -236,23 +238,17 @@ where
         handle.signal_group(libc::SIGKILL);
         handle.reap(child).ok();
     };
-    let acceptor = match session
-        .as_ref()
-        .map(harness_shim::Session::run_acceptor)
-        .transpose()
-    {
-        Ok(acceptor) => acceptor,
-        Err(error) => {
-            abandon(&mut child);
-            return Err(error);
-        }
-    };
     let reaper = handle.register_reaper();
     let (Some(stdout_pipe), Some(stderr_pipe)) = (child.stdout.take(), child.stderr.take()) else {
         abandon(&mut child);
         return Err(DevError::Build(format!("{program} output was not piped")));
     };
-
+    if let Some(session) = &session
+        && let Err(error) = session.run_acceptor()
+    {
+        abandon(&mut child);
+        return Err(error);
+    }
     let cancel = Arc::new(AtomicBool::new(false));
     let stdout_buf_t = Arc::clone(&stdout_buf);
     let tracker_t = Arc::clone(&tracker);
@@ -273,8 +269,10 @@ where
     let build_elapsed_t = Arc::clone(&build_elapsed);
     let stderr_buf_t = Arc::clone(&stderr_buf);
     let cancel_t = Arc::clone(&cancel);
+    let stderr_tap = primary.clone();
+    let program_t = program.to_owned();
     let stderr_thread = thread::spawn(move || {
-        drain_stderr(
+        let capture = drain_stderr(
             stderr_pipe,
             &stderr_buf_t,
             &cancel_t,
@@ -287,6 +285,10 @@ where
                 on_build_finished(elapsed);
             },
         );
+        if let Err(reason) = capture {
+            crate::output::detail(&format!("{program_t} stderr {reason}"));
+            stderr_tap.emit(ObsEvent::StderrCaptureLost { reason });
+        }
     });
 
     let watchdog_thread = if let Some(session) = &session {
@@ -300,7 +302,6 @@ where
             Some(primary.clone()),
         )
     } else {
-        let context = context.clone();
         let tap = Some(primary.clone());
         let state_root = state_root.to_path_buf();
         let tracker = Arc::clone(&tracker);
@@ -309,7 +310,7 @@ where
         let handle = Arc::clone(&handle);
         thread::spawn(move || {
             watchdog_loop(
-                state_root, handle, leader, tracker, done, hung, ceilings, start, tap, context,
+                state_root, handle, leader, tracker, done, hung, ceilings, start, tap,
             );
         })
     };
@@ -326,11 +327,29 @@ where
     if let Some(session) = &session {
         session.finish();
     }
-    join_drains(vec![stdout_thread, stderr_thread], &cancel, &context);
-    watchdog_thread.join().ok();
-    if let Some(acceptor) = acceptor {
-        acceptor.join().ok();
+    let stderr_label = format!("{program} stderr");
+    let drains = join_drains(
+        vec![
+            Drain {
+                label: format!("{program} stdout"),
+                thread: stdout_thread,
+            },
+            Drain {
+                label: stderr_label.clone(),
+                thread: stderr_thread,
+            },
+        ],
+        &cancel,
+    );
+    if drains
+        .into_iter()
+        .any(|(label, result)| label == stderr_label && result.is_err())
+    {
+        primary.emit(ObsEvent::StderrCaptureLost {
+            reason: StderrCaptureLoss::DrainPanicked,
+        });
     }
+    watchdog_thread.join().ok();
 
     let (status, stopped, cancelled) = waited?;
     if stopped {
@@ -488,40 +507,74 @@ pub(crate) fn run_listing(
         error,
     };
     let mut timed_out = false;
-    let status = loop {
+    let waited = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break status,
+            Ok(Some(status)) => break Ok(status),
             Ok(None) => {
                 if context.stop.is_requested() {
                     kill_group();
                     child.wait().ok();
-                    drop(reaper);
-                    cancel.store(true, Ordering::Release);
-                    out_thread.join().ok();
-                    err_thread.join().ok();
-                    return Err(DevError::Interrupted);
+                    break Err(DevError::Interrupted);
                 }
                 if start.elapsed() >= wall {
                     kill_group();
                     timed_out = true;
-                    break child.wait().map_err(spawn_err)?;
+                    break child.wait().map_err(spawn_err);
                 }
                 thread::sleep(Duration::from_millis(10));
             }
-            Err(error) => return Err(spawn_err(error)),
+            Err(error) => {
+                // ECHILD says the PID is no longer ours to signal by number.
+                if error.raw_os_error() != Some(libc::ECHILD) {
+                    kill_group();
+                    child.wait().ok();
+                }
+                break Err(spawn_err(error));
+            }
         }
     };
     drop(reaper);
-    let unsettled = join_drains(vec![out_thread, err_thread], &cancel, context);
+    if waited.is_err() {
+        cancel.store(true, Ordering::Release);
+    }
+    let drains = join_drains(
+        vec![
+            Drain {
+                label: format!("{program} listing stdout"),
+                thread: out_thread,
+            },
+            Drain {
+                label: format!("{program} listing stderr"),
+                thread: err_thread,
+            },
+        ],
+        &cancel,
+    );
+    let status = waited?;
     if context.stop.is_requested() {
         return Err(DevError::Interrupted);
     }
-    let take =
-        |buffer: &Arc<Mutex<Vec<u8>>>| buffer.lock().map(|bytes| bytes.clone()).unwrap_or_default();
+    let mut unsettled = false;
+    let mut faults = Vec::new();
+    for (label, end) in drains {
+        match end {
+            Ok(StreamEnd::Eof) => {}
+            Ok(StreamEnd::Cancelled) => unsettled = true,
+            Ok(StreamEnd::ReadError) => {
+                faults.push(format!("{label}: could not read complete output"));
+            }
+            Err(_) => {
+                faults.push(format!("{label}: output drain panicked"));
+            }
+        }
+    }
+    if !faults.is_empty() {
+        return Err(DevError::Build(faults.join("\n")));
+    }
     Ok(ListingRun {
         status,
-        stdout: take(&out_buf),
-        stderr: take(&err_buf),
+        stdout: clone_buffer(&out_buf, "listing stdout")?,
+        stderr: clone_buffer(&err_buf, "listing stderr")?,
         timed_out,
         unsettled,
     })

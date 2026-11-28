@@ -16,9 +16,9 @@ use crate::test_runner;
 use super::display::{RepeatState, lone_test_tag, show_failed_invocation, show_reproduction};
 use super::plan::{
     BuildShape, FocusedPlan, NoMatchNote, ReadySweep, Searched, SweepContext, SweepOutcome,
-    direct_libtest_args, exclusion_describe, lint_allow_flags, prebuild_targets, prepare_sweep,
-    project_targets, resolve_eligible, resolve_package, resolve_sweeps, run_pre_build, single_run,
-    sweep_plan_line, test_argv,
+    direct_libtest_args, exclusion_describe, focused_runtime, lint_allow_flags, prebuild_targets,
+    prepare_sweep, project_targets, resolve_eligible, resolve_package, resolve_sweeps,
+    run_pre_build, single_run, sweep_env, sweep_plan_line, test_argv,
 };
 use super::verdict::{
     OneRun, Outcome, RunReport, aggregate_exit, ceilings_for, format_repeat_summary, run_one,
@@ -302,6 +302,20 @@ fn select_for_package(
     Ok((sweeps, selection))
 }
 
+/// Each planned iteration of sweep `si` was blocked by its rebuild failing.
+fn record_rebuild_blocked(inv: &TestInventory, si: usize, repeat: u32) -> Result<(), DevError> {
+    for n in 1..=repeat {
+        let tap = inv.tap(si, n).inspect_err(|e| {
+            check_cmd::record_run_stop(e, None);
+        })?;
+        tap.record(check_cmd::JournalRecord::LaneBuildFailed {
+            lane: tap.lane(),
+            resolutions: None,
+        });
+    }
+    Ok(())
+}
+
 /// Run every ready sweep's iterations, recording each in its lane's journal.
 /// A blown time budget, or any error, ends the run; the stop is journaled
 /// run-wide, so everything after it reads as unobserved for that reason.
@@ -337,13 +351,7 @@ pub(super) fn run_ready(
                 if report.outcome == Outcome::BuildFailed
                     && let Some(inv) = inventory
                 {
-                    // Each planned iteration was blocked by this rebuild.
-                    for n in 1..=repeat {
-                        let tap = inv.tap(si, n).inspect_err(|e| {
-                            check_cmd::record_run_stop(e, None);
-                        })?;
-                        tap.record(check_cmd::JournalRecord::LaneBuildFailed { lane: tap.lane() });
-                    }
+                    record_rebuild_blocked(inv, si, repeat)?;
                 }
                 reports.push(report);
                 continue;
@@ -393,19 +401,17 @@ pub(super) fn run_ready(
             }
             let result = run_iteration(&plan, n, tap.as_ref());
             if let Some(tap) = &tap {
-                let lane = tap.lane();
-                let finish = match &result {
+                match &result {
                     Ok(report) if report.outcome == Outcome::BuildFailed => {
-                        check_cmd::JournalRecord::LaneBuildFailed { lane }
+                        tap.record(check_cmd::JournalRecord::LaneBuildFailed {
+                            lane: tap.lane(),
+                            resolutions: None,
+                        });
                     }
-                    _ => check_cmd::JournalRecord::LaneFinished {
-                        lane,
-                        passed: result.as_ref().is_ok_and(|r| {
-                            matches!(r.outcome, Outcome::Pass | Outcome::NoMatch) && !r.timed_out
-                        }),
-                    },
-                };
-                tap.record(finish);
+                    _ => tap.finish(result.as_ref().is_ok_and(|r| {
+                        matches!(r.outcome, Outcome::Pass | Outcome::NoMatch) && !r.timed_out
+                    })),
+                }
             }
             let stop = |e: DevError| {
                 if let Some(tap) = &tap {
@@ -472,7 +478,7 @@ pub(super) fn settle_sweep<'s>(
     if drift.is_empty() {
         return Ok(Settled::Unchanged);
     }
-    let reason = format!("artifacts changed since the plan - {}", drift.join("; "));
+    let reason = format!("sweep inputs changed since the plan - {}", drift.join("; "));
     if let Some(inv) = inventory {
         for n in 1..=repeat {
             let tap = inv.tap(sweep_index, n)?;
@@ -502,11 +508,20 @@ pub(super) fn recheck_sweep(
     prepared: &ReadySweep<'_>,
     cx: &SweepContext<'_>,
 ) -> Result<Option<Vec<String>>, DevError> {
-    let env_refs: Vec<(&str, &str)> = prepared
-        .env
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
+    let (env, config_args) = sweep_env(
+        prepared.sweep,
+        &cx.project,
+        cx.project_root,
+        cx.target_dir,
+        prepared.profile.target_subdir(),
+        cx.allow_flags,
+    )?;
+    if env != prepared.env || config_args != prepared.config_args {
+        return Ok(Some(vec![
+            "the Cargo build environment or arguments changed".into(),
+        ]));
+    }
+    let env_refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let mut support: Vec<check_cmd::SupportArtifact> = Vec::new();
     for req in prepared.attempt.support() {
         match run_pre_build(
@@ -528,11 +543,50 @@ pub(super) fn recheck_sweep(
         jobs: cx.jobs,
         profile: prepared.profile,
     };
-    sweep_drift(
-        prepared,
-        |_| prebuild_targets(&shape, &env_refs, cx.project_root, true, None),
-        &support,
-    )
+    let check = sweep_drift_check(prepared);
+    let Some(plan) = &prepared.focused else {
+        return check
+            .compare_built(&[], &check_cmd::BuildRuntimeIndex::default(), &support)
+            .map(Some);
+    };
+    let Some((binaries, index)) = prebuild_targets(&shape, &env_refs, cx.project_root, true, None)?
+    else {
+        return Ok(None);
+    };
+    let rebuilt = [(None, binaries)];
+    let mut drift = check.compare_built(&rebuilt, &index, &support)?;
+    if drift.is_empty() && !plan.runs.is_empty() {
+        let runtime = focused_runtime(prepared.sweep, cx.project_root, &env_refs, index)?;
+        let mut checked = std::collections::HashSet::new();
+        for run in &plan.runs {
+            if !checked.insert((&run.program, &run.unit)) {
+                continue;
+            }
+            let Some(binary) = rebuilt[0].1.iter().find(|binary| {
+                binary.executable == run.program && check_cmd::BinaryUnit::of(binary) == run.unit
+            }) else {
+                drift.push(format!(
+                    "the rechecked build did not identify the planned harness {}",
+                    run.label
+                ));
+                break;
+            };
+            let (cwd, envelope) = runtime.envelope(binary, &env_refs)?;
+            if cwd != run.cwd || envelope != run.env {
+                drift.push(format!(
+                    "the launch environment or working directory changed for {}",
+                    run.label
+                ));
+                break;
+            }
+        }
+    }
+    // The caller can reuse the discovered launch inputs after these comparisons.
+    // The paths still name Cargo's installed outputs: loader search paths can
+    // reference arbitrary shared libraries, and tests can require original
+    // executable identities and relative paths. Copying just the artifacts
+    // Cargo lists would change those semantics without pinning that closure.
+    Ok(Some(drift))
 }
 
 /// Every way a rebuild differs from the prepared sweep: a harness gone or
@@ -540,6 +594,7 @@ pub(super) fn recheck_sweep(
 /// bins behind `CARGO_BIN_EXE_*`), and the `build_packages` executables the
 /// tests spawn. `Ok(None)` is a build that failed. A doc-only sweep has no
 /// harnesses to rebuild; its support binaries are still held to the record.
+#[cfg(test)]
 pub(super) fn sweep_drift(
     prepared: &ReadySweep<'_>,
     build: impl FnMut(
@@ -550,22 +605,28 @@ pub(super) fn sweep_drift(
     >,
     support: &[check_cmd::SupportArtifact],
 ) -> Result<Option<Vec<String>>, DevError> {
-    let (artifacts, runtime, resolutions) = match &prepared.focused {
-        Some(f) => (
-            f.artifacts.clone(),
-            Some(&prepared.runtime_fingerprint),
-            vec![None],
-        ),
-        None => (Vec::new(), None, Vec::new()),
+    let resolutions = if prepared.focused.is_some() {
+        &[None][..]
+    } else {
+        &[]
     };
-    let check = check_cmd::DriftCheck {
-        artifacts,
+    sweep_drift_check(prepared).run(resolutions, build, support)
+}
+
+fn sweep_drift_check<'a>(prepared: &'a ReadySweep<'_>) -> check_cmd::DriftCheck<'a> {
+    check_cmd::DriftCheck {
+        artifacts: prepared
+            .focused
+            .as_ref()
+            .map_or_else(Vec::new, |plan| plan.artifacts.clone()),
         target_filters: &[],
         target_exclusions: &[],
-        runtime_fingerprint: runtime,
+        runtime_fingerprint: prepared
+            .focused
+            .as_ref()
+            .map(|_| &prepared.runtime_fingerprint),
         support_fingerprint: &prepared.support_fingerprint,
-    };
-    check.run(&resolutions, build, support)
+    }
 }
 
 /// The run's inventory and journal: one lane per (sweep, iteration), each
@@ -788,6 +849,27 @@ pub(super) fn run_iteration(
         if announce {
             output::detail(&invocation);
         }
+        let observe = tap.map_or_else(test_runner::Observe::default, |tap| {
+            let sink = tap.sink(
+                |_| check_cmd::StreamOrigin::Unattributed {
+                    detail: "cargo stderr".into(),
+                },
+                true,
+            );
+            test_runner::Observe {
+                // This lane has no doctest inventory. Retain capture loss
+                // without treating Cargo's shared stdout as attribution.
+                sink: Some(std::sync::Arc::new(
+                    move |observation: test_runner::Observation| {
+                        matches!(
+                            observation.event,
+                            test_runner::ObsEvent::StderrCaptureLost { .. }
+                        ) && sink(observation)
+                    },
+                )),
+                ..Default::default()
+            }
+        });
         let report = run_one(
             test_runner::Launch::Cargo,
             &arg_refs,
@@ -801,8 +883,7 @@ pub(super) fn run_iteration(
                 ceilings: ceilings_for(&None, plan.ceiling),
                 announce,
                 listed: None,
-                // Doctests have no inventory: nothing to attribute them to.
-                observe: test_runner::Observe::default(),
+                observe,
                 timings,
             },
             plan.repeat_state,

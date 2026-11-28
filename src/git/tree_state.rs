@@ -69,6 +69,7 @@ impl TreeState {
             &checkout_root(cwd)?,
             Submodules::Configured,
             &HashSet::new(),
+            None,
             ReadDeadline::Standard,
         )
     }
@@ -78,21 +79,22 @@ impl TreeState {
     pub(crate) fn read_for_measurement(
         root: &Path,
         included_config_files: &[PathBuf],
+        approved_baseline_root: Option<&Path>,
     ) -> Option<Self> {
         // Bench and Criterion still use absence as their conservative answer.
-        Self::read_measurement(root, included_config_files).ok()
-    }
-
-    pub(super) fn read_measurement(
-        cwd: &Path,
-        included_config_files: &[PathBuf],
-    ) -> Result<Self, DevError> {
-        Self::read_measurement_with_deadline(cwd, included_config_files, ReadDeadline::Standard)
+        Self::read_measurement_with_deadline(
+            root,
+            included_config_files,
+            approved_baseline_root,
+            ReadDeadline::Standard,
+        )
+        .ok()
     }
 
     pub(crate) fn read_measurement_with_deadline(
         cwd: &Path,
         included_config_files: &[PathBuf],
+        approved_baseline_root: Option<&Path>,
         deadline: ReadDeadline,
     ) -> Result<Self, DevError> {
         let root = checkout_root_with_deadline(cwd, deadline)?;
@@ -100,20 +102,31 @@ impl TreeState {
             .iter()
             .filter_map(|path| path.strip_prefix(&root).ok().map(Path::to_owned))
             .collect();
-        Self::read_at_root(&root, Submodules::AllChanges, &included_configs, deadline)
+        // Only the resolved sluggrs project root can supply approval files.
+        // In the one-level-up layout the files can be outside this checkout.
+        let baseline_prefix = approved_baseline_root
+            .and_then(|path| path.canonicalize().ok())
+            .and_then(|path| path.strip_prefix(&root).ok().map(Path::to_owned));
+        Self::read_at_root(
+            &root,
+            Submodules::AllChanges,
+            &included_configs,
+            baseline_prefix.as_deref(),
+            deadline,
+        )
     }
 
     /// Read the status snapshot an install's build stamp judges: submodule
     /// changes always shown, whatever git config says about them. `root` must
     /// be the checkout's top level, where porcelain paths are anchored.
-    pub(crate) fn read_for_install(root: &Path) -> Option<Self> {
+    pub(crate) fn read_for_install(root: &Path) -> Result<Self, DevError> {
         Self::read_at_root(
             root,
             Submodules::AllChanges,
             &HashSet::new(),
+            None,
             ReadDeadline::Standard,
         )
-        .ok()
     }
 
     /// A worktree decision requires status for that checkout itself. A stale
@@ -130,6 +143,7 @@ impl TreeState {
             &root,
             Submodules::AllChanges,
             &HashSet::new(),
+            None,
             ReadDeadline::Standard,
         )
     }
@@ -138,6 +152,7 @@ impl TreeState {
         root: &Path,
         submodules: Submodules,
         included_configs: &HashSet<PathBuf>,
+        baseline_prefix: Option<&Path>,
         deadline: ReadDeadline,
     ) -> Result<Self, DevError> {
         let bytes = run_read(
@@ -157,7 +172,7 @@ impl TreeState {
             &[],
             deadline,
         )?;
-        Self::from_porcelain(root, &bytes, included_configs).ok_or_else(|| {
+        Self::from_porcelain(root, &bytes, included_configs, baseline_prefix).ok_or_else(|| {
             DevError::ContractViolation(format!(
                 "git status returned invalid porcelain in {}",
                 crate::output::path(root)
@@ -169,10 +184,11 @@ impl TreeState {
         root: &Path,
         bytes: &[u8],
         included_configs: &HashSet<PathBuf>,
+        baseline_prefix: Option<&Path>,
     ) -> Option<Self> {
         Some(Self {
             root: root.to_owned(),
-            entries: parse_porcelain_z(bytes, included_configs)?,
+            entries: parse_porcelain_z(bytes, included_configs, baseline_prefix)?,
         })
     }
 
@@ -219,7 +235,7 @@ impl TreeState {
 
     #[cfg(test)]
     pub(crate) fn check_status(bytes: &[u8]) -> (crate::scope::Dirt, Option<HashSet<PathBuf>>) {
-        Self::from_porcelain(Path::new("."), bytes, &HashSet::new())
+        Self::from_porcelain(Path::new("."), bytes, &HashSet::new(), None)
             .map(|state| (state.for_check(), Some(state.unstaged_below(Path::new("")))))
             .unwrap_or((crate::scope::Dirt::Unknown, None))
     }
@@ -271,8 +287,9 @@ impl TreeState {
     pub(crate) fn for_reuse(&self) -> bool {
         let toolchain_moves =
             unchanged_toolchain_moves(&self.root, &self.entries, ReadDeadline::Standard);
-        // Old slots have no ownership marker for Cargo.lock. Admission must
-        // accept an untracked lockfile before the existing seeder can run.
+        // Existing slots have no ownership marker for Cargo.lock. Reuse can
+        // accept a generated file here, then let the seeder check its type.
+        // That acceptance grants no authority to discard the file.
         self.entries.iter().any(|entry| {
             entry.paths.iter().any(|path| {
                 !toolchain_moves.contains(&path.path)
@@ -283,12 +300,18 @@ impl TreeState {
 
     /// Whether deleting the checkout could destroy uncommitted work. This is
     /// deliberately the conservative question: every status entry counts.
+    /// Status cannot distinguish a seed since rewritten by Cargo from a
+    /// hand-edited untracked lockfile, so neither is exempt from retention.
     pub(crate) fn for_deletion(&self) -> bool {
         !self.entries.is_empty()
     }
 }
 
-fn parse_porcelain_z(bytes: &[u8], included_configs: &HashSet<PathBuf>) -> Option<Vec<Entry>> {
+fn parse_porcelain_z(
+    bytes: &[u8],
+    included_configs: &HashSet<PathBuf>,
+    baseline_prefix: Option<&Path>,
+) -> Option<Vec<Entry>> {
     if bytes.is_empty() {
         return Some(Vec::new());
     }
@@ -308,13 +331,13 @@ fn parse_porcelain_z(bytes: &[u8], included_configs: &HashSet<PathBuf>) -> Optio
         }
         let path = relative_path(raw_path)?;
         let mut paths = vec![ClassifiedPath {
-            class: classify_path(&path, included_configs),
+            class: classify_path(&path, included_configs, baseline_prefix),
             path,
         }];
         if index == b'R' || index == b'C' || worktree == b'R' || worktree == b'C' {
             let path = relative_path(fields.next()?)?;
             paths.push(ClassifiedPath {
-                class: classify_path(&path, included_configs),
+                class: classify_path(&path, included_configs, baseline_prefix),
                 path,
             });
         }
@@ -333,12 +356,16 @@ fn is_brokkr_store(path: &Path) -> bool {
         .is_some_and(|component| component.as_os_str() == crate::clean::layout::PROJECT_STATE_DIR)
 }
 
-fn classify_path(path: &Path, included_configs: &HashSet<PathBuf>) -> PathClass {
+fn classify_path(
+    path: &Path,
+    included_configs: &HashSet<PathBuf>,
+    baseline_prefix: Option<&Path>,
+) -> PathClass {
     if is_toolchain_original(path) {
         PathClass::ToolchainOriginal
     } else if is_toolchain_sidecar(path) {
         PathClass::ToolchainSidecar
-    } else if path == Path::new("Cargo.lock") {
+    } else if path == Path::new(crate::worktree_lock::ROOT_LOCKFILE) {
         PathClass::CargoLock
     } else if path == Path::new("brokkr.toml") {
         PathClass::RootConfig
@@ -348,10 +375,10 @@ fn classify_path(path: &Path, included_configs: &HashSet<PathBuf>) -> PathClass 
         PathClass::BrokkrStore
     } else if crate::globs::is_prose_path(path) {
         PathClass::Prose
-    } else if crate::sluggrs::cmd::is_approved_baseline(path) {
-        // Measurement callers still pass only a build root and include paths.
-        // Preserve sluggrs approvals until they can pass the resolved project
-        // identity and config root, which may be above the checkout.
+    } else if baseline_prefix
+        .and_then(|prefix| path.strip_prefix(prefix).ok())
+        .is_some_and(crate::sluggrs::cmd::is_approved_baseline)
+    {
         PathClass::ApprovedBaseline
     } else {
         PathClass::Source
@@ -543,7 +570,7 @@ mod tests {
             b"XX unknown-status.rs\0",
             b"\0",
         ] {
-            assert!(parse_porcelain_z(invalid, &HashSet::new()).is_none());
+            assert!(parse_porcelain_z(invalid, &HashSet::new(), None).is_none());
         }
     }
 
@@ -603,7 +630,7 @@ mod tests {
             (b"UU src/lib.rs\0", Dirt::Code, true, true, true, true),
         ];
         for (bytes, check, measure, install, reuse, delete) in cases {
-            let state = TreeState::from_porcelain(Path::new("."), bytes, &includes)
+            let state = TreeState::from_porcelain(Path::new("."), bytes, &includes, None)
                 .expect("valid porcelain fixture");
             let actual = (
                 state.for_check(),
@@ -696,7 +723,8 @@ mod tests {
         std::fs::write(vendor.join("file"), b"working copy edit").expect("edit submodule");
 
         let check = TreeState::read_for_check(&root).expect("check status");
-        let measurement = TreeState::read_measurement(&root, &[]).expect("measurement status");
+        let measurement =
+            TreeState::read_for_measurement(&root, &[], None).expect("measurement status");
         let install = TreeState::read_for_install(&root).expect("install status");
         let worktree = TreeState::read_worktree(&root).expect("worktree status");
         assert_eq!(check.for_check(), Dirt::Clean);
