@@ -2,6 +2,8 @@
 const puppeteer = require('puppeteer');
 const path = require('path');
 const fs = require('fs');
+const { spawn } = require('child_process');
+const { once } = require('events');
 const { pathToFileURL } = require('url');
 
 const htmlPath = process.argv[2];
@@ -92,14 +94,13 @@ async function capture(browser) {
 
   // Request the pixels immediately after the layout. These browser
   // operations still allow fixture animation or script work between them.
-  // A shared frame needs browser support that also preserves the full-page
-  // screenshot at the measurement viewport.
+  // A shared frame needs a policy for animations and script work that
+  // also preserves the full-page screenshot at the measurement viewport.
   capturePhase('taking the screenshot');
   const png = await page.screenshot({ type: 'png', fullPage: true });
 
-  // Sidecar so a silent Chrome update changing fractional line heights
-  // is attributable instead of looking like mysterious drift across
-  // every fixture at once. Separate file: neither JSON parser changes.
+  // Record the browser build and viewport so changes can be attributed.
+  // Exact input provenance needs the resources and fonts Chrome used.
   capturePhase('reading browser metadata');
   const meta = {
     browser: await browser.version(),
@@ -112,32 +113,59 @@ async function capture(browser) {
 
 async function main() {
   capturePhase('launching Chrome');
-  const browser = await puppeteer.launch({
+  const executable = puppeteer.executablePath();
+  const args = puppeteer.defaultArgs({
     headless: 'new',
-    // A DevTools pipe disconnect requests Chrome shutdown. Puppeteer's
-    // high-level launcher puts Chrome in a separate group, so a Chrome
-    // that cannot process the disconnect can outlive Node's deadline.
-    pipe: true,
     userDataDir: path.resolve(path.dirname(jsonPath), 'chrome-profile'),
     // Preserve capture on hosts without a usable Chrome sandbox. Use only
     // trusted fixture HTML here, since page scripts and network stay enabled.
     args: ['--no-sandbox', '--disable-setuid-sandbox'],
   });
+  args.push('--remote-debugging-pipe');
+  // Puppeteer's high-level launch detaches Chrome into another group. Keep
+  // the same launch flags and DevTools pipe inside brokkr's supervised group.
+  const chrome = spawn(executable, args, {
+    detached: false,
+    stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'],
+  });
+  try {
+    await once(chrome, 'spawn');
+  } catch (error) {
+    if (error.code === 'ENOENT') {
+      throw new Error(`Could not find Chrome at ${executable}`, { cause: error });
+    }
+    throw error;
+  }
+  const exited = once(chrome, 'exit');
+  const [, , , pipeWrite, pipeRead] = chrome.stdio;
+  let browser;
   let captured;
   try {
+    // PipeTransport is exported by the bundled, pinned Puppeteer package.
+    const transport = new puppeteer.PipeTransport(pipeWrite, pipeRead);
+    browser = await puppeteer.connect({ transport });
+    await browser.waitForTarget((target) => target.type() === 'page', { timeout: 30000 });
     captured = await capture(browser);
   } finally {
     capturePhase('closing Chrome');
     try {
-      await browser.close();
+      if (browser) await browser.close();
+      else chrome.kill('SIGKILL');
     } catch (error) {
+      chrome.kill('SIGKILL');
       if (captured) throw error;
       console.error('Closing Chrome after capture failure:', error);
+    } finally {
+      try {
+        await exited;
+      } finally {
+        pipeWrite.destroy();
+        pipeRead.destroy();
+      }
     }
   }
 
-  // Close Chrome before writing to disk, where Node could block past its
-  // deadline with the browser still in a separate group.
+  // Reap Chrome before writing the capture files.
   capturePhase('writing capture artifacts');
   const { layout, png, meta } = captured;
   fs.mkdirSync(path.dirname(jsonPath), { recursive: true });

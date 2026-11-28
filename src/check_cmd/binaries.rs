@@ -312,6 +312,9 @@ impl ArtifactStream {
     }
 
     fn artifact(&mut self, reason: &str, line: &str) -> Option<()> {
+        // Cargo reports these paths as JSON strings. This projection can
+        // preserve the reported spelling, including literal replacement
+        // characters. Native paths need a lossless encoding from Cargo.
         #[derive(serde::Deserialize)]
         struct Artifact {
             package_id: String,

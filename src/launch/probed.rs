@@ -141,7 +141,22 @@ impl Probe {
         snapshot: &Path,
     ) -> Result<FrozenEnv, DevError> {
         require_fresh(stdout)?;
-        let bytes = std::fs::read(&self.record).map_err(|error| {
+        let read_record = || -> std::io::Result<Vec<u8>> {
+            let mut file = std::fs::File::options()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&self.record)?;
+            if !file.metadata()?.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "expected a regular file",
+                ));
+            }
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        };
+        let bytes = read_record().map_err(|error| {
             DevError::Refused(format!(
                 "cannot read cargo's launch probe record {}: {error}",
                 crate::output::path(&self.record)

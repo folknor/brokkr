@@ -1,10 +1,12 @@
 //! Comparison logic for litehtml visual reference testing.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Read as _;
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 
 use crate::error::DevError;
+use crate::fs_probe::{LeafSymlinks, open_regular};
 // Both visual subjects use the shared status thresholds and column formatter;
 // keep project tests on this surface rather than growing adapter-local copies.
 pub(crate) use crate::visual::compare::compare_pixels;
@@ -71,6 +73,7 @@ const ZERO_HEIGHT_THRESHOLD: f64 = 0.05;
 
 // Both path indexes and the sorted offender list scale with the input.
 // Bound the two encoded dumps before either can grow those allocations.
+// Keep the full ranking for offenders.txt, including ties broken by path.
 pub(super) const MAX_LAYOUT_BYTES: u64 = 32 * 1024 * 1024;
 
 impl ElementComparisonPolicy {
@@ -164,8 +167,12 @@ pub(crate) fn compare_elements(
     Ok(result)
 }
 
-pub(crate) fn validate_reference_layout(path: &Path) -> Result<(), DevError> {
-    let elements = read_layout(path)?;
+pub(super) fn validate_reference_layout(
+    file: &File,
+    bytes: u64,
+    path: &Path,
+) -> Result<(), DevError> {
+    let elements = read_layout_file(file, bytes, path)?;
     if !elements
         .iter()
         .any(|e| !is_head_path(&e.path) && !is_br(e) && e.h.abs() >= ZERO_HEIGHT_THRESHOLD)
@@ -179,15 +186,29 @@ pub(crate) fn validate_reference_layout(path: &Path) -> Result<(), DevError> {
 }
 
 fn read_layout(path: &Path) -> Result<Vec<LayoutElement>, DevError> {
-    let file = std::fs::File::open(path)
-        .map_err(|e| DevError::Verify(format!("cannot read {}: {e}", crate::output::path(path))))?;
+    let (file, metadata) = open_regular(path, LeafSymlinks::Follow)
+        .map_err(|e| DevError::Verify(format!("cannot read {}: {e}", crate::output::path(path))))?
+        .ok_or_else(|| {
+            DevError::Verify(format!(
+                "expected a regular layout file at {}",
+                crate::output::path(path)
+            ))
+        })?;
+    read_layout_file(file, metadata.len(), path)
+}
+
+fn read_layout_file(
+    file: impl Read,
+    bytes: u64,
+    path: &Path,
+) -> Result<Vec<LayoutElement>, DevError> {
     let size_error = || {
         DevError::Verify(format!(
             "layout {} exceeds the {MAX_LAYOUT_BYTES}-byte file limit",
             crate::output::path(path)
         ))
     };
-    if file.metadata()?.len() > MAX_LAYOUT_BYTES {
+    if bytes > MAX_LAYOUT_BYTES {
         return Err(size_error());
     }
     // Also bound a file that grows after the metadata read. The extra byte

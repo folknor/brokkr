@@ -12,12 +12,14 @@
 //! artifact digests. Approvals compare ids and check that the current files
 //! still match their digests. Legacy markers can lack digests or an id.
 
-use std::io::Read as _;
+use std::fs::{File, Metadata};
+use std::io::{self, BufReader, Read as _, Seek as _};
 use std::path::{Path, PathBuf};
 
 use crate::atomic_write::Staged;
 use crate::error::DevError;
-use crate::visual::compare::MAX_ENCODED_PNG_BYTES;
+use crate::fs_probe::{LeafSymlinks, open_regular};
+use crate::visual::compare::{MAX_ENCODED_PNG_BYTES, decode_png_reader};
 
 use super::compare::MAX_LAYOUT_BYTES;
 
@@ -91,7 +93,6 @@ pub(crate) fn adopt(dir: &Path, width: u32) -> Result<String, DevError> {
         )));
     }
     let id = crate::db::generate_uuid()?;
-    validate_artifacts(&files.png, &files.json)?;
     stamp_artifacts(&mut meta, &files.png, &files.json)?;
     stamp_id(&mut meta, &id);
     write_meta(&files.meta, &meta)?;
@@ -140,7 +141,6 @@ pub(crate) fn publish(staging: &Path, dir: &Path, width: u32) -> Result<String, 
     let marker = Staged::stable(&published.meta)?;
     copy_artifact(&staged.png, png.tmp_path(), MAX_ENCODED_PNG_BYTES)?;
     copy_artifact(&staged.json, json.tmp_path(), MAX_LAYOUT_BYTES)?;
-    validate_artifacts(png.tmp_path(), json.tmp_path())?;
     let id = crate::db::generate_uuid()?;
     stamp_id(&mut meta, &id);
     stamp_artifacts(&mut meta, png.tmp_path(), json.tmp_path())?;
@@ -167,57 +167,60 @@ pub(crate) fn publish(staging: &Path, dir: &Path, width: u32) -> Result<String, 
 }
 
 fn copy_artifact(source: &Path, destination: &Path, limit: u64) -> Result<(), DevError> {
-    let input = std::fs::File::open(source)?;
-    check_artifact_size(source, input.metadata()?.len(), limit)?;
-    let mut output = std::fs::File::create_new(destination)?;
-    let len = std::io::copy(&mut input.take(limit + 1), &mut output)?;
+    let (input, info) = open_artifact(source)?;
+    check_artifact_size(source, info.len(), limit)?;
+    let mut output = File::create_new(destination)?;
+    let len = io::copy(&mut input.take(limit + 1), &mut output)?;
     check_artifact_size(source, len, limit)
-}
-
-fn validate_artifacts(png: &Path, json: &Path) -> Result<(), DevError> {
-    let input = std::io::BufReader::new(std::fs::File::open(png)?);
-    crate::visual::compare::decode_png_reader(input, png)?;
-    super::compare::validate_reference_layout(json)
 }
 
 fn check_artifacts(
     files: &ReferenceFiles,
     meta: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<Result<(), String>, DevError> {
-    for (name, path, key, limit) in [
-        (PNG, &files.png, PNG_DIGEST, MAX_ENCODED_PNG_BYTES),
-        (JSON, &files.json, JSON_DIGEST, MAX_LAYOUT_BYTES),
-    ] {
-        // Legacy markers have no digests. Preserve their identities and
-        // validate their content until the next capture can stamp digests.
-        match std::fs::metadata(path) {
-            Ok(info) if info.is_file() => {
-                if let Err(error) = check_artifact_size(path, info.len(), limit) {
-                    return Ok(Err(error.to_string()));
-                }
-            }
-            Ok(_) => return Ok(Err(format!("{name} is not a regular file"))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+    let check = |name, path: &Path, key: &str, limit| {
+        let (file, info) = match open_regular(path, LeafSymlinks::Follow) {
+            Ok(Some(opened)) => opened,
+            Ok(None) => return Ok(Err(format!("{name} is not a regular file"))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 return Ok(Err(format!("{name} is missing")));
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(DevError::from(e)),
+        };
+        if let Err(error) = check_artifact_size(path, info.len(), limit) {
+            return Ok(Err(error.to_string()));
         }
         if let Some(expected) = meta.get(key) {
-            let digest = artifact_digest(path, limit)?;
+            let digest = artifact_digest(&file, path, limit)?;
             if expected.as_str() != Some(digest.as_str()) {
                 return Ok(Err(format!("{name} does not match {META}")));
             }
         }
-    }
-    if !meta.contains_key(PNG_DIGEST) || !meta.contains_key(JSON_DIGEST) {
-        if meta.contains_key(PNG_DIGEST) || meta.contains_key(JSON_DIGEST) {
-            return Ok(Err(format!("{META} has incomplete artifact digests")));
+        Ok(Ok((file, info)))
+    };
+    let (png, _) = match check(PNG, &files.png, PNG_DIGEST, MAX_ENCODED_PNG_BYTES)? {
+        Ok(opened) => opened,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    let json = match check(JSON, &files.json, JSON_DIGEST, MAX_LAYOUT_BYTES)? {
+        Ok(opened) => opened,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    match (
+        meta.contains_key(PNG_DIGEST),
+        meta.contains_key(JSON_DIGEST),
+    ) {
+        (true, true) => Ok(Ok(())),
+        // Validate legacy contents on the same descriptors as the size checks.
+        (false, false) => {
+            let (layout, info) = json;
+            let validated = decode_png_reader(BufReader::new(png), &files.png).and_then(|_| {
+                super::compare::validate_reference_layout(&layout, info.len(), &files.json)
+            });
+            Ok(validated.map_err(|error| error.to_string()))
         }
-        if let Err(e) = validate_artifacts(&files.png, &files.json) {
-            return Ok(Err(e.to_string()));
-        }
+        _ => Ok(Err(format!("{META} has incomplete artifact digests"))),
     }
-    Ok(Ok(()))
 }
 
 fn stamp_artifacts(
@@ -225,12 +228,21 @@ fn stamp_artifacts(
     png: &Path,
     json: &Path,
 ) -> Result<(), DevError> {
-    for (path, key, limit) in [
-        (png, PNG_DIGEST, MAX_ENCODED_PNG_BYTES),
-        (json, JSON_DIGEST, MAX_LAYOUT_BYTES),
-    ] {
-        meta.insert(key.into(), artifact_digest(path, limit)?.into());
-    }
+    // Validate and hash through the same open descriptors.
+    let (mut image, _) = open_artifact(png)?;
+    decode_png_reader(BufReader::new(&mut image), png)?;
+    image.rewind()?;
+    let (mut layout, info) = open_artifact(json)?;
+    super::compare::validate_reference_layout(&layout, info.len(), json)?;
+    layout.rewind()?;
+    meta.insert(
+        PNG_DIGEST.into(),
+        artifact_digest(image, png, MAX_ENCODED_PNG_BYTES)?.into(),
+    );
+    meta.insert(
+        JSON_DIGEST.into(),
+        artifact_digest(layout, json, MAX_LAYOUT_BYTES)?.into(),
+    );
     Ok(())
 }
 
@@ -244,8 +256,17 @@ fn check_artifact_size(path: &Path, bytes: u64, limit: u64) -> Result<(), DevErr
     Ok(())
 }
 
-fn artifact_digest(path: &Path, limit: u64) -> Result<String, DevError> {
-    let mut file = std::fs::File::open(path)?.take(limit + 1);
+fn open_artifact(path: &Path) -> Result<(File, Metadata), DevError> {
+    open_regular(path, LeafSymlinks::Follow)?.ok_or_else(|| {
+        DevError::Verify(format!(
+            "expected a regular file at {}",
+            crate::output::path(path)
+        ))
+    })
+}
+
+fn artifact_digest(file: impl io::Read, path: &Path, limit: u64) -> Result<String, DevError> {
+    let mut file = file.take(limit + 1);
     let mut digest = xxhash_rust::xxh3::Xxh3::new();
     let mut buf = [0; 8192];
     loop {
@@ -264,16 +285,22 @@ fn artifact_digest(path: &Path, limit: u64) -> Result<String, DevError> {
 fn read_meta(
     path: &Path,
 ) -> Result<Result<serde_json::Map<String, serde_json::Value>, String>, DevError> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+    let mut file = match open_regular(path, LeafSymlinks::Follow) {
+        Ok(Some((file, _))) => file,
+        Ok(None) => return Ok(Err(format!("{META} is not a regular file"))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return Ok(Err(format!("{META} is missing")));
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-            return Ok(Err(format!("{META} is not UTF-8")));
         }
         Err(e) => return Err(e.into()),
     };
+    let mut text = String::new();
+    match file.read_to_string(&mut text) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+            return Ok(Err(format!("{META} is not UTF-8")));
+        }
+        Err(e) => return Err(e.into()),
+    }
     Ok(match serde_json::from_str::<serde_json::Value>(&text) {
         Ok(serde_json::Value::Object(map)) => Ok(map),
         Ok(_) => Err(format!("{META} is not a JSON object")),

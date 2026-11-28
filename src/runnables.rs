@@ -574,7 +574,7 @@ pub(crate) fn resolve_build_target(
 /// under another directory - which is all it is: a program that looks beside
 /// itself for siblings or resources sees the snapshot directory.
 pub(crate) fn snapshot_executable(exe: &Path, store: &Path) -> Result<(PathBuf, String), DevError> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
     let file_name = exe.file_name().ok_or_else(|| {
         DevError::Build(format!(
@@ -583,9 +583,19 @@ pub(crate) fn snapshot_executable(exe: &Path, store: &Path) -> Result<(PathBuf, 
         ))
     })?;
     std::fs::create_dir_all(store)?;
+    let mut source = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(exe)?;
+    let metadata = source.metadata()?;
+    if !metadata.is_file() {
+        return Err(DevError::Build(format!(
+            "built executable is not a regular file: {}",
+            output::path(exe)
+        )));
+    }
+    let permissions = metadata.permissions();
     let (staging, mut copy) = Staging::create(store)?;
-    let mut source = std::fs::File::open(exe)?;
-    let permissions = source.metadata()?.permissions();
     std::io::copy(&mut source, &mut copy)?;
     let digest = crate::preflight::compute_file_digest(staging.path())?;
     let digest_name = digest.to_string();

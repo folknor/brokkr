@@ -12,6 +12,11 @@
 //! rustc directly, as does the host triple query for `{host_arch}`. The
 //! doctest version gate asks `cargo --version`. Launch runner selection
 //! uses [`CargoProbe`], which applies wrappers and cargo config `[env]`.
+//! Cargo discovers target facts with a combined query that includes
+//! filenames and sysroot. Routing brokkr's standalone `--print` requests
+//! through wrappers would require those wrappers to accept arguments Cargo
+//! never sends, including `--print target-libdir`. A wrapper that changes
+//! the sysroot can therefore yield a different runtime libdir in Cargo.
 //!
 //! The cfg facts are deliberately partial. Only names the triple alone fixes
 //! are decided ([`DECIDED_KEYS`], `unix`, `windows`); anything flags can move
@@ -206,7 +211,7 @@ fn config_env_overrides<'a>(
         .filter(move |entry| entry.force || !env.contains(&entry.key))
 }
 
-/// How cargo itself queries its compiler: the selected rustc behind the
+/// The compiler chain for launch probes: the selected rustc behind the
 /// configured rustc wrapper (outer) and workspace wrapper (inner), with cargo
 /// config `[env]` applied (a forced entry overrides, a plain one fills a
 /// hole), in the build root. A wrapper may supply the compiler or add flags,
@@ -224,49 +229,25 @@ impl CargoProbe {
         env: EffectiveEnv<'_>,
         files: &[(PathBuf, toml::Table)],
         config_env: &[ConfigEnvEntry],
-    ) -> Self {
-        let mut chain: Vec<_> = [
-            wrapper(
-                root,
-                env,
-                files,
-                &["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"],
-                "rustc-wrapper",
-            ),
-            wrapper(
-                root,
-                env,
-                files,
-                &[
-                    "RUSTC_WORKSPACE_WRAPPER",
-                    "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
-                ],
-                "rustc-workspace-wrapper",
-            ),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
+    ) -> Result<Self, DevError> {
+        let mut chain = Vec::new();
+        for kind in WrapperKind::ALL {
+            if let Some(WrapperSelection::Enabled { value, source }) = kind.select(env, files)? {
+                chain.push(source.program(root, value));
+            }
+        }
         chain.push(compiler(root, env, files));
-        let mut pairs: Vec<(String, OsString)> = env
-            .pairs()
-            .iter()
-            .map(|&(key, value)| (key.to_owned(), value.into()))
-            .collect();
-        pairs.extend(
-            config_env_overrides(env, config_env)
-                .map(|entry| (entry.key.clone(), entry.value.clone())),
-        );
+        let pairs = cargo_config_env(env, config_env);
         let full_env = env.full_env().cloned().map(|mut full| {
             full.extend(pairs.iter().map(|(k, v)| (k.as_str().into(), v.clone())));
             full
         });
-        Self {
+        Ok(Self {
             root: root.to_path_buf(),
             chain,
             env: pairs,
             full_env,
-        }
+        })
     }
 
     /// The chain's stdout for `args`, or an error naming the command.
@@ -316,7 +297,7 @@ impl CargoProbe {
     }
 }
 
-/// The host triple of the compiler cargo would run in `root` under `env`.
+/// The host triple from the selected compiler's direct `-vV` query.
 fn host_triple(
     root: &Path,
     env: EffectiveEnv<'_>,
@@ -515,30 +496,122 @@ impl SweepTarget {
     }
 }
 
-/// The host libdir of the compiler cargo runs in `root` under `env`: where a
-/// host unit (a proc-macro's test harness, which links `libstd` dynamically)
-/// loads its runtime from.
+/// The host libdir from the selected compiler's direct `--print` query.
+/// A proc-macro's test harness links `libstd` dynamically and needs this
+/// directory on its loader path.
 pub(crate) fn host_libdir(root: &Path, env: EffectiveEnv<'_>) -> Result<PathBuf, DevError> {
     let files = crate::rustflags::read_config_files_under(root, env)?;
     let rustc = compiler(root, env, &files);
     probe_path(root, env, &rustc, &["--print", "target-libdir"])
 }
 
-/// The first configured wrapper environment value, or `build.KEY`.
-/// A present empty value disables the wrapper and stops the search.
-fn wrapper(
-    root: &Path,
-    env: EffectiveEnv<'_>,
-    files: &[(PathBuf, toml::Table)],
-    env_keys: &[&str],
-    key: &str,
-) -> Option<OsString> {
-    for name in env_keys {
-        if let Some(value) = tool_env(env, name) {
-            return (!value.is_empty()).then(|| absolute_if_path(root, value));
+/// Cargo's general and workspace wrapper settings, in invocation order.
+#[derive(Clone, Copy)]
+pub(crate) enum WrapperKind {
+    General,
+    Workspace,
+}
+
+impl WrapperKind {
+    pub(crate) const ALL: [Self; 2] = [Self::General, Self::Workspace];
+
+    pub(crate) const fn key(self) -> &'static str {
+        match self {
+            Self::General => "rustc-wrapper",
+            Self::Workspace => "rustc-workspace-wrapper",
         }
     }
-    configured_program(root, files, key).filter(|value| !value.is_empty())
+
+    /// Resolve one wrapper from the launch environment and the config files
+    /// in decreasing precedence. Cargo decodes `build` before consulting
+    /// the direct wrapper override. Keep a malformed setting at the winning
+    /// file instead of falling through to another file or the environment.
+    pub(crate) fn select<'a>(
+        self,
+        env: EffectiveEnv<'_>,
+        files: &'a [(PathBuf, toml::Table)],
+    ) -> Result<Option<WrapperSelection<'a>>, DevError> {
+        let key = self.key();
+        let mut configured = None;
+        for (path, doc) in files {
+            let Some(build) = doc.get("build") else {
+                continue;
+            };
+            let build = build.as_table().ok_or_else(|| {
+                DevError::Config(format!("build in {} must be a table", output::path(path)))
+            })?;
+            if configured.is_none()
+                && let Some(value) = build.get(key)
+            {
+                let source = WrapperSource::Config(path);
+                let value = value.as_str().ok_or_else(|| {
+                    DevError::Config(format!("{} must be a string", source.description(key)))
+                })?;
+                configured = Some((value, source));
+            }
+        }
+        let env_keys = match self {
+            Self::General => ["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"],
+            Self::Workspace => [
+                "RUSTC_WORKSPACE_WRAPPER",
+                "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+            ],
+        };
+        let setting = env_keys
+            .into_iter()
+            .find_map(|name| {
+                tool_env(env, name).map(|value| (value, WrapperSource::Environment(name)))
+            })
+            .or_else(|| configured.map(|(value, source)| (value.into(), source)));
+        Ok(setting.map(|(value, source)| {
+            if value.is_empty() {
+                WrapperSelection::Disabled(source)
+            } else {
+                WrapperSelection::Enabled { value, source }
+            }
+        }))
+    }
+}
+
+/// The explicit settings. `None` from [`WrapperKind::select`] means absent.
+pub(crate) enum WrapperSelection<'a> {
+    Disabled(WrapperSource<'a>),
+    Enabled {
+        value: OsString,
+        source: WrapperSource<'a>,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum WrapperSource<'a> {
+    Environment(&'static str),
+    Config(&'a Path),
+}
+
+impl WrapperSource<'_> {
+    pub(crate) fn description(self, key: &str) -> String {
+        match self {
+            Self::Environment(name) => name.to_owned(),
+            Self::Config(path) => format!("build.{key} in {}", output::path(path)),
+        }
+    }
+
+    fn program(self, root: &Path, value: OsString) -> OsString {
+        match self {
+            // Cargo's direct tool environment overrides also treat a
+            // backslash as a path delimiter on Unix.
+            Self::Environment(name)
+                if name.starts_with("RUSTC_") && value.as_bytes().contains(&b'\\') =>
+            {
+                root.join(value).into_os_string()
+            }
+            Self::Environment(_) => absolute_if_path(root, value),
+            Self::Config(path) => {
+                let anchor = path.parent().and_then(Path::parent).unwrap_or(root);
+                absolute_if_path(anchor, value)
+            }
+        }
+    }
 }
 
 /// The compiler in Cargo's precedence order, skipping empty overrides.
@@ -548,7 +621,7 @@ fn compiler(root: &Path, env: EffectiveEnv<'_>, files: &[(PathBuf, toml::Table)]
             return absolute_if_path(root, value);
         }
     }
-    configured_program(root, files, "rustc").unwrap_or_else(|| "rustc".into())
+    configured_compiler(root, files).unwrap_or_else(|| "rustc".into())
 }
 
 /// Cargo's tool selector ignores an environment value it cannot read as
@@ -559,13 +632,9 @@ fn tool_env(env: EffectiveEnv<'_>, key: &str) -> Option<OsString> {
     env.get_os(key).filter(|value| value.to_str().is_some())
 }
 
-fn configured_program(
-    root: &Path,
-    files: &[(PathBuf, toml::Table)],
-    key: &str,
-) -> Option<OsString> {
+fn configured_compiler(root: &Path, files: &[(PathBuf, toml::Table)]) -> Option<OsString> {
     files.iter().find_map(|(path, doc)| {
-        let value = doc.get("build")?.as_table()?.get(key)?.as_str()?;
+        let value = doc.get("build")?.as_table()?.get("rustc")?.as_str()?;
         let anchor = path.parent().and_then(Path::parent).unwrap_or(root);
         Some(absolute_if_path(anchor, value.into()))
     })

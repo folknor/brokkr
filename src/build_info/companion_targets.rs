@@ -1,5 +1,7 @@
 //! Read shipped binary names from Cargo's manifest for the build script.
 
+use std::io::{self, Read as _};
+
 const COMPANIONS: [(&str, &str); 3] = [
     ("src/bin/rustc_guard.rs", "BROKKR_BIN_GUARD"),
     (
@@ -11,8 +13,7 @@ const COMPANIONS: [(&str, &str); 3] = [
 
 pub(super) fn emit() -> Result<(), String> {
     println!("cargo:rerun-if-changed=Cargo.toml");
-    let contents = std::fs::read_to_string("Cargo.toml")
-        .map_err(|error| format!("cannot read Cargo.toml: {error}"))?;
+    let contents = read_manifest().map_err(|error| format!("cannot read Cargo.toml: {error}"))?;
     let manifest: toml::Table =
         toml::from_str(&contents).map_err(|error| format!("cannot parse Cargo.toml: {error}"))?;
     let targets = manifest
@@ -35,4 +36,24 @@ pub(super) fn emit() -> Result<(), String> {
         println!("cargo::rustc-env={variable}={name}");
     }
     Ok(())
+}
+
+fn read_manifest() -> io::Result<String> {
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = options.open("Cargo.toml")?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected a regular manifest file",
+        ));
+    }
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)?;
+    Ok(contents)
 }

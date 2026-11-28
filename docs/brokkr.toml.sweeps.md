@@ -394,10 +394,10 @@ target = "{host_arch}-unknown-linux-musl"
 ```
 
 `{host_arch}` is the architecture component of the host triple, from the
-`host:` line of `rustc -vV`. The compiler is the one cargo would use under
-the sweep's env, the same one the preflight resolves against (see target
-preflight below). On an x86_64 host the sweep above is
-`x86_64-unknown-linux-musl`, and on an aarch64 host it is
+`host:` line of `rustc -vV`. brokkr queries the compiler selected under the
+sweep's env directly, as it does in target preflight (see below). These
+queries skip Cargo's wrappers and Cargo config `[env]`. On an x86_64 host
+the sweep above is `x86_64-unknown-linux-musl`, and on an aarch64 host it is
 `aarch64-unknown-linux-musl`. The component is the triple's first one as
 spelled, so an armv7 host yields `armv7-unknown-linux-musl`, which is no
 target; spell such a family literally.

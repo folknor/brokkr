@@ -39,6 +39,9 @@ pub struct Pointer {
     raw_path: PathBuf,
     /// Legacy bench-history field. Its wire format carries a string, so
     /// distinct non-UTF-8 paths can still share this stored spelling.
+    /// Bench readers reject unknown fields in both the build and pointer
+    /// records. Preserving native bytes in history needs separate local
+    /// storage and an opt-in wire format.
     pub path: String,
     /// The object the pointer names, `sha256:<hex>`.
     pub oid: String,
@@ -47,43 +50,43 @@ pub struct Pointer {
 /// Files containing pointer text among the tracked candidates, sorted by path.
 /// A missing candidate still refuses admission.
 pub fn inspect(checkout: &Path) -> Result<Vec<Pointer>, DevError> {
-    let listing = ls_tree(checkout)?;
+    let candidates = crate::git::fold_nul_records(
+        checkout,
+        "ls-tree HEAD",
+        ["ls-tree", "-r", "-l", "-z", "--full-tree", "HEAD"],
+        &[],
+        Vec::new(),
+        collect_candidate,
+    )?;
     let mut found = Vec::new();
-    for entry in listing.split(|b| *b == 0).filter(|e| !e.is_empty()) {
-        let Some((path, size)) = candidate(entry)? else {
-            continue;
-        };
-        // Keep the existing absence check even for a blob exactly at the
-        // cutoff. Git status handles ordinary deletions before this scan.
-        // Checking every larger path here would also turn intentionally
-        // omitted non-LFS paths in sparse checkouts into new LFS refusals.
-        if size > POINTER_LIMIT {
-            continue;
+    for rel in candidates {
+        if let Some(oid) = read_pointer(&checkout.join(&rel), &rel)? {
+            found.push(Pointer {
+                path: rel.to_string_lossy().into_owned(),
+                raw_path: rel,
+                oid,
+            });
         }
-        let rel = Path::new(OsStr::from_bytes(path));
-        let Some(oid) = read_pointer(&checkout.join(rel), rel)? else {
-            continue;
-        };
-        found.push(Pointer {
-            raw_path: rel.to_path_buf(),
-            path: rel.to_string_lossy().into_owned(),
-            oid,
-        });
     }
     found.sort();
     Ok(found)
 }
 
-/// `git ls-tree -r -l -z HEAD`, raw bytes: paths are NUL-framed and must not
-/// pass through a lossy, trimming reader.
-/// Keep the supervised Git runner's capture bound until it can deliver
-/// complete NUL-framed records while retaining the same failure handling.
-fn ls_tree(checkout: &Path) -> Result<Vec<u8>, DevError> {
-    crate::git::run(
-        checkout,
-        "ls-tree HEAD",
-        ["ls-tree", "-r", "-l", "-z", "--full-tree", "HEAD"],
-    )
+fn collect_candidate(candidates: &mut Vec<PathBuf>, entry: &[u8]) -> Result<(), DevError> {
+    if entry.is_empty() {
+        return Ok(());
+    }
+    let Some((path, size)) = candidate(entry)? else {
+        return Ok(());
+    };
+    // Keep the existing absence check even for a blob exactly at the
+    // cutoff. Git status handles ordinary deletions before this scan.
+    // Checking every larger path here would also turn intentionally
+    // omitted non-LFS paths in sparse checkouts into new LFS refusals.
+    if size <= POINTER_LIMIT {
+        candidates.push(PathBuf::from(OsStr::from_bytes(path)));
+    }
+    Ok(())
 }
 
 /// One `ls-tree -l` record, `<mode> <type> <oid> <size>\t<path>`: the path

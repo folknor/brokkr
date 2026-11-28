@@ -2,37 +2,29 @@
 
 use std::fs::OpenOptions;
 use std::io;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use xxhash_rust::xxh3::Xxh3;
 
 use crate::config::project_config::sluggrs::{SluggrsConfig, SluggrsSnapshot};
 
 pub(super) struct SnapshotFonts {
-    pub(super) required: Vec<String>,
-    pub(super) optional: Vec<String>,
+    pub(super) required: Vec<PathBuf>,
+    pub(super) optional: Vec<PathBuf>,
 }
 
 impl SnapshotFonts {
     pub(super) fn resolve(project_root: &Path, snapshot: &SluggrsSnapshot) -> Self {
-        let resolve = |fonts: &[String]| {
-            fonts
-                .iter()
-                .map(|path| project_root.join(path).display().to_string())
-                .collect()
-        };
+        let resolve = |fonts: &[String]| fonts.iter().map(|path| project_root.join(path)).collect();
         Self {
             required: resolve(&snapshot.fonts),
             optional: resolve(snapshot.optional_fonts.as_deref().unwrap_or_default()),
         }
     }
 
-    pub(super) fn fingerprint(
-        &self,
-        project_root: &Path,
-        config: &SluggrsConfig,
-    ) -> Option<String> {
+    pub(super) fn fingerprint(&self, config: &SluggrsConfig) -> Option<String> {
         let policy = config.comparison_policy();
         let mut hash = Xxh3::new();
         hash.update(b"sluggrs-inputs-v1");
@@ -44,9 +36,11 @@ impl SnapshotFonts {
         for (required, fonts) in [(true, &self.required), (false, &self.optional)] {
             hash.update(&(fonts.len() as u64).to_be_bytes());
             for path in fonts {
-                hash.update(&(path.len() as u64).to_be_bytes());
-                hash.update(path.as_bytes());
-                match font_digest(&project_root.join(path))? {
+                // Native bytes keep the existing digest for UTF-8 paths.
+                let bytes = path.as_os_str().as_bytes();
+                hash.update(&(bytes.len() as u64).to_be_bytes());
+                hash.update(bytes);
+                match font_digest(path)? {
                     Some(digest) => {
                         hash.update(&[1]);
                         hash.update(&digest.to_be_bytes());

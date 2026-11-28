@@ -2011,7 +2011,9 @@ Each test lane resolves the target once, when its environment is decided
 (`resolve_sweep_target` in `src/check_cmd/prepare.rs`, over
 `SweepTarget::resolve` in `src/target_platform.rs`). brokkr finds the
 compiler cargo would run by cargo's precedence (`RUSTC`, `CARGO_BUILD_RUSTC`,
-`build.rustc`, `rustc`) under the sweep's env. Through that compiler:
+`build.rustc`, `rustc`) under the sweep's env. brokkr runs these queries
+directly, without Cargo's wrappers or config `[env]`, so a wrapper that
+changes the sysroot can produce a different runtime libdir in Cargo:
 
 - the sysroot must hold the triple's standard library
 - `rustc --print cfg --target` gives the triple's cfg facts

@@ -67,7 +67,7 @@ pub(super) fn preflight_with_rustflags_config(
     // All parts of this decision use the same config read. Cargo loads the
     // files again when it launches, so later edits are outside this preflight.
     let config_env = rustflags::merged_config_env(&files)?;
-    let probe = crate::target_platform::CargoProbe::new(build_root, env, &files, &config_env);
+    let probe = crate::target_platform::CargoProbe::new(build_root, env, &files, &config_env)?;
     let triple = probe.host_triple()?;
     // The cfg probe runs only when a cfg() runner needs it: it costs a
     // compiler spawn, and its flags must be readable.

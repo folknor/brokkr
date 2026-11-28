@@ -32,8 +32,8 @@ Reported by: config-cli-startup, host-fs-output, lock.
 ## HOST-007 - Non-UTF-8 paths survive some paths and change meaning on others
 
 Sites: `src/runnables.rs`, `src/passthrough_cmd.rs`, `src/build_purpose.rs`, `src/build_purpose/environment.rs`, `src/main_parts/bootstrap.rs`, `src/target_platform.rs`, `src/rustflags.rs`, `src/launch/probed.rs`, `src/bench/view.rs`.
-Sweep runtime environment paths, direct-test Cargo `[env]` overlays, the loader path and the compiler `sysroot` and `target-libdir` reports now reach direct launches as native bytes. Still open: the embedded nextest engine's two platform libdirs keep replacement text, since `nextest-runner` stores them as UTF-8 paths and rejects invalid UTF-8. Cargo JSON artifact and metadata paths carry only what Cargo reports as text. `src/sluggrs/cmd.rs` passes its output and executable paths lossily, and `src/sluggrs/inputs.rs` fingerprints font paths by their lossy spelling, so a sibling whose name maps to the same replacement text can supply the bytes.
-Enforcement: native paths through the sluggrs runner, and native libdirs upstream in nextest.
+Sweep runtime environment paths, direct-test Cargo `[env]` overlays, the loader path, the compiler `sysroot` and `target-libdir` reports, and the sluggrs executable, output and font paths now stay native bytes, and sluggrs fingerprints fonts by their path bytes. Still open, all on the other side of a wire: the embedded nextest engine's two platform libdirs keep replacement text, since `nextest-runner` stores them as UTF-8 paths. Cargo JSON artifact and metadata paths carry only what Cargo reports as text. The sluggrs snapshot example parses `std::env::args()`, so a non-UTF-8 output or font argument panics there. The reasons sit at each conversion site.
+Enforcement: native libdirs upstream in nextest, a lossless path field in Cargo's artifact and metadata formats, and `args_os` parsing in the sluggrs snapshot example.
 Reported by: cargo-integration, launch-and-install, bench.
 
 ## HOST-008 - CPU budgets are resolved independently by each consumer

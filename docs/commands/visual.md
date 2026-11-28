@@ -68,6 +68,9 @@ limits. Brokkr prints the reason for each item failure and stores it with
 the row for `report`. A failed child that exits or is killed by a signal
 includes bounded tails of its available diagnostic streams.
 
+Brokkr preserves filesystem path bytes when it starts sluggrs. The snapshot
+example's argument parser still requires UTF-8 for output and font paths.
+
 ### Completion
 
 Both projects record whether a visual run finished. At the end of the
@@ -90,7 +93,9 @@ Litehtml captures with a bundled Puppeteer script, which awaits
 fallback-font geometry. Brokkr requests a full-page screenshot immediately
 after reading the layout at the same viewport. Layout and screenshot use
 separate browser operations, so a fixture can change between them.
-Brokkr closes Chrome before writing the capture files.
+Brokkr runs Chrome in the capture script's process group. The capture
+deadline stops that group. The script waits for Chrome to exit before
+writing the capture files.
 
 Chrome runs the fixture's scripts and can request network resources, and
 capture runs it with sandboxing disabled, so capture fixtures only you
@@ -211,7 +216,8 @@ interval during an active publication.
 Older sidecars without digests remain usable if their artifacts validate.
 Capturing again records digests. A usable sidecar without a reference id
 gets an id and digests on the fixture's next run. A sidecar with an id field
-requires a nonempty string.
+requires a nonempty string. The sidecar and both artifacts must resolve to
+regular files.
 
 ## Approvals and width
 
@@ -271,6 +277,7 @@ and the padded canvas can have up to 65,536 pixels per edge and 16,777,216
 pixels in total (64 MiB of RGBA). An image or canvas over its limit produces
 a fixture or snapshot `ERROR`. Sluggrs checks these dimension limits before
 launching the renderer and reports a mismatched output size as `ERROR`.
+Each PNG input must resolve to a regular file.
 
 ## Element comparison
 
@@ -289,9 +296,10 @@ rather than flattering:
   parent". Sizes (`size_tolerance`, default 5px) are always absolute.
 - **`head` is filtered from both sides**: the `head` element and its
   subtree, matched by whole path segment, so `thead` is scored.
-- **Both dumps are required**. Each needs unique, nonempty paths and numeric
-  `x`, `y`, `w` and `h` values, and can be up to 32 MiB. An invalid or
-  oversized dump or a comparison with no scorable boxes yields `ERROR`.
+- **Both dumps are required**. Each must resolve to a regular file, contain
+  unique, nonempty paths and numeric `x`, `y`, `w` and `h` values, and be
+  at most 32 MiB. An invalid or oversized dump or a comparison with no
+  scorable boxes yields `ERROR`.
 - **`br` is filtered from both sides**: Chrome emits `br` boxes, and the
   pipeline folds line breaks into rich-text leaves and never will emit them.
 - **Chrome-only boxes on inline tags leave the denominator** as possible
@@ -416,8 +424,9 @@ all three subcommands. It isn't part of `brokkr test` or `brokkr check`.
 destination and rename it into place after a complete write. An
 interruption can leave the staging file and preserves the previous HTML
 until the rename. A destination symlink stays in place and brokkr publishes
-to its target. Other hard links to the previous file keep the previous
-bytes. Streams such as pipes and devices use a direct write.
+to its target, including targets with non-UTF-8 names. Other hard links to
+the previous file keep the previous bytes. Streams such as pipes and devices
+use a direct write.
 
 `prepare`, `html-extract` and `outline` check the HTML input path before
 setting up the script cache. `prepare` also checks the Ahem font path before

@@ -213,6 +213,8 @@ fn run_pipeline(
 
     output::litehtml_msg(&format!("  rendering {} ({width}px)", fixture.id));
 
+    // Output read limits apply after the render. The pipeline owns limits
+    // on its DOM, layout dump and pixmap before it allocates them.
     let captured = output::child::run_captured_in_group(
         binary_str,
         &args,
@@ -956,12 +958,16 @@ fn capture_fixture(
         Ok((args, child_path(&browser_cache)?))
     })?;
 
-    let captured = output::child::run_captured_in_group(
+    let captured = output::child::run_captured_in_group_with_options(
         "node",
         &args,
         project_root,
         &[("PUPPETEER_CACHE_DIR", browser_cache)],
         VISUAL_CHILD_DEADLINE,
+        output::child::ChildOptions {
+            cleanup_group_on_exit: true,
+            ..output::child::ChildOptions::DEFAULT
+        },
     )?;
 
     let stderr = String::from_utf8_lossy(&captured.stderr);

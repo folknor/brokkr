@@ -659,10 +659,14 @@ The guard follows these rules:
 
 Bare `brokkr guard` reports enrollment in cargo's home config and the
 general and workspace wrappers cargo selects from the current directory and
-environment. Each selection names its source. The report assumes cargo is
-invoked without command-line config overrides. `--install` also reports the
-selection after enrollment. Both report problems with the enrolled guard when
-they check its protocol. Locked commands warn about a stale enrolled guard.
+environment. Each selection shows the configured spelling and its source.
+An empty setting disables that wrapper. If the highest-priority file value
+has the wrong type, brokkr names that file even with a wrapper environment
+variable set.
+The report assumes cargo is invoked without command-line config overrides.
+`--install` also reports the selection after enrollment. Both report problems
+with the enrolled guard when they check its protocol. Locked commands warn
+about a stale enrolled guard.
 `--install` refuses to overwrite a wrapper brokkr didn't
 write (sccache, say), and `--remove` unsets brokkr's own. The command works
 with no `brokkr.toml`.

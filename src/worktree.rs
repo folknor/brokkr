@@ -567,12 +567,11 @@ fn sibling_link_present(slot: &Path, link: &Path, destination: &Path) -> Result<
 /// `../pbfhogg/crates/x`). A dependency climbing further than one level is an
 /// error: the slot is the only level brokkr controls.
 fn outside_path_deps(checkout: &Path) -> Result<Vec<OsString>, DevError> {
-    // Restrict the capped Git capture to manifests. A repository with enough
-    // manifests can still exceed the cap until Git can stream records.
     // Cargo config path overrides can come from outside the commit and use
     // Cargo's config-relative paths. This scan supplies links for manifest
     // declarations only.
-    let listing = crate::git::run_read(
+    let root = checkout.to_path_buf();
+    let manifests = crate::git::fold_nul_records(
         checkout,
         "ls-files Cargo.toml",
         [
@@ -589,63 +588,73 @@ fn outside_path_deps(checkout: &Path) -> Result<Vec<OsString>, DevError> {
             ("GIT_NOGLOB_PATHSPECS", "0"),
             ("GIT_ICASE_PATHSPECS", "0"),
         ],
-        crate::git::ReadDeadline::Standard,
+        Vec::new(),
+        move |manifests, record| {
+            manifests.push(manifest_path(&root, record)?);
+            Ok(())
+        },
     )?;
-    if listing.is_empty() {
-        return Ok(Vec::new());
-    }
-    let malformed = || {
-        DevError::ContractViolation(format!(
-            "git ls-files returned an invalid manifest listing in {}",
-            output::path(checkout)
-        ))
-    };
-    let records = listing.strip_suffix(b"\0").ok_or_else(malformed)?;
     let mut out = Vec::new();
-    for record in records.split(|byte| *byte == 0) {
-        let rel = Path::new(OsStr::from_bytes(record));
-        if rel.file_name() != Some(OsStr::new("Cargo.toml"))
-            || !rel
-                .components()
-                .all(|part| matches!(part, Component::Normal(_)))
-        {
-            return Err(malformed());
-        }
-        // Cargo starts at the checkout root and applies source overrides
-        // only from the workspace root.
-        let root_manifest = rel == Path::new("Cargo.toml");
-        let path = checkout.join(rel);
-        let manifest = match crate::manifest::read_manifest(&path) {
-            Ok(manifest) => manifest,
-            Err(error) if root_manifest && !path.is_symlink() => {
-                return Err(DevError::Config(error));
-            }
-            // A tracked fixture can be invalid, and a symlinked root manifest
-            // can need a sibling link first. Cargo checks the manifests it
-            // loads after placement.
-            Err(_) => continue,
-        };
-        let manifest_dir = rel.parent().unwrap_or(Path::new(""));
-        for dep in crate::manifest::dependency_paths(&manifest, root_manifest) {
-            match escape_of(manifest_dir, dep) {
-                Escape::Inside => {}
-                Escape::Sibling(name) => {
-                    if !out.contains(&name) {
-                        out.push(name);
-                    }
-                }
-                Escape::TooFar => {
-                    return Err(DevError::Refused(format!(
-                        "{} has a path dependency '{dep}' reaching more than one level above \
-                         the repository; a --commit worktree can only provide siblings of \
-                         the checkout",
-                        crate::output::path(rel)
-                    )));
-                }
-            }
-        }
+    for rel in manifests {
+        collect_sibling_deps(checkout, &mut out, &rel)?;
     }
     Ok(out)
+}
+
+fn manifest_path(checkout: &Path, record: &[u8]) -> Result<PathBuf, DevError> {
+    let rel = Path::new(OsStr::from_bytes(record));
+    if rel.file_name() != Some(OsStr::new("Cargo.toml"))
+        || !rel
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+    {
+        return Err(DevError::ContractViolation(format!(
+            "git ls-files returned an invalid manifest listing in {}",
+            output::path(checkout)
+        )));
+    }
+    Ok(rel.to_path_buf())
+}
+
+fn collect_sibling_deps(
+    checkout: &Path,
+    out: &mut Vec<OsString>,
+    rel: &Path,
+) -> Result<(), DevError> {
+    // Cargo starts at the checkout root and applies source overrides
+    // only from the workspace root.
+    let root_manifest = rel == Path::new("Cargo.toml");
+    let path = checkout.join(rel);
+    let manifest = match crate::manifest::read_manifest(&path) {
+        Ok(manifest) => manifest,
+        Err(error) if root_manifest && !path.is_symlink() => {
+            return Err(DevError::Config(error));
+        }
+        // A tracked fixture can be invalid, and a symlinked root manifest
+        // can need a sibling link first. Cargo checks the manifests it
+        // loads after placement.
+        Err(_) => return Ok(()),
+    };
+    let manifest_dir = rel.parent().unwrap_or(Path::new(""));
+    for dep in crate::manifest::dependency_paths(&manifest, root_manifest) {
+        match escape_of(manifest_dir, dep) {
+            Escape::Inside => {}
+            Escape::Sibling(name) => {
+                if !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+            Escape::TooFar => {
+                return Err(DevError::Refused(format!(
+                    "{} has a path dependency '{dep}' reaching more than one level above \
+                     the repository; a --commit worktree can only provide siblings of \
+                     the checkout",
+                    crate::output::path(rel)
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Where a path dependency lands relative to the repo root.

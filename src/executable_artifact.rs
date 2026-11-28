@@ -195,6 +195,9 @@ fn parse(stdout: &[u8]) -> Result<Vec<Record>, DevError> {
         if executable.is_null() {
             continue;
         }
+        // The artifact protocol supplies only a JSON string for the path.
+        // PathBuf preserves that spelling. Cargo would have to report native
+        // bytes in a lossless field before we could recover them here.
         let Some(exe) = executable.as_str() else {
             return Err(malformed("`executable` is not a string or null"));
         };

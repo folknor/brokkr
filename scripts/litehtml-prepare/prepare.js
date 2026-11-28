@@ -1041,13 +1041,16 @@ async function loadFixtureHtml(input, sourceCodeLocationInfo = false) {
 function writeFixtureHtml(output, html) {
 	fs.mkdirSync(path.dirname(output), { recursive: true });
 	// Follow final symlinks as writeFile does, even if the target is absent.
-	let target = output;
+	// Keep the link targets and staging paths as filesystem bytes.
+	const slash = 0x2f;
+	const parentPrefix = (file) => file.subarray(0, file.lastIndexOf(slash) + 1);
+	let target = Buffer.from(output);
 	let stat = fs.lstatSync(target, { throwIfNoEntry: false });
 	for (let links = 0; stat?.isSymbolicLink(); links++) {
 		if (links === 40) throw new Error(`too many symbolic links: ${output}`);
-		const link = fs.readlinkSync(target);
+		const link = fs.readlinkSync(target, { encoding: "buffer" });
 		// Keep ".." for the filesystem to resolve across parent symlinks.
-		target = path.isAbsolute(link) ? link : `${path.dirname(target)}${path.sep}${link}`;
+		target = link[0] === slash ? link : Buffer.concat([parentPrefix(target), link]);
 		stat = fs.lstatSync(target, { throwIfNoEntry: false });
 	}
 	// Device and pipe destinations have stream semantics. Replacing their
@@ -1058,7 +1061,8 @@ function writeFixtureHtml(output, html) {
 	}
 	if (stat) fs.accessSync(target, fs.constants.W_OK);
 
-	const staged = `${path.dirname(target)}${path.sep}.brokkr-html-${crypto.randomBytes(12).toString("hex")}.part`;
+	const name = `.brokkr-html-${crypto.randomBytes(12).toString("hex")}.part`;
+	const staged = Buffer.concat([parentPrefix(target), Buffer.from(name)]);
 	const fd = fs.openSync(staged, "wx", stat ? 0o600 : 0o666);
 	try {
 		try {

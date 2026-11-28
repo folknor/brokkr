@@ -11,6 +11,7 @@
 //! spawns `Cargo { phase }`. `supervise_group_leader` is the supervisor
 //! without capture, for a served process-group leader.
 
+use std::ffi::OsStr;
 use std::path::Path;
 use std::process::ExitStatus;
 use std::sync::atomic::Ordering;
@@ -313,26 +314,51 @@ pub fn run_captured_with_env(
 /// the supervisor stops the leader and any descendants that share its group.
 /// The wall runner rejects incomplete drains before returning either stream.
 pub(crate) fn run_captured_in_group(
-    program: &str,
-    args: &[&str],
+    program: impl AsRef<OsStr>,
+    args: &[impl AsRef<OsStr>],
     cwd: &Path,
     env: &[(&str, &str)],
     deadline: Duration,
 ) -> Result<CapturedOutput, DevError> {
+    run_captured_in_group_with_options(program, args, cwd, env, deadline, ChildOptions::DEFAULT)
+}
+
+/// Capture a plain child with native argv and an explicit group policy.
+pub(crate) fn run_captured_in_group_with_options(
+    program: impl AsRef<OsStr>,
+    args: &[impl AsRef<OsStr>],
+    cwd: &Path,
+    env: &[(&str, &str)],
+    deadline: Duration,
+    options: ChildOptions,
+) -> Result<CapturedOutput, DevError> {
+    use crate::process::spawn::{self, ChildPolicy};
+
+    let program = program.as_ref();
+    let label = program.to_string_lossy();
     let guard = crate::shutdown::SigtermGuard::install();
-    let run = run_captured_with_env_and_deadline(
-        program,
-        args,
-        cwd,
-        env,
-        deadline,
-        None,
-        ChildIsolation::ProcessGroup(&guard),
-    );
+    let isolation = ChildIsolation::ProcessGroup(&guard);
+    let run = (|| {
+        let start = Instant::now();
+        // Only the Cargo policy needs to interpret argv before spawn.
+        let mut command = ChildPolicy::plain().command(program, &[], Some(cwd), env, isolation)?;
+        command.args(args);
+        spawn::capture_stdio(&mut command);
+        let child = spawn::spawn(command, None)?;
+        collect_captured(
+            child,
+            &label,
+            start,
+            ChildLimit::Wall(deadline),
+            isolation,
+            options,
+            false,
+        )
+    })();
     if guard.leave() {
         return Err(DevError::Interrupted);
     }
-    Ok(run?.captured)
+    captured_without_incomplete_output(&label, run?, options)
 }
 
 /// [`run_captured_with_env_and_deadline`] keeping at most `cap` bytes of each
@@ -545,17 +571,20 @@ pub fn run_captured_with_idle_deadline(
     )
 }
 
+/// A consumer of raw stdout chunks on the pipe reader thread. Keep it free
+/// of blocking I/O so the supervisor can settle and join the reader.
+pub(crate) type StdoutSink = Box<dyn FnMut(&[u8]) + Send>;
+
 /// Read a pipe on a cancellable thread, stamping output time for idle limits.
 ///
-/// At most `cap` bytes are kept; the pipe is still read to its end past the
-/// cap, so a chatty child never blocks on a full pipe, but its memory cost is
-/// bounded. A caller that needs to know a stream overflowed passes a cap one
-/// past its own limit and compares the length.
+/// A sink receives each chunk in place of capture. The capture path keeps
+/// up to `cap` bytes and continues reading after that bound.
 fn drain_stamped<R>(
     pipe: R,
     start: Instant,
     last_output_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
     cap: usize,
+    mut sink: Option<StdoutSink>,
 ) -> Drain
 where
     R: std::io::Read + std::os::fd::AsRawFd + Send + 'static,
@@ -579,14 +608,18 @@ where
                 Ok(None) => return Some(DrainIssue::GraceExpired),
                 Err(_) => return Some(DrainIssue::ReadFailed),
             };
-            let Ok(mut b) = buf_t.lock() else {
-                return Some(DrainIssue::ReaderPanicked);
-            };
-            let room = cap.saturating_sub(b.len());
-            let take = n.min(room);
-            b.extend_from_slice(chunk.get(..take).unwrap_or_default());
-            if take < n {
-                truncated_t.store(true, Ordering::Release);
+            if let Some(sink) = &mut sink {
+                sink(&chunk[..n]);
+            } else {
+                let Ok(mut b) = buf_t.lock() else {
+                    return Some(DrainIssue::ReaderPanicked);
+                };
+                let room = cap.saturating_sub(b.len());
+                let take = n.min(room);
+                b.extend_from_slice(chunk.get(..take).unwrap_or_default());
+                if take < n {
+                    truncated_t.store(true, Ordering::Release);
+                }
             }
             let now = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
             // Either drain may publish after the other has sampled a later time.
@@ -681,7 +714,9 @@ pub(crate) fn supervise_child(
     options: ChildOptions,
     observe: impl FnMut(Wake) -> Option<String>,
 ) -> SupervisedChild {
-    supervise_child_capped(child, label, start, limit, isolation, options, observe)
+    supervise_child_with_stdout(
+        child, label, start, limit, isolation, options, observe, None,
+    )
 }
 
 /// How many bytes of each stream a captured run keeps.
@@ -756,6 +791,7 @@ fn start_drains(
     start: Instant,
     options: ChildOptions,
     last_output_ms: &std::sync::Arc<std::sync::atomic::AtomicU64>,
+    stdout_sink: Option<StdoutSink>,
 ) -> (Option<Drain>, Option<Drain>) {
     let stdout_thread = child.stdout.take().map(|pipe| {
         drain_stamped(
@@ -763,6 +799,7 @@ fn start_drains(
             start,
             std::sync::Arc::clone(last_output_ms),
             options.capture_cap.stdout,
+            stdout_sink,
         )
     });
     let stderr_thread = child.stderr.take().map(|pipe| {
@@ -771,6 +808,7 @@ fn start_drains(
             start,
             std::sync::Arc::clone(last_output_ms),
             options.capture_cap.stderr,
+            None,
         )
     });
 
@@ -819,7 +857,7 @@ fn wait_for_tick(
 
 #[allow(clippy::too_many_arguments)] // the supervisor's whole contract, one call
 #[allow(clippy::too_many_lines)] // one tick loop; its endings share the loop's locals
-fn supervise_child_capped(
+pub(crate) fn supervise_child_with_stdout(
     mut child: std::process::Child,
     label: &str,
     start: Instant,
@@ -827,12 +865,14 @@ fn supervise_child_capped(
     isolation: ChildIsolation<'_>,
     options: ChildOptions,
     mut observe: impl FnMut(Wake) -> Option<String>,
+    stdout_sink: Option<StdoutSink>,
 ) -> SupervisedChild {
     use std::sync::Arc;
     use std::sync::atomic::AtomicU64;
 
     let last_output_ms = Arc::new(AtomicU64::new(0));
-    let (stdout_thread, stderr_thread) = start_drains(&mut child, start, options, &last_output_ms);
+    let (stdout_thread, stderr_thread) =
+        start_drains(&mut child, start, options, &last_output_ms, stdout_sink);
 
     // An unrepresentable deadline includes the Duration::MAX sentinel used
     // by callers that leave the wall bound to an outer watchdog.
@@ -1106,7 +1146,7 @@ fn collect_captured(
     options: ChildOptions,
     allow_capture_truncation: bool,
 ) -> Result<DeadlineCapture, DevError> {
-    let run = supervise_child_capped(child, program, start, limit, isolation, options, |_| None);
+    let run = supervise_child(child, program, start, limit, isolation, options, |_| None);
     let classification = verdict(&run.ending, program, &run.stderr, Exits::SUCCESS);
     match (&run.ending, classification) {
         (_, IterationVerdict::Interrupted) => return Err(DevError::Interrupted),
@@ -2181,7 +2221,7 @@ mod tests {
         )
         .unwrap();
         let limit = Duration::from_millis(200);
-        let run = supervise_child_capped(
+        let run = supervise_child(
             child,
             "sleep",
             start,
@@ -2233,6 +2273,7 @@ mod tests {
             Instant::now(),
             Default::default(),
             1024,
+            None,
         );
         let drains = settle_drains(
             vec![None, Some(drain)],

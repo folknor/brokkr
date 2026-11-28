@@ -676,6 +676,9 @@ fn validate_path(field: &str, path: &Path) -> Result<(), String> {
 
 /// Typed workspace, target, package, and resolve facts with an index built
 /// once as JSON is deserialized.
+///
+/// Metadata format v1 reports paths as JSON strings. The projection retains
+/// Cargo's text. Lossless OS paths need a representation in the wire format.
 #[derive(Clone)]
 pub(crate) struct CargoMetadata {
     pub(crate) packages: Vec<CargoPackage>,

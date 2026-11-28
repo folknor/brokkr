@@ -5,6 +5,7 @@ use std::io::{self, BufRead, BufReader, BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::error::DevError;
+use crate::fs_probe::{LeafSymlinks, open_regular};
 use crate::output;
 
 pub(crate) struct PixelDiffResult {
@@ -83,8 +84,14 @@ pub(crate) struct DecodedPng {
 }
 
 fn decode_png(path: &Path) -> Result<DecodedPng, DevError> {
-    let file = File::open(path)
-        .map_err(|e| DevError::Verify(format!("cannot open {}: {e}", output::path(path))))?;
+    let (file, _) = open_regular(path, LeafSymlinks::Follow)
+        .map_err(|e| DevError::Verify(format!("cannot open {}: {e}", output::path(path))))?
+        .ok_or_else(|| {
+            DevError::Verify(format!(
+                "expected a regular PNG file at {}",
+                output::path(path)
+            ))
+        })?;
     decode_png_reader(BufReader::new(file), path)
 }
 

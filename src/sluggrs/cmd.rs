@@ -1,7 +1,7 @@
 //! Command dispatch for sluggrs visual snapshot testing.
 
 use std::collections::HashSet;
-use std::fs::File;
+use std::ffi::OsStr;
 use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -9,6 +9,7 @@ use crate::build;
 use crate::cli::VisualArgs;
 use crate::config::project_config::sluggrs::{SluggrsConfig, SluggrsSnapshot};
 use crate::error::DevError;
+use crate::fs_probe::{LeafSymlinks, open_regular};
 use crate::git;
 use crate::output::{self, VisualConsole};
 use crate::visual::db::{SnapshotBaseline, SnapshotRender};
@@ -86,8 +87,14 @@ fn resolve_snapshot<'a>(
 }
 
 fn read_image(path: &Path) -> Result<Option<Vec<u8>>, DevError> {
-    let mut file = match File::open(path) {
-        Ok(file) => file,
+    let (mut file, metadata) = match open_regular(path, LeafSymlinks::Follow) {
+        Ok(Some(opened)) => opened,
+        Ok(None) => {
+            return Err(DevError::Verify(format!(
+                "expected a regular PNG file at {}",
+                output::path(path)
+            )));
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
@@ -98,7 +105,7 @@ fn read_image(path: &Path) -> Result<Option<Vec<u8>>, DevError> {
             output::path(path)
         ))
     };
-    if file.metadata()?.len() > limit {
+    if metadata.len() > limit {
         return Err(too_large());
     }
     let mut bytes = Vec::new();
@@ -360,29 +367,29 @@ fn run_snapshot(
 
     let width_str = config.width.to_string();
     let height_str = config.height.to_string();
-    let output_str = output_png.display().to_string();
-    let binary_str = binary.display().to_string();
 
-    let mut args: Vec<&str> = vec![
-        "--id",
-        &snapshot.id,
-        "--output",
-        &output_str,
-        "--width",
-        &width_str,
-        "--height",
-        &height_str,
+    // The renderer's args() parser still needs upstream args_os support
+    // for non-UTF-8 path values. Keep the bytes through exec and sampling.
+    let mut args = vec![
+        OsStr::new("--id"),
+        OsStr::new(&snapshot.id),
+        OsStr::new("--output"),
+        output_png.as_os_str(),
+        OsStr::new("--width"),
+        OsStr::new(&width_str),
+        OsStr::new("--height"),
+        OsStr::new(&height_str),
     ];
 
     let fonts = SnapshotFonts::resolve(project_root, snapshot);
     for font in &fonts.required {
-        args.push("--font");
-        args.push(font);
+        args.push(OsStr::new("--font"));
+        args.push(font.as_os_str());
     }
 
     for font in &fonts.optional {
-        args.push("--optional-font");
-        args.push(font);
+        args.push(OsStr::new("--optional-font"));
+        args.push(font.as_os_str());
     }
 
     // Remove the previous output so a renderer that writes nothing cannot
@@ -401,14 +408,16 @@ fn run_snapshot(
         }
     }
 
+    // The comparison budget bounds the requested image. GPU texture and
+    // padded readback limits depend on the device selected by the renderer.
     if let Err(error) = compare::validate_fixed_png_request(config.width, config.height) {
         return record_error(&VisualFailure::from_error(Phase::Setup, &snap_dir, error)?);
     }
 
     output::sluggrs_msg(&format!("  rendering {}", snapshot.id));
-    let input_digest = fonts.fingerprint(project_root, config);
+    let input_digest = fonts.fingerprint(config);
     let captured = match output::child::run_captured_in_group(
-        &binary_str,
+        binary,
         &args,
         project_root,
         &[],
@@ -488,8 +497,8 @@ fn run_snapshot(
     // The child opens the font files itself. Matching reads on both sides
     // detect changes that persist across the render, but an exact receipt
     // for the bytes the renderer consumed has to come from the child.
-    let input_digest = input_digest
-        .filter(|before| fonts.fingerprint(project_root, config).as_ref() == Some(before));
+    let input_digest =
+        input_digest.filter(|before| fonts.fingerprint(config).as_ref() == Some(before));
 
     let policy = config.comparison_policy();
     let comparison = output::with_absolute_paths(|| -> Result<_, DevError> {
@@ -733,10 +742,11 @@ pub(crate) fn approve(
         ));
     }
 
-    // Each PNG is a tracked, self-contained baseline. A series of renames
-    // cannot publish all these paths atomically, and rollback could undo a
-    // concurrent Git or filesystem edit. Stage the whole batch first, then
-    // report exactly how many files were published if a rename fails.
+    // The per-snapshot paths are tracked, self-contained baselines and may
+    // resolve onto different filesystems. An atomic batch would need a new
+    // shared publication point and a migration of the Git-visible layout.
+    // Rollback could undo a concurrent Git or filesystem edit. Stage the
+    // whole batch, then report the published count if a rename fails.
     let total = prepared.len();
     for (published, approval) in prepared.into_iter().enumerate() {
         let id = approval.id;
@@ -818,8 +828,7 @@ fn prepare_approval<'a>(
     let input_digest = render
         .as_ref()
         .and_then(|render| render.input_digest.as_deref());
-    let current_inputs =
-        SnapshotFonts::resolve(project_root, snapshot).fingerprint(project_root, config);
+    let current_inputs = SnapshotFonts::resolve(project_root, snapshot).fingerprint(config);
     let Some(input_digest) =
         input_digest.filter(|digest| current_inputs.as_deref() == Some(*digest))
     else {
@@ -1062,7 +1071,7 @@ mod tests {
     #[test]
     fn encoded_png_limit_refuses_an_oversized_file_before_buffering() -> Result<(), DevError> {
         let path = crate::test_scratch::scratch_path("sluggrs_cmd", "oversized.png");
-        File::create(&path)?.set_len(compare::MAX_ENCODED_PNG_BYTES + 1)?;
+        std::fs::File::create(&path)?.set_len(compare::MAX_ENCODED_PNG_BYTES + 1)?;
         assert!(matches!(
             read_image(&path),
             Err(DevError::Verify(message)) if message.contains("file limit")

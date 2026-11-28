@@ -203,7 +203,7 @@ fn project_metadata(
                 } else {
                     Vec::new()
                 };
-                CargoProbe::new(root, env, &files, &config_env).host_triple()?
+                CargoProbe::new(root, env, &files, &config_env)?.host_triple()?
             }
         };
         let facts = TargetFacts::query(root, &triple, env, &files);

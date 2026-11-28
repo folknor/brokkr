@@ -459,8 +459,9 @@ fn build_platforms(
     Ok(BuildPlatforms { host, target })
 }
 
-// The engine represents libdirs as UTF-8 paths. Keep the historical
-// replacement spelling at that dependency boundary until it takes OS paths.
+// PlatformLibdir stores UTF-8 paths and treats raw invalid UTF-8 as an
+// unavailable probe. Keep the existing replacement spelling for both
+// platforms until the engine can carry OS paths into loader setup.
 fn nextest_libdir_bytes(path: &Path) -> Vec<u8> {
     path.to_string_lossy().into_owned().into_bytes()
 }

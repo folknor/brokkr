@@ -857,7 +857,21 @@ fn parse_cache_line(line: &str) -> Option<(String, FileStamp, Xxh128)> {
 /// Read every well-formed entry from the cache file. Missing or unreadable is
 /// an empty cache: the cache is an optimisation, never a source of truth.
 fn read_cache_file(path: &Path) -> std::collections::BTreeMap<String, (FileStamp, Xxh128)> {
-    std::fs::read_to_string(path)
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let mut text = String::new();
+    // Open without waiting on a FIFO and inspect the same descriptor we read.
+    std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .and_then(|mut file| {
+            if !file.metadata()?.is_file() {
+                return Ok(());
+            }
+            file.read_to_string(&mut text).map(|_| ())
+        })
+        .map(|()| text)
         .unwrap_or_default()
         .lines()
         .filter_map(parse_cache_line)
@@ -919,12 +933,20 @@ impl HashCache {
 
     fn try_save(&self) -> std::io::Result<()> {
         use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt as _;
         std::fs::create_dir_all(self.state.root())?;
         let lock = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
+            .custom_flags(libc::O_NONBLOCK)
             .open(self.state.hash_cache_lock_file())?;
+        if !lock.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "hash cache lock is not a regular file",
+            ));
+        }
         // SAFETY: `lock` is an open file descriptor owned for the duration of
         // the call; the lock is released when `lock` is dropped (closed).
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {

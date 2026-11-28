@@ -951,6 +951,10 @@ pub(super) fn run_iteration(
                 ..Default::default()
             }
         });
+        // Execute the original Cargo path even on repeats. The sweep recheck
+        // hashes that path at entry, and a later rename can change what it
+        // names. Executing a held descriptor would pin the inode across renames
+        // but change Linux's AT_EXECFN and script interpreter arguments.
         let report = run_one(
             test_runner::Launch::Direct {
                 program: &run.program,

@@ -832,6 +832,9 @@ Cargo captures keep up to 128 MiB. The `[cargo_env]` evaluator and
 `script_check` set smaller limits. The supervisor keeps draining a pipe
 after it reaches its limit and reports a capture error to the caller.
 
+Worktree admission streams the Git manifest and tree listings with a
+16 MiB limit per stdout record. Git's standard stderr capture limit applies.
+
 ## Hotpath JSON
 
 brokkr doesn't depend on the `hotpath` crate directly. It parses the JSON

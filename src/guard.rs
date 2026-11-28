@@ -25,8 +25,9 @@ use crate::build_info::companions::{GUARD, sibling_bin_dir};
 use crate::error::DevError;
 use crate::lockfile::{GUARD_HANDSHAKE_PREFIX, GUARD_INFO_ARG, GUARD_PROTOCOL};
 use crate::output;
+use crate::target_platform::{WrapperKind, WrapperSelection};
 
-const WRAPPER_KEY: &str = "rustc-wrapper";
+const WRAPPER_KEY: &str = WrapperKind::General.key();
 const GUARD_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 // The version and wire fields are shared with the standalone guard through
@@ -492,43 +493,21 @@ fn report_effective_wrappers() {
             return;
         }
     };
-    for (key, env_keys) in [
-        (WRAPPER_KEY, ["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"]),
-        (
-            "rustc-workspace-wrapper",
-            [
-                "RUSTC_WORKSPACE_WRAPPER",
-                "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
-            ],
-        ),
-    ] {
-        let setting = env_keys
-            .into_iter()
-            .find_map(|name| {
-                env.get_os(name)
-                    .and_then(|value| value.into_string().ok())
-                    .map(|value| (Some(value), name.to_owned()))
-            })
-            .or_else(|| {
-                files.iter().find_map(|(path, doc)| {
-                    let value = doc.get("build")?.as_table()?.get(key)?;
-                    let source = format!("build.{key} in {}", output::path(path));
-                    Some((value.as_str().map(str::to_owned), source))
-                })
-            });
-        match setting {
-            Some((Some(value), source)) if value.is_empty() => {
+    for kind in WrapperKind::ALL {
+        let key = kind.key();
+        match kind.select(env, &files) {
+            Ok(Some(WrapperSelection::Disabled(source))) => {
+                let source = source.description(key);
                 output::guard_msg(&format!("effective {key}: disabled by {source}"));
             }
-            Some((Some(value), source)) => {
+            Ok(Some(WrapperSelection::Enabled { value, source })) => {
+                let source = source.description(key);
                 output::guard_msg(&format!("effective {key}: {value:?} from {source}"));
             }
-            Some((None, source)) => {
-                output::guard_msg(&format!(
-                    "effective {key} unavailable: {source} must be a string"
-                ));
+            Ok(None) => output::guard_msg(&format!("effective {key}: none selected")),
+            Err(error) => {
+                output::guard_msg(&format!("effective {key} unavailable: {error}"));
             }
-            None => output::guard_msg(&format!("effective {key}: none selected")),
         }
     }
 }

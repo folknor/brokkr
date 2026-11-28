@@ -55,8 +55,8 @@ Reported by: convention-gates, cargo-integration, lock, config-cli-startup, host
 ## CARGO-023 - Probe freshness and executable identity are checked at different times
 
 Sites: `src/launch/probed.rs`, `src/main_parts/bootstrap.rs`.
-The launch helper now opens the executable, and its v2 receipt records device, inode and SHA-256, which the parent checks against the open build file and the snapshot. Paired `run --with` and `serve --with` builds still precede both probes, deliberately: with Cargo's shared uplift path, the final-state check is the guarantee for a colliding pair. Snapshot launches exec by path, as the `Program` contract in `src/runnables.rs` records. Still open: focused `test` repeats reopen the stored executable path on each iteration with no verified descriptor.
-Enforcement: carry the verified executable through the focused repeat loop into `Launch::Direct`.
+The launch helper now opens the executable, and its v2 receipt records device, inode and SHA-256, which the parent checks against the open build file and the snapshot. Paired `run --with` and `serve --with` builds still precede both probes, deliberately: with Cargo's shared uplift path, the final-state check is the guarantee for a colliding pair. Snapshot launches exec by path, as the `Program` contract in `src/runnables.rs` records. Focused `test` repeats also exec by path, deliberately: descriptor execution would change the child's AT_EXECFN and break or reshape interpreter scripts, as `src/test_cmd/run.rs` records. Still open: a rename between the pre-sweep hash and a repeat's spawn can select a different executable.
+Enforcement: an explicit change to the focused launch contract that passes the descriptor which supplied the content check to every repeat.
 Reported by: launch-and-install, test-runner.
 
 ## CARGO-025 - The launch helper implements host process policy by hand
@@ -115,13 +115,6 @@ Furnishing trusts an existing `.brokkr-target` and creates its destination. Disc
 Enforcement: a slot record with full identity and a verified allocation under a brokkr-owned cache root, with the link derived from it.
 Reported by: worktree-clean-git-deps, cargo-integration.
 
-## CARGO-041 - The worktree sibling-dependency resolver has its own manifest rules
-
-Sites: `src/worktree.rs`, `src/deps/workspace_dep.rs`.
-The sibling-manifest scan now asks Git for manifests through an explicit recursive pathspec, isolated from operator pathspec defaults, and keeps native path bytes. Cargo config path overrides are outside the scan, deliberately, as `src/worktree.rs` and `docs/commands/run.md` say. Still open: the inventory still goes through the capped capture, so a large enough index can fail admission.
-Enforcement: NUL-framed records streamed through the supervised Git runner, with a reducer per caller.
-Reported by: worktree-clean-git-deps.
-
 ## CARGO-043 - Worktree retention and removal depend on call order
 
 Sites: `src/context.rs`, `src/worktree_record.rs`, `src/worktree.rs`, `src/reservations/mod.rs`, `docs/brokkr.toml.md`.
@@ -132,8 +125,8 @@ Reported by: worktree-clean-git-deps, process-and-reservations, config-cli-start
 ## CARGO-046 - LFS admission speaks with more certainty than it has
 
 Sites: `src/worktree_lfs.rs`.
-The admission warning now previews native pointer path bytes and escapes malformed bytes as hex. Still open: the stored pointer path stays lossy text, since `deny_unknown_fields` on `Build` and `LfsPointer` rules out a new optional wire field, and the `ls-tree` inventory counts every record toward the 16 MiB capture cap.
-Enforcement: a nullable raw-path column in the local bench store, an opt-in wire version for raw paths, and the streamed Git inventory shared with the sibling-manifest scan.
+The admission warning now previews native pointer path bytes and escapes malformed bytes as hex, and the `ls-tree` inventory streams NUL records through the supervised Git runner with a per-record bound. Still open: the stored pointer path stays lossy text, since `deny_unknown_fields` on `Build` and `LfsPointer` rules out a new optional wire field.
+Enforcement: a nullable raw-path column in the local bench store and an opt-in wire version for raw paths.
 Reported by: worktree-clean-git-deps.
 
 ## CARGO-047 - Cleanup's ownership claims exceed its evidence
@@ -142,13 +135,6 @@ Sites: `reference/clean.md`, `src/clean/layout.rs`, `src/clean.rs`, `docs/comman
 Prefix matches claim any directory with a nonempty suffix. The retired library sweep accepts anything two levels under `scratch/library`. Legacy sibling slots are inferred from names. Pbfhogg's configured-input exclusion is lexical and covers only PBF and OSC, so an alias or case-folding filesystem defeats it. Pbfhogg scratch and worktrees go through the reservation gate, but rustflags, fixture and unification targets, hung snapshots, build snapshots and litehtml state are removed directly, though the docs describe run-artefact trees as gated. A real `--cargo` sweep runs first, and routine cleanup requires metadata, so a broken manifest blocks unrelated reclamation. The prose says clean runs in any project, but dispatch requires detection. Purge prints "removing" before knowing whether a lease prevents it, and several sweeps report a count without the root.
 Enforcement: a dedicated brokkr cache root, a typed cleanup plan with a read-only planning pass, module-level mutation access, and independent step results.
 Reported by: worktree-clean-git-deps, cargo-integration, process-and-reservations, visual-projects.
-
-## CARGO-050 - Deps graph projection has its own view of the host
-
-Sites: `src/deps/mod.rs`, `src/cargo/metadata.rs`, `src/deps/duplicate_version.rs`, `src/deps/focus.rs`.
-The differential fixture now covers a Linux-only optional dependency and a pair with a Linux Normal and an unconditional Dev declaration. Feature resolution stays one unfiltered snapshot, as `CargoMetadata::filtered_for_platform` and `docs/commands/deps.md` record. Still open: `deps` has no target option, so audit and focus always project for the host.
-Enforcement: an opt-in `--target TRIPLE` on `deps` passed to `deps::run_for_target`, keeping the host default.
-Reported by: worktree-clean-git-deps, cargo-integration.
 
 ## CARGO-052 - Crit baselines can describe a different tree from the one measured
 
@@ -160,6 +146,6 @@ Reported by: worktree-clean-git-deps, cargo-integration.
 ## CARGO-058 - Wrapper selection is modelled twice
 
 Sites: `src/target_platform.rs`, `src/guard.rs`.
-`target_platform::wrapper` resolves an executable for compiler probes, while `guard::report_effective_wrappers` reports the selection with its source and tells an empty setting from an absent one. In `configured_program`, a non-string `build.rustc-wrapper` in a nearer file falls through to a farther file, where Cargo errors and the guard report names a type error. The compiler probes also run the selected rustc directly while `CargoProbe` applies wrappers and Cargo config `[env]`, so a wrapper that picks another sysroot can make build and runtime probes describe different toolchains.
-Enforcement: one structured selector returning value, source and the empty versus absent case, used by both callers.
+Wrapper selection now has one owner, `WrapperKind::select` in `src/target_platform.rs`, used by the launch probe and the guard report. It keeps a malformed winning file value as an error and tells an empty setting from an absent one. Still open: `host_triple`, `differing_host`, `TargetFacts::query`, `SweepTarget::resolve` and `host_libdir` query the compiler directly, without wrappers or Cargo config `[env]`, deliberately, since a wrapper need not accept the standalone `--print` queries Cargo never sends. A wrapper that changes the sysroot can therefore make build and runtime probes describe different toolchains. `CargoProbe::host_triple` does not set `CARGO` as Cargo does for its `-vV` query, and `compiler` skips a present empty `RUSTC` that Cargo keeps as a path.
+Enforcement: a Cargo-side machine-readable report of effective host and target facts, sysroot and runtime libdir, or a faithful reproduction of Cargo's combined target query through the wrapper chain.
 Reported by: wave 15 fixers (lateral).

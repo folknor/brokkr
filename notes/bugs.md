@@ -37,12 +37,6 @@ Sites: `src/test_runner/plan.rs`.
 `BuildGate::wait` publishes `Expired` and wakes waiters before it runs the expiry hook, so a second waiter can see the terminal state and admit a permissive child before the first waiter records supersession.
 Reported by: wave 15 fixer (lateral).
 
-## BUG-189 - Some readers still open by name before checking the file type
-
-Sites: `src/preflight/digest.rs`, `src/build_info/companion_targets.rs`, `src/runnables.rs`, `src/launch/probed.rs`, `src/litehtml/compare.rs`, `src/litehtml/reference.rs`, `src/sluggrs/cmd.rs`, `scripts/litehtml-prepare/prepare.js`.
-The digest cache read and its lock open, the companion manifest read in the build script, `snapshot_executable`'s build source and `Probe::finish`'s receipt read all open with a blocking open, so a FIFO swapped in can wait there. Litehtml and sluggrs open layout and PNG files before their size checks, so a FIFO can block the parent after the child limit expired, and the litehtml reference checks leave a stat-to-open race. `writeFixtureHtml` reads symlink targets as strings, so a UTF-8 output link can lead to a non-UTF-8 target.
-Reported by: wave 15 fixers (lateral).
-
 ## BUG-190 - The test output fallback can replay malformed Cargo lines
 
 Sites: `src/test_runner/output.rs`.
@@ -60,3 +54,9 @@ Reported by: wave 15 fixer (lateral).
 Sites: `src/worktree.rs`, `src/git/tree_state.rs`.
 Worktree admission reads Git status through the capped capture before either inventory, so a big enough dirty listing fails on the cap instead of reaching the usual dirty-tree refusal.
 Reported by: wave 15 fixer (lateral).
+
+## BUG-193 - More readers still open by name or read past their size check
+
+Sites: `src/test_runner/plan.rs`, `src/launch/probed.rs`, `src/litehtml/cmd.rs`, `src/litehtml/reference.rs`, `src/visual/compare.rs`, `src/sluggrs/inputs.rs`.
+`FileHash::read` and `load_env` open by name with no regular-file check, so a FIFO swapped in stops focused test preparation or a saved serve environment read. `write_cached_file` reads its cache file with a blocking open. `read_meta` checks for a regular file but sets no size budget for the sidecar. `decode_png_reader` checks the encoded size before decoding, so a PNG growing in place can exceed it, and `font_digest` can read a growing font past the renderer's wall limit.
+Reported by: wave 18 fixers (lateral).

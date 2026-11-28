@@ -18,6 +18,10 @@ Ordinary Cargo streams have byte caps, but the test runner, newline assembly, sh
 
 Each bench child writes full stdout and stderr spools and can write a full report before its size is checked. Call count, scratch bytes, handles and sample duration have no aggregate cap, binding builds the full Cartesian product before rounds enforces its slot bound, and sidecar evidence is bounded per child only. Iteration-level quotas would check bounds before expansion and reads. Sites: `src/reservations/iteration.rs`, `src/bench/params.rs`, `src/bench/runner/rounds/mod.rs`, `src/bench/library.rs`, `src/bench/lua.rs`, `src/sidecar.rs`.
 
+## A target option for deps
+
+`deps` audit and focus always project the metadata graph for the host. A target option would project for another platform, through the same filter `cargo metadata --filter-platform` applies, which the live differential test already pins. Feature resolution would stay one unfiltered snapshot. Sites: `src/deps/mod.rs`, `src/cargo/metadata.rs`, `src/deps/focus.rs`, `docs/commands/deps.md`.
+
 ## Retention for durable stores
 
 `bench.db`, history and visual history are append-only; snapshots and rustflags caches accumulate until an explicit clean; the sidecar and results server log every repeat. A retention or archival policy per store (history is an operator decision), quotas for regenerable caches and rate-limited diagnostics would bound them. Sites: `src/bench/store/mod.rs`, `src/history.rs`, `src/visual/db.rs`, `src/runnables.rs`, `src/sidecar.rs`, `src/bin/results_server/http.rs`.

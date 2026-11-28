@@ -6,11 +6,12 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::error::{ChildFailureKind, DevError};
 use crate::output::child::{
-    ChildLimit, ChildOptions, DrainIssue, Exits, IterationVerdict, verdict,
+    ChildLimit, ChildOptions, DrainIssue, Exits, IterationVerdict, StdoutSink, verdict,
 };
 use crate::process::spawn::{self, ChildPolicy};
 use crate::shutdown::{ChildIsolation, SigtermGuard};
@@ -62,7 +63,78 @@ pub(crate) fn run_read(
         .current_dir(cwd)
         .args(args)
         .envs(env.iter().copied());
-    capture(command, cwd, operation, deadline)
+    capture(command, cwd, operation, deadline, None)
+}
+
+/// Reduce NUL-terminated stdout records in order. Publish the accumulator
+/// only after Git exits successfully and both pipes have drained.
+pub(crate) fn fold_nul_records<T: Send + 'static>(
+    cwd: &Path,
+    operation: &str,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    env: &[(&str, &str)],
+    initial: T,
+    mut reduce: impl FnMut(&mut T, &[u8]) -> Result<(), DevError> + Send + 'static,
+) -> Result<T, DevError> {
+    let state = Arc::new(Mutex::new((Ok(initial), Vec::new())));
+    let reader_state = Arc::clone(&state);
+    let label = format!("git {operation} in {}", crate::output::path(cwd));
+    let record_cap = ChildOptions::DEFAULT.capture_cap.stdout;
+    let mut command = ChildPolicy::plain_command("git");
+    command
+        .current_dir(cwd)
+        .args(args)
+        .envs(env.iter().copied());
+
+    let sink_label = label.clone();
+    // The supervisor joins the reader. Until then only that reader changes
+    // the accumulator. After a reducer error it still drains the pipe so
+    // Git's own failure, if any, takes precedence.
+    let sink: StdoutSink = Box::new(move |mut chunk: &[u8]| {
+        let Ok(mut state) = reader_state.lock() else {
+            return;
+        };
+        let (result, pending) = &mut *state;
+        let Ok(accumulator) = result else {
+            return;
+        };
+        while !chunk.is_empty() {
+            let end = chunk.iter().position(|byte| *byte == 0);
+            let len = end.unwrap_or(chunk.len());
+            if len >= record_cap - pending.len() {
+                *result = Err(DevError::ChildFailure {
+                    program: sink_label.clone(),
+                    failure: ChildFailureKind::CaptureLimit {
+                        stream: "stdout record",
+                        limit: record_cap,
+                    },
+                });
+                return;
+            }
+            pending.extend_from_slice(&chunk[..len]);
+            let Some(end) = end else {
+                return;
+            };
+            if let Err(error) = reduce(accumulator, pending) {
+                *result = Err(error);
+                return;
+            }
+            pending.clear();
+            chunk = &chunk[end + 1..];
+        }
+    });
+    capture(command, cwd, operation, ReadDeadline::Standard, Some(sink))?;
+    let (result, pending) = Arc::into_inner(state)
+        .ok_or_else(|| DevError::Internal(format!("{label}: stdout reader still owns its result")))?
+        .into_inner()
+        .map_err(|_| DevError::Internal(format!("{label}: stdout reducer panicked")))?;
+    let result = result?;
+    if !pending.is_empty() {
+        return Err(DevError::ContractViolation(format!(
+            "{label}: stdout ended inside a NUL record"
+        )));
+    }
+    Ok(result)
 }
 
 pub(crate) fn run_mutation(
@@ -84,7 +156,7 @@ pub(crate) fn run_mutation(
     // deadline here would leave that fallback unbounded. Keep mutations
     // interruptible through the existing shutdown path. A stall deadline
     // needs to be enforced by the operation that can identify the stall.
-    capture(command, cwd, operation, ReadDeadline::Unbounded)
+    capture(command, cwd, operation, ReadDeadline::Unbounded, None)
 }
 
 fn capture(
@@ -92,6 +164,7 @@ fn capture(
     cwd: &Path,
     operation: &str,
     deadline: ReadDeadline,
+    stdout_sink: Option<StdoutSink>,
 ) -> Result<Vec<u8>, DevError> {
     let label = format!("git {operation} in {}", crate::output::path(cwd));
     let (start, limit) = match deadline {
@@ -133,7 +206,7 @@ fn capture(
         },
         ..ChildOptions::DEFAULT
     };
-    let child = crate::output::child::supervise_child(
+    let child = crate::output::child::supervise_child_with_stdout(
         child,
         &label,
         start,
@@ -141,6 +214,7 @@ fn capture(
         isolation,
         options,
         |_| None,
+        stdout_sink,
     );
     let failure = match verdict(&child.ending, &label, &child.stderr, Exits::SUCCESS) {
         IterationVerdict::Counted => None,
@@ -302,7 +376,7 @@ mod tests {
         let root = crate::test_scratch::scratch("git_command", "missing_git");
         let mut command = ChildPolicy::plain_command(root.join("missing-git"));
         command.current_dir(&root).args(["status", "-z"]);
-        let result = capture(command, &root, "status", ReadDeadline::Standard);
+        let result = capture(command, &root, "status", ReadDeadline::Standard, None);
         assert!(matches!(
             result,
             Err(DevError::Spawn { program, error })

@@ -45,9 +45,15 @@ and approval records stay readable.
 The common PNG decoder keeps one RGBA buffer per input and expands packed
 samples in place. It preserves the byte representation used for approval
 fingerprints for the previously supported 8-bit direct-color formats,
-which include explicit alpha and ignore transparency metadata. Brokkr
-streams one padded row at a time into `diff.png`. It removes partial diffs
-after a write failure, and the next run clears a diff left by interruption.
+which include explicit alpha and ignore transparency metadata.
+
+Brokkr uses nonblocking opens for visual PNGs, layout dumps and Chrome
+sidecars and checks the file type on the descriptor. A stable symlink can
+resolve to a regular artifact. Brokkr verifies reference sizes and hashes
+or parses the contents on the same descriptors.
+
+Brokkr streams one padded row at a time into `diff.png`. It removes partial
+diffs after a write failure. The next run clears a diff left by interruption.
 See the pixel limits in `docs/commands/visual.md`.
 
 ## litehtml modules
@@ -88,11 +94,12 @@ without a stable sort's scratch allocation. The layout byte limit bounds
 the source data for the indexes and the list.
 
 The capture script reports its current phase on stderr, so a deadline
-diagnostic can name where it stopped. Brokkr supervises the Node process
-group. Puppeteer starts Chrome in a separate group, with its profile in
-capture staging. If the supervisor stops Node, the DevTools pipe closes
-and requests Chrome shutdown. Chrome can outlive Node if it cannot process
-the disconnect.
+diagnostic can name where it stopped. Node starts Chrome in the supervised
+process group and connects over the DevTools pipe using the pinned
+Puppeteer's transport. Puppeteer still selects the executable and default
+flags. Chrome puts its profile in capture staging. The supervisor also
+cleans up members of the group after Node exits. Descendants that leave the
+group need a kernel scope for containment.
 
 Capture enforces the layout byte limit before transferring the dump from
 Chrome. Publication, digest verification and scoring also bound their
@@ -102,6 +109,8 @@ fixture row. Private phase markers are excluded from stream diagnostics.
 
 The preprocessing commands stream UTF-8 chunks into Cheerio. They retain
 the parsed tree for selector matching, ancestor lookups and CSS rewrites.
+HTML publication uses byte paths when following symlink targets and staging
+beside the resolved destination.
 
 The `prepare` command lock serializes image cache writes. The script clears
 interrupted staging files by their cache filename pattern on startup.
@@ -164,8 +173,9 @@ The sluggrs code is split across these modules:
   through the same one-time import in `src/visual/db.rs`.
 - **`src/sluggrs/inputs.rs`** fingerprints resolved dimensions, scoring
   settings, and ordered required and optional fonts. It hashes the font
-  files through the paths passed to the renderer and records skipped
-  optional fonts.
+  path bytes and reads the files through the same paths passed to the
+  renderer. It records skipped optional fonts. UTF-8 paths retain their
+  previous fingerprint representation.
 
 ## sluggrs run and approval identity
 

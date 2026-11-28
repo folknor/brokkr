@@ -126,8 +126,8 @@ Reported by: visual-projects.
 ## STORE-043 - Visual child work is bounded per step only
 
 Sites: `src/output/child.rs`, `src/litehtml/capture.js`, `scripts/litehtml-prepare/prepare.js`, `src/main_parts/dispatch.rs`, `src/litehtml/compare.rs`.
-Capture now takes layout and body height in one evaluation followed at once by the screenshot, and closes Chrome before writing its files. The preprocessing scripts stream UTF-8 into Cheerio's parser. Still open: layout and screenshot can still see different frames. Puppeteer's launcher puts Chrome in its own process group, so a wedged browser can outlive the Node deadline. Sandboxing stays off with scripts and network on, the documented trusted-input boundary. The parsed tree and the full offender ranking stay in memory. Renderer-side allocation limits live in litehtml-rs and sluggrs, and no browser fidelity fixtures exist.
-Enforcement: a supervised Chrome launch or a shared kernel scope, a chosen frame-control policy with fidelity fixtures, and producer limits in the sibling tools.
+Capture now takes layout and body height in one evaluation followed at once by the screenshot, and Node now starts Chrome itself inside the supervised process group, so the deadline and interrupt reach the browser. The preprocessing scripts stream UTF-8 into Cheerio's parser. Still open: a Chrome descendant that detaches into its own group escapes that group. Layout and screenshot can still see different frames. Sandboxing stays off with scripts and network on, the documented trusted-input boundary. The parsed tree and the full offender ranking stay in memory. Renderer-side allocation limits live in litehtml-rs and sluggrs, and no browser fidelity fixtures exist. The launch uses `PipeTransport` from Puppeteer's exported internals, so a Puppeteer upgrade must recheck it.
+Enforcement: a delegated kernel scope for capture, a chosen frame-control policy with fidelity fixtures, and producer limits in the sibling tools.
 Reported by: visual-projects.
 
 ## Datasets
