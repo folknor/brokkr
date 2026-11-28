@@ -1,6 +1,7 @@
 //! Command dispatch for sluggrs visual snapshot testing.
 
-use std::io::{Cursor, Write};
+use std::fs::File;
+use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::build;
@@ -78,18 +79,35 @@ fn resolve_snapshot<'a>(
     config: &'a SluggrsConfig,
     id: &str,
 ) -> Result<&'a SluggrsSnapshot, DevError> {
-    if let Some(snapshot) = config.snapshot_by_id(id) {
-        return Ok(snapshot);
-    }
     engine::resolve_prefix(&config.snapshots, id)
 }
 
-fn read_image(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+fn read_image(path: &Path) -> Result<Option<Vec<u8>>, DevError> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let limit = compare::MAX_ENCODED_PNG_BYTES;
+    let too_large = || {
+        DevError::Verify(format!(
+            "PNG {} exceeds the {limit}-byte file limit",
+            output::path(path)
+        ))
+    };
+    if file.metadata()?.len() > limit {
+        return Err(too_large());
     }
+    let mut bytes = Vec::new();
+    let read = (&mut file).take(limit).read_to_end(&mut bytes)?;
+    if read as u64 == limit {
+        match file.read_exact(&mut [0]) {
+            Ok(()) => return Err(too_large()),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(Some(bytes))
 }
 
 fn image_digest(bytes: &[u8]) -> String {
@@ -324,7 +342,8 @@ fn run_snapshot(
         &height_str,
     ];
 
-    // Pass font paths.
+    // The renderer owns font reads and distinguishes required fonts from
+    // optional ones it can skip. Its errors become per-snapshot results.
     let font_strs: Vec<String> = snapshot
         .fonts
         .iter()
@@ -382,8 +401,12 @@ fn run_snapshot(
             return error_outcome();
         }
     };
-    let bytes = match std::fs::read(&output_png) {
-        Ok(bytes) => bytes,
+    let bytes = match read_image(&output_png) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            output::sluggrs_msg(&format!("  ERROR: {} (output.png is missing)", snapshot.id));
+            return error_outcome();
+        }
         Err(error) => {
             output::sluggrs_msg(&format!(
                 "  ERROR: {} (cannot read output.png: {error})",
@@ -401,17 +424,14 @@ fn run_snapshot(
         }
     };
 
+    let policy = config.comparison_policy();
     let comparison = (|| -> Result<_, DevError> {
         let Some((baseline, approved)) = read_baseline_for_run(db, &snapshot.id, &approved_png)?
         else {
             return Ok(None);
         };
-        let pixels = compare::compare_decoded(
-            &image,
-            &baseline,
-            &diff_png,
-            config.effective_pixel_fuzz_percent(),
-        )?;
+        let pixels =
+            compare::compare_decoded(&image, &baseline, &diff_png, policy.pixel_fuzz_percent)?;
         Ok(Some((pixels.diff_pct, approved)))
     })();
 
@@ -423,7 +443,7 @@ fn run_snapshot(
                 thresholds: status::ComparisonThresholds {
                     pixel: config.pixel_diff_threshold,
                     element: None,
-                    regression_tolerance: config.effective_regression_tolerance(),
+                    regression_tolerance: policy.regression_tolerance,
                 },
                 expected_fail: false,
                 approved: status::ApprovedScores {
@@ -690,10 +710,11 @@ pub(crate) fn status(project_root: &Path, sluggrs_config: &SluggrsConfig) -> Res
     ));
     output::sluggrs_msg(&format!("  {}", "\u{2500}".repeat(70)));
 
+    let policy = sluggrs_config.comparison_policy();
     for snapshot in &sluggrs_config.snapshots {
         print_snapshot_status(
             snapshot,
-            sluggrs_config.effective_regression_tolerance(),
+            policy.regression_tolerance,
             &approved_baseline_path(project_root, &snapshot.id),
             &db,
         )?;
@@ -861,6 +882,19 @@ mod tests {
         assert!(validate_output("snapshot", Some(&render), b"scored image").is_ok());
         assert!(validate_output("snapshot", Some(&render), b"replacement").is_err());
         assert!(validate_output("snapshot", None, b"scored image").is_err());
+    }
+
+    #[test]
+    fn encoded_png_limit_refuses_an_oversized_file_before_buffering() -> Result<(), DevError> {
+        let path = crate::test_scratch::scratch_path("sluggrs_cmd", "oversized.png");
+        File::create(&path)?.set_len(compare::MAX_ENCODED_PNG_BYTES + 1)?;
+        assert!(matches!(
+            read_image(&path),
+            Err(DevError::Verify(message)) if message.contains("file limit")
+        ));
+        std::fs::remove_file(&path)?;
+        assert!(read_image(&path)?.is_none());
+        Ok(())
     }
 
     #[test]

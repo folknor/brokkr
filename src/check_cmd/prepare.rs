@@ -1843,12 +1843,11 @@ pub(crate) fn snapshot_drift(snapshot: &Snapshot) -> Result<Vec<String>, DevErro
 /// The most files hashed at once, across the whole process: every snapshot
 /// or recheck, whoever takes it, draws on this one budget rather than
 /// bringing its own.
-fn hash_readers() -> &'static (std::sync::Mutex<usize>, std::sync::Condvar) {
-    static READERS: std::sync::OnceLock<(std::sync::Mutex<usize>, std::sync::Condvar)> =
-        std::sync::OnceLock::new();
+fn hash_readers() -> &'static (Budget, usize) {
+    static READERS: std::sync::OnceLock<(Budget, usize)> = std::sync::OnceLock::new();
     READERS.get_or_init(|| {
         let n = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get).clamp(1, 8);
-        (std::sync::Mutex::new(n), std::sync::Condvar::new())
+        (Budget::new(u32::try_from(n).unwrap_or(8)), n)
     })
 }
 
@@ -1857,45 +1856,32 @@ fn hash_readers() -> &'static (std::sync::Mutex<usize>, std::sync::Condvar) {
 /// a caller's next build still starts after its snapshot. A stop is checked
 /// before each file is taken; once one is seen the batch is `Interrupted`.
 fn hash_all(paths: &[String], site: HashSite) -> Result<Vec<std::io::Result<String>>, DevError> {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    if paths.len() <= 1 {
-        if crate::shutdown::is_shutdown_requested() {
-            return Err(DevError::Interrupted);
-        }
-        return Ok(paths.iter().map(|p| hash_file_at(site, Path::new(p))).collect());
-    }
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (budget, workers) = hash_readers();
     let next = AtomicUsize::new(0);
-    let stopped = AtomicBool::new(false);
     let slots: Vec<std::sync::Mutex<Option<std::io::Result<String>>>> =
         paths.iter().map(|_| std::sync::Mutex::new(None)).collect();
-    let (budget, freed) = hash_readers();
-    let workers = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get).clamp(1, 8);
-    std::thread::scope(|scope| {
-        for _ in 0..workers.min(paths.len()) {
-            scope.spawn(|| {
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(path) = paths.get(i) else { return };
-                    if crate::shutdown::is_shutdown_requested() {
-                        stopped.store(true, Ordering::Relaxed);
-                        return;
-                    }
-                    {
-                        let mut free = budget.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        while *free == 0 {
-                            free = freed.wait(free).unwrap_or_else(std::sync::PoisonError::into_inner);
-                        }
-                        *free -= 1;
-                    }
-                    let h = hash_file_at(site, Path::new(path));
-                    *budget.lock().unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
-                    freed.notify_one();
-                    *slots[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(h);
-                }
-            });
+    let work = || {
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(path) = paths.get(i) else { return };
+            let Ok(permit) = budget.acquire(1) else { return };
+            let hash = hash_file_at(site, Path::new(path));
+            drop(permit);
+            *slots[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hash);
         }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..(*workers).min(paths.len()) {
+            if let Err(error) = std::thread::Builder::new().spawn_scoped(scope, work) {
+                output::warn(&format!("snapshot hash worker could not start: {error}"));
+                break;
+            }
+        }
+        // The caller also drains the queue when no helper can start.
+        work();
     });
-    if stopped.load(Ordering::Relaxed) {
+    if crate::shutdown::is_shutdown_requested() {
         return Err(DevError::Interrupted);
     }
     Ok(slots

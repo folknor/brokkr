@@ -686,6 +686,8 @@ pub(crate) fn assemble_nextest_lane(
         )));
     }
 
+    // Keep the entire typed selection. A cap here would change which tests
+    // the configured lane can run, and an inventory prefix cannot certify it.
     // The engine's per-testcase verdicts, onto brokkr's units. `Selected` is
     // the only executing verdict; `Ignored` already encodes the
     // include-ignored policy; a verdict the ledger has no policy for refuses

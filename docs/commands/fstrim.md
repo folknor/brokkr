@@ -56,12 +56,12 @@ sudo or polkit is involved. `cargo install` puts a copy beside `brokkr`,
 which brokkr never runs, since any write to a file drops its
 capability.
 
-Install it once, root-owned, at the fixed path brokkr runs. This example
-uses the default `cargo install` bin directory.
+Install it once, root-owned, at the fixed path brokkr runs. Replace
+`BINDIR` with the directory where cargo installed brokkr and its helpers.
 
 ```sh
 sudo install -D -o root -g "$(id -gn)" -m 0750 \
-    ~/.cargo/bin/brokkr-fstrim /usr/local/libexec/brokkr-fstrim
+    "BINDIR/brokkr-fstrim" /usr/local/libexec/brokkr-fstrim
 sudo setcap cap_sys_admin+ep /usr/local/libexec/brokkr-fstrim
 ```
 

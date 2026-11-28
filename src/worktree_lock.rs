@@ -129,8 +129,9 @@ pub fn seed(live_root: &Path, slot: &Path, checkout: &Path) -> Result<Source, De
         });
     }
     let bytes = std::fs::read(&live_lock)?;
-    // Created exclusively, so a leftover at the staging path, a symlink
-    // above all, is never written through.
+    // The shared writer stages beside Cargo.lock, inside the checkout. An
+    // interrupted seed there could make the next pristine check refuse reuse.
+    // Stage in the slot and create the file exclusively to avoid following links.
     let staging = slot.join(STAGING);
     match std::fs::remove_file(&staging) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),

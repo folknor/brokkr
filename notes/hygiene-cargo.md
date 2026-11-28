@@ -76,15 +76,15 @@ Reported by: check-orchestration, test-runner.
 ## CARGO-009 - Metadata and rustc caches block and key on partial context
 
 Sites: `src/cargo/metadata.rs`, `src/cargo/rustc.rs`, `src/build.rs`, `src/test_code/graph.rs`, `src/runnables.rs`.
-Both hold their map mutex through spawn, wait and parse, so a slow probe blocks every other key. Failures are cached for the process. Keys include paths and some explicit env pairs but omit inherited environment, effective executable, config, tree generation and phase, so results are shared across callers with different attribution and after a reseed. `project_info` applies the worktree target override, but the direct workspace queries used by textlint and dependency rules don't. Bench target discovery bypasses the cache. Locked-metadata failures always suggest `brokkr deps`, even for fixtures. Invalid JSON loses root, query and executable.
-Enforcement: invocation-owned caches with per-key in-flight state, classified cacheable results, and caller context attached at the boundary. A test that blocks key A and proves key B completes.
+Both caches now synchronise per key, retry failures, key on inherited environment and overrides, share the worktree target override and name command and directory on error. A successful snapshot still survives an in-place change of executable, config or tree, since a full key needs those identities from the launch and worktree owners. The feature oracle separately memoises errors (`src/build_purpose/features.rs`), and a bench-discovery comment still describes failure caching (`src/runnables.rs`).
+Enforcement: executable, config and tree identity in the key.
 Reported by: convention-gates, cargo-integration, launch-and-install, test-runner, worktree-clean-git-deps.
 
 ## CARGO-010 - Metadata decoding turns missing facts into valid-looking facts
 
 Sites: `src/cargo/metadata.rs`, `src/check_cmd/fixture_lint/lock.rs`, `src/check_cmd/fixture_lint/mod.rs`.
-Path-driving fields default to empty strings (a missing target dir becomes an empty `PathBuf`). Missing resolution becomes an empty graph. Unknown dependency kinds collapse to `Unknown` and lose their spelling, and unknown source prefixes become registry sources. Kind spellings are kept in display, config parser and wire parser. The fixture lock parser treats a missing package list as empty. The seed path maps every main-lock read failure to "no main lock".
-Enforcement: separate workspace-only from resolved metadata at decode time, validate required paths and graph references, keep unknown wire values, and derive spellings from one enum.
+Live metadata now validates paths and graph references, fixture seeding tells absence from read failure, and unknown resolved kinds keep their spelling. Unrecognised source prefixes still land in the registry bucket, and the shared policy enums were not widened (dependency-rule and deps callers would change).
+Enforcement: an unknown source case, and spellings derived from one enum.
 Reported by: convention-gates, cargo-integration, worktree-clean-git-deps.
 
 ## CARGO-011 - Cargo JSON and diagnostics have several decoders
@@ -174,8 +174,8 @@ Reported by: launch-and-install, test-runner.
 ## CARGO-024 - The launch helper protocol is spelled on both sides
 
 Sites: `build.rs`, `src/launch/mod.rs`, `src/launch/helper_main.rs`, `src/launch/probed.rs`, `src/maintenance.rs`.
-Parent, build script, helper and cleaner each spell part of `brokkr-launch`, `--plan`, `--probe`, the peer basename and `.brokkr-plan` suffix, receipt suffix and contents, magic and tags, store names, and the plan size formula (12 MiB + 64 KiB, which agree today). The parent rejects a non-absolute peer executable while the helper checks only presence. The helper accepts repeated scalar tags as last-wins but rejects duplicate env entries. The build script lists supported architectures separately from the syscall code. Probe and receipt parse errors lack the record path, tag or position.
-Enforcement: a `core`-only protocol source compiled into both units and tracked as a build-script input, plus decoder rejection and round-trip tests against the real helper.
+A core-only `src/launch/protocol.rs` now shares the wire format and names across parent, helper, build script and cleaner, and the decoder refuses malformed plans with positioned errors. The build script still lists supported architectures apart from the syscall code, and the helper cache basename in `src/launch/helper.rs` is checked against the shared name rather than taken from it. The probe checks metadata by path before reopening the executable.
+Enforcement: take the cache basename from the protocol source.
 Reported by: cargo-integration, launch-and-install, process-and-reservations, bench, config-cli-startup, host-fs-output, worktree-clean-git-deps.
 
 ## CARGO-025 - The launch helper implements host process policy by hand
@@ -188,8 +188,8 @@ Reported by: launch-and-install, cargo-integration, config-cli-startup, host-fs-
 ## CARGO-026 - The launch receipt conflates arrival, exec and exit
 
 Sites: `src/launch/helper_main.rs`, `src/runnables.rs`.
-The helper reads `/proc/self/exe`, inspects arguments, builds the receipt path and opens it before writing `started`, and any of those can fail, so a missing receipt doesn't prove the helper never ran. The parent treats any content other than `started\n` as failure and waives a missing receipt for exit 101, which can't tell a Cargo failure from a program that returns 101. A failed `failed` append leaves `started`. Runtime narration prints before classification, and the runtime line can say the target finished when Cargo failed first.
-Enforcement: typed handoff states with a separate setup-failure channel, and a transcript test for missing, partial and failed handoffs.
+The receipt now distinguishes arrival, readiness to exec, setup failure and exec failure, and is classified before the runtime line. The exit-101 missing-receipt fallback stays so Cargo's rebuild exit code survives. A receipt can still be missing before the helper records arrival, and a failed failure-marker write followed by a failed truncate can leave the exec marker.
+Enforcement: a setup-failure channel independent of the receipt file.
 Reported by: launch-and-install.
 
 ## CARGO-027 - "Full environment" has three meanings
@@ -237,15 +237,15 @@ Reported by: launch-and-install, visual-projects.
 ## CARGO-033 - The build stamp format has several owners
 
 Sites: `src/build_info.rs`, `src/elf_section.rs`, `src/bin/results_server/identity.rs`, `src/version_cmd.rs`.
-Install and the results server both spell `.brokkr.build_info`, though both already use the shared ELF reader. The reader accepts any single line starting `sha `. The installer writes full hex plus `clean y|n`, and the formatter treats anything lacking ` clean y` as dirty, so malformed provenance shows as a real commit or dirt. The ELF reader needs 64-bit little-endian ELF with section headers and allocates the whole section table and a header-sized name table before range checks. Matching sections accumulate. Its self-reader needs `/proc/self/exe`. The server reimplements the xxh3 streaming loop.
-Enforcement: section id, `BuildStamp` codec and a bounded reader in the shared module, with golden ELF and malformed-stamp fixtures.
+`src/elf_section.rs` now owns the section name, `BuildStamp` codec and a bounded reader that covers both ELF classes and byte orders and refuses duplicates. The self-reader keeps `/proc/self/exe` deliberately (reopening by path can hash a replacement inode), and serve and deploy keep a local xxh3 streaming loop because `Xxh3`'s `io::Write` needs the crate's `std` feature. `--version` shows eight digits where Git abbreviates to nine.
+Enforcement: enable the xxh3 `std` feature and drop the loop.
 Reported by: launch-and-install, bench, results-server-and-stores, host-fs-output.
 
 ## CARGO-034 - Companion binary discovery has several owners
 
 Sites: `src/version_cmd.rs`, `src/guard.rs`, `src/fstrim.rs`, `src/cli/schema.rs`, Cargo targets.
-Version repeats the guard and server names and looks beside `current_exe`. Guard enrolment builds the sibling path itself, which can differ from the guard Cargo actually uses or the server actually deployed. The server name also appears in the Cargo target, clap metadata and two renderers. The fstrim install hint repeats `/usr/local/libexec/brokkr-fstrim` and assumes `~/.cargo/bin`.
-Enforcement: one packaging manifest for companion names and paths, with separate shipped and active identities.
+The CLI now shares companion names, the fstrim path and `companions::sibling_bin_dir`, and `--version` separates shipped from running server identity. Cargo target declarations remain a separate spelling (generating constants from `Cargo.toml` needs a build-script change), guard enrolment still edits Cargo's home config while the effective wrapper depends on each invocation, and enrolment serialises a non-UTF-8 executable path lossily.
+Enforcement: generate the companion constants from `Cargo.toml`.
 Reported by: launch-and-install, config-cli-startup, results-server-and-stores, process-and-reservations.
 
 ## CARGO-035 - Passthrough is a live parallel launch implementation
@@ -377,15 +377,15 @@ Reported by: worktree-clean-git-deps, cargo-integration.
 ## CARGO-054 - Rustdoc capability probe and launch resolution disagree
 
 Sites: `src/rustdoc_check.rs`, `src/rustflags.rs`, `src/check_cmd/diagnostics.rs`.
-The probe takes the first explicit `RUSTDOC`, then process `RUSTDOC` (UTF-8 only), then `rustdoc` on its PATH, and tries an empty value as a program. Launch config uses the last explicit value, keeps native strings, and also reads `CARGO_BUILD_RUSTDOC` and `build.rustdoc`. The probe runs without the sweep's PATH, toolchain or Cargo env, and a process-global `OnceLock<bool>` gives every sweep the first answer, which concurrent groups race for. Spawn failure, odd help text and nonzero exit all select rendering. The probe has no deadline, and its flags are spelled separately from execution's.
-Enforcement: probe the resolved executable with the resolved env, cache keyed by tool identity, and return supported, unsupported or failed with a reason.
+The probe now returns supported, unsupported or failed with a logged reason and shares flags with execution. It keeps the first-probe process cache, the legacy lookup and the phase deadline, because probing the launch-resolved tool could enable `--check` on a green sweep and trip the existing refusal for string-valued `build.rustdocflags`.
+Enforcement: resolve and probe the launch tool behind an explicit opt-in.
 Reported by: check-orchestration, convention-gates.
 
 ## CARGO-055 - Rustdoc freshness stamps write into Cargo's doc tree
 
 Sites: `src/check_cmd/diagnostics.rs`, `src/rustdoc_check.rs`, `src/target_namespace.rs`.
-The gate reconstructs `target[/triple]/doc/<crate>/index.html`, creates a placeholder or rewinds the mtime of an existing page, before checking whether Cargo succeeded or whether the unit got `--check`. The location comes from the sweep's explicit target only, so an ambient target, custom naming or proc-macro units misplace it. The existence test and write are separate, paths follow symlinks, and every file-operation failure disappears.
-Enforcement: a brokkr-owned target namespace for lint-only rustdoc, or freshness evidence in project state with Cargo owning its docs.
+Stamping now pins the target directory, skips symlinks and multiply linked files, creates placeholders exclusively and reports failures. It still uses inferred paths and can stamp reported units after a failed Cargo run or when `--check` was inert. Target reuse stays because a separate target can force cold builds under the five-minute ceiling.
+Enforcement: stamp only units Cargo reported as built with `--check`.
 Reported by: check-orchestration, convention-gates.
 
 ## CARGO-056 - Fixture lint state and isolation

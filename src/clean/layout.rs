@@ -5,6 +5,10 @@
 //! clean plan; clean does not infer ownership by decoding filenames.
 
 use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::io::{self, Write as _};
+use std::os::fd::AsRawFd as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 use crate::config;
@@ -14,8 +18,12 @@ pub(crate) const RUSTFLAGS_TARGET_PREFIX: &str = crate::target_namespace::RUSTFL
 /// The project-local state directory's name, relative to the project root.
 pub(crate) const PROJECT_STATE_DIR: &str = ".brokkr";
 
+const SELF_IGNORE_NAME: &str = ".gitignore";
 /// The state directory's own `.gitignore`: everything in it, itself included.
 const SELF_IGNORE: &[u8] = b"# Written by brokkr: per-host state.\n*\n";
+
+/// The snapshot writer prunes to this count after a successful capture.
+pub(crate) const TEST_HUNG_SNAPSHOTS_KEPT: usize = 16;
 
 /// Where script-bench iterations make their directories under a host's
 /// resolved scratch `scratch_dir` (`reference/bench-resources.md`, Placement
@@ -41,23 +49,48 @@ impl ProjectState {
         &self.root
     }
 
-    /// Create the state directory with a `.gitignore` of `*` inside it, as
-    /// pytest, ruff and venv do, so its logs and journals never show up in
-    /// `git status` or ride along on a `git add -A` in a repo that does not
-    /// ignore it, and do not read as code dirt to check's markdown-only
-    /// shortcut. An existing `.gitignore` is left alone. A file git already
-    /// tracks (a committed `results.db`) stays tracked under the rule.
-    pub(crate) fn ensure_self_ignored(&self) -> std::io::Result<()> {
-        std::fs::create_dir_all(&self.root)?;
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(self.root.join(".gitignore"))
-        {
-            Ok(mut file) => std::io::Write::write_all(&mut file, SELF_IGNORE),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-            Err(e) => Err(e),
+    pub(crate) fn self_ignore_file(&self) -> PathBuf {
+        self.root.join(SELF_IGNORE_NAME)
+    }
+
+    /// Publish a complete self-ignore marker before project-state writers
+    /// run. A marker already there may be operator-owned, including an
+    /// empty file or symlink, so leave its contents and location alone.
+    pub(crate) fn ensure_self_ignored(&self) -> io::Result<()> {
+        match fs::create_dir(&self.root) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
         }
+        // Pin the directory so a change to the path cannot send the marker
+        // into the target of a symlink.
+        let dir = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+            .open(&self.root)?;
+        let kind = dir.metadata()?.file_type();
+        if kind.is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "project state directory is a symlink",
+            ));
+        }
+        if !kind.is_dir() {
+            return Err(io::Error::from(io::ErrorKind::NotADirectory));
+        }
+        let pinned = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        let marker = pinned.join(SELF_IGNORE_NAME);
+        match fs::symlink_metadata(&marker) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let token = crate::lockfile::RunToken::try_mint()?;
+        let staging = pinned.join(format!(
+            "{SELF_IGNORE_NAME}.tmp-{}-{}",
+            std::process::id(),
+            token.as_str()
+        ));
+        publish_self_ignore(&staging, &marker)
     }
 
     pub(crate) fn results_db(&self) -> PathBuf {
@@ -156,6 +189,23 @@ impl ProjectState {
     pub(crate) fn litehtml(&self) -> LitehtmlLayout {
         LitehtmlLayout::new(&self.root)
     }
+}
+
+/// Linking publishes the complete inode and keeps any marker that appeared
+/// during setup. The shared replacement writer overwrites its destination.
+fn publish_self_ignore(staging: &Path, marker: &Path) -> io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(staging)?;
+    let result = file.write_all(SELF_IGNORE).and_then(|()| file.sync_all());
+    drop(file);
+    let result = result.and_then(|()| match fs::hard_link(staging, marker) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        other => other,
+    });
+    let cleanup = fs::remove_file(staging);
+    result.and(cleanup)
 }
 
 #[derive(Debug, Clone)]
@@ -497,10 +547,49 @@ mod tests {
         let root = crate::test_scratch::scratch("layout", "self_ignore");
         let state = ProjectState::new(&root);
         state.ensure_self_ignored().unwrap();
-        let ignore = state.root().join(".gitignore");
-        assert_eq!(std::fs::read(&ignore).unwrap(), SELF_IGNORE);
-        std::fs::write(&ignore, b"custom\n").unwrap();
-        state.ensure_self_ignored().unwrap();
-        assert_eq!(std::fs::read(&ignore).unwrap(), b"custom\n");
+        let ignore = state.self_ignore_file();
+        assert_eq!(fs::read(&ignore).unwrap(), SELF_IGNORE);
+        for custom in [b"custom\n".as_slice(), b"".as_slice()] {
+            fs::write(&ignore, custom).unwrap();
+            state.ensure_self_ignored().unwrap();
+            assert_eq!(fs::read(&ignore).unwrap(), custom);
+        }
+        assert_eq!(fs::read_dir(state.root()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn marker_publication_preserves_a_destination_that_appeared_first() {
+        let root = crate::test_scratch::scratch("layout", "self_ignore_collision");
+        let marker = root.join(SELF_IGNORE_NAME);
+        let staging = root.join("staged");
+        let missing = root.join("missing");
+        std::os::unix::fs::symlink(&missing, &marker).unwrap();
+        publish_self_ignore(&staging, &marker).unwrap();
+        assert_eq!(fs::read_link(marker).unwrap(), missing);
+        assert!(!missing.exists());
+        assert!(!staging.exists());
+    }
+
+    #[test]
+    fn marker_setup_leaves_a_symlinked_state_directory_alone() {
+        let root = crate::test_scratch::scratch("layout", "self_ignore_symlink");
+        let state = ProjectState::new(&root);
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, state.root()).unwrap();
+        let err = state.ensure_self_ignored().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read_link(state.root()).unwrap(), elsewhere);
+        assert_eq!(fs::read_dir(elsewhere).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn failed_marker_publication_removes_its_staging_file() {
+        let root = crate::test_scratch::scratch("layout", "self_ignore_publish_failure");
+        let staging = root.join("staged");
+        let marker = root.join("missing").join(SELF_IGNORE_NAME);
+        let err = publish_self_ignore(&staging, &marker).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(fs::read_dir(root).unwrap().count(), 0);
     }
 }

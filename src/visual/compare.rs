@@ -1,14 +1,19 @@
 //! Pixel comparison and artifact identity shared by visual subjects.
 
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::error::DevError;
+use crate::output;
 
 pub(crate) struct PixelDiffResult {
     pub(crate) diff_pct: f64,
 }
 
 /// IDs become one filesystem component under the project's artifact root.
+/// Keep the existing spelling and case: the same ID keys history and names
+/// published baselines. A stricter grammar or new storage key needs migration.
 pub(crate) fn validate_artifact_id(id: &str, kind: &str) -> Result<(), DevError> {
     if id.is_empty()
         || id == "."
@@ -22,10 +27,6 @@ pub(crate) fn validate_artifact_id(id: &str, kind: &str) -> Result<(), DevError>
     Ok(())
 }
 
-/// Default per-channel tolerance as a share of the 0-255 range; configurable
-/// per subject as `pixel_fuzz_percent`.
-pub(crate) const DEFAULT_PIXEL_FUZZ_PERCENT: u8 = 5;
-
 /// The largest per-channel difference still counted as a match: `percent`
 /// of 255, rounded to the nearest whole step (5% gives 13).
 fn fuzz_threshold(percent: u8) -> u8 {
@@ -33,15 +34,38 @@ fn fuzz_threshold(percent: u8) -> u8 {
     u8::try_from(step).unwrap_or(u8::MAX)
 }
 
-/// Load-time check for a `pixel_fuzz_percent` value.
-pub(crate) fn validate_fuzz_percent(section: &str, value: i64) -> Result<(), DevError> {
-    if (0..=100).contains(&value) {
-        Ok(())
-    } else {
-        Err(DevError::Config(format!(
-            "[{section}].pixel_fuzz_percent must be between 0 and 100, got {value}"
-        )))
+const MAX_PNG_EDGE: u32 = 65_536;
+const MAX_PNG_PIXELS: u64 = 16_777_216;
+const MAX_RGBA_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_ENCODED_PNG_BYTES: u64 = 128 * 1024 * 1024;
+
+fn rgba_size(width: u32, height: u32) -> Result<usize, String> {
+    let pixels = u64::from(width) * u64::from(height);
+    if width == 0 || height == 0 {
+        return Err("PNG dimensions must be nonzero".into());
     }
+    if width > MAX_PNG_EDGE || height > MAX_PNG_EDGE || pixels > MAX_PNG_PIXELS {
+        return Err(format!(
+            "PNG dimensions {width}x{height} exceed {MAX_PNG_EDGE} per edge or {MAX_PNG_PIXELS} pixels"
+        ));
+    }
+    usize::try_from(pixels)
+        .ok()
+        .and_then(|pixels| pixels.checked_mul(4))
+        .filter(|&bytes| bytes <= MAX_RGBA_BYTES)
+        .ok_or_else(|| format!("PNG dimensions {width}x{height} exceed the RGBA byte limit"))
+}
+
+fn zeroed_bytes(len: usize, path: &Path) -> Result<Vec<u8>, DevError> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).map_err(|error| {
+        DevError::Verify(format!(
+            "cannot allocate {len} bytes for {}: {error}",
+            output::path(path)
+        ))
+    })?;
+    buf.resize(len, 0);
+    Ok(buf)
 }
 
 pub(crate) struct DecodedPng {
@@ -52,152 +76,95 @@ pub(crate) struct DecodedPng {
 }
 
 fn decode_png(path: &Path) -> Result<DecodedPng, DevError> {
-    let file = std::fs::File::open(path)
-        .map_err(|e| DevError::Verify(format!("cannot open {}: {e}", crate::output::path(path))))?;
-    decode_png_from(std::io::BufReader::new(file), path, false)
+    let file = File::open(path)
+        .map_err(|e| DevError::Verify(format!("cannot open {}: {e}", output::path(path))))?;
+    decode_png_reader(BufReader::new(file), path)
 }
 
 pub(crate) fn decode_png_reader(
-    input: impl std::io::BufRead + std::io::Seek,
+    mut input: impl BufRead + Seek,
     path: &Path,
 ) -> Result<DecodedPng, DevError> {
-    decode_png_from(input, path, true)
-}
+    let seek_error = |e| DevError::Verify(format!("cannot seek PNG {}: {e}", output::path(path)));
+    let start = input.stream_position().map_err(seek_error)?;
+    let end = input.seek(SeekFrom::End(0)).map_err(seek_error)?;
+    if end.saturating_sub(start) > MAX_ENCODED_PNG_BYTES {
+        return Err(DevError::Verify(format!(
+            "PNG {} exceeds the {MAX_ENCODED_PNG_BYTES}-byte file limit",
+            output::path(path)
+        )));
+    }
+    input.seek(SeekFrom::Start(start)).map_err(seek_error)?;
+    let decode_error = |e| DevError::Verify(format!("invalid PNG {}: {e}", output::path(path)));
 
-fn decode_png_from(
-    input: impl std::io::BufRead + std::io::Seek,
-    path: &Path,
-    read_to_end: bool,
-) -> Result<DecodedPng, DevError> {
-    let decoder = png::Decoder::new(input);
-    let mut reader = decoder
-        .read_info()
-        .map_err(|e| DevError::Verify(format!("invalid PNG {}: {e}", crate::output::path(path))))?;
+    let mut decoder = png::Decoder::new(input);
+    let header = decoder.read_header_info().map_err(decode_error)?;
+    let (width, height) = header.size();
+    let rgba_len = rgba_size(width, height)
+        .map_err(|e| DevError::Verify(format!("{}: {e}", output::path(path))))?;
 
-    let info = reader.info();
-    let width = info.width;
-    let height = info.height;
-    let color_type = info.color_type;
-    let bit_depth = info.bit_depth;
-
-    let buf_size = reader.output_buffer_size().ok_or_else(|| {
-        DevError::Verify(format!(
-            "cannot determine buffer size for {}",
-            crate::output::path(path)
-        ))
-    })?;
-    let mut buf = vec![0u8; buf_size];
-    let output_info = reader.next_frame(&mut buf).map_err(|e| {
-        DevError::Verify(format!(
-            "PNG decode error {}: {e}",
-            crate::output::path(path)
-        ))
-    })?;
-    buf.truncate(output_info.buffer_size());
-    let text = if read_to_end {
-        reader.finish().map_err(|e| {
-            DevError::Verify(format!(
-                "PNG decode error {}: {e}",
-                crate::output::path(path)
-            ))
-        })?;
-        reader.info().uncompressed_latin1_text.clone()
+    // Preserve the RGBA bytes used by existing approvals. Eight-bit direct
+    // color has always ignored tRNS and kept explicit alpha as encoded.
+    // Set the identity explicitly rather than relying on the crate default.
+    let transformations = if header.bit_depth != png::BitDepth::Eight
+        || header.color_type == png::ColorType::Indexed
+    {
+        png::Transformations::normalize_to_color8()
     } else {
-        Vec::new()
+        png::Transformations::IDENTITY
     };
+    decoder.set_transformations(transformations);
+
+    let mut reader = decoder.read_info().map_err(decode_error)?;
+    let mut rgba = zeroed_bytes(rgba_len, path)?;
+    let frame = reader.next_frame(&mut rgba).map_err(decode_error)?;
+    if frame.width != width || frame.height != height {
+        return Err(DevError::Verify(format!(
+            "default PNG frame does not cover the canvas in {}",
+            output::path(path)
+        )));
+    }
+    reader.finish().map_err(decode_error)?;
+    expand_rgba(&mut rgba, frame.color_type);
 
     Ok(DecodedPng {
         width,
         height,
-        rgba: to_rgba(&buf, color_type, bit_depth)?,
-        text,
+        rgba,
+        text: reader.info().uncompressed_latin1_text.clone(),
     })
 }
 
-fn to_rgba(
-    buf: &[u8],
-    color_type: png::ColorType,
-    bit_depth: png::BitDepth,
-) -> Result<Vec<u8>, DevError> {
-    if bit_depth != png::BitDepth::Eight {
-        return Err(DevError::Verify(format!(
-            "unsupported bit depth: {bit_depth:?}"
-        )));
+/// The decoder wrote packed 8-bit samples at the start of a full RGBA buffer.
+/// Expand from the end so writes cannot overwrite samples still to be read.
+fn expand_rgba(buf: &mut [u8], color: png::ColorType) {
+    if color == png::ColorType::Rgba {
+        return;
     }
-
-    match color_type {
-        png::ColorType::Rgba => Ok(buf.to_vec()),
-        png::ColorType::Rgb => {
-            let pixel_count = buf.len() / 3;
-            let mut rgba = Vec::with_capacity(pixel_count * 4);
-            let (chunks, _rem) = buf.as_chunks::<3>();
-            for chunk in chunks {
-                rgba.extend_from_slice(chunk);
-                rgba.push(255);
-            }
-            Ok(rgba)
-        }
-        png::ColorType::Grayscale => {
-            let mut rgba = Vec::with_capacity(buf.len() * 4);
-            for &g in buf {
-                rgba.extend_from_slice(&[g, g, g, 255]);
-            }
-            Ok(rgba)
-        }
-        png::ColorType::GrayscaleAlpha => {
-            let pixel_count = buf.len() / 2;
-            let mut rgba = Vec::with_capacity(pixel_count * 4);
-            let (chunks, _rem) = buf.as_chunks::<2>();
-            for chunk in chunks {
-                rgba.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
-            }
-            Ok(rgba)
-        }
-        _ => Err(DevError::Verify(format!(
-            "unsupported color type: {color_type:?}"
-        ))),
+    let samples = color.samples();
+    for pixel in (0..buf.len() / 4).rev() {
+        let start = pixel * samples;
+        let rgba = match color {
+            png::ColorType::Rgb => [buf[start], buf[start + 1], buf[start + 2], 255],
+            png::ColorType::Grayscale => [buf[start], buf[start], buf[start], 255],
+            png::ColorType::GrayscaleAlpha => [buf[start], buf[start], buf[start], buf[start + 1]],
+            png::ColorType::Rgba | png::ColorType::Indexed => unreachable!("normalized PNG color"),
+        };
+        buf[pixel * 4..][..4].copy_from_slice(&rgba);
     }
 }
 
-fn pad_to_size(img: &DecodedPng, target_w: u32, target_h: u32) -> Vec<u8> {
-    if img.width == target_w && img.height == target_h {
-        return img.rgba.clone();
-    }
-
-    let tw = target_w as usize;
-    let th = target_h as usize;
-    let mut out = vec![255u8; tw * th * 4];
-    let src_stride = img.width as usize * 4;
-    let dst_stride = tw * 4;
-    let copy_w = (img.width as usize).min(tw) * 4;
-
-    for y in 0..(img.height as usize).min(th) {
-        let src_start = y * src_stride;
-        let dst_start = y * dst_stride;
-        out[dst_start..dst_start + copy_w]
-            .copy_from_slice(&img.rgba[src_start..src_start + copy_w]);
-    }
-    out
-}
-
-fn write_diff_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), DevError> {
-    let file = std::fs::File::create(path).map_err(|e| {
-        DevError::Verify(format!(
-            "cannot create diff image {}: {e}",
-            crate::output::path(path)
-        ))
-    })?;
-    let w = std::io::BufWriter::new(file);
-    let mut encoder = png::Encoder::new(w, width, height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder
-        .write_header()
-        .map_err(|e| DevError::Verify(format!("PNG encode error: {e}")))?;
-    writer
-        .write_image_data(rgba)
-        .map_err(|e| DevError::Verify(format!("PNG write error: {e}")))?;
-    Ok(())
+fn padded_row(image: &DecodedPng, y: usize) -> impl Iterator<Item = [u8; 4]> + '_ {
+    image
+        .rgba
+        .chunks_exact(image.width as usize * 4)
+        .nth(y)
+        .unwrap_or_default()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .chain(std::iter::repeat([255; 4]))
 }
 
 pub(crate) fn compare_pixels(
@@ -220,73 +187,229 @@ pub(crate) fn compare_decoded(
     diff_output: &Path,
     fuzz_percent: u8,
 ) -> Result<PixelDiffResult, DevError> {
-    let fuzz = fuzz_threshold(fuzz_percent);
-    let max_w = pipeline.width.max(reference.width);
-    let max_h = pipeline.height.max(reference.height);
-    let pipe_rgba = pad_to_size(pipeline, max_w, max_h);
-    let ref_rgba = pad_to_size(reference, max_w, max_h);
-
-    let total_pixels = u64::from(max_w) * u64::from(max_h);
-    let mut diff_pixels = 0u64;
-    let mut diff_rgba = vec![0u8; pipe_rgba.len()];
-    let pixel_count = (max_w as usize) * (max_h as usize);
-    for i in 0..pixel_count {
-        let base = i * 4;
-        let dr = pipe_rgba[base].abs_diff(ref_rgba[base]);
-        let dg = pipe_rgba[base + 1].abs_diff(ref_rgba[base + 1]);
-        let db = pipe_rgba[base + 2].abs_diff(ref_rgba[base + 2]);
-
-        if dr > fuzz || dg > fuzz || db > fuzz {
-            diff_pixels += 1;
-            diff_rgba[base..base + 4].copy_from_slice(&[255, 0, 0, 255]);
-        } else {
-            diff_rgba[base..base + 4].copy_from_slice(&[
-                ref_rgba[base] / 3,
-                ref_rgba[base + 1] / 3,
-                ref_rgba[base + 2] / 3,
-                255,
-            ]);
-        }
+    let width = pipeline.width.max(reference.width);
+    let height = pipeline.height.max(reference.height);
+    rgba_size(width, height).map_err(|e| {
+        DevError::Verify(format!(
+            "diff canvas for {}: {e}",
+            output::path(diff_output)
+        ))
+    })?;
+    let file = File::create(diff_output).map_err(|error| {
+        DevError::Verify(format!(
+            "cannot create diff image {}: {error}",
+            output::path(diff_output)
+        ))
+    })?;
+    let result = write_diff_png(
+        file,
+        diff_output,
+        (width, height),
+        pipeline,
+        reference,
+        fuzz_percent,
+    );
+    if result.is_err()
+        && let Err(error) = std::fs::remove_file(diff_output)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        output::warn(&format!(
+            "cannot remove incomplete diff image {}: {error}",
+            output::path(diff_output)
+        ));
     }
-    write_diff_png(diff_output, max_w, max_h, &diff_rgba)?;
-
-    let diff_pct = if total_pixels == 0 {
-        0.0
-    } else {
-        #[allow(clippy::cast_precision_loss)]
-        {
-            (diff_pixels as f64 / total_pixels as f64) * 100.0
-        }
-    };
+    let diff_pixels = result?;
+    let total_pixels = width * height;
+    let diff_pct = f64::from(diff_pixels) / f64::from(total_pixels) * 100.0;
     Ok(PixelDiffResult { diff_pct })
+}
+
+fn write_diff_png(
+    file: File,
+    path: &Path,
+    (width, height): (u32, u32),
+    pipeline: &DecodedPng,
+    reference: &DecodedPng,
+    fuzz_percent: u8,
+) -> Result<u32, DevError> {
+    let write_error = |e: io::Error| {
+        DevError::Verify(format!(
+            "cannot write diff image {}: {e}",
+            output::path(path)
+        ))
+    };
+    let encode_error =
+        |e| DevError::Verify(format!("PNG encode error {}: {e}", output::path(path)));
+    let mut encoder = png::Encoder::new(BufWriter::new(file), width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().map_err(encode_error)?;
+    let mut stream = writer.stream_writer().map_err(encode_error)?;
+
+    let fuzz = fuzz_threshold(fuzz_percent);
+    let mut row = zeroed_bytes(width as usize * 4, path)?;
+    let mut diff_pixels = 0;
+    for y in 0..height as usize {
+        let pairs = padded_row(pipeline, y).zip(padded_row(reference, y));
+        for (out, (pipe, reference)) in row.as_chunks_mut::<4>().0.iter_mut().zip(pairs) {
+            let [r, g, b, _] = reference;
+            if pipe[0].abs_diff(r) > fuzz
+                || pipe[1].abs_diff(g) > fuzz
+                || pipe[2].abs_diff(b) > fuzz
+            {
+                diff_pixels += 1;
+                *out = [255, 0, 0, 255];
+            } else {
+                *out = [r / 3, g / 3, b / 3, 255];
+            }
+        }
+        stream.write_all(&row).map_err(write_error)?;
+    }
+
+    stream.finish().map_err(encode_error)?;
+    writer.finish().map_err(encode_error)?;
+    Ok(diff_pixels)
 }
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::expect_used, clippy::panic)]
+
+    use std::io::Cursor;
+
     use super::*;
+    use crate::visual::policy::DEFAULT_PIXEL_FUZZ_PERCENT;
 
     #[test]
     fn fuzz_threshold_default_matches_the_former_constant() {
         assert_eq!(fuzz_threshold(DEFAULT_PIXEL_FUZZ_PERCENT), 13);
         assert_eq!(fuzz_threshold(0), 0);
         assert_eq!(fuzz_threshold(100), 255);
-        assert!(validate_fuzz_percent("x", 100).is_ok());
-        assert!(validate_fuzz_percent("x", 101).is_err());
-        assert!(validate_fuzz_percent("x", -1).is_err());
     }
 
     #[test]
-    fn to_rgba_rgb_input() {
-        let rgb = vec![255, 0, 0, 0, 255, 0];
-        let rgba = to_rgba(&rgb, png::ColorType::Rgb, png::BitDepth::Eight).expect("convert");
-        assert_eq!(rgba, vec![255, 0, 0, 255, 0, 255, 0, 255]);
+    fn rgba_expansion_preserves_rgb_and_grayscale_alpha() {
+        let mut rgb = [255, 0, 0, 0, 255, 0, 0, 0];
+        expand_rgba(&mut rgb, png::ColorType::Rgb);
+        assert_eq!(rgb, [255, 0, 0, 255, 0, 255, 0, 255]);
+
+        let mut gray = [128, 64, 32, 16, 0, 0, 0, 0];
+        expand_rgba(&mut gray, png::ColorType::GrayscaleAlpha);
+        assert_eq!(gray, [128, 128, 128, 64, 32, 32, 32, 16]);
     }
 
     #[test]
-    fn to_rgba_grayscale_input() {
-        let gray = vec![128, 64];
-        let rgba =
-            to_rgba(&gray, png::ColorType::Grayscale, png::BitDepth::Eight).expect("convert");
-        assert_eq!(rgba, vec![128, 128, 128, 255, 64, 64, 64, 255]);
+    fn decoder_normalizes_indexed_and_sixteen_bit_pngs() {
+        let mut palette_png = Vec::new();
+        let mut encoder = png::Encoder::new(&mut palette_png, 2, 1);
+        encoder.set_color(png::ColorType::Indexed);
+        encoder.set_depth(png::BitDepth::One);
+        encoder.set_palette(vec![7, 8, 9, 20, 30, 40]);
+        encoder.set_trns(vec![255, 128]);
+        let mut writer = encoder.write_header().expect("write indexed header");
+        writer
+            .write_image_data(&[0b0100_0000])
+            .expect("write indexed pixels");
+        writer.finish().expect("finish indexed PNG");
+
+        let mut gray_png = Vec::new();
+        let mut encoder = png::Encoder::new(&mut gray_png, 1, 1);
+        encoder.set_color(png::ColorType::Grayscale);
+        encoder.set_depth(png::BitDepth::Sixteen);
+        let mut writer = encoder.write_header().expect("write grayscale header");
+        writer
+            .write_image_data(&[0x42, 0xff])
+            .expect("write grayscale pixel");
+        writer.finish().expect("finish grayscale PNG");
+
+        let path = Path::new("normalized.png");
+        let palette = decode_png_reader(Cursor::new(palette_png), path).expect("read indexed PNG");
+        assert_eq!(palette.rgba, [7, 8, 9, 255, 20, 30, 40, 128]);
+        let gray = decode_png_reader(Cursor::new(gray_png), path).expect("read grayscale PNG");
+        assert_eq!(gray.rgba, [0x42, 0x42, 0x42, 255]);
+    }
+
+    #[test]
+    fn existing_rgb_png_keeps_its_opaque_normalized_pixels() {
+        let mut encoded = Vec::new();
+        let mut encoder = png::Encoder::new(&mut encoded, 1, 1);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_trns(vec![0, 7, 0, 8, 0, 9]);
+        let mut writer = encoder.write_header().expect("write RGB header");
+        writer
+            .write_image_data(&[7, 8, 9])
+            .expect("write RGB pixel");
+        writer.finish().expect("finish RGB PNG");
+
+        let image = decode_png_reader(Cursor::new(encoded), Path::new("legacy.png"))
+            .expect("read legacy RGB PNG");
+        assert_eq!(image.rgba, [7, 8, 9, 255]);
+    }
+
+    #[test]
+    fn oversized_ihdr_is_rejected_before_reading_image_data() {
+        let mut encoded = Vec::new();
+        let encoder = png::Encoder::new(&mut encoded, MAX_PNG_EDGE + 1, 1);
+        drop(encoder.write_header().expect("write IHDR"));
+        encoded.truncate(33);
+
+        let path = Path::new("oversized.png");
+        let result = decode_png_reader(Cursor::new(encoded), path);
+        let Err(error) = result else {
+            panic!("accepted an oversized IHDR");
+        };
+        assert!(error.to_string().contains("per edge"));
+    }
+
+    #[test]
+    fn image_and_canvas_limits_cover_edges_and_crossed_aspects() {
+        assert_eq!(rgba_size(4096, 4096).expect("at the limit"), MAX_RGBA_BYTES);
+        assert!(rgba_size(4096, 4097).is_err());
+        assert!(rgba_size(MAX_PNG_EDGE + 1, 1).is_err());
+        assert!(rgba_size(u32::MAX, u32::MAX).is_err());
+        assert!(rgba_size(0, 1).is_err());
+
+        let image = |width, height| DecodedPng {
+            width,
+            height,
+            rgba: vec![0; rgba_size(width, height).expect("individual image fits")],
+            text: Vec::new(),
+        };
+        let path = crate::test_scratch::scratch_path("visual_compare", "crossed_diff.png");
+        let result = compare_decoded(&image(8192, 1), &image(1, 8192), &path, 5);
+        let Err(error) = result else {
+            panic!("crossed dimensions exceeded the canvas limit");
+        };
+        assert!(error.to_string().contains("diff canvas"));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn diff_stream_preserves_padding_fuzz_and_alpha_rules() {
+        let pipeline = DecodedPng {
+            width: 2,
+            height: 1,
+            rgba: vec![13, 0, 0, 0, 254, 255, 255, 0],
+            text: Vec::new(),
+        };
+        let reference = DecodedPng {
+            width: 1,
+            height: 2,
+            rgba: vec![0, 0, 0, 255, 241, 255, 255, 255],
+            text: Vec::new(),
+        };
+        let dir = crate::test_scratch::scratch("visual_compare", "stream");
+        let path = dir.join("diff.png");
+        let diff = compare_decoded(&pipeline, &reference, &path, 5).expect("compare pixels");
+        assert!((diff.diff_pct - 25.0).abs() < f64::EPSILON);
+        let decoded = decode_png(&path).expect("read finished diff PNG");
+        assert_eq!((decoded.width, decoded.height), (2, 2));
+        assert_eq!(
+            decoded.rgba,
+            [
+                0, 0, 0, 255, 85, 85, 85, 255, 255, 0, 0, 255, 85, 85, 85, 255
+            ]
+        );
     }
 }

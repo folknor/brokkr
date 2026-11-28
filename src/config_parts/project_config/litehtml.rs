@@ -1,6 +1,9 @@
-use crate::error::DevError;
-use serde::Deserialize;
 use std::collections::HashSet;
+
+use serde::Deserialize;
+
+use crate::error::DevError;
+use crate::visual::policy::{self, ComparisonPolicy};
 
 const DEFAULT_FALLBACK_ASPECT_RATIO: f64 = 2.0;
 pub(crate) const DEFAULT_POSITION_TOLERANCE: f64 = 2.0;
@@ -44,11 +47,11 @@ pub struct LitehtmlConfig {
     pub element_match_threshold: f64,
     pub fallback_aspect_ratio: Option<f64>,
     /// Ratchet slack in percentage points; absent means
-    /// [`crate::visual::status::DEFAULT_REGRESSION_TOLERANCE`].
+    /// [`policy::DEFAULT_REGRESSION_TOLERANCE`].
     #[serde(default)]
     pub regression_tolerance: Option<f64>,
     /// Per-channel pixel tolerance, percent of 0-255; absent means
-    /// [`crate::visual::compare::DEFAULT_PIXEL_FUZZ_PERCENT`].
+    /// [`policy::DEFAULT_PIXEL_FUZZ_PERCENT`].
     #[serde(default)]
     pub pixel_fuzz_percent: Option<i64>,
     /// Element x/y tolerance in CSS px; absent means
@@ -114,6 +117,8 @@ impl LitehtmlConfig {
     /// invalid fixture ID or geometry setting fails even when that fixture is
     /// not selected by the current command.
     fn validate(&self) -> Result<(), DevError> {
+        // Keep the existing load contract for widths. The PNG budget is
+        // checked against the actual render when it is read.
         if self.viewport_width == 0 {
             return Err(DevError::Config(
                 "[litehtml].viewport_width must be greater than zero".into(),
@@ -126,7 +131,7 @@ impl LitehtmlConfig {
             ));
         }
         if let Some(fuzz) = self.pixel_fuzz_percent {
-            crate::visual::compare::validate_fuzz_percent("litehtml", fuzz)?;
+            policy::validate_fuzz_percent("litehtml", fuzz)?;
         }
         if let Some(limit) = self.offender_print_limit
             && limit < 0
@@ -141,7 +146,7 @@ impl LitehtmlConfig {
             ("size_tolerance", self.size_tolerance),
         ] {
             if let Some(value) = value {
-                crate::visual::status::validate_tolerance("litehtml", key, value)?;
+                policy::validate_tolerance("litehtml", key, value)?;
             }
         }
 
@@ -171,16 +176,8 @@ impl LitehtmlConfig {
             .unwrap_or(DEFAULT_FALLBACK_ASPECT_RATIO)
     }
 
-    pub fn effective_regression_tolerance(&self) -> f64 {
-        self.regression_tolerance
-            .unwrap_or(crate::visual::status::DEFAULT_REGRESSION_TOLERANCE)
-    }
-
-    /// Load-time validation guarantees 0..=100.
-    pub fn effective_pixel_fuzz_percent(&self) -> u8 {
-        self.pixel_fuzz_percent
-            .and_then(|p| u8::try_from(p).ok())
-            .unwrap_or(crate::visual::compare::DEFAULT_PIXEL_FUZZ_PERCENT)
+    pub(crate) fn comparison_policy(&self) -> ComparisonPolicy {
+        ComparisonPolicy::resolve(self.pixel_fuzz_percent, self.regression_tolerance)
     }
 
     pub fn effective_position_tolerance(&self) -> f64 {
@@ -204,10 +201,6 @@ impl LitehtmlConfig {
             .filter(|f| f.tags.iter().any(|t| t == suite))
             .collect()
     }
-
-    pub fn fixture_by_id(&self, id: &str) -> Option<&LitehtmlFixture> {
-        self.fixtures.iter().find(|f| f.id == id)
-    }
 }
 
 /// Parse the required `[litehtml]` section from the root table.
@@ -220,6 +213,27 @@ pub(crate) fn parse(table: &toml::Table) -> Result<LitehtmlConfig, DevError> {
         .try_into()
         .map_err(|e: toml::de::Error| DevError::Config(format!("litehtml: {e}")))?;
     config.validate()?;
+    policy::warn_nonfinite_threshold(
+        "[litehtml].pixel_diff_threshold",
+        config.pixel_diff_threshold,
+    );
+    policy::warn_nonfinite_threshold(
+        "[litehtml].element_match_threshold",
+        config.element_match_threshold,
+    );
+    for fixture in &config.fixtures {
+        for (key, value) in [
+            ("pixel_diff_threshold", fixture.pixel_diff_threshold),
+            ("element_match_threshold", fixture.element_match_threshold),
+        ] {
+            if let Some(value) = value {
+                policy::warn_nonfinite_threshold(
+                    format_args!("[litehtml] fixture {:?}.{key}", fixture.id),
+                    value,
+                );
+            }
+        }
+    }
     Ok(config)
 }
 
@@ -253,8 +267,8 @@ mod tests {
     #[test]
     fn comparison_policy_defaults_and_validation() {
         let cfg = parse_str(&format!("{BASE}viewport_width = 800\n")).unwrap();
-        assert_eq!(cfg.effective_regression_tolerance(), 0.5);
-        assert_eq!(cfg.effective_pixel_fuzz_percent(), 5);
+        assert_eq!(cfg.comparison_policy().regression_tolerance, 0.5);
+        assert_eq!(cfg.comparison_policy().pixel_fuzz_percent, 5);
         assert_eq!(cfg.effective_position_tolerance(), 2.0);
         assert_eq!(cfg.effective_size_tolerance(), 5.0);
         assert_eq!(cfg.effective_offender_print_limit(), 10);
@@ -264,8 +278,8 @@ mod tests {
              position_tolerance = 0.0\nsize_tolerance = 3.5\noffender_print_limit = 0\n"
         ))
         .unwrap();
-        assert_eq!(cfg.effective_regression_tolerance(), 1.0);
-        assert_eq!(cfg.effective_pixel_fuzz_percent(), 0);
+        assert_eq!(cfg.comparison_policy().regression_tolerance, 1.0);
+        assert_eq!(cfg.comparison_policy().pixel_fuzz_percent, 0);
         assert_eq!(cfg.effective_size_tolerance(), 3.5);
         assert_eq!(cfg.effective_offender_print_limit(), 0);
 
@@ -306,5 +320,42 @@ mod tests {
         let cfg = parse_str(body).unwrap();
         assert_eq!(cfg.fixtures[0].resolved_viewport_width(&cfg), 720);
         assert_eq!(cfg.fixtures[1].resolved_viewport_width(&cfg), 800);
+    }
+
+    #[test]
+    fn historical_widths_thresholds_and_case_sensitive_ids_still_load() {
+        let cfg = parse_str(
+            r#"[litehtml]
+viewport_width = 4294967295
+mode = "default"
+pixel_diff_threshold = nan
+element_match_threshold = 125.0
+
+[[litehtml.fixture]]
+id = "Mail"
+path = "mail.html"
+expected = "pass"
+element_match_threshold = -inf
+
+[[litehtml.fixture]]
+id = "mail"
+path = "mail.html"
+expected = "pass"
+pixel_diff_threshold = inf
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.fixtures.len(), 2);
+        let first = &cfg.fixtures[0];
+        let second = &cfg.fixtures[1];
+        assert_eq!(first.id, "Mail");
+        assert_eq!(second.id, "mail");
+        assert_eq!(first.resolved_viewport_width(&cfg), u32::MAX);
+        assert!(first.resolved_pixel_threshold(&cfg).is_nan());
+        let first_element = first.resolved_element_threshold(&cfg);
+        assert!(first_element.is_infinite() && first_element.is_sign_negative());
+        let second_pixel = second.resolved_pixel_threshold(&cfg);
+        assert!(second_pixel.is_infinite() && second_pixel.is_sign_positive());
+        assert!((second.resolved_element_threshold(&cfg) - 125.0).abs() < f64::EPSILON);
     }
 }

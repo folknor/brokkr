@@ -3,21 +3,19 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// How many recent run logs to keep, per kind. Enough that a watchdog-killed
-/// run survives the retries that follow it; bounded so the directory cannot
-/// grow without limit on a machine that runs `check` all day. Per kind, so a
-/// burst of `brokkr test` runs cannot evict the `check` log being investigated.
-const RUN_LOGS_KEPT: usize = 10;
-
 /// Retention policy for the human-readable run logs.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RunLogTunables {
     pub(crate) retained: usize,
+    pub(crate) history_bytes: u64,
     pub(crate) name_attempts: usize,
 }
 
+const RUN_LOGS_KEPT: usize = 10;
+
 pub(crate) const DEFAULT_RUN_LOG_TUNABLES: RunLogTunables = RunLogTunables {
     retained: RUN_LOGS_KEPT,
+    history_bytes: 256 * 1024 * 1024,
     name_attempts: 1_000,
 };
 
@@ -149,17 +147,26 @@ fn open_run_log_with(
             return;
         }
     };
-    // Prune only after creating the log. Even with a partial listing, each
-    // removal leaves enough later-sorting visible logs to fill the budget.
-    let prune_failures = remove_logs(logs_to_prune_with(
-        &before,
-        kind,
-        &current,
-        tunables.retained,
-    ));
+    // The renderer owns the live descriptor. Retention limits closed logs
+    // without truncating the live diagnostic record during a run.
+    let mut failures = Vec::new();
+    let prune = select_logs_to_prune(&before, kind, &current, tunables, |path| {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => Some(meta.len()),
+            Ok(_) => None,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                failures.push(format!(
+                    "could not size {}: {error}",
+                    crate::output::path(path)
+                ));
+                None
+            }
+        }
+    });
+    failures.extend(remove_logs(prune));
     crate::output::open_run_log(file);
-    // Reported once the log is open, so the run's own log records them.
-    for failure in prune_failures {
+    for failure in failures {
         crate::output::warn(&format!("{kind} run log retention: {failure}"));
     }
     let argv: Vec<String> = std::env::args().collect();
@@ -285,27 +292,51 @@ fn logs_to_prune(existing: &[PathBuf], kind: &str, current: &Path) -> Vec<PathBu
     logs_to_prune_with(existing, kind, current, DEFAULT_RUN_LOG_TUNABLES.retained)
 }
 
+#[cfg(test)]
 fn logs_to_prune_with(
     existing: &[PathBuf],
     kind: &str,
     current: &Path,
     retained: usize,
 ) -> Vec<PathBuf> {
+    let tunables = RunLogTunables {
+        retained,
+        ..DEFAULT_RUN_LOG_TUNABLES
+    };
+    select_logs_to_prune(existing, kind, current, &tunables, |_| Some(0))
+}
+
+fn select_logs_to_prune(
+    existing: &[PathBuf],
+    kind: &str,
+    current: &Path,
+    tunables: &RunLogTunables,
+    mut size: impl FnMut(&Path) -> Option<u64>,
+) -> Vec<PathBuf> {
     let mut logs: Vec<_> = existing
         .iter()
         .filter(|path| path.as_path() != current)
         .filter_map(|path| {
             let digits = run_log_digits(path, kind)?;
-            Some((stamp_order(digits), path))
+            let bytes = size(path)?;
+            Some(((stamp_order(digits), path), bytes))
         })
         .collect();
     // The path breaks ties between spellings of the same stamp.
-    logs.sort_unstable();
-    let count = logs.len().saturating_sub(retained.max(1) - 1);
-    logs.into_iter()
-        .take(count)
-        .map(|(_, path)| path.clone())
-        .collect()
+    logs.sort_unstable_by_key(|(key, _)| *key);
+    let mut slots = tunables.retained.saturating_sub(1);
+    let mut bytes_left = tunables.history_bytes;
+    let mut prune = Vec::new();
+    for ((_, path), bytes) in logs.into_iter().rev() {
+        if slots == 0 || bytes > bytes_left {
+            prune.push(path.clone());
+        } else {
+            slots -= 1;
+            bytes_left -= bytes;
+        }
+    }
+    prune.reverse();
+    prune
 }
 
 /// Return the decimal stamp of a log of this kind, with any zero padding.
@@ -455,6 +486,43 @@ mod tests {
             logs_to_prune_with(&logs, run_log_kind::TEST, &current, 2),
             vec![older, newer]
         );
+    }
+
+    #[test]
+    fn byte_retention_keeps_the_current_log_and_preserves_other_kinds() {
+        let kind = run_log_kind::CHECK;
+        let current = PathBuf::from("/x/check-1.log");
+        let newest = PathBuf::from("/x/check-9.log");
+        let oversized = PathBuf::from("/x/check-8.log");
+        let fits = PathBuf::from("/x/check-7.log");
+        let older = PathBuf::from("/x/check-6.log");
+        let other = PathBuf::from("/x/test-10.log");
+        let logs = [
+            current.clone(),
+            newest.clone(),
+            oversized.clone(),
+            fits,
+            older.clone(),
+            other,
+        ];
+        let tunables = RunLogTunables {
+            history_bytes: 6,
+            ..DEFAULT_RUN_LOG_TUNABLES
+        };
+        let prune =
+            select_logs_to_prune(
+                &logs,
+                kind,
+                &current,
+                &tunables,
+                |path| match run_log_digits(path, kind).unwrap() {
+                    "9" => Some(4),
+                    "8" => Some(100),
+                    "7" | "6" => Some(2),
+                    _ => None,
+                },
+            );
+        assert_eq!(prune, vec![older, oversized]);
     }
 
     #[test]

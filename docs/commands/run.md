@@ -61,15 +61,16 @@ The run then finds every unit fresh and compiles nothing, as a rule. Cargo
 revalidates its inputs, so a file saved during the build makes it rebuild,
 and that rebuild prints cargo's quiet output, uncaptured.
 
-When the run ends with a code, `run` prints `[run] NAME finished after X
-(exit CODE)`, in quiet mode too. The time runs from the launch to the end,
-not counting the build or the launch's preparation. On the plain path and
-under `--commit` it times the quiet `cargo run`, so it includes cargo's
-freshness check and any rebuild that check starts, and a non-zero code there
-can be cargo's own. Under `--with` it times the program alone. A stop accepted
-once the run is launched prints `[run] NAME interrupted`. A stop accepted
-during the build prints no `[run]` line, and brokkr reports a signal death
-as an error instead.
+When the run ends with a code, `run` checks any expected receipt before
+printing `[run] NAME finished after X (exit CODE)`, in quiet mode too.
+See How a program is launched for receipt failures. On the plain path and
+under `--commit`, the time covers the quiet `cargo run`, including its
+freshness check and any rebuild that check starts. Under `--with` the time
+covers the program alone.
+
+A stop accepted once the run is launched prints `[run] NAME interrupted`.
+A stop accepted during the build prints no `[run]` line, and brokkr reports
+a signal death as an error instead.
 
 brokkr's own output stays off stdout. Every line brokkr prints for `run`,
 the lock wait, the build, the target index and the runtime, goes to stderr.
@@ -166,13 +167,20 @@ inside it. brokkr carries it built in and writes it to
 looks up the helper in a writable cache, it removes partial copies left by
 interrupted writes.
 
-Each launch writes a plan file and a receipt under `~/.brokkr/launch/plans/`,
-outside every source and target tree, and removes both when it ends. The helper
-writes its receipt before anything else. A cargo that ends without one and
-exits 101 is taken as cargo's own failure, a rebuild it couldn't finish,
-and passed through. Something cargo ran in place of the helper and that
-exited 101 would look the same. Any other ending without a receipt is an
-error, since what ran, and in which environment, is then unknown.
+brokkr puts each launch's plan and receipt under `~/.brokkr/launch/plans/`,
+outside the source and target trees, and removes both when the launch ends.
+The helper records arrival after identifying its mode and plan path. It
+records entry into the exec phase and adds a failure marker if setup or
+execution fails. A configured runner decides whether to execute the target.
+
+If cargo exits 101 with an expected receipt missing, brokkr reports the
+missing receipt and passes through 101, the code cargo uses for a failed
+rebuild. A program cargo ran in place of the helper could also exit 101.
+The helper itself can fail before it writes a receipt.
+
+For every other exit code, a missing expected receipt is an error. An
+unreadable receipt, a malformed receipt or a receipt showing only arrival
+is also an error. brokkr reports these errors before any runtime summary.
 
 brokkr's runner is a `--config` value, cargo's highest config layer, and
 cargo never merges runner values: a higher layer replaces a lower one. So
@@ -206,9 +214,6 @@ will use. These configurations would defeat it, or make cargo refuse:
 With one of them, plain `run` says so and launches with plain `cargo run`,
 which still gives the program cargo's full launch setup. `run --commit`
 refuses, naming the configuration.
-
-The receipt says only that cargo reached the helper. With a runner, the
-runner decides whether to execute the program.
 
 `run --with`, script benches and `serve` launch snapshots directly. After
 building, brokkr asks `cargo run` to invoke the helper in probe mode. The
@@ -556,10 +561,10 @@ can detect a stale install from the file itself, without running it:
 objcopy --dump-section .brokkr.build_info=OUT BIN /dev/null
 ```
 
-`OUT` then holds one line, `sha FULL_COMMIT_ID clean Y_OR_N`, and a newline;
-`readelf -p .brokkr.build_info BIN` shows it too. A file with no such
-section has no known commit: it was built by plain cargo, installed before
-brokkr stamped, or one brokkr failed to stamp.
+`OUT` holds one line, `sha FULL_COMMIT_ID clean Y_OR_N`, followed by a
+newline. The commit has 40 or 64 hex digits, and the clean flag is `y` or
+`n`. `readelf -p .brokkr.build_info BIN` shows the line too. A file without
+this section has no recorded commit.
 
 A script reading the stamp should know two `objcopy` traps:
 
@@ -571,11 +576,10 @@ The last argument is where `objcopy` writes a copy of `BIN`. `/dev/null`
 discards it, and leaving it out rewrites `BIN` in place.
 
 Nothing in the build changes. After cargo installs the file, brokkr adds the
-section with `objcopy --add-section`, writing a copy beside it. It checks
-that the copy reads back exactly the stamp, then renames it over the
-original with its permissions. The section isn't loaded at run time. A
-project needs no code or config for it, but `objcopy` (binutils) must be on
-`PATH`.
+section with `objcopy --add-section`, writing a copy beside it. brokkr
+reads the copy's stamp itself and checks the exact bytes before renaming
+the copy over the original with its permissions. The section isn't loaded
+at run time. The project needs `objcopy` (binutils) on `PATH`.
 
 brokkr samples the commit and the clean bit once per package, under the
 lock and before the first cargo runs. It samples at the git top level of the
@@ -602,17 +606,20 @@ the command and names the bin.
 
 `brokkr --version` prints brokkr's own stamp and protocol. If the build
 finds its commit but cannot read Git status, it adds `-unknown` to the
-short hash. A line per helper follows: `brokkr-rustc-guard` and
-`brokkr-results-server` beside the running
-brokkr, and `brokkr-fstrim` at its fixed root-owned path. Each line gives
-the helper's stamped commit as a short hash, `-dirty` for an unclean tree.
-The stamp is read from the file, never by running it. The line notes a helper built
-from a different commit, or a helper that isn't installed or is unstamped.
-It then asks the user-wide `results_server` once, for a few seconds at most, and prints its
-stamp and protocol, noting a protocol or commit that differs from this
-brokkr's. An unconfigured or unreachable server is reported as such, and
-the command still exits 0. brokkr reads stamps itself, so the check after
-`objcopy` adds a section doesn't depend on `objcopy`'s own reading.
+short hash in the banner.
+
+The `shipped:` lines read the guard and results server beside the running
+brokkr. Which guard Cargo uses depends on that invocation's config and
+environment. The `helper:` line reads the privileged trim helper at its
+fixed root-owned path. brokkr reads these files without executing them.
+A valid stamp gives a short hash, adds `-dirty` for an unclean tree and
+flags a different commit. The lines also report missing files and unstamped
+builds. A malformed or duplicate stamp is reported as unreadable.
+
+The `server:` line reports the stamp and protocol from the running server
+named by the user-wide `results_server` setting. brokkr makes one request
+with a 10s deadline. The output flags a different commit or protocol and
+reports an unconfigured or unreachable server. The command exits 0.
 
 The stamp doesn't see:
 

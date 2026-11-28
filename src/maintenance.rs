@@ -17,6 +17,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::clean::layout::ProjectState;
+use crate::launch::protocol;
 use crate::lockfile::MaintenancePhase;
 use crate::output;
 
@@ -61,7 +62,7 @@ fn candidates_in(
     // command that wrote them runs; under a fresh hold every one is a killed
     // command's, and a probe record holds a recorded environment.
     if let Some(launch) = launch {
-        for store in ["plans", "probes"] {
+        for store in [protocol::PLANS_DIR, protocol::PROBES_DIR] {
             found.extend(children(&launch.join(store), |_| true));
         }
     }
@@ -84,7 +85,7 @@ fn candidates_in(
                 // `.brokkr-launch` is a file, and is why `.brokkr-peer` exists.
                 found.extend(
                     children(&snapshot.path(), |name| {
-                        name == ".brokkr-launch" || name == ".brokkr-peer"
+                        name == protocol::PEER_DIR || name == protocol::PEER_ALTERNATE_DIR
                     })
                     .into_iter()
                     .filter(|path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())),

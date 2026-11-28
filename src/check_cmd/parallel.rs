@@ -145,44 +145,55 @@ impl BinaryRun {
     }
 }
 
-/// A counting semaphore over the sweep's in-flight test budget.
+/// A counting semaphore for in-flight tests or artifact hash readers.
 ///
 /// Claims are clamped to the whole budget by the caller, so a binary can
 /// always eventually be admitted and the wait cannot deadlock on a claim
 /// larger than the pool.
-pub(crate) struct Budget {
+struct Budget {
     free: Mutex<u32>,
     released: Condvar,
 }
 
 impl Budget {
-    pub(crate) fn new(total: u32) -> Self {
+    fn new(total: u32) -> Self {
         Self {
             free: Mutex::new(total),
             released: Condvar::new(),
         }
     }
 
-    pub(crate) fn acquire(&self, n: u32) -> Result<(), DevError> {
-        let mut free = self
-            .free
-            .lock()
-            .map_err(|_| DevError::Build("test budget mutex poisoned".into()))?;
-        while *free < n {
-            free = self
-                .released
-                .wait(free)
-                .map_err(|_| DevError::Build("test budget mutex poisoned".into()))?;
-        }
-        *free -= n;
-        Ok(())
+    fn acquire(&self, n: u32) -> Result<BudgetPermit<'_>, DevError> {
+        self.acquire_until(n, crate::shutdown::is_shutdown_requested)
     }
 
-    pub(crate) fn release(&self, n: u32) {
-        if let Ok(mut free) = self.free.lock() {
-            *free += n;
-            self.released.notify_all();
+    fn acquire_until(&self, n: u32, stopped: impl Fn() -> bool) -> Result<BudgetPermit<'_>, DevError> {
+        let mut free = self.free.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if stopped() {
+                return Err(DevError::Interrupted);
+            }
+            if *free >= n {
+                *free -= n;
+                return Ok(BudgetPermit { budget: self, slots: n });
+            }
+            // Shutdown never takes this mutex or signals this condvar.
+            (free, _) = self.released
+                .wait_timeout(free, Duration::from_millis(100))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
+    }
+}
+
+struct BudgetPermit<'a> {
+    budget: &'a Budget,
+    slots: u32,
+}
+
+impl Drop for BudgetPermit<'_> {
+    fn drop(&mut self) {
+        *self.budget.free.lock().unwrap_or_else(std::sync::PoisonError::into_inner) += self.slots;
+        self.budget.released.notify_all();
     }
 }
 
@@ -468,7 +479,6 @@ fn run_parallel_sweep(
     let fanout_started = Instant::now();
 
     let pool = Budget::new(budget);
-    let mut runs: Vec<Result<BinaryRun, DevError>> = Vec::new();
     // A timeout cancels both running siblings and work not yet dequeued.
     let aborted = std::sync::atomic::AtomicBool::new(false);
     let extras = DirectExtras {
@@ -495,55 +505,43 @@ fn run_parallel_sweep(
     let finished = std::sync::atomic::AtomicU64::new(0);
     let total = planned.len() as u64;
     lane.progress(0, total);
-    std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for _ in 0..planned.len().min(usize::try_from(budget).unwrap_or(usize::MAX)) {
-            let pool = &pool;
-            let env_refs = &env_refs;
-            let aborted = &aborted;
-            let extras = &extras;
-            let queue = &queue;
-            let lane = &lane;
-            let lane_handle = &lane_handle;
-            let finished = &finished;
-            handles.push(scope.spawn(move || {
-                let mut completed = Vec::new();
-                loop {
-                    let next = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).next();
-                    let Some((run, slots)) = next else { break; };
-                    let out = match pool.acquire(*slots) {
-                        Err(error) => Err(error),
-                        Ok(()) => {
-                            let out = if aborted.load(std::sync::atomic::Ordering::SeqCst) {
-                                Ok(BinaryRun::skipped_after_abort(run.resolution, &run.planned.binary))
-                            } else {
-                                let _binary = crate::lockfile::activity::Activity::begin_under(
-                                    lane_handle,
-                                    format!("{}/{}", run.planned.binary.package, run.planned.binary.target),
-                                );
-                                run_one_binary(state_root, sweep, run, extras, runtime,
-                                    env_refs, *slots, tap, aborted)
-                            };
-                            let done = finished.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                            lane.progress(done, total);
-                            if out.as_ref().is_ok_and(|r| r.hung.is_some()) {
-                                aborted.store(true, std::sync::atomic::Ordering::SeqCst);
-                            }
-                            pool.release(*slots);
-                            out
-                        }
-                    };
-                    completed.push(out);
+    let work = || {
+        let mut completed = Vec::new();
+        loop {
+            let next = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).next();
+            let Some((run, slots)) = next else { break };
+            let permit = match pool.acquire_until(*slots, || {
+                crate::shutdown::is_shutdown_requested()
+                    || aborted.load(std::sync::atomic::Ordering::SeqCst)
+            }) {
+                Ok(permit) => Some(permit),
+                Err(error) if crate::shutdown::is_shutdown_requested() => {
+                    completed.push(Err(error));
+                    break;
                 }
-                completed
-            }));
+                Err(_) => None,
+            };
+            let out = if permit.is_none() || aborted.load(std::sync::atomic::Ordering::SeqCst) {
+                Ok(BinaryRun::skipped_after_abort(run.resolution, &run.planned.binary))
+            } else {
+                let _binary = crate::lockfile::activity::Activity::begin_under(
+                    &lane_handle,
+                    format!("{}/{}", run.planned.binary.package, run.planned.binary.target),
+                );
+                run_one_binary(state_root, sweep, run, &extras, runtime, &env_refs, *slots, tap, &aborted)
+            };
+            let done = finished.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            lane.progress(done, total);
+            if out.as_ref().is_ok_and(|r| r.hung.is_some()) {
+                aborted.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            drop(permit);
+            completed.push(out);
         }
-        for h in handles {
-            runs.extend(h.join().unwrap_or_else(|_| {
-                vec![Err(DevError::Build("a parallel test binary thread panicked".into()))]
-            }));
-        }
-    });
+        completed
+    };
+    let workers = planned.len().min(usize::try_from(budget).unwrap_or(usize::MAX));
+    let runs = run_parallel_workers(workers, &work);
 
     // Recorded before reporting, and for a red, aborted or interrupted sweep
     // too: every test that completed took the time it took. Per test name,
@@ -573,6 +571,36 @@ fn run_parallel_sweep(
     }
 
     report_runs(project_root, sweep, runs, fanout_started, build_elapsed, timings)
+}
+
+/// Every worker drains the same queue. A failed start reduces the fan-out,
+/// with the caller running the queue if no worker could start.
+fn run_parallel_workers(
+    workers: usize,
+    work: &(impl Fn() -> Vec<Result<BinaryRun, DevError>> + Sync),
+) -> Vec<Result<BinaryRun, DevError>> {
+    std::thread::scope(|scope| {
+        let panicked = || vec![Err(DevError::Build("a parallel test binary thread panicked".into()))];
+        let mut handles = Vec::new();
+        for _ in 0..workers {
+            match std::thread::Builder::new().spawn_scoped(scope, work) {
+                Ok(handle) => handles.push(handle),
+                Err(error) => {
+                    output::warn(&format!("parallel test worker could not start: {error}"));
+                    break;
+                }
+            }
+        }
+        if handles.is_empty() {
+            return std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+                .unwrap_or_else(|_| panicked());
+        }
+        let mut runs = Vec::new();
+        for handle in handles {
+            runs.extend(handle.join().unwrap_or_else(|_| panicked()));
+        }
+        runs
+    })
 }
 
 /// Warn when the plan put binaries beyond each other's reach: two binaries
@@ -867,18 +895,31 @@ mod parallel_lane_tests {
         }
     }
 
-    // The budget is a semaphore, not a counter of binaries: a claim is only
-    // admitted when the whole slice is free, and releasing wakes the waiter.
     #[test]
-    fn a_claim_waits_for_its_whole_slice_and_release_admits_it() {
+    fn a_budget_permit_returns_its_whole_slice_on_unwind() {
         let pool = Budget::new(8);
-        pool.acquire(5).unwrap();
-        pool.acquire(3).unwrap();
-        // Pool is now empty; prove the next claim is blocked by showing it
-        // succeeds only after a release.
-        pool.release(3);
-        pool.acquire(3).unwrap();
+        let first = pool.acquire_until(5, || false).unwrap();
+        let unwound = std::panic::catch_unwind(|| {
+            let _second = pool.acquire_until(3, || false).unwrap();
+            assert_eq!(*pool.free.lock().unwrap(), 0);
+            std::panic::resume_unwind(Box::new("worker failed"));
+        });
+        assert!(unwound.is_err());
+        assert_eq!(*pool.free.lock().unwrap(), 3);
+        let second = pool.acquire_until(3, || false).unwrap();
         assert_eq!(*pool.free.lock().unwrap(), 0);
+        drop((first, second));
+        assert_eq!(*pool.free.lock().unwrap(), 8);
+    }
+
+    #[test]
+    fn a_budget_wait_observes_stop_without_a_release() {
+        let pool = Budget::new(8);
+        let _permit = pool.acquire_until(5, || false).unwrap();
+        let checked = std::cell::Cell::new(false);
+        let result = pool.acquire_until(4, || checked.replace(true));
+        assert!(matches!(result, Err(DevError::Interrupted)));
+        assert_eq!(*pool.free.lock().unwrap(), 3);
     }
 
     fn v(args: &[&str]) -> Vec<String> {

@@ -18,14 +18,13 @@
 //! Under its own name, the first argument chooses:
 //!
 //! - `brokkr-launch --plan PLAN EXE ARGS...`: cargo's runner for a launch cargo
-//!   performs, with cargo's launch environment. First creates the receipt
-//!   `PLAN.receipt` holding `started`, before anything can fail, so a missing
-//!   receipt means cargo never ran the helper. Then applies the plan's `set`
+//!   performs, with cargo's launch environment. After finding its mode and
+//!   plan path, records arrival in `PLAN.receipt`. Then applies the plan's `set`
 //!   entries over the inherited environment and, when the plan names a `cwd`,
 //!   makes `EXE` absolute against the starting directory and changes to it.
 //!   Execs the plan's runner with `EXE ARGS...` as its arguments, or `EXE`
-//!   itself with `argv[0]` as cargo gave it. A failure after the receipt adds
-//!   `failed` to it.
+//!   itself with `argv[0]` as cargo gave it. The receipt records entry into the
+//!   exec phase and a separate failure marker if the helper errors out.
 //! - `brokkr-launch --probe OUT EXE ARGS...`: cargo's runner for a probe.
 //!   Writes the working directory, the executable path and the complete
 //!   environment cargo gave it to `OUT`, then exits 0 without running
@@ -36,8 +35,8 @@
 //!   (the peer's record) merged with its caller's changes: see
 //!   [`helper::compose_merge`].
 //!
-//! Plan format: the magic `brokkr-launch-plan-v1`, then `TAG VALUE` pairs, every
-//! token NUL-terminated. Tags: `cwd DIR`, `env inherit|merge`, `set
+//! Plan format: the magic in `protocol.rs`, then NUL-terminated `TAG VALUE`
+//! pairs. Tags: `cwd DIR`, `env inherit|merge`, `set
 //! KEY=VALUE` and `base KEY=VALUE` (each key at most once per tag), `keep
 //! KEY` and `pin KEY` (each key at most once, in one of the two), `runner
 //! ARG` (repeatable, in order) and `exe PATH`. brokkr writes it
@@ -51,8 +50,14 @@
 #![no_std]
 #![no_main]
 
+// Store names are used by the parent and its cleaner.
+#[allow(dead_code)]
+mod protocol;
+
 mod helper {
     use core::arch::{asm, naked_asm};
+
+    use crate::protocol::{self, EXEC_BUDGET, PLAN_MAX};
 
     // -----------------------------------------------------------------------
     // Syscalls
@@ -64,6 +69,7 @@ mod helper {
         pub const WRITE: usize = 1;
         pub const CLOSE: usize = 3;
         pub const EXECVE: usize = 59;
+        pub const FTRUNCATE: usize = 77;
         pub const GETCWD: usize = 79;
         pub const CHDIR: usize = 80;
         pub const EXIT_GROUP: usize = 231;
@@ -74,6 +80,7 @@ mod helper {
     #[cfg(target_arch = "aarch64")]
     mod nr {
         pub const GETCWD: usize = 17;
+        pub const FTRUNCATE: usize = 46;
         pub const CHDIR: usize = 49;
         pub const OPENAT: usize = 56;
         pub const CLOSE: usize = 57;
@@ -194,14 +201,26 @@ mod helper {
     /// The receipt's descriptor once created, so a failure can be recorded.
     static mut RECEIPT: Option<usize> = None;
 
-    /// One `brokkr-launch: WHAT[: DETAIL][ (errno N)]` line on stderr, a
-    /// `failed` line in the receipt if there is one, then 127.
+    /// Record the failure where possible, explain it on stderr and exit 127.
     fn die(what: &[u8], detail: &[u8], errno: isize) -> ! {
         // SAFETY: single-threaded; read once on the way out.
-        if let Some(fd) = unsafe { *(&raw const RECEIPT) } {
-            write_all(fd, b"failed\n");
+        if let Some(fd) = unsafe { *(&raw const RECEIPT) }
+            && !write_all(fd, protocol::RECEIPT_FAILED)
+        {
+            // Invalidate the receipt if we cannot record a failure. If this
+            // fails too, the parent may still see only the exec marker.
+            // SAFETY: the receipt descriptor was opened for writing.
+            let result = unsafe { syscall3(nr::FTRUNCATE, fd, 0, 0) };
+            write_all(2, protocol::HELPER_NAME.as_bytes());
+            let message: &[u8] = if result == 0 {
+                b": cannot record the failure; receipt cleared\n"
+            } else {
+                b": cannot record the failure or clear the receipt\n"
+            };
+            write_all(2, message);
         }
-        write_all(2, b"brokkr-launch: ");
+        write_all(2, protocol::HELPER_NAME.as_bytes());
+        write_all(2, b": ");
         write_all(2, what);
         if !detail.is_empty() {
             write_all(2, b": ");
@@ -224,13 +243,6 @@ mod helper {
     // address-space limit must still start the helper.
     // -----------------------------------------------------------------------
 
-    /// Linux's ceiling on one exec's argv and envp, strings and pointers
-    /// together: a quarter of the stack limit, never more than 6 MiB.
-    const EXEC_BUDGET: usize = 6 * 1024 * 1024;
-    /// Two environments at the exec ceiling (a peer plan's `base` and `set`)
-    /// plus the paths and tags; brokkr refuses to write a larger plan
-    /// (`PLAN_MAX` in `crate::launch`).
-    const PLAN_MAX: usize = 2 * EXEC_BUDGET + 64 * 1024;
     const PATH_MAX: usize = 4096;
     /// Pointers in argv or envp, or entries of a live environment: each costs
     /// an 8-byte pointer and at least one string byte of the exec budget, so
@@ -384,8 +396,6 @@ mod helper {
         runner: usize,
     }
 
-    const MAGIC: &[u8] = b"brokkr-launch-plan-v1";
-
     fn read_file(path: *const u8, buf: &mut [u8]) -> usize {
         // SAFETY: `path` is NUL-terminated.
         let fd = unsafe { syscall4(nr::OPENAT, AT_FDCWD, path as usize, O_RDONLY | O_CLOEXEC, 0) };
@@ -501,13 +511,12 @@ mod helper {
             pins: 0,
             runner: 0,
         };
-        let Some(body) = buf.strip_suffix(&[0]) else {
-            die(b"the plan is truncated", b"", 0);
+        let mut tokens = match protocol::tokens(buf, protocol::PLAN_MAGIC) {
+            Ok(tokens) => tokens,
+            Err(protocol::RecordError::Magic) => die(b"not a brokkr-launch plan", b"", 0),
+            Err(protocol::RecordError::Truncated) => die(b"the plan is truncated", b"", 0),
         };
-        let mut tokens = body.split(|&b| b == 0);
-        if tokens.next() != Some(MAGIC) {
-            die(b"not a brokkr-launch plan", b"", 0);
-        }
+        let mut explicit_env = false;
         let mut idx = 0;
         while let Some(tag) = tokens.next() {
             let Some(value) = tokens.next() else {
@@ -516,23 +525,31 @@ mod helper {
             idx += 1;
             let ptr = value.as_ptr();
             match tag {
-                b"cwd" => plan.cwd = Some(ptr),
-                b"exe" => plan.exe = Some(ptr),
-                b"env" => {
+                protocol::CWD if plan.cwd.is_none() => plan.cwd = Some(ptr),
+                protocol::EXE if plan.exe.is_none() => plan.exe = Some(ptr),
+                protocol::ENV if !explicit_env => {
+                    explicit_env = true;
                     plan.env = match value {
                         b"inherit" => EnvMode::Inherit,
-                        b"merge" => EnvMode::Merge,
+                        protocol::MERGE => EnvMode::Merge,
                         _ => die(b"unknown env mode", value, 0),
                     };
                 }
-                b"set" => push_assign(&mut plan, false, assignment(tag, value, idx)),
-                b"base" => push_assign(&mut plan, true, assignment(tag, value, idx)),
-                b"keep" | b"pin" if value.is_empty() || value.contains(&b'=') => {
+                protocol::CWD | protocol::EXE | protocol::ENV => {
+                    die(b"a plan entry is repeated", tag, 0)
+                }
+                protocol::SET => push_assign(&mut plan, false, assignment(tag, value, idx)),
+                protocol::BASE => push_assign(&mut plan, true, assignment(tag, value, idx)),
+                protocol::KEEP | protocol::PIN if value.is_empty() || value.contains(&b'=') => {
                     die(b"a plan key is empty or contains `=`", tag, 0)
                 }
-                b"keep" => push(field!(keeps), &mut plan.keeps, Ent::new(ptr, value.len(), idx)),
-                b"pin" => push(field!(pins), &mut plan.pins, Ent::new(ptr, value.len(), idx)),
-                b"runner" => push(field!(runner), &mut plan.runner, ptr),
+                protocol::KEEP => {
+                    push(field!(keeps), &mut plan.keeps, Ent::new(ptr, value.len(), idx))
+                }
+                protocol::PIN => {
+                    push(field!(pins), &mut plan.pins, Ent::new(ptr, value.len(), idx))
+                }
+                protocol::RUNNER => push(field!(runner), &mut plan.runner, ptr),
                 _ => die(b"unknown plan entry", tag, 0),
             }
         }
@@ -546,6 +563,10 @@ mod helper {
             }
         }
         plan
+    }
+
+    fn write_field(fd: usize, tag: &[u8], value: &[u8]) -> bool {
+        write_all(fd, tag) && write_all(fd, b"\0") && write_all(fd, value) && write_all(fd, b"\0")
     }
 
     // -----------------------------------------------------------------------
@@ -577,12 +598,10 @@ mod helper {
     fn probe(out: *const u8, exe: *const u8, envp: *const *const u8) -> ! {
         let fd = create(out, b"cannot create the probe record");
         let cwd = getcwd(field!(start_cwd));
-        let mut ok = write_all(fd, b"brokkr-launch-probe-v1\0cwd\0")
-            && write_all(fd, cwd)
-            && write_all(fd, b"\0exe\0")
+        let mut ok = write_all(fd, protocol::PROBE_MAGIC)
+            && write_field(fd, protocol::CWD, cwd)
             // SAFETY: argv strings are NUL-terminated.
-            && write_all(fd, unsafe { cstr(exe) })
-            && write_all(fd, b"\0");
+            && write_field(fd, protocol::EXE, unsafe { cstr(exe) });
         let mut i = 0;
         loop {
             // SAFETY: envp is a NULL-terminated array of C strings.
@@ -590,10 +609,8 @@ mod helper {
             if entry.is_null() || !ok {
                 break;
             }
-            ok = write_all(fd, b"env\0")
-                // SAFETY: as above.
-                && write_all(fd, unsafe { cstr(entry) })
-                && write_all(fd, b"\0");
+            // SAFETY: as above.
+            ok = write_field(fd, protocol::ENV, unsafe { cstr(entry) });
             i += 1;
         }
         if !ok {
@@ -810,6 +827,12 @@ mod helper {
         }
         // SAFETY: argv strings and plan values are NUL-terminated.
         let name = unsafe { cstr(program) };
+        // SAFETY: single-threaded; plan mode set the descriptor at entry.
+        if let Some(fd) = unsafe { *(&raw const RECEIPT) }
+            && !write_all(fd, protocol::RECEIPT_EXEC)
+        {
+            die(b"cannot write the exec marker to the receipt", b"", 0);
+        }
         if name.contains(&b'/') {
             let r = exec_file(program);
             die(b"cannot execute", name, r);
@@ -837,24 +860,32 @@ mod helper {
         die(b"cannot find on PATH", name, last)
     }
 
-    /// `--plan PLAN EXE ARGS...`.
-    fn plan_mode(plan_path: *const u8, exe: *const u8, args: &[*const u8], live: *const *const u8) -> ! {
-        // The receipt first, before anything else can fail.
-        // SAFETY: argv strings are NUL-terminated.
-        let path = unsafe { cstr(plan_path) };
-        let suffix = b".receipt\0";
-        let Some(slot) = field!(plan_path).get_mut(..path.len() + suffix.len()) else {
-            die(b"the plan path is too long", path, 0);
+    fn sibling_path(path: &[u8], suffix: &str) -> *const u8 {
+        let suffix = suffix.as_bytes();
+        let len = path.len() + suffix.len();
+        let buf = field!(plan_path);
+        let Some(slot) = buf.get_mut(..=len) else {
+            die(b"the launch record path is too long", path, 0);
         };
         slot[..path.len()].copy_from_slice(path);
-        slot[path.len()..].copy_from_slice(suffix);
-        let receipt = create(field!(plan_path).as_ptr(), b"cannot create the receipt");
-        if !write_all(receipt, b"started\n") {
-            die(b"cannot write the receipt", b"", 0);
+        slot[path.len()..len].copy_from_slice(suffix);
+        slot[len] = 0;
+        slot.as_ptr()
+    }
+
+    fn begin_receipt(plan: &[u8]) {
+        let path = sibling_path(plan, protocol::RECEIPT_SUFFIX);
+        let receipt = create(path, b"cannot create the receipt");
+        if !write_all(receipt, protocol::RECEIPT_ARRIVED) {
+            // SAFETY: sibling_path wrote a NUL-terminated path.
+            die(b"cannot record arrival in the receipt", unsafe { cstr(path) }, 0);
         }
         // SAFETY: single-threaded; set once.
         unsafe { *(&raw mut RECEIPT) = Some(receipt) };
+    }
 
+    /// `--plan PLAN EXE ARGS...`.
+    fn plan_mode(plan_path: *const u8, exe: *const u8, args: &[*const u8], live: *const *const u8) -> ! {
         let len = read_file(plan_path, field!(plan));
         let plan = parse(&field!(plan)[..len]);
         if plan.exe.is_some() || plan.env != EnvMode::Inherit || plan.base + plan.keeps + plan.pins > 0 {
@@ -902,17 +933,17 @@ mod helper {
 
     /// Peer mode: the plan sits beside this copy, `NAME.brokkr-plan`.
     fn peer_mode(me: &[u8], args: &[*const u8], live: *const *const u8) -> ! {
-        let suffix = b".brokkr-plan\0";
-        let Some(slot) = field!(plan_path).get_mut(..me.len() + suffix.len()) else {
-            die(b"the launcher path is too long", me, 0);
-        };
-        slot[..me.len()].copy_from_slice(me);
-        slot[me.len()..].copy_from_slice(suffix);
-        let len = read_file(field!(plan_path).as_ptr(), field!(plan));
+        let path = sibling_path(me, protocol::PEER_PLAN_SUFFIX);
+        let len = read_file(path, field!(plan));
         let plan = parse(&field!(plan)[..len]);
         let Some(exe) = plan.exe else {
             die(b"a peer plan names no executable", b"", 0);
         };
+        // SAFETY: plan values are NUL-terminated.
+        let name = unsafe { cstr(exe) };
+        if name.first() != Some(&b'/') {
+            die(b"a peer plan requires an absolute executable", name, 0);
+        }
         if plan.env != EnvMode::Merge || plan.cwd.is_some() || plan.runner > 0 {
             die(b"a peer plan merges and runs its executable directly", b"", 0);
         }
@@ -964,17 +995,22 @@ mod helper {
         // caller chooses argv[0] and every argument, so neither may turn a
         // peer into the probe or plan mode and skip its plan.
         let me = self_path();
-        if me.rsplit(|&b| b == b'/').next() != Some(b"brokkr-launch".as_slice()) {
+        if me.rsplit(|&b| b == b'/').next() != Some(protocol::HELPER_NAME.as_bytes()) {
             peer_mode(me, args.get(1..).unwrap_or(&[]), envp);
         }
-        if first == Some(b"--probe".as_slice()) {
+        if first == Some(protocol::PROBE_MODE.as_bytes()) {
             let (Some(&out), Some(&exe)) = (args.get(2), args.get(3)) else {
                 die(b"usage: brokkr-launch --probe OUT EXE [ARGS...]", b"", 0);
             };
             probe(out, exe, envp);
         }
-        if first == Some(b"--plan".as_slice()) {
-            let (Some(&plan), Some(&exe)) = (args.get(2), args.get(3)) else {
+        if first == Some(protocol::PLAN_MODE.as_bytes()) {
+            let Some(&plan) = args.get(2) else {
+                die(b"usage: brokkr-launch --plan PLAN EXE [ARGS...]", b"", 0);
+            };
+            // SAFETY: argv strings are NUL-terminated.
+            begin_receipt(unsafe { cstr(plan) });
+            let Some(&exe) = args.get(3) else {
                 die(b"usage: brokkr-launch --plan PLAN EXE [ARGS...]", b"", 0);
             };
             plan_mode(plan, exe, args.get(4..).unwrap_or(&[]), envp);

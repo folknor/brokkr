@@ -24,39 +24,26 @@
 const CONTINUATION_STATEMENT: &str = "diagnostic only: the listed executions did not reach a verdict in this \
      run; the report certifies nothing and never changes the verdict of the run it describes";
 
-/// One execution a run left unresolved.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Candidate {
-    pub(crate) id: ExecutionId,
-    pub(crate) outcome: Outcome,
-    pub(crate) detail: Option<Detail>,
-}
-
-/// Every execution the reconciliation left `interrupted` or `unobserved`, in
-/// the plan's order. Failed, timed-out, passed and ignored executions stand
-/// as the results they are.
-pub(crate) fn candidates_of(recon: &Reconciliation) -> Vec<Candidate> {
+/// Every unresolved execution, in reconciliation order. Borrow identities
+/// until they are copied into the public continuation report.
+fn candidates_of(recon: &Reconciliation) -> impl Iterator<Item = &Accounted> {
     recon
         .accounted
         .iter()
         .filter(|a| matches!(a.outcome, Outcome::Interrupted | Outcome::Unobserved))
-        .map(|a| Candidate { id: a.id.clone(), outcome: a.outcome, detail: a.detail })
-        .collect()
 }
 
-/// Read `journal` back (when the plan was persisted at all) and reconcile
-/// `plan` against it. Pure: spawns nothing, builds nothing, arms no deadline -
-/// which is what lets it run after a watchdog kill.
-pub(crate) fn reconcile_run(plan: &AccountingPlan, journal: Option<&Path>) -> (Vec<JournalRecord>, Reconciliation) {
-    let (records, closed, mut errors) = match journal {
-        Some(path) => read_journal(path),
-        None => (Vec::new(), false, vec!["the plan was never persisted, so no journal exists".into()]),
-    };
-    if journal_unlocked_write_failed() {
-        errors.push("the watchdog's deadline record could not be written whole".into());
+/// Read the persisted journal and reconcile it against the plan. The
+/// returned records are only the named terminations continuation can use.
+pub(crate) fn reconcile_run(
+    plan: &AccountingPlan,
+    journal: Option<&Path>,
+) -> (Vec<JournalRecord>, Reconciliation) {
+    let (suspects, mut recon) = reconcile_journal(plan, journal);
+    if journal.is_some() && journal_unlocked_write_failed() {
+        recon.journal_errors.push("the watchdog's stop marker was not confirmed before journal close".into());
     }
-    let recon = reconcile(plan, &records, closed, errors);
-    (records, recon)
+    (suspects, recon)
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -256,9 +243,9 @@ pub(crate) fn build_continuation(
     recon: &Reconciliation,
     records: &[JournalRecord],
 ) -> Option<ContinuationReport> {
-    let cands = candidates_of(recon);
+    let mut unresolved = candidates_of(recon).peekable();
     let suspects = suspects(plan, recon, records);
-    if cands.is_empty() && suspects.is_empty() {
+    if unresolved.peek().is_none() && suspects.is_empty() {
         return None;
     }
     let lanes = lane_inventory(plan, recon);
@@ -286,8 +273,8 @@ pub(crate) fn build_continuation(
     let label_of = |lane: usize| {
         plan.lane(LaneIdx::new(lane)).map_or_else(|| format!("lane {lane}"), |l| l.label.clone())
     };
-    let candidates: Vec<CandidateOut> = cands
-        .iter()
+    // The diagnostic and JSON contracts include every unresolved identity.
+    let candidates: Vec<CandidateOut> = unresolved
         .map(|c| CandidateOut {
             lane: label_of(c.id.lane.get()),
             resolution: c.id.pair.resolution.as_option().map(str::to_owned),
@@ -310,7 +297,7 @@ pub(crate) fn build_continuation(
             plan_complete: plan.complete,
             journal_closed: recon.journal_closed,
             expected_executions: recon.accounted.len(),
-            unresolved: cands.len(),
+            unresolved: candidates.len(),
             anomalies: recon.anomalies.len(),
             lanes,
             suspects,
@@ -647,8 +634,7 @@ mod continuation_tests {
             deadline(),
         ];
         let recon = reconcile(&p, &records, false, Vec::new());
-        let cands = candidates_of(&recon);
-        let names: Vec<&str> = cands.iter().map(|c| c.id.pair.test.as_str()).collect();
+        let names: Vec<&str> = candidates_of(&recon).map(|c| c.id.pair.test.as_str()).collect();
         assert_eq!(names, vec!["c", "d"]);
     }
 

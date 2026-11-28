@@ -207,6 +207,19 @@ pub(crate) fn main() {
     if reserves_stdout(&cli.command) {
         output::reserve_stdout();
     }
+    let audit = match &cli.command {
+        Command::Check(check) if check.audit => {
+            // SAFETY: startup has not started any threads. These settings
+            // apply only to this invocation and the probes it launches.
+            unsafe {
+                std::env::set_var("GIT_OPTIONAL_LOCKS", "0");
+                std::env::set_var("RUSTUP_AUTO_INSTALL", "0");
+                std::env::set_var("CARGO_CACHE_RUSTC_INFO", "0");
+            }
+            Some(check)
+        }
+        _ => None,
+    };
 
     // Lead our own process group before spawning anything or acquiring the
     // lock, so brokkr's internal `kill(-pgid, ...)` sweeps can't escape upward
@@ -214,22 +227,24 @@ pub(crate) fn main() {
     // common interactive-foreground case; see `shutdown::isolate_process_group`.
     shutdown::isolate_process_group();
 
-    // Don't record `history` itself (avoids recursive noise).
-    let is_history = matches!(cli.command, Command::History(_));
+    let record_history = audit.is_none() && !matches!(cli.command, Command::History(_));
 
     // Handlers return errors rather than exiting: all command-owned guards
     // (lock, disabled toolchain, scratch and streams) drop before we record
     // history and choose the process exit, including propagated child codes.
     // A `[cargo_env]` failure some path tolerated still fails the command.
-    let result = crate::cargo_env::seal(match detection_error {
-        Some(error) if !detection_error_is_ignored(command_id) => Err(error),
-        _ => run(cli, detection.as_ref(), &invocation),
+    let result = crate::cargo_env::seal(match (detection_error, audit) {
+        (Some(error), _) if !detection_error_is_ignored(command_id) => Err(error),
+        // Dispatch's write setup precedes the check handler. Route the
+        // audit before that setup so it never creates state or applies policy.
+        (_, Some(check)) => run_audit_command(check, detection.as_ref()),
+        (_, None) => run(cli, detection.as_ref(), &invocation),
     });
     let elapsed_ms = duration_ms(start.elapsed());
 
     let verdict = ProcessVerdict::from_result(&result);
 
-    if !is_history {
+    if record_history {
         history_cmd::record_history(&raw_args, elapsed_ms, verdict.code(), detection.as_ref());
     }
 
@@ -237,6 +252,33 @@ pub(crate) fn main() {
     // A sweep here would run after the lock dropped and remove retained
     // hung-test snapshots, failure artefacts and caches.
     verdict.finish();
+}
+
+fn run_audit_command(
+    check: &cli::CheckCmd,
+    detection: Option<&project::Detection>,
+) -> Result<(), DevError> {
+    let spec = cli::CommandId::Check.spec();
+    if let Some(detection) = detection {
+        spec.require(&detection.project)?;
+    }
+    run_check(
+        &check.features,
+        &check.no_default_features,
+        &check.package,
+        &check.profile,
+        &check.gate,
+        &check.force_rust,
+        &check.json,
+        &check.fix_gremlins,
+        &check.timings,
+        &check.commands,
+        &check.textlint_names,
+        &check.script_names,
+        true,
+        &check.args,
+        detection,
+    )
 }
 
 /// Only commands that never read a project config run past a detection error.
@@ -774,21 +816,13 @@ pub(super) fn run_check(
         Some(d) => (d.build_root.as_path(), d.project_root.as_path()),
         None => (no_config_roots.1.as_path(), no_config_roots.0.as_path()),
     };
-    // The run log is reserved before the lock and opened under it, so its narration
-    // lands in it, and closes after the watchdog's join (declared first,
-    // dropped last).
-    let _log = check_cmd::RunLog::begin(state_root, check_cmd::run_log_kind::CHECK);
-    let _lock = context::reenter_command_lock()?;
-    // The whole-run ceiling, armed once the lock is ours so a wait behind
-    // another brokkr command is not charged against it. Fires by
-    // SIGKILLing every descendant and letting this command unwind to
-    // exit 124. Declared after `_lock`, so it disarms before the lock's
-    // drop restores the toolchain pin.
-    let _ceiling = check_cmd::CheckWatchdog::arm(check_cmd::CHECK_CEILING)?;
     // The `[lints]` config, loaded once; a tree without one allows nothing.
     let no_lints = config::LintsConfig::default();
     let lints = clippy_cfg.unwrap_or(&no_lints);
     if audit {
+        let policy = detection.map_or_else(crate::tree_policy::TreePolicy::default, |d| {
+            crate::tree_policy::TreePolicy::of(&d.config)
+        });
         return check_cmd::cmd_check_audit(
             &check_cmd::PlanInputs {
                 project_root,
@@ -815,9 +849,17 @@ pub(super) fn run_check(
                 benches,
                 dependency_rules,
                 lints,
+                tree_policy: &policy,
             },
         );
     }
+    // The run log is reserved before the lock and opened under it, so its
+    // narration lands in it. It closes after the watchdog's join.
+    let _log = check_cmd::RunLog::begin(state_root, check_cmd::run_log_kind::CHECK);
+    let _lock = context::reenter_command_lock()?;
+    // Charge the whole-run ceiling after the lock wait. Disarm it before
+    // releasing the hold that owns the tree policy.
+    let _ceiling = check_cmd::CheckWatchdog::arm(check_cmd::CHECK_CEILING)?;
     if !textlint_names.is_empty() || !script_names.is_empty() {
         return check_cmd::cmd_check_selected(
             project_root,

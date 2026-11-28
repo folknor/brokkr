@@ -291,13 +291,6 @@ Reported by: launch-and-install, lock, process-and-reservations, bench, config-c
 
 ## Check runner
 
-## PROC-041 - The watchdog journal has two writers
-
-Sites: `src/check_cmd/accounting/journal.rs`, `src/check_cmd/accounting/reconcile.rs`, `src/check_cmd/test_phase.rs`.
-The watchdog appends through a second descriptor, bypassing the mutex. `O_APPEND` positions each syscall, but a short write followed by a retry can interleave. Publishing precedes `Opened` and `Closed` precedes clearing the live flag, so a watchdog record can land outside the frame. `dup2` reuse clears close-on-exec. The reader treats the last `Closed` as closure, ignores `Opened.run_id` and `LaneStarted`, and can consume records from the wrong run. `LaneFinished.passed` is only a finish marker. Read errors drop the I/O cause, poison makes opening look successful while appends no-op, and the first write error is dropped on close.
-Enforcement: a run-owned single ordered writer (with a separate bounded watchdog record if needed), and a validated journal decoder.
-Reported by: check-orchestration, test-runner.
-
 ## PROC-042 - Phase time, failure and run lifetime have separate owners
 
 Sites: `src/check_cmd/watchdog.rs`, `src/check_cmd/phase.rs`, `src/check_cmd/verdict.rs`, `src/cargo_env.rs`, `src/check_cmd/report.rs`, `src/check_cmd/continuation.rs`, `src/build_purpose/environment.rs`, `src/test_cmd/run.rs`.
@@ -308,8 +301,8 @@ Reported by: check-orchestration, test-runner.
 ## PROC-043 - Permits and threads depend on the happy path
 
 Sites: `src/check_cmd/parallel.rs`, `src/check_cmd/prepare.rs`, `src/check_cmd/concurrency.rs`.
-Parallel workers call `release` after a binary, and a panic skips it, leaving another worker waiting on a condvar with no shutdown check. Hash readers have the same manual protocol. Grouped builds and background scripts use thread-creation APIs that panic on exhaustion, and background scripts start a thread per entry before convention scans. Background `join` holds the state mutex through every join and through script output, then reduces errors to a generic already-reported error.
-Enforcement: RAII permits, stop-aware waits, a fallible bounded pool, and moving handles out under a short lock.
+Permits now return on unwind, waits observe shutdown, thread-start failures are handled (grouped builds fall back inline) and background joins hold no state lock. One worker per background entry and per target-directory chain stays, since a fixed cap would change documented concurrency and could strand entries waiting on a peer.
+Enforcement: none beyond the documented concurrency.
 Reported by: check-orchestration, convention-gates.
 
 ## PROC-044 - Deadline semantics hide different policies behind equal numbers
@@ -329,15 +322,15 @@ Reported by: check-orchestration, test-runner.
 ## PROC-046 - Accounting storage has count limits and no byte limits
 
 Sites: `src/check_cmd/accounting/journal.rs`, `src/check_cmd/continuation.rs`, `src/check_cmd/nextest_lane.rs`, `src/run_log.rs`.
-The journal appends every observation and then reads the whole file into memory. Plans serialise whole inventories, and continuation clones and renders unresolved executions. Ten-directory retention keeps an extra directory when the opening run sorts outside the newest ten (after a clock rollback), and entry errors are skipped. Accounting ids use wall ms and PID with zero for pre-epoch and reuse an existing dir.
-Enforcement: per-run and aggregate byte quotas, streaming reconciliation, and a create-exclusive primitive with bounded attempts.
+Accounting now keeps ten directories within a 512 MiB budget, plans and journals have caps, current journals stream through reconciliation, and closed log history gets 256 MiB per kind. Legacy journal replay still collects records in memory, the full nextest inventory and continuation output are kept (truncating would change selection), and a live run log is uncapped because its writer is in `src/output/console.rs`.
+Enforcement: a byte cap on the live log writer.
 Reported by: check-orchestration, test-runner.
 
 ## PROC-047 - Audit uses the writable command setup
 
 Sites: `src/main_parts/bootstrap.rs`, `src/tree_policy.rs`, `docs/commands/check.md`, `src/cli/schema.rs`, `src/check_cmd/check_plan.rs`.
-`check --audit` opens a run log and takes the lock before branching, so tree policy can move the toolchain pin and swap the Cargo config. The CLI says audit runs nothing. A Git walk or presence error exits through `?` before package-selector and stale-allow findings print, contrary to its per-branch policy, and it probes paths no selector needs.
-Enforcement: model tree policy in memory for audit, with typed live, dead and couldn't-inspect results per branch.
+Audit now skips writable setup, history and the watchdog, inspects tree policy in memory, probes only selector paths and reports inspection failures per branch. Where the real check would hide a pin, rewrite Cargo config or recover an edit, audit reports incomplete evidence instead of simulating it. The `check --audit` help in `src/cli/schema.rs` still says it runs nothing; it should say it explains the plan and reports findings, runs no phases or builds, and may query Git, Cargo metadata and compiler targets.
+Enforcement: correct the help.
 Reported by: check-orchestration, config-cli-startup, convention-gates.
 
 ## Test runner
@@ -396,15 +389,15 @@ Reported by: convention-gates, config-cli-startup.
 ## PROC-055 - Gremlins scanner and fixer keep separate policy and write broadly
 
 Sites: `src/gremlins.rs`, `src/scope.rs`, `src/config_parts/parser.rs`, `src/check_cmd/conventions.rs`, `docs/brokkr.toml.conventions.md`.
-Built-in names and replacements list the same scalars independently, each with ASCII classification. The fixer follows symlinks to their targets, including outside the tree, and truncates the resolved file in place, and a changed link can redirect a write after the read. A later failure discards summaries of files already rewritten. Repair strips unrelated trailing whitespace on edited lines, inserts LF in CRLF files, and can rewrite a UTF-8 binary picked up by a broad include. The failure hint recommends the fixer for invalid bytes and config-only bans it can't fix. Gremlins can emit a finding per byte. The symlink behaviour is documented, so changing it needs approval. The LF and CR ban defect is in `bugs.md`.
-Enforcement: one classification table with report, replace and scan-only outcomes, a verified regular worktree destination with staged replacement, and encoding and newline handling in the scan result.
+One classifier owns names and replacements, the fixer preserves trailing whitespace and CRLF, reports completed rewrites after a later failure, checks the opened destination against the file it read, and recommends itself only for repairable findings. Stable symlinks still lead to their targets outside the tree (documented; changing it needs approval), writes stay in place to keep hard-link aliases, an I/O failure can leave a partial write, and `docs/commands/check.md` still says the fixer rewrites every ban and guarantees a pass.
+Enforcement: correct check.md.
 Reported by: convention-gates, config-cli-startup.
 
 ## PROC-056 - Selector policy has several owners
 
 Sites: `src/manifest.rs`, `src/check_cmd/conventions.rs`, `src/header.rs`, `src/globs.rs`, `src/check_cmd/check_plan.rs`.
-The default `**/Cargo.toml` is constructed in manifest validation, scanning and audit. Header selection compiles at load and again in the scanner and audit, and expands the header separately for matching and reporting. Gremlin exclude matching is in the config type and in audit. Audit wording says "tracked" for untracked files. `globs` validates syntax but leaves the project-relative rule to chance. Empty selectors pass silently for header and manifest, and only textlint offers a liveness requirement.
-Enforcement: a typed selector with defaults, compiled matchers and provenance, shared by runtime and audit.
+Header and manifest share selector definitions across validation, scanning and audit, and gremlins audit reuses the compiled include matcher. Header and manifest still compile at load and again at use (retaining matchers needs `src/config_parts/schema.rs`), `src/check_cmd/check_plan.rs` still has its own manifest default and recompiles globs for its presence prefilter (it can use `manifest::selectors`, `header::selection` and `include_set`), and `TreeSnapshot::present_files` now has no caller.
+Enforcement: move the check_plan prefilter onto the shared selectors and drop the dead helper.
 Reported by: convention-gates.
 
 ## PROC-057 - Textlint has three matching paths with overlapping policy

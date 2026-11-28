@@ -460,10 +460,18 @@ Before any test runs, brokkr builds every attempted lane (support builds
 first, then its shape, `cargo test --no-run`) and lists every binary with
 nothing compiling alongside. It writes the plan to
 `.brokkr/accounting/RUN-ID/plan.json`: the selected executions per lane, each
-test executable's content hash, and the support executables. A journal beside
-it records every observation as it happens, so it survives a watchdog kill.
-brokkr keeps only the newest few run records. A support build inventory
-requires valid artifact records and a successful build-finished record.
+test executable's content hash, and the support executables. The plan can
+use up to 64 MiB. The journal beside it writes observations as they happen,
+with a 128 MiB total limit and a 1 MiB limit per record. A watchdog stop can
+leave a marker beside the journal.
+
+If the plan exceeds its limit, brokkr reports that it could not open the
+accounting record. If a journal write fails or exceeds a limit, brokkr
+reports the failure and the journal stays incomplete. A complete claim
+requires both a persisted plan and a complete journal.
+
+A support build inventory requires valid artifact records and a successful
+build-finished record.
 
 A lane that runs its binaries directly (parallel, isolated, nextest) re-hashes
 them before it runs. If they still match, it runs them with no cargo call. If
@@ -509,6 +517,8 @@ be attributed and are refused there:
 A complete run is green only when all of these hold:
 
 - the plan is complete
+- the journal is complete
+- every recorded lane verdict passes
 - every expected execution `passed`
 - nothing anomalous was seen: duplicate or unplanned records, totals that
   disagree, a suite left open

@@ -24,12 +24,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::bench::store::Reset;
+use crate::build_info::companions::{FSTRIM, FSTRIM_PATH};
 use crate::error::DevError;
 use crate::output::child::{ChildLimit, Ending};
 
-/// The system install path for the privileged helper (`brokkr man fstrim`).
+/// The privileged copy has a fixed deployment path. The shipped copy
+/// supplies the bytes for installation and has no role in trim execution.
 #[cfg(not(test))]
-pub(crate) const HELPER_PATH: &str = "/usr/local/libexec/brokkr-fstrim";
+pub(crate) const HELPER_PATH: &str = FSTRIM_PATH;
 /// Under test, a path nothing installs: no test ever trims a real
 /// filesystem, whatever the host has installed.
 #[cfg(test)]
@@ -46,8 +48,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 )]
 fn install_error(why: String) -> String {
     format!(
-        "{why}. Install the copy cargo install put beside brokkr at {HELPER_PATH} \
-         and set cap_sys_admin+ep (brokkr man fstrim)"
+        "{why}. Copy {FSTRIM} from the directory where you installed brokkr to {FSTRIM_PATH} \
+         as root and set cap_sys_admin+ep (brokkr man fstrim)"
     )
 }
 
@@ -251,7 +253,7 @@ fn run_helper(
         "/proc/self/fd/{}",
         exe.as_raw_fd()
     ));
-    command.arg0("brokkr-fstrim").args(args);
+    command.arg0(FSTRIM).args(args);
     command.stdin(std::process::Stdio::null());
     crate::process::spawn::capture_stdio(&mut command);
     let keep = inherit.to_vec();
@@ -283,7 +285,7 @@ fn run_helper(
     }
     let run = crate::output::child::supervise_child(
         child,
-        "brokkr-fstrim",
+        FSTRIM,
         start,
         limit,
         crate::shutdown::ChildIsolation::Inherit,
@@ -464,6 +466,7 @@ fn decimal(text: &str) -> Option<u32> {
 }
 
 fn parse_version(line: &str) -> Option<u32> {
+    // This prefix is part of the privileged helper's line protocol.
     let version = line.strip_prefix("brokkr-fstrim ")?;
     if version.len() > 1 && version.starts_with('0') {
         return None;

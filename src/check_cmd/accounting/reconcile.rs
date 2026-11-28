@@ -2,12 +2,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Display, Formatter};
+use std::path::Path;
 
 use crate::test_runner::{
     ExecutionFailure, ExecutionOutcome, KillCause, LaneVerdict, ObsEvent, ProtocolIssue, StreamEnd,
     StreamOutcome, StreamSource, TestResult, lane_verdict,
 };
-use super::journal::{JournalRecord, StreamOrigin, Termination, TerminationCause, TerminationScope};
+use super::journal::{
+    JournalReader, JournalRecord, StreamOrigin, Termination, TerminationCause, TerminationScope,
+    validate_lane,
+};
 use super::plan::{AccountingPlan, BinaryUnit, ExecutionId, Inventory, LaneIdx, PairId};
 use super::super::Resolution;
 
@@ -502,27 +506,113 @@ impl ExecKey {
     }
 }
 
-/// Reconcile a plan against its journal. Pure: reads nothing but its
-/// arguments.
-#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+/// Reconcile a plan against an in-memory record sequence.
+#[cfg(test)]
 pub(crate) fn reconcile(
     plan: &AccountingPlan,
     records: &[JournalRecord],
     journal_closed: bool,
     journal_errors: Vec<String>,
 ) -> Reconciliation {
+    reconcile_records(plan, superseded_lanes(records.iter()), |visit| {
+        records.iter().for_each(visit);
+        (journal_closed, journal_errors)
+    })
+}
+
+/// Replay the journal through reconciliation. The second pass excludes all
+/// observations from superseded lanes, even those recorded before the
+/// supersession. Continuation needs only terminations that name a test.
+pub(crate) fn reconcile_journal(
+    plan: &AccountingPlan,
+    path: Option<&Path>,
+) -> (Vec<JournalRecord>, Reconciliation) {
+    let reader = path.ok_or_else(|| "the plan was never persisted, so no journal exists".to_owned())
+        .and_then(|path| JournalReader::open(path, Some(plan)).map_err(|e| {
+            format!("{} could not be read: {e}", crate::output::path(path))
+        }));
+    let mut reader = match reader {
+        Ok(reader) => reader,
+        Err(error) => return (
+            Vec::new(),
+            reconcile_records(plan, BTreeMap::new(), |_| (false, vec![error])),
+        ),
+    };
+
+    if reader.is_legacy()
+        && let Some(path) = path
+    {
+        return reconcile_legacy_journal(plan, path);
+    }
+
+    let mut superseded = BTreeMap::new();
+    reader.replay(|record| {
+        if let JournalRecord::LaneSuperseded { lane, reason } = record {
+            superseded.insert(lane, reason);
+        }
+    });
+    let mut suspects = Vec::new();
+    let reconciliation = reconcile_records(plan, superseded, |visit| reader.replay(|record| {
+        visit(&record);
+        if is_named_termination(&record) {
+            suspects.push(record);
+        }
+    }));
+    (suspects, reconciliation)
+}
+
+/// The legacy reader still accepts journals with no lane lifecycle markers.
+/// Check the run and its lane identities before accepting any of that evidence.
+fn reconcile_legacy_journal(plan: &AccountingPlan, path: &Path) -> (Vec<JournalRecord>, Reconciliation) {
+    let (mut records, mut closed, mut errors) = super::read_journal(path);
+    if let Some(JournalRecord::Opened { run_id }) = records.first()
+        && run_id != &plan.run_id
+    {
+        errors.push(format!("journal opening record names unexpected run {run_id:?}"));
+        closed = false;
+        records.clear();
+    }
+    let known = plan.lanes.iter().map(|lane| lane.lane.get()).collect();
+    records.retain(|record| match validate_lane(record, &known, None) {
+        Ok(()) => true,
+        Err(error) => {
+            if errors.len() < 32 {
+                errors.push(error);
+            }
+            false
+        }
+    });
+    let reconciliation = reconcile_records(plan, superseded_lanes(records.iter()), |visit| {
+        records.iter().for_each(visit);
+        (closed, errors)
+    });
+    records.retain(is_named_termination);
+    (records, reconciliation)
+}
+
+fn superseded_lanes<'a>(records: impl Iterator<Item = &'a JournalRecord>) -> BTreeMap<usize, String> {
+    records.filter_map(|record| match record {
+        JournalRecord::LaneSuperseded { lane, reason } => Some((*lane, reason.clone())),
+        _ => None,
+    }).collect()
+}
+
+fn is_named_termination(record: &JournalRecord) -> bool {
+    matches!(record, JournalRecord::Terminated(t) if t.lane.is_some() && t.test.is_some())
+}
+
+/// Reduce journal records in order. The callback can replay a file or borrow
+/// an in-memory sequence.
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+fn reconcile_records(
+    plan: &AccountingPlan,
+    superseded: BTreeMap<usize, String>,
+    replay: impl FnOnce(&mut dyn FnMut(&JournalRecord)) -> (bool, Vec<String>),
+) -> Reconciliation {
     let mut expected: BTreeMap<ExecKey, PairId> = BTreeMap::new();
     let mut ignored_selected: BTreeSet<ExecKey> = BTreeSet::new();
     let mut outside_claim: BTreeSet<ExecKey> = BTreeSet::new();
-    // A superseded lane answers to a selection the plan does not hold, so it
-    // expects nothing and what it observed is not read.
-    let superseded: BTreeMap<usize, String> = records
-        .iter()
-        .filter_map(|r| match r {
-            JournalRecord::LaneSuperseded { lane, reason } => Some((*lane, reason.clone())),
-            _ => None,
-        })
-        .collect();
+    // A superseded lane answers to a selection the plan does not hold.
     for lane in plan.lanes.iter().filter(|l| !superseded.contains_key(&l.lane.get())) {
         let Inventory::Prepared { executions, ignored_selected: ignored, outside_claim: outside, .. } =
             &lane.inventory
@@ -569,6 +659,7 @@ pub(crate) fn reconcile(
     let mut run_terms: Vec<Termination> = Vec::new();
     let mut first_termination: Option<Termination> = None;
     let mut spawn_failures: Vec<(usize, StreamOrigin)> = Vec::new();
+    let mut failed_lanes = BTreeSet::new();
     let mut build_failed = BTreeSet::new();
     // Per lane, whether it finished with nothing yet recorded that stopped
     // it - decided when its `LaneFinished` arrives, so a termination a later
@@ -592,12 +683,12 @@ pub(crate) fn reconcile(
         }
     };
 
-    for rec in records {
+    let (journal_closed, journal_errors) = replay(&mut |rec| {
         match rec {
             JournalRecord::Observed { lane, stream, origin, event }
             | JournalRecord::ObservedWithSignal { lane, stream, origin, event, .. } => {
                 if superseded.contains_key(lane) {
-                    continue;
+                    return;
                 }
                 lane_outcomes
                     .entry(*lane)
@@ -634,7 +725,7 @@ pub(crate) fn reconcile(
                             }
                             _ => {}
                         }
-                        continue;
+                        return;
                     }
                     StreamOrigin::Unattributed { detail } => {
                         match event {
@@ -661,7 +752,7 @@ pub(crate) fn reconcile(
                             }
                             _ => {}
                         }
-                        continue;
+                        return;
                     }
                 };
                 match event {
@@ -731,6 +822,9 @@ pub(crate) fn reconcile(
                 }
             }
             JournalRecord::ProcessExited { lane, stream, code, signal } => {
+                if superseded.contains_key(lane) {
+                    return;
+                }
                 let st = streams.entry(*stream).or_default();
                 st.stream_id = *stream;
                 st.lane = *lane;
@@ -747,7 +841,10 @@ pub(crate) fn reconcile(
                         &ObsEvent::Exited { code: *code, signal: *signal },
                     );
             }
-            JournalRecord::SpawnFailed { lane, origin, .. } => spawn_failures.push((*lane, origin.clone())),
+            JournalRecord::SpawnFailed { lane, origin, .. } if !superseded.contains_key(lane) => {
+                spawn_failures.push((*lane, origin.clone()));
+            }
+            JournalRecord::SpawnFailed { .. } => {}
             JournalRecord::Terminated(t) => {
                 if first_termination.is_none() {
                     first_termination = Some(t.clone());
@@ -772,15 +869,19 @@ pub(crate) fn reconcile(
                     _ => run_terms.push(t.clone()),
                 }
             }
-            JournalRecord::LaneFinished { lane, .. } => {
-                // An unsuccessful lane finish alone cannot locate the failure
-                // in the build or the test execution.
+            JournalRecord::LaneFinished { lane, passed } => {
+                // A failing finish vetoes the lane verdict. It cannot locate
+                // the failure in the build or the test execution.
+                if !passed {
+                    failed_lanes.insert(*lane);
+                }
                 let stopped = lane_terms.contains_key(lane)
                     || !run_terms.is_empty()
                     || streams.values().any(|s| s.lane == *lane && !s.kills.is_empty());
                 lane_finished_clean.insert(*lane, !stopped);
             }
             JournalRecord::LaneBuildFailed { lane } => {
+                failed_lanes.insert(*lane);
                 build_failed.insert(*lane);
                 lane_finished_clean.insert(*lane, false);
             }
@@ -789,7 +890,7 @@ pub(crate) fn reconcile(
             | JournalRecord::LaneSuperseded { .. }
             | JournalRecord::Closed => {}
         }
-    }
+    });
 
     // Protocol consistency is reduced once from observations, then translated
     // into plan-aware accounting anomalies for the report.
@@ -1108,7 +1209,7 @@ pub(crate) fn reconcile(
         .iter()
         .map(|(lane, outcome)| (*lane, lane_verdict(outcome)))
         .collect();
-    lane_verdicts.extend(build_failed.into_iter().map(|lane| (lane, LaneVerdict::Fail)));
+    lane_verdicts.extend(failed_lanes.into_iter().map(|lane| (lane, LaneVerdict::Fail)));
 
     Reconciliation {
         accounted,
@@ -1128,6 +1229,51 @@ pub(crate) fn reconcile(
 mod tests {
     use super::*;
     use super::super::plan::{LaneKind, LaneRecord};
+
+    #[test]
+    fn replay_excludes_observations_before_supersession() -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Write as _;
+
+        let dir = crate::test_scratch::scratch("accounting", "replay_supersession");
+        let path = dir.join("journal.jsonl");
+        let plan = AccountingPlan {
+            run_id: "100-2".into(),
+            complete: true,
+            lanes: vec![prepared_lane(0, LaneKind::Serial, vec![example_pair("a")])],
+            ..AccountingPlan::default()
+        };
+        let mut journal = std::fs::File::create_new(&path)?;
+        for record in [
+            JournalRecord::Opened { run_id: plan.run_id.clone() },
+            JournalRecord::LaneStarted { lane: 0 },
+            JournalRecord::ProcessExited { lane: 0, stream: 1, code: Some(3), signal: None },
+            JournalRecord::LaneSuperseded { lane: 0, reason: "build drift".into() },
+            JournalRecord::LaneFinished { lane: 0, passed: true },
+            JournalRecord::Closed,
+        ] {
+            serde_json::to_writer(&mut journal, &record)?;
+            journal.write_all(b"\n")?;
+        }
+        drop(journal);
+        std::fs::write(dir.join("watchdog.stop"), b"")?;
+        let (records, result) = reconcile_journal(&plan, Some(&path));
+        assert!(records.is_empty());
+        assert!(result.accounted.is_empty());
+        assert!(!result.lane_verdicts.contains_key(&0));
+        assert!(result.journal_closed && result.journal_errors.is_empty());
+        assert_eq!(result.superseded.get(&0).map(String::as_str), Some("build drift"));
+        Ok(())
+    }
+
+    #[test]
+    fn failed_lane_finish_vetoes_a_green_accounting_record() {
+        let plan = AccountingPlan { complete: true, ..AccountingPlan::default() };
+        let record = JournalRecord::LaneFinished { lane: 0, passed: false };
+        let reconciliation = reconcile(&plan, &[record], true, Vec::new());
+        assert_eq!(reconciliation.status(), AccountingStatus::Complete);
+        assert_eq!(reconciliation.lane_verdicts.get(&0), Some(&LaneVerdict::Fail));
+        assert!(!reconciliation.green());
+    }
 
     #[test]
     fn an_exit_without_an_end_is_truncated_unless_the_lane_was_superseded() {
@@ -1193,7 +1339,7 @@ mod tests {
         let report = reconcile(&plan, &records, true, Vec::new());
         assert_eq!(report.status(), AccountingStatus::Incomplete);
         assert_eq!(report.lane_verdicts.get(&0), Some(&LaneVerdict::Fail));
-        assert_eq!(report.lane_verdicts.get(&1), None);
+        assert_eq!(report.lane_verdicts.get(&1), Some(&LaneVerdict::Fail));
         assert_eq!(report.accounted.len(), 2);
         assert_eq!(
             (report.accounted[0].outcome, report.accounted[0].detail),

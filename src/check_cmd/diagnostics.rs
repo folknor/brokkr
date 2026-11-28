@@ -192,22 +192,21 @@ fn run_one_diagnostic_cargo(
     let stdout = String::from_utf8_lossy(&captured.stdout).into_owned();
     if doc_check {
         // The sweep's isolated target dir when it has one (its env points
-        // cargo there), else the one cargo metadata reports. A lookup failure
-        // only costs the stamp: the next run re-documents.
+        // cargo there), else the one cargo metadata reports. Keep the shared
+        // build layout and stamp units that completed even if Cargo failed
+        // elsewhere. Artifact messages do not say which units used --check.
         let target_dir = match meta_target_dir {
-            Some(dir) => Some(
+            Some(dir) => Ok(
                 crate::build_purpose::environment::isolated_target_dir(sweep, dir)
                     .unwrap_or_else(|| dir.to_path_buf()),
             ),
-            None => build::project_info(Some(project_root)).ok().map(|i| i.target_dir),
+            None => build::project_info(Some(project_root)).map(|i| i.target_dir),
         };
-        if let Some(dir) = target_dir {
-            // Under `--target` cargo documents into `<target>/<triple>/doc`.
-            let doc_dir = match sweep.target() {
-                Some(triple) => dir.join(triple).join("doc"),
-                None => dir.join("doc"),
-            };
-            crate::rustdoc_check::stamp_outputs(&stdout, &doc_dir, started);
+        match target_dir {
+            Ok(dir) => crate::rustdoc_check::stamp_outputs(&stdout, &dir, sweep.target(), started),
+            Err(error) => {
+                output::warn(&format!("could not locate the rustdoc freshness stamps ({error})"));
+            }
         }
     }
     let diagnostics = cargo_json::parse_cargo_diagnostics(&stdout);

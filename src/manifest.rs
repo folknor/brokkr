@@ -228,16 +228,25 @@ pub fn scan(
 
 /// Validate manifest globs and version granularity while config is loaded.
 pub(crate) fn validate_config(cfg: &ManifestConfig) -> Result<(), DevError> {
-    let default_paths = [String::from("**/Cargo.toml")];
-    let path_globs = if cfg.paths.is_empty() {
-        &default_paths[..]
-    } else {
-        &cfg.paths[..]
-    };
-    globs::build_set(path_globs, "[manifest] paths")?;
-    globs::build_set(&cfg.exclude, "[manifest] exclude")?;
-    globs::build_set(&cfg.shape_exclude, "[manifest] shape_exclude")?;
+    selectors(cfg)?;
     validate_granularity(cfg)
+}
+
+pub(crate) struct Selectors<'a> {
+    pub(crate) selection: globs::Selection<'a>,
+    pub(crate) shape_exclude: globs::Selector<'a>,
+}
+
+/// Compile the same selectors for config validation, scanning and audit.
+/// The config stores the authored globs, so each entry point compiles them.
+pub(crate) fn selectors(cfg: &ManifestConfig) -> Result<Selectors<'_>, DevError> {
+    Ok(Selectors {
+        selection: globs::Selection {
+            paths: globs::Selector::new(&cfg.paths, "[manifest] paths", Some("**/Cargo.toml"))?,
+            exclude: globs::Selector::new(&cfg.exclude, "[manifest] exclude", None)?,
+        },
+        shape_exclude: globs::Selector::new(&cfg.shape_exclude, "[manifest] shape_exclude", None)?,
+    })
 }
 
 fn validate_granularity(cfg: &ManifestConfig) -> Result<(), DevError> {
@@ -256,27 +265,17 @@ pub(crate) fn scan_report(
     tree: &crate::scope::TreeSnapshot,
     cfg: &ManifestConfig,
 ) -> Result<ManifestScan, DevError> {
-    let default_paths = [String::from("**/Cargo.toml")];
-    let path_globs = if cfg.paths.is_empty() {
-        &default_paths[..]
-    } else {
-        &cfg.paths[..]
-    };
-    let paths = globs::build_set(path_globs, "[manifest] paths")?;
-    let exclude = globs::build_set(&cfg.exclude, "[manifest] exclude")?;
-    let shape_exclude = globs::build_set(&cfg.shape_exclude, "[manifest] shape_exclude")?;
+    let selectors = selectors(cfg)?;
     validate_granularity(cfg)?;
 
-    let files = tree.files();
-    // Dead globs are audit findings, not refusals - see `globs::unmatched`.
+    // Dead globs are audit findings, not refusals.
     // The adapter group's own references below stay hard errors: they name
     // packages and a marker, not paths, and a dead one silently disables the
     // rule rather than guarding against a file that may come back.
-    let included: Vec<PathBuf> = files
+    let included = tree
+        .files()
         .iter()
-        .filter(|rel| globs::matches(&paths, rel) && !globs::matches(&exclude, rel))
-        .cloned()
-        .collect();
+        .filter(|rel| selectors.selection.selects(rel));
 
     let mut manifests: Vec<(PathBuf, DocumentMut)> = Vec::new();
     let mut out = Vec::new();
@@ -284,7 +283,7 @@ pub(crate) fn scan_report(
     for rel in included {
         // An unreadable file is an error (see `TreeSnapshot::read_file`); only a
         // path deleted from the working tree is skipped.
-        let Some(bytes) = tree.read_file(&rel)? else {
+        let Some(bytes) = tree.read_file(rel)? else {
             continue;
         };
         scanned += 1;
@@ -296,8 +295,8 @@ pub(crate) fn scan_report(
         // `[manifest].exclude` if it is deliberately not a real manifest.
         let parsed = parse_manifest_bytes(bytes.as_ref());
         match parsed {
-            Ok(doc) => manifests.push((rel, doc)),
-            Err(why) => out.push(unparseable(rel, &why)),
+            Ok(doc) => manifests.push((rel.clone(), doc)),
+            Err(why) => out.push(unparseable(rel.clone(), &why)),
         }
     }
 
@@ -316,7 +315,7 @@ pub(crate) fn scan_report(
             rel,
             doc,
             cfg,
-            globs::matches(&shape_exclude, rel),
+            selectors.shape_exclude.matches(rel),
             workspace_deps,
             &mut out,
         )?;

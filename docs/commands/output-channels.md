@@ -27,9 +27,12 @@ Both live under the project root's `.brokkr/`, never a `--commit`
 worktree's. `brokkr man measure sidecar` has the sidecar's sampling and
 marker protocol.
 
-The `.brokkr/` directory ignores itself. Every command that reads config
-creates it with a `.gitignore` of `*`, left alone if one is already there.
-So its logs, journals and databases stay out of `git status` and out of a
+The `.brokkr/` directory ignores itself. A config-reading command that may
+write project state creates it with a `.gitignore` of `*` before its first
+write, left alone if one is already there. Read-only invocations and pure
+queries (`wc`, `results`, `sidecar`, `visual-status`, `crit --baselines`,
+and the like) leave it alone. The setup is best effort: a failure warns and
+the command continues. So its logs, journals and databases stay out of `git status` and out of a
 `git add -A`, even in a repo whose own `.gitignore` never mentions it. A
 project that commits its `results.db` keeps doing so: git keeps tracking a
 tracked file whatever an ignore rule says, and the first add is `git add -f`.

@@ -6,8 +6,8 @@
 //! `strip_rustflags` puts a filtered copy of its cargo config
 //! in place ([`crate::cargo_config_strip`]). Both are applied when a fresh
 //! hold of the global lock is taken (or, under `--commit`, on the worktree the
-//! hold builds in) and undone before the flock is released, so no other
-//! brokkr ever observes the edited tree.
+//! hold builds in) and undone before the flock is released. The unlocked
+//! check audit inspects for edits before it probes.
 //!
 //! Activation always recovers the cargo config first, whatever the current
 //! policy says: a run that died mid-transaction leaves the tree in a state
@@ -45,6 +45,67 @@ impl TreePolicy {
     pub fn is_active(&self) -> bool {
         self.disable_toolchain || !self.strip_rustflags.is_empty()
     }
+
+    /// Explain why the live inputs cannot stand in for the locked tree.
+    /// Audit can establish that a strip is a no-op by filtering in memory.
+    /// Cargo and rustup take their own inputs from disk, so a changed config
+    /// or a hidden pin cannot be substituted in their probes here.
+    pub(crate) fn audit_probe_block(&self, dir: &Path) -> Result<Option<&'static str>, DevError> {
+        if cargo_config_strip::has_leftovers(dir)
+            || toolchain::moved_paths().any(|(_, aside)| audit_path_exists(&dir.join(aside)))
+        {
+            return Ok(Some(
+                "the check would recover or inspect interrupted tree policy edits",
+            ));
+        }
+        if self.disable_toolchain
+            && toolchain::FILES
+                .iter()
+                .any(|name| audit_path_exists(&dir.join(name)))
+        {
+            return Ok(Some(
+                "disable_toolchain would hide a toolchain pin before planning",
+            ));
+        }
+        if self.strip_rustflags.is_empty() {
+            return Ok(None);
+        }
+        let cargo_dir = dir.join(".cargo");
+        // Cargo's selection opens the legacy name. Avoid opening a FIFO or
+        // following a symlink before we know that input is a regular file.
+        let irregular = "strip_rustflags needs a regular, readable Cargo config";
+        match std::fs::symlink_metadata(cargo_dir.join("config")) {
+            Ok(meta) if meta.is_file() => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Ok(Some(irregular)),
+        }
+        let Some(path) = crate::rustflags::selected_config_file(&cargo_dir) else {
+            return Ok(None);
+        };
+        if !std::fs::symlink_metadata(&path)?.is_file() {
+            return Ok(Some(irregular));
+        }
+        let label = crate::output::path(&path);
+        let original = std::fs::read_to_string(&path).map_err(|error| {
+            DevError::Io(std::io::Error::new(
+                error.kind(),
+                format!("cannot read {label}: {error}"),
+            ))
+        })?;
+        let edit = cargo_config_strip::matching::filter_document(
+            &original,
+            &self.strip_rustflags,
+            &label.to_string(),
+        )?;
+        Ok(edit
+            .text
+            .is_some()
+            .then_some("strip_rustflags would change the Cargo config before planning"))
+    }
+}
+
+fn audit_path_exists(path: &Path) -> bool {
+    !matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// A directory and the policy to apply to it, carried into lock acquisition.
@@ -126,5 +187,69 @@ pub fn restore_active_hold() {
         match finished.recv_timeout(std::time::Duration::from_secs(5)) {
             Ok(()) | Err(_) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_detects_pin_and_recovery_without_moving_either_file() -> Result<(), DevError> {
+        let root = crate::test_scratch::scratch("tree_policy", "audit_pin");
+        let policy = TreePolicy {
+            disable_toolchain: true,
+            ..TreePolicy::default()
+        };
+        assert_eq!(policy.audit_probe_block(&root)?, None);
+
+        let pin = root.join("rust-toolchain.toml");
+        let original = "[toolchain]\nchannel = 'nightly'\n";
+        std::fs::write(&pin, original)?;
+        assert!(
+            policy
+                .audit_probe_block(&root)?
+                .is_some_and(|reason| reason.contains("hide"))
+        );
+        assert_eq!(std::fs::read_to_string(&pin)?, original);
+
+        let aside = root.join(format!("rust-toolchain.toml{}", toolchain::SUFFIX));
+        std::fs::rename(&pin, &aside)?;
+        assert!(
+            TreePolicy::default()
+                .audit_probe_block(&root)?
+                .is_some_and(|reason| reason.contains("recover"))
+        );
+        assert_eq!(std::fs::read_to_string(&aside)?, original);
+        assert!(!pin.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn audit_distinguishes_a_no_op_strip_from_a_config_edit() -> Result<(), DevError> {
+        let root = crate::test_scratch::scratch("tree_policy", "audit_strip");
+        let cargo_dir = root.join(".cargo");
+        std::fs::create_dir(&cargo_dir)?;
+        let path = cargo_dir.join("config.toml");
+        let original = "[build]\nrustflags = ['-Dwarnings']\n";
+        std::fs::write(&path, original)?;
+
+        let policy = |flag: &str| -> Result<TreePolicy, DevError> {
+            Ok(TreePolicy {
+                strip_rustflags: vec![cargo_config_strip::StripSpec::parse(&toml::Value::String(
+                    flag.into(),
+                ))?],
+                ..TreePolicy::default()
+            })
+        };
+        assert_eq!(policy("-Ddead_code")?.audit_probe_block(&root)?, None);
+        assert!(
+            policy("-Dwarnings")?
+                .audit_probe_block(&root)?
+                .is_some_and(|reason| reason.contains("change"))
+        );
+        assert_eq!(std::fs::read_to_string(&path)?, original);
+        assert_eq!(std::fs::read_dir(&cargo_dir)?.count(), 1);
+        Ok(())
     }
 }

@@ -147,52 +147,85 @@ fn lint_fixture(
         &[],
         Some(Phase::FixtureLint),
     )?;
-    let validate = || {
-        validate_fixture(
-            project_root,
-            f,
-            &dir,
-            &target_dir,
-            &env,
-            &main_meta,
-            commands,
-        )
+    let inputs = FixtureInputs {
+        project_root,
+        dir: &dir,
+        target_dir: &target_dir,
+        env: &env,
+        main_meta: &main_meta,
+        commands,
     };
     if !f.seed_lock {
-        return validate();
+        return validate_fixture(f, &inputs, None);
     }
     let main_lock_path = Path::new(&main_meta.workspace_root).join("Cargo.lock");
-    let Ok(main_lock) = std::fs::read(&main_lock_path) else {
-        fail(
-            &f.name,
-            &format!(
-                "seed_lock: no main lock at {}",
-                output::path(&main_lock_path)
-            ),
-        );
-        return Ok(None);
-    };
-    lock::with_seed(&dir.join("Cargo.lock"), &main_lock, &f.name, || {
-        if !resolve_seed(f, &dir, &env, commands)? {
+    let main_lock = match lock::read_lock(&main_lock_path) {
+        Ok(lock) => lock,
+        Err(error) => {
+            let path = output::path(&main_lock_path);
+            let message = if error.kind() == std::io::ErrorKind::NotFound {
+                format!("seed_lock: no main lock at {path}")
+            } else {
+                format!("seed_lock: cannot read main lock at {path}: {error}")
+            };
+            fail(&f.name, &message);
             return Ok(None);
         }
-        validate()
-    })
+    };
+    let main_packages = match lock::sourced_packages(&main_lock) {
+        Ok(packages) => packages,
+        Err(error) => {
+            fail(
+                &f.name,
+                &format!(
+                    "seed_lock: main lock at {}: {error}",
+                    output::path(&main_lock_path)
+                ),
+            );
+            return Ok(None);
+        }
+    };
+    lock::with_seed(
+        &dir.join("Cargo.lock"),
+        main_lock.as_bytes(),
+        &f.name,
+        || {
+            if !resolve_seed(f, &dir, &env, commands)? {
+                return Ok(None);
+            }
+            validate_fixture(f, &inputs, Some(&main_packages))
+        },
+    )
+}
+
+struct FixtureInputs<'a> {
+    project_root: &'a Path,
+    dir: &'a Path,
+    target_dir: &'a Path,
+    env: &'a [(&'a str, &'a str)],
+    main_meta: &'a crate::cargo::metadata::CargoMetadata,
+    commands: bool,
 }
 
 /// Validate the resolve and inventory, then lint every variant with `--locked`.
 fn validate_fixture(
-    project_root: &Path,
     f: &FixtureLint,
-    dir: &Path,
-    target_dir: &Path,
-    env: &[(&str, &str)],
-    main_meta: &crate::cargo::metadata::CargoMetadata,
-    commands: bool,
+    inputs: &FixtureInputs<'_>,
+    seed_packages: Option<&lock::SourcedPackages>,
 ) -> Result<Option<String>, DevError> {
-    let fixture_meta = crate::cargo::metadata::load(
+    let FixtureInputs {
+        project_root,
         dir,
-        crate::cargo::metadata::Query {
+        target_dir,
+        env,
+        main_meta,
+        commands,
+    } = *inputs;
+    // A fixture entry can reseed or restore this lock at the same path.
+    // Read the graph that belongs to this entry's current lockfile.
+    let fixture_meta = crate::cargo::metadata::load_fresh(
+        dir,
+        &crate::cargo::metadata::Query {
             locked: true,
             ..Default::default()
         },
@@ -208,12 +241,18 @@ fn validate_fixture(
     };
 
     let mut findings: Vec<String> = Vec::new();
-    if f.seed_lock {
-        let main_lock_path = Path::new(&main_meta.workspace_root).join("Cargo.lock");
+    if let Some(main_packages) = seed_packages {
         let fixture_lock_path = dir.join("Cargo.lock");
-        let main_lock = std::fs::read_to_string(&main_lock_path)?;
-        let fixture_lock = std::fs::read_to_string(&fixture_lock_path)?;
-        match lock::containment_failures(&main_lock, &fixture_lock) {
+        let fixture_lock = lock::read_lock(&fixture_lock_path).map_err(|error| {
+            std::io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot read fixture lock {}: {error}",
+                    output::path(&fixture_lock_path)
+                ),
+            )
+        })?;
+        match lock::containment_failures(main_packages, &fixture_lock) {
             Ok(drift) => findings.extend(drift),
             Err(e) => findings.push(e),
         }

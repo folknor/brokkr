@@ -430,6 +430,24 @@ selects the phase ceilings, and the check watchdog applies the whole-run
 bound. Output drain grace stays in `src/test_runner/procgroup.rs`. No config
 key or flag sets these limits.
 
+When a check watchdog ceiling fires, the watchdog publishes the expired
+clock, requests shutdown and sweeps the descendants for killing. Separate
+workers attempt the journal append, the process snapshot and the console
+output. The snapshot races the kill sweeps, so some processes or file-lock
+waits may already be gone. The console worker waits up to 2s for the snapshot.
+Forced shutdown errors go to stderr and the run log, preserving the JSON
+trailer on stdout.
+
+The watchdog continues the kill sweeps during the 20s unwind window.
+Cooperative exit requires the foreground to disarm and both diagnostic
+writers to finish. This keeps the backstop armed while either writer could
+still block foreground teardown.
+
+At expiry, the backstop sends its final notice on a worker and gives tree
+restoration and history recording a shared 5s cleanup window. It then
+exits with status 124 through `_exit`, bypassing exit hooks and standard
+stream flushes. A blocked diagnostic can be lost at exit.
+
 ## Strays
 
 The ceilings bound the damage; the stray reap removes the cause. brokkr's
@@ -1103,7 +1121,7 @@ values aren't copied here:
 | Guard protocol | handshake probe budget in `src/guard.rs`; protocol fields shared with `src/bin/rustc_guard.rs` |
 | Process cleanup | ancestry and descendant depth limits in `src/stray.rs`; orphan grace and reap policy in `src/test_orphans.rs`; child OOM adjustment in `src/oom.rs` |
 | User-facing defaults | worktree retention in `src/worktree_record.rs`; short config-filter rejection in `src/config_parts/parser.rs`; `brokkr wc` default in `src/wc.rs`; man section-index threshold in `src/man.rs` |
-| Check/test accounting retention | `ACCOUNTING_RUNS_KEPT` in `src/check_cmd/accounting/journal.rs`; the pruning selector accepts an explicit retention count for focused checks |
+| Check/test accounting limits | Plan, journal, record and retention limits in `src/check_cmd/accounting/journal.rs` |
 
 ## Clippy and rustdoc phases
 
@@ -2128,12 +2146,10 @@ time summed over readers.
 ### The plan record
 
 brokkr writes the plan to `.brokkr/accounting/RUN_ID/plan.json`, under the
-config dir, before the first test executes (see "Retention"). A journal
-beside it, `journal.jsonl`, receives every observation as it happens, one JSON
-line each, written straight through. The journal survives anything short of
-the machine going down, the watchdog's backstop exit included. The journal's
-closing line is written when the test phase ends; a journal without it was cut
-short, and the audit says so.
+config dir, before the first test executes. One writer appends observations
+to `journal.jsonl` as they happen, one JSON line each. The journal keeps its
+first write failure and reports it at close. A journal without a closing
+line was cut short, and the audit says so.
 
 ### Unpreparable lanes
 
@@ -2427,19 +2443,25 @@ The accounting status is one of three values:
   journal was cut short, or a stream was truncated.
 - **`violated`**: an anomaly makes the record untrustworthy.
 
-The audit is pure. It reads the journal back from disk and holds it to the
-plan, and spawns, builds and arms nothing. That lets it run after a watchdog
-kill, when the shutdown flag refuses every new process.
+The audit checks the journal's run ID against the plan. It rejects evidence
+outside the run frame and checks lane lifetimes in current journals. Legacy
+journals can lack lane start records. The audit streams current journals in
+two passes so supersession applies even to observations recorded earlier.
+A failed lane finish vetoes certification even when its recorded tests pass.
 
-A fired phase ceiling writes its own run-wide `phase_deadline` termination
-into the journal the moment it fires. It writes before it kills anything and
-without taking the journal's lock, since a wedged thread may hold it. A run
-whose main thread never unwinds (the backstop exit) therefore still records
-why it stopped. That write is retried on `EINTR` and continued after a short
-write. One that fails is reported on the forced error channel, and the audit
-counts it as a journal error. Every journal record ends with its newline: a
-trailing segment without one is a write that didn't finish, and the reader
-reports it as a journal error rather than parsing it.
+A fired phase ceiling starts a worker to write a one-byte marker in
+`watchdog.stop`. The worker claims the open marker without taking the
+journal mutex. The foreground mirrors a published deadline before closing, and
+the audit uses a written marker to recover the run-wide `phase_deadline`
+termination when the foreground cannot finish the journal.
+
+The worker retries on `EINTR` and reports a failed write on the forced error
+channel. A blocked marker write can miss the backstop exit. If the worker
+claims the marker but close cannot confirm the write, the audit reports
+that uncertainty.
+
+Every journal record ends with its newline. The reader reports a trailing
+segment without a newline as a journal error and skips parsing it.
 
 ### Doctest accounting
 
@@ -2587,18 +2609,19 @@ lists ignored tests only, and they are expected to run. Resolving from the
 sweep's args alone would read "exclude" and drop every one of them from the
 inventory.
 
-brokkr writes the journal for every run that has an inventory, closed
-(`journal.jsonl` ends with its closing line) when the test phase ends. A
-journal without that line was cut short, and the report says so.
+When the test phase ends, brokkr closes each journal that opened
+successfully. A journal without its closing record remains incomplete.
 
 ### Retention
 
-Every run keeps a record, but only the run in flight reads its own back (the
-journal, to reconcile); nothing reads an older record. Records stay for
-inspection after the fact, and only the newest few are kept
-(`ACCOUNTING_RUNS_KEPT`). The run being opened is never pruned. A plan stores
-each lane's pairs grouped by binary, not repeated per test, to keep the
-per-run cost proportional to the tests rather than to their package ids.
+The current run reads its own journal for reconciliation. Older records
+stay available for inspection. Opening a new record reserves a slot for
+it and enough bytes for its full write limits. Retention then fits older
+runs into the remaining count and byte budget, newest first. Brokkr reports
+inspection and removal failures.
+
+A plan stores each lane's pairs grouped by binary to avoid repeating the
+package ID for every test.
 
 ### brokkr test
 

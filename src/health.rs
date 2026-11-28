@@ -16,11 +16,12 @@
 //! a root. Nothing here removes anything; leftovers are
 //! `crate::maintenance`'s, retention is each store's.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
-use crate::clean::layout::ProjectState;
+use crate::clean::layout::{ProjectState, TEST_HUNG_SNAPSHOTS_KEPT};
 use crate::host::storage::StorageInfo;
 use crate::output;
 
@@ -95,7 +96,12 @@ pub(crate) struct Store {
     pub path: PathBuf,
     /// The remedy, or a statement that there is none: a durable record is
     /// never offered up to satisfy the format.
-    pub remedy: &'static str,
+    pub remedy: Cow<'static, str>,
+}
+
+/// A retention budget as whole MiB, as the stores' owners declare them.
+fn mib(bytes: u64) -> String {
+    format!("{} MiB", bytes / (1024 * 1024))
 }
 
 /// brokkr's own state roots: the project's `.brokkr` stores, `~/.brokkr`, and
@@ -106,47 +112,85 @@ pub(crate) fn state_stores(state_root: &Path) -> Vec<Store> {
         Store {
             name: "artifacts",
             path: state.artifacts_dir(),
-            remedy: "brokkr clean",
+            remedy: "brokkr clean".into(),
         },
         Store {
             name: "results.db",
             path: state.results_db(),
-            remedy: "no pruning: the benchmark record",
+            remedy: "no pruning: the benchmark record".into(),
         },
         Store {
             name: "sidecar.db",
             path: state.sidecar_db(),
-            remedy: "no pruning: the profiler record",
+            remedy: "no pruning: the profiler record".into(),
         },
         Store {
             name: "check-logs",
             path: state.check_logs_dir(),
-            remedy: "bounded: the newest 10 logs per kind",
+            remedy: format!(
+                "retains {} logs per active kind within {} of closed history, best effort. The open log has no byte cap. Legacy bench- logs stay.",
+                crate::run_log::DEFAULT_RUN_LOG_TUNABLES.retained,
+                mib(crate::run_log::DEFAULT_RUN_LOG_TUNABLES.history_bytes)
+            )
+            .into(),
         },
         Store {
             name: "accounting",
             path: state.accounting_dir(),
-            remedy: "bounded: the newest 10 check runs",
+            // The journal owns the count. The opening run also stays when
+            // its clock stamp sorts behind the retained runs.
+            remedy: format!(
+                "new check runs keep {} accounting runs within {}, best effort. Plans cap at {}, journals at {}.",
+                crate::check_cmd::ACCOUNTING_RUNS_KEPT,
+                mib(crate::check_cmd::ACCOUNTING_BYTES_KEPT),
+                mib(crate::check_cmd::PLAN_BYTES as u64),
+                mib(crate::check_cmd::JOURNAL_BYTES as u64),
+            )
+            .into(),
         },
         Store {
             name: "crit",
             path: state.crit_dir(),
-            remedy: "no pruning: criterion baselines",
+            remedy: "no pruning: criterion baselines".into(),
         },
         Store {
             name: "test-hung",
             path: state.test_hung_dir(),
-            remedy: "bounded at 16 snapshots; brokkr clean",
+            remedy: format!(
+                "retains {TEST_HUNG_SNAPSHOTS_KEPT} snapshots, best effort. brokkr clean removes them."
+            )
+            .into(),
+        },
+        Store {
+            name: "hash_cache",
+            path: state.hash_cache_file(),
+            // Atomic staging files are outside the store's own retention.
+            // The lockless env writer does not share maintenance's hold.
+            remedy: "saves drop records for missing files".into(),
+        },
+        Store {
+            name: "bench-iterations",
+            // Report the container only when it lives inside project state.
+            // The configured scratch tree has its own free-space report.
+            path: state.bench_iterations_dir(),
+            remedy: "iteration directories go with their leases. brokkr clean reclaims free leases."
+                .into(),
+        },
+        Store {
+            name: "serve",
+            path: state.serve_dir(),
+            remedy: "brokkr clean reclaims ended generations. A new serve sweeps retired generations of the same name."
+                .into(),
         },
         Store {
             name: "litehtml-visual.db",
             path: state.litehtml_visual_db(),
-            remedy: "no pruning: visual results and approvals",
+            remedy: "no pruning: visual results and approvals".into(),
         },
         Store {
             name: "sluggrs-visual.db",
             path: state.sluggrs_visual_db(),
-            remedy: "no pruning: visual results and approvals",
+            remedy: "no pruning: visual results and approvals".into(),
         },
     ];
     stores.extend(user_stores());
@@ -190,7 +234,13 @@ fn user_stores() -> Vec<Store> {
         ),
     ];
     user.into_iter()
-        .filter_map(|(name, path, remedy)| path.map(|path| Store { name, path, remedy }))
+        .filter_map(|(name, path, remedy)| {
+            path.map(|path| Store {
+                name,
+                path,
+                remedy: remedy.into(),
+            })
+        })
         .collect()
 }
 
@@ -350,6 +400,30 @@ pub(crate) fn warn_pressure(state_root: &Path) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn inventory_includes_project_state_paths_and_shared_retention() {
+        let root = Path::new("/project");
+        let state = ProjectState::new(root);
+        let stores = state_stores(root);
+        let store = |name| stores.iter().find(|s| s.name == name).unwrap();
+        for (name, path) in [
+            ("hash_cache", state.hash_cache_file()),
+            ("bench-iterations", state.bench_iterations_dir()),
+            ("serve", state.serve_dir()),
+        ] {
+            assert_eq!(store(name).path, path);
+        }
+        assert!(store("check-logs").remedy.starts_with(&format!(
+            "retains {} logs per active kind",
+            crate::run_log::DEFAULT_RUN_LOG_TUNABLES.retained
+        )));
+        assert!(
+            store("test-hung")
+                .remedy
+                .starts_with(&format!("retains {TEST_HUNG_SNAPSHOTS_KEPT} snapshots"))
+        );
+    }
+
     /// A hard link is counted once, a missing path is no usage at all, and an
     /// empty directory still occupies its own blocks.
     #[test]
@@ -396,12 +470,12 @@ mod tests {
             Store {
                 name: "a",
                 path: "/a".into(),
-                remedy: "r",
+                remedy: "r".into(),
             },
             Store {
                 name: "b",
                 path: "/b".into(),
-                remedy: "r",
+                remedy: "r".into(),
             },
         ];
         let probe = Probe {

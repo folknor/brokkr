@@ -55,11 +55,10 @@ pub(super) fn run_gremlins(
 
     let tree = tree.get()?;
     if fix {
-        let fixed = gremlins::fix(tree, config)?;
+        let mut fixed = Vec::new();
+        let result = gremlins::fix(tree, config, &mut fixed);
         let total: usize = fixed.iter().map(|f| f.count).sum();
-        if total == 0 {
-            output::run_msg("fix-gremlins: nothing to fix");
-        } else {
+        if total != 0 {
             output::run_msg(&format!(
                 "fix-gremlins: rewrote {} across {}",
                 output::count(total, "char"),
@@ -68,7 +67,10 @@ pub(super) fn run_gremlins(
             for f in &fixed {
                 output::run_msg(&format!("  {} ({})", output::path(&f.path), f.count));
             }
+        } else if result.is_ok() {
+            output::run_msg("fix-gremlins: nothing to fix");
         }
+        result?;
     }
 
     let scan = gremlins::scan_report(tree, config)?;
@@ -83,7 +85,7 @@ pub(super) fn run_gremlins(
     }
 
     let total = found.len();
-    let displayed = tree_order(found, tree, |g| g.path.as_path());
+    let displayed = tree_order(found, tree, |g| g.path.as_ref());
 
     let mut msg = format!("gremlins: {total} found\n");
     for g in &displayed {
@@ -91,9 +93,14 @@ pub(super) fn run_gremlins(
         msg.push_str(&gremlins::format_one(g));
         msg.push('\n');
     }
-    msg.push_str(
-        "  hint: rerun with `brokkr check --fix-gremlins`; only characters with a defined replacement are rewritten\n",
-    );
+    if scan.fixable > 0 {
+        msg.push_str(
+            "  hint: rerun with `brokkr check --fix-gremlins` for built-in replacements\n",
+        );
+    }
+    if scan.fixable < total {
+        msg.push_str("  hint: repair invalid UTF-8 and scan-only bans by hand\n");
+    }
     output::error(msg.trim_end());
     Err(DevError::Reported("gremlins found".into()))
 }
@@ -324,8 +331,8 @@ pub(super) fn run_bench(set: super::Benches<'_>) -> Result<(), DevError> {
 
 /// The selector-hygiene findings `brokkr check --audit` reports: configured
 /// paths that select nothing, and exclusions that excuse everything their
-/// selector picked. Resolved against `present`, the snapshot's file list less
-/// paths observed absent (`TreeSnapshot::present_files`: git keeps listing an
+/// selector picked. Resolved against `present`, the Git inventory less paths
+/// observed absent (the audit's presence prefilter: git keeps listing an
 /// unstaged deletion, which no scanner reads); no content is scanned and no
 /// phase runs. `textlint` is the rules' [`crate::textlint::Selection`]s over
 /// the same list. An ordinary check reports none of this, except that the
@@ -339,7 +346,7 @@ pub(super) fn selector_findings(
     manifest_cfg: Option<&ManifestConfig>,
 ) -> Result<Vec<String>, DevError> {
     let mut out = Vec::new();
-    gremlins_scope(present, gremlins_cfg, &mut out)?;
+    gremlins_scope(present, gremlins_cfg, &mut out);
     header_scope(present, header_cfg, &mut out)?;
     textlint_scopes(textlint, &mut out);
     manifest_scope(present, manifest_cfg, &mut out)?;
@@ -352,21 +359,18 @@ pub(super) fn selector_findings(
 /// `exclude` entry is judged against the candidate set (built-in extensions
 /// plus `include`, before exclusion), so an exclusion covering only an included
 /// file is live.
-fn gremlins_scope(
-    files: &[PathBuf],
-    config: Option<&GremlinsConfig>,
-    out: &mut Vec<String>,
-) -> Result<(), DevError> {
+fn gremlins_scope(files: &[PathBuf], config: Option<&GremlinsConfig>, out: &mut Vec<String>) {
     let Some(config) = config.filter(|config| !config.disable) else {
-        return Ok(());
+        return;
     };
     out.extend(globs::unmatched(
-        &config.include,
-        files,
+        config.include.iter().map(String::as_str),
+        &config.include_set,
+        files.iter().map(PathBuf::as_path),
         "[gremlins].include",
-    )?);
+    ));
     if config.exclude.is_empty() {
-        return Ok(());
+        return;
     }
     let candidates: Vec<&Path> = files
         .iter()
@@ -374,20 +378,18 @@ fn gremlins_scope(
         .filter(|path| gremlins::is_candidate(path, Some(config)))
         .collect();
     for entry in &config.exclude {
+        // The config matcher only answers whether any prefix applies. Audit
+        // needs the same component-prefix comparison for each authored entry.
         let dir = Path::new(entry.trim_end_matches('/'));
-        if !candidates
-            .iter()
-            .any(|path| *path == dir || path.starts_with(dir))
-        {
+        if !candidates.iter().any(|path| path.starts_with(dir)) {
             out.push(format!(
-                "[gremlins].exclude entry {entry:?} matches no scannable tracked path"
+                "[gremlins].exclude entry {entry:?} matches no scannable present path"
             ));
         }
     }
     if !candidates.is_empty() && candidates.iter().all(|path| config.is_excluded(path)) {
-        out.push("[gremlins].exclude removes every scannable tracked path".to_owned());
+        out.push("[gremlins].exclude removes every scannable present path".to_owned());
     }
-    Ok(())
 }
 
 fn header_scope(
@@ -398,14 +400,12 @@ fn header_scope(
     let Some(config) = config else {
         return Ok(());
     };
-    let selected = select_glob_paths(files, &config.paths, "[header].paths", out)?;
-    excluded_paths(
-        &config.exempt,
-        &selected,
-        "[header].exempt",
-        "[header].exempt excuses every file [header].paths selects",
-        out,
-    )
+    let selection = crate::header::selection(config)?;
+    let (had_candidates, included) = selection.audit(files, out);
+    if had_candidates && included.is_empty() {
+        out.push("[header].exempt excuses every file [header].paths selects".to_owned());
+    }
+    Ok(())
 }
 
 /// Every rule's dead scope, worded as the other selectors' findings are. A
@@ -444,67 +444,12 @@ fn manifest_scope(
     let Some(config) = config else {
         return Ok(());
     };
-    let default_paths = [String::from("**/Cargo.toml")];
-    let paths = if config.paths.is_empty() {
-        &default_paths[..]
-    } else {
-        &config.paths[..]
-    };
-    let candidates = select_glob_paths(files, paths, "[manifest] paths", out)?;
-    let included = exclude_glob_paths(&config.exclude, &candidates, "[manifest] exclude", out)?;
+    let selectors = crate::manifest::selectors(config)?;
+    let (_, included) = selectors.selection.audit(files, out);
     if included.is_empty() {
         out.push("[manifest] paths and exclude leave no manifest to scan".to_owned());
     }
-    exclude_glob_paths(
-        &config.shape_exclude,
-        &included,
-        "[manifest] shape_exclude",
-        out,
-    )?;
-    Ok(())
-}
-
-fn select_glob_paths(
-    paths: &[PathBuf],
-    patterns: &[String],
-    field: &str,
-    out: &mut Vec<String>,
-) -> Result<Vec<PathBuf>, DevError> {
-    let matcher = globs::build_set(patterns, field)?;
-    out.extend(globs::unmatched(patterns, paths, field)?);
-    Ok(paths
-        .iter()
-        .filter(|path| globs::matches(&matcher, path))
-        .cloned()
-        .collect())
-}
-
-fn exclude_glob_paths(
-    patterns: &[String],
-    candidates: &[PathBuf],
-    field: &str,
-    out: &mut Vec<String>,
-) -> Result<Vec<PathBuf>, DevError> {
-    let matcher = globs::build_set(patterns, field)?;
-    out.extend(globs::unmatched(patterns, candidates, field)?);
-    Ok(candidates
-        .iter()
-        .filter(|path| !globs::matches(&matcher, path))
-        .cloned()
-        .collect())
-}
-
-fn excluded_paths(
-    patterns: &[String],
-    candidates: &[PathBuf],
-    field: &str,
-    all_excluded: &str,
-    out: &mut Vec<String>,
-) -> Result<(), DevError> {
-    let remaining = exclude_glob_paths(patterns, candidates, field, out)?;
-    if !candidates.is_empty() && remaining.is_empty() {
-        out.push(all_excluded.to_owned());
-    }
+    out.extend(selectors.shape_exclude.unmatched(included));
     Ok(())
 }
 
@@ -1054,7 +999,7 @@ mod gremlins_scope_tests {
     fn findings(files: &[&str], cfg: &GremlinsConfig) -> Vec<String> {
         let files: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
         let mut out = Vec::new();
-        gremlins_scope(&files, Some(cfg), &mut out).unwrap();
+        gremlins_scope(&files, Some(cfg), &mut out);
         out
     }
 
@@ -1090,7 +1035,17 @@ mod gremlins_scope_tests {
         // Without the include the same exclusion matches nothing scannable.
         let out = findings(&["src/lib.rs", "legal/LICENSE"], &config(&[], &["legal"]));
         assert_eq!(out.len(), 1, "{out:?}");
-        assert!(out[0].contains("matches no scannable tracked path"));
+        assert!(out[0].contains("matches no scannable present path"));
+    }
+
+    #[test]
+    fn directory_prefix_audit_counts_exact_paths_and_skips_prefix_siblings() {
+        let cfg = config(&["LICENSE"], &["LICENSE/", "src/"]);
+        let out = findings(&["LICENSE", "src-other/lib.rs"], &cfg);
+        assert_eq!(
+            out,
+            ["[gremlins].exclude entry \"src/\" matches no scannable present path"]
+        );
     }
 
     #[test]
@@ -1102,7 +1057,45 @@ mod gremlins_scope_tests {
         let out = findings(&["vendor/a.rs"], &config(&[], &["vendor"]));
         assert_eq!(
             out,
-            vec!["[gremlins].exclude removes every scannable tracked path".to_owned()]
+            vec!["[gremlins].exclude removes every scannable present path".to_owned()]
+        );
+    }
+}
+
+#[cfg(test)]
+mod manifest_scope_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn default_manifest_scope_and_shape_exclusions_use_the_runtime_selection() {
+        let cfg = ManifestConfig {
+            exclude: vec!["vendor/**".into()],
+            shape_exclude: vec!["crates/**".into(), "vendor/**".into()],
+            ..Default::default()
+        };
+        let files = [
+            "Cargo.toml",
+            "crates/lib/Cargo.toml",
+            "vendor/Cargo.toml",
+            "crates/lib/example.toml",
+        ]
+        .map(PathBuf::from);
+        let selectors = crate::manifest::selectors(&cfg).unwrap();
+        assert!(selectors.selection.selects(&files[0]));
+        assert!(selectors.selection.selects(&files[1]));
+        assert!(!selectors.selection.selects(&files[2]));
+        assert!(!selectors.selection.selects(&files[3]));
+        assert!(selectors.shape_exclude.matches(&files[1]));
+
+        let mut findings = Vec::new();
+        manifest_scope(&files, Some(&cfg), &mut findings).unwrap();
+        assert_eq!(
+            findings,
+            [globs::unmatched_finding(
+                "[manifest] shape_exclude",
+                "vendor/**"
+            )]
         );
     }
 }

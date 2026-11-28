@@ -25,8 +25,11 @@ use std::path::{Path, PathBuf};
 
 use crate::error::DevError;
 
+use self::protocol::PLAN_MAX;
+
 pub(crate) mod helper;
 pub(crate) mod probed;
+pub(crate) mod protocol;
 pub(crate) mod runner;
 
 /// What one launch through the helper does after cargo hands over.
@@ -54,11 +57,6 @@ pub(crate) struct PeerPlan {
     pub(crate) base: Vec<(OsString, OsString)>,
 }
 
-/// The largest plan the helper reads (`PLAN_MAX` in `helper_main.rs`):
-/// room for two environments each at Linux's 6 MiB exec ceiling, plus
-/// the plan's own paths and tags.
-const PLAN_MAX: usize = 12 * 1024 * 1024 + 64 * 1024;
-
 /// One prepared launch: the plan on disk, where its receipt will appear, and
 /// the `--config` argument that makes cargo run the helper. Both files are
 /// removed when it drops.
@@ -69,20 +67,39 @@ pub(crate) struct Prepared {
     config_arg: String,
 }
 
-/// What the receipt says about the handover. The helper creates it before it
-/// reads anything, so it exists exactly when cargo ran the helper.
-#[derive(Debug)]
+/// Evidence the helper recorded for this invocation.
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Receipt {
-    /// The helper ran and reached its exec of the runner or program with no
-    /// failure recorded. With a runner, the runner decides what runs next.
-    Started,
-    /// The helper ran and failed, and said why on stderr.
-    Failed,
-    /// No receipt: cargo never ran the helper. It stopped before launching
-    /// (a rebuild it failed), or ran something else.
+    /// The helper opened the receipt and recorded arrival.
+    Arrived,
+    /// The helper reached the exec phase with no failure recorded.
+    Exec,
+    /// The helper recorded a setup failure and gave details on stderr.
+    SetupFailed,
+    /// The helper recorded an exec-phase failure and gave details on stderr.
+    ExecFailed,
+    /// The helper left no receipt, including when it could not create one.
     Missing,
-    /// A receipt that exists but cannot be read: nothing can be concluded.
-    Unreadable(std::io::Error),
+}
+
+impl Receipt {
+    /// The error is the zero-based byte offset of the unexpected record.
+    fn parse(bytes: &[u8]) -> Result<Self, usize> {
+        let tail = bytes
+            .strip_prefix(protocol::RECEIPT_ARRIVED)
+            .ok_or(0usize)?;
+        let (exec, tail) = match tail.strip_prefix(protocol::RECEIPT_EXEC) {
+            Some(tail) => (true, tail),
+            None => (false, tail),
+        };
+        match (exec, tail) {
+            (false, []) => Ok(Self::Arrived),
+            (true, []) => Ok(Self::Exec),
+            (false, protocol::RECEIPT_FAILED) => Ok(Self::SetupFailed),
+            (true, protocol::RECEIPT_FAILED) => Ok(Self::ExecFailed),
+            _ => Err(bytes.len() - tail.len()),
+        }
+    }
 }
 
 impl Prepared {
@@ -93,14 +110,13 @@ impl Prepared {
         let helper = helper::path()?;
         let base = crate::user_dirs::launch_dir()
             .ok_or_else(|| DevError::Config("cannot write a launch plan: $HOME is not set".into()))?
-            .join("plans");
+            .join(protocol::PLANS_DIR);
         std::fs::create_dir_all(&base)?;
         let id = crate::lockfile::RunToken::try_mint()?;
         let stem = id.as_str();
         let plan_path = base.join(format!("{stem}.plan"));
-        // The helper's own rule: the receipt sits beside the plan.
-        let receipt = base.join(format!("{stem}.plan.receipt"));
-        let config_arg = runner_config(triple, &helper, "--plan", &plan_path, string)?;
+        let receipt = with_suffix(&plan_path, protocol::RECEIPT_SUFFIX);
+        let config_arg = runner_config(triple, &helper, protocol::PLAN_MODE, &plan_path, string)?;
         write_plan(&plan_path, &receipt, &encode(plan)?)?;
         Ok(Self {
             plan: plan_path,
@@ -115,14 +131,27 @@ impl Prepared {
     }
 
     /// Read the receipt once cargo has returned.
-    pub(crate) fn receipt(&self) -> Receipt {
+    pub(crate) fn receipt(&self) -> Result<Receipt, DevError> {
         match std::fs::read(&self.receipt) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Receipt::Missing,
-            Err(e) => Receipt::Unreadable(e),
-            Ok(text) if text == b"started\n" => Receipt::Started,
-            Ok(_) => Receipt::Failed,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Receipt::Missing),
+            Err(e) => Err(DevError::Internal(format!(
+                "cannot read brokkr-launch's receipt {}: {e}",
+                crate::output::path(&self.receipt)
+            ))),
+            Ok(bytes) => Receipt::parse(&bytes).map_err(|offset| {
+                DevError::Internal(format!(
+                    "malformed brokkr-launch receipt {} at byte {offset}",
+                    crate::output::path(&self.receipt)
+                ))
+            }),
         }
     }
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
 }
 
 impl Drop for Prepared {
@@ -185,22 +214,23 @@ fn encode(plan: &Plan) -> Result<Vec<u8>, DevError> {
             )));
         }
     }
-    let mut out = b"brokkr-launch-plan-v1\0".to_vec();
-    let mut push = |tag: &str, value: &OsStr| -> Result<(), DevError> {
+    let mut out = protocol::PLAN_MAGIC.to_vec();
+    let mut push = |tag: &[u8], value: &OsStr| -> Result<(), DevError> {
         let bytes = value.as_bytes();
         if bytes.contains(&0) {
             return Err(DevError::Refused(format!(
-                "a launch {tag} contains a NUL byte, which no process argument can carry"
+                "a launch {} contains a NUL byte, which no process argument can carry",
+                String::from_utf8_lossy(tag)
             )));
         }
-        out.extend_from_slice(tag.as_bytes());
+        out.extend_from_slice(tag);
         out.push(0);
         out.extend_from_slice(bytes);
         out.push(0);
         Ok(())
     };
     if let Some(cwd) = &plan.cwd {
-        push("cwd", cwd.as_os_str())?;
+        push(protocol::CWD, cwd.as_os_str())?;
     }
     let entry = |key: &OsStr, value: &OsStr| -> Result<OsString, DevError> {
         if key.is_empty() || key.as_bytes().contains(&b'=') {
@@ -223,23 +253,23 @@ fn encode(plan: &Plan) -> Result<Vec<u8>, DevError> {
                 "a peer plan's base repeats a key".into(),
             ));
         }
-        push("exe", peer.exe.as_os_str())?;
-        push("env", OsStr::new("merge"))?;
+        push(protocol::EXE, peer.exe.as_os_str())?;
+        push(protocol::ENV, OsStr::from_bytes(protocol::MERGE))?;
         for key in probed::JOBSERVER_KEYS {
-            push("keep", OsStr::new(key))?;
+            push(protocol::KEEP, OsStr::new(key))?;
         }
         for key in probed::pinned_keys() {
-            push("pin", OsStr::new(key))?;
+            push(protocol::PIN, OsStr::new(key))?;
         }
         for (key, value) in &peer.base {
-            push("base", &entry(key, value)?)?;
+            push(protocol::BASE, &entry(key, value)?)?;
         }
     }
     for (key, value) in &plan.sets {
-        push("set", &entry(key, value)?)?;
+        push(protocol::SET, &entry(key, value)?)?;
     }
     for arg in &plan.runner {
-        push("runner", arg)?;
+        push(protocol::RUNNER, arg)?;
     }
     if out.len() > PLAN_MAX {
         return Err(DevError::Refused(format!(
@@ -277,6 +307,13 @@ fn runner_config(
         }
         Ok(s.to_owned())
     };
+    // The receiver uses its executable basename to choose its mode.
+    if helper.file_name() != Some(OsStr::new(protocol::HELPER_NAME)) {
+        return Err(DevError::Internal(format!(
+            "unexpected launch helper basename at {}",
+            crate::output::path(helper)
+        )));
+    }
     let (helper, file) = (text(helper)?, text(file)?);
     let value = if string {
         toml::Value::String(format!("{helper} {mode} {file}"))
@@ -288,6 +325,14 @@ fn runner_config(
         ])
     };
     Ok(format!("target.{triple}.runner={value}"))
+}
+
+#[cfg(all(test, launch_helper))]
+fn write_test_helper(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::write(path, include_bytes!(env!("BROKKR_LAUNCH_HELPER")))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
 }
 
 #[cfg(test)]
@@ -311,6 +356,145 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         assert!(!plan.exists());
         assert_eq!(std::fs::read_link(&receipt).unwrap(), Path::new("missing"));
+    }
+
+    #[test]
+    fn a_receipt_distinguishes_arrival_exec_failure_and_partial_records() {
+        let root = crate::test_scratch::scratch("launch", "receipt-record");
+        let prepared = Prepared {
+            plan: root.join("id.plan"),
+            receipt: root.join("id.plan.receipt"),
+            config_arg: String::new(),
+        };
+        assert_eq!(prepared.receipt().unwrap(), Receipt::Missing);
+        for (bytes, state) in [
+            (b"arrived\n".as_slice(), Receipt::Arrived),
+            (b"arrived\nexec\n", Receipt::Exec),
+            (b"arrived\nfailed\n", Receipt::SetupFailed),
+            (b"arrived\nexec\nfailed\n", Receipt::ExecFailed),
+        ] {
+            std::fs::write(&prepared.receipt, bytes).unwrap();
+            assert_eq!(prepared.receipt().unwrap(), state);
+        }
+        for (bytes, offset) in [
+            (b"".as_slice(), 0),
+            (b"arrive", 0),
+            (b"arrived\nexe", 8),
+            (b"arrived\nexec\nfail", 13),
+            (b"arrived\nexec\nexec\n", 13),
+        ] {
+            std::fs::write(&prepared.receipt, bytes).unwrap();
+            assert!(matches!(
+                prepared.receipt(),
+                Err(DevError::Internal(message))
+                    if message.contains("id.plan.receipt")
+                        && message.ends_with(&format!("at byte {offset}"))
+            ));
+        }
+        std::fs::remove_file(&prepared.receipt).unwrap();
+        std::fs::create_dir(&prepared.receipt).unwrap();
+        assert!(matches!(
+            prepared.receipt(),
+            Err(DevError::Internal(message))
+                if message.contains("cannot read") && message.contains("id.plan.receipt")
+        ));
+        std::fs::remove_dir(&prepared.receipt).unwrap();
+    }
+
+    #[cfg(launch_helper)]
+    #[test]
+    fn the_helper_distinguishes_setup_failure_exec_failure_and_program_exit() {
+        let root = crate::test_scratch::scratch("launch", "plan-round-trip");
+        let cwd = root.join("live directory");
+        std::fs::create_dir(&cwd).unwrap();
+        std::fs::write(cwd.join("marker"), "present").unwrap();
+        let helper = root.join("brokkr-launch");
+        write_test_helper(&helper).unwrap();
+        let body = encode(&Plan {
+            cwd: Some(cwd),
+            sets: vec![("MARKER".into(), "from plan".into())],
+            ..Plan::default()
+        })
+        .unwrap();
+
+        for (name, args, bytes, stdout) in [
+            (
+                "success",
+                vec![
+                    "/bin/sh",
+                    "-c",
+                    "test -f marker && printf %s \"$MARKER\"; exit 127",
+                ],
+                b"arrived\nexec\n".as_slice(),
+                b"from plan".as_slice(),
+            ),
+            ("setup-failure", vec![], b"arrived\nfailed\n", b""),
+            (
+                "exec-failure",
+                vec!["./absent"],
+                b"arrived\nexec\nfailed\n",
+                b"",
+            ),
+        ] {
+            let plan = root.join(format!("{name}.plan"));
+            let receipt = root.join(format!("{name}.plan.receipt"));
+            write_plan(&plan, &receipt, &body).unwrap();
+            let output = std::process::Command::new(&helper)
+                .current_dir(&root)
+                .env_clear()
+                .arg("--plan")
+                .arg(&plan)
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(127), "{name}: {output:?}");
+            assert_eq!(output.stdout, stdout, "{name}: {output:?}");
+            assert_eq!(std::fs::read(receipt).unwrap(), bytes, "{name}");
+        }
+    }
+
+    #[cfg(launch_helper)]
+    #[test]
+    fn the_helper_rejects_duplicate_scalar_fields_and_relative_peer_paths() {
+        let root = crate::test_scratch::scratch("launch", "invalid-wire-plan");
+        let helper = root.join("brokkr-launch");
+        write_test_helper(&helper).unwrap();
+        for (tag, repeated) in [
+            ("cwd", b"cwd\0/a\0cwd\0/b\0".as_slice()),
+            ("exe", b"exe\0/a\0exe\0/b\0"),
+            ("env", b"env\0inherit\0env\0merge\0"),
+        ] {
+            let plan = root.join(format!("{tag}.plan"));
+            std::fs::write(&plan, [protocol::PLAN_MAGIC, repeated].concat()).unwrap();
+            let output = std::process::Command::new(&helper)
+                .env_clear()
+                .arg("--plan")
+                .arg(&plan)
+                .arg("/bin/sh")
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(127));
+            assert_eq!(
+                output.stderr,
+                format!("brokkr-launch: a plan entry is repeated: {tag}\n").as_bytes()
+            );
+        }
+        let peer = root.join("peer");
+        std::fs::copy(&helper, &peer).unwrap();
+        std::fs::write(
+            root.join("peer.brokkr-plan"),
+            b"brokkr-launch-plan-v1\0exe\0bin/sh\0env\0merge\0",
+        )
+        .unwrap();
+        let output = std::process::Command::new(peer)
+            .env_clear()
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(127));
+        assert_eq!(
+            output.stderr,
+            b"brokkr-launch: a peer plan requires an absolute executable: bin/sh\n"
+        );
     }
 
     #[test]
@@ -386,13 +570,23 @@ mod tests {
         assert!(
             runner_config(
                 triple,
-                Path::new("/h/a b"),
+                Path::new("/h/a b/brokkr-launch"),
                 "--plan",
                 Path::new("/p/x.plan"),
                 true
             )
             .is_err()
         );
+        assert!(matches!(
+            runner_config(
+                triple,
+                Path::new("/h/peer"),
+                "--plan",
+                Path::new("/p/x.plan"),
+                false,
+            ),
+            Err(DevError::Internal(message)) if message.contains("unexpected launch helper basename")
+        ));
         let probe = runner_config(
             triple,
             Path::new("/h/brokkr-launch"),

@@ -24,6 +24,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[path = "src/civil_date.rs"]
 mod civil_date;
 
+// The build script uses only the output name from the shared protocol.
+#[allow(dead_code)]
+#[path = "src/launch/protocol.rs"]
+mod launch_protocol;
+
 use civil_date::{SECONDS_PER_DAY, unix_date_parts};
 
 /// Run `cmd args`, returning trimmed stdout, or `None` on failure / empty
@@ -86,13 +91,18 @@ fn rerun_if_exists(path: &Path) {
 /// the cfg stays unset and brokkr refuses the launches that need it.
 fn launch_helper() {
     println!("cargo::rustc-check-cfg=cfg(launch_helper)");
+    println!("cargo:rerun-if-changed=src/launch/helper_main.rs");
+    println!("cargo:rerun-if-changed=src/launch/protocol.rs");
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    // The build script runs on the host, so it gates on Cargo's target.
+    // The helper's syscall tables and assembly use rustc's target_arch.
     if os != "linux" || !matches!(arch.as_str(), "x86_64" | "aarch64") {
         return;
     }
     let source = Path::new("src/launch/helper_main.rs");
-    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap_or_default()).join("brokkr-launch");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap_or_default())
+        .join(launch_protocol::HELPER_NAME);
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let target = std::env::var("TARGET").unwrap_or_default();
     let status = Command::new(rustc)

@@ -18,6 +18,7 @@ use crate::git;
 use crate::output;
 use crate::user_dirs;
 use crate::visual::engine::{self, Subject, SubjectItem, SummaryOptions};
+use crate::visual::status::StatusColumns;
 
 use super::compare;
 use super::db::{MechanicalDb, ReferenceStamp, recorded_width};
@@ -160,33 +161,24 @@ fn pipeline_args(html: &str, output_dir: &str, width: u32, mode: PipelineMode) -
 }
 
 fn run_pipeline(
-    binary: &Path,
+    ctx: &TestContext<'_>,
     fixture: &LitehtmlFixture,
-    config: &LitehtmlConfig,
-    project_root: &Path,
+    fixture_html: &Path,
     artifact_dir: &Path,
 ) -> Result<(), DevError> {
-    let fixture_html = project_root.join(&fixture.path);
-    if !fixture_html.exists() {
-        return Err(DevError::Config(format!(
-            "fixture HTML not found: {}",
-            output::path(&fixture_html),
-        )));
-    }
-
-    let binary_str = binary.display().to_string();
-    let width = fixture.resolved_viewport_width(config);
+    let binary_str = ctx.binary.display().to_string();
+    let width = fixture.resolved_viewport_width(ctx.config);
     let args = pipeline_args(
         &fixture_html.display().to_string(),
         &artifact_dir.display().to_string(),
         width,
-        fixture.resolved_mode(config),
+        fixture.resolved_mode(ctx.config),
     );
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
 
     output::litehtml_msg(&format!("  rendering {} ({width}px)", fixture.id));
 
-    let captured = output::run_captured(&binary_str, &args, project_root)?;
+    let captured = output::run_captured(&binary_str, &args, ctx.project_root)?;
 
     if !captured.success() {
         let stderr = String::from_utf8_lossy(&captured.stderr);
@@ -265,6 +257,24 @@ fn run_fixture(ctx: &TestContext, fixture: &LitehtmlFixture) -> Result<FixtureOu
         return record_step_error(ctx, fixture, &fixture_dir, &e.into());
     }
 
+    // Check here to record an ERROR for this fixture before starting its
+    // capture. Chrome and the pipeline still own the actual HTML reads.
+    let fixture_html = ctx.project_root.join(&fixture.path);
+    match fixture_html.try_exists() {
+        Ok(true) => {}
+        Ok(false) => {
+            let reason = format!("fixture HTML not found: {}", output::path(&fixture_html));
+            return record_error(ctx, fixture, &fixture_dir, &reason);
+        }
+        Err(error) => {
+            let reason = format!(
+                "cannot inspect fixture HTML {}: {error}",
+                output::path(&fixture_html)
+            );
+            return record_error(ctx, fixture, &fixture_dir, &reason);
+        }
+    }
+
     let width = fixture.resolved_viewport_width(ctx.config);
     let reference_id = match ensure_reference(ctx, fixture, &fixture_dir, width) {
         Ok(Ok(id)) => id,
@@ -279,13 +289,7 @@ fn run_fixture(ctx: &TestContext, fixture: &LitehtmlFixture) -> Result<FixtureOu
     }
 
     // Run the pipeline to produce pipeline.png + pipeline.json.
-    if let Err(e) = run_pipeline(
-        ctx.binary,
-        fixture,
-        ctx.config,
-        ctx.project_root,
-        &fixture_dir,
-    ) {
+    if let Err(e) = run_pipeline(ctx, fixture, &fixture_html, &fixture_dir) {
         return record_step_error(ctx, fixture, &fixture_dir, &e);
     }
 
@@ -386,22 +390,20 @@ fn score_fixture(
     // the latter enforced neither the element threshold nor the ratchet, and
     // approving it stored a NULL element baseline that disabled the element
     // ratchet for good.
-    let px = match compare::compare_pixels(
-        &pipeline_png,
-        ref_png,
-        &diff_png,
-        ctx.config.effective_pixel_fuzz_percent(),
-    ) {
-        Ok(px) => px,
-        Err(e) => {
-            return record_error(
-                ctx,
-                fixture,
-                fixture_dir,
-                &format!("pixel comparison failed: {e}"),
-            );
-        }
-    };
+    let policy = ctx.config.comparison_policy();
+    let px =
+        match compare::compare_pixels(&pipeline_png, ref_png, &diff_png, policy.pixel_fuzz_percent)
+        {
+            Ok(px) => px,
+            Err(e) => {
+                return record_error(
+                    ctx,
+                    fixture,
+                    fixture_dir,
+                    &format!("pixel comparison failed: {e}"),
+                );
+            }
+        };
     let em = match compare::compare_elements(
         &pipeline_json,
         ref_json,
@@ -426,7 +428,7 @@ fn score_fixture(
         thresholds: compare::ComparisonThresholds {
             pixel: pixel_threshold,
             element: element_threshold,
-            regression_tolerance: ctx.config.effective_regression_tolerance(),
+            regression_tolerance: policy.regression_tolerance,
         },
         expected_fail,
         approved: compare::ApprovedScores {
@@ -545,9 +547,6 @@ fn resolve_fixture<'a>(
     manifest: &'a LitehtmlConfig,
     id: &str,
 ) -> Result<&'a LitehtmlFixture, DevError> {
-    if let Some(fixture) = manifest.fixture_by_id(id) {
-        return Ok(fixture);
-    }
     engine::resolve_prefix(&manifest.fixtures, id)
 }
 
@@ -996,13 +995,13 @@ pub(crate) fn status(
     ));
     output::litehtml_msg(&format!("  {}", "\u{2500}".repeat(70)));
 
-    let regression_tolerance = litehtml_config.effective_regression_tolerance();
+    let policy = litehtml_config.comparison_policy();
     for fixture in &litehtml_config.fixtures {
         let width = fixture.resolved_viewport_width(litehtml_config);
         print_fixture_status(
             fixture,
             width,
-            regression_tolerance,
+            policy.regression_tolerance,
             &approvals,
             &db,
             &fixtures_root,
@@ -1043,12 +1042,6 @@ fn print_fixture_status(
     };
     let applicable_approval = approval.filter(|_| approved_width == Some(width));
 
-    let stale = |annotation: String| crate::visual::status::StatusColumns {
-        pixel: "\u{2014}".into(),
-        delta: "\u{2014}".into(),
-        status: "STALE".into(),
-        annotation,
-    };
     // A scored row at this width is current only against the reference it was
     // scored against, by the rule `approve` applies.
     let reference_stale = match (latest.as_ref(), latest_width) {
@@ -1082,10 +1075,10 @@ fn print_fixture_status(
         .map(|(current, approved)| current - approved);
 
     let columns = match (latest_width, reference_stale) {
-        (Some(measured), _) if measured != width => stale(format!(
+        (Some(measured), _) if measured != width => StatusColumns::stale(format!(
             " (last run at {measured}px, fixture renders at {width}px - rerun)"
         )),
-        (_, Some(annotation)) => stale(annotation),
+        (_, Some(annotation)) => StatusColumns::stale(annotation),
         _ => compare::status_columns(
             latest.as_ref().map(|row| row.status),
             latest.as_ref().and_then(|row| row.pixel_diff_pct),

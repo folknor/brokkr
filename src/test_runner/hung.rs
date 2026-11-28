@@ -12,6 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use super::evidence::{PassRecord, Root, TaskRow};
 use super::leader::SignalOutcome;
 use super::{Attribution, HungTest, Leader, TimeoutReason};
+use crate::clean::layout::TEST_HUNG_SNAPSHOTS_KEPT;
 use crate::lockfile::RunToken;
 
 /// A process whose threads may be the charged test's, with the test names
@@ -523,7 +524,6 @@ fn write_snapshot(root: &Path, name: &str, evidence: &str) -> io::Result<PathBuf
 /// Keep the newest diagnostics alongside the one just written. Older names
 /// also participate, and directory symlinks are skipped.
 fn prune_snapshots(root: &Path, opening: &Path) {
-    const RETAINED: usize = 16;
     let Ok(entries) = fs::read_dir(root) else {
         return;
     };
@@ -539,7 +539,7 @@ fn prune_snapshots(root: &Path, opening: &Path) {
         })
         .collect();
     directories.sort_by(|a, b| b.cmp(a));
-    for (_, path) in directories.into_iter().skip(RETAINED - 1) {
+    for (_, path) in directories.into_iter().skip(TEST_HUNG_SNAPSHOTS_KEPT - 1) {
         drop(fs::remove_dir_all(path));
     }
 }
@@ -758,26 +758,33 @@ mod retention_tests {
     use super::*;
 
     #[test]
-    fn retention_keeps_the_new_snapshot_and_fifteen_older_ones() {
+    fn retention_keeps_the_new_snapshot_and_the_newest_older_ones() {
         let root = crate::test_scratch::scratch("test_runner_hung", "retention");
-        for n in 0..30 {
-            std::fs::create_dir(root.join(format!("snapshot-{n}"))).unwrap();
+        let previous_count = TEST_HUNG_SNAPSHOTS_KEPT + 3;
+        let first = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        for n in 0..previous_count {
+            let dir = root.join(format!("snapshot-{n}"));
+            fs::create_dir(&dir).unwrap();
+            let modified = first + Duration::from_secs(60 * u64::try_from(n).unwrap());
+            fs::File::open(dir)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(modified))
+                .unwrap();
         }
         let preserved = root.join("other-file");
-        std::fs::write(&preserved, "untouched").unwrap();
+        fs::write(&preserved, "untouched").unwrap();
+        let link = root.join("other-link");
+        std::os::unix::fs::symlink(root.join("snapshot-0"), &link).unwrap();
         let fresh = write_snapshot(&root, "snapshot-new", "new evidence").unwrap();
-        assert_eq!(
-            std::fs::read_dir(&root)
-                .unwrap()
-                .filter(|e| e.as_ref().unwrap().file_type().unwrap().is_dir())
-                .count(),
-            16
-        );
+        for n in 0..previous_count {
+            assert_eq!(root.join(format!("snapshot-{n}")).exists(), n >= 4);
+        }
         assert_eq!(
             fs::read_to_string(fresh.join("evidence.txt")).unwrap(),
             "new evidence"
         );
         assert!(preserved.exists());
+        assert!(link.is_symlink());
     }
 
     #[test]

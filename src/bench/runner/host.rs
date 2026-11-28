@@ -242,10 +242,15 @@ fn reset_iteration(helper: &crate::fstrim::Helper, at: &ResetTarget<'_>) -> stor
 }
 
 /// An iteration that could not be admitted: no trace, reset or sample.
-fn unadmitted(error: &DevError) -> store::Iteration {
+fn unadmitted(container: &Path, error: &DevError) -> store::Iteration {
     store::Iteration {
         outcome: store::IterationOutcome::Failed {
-            reason: format!("the iteration could not be admitted: {error}"),
+            reason: crate::output::with_absolute_paths(|| {
+                format!(
+                    "the iteration could not be admitted at {}: {error}",
+                    crate::output::path(container)
+                )
+            }),
         },
         wall_us: None,
         record: None,
@@ -358,6 +363,45 @@ pub(super) const REPORT_BYTES: usize = 16 * 1024 * 1024;
 /// publication, which bounds the reports, not the whole run.
 pub(super) const RUN_REPORT_BYTES: usize = 128 * 1024 * 1024;
 
+/// Observe an existing obstacle without creating or reserving anything.
+pub(super) fn container_obstacle(container: &Path) -> Option<String> {
+    let why = match std::fs::metadata(container) {
+        Ok(metadata) if metadata.is_dir() => return None,
+        Ok(_) => "the path names a non-directory".to_owned(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => error.to_string(),
+    };
+    Some(format!(
+        "bench iteration container {} is blocked in the current filesystem: {why}",
+        crate::output::path(container)
+    ))
+}
+
+#[test]
+fn a_container_check_observes_obstacles_without_preparing_scratch() -> Result<(), DevError> {
+    let root = crate::test_scratch::scratch("bench_host", "container_obstacle");
+    let scratch = root.join("scratch");
+    let container = scratch.join("bench-iterations");
+    assert_eq!(container_obstacle(&container), None);
+    assert!(!scratch.exists());
+
+    std::fs::write(&scratch, b"parent is a file")?;
+    assert!(container_obstacle(&container).is_some());
+    assert!(container_obstacle(&scratch).is_some_and(|why| why.contains("non-directory")));
+    assert_eq!(std::fs::read(&scratch)?, b"parent is a file");
+
+    std::fs::remove_file(&scratch)?;
+    std::fs::create_dir_all(&container)?;
+    assert_eq!(container_obstacle(&container), None);
+    Ok(())
+}
+
+/// Create the iteration's directory and admit its owner lease.
+fn open_resources(container: &Path, inputs: &[PathBuf]) -> Result<Resources, DevError> {
+    std::fs::create_dir_all(container)?;
+    Resources::open(container, inputs)
+}
+
 /// Run one iteration: its owner lease, a fresh Lua state, the sample, the
 /// release. Returns the document's iteration, the `since` answers, the
 /// budget left and the library modules the sample asked for.
@@ -366,12 +410,14 @@ pub(super) fn run_iteration(
 ) -> (store::Iteration, Since, Budget, BTreeSet<String>) {
     let since = setup.since;
     let budget = setup.budget;
-    let resources = std::fs::create_dir_all(setup.container)
-        .map_err(DevError::from)
-        .and_then(|()| Resources::open(setup.container, setup.inputs));
-    let resources = match resources {
+    // Builds can prepare scratch, and its lease conflicts can change.
+    // The real creation and admission therefore use the path at iteration time.
+    let resources = match open_resources(setup.container, setup.inputs) {
         Ok(resources) => resources,
-        Err(error) => return (unadmitted(&error), since, budget, BTreeSet::new()),
+        Err(error) => {
+            let unadmitted = unadmitted(setup.container, &error);
+            return (unadmitted, since, budget, BTreeSet::new());
+        }
     };
     let dir = resources.dir().to_path_buf();
     let identity = resources.dir_identity();

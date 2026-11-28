@@ -218,15 +218,14 @@ pub(crate) fn timings_record(state_root: &Path, entry: &str, observed: &[Observe
     if std::fs::create_dir_all(parent).is_err() {
         return;
     }
-    if let Ok(text) = toml::to_string(&store) {
-        // Written beside and renamed over, so a kill or a full disk mid-write
-        // leaves the previous store whole rather than a truncated file that
-        // reads as empty and loses every entry this run did not touch. Best
-        // effort: a failed write costs later allocations, never this run.
-        let partial = path.with_extension("toml.partial");
-        if std::fs::write(&partial, text).is_ok() && std::fs::rename(&partial, &path).is_err() {
-            drop(std::fs::remove_file(&partial));
-        }
+    // Timings are advisory. Replace the store entry at the atomic tier.
+    if let Ok(text) = toml::to_string(&store)
+        && let Err(error) = crate::atomic_write::replace_no_follow(&path, text.as_bytes(), None)
+    {
+        crate::output::warn(&format!(
+            "could not record test timings in {}: {error}",
+            crate::output::path(&path)
+        ));
     }
 }
 
@@ -388,6 +387,32 @@ mod binary_timings_tests {
         let got = &timings_load(&root)["e"]["k"];
         assert_eq!(got["slow"], TestCost { us: 9_000_000, seen: 100 });
         assert_eq!(got["unit"], TestCost { us: 8_000, seen: 200 });
+    }
+
+    #[test]
+    fn recording_leaves_a_link_at_the_old_partial_name_alone() {
+        let root = state("timings-publication");
+        let path = store_path(&root);
+        let dir = path.parent().unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        let old = "[e.k.slow]\nus = 9000\nseen = 100\n";
+        std::fs::write(&path, old).unwrap();
+        let sentinel = dir.join("sentinel");
+        std::fs::write(&sentinel, b"keep").unwrap();
+        let partial = path.with_extension("toml.partial");
+        std::os::unix::fs::symlink(&sentinel, &partial).unwrap();
+
+        let sample = Observed {
+            key: "k".into(),
+            completed: vec![("unit".into(), Duration::from_millis(8))],
+        };
+        timings_record(&root, "e", &[sample], 200);
+
+        let got = &timings_load(&root)["e"]["k"];
+        assert_eq!(got["slow"], TestCost { us: 9_000, seen: 100 });
+        assert_eq!(got["unit"], TestCost { us: 8_000, seen: 200 });
+        assert_eq!(std::fs::read_link(&partial).unwrap(), sentinel);
+        assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "keep");
     }
 
     // Retention: a name unobserved past the window is dropped on the next

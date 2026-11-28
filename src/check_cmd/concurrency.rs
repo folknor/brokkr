@@ -110,7 +110,11 @@ fn run_grouped<T: Send>(
     let run_chain = |chain: &[usize]| -> Vec<(usize, Result<T, DevError>)> {
         let mut out = Vec::new();
         for &pos in chain {
-            let r = work(items[pos].0);
+            let r = if crate::shutdown::is_shutdown_requested() {
+                Err(DevError::Interrupted)
+            } else {
+                work(items[pos].0)
+            };
             let stopped = matches!(r, Err(DevError::Interrupted)) || crate::shutdown::is_shutdown_requested();
             out.push((pos, r));
             if stopped {
@@ -119,22 +123,41 @@ fn run_grouped<T: Send>(
         }
         out
     };
+    let mut save = |results: Vec<(usize, Result<T, DevError>)>| {
+        for (pos, result) in results {
+            slots[pos] = Some(result);
+        }
+    };
     if chains.len() <= 1 {
         for (_, chain) in &chains {
-            for (pos, r) in run_chain(chain) {
-                slots[pos] = Some(r);
-            }
+            save(run_chain(chain));
         }
     } else {
-        std::thread::scope(|s| {
-            let handles: Vec<_> = chains.iter().map(|(_, chain)| s.spawn(|| run_chain(chain))).collect();
-            for h in handles {
-                match h.join() {
-                    Ok(results) => {
-                        for (pos, r) in results {
-                            slots[pos] = Some(r);
-                        }
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            let mut inline = Vec::new();
+            let run_chain = &run_chain;
+            // Independent chains normally start together, as serial_builds
+            // documents. On thread exhaustion the caller can run a whole
+            // chain serially without moving its work onto another target dir.
+            for (key, chain) in &chains {
+                match std::thread::Builder::new().spawn_scoped(scope, move || run_chain(chain)) {
+                    Ok(handle) => handles.push(handle),
+                    Err(error) => {
+                        output::warn(&format!(
+                            "build worker for {} could not start: {error}. Running its chain inline",
+                            output::path(key)
+                        ));
+                        inline.push(chain);
                     }
+                }
+            }
+            for chain in inline {
+                save(run_chain(chain));
+            }
+            for handle in handles {
+                match handle.join() {
+                    Ok(results) => save(results),
                     Err(panic) => std::panic::resume_unwind(panic),
                 }
             }
@@ -145,13 +168,17 @@ fn run_grouped<T: Send>(
 
 /// The background script checks of one run.
 struct BackgroundScripts {
-    state: std::sync::Mutex<BackgroundState>,
+    // Both joins and teardown are on the foreground thread. Workers own
+    // their entries and have no access to this state.
+    state: std::cell::RefCell<BackgroundState>,
 }
+
+type BackgroundWorker = std::thread::JoinHandle<Result<crate::script_check::Outcome, DevError>>;
 
 enum BackgroundState {
     /// Nothing to join: no background entry, or the stage was skipped.
     Inert,
-    Running(Vec<(ScriptCheck, std::thread::JoinHandle<Result<crate::script_check::Outcome, DevError>>)>),
+    Running(Vec<(ScriptCheck, std::io::Result<BackgroundWorker>)>),
     /// Joined and reported; the verdict a second join returns.
     Joined(Result<(), DevError>),
 }
@@ -162,83 +189,105 @@ impl BackgroundScripts {
     fn start(project_root: &Path, checks: &[ScriptCheck], skipped: bool) -> Self {
         let entries: Vec<&ScriptCheck> = checks.iter().filter(|c| c.stage == Stage::Background).collect();
         if skipped || entries.is_empty() {
-            return Self { state: std::sync::Mutex::new(BackgroundState::Inert) };
+            return Self { state: std::cell::RefCell::new(BackgroundState::Inert) };
         }
-        output::detail(&format!(
-            "script-check: {} started in the background",
-            output::count(entries.len(), "check")
-        ));
         let deadline = Phase::ScriptCheck.ceiling();
-        let running = entries
+        // Background entries may coordinate with one another. Queuing them
+        // behind a concurrency cap can prevent a peer from ever starting.
+        let running: Vec<_> = entries
             .into_iter()
             .map(|check| {
                 let (owned, root) = (check.clone(), project_root.to_path_buf());
-                let handle =
-                    std::thread::spawn(move || crate::script_check::run_one(&owned, &root, deadline));
+                let handle = std::thread::Builder::new()
+                    .spawn(move || crate::script_check::run_one(&owned, &root, deadline));
                 (check.clone(), handle)
             })
             .collect();
-        Self { state: std::sync::Mutex::new(BackgroundState::Running(running)) }
+        let started = running.iter().filter(|(_, worker)| worker.is_ok()).count();
+        let background = Self {
+            state: std::cell::RefCell::new(BackgroundState::Running(running)),
+        };
+        output::detail(&format!(
+            "script-check: {} started in the background",
+            output::count(started, "check")
+        ));
+        background
     }
 
     /// Wait for every entry and report the stage once: its green line, or its
     /// failure block. Later calls return the same verdict without printing.
     /// The caller uses this result for both failure selection and attribution.
     fn join(&self) -> Result<(), DevError> {
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let running = match std::mem::replace(&mut *state, BackgroundState::Inert) {
+        let running = match self.state.replace(BackgroundState::Inert) {
             BackgroundState::Inert => return Ok(()),
             BackgroundState::Joined(verdict) => {
                 let again = clone_verdict(&verdict);
-                *state = BackgroundState::Joined(verdict);
+                self.state.replace(BackgroundState::Joined(verdict));
                 return again;
             }
             BackgroundState::Running(running) => running,
         };
-        let total = running.len();
-        let mut checks: Vec<ScriptCheck> = Vec::new();
-        let mut outcomes: Vec<crate::script_check::Outcome> = Vec::new();
-        // Entries that could not be run at all (a spawn failure, a panic),
-        // each with its reason; an interrupt is the run's, not an entry's.
-        let mut unrun: Vec<String> = Vec::new();
-        let mut interrupted = false;
-        for (check, handle) in running {
-            match handle.join() {
-                Ok(Ok(outcome)) => {
-                    checks.push(check);
-                    outcomes.push(outcome);
-                }
-                Ok(Err(DevError::Interrupted)) => interrupted = true,
-                Ok(Err(e)) => unrun.push(format!("{}: could not be run: {e}", check.name)),
-                Err(_) => unrun.push(format!("{}: its runner panicked", check.name)),
-            }
-        }
-        let verdict = if interrupted {
-            Err(DevError::Interrupted)
-        } else {
-            // Notes from every completed pass first, whatever the stage's
-            // verdict turns out to be.
-            for (check, outcome) in checks.iter().zip(&outcomes) {
-                print_script_notes(check, outcome);
-            }
-            // Every entry that ran is reported, failures with their output,
-            // whatever happened to the others.
-            let failures: Vec<(&ScriptCheck, crate::script_check::Outcome)> =
-                checks.iter().zip(outcomes).filter(|(_, o)| !o.passed).collect();
-            let ran = if unrun.is_empty() || !failures.is_empty() {
-                report_script_stage(total - unrun.len(), &failures, "background check")
-            } else {
-                Ok(())
-            };
-            if unrun.is_empty() {
-                ran
-            } else {
-                output::error(&format!("script-check: {}", unrun.join("\n")));
-                Err(DevError::Reported("script-check failed".into()))
+        let verdict = join_background(running);
+        self.state.replace(BackgroundState::Joined(clone_verdict(&verdict)));
+        verdict
+    }
+}
+
+fn join_background(running: Vec<(ScriptCheck, std::io::Result<BackgroundWorker>)>) -> Result<(), DevError> {
+    let total = running.len();
+    let mut checks: Vec<ScriptCheck> = Vec::new();
+    let mut outcomes: Vec<crate::script_check::Outcome> = Vec::new();
+    // Entries that could not be run at all (a spawn failure, a panic),
+    // each with its reason; an interrupt is the run's, not an entry's.
+    let mut unrun: Vec<String> = Vec::new();
+    let mut interrupted = false;
+    for (check, handle) in running {
+        let handle = match handle {
+            Ok(handle) => handle,
+            Err(error) => {
+                unrun.push(format!("{}: could not start its runner: {error}", check.name));
+                continue;
             }
         };
-        *state = BackgroundState::Joined(clone_verdict(&verdict));
-        verdict
+        match handle.join() {
+            Ok(Ok(outcome)) => {
+                checks.push(check);
+                outcomes.push(outcome);
+            }
+            Ok(Err(DevError::Interrupted)) => interrupted = true,
+            Ok(Err(e)) => unrun.push(format!("{}: could not be run: {e}", check.name)),
+            Err(_) => unrun.push(format!("{}: its runner panicked", check.name)),
+        }
+    }
+    if interrupted {
+        Err(DevError::Interrupted)
+    } else {
+        // Notes from every completed pass first, whatever the stage's
+        // verdict turns out to be.
+        for (check, outcome) in checks.iter().zip(&outcomes) {
+            print_script_notes(check, outcome);
+        }
+        // Every entry that ran is reported, failures with their output,
+        // whatever happened to the others.
+        let failures: Vec<(&ScriptCheck, crate::script_check::Outcome)> =
+            checks.iter().zip(outcomes).filter(|(_, o)| !o.passed).collect();
+        let script_failed = (unrun.is_empty() || !failures.is_empty())
+            && report_script_stage(total - unrun.len(), &failures, "background check").is_err();
+        let mut reasons = Vec::new();
+        if !unrun.is_empty() {
+            let message = format!("script-check: {}", unrun.join("\n"));
+            output::error(&message);
+            reasons.push(message);
+        }
+        if script_failed {
+            let names = failures.iter().map(|(check, _)| check.name.as_str()).collect::<Vec<_>>();
+            reasons.push(format!("script-check failed: {}", names.join(", ")));
+        }
+        if reasons.is_empty() {
+            Ok(())
+        } else {
+            Err(DevError::Reported(reasons.join("\n")))
+        }
     }
 }
 
@@ -247,9 +296,9 @@ impl BackgroundScripts {
 /// started it.
 impl Drop for BackgroundScripts {
     fn drop(&mut self) {
-        let state = self.state.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = self.state.get_mut();
         if let BackgroundState::Running(running) = std::mem::replace(state, BackgroundState::Inert) {
-            for (_, handle) in running {
+            for handle in running.into_iter().filter_map(|(_, handle)| handle.ok()) {
                 handle.join().ok();
             }
         }
@@ -304,6 +353,21 @@ mod concurrency_tests {
         assert_eq!(got, vec![(0, true), (1, false), (2, false)]);
     }
 
+    #[test]
+    fn background_start_failure_keeps_its_entry_and_error_on_every_join() {
+        let check = toml::from_str("name = 'gate'\ncommand = 'false'\nexpect = 'ok'").unwrap();
+        let background = BackgroundScripts {
+            state: std::cell::RefCell::new(BackgroundState::Running(vec![(
+                check,
+                Err(std::io::Error::other("injected start failure")),
+            )])),
+        };
+        for _ in 0..2 {
+            assert!(matches!(background.join(), Err(DevError::Reported(message))
+                if message == "script-check: gate: could not start its runner: injected start failure"));
+        }
+    }
+
     /// A snapshot names exactly the files whose content moved.
     #[test]
     fn snapshot_drift_names_changed_and_missing_files() {
@@ -331,6 +395,6 @@ fn clone_verdict(v: &Result<(), DevError>) -> Result<(), DevError> {
     match v {
         Ok(()) => Ok(()),
         Err(DevError::Interrupted) => Err(DevError::Interrupted),
-        Err(_) => Err(DevError::Reported("script-check failed".into())),
+        Err(error) => Err(crate::cargo::metadata::clone_error(error)),
     }
 }

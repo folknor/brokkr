@@ -381,10 +381,8 @@ pub(super) fn publish(dir: &Path, intent: &Intent) -> std::io::Result<std::fs::F
 
 /// Publish the supervisor's state, replacing the previous version whole.
 pub(super) fn write_state(dir: &Path, token: &RunToken, state: &State) -> std::io::Result<()> {
-    let path = state_path(dir, token);
-    let tmp = dir.join(format!("{}.{STATE_EXT}.tmp", token.as_str()));
-    std::fs::write(&tmp, state.render())?;
-    std::fs::rename(&tmp, &path)
+    // State is used within this boot. Replace the registry entry itself.
+    crate::atomic_write::replace_no_follow(&state_path(dir, token), state.render().as_bytes(), None)
 }
 
 /// One entry as a reader finds it.
@@ -554,7 +552,7 @@ mod tests {
 
     fn intent(name: &str) -> Intent {
         Intent {
-            token: RunToken::mint().unwrap(),
+            token: RunToken::parse("0123456789abcdef0123456789abcdef").unwrap(),
             project: "demo".into(),
             configured: false,
             root: "/r".into(),
@@ -597,6 +595,40 @@ mod tests {
             ..s
         };
         assert_eq!(State::parse(&s.render()), Some(s));
+    }
+
+    #[test]
+    fn state_replaces_the_entry_without_following_either_link() {
+        use std::os::unix::fs::symlink;
+
+        let dir = crate::test_scratch::scratch("serve", "state_publication");
+        let i = intent("srv");
+        let _held = publish(&dir, &i).unwrap();
+        let path = state_path(&dir, &i.token);
+        let legacy_stage = path.with_extension("state.tmp");
+        let old_state = dir.join("old-state");
+        let old = "supervisor_pid=5\nsupervisor_start=9\nserver_pid=\n\
+                   server_start=\nphase=supervising\n";
+        std::fs::write(&old_state, old).unwrap();
+        symlink(&old_state, &path).unwrap();
+        symlink(&old_state, &legacy_stage).unwrap();
+        let state = read_entry(&dir, &i.token).unwrap().unwrap().state.unwrap();
+        assert_eq!(state.phase, Phase::Supervising);
+
+        let serving = State {
+            server: Some(ProcIdentity::new(Pid::new(6).unwrap(), StartTicks::new(10))),
+            phase: Phase::Serving,
+            ..state
+        };
+        write_state(&dir, &i.token, &serving).unwrap();
+
+        assert!(path.symlink_metadata().unwrap().is_file());
+        assert_eq!(std::fs::read_link(&legacy_stage).unwrap(), old_state);
+        assert_eq!(std::fs::read_to_string(&old_state).unwrap(), old);
+        assert_eq!(
+            read_entry(&dir, &i.token).unwrap().unwrap().state,
+            Some(serving)
+        );
     }
 
     #[test]

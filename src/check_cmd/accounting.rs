@@ -41,8 +41,9 @@ mod accounting {
     mod report_json;
 
     pub(crate) use journal::{
-        AccountingPaths, ChargedTo, JournalRecord, LaneTap, StreamOrigin, Termination,
-        TerminationCause, TerminationScope, accounting_open,
+        ACCOUNTING_BYTES_KEPT, ACCOUNTING_RUNS_KEPT, AccountingPaths, ChargedTo, JOURNAL_BYTES,
+        JournalRecord, LaneTap, PLAN_BYTES, StreamOrigin, Termination, TerminationCause,
+        TerminationScope, accounting_open,
         journal_append, journal_close, journal_unlocked_write_failed,
         journal_watchdog_fired, new_run_id, read_journal, record_run_stop, stop_cause,
     };

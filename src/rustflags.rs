@@ -471,6 +471,8 @@ impl CargoLaunchConfig {
             env.source("CARGO_BUILD_TARGET")
                 .or_else(|| config_source(&files, "build", "target"))
         };
+        // The serial shim needs the source to avoid replacing a configured
+        // tool. The diagnostic phase has a separate legacy capability probe.
         let rustdoc = env
             .source("RUSTDOC")
             .or_else(|| env.source("CARGO_BUILD_RUSTDOC"))

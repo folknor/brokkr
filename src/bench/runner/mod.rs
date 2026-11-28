@@ -29,6 +29,7 @@ mod stored_config;
 mod validate;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -71,6 +72,69 @@ pub(crate) struct BenchArgs {
 }
 
 impl BenchArgs {
+    /// Dispatch asks before setting up the hold and log. The handler uses
+    /// the same classifier again because dispatch hands it raw arguments.
+    pub(crate) fn runs(&self, benches: &BTreeMap<String, Bench>) -> bool {
+        !self.dry_run
+            && matches!(
+                self.intent(benches),
+                Ok(Intent::Arms(..) | Intent::Rounds(_))
+            )
+    }
+
+    fn intent<'a>(&'a self, benches: &'a BTreeMap<String, Bench>) -> Result<Intent<'a>, DevError> {
+        let has_options = !self.commits.is_empty()
+            || self.iterations.is_some()
+            || self.rounds.is_some()
+            || self.versus.is_some()
+            || self.hotpath
+            || self.alloc
+            || self.dry_run;
+        if self.test {
+            if has_options || self.name.is_some() || !self.params.is_empty() {
+                return Err(DevError::Usage(
+                    "--test runs every contract test under bench_tests and takes no bench, \
+                     params or other option"
+                        .into(),
+                ));
+            }
+            return Ok(Intent::Test);
+        }
+        let Some(name) = self.name.as_deref() else {
+            if has_options {
+                return Err(DevError::Usage("bench options require a bench NAME".into()));
+            }
+            return Ok(Intent::List);
+        };
+        let measurement = match (self.hotpath, self.alloc) {
+            (false, false) => store::Measurement::Timing,
+            (true, false) => store::Measurement::Hotpath,
+            (false, true) => store::Measurement::Alloc,
+            (true, true) => {
+                return Err(DevError::Usage(
+                    "--hotpath and --alloc exclude each other: a run measures one".into(),
+                ));
+            }
+        };
+        if let Some(count) = self.rounds {
+            return rounds::intent(self, name, count, benches, measurement).map(Intent::Rounds);
+        }
+        if let Some(why) = rounds_only(self, name) {
+            return Err(DevError::Usage(why));
+        }
+        let bench = find(benches, name)?;
+        check_measurement(bench, measurement)?;
+        let target = Target {
+            bench,
+            given: params::parse(bench, &self.params)?,
+        };
+        if target.given.help {
+            Ok(Intent::Describe(target))
+        } else {
+            Ok(Intent::Arms(target, measurement))
+        }
+    }
+
     fn iteration_count(&self, bench: &Bench) -> u32 {
         self.iterations
             .map_or(bench.iterations, std::num::NonZeroU32::get)
@@ -82,23 +146,24 @@ impl BenchArgs {
     }
 }
 
+/// Command intent from the command line and the declared bench tables.
+/// Binding against the resolved view and running hooks belong to preparation.
+enum Intent<'a> {
+    List,
+    Test,
+    Describe(Target<'a>),
+    Arms(Target<'a>, store::Measurement),
+    Rounds(rounds::Intent<'a>),
+}
+
+struct Target<'a> {
+    bench: &'a Bench,
+    given: params::Given,
+}
+
 /// `brokkr bench --test`: every contract-test file under `bench_tests`,
 /// run as `brokkr check`'s `bench` phase runs them, each failure printed.
-fn run_tests(args: &BenchArgs, detection: &Detection) -> Result<(), DevError> {
-    if args.name.is_some()
-        || !args.commits.is_empty()
-        || args.rounds.is_some()
-        || args.versus.is_some()
-        || args.hotpath
-        || args.alloc
-        || args.dry_run
-    {
-        return Err(DevError::Usage(
-            "--test runs every contract test under bench_tests and takes no bench, params or \
-             other option"
-                .into(),
-        ));
-    }
+fn run_tests(detection: &Detection) -> Result<(), DevError> {
     let Some(dir) = detection.config.bench_tests.as_deref() else {
         return Err(DevError::Config(
             "brokkr bench --test: this project's brokkr.toml sets no bench_tests, the \
@@ -144,40 +209,39 @@ pub(crate) fn run(
     detection: &Detection,
     invocation: &crate::db::RunInvocation,
 ) -> Result<(), DevError> {
-    if args.test {
-        return run_tests(args, detection);
-    }
     let benches = &detection.config.benches;
-    let Some(name) = args.name.as_deref() else {
-        if args.rounds.is_some() || args.versus.is_some() || args.commits.len() > 1 {
-            return Err(DevError::Usage(
-                "--rounds, --versus and a repeated --commit name a bench's competitors: give \
-                 the bench"
-                    .into(),
-            ));
+    match args.intent(benches)? {
+        Intent::List => {
+            list(benches);
+            Ok(())
         }
-        list(benches);
-        return Ok(());
-    };
-    if args.rounds.is_some() {
-        return rounds::run(args, name, detection, invocation);
+        Intent::Test => run_tests(detection),
+        Intent::Describe(Target { bench, given }) => {
+            let hostname = crate::config::hostname()?;
+            let view = view::build(
+                detection.config_sources.composed(),
+                &hostname,
+                detection.project_root.as_path(),
+            );
+            describe(bench, detection, &given, &view);
+            Ok(())
+        }
+        Intent::Arms(target, measurement) => {
+            run_arms(args, target, measurement, detection, invocation)
+        }
+        Intent::Rounds(intent) => rounds::run(args, intent, detection, invocation),
     }
-    if let Some(why) = rounds_only(args, name) {
-        return Err(DevError::Usage(why));
-    }
-    run_arms(args, name, detection, invocation)
 }
 
 /// `brokkr bench NAME` without `--rounds`: each arm its own run, in order.
 fn run_arms(
     args: &BenchArgs,
-    name: &str,
+    Target { bench, given }: Target<'_>,
+    measurement: store::Measurement,
     detection: &Detection,
     invocation: &crate::db::RunInvocation,
 ) -> Result<(), DevError> {
-    let bench = find(&detection.config.benches, name)?;
-    let measurement = measurement_of(args, bench)?;
-    let given = params::parse(bench, &args.params)?;
+    let name = bench.name.as_str();
     let hostname = crate::config::hostname()?;
     // What the run stores is what the view derives from: the composed table,
     // the hostname and the live project root.
@@ -186,15 +250,12 @@ fn run_arms(
         &hostname,
         detection.project_root.as_path(),
     );
-    if given.help {
-        describe(bench, detection, &given, &view);
-        return Ok(());
-    }
     // Every refusal from here to the first attempt is before anything is
     // stored, and covers every arm: an invocation is refused whole.
     let mut arms = params::bind(bench, &given, &view)?;
     let frozen = freeze(bench)?;
     let (config, labels, validated, trims) = validate(name, bench, &view, &frozen, &arms)?;
+    let container = iteration_container(detection, &hostname)?;
     if args.dry_run {
         return dry_run(
             name,
@@ -212,7 +273,6 @@ fn run_arms(
     // Opened, or for a results server probed, before anything is built or
     // run and before a stop is caught: a run with nowhere to go is never
     // measured.
-    let container = iteration_container(detection, &hostname)?;
     let mut destination = Destination::open(&detection.config)?;
     let _inputs_held = hold_inputs(&arms)?;
     let keep = crate::context::worktree_keep(&detection.config)?;
@@ -344,6 +404,8 @@ fn publish_arm(
 /// outside the reservation gate (`reference/bench-resources.md`, Placement
 /// and cleanup). Compared lexically, `..` folded: a diagnostic for the one
 /// misplacement cheap to detect exactly, not the placement guarantee.
+/// Report filesystem obstacles as observed now. The preflight or build can
+/// still prepare the directory, so only the placement rule refuses early.
 fn iteration_container(detection: &Detection, hostname: &str) -> Result<PathBuf, DevError> {
     let root = detection.project_root.as_path();
     let scratch = crate::config::resolve_paths(&detection.config, hostname, root).scratch_dir;
@@ -360,6 +422,9 @@ fn iteration_container(detection: &Detection, hostname: &str) -> Result<PathBuf,
             crate::output::path(&state_root),
             crate::output::path(&state_root)
         )));
+    }
+    if let Some(obstacle) = host::container_obstacle(&container) {
+        output::warn(&obstacle);
     }
     Ok(container)
 }
@@ -380,28 +445,6 @@ fn fold(path: &Path) -> PathBuf {
 }
 
 /// The bench named `name`, or a refusal naming the ones declared.
-/// Whether `brokkr bench` given `tokens` (NAME and its params) would run the
-/// bench rather than only print: bare lists, `NAME --help` describes, and an
-/// unknown NAME or unreadable params is refused, all before anything is
-/// built or stored. Decided from the same tokens and table [`run`] reads, so
-/// the two agree; dispatch takes no lock, run log or tree for an invocation
-/// this says will not run.
-pub(crate) fn runs(benches: &BTreeMap<String, Bench>, tokens: &[String], rounds: bool) -> bool {
-    let Some((names, params)) = tokens.split_first() else {
-        return false;
-    };
-    // A bench list runs only under `--rounds`, when every bench in it
-    // would; without it, it is refused.
-    if names.contains(',') && !rounds {
-        return false;
-    }
-    names.split(',').all(|name| {
-        benches
-            .get(name)
-            .is_some_and(|bench| params::parse(bench, params).is_ok_and(|given| !given.help))
-    })
-}
-
 fn find<'a>(benches: &'a BTreeMap<String, Bench>, name: &str) -> Result<&'a Bench, DevError> {
     benches.get(name).ok_or_else(|| {
         DevError::Refused(if benches.is_empty() {
@@ -429,16 +472,11 @@ fn find<'a>(benches: &'a BTreeMap<String, Bench>, name: &str) -> Result<&'a Benc
 /// iteration per arm on an operator error that already fails safely:
 /// `host::profile_failure` fails the first iteration that marked no call,
 /// the arm stops there, and a failed run never pairs.
-fn measurement_of(args: &BenchArgs, bench: &Bench) -> Result<store::Measurement, DevError> {
-    let (measurement, key) = match (args.hotpath, args.alloc) {
-        (false, false) => return Ok(store::Measurement::Timing),
-        (true, true) => {
-            return Err(DevError::Refused(
-                "--hotpath and --alloc exclude each other: a run measures one".into(),
-            ));
-        }
-        (true, false) => (store::Measurement::Hotpath, "hotpath_features"),
-        (false, true) => (store::Measurement::Alloc, "alloc_features"),
+fn check_measurement(bench: &Bench, measurement: store::Measurement) -> Result<(), DevError> {
+    let key = match measurement {
+        store::Measurement::Timing => return Ok(()),
+        store::Measurement::Hotpath => "hotpath_features",
+        store::Measurement::Alloc => "alloc_features",
     };
     if profile_features(bench, measurement).is_empty() {
         return Err(DevError::Refused(format!(
@@ -448,7 +486,7 @@ fn measurement_of(args: &BenchArgs, bench: &Bench) -> Result<store::Measurement,
             measurement.flag().unwrap_or_default()
         )));
     }
-    Ok(measurement)
+    Ok(())
 }
 
 /// The features `measurement` adds to the bench's build: none for timing.
@@ -1136,6 +1174,26 @@ pub(super) struct Frozen {
     pub(super) library: Option<std::sync::Arc<super::library::Library>>,
 }
 
+fn read_script_file(name: &str, path: &Path, declared_in: &Path) -> Result<Vec<u8>, DevError> {
+    let problem = |why: &str| {
+        DevError::Config(format!(
+            "[bench.{name}] script_file {} (set in {}) cannot be read: {why}",
+            output::path(path),
+            output::path(declared_in)
+        ))
+    };
+    let io_problem = |error: std::io::Error| problem(&error.to_string());
+    let mut file = std::fs::File::open(path).map_err(io_problem)?;
+    // Use the open descriptor so the check and read see the same file.
+    // A stream can supply valid Lua, so only refuse directories here.
+    if file.metadata().is_ok_and(|metadata| metadata.is_dir()) {
+        return Err(problem("it names a directory"));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(io_problem)?;
+    Ok(bytes)
+}
+
 fn freeze(bench: &Bench) -> Result<Frozen, DevError> {
     let (bytes, origin, chunk, lines) = match &bench.script {
         BenchScript::Inline {
@@ -1148,14 +1206,7 @@ fn freeze(bench: &Bench) -> Result<Frozen, DevError> {
             Some(super::InlineLines::of(&bench.name, source, declared_in)),
         ),
         BenchScript::File { path, declared_in } => (
-            std::fs::read(path).map_err(|e| {
-                DevError::Config(format!(
-                    "[bench.{}] script_file {} (set in {}) cannot be read: {e}",
-                    bench.name,
-                    crate::output::path(path),
-                    crate::output::path(declared_in)
-                ))
-            })?,
+            read_script_file(&bench.name, path, declared_in)?,
             path.clone(),
             Some(path.display().to_string()),
             None,
@@ -1766,6 +1817,8 @@ enum Destination {
 }
 
 impl Destination {
+    // Dry runs skip this: SQLite can create or migrate the store, and a
+    // server identity response can't establish that it will accept a write.
     fn open(config: &crate::config::DevConfig) -> Result<Self, DevError> {
         if let Some(server) = &config.results_server {
             let client = super::remote::Client::new(server);
@@ -1839,4 +1892,176 @@ fn report(document: &store::RunDocument, shown: &str, place: &str, started: Inst
         place,
         crate::db::short_uuid(&document.uuid),
     ));
+}
+
+#[cfg(test)]
+mod intent_tests {
+    use super::*;
+    use crate::cli::{Cli, Command, CommandId, CommandSpec, LockPolicy};
+    use clap::Parser as _;
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // One table of CLI inputs, outcomes and side effects.
+    fn bench_intent_controls_the_lock_and_log() -> Result<(), Box<dyn std::error::Error>> {
+        let root = crate::test_scratch::scratch("bench_intent", "cli");
+        std::fs::write(
+            root.join("brokkr.toml"),
+            r#"project = "p"
+[bench.cat]
+script = "function bench() end"
+hotpath_features = ["hotpath"]
+params.tool = { free = true }
+params.items = { free = true, many = true }
+[bench.dog]
+script = "function bench() end"
+"#,
+        )?;
+        let (_, config, _, _) = crate::config::load_with_sources(&root)?;
+        let spec = CommandId::Bench.spec();
+        let cases: &[(&[&str], &str, bool)] = &[
+            (&[], "list", false),
+            (&["--test"], "test", false),
+            (&["cat", "--help"], "describe", false),
+            (&["--commit", "ref", "cat", "-h"], "describe", false),
+            (&["cat", "--tool", "--help"], "arms", true),
+            (&["--hotpath", "cat"], "arms", true),
+            (&["--commit", "ref", "cat"], "arms", true),
+            (&["--dry-run", "cat"], "arms", false),
+            (&["--rounds", "2", "cat,dog"], "rounds", true),
+            (&["--dry-run", "--rounds", "2", "cat,dog"], "rounds", false),
+            (
+                &["--rounds", "2", "--commit", "a", "--commit", "b", "cat"],
+                "rounds",
+                true,
+            ),
+            (
+                &[
+                    "--rounds",
+                    "2",
+                    "--commit",
+                    "a",
+                    "--versus",
+                    "tool",
+                    "cat",
+                    "--tool=a,b",
+                ],
+                "rounds",
+                true,
+            ),
+            (&["--test", "--iterations", "2"], "takes no bench", false),
+            (&["--test", "cat"], "takes no bench", false),
+            (&["--iterations", "2"], "require a bench NAME", false),
+            (&["--commit", "ref"], "require a bench NAME", false),
+            (&["--hotpath"], "require a bench NAME", false),
+            (&["--alloc"], "require a bench NAME", false),
+            (&["--dry-run"], "require a bench NAME", false),
+            (&["fox"], "no bench named fox", false),
+            (&["cat", "--tool"], "needs a value", false),
+            (&["--alloc", "cat"], "sets no alloc_features", false),
+            (&["cat,dog"], "which was not given", false),
+            (&["--rounds", "2", "cat"], "needs competitors", false),
+            (&["--rounds", "2", "cat,cat"], "listed twice", false),
+            (&["--rounds", "2", "cat,"], "empty name", false),
+            (&["--rounds", "10001", "cat,dog"], "takes at most", false),
+            (
+                &["--rounds", "2", "--versus", "tool", "cat,dog"],
+                "one axis only",
+                false,
+            ),
+            (
+                &["--rounds", "2", "cat,dog", "--help"],
+                "without --rounds",
+                false,
+            ),
+            (
+                &["--rounds", "2", "cat,dog", "--tool=a,b"],
+                "bound by every bench",
+                false,
+            ),
+            (
+                &["--rounds", "2", "--versus", "tool", "cat"],
+                "give the competing values",
+                false,
+            ),
+            (
+                &["--rounds", "2", "--versus", "fox", "cat"],
+                "declares no param",
+                false,
+            ),
+            (
+                &["--rounds", "2", "--versus", "items", "cat", "--items=a,b"],
+                "is a collection",
+                false,
+            ),
+        ];
+        for &(words, expected, runs) in cases {
+            let command =
+                Cli::try_parse_from(["brokkr", "bench"].into_iter().chain(words.iter().copied()))?
+                    .command;
+            let Command::Bench(bench) = &command else {
+                return Err(DevError::Internal("expected bench command".into()).into());
+            };
+            let args = BenchArgs::from(bench);
+            let intent = match args.intent(&config.benches) {
+                Ok(Intent::List) => "list".to_owned(),
+                Ok(Intent::Test) => "test".to_owned(),
+                Ok(Intent::Describe(_)) => "describe".to_owned(),
+                Ok(Intent::Arms(..)) => "arms".to_owned(),
+                Ok(Intent::Rounds(_)) => "rounds".to_owned(),
+                Err(error) => {
+                    assert!(error.to_string().contains(expected), "{words:?}: {error}");
+                    expected.to_owned()
+                }
+            };
+            assert_eq!(intent, expected, "{words:?}");
+            let reads_only = CommandSpec::reads_only(&command, Some(&config.benches));
+            assert_eq!(reads_only, !runs, "{words:?}");
+            assert_eq!(
+                spec.lock_for(reads_only) == LockPolicy::Blocking,
+                runs,
+                "{words:?}"
+            );
+            assert_eq!(spec.run_log_for(reads_only).is_some(), runs, "{words:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scratch_placement_refuses_a_state_subdirectory_without_creating_it() -> Result<(), DevError>
+    {
+        let root = crate::test_scratch::scratch("bench_intent", "placement");
+        let state = crate::clean::layout::PROJECT_STATE_DIR;
+        std::fs::write(
+            root.join("brokkr.toml"),
+            format!(
+                "project = \"p\"\n[host.allowed]\nscratch = \"{state}\"\n[host.blocked]\nscratch = \"{state}/cache\"\n"
+            ),
+        )?;
+        let detection = Detection::load(root.clone(), root.clone())?;
+        let allowed = iteration_container(&detection, "allowed")?;
+        assert_eq!(allowed, root.join(state).join("bench-iterations"));
+        assert!(matches!(
+            iteration_container(&detection, "blocked"),
+            Err(error) if error.to_string().contains("inside brokkr's state root")
+        ));
+        assert!(!root.join(state).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn script_file_accepts_a_link_to_lua_and_refuses_a_directory() -> Result<(), DevError> {
+        let root = crate::test_scratch::scratch("bench_intent", "script_file");
+        let declared_in = root.join("brokkr.toml");
+        let lua = b"function bench() end\n";
+        std::fs::write(root.join("source.lua"), lua)?;
+        let link = root.join("linked.lua");
+        std::os::unix::fs::symlink("source.lua", &link)?;
+        assert_eq!(read_script_file("cat", &link, &declared_in)?, lua);
+        assert!(matches!(
+            read_script_file("cat", &root, &declared_in),
+            Err(error) if error.to_string().contains("it names a directory")
+                && error.to_string().contains("brokkr.toml")
+        ));
+        Ok(())
+    }
 }

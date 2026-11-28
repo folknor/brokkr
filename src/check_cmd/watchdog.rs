@@ -19,17 +19,11 @@
 // would miss them, and not all of them are published to the lockfile), each
 // identity-checked against its starttime.
 //
-// It does NOT `exit` from the watchdog thread, which is what it used to do:
-// that skipped every destructor on the main thread - `history.db` never
-// recorded the run (so exactly the runaway runs were missing from `brokkr
-// history`), the run log and status line were never closed, and the lock's
-// drop never ran, leaving a `disable_toolchain` pin moved aside. Instead it
-// raises the shutdown flag and keeps the subtree dead while the main thread
-// unwinds through its normal exit path, which maps the outcome to exit 124.
-// Only if the main thread has not unwound after [`UNWIND_GRACE`] (blocked
-// somewhere no kill releases) does the watchdog exit the process itself - and
-// that backstop restores the toolchain pin and records the history row
-// first.
+// The watchdog raises the shutdown flag and keeps the subtree dead while
+// the main thread unwinds through its normal exit path, which exits 124.
+// Journal, report and console I/O run on workers. If unwind or diagnostic
+// writes stall past [`UNWIND_GRACE`], the backstop gives tree restoration and
+// history a bounded cleanup window, then exits directly.
 
 /// How long a `brokkr check` run may hold the lock before the watchdog
 /// kills it. Measured from lock acquisition, so a wait behind another brokkr
@@ -66,12 +60,18 @@ static WATCHDOG_FIRED: std::sync::Mutex<Option<WatchdogDeadline>> = std::sync::M
 static WATCHDOG_FIRED_POISON_REPORTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-fn watchdog_fired_lock() -> std::sync::MutexGuard<'static, Option<WatchdogDeadline>> {
+/// Why the watchdog fired, if it has. A command that armed one checks this
+/// on its way out and exits [`WATCHDOG_EXIT_CODE`] when it is set, whatever
+/// error the kill surfaced as.
+pub(crate) fn watchdog_fired() -> Option<WatchdogDeadline> {
     match WATCHDOG_FIRED.lock() {
-        Ok(fired) => fired,
+        Ok(fired) => *fired,
         Err(poisoned) => {
-            let fired = poisoned.into_inner();
+            let guard = poisoned.into_inner();
+            let fired = *guard;
             WATCHDOG_FIRED.clear_poison();
+            // The deadline publisher must never wait behind this warning.
+            drop(guard);
             if !WATCHDOG_FIRED_POISON_REPORTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 crate::output::warn_forced(
                     "watchdog result mutex was poisoned; recovered its recorded result",
@@ -148,13 +148,6 @@ fn phase_time_left_at(
     clock.map(|(phase, since)| crate::test_runner::ceilings::phase_ceiling(phase).saturating_sub(since.elapsed()))
 }
 
-/// Why the watchdog fired, if it has. A command that armed one checks this
-/// on its way out and exits [`WATCHDOG_EXIT_CODE`] when it is set, whatever
-/// error the kill surfaced as.
-pub(crate) fn watchdog_fired() -> Option<WatchdogDeadline> {
-    *watchdog_fired_lock()
-}
-
 /// Arms the ceilings; dropping it disarms. Hold it for the whole command.
 pub(crate) struct CheckWatchdog {
     disarm: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -194,7 +187,7 @@ impl CheckWatchdog {
                     {
                         fire(
                             WatchdogDeadline::Run,
-                            &format!(
+                            format!(
                                 "{command} exceeded its {} whole-run ceiling",
                                 crate::output::format_duration(limit),
                             ),
@@ -209,7 +202,7 @@ impl CheckWatchdog {
                     if let Some((phase, ceiling)) = overrun {
                         fire(
                             WatchdogDeadline::Phase(phase),
-                            &format!(
+                            format!(
                                 "{command}'s {} phase exceeded its {} ceiling",
                                 phase.as_str(),
                                 crate::output::format_duration(ceiling),
@@ -236,9 +229,8 @@ impl Drop for CheckWatchdog {
     fn drop(&mut self) {
         self.disarm.store(true, std::sync::atomic::Ordering::SeqCst);
         crate::cargo_env::clear_phase();
-        // Wait the thread out, so a fired watchdog's kill loop has stopped
-        // before anything after the command (history's `git`, say) spawns a
-        // process it would otherwise SIGKILL.
+        // Wait for the timed kill loop before later work (history's `git`,
+        // say) spawns a process it would otherwise SIGKILL.
         if let Some(t) = self.thread.take() {
             t.thread().unpark();
             t.join().ok();
@@ -246,116 +238,138 @@ impl Drop for CheckWatchdog {
     }
 }
 
-/// A ceiling was hit: report, SIGKILL every descendant, raise the shutdown
-/// flag, and keep the subtree dead while the main thread unwinds. Returns once
-/// the command disarms the watchdog (it has unwound); exits the process only
-/// if that has not happened within [`UNWIND_GRACE`].
-fn fire(deadline: WatchdogDeadline, why: &str, disarm: &std::sync::atomic::AtomicBool) {
-    fire_with(deadline, why, disarm, &FireEffects::REAL);
+/// Publish the expired clock, start best-effort diagnostics, and stop the run.
+fn fire(deadline: WatchdogDeadline, why: String, disarm: &std::sync::atomic::AtomicBool) {
+    *WATCHDOG_FIRED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(deadline);
+    let diagnostics = WatchdogDiagnostics::start(
+        why,
+        journal_watchdog_fired,
+        collect_in_flight,
+        output::error_forced,
+    );
+    fire_with(disarm, UNWIND_GRACE, &diagnostics, &FireEffects::REAL);
 }
 
-/// The process-wide effects of a firing, apart so the firing path itself can
-/// run under test without killing the test binary's children, raising its
-/// shutdown flag or marking it fired for every other test.
-struct FireEffects {
-    mark: fn(WatchdogDeadline),
-    report: fn(),
-    shutdown: fn(),
-    kill: fn() -> usize,
-    backstop: fn(),
+/// The process-wide effects of the timer path, injectable in tests.
+struct FireEffects<'a> {
+    shutdown: &'a dyn Fn(),
+    kill: &'a dyn Fn() -> usize,
+    backstop: &'a dyn Fn(),
 }
 
-impl FireEffects {
+impl FireEffects<'static> {
     const REAL: Self = Self {
-        mark: |deadline| {
-            *watchdog_fired_lock() = Some(deadline);
+        shutdown: &crate::shutdown::request_shutdown,
+        kill: &|| crate::shutdown::kill_descendants(std::process::id()),
+        backstop: &|| {
+            backstop_exit();
         },
-        report: report_in_flight,
-        shutdown: crate::shutdown::request_shutdown,
-        kill: || crate::shutdown::kill_descendants(std::process::id()),
-        backstop: || backstop_exit(),
     };
 }
 
 fn fire_with(
-    deadline: WatchdogDeadline,
-    why: &str,
     disarm: &std::sync::atomic::AtomicBool,
-    fx: &FireEffects,
+    unwind_grace: std::time::Duration,
+    diagnostics: &WatchdogDiagnostics,
+    fx: &FireEffects<'_>,
 ) {
-    (fx.mark)(deadline);
-    // The cause, durably, before anything else: if the main thread never
-    // unwinds, `backstop_exit` leaves this process without the journal's
-    // termination the unwind would have written, and the record would hold
-    // observations with nothing saying why they stop. Lock-free - the thread
-    // that would write it may be the wedged one, holding the journal's lock.
-    journal_watchdog_fired();
-    // `error_forced`, not `error`: the output locks may be held by a thread
-    // that is blocked for good, and nothing may stand between a fired ceiling
-    // and the kill. It also lands the kill in the run log, the one record of
-    // how far an incomplete run got.
-    output::error_forced(&format!(
-        "{why} - killing every process it started (as `brokkr kill --hard` would)"
-    ));
-    // What the run was actually waiting on, while it still exists: the phase
-    // named above is only the one whose clock ran out.
-    (fx.report)();
-    // Runners polling the flag return `Interrupted`, and no new test group is
-    // spawned; the exit path reads `watchdog_fired()` first, so this unwinds
-    // as 124, not as an interrupt.
+    let grace = std::time::Instant::now();
+    // Runners polling the flag unwind with the published deadline and exit 124.
     (fx.shutdown)();
     // Two sweeps: a descendant killed mid-fork can leave a child that the
     // first walk did not see. Anything spawned after that is caught by the
     // grace loop below.
     let killed = (fx.kill)() + (fx.kill)();
-    output::error_forced(&format!(
-        "SIGKILL sent to {}; brokkr exits {WATCHDOG_EXIT_CODE}",
-        output::count(killed, "process"),
-    ));
-    let grace = std::time::Instant::now();
-    while grace.elapsed() < UNWIND_GRACE {
-        if disarm.load(std::sync::atomic::Ordering::SeqCst) {
+    diagnostics.kill_count.send(killed).ok();
+    loop {
+        // A worker may hold a log or renderer lock that foreground teardown
+        // still needs. Keep the backstop armed until those writes finish.
+        if disarm.load(std::sync::atomic::Ordering::SeqCst) && diagnostics.is_finished() {
             return;
         }
-        // Whatever the unwinding main thread still starts (the next sweep of
-        // a phase that does not poll the flag) dies within one tick.
+        if grace.elapsed() >= unwind_grace {
+            break;
+        }
+        // Catch processes started by runners that have yet to observe shutdown.
         (fx.kill)();
-        std::thread::park_timeout(std::time::Duration::from_millis(100));
-    }
-    if disarm.load(std::sync::atomic::Ordering::SeqCst) {
-        return;
+        let remaining = unwind_grace.saturating_sub(grace.elapsed());
+        std::thread::park_timeout(remaining.min(std::time::Duration::from_millis(100)));
     }
     (fx.backstop)();
 }
 
-/// How long the in-flight report may take before the kill goes ahead without
-/// it. Reading a process's `/proc` entries can block behind a process wedged
-/// in the kernel, and nothing may hold up a fired ceiling's kill for long.
+/// How long the console worker waits for the separate process report.
 const REPORT_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Print every process the run started that is still alive, with its age and
-/// command line, and the file lock any of them (brokkr included) is blocked
-/// on, with its holder. A ceiling names the phase whose clock ran out; this
-/// names what was running when it did - a background script check, a cargo
-/// waiting on another cargo's lock. Collected on its own thread under
-/// [`REPORT_BUDGET`]; past it the report is skipped and says so.
-fn report_in_flight() {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let spawned = std::thread::Builder::new()
-        .name("check-watchdog-report".into())
-        .spawn(move || {
-            tx.send(crate::process::inflight::subtree(std::process::id())).ok();
+struct WatchdogDiagnostics {
+    journal: Option<std::thread::JoinHandle<()>>,
+    console: Option<std::thread::JoinHandle<()>>,
+    kill_count: std::sync::mpsc::Sender<usize>,
+}
+
+impl WatchdogDiagnostics {
+    fn start(
+        why: String,
+        append_journal: impl FnOnce() + Send + 'static,
+        collect_report: impl FnOnce() -> String + Send + 'static,
+        emit: impl Fn(&str) + Send + 'static,
+    ) -> Self {
+        // The deadline marker can stall in the filesystem. Start its write
+        // separately so a blocked report or console cannot suppress it.
+        let journal = spawn_watchdog_worker("check-watchdog-journal", append_journal);
+        let (report_tx, report_rx) = std::sync::mpsc::channel();
+        drop(spawn_watchdog_worker("check-watchdog-report", move || {
+            report_tx.send(collect_report()).ok();
+        }));
+        let (kill_count, killed) = std::sync::mpsc::channel();
+        let console = spawn_watchdog_worker("check-watchdog-output", move || {
+            emit(&format!(
+                "{why} - killing every process it started (as `brokkr kill --hard` would)"
+            ));
+            match report_rx.recv_timeout(REPORT_BUDGET) {
+                Ok(report) => emit(&report),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => emit(&format!(
+                    "the processes in flight could not be listed within {}s",
+                    REPORT_BUDGET.as_secs()
+                )),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
+            }
+            if let Ok(killed) = killed.recv() {
+                emit(&format!(
+                    "SIGKILL sent to {}; brokkr exits {WATCHDOG_EXIT_CODE}",
+                    output::count(killed, "process"),
+                ));
+            }
         });
-    if spawned.is_err() {
-        return;
+        Self {
+            journal,
+            console,
+            kill_count,
+        }
     }
-    match rx.recv_timeout(REPORT_BUDGET) {
-        Ok((rows, own_wait)) => output::error_forced(&render_in_flight(&rows, own_wait.as_ref())),
-        Err(_) => output::error_forced(&format!(
-            "the processes in flight could not be listed within {}s",
-            REPORT_BUDGET.as_secs()
-        )),
+
+    fn is_finished(&self) -> bool {
+        [&self.journal, &self.console]
+            .into_iter()
+            .flatten()
+            .all(std::thread::JoinHandle::is_finished)
     }
+}
+
+fn spawn_watchdog_worker(
+    name: &str,
+    work: impl FnOnce() + Send + 'static,
+) -> Option<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new().name(name.into()).spawn(work).ok()
+}
+
+/// Collect a best-effort snapshot alongside shutdown. Killing can race this
+/// scan, so some descendants or file-lock waits may already be gone.
+fn collect_in_flight() -> String {
+    let (rows, own_wait) = crate::process::inflight::subtree(std::process::id());
+    render_in_flight(&rows, own_wait.as_ref())
 }
 
 fn render_in_flight(
@@ -363,9 +377,9 @@ fn render_in_flight(
     own_wait: Option<&crate::process::inflight::LockWait>,
 ) -> String {
     let mut out = if rows.is_empty() {
-        "in flight when the ceiling fired: no child process".to_owned()
+        "in flight during watchdog shutdown: no child process found".to_owned()
     } else {
-        format!("in flight when the ceiling fired, {}:", output::count(rows.len(), "process"))
+        format!("in flight during watchdog shutdown, {}:", output::count(rows.len(), "process"))
     };
     if let Some(wait) = own_wait {
         out.push_str(&format!("\n  brokkr itself {}", render_wait(wait)));
@@ -392,21 +406,46 @@ fn render_wait(wait: &crate::process::inflight::LockWait) -> String {
     }
 }
 
-/// The main thread did not unwind: do the two things its exit path owed and
-/// that nothing later can do for it, then exit. The run log, status line and
-/// lock metadata are left as a hard kill leaves them (the kernel releases the
-/// flock; lockfile readers fail closed on the stale record).
+/// The backstop gives tree restoration and history a shared cleanup window.
+const BACKSTOP_CLEANUP_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Exit directly after a best-effort cleanup. The kernel releases the flock,
+/// and lockfile readers fail closed on the stale record.
 fn backstop_exit() -> ! {
-    output::error_forced(&format!(
-        "the run did not unwind within {}s of the kill; exiting {WATCHDOG_EXIT_CODE} directly",
-        UNWIND_GRACE.as_secs(),
-    ));
-    // The lock's drop is what normally undoes the tree edits (a moved-aside
-    // pin, a filtered cargo config). Bounded: the exit must happen anyway.
-    crate::tree_policy::restore_active_hold();
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    crate::history_cmd::record_history(&raw_args, process_age_ms(), WATCHDOG_EXIT_CODE, None);
-    std::process::exit(WATCHDOG_EXIT_CODE)
+    run_backstop_cleanup(
+        BACKSTOP_CLEANUP_BUDGET,
+        || {
+            output::error_forced(&format!(
+                "watchdog shutdown did not finish within {}s; exiting {WATCHDOG_EXIT_CODE} directly",
+                UNWIND_GRACE.as_secs(),
+            ));
+        },
+        || {
+            crate::tree_policy::restore_active_hold();
+            let raw_args: Vec<String> = std::env::args().skip(1).collect();
+            crate::history_cmd::record_history(&raw_args, process_age_ms(), WATCHDOG_EXIT_CODE, None);
+        },
+    );
+    // SAFETY: _exit takes only the status code. It bypasses exit hooks and
+    // stdio flushing, which could wait behind the same blocked writes.
+    unsafe { libc::_exit(WATCHDOG_EXIT_CODE) }
+}
+
+fn run_backstop_cleanup(
+    budget: std::time::Duration,
+    notice: impl FnOnce() + Send + 'static,
+    cleanup: impl FnOnce() + Send + 'static,
+) {
+    let started = std::time::Instant::now();
+    drop(spawn_watchdog_worker("check-watchdog-exit-notice", notice));
+    let (done, finished) = std::sync::mpsc::channel();
+    drop(spawn_watchdog_worker("check-watchdog-cleanup", move || {
+        cleanup();
+        done.send(()).ok();
+    }));
+    // Tree restoration and history may also block in filesystem I/O or
+    // logging. Never join the worker on the timed exit path.
+    finished.recv_timeout(budget.saturating_sub(started.elapsed())).ok();
 }
 
 /// How long this process has been running, from `/proc/self/stat`'s starttime
@@ -460,13 +499,10 @@ mod watchdog_tests {
         assert_eq!(entered, failing);
     }
 
-    /// The real firing path journals the deadline itself, before anything is
-    /// killed and without the journal's lock - here held by a "wedged"
-    /// thread for the whole firing. If it waited on that lock this test
-    /// would hang into its cap; if it left the record to the unwind, the
-    /// journal read back would say nothing about why its execution stopped.
+    /// The watchdog's append can record why the run stopped while an ordinary
+    /// writer holds the journal mutex.
     #[test]
-    fn a_firing_journals_its_deadline_without_the_journal_lock() {
+    fn watchdog_records_its_deadline_without_the_journal_lock() {
         let _journal = JOURNAL_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let root = crate::test_scratch::scratch("watchdog", "firing_journal");
         let unit = BinaryUnit::of(&test_binary_for_tests("core", "lib", "core"));
@@ -499,18 +535,22 @@ mod watchdog_tests {
             });
         });
         locked_rx.recv().expect("the wedged thread holds the lock");
-        let disarmed = std::sync::atomic::AtomicBool::new(true);
-        fire_with(
-            WatchdogDeadline::Phase(Phase::Prepare),
-            "test's prepare phase exceeded its ceiling",
-            &disarmed,
-            &FireEffects { mark: |_| {}, report: || {}, shutdown: || {}, kill: || 0, backstop: || {} },
-        );
+        let (written, completed) = std::sync::mpsc::channel();
+        let append = spawn_watchdog_worker("check-watchdog-journal", move || {
+            journal_watchdog_fired();
+            written.send(()).ok();
+        });
+        let result = completed.recv_timeout(TEST_WAIT);
         release_tx.send(()).expect("release");
         wedged.join().expect("wedged thread");
-        journal_close();
-
+        append
+            .expect("append worker started")
+            .join()
+            .expect("append worker");
         let (records, closed, errors) = read_journal(&paths.journal);
+        journal_close();
+        result.expect("append completed while the journal mutex was held");
+        assert!(!closed);
         let r = reconcile(&plan, &records, closed, errors);
         assert!(
             records.iter().any(|rec| matches!(
@@ -522,6 +562,83 @@ mod watchdog_tests {
         );
         let queued = r.accounted.iter().find(|a| a.id.pair.test == "queued").expect("planned");
         assert_eq!((queued.outcome, queued.detail), (Outcome::Unobserved, Some(Detail::PhaseDeadline)));
+    }
+
+    const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    #[test]
+    fn blocked_firing_diagnostics_leave_shutdown_kills_and_backstop_runnable() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_journal, journal) = blocked_watchdog_task(started_tx.clone(), "journal");
+        let (release_report, report) = blocked_watchdog_task(started_tx.clone(), "report");
+        let (release_output, emit) = blocked_watchdog_task(started_tx, "output");
+        let (control_tx, control_rx) = std::sync::mpsc::channel();
+        let timer = std::thread::spawn(move || {
+            let diagnostics = WatchdogDiagnostics::start(
+                "test's phase exceeded its ceiling".into(),
+                journal,
+                move || {
+                    report();
+                    String::new()
+                },
+                move |_| emit(),
+            );
+            // Model Drop already waiting in join. Pending output must keep
+            // the backstop armed even when the foreground has disarmed.
+            fire_with(
+                &std::sync::atomic::AtomicBool::new(true),
+                std::time::Duration::ZERO,
+                &diagnostics,
+                &FireEffects {
+                    shutdown: &|| control_tx.send("shutdown").expect("send shutdown"),
+                    kill: &|| {
+                        control_tx.send("kill").expect("send kill");
+                        1
+                    },
+                    backstop: &|| control_tx.send("backstop").expect("send backstop"),
+                },
+            );
+        });
+        let mut started = [(); 3].map(|()| started_rx.recv_timeout(TEST_WAIT).expect("sink started"));
+        started.sort_unstable();
+        assert_eq!(started, ["journal", "output", "report"]);
+        for event in ["shutdown", "kill", "kill", "backstop"] {
+            assert_eq!(
+                control_rx.recv_timeout(TEST_WAIT).expect("timer progressed"),
+                event
+            );
+        }
+        drop((release_journal, release_report, release_output));
+        timer.join().expect("timer exits");
+    }
+
+    #[test]
+    fn blocked_backstop_notice_and_cleanup_leave_exit_runnable() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_notice, notice) = blocked_watchdog_task(started_tx.clone(), "notice");
+        let (release_cleanup, cleanup) = blocked_watchdog_task(started_tx, "cleanup");
+        let (exiting, exit) = std::sync::mpsc::channel();
+        let timer = std::thread::spawn(move || {
+            run_backstop_cleanup(std::time::Duration::ZERO, notice, cleanup);
+            exiting.send(()).expect("exiting");
+        });
+        let mut started = [(); 2].map(|()| started_rx.recv_timeout(TEST_WAIT).expect("sink started"));
+        started.sort_unstable();
+        assert_eq!(started, ["cleanup", "notice"]);
+        exit.recv_timeout(TEST_WAIT).expect("ready to exit");
+        drop((release_notice, release_cleanup));
+        timer.join().expect("timer exits");
+    }
+
+    fn blocked_watchdog_task(
+        started: std::sync::mpsc::Sender<&'static str>,
+        name: &'static str,
+    ) -> (std::sync::mpsc::Sender<()>, impl Fn() + Send + 'static) {
+        let (release, blocked) = std::sync::mpsc::channel();
+        (release, move || {
+            started.send(name).ok();
+            blocked.recv().ok();
+        })
     }
 
     #[cfg(target_os = "linux")]
@@ -547,12 +664,15 @@ mod watchdog_tests {
         ];
         let text = render_in_flight(&rows, None);
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines[0], "in flight when the ceiling fired, 3 processes:");
+        assert_eq!(lines[0], "in flight during watchdog shutdown, 3 processes:");
         assert!(lines[1].starts_with("  10 ") && lines[1].ends_with(" cargo metadata --no-deps"), "{text}");
         assert_eq!(lines[2], "    waits on a file lock on /c/.package-cache, held by 20 cargo miri test");
         assert_eq!(lines[3], "  11 sh -c cargo miri test");
         assert!(lines[4].starts_with("    20 "), "{text}");
-        assert_eq!(render_in_flight(&[], None), "in flight when the ceiling fired: no child process");
+        assert_eq!(
+            render_in_flight(&[], None),
+            "in flight during watchdog shutdown: no child process found"
+        );
     }
 
     #[test]

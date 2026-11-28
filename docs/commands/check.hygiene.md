@@ -71,13 +71,18 @@ The watchdog thread SIGKILLs every descendant of the brokkr process found in
 `/proc`, each checked against its starttime first. Test children are spawned
 into their own process groups, and not all of them are published to the
 lockfile. So neither a group signal nor the lockfile's published children
-would reach them all. `[error]` lines say which ceiling fired and how many
-processes were killed.
+would reach them all. `[error]` lines on stderr say which ceiling fired and
+how many processes were killed, so a `--json` trailer stays the last line of
+stdout.
 
-Between those two lines, before anything is killed, a third lists what was in
-flight. It shows every live descendant as a tree, with its PID, age and
-command line. Under any process blocked on a file lock (brokkr included), it
-shows the locked file and the process holding it, read from `/proc/locks`.
+The kill doesn't wait for diagnostics. The journal's stop marker, the console
+lines and the in-flight listing each run on their own worker thread beside
+the kill, so a write or `/proc` read that blocks can't delay it. Between the
+two lines, a third lists what was in flight. It shows the descendants still
+live when it was read as a tree, with PID, age and command line; since the
+kill races the scan, some may already be gone. Under any process blocked on a
+file lock (brokkr included), it shows the locked file and the process holding
+it, read from `/proc/locks`.
 
 The ceiling names only the phase whose clock ran out. The listing names what
 the run was waiting on, which can be something else:
@@ -86,9 +91,9 @@ the run was waiting on, which can be something else:
 - a cargo parked on another cargo's lock, whose `Blocking waiting for file
   lock` line went into a captured stream
 
-The listing has two seconds to be collected, since reading `/proc` can block
-behind a process wedged in the kernel. Past that, the kill goes ahead and the
-line says the listing couldn't be made.
+The console worker waits two seconds for the listing, since reading `/proc`
+can block behind a process wedged in the kernel. Past that, the line says the
+listing couldn't be made.
 
 brokkr itself isn't killed. The watchdog raises the shutdown flag and keeps
 the subtree dead while the main thread unwinds through its normal exit path.
@@ -97,11 +102,14 @@ That path prints `check stopped by its time ceiling in ...` and exits 124
 run log and status line are closed, and the lock's drop restores a
 `disable_toolchain` pin.
 
-The main thread may be blocked somewhere no kill releases. If it hasn't
-unwound 20 seconds after the kill, the watchdog exits the process itself,
-restoring the toolchain pin and recording the history row first. The kernel
-then releases the flock, and lockfile readers fail closed on the stale
-metadata exactly as after a hard kill.
+The main thread may be blocked somewhere no kill releases, or a diagnostic
+worker may still hold a log or console lock the unwind needs. If the main
+thread hasn't unwound and the workers haven't finished 20 seconds after the
+kill, the watchdog takes the backstop. It gives restoring the toolchain pin
+and recording the history row a shared five-second window on a worker, then
+calls `_exit(124)` without joining it, so stdio isn't flushed and exit hooks
+don't run. The kernel then releases the flock, and lockfile readers fail
+closed on the stale metadata exactly as after a hard kill.
 
 ### Idle ceiling
 
@@ -522,12 +530,12 @@ hold.
 then kills. It doesn't list orphans, and it works with no `brokkr.toml`.
 ## guard
 
-The rustc guard stops strays compiling at all, where the reap removes them
-after the fact. `brokkr guard --install` enrolls `brokkr-rustc-guard`
-(installed next to `brokkr`) as `build.rustc-wrapper` in
-`$CARGO_HOME/config.toml`.
+The rustc guard enforces compile admission when cargo uses it.
+`brokkr guard --install` enrolls the `brokkr-rustc-guard` shipped beside
+brokkr as `build.rustc-wrapper` in cargo's home config. Overrides in cargo's
+environment or other config can select a different wrapper.
 
-From then on, while a brokkr holds the lock, a compile is admitted only if it
+While a brokkr holds the lock, the guard admits a compile only if it
 descends from that hold, which means it has the hold's capability in its
 environment. Anything else is refused at its first real compile. With no
 hold, everything compiles. Compiler-information queries (`rustc -vV`,
@@ -553,10 +561,11 @@ The guard follows these rules:
   of cargo's fingerprint, which is also why brokkr never bypasses it for its
   own builds.
 
-Bare `brokkr guard` shows status and warns about a missing or out-of-date
-guard binary; brokkr also warns at each locked command. `--install` refuses
-to overwrite a wrapper brokkr didn't write (sccache, say), and `--remove`
-unsets brokkr's own. The command works with no `brokkr.toml`.
+Bare `brokkr guard` reports the wrapper in cargo's home config and warns
+about a missing or out-of-date guard binary. brokkr also warns at each
+locked command. `--install` refuses to overwrite a wrapper brokkr didn't
+write (sccache, say), and `--remove` unsets brokkr's own. The command works
+with no `brokkr.toml`.
 
 `brokkr-rustc-guard` exits 1 when it refuses a compile, 2 when called
 without a wrapped command, and 127 when it can't exec the wrapped compiler,

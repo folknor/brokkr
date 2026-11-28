@@ -4,8 +4,6 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
-use crate::error::DevError;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Status {
     Pass,
@@ -19,6 +17,15 @@ pub(crate) enum Status {
 }
 
 impl Status {
+    const ALL: [Self; 6] = [
+        Self::Pass,
+        Self::NoBaseline,
+        Self::FailThreshold,
+        Self::Regression,
+        Self::ExpectedFail,
+        Self::Error,
+    ];
+
     pub(crate) fn as_str(&self) -> &'static str {
         match self {
             Status::Pass => "PASS",
@@ -105,15 +112,10 @@ impl FromStr for Status {
     type Err = UnknownStatus;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "PASS" => Ok(Status::Pass),
-            "NO_BASELINE" => Ok(Status::NoBaseline),
-            "FAIL_THRESHOLD" => Ok(Status::FailThreshold),
-            "REGRESSION" => Ok(Status::Regression),
-            "EXPECTED_FAIL" => Ok(Status::ExpectedFail),
-            "ERROR" => Ok(Status::Error),
-            other => Err(UnknownStatus(other.to_owned())),
-        }
+        Self::ALL
+            .into_iter()
+            .find(|status| status.as_str() == value)
+            .ok_or_else(|| UnknownStatus(value.to_owned()))
     }
 }
 
@@ -160,30 +162,17 @@ impl StatusTally {
     }
 }
 
-/// Default ratchet slack, in percentage points: how far a score may drift
-/// past its approved baseline before it is a REGRESSION (and how far it must
-/// improve to be annotated as improved). Configurable per subject as
-/// `regression_tolerance`.
-pub(crate) const DEFAULT_REGRESSION_TOLERANCE: f64 = 0.5;
 /// Below the `{:+.1}` display quantum, a delta prints as no change. Tied to
 /// the format, so not configurable.
 const DISPLAY_DELTA_TOLERANCE: f64 = 0.05;
 
 pub(crate) struct ComparisonThresholds {
+    /// Maximum share of differing pixels, as a percentage.
     pub(crate) pixel: f64,
+    /// Minimum share of matching layout boxes, as a percentage when enabled.
     pub(crate) element: Option<f64>,
+    /// Allowed drift from the approval, in percentage points.
     pub(crate) regression_tolerance: f64,
-}
-
-/// Load-time check for a non-negative finite percentage-point tolerance.
-pub(crate) fn validate_tolerance(section: &str, key: &str, value: f64) -> Result<(), DevError> {
-    if value.is_finite() && value >= 0.0 {
-        Ok(())
-    } else {
-        Err(DevError::Config(format!(
-            "[{section}].{key} must be a finite number >= 0, got {value}"
-        )))
-    }
 }
 
 pub(crate) struct ApprovedScores {
@@ -248,6 +237,18 @@ pub(crate) struct StatusColumns {
     pub(crate) annotation: String,
 }
 
+impl StatusColumns {
+    /// A display-only judgment about a historical result's comparison.
+    pub(crate) fn stale(annotation: String) -> Self {
+        Self {
+            pixel: "\u{2014}".into(),
+            delta: "\u{2014}".into(),
+            status: "STALE".into(),
+            annotation,
+        }
+    }
+}
+
 pub(crate) fn status_columns(
     status: Option<Status>,
     current_pixel_diff: Option<f64>,
@@ -284,6 +285,25 @@ pub(crate) fn status_columns(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persisted_spellings_round_trip_and_stale_is_display_only() {
+        for (status, spelling) in [
+            (Status::Pass, "PASS"),
+            (Status::NoBaseline, "NO_BASELINE"),
+            (Status::FailThreshold, "FAIL_THRESHOLD"),
+            (Status::Regression, "REGRESSION"),
+            (Status::ExpectedFail, "EXPECTED_FAIL"),
+            (Status::Error, "ERROR"),
+        ] {
+            assert_eq!(status.as_str(), spelling);
+            assert!(matches!(spelling.parse::<Status>(), Ok(value) if value == status));
+        }
+        let columns = StatusColumns::stale(" (reference replaced)".into());
+        assert_eq!(columns.status, "STALE");
+        assert!(columns.status.parse::<Status>().is_err());
+        assert_eq!(columns.annotation, " (reference replaced)");
+    }
 
     #[test]
     fn improvement_considers_both_metrics() {

@@ -178,14 +178,10 @@ impl CommandSpec {
         benches: Option<&std::collections::BTreeMap<String, crate::config::bench::Bench>>,
     ) -> bool {
         match command {
-            super::Command::Bench(super::BenchCmd { dry_run: true, .. })
-            | super::Command::Bench(super::BenchCmd { test: true, .. })
-            | super::Command::Clean(super::CleanCmd { dry_run: true, .. }) => true,
-            super::Command::Bench(super::BenchCmd { bench, rounds, .. }) => {
-                benches.is_none_or(|benches| {
-                    !crate::bench::runner::runs(benches, bench, rounds.is_some())
-                })
-            }
+            super::Command::Clean(super::CleanCmd { dry_run: true, .. }) => true,
+            super::Command::Bench(command) => benches.is_none_or(|benches| {
+                !crate::bench::runner::BenchArgs::from(command).runs(benches)
+            }),
             // Listing and stopping serves: the registry's own flocks govern
             // them, never the global lock (`crate::serve`).
             super::Command::Serve(super::ServeCmd { target, stop, .. }) => {

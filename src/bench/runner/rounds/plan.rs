@@ -98,9 +98,14 @@ pub(super) fn intern<T: PartialEq>(keys: &mut Vec<T>, key: T) -> usize {
     keys.len() - 1
 }
 
-/// The plan for `--versus PARAM` over one bench's arms.
-pub(super) fn by_param(entry: &Entry<'_>, name: &str, bench_name: &str) -> Result<Grid, DevError> {
-    let Some(param) = entry.bench.params.get(name) else {
+/// Check the axis using only the declaration and the command line.
+pub(super) fn check_versus(
+    bench: &Bench,
+    given: &params::Given,
+    name: &str,
+) -> Result<(), DevError> {
+    let bench_name = &bench.name;
+    let Some(param) = bench.params.get(name) else {
         return Err(DevError::Usage(format!(
             "bench {bench_name}: --versus {name}: the bench declares no param --{name}"
         )));
@@ -111,11 +116,17 @@ pub(super) fn by_param(entry: &Entry<'_>, name: &str, bench_name: &str) -> Resul
              arm; the competitors are a scalar's values"
         )));
     }
-    if !entry.given.gives(name) {
+    if !given.gives(name) {
         return Err(DevError::Usage(format!(
             "bench {bench_name}: --versus {name}: give the competing values as --{name} A,B"
         )));
     }
+    Ok(())
+}
+
+/// The plan for `--versus PARAM` over one bench's arms.
+pub(super) fn by_param(entry: &Entry<'_>, name: &str) -> Result<Grid, DevError> {
+    let bench_name = &entry.bench.name;
     let mut competitors: Vec<Vec<String>> = Vec::new();
     let mut workloads: Vec<Key> = Vec::new();
     let mut cells: BTreeMap<(usize, usize), usize> = BTreeMap::new();

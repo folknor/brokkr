@@ -2,11 +2,9 @@
 //!
 //! The fence itself is `brokkr-rustc-guard` (`src/bin/rustc_guard.rs`), a
 //! second bin target installed next to `brokkr` by `cargo install`. This
-//! command manages the one line that activates it user-wide:
-//! `build.rustc-wrapper` in `$CARGO_HOME/config.toml`. With it set, every
-//! cargo this user runs - PATH-resolved or absolute, rust-analyzer's or an
-//! agent's - routes each rustc invocation through the guard, which refuses
-//! while the brokkr lock is held unless the cargo runs under brokkr.
+//! command manages `build.rustc-wrapper` in Cargo's user-wide config.
+//! When Cargo selects that setting, it routes rustc through the guard.
+//! The guard applies the compile admission protocol while the lock is held.
 //!
 //! The wrapper path written is the guard binary sitting next to the running
 //! `brokkr` executable - resolved, not guessed, so an install from a dev
@@ -22,12 +20,12 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::build_info::companions::{GUARD, sibling_bin_dir};
 use crate::error::DevError;
 use crate::lockfile::{GUARD_HANDSHAKE_PREFIX, GUARD_INFO_ARG, GUARD_PROTOCOL};
 use crate::output;
 
 const WRAPPER_KEY: &str = "rustc-wrapper";
-const GUARD_BIN: &str = "brokkr-rustc-guard";
 const GUARD_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 // The version and wire fields are shared with the standalone guard through
@@ -53,20 +51,10 @@ pub fn cmd_guard(install: bool, remove: bool) -> Result<(), DevError> {
     status(&config_path)
 }
 
-/// The guard binary next to the running brokkr executable. Resolved, not
-/// guessed: `cargo install` puts both bins in one directory, and a dev-tree
-/// brokkr finds its dev-tree guard the same way.
+/// The shipped guard to enroll. An effective wrapper depends on Cargo's
+/// working directory and environment, including overrides of user config.
 fn guard_bin_path() -> Result<PathBuf, DevError> {
-    let exe = std::env::current_exe().map_err(|e| {
-        DevError::Config(format!("cannot resolve the running brokkr executable: {e}"))
-    })?;
-    let Some(dir) = exe.parent() else {
-        return Err(DevError::Config(format!(
-            "{} has no parent directory",
-            crate::output::path(&exe)
-        )));
-    };
-    Ok(dir.join(GUARD_BIN))
+    sibling_bin_dir().map(|dir| dir.join(GUARD))
 }
 
 /// `$CARGO_HOME/config.toml`, honouring the extensionless legacy `config`.
@@ -220,7 +208,7 @@ fn classify_wrapper(wrapper: Option<&str>, install_path: Option<&Path>) -> Wrapp
     if install_path.is_some_and(|installed| installed.to_string_lossy().as_ref() == wrapper) {
         return Wrapper::ThisInstall;
     }
-    if install_path.is_some() && path.file_name() == Some(std::ffi::OsStr::new(GUARD_BIN)) {
+    if install_path.is_some() && path.file_name() == Some(std::ffi::OsStr::new(GUARD)) {
         Wrapper::OtherBrokkrGuard(path)
     } else {
         Wrapper::Foreign(wrapper.to_owned())
@@ -274,7 +262,7 @@ fn do_install(config_path: &std::path::Path) -> Result<(), DevError> {
         crate::output::path(config_path)
     ));
     output::guard_msg(
-        "every cargo this user runs now routes rustc through the guard; the wrapper change invalidates cargo's fingerprint, so the next build in each target dir is a full rebuild (once)",
+        "cargo uses the enrolled guard when it selects this wrapper setting. +         A wrapper change invalidates cargo's fingerprint once per target dir",
     );
     Ok(())
 }

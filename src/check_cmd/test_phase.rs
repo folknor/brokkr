@@ -139,6 +139,8 @@ fn run_test_phase(
             &tap,
             timings.as_deref_mut(),
         );
+        // A failed finish vetoes accounting even if the observation stream
+        // happened to contain passing terminals for all planned tests.
         tap.record(JournalRecord::LaneFinished { lane: i, passed: matches!(lane, Ok(true)) });
         // A green run never printed this sweep's shape, so a failure leaving
         // the lane - a red test, or any error: a pre-build, a lane refusal, a

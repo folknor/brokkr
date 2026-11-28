@@ -45,7 +45,9 @@ use clap::{Parser, Subcommand};
 
 /// The bench store over HTTP.
 #[derive(Debug, Parser)]
-#[command(name = "brokkr-results-server", version)]
+// The clap name follows the binary; `identity::SERVER` stays the fixed wire
+// identifier deploy compares.
+#[command(name = env!("CARGO_BIN_NAME"), version)]
 struct Cli {
     #[command(subcommand)]
     command: Cmd,

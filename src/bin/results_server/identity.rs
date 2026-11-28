@@ -13,7 +13,9 @@ use std::io::Read;
 
 use xxhash_rust::xxh3::Xxh3;
 
-/// The `server` field of the identity answer.
+use crate::elf_section::{self, RUNNING_EXE};
+
+/// The fixed wire identifier checked by deploy.
 pub(crate) const SERVER: &str = "brokkr-results-server";
 
 /// The longest probe the route echoes.
@@ -21,14 +23,15 @@ const PROBE_MAX: usize = 64;
 
 /// The digest of this process's own executable, 32 lowercase hex.
 pub(crate) fn executable_digest() -> Result<String, String> {
-    let mut file = std::fs::File::open("/proc/self/exe")
-        .map_err(|e| format!("cannot open /proc/self/exe: {e}"))?;
+    let mut file =
+        std::fs::File::open(RUNNING_EXE).map_err(|e| format!("cannot open {RUNNING_EXE}: {e}"))?;
+    // Xxh3 implements io::Write only with its optional std feature.
     let mut hasher = Xxh3::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = file
             .read(&mut buf)
-            .map_err(|e| format!("cannot read /proc/self/exe: {e}"))?;
+            .map_err(|e| format!("cannot read {RUNNING_EXE}: {e}"))?;
         if n == 0 {
             break;
         }
@@ -46,8 +49,8 @@ pub(crate) fn own_stamp() -> Option<&'static str> {
     // needs startup to pass the resolved value into the HTTP connection state.
     static STAMP: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     STAMP
-        .get_or_init(|| match crate::elf_section::own_stamp(STAMP_SECTION) {
-            Ok(stamp) => stamp,
+        .get_or_init(|| match elf_section::own_stamp() {
+            Ok(stamp) => stamp.map(|stamp| stamp.to_string()),
             Err(e) => {
                 crate::log(&format!("no build stamp on the identity route: {e}"));
                 None
@@ -55,9 +58,6 @@ pub(crate) fn own_stamp() -> Option<&'static str> {
         })
         .as_deref()
 }
-
-/// The section `brokkr install` stamps (`src/build_info.rs`'s `SECTION`).
-const STAMP_SECTION: &str = ".brokkr.build_info";
 
 /// The probe a query names, if any: `probe=<1 to 64 lowercase hex>`, at
 /// most once. Other parameters are ignored.

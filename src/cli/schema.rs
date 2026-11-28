@@ -353,8 +353,8 @@ once it holds the lock; this is the by-hand form."
     /// Manage the rustc-wrapper fence that blocks cargo outside brokkr while the lock is held
     #[command(
         display_order = 6,
-        long_about = "\
-Manage the rustc-wrapper fence (`brokkr-rustc-guard`).
+        long_about = format!("\
+Manage the rustc-wrapper fence (`{guard}`).
 
 Enrolled as `build.rustc-wrapper` in $CARGO_HOME/config.toml, the guard
 routes every rustc invocation this user's cargos make through a runtime
@@ -370,23 +370,28 @@ at all, fail open and can overlap measured work.
 
 Bare shows status. --install writes the config line (refusing to
 overwrite a foreign wrapper such as sccache); --remove unsets it.
-Enrollment invalidates cargo's compile fingerprint once per target dir."
+Enrollment invalidates cargo's compile fingerprint once per target dir.",
+            guard = crate::build_info::companions::GUARD,
+        )
     )]
     Guard(GuardCmd),
     /// Sync and trim filesystems under the lock (FITRIM, ext4), through the installed helper
     #[command(
         display_order = 6,
-        long_about = "\
+        long_about = format!("\
 Sync and trim each filesystem holding a PATH, one at a time, under the
 brokkr lock, so no bench measures while a trim runs. Each PATH is a
 directory on ext4; with none, the project's resolved scratch directory,
 else the current directory. Every PATH is checked before the first trim.
 
-The privileged step is the brokkr-fstrim helper, installed once
-root-owned with cap_sys_admin at /usr/local/libexec/brokkr-fstrim. No
+The privileged step is the {fstrim} helper, installed once
+root-owned with cap_sys_admin at {fstrim_path}. No
 sudo or polkit is involved. The free-space gate does not apply.
 
-In depth, including the install: `brokkr man fstrim`."
+In depth, including the install: `brokkr man fstrim`.",
+            fstrim = crate::build_info::companions::FSTRIM,
+            fstrim_path = crate::build_info::companions::FSTRIM_PATH,
+        )
     )]
     Fstrim(FstrimCmd),
     /// Stop this project's brokkr commands: the queued ones and the lock holder
@@ -650,13 +655,14 @@ pub(crate) struct CheckCmd {
         conflicts_with_all = SELECTION_CONFLICTS)]
     pub(crate) script_names: Vec<String>,
 
-    /// Explain the check this invocation would run, and run nothing: its
-    /// plan (profile, lanes and their shapes, each phase's disposition,
-    /// textlint rule file counts), then configuration findings - dead
-    /// selector globs, `[[check]]` entries no profile references,
+    /// Explain the check plan and report configuration findings. Runs no
+    /// check phases or builds. May query Git, Cargo metadata, and compiler
+    /// target information. The plan covers the profile, lanes and their
+    /// shapes, each phase's disposition and textlint rule file counts. The
+    /// findings cover dead selector globs, `[[check]]` entries no profile references,
     /// `[[dependency_rule]]` and `[[quarantine]]` package selectors
     /// naming no workspace package, `allow_exact` paths that are absent.
-    /// Accepts the flags that shape a run; builds nothing. Exits 0
+    /// Accepts the flags that shape a run. Exits 0
     /// whatever it finds.
     #[arg(long, conflicts_with_all = AUDIT_CONFLICTS)]
     pub(crate) audit: bool,
@@ -955,9 +961,9 @@ pub(crate) struct BenchCmd {
     pub(crate) alloc: bool,
 
     /// Check the invocation and stop: bind and validate every arm,
-    /// resolve the commit, check the inputs and their pins, then print
-    /// each arm. Builds, preflights, holds and stores nothing, and takes
-    /// no lock, so a queue of benches can be checked while one runs.
+    /// resolve the commit, check scratch placement and the inputs and
+    /// their pins, then print each arm. Takes no lock, so a queue of
+    /// benches can be checked while one runs.
     #[arg(long)]
     pub(crate) dry_run: bool,
 
@@ -971,6 +977,23 @@ pub(crate) struct BenchCmd {
     /// NAME, `--help` included. Omit for the index.
     #[arg(value_name = "NAME [PARAMS]", trailing_var_arg = true)]
     pub(crate) bench: Vec<String>,
+}
+
+impl From<&BenchCmd> for crate::bench::runner::BenchArgs {
+    fn from(command: &BenchCmd) -> Self {
+        Self {
+            name: command.bench.first().cloned(),
+            commits: command.commit.clone(),
+            iterations: command.iterations,
+            rounds: command.rounds,
+            versus: command.versus.clone(),
+            hotpath: command.hotpath,
+            alloc: command.alloc,
+            params: command.bench.iter().skip(1).cloned().collect(),
+            dry_run: command.dry_run,
+            test: command.test,
+        }
+    }
 }
 
 // `brokkr deps`'s arguments; see `Command::Deps`.

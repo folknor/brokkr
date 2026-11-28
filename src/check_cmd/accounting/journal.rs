@@ -1,8 +1,11 @@
 // Journal schema, durable journal I/O, and the live lane observation sink.
 
-use std::collections::BTreeSet;
-use std::io::Write as _;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read as _, Seek as _, Write as _};
+use std::os::fd::{FromRawFd as _, IntoRawFd as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::error::DevError;
 use crate::lockfile::RunToken;
@@ -179,53 +182,68 @@ static JOURNAL: std::sync::Mutex<Option<JournalFile>> = std::sync::Mutex::new(No
 /// Run `f` while holding the journal mutex, the way a wedged writer would.
 #[cfg(test)]
 pub(crate) fn with_journal_locked<R>(f: impl FnOnce() -> R) -> R {
-    let _guard = JOURNAL.lock().expect("journal lock");
+    let _guard = JOURNAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     f()
 }
 
-/// A second descriptor on the open journal, for the one writer that must
-/// never wait on [`JOURNAL`]: the phase watchdog, which fires exactly when
-/// some thread may be wedged - possibly holding that mutex. Both descriptors
-/// share one `O_APPEND` file description, so each `write(2)` lands whole at
-/// the end of the file whichever path issued it.
-///
-/// The number is never closed once allocated: the next run's journal is
-/// `dup2`'d onto it, so a watchdog that read the number can never write into
-/// a file some later `open` reused it for. `JOURNAL_LIVE` says whether it
-/// currently names an open run's journal.
-static JOURNAL_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
-static JOURNAL_LIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// The watchdog owns a separate one-byte file. Claiming its descriptor and
+// detaching at close are atomic, so a late writer keeps only its own run's
+// descriptor. Normal journal appends never share a file with it.
+const WATCHDOG_FILE: &str = "watchdog.stop";
+const WATCHDOG_MARKER: &[u8] = b"1";
+const WATCHDOG_INACTIVE: i32 = -1;
+const WATCHDOG_CLAIMED: i32 = -2;
+const WATCHDOG_WRITTEN: i32 = -3;
+const WATCHDOG_FAILED: i32 = -4;
+const WATCHDOG_FD_MASK: u64 = u32::MAX as u64;
+const WATCHDOG_GENERATION_STEP: u64 = 1 << 32;
+// The upper bits change on every open, so a watchdog paused before claiming
+// cannot take a recycled descriptor from a later run.
+static WATCHDOG_SLOT: AtomicU64 = AtomicU64::new(WATCHDOG_FD_MASK);
+static JOURNAL_UNLOCKED_FAILED: AtomicBool = AtomicBool::new(false);
 
-/// Point [`JOURNAL_FD`] at `file`.
-fn publish_journal_fd(file: &std::fs::File) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd as _;
-    use std::sync::atomic::Ordering;
-    let current = JOURNAL_FD.load(Ordering::Acquire);
-    if current >= 0 {
-        // SAFETY: both are open descriptors this process owns; dup2 replaces
-        // what `current` refers to atomically, keeping the number.
-        if unsafe { libc::dup2(file.as_raw_fd(), current) } < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-    } else {
-        // SAFETY: duplicating an open descriptor this process owns.
-        let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        JOURNAL_FD.store(fd, Ordering::Release);
-    }
-    JOURNAL_LIVE.store(true, Ordering::Release);
-    Ok(())
+fn watchdog_generation(state: u64) -> u64 {
+    state & !WATCHDOG_FD_MASK
 }
 
-/// Set when the lock-free path failed to land a whole record. The audit
-/// reads it as a journal error: the record it lost is the run's cause.
-static JOURNAL_UNLOCKED_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn watchdog_slot_with(state: u64, fd: i32) -> u64 {
+    watchdog_generation(state) | u64::from(u32::from_ne_bytes(fd.to_ne_bytes()))
+}
 
-/// Whether a lock-free journal write failed during this process.
+fn watchdog_slot_fd(state: u64) -> i32 {
+    let [a, b, c, d, ..] = state.to_le_bytes();
+    i32::from_le_bytes([a, b, c, d])
+}
+
+fn watchdog_claimed(fd: i32) -> bool {
+    matches!(fd, WATCHDOG_CLAIMED | WATCHDOG_WRITTEN | WATCHDOG_FAILED)
+}
+
+/// Whether close found that the watchdog's marker had not reached disk yet.
 pub(crate) fn journal_unlocked_write_failed() -> bool {
-    JOURNAL_UNLOCKED_FAILED.load(std::sync::atomic::Ordering::Acquire)
+    JOURNAL_UNLOCKED_FAILED.load(Ordering::Acquire)
+}
+
+fn watchdog_record() -> JournalRecord {
+    JournalRecord::Terminated(Termination {
+        scope: TerminationScope::Run,
+        lane: None,
+        stream: None,
+        cause: TerminationCause::PhaseDeadline,
+        test: None,
+        charged: None,
+    })
+}
+
+fn is_watchdog_record(record: &JournalRecord) -> bool {
+    matches!(record, JournalRecord::Terminated(Termination {
+        scope: TerminationScope::Run,
+        lane: None,
+        stream: None,
+        cause: TerminationCause::PhaseDeadline,
+        test: None,
+        charged: None,
+    }))
 }
 
 /// Write all of `buf` to `fd`: retried on `EINTR`, continued after a short
@@ -253,42 +271,33 @@ pub(super) fn write_whole(fd: i32, mut buf: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Journal a record without taking any lock - the watchdog's path. A line
-/// serialized beforehand, written whole ([`write_whole`]): it allocates, but
-/// never waits on anything another thread can hold. `Ok` and a no-op when no
-/// journal is open.
-pub(crate) fn journal_append_unlocked(rec: &JournalRecord) -> std::io::Result<()> {
-    use std::sync::atomic::Ordering;
-    if !JOURNAL_LIVE.load(Ordering::Acquire) {
-        return Ok(());
-    }
-    let fd = JOURNAL_FD.load(Ordering::Acquire);
-    if fd < 0 {
-        return Ok(());
-    }
-    let mut line = serde_json::to_vec(rec).map_err(std::io::Error::other)?;
-    line.push(b'\n');
-    // `fd` is open for the life of the process (see JOURNAL_FD).
-    write_whole(fd, &line)
-}
-
-/// The record the phase watchdog leaves when it fires: a run-wide stop by
-/// the deadline, journaled before anything is killed, so even a run whose
-/// main thread never unwinds (the backstop exit) says why it stopped. A
-/// write that fails is said on the forced error channel and flagged for the
-/// audit ([`journal_unlocked_write_failed`]) - never silently dropped.
+/// Record that the phase watchdog fired without waiting for the journal
+/// mutex. The marker survives a backstop exit even if the main writer wedges.
 pub(crate) fn journal_watchdog_fired() {
-    let rec = JournalRecord::Terminated(Termination {
-        scope: TerminationScope::Run,
-        lane: None,
-        stream: None,
-        cause: TerminationCause::PhaseDeadline,
-        test: None,
-        charged: None,
-    });
-    if let Err(e) = journal_append_unlocked(&rec) {
-        JOURNAL_UNLOCKED_FAILED.store(true, std::sync::atomic::Ordering::Release);
-        output::error_forced(&format!("the accounting journal did not take the deadline record: {e}"));
+    let available = WATCHDOG_SLOT.load(Ordering::Acquire);
+    let fd = watchdog_slot_fd(available);
+    let claimed = watchdog_slot_with(available, WATCHDOG_CLAIMED);
+    if fd < 0
+        || WATCHDOG_SLOT.compare_exchange(available, claimed, Ordering::AcqRel, Ordering::Acquire).is_err()
+    {
+        return;
+    }
+    // SAFETY: the successful claim transfers sole ownership of the open fd.
+    let file = unsafe { File::from_raw_fd(fd) };
+    use std::os::fd::AsRawFd as _;
+    let result = write_whole(file.as_raw_fd(), WATCHDOG_MARKER);
+    let state = if result.is_ok() { WATCHDOG_WRITTEN } else { WATCHDOG_FAILED };
+    // Close may already have detached this run. Leave subsequent runs alone.
+    WATCHDOG_SLOT
+        .compare_exchange(
+            claimed,
+            watchdog_slot_with(claimed, state),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .ok();
+    if let Err(e) = result {
+        output::error_forced(&format!("the accounting watchdog marker could not be written: {e}"));
     }
 }
 
@@ -297,12 +306,70 @@ pub(crate) fn journal_watchdog_fired() {
 #[cfg(test)]
 pub(crate) static JOURNAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+pub(crate) const PLAN_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const JOURNAL_BYTES: usize = 128 * 1024 * 1024;
+const JOURNAL_LINE_BYTES: usize = 1024 * 1024;
+pub(crate) const ACCOUNTING_BYTES_KEPT: u64 = 512 * 1024 * 1024;
+const ACCOUNTING_RUN_BYTES: u64 = (PLAN_BYTES + JOURNAL_BYTES + WATCHDOG_MARKER.len()) as u64;
+
 struct JournalFile {
-    file: std::fs::File,
-    /// The first write that failed. Nothing after it is trusted, so nothing
-    /// after it is written - including the closing line, which is what tells
-    /// a reader the journal is incomplete.
-    failed: Option<String>,
+    file: File,
+    path: PathBuf,
+    generation: u64,
+    bytes_left: usize,
+    watchdog_recorded: bool,
+    failed: Option<io::Error>,
+}
+
+impl JournalFile {
+    fn append(&mut self, record: &JournalRecord) -> io::Result<()> {
+        let limit = self.bytes_left.min(JOURNAL_LINE_BYTES);
+        let mut line = LimitedBuffer::new(limit);
+        serde_json::to_writer(&mut line, record).map_err(io::Error::other)?;
+        line.write_all(b"\n")?;
+        self.file.write_all(&line.bytes)?;
+        self.bytes_left -= line.bytes.len();
+        Ok(())
+    }
+
+    fn record(&mut self, record: &JournalRecord) {
+        if self.failed.is_none() {
+            self.failed = self.append(record).err();
+        }
+    }
+
+    fn record_watchdog(&mut self) {
+        if !self.watchdog_recorded {
+            self.record(&watchdog_record());
+            self.watchdog_recorded = true;
+        }
+    }
+}
+
+/// Limit serialization before allocating or writing bytes beyond the quota.
+struct LimitedBuffer {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl LimitedBuffer {
+    fn new(limit: usize) -> Self {
+        Self { bytes: Vec::new(), limit }
+    }
+}
+
+impl io::Write for LimitedBuffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.limit - self.bytes.len() {
+            return Err(io::Error::other(format!("accounting serialization exceeds {} bytes", self.limit)));
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Where one run's plan and journal live.
@@ -321,7 +388,7 @@ pub(crate) struct AccountingPaths {
 // finished run's record is kept only for that, and the newest few are enough.
 
 /// Runs kept, newest first.
-pub(super) const ACCOUNTING_RUNS_KEPT: usize = 10;
+pub(crate) const ACCOUNTING_RUNS_KEPT: usize = 10;
 
 /// A new run id, sortable by its wall-clock millisecond prefix.
 pub(crate) fn new_run_id() -> String {
@@ -378,31 +445,57 @@ pub(crate) fn accounting_open(
             plan.run_id
         )));
     }
+    let mut slot = JOURNAL.lock().map_err(|_| io::Error::other("accounting journal lock is poisoned"))?;
+    if slot.is_some() {
+        return Err(DevError::Build("an accounting journal is already open".into()));
+    }
+
     let base = accounting_base(state_root);
     let dir = base.join(&plan.run_id);
     let plan_path = dir.join("plan.json");
-    // Compact: a workspace's plan names every pair of every lane, and the
-    // file is read by tools, not by eye.
-    let body = serde_json::to_vec(plan)
-        .map_err(|e| DevError::Build(format!("accounting plan did not serialize: {e}")))?;
+    let mut body = LimitedBuffer::new(PLAN_BYTES);
+    serde_json::to_writer(&mut body, plan)
+        .map_err(|e| DevError::Build(format!("could not serialize the accounting plan: {e}")))?;
     std::fs::create_dir_all(&base)?;
+    // Claim the exact ID already assigned to the plan. A collision must
+    // leave both that plan's identity and the existing directory intact.
     std::fs::create_dir(&dir).map_err(|e| {
-        std::io::Error::new(e.kind(), format!("cannot create {}: {e}", output::path(&dir)))
+        io::Error::new(e.kind(), format!("cannot create {}: {e}", output::path(&dir)))
     })?;
-    crate::atomic_write::replace_no_follow(&plan_path, &body, None)?;
     let journal_path = dir.join("journal.jsonl");
-    // Append mode: the watchdog writes through a second descriptor on the
-    // same description, and O_APPEND is what keeps the two from overwriting
-    // each other's lines.
-    let file = std::fs::OpenOptions::new()
-        .create_new(true)
-        .append(true)
-        .open(&journal_path)?;
-    publish_journal_fd(&file)?;
-    if let Ok(mut slot) = JOURNAL.lock() {
-        *slot = Some(JournalFile { file, failed: None });
-    }
-    journal_append(&JournalRecord::Opened { run_id: plan.run_id.clone() });
+    let generation = watchdog_generation(WATCHDOG_SLOT.load(Ordering::Relaxed))
+        .wrapping_add(WATCHDOG_GENERATION_STEP);
+    let prepared = (|| -> io::Result<_> {
+        crate::atomic_write::replace_no_follow(&plan_path, &body.bytes, None)?;
+        let mut journal = JournalFile {
+            file: File::create_new(&journal_path)?,
+            path: journal_path.clone(),
+            generation,
+            bytes_left: JOURNAL_BYTES,
+            watchdog_recorded: false,
+            failed: None,
+        };
+        journal.append(&JournalRecord::Opened { run_id: plan.run_id.clone() })?;
+        let watchdog = File::create_new(dir.join(WATCHDOG_FILE))?;
+        Ok((journal, watchdog))
+    })();
+    let (journal, watchdog) = match prepared {
+        Ok(files) => files,
+        Err(e) => {
+            drop(slot);
+            if let Err(cleanup) = std::fs::remove_dir_all(&dir) {
+                output::warn(&format!("could not remove incomplete accounting run {}: {cleanup}", output::path(&dir)));
+            }
+            return Err(e.into());
+        }
+    };
+    *slot = Some(journal);
+    JOURNAL_UNLOCKED_FAILED.store(false, Ordering::Release);
+    WATCHDOG_SLOT.store(
+        watchdog_slot_with(generation, watchdog.into_raw_fd()),
+        Ordering::Release,
+    );
+    drop(slot);
     for failure in prune_accounting_runs(&base, &plan.run_id, ACCOUNTING_RUNS_KEPT) {
         output::warn(&format!("accounting retention: {failure}"));
     }
@@ -454,117 +547,394 @@ fn run_id_millis(name: &str) -> u128 {
     name.split_once('-').and_then(|(ms, _)| ms.parse::<u128>().ok()).unwrap_or(0)
 }
 
-/// Which of `names` (run ids, any order) retention removes: everything beyond
-/// the newest `keep`. `opening`, the run being opened, never goes.
+/// Which runs retention removes, with a slot reserved for the opening run.
+#[cfg(test)]
 pub(super) fn runs_to_prune(names: &[String], opening: &str, keep: usize) -> Vec<String> {
-    let mut sorted: Vec<&String> = names.iter().collect();
-    sorted.sort_by_key(|n| std::cmp::Reverse((run_id_millis(n), n.as_str())));
-    sorted
+    select_accounting_prune(
+        &names.iter().map(|name| (name.clone(), 0)).collect::<Vec<_>>(),
+        opening,
+        keep,
+        u64::MAX,
+    )
+}
+
+fn select_accounting_prune(
+    runs: &[(String, u64)],
+    opening: &str,
+    keep: usize,
+    mut bytes_left: u64,
+) -> Vec<String> {
+    let mut ordered: Vec<_> = runs.iter().collect();
+    ordered.sort_unstable_by_key(|&(name, _)| std::cmp::Reverse((run_id_millis(name), name)));
+    let mut slots = keep.saturating_sub(usize::from(runs.iter().any(|(name, _)| name == opening)));
+    ordered
         .into_iter()
-        .skip(keep)
-        .filter(|n| n.as_str() != opening)
-        .cloned()
+        .filter_map(|(name, bytes)| {
+            if name == opening {
+                return None;
+            }
+            if slots == 0 || *bytes > bytes_left {
+                return Some(name.clone());
+            }
+            slots -= 1;
+            bytes_left -= *bytes;
+            None
+        })
         .collect()
 }
 
-/// Apply the retention rule to the run directories under `base`, returning
-/// what could not be removed: a failed prune silently defeats the bound, so
-/// the caller reports each one. A run already gone counts as removed.
+/// Measure the files brokkr can write in a run directory, including a plan
+/// staging file left by a killed writer. Ignore non-files and foreign names.
+fn accounting_run_bytes(dir: &Path) -> io::Result<u64> {
+    let mut bytes = 0_u64;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_str().is_some_and(|name| {
+            matches!(name, "plan.json" | "journal.jsonl" | WATCHDOG_FILE)
+                || name.starts_with(".plan.json.tmp-")
+        }) && entry.file_type()?.is_file() {
+            bytes = bytes.saturating_add(entry.metadata()?.len());
+        }
+    }
+    Ok(bytes)
+}
+
+/// Prune older accounting runs under the brokkr lock. Leave space for the
+/// current run's full allowance and report any inspection or removal failure.
 pub(super) fn prune_accounting_runs(base: &Path, opening: &str, keep: usize) -> Vec<String> {
     let entries = match std::fs::read_dir(base) {
         Ok(entries) => entries,
         Err(e) => return vec![format!("could not list {}: {e}", output::path(base))],
     };
-    let names: Vec<String> = entries
-        .filter_map(Result::ok)
-        .filter(|e| e.path().is_dir())
-        .filter_map(|e| e.file_name().to_str().map(str::to_owned))
-        .filter(|n| is_run_id(n))
-        .collect();
-    runs_to_prune(&names, opening, keep)
-        .into_iter()
-        .filter_map(|name| {
-            let path = base.join(name);
-            match std::fs::remove_dir_all(&path) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    Some(format!("could not prune {}: {e}", output::path(&path)))
-                }
-                _ => None,
+    let mut failures = Vec::new();
+    let mut runs = Vec::new();
+    for entry in entries {
+        let run = (|| -> io::Result<_> {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str().filter(|name| is_run_id(name)) else {
+                return Ok(None);
+            };
+            if !entry.file_type()?.is_dir() {
+                return Ok(None);
             }
-        })
-        .collect()
+            let bytes = if name == opening {
+                0
+            } else {
+                let path = entry.path();
+                accounting_run_bytes(&path).map_err(|e| {
+                    io::Error::new(e.kind(), format!("{}: {e}", output::path(&path)))
+                })?
+            };
+            Ok(Some((name.to_owned(), bytes)))
+        })();
+        match run {
+            Ok(Some(run)) => runs.push(run),
+            Ok(None) => {}
+            Err(e) => failures.push(format!("could not inspect an accounting run in {}: {e}", output::path(base))),
+        }
+    }
+    let budget = ACCOUNTING_BYTES_KEPT - ACCOUNTING_RUN_BYTES;
+    for name in select_accounting_prune(&runs, opening, keep, budget) {
+        let path = base.join(name);
+        if let Err(e) = std::fs::remove_dir_all(&path)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            failures.push(format!("could not prune {}: {e}", output::path(&path)));
+        }
+    }
+    failures
 }
 
-/// Append one record to the open journal; a no-op when none is open (a run
-/// that never reached the point of opening one keeps no journal).
+/// Append a record to the open journal. Preserve the first error until close.
 pub(crate) fn journal_append(rec: &JournalRecord) {
-    let Ok(mut slot) = JOURNAL.lock() else {
-        return;
-    };
+    append_for_run(rec, None);
+}
+
+fn append_for_run(rec: &JournalRecord, generation: Option<u64>) {
+    let mut slot = JOURNAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(journal) = slot.as_mut() else {
         return;
     };
-    if journal.failed.is_some() {
+    if generation.is_some_and(|generation| generation != journal.generation) {
         return;
     }
-    let mut line = match serde_json::to_vec(rec) {
-        Ok(l) => l,
-        Err(e) => {
-            journal.failed = Some(format!("a record did not serialize: {e}"));
-            return;
-        }
-    };
-    line.push(b'\n');
-    // `File` is unbuffered: `write_all` is the syscall, so the line is the
-    // kernel's the moment this returns. No fsync - surviving brokkr's own exit
-    // is the requirement, not surviving the machine's.
-    if let Err(e) = journal.file.write_all(&line) {
-        journal.failed = Some(e.to_string());
+    if watchdog_claimed(watchdog_slot_fd(WATCHDOG_SLOT.load(Ordering::Acquire))) {
+        journal.record_watchdog();
+    }
+    if is_watchdog_record(rec) {
+        journal.record_watchdog();
+    } else {
+        journal.record(rec);
     }
 }
 
-/// Close the journal: the line that says it is whole.
+/// Detach the watchdog and write the main journal's closing record. A
+/// claimed watchdog record is mirrored even when its disk write is pending.
 pub(crate) fn journal_close() {
-    journal_append(&JournalRecord::Closed);
-    JOURNAL_LIVE.store(false, std::sync::atomic::Ordering::Release);
-    if let Ok(mut slot) = JOURNAL.lock() {
-        *slot = None;
+    let mut slot = JOURNAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(mut journal) = slot.take() else {
+        return;
+    };
+    let state = WATCHDOG_SLOT.load(Ordering::Relaxed);
+    let detached = WATCHDOG_SLOT.swap(watchdog_slot_with(state, WATCHDOG_INACTIVE), Ordering::AcqRel);
+    let fd = watchdog_slot_fd(detached);
+    if watchdog_claimed(fd) {
+        JOURNAL_UNLOCKED_FAILED.store(fd != WATCHDOG_WRITTEN, Ordering::Release);
+    } else if fd >= 0 {
+        // SAFETY: detaching transfers ownership if it was unclaimed.
+        drop(unsafe { File::from_raw_fd(fd) });
+    }
+    // The timer publishes the stop before scheduling its writer. A foreground
+    // unwind can reach close before that worker gets to claim the marker.
+    if watchdog_claimed(fd) || watchdog_fired().is_some() {
+        journal.record_watchdog();
+    }
+    journal.record(&JournalRecord::Closed);
+    drop(slot);
+    if let Some(e) = journal.failed {
+        output::warn(&format!("could not finish accounting journal {}: {e}", output::path(&journal.path)));
     }
 }
 
-/// Read a journal back: its records, whether it was closed, and what could
-/// not be parsed. A journal with no closing line was cut short - by a
-/// backstop exit, a crash, a write that failed - and says so.
-///
-/// Every record is a line ENDED by its newline, which is written with it in
-/// one buffer: a trailing segment without one is a write that did not finish,
-/// reported and never parsed - a truncated record can still be valid JSON
-/// (a cut inside a trailing field's string is not, but a cut right after a
-/// closing brace of a nested object can be), and parsing it would take a
-/// half-written record as evidence.
+enum WatchdogMarker {
+    Legacy,
+    Armed,
+    Fired,
+}
+
+fn read_watchdog(journal: &Path) -> io::Result<WatchdogMarker> {
+    let path = journal.with_file_name(WATCHDOG_FILE);
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(WatchdogMarker::Legacy),
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    file.take(2).read_to_end(&mut bytes)?;
+    match bytes.as_slice() {
+        [] => Ok(WatchdogMarker::Armed),
+        marker if marker == WATCHDOG_MARKER => Ok(WatchdogMarker::Fired),
+        _ => Err(io::Error::other("invalid watchdog marker")),
+    }
+}
+
+/// Read one run frame. Legacy journals wrote the watchdog record in-line and
+/// may omit lane markers. Modern journals enforce lane lifetime as well as
+/// ownership. Keep reading after a bad line, but never cross a run boundary.
+pub(super) struct JournalReader<'a> {
+    file: BufReader<File>,
+    path: &'a Path,
+    run_id: Option<&'a str>,
+    known_lanes: Option<BTreeSet<usize>>,
+    marker: io::Result<WatchdogMarker>,
+}
+
+impl<'a> JournalReader<'a> {
+    pub(super) fn open(path: &'a Path, plan: Option<&'a AccountingPlan>) -> io::Result<Self> {
+        Ok(Self {
+            file: BufReader::new(File::open(path)?),
+            path,
+            run_id: plan.map(|p| p.run_id.as_str()),
+            known_lanes: plan.map(|p| p.lanes.iter().map(|lane| lane.lane.get()).collect()),
+            marker: read_watchdog(path),
+        })
+    }
+
+    pub(super) fn is_legacy(&self) -> bool {
+        matches!(&self.marker, Ok(WatchdogMarker::Legacy))
+    }
+
+    #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+    pub(super) fn replay(&mut self, mut visit: impl FnMut(JournalRecord)) -> (bool, Vec<String>) {
+        let mut errors = Vec::new();
+        let mut unreported = 0;
+        let path = self.path;
+        let modern = !self.is_legacy();
+        let mut report = |line, e: &dyn std::fmt::Display| {
+            if errors.len() < 32 {
+                errors.push(format!("{} line {line}: {e}", output::path(path)));
+            } else {
+                unreported += 1;
+            }
+        };
+        let file = &mut self.file;
+        if let Err(e) = file.rewind() {
+            report(1, &e);
+            return (false, errors);
+        }
+        let mut lanes = BTreeMap::new();
+        let mut opened = false;
+        let mut closed = false;
+        let mut frame_valid = true;
+        let mut watchdog_seen = false;
+        let mut line = Vec::new();
+        // Current records have a write-side line limit. Stream legacy lines
+        // as written, including ones that predate that limit.
+        let line_limit = if modern { JOURNAL_LINE_BYTES as u64 } else { u64::MAX };
+        let mut bytes_left = if modern { JOURNAL_BYTES } else { usize::MAX };
+        for line_number in 1_u64.. {
+            line.clear();
+            let read = (&mut *file).take(line_limit).read_until(b'\n', &mut line);
+            match read {
+                Ok(0) => break,
+                Err(e) => {
+                    report(line_number, &e);
+                    frame_valid = false;
+                    break;
+                }
+                Ok(n) => {
+                    let Some(remaining) = bytes_left.checked_sub(n) else {
+                        report(line_number, &"journal exceeds its byte limit");
+                        frame_valid = false;
+                        break;
+                    };
+                    bytes_left = remaining;
+                }
+            }
+            if line.last() != Some(&b'\n') {
+                report(line_number, &"a partial record (no line ending within the record limit)");
+                frame_valid = false;
+                break;
+            }
+            if closed {
+                report(line_number, &"record appears after the closing record");
+                frame_valid = false;
+                break;
+            }
+            let record = match serde_json::from_slice::<JournalRecord>(&line) {
+                Ok(record) => record,
+                Err(e) => {
+                    report(line_number, &e);
+                    continue;
+                }
+            };
+            if !opened {
+                let JournalRecord::Opened { run_id } = &record else {
+                    report(line_number, &"record appears before the opening record");
+                    frame_valid = false;
+                    continue;
+                };
+                if self.run_id.is_some_and(|expected| expected != run_id.as_str()) {
+                    report(line_number, &format_args!("opening record names unexpected run {run_id:?}"));
+                    frame_valid = false;
+                    break;
+                }
+                opened = true;
+            } else if let JournalRecord::Opened { .. } = record {
+                report(line_number, &"second opening record");
+                frame_valid = false;
+                break;
+            }
+            if let Some(known) = &self.known_lanes
+                && let Err(reason) = validate_lane(&record, known, modern.then_some(&mut lanes))
+            {
+                report(line_number, &reason);
+                continue;
+            }
+            if is_watchdog_record(&record) {
+                watchdog_seen = true;
+            }
+            if matches!(record, JournalRecord::Closed) {
+                if lanes.values().any(|active| *active) {
+                    report(line_number, &"closing record leaves an unfinished lane");
+                    frame_valid = false;
+                }
+                if !watchdog_seen && matches!(&self.marker, Ok(WatchdogMarker::Fired)) {
+                    visit(watchdog_record());
+                    watchdog_seen = true;
+                }
+                closed = true;
+            }
+            visit(record);
+        }
+        if opened && !watchdog_seen && matches!(&self.marker, Ok(WatchdogMarker::Fired)) {
+            visit(watchdog_record());
+        }
+        if unreported != 0 {
+            errors.push(format!("{unreported} additional journal errors"));
+        }
+        if let Err(e) = &self.marker {
+            let path = self.path.with_file_name(WATCHDOG_FILE);
+            errors.push(format!("{} could not be read: {e}", output::path(&path)));
+        }
+        (closed && frame_valid, errors)
+    }
+}
+
+pub(super) fn validate_lane(
+    record: &JournalRecord,
+    known: &BTreeSet<usize>,
+    active: Option<&mut BTreeMap<usize, bool>>,
+) -> Result<(), String> {
+    if active.is_some()
+        && let JournalRecord::Terminated(t) = record
+    {
+        let valid = match t.scope {
+            TerminationScope::Run => t.lane.is_none() && t.stream.is_none(),
+            TerminationScope::Lane => t.lane.is_some(),
+            TerminationScope::Stream => t.lane.is_some() && t.stream.is_some(),
+        };
+        if !valid {
+            return Err("termination scope disagrees with its lane or stream".into());
+        }
+    }
+    let lane = match record {
+        JournalRecord::LaneStarted { lane }
+        | JournalRecord::LaneFinished { lane, .. }
+        | JournalRecord::LaneBuildFailed { lane }
+        | JournalRecord::LaneSuperseded { lane, .. }
+        | JournalRecord::Observed { lane, .. }
+        | JournalRecord::ObservedWithSignal { lane, .. }
+        | JournalRecord::ProcessExited { lane, .. }
+        | JournalRecord::SpawnFailed { lane, .. } => *lane,
+        JournalRecord::Terminated(t) => match t.lane {
+            Some(lane) => lane,
+            None => return Ok(()),
+        },
+        JournalRecord::Opened { .. } | JournalRecord::Closed => return Ok(()),
+    };
+    if !known.contains(&lane) {
+        return Err(format!("record names unknown lane {lane}"));
+    }
+
+    let Some(active) = active else { return Ok(()) };
+    let previous = active.get(&lane).copied();
+    match record {
+        JournalRecord::LaneStarted { .. } if previous.is_none() => {
+            active.insert(lane, true);
+        }
+        JournalRecord::LaneFinished { .. } if previous == Some(true) => {
+            active.insert(lane, false);
+        }
+        // Focused tests can fail a sweep rebuild before starting iterations.
+        JournalRecord::LaneBuildFailed { .. } if previous != Some(false) => {
+            active.insert(lane, false);
+        }
+        // A rebuild can supersede an inventory before the lane starts.
+        JournalRecord::LaneSuperseded { .. } if previous != Some(false) => {}
+        // A lane-wide stop can describe work held back by fail-fast.
+        JournalRecord::Terminated(t)
+            if t.scope == TerminationScope::Lane && previous != Some(false) => {}
+        JournalRecord::Observed { .. }
+        | JournalRecord::ObservedWithSignal { .. }
+        | JournalRecord::ProcessExited { .. }
+        | JournalRecord::SpawnFailed { .. }
+        | JournalRecord::Terminated(_) if previous == Some(true) => {}
+        _ => return Err(format!("record is out of order for lane {lane}")),
+    }
+    Ok(())
+}
+
+/// Collect a journal for legacy replay and tests that inspect record order.
 pub(crate) fn read_journal(path: &Path) -> (Vec<JournalRecord>, bool, Vec<String>) {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return (Vec::new(), false, vec![format!("{} could not be read", output::path(path))]);
+    let mut reader = match JournalReader::open(path, None) {
+        Ok(reader) => reader,
+        Err(e) => return (Vec::new(), false, vec![format!("{} could not be read: {e}", output::path(path))]),
     };
     let mut records = Vec::new();
-    let mut errors = Vec::new();
-    let mut segments: Vec<&str> = text.split('\n').collect();
-    // `split` leaves the text after the last newline: empty for a whole
-    // journal, the partial record otherwise.
-    let tail = segments.pop().unwrap_or_default();
-    for (i, line) in segments.iter().enumerate() {
-        match serde_json::from_str::<JournalRecord>(line) {
-            Ok(r) => records.push(r),
-            Err(e) => errors.push(format!("journal line {}: {e}", i + 1)),
-        }
-    }
-    if !tail.is_empty() {
-        errors.push(format!(
-            "journal line {}: a partial record (no line ending) - a write did not finish",
-            segments.len() + 1
-        ));
-    }
-    let closed = matches!(records.last(), Some(JournalRecord::Closed));
+    let (closed, errors) = reader.replay(|record| records.push(record));
     (records, closed, errors)
 }
 
@@ -609,6 +979,7 @@ pub(crate) fn record_run_stop(error: &DevError, decisive: Option<Termination>) -
 #[derive(Clone)]
 pub(crate) struct LaneTap {
     lane: usize,
+    generation: u64,
     state: std::sync::Arc<std::sync::Mutex<TapState>>,
 }
 
@@ -621,7 +992,11 @@ struct TapState {
 
 impl LaneTap {
     pub(crate) fn new(lane: usize) -> Self {
-        Self { lane, state: std::sync::Arc::default() }
+        Self {
+            lane,
+            generation: watchdog_generation(WATCHDOG_SLOT.load(Ordering::Acquire)),
+            state: std::sync::Arc::default(),
+        }
     }
 
     pub(crate) fn lane(&self) -> usize {
@@ -629,7 +1004,7 @@ impl LaneTap {
     }
 
     pub(crate) fn record(&self, rec: JournalRecord) {
-        journal_append(&rec);
+        append_for_run(&rec, Some(self.generation));
         if let Ok(mut s) = self.state.lock() {
             match rec {
                 JournalRecord::Terminated(t) if s.first_termination.is_none() => {
@@ -723,3 +1098,168 @@ impl LaneTap {
     }
 }
 
+
+#[cfg(test)]
+mod journal_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    fn plan(run_id: &str) -> AccountingPlan {
+        use super::super::plan::{LaneIdx, LaneKind, LaneRecord};
+        AccountingPlan {
+            run_id: run_id.into(),
+            lanes: vec![LaneRecord::empty(
+                LaneIdx::new(0),
+                "test".into(),
+                LaneKind::Serial,
+                "shape".into(),
+            )],
+            ..AccountingPlan::default()
+        }
+    }
+
+    fn write_records(path: &Path, records: &[JournalRecord]) {
+        let mut file = File::create(path).unwrap();
+        for record in records {
+            serde_json::to_writer(&mut file, record).unwrap();
+            file.write_all(b"\n").unwrap();
+        }
+    }
+
+    #[test]
+    fn watchdog_uses_its_own_file_and_replays_once_even_after_close() {
+        let _journal = JOURNAL_TEST_LOCK.lock().unwrap();
+        let dir = crate::test_scratch::scratch("accounting", "separate_watchdog");
+        let plan = plan("100-2");
+        let paths = accounting_open(&dir, &plan).unwrap();
+        let before = std::fs::read(&paths.journal).unwrap();
+        journal_watchdog_fired();
+        assert_eq!(std::fs::read(&paths.journal).unwrap(), before);
+        assert_eq!(std::fs::read(paths.journal.with_file_name(WATCHDOG_FILE)).unwrap(), b"1");
+
+        let (records, closed, errors) = read_journal(&paths.journal);
+        assert!(!closed && errors.is_empty(), "{errors:?}");
+        assert_eq!(records.last(), Some(&watchdog_record()));
+
+        journal_close();
+        journal_watchdog_fired();
+        let (records, closed, errors) = read_journal(&paths.journal);
+        assert!(closed && errors.is_empty(), "{errors:?}");
+        assert_eq!(records.iter().filter(|r| is_watchdog_record(r)).count(), 1);
+        assert_eq!(records.last(), Some(&JournalRecord::Closed));
+        assert!(!journal_unlocked_write_failed());
+    }
+
+    #[test]
+    fn a_tap_from_a_closed_run_cannot_append_to_the_next_run() {
+        let _journal = JOURNAL_TEST_LOCK.lock().unwrap();
+        let dir = crate::test_scratch::scratch("accounting", "stale_tap");
+        accounting_open(&dir, &plan("100-1")).unwrap();
+        let old = LaneTap::new(0);
+        journal_close();
+
+        let paths = accounting_open(&dir, &plan("100-2")).unwrap();
+        let live = LaneTap::new(0);
+        old.record(JournalRecord::LaneStarted { lane: 0 });
+        live.record(JournalRecord::LaneStarted { lane: 0 });
+        live.record(JournalRecord::LaneFinished { lane: 0, passed: true });
+        journal_close();
+
+        let (records, closed, errors) = read_journal(&paths.journal);
+        assert!(closed && errors.is_empty(), "{errors:?}");
+        assert_eq!(
+            records.iter().filter(|r| matches!(r, JournalRecord::LaneStarted { lane: 0 })).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn replay_rejects_the_wrong_run_or_records_outside_its_frame() {
+        let dir = crate::test_scratch::scratch("accounting", "validate_frame");
+        let path = dir.join("journal.jsonl");
+        let plan = plan("100-3");
+        let opened = JournalRecord::Opened { run_id: plan.run_id.clone() };
+        let wrong = JournalRecord::Opened { run_id: "100-4".into() };
+        std::fs::write(dir.join(WATCHDOG_FILE), WATCHDOG_MARKER).unwrap();
+
+        write_records(&path, &[wrong.clone(), JournalRecord::Closed]);
+        let mut reader = JournalReader::open(&path, Some(&plan)).unwrap();
+        let mut accepted = Vec::new();
+        let (closed, errors) = reader.replay(|record| accepted.push(record));
+        assert!(!closed && accepted.is_empty());
+        assert!(errors[0].contains("unexpected run"), "{errors:?}");
+
+        write_records(&path, &[opened.clone(), JournalRecord::Closed, wrong]);
+        let (closed, errors) = reader.replay(|record| accepted.push(record));
+        assert!(!closed);
+        assert_eq!(accepted, vec![opened, watchdog_record(), JournalRecord::Closed]);
+        assert!(errors[0].contains("after the closing record"), "{errors:?}");
+    }
+
+    #[test]
+    fn replay_checks_lane_lifetime_and_accepts_the_legacy_shape() {
+        let dir = crate::test_scratch::scratch("accounting", "validate_lanes");
+        let path = dir.join("journal.jsonl");
+        let marker = dir.join(WATCHDOG_FILE);
+        let plan = plan("100-3");
+        let opened = JournalRecord::Opened { run_id: plan.run_id.clone() };
+        let finished = JournalRecord::LaneFinished { lane: 0, passed: true };
+        let foreign = JournalRecord::LaneStarted { lane: 1 };
+        write_records(&path, &[opened.clone(), foreign, finished.clone(), JournalRecord::Closed]);
+
+        let mut accepted = Vec::new();
+        std::fs::write(&marker, b"").unwrap();
+        let mut reader = JournalReader::open(&path, Some(&plan)).unwrap();
+        let (closed, errors) = reader.replay(|record| accepted.push(record));
+        assert!(closed);
+        assert!(errors[0].contains("unknown lane 1"), "{errors:?}");
+        assert!(errors[1].contains("out of order for lane 0"), "{errors:?}");
+        assert_eq!(accepted, vec![opened.clone(), JournalRecord::Closed]);
+
+        std::fs::remove_file(marker).unwrap();
+        write_records(&path, &[opened.clone(), finished.clone(), JournalRecord::Closed]);
+        let mut reader = JournalReader::open(&path, Some(&plan)).unwrap();
+        accepted.clear();
+        let (closed, errors) = reader.replay(|record| accepted.push(record));
+        assert!(closed && errors.is_empty());
+        assert_eq!(accepted, vec![opened, finished, JournalRecord::Closed]);
+    }
+
+    #[test]
+    fn quota_rejects_a_whole_record_and_keeps_the_first_error() {
+        let dir = crate::test_scratch::scratch("accounting", "journal_quota");
+        let path = dir.join("journal.jsonl");
+        let opened = JournalRecord::Opened { run_id: "100-3".into() };
+        let encoded = serde_json::to_vec(&opened).unwrap();
+        let mut journal = JournalFile {
+            file: File::create_new(&path).unwrap(),
+            path: path.clone(),
+            generation: 0,
+            bytes_left: encoded.len() + 2,
+            watchdog_recorded: false,
+            failed: None,
+        };
+        journal.record(&opened);
+        journal.record(&JournalRecord::LaneStarted { lane: 0 });
+        let first_failure = journal.failed.as_ref().unwrap().to_string();
+        journal.record(&JournalRecord::Closed);
+        assert_eq!(journal.failed.as_ref().unwrap().to_string(), first_failure);
+        assert_eq!(std::fs::read(&path).unwrap(), [encoded, vec![b'\n']].concat());
+        let (records, closed, errors) = read_journal(&path);
+        assert!(!closed && errors.is_empty());
+        assert_eq!(records, vec![opened]);
+
+        let mut buffer = LimitedBuffer::new(3);
+        assert!(serde_json::to_writer(&mut buffer, "1234").is_err());
+        assert!(buffer.bytes.len() <= 3);
+    }
+
+    #[test]
+    fn rollback_reserves_the_opening_slot_and_retention_uses_bytes() {
+        let name = |ms| format!("{ms}-2");
+        let runs: Vec<_> = (1..=11).map(|ms| (name(ms), u64::from(ms == 10) * 4)).collect();
+        assert_eq!(select_accounting_prune(&runs, &name(1), 10, 4), vec![name(2)]);
+        assert_eq!(select_accounting_prune(&runs, &name(1), 10, 3), vec![name(10)]);
+    }
+}

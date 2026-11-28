@@ -20,8 +20,8 @@ Findings from the hygiene hunt: values with more than one owner, and assumptions
 ## STORE-001 - Bench CLI intent has several owners
 
 Sites: `src/cli/schema.rs`, `src/cli/visibility.rs`, `src/bench/runner/mod.rs`, `src/bench/runner/rounds/mod.rs`.
-Clap shapes options, visibility reparses bench names and params to decide locking and logging, and the runner checks intent again. `--test --iterations N` ignores `N`. A bare invocation with `--iterations N` or a single `--commit REF` lists benches and ignores the option. Some invalid rounds invocations take the lock because `runs()` recognises executable-looking names before the runner checks the axes.
-Enforcement: one parsed command intent driving dispatch, locking, logging and validation, with a CLI case table.
+One classifier now refuses the silently ignored combinations and catches invalid rounds axes before the lock or run log. Executable requests still classify twice because carrying the parsed intent across lock setup needs `src/main_parts/dispatch.rs`, and checks that need bound values or resolved refs stay in preparation.
+Enforcement: carry the parsed intent through dispatch.
 Reported by: bench.
 
 ## STORE-002 - Bench preparation is reconstructed per mode
@@ -34,8 +34,8 @@ Reported by: bench.
 ## STORE-003 - Predictable bench failures surface late
 
 Sites: `docs/commands/bench.md`, `src/bench/runner/mod.rs`, `src/bench/runner/host.rs`.
-Dry run can print `ok` with an invalid container placement or an unopenable destination (deferred by design). The real command defers scratch creation and admission until after the build, and destination probing only proves reachability and protocol. A static `script_file` type mismatch isn't refused before `fs::read`.
-Enforcement: host and destination checks in the prepared invocation wherever the prerequisite is knowable early.
+Dry runs now refuse invalid lexical scratch placement, both preview and execution warn about visible obstacles, and the script reader checks for a directory on the opened descriptor. Scratch creation and lease admission stay at iteration time (early creation could interfere with a build that prepares scratch), and the reader still accepts symlinks and readable streams.
+Enforcement: none beyond documenting the iteration-time admission.
 Reported by: bench.
 
 ## STORE-004 - Measured children have two environment models
@@ -252,8 +252,8 @@ Reported by: visual-projects.
 ## STORE-038 - Visual scoring policy and ids are resolved per backend
 
 Sites: `src/config_parts/project_config/litehtml.rs`, `src/config_parts/project_config/sluggrs.rs`, `src/visual/status.rs`, `src/visual/compare.rs`, `src/visual/engine.rs`, `src/litehtml/cmd.rs`, `src/sluggrs/cmd.rs`, `src/visual/db.rs`.
-Both backends validate and resolve fuzz and ratchet tolerance, with matching defaults today. Litehtml rejects zero width while sluggrs accepts zero width or height, and neither has a practical maximum. Both accept nonfinite and out-of-range thresholds, and a `NaN` makes comparisons false. Fixture and font readability is checked after build or capture setup. The path-safe id predicate admits NUL, control characters, overlong names and case variants, and exact-id lookup is repeated in each backend before the shared resolver. Persisted status strings are spelled in `as_str`, `FromStr` and a separate `STALE` literal. `Layout::for_subject` makes some SQL branches unreachable, `insert_run`'s last branch needs a state neither subject has, and a second "no scored result" check follows a helper that already refuses `None`. Changing what config loads needs approval.
-Enforcement: one resolved policy with numeric types and units, a validated id with a portable storage key, and one exhaustive outcome model.
+Both backends now share fuzz and ratchet resolution, exact-id lookup and the persisted status spellings, unreachable SQL branches are gone, and nonfinite thresholds warn. Dimension rules and case-sensitive ids stay (stricter validation would reject configs that load today; remapping ids needs a history and artifact migration). The renderers can still allocate from configured dimensions before comparison and their output dimensions are not checked against the viewport, and the sluggrs approval guide still describes the database-first publication.
+Enforcement: check rendered dimensions against the request.
 Reported by: visual-projects.
 
 ## STORE-039 - The litehtml layout contract spans Rust, JS and the sibling
@@ -261,13 +261,6 @@ Reported by: visual-projects.
 Sites: `src/litehtml/compare.rs`, `src/litehtml/capture.js`, `../litehtml-rs/src/style.rs`, `../litehtml-rs/src/lib.rs`, `src/litehtml/db.rs`, `src/config_parts/project_config/litehtml.rs`, `src/visual/compare.rs`.
 The scorer and litehtml-rs have matching inline-tag sets today, and prepare adds `br` and `img`. The test checks the local superset by scraping JS and never runs the sibling. The DOM path delimiter, sibling indexing, JSON fields and precision are cross-process contracts. JS `Math.round` and Rust `round` disagree at negative halves, and the `0.05px` cutoff depends on Chrome's `0.1px` quantum. Width goes consistently to Chrome and the pipeline, but neither the producer's viewport nor sluggrs' output dimensions are checked, and the pixel comparator pads mismatched images into a plausible score. Viewport height, scale, fonts, media and browser build are inputs too. The `800px` historical fallback is a data-format fact.
 Enforcement: a generated schema and vocabulary, producer-to-consumer golden cases, a producer receipt with dimension validation, and migration fixtures for the fallback. Producer side filed as litehtml-rs#2.
-Reported by: visual-projects.
-
-## STORE-040 - PNG comparison amplifies resources
-
-Sites: `src/visual/compare.rs`, `docs/commands/visual.md`.
-It holds decoded images, two padded RGBA copies and a full diff, and a wide-short image against a narrow-tall one makes a canvas much larger than either. There's no ceiling on size arithmetic or allocation, and indexed or non-8-bit PNGs fail after decoding.
-Enforcement: checked dimensions with pixel and byte budgets, one decoder contract, and a bounded diff writer.
 Reported by: visual-projects.
 
 ## STORE-042 - The Node runtime has spread install and launch policy

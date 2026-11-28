@@ -527,7 +527,7 @@ fn select(
 }
 
 /// Every rule's [`Selection`] over `present`, a file list already reduced to
-/// present files (`TreeSnapshot::present_files`): what `check --audit` counts
+/// present files (the audit's presence prefilter): what `check --audit` counts
 /// and reports.
 pub(crate) fn selections(
     rules: &[TextlintRule],

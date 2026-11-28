@@ -58,20 +58,30 @@ no check that it is text:
 
 - A binary passes or fails on its bytes, and invalid UTF-8 is reported byte
   by byte.
-- A selected symlink is read and rewritten through to its target.
+- A selected symlink is read and rewritten through to its target, including
+  outside the project. brokkr refuses a rewrite if it finds that the path
+  resolves to a different file after the read.
 - A selected gitlink of an initialized submodule fails the phase as
   unreadable.
 
 A broad glob such as `**` pulls in lockfiles and data, and the scan cost grows
 with it.
 
+The fixer preserves existing trailing spaces and tabs. It trims whitespace
+exposed by a replacement or deletion. Replacing a Unicode line or paragraph
+separator inserts CRLF if every existing line feed follows a carriage return
+and the file has at least one line feed. In other files it inserts LF.
+
+If a later file fails to read or rewrite, brokkr reports the files it already
+rewrote before returning the error.
+
 An `allow` or `ban` entry is a `U+XXXX` codepoint string, with a
 case-insensitive `U+` prefix and 1 to 6 hex digits. It can also be an
 inclusive range, `U+AAAA..U+BBBB` or `U+AAAA..=U+BBBB`. A range bans a whole
 block in one entry: `ban = ["U+0400..U+04FF"]` bans Cyrillic. brokkr rejects
-a bad token, a reversed range, or a codepoint listed on both sides at parse
-time. The `U+XXXX` form keeps `brokkr.toml` itself free of literal, possibly
-invisible gremlin characters.
+a bad token or a reversed range at parse time. An `allow` entry takes priority
+when the same codepoint also matches `ban`. The `U+XXXX` form keeps
+`brokkr.toml` free of literal gremlin characters, including invisible ones.
 
 brokkr reads files as bytes. A scanned file that isn't valid UTF-8, such as a
 Latin-1 `.md` whose raw 0xA0 is an NBSP, reports each invalid byte as
@@ -85,9 +95,10 @@ path deleted from the working tree that `git ls-files` still lists.
 ## Path selectors
 
 The header, textlint, manifest and gremlin `include` keys share one glob
-syntax. Each glob is project-root-relative and matches against the check's
-snapshot of tracked and untracked-not-ignored files. `**` crosses directory
-separators; `*` stays within one path component.
+syntax. Globs match project-root-relative paths in the check's snapshot of
+tracked and untracked-not-ignored files. `**` crosses directory separators,
+and `*` stays within one path component. brokkr accepts syntactically valid
+globs even when they cannot match a project-relative path.
 
 A dead selector doesn't fail or warn in an ordinary check. That covers a glob
 that selects nothing, and an exclusion that excuses everything its selector
@@ -903,10 +914,16 @@ fixture, with `exclude`.
 
 The `[rustdoc]` section turns on `brokkr check`'s rustdoc phase. The phase
 runs `cargo doc --no-deps --message-format=json` per build shape, fails on any
-rustdoc diagnostic and renders it like clippy's. The table's presence is the
-opt-in; without it, the phase is inert. On a nightly rustdoc, brokkr detects
-the toolchain and lints without rendering (`--check`); see
-`brokkr man check rustdoc`.
+rustdoc diagnostic and renders it like clippy's. An empty table enables the
+phase. brokkr probes rustdoc once per run and uses lint-only mode
+(`--check`) when the probe lists that option. If the probe fails or omits the
+option, brokkr records the reason in the run log and runs regular
+documentation. See `brokkr man check rustdoc`.
+
+When brokkr selects lint-only mode, it attempts freshness stamps inside
+Cargo's target directory so later runs can reuse completed doc units. The
+stamp skips symlinks below the target directory and files with multiple hard
+links. brokkr warns if a stamp fails.
 
 This example documents private items:
 
@@ -1029,12 +1046,13 @@ So a `clean` file means "compiled, and produced nothing". The exception is
 item-level `cfg` inside a reached file, which the walk doesn't judge: keep
 sealed calls and `#[expect]` attributes out of conditional items.
 
-**`seed_lock`.** brokkr copies the main workspace's `Cargo.lock` into the
-fixture and lets cargo add the fixture's own entries once, with an unlocked
-`cargo metadata`. It then checks **external identity containment**: every
-registry or git package in the fixture's lock must be in the main lock with
-the same name, version and source, git rev included. A package that only the
-fixture pulls in fails, rather than resolving freely.
+**`seed_lock`.** brokkr reads the main workspace's `Cargo.lock` and checks
+that it contains a package inventory before copying it into the fixture.
+Cargo adds the fixture's own entries once with an unlocked `cargo metadata`.
+brokkr then checks **external identity containment** against the copied
+inventory. Every registry or git package in the fixture's lock must match
+the same name, version and source, git rev included. A package that only
+the fixture pulls in fails.
 
 That check is containment, not graph equivalence: where the main lock holds
 two versions of a crate, a fixture edge may resolve to either. Every lint run

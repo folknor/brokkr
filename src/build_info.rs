@@ -19,18 +19,43 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crate::cargo::metadata::CargoPackage;
+use crate::elf_section::{BuildStamp, SECTION, read_stamp_section};
 use crate::error::DevError;
 use crate::git::TreeState;
 use crate::rustflags::{self, EffectiveEnv};
 
-/// The ELF section holding the stamp.
-pub(crate) const SECTION: &str = ".brokkr.build_info";
-
-/// The stamp for one package's checkout, sampled once.
+/// The serialized stamp the installer verifies and logs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Stamp {
-    /// The section's bytes: the line and a newline.
     pub(crate) content: String,
+}
+
+/// The companion names and locations that the brokkr CLI uses.
+pub(crate) mod companions {
+    use std::path::PathBuf;
+
+    use crate::error::DevError;
+
+    // Cargo.toml declares the shipped target names. Cargo supplies
+    // CARGO_BIN_NAME only for the target being compiled.
+    pub(crate) const GUARD: &str = "brokkr-rustc-guard";
+    pub(crate) const RESULTS_SERVER: &str = "brokkr-results-server";
+    pub(crate) const FSTRIM: &str = "brokkr-fstrim";
+    pub(crate) const FSTRIM_PATH: &str = "/usr/local/libexec/brokkr-fstrim";
+
+    /// The directory containing the running brokkr and its shipped companions.
+    pub(crate) fn sibling_bin_dir() -> Result<PathBuf, DevError> {
+        let exe = std::env::current_exe().map_err(|e| {
+            DevError::Config(format!("cannot resolve the running brokkr executable: {e}"))
+        })?;
+        let dir = exe.parent().ok_or_else(|| {
+            DevError::Config(format!(
+                "{} has no parent directory",
+                crate::output::path(&exe)
+            ))
+        })?;
+        Ok(dir.to_path_buf())
+    }
 }
 
 /// Sample the checkout holding `package_dir`: its HEAD and whether it is
@@ -53,23 +78,21 @@ pub(crate) fn sample(package_dir: &Path) -> Result<Option<Stamp>, DevError> {
     else {
         return Ok(None);
     };
-    if !matches!(sha.len(), 40 | 64) || !sha.iter().all(u8::is_ascii_hexdigit) {
-        return Err(DevError::Build(format!(
-            "git returned an invalid commit id for HEAD of {}: {:?}",
-            crate::output::path(&toplevel),
-            String::from_utf8_lossy(&sha)
-        )));
-    }
-    let sha = String::from_utf8_lossy(&sha);
     let state = TreeState::read_for_install(&toplevel).ok_or_else(|| {
         DevError::Build(format!(
             "cannot read git status of {} for the build stamp",
             crate::output::path(&toplevel)
         ))
     })?;
-    let clean = if state.for_install() { "n" } else { "y" };
+    let stamp = BuildStamp::from_commit(&sha, !state.for_install()).ok_or_else(|| {
+        DevError::Build(format!(
+            "git returned an invalid commit id for HEAD of {}: {:?}",
+            crate::output::path(&toplevel),
+            String::from_utf8_lossy(&sha)
+        ))
+    })?;
     Ok(Some(Stamp {
-        content: format!("sha {sha} clean {clean}\n"),
+        content: format!("{stamp}\n"),
     }))
 }
 
@@ -259,13 +282,14 @@ pub(crate) fn stamp_file(path: &Path, stamp: &Stamp) -> Result<(), DevError> {
     let scratch = Scratch::new(dir, &name);
     // A successful cargo install --path replaces the bin even on a rerun.
     // An existing section is unexpected input, not evidence of a no-op.
-    if !stamp_sections(path)?.is_empty() {
+    if read_stamp_section(path).map_err(DevError::Build)?.is_some() {
         return Err(DevError::Build(format!(
             "{} already carries {SECTION}; cargo installed a file brokkr did not expect",
             crate::output::path(path)
         )));
     }
-    std::fs::write(&scratch.content, stamp.content.as_bytes())?;
+    let content = stamp.content.as_bytes();
+    std::fs::write(&scratch.content, content)?;
     let mut section = std::ffi::OsString::from(format!("{SECTION}="));
     section.push(scratch.content.as_os_str());
     let out = crate::output::child::command_output(
@@ -288,24 +312,17 @@ pub(crate) fn stamp_file(path: &Path, stamp: &Stamp) -> Result<(), DevError> {
             String::from_utf8_lossy(&out.stderr).trim()
         )));
     }
-    match stamp_sections(&scratch.stamped)?.as_slice() {
-        [bytes] if bytes.as_slice() == stamp.content.as_bytes() => {}
-        _ => {
-            return Err(DevError::Build(format!(
-                "the stamped copy of {} does not read back its {SECTION}",
-                crate::output::path(path)
-            )));
-        }
+    let read_back = read_stamp_section(&scratch.stamped).map_err(DevError::Build)?;
+    if read_back.as_deref() != Some(content) {
+        return Err(DevError::Build(format!(
+            "the stamped copy of {} does not read back its {SECTION}",
+            crate::output::path(path)
+        )));
     }
     let permissions = std::fs::metadata(path)?.permissions();
     std::fs::set_permissions(&scratch.stamped, permissions)?;
     std::fs::rename(&scratch.stamped, path)?;
     Ok(())
-}
-
-/// Every [`SECTION`] in `file`, read natively (`crate::elf_section`).
-fn stamp_sections(file: &Path) -> Result<Vec<Vec<u8>>, DevError> {
-    crate::elf_section::read_sections(file, SECTION).map_err(DevError::Build)
 }
 
 /// The scratch files one stamp uses beside the installed file, removed

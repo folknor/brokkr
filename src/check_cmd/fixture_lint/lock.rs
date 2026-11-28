@@ -135,12 +135,31 @@ pub(super) fn verify_unchanged(path: &Path, before: &[u8]) -> Result<(), String>
     Ok(())
 }
 
+pub(super) fn read_lock(path: &Path) -> io::Result<String> {
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected a regular lockfile",
+        ));
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(text)
+}
+
+pub(super) type SourcedPackages = BTreeSet<(String, String, String)>;
+
 /// `(name, version, source)` of every sourced package in a `Cargo.lock`.
-pub(super) fn sourced_packages(lock: &str) -> Result<BTreeSet<(String, String, String)>, String> {
+pub(super) fn sourced_packages(lock: &str) -> Result<SourcedPackages, String> {
     #[derive(serde::Deserialize)]
     struct Lock {
-        #[serde(default)]
-        package: Vec<Entry>,
+        package: Option<Vec<Entry>>,
+        // The original lock format put its workspace root here.
+        root: Option<Entry>,
     }
     #[derive(serde::Deserialize)]
     struct Entry {
@@ -149,19 +168,26 @@ pub(super) fn sourced_packages(lock: &str) -> Result<BTreeSet<(String, String, S
         source: Option<String>,
     }
     let lock: Lock = toml::from_str(lock).map_err(|e| e.to_string())?;
+    if lock.package.is_none() && lock.root.is_none() {
+        return Err("missing `[[package]]` inventory or legacy `[root]` entry".into());
+    }
     Ok(lock
         .package
         .into_iter()
+        .flatten()
+        .chain(lock.root)
         .filter_map(|e| Some((e.name, e.version, e.source?)))
         .collect())
 }
 
 /// Every sourced fixture package the main lock does not hold identically.
-pub(super) fn containment_failures(main: &str, fixture: &str) -> Result<Vec<String>, String> {
-    let main = sourced_packages(main).map_err(|e| format!("main Cargo.lock: {e}"))?;
+pub(super) fn containment_failures(
+    main: &SourcedPackages,
+    fixture: &str,
+) -> Result<Vec<String>, String> {
     let fixture = sourced_packages(fixture).map_err(|e| format!("fixture Cargo.lock: {e}"))?;
     Ok(fixture
-        .difference(&main)
+        .difference(main)
         .map(|(name, version, source)| {
             format!("{name} {version} ({source}) is in the fixture's lock but not the main lock")
         })
@@ -221,8 +247,8 @@ pub(super) fn path_failures(
         .filter(|p| main.is_member(&p.id))
         .map(|p| (p.name.as_str(), canonical(&p.manifest_path)))
         .collect();
-    for dep in fixture.resolved_dependencies(root) {
-        let Some(p) = package(fixture, &dep.package) else {
+    for id in fixture.direct_dependency_ids(root) {
+        let Some(p) = package(fixture, id) else {
             continue;
         };
         let Some(member) = members.get(p.name.as_str()) else {
@@ -333,7 +359,15 @@ mod tests {
     fn unreadable_seed_path_is_not_a_missing_lock() {
         let dir = crate::test_scratch::scratch("fixture_lint", "seed_read_failure");
         let path = dir.join("Cargo.lock");
+        assert_eq!(
+            read_lock(&path).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
         std::fs::create_dir(&path).unwrap();
+        assert_eq!(
+            read_lock(&path).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
         assert!(SavedLock::capture(&path).is_err());
     }
 
@@ -376,6 +410,16 @@ source = "git+https://github.com/x/nautilus?rev=abc#abc"
 "#;
 
     #[test]
+    fn missing_lock_inventory_is_distinct_from_a_lock_with_only_path_packages() {
+        let main = sourced_packages(MAIN).unwrap();
+        let error = containment_failures(&main, "version = 4\n").unwrap_err();
+        assert!(error.contains("fixture Cargo.lock") && error.contains("missing"));
+
+        let legacy = "[root]\nname = 'product'\nversion = '0.1.0'\n";
+        assert!(sourced_packages(legacy).unwrap().is_empty());
+    }
+
+    #[test]
     fn identical_sourced_packages_are_contained_and_path_packages_ignored() {
         let fixture = r#"
 version = 4
@@ -388,7 +432,8 @@ name = "serde"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 "#;
-        assert!(containment_failures(MAIN, fixture).unwrap().is_empty());
+        let main = sourced_packages(MAIN).unwrap();
+        assert!(containment_failures(&main, fixture).unwrap().is_empty());
     }
 
     // A version drift, a source drift (another git rev), and a package the
@@ -412,6 +457,7 @@ name = "fixture-only"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 "#;
-        assert_eq!(containment_failures(MAIN, fixture).unwrap().len(), 3);
+        let main = sourced_packages(MAIN).unwrap();
+        assert_eq!(containment_failures(&main, fixture).unwrap().len(), 3);
     }
 }

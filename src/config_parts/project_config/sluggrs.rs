@@ -1,6 +1,9 @@
-use crate::error::DevError;
-use serde::Deserialize;
 use std::collections::HashSet;
+
+use serde::Deserialize;
+
+use crate::error::DevError;
+use crate::visual::policy::{self, ComparisonPolicy};
 
 /// Sluggrs visual snapshot testing configuration from `[sluggrs]` in brokkr.toml.
 #[derive(Debug, Clone, Deserialize)]
@@ -10,11 +13,11 @@ pub struct SluggrsConfig {
     pub height: u32,
     pub pixel_diff_threshold: f64,
     /// Ratchet slack in percentage points; absent means
-    /// [`crate::visual::status::DEFAULT_REGRESSION_TOLERANCE`].
+    /// [`policy::DEFAULT_REGRESSION_TOLERANCE`].
     #[serde(default)]
     pub regression_tolerance: Option<f64>,
     /// Per-channel pixel tolerance, percent of 0-255; absent means
-    /// [`crate::visual::compare::DEFAULT_PIXEL_FUZZ_PERCENT`].
+    /// [`policy::DEFAULT_PIXEL_FUZZ_PERCENT`].
     #[serde(default)]
     pub pixel_fuzz_percent: Option<i64>,
     #[serde(rename = "snapshot")]
@@ -36,15 +39,13 @@ impl SluggrsConfig {
     /// Validate snapshot identities at config load, including snapshots that
     /// are not selected by the current command.
     fn validate(&self) -> Result<(), DevError> {
+        // Keep accepting the renderer dimensions already allowed by this
+        // section. The PNG budget applies to the actual output at read time.
         if let Some(tolerance) = self.regression_tolerance {
-            crate::visual::status::validate_tolerance(
-                "sluggrs",
-                "regression_tolerance",
-                tolerance,
-            )?;
+            policy::validate_tolerance("sluggrs", "regression_tolerance", tolerance)?;
         }
         if let Some(fuzz) = self.pixel_fuzz_percent {
-            crate::visual::compare::validate_fuzz_percent("sluggrs", fuzz)?;
+            policy::validate_fuzz_percent("sluggrs", fuzz)?;
         }
         let mut ids = HashSet::new();
         for snapshot in &self.snapshots {
@@ -59,20 +60,8 @@ impl SluggrsConfig {
         Ok(())
     }
 
-    pub fn effective_regression_tolerance(&self) -> f64 {
-        self.regression_tolerance
-            .unwrap_or(crate::visual::status::DEFAULT_REGRESSION_TOLERANCE)
-    }
-
-    /// Load-time validation guarantees 0..=100.
-    pub fn effective_pixel_fuzz_percent(&self) -> u8 {
-        self.pixel_fuzz_percent
-            .and_then(|p| u8::try_from(p).ok())
-            .unwrap_or(crate::visual::compare::DEFAULT_PIXEL_FUZZ_PERCENT)
-    }
-
-    pub fn snapshot_by_id(&self, id: &str) -> Option<&SluggrsSnapshot> {
-        self.snapshots.iter().find(|s| s.id == id)
+    pub(crate) fn comparison_policy(&self) -> ComparisonPolicy {
+        ComparisonPolicy::resolve(self.pixel_fuzz_percent, self.regression_tolerance)
     }
 }
 
@@ -86,6 +75,10 @@ pub(crate) fn parse(table: &toml::Table) -> Result<SluggrsConfig, DevError> {
         .try_into()
         .map_err(|e: toml::de::Error| DevError::Config(format!("sluggrs: {e}")))?;
     config.validate()?;
+    policy::warn_nonfinite_threshold(
+        "[sluggrs].pixel_diff_threshold",
+        config.pixel_diff_threshold,
+    );
     Ok(config)
 }
 
@@ -103,17 +96,28 @@ mod tests {
                         snapshot = []\n";
 
     #[test]
+    fn historical_dimensions_and_thresholds_still_load() {
+        let cfg = parse_str(
+            "[sluggrs]\nwidth = 0\nheight = 4294967295\npixel_diff_threshold = nan\n\
+             snapshot = []\n",
+        )
+        .unwrap();
+        assert_eq!((cfg.width, cfg.height), (0, u32::MAX));
+        assert!(cfg.pixel_diff_threshold.is_nan());
+    }
+
+    #[test]
     fn comparison_policy_defaults_and_validation() {
         let cfg = parse_str(BASE).unwrap();
-        assert_eq!(cfg.effective_regression_tolerance(), 0.5);
-        assert_eq!(cfg.effective_pixel_fuzz_percent(), 5);
+        assert_eq!(cfg.comparison_policy().regression_tolerance, 0.5);
+        assert_eq!(cfg.comparison_policy().pixel_fuzz_percent, 5);
 
         let cfg = parse_str(&format!(
             "{BASE}regression_tolerance = 0.0\npixel_fuzz_percent = 10\n"
         ))
         .unwrap();
-        assert_eq!(cfg.effective_regression_tolerance(), 0.0);
-        assert_eq!(cfg.effective_pixel_fuzz_percent(), 10);
+        assert_eq!(cfg.comparison_policy().regression_tolerance, 0.0);
+        assert_eq!(cfg.comparison_policy().pixel_fuzz_percent, 10);
 
         for (key, bad) in [
             ("regression_tolerance", "-1.0"),

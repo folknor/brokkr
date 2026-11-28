@@ -354,9 +354,7 @@ pub fn project_info(cwd: Option<&Path>) -> Result<ProjectInfo, DevError> {
             .map_err(|e| DevError::Build(format!("cannot determine current directory: {e}")))?,
     };
 
-    let target_override = cargo_target_dir_override(&project_root);
-    let env = target_dir_env(target_override.as_deref());
-    let metadata = metadata::load(&project_root, Query::workspace(), &env, None)?;
+    let metadata = metadata::load(&project_root, Query::workspace(), &[], None)?;
 
     Ok(ProjectInfo {
         target_dir: PathBuf::from(&metadata.target_directory),

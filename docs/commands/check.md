@@ -98,7 +98,8 @@ brokkr refuses at once instead (see `brokkr man hygiene descendant`).
 - **`--json`**: append one machine-readable summary object as the last line
   of stdout. Human output, warnings included, stays on stdout. See
   "JSON summary".
-- **`--fix-gremlins`**: rewrite banned characters in place before the scan.
+- **`--fix-gremlins`**: rewrite banned characters that have a built-in
+  replacement in place before the scan.
 - **`--commands`**: print every sweep's full cargo command instead of the
   collapsed shape line. A failing sweep prints its command either way (see
   "Sweep log lines").
@@ -274,8 +275,10 @@ still emits its trailer, with verdict `"failed"`. `brokkr test` and
 
 Each run tries to write `.brokkr/check-logs/check-MS.log` under the config
 dir. `brokkr test`, measured runs and `brokkr crit` write `test-`,
-`measure-` and `crit-` logs beside them. brokkr keeps the newest logs of
-each kind up to its retention limit and counts only regular files.
+`measure-` and `crit-` logs beside them. When brokkr opens a log, it
+keeps that log and up to nine older regular logs of its kind. The older
+logs share a 256 MiB budget. The current log can grow throughout the run.
+Legacy `bench-` logs stay outside retention.
 
 brokkr reserves the log before taking the lock and opens it under the lock,
 before the compile-lease drain and toolchain narration. Waiting commands
@@ -285,7 +288,7 @@ If the next name exceeds the filesystem's length limit, the open fails and
 the command continues without a log. If brokkr can't list the whole
 directory, it warns and prunes using the entries it could read. Unseen logs
 can leave a kind above its retention limit. brokkr also warns when it can't
-remove a log it selected for pruning.
+size a log or remove a log it selected for pruning.
 
 The log keeps every line printed after it opened, plus the narration a green
 run doesn't print:
@@ -301,7 +304,9 @@ run doesn't print:
 
 brokkr writes and flushes each event as it happens, so a watchdog-killed or
 panicked run keeps everything up to the point it stopped. The watchdog's own
-kill lines go in too, so you can inspect them after retrying. Use the logs
+kill lines go in too, best effort: they are written on worker threads, so a
+write still blocked when the backstop exits the process is lost (see
+`brokkr man hygiene`). Use the logs
 to compare runs across hosts or investigate a slow build.
 
 ### Status line
@@ -523,13 +528,18 @@ workspace-wide gate.
 ## Audit
 
 `brokkr check --audit` explains the check this invocation would run, then
-reports configuration findings. No phase runs, nothing is built, and no file
-content is scanned. Planning reads what a run's planning reads, under the
-lock, so the toolchain and rustflags policy apply:
+reports configuration findings. The audit reads the live checkout without
+taking the global lock or creating a run log or history row. It skips all
+check phases, builds and convention content scans.
 
-- `cargo metadata --no-deps`
-- git status, for the markdown-only shortcut
-- the cargo config chain
+Planning can query `cargo metadata --no-deps` and the compiler's target
+information. It reads the Cargo config chain and uses Git status without
+refreshing the on-disk index.
+
+The audit inspects tree policy without applying its edits. If a check would
+hide a toolchain pin, rewrite a Cargo config or recover an interrupted edit,
+the audit reports an incomplete plan and a finding for any package selector
+inspection it had to skip. Independent configuration findings still print.
 
 The audit takes the flags that shape a run (`--profile`, `--gate`,
 `--features`, `--no-default-features`, `-p`, `--force-rust`, forwarded
@@ -539,9 +549,10 @@ one: `--json`, `--fix-gremlins`, `--timings`, `--commands`, `--textlint` and
 
 ### Plan
 
-The run and the audit share one planner, so the audit can't describe a run
-the check wouldn't make. `check plan: profile NAME (certifies ...)` heads the
-plan, followed by:
+The run and the audit share one planner. The audit observes inputs as they
+exist when read, so concurrent edits can affect what it sees.
+`check plan: profile NAME (certifies ...)` heads the plan, followed by
+these lines.
 
 - Every line the run would announce before its first phase, in order. That
   includes the run-log-only ones (profile header, lint lanes, script checks
@@ -562,12 +573,12 @@ plan, followed by:
   first.
 
 Then comes `textlint: N rules (files selected by path)` and one count per
-rule. The count is the files the rule's `paths` select and its `exclude`
-leaves, out of the scanner's own list (tracked plus untracked files git
-doesn't ignore). Paths observed absent from disk, such as a deletion not yet
-staged, are left out. It's a path count, not a scan count: `test_code`,
-`only_if_file_matches` and binary content can still keep a selected file from
-being matched.
+rule whose paths the audit could inspect. The count is the files the rule's
+`paths` select and its `exclude` leaves. The inventory includes tracked
+files and untracked files Git doesn't ignore. The audit checks presence only
+for paths a selector could use. It omits paths observed absent from disk,
+including deletions you haven't staged. `test_code`, `only_if_file_matches`
+and binary content can still keep a counted file from being matched.
 
 ### Findings
 
@@ -603,9 +614,11 @@ The audit prints each finding as a warning:
   a `-p` under a complete claim). The plan lines stated before the refusal
   still print, under `check plan (incomplete - planning refused)`.
 
-A `cargo metadata` failure is a finding wherever it stops something (the
-plan, the package selectors, or both), and the other findings still print. A
-stop (Ctrl-C, `brokkr kill`) ends the audit as it ends a run.
+A failed probe reports which part of the audit it prevented. An unreadable
+path can prevent a selector finding or count, and a failed Git inventory can
+prevent path selectors from being checked. Package selectors and absent
+`allow_exact` paths can still be checked when Git fails. Ctrl-C stops the
+audit.
 
 The audit can't report two things, because no build-free answer exists:
 
@@ -699,9 +712,12 @@ The Arrows block (`U+2190..=21FF`) and the box-drawing and geometric shapes
 (`U+2500..=25FF`) are deliberately spared: comments, formatter output and
 tree or table rendering use them legitimately.
 
-`--fix-gremlins` rewrites every banned character in place with its ASCII
-equivalent before the scan runs, so the check then finds zero and passes.
-Zero-width, bidi and emoji characters have no equivalent and are deleted.
+`--fix-gremlins` repairs, in place and before the scan runs, each finding
+with a built-in replacement: an ASCII equivalent, or a deletion for
+zero-width, bidi and emoji characters. A ban with no known replacement (a
+codepoint `[gremlins].ban` adds) and invalid UTF-8 stay, and the scan still
+reports them. The failure hint recommends `--fix-gremlins` only when some
+finding has a replacement.
 `[gremlins]` can include further files (an extensionless `LICENSE`), exclude
 directories (vendored material) and adjust the banned set; see
 `brokkr man conventions gremlins`.
@@ -847,9 +863,9 @@ must reach end of file within the drain grace and retain the full output.
 
 ### Reporting
 
-Every entry runs, with no fail-fast within the phase, so one `brokkr check`
-surfaces all broken gates. Each failure prints its retained stdout and stderr,
-rendered against the entry's declared `diagnostics` shape. The keys
+brokkr attempts every entry in a stage and reports by name any background
+entry it could not start. Each failing script prints its retained stdout and
+stderr, rendered against the entry's declared `diagnostics` shape. The keys
 (`match`, `stream`, `stage`, `diagnostics`, `when`, `note`) and what each
 failure view prints are in `brokkr man conventions script_check`.
 
@@ -981,6 +997,9 @@ queue them on its build-dir lock; the groups run concurrently. Every run is
 made and the verdict is decided once all are in, as for a serial phase, so a
 lint found early in one group never cuts another group's runs short. The
 rustdoc phase groups the same way.
+
+If a build worker cannot start, brokkr warns and runs that directory's chain
+on the foreground thread.
 
 Three things make it one group:
 

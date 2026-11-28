@@ -87,8 +87,8 @@ fields are these:
 - **`build`**: a digest of the executable the process runs, read when it
   started; absent if the server couldn't read its own executable.
 - **`stamp`**: the build stamp `brokkr install` wrote into that executable
-  (`brokkr man run`, Build stamp); absent for a server not installed by
-  `brokkr install`.
+  (`brokkr man run`, Build stamp). The server omits the field when the stamp
+  is missing or unreadable.
 
 `brokkr --version` asks this route and prints the server's stamp and
 protocol under its own. `GET /bench?probe=HEX` also echoes the probe, 1 to

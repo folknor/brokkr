@@ -20,6 +20,20 @@ Run IDs use the shared UUID helpers in `src/db/types.rs`. sluggrs doesn't
 depend on litehtml's comparison module; element geometry comparison is
 litehtml's alone.
 
+Both backends resolve pixel fuzz and ratchet tolerance through
+`src/visual/policy.rs`. Exact configured IDs take precedence over prefixes
+and retain their spelling as history keys and artifact directory names.
+The six persisted statuses share one set of spellings. Litehtml computes
+`STALE` when it displays a historical result for a different comparison.
+
+The common PNG decoder keeps one RGBA buffer per input and expands packed
+samples in place. It preserves the byte representation used for approval
+fingerprints for the previously supported 8-bit direct-color formats,
+which include explicit alpha and ignore transparency metadata. Brokkr
+streams one padded row at a time into `diff.png`. It removes partial diffs
+after a write failure, and the next run clears a diff left by interruption.
+See the pixel limits in `docs/commands/visual.md`.
+
 ## litehtml modules
 
 The litehtml code is split across these modules:

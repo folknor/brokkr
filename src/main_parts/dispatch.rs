@@ -47,19 +47,12 @@ pub(super) fn run(
         .map(|d| &d.project_root)
         .or_else(|| fallback_roots.as_ref().map(|roots| &roots.0));
     let project = detection.map(|d| d.project.clone());
-    // Before anything writes there: the first run log or journal must already
-    // land in an ignored directory.
-    if !reads_only
-        && let Some(root) = state_root
-        && spec.config != cli::ConfigNeed::None
-        && let Err(e) =
-            crate::clean::layout::ProjectState::new(root.as_path()).ensure_self_ignored()
-    {
-        crate::output::warn(&format!(
-            "could not write {}/.gitignore: {e}",
-            crate::clean::layout::PROJECT_STATE_DIR
-        ));
-    }
+    init_project_state(
+        &cli.command,
+        spec.config,
+        reads_only,
+        state_root.map(project::ProjectRoot::as_path),
+    );
     let lock_policy = spec.lock_for(reads_only);
     let _log = match spec.run_log_for(reads_only) {
         Some(kind) => {
@@ -325,29 +318,8 @@ pub(super) fn run(
             },
             detection,
         ),
-        Command::Bench(cli::BenchCmd {
-            commit,
-            iterations,
-            rounds,
-            versus,
-            hotpath,
-            alloc,
-            dry_run,
-            test,
-            bench,
-        }) => crate::bench::runner::run(
-            &crate::bench::runner::BenchArgs {
-                name: bench.first().cloned(),
-                commits: commit.clone(),
-                iterations: *iterations,
-                rounds: *rounds,
-                versus: versus.clone(),
-                hotpath: *hotpath,
-                alloc: *alloc,
-                params: bench.iter().skip(1).cloned().collect(),
-                dry_run: *dry_run,
-                test: *test,
-            },
+        Command::Bench(command) => crate::bench::runner::run(
+            &crate::bench::runner::BenchArgs::from(command),
             require_detection(detection)?,
             invocation,
         ),
@@ -407,6 +379,51 @@ pub(super) fn run(
             detection,
         ),
         _ => run_project(cli.command, require_detection(detection)?),
+    }
+}
+
+fn init_project_state(
+    command: &Command,
+    config: cli::ConfigNeed,
+    reads_only: bool,
+    root: Option<&std::path::Path>,
+) {
+    // The catalogue's mode governs the hold and run log. These queries also
+    // need no marker: visual queries can finish an import only when project
+    // state already exists, and results marks write to the bench store.
+    if reads_only
+        || config == cli::ConfigNeed::None
+        || matches!(
+            command,
+            Command::Wc(_)
+                | Command::Results(_)
+                | Command::Sidecar(_)
+                | Command::Invalidate(cli::InvalidateCmd { force: false, .. })
+                | Command::List
+                | Command::Report(_)
+                | Command::VisualStatus
+                | Command::Outline(_)
+                | Command::Crit(cli::CritCmd {
+                    baselines: true,
+                    ..
+                })
+        )
+    {
+        return;
+    }
+    // Publish before the first writer (including run-log activation).
+    // Writers across the crate still resolve their own paths and handle I/O
+    // errors, so marker setup remains best effort.
+    if let Some(root) = root {
+        let state = crate::clean::layout::ProjectState::new(root);
+        if let Err(e) = state.ensure_self_ignored() {
+            output::with_absolute_paths(|| {
+                output::warn(&format!(
+                    "could not initialize {}: {e}",
+                    output::path(&state.self_ignore_file())
+                ));
+            });
+        }
     }
 }
 
@@ -877,6 +894,50 @@ fn run_project(command: Command, detection: &project::Detection) -> Result<(), D
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn queries_and_previews_skip_project_state_setup() -> Result<(), clap::Error> {
+        let root = crate::test_scratch::scratch("dispatch", "project_state_setup");
+        let state = crate::clean::layout::ProjectState::new(&root);
+        for (id, args) in [
+            (cli::CommandId::Wc, &["wc"][..]),
+            (cli::CommandId::Results, &["results"][..]),
+            (cli::CommandId::Sidecar, &["sidecar", "abc123"][..]),
+            (cli::CommandId::Invalidate, &["invalidate", "abc123"][..]),
+            (cli::CommandId::List, &["list"][..]),
+            (cli::CommandId::Report, &["report", "abc123"][..]),
+            (cli::CommandId::VisualStatus, &["visual-status"][..]),
+            (cli::CommandId::Outline, &["outline", "fixture.html"][..]),
+            (cli::CommandId::Crit, &["crit", "--baselines"][..]),
+            (cli::CommandId::Bench, &["bench"][..]),
+            (cli::CommandId::Clean, &["clean", "--dry-run"][..]),
+            (cli::CommandId::Install, &["install", "--names"][..]),
+            (cli::CommandId::Serve, &["serve"][..]),
+        ] {
+            let command =
+                Cli::try_parse_from(["brokkr"].into_iter().chain(args.iter().copied()))?.command;
+            let reads_only = cli::CommandSpec::reads_only(&command, None);
+            init_project_state(&command, id.spec().config, reads_only, Some(&root));
+            assert!(
+                matches!(
+                    std::fs::symlink_metadata(state.root()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                ),
+                "{args:?} created project state"
+            );
+        }
+
+        let command = Cli::try_parse_from(["brokkr", "clean"])?.command;
+        let reads_only = cli::CommandSpec::reads_only(&command, None);
+        init_project_state(
+            &command,
+            cli::CommandId::Clean.spec().config,
+            reads_only,
+            Some(&root),
+        );
+        assert!(state.self_ignore_file().is_file());
+        Ok(())
+    }
 
     #[test]
     fn cargo_readers_skip_the_standard_command_hold() -> Result<(), clap::Error> {

@@ -1,5 +1,6 @@
 // Plan types, the persisted lane wire form, and plan-domain predicates.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Display, Formatter};
 
@@ -355,8 +356,8 @@ pub(crate) struct ShapeRecord {
 /// megabytes per lane, per run - and every run, certifying or not, now keeps
 /// one. The wire form groups the pairs by (resolution, binary) and drops the
 /// shape.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(from = "LaneRecordWire", into = "LaneRecordWire")]
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(from = "LaneRecordWire<'static>")]
 pub(crate) struct LaneRecord {
     pub(crate) lane: LaneIdx,
     pub(crate) label: String,
@@ -484,137 +485,145 @@ impl Display for UnavailableReason {
 
 /// One binary's tests of a lane, as persisted.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-struct PairGroup {
-    resolution: Resolution,
-    unit: BinaryUnit,
-    tests: Vec<TestName>,
+struct PairGroup<'a> {
+    resolution: Cow<'a, Resolution>,
+    unit: Cow<'a, BinaryUnit>,
+    tests: Vec<Cow<'a, TestName>>,
 }
 
 /// Group pairs by (resolution, binary) in first-seen order.
-fn group_pairs(pairs: &[PairId]) -> Vec<PairGroup> {
-    let mut out: Vec<PairGroup> = Vec::new();
+fn group_pairs(pairs: &[PairId]) -> Vec<PairGroup<'_>> {
+    let mut out: Vec<PairGroup<'_>> = Vec::new();
     for p in pairs {
-        match out.iter_mut().rev().find(|g| g.resolution == p.resolution && g.unit == p.unit) {
-            Some(g) => g.tests.push(p.test.clone()),
+        match out.iter_mut().rev().find(|g| {
+            g.resolution.as_ref() == &p.resolution && g.unit.as_ref() == &p.unit
+        }) {
+            Some(g) => g.tests.push(Cow::Borrowed(&p.test)),
             None => out.push(PairGroup {
-                resolution: p.resolution.clone(),
-                unit: p.unit.clone(),
-                tests: vec![p.test.clone()],
+                resolution: Cow::Borrowed(&p.resolution),
+                unit: Cow::Borrowed(&p.unit),
+                tests: vec![Cow::Borrowed(&p.test)],
             }),
         }
     }
     out
 }
 
-fn ungroup_pairs(shape: &ShapeId, groups: Vec<PairGroup>) -> Vec<PairId> {
+fn ungroup_pairs(shape: &ShapeId, groups: Vec<PairGroup<'_>>) -> Vec<PairId> {
     groups
         .into_iter()
         .flat_map(|g| {
             let PairGroup { resolution, unit, tests } = g;
+            let resolution = resolution.into_owned();
+            let unit = unit.into_owned();
             tests.into_iter().map(move |test| PairId {
                 shape: shape.clone(),
                 resolution: resolution.clone(),
                 unit: unit.clone(),
-                test,
+                test: test.into_owned(),
             })
         })
         .collect()
 }
 
-/// Compact persisted form of an inventory. Every pair in the containing lane
-/// shares its shape, so grouping drops that repeated field from the wire.
+/// Compact persisted form of an inventory. The serializer borrows the live
+/// plan so writing it does not make another owned copy of every test name.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum InventoryWire {
+enum InventoryWire<'a> {
     Prepared {
-        executions: Vec<PairGroup>,
-        ignored_selected: Vec<PairGroup>,
-        outside_claim: Vec<PairGroup>,
-        artifacts: Vec<PlannedArtifact>,
-        unlisted: Vec<(BinaryId, String)>,
+        executions: Vec<PairGroup<'a>>,
+        ignored_selected: Vec<PairGroup<'a>>,
+        outside_claim: Vec<PairGroup<'a>>,
+        artifacts: Cow<'a, [PlannedArtifact]>,
+        unlisted: Cow<'a, [(BinaryId, String)]>,
     },
-    Skipped(String),
-    Unavailable(UnavailableReason),
+    Skipped(Cow<'a, str>),
+    Unavailable(Cow<'a, UnavailableReason>),
     DocTests,
 }
 
-impl From<Inventory> for InventoryWire {
-    fn from(inventory: Inventory) -> Self {
+impl<'a> From<&'a Inventory> for InventoryWire<'a> {
+    fn from(inventory: &'a Inventory) -> Self {
         match inventory {
             Inventory::Prepared { executions, ignored_selected, outside_claim, artifacts, unlisted } => Self::Prepared {
-                executions: group_pairs(&executions),
-                ignored_selected: group_pairs(&ignored_selected),
-                outside_claim: group_pairs(&outside_claim),
-                artifacts,
-                unlisted,
+                executions: group_pairs(executions),
+                ignored_selected: group_pairs(ignored_selected),
+                outside_claim: group_pairs(outside_claim),
+                artifacts: Cow::Borrowed(artifacts),
+                unlisted: Cow::Borrowed(unlisted),
             },
-            Inventory::Skipped(reason) => Self::Skipped(reason),
-            Inventory::Unavailable(reason) => Self::Unavailable(reason),
+            Inventory::Skipped(reason) => Self::Skipped(Cow::Borrowed(reason)),
+            Inventory::Unavailable(reason) => Self::Unavailable(Cow::Borrowed(reason)),
             Inventory::DocTests => Self::DocTests,
         }
     }
 }
 
-impl InventoryWire {
+impl InventoryWire<'_> {
     fn into_inventory(self, shape: &ShapeId) -> Inventory {
         match self {
             Self::Prepared { executions, ignored_selected, outside_claim, artifacts, unlisted } => Inventory::Prepared {
                 executions: ungroup_pairs(shape, executions),
                 ignored_selected: ungroup_pairs(shape, ignored_selected),
                 outside_claim: ungroup_pairs(shape, outside_claim),
-                artifacts,
-                unlisted,
+                artifacts: artifacts.into_owned(),
+                unlisted: unlisted.into_owned(),
             },
-            Self::Skipped(reason) => Inventory::Skipped(reason),
-            Self::Unavailable(reason) => Inventory::Unavailable(reason),
+            Self::Skipped(reason) => Inventory::Skipped(reason.into_owned()),
+            Self::Unavailable(reason) => Inventory::Unavailable(reason.into_owned()),
             Self::DocTests => Inventory::DocTests,
         }
     }
 }
 
-/// [`LaneRecord`] as it sits on disk. Pair groups omit the shared shape, and
-/// a lane's inventory disposition contains its selected execution data.
+/// The on-disk lane form. Deserialization owns its values. Serialization
+/// borrows them from the plan.
 #[derive(serde::Serialize, serde::Deserialize)]
-struct LaneRecordWire {
+struct LaneRecordWire<'a> {
     lane: LaneIdx,
-    label: String,
+    label: Cow<'a, str>,
     kind: LaneKind,
-    shape: ShapeId,
-    inventory: InventoryWire,
+    shape: Cow<'a, ShapeId>,
+    inventory: InventoryWire<'a>,
     include_ignored: bool,
     doc_carrier: bool,
     #[serde(default)]
-    doc_required: Vec<Resolution>,
+    doc_required: Cow<'a, [Resolution]>,
 }
 
-impl From<LaneRecord> for LaneRecordWire {
-    fn from(l: LaneRecord) -> Self {
-        Self {
-            lane: l.lane,
-            label: l.label,
-            kind: l.kind,
-            shape: l.shape,
-            inventory: l.inventory.into(),
-            include_ignored: l.include_ignored,
-            doc_carrier: l.doc_carrier,
-            doc_required: l.doc_required,
-        }
+impl serde::Serialize for LaneRecord {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let wire = LaneRecordWire {
+            lane: self.lane,
+            label: Cow::Borrowed(&self.label),
+            kind: self.kind,
+            shape: Cow::Borrowed(&self.shape),
+            inventory: (&self.inventory).into(),
+            include_ignored: self.include_ignored,
+            doc_carrier: self.doc_carrier,
+            doc_required: Cow::Borrowed(&self.doc_required),
+        };
+        serde::Serialize::serialize(&wire, serializer)
     }
 }
 
-impl From<LaneRecordWire> for LaneRecord {
-    fn from(w: LaneRecordWire) -> Self {
-        let shape = w.shape;
+impl From<LaneRecordWire<'_>> for LaneRecord {
+    fn from(w: LaneRecordWire<'_>) -> Self {
+        let shape = w.shape.into_owned();
         let inventory = w.inventory.into_inventory(&shape);
         Self {
             lane: w.lane,
-            label: w.label,
+            label: w.label.into_owned(),
             kind: w.kind,
             shape,
             inventory,
             include_ignored: w.include_ignored,
             doc_carrier: w.doc_carrier,
-            doc_required: w.doc_required,
+            doc_required: w.doc_required.into_owned(),
         }
     }
 }
@@ -754,5 +763,47 @@ pub(crate) fn artifact_drift(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+
+    #[test]
+    fn older_lane_wire_reads_and_reserializes() -> serde_json::Result<()> {
+        let before = serde_json::json!({
+            "lane": 3,
+            "label": "default",
+            "kind": "serial",
+            "shape": "s",
+            "inventory": {
+                "prepared": {
+                    "executions": [{
+                        "resolution": null,
+                        "unit": {
+                            "package_id": "path+file:///example#0.1.0",
+                            "package": "example",
+                            "kind": "lib",
+                            "target": "example"
+                        },
+                        "tests": ["a", "b"]
+                    }],
+                    "ignored_selected": [],
+                    "outside_claim": [],
+                    "artifacts": [],
+                    "unlisted": []
+                }
+            },
+            "include_ignored": false,
+            "doc_carrier": false
+        });
+        let lane: LaneRecord = serde_json::from_value(before.clone())?;
+        assert_eq!(lane.inventory.executions().len(), 2);
+        assert!(lane.doc_required.is_empty());
+        let mut expected = before;
+        expected["doc_required"] = serde_json::json!([]);
+        assert_eq!(serde_json::to_value(lane)?, expected);
+        Ok(())
+    }
 }
 

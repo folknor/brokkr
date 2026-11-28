@@ -584,7 +584,7 @@ fn parse_header(
     if cfg.pattern.trim().is_empty() {
         return Err(DevError::Config("[header] requires a non-empty `pattern`".into()));
     }
-    crate::header::validate_config(&cfg)?;
+    crate::header::selection(&cfg)?;
     Ok(Some(cfg))
 }
 
@@ -1312,7 +1312,7 @@ fn parse_gremlins(
     let allow = parse_codepoint_set("allow", &raw.allow)?;
     let ban = parse_codepoint_set("ban", &raw.ban)?;
     // A codepoint appearing in both `allow` and `ban` is NOT an error: the
-    // scanner's `gremlin_name` resolves `allow` before `ban` (allow wins over
+    // classifier resolves `allow` before `ban` (allow wins over
     // everything), so `ban = ["U+2000..U+206F"]` + `allow = ["U+2011"]` - ban a
     // block, keep one character - is the canonical, semantically-valid form.
     // Rejecting the overlap here would be stricter than the runtime it guards.

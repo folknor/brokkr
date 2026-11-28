@@ -57,6 +57,8 @@ printed, and the run continues with the next fixture. That includes a
 failure to install the capture's script dependencies or Chrome for a
 fixture's first capture. `--recapture` installs them once before the run
 starts, and a failure there ends the command before any fixture runs.
+Litehtml checks that the configured HTML path exists before each fixture's
+capture. An absent or uninspectable path produces a fixture `ERROR`.
 
 ### Completion
 
@@ -225,11 +227,18 @@ reads a reference. Older references without digests get content validation.
 
 ## Pixel comparison
 
-Both subjects pad the two PNGs to the larger size and count a pixel as
-different when any of its R, G or B channels differs by more than
-`pixel_fuzz_percent` (default 5) percent of 255, rounded to the nearest step
-(13 at the default). Alpha is not compared. The pixel score is the share of
-differing pixels, and `diff.png` marks them red.
+Both subjects pad the two PNGs with white to the larger width and height.
+A pixel counts as different when any R, G or B channel differs by more
+than `pixel_fuzz_percent` (default 5) percent of 255, rounded to the
+nearest step (13 at the default). Alpha is not compared. The pixel score
+is the share of differing pixels, and `diff.png` marks them red.
+
+Brokkr reads the PNG's default image as 8-bit red, green, blue and alpha
+(RGBA) pixels. It expands indexed and low-bit-depth images and uses the
+high byte of 16-bit samples. Each PNG file can be up to 128 MiB. Each input
+and the padded canvas can have up to 65,536 pixels per edge and 16,777,216
+pixels in total (64 MiB of RGBA). An image or canvas over its limit produces
+a fixture or snapshot `ERROR`.
 
 ## Element comparison
 
@@ -307,6 +316,9 @@ outside a threshold is `FAIL_THRESHOLD`, or `EXPECTED_FAIL` for a fixture
 marked `expected = "fail"`. If the score clears the thresholds, the ratchet
 reports `REGRESSION` when pixel difference rises or element match drops by
 more than `regression_tolerance` (default 0.5 percentage points).
+
+Brokkr warns when a score threshold in the config is `nan`, `inf` or
+`-inf`. It loads and compares with the configured value.
 
 `visual-status` adds `(improved)` to a pass when at least one metric
 improves beyond that tolerance and every comparable metric stays within the

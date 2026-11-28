@@ -32,7 +32,8 @@ pub(crate) const TMP: &str = "tmp";
 pub(crate) const VERIFY: &str = "verify";
 
 /// Entries Cargo itself creates at the target root, or profile names Cargo
-/// treats specially. A custom profile cannot take these either.
+/// treats specially. A custom profile cannot take these either. The rustdoc
+/// phase shares Cargo's doc directory and reserves no additional profile name.
 const CARGO_OWNED: &[&str] = &[
     "dev", "release", "test", "bench", "debug", "doc", "build", "package",
 ];

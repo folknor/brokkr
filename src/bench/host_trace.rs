@@ -216,16 +216,19 @@ pub(crate) fn read_cursor() -> Option<Cursor> {
     serde_json::from_str(&text).ok()
 }
 
-/// Replace the cursor whole: written beside it, then renamed over it.
+/// Replace the cursor whole for the next cell's host trace.
 pub(crate) fn write_cursor(cursor: &Cursor) -> Result<(), String> {
     let path = cursor_path().ok_or("no home to keep the bench cell cursor in")?;
+    write_cursor_at(&path, cursor)
+}
+
+fn write_cursor_at(path: &Path, cursor: &Cursor) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    let staging = path.with_extension("json.tmp");
-    let text = serde_json::to_vec(cursor).map_err(|e| e.to_string())?;
-    std::fs::write(&staging, text).map_err(|e| e.to_string())?;
-    std::fs::rename(&staging, &path).map_err(|e| e.to_string()) // gate: brokkr's own state, no launch uses it
+    let bytes = serde_json::to_vec(cursor).map_err(|e| e.to_string())?;
+    // Diagnostic state uses the atomic tier. Replace the cursor entry itself.
+    crate::atomic_write::replace_no_follow(path, &bytes, None).map_err(|e| e.to_string())
 }
 
 /// Remove the cursor, so no later cell names an older one across this one:
@@ -432,6 +435,42 @@ pub(crate) fn gap(trace: &crate::bench::store::HostTrace) -> Gap {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn cursor_updates_with_an_obstruction_at_the_old_stage_name() {
+        let dir = crate::test_scratch::scratch("host_trace", "cursor_publication");
+        let path = dir.join("bench-cell.json");
+        let legacy_stage = path.with_extension("json.tmp");
+        std::fs::create_dir(&legacy_stage).unwrap();
+        let cell = Cell {
+            run: "run".into(),
+            project: "project".into(),
+            bench: "bench".into(),
+            iteration: 0,
+            boot_id: Some("boot".into()),
+        };
+        let started = Cursor::InProgress { cell: cell.clone() };
+        write_cursor_at(&path, &started).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(serde_json::from_slice::<Cursor>(&bytes).unwrap(), started);
+
+        let ended = Cursor::Ended {
+            cell,
+            device: None,
+            reading: Reading {
+                at_us: 10,
+                dirty_kb: None,
+                writeback_kb: None,
+                device: None,
+            },
+            release_completed: true,
+        };
+        write_cursor_at(&path, &ended).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(serde_json::from_slice::<Cursor>(&bytes).unwrap(), ended);
+        assert!(legacy_stage.is_dir());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    }
 
     #[test]
     fn stat_line_parses_write_counters_and_discards() {

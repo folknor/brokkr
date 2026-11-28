@@ -27,13 +27,7 @@ struct Layout {
     results: &'static str,
     approvals: &'static str,
     id: &'static str,
-    element: bool,
-    adapter: bool,
-    /// Whether the runs table records completion (`completed` column).
-    completion: bool,
-    /// Whether results record the comparison they scored (`viewport_width`
-    /// and `reference_id`) and approvals the width they were measured at.
-    reference: bool,
+    subject: DbSubject,
 }
 
 impl Layout {
@@ -45,10 +39,7 @@ impl Layout {
                 results: "mechanical_results",
                 approvals: "mechanical_approvals",
                 id: "fixture_id",
-                element: true,
-                adapter: false,
-                completion: true,
-                reference: true,
+                subject,
             },
             DbSubject::Sluggrs => Self {
                 store_name: "sluggrs visual store",
@@ -56,16 +47,21 @@ impl Layout {
                 results: "snapshot_results",
                 approvals: "snapshot_approvals",
                 id: "snapshot_id",
-                element: false,
-                adapter: true,
-                completion: true,
-                reference: false,
+                subject,
             },
         }
     }
 
+    fn is_litehtml(&self) -> bool {
+        matches!(self.subject, DbSubject::Litehtml)
+    }
+
+    fn is_sluggrs(&self) -> bool {
+        matches!(self.subject, DbSubject::Sluggrs)
+    }
+
     fn element_column(&self) -> &'static str {
-        if self.element {
+        if self.is_litehtml() {
             "element_match_pct"
         } else {
             "NULL"
@@ -75,7 +71,7 @@ impl Layout {
     /// The element column read through a table alias; the `NULL` stand-in
     /// for a store without one is a literal, so it takes no qualifier.
     fn qualified_element_column(&self, alias: &str) -> String {
-        if self.element {
+        if self.is_litehtml() {
             format!("{alias}.element_match_pct")
         } else {
             "NULL".to_owned()
@@ -83,13 +79,17 @@ impl Layout {
     }
 
     fn adapter_column(&self) -> &'static str {
-        if self.adapter { "adapter_name" } else { "NULL" }
+        if self.is_sluggrs() {
+            "adapter_name"
+        } else {
+            "NULL"
+        }
     }
 
     /// The reference columns read through an optional table alias, or `NULL`
     /// stand-ins for a store without them.
     fn reference_columns(&self, alias: &str) -> String {
-        if self.reference {
+        if self.is_litehtml() {
             format!("{alias}viewport_width, {alias}reference_id")
         } else {
             "NULL, NULL".to_owned()
@@ -97,7 +97,7 @@ impl Layout {
     }
 
     fn approval_width_column(&self) -> &'static str {
-        if self.reference {
+        if self.is_litehtml() {
             "viewport_width"
         } else {
             "NULL"
@@ -132,8 +132,7 @@ pub(crate) struct RunSummary {
 /// Whether a visual run reached the end of its subject loop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RunCompletion {
-    /// Written before completion was tracked, or by a store that does not
-    /// track it: whether the run finished is not known.
+    /// The run has no completion record, as with rows written before tracking.
     Unknown,
     /// Started and never finished: interrupted, aborted or killed.
     Incomplete,
@@ -252,25 +251,17 @@ impl VisualDb {
         dirty: bool,
         adapter_name: Option<&str>,
     ) -> Result<(), DevError> {
-        if self.layout.adapter {
+        if self.layout.is_sluggrs() {
             self.conn.execute(
                 "INSERT INTO snapshot_runs (run_id, [commit], dirty, adapter_name, completed)
                  VALUES (?1, ?2, ?3, ?4, 0)",
                 rusqlite::params![run_id, commit, dirty as i32, adapter_name],
             )?;
-        } else if self.layout.completion {
+        } else {
             self.conn.execute(
                 &format!(
                     "INSERT INTO {} (run_id, [commit], dirty, completed)
                      VALUES (?1, ?2, ?3, 0)",
-                    self.layout.runs,
-                ),
-                rusqlite::params![run_id, commit, dirty as i32],
-            )?;
-        } else {
-            self.conn.execute(
-                &format!(
-                    "INSERT INTO {} (run_id, [commit], dirty) VALUES (?1, ?2, ?3)",
                     self.layout.runs,
                 ),
                 rusqlite::params![run_id, commit, dirty as i32],
@@ -281,22 +272,17 @@ impl VisualDb {
 
     /// Stamp a run as having reached the end of its fixture loop.
     pub(crate) fn mark_run_complete(&self, run_id: &str) -> Result<(), DevError> {
-        if self.layout.completion {
-            self.conn.execute(
-                &format!(
-                    "UPDATE {} SET completed = 1 WHERE run_id = ?1",
-                    self.layout.runs
-                ),
-                rusqlite::params![run_id],
-            )?;
-        }
+        self.conn.execute(
+            &format!(
+                "UPDATE {} SET completed = 1 WHERE run_id = ?1",
+                self.layout.runs
+            ),
+            rusqlite::params![run_id],
+        )?;
         Ok(())
     }
 
     pub(crate) fn run_completion(&self, run_id: &str) -> Result<RunCompletion, DevError> {
-        if !self.layout.completion {
-            return Ok(RunCompletion::Unknown);
-        }
         let mut stmt = self.conn.prepare(&format!(
             "SELECT completed FROM {} WHERE run_id = ?1",
             self.layout.runs
@@ -321,7 +307,7 @@ impl VisualDb {
         status: Status,
         stamp: Option<ReferenceStamp<'_>>,
     ) -> Result<(), DevError> {
-        if self.layout.reference {
+        if self.layout.is_litehtml() {
             self.conn.execute(
                 &format!(
                     "INSERT INTO {} \
@@ -338,22 +324,6 @@ impl VisualDb {
                     status.as_str(),
                     stamp.map(|s| s.viewport_width),
                     stamp.map(|s| s.reference_id),
-                ],
-            )?;
-        } else if self.layout.element {
-            self.conn.execute(
-                &format!(
-                    "INSERT INTO {} \
-                     (run_id, {}, pixel_diff_pct, element_match_pct, status) \
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    self.layout.results, self.layout.id,
-                ),
-                rusqlite::params![
-                    run_id,
-                    subject_id,
-                    pixel_diff_pct,
-                    element_match_pct,
-                    status.as_str()
                 ],
             )?;
         } else {
@@ -395,7 +365,7 @@ impl VisualDb {
         element_match_pct: Option<f64>,
         viewport_width: Option<u32>,
     ) -> Result<(), DevError> {
-        if self.layout.reference {
+        if self.layout.is_litehtml() {
             self.conn.execute(
                 &format!(
                     "INSERT OR REPLACE INTO {} \
@@ -410,16 +380,6 @@ impl VisualDb {
                     element_match_pct,
                     viewport_width
                 ],
-            )?;
-        } else if self.layout.element {
-            self.conn.execute(
-                &format!(
-                    "INSERT OR REPLACE INTO {} \
-                     ({}, [commit], pixel_diff_pct, element_match_pct) \
-                     VALUES (?1, ?2, ?3, ?4)",
-                    self.layout.approvals, self.layout.id,
-                ),
-                rusqlite::params![subject_id, commit, pixel_diff_pct, element_match_pct],
             )?;
         } else {
             self.conn.execute(
@@ -629,10 +589,11 @@ impl VisualDb {
         &self,
         subject_id: &str,
     ) -> Result<Option<ResultRow>, DevError> {
+        // Exclude unfinished runs. NULL marks runs from before tracking.
         let mut stmt = self.conn.prepare(&format!(
             "SELECT r.run_id, r.{}, r.pixel_diff_pct, {}, r.status, {} \
              FROM {} r JOIN {} runs ON runs.run_id = r.run_id \
-             WHERE r.{} = ?1{} \
+             WHERE r.{} = ?1 AND (runs.completed IS NULL OR runs.completed = 1) \
              ORDER BY runs.timestamp DESC, runs.rowid DESC LIMIT 1",
             self.layout.id,
             self.layout.qualified_element_column("r"),
@@ -640,14 +601,6 @@ impl VisualDb {
             self.layout.results,
             self.layout.runs,
             self.layout.id,
-            // An unfinished run's rows are partial; `status` and `approve`
-            // must not take them for the latest word. Unknown (NULL) runs
-            // predate tracking and keep their old meaning.
-            if self.layout.completion {
-                " AND (runs.completed IS NULL OR runs.completed = 1)"
-            } else {
-                ""
-            },
         ))?;
         let mut rows = stmt.query_map(rusqlite::params![subject_id], map_result_row)?;
         match rows.next() {
@@ -724,32 +677,27 @@ fn open_writable(path: &Path, layout: &Layout) -> Result<Connection, DevError> {
 }
 
 fn initialize(conn: &Connection, layout: &Layout) -> Result<(), DevError> {
-    let adapter_column = if layout.adapter {
+    let adapter_column = if layout.is_sluggrs() {
         ", adapter_name TEXT"
     } else {
         ""
     };
-    let completion_column = if layout.completion {
-        ", completed INTEGER"
-    } else {
-        ""
-    };
-    let result_element = if layout.element {
+    let result_element = if layout.is_litehtml() {
         ", element_match_pct REAL"
     } else {
         ""
     };
-    let approval_element = if layout.element {
+    let approval_element = if layout.is_litehtml() {
         ", element_match_pct REAL"
     } else {
         ""
     };
-    let result_reference = if layout.reference {
+    let result_reference = if layout.is_litehtml() {
         ", viewport_width INTEGER, reference_id TEXT"
     } else {
         ""
     };
-    let approval_reference = if layout.reference {
+    let approval_reference = if layout.is_litehtml() {
         ", viewport_width INTEGER"
     } else {
         ""
@@ -759,7 +707,7 @@ fn initialize(conn: &Connection, layout: &Layout) -> Result<(), DevError> {
             run_id TEXT PRIMARY KEY, \
             timestamp TEXT NOT NULL DEFAULT (datetime('now')), \
             [commit] TEXT NOT NULL, \
-            dirty INTEGER NOT NULL DEFAULT 0{adapter_column}{completion_column}\
+            dirty INTEGER NOT NULL DEFAULT 0{adapter_column}, completed INTEGER\
         );\
         CREATE TABLE IF NOT EXISTS {} (\
             run_id TEXT NOT NULL REFERENCES {}(run_id), \
@@ -782,19 +730,19 @@ fn initialize(conn: &Connection, layout: &Layout) -> Result<(), DevError> {
 
 /// Adds every column and table a store created by an older layout lacks.
 fn add_missing_columns(conn: &Connection, layout: &Layout) -> Result<(), DevError> {
-    if layout.adapter && !crate::db::store::column_exists(conn, layout.runs, "adapter_name")? {
+    if layout.is_sluggrs() && !crate::db::store::column_exists(conn, layout.runs, "adapter_name")? {
         conn.execute_batch(&format!(
             "ALTER TABLE {} ADD COLUMN adapter_name TEXT",
             layout.runs
         ))?;
     }
-    if layout.completion && !crate::db::store::column_exists(conn, layout.runs, "completed")? {
+    if !crate::db::store::column_exists(conn, layout.runs, "completed")? {
         conn.execute_batch(&format!(
             "ALTER TABLE {} ADD COLUMN completed INTEGER",
             layout.runs
         ))?;
     }
-    if layout.element
+    if layout.is_litehtml()
         && !crate::db::store::column_exists(conn, layout.results, "element_match_pct")?
     {
         conn.execute_batch(&format!(
@@ -802,7 +750,7 @@ fn add_missing_columns(conn: &Connection, layout: &Layout) -> Result<(), DevErro
             layout.results
         ))?;
     }
-    if layout.element
+    if layout.is_litehtml()
         && !crate::db::store::column_exists(conn, layout.approvals, "element_match_pct")?
     {
         conn.execute_batch(&format!(
@@ -810,7 +758,7 @@ fn add_missing_columns(conn: &Connection, layout: &Layout) -> Result<(), DevErro
             layout.approvals
         ))?;
     }
-    if layout.reference {
+    if layout.is_litehtml() {
         for (table, column, kind) in [
             (layout.results, "viewport_width", "INTEGER"),
             (layout.results, "reference_id", "TEXT"),
@@ -821,7 +769,7 @@ fn add_missing_columns(conn: &Connection, layout: &Layout) -> Result<(), DevErro
             }
         }
     }
-    if layout.adapter {
+    if layout.is_sluggrs() {
         for (table, column) in [
             (layout.results, "output_digest"),
             (layout.results, "adapter_name"),
@@ -880,7 +828,7 @@ fn read_legacy(path: &Path, layout: &Layout) -> Result<Option<LegacyData>, DevEr
         ..LegacyData::default()
     };
     if has_runs {
-        let adapter = if layout.adapter
+        let adapter = if layout.is_sluggrs()
             && crate::db::store::column_exists(&conn, layout.runs, "adapter_name")?
         {
             "adapter_name"
@@ -904,7 +852,7 @@ fn read_legacy(path: &Path, layout: &Layout) -> Result<Option<LegacyData>, DevEr
             .collect::<rusqlite::Result<Vec<_>>>()?;
     }
     if has_results {
-        let element = if layout.element
+        let element = if layout.is_litehtml()
             && crate::db::store::column_exists(&conn, layout.results, "element_match_pct")?
         {
             "element_match_pct"
@@ -928,7 +876,7 @@ fn read_legacy(path: &Path, layout: &Layout) -> Result<Option<LegacyData>, DevEr
             .collect::<rusqlite::Result<Vec<_>>>()?;
     }
     if has_approvals {
-        let element = if layout.element
+        let element = if layout.is_litehtml()
             && crate::db::store::column_exists(&conn, layout.approvals, "element_match_pct")?
         {
             "element_match_pct"
@@ -1012,7 +960,7 @@ fn insert_legacy_runs(
     rows: &[LegacyRun],
 ) -> rusqlite::Result<()> {
     for run in rows {
-        if layout.adapter {
+        if layout.is_sluggrs() {
             conn.execute(
                 &format!(
                     "INSERT INTO {} (run_id, timestamp, [commit], dirty, adapter_name) \
@@ -1047,7 +995,7 @@ fn insert_legacy_results(
     rows: &[LegacyResult],
 ) -> rusqlite::Result<()> {
     for result in rows {
-        if layout.element {
+        if layout.is_litehtml() {
             conn.execute(
                 &format!(
                     "INSERT INTO {} \
@@ -1088,7 +1036,7 @@ fn insert_legacy_approvals(
     rows: &[LegacyApproval],
 ) -> rusqlite::Result<()> {
     for approval in rows {
-        if layout.element {
+        if layout.is_litehtml() {
             conn.execute(
                 &format!(
                     "INSERT INTO {} \
@@ -1226,6 +1174,49 @@ mod tests {
 
             let source = crate::db::store::open_read_only(&path)?;
             assert!(legacy_imported(&source)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn latest_result_accepts_legacy_completion_and_skips_open_runs() -> Result<(), DevError> {
+        for subject in [DbSubject::Litehtml, DbSubject::Sluggrs] {
+            let conn = Connection::open_in_memory()?;
+            let layout = Layout::for_subject(subject);
+            initialize(&conn, &layout)?;
+            conn.execute(
+                &format!(
+                    "INSERT INTO {} (run_id, timestamp, [commit])
+                     VALUES ('legacy', '2000-01-01', 'abc')",
+                    layout.runs,
+                ),
+                [],
+            )?;
+            let db = VisualDb { conn, layout };
+            db.insert_result("legacy", "item", Some(0.0), None, Status::Pass, None)?;
+            db.insert_run("current", "abc", false, None)?;
+            db.conn.execute(
+                &format!(
+                    "UPDATE {} SET timestamp = '2000-01-02' WHERE run_id = 'current'",
+                    db.layout.runs,
+                ),
+                [],
+            )?;
+            db.insert_result("current", "item", None, None, Status::Error, None)?;
+
+            assert_eq!(db.run_completion("legacy")?, RunCompletion::Unknown);
+            assert_eq!(db.run_completion("current")?, RunCompletion::Incomplete);
+            let latest = db.latest_result_for_subject("item")?;
+            assert!(
+                matches!(latest, Some(row) if row.run_id == "legacy" && row.status == Status::Pass)
+            );
+
+            db.mark_run_complete("current")?;
+            assert_eq!(db.run_completion("current")?, RunCompletion::Complete);
+            let latest = db.latest_result_for_subject("item")?;
+            assert!(
+                matches!(latest, Some(row) if row.run_id == "current" && row.status == Status::Error)
+            );
         }
         Ok(())
     }

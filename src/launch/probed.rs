@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use crate::error::DevError;
 use crate::process::spawn::FullEnv;
 
-use super::runner::Preflight;
+use super::{protocol, runner::Preflight};
 
 pub(super) const JOBSERVER_KEYS: [&str; 3] = ["MAKEFLAGS", "MFLAGS", "CARGO_MAKEFLAGS"];
 /// Attaches a process to a brokkr harness; only children brokkr attaches
@@ -26,7 +26,6 @@ pub(super) fn pinned_keys() -> impl Iterator<Item = &'static str> {
         .copied()
         .chain([crate::serve::SERVE_ENV, HARNESS_ARTEFACT_DIR_ENV])
 }
-const PROBE_MAGIC: &[u8] = b"brokkr-launch-probe-v1\0";
 const ENV_MAGIC: &[u8] = b"brokkr-launch-env-v1\0";
 
 /// A validated record, with cargo's jobserver variables removed.
@@ -124,14 +123,15 @@ impl Probe {
             .ok_or_else(|| {
                 DevError::Config("cannot write a launch probe: $HOME is not set".into())
             })?
-            .join("probes");
+            .join(protocol::PROBES_DIR);
         let base = std::path::absolute(base)?;
         std::fs::create_dir_all(&base)?;
         // A random name the helper creates exclusively. Drop unlinks it
         // unconditionally, so it must never name another probe's record.
         let id = crate::lockfile::RunToken::try_mint()?;
         let record = base.join(format!("{}.probe", id.as_str()));
-        let config_arg = super::runner_config(&triple, &helper, "--probe", &record, string)?;
+        let config_arg =
+            super::runner_config(&triple, &helper, protocol::PROBE_MODE, &record, string)?;
         Ok(Self { record, config_arg })
     }
 
@@ -147,10 +147,17 @@ impl Probe {
     ) -> Result<FrozenEnv, DevError> {
         require_fresh(stdout)?;
         let bytes = std::fs::read(&self.record).map_err(|error| {
-            DevError::Refused(format!("cannot read cargo's launch probe record: {error}"))
+            DevError::Refused(format!(
+                "cannot read cargo's launch probe record {}: {error}",
+                crate::output::path(&self.record)
+            ))
         })?;
-        let record = Record::parse(&bytes)
-            .ok_or_else(|| DevError::Refused("cargo's launch probe record is malformed".into()))?;
+        let record = Record::parse(&bytes).map_err(|why| {
+            DevError::Refused(format!(
+                "malformed cargo launch probe record {}: {why}",
+                crate::output::path(&self.record)
+            ))
+        })?;
         verify_executable(&record.cwd.join(record.exe), built, snapshot)?;
         Ok(FrozenEnv::from_record(record.env))
     }
@@ -185,43 +192,48 @@ struct Record {
 }
 
 impl Record {
-    fn parse(bytes: &[u8]) -> Option<Self> {
-        let mut tokens = tokens(bytes, PROBE_MAGIC)?;
-        let mut path = |tag: &[u8]| {
-            if tokens.next()? != tag {
-                return None;
+    fn parse(bytes: &[u8]) -> Result<Self, String> {
+        let mut tokens =
+            protocol::tokens(bytes, protocol::PROBE_MAGIC).map_err(|error| match error {
+                protocol::RecordError::Magic => "invalid magic at byte 0".to_owned(),
+                protocol::RecordError::Truncated => {
+                    format!("missing terminating NUL at byte {}", bytes.len())
+                }
+            })?;
+        let mut path = |tag: &[u8], field: usize| {
+            let expected = String::from_utf8_lossy(tag);
+            if tokens.next() != Some(tag) {
+                return Err(format!("field {field}: expected {expected}"));
             }
-            let value = tokens.next()?;
-            (!value.is_empty()).then(|| PathBuf::from(OsStr::from_bytes(value)))
+            let value = tokens
+                .next()
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| format!("field {field}: missing {expected} path"))?;
+            Ok(PathBuf::from(OsStr::from_bytes(value)))
         };
-        let cwd = path(b"cwd")?;
-        let exe = path(b"exe")?;
+        let cwd = path(protocol::CWD, 1)?;
         if !cwd.is_absolute() {
-            return None;
+            return Err("field 1: cwd must be absolute".into());
         }
+        let exe = path(protocol::EXE, 2)?;
         let mut env = FullEnv::new();
+        let mut field = 3;
         while let Some(tag) = tokens.next() {
-            if tag != b"env" {
-                return None;
+            if tag != protocol::ENV {
+                return Err(format!(
+                    "field {field}: expected env, got {:?}",
+                    String::from_utf8_lossy(tag)
+                ));
             }
-            insert_entry(&mut env, tokens.next()?)?;
+            let value = tokens
+                .next()
+                .ok_or_else(|| format!("field {field}: missing env value"))?;
+            insert_entry(&mut env, value)
+                .ok_or_else(|| format!("field {field}: invalid or repeated env assignment"))?;
+            field += 1;
         }
-        Some(Self { cwd, exe, env })
+        Ok(Self { cwd, exe, env })
     }
-}
-
-fn tokens<'a>(bytes: &'a [u8], magic: &[u8]) -> Option<impl Iterator<Item = &'a [u8]>> {
-    let body = bytes.strip_prefix(magic)?;
-    let body = if body.is_empty() {
-        body
-    } else {
-        body.strip_suffix(&[0])?
-    };
-    let mut parts = body.split(|&byte| byte == 0);
-    if body.is_empty() {
-        parts.next();
-    }
-    Some(parts)
 }
 
 fn insert_entry(env: &mut FullEnv, entry: &[u8]) -> Option<()> {
@@ -326,7 +338,7 @@ fn encode_env(env: &FullEnv) -> Result<Vec<u8>, DevError> {
 
 fn decode_env(bytes: &[u8]) -> Option<FullEnv> {
     let mut env = FullEnv::new();
-    for entry in tokens(bytes, ENV_MAGIC)? {
+    for entry in protocol::tokens(bytes, ENV_MAGIC).ok()? {
         insert_entry(&mut env, entry)?;
     }
     Some(env)
@@ -374,7 +386,7 @@ fn peer_plan(snapshot: &Path, env: &FrozenEnv, base: &FullEnv) -> Result<Vec<u8>
 /// Where the peer launcher in `dir` lives, known before it is installed so
 /// the outer program's environment, which names it, can be its plan's base.
 pub(crate) fn peer_launcher_path(dir: &Path) -> PathBuf {
-    dir.join("peer")
+    dir.join(protocol::PEER_NAME)
 }
 
 /// Install a peer launcher in `dir`, a private directory belonging to this
@@ -384,8 +396,12 @@ pub(crate) fn place_peer(program: &Program, dir: &Path, base: &FullEnv) -> Resul
     let helper = super::helper::path()?;
     let plan = peer_plan(&program.path, &program.env, base)?;
     std::fs::create_dir_all(dir)?;
-    write_private(&dir.join("peer.brokkr-plan"), &plan)?;
-    std::fs::copy(helper, peer_launcher_path(dir))?;
+    let launcher = peer_launcher_path(dir);
+    write_private(
+        &super::with_suffix(&launcher, protocol::PEER_PLAN_SUFFIX),
+        &plan,
+    )?;
+    std::fs::copy(helper, launcher)?;
     Ok(())
 }
 
@@ -393,10 +409,9 @@ pub(crate) fn peer_directory(snapshot: &Path) -> Result<PathBuf, DevError> {
     let parent = snapshot
         .parent()
         .ok_or_else(|| DevError::Internal("a peer snapshot has no directory".into()))?;
-    let name = ".brokkr-launch";
-    let dir = parent.join(name);
+    let dir = parent.join(protocol::PEER_DIR);
     Ok(if dir == snapshot {
-        parent.join(".brokkr-peer")
+        parent.join(protocol::PEER_ALTERNATE_DIR)
     } else {
         dir
     })
@@ -461,17 +476,75 @@ mod tests {
             b"v\xff=2"
         );
         assert!(record.env[OsStr::new("EMPTY")].is_empty());
-        assert!(Record::parse(&bytes[..bytes.len() - 1]).is_none());
-        for invalid in [
-            b"env\0EMPTY=2\0".as_slice(),
-            b"env\0=x\0",
-            b"env\0BAD\0",
-            b"bad\0x\0",
+        assert_eq!(
+            Record::parse(&bytes[..bytes.len() - 1]).err(),
+            Some(format!(
+                "missing terminating NUL at byte {}",
+                bytes.len() - 1
+            ))
+        );
+        for (invalid, reason) in [
+            (
+                b"env\0EMPTY=2\0".as_slice(),
+                "invalid or repeated env assignment",
+            ),
+            (b"env\0=x\0", "invalid or repeated env assignment"),
+            (b"env\0BAD\0", "invalid or repeated env assignment"),
+            (b"env\0", "missing env value"),
+            (b"bad\0x\0", "expected env, got \"bad\""),
         ] {
-            assert!(Record::parse(&[bytes.as_slice(), invalid].concat()).is_none());
+            assert_eq!(
+                Record::parse(&[bytes.as_slice(), invalid].concat()).err(),
+                Some(format!("field 5: {reason}"))
+            );
         }
-        assert!(Record::parse(b"brokkr-launch-probe-v1\0cwd\0relative\0exe\0a\0").is_none());
-        assert!(Record::parse(b"brokkr-launch-probe-v1\0cwd\0/root\0").is_none());
+        assert_eq!(
+            Record::parse(b"brokkr-launch-probe-v1\0cwd\0relative\0exe\0a\0")
+                .err()
+                .as_deref(),
+            Some("field 1: cwd must be absolute")
+        );
+        assert_eq!(
+            Record::parse(b"brokkr-launch-probe-v1\0cwd\0/root\0")
+                .err()
+                .as_deref(),
+            Some("field 2: expected exe")
+        );
+    }
+
+    #[cfg(launch_helper)]
+    #[test]
+    fn the_embedded_helper_writes_a_decodable_probe_record() {
+        let root = crate::test_scratch::scratch("launch", "probe-round-trip")
+            .canonicalize()
+            .unwrap();
+        let helper = root.join("brokkr-launch");
+        super::super::write_test_helper(&helper).unwrap();
+        let record = root.join("record.probe");
+        let exe = OsStr::from_bytes(b"target/\xff");
+        let key = OsStr::from_bytes(b"K\xff");
+        let value = OsStr::from_bytes(b"a\xff=b");
+        let output = std::process::Command::new(&helper)
+            .current_dir(&root)
+            .env_clear()
+            .env(key, value)
+            .env("EMPTY", "")
+            .arg("--probe")
+            .arg(&record)
+            .arg(exe)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let record = Record::parse(&std::fs::read(record).unwrap()).unwrap();
+        assert_eq!(record.cwd, root);
+        assert_eq!(record.exe, Path::new(exe));
+        assert_eq!(
+            record.env,
+            FullEnv::from([
+                (key.to_owned(), value.to_owned()),
+                ("EMPTY".into(), "".into()),
+            ])
+        );
     }
 
     #[test]
@@ -507,17 +580,19 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_probe_record_refuses_even_when_cargo_reports_fresh() {
+    fn a_missing_or_malformed_probe_names_the_record_even_when_cargo_reports_fresh() {
         let dir = crate::test_scratch::scratch("launch", "missing-probe");
         let probe = Probe {
             record: dir.join("unwritten"),
             config_arg: String::new(),
         };
         let fresh = b"{\"reason\":\"compiler-artifact\",\"fresh\":true}\n";
-        let result = probe.finish(fresh, &dir.join("built"), &dir.join("snapshot"));
-        assert!(
-            matches!(result, Err(DevError::Refused(reason)) if reason.contains("probe record"))
-        );
+        let finish = || probe.finish(fresh, &dir.join("built"), &dir.join("snapshot"));
+        assert!(matches!(finish(), Err(DevError::Refused(reason))
+                if reason.contains("probe record") && reason.contains("unwritten")));
+        std::fs::write(&probe.record, b"brokkr-launch-probe-v1\0cwd\0/root\0").unwrap();
+        assert!(matches!(finish(), Err(DevError::Refused(reason))
+            if reason.contains("unwritten") && reason.contains("field 2: expected exe")));
     }
 
     /// A served program outlives the hold its probe ran under, so the hold's

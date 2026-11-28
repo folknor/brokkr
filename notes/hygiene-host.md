@@ -116,8 +116,8 @@ Reported by: cargo-integration, lock, config-cli-startup, host-fs-output, worktr
 ## HOST-017 - Project state is initialised before the read-only decision
 
 Sites: `src/main_parts/dispatch.rs`, `src/clean/layout.rs`.
-`ensure_self_ignored` runs before `reads_only`. It accepts an existing `.gitignore` of any contents, follows a symlinked `.brokkr`, and creates the marker before writing its contents, so a failed write leaves a marker that later `AlreadyExists` treats as success. The warning names `.brokkr/.gitignore` without the project or worktree root. Visual queries and other read-only commands therefore write. See also `bugs.md` (dry runs and refusals have effects).
-Enforcement: give mutating commands an initialised `ProjectState` capability and publish the marker atomically. Test read-only dispatch with no `.brokkr`.
+The marker is now published atomically, refused through a symlinked `.brokkr`, and its warning names the absolute path; read-only commands are classified first. Setup stays best-effort because downstream writers resolve their own paths. Visual queries can still finish a legacy import when project state exists, `outline` can populate the per-user Node cache, and `docs/commands/output-channels.md` still says every config-reading command creates `.brokkr/`.
+Enforcement: an initialised `ProjectState` capability for mutating commands.
 Reported by: config-cli-startup, host-fs-output, visual-projects, worktree-clean-git-deps.
 
 ## HOST-018 - Atomic replacement's ownership and metadata policy is implicit
@@ -130,8 +130,8 @@ Reported by: host-fs-output, convention-gates, visual-projects.
 ## HOST-019 - Single-file publication is hand-rolled in several stores
 
 Sites: `src/bench/host_trace.rs` (cursor), `src/serve/registry.rs` (state), `src/check_cmd/binary_timings.rs`, `src/launch/helper.rs`, `src/runnables.rs` (snapshots), `src/worktree_lock.rs`.
-The bench cursor and serve state do direct temp writes and renames with fixed names (`.json.tmp`, `.state.tmp`). Binary timings ignore temp-write failure and remove the temp only when rename fails. Launcher extraction and snapshots hand-roll staging. Worktree lock seeding fsyncs and then uses a separate rename path.
-Enforcement: a structural rule banning open-coded publication in these modules, with each store calling the shared primitive at its required durability.
+Bench cursor, serve state and binary timings now use the shared atomic writer. Worktree lock seeding keeps its own rename (staging beside `Cargo.lock` could leave an untracked file that blocks reuse), and launcher extraction and snapshots share one staging implementation that still calls `rename` directly.
+Enforcement: a shared publish API that accepts a staging directory outside the checkout, then a structural rule against open-coded publication.
 Reported by: host-fs-output, bench.
 
 ## HOST-020 - The digest cache trusts host metadata
@@ -165,8 +165,8 @@ Reported by: test-runner, launch-and-install, lock, results-server-and-stores, c
 ## HOST-024 - Bounded forced output can still block the watchdog
 
 Sites: `src/output/console.rs`, `src/check_cmd/watchdog.rs`, `src/check_cmd/accounting/journal.rs`.
-`lock_patiently` bounds mutex acquisition, then does blocking file and stdio writes. The forced fallback takes the stderr lock, and the renderer takes the stdout lock even on some stderr-only paths. The watchdog appends a journal record, prints and waits up to two seconds for the process report before requesting shutdown or killing anything, and calls forced output again before its hard exit. A full pipe or wedged filesystem can delay the kill and stop the unwind backstop from starting. The per-test watchdog already kills first.
-Enforcement: put kill and hard-exit timers on a path independent of diagnostic I/O. A supervisor test that blocks each sink.
+After a deadline the watchdog now kills first, runs journal, console and process-report work on workers, and has a bounded backstop ending in `_exit(124)`. The phase clock's poison-recovery path can still block on a warning before expiry is detected, the kill sweep depends on `/proc`, the watchdog marker can be lost if I/O stalls through the backstop, and `docs/commands/check.hygiene.md` and `check.md` still state the old snapshot and logging guarantees.
+Enforcement: correct the operator docs; take the poison path off the warning.
 Reported by: check-orchestration, test-runner, host-fs-output.
 
 ## HOST-025 - Console and run-log state depend on call order
@@ -237,8 +237,8 @@ Reported by: host-fs-output, config-cli-startup, worktree-clean-git-deps.
 ## HOST-032 - The state inventory owns its own copy of retention
 
 Sites: `src/health.rs`, `src/clean/layout.rs`, `src/check_cmd/accounting/journal.rs`, `src/test_runner/hung.rs`, `src/run_log.rs`, `docs/commands/clean.md`.
-`health` spells the retention counts for logs, accounting and hung snapshots in operator strings while the writers own the limits. It omits the hash cache, bench iteration state and serve generations, which the layout names. Run logs keep ten per kind with no byte limit, old `bench-` logs fall outside every current kind, and per-process atomic temps accumulate after death.
-Enforcement: every store registers its storage class, retention and visibility, and health derives from those registrations.
+Health now lists the hash cache, bench iterations and serve, and reads the run-log and hung-snapshot limits from their writers. The accounting count still needs `journal::ACCOUNTING_RUNS_KEPT` exported to health. Legacy `bench-` logs stay outside every current kind, and per-process atomic temps are not swept because their writers share no lock.
+Enforcement: export the accounting limit; a store registry for the rest.
 Reported by: host-fs-output.
 
 ## HOST-033 - env tool probes conflate failure modes

@@ -1,7 +1,9 @@
 //! Shared Cargo metadata model and its indexed dependency graph.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
 use std::fmt;
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -10,9 +12,7 @@ use serde::{Deserialize, Deserializer};
 use crate::error::DevError;
 use crate::output;
 
-/// The Cargo metadata query whose result a caller needs. Results are memoized
-/// for this root, query, and explicit environment for the life of this brokkr
-/// invocation, except through [`load_fresh`].
+/// The Cargo metadata query whose result a caller needs.
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
 pub(crate) struct Query {
     pub(crate) no_deps: bool,
@@ -64,53 +64,86 @@ impl Query {
     }
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct CacheKey {
+/// Inputs shared by metadata and compiler probes. Keep the supplied cwd as
+/// well as its current referent, since the launch still uses the supplied path.
+#[derive(Eq, Hash, PartialEq)]
+pub(super) struct ProbeContext {
     root: PathBuf,
-    query: Query,
-    env: Vec<(String, String)>,
+    physical_root: Option<PathBuf>,
+    env: BTreeMap<OsString, OsString>,
 }
 
-type CachedLoad = Result<Arc<CargoMetadata>, Arc<DevError>>;
+impl ProbeContext {
+    pub(super) fn new(root: &Path, env: &[(&str, &str)]) -> Self {
+        let mut effective: BTreeMap<_, _> = std::env::vars_os().collect();
+        effective.extend(
+            env.iter()
+                .map(|&(name, value)| (OsString::from(name), OsString::from(value))),
+        );
+        Self {
+            root: root.to_owned(),
+            physical_root: root.canonicalize().ok(),
+            env: effective,
+        }
+    }
+}
 
-static CACHE: OnceLock<Mutex<HashMap<CacheKey, CachedLoad>>> = OnceLock::new();
+type ProbeSlot<V> = Arc<Mutex<Option<Arc<V>>>>;
 
-/// Load the typed metadata snapshot. The cache key includes every input that
-/// changes Cargo's answer, including the working root and caller environment.
-/// A failed query is cached too, so several phases do not repeat the same
-/// failing subprocess.
+/// Share a successful probe within one command. Only the key's slot is held
+/// while the child runs. Each failed caller retains its own error and the
+/// next caller may retry the slot.
+pub(super) struct ProbeCache<K, V>(Mutex<HashMap<K, ProbeSlot<V>>>);
+
+impl<K: Eq + Hash, V> ProbeCache<K, V> {
+    pub(super) fn new() -> Self {
+        Self(Mutex::new(HashMap::new()))
+    }
+
+    pub(super) fn get_or_probe(
+        &self,
+        key: K,
+        probe: impl FnOnce() -> Result<V, DevError>,
+    ) -> Result<Arc<V>, DevError> {
+        let slot = {
+            let mut slots = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(slots.entry(key).or_default())
+        };
+        let mut value = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = &*value {
+            return Ok(Arc::clone(existing));
+        }
+        let result = Arc::new(probe()?);
+        *value = Some(Arc::clone(&result));
+        Ok(result)
+    }
+}
+
+static CACHE: OnceLock<ProbeCache<(ProbeContext, Query), CargoMetadata>> = OnceLock::new();
+
+/// Reuse the successful snapshot for callers observing a stable tree and
+/// toolchain. Cargo resolves its executable and file inputs at spawn time.
+/// Use [`load_fresh`] when an operation edits or reseeds those inputs.
 pub(crate) fn load(
     root: &Path,
     query: Query,
     env: &[(&str, &str)],
     phase: Option<crate::cargo_env::Phase>,
 ) -> Result<Arc<CargoMetadata>, DevError> {
-    let key = CacheKey {
-        root: root.to_owned(),
-        query,
-        env: env
-            .iter()
-            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-            .collect(),
-    };
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut cache = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(cached) = cache.get(&key) {
-        return match cached {
-            Ok(metadata) => Ok(Arc::clone(metadata)),
-            Err(error) => Err(clone_error(error)),
-        };
-    }
-
-    let result = load_uncached(root, &key.query, env, phase).map(Arc::new);
-    let cached_result = match &result {
-        Ok(metadata) => Ok(Arc::clone(metadata)),
-        Err(error) => Err(Arc::new(clone_error(error))),
-    };
-    cache.insert(key, cached_result);
-    result
+    let probe_query = query.clone();
+    with_workspace_target(root, &probe_query, env, |env| {
+        let key = (ProbeContext::new(root, env), query);
+        // Metadata skips [cargo_env] evaluation. Phase is attribution for
+        // the actual launch, and its failure is returned to that caller.
+        CACHE
+            .get_or_init(ProbeCache::new)
+            .get_or_probe(key, || load_uncached(root, &probe_query, env, phase))
+    })
 }
 
 /// Run the query now, neither reading nor filling the cache, for a caller
@@ -122,7 +155,28 @@ pub(crate) fn load_fresh(
     env: &[(&str, &str)],
     phase: Option<crate::cargo_env::Phase>,
 ) -> Result<CargoMetadata, DevError> {
-    load_uncached(root, query, env, phase)
+    with_workspace_target(root, query, env, |env| {
+        load_uncached(root, query, env, phase)
+    })
+}
+
+fn with_workspace_target<T>(
+    root: &Path,
+    query: &Query,
+    env: &[(&str, &str)],
+    run: impl FnOnce(&[(&str, &str)]) -> T,
+) -> T {
+    // Workspace discovery should report the build's worktree target dir.
+    // A caller can already have pinned a more specific target dir.
+    if query.no_deps
+        && !env.iter().any(|&(key, _)| key == "CARGO_TARGET_DIR")
+        && let Some(target) = crate::build::cargo_target_dir_override(root)
+    {
+        let mut env = env.to_vec();
+        env.push(("CARGO_TARGET_DIR", &target));
+        return run(&env);
+    }
+    run(env)
 }
 
 pub(crate) fn clone_error(error: &DevError) -> DevError {
@@ -258,53 +312,61 @@ fn load_uncached(
 
     let args = query.cargo_args();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let captured = output::run_cargo(&args, root, env, phase)?;
-    if !captured.success() {
-        let error = match captured.check_success("cargo metadata") {
-            Err(error) => error,
-            Ok(()) => DevError::Internal(
-                "cargo metadata returned an unsuccessful result without a process error".into(),
-            ),
-        };
-        return Err(with_locked_metadata_hint(error, query.locked));
-    }
-    let mut metadata: CargoMetadata =
-        serde_json::from_slice(&captured.stdout).map_err(|error| {
-            DevError::ContractViolation(format!("cargo metadata returned invalid JSON: {error}"))
-        })?;
-    metadata.raw_json = Some(Arc::from(
-        String::from_utf8_lossy(&captured.stdout).as_ref(),
-    ));
-    Ok(metadata)
+    let invocation = format!("cargo {} in {}", args.join(" "), output::path(root));
+    let captured = output::run_cargo(&args, root, env, phase)
+        .and_then(|captured| {
+            captured.check_success("cargo")?;
+            Ok(captured)
+        })
+        .map_err(|error| metadata_command_error(error, &invocation, query.locked))?;
+    decode(&captured.stdout, query, &invocation)
 }
 
-fn with_locked_metadata_hint(error: DevError, locked: bool) -> DevError {
-    if !locked {
-        return error;
-    }
-
+fn metadata_command_error(error: DevError, invocation: &str, locked: bool) -> DevError {
     match error {
         DevError::Subprocess {
-            program,
-            ending,
-            stderr,
+            ending, mut stderr, ..
         } => {
-            let hint = "`brokkr deps` runs cargo metadata with --locked: it audits Cargo.lock as \
-                       committed and never rewrites it. A missing or out-of-date lockfile must be \
-                       brought current by a build first.";
-            let stderr = if stderr.is_empty() {
-                hint.to_owned()
-            } else {
-                format!("{stderr}\n{hint}")
-            };
+            if locked {
+                if !stderr.is_empty() {
+                    stderr.push('\n');
+                }
+                stderr.push_str(
+                    "This `--locked` query leaves Cargo.lock unchanged. If Cargo reports a missing \
+                     or out-of-date lockfile, update it in the queried workspace before retrying.",
+                );
+            }
             DevError::Subprocess {
-                program,
+                program: invocation.to_owned(),
                 ending,
                 stderr,
             }
         }
+        DevError::Spawn { error, .. } => DevError::Spawn {
+            program: invocation.to_owned(),
+            error,
+        },
+        DevError::ChildFailure { failure, .. } => DevError::ChildFailure {
+            program: invocation.to_owned(),
+            failure,
+        },
         other => other,
     }
+}
+
+fn decode(stdout: &[u8], query: &Query, invocation: &str) -> Result<CargoMetadata, DevError> {
+    let json = std::str::from_utf8(stdout).map_err(|error| {
+        DevError::ContractViolation(format!("{invocation} returned non-UTF-8 JSON: {error}"))
+    })?;
+    let raw: RawCargoMetadata = serde_json::from_str(json).map_err(|error| {
+        DevError::ContractViolation(format!("{invocation} returned invalid JSON: {error}"))
+    })?;
+    raw.validate(query).map_err(|error| {
+        DevError::ContractViolation(format!("{invocation} returned invalid metadata: {error}"))
+    })?;
+    let mut metadata = CargoMetadata::from_raw(raw);
+    metadata.raw_json = Some(Arc::from(json));
+    Ok(metadata)
 }
 
 /// Cargo's opaque package identity. Names and versions are not unique in a
@@ -333,16 +395,13 @@ impl fmt::Display for PackageId {
 
 /// Cargo dependency kind shared by metadata edges, declared dependencies,
 /// manifest tables, and dependency-rule diagnostics.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum DependencyKind {
     Normal,
     Dev,
     Build,
-    // Metadata may grow a new kind. Metadata fields use
-    // `deserialize_cargo_kind`, while config fields use this enum's strict
-    // derived deserializer and cannot spell this sentinel.
-    #[serde(skip_deserializing)]
+    // Cargo may report a kind outside this policy enum. Config accepts
+    // only the kinds from parse_config, and the snapshot keeps the wire JSON.
     Unknown,
 }
 
@@ -357,21 +416,15 @@ impl DependencyKind {
     }
 
     pub(crate) fn from_metadata(value: Option<&str>) -> Self {
-        match value {
-            None | Some("normal") => Self::Normal,
-            Some("dev") => Self::Dev,
-            Some("build") => Self::Build,
-            Some(_) => Self::Unknown,
-        }
+        value.map_or(Self::Normal, |kind| {
+            Self::parse_config(kind).unwrap_or(Self::Unknown)
+        })
     }
 
     pub(crate) fn parse_config(value: &str) -> Option<Self> {
-        match value {
-            "normal" => Some(Self::Normal),
-            "dev" => Some(Self::Dev),
-            "build" => Some(Self::Build),
-            _ => None,
-        }
+        [Self::Normal, Self::Dev, Self::Build]
+            .into_iter()
+            .find(|kind| kind.as_str() == value)
     }
 
     pub(crate) fn is_normal(self) -> bool {
@@ -398,14 +451,78 @@ struct RawCargoMetadata {
     #[serde(default)]
     workspace_default_members: Option<Vec<PackageId>>,
     /// Cargo writes null under `--no-deps`.
-    #[serde(default, deserialize_with = "null_as_default")]
-    resolve: CargoResolve,
+    resolve: Option<CargoResolve>,
     #[serde(default)]
     workspace_root: String,
     #[serde(default)]
     target_directory: String,
     #[serde(default)]
     build_directory: Option<String>,
+}
+
+impl RawCargoMetadata {
+    fn validate(&self, query: &Query) -> Result<(), String> {
+        validate_path("workspace_root", Path::new(&self.workspace_root))?;
+        validate_path("target_directory", Path::new(&self.target_directory))?;
+        if let Some(path) = &self.build_directory {
+            validate_path("build_directory", Path::new(path))?;
+        }
+
+        let mut packages = HashSet::new();
+        for package in &self.packages {
+            if package.id.0.is_empty() || !packages.insert(&package.id) {
+                return Err(format!("empty or duplicate package ID {:?}", package.id.0));
+            }
+            validate_path("manifest_path", Path::new(&package.manifest_path))
+                .map_err(|error| format!("package {}: {error}", package.id))?;
+            for target in &package.targets {
+                validate_path("src_path", Path::new(&target.src_path)).map_err(|error| {
+                    format!(
+                        "target {:?} of package {}: {error}",
+                        target.name, package.id
+                    )
+                })?;
+            }
+            for dep in &package.dependencies {
+                if let Some(path) = &dep.path {
+                    validate_path("dependency path", path).map_err(|error| {
+                        format!(
+                            "dependency {:?} of package {}: {error}",
+                            dep.name, package.id
+                        )
+                    })?;
+                }
+            }
+        }
+        let members: HashSet<_> = self.workspace_members.iter().collect();
+        for id in &self.workspace_members {
+            if !packages.contains(id) {
+                return Err(format!("workspace member {id} has no package"));
+            }
+        }
+        if let Some(defaults) = &self.workspace_default_members {
+            for id in defaults {
+                if !members.contains(id) {
+                    return Err(format!("default member {id} is outside the workspace"));
+                }
+            }
+        }
+
+        match (&self.resolve, query.no_deps) {
+            (None, true) => Ok(()),
+            (Some(_), true) => Err("--no-deps query returned a resolve graph".into()),
+            (None, false) => Err("resolving query returned no resolve graph".into()),
+            (Some(resolve), false) => resolve.validate(&packages, &self.workspace_members),
+        }
+    }
+}
+
+fn validate_path(field: &str, path: &Path) -> Result<(), String> {
+    if path.is_absolute() {
+        Ok(())
+    } else {
+        Err(format!("{field} must be an absolute path, got {path:?}"))
+    }
 }
 
 /// Typed workspace, target, package, and resolve facts with an index built
@@ -423,7 +540,7 @@ pub(crate) struct CargoMetadata {
     /// Original JSON for engines such as guppy that consume Cargo's complete
     /// wire format. Core brokkr consumers use the typed fields above.
     raw_json: Option<Arc<str>>,
-    resolve: CargoResolve,
+    resolve: Option<CargoResolve>,
     graph: Graph,
 }
 
@@ -432,9 +549,22 @@ impl<'de> Deserialize<'de> for CargoMetadata {
     where
         D: Deserializer<'de>,
     {
-        let raw = RawCargoMetadata::deserialize(deserializer)?;
-        let graph = Graph::build(&raw.packages, &raw.workspace_members, &raw.resolve, None);
-        Ok(Self {
+        // The bounded `env` diagnostic also reads this projection and checks
+        // its target directory separately. Live queries use `decode` to
+        // validate paths and the requested graph mode before indexing.
+        RawCargoMetadata::deserialize(deserializer).map(Self::from_raw)
+    }
+}
+
+impl CargoMetadata {
+    fn from_raw(raw: RawCargoMetadata) -> Self {
+        let graph = Graph::build(
+            &raw.packages,
+            &raw.workspace_members,
+            raw.resolve.as_ref(),
+            None,
+        );
+        Self {
             packages: raw.packages,
             workspace_root: raw.workspace_root,
             target_directory: raw.target_directory,
@@ -444,11 +574,9 @@ impl<'de> Deserialize<'de> for CargoMetadata {
             raw_json: None,
             resolve: raw.resolve,
             graph,
-        })
+        }
     }
-}
 
-impl CargoMetadata {
     #[cfg(test)]
     pub(crate) fn new(
         packages: Vec<CargoPackage>,
@@ -456,7 +584,7 @@ impl CargoMetadata {
         resolve: &CargoResolve,
         workspace_root: String,
     ) -> Self {
-        let graph = Graph::build(&packages, workspace_members, resolve, None);
+        let graph = Graph::build(&packages, workspace_members, Some(resolve), None);
         Self {
             packages,
             workspace_root,
@@ -465,7 +593,7 @@ impl CargoMetadata {
             workspace_members: workspace_members.to_vec(),
             workspace_default_members: None,
             raw_json: None,
-            resolve: resolve.clone(),
+            resolve: Some(resolve.clone()),
             graph,
         }
     }
@@ -475,10 +603,13 @@ impl CargoMetadata {
     /// so the host graph can be formed without launching a second metadata
     /// process.
     pub(crate) fn filtered_for_platform(&self, platform: &str) -> Self {
+        let Some(resolve) = &self.resolve else {
+            return self.clone();
+        };
         let graph = Graph::build(
             &self.packages,
             &self.workspace_members,
-            &self.resolve,
+            Some(resolve),
             Some(platform),
         );
         let reachable = graph.reachable_from_members(&self.workspace_members);
@@ -488,8 +619,13 @@ impl CargoMetadata {
             .filter(|package| reachable.contains(&package.id))
             .cloned()
             .collect::<Vec<_>>();
-        let resolve = self.resolve.filtered_for_platform(platform, &reachable);
-        let graph = Graph::build(&packages, &self.workspace_members, &resolve, Some(platform));
+        let resolve = resolve.filtered_for_platform(platform, &reachable);
+        let graph = Graph::build(
+            &packages,
+            &self.workspace_members,
+            Some(&resolve),
+            Some(platform),
+        );
         Self {
             packages,
             workspace_root: self.workspace_root.clone(),
@@ -498,7 +634,7 @@ impl CargoMetadata {
             workspace_members: self.workspace_members.clone(),
             workspace_default_members: self.workspace_default_members.clone(),
             raw_json: None,
-            resolve,
+            resolve: Some(resolve),
             graph,
         }
     }
@@ -588,6 +724,18 @@ impl CargoMetadata {
             .get(id)
             .map(Vec::as_slice)
             .unwrap_or_default()
+    }
+
+    /// Cargo's direct dependency identities, including edges without kind
+    /// entries. Use these for identity checks that do not depend on kind.
+    pub(crate) fn direct_dependency_ids(&self, id: &PackageId) -> impl Iterator<Item = &PackageId> {
+        self.resolve
+            .iter()
+            .flat_map(|resolve| &resolve.nodes)
+            .find(|node| &node.id == id)
+            .into_iter()
+            .flat_map(|node| &node.deps)
+            .map(|dep| &dep.pkg)
     }
 
     pub(crate) fn source_kind(&self, id: &PackageId) -> PackageSourceKind {
@@ -705,7 +853,7 @@ impl Graph {
     fn build(
         packages: &[CargoPackage],
         members: &[PackageId],
-        resolve: &CargoResolve,
+        resolve: Option<&CargoResolve>,
         platform: Option<&str>,
     ) -> Self {
         let members: HashSet<PackageId> = members.iter().cloned().collect();
@@ -723,6 +871,9 @@ impl Graph {
                     match package.source.as_deref() {
                         None => PackageSourceKind::Path,
                         Some(source) if source.starts_with("git+") => PackageSourceKind::Git,
+                        // Focus uses this bucket to format non-path, non-git
+                        // sources. It normalizes known registry prefixes and
+                        // prints any other source string as received.
                         Some(_) => PackageSourceKind::Registry,
                     }
                 };
@@ -732,7 +883,7 @@ impl Graph {
 
         let mut parents: HashMap<PackageId, BTreeSet<PackageId>> = HashMap::new();
         let mut edges: HashMap<PackageId, BTreeSet<(PackageId, DependencyKind)>> = HashMap::new();
-        for node in &resolve.nodes {
+        for node in resolve.into_iter().flat_map(|resolve| &resolve.nodes) {
             for dep in &node.deps {
                 for dep_kind in &dep.dep_kinds {
                     if platform.is_some_and(|platform| {
@@ -740,11 +891,12 @@ impl Graph {
                     }) {
                         continue;
                     }
+                    let kind = dep_kind.kind();
                     edges
                         .entry(node.id.clone())
                         .or_default()
-                        .insert((dep.pkg.clone(), dep_kind.kind));
-                    if dep_kind.kind.is_normal() {
+                        .insert((dep.pkg.clone(), kind));
+                    if kind.is_normal() {
                         parents
                             .entry(dep.pkg.clone())
                             .or_default()
@@ -891,6 +1043,8 @@ pub(crate) struct PackageDep {
     pub(crate) name: String,
     #[serde(default)]
     pub(crate) rename: Option<String>,
+    // The shared policy enum is used for config and manifest rules. A
+    // declared kind outside that enum is still available in the wire JSON.
     #[serde(default = "normal_kind", deserialize_with = "deserialize_cargo_kind")]
     pub(crate) kind: DependencyKind,
     #[serde(default)]
@@ -909,11 +1063,47 @@ pub(crate) struct PackageDep {
 pub(crate) struct CargoResolve {
     #[serde(default)]
     pub(crate) root: Option<PackageId>,
-    #[serde(default)]
     pub(crate) nodes: Vec<ResolveNode>,
 }
 
 impl CargoResolve {
+    fn validate(
+        &self,
+        packages: &HashSet<&PackageId>,
+        members: &[PackageId],
+    ) -> Result<(), String> {
+        let mut nodes = HashSet::new();
+        for node in &self.nodes {
+            if !packages.contains(&node.id) {
+                return Err(format!("resolve node {} has no package", node.id));
+            }
+            if !nodes.insert(&node.id) {
+                return Err(format!("duplicate resolve node {}", node.id));
+            }
+        }
+        if let Some(root) = &self.root
+            && !nodes.contains(root)
+        {
+            return Err(format!("resolve root {root} has no node"));
+        }
+        for member in members {
+            if !nodes.contains(member) {
+                return Err(format!("workspace member {member} has no resolve node"));
+            }
+        }
+        for node in &self.nodes {
+            for dep in &node.deps {
+                if !nodes.contains(&dep.pkg) {
+                    return Err(format!(
+                        "resolve edge {} -> {} has no target node",
+                        node.id, dep.pkg
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn filtered_for_platform(&self, platform: &str, reachable: &HashSet<PackageId>) -> Self {
         let nodes = self
             .nodes
@@ -949,37 +1139,260 @@ impl CargoResolve {
 #[derive(Clone, Deserialize)]
 pub(crate) struct ResolveNode {
     pub(crate) id: PackageId,
-    #[serde(default)]
     pub(crate) deps: Vec<NodeDep>,
 }
 
 #[derive(Clone, Deserialize)]
 pub(crate) struct NodeDep {
     pub(crate) pkg: PackageId,
-    #[serde(default)]
+    // Cargo can emit an empty array for an artifact dependency. Require the
+    // array itself, and infer no kind when it is empty.
     pub(crate) dep_kinds: Vec<DepKind>,
 }
 
 #[derive(Clone, Deserialize)]
 pub(crate) struct DepKind {
-    #[serde(default = "normal_kind", deserialize_with = "deserialize_cargo_kind")]
-    pub(crate) kind: DependencyKind,
+    // Keep new Cargo kinds in the resolve even when graph policy treats all
+    // of them alike. A filtered snapshot drops the original wire JSON.
+    kind: Option<String>,
     #[serde(default)]
     pub(crate) target: Option<String>,
 }
 
-fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de> + Default,
-{
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+impl DepKind {
+    fn kind(&self) -> DependencyKind {
+        DependencyKind::from_metadata(self.kind.as_deref())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn key_b_completes_while_key_a_is_blocked() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let cache = ProbeCache::new();
+        std::thread::scope(|threads| {
+            let deadline = Duration::from_secs(5);
+            let (started_a, wait_for_a) = mpsc::channel();
+            let (release_a, block_a) = mpsc::channel();
+            let (finished_b, wait_for_b) = mpsc::channel();
+            let cache = &cache;
+            let a = threads.spawn(move || {
+                cache.get_or_probe("a", || {
+                    started_a.send(()).unwrap();
+                    block_a.recv().unwrap();
+                    Ok(1)
+                })
+            });
+            wait_for_a.recv_timeout(deadline).unwrap();
+            let b = threads.spawn(move || {
+                let value = cache.get_or_probe("b", || Ok(2)).unwrap();
+                finished_b.send(*value).ok();
+            });
+
+            // Always release A before asserting so a regression fails the
+            // test without leaving either scoped thread stuck.
+            let b_while_a_blocked = wait_for_b.recv_timeout(deadline);
+            release_a.send(()).unwrap();
+            assert_eq!(b_while_a_blocked.unwrap(), 2);
+            b.join().unwrap();
+            assert_eq!(*a.join().unwrap().unwrap(), 1);
+        });
+    }
+
+    #[test]
+    fn a_failed_probe_is_retried_and_a_success_is_shared() {
+        let cache = ProbeCache::new();
+        let error = cache.get_or_probe("a", || Err(DevError::Interrupted));
+        assert!(matches!(error, Err(DevError::Interrupted)));
+        let first = cache.get_or_probe("a", || Ok(1)).unwrap();
+        let second = cache.get_or_probe("a", || Ok(2)).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn workspace_probes_preserve_explicit_target_dirs() {
+        let root = crate::test_scratch::cargo_fixture("metadata-workspace-target");
+        let expected = root.join("target");
+        with_workspace_target(&root, &Query::workspace(), &[], |env| {
+            assert_eq!(env, &[("CARGO_TARGET_DIR", expected.to_str().unwrap())]);
+        });
+        let explicit = [("CARGO_TARGET_DIR", "/explicit-target")];
+        with_workspace_target(&root, &Query::workspace(), &explicit, |env| {
+            assert_eq!(env, explicit.as_slice());
+        });
+        with_workspace_target(&root, &Query::resolving(), &[], |env| {
+            assert!(env.is_empty());
+        });
+    }
+
+    const INVOCATION: &str = "cargo metadata --format-version 1 in /workspace";
+
+    fn resolving_document() -> serde_json::Value {
+        serde_json::json!({
+            "workspace_root": "/workspace",
+            "target_directory": "/workspace/target",
+            "workspace_members": ["app"],
+            "workspace_default_members": ["app"],
+            "packages": [
+                {
+                    "id": "app", "name": "app", "manifest_path": "/workspace/Cargo.toml",
+                    "targets": [{ "name": "app", "src_path": "/workspace/src/lib.rs" }],
+                    "dependencies": [{ "name": "dep", "kind": "future-dep" }]
+                },
+                {
+                    "id": "dep", "name": "dep", "manifest_path": "/dep/Cargo.toml",
+                    "source": "future+https://example.invalid/dep"
+                }
+            ],
+            "resolve": { "root": "app", "nodes": [
+                { "id": "app", "deps": [{ "pkg": "dep", "dep_kinds": [{ "kind": "future-dep" }] }] },
+                { "id": "dep", "deps": [] }
+            ] }
+        })
+    }
+
+    #[test]
+    fn live_decode_requires_usable_paths_and_graph_references() {
+        for (pointer, value, diagnostic) in [
+            ("/workspace_root", "", "workspace_root"),
+            ("/target_directory", "relative", "target_directory"),
+            ("/packages/0/manifest_path", "", "manifest_path"),
+            ("/packages/0/targets/0/src_path", "", "src_path"),
+            ("/workspace_members/0", "missing", "has no package"),
+            (
+                "/workspace_default_members/0",
+                "dep",
+                "is outside the workspace",
+            ),
+            ("/resolve/root", "missing", "has no node"),
+            ("/resolve/nodes/1/id", "missing", "has no package"),
+            (
+                "/resolve/nodes/0/deps/0/pkg",
+                "missing",
+                "has no target node",
+            ),
+        ] {
+            let mut document = resolving_document();
+            *document.pointer_mut(pointer).unwrap() = value.into();
+            let error = decode(
+                document.to_string().as_bytes(),
+                &Query::resolving(),
+                INVOCATION,
+            )
+            .err()
+            .unwrap()
+            .to_string();
+            assert!(
+                error.contains(INVOCATION) && error.contains(diagnostic),
+                "{error}"
+            );
+        }
+
+        let mut document = resolving_document();
+        let removed = document.as_object_mut().unwrap().remove("target_directory");
+        assert!(removed.is_some());
+        let error = decode(
+            document.to_string().as_bytes(),
+            &Query::resolving(),
+            INVOCATION,
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(error.contains("target_directory"), "{error}");
+
+        let error = decode(b"not JSON", &Query::resolving(), INVOCATION)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains(INVOCATION) && error.contains("invalid JSON"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn query_mode_distinguishes_workspace_facts_from_a_resolve() {
+        let mut document = resolving_document();
+        assert!(
+            decode(
+                document.to_string().as_bytes(),
+                &Query::workspace(),
+                INVOCATION
+            )
+            .is_err()
+        );
+        document["resolve"] = serde_json::Value::Null;
+        let json = document.to_string();
+        let workspace = decode(json.as_bytes(), &Query::workspace(), INVOCATION).unwrap();
+        assert!(workspace.resolve.is_none());
+        let error = decode(json.as_bytes(), &Query::resolving(), INVOCATION)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("no resolve graph"), "{error}");
+
+        document["resolve"] = serde_json::json!({ "root": "app" });
+        let error = decode(
+            document.to_string().as_bytes(),
+            &Query::resolving(),
+            INVOCATION,
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(error.contains("missing field `nodes`"), "{error}");
+    }
+
+    #[test]
+    fn wire_kinds_and_sources_survive_policy_classification() {
+        let document = resolving_document().to_string();
+        let metadata = decode(document.as_bytes(), &Query::resolving(), INVOCATION).unwrap();
+        assert_eq!(metadata.raw_json(), Some(document.as_str()));
+        assert_eq!(
+            metadata.packages[0].dependencies[0].kind,
+            DependencyKind::Unknown
+        );
+        assert_eq!(DependencyKind::parse_config("future-dep"), None);
+        for kind in [
+            DependencyKind::Normal,
+            DependencyKind::Dev,
+            DependencyKind::Build,
+        ] {
+            assert_eq!(DependencyKind::parse_config(kind.as_str()), Some(kind));
+            assert_eq!(DependencyKind::from_metadata(Some(kind.as_str())), kind);
+        }
+
+        let platform = metadata.filtered_for_platform("x86_64-unknown-linux-gnu");
+        let resolve = platform.resolve.unwrap();
+        let kind = &resolve.nodes[0].deps[0].dep_kinds[0];
+        assert_eq!(kind.kind.as_deref(), Some("future-dep"));
+        assert_eq!(kind.kind(), DependencyKind::Unknown);
+        assert_eq!(
+            platform.packages[1].source.as_deref(),
+            Some("future+https://example.invalid/dep")
+        );
+    }
+
+    #[test]
+    fn a_dependency_without_kind_entries_still_has_an_identity() {
+        let mut document = resolving_document();
+        document["resolve"]["nodes"][0]["deps"][0]["dep_kinds"] = serde_json::json!([]);
+        let json = document.to_string();
+        let metadata = decode(json.as_bytes(), &Query::resolving(), INVOCATION).unwrap();
+        let app = PackageId::from("app");
+        assert_eq!(
+            metadata.direct_dependency_ids(&app).next(),
+            Some(&PackageId::from("dep"))
+        );
+        assert!(metadata.resolved_dependencies(&app).is_empty());
+    }
 
     #[test]
     fn metadata_deserialization_builds_one_typed_graph() {

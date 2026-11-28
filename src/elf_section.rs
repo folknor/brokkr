@@ -1,168 +1,485 @@
-//! Read one named section out of an ELF file, std only, so `brokkr` and
-//! `brokkr-results-server` (which includes this file by path) can each read
-//! the build stamp `brokkr install` wrote into it (`crate::build_info`).
-//!
-//! Only what a stamp needs: 64-bit little-endian ELF, the section header
-//! table and its string table, including the extended numbering a file with
-//! 0xff00 or more sections uses. Anything else is an error naming why.
+//! The build stamp shared by brokkr and the results server. The installer
+//! writes the stamp with objcopy. Read both ELF classes and byte orders,
+//! including extended section numbering. The earliest installer verified
+//! its output with objcopy, which was not restricted to native ELF files.
 
+use std::fmt;
 use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
-/// Every section named `name` in `path`, in table order: none, one, or
-/// (for a file someone stamped twice) several.
-pub(crate) fn read_sections(path: &Path, name: &str) -> Result<Vec<Vec<u8>>, String> {
-    let mut file =
-        std::fs::File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-    let shown = path.display().to_string();
-    let mut header = [0u8; 64];
-    file.read_exact(&mut header)
-        .map_err(|e| format!("{shown}: cannot read an ELF header: {e}"))?;
-    if &header[..4] != b"\x7fELF" {
-        return Err(format!("{shown} is not an ELF file"));
-    }
-    if header[4] != 2 || header[5] != 1 {
-        return Err(format!("{shown} is not a 64-bit little-endian ELF file"));
-    }
-    let shoff = u64_at(&header, 0x28);
-    let shentsize = u64::from(u16_at(&header, 0x3a));
-    let mut shnum = u64::from(u16_at(&header, 0x3c));
-    let mut shstrndx = u64::from(u16_at(&header, 0x3e));
-    if shoff == 0 {
-        return Err(format!("{shown} has no section headers"));
-    }
-    if shentsize < 64 {
-        return Err(format!(
-            "{shown}: section header entries of {shentsize} bytes"
-        ));
-    }
-    if shnum == 0 || shstrndx == 0xffff {
-        // Extended numbering: the real values live in section header 0.
-        let first = read_at(&mut file, shoff, 64, &shown)?;
-        if shnum == 0 {
-            shnum = u64_at(&first, 0x20);
+/// The on-disk section name, also used in the installer's objcopy command.
+pub(crate) const SECTION: &str = ".brokkr.build_info";
+/// Opening this path keeps the running inode readable after replacement.
+pub(crate) const RUNNING_EXE: &str = "/proc/self/exe";
+
+const MAX_STAMP_LEN: usize = b"sha ".len() + 64 + b" clean y\n".len();
+
+/// Install-time provenance for one checkout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BuildStamp {
+    commit: String,
+    clean: bool,
+}
+
+impl BuildStamp {
+    pub(crate) fn from_commit(commit: &[u8], clean: bool) -> Option<Self> {
+        if !matches!(commit.len(), 40 | 64) || !commit.iter().all(u8::is_ascii_hexdigit) {
+            return None;
         }
-        if shstrndx == 0xffff {
-            shstrndx = u64::from(u32_at(&first, 0x28));
-        }
+        Some(Self {
+            commit: std::str::from_utf8(commit).ok()?.to_owned(),
+            clean,
+        })
     }
-    if shnum > 1 << 20 || shstrndx >= shnum {
-        return Err(format!(
-            "{shown}: implausible section table ({shnum} entries, names at {shstrndx})"
-        ));
-    }
-    let len = usize::try_from(shnum * shentsize)
-        .map_err(|_| format!("{shown}: section table too large"))?;
-    let table = read_at(&mut file, shoff, len, &shown)?;
-    let entry = |i: u64| {
-        let start = usize::try_from(i * shentsize).unwrap_or(usize::MAX);
-        table.get(start..start.saturating_add(64))
-    };
-    let names = entry(shstrndx).ok_or_else(|| format!("{shown}: no section name table"))?;
-    let names = read_at(
-        &mut file,
-        u64_at(names, 0x18),
-        usize::try_from(u64_at(names, 0x20))
-            .map_err(|_| format!("{shown}: name table too large"))?,
-        &shown,
-    )?;
-    let mut found = Vec::new();
-    for i in 0..shnum {
-        let Some(sh) = entry(i) else { break };
-        let offset = usize::try_from(u32_at(sh, 0)).unwrap_or(usize::MAX);
-        let Some(rest) = names.get(offset..) else {
-            continue;
+
+    /// Decode the section payload or the identity route's line. The section
+    /// has a final LF, which the wire representation omits.
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Self, &'static str> {
+        let line = std::str::from_utf8(bytes).map_err(|_| "stamp is not UTF-8")?;
+        let line = line.strip_suffix('\n').unwrap_or(line);
+        let (commit, clean) = line
+            .strip_prefix("sha ")
+            .and_then(|rest| rest.split_once(" clean "))
+            .ok_or("expected a stamp line of the form 'sha FULL_COMMIT clean y|n'")?;
+        let clean = match clean {
+            "y" => true,
+            "n" => false,
+            _ => return Err("stamp clean flag must be y or n"),
         };
-        let end = rest.iter().position(|b| *b == 0).unwrap_or(rest.len());
-        if &rest[..end] != name.as_bytes() {
+        Self::from_commit(commit.as_bytes(), clean)
+            .ok_or("stamp commit must be 40 or 64 hex digits")
+    }
+
+    pub(crate) fn commit(&self) -> &str {
+        &self.commit
+    }
+
+    pub(crate) fn is_clean(&self) -> bool {
+        self.clean
+    }
+}
+
+impl fmt::Display for BuildStamp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let commit = self.commit();
+        let clean = if self.is_clean() { 'y' } else { 'n' };
+        write!(f, "sha {commit} clean {clean}")
+    }
+}
+
+/// The stamp of this running inode. Reopening current_exe's pathname can
+/// pick up a replacement rather than the executable serving this request.
+pub(crate) fn own_stamp() -> Result<Option<BuildStamp>, String> {
+    file_stamp(Path::new(RUNNING_EXE))
+}
+
+/// Decode a stamp from a file without executing it.
+pub(crate) fn file_stamp(path: &Path) -> Result<Option<BuildStamp>, String> {
+    read_stamp_section(path)?
+        .as_deref()
+        .map(BuildStamp::parse)
+        .transpose()
+        .map_err(|e| format!("{}: {SECTION}: {e}", path.display()))
+}
+
+/// Read the unique stamp's raw bytes so install can verify them exactly.
+pub(crate) fn read_stamp_section(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    // A FIFO at a companion path must not block before we inspect the inode.
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    read_stamp(&mut file, metadata.len()).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn read_stamp(reader: &mut (impl Read + Seek), len: u64) -> Result<Option<Vec<u8>>, String> {
+    let table = SectionTable::read(reader, len)?;
+    if table.names_index == 0 {
+        return Ok(None);
+    }
+    let names = table.entry(reader, table.names_index)?;
+    let names_offset = names.offset;
+    let names_len = names.size;
+    check_range(len, names_offset, names_len, "section name table")?;
+
+    let mut found = None;
+    let mut name = [0u8; SECTION.len() + 1];
+    for i in 1..table.count {
+        let section = table.entry(reader, i)?;
+        let offset = u64::from(section.name);
+        // Read only enough name bytes to match the stamp and its terminator.
+        if offset == 0 || names_len.saturating_sub(offset) < name.len() as u64 {
             continue;
         }
-        // SHT_NOBITS occupies no file bytes.
-        if u32_at(sh, 4) == 8 {
-            found.push(Vec::new());
+        read_at(reader, names_offset + offset, &mut name)?;
+        if &name[..SECTION.len()] != SECTION.as_bytes() || name[SECTION.len()] != 0 {
             continue;
         }
-        let size =
-            usize::try_from(u64_at(sh, 0x20)).map_err(|_| format!("{shown}: section too large"))?;
-        if size > 1 << 20 {
+        if found.is_some() {
+            return Err(format!("{SECTION} appears more than once"));
+        }
+        if section.kind == 8 {
+            return Err(format!("{SECTION} has no file bytes (SHT_NOBITS)"));
+        }
+        let Section { offset, size, .. } = section;
+        let stamp_len = usize::try_from(size)
+            .ok()
+            .filter(|size| *size <= MAX_STAMP_LEN)
+            .ok_or_else(|| format!("{SECTION} is {size} bytes, more than a stamp"))?;
+        check_range(len, offset, size, SECTION)?;
+        found = Some((offset, stamp_len));
+    }
+    found
+        .map(|(offset, size)| {
+            let mut bytes = vec![0; size];
+            read_at(reader, offset, &mut bytes)?;
+            Ok(bytes)
+        })
+        .transpose()
+}
+
+struct SectionTable {
+    format: ElfFormat,
+    offset: u64,
+    stride: u64,
+    count: u64,
+    names_index: u64,
+}
+
+impl SectionTable {
+    fn read(reader: &mut (impl Read + Seek), len: u64) -> Result<Self, String> {
+        const IDENT_LEN: usize = 16;
+        let mut header = [0u8; 64];
+        read_at(reader, 0, &mut header[..IDENT_LEN])
+            .map_err(|e| format!("cannot read an ELF header: {e}"))?;
+        if &header[..4] != b"\x7fELF" {
+            return Err("not an ELF file".to_owned());
+        }
+        if !matches!(header[4], 1 | 2) || !matches!(header[5], 1 | 2) {
+            return Err("unsupported ELF class or byte order".to_owned());
+        }
+        let format = ElfFormat {
+            wide: header[4] == 2,
+            little_endian: header[5] == 1,
+        };
+        let (header_len, sizes_at) = if format.wide { (64, 0x3a) } else { (52, 0x2e) };
+        read_at(reader, IDENT_LEN as u64, &mut header[IDENT_LEN..header_len])
+            .map_err(|e| format!("cannot read an ELF header: {e}"))?;
+
+        let offset = format.address_at(&header, 0x20, 0x28);
+        let stride = u64::from(format.u16_at(&header, sizes_at));
+        let mut count = u64::from(format.u16_at(&header, sizes_at + 2));
+        let mut names_index = u64::from(format.u16_at(&header, sizes_at + 4));
+        if offset == 0 {
+            return Err("ELF file has no section headers".to_owned());
+        }
+        if stride < format.section_header_len() as u64 {
+            return Err(format!("section header entries of {stride} bytes"));
+        }
+        if count == 0 || names_index == 0xffff {
+            // Extended numbering stores the real values in section header 0.
+            check_range(len, offset, stride, "first section header")?;
+            let first = format.read_section(reader, offset)?;
+            if count == 0 {
+                count = first.size;
+            }
+            if names_index == 0xffff {
+                names_index = u64::from(first.link);
+            }
+        }
+        if count > 1 << 20 || names_index >= count {
             return Err(format!(
-                "{shown}: {name} is {size} bytes, more than a stamp"
+                "implausible section table ({count} entries, names at {names_index})"
             ));
         }
-        found.push(read_at(&mut file, u64_at(sh, 0x18), size, &shown)?);
+        check_range(len, offset, count * stride, "section header table")?;
+        Ok(Self {
+            format,
+            offset,
+            stride,
+            count,
+            names_index,
+        })
     }
-    Ok(found)
+
+    fn entry(&self, reader: &mut (impl Read + Seek), index: u64) -> Result<Section, String> {
+        // The table's range and callers' indexes were checked before scanning.
+        self.format
+            .read_section(reader, self.offset + index * self.stride)
+    }
 }
 
-fn read_at(
-    file: &mut std::fs::File,
+struct Section {
+    name: u32,
+    kind: u32,
     offset: u64,
-    len: usize,
-    shown: &str,
-) -> Result<Vec<u8>, String> {
-    file.seek(SeekFrom::Start(offset))
-        .map_err(|e| format!("{shown}: cannot seek to {offset}: {e}"))?;
-    let mut buf = vec![0u8; len];
-    file.read_exact(&mut buf)
-        .map_err(|e| format!("{shown}: cannot read {len} bytes at {offset}: {e}"))?;
-    Ok(buf)
+    size: u64,
+    link: u32,
 }
 
-fn u16_at(b: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes([b[at], b[at + 1]])
+struct ElfFormat {
+    wide: bool,
+    little_endian: bool,
 }
 
-fn u32_at(b: &[u8], at: usize) -> u32 {
-    let mut a = [0u8; 4];
-    a.copy_from_slice(&b[at..at + 4]);
-    u32::from_le_bytes(a)
-}
-
-fn u64_at(b: &[u8], at: usize) -> u64 {
-    let mut a = [0u8; 8];
-    a.copy_from_slice(&b[at..at + 8]);
-    u64::from_le_bytes(a)
-}
-
-/// The stamp line a running executable carries, from `/proc/self/exe`:
-/// `Ok(None)` when it has none (a plain cargo build, or one from before
-/// stamping), an error when the section is unreadable or not exactly one
-/// well-formed line.
-pub(crate) fn own_stamp(section: &str) -> Result<Option<String>, String> {
-    file_stamp(Path::new("/proc/self/exe"), section)
-}
-
-/// [`own_stamp`] for any file: read, never executed, so it is safe on a
-/// privileged helper such as `brokkr-fstrim`.
-pub(crate) fn file_stamp(path: &Path, section: &str) -> Result<Option<String>, String> {
-    let found = read_sections(path, section)?;
-    match found.as_slice() {
-        [] => Ok(None),
-        [one] => {
-            let text = std::str::from_utf8(one).map_err(|_| format!("{section} is not UTF-8"))?;
-            let line = text.strip_suffix('\n').unwrap_or(text);
-            if line.is_empty() || line.contains('\n') || !line.starts_with("sha ") {
-                return Err(format!("{section} does not hold one stamp line"));
-            }
-            Ok(Some(line.to_owned()))
-        }
-        _ => Err(format!("{section} appears {} times", found.len())),
+impl ElfFormat {
+    fn section_header_len(&self) -> usize {
+        if self.wide { 64 } else { 40 }
     }
+
+    fn read_section(
+        &self,
+        reader: &mut (impl Read + Seek),
+        offset: u64,
+    ) -> Result<Section, String> {
+        let mut header = [0u8; 64];
+        read_at(reader, offset, &mut header[..self.section_header_len()])?;
+        Ok(Section {
+            name: self.u32_at(&header, 0),
+            kind: self.u32_at(&header, 4),
+            offset: self.address_at(&header, 0x10, 0x18),
+            size: self.address_at(&header, 0x14, 0x20),
+            link: self.u32_at(&header, if self.wide { 0x28 } else { 0x18 }),
+        })
+    }
+
+    fn u16_at(&self, b: &[u8], at: usize) -> u16 {
+        let bytes = [b[at], b[at + 1]];
+        if self.little_endian {
+            u16::from_le_bytes(bytes)
+        } else {
+            u16::from_be_bytes(bytes)
+        }
+    }
+
+    fn u32_at(&self, b: &[u8], at: usize) -> u32 {
+        let mut bytes = [0u8; 4];
+        bytes.copy_from_slice(&b[at..at + 4]);
+        if self.little_endian {
+            u32::from_le_bytes(bytes)
+        } else {
+            u32::from_be_bytes(bytes)
+        }
+    }
+
+    fn address_at(&self, b: &[u8], narrow: usize, wide: usize) -> u64 {
+        if !self.wide {
+            return u64::from(self.u32_at(b, narrow));
+        }
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&b[wide..wide + 8]);
+        if self.little_endian {
+            u64::from_le_bytes(bytes)
+        } else {
+            u64::from_be_bytes(bytes)
+        }
+    }
+}
+
+fn check_range(len: u64, offset: u64, size: u64, what: &str) -> Result<(), String> {
+    if offset.checked_add(size).is_none_or(|end| end > len) {
+        return Err(format!(
+            "{what} exceeds the file (offset {offset}, size {size})"
+        ));
+    }
+    Ok(())
+}
+
+fn read_at(reader: &mut (impl Read + Seek), offset: u64, buf: &mut [u8]) -> Result<(), String> {
+    reader
+        .seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("cannot seek to {offset}: {e}"))?;
+    reader
+        .read_exact(buf)
+        .map_err(|e| format!("cannot read {} bytes at {offset}: {e}", buf.len()))
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use std::io::Cursor;
+
+    use super::{BuildStamp, read_stamp};
+
+    const SHA1: &[u8] = b"sha 0123456789abcdef0123456789abcdef01234567 clean y\n";
+    const SHA256: &[u8] =
+        b"sha 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef clean n\n";
+
+    const PAYLOAD: usize = 64;
+    const NAMES: usize = 144;
+    const TABLE: usize = 192;
+    const NAMES_HEADER: usize = TABLE + 64;
+    const STAMP_HEADER: usize = TABLE + 128;
+
+    // An ELF64 little-endian executable with the traditional null header,
+    // a section name table and an objcopy-style PROGBITS stamp section.
+    // The names and offsets are specified independently of the reader.
+    fn golden_elf(stamp: &[u8]) -> Vec<u8> {
+        let mut elf = vec![0; TABLE + 3 * 64];
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        elf[0x10..0x14].copy_from_slice(&[2, 0, 62, 0]); // ET_EXEC, EM_X86_64
+        elf[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+        elf[0x28..0x30].copy_from_slice(&192u64.to_le_bytes());
+        elf[0x34..0x36].copy_from_slice(&64u16.to_le_bytes());
+        elf[0x3a..0x40].copy_from_slice(&[64, 0, 3, 0, 1, 0]);
+
+        elf[PAYLOAD..PAYLOAD + stamp.len()].copy_from_slice(stamp);
+        let names = b"\0.shstrtab\0.brokkr.build_info\0";
+        elf[NAMES..NAMES + names.len()].copy_from_slice(names);
+        elf[NAMES_HEADER..NAMES_HEADER + 8].copy_from_slice(&[1, 0, 0, 0, 3, 0, 0, 0]);
+        elf[NAMES_HEADER + 0x18..NAMES_HEADER + 0x20].copy_from_slice(&144u64.to_le_bytes());
+        elf[NAMES_HEADER + 0x20..NAMES_HEADER + 0x28]
+            .copy_from_slice(&(names.len() as u64).to_le_bytes());
+        elf[STAMP_HEADER..STAMP_HEADER + 8].copy_from_slice(&[11, 0, 0, 0, 1, 0, 0, 0]);
+        elf[STAMP_HEADER + 0x18..STAMP_HEADER + 0x20].copy_from_slice(&64u64.to_le_bytes());
+        elf[STAMP_HEADER + 0x20..STAMP_HEADER + 0x28]
+            .copy_from_slice(&(stamp.len() as u64).to_le_bytes());
+        elf
+    }
+
+    fn read_fixture(elf: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        read_stamp(&mut Cursor::new(elf), elf.len() as u64)
+    }
+
     #[test]
-    fn the_running_test_binary_reads_as_elf() {
-        // A test binary is never stamped; reading it must still parse.
-        let found =
-            super::read_sections(std::path::Path::new("/proc/self/exe"), ".brokkr.build_info")
-                .unwrap();
-        assert!(found.is_empty());
-        let names =
-            super::read_sections(std::path::Path::new("/proc/self/exe"), ".shstrtab").unwrap();
-        assert_eq!(names.len(), 1);
-        assert!(names[0].windows(9).any(|w| w == b".shstrtab"));
+    fn historical_payloads_round_trip_and_identity_omits_the_lf() {
+        for (expected, width, clean) in [(SHA1, 40, true), (SHA256, 64, false)] {
+            let found = read_fixture(&golden_elf(expected)).unwrap().unwrap();
+            assert_eq!(found.as_slice(), expected);
+            let stamp = BuildStamp::parse(&found).unwrap();
+            let wire_line = stamp.to_string();
+            assert_eq!(wire_line.as_bytes(), &expected[..expected.len() - 1]);
+            assert_eq!(stamp.commit().len(), width);
+            assert_eq!(stamp.is_clean(), clean);
+            assert_eq!(BuildStamp::parse(wire_line.as_bytes()).unwrap(), stamp);
+            assert_eq!(
+                BuildStamp::from_commit(stamp.commit().as_bytes(), clean),
+                Some(stamp)
+            );
+        }
+    }
+
+    #[test]
+    fn reads_a_32_bit_big_endian_elf() {
+        let mut elf = golden_elf(SHA256);
+        elf[4..7].copy_from_slice(&[1, 2, 1]); // ELF32, big-endian, version 1
+        elf[0x10..0x18].copy_from_slice(&[0, 2, 0, 20, 0, 0, 0, 1]); // ET_EXEC, EM_PPC
+        elf[0x20..0x24].copy_from_slice(&192u32.to_be_bytes());
+        elf[0x24..PAYLOAD].fill(0);
+        elf[0x28..0x2a].copy_from_slice(&52u16.to_be_bytes()); // e_ehsize
+        elf[0x2e..0x30].copy_from_slice(&40u16.to_be_bytes()); // e_shentsize
+        elf[0x30..0x32].copy_from_slice(&3u16.to_be_bytes()); // e_shnum
+        elf[0x32..0x34].copy_from_slice(&1u16.to_be_bytes()); // e_shstrndx
+
+        elf.truncate(TABLE + 3 * 40);
+        elf[TABLE..].fill(0);
+        let names_header = TABLE + 40;
+        elf[names_header..names_header + 8].copy_from_slice(&[0, 0, 0, 1, 0, 0, 0, 3]);
+        elf[names_header + 0x10..names_header + 0x14].copy_from_slice(&144u32.to_be_bytes());
+        elf[names_header + 0x14..names_header + 0x18].copy_from_slice(&30u32.to_be_bytes());
+        let stamp_header = TABLE + 80;
+        elf[stamp_header..stamp_header + 8].copy_from_slice(&[0, 0, 0, 11, 0, 0, 0, 1]);
+        elf[stamp_header + 0x10..stamp_header + 0x14].copy_from_slice(&64u32.to_be_bytes());
+        elf[stamp_header + 0x14..stamp_header + 0x18].copy_from_slice(&77u32.to_be_bytes());
+        assert_eq!(read_fixture(&elf).unwrap().as_deref(), Some(SHA256));
+    }
+
+    #[test]
+    fn extended_elf_section_count_and_name_index_are_supported() {
+        let mut elf = golden_elf(SHA1);
+        let names_index = 0xff00usize;
+        let sections = names_index + 1;
+        elf.resize(TABLE + sections * 64, 0);
+        elf[0x3c..0x40].copy_from_slice(&[0, 0, 0xff, 0xff]);
+        elf[TABLE + 0x20..TABLE + 0x28].copy_from_slice(&(sections as u64).to_le_bytes());
+        elf[TABLE + 0x28..TABLE + 0x2c].copy_from_slice(&0xff00u32.to_le_bytes());
+        elf.copy_within(NAMES_HEADER..NAMES_HEADER + 64, TABLE + names_index * 64);
+        elf[NAMES_HEADER..NAMES_HEADER + 64].fill(0);
+        assert_eq!(read_fixture(&elf).unwrap().as_deref(), Some(SHA1));
+    }
+
+    #[test]
+    fn only_a_complete_section_name_matches() {
+        let mut elf = golden_elf(SHA1);
+        elf[NAMES + 11] = b'X';
+        assert_eq!(read_fixture(&elf).unwrap(), None);
+
+        let mut elf = golden_elf(SHA1);
+        elf[NAMES + 11 + b".brokkr.build_info".len()] = b'X';
+        elf[NAMES_HEADER + 0x20] += 1; // Include the new name's terminal NUL.
+        assert_eq!(read_fixture(&elf).unwrap(), None);
+    }
+
+    #[test]
+    fn duplicate_and_nobits_sections_are_unreadable() {
+        let mut duplicate = golden_elf(SHA1);
+        duplicate.extend_from_within(STAMP_HEADER..STAMP_HEADER + 64);
+        duplicate[0x3c] = 4;
+        assert!(
+            read_fixture(&duplicate)
+                .unwrap_err()
+                .contains("more than once")
+        );
+
+        let mut nobits = golden_elf(SHA1);
+        nobits[STAMP_HEADER + 4] = 8;
+        assert!(read_fixture(&nobits).unwrap_err().contains("SHT_NOBITS"));
+    }
+
+    #[test]
+    fn header_controlled_ranges_must_fit_the_file() {
+        let elf = golden_elf(SHA1);
+        assert!(read_fixture(&elf[..63]).unwrap_err().contains("ELF header"));
+        assert!(
+            read_fixture(&elf[..elf.len() - 1])
+                .unwrap_err()
+                .contains("section header table exceeds the file")
+        );
+        for (field, location) in [
+            (0x28, "section header table"),
+            (NAMES_HEADER + 0x20, "section name table"),
+            (STAMP_HEADER + 0x18, ".brokkr.build_info"),
+        ] {
+            let mut malformed = elf.clone();
+            malformed[field..field + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+            let error = read_fixture(&malformed).unwrap_err();
+            assert!(error.contains(location), "{error}");
+            assert!(error.contains("exceeds the file"), "{error}");
+        }
+
+        let mut oversized = elf;
+        oversized[STAMP_HEADER + 0x20..STAMP_HEADER + 0x28].copy_from_slice(&78u64.to_le_bytes());
+        assert!(
+            read_fixture(&oversized)
+                .unwrap_err()
+                .contains("more than a stamp")
+        );
+    }
+
+    #[test]
+    fn malformed_payloads_have_no_commit_or_dirt() {
+        for raw in [
+            &b""[..],
+            b"sha ffffffff clean y",
+            b"sha g123456789abcdef0123456789abcdef01234567 clean y",
+            b"sha 0123456789abcdef0123456789abcdef01234567",
+            b"sha 0123456789abcdef0123456789abcdef01234567 clean ?",
+            b"sha 0123456789abcdef0123456789abcdef01234567 clean y trailing",
+            b"sha  0123456789abcdef0123456789abcdef01234567 clean y",
+            b"sha 0123456789abcdef0123456789abcdef01234567 clean y\r\n",
+            b"sha 0123456789abcdef0123456789abcdef01234567 clean y\n\n",
+            b"sha \xff clean n",
+        ] {
+            let found = read_fixture(&golden_elf(raw)).unwrap().unwrap();
+            assert!(BuildStamp::parse(&found).is_err(), "{raw:?}");
+        }
     }
 }

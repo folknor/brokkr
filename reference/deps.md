@@ -49,7 +49,10 @@ missing or fails, never error the run, as the ccu phases do.
 `Graph` per load. The graph owns `PackageId` lookups, source classification,
 workspace membership and reverse Normal-kind adjacency. brokkr deserializes
 only the subset deps needs (packages, membership, declared dependencies and
-resolve edges), with no extra crate dependency.
+resolve edges), with no extra crate dependency. A resolving query requires
+a graph with valid package and node references. The `--no-deps` query has
+workspace facts and no resolve graph. Both queries validate the paths that
+brokkr uses before indexing the snapshot.
 
 Focus enumerates simple reverse Normal paths with per-path ancestry so
 converging routes stay visible. Each route stops at its first member. The

@@ -276,6 +276,7 @@ pub(crate) struct AuditInputs<'a> {
     pub(crate) benches: Benches<'a>,
     pub(crate) dependency_rules: &'a [DependencyRule],
     pub(crate) lints: &'a LintsConfig,
+    pub(crate) tree_policy: &'a crate::tree_policy::TreePolicy,
 }
 
 /// `check --audit`: explain the check this invocation would run, then report
@@ -286,15 +287,22 @@ pub(crate) struct AuditInputs<'a> {
 /// stays silent about every one of them: a user-wide rule legitimately names
 /// paths most trees lack, so saying so on every run is noise.
 ///
-/// Findings are reported, not judged: the exit status is 0 either way. A stop
-/// (Ctrl-C, `brokkr kill`) is not a finding and ends the audit as it ends a run.
+/// Findings are reported with exit status 0. An interrupt stops the audit.
 pub(crate) fn cmd_check_audit(plan_inputs: &PlanInputs<'_>, a: &AuditInputs<'_>) -> Result<(), DevError> {
     let _interrupts = crate::shutdown::SigtermGuard::install();
     let root = plan_inputs.project_root;
     let mut findings: Vec<String> = Vec::new();
+    let policy_block = a.tree_policy.audit_probe_block(root).map_err(|error| error.to_string());
+    let policy_block = match &policy_block {
+        Ok(reason) => *reason,
+        Err(reason) => Some(reason.as_str()),
+    };
 
     let narrate = Narrator::collecting();
-    let planned = plan_check(plan_inputs, &narrate);
+    let planned = match policy_block {
+        Some(reason) => Err(DevError::Refused(format!("tree policy could not be applied by audit: {reason}"))),
+        None => plan_check(plan_inputs, &narrate),
+    };
     let narration = narrate.into_lines();
     match planned {
         Ok(plan) => {
@@ -313,23 +321,150 @@ pub(crate) fn cmd_check_audit(plan_inputs: &PlanInputs<'_>, a: &AuditInputs<'_>)
         }
     }
 
-    let tree = LazyTree::new(root);
-    // One presence observation feeds every count and selector finding.
-    let present = tree.get()?.present_files()?;
-    let textlint = crate::textlint::selections(a.textlint_rules, &present)?;
+    let mut paths = AuditPaths::new(root);
+    let textlint = audit_path_selectors(&mut paths, a, &mut findings)?;
     for line in textlint_count_lines(&textlint) {
         output::run_msg(&line);
     }
-    findings.extend(conventions::selector_findings(&present, a.gremlins_cfg, a.header_cfg, &textlint, a.manifest_cfg)?);
     findings.extend(unreferenced_check_entries(plan_inputs.check_entries, plan_inputs.test_cfg));
-    findings.extend(workspace_selector_findings(root, a.dependency_rules, plan_inputs.quarantine)?);
+    let packages = audit_branch(&mut findings, "package selectors", || {
+        workspace_selector_findings(root, a.dependency_rules, plan_inputs.quarantine, policy_block)
+    })?;
+    findings.extend(packages.into_iter().flatten());
     findings.extend(absent_allow_exact_paths(root, a.lints));
+    if crate::shutdown::is_shutdown_requested() {
+        return Err(DevError::Interrupted);
+    }
 
     for finding in &findings {
         output::warn(finding);
     }
     output::run_msg(&format!("audit: {}", output::count(findings.len(), "finding")));
     Ok(())
+}
+
+/// Preserve a branch's result, without treating failed inspection as a dead
+/// selector or suppressing findings from unrelated branches.
+fn audit_branch<T>(
+    findings: &mut Vec<String>,
+    label: &str,
+    inspect: impl FnOnce() -> Result<T, DevError>,
+) -> Result<Option<T>, DevError> {
+    if crate::shutdown::is_shutdown_requested() {
+        return Err(DevError::Interrupted);
+    }
+    match inspect() {
+        Ok(result) => Ok(Some(result)),
+        Err(error) if is_stop(&error) => Err(error),
+        Err(error) => {
+            findings.push(format!("{label}: could not inspect: {error}"));
+            Ok(None)
+        }
+    }
+}
+
+/// Share the Git inventory and each presence observation across selectors.
+/// A branch only stats paths its positive selectors could use.
+struct AuditPaths<'a> {
+    root: &'a Path,
+    inventory: std::cell::OnceCell<Result<Vec<PathBuf>, DevError>>,
+    presence: std::collections::HashMap<PathBuf, std::io::Result<bool>>,
+}
+
+impl<'a> AuditPaths<'a> {
+    fn new(root: &'a Path) -> Self {
+        Self { root, inventory: std::cell::OnceCell::new(), presence: std::collections::HashMap::new() }
+    }
+
+    fn present(&mut self, interested: impl Fn(&Path) -> bool) -> Result<Vec<PathBuf>, DevError> {
+        let files = self.inventory.get_or_init(|| crate::gremlins::tracked_files(self.root));
+        let files = files.as_ref().map_err(crate::cargo::metadata::clone_error)?;
+        let mut present = Vec::new();
+        for rel in files.iter().filter(|path| interested(path)) {
+            if crate::shutdown::is_shutdown_requested() {
+                return Err(DevError::Interrupted);
+            }
+            let observed = self.presence.entry(rel.clone()).or_insert_with(|| {
+                audit_path_presence(&self.root.join(rel))
+            });
+            match observed {
+                Ok(true) => present.push(rel.clone()),
+                Ok(false) => {}
+                Err(error) => return Err(DevError::Io(std::io::Error::new(
+                    error.kind(),
+                    format!("cannot tell whether {} exists: {error}", output::path(rel)),
+                ))),
+            }
+        }
+        Ok(present)
+    }
+
+    fn for_globs(&mut self, patterns: &[String], label: &str) -> Result<Vec<PathBuf>, DevError> {
+        if patterns.is_empty() {
+            return Ok(Vec::new());
+        }
+        let matcher = crate::globs::build_set(patterns, label)?;
+        self.present(|rel| crate::globs::matches(&matcher, rel))
+    }
+}
+
+fn audit_path_presence(path: &Path) -> std::io::Result<bool> {
+    match std::fs::metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn audit_path_selectors(
+    paths: &mut AuditPaths<'_>,
+    a: &AuditInputs<'_>,
+    findings: &mut Vec<String>,
+) -> Result<Vec<crate::textlint::Selection>, DevError> {
+    if let Some(config) = a.gremlins_cfg.filter(|c| !c.disable && (!c.include.is_empty() || !c.exclude.is_empty())) {
+        let branch = audit_branch(findings, "[gremlins] selectors", || {
+            let present = if config.exclude.is_empty() {
+                paths.present(|rel| crate::globs::matches(&config.include_set, rel))?
+            } else {
+                paths.present(|rel| crate::gremlins::is_candidate(rel, Some(config)))?
+            };
+            conventions::selector_findings(&present, Some(config), None, &[], None)
+        })?;
+        findings.extend(branch.into_iter().flatten());
+    }
+    if let Some(config) = a.header_cfg {
+        let branch = audit_branch(findings, "[header] selectors", || {
+            let selection = crate::header::selection(config)?;
+            let present = paths.present(|rel| selection.paths.matches(rel))?;
+            conventions::selector_findings(&present, None, Some(config), &[], None)
+        })?;
+        findings.extend(branch.into_iter().flatten());
+    }
+
+    let mut textlint = Vec::new();
+    for rule in a.textlint_rules {
+        let label = format!("[[textlint]] {:?}", rule.name);
+        let branch = audit_branch(findings, &label, || {
+            let present = paths.for_globs(&rule.paths, &label)?;
+            let selected = crate::textlint::selections(std::slice::from_ref(rule), &present)?;
+            let findings = conventions::selector_findings(&present, None, None, &selected, None)?;
+            Ok((selected, findings))
+        })?;
+        if let Some((selected, rule_findings)) = branch {
+            textlint.extend(selected);
+            findings.extend(rule_findings);
+        }
+    }
+
+    if let Some(config) = a.manifest_cfg {
+        let branch = audit_branch(findings, "[manifest] selectors", || {
+            let selectors = crate::manifest::selectors(config)?;
+            let present = paths.present(|rel| selectors.selection.paths.matches(rel))?;
+            conventions::selector_findings(&present, None, None, &[], Some(config))
+        })?;
+        findings.extend(branch.into_iter().flatten());
+    }
+    Ok(textlint)
 }
 
 /// An error that stops the command rather than describing the config.
@@ -509,21 +644,20 @@ fn unreferenced_check_entries(entries: &[CheckEntry], test_cfg: Option<&TestConf
 /// `[[dependency_rule]]` `from` and `except` the dependency-rules phase would
 /// refuse, and every `[[quarantine]] package` - which, naming no member,
 /// can justify no pair. Reads one `cargo metadata --no-deps`, only when some
-/// selector needs it; a metadata failure is one finding, not an error.
+/// selector needs it.
 fn workspace_selector_findings(
     root: &Path,
     rules: &[DependencyRule],
     quarantine: &[QuarantineEntry],
+    policy_block: Option<&str>,
 ) -> Result<Vec<String>, DevError> {
-    let quarantined: Vec<&str> = quarantine.iter().filter_map(|q| q.package.as_deref()).collect();
-    if rules.is_empty() && quarantined.is_empty() {
+    if rules.is_empty() && quarantine.iter().all(|q| q.package.is_none()) {
         return Ok(Vec::new());
     }
-    let metadata = match crate::cargo::metadata::load(root, crate::cargo::metadata::Query::workspace(), &[], None) {
-        Ok(m) => m,
-        Err(e) if is_stop(&e) => return Err(e),
-        Err(e) => return Ok(vec![format!("package selectors not audited: cargo metadata failed: {e}")]),
-    };
+    if let Some(reason) = policy_block {
+        return Err(DevError::Refused(reason.to_owned()));
+    }
+    let metadata = crate::cargo::metadata::load(root, crate::cargo::metadata::Query::workspace(), &[], None)?;
     let mut out = crate::dependency_rules::selector_findings(&metadata, rules);
     let members: std::collections::BTreeSet<&str> = metadata
         .packages
@@ -553,9 +687,9 @@ fn absent_allow_exact_paths(root: &Path, lints: &LintsConfig) -> Vec<String> {
     let mut out = Vec::new();
     for allow in &lints.allow_exact {
         let entry = format!("{}@{}", allow.lint.as_str(), allow.path);
-        match std::fs::metadata(root.join(&allow.path)) {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        match audit_path_presence(&root.join(&allow.path)) {
+            Ok(true) => {}
+            Ok(false) => {
                 out.push(format!("[lints] allow_exact {entry:?}: the path is absent"));
             }
             Err(e) => out.push(format!("[lints] allow_exact {entry:?}: could not inspect the path: {e}")),
@@ -614,5 +748,52 @@ sweeps = ["b"]
         let found = absent_allow_exact_paths(root, &lints);
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].contains("no_such_file.rs") && found[0].contains("absent"));
+    }
+
+    #[test]
+    fn audit_presence_only_probes_candidates_and_keeps_an_unknown_local() {
+        let root = crate::test_scratch::scratch("check_plan", "audit_presence");
+        std::fs::write(root.join("present.rs"), b"").unwrap();
+        std::os::unix::fs::symlink("loop.txt", root.join("loop.txt")).unwrap();
+        let mut paths = AuditPaths::new(&root);
+        paths.inventory.set(Ok(["loop.txt", "missing.rs", "present.rs"].map(PathBuf::from).into())).unwrap();
+
+        let mut findings = Vec::new();
+        let rust = audit_branch(&mut findings, "Rust paths", || {
+            paths.for_globs(&["*.rs".into()], "paths")
+        }).unwrap();
+        assert_eq!(rust, Some(vec![PathBuf::from("present.rs")]));
+        assert_eq!(paths.presence.len(), 2);
+        assert!(findings.is_empty());
+
+        let text = audit_branch(&mut findings, "text paths", || {
+            paths.for_globs(&["*.txt".into()], "paths")
+        }).unwrap();
+        assert!(text.is_none());
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].contains("text paths") && findings[0].contains("loop.txt"));
+        assert_eq!(paths.presence.len(), 3);
+    }
+
+    #[test]
+    fn audit_inventory_failure_leaves_independent_findings_available() {
+        let root = crate::test_scratch::scratch("check_plan", "audit_walk_failure");
+        let mut paths = AuditPaths::new(&root);
+        let mut findings = Vec::new();
+        assert!(paths.for_globs(&[], "paths").unwrap().is_empty());
+        assert!(paths.inventory.get().is_none());
+        paths.inventory.set(Err(DevError::Build("injected inventory failure".into()))).unwrap();
+        assert!(audit_branch(&mut findings, "path selectors", || {
+            paths.for_globs(&["*.rs".into()], "paths")
+        }).unwrap().is_none());
+
+        let lints = LintsConfig {
+            allow: Vec::new(),
+            allow_exact: vec![SitedAllow::parse("clippy::too_many_lines@missing.rs").unwrap()],
+        };
+        findings.extend(absent_allow_exact_paths(&root, &lints));
+        assert_eq!(findings.len(), 2);
+        assert!(findings[0].contains("injected inventory failure"));
+        assert!(findings[1].contains("missing.rs") && findings[1].contains("absent"));
     }
 }

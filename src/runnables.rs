@@ -10,11 +10,12 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use crate::cargo::metadata::{self, Query};
 use crate::config::BinConfig;
 use crate::error::{DevError, EXIT_SUCCESS};
-use crate::launch::Receipt;
+use crate::launch::{Prepared, Receipt};
 use crate::output;
 use crate::output::child::PassthroughOutput;
 
@@ -309,9 +310,7 @@ pub fn cmd_run(
     // own to add once the program ran, so echoing it as a brokkr error and
     // exiting 1 only lost the code.
     let ended = run_cargo_with_env(&cargo_args, &env, Some(build_root), lock);
-    let code = report_runtime(&target.name, ended)?;
-    let receipt = prepared.as_ref().map(crate::launch::Prepared::receipt);
-    run_exit(&target.name, code, receipt)
+    finish_run(&target.name, ended, prepared.as_ref())
 }
 
 /// The launch plan for [`cmd_run`]'s `cargo run`, or `None` for a plain run
@@ -357,59 +356,55 @@ fn prepare_launch(
     }
 }
 
-/// The receipt determines whether the launch can forward the exit code.
-fn run_exit(name: &str, code: i32, receipt: Option<Receipt>) -> Result<(), DevError> {
+/// Classify the receipt before giving the child status a runtime label.
+fn runtime_line(
+    name: &str,
+    code: i32,
+    elapsed: Duration,
+    receipt: Option<&Receipt>,
+) -> Result<String, DevError> {
+    let duration = output::format_duration(elapsed);
     match receipt {
-        None | Some(Receipt::Started) => {}
-        // The helper said why on stderr; its 127 is not the program's.
-        Some(Receipt::Failed) => {
-            return Err(DevError::Reported(format!(
-                "brokkr-launch could not start {name}"
-            )));
-        }
-        // A missing receipt leaves the launch unverified. Cargo reports its
-        // own rebuild failures with 101. Pass that code through as on the
-        // plain path. A bypassing program can also return 101.
-        Some(Receipt::Missing) if code == CARGO_FAILED => {}
-        Some(Receipt::Missing) => {
-            return Err(DevError::Internal(format!(
-                "cargo ended (exit {code}) without running {name} through brokkr-launch, so what \
-                 ran and in which environment is unknown; did a cargo config change during the run?"
-            )));
-        }
-        Some(Receipt::Unreadable(e)) => {
-            return Err(DevError::Internal(format!(
-                "cannot read brokkr-launch's receipt for {name}: {e}"
-            )));
-        }
-    }
-    match code {
-        EXIT_SUCCESS => Ok(()),
-        code => Err(DevError::ExitCode(code)),
+        None | Some(Receipt::Exec) => Ok(format!("{name} finished after {duration} (exit {code})")),
+        Some(Receipt::SetupFailed | Receipt::ExecFailed) => Err(DevError::Reported(format!(
+            "brokkr-launch could not start {name}"
+        ))),
+        Some(Receipt::Arrived) => Err(DevError::Internal(format!(
+            "brokkr-launch recorded arrival for {name} without an exec or failure marker (exit {code})"
+        ))),
+        // Preserve Cargo's own exit code. Without a receipt, 101 alone
+        // cannot identify whether Cargo, the helper or another program ran.
+        Some(Receipt::Missing) if code == CARGO_FAILED => Ok(format!(
+            "cargo ended after {duration} with no launch receipt for {name} (exit {code})"
+        )),
+        Some(Receipt::Missing) => Err(DevError::Internal(format!(
+            "cargo ended (exit {code}) with no brokkr-launch receipt for {name}, so what ran and \
+             in which environment is unknown"
+        ))),
     }
 }
 
 /// The exit status cargo itself ends with on a failure of its own.
 const CARGO_FAILED: i32 = 101;
 
-/// `[run] NAME finished after X (exit CODE)` on stderr once a launched run
-/// ends with a code: the supervisor's time from the launch to the end, the
-/// build and the launch's preparation not counted. "finished", not "exited":
-/// on the plain path a non-zero code can be cargo's own, from a rebuild it
-/// failed. An interrupt or a signal death carries no timing out of the
-/// supervisor, so it says only how the run ended; a launch that never
-/// happened says nothing, its error being the report.
-fn report_runtime(name: &str, ended: Result<PassthroughOutput, DevError>) -> Result<i32, DevError> {
+/// Report the run's elapsed time and forward the exit code once the receipt,
+/// if expected, permits it. The supervisor handles signal deaths and stops.
+fn finish_run(
+    name: &str,
+    ended: Result<PassthroughOutput, DevError>,
+    prepared: Option<&Prepared>,
+) -> Result<(), DevError> {
     if matches!(ended, Err(DevError::Interrupted)) {
         output::run_msg(&format!("{name} interrupted"));
     }
     let ended = ended?;
     let code = ended.ending.exit_code().unwrap_or(EXIT_SUCCESS);
-    output::run_msg(&format!(
-        "{name} finished after {} (exit {code})",
-        output::format_duration(ended.elapsed)
-    ));
-    Ok(code)
+    let receipt = prepared.map(Prepared::receipt).transpose()?;
+    output::run_msg(&runtime_line(name, code, ended.elapsed, receipt.as_ref())?);
+    match code {
+        EXIT_SUCCESS => Ok(()),
+        code => Err(DevError::ExitCode(code)),
+    }
 }
 
 /// A snapshot with its build recipe still available for a launch probe.
@@ -471,8 +466,7 @@ pub(crate) fn cmd_run_built(
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let ended =
         output::child::run_passthrough_full_env(&outer.path, &arg_refs, run_dir, &env, lock);
-    let code = report_runtime(&name, ended)?;
-    run_exit(&name, code, None)
+    finish_run(&name, ended, None)
 }
 
 /// `brokkr build [NAME]`: build the target in `build_root` - the live tree,
@@ -523,11 +517,10 @@ fn build_config(
 /// package, target name and whether it is an example.
 ///
 /// Read fresh rather than through the invocation's metadata cache: a bench
-/// resolves once per arm, and the cache would hand every later arm the first
-/// arm's answer - a failed query (a spawn or resource failure the next arm
-/// might not meet) failing them all, and a live-tree edit between arms (a
-/// second package gaining the same target name, which must refuse) unseen,
-/// even by an arm whose own tree reads clean.
+/// resolves once per arm, and the cache keeps the first successful snapshot,
+/// so a live-tree edit between arms (a second package gaining the same
+/// target name, which must refuse) would go unseen, even by an arm whose own
+/// tree reads clean. A failed query is not cached either way.
 pub(crate) fn resolve_build_target(
     build_root: &Path,
     cfg: Option<&BinConfig>,
@@ -987,39 +980,49 @@ mod tests {
 
     #[test]
     fn plain_and_confirmed_launches_forward_the_program_exit() {
-        for receipt in [None, Some(Receipt::Started)] {
-            assert!(run_exit("app", 0, receipt).is_ok());
-        }
-        for code in [1, 10, 42, 101, 124, 127, 130, 255] {
-            for receipt in [None, Some(Receipt::Started)] {
-                let result = run_exit("app", code, receipt);
-                let verdict = ProcessVerdict::from_result(&result);
-                assert!(matches!(verdict, ProcessVerdict::SilentExit(_)));
-                assert_eq!(verdict.code(), code);
+        let elapsed = Duration::from_millis(42);
+        for code in [0, 1, 10, 42, 101, 124, 127, 130, 255] {
+            for receipt in [None, Some(Receipt::Exec)] {
+                assert_eq!(
+                    runtime_line("app", code, elapsed, receipt.as_ref()).ok(),
+                    Some(format!("app finished after 42ms (exit {code})"))
+                );
             }
+            let ended = PassthroughOutput {
+                ending: output::child::Ending::Exited(code),
+                elapsed,
+            };
+            let result = finish_run("app", Ok(ended), None);
+            let verdict = ProcessVerdict::from_result(&result);
+            assert_eq!(verdict.code(), code);
         }
     }
 
     #[test]
-    fn receipt_failures_keep_the_cargo_failure_exception() {
-        assert!(matches!(
-            run_exit("app", 101, Some(Receipt::Missing)),
-            Err(DevError::ExitCode(101))
-        ));
-        assert!(matches!(
-            run_exit("app", 127, Some(Receipt::Failed)),
-            Err(DevError::Reported(message)) if message == "brokkr-launch could not start app"
-        ));
-        for code in [0, 42, 127] {
+    fn unverified_handoffs_never_narrate_the_program_finishing() {
+        let elapsed = Duration::from_millis(42);
+        let line = |code, receipt| runtime_line("app", code, elapsed, Some(&receipt));
+        assert_eq!(
+            line(101, Receipt::Missing).as_deref().ok(),
+            Some("cargo ended after 42ms with no launch receipt for app (exit 101)")
+        );
+        for state in [Receipt::SetupFailed, Receipt::ExecFailed] {
             assert!(matches!(
-                run_exit("app", code, Some(Receipt::Missing)),
-                Err(DevError::Internal(message)) if message.contains(&format!("(exit {code})"))
+                line(127, state),
+                Err(DevError::Reported(message)) if message == "brokkr-launch could not start app"
             ));
         }
-        let unreadable = Receipt::Unreadable(std::io::Error::other("test read error"));
+        for code in [0, 42, 127] {
+            assert!(matches!(
+                line(code, Receipt::Missing),
+                Err(DevError::Internal(message))
+                    if message.contains("no brokkr-launch receipt")
+                        && message.contains(&format!("(exit {code})"))
+            ));
+        }
         assert!(matches!(
-            run_exit("app", 101, Some(unreadable)),
-            Err(DevError::Internal(message)) if message.contains("test read error")
+            line(101, Receipt::Arrived),
+            Err(DevError::Internal(message)) if message.contains("recorded arrival")
         ));
     }
 

@@ -165,9 +165,10 @@ retries, which is idempotent by the run uuid.
 
 This layer answers `GET /bench`, never the worker. The answer has the
 server, its version and protocol, `build`, `stamp` and an echoed `probe`
-(Deploy, below). `stamp` is the `.brokkr.build_info` line, read once from
-`/proc/self/exe` through the shared `src/elf_section.rs`, and omitted when
-the executable has none. Every answer the service composes has
+(Deploy, below). The server reads `.brokkr.build_info` once from
+`/proc/self/exe` using the shared codec and reader in `src/elf_section.rs`.
+It sends the validated stamp line without its final newline. It omits
+`stamp` when the section is absent or unreadable. Every answer has
 `Cache-Control: no-store`, since a replayed identity could report a build
 no live process runs.
 

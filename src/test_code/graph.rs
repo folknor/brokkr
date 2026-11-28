@@ -104,7 +104,6 @@ pub(crate) fn workspace_roots(root: &Path) -> Result<Vec<Root>, DevError> {
         .iter()
         .filter(|p| metadata.workspace_members.contains(&p.id))
         .flat_map(|p| &p.targets)
-        .filter(|t| !t.src_path.is_empty())
         .map(|t| Root {
             path: PathBuf::from(&t.src_path),
             test: !t.kind.is_empty() && t.kind.iter().all(|k| k == "test"),

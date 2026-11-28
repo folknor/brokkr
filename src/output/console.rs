@@ -46,11 +46,9 @@ pub fn is_quiet() -> bool {
 // prefixed printer has to go through them: a persistent line written past a
 // drawn status line without clearing it first garbles both.
 //
-// Two locks, never nested: the log writer and the renderer. The watchdog must
-// reach `exit(124)` whatever state either is in, so its path (`error_forced`)
-// only ever try-locks, skipping a busy destination. Late bookkeeping warnings
-// use the same bounded mutex policy, but write straight to stderr when the
-// renderer stays busy rather than dropping the warning.
+// Two locks, never nested: the log writer and the renderer. Forced output
+// bounds acquisition of those mutexes. File writes, stream locks and stream
+// writes can still block, so watchdog timers run separately from output.
 
 struct Renderer {
     status: Option<String>,
@@ -203,8 +201,8 @@ fn prefixed(prefix: &str, msg: &str) -> String {
     out
 }
 
-/// Append to the run log, if one is open. `forced` try-locks rather than
-/// waiting (the watchdog path).
+/// Append to the run log, if one is open. `forced` bounds the wait for the
+/// mutex. The write itself can still block.
 fn log_write(text: &str, forced: bool) {
     log_write_bytes(text.as_bytes(), forced);
 }
@@ -235,7 +233,7 @@ fn log_write_bytes(text: &[u8], forced: bool) {
     }
 }
 
-/// Try a lock for about a second, then give up. For the watchdog only.
+/// Try a console or log mutex for about a second, then give up.
 fn lock_patiently<T>(m: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
     for _ in 0..100 {
         match m.try_lock() {
@@ -268,6 +266,14 @@ fn render(r: &mut Renderer, stream: Stream, text: &[u8]) {
     } else {
         stream
     };
+    // A stderr-only write needs stdout only to clear or draw a status line.
+    if matches!(stream, Stream::Err)
+        && !r.drawn
+        && (!STATUS_ENABLED.load(Ordering::Relaxed) || r.status.is_none())
+    {
+        render_stderr(text);
+        return;
+    }
     let mut out = std::io::stdout().lock();
     if r.drawn {
         out.write_all(b"\r\x1b[2K").ok();
@@ -280,9 +286,7 @@ fn render(r: &mut Renderer, stream: Stream, text: &[u8]) {
         Stream::Err => {
             // Order the clear before the stderr write on a shared terminal.
             out.flush().ok();
-            let mut err = std::io::stderr().lock();
-            err.write_all(text).ok();
-            err.flush().ok();
+            render_stderr(text);
         }
     }
     if STATUS_ENABLED.load(Ordering::Relaxed)
@@ -292,6 +296,13 @@ fn render(r: &mut Renderer, stream: Stream, text: &[u8]) {
         r.drawn = true;
     }
     out.flush().ok();
+}
+
+fn render_stderr(text: &[u8]) {
+    use std::io::Write;
+    let mut err = std::io::stderr().lock();
+    err.write_all(text).ok();
+    err.flush().ok();
 }
 
 /// Print an already-prefixed block to `stream` and tee it to the run log.
@@ -330,16 +341,14 @@ fn emit_tag(tag: &str, msg: &str) {
     emit(&tag_prefix(tag), msg);
 }
 
-/// [`error`] for the watchdog: never waits on either lock for long, so the
-/// caller always reaches its `exit`. A renderer held for that long is a
-/// thread blocked writing to a stdout nobody is reading - and that thread
-/// also holds std's own stdout lock, so writing around it would block just
-/// the same. The message is skipped on stdout then, and survives in the log.
+/// A shutdown error on stderr, so a late message leaves the JSON trailer
+/// intact. The waits for the log and renderer mutexes are bounded, but the
+/// writes can still block. Skip a busy renderer.
 pub fn error_forced(msg: &str) {
     let text = prefixed("[error]   ", msg);
     log_write(&text, true);
     if let Some(mut r) = lock_patiently(&RENDER) {
-        render(&mut r, Stream::Out, text.as_bytes());
+        render(&mut r, Stream::Err, text.as_bytes());
     }
 }
 
@@ -550,8 +559,8 @@ pub(crate) fn startup_warn(msg: &str) {
 }
 
 /// A late bookkeeping warning on stderr, with bounded log and renderer waits.
-/// For lock metadata and late history writes: shutdown must not wait on a
-/// renderer held by another thread, and stdout may already end in JSON.
+/// For lock metadata and late history writes, when stdout may already end in
+/// JSON. A busy renderer can be bypassed through stderr.
 /// This is ordinary thread code, never an async signal handler.
 pub fn warn_forced(msg: &str) {
     if !msg.is_empty() {
@@ -565,7 +574,7 @@ fn render_shutdown_warning(text: &str) {
     if let Some(mut r) = lock_patiently(&RENDER) {
         render(&mut r, Stream::Err, text.as_bytes());
     } else {
-        // A renderer held elsewhere must not swallow the warning.
+        // Give the warning a chance on stderr. Its lock and write can block.
         use std::io::Write;
         std::io::stderr().lock().write_all(text.as_bytes()).ok();
     }
@@ -763,6 +772,44 @@ mod channel_tests {
             assert!(stderr.contains(message));
             assert!(!stdout.contains(message));
         }
+    }
+
+    #[test]
+    fn forced_errors_use_stderr_while_stdout_is_locked() {
+        const CHILD: &str = "BROKKR_OUTPUT_FORCED_ERROR_TEST_CHILD";
+        const RECORD: &str = r#"{"type":"summary"}"#;
+        const DEADLINE: &str = "late watchdog error";
+        if std::env::var_os(CHILD).is_some() {
+            try_data_stdout(RECORD).unwrap();
+            let (locked, ready) = std::sync::mpsc::channel();
+            let (release, finished) = std::sync::mpsc::channel();
+            let holder = std::thread::spawn(move || {
+                let _stdout = std::io::stdout().lock();
+                locked.send(()).unwrap();
+                finished.recv_timeout(Duration::from_secs(5)).is_ok()
+            });
+            ready.recv().unwrap();
+            error_forced(DEADLINE);
+            release.send(()).ok();
+            assert!(holder.join().unwrap(), "stderr waited for the stdout lock");
+            return;
+        }
+        let captured = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "output::console::channel_tests::forced_errors_use_stderr_while_stdout_is_locked",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(captured.status.success());
+        let stdout = String::from_utf8(captured.stdout).unwrap();
+        let stderr = String::from_utf8(captured.stderr).unwrap();
+        // libtest also writes harness output to stdout.
+        assert!(stdout.lines().any(|line| line == RECORD));
+        assert!(!stdout.contains(DEADLINE));
+        assert!(stderr.contains(DEADLINE));
     }
 
     #[test]

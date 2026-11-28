@@ -1,11 +1,12 @@
 //! Version information from the rustc selected for a project directory.
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
 use crate::error::DevError;
 use crate::output;
+
+use super::metadata::{ProbeCache, ProbeContext};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RustcInfo {
@@ -14,43 +15,16 @@ pub(crate) struct RustcInfo {
     pub(crate) commit_hash: Option<String>,
 }
 
-type CachedLoad = Result<Arc<RustcInfo>, Arc<DevError>>;
+static CACHE: OnceLock<ProbeCache<(ProbeContext, Vec<String>), RustcInfo>> = OnceLock::new();
 
-static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedLoad>>> = OnceLock::new();
-
-/// Read the toolchain rustup selects from `root`, once per root in this
-/// invocation. Running in the project directory is essential: a pinned
-/// toolchain is selected from the directory tree, not from brokkr's caller.
+/// Read the `rustc` on `PATH` from `root`. A rustup proxy selects its
+/// toolchain from that directory tree.
 pub(crate) fn load(root: &Path) -> Result<Arc<RustcInfo>, DevError> {
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut cache = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(cached) = cache.get(root) {
-        return match cached {
-            Ok(info) => Ok(Arc::clone(info)),
-            Err(error) => Err(clone_error(error)),
-        };
-    }
-
-    let result = load_uncached(root).map(Arc::new);
-    let cached_result = match &result {
-        Ok(info) => Ok(Arc::clone(info)),
-        Err(error) => Err(Arc::new(clone_error(error))),
-    };
-    cache.insert(root.to_owned(), cached_result);
-    result
+    load_selected(root, "rustc", &[])
 }
 
-/// What a compiler selection is keyed by: the directory it runs in, the
-/// command (a wrapper chain, the compiler last), and the env it runs under.
-type SelectedKey = (PathBuf, Vec<String>, Vec<(String, String)>);
-
-static SELECTED: OnceLock<Mutex<HashMap<SelectedKey, CachedLoad>>> = OnceLock::new();
-
 /// As [`load`], for a compiler chosen by cargo's own precedence rather than
-/// the `rustc` on `PATH` (a sweep's `RUSTC`, `build.rustc`): `program` run in
-/// `root` under `env`, once per distinct triple of the three.
+/// the `rustc` on `PATH` (a sweep's `RUSTC`, `build.rustc`).
 pub(crate) fn load_selected(
     root: &Path,
     program: &str,
@@ -61,60 +35,19 @@ pub(crate) fn load_selected(
 
 /// As [`load_selected`], through a wrapper chain as cargo runs it: `chain`'s
 /// first word is spawned with the rest, then `-vV`, as arguments.
+/// Reuse a successful report only for the same root, command and environment.
+/// Callers changing the toolchain on disk need a fresh [`query_chain`].
 pub(crate) fn load_chain(
     root: &Path,
     chain: &[String],
     env: &[(&str, &str)],
 ) -> Result<Arc<RustcInfo>, DevError> {
-    let Some((program, prefix)) = chain.split_first() else {
-        return Err(DevError::Internal("empty compiler chain".into()));
-    };
-    let key: SelectedKey = (
-        root.to_owned(),
-        chain.to_vec(),
-        env.iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect(),
-    );
-    let cache = SELECTED.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut cache = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(cached) = cache.get(&key) {
-        return match cached {
-            Ok(info) => Ok(Arc::clone(info)),
-            Err(error) => Err(clone_error(error)),
-        };
-    }
-    let mut args: Vec<&str> = prefix.iter().map(String::as_str).collect();
-    args.push("-vV");
-    let result = output::run_captured_with_env(program, &args, root, env)
-        .and_then(|captured| parse_captured(program, &captured))
-        .map(Arc::new);
-    let cached_result = match &result {
-        Ok(info) => Ok(Arc::clone(info)),
-        Err(error) => Err(Arc::new(clone_error(error))),
-    };
-    cache.insert(key, cached_result);
-    result
-}
-
-fn clone_error(error: &DevError) -> DevError {
-    match error {
-        DevError::Build(message) => DevError::Build(message.clone()),
-        DevError::Io(error) => DevError::Io(std::io::Error::new(error.kind(), error.to_string())),
-        DevError::Spawn { program, error } => DevError::Spawn {
-            program: program.clone(),
-            error: std::io::Error::new(error.kind(), error.to_string()),
-        },
-        DevError::Interrupted => DevError::Interrupted,
-        other => DevError::Build(other.to_string()),
-    }
-}
-
-fn load_uncached(root: &Path) -> Result<RustcInfo, DevError> {
-    let captured = output::run_captured("rustc", &["-vV"], root)?;
-    parse_captured("rustc", &captured)
+    let key = (ProbeContext::new(root, env), chain.to_vec());
+    CACHE.get_or_init(ProbeCache::new).get_or_probe(key, || {
+        query_chain(chain, |program, args| {
+            output::run_captured_with_env(program, args, root, env)
+        })
+    })
 }
 
 /// The `-vV` report of `chain` (the compiler last), spawned by `spawn` with

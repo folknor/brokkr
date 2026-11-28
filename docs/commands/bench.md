@@ -88,9 +88,11 @@ is in `brokkr man bench-config` (Binding params).
 
 Bare `brokkr bench` lists each bench with its version and the first
 non-blank line of its description, when it has them (`brokkr man
-bench-config`, Annotations). The listing, `NAME --help` and a refused NAME
-or param take no brokkr lock and write no run log, so they answer while a
-check or bench runs.
+bench-config`, Annotations). Give NAME with the options above except
+`--test`. The listing, `NAME --help`, and errors brokkr can detect from the
+options, bench names and param syntax take no lock and write no run log.
+A real run takes the lock before binding param values and checking the
+resulting schedule.
 
 `NAME --help` shows the bench's annotations under its name, with multi-line
 text indented under its field, then its build settings. It then lists each
@@ -102,24 +104,24 @@ path they lead to. A path with no keys names the host only when it lies
 under `datasets` or `host`, the tables that differ by host (`brokkr man
 bench-config`, Binding params).
 
-brokkr refuses these before anything runs, and stores nothing, in this
-order:
+brokkr refuses the invocation and stores nothing for any of these reasons.
 
-1. a param refusal in any arm: a `required` param not given among them, or
-   a value not among its `choices`
-2. a bench whose `validated` params have no `validate()` to check them
-3. a `validate()` that refuses any arm (see Validate), or an `fstrim()`
-   that refuses or answers wrongly in any arm (see Trimming scratch)
-4. an arm whose `fstrim()` answers true on a host whose `brokkr-fstrim`
-   helper can't trim, and under `--rounds` a workload whose competitors
-   don't all answer alike
-5. a bound input another reservation writes, or whose pin doesn't match.
-   brokkr reserves every arm's inputs for reading, then hashes them, after
-   the script is read and the store opened, before any build.
-6. a live `brokkr serve` server, since a serving process perturbs the
-   measurement (`brokkr man serve`)
-7. a `--commit` that names no commit
-8. a preflight that refuses any arm (see Preflight)
+- a param refusal in any arm, such as a missing `required` param or a value
+  outside its `choices`
+- a `script_file` that names a directory or a script brokkr can't load
+- a bench whose `validated` params have no `validate()` to check them
+- a `validate()` that refuses any arm (see Validate), or an `fstrim()` that
+  refuses or answers wrongly in any arm (see Trimming scratch)
+- an arm whose `fstrim()` answers true on a host whose `brokkr-fstrim`
+  helper can't trim, or a `--rounds` workload whose competitors disagree
+- a refused scratch placement (see Iteration directory)
+- a local store that can't open or a results server that fails its identity
+  check (see Destination)
+- a bound input another reservation writes, or whose pin doesn't match
+- a live `brokkr serve` server, since a serving process perturbs the
+  measurement (`brokkr man serve`)
+- a `--commit` that names no commit
+- a preflight that refuses any arm (see Preflight)
 
 From there on brokkr stores every attempt, a worktree that couldn't be set
 up included.
@@ -190,7 +192,7 @@ These rules apply to the hook:
   too. It returns exactly one boolean; anything else is an `fstrim script
   error` that refuses the invocation, and `fail(reason)` refuses it as
   `fstrim refused`.
-- `--dry-run` names each arm that trims and checks nothing on the host.
+- `--dry-run` names each arm that trims and skips the trim helper check.
 - A run with any arm that trims needs the `brokkr-fstrim` helper (`brokkr
   man fstrim`). brokkr checks it before anything is built, and refuses
   the invocation when it can't trim.
@@ -389,26 +391,27 @@ These rules apply to modules:
 
 ## Dry run
 
-`brokkr bench --dry-run NAME PARAMS` checks an invocation the way a run
-would, up to the build, and stops. It:
+`brokkr bench --dry-run NAME PARAMS` checks the planned invocation and
+prints what it would do. brokkr makes these checks before printing the plan.
 
-1. binds every arm (`brokkr man bench-config`, Binding params) and
-   validates it (see Validate)
-2. resolves the commit
-3. checks every bound input's shape and hashes every pinned one against its
-   pin
-4. prints one line naming what each arm would build, and one per arm naming
-   its params and, for a bench with `rustflags`, the tokens it resolved
-5. prints `ok`
+- Binds every arm (`brokkr man bench-config`, Binding params) and validates
+  it (see Validate).
+- Resolves the commit.
+- Checks every bound input's shape and hashes every pinned one against its
+  pin.
+- Checks where brokkr would put the iteration directory (see Iteration
+  directory).
+
+brokkr prints what each arm would build, each arm's params and any resolved
+`rustflags` tokens, then prints `ok`.
 
 It opens no results store, reserves no input, builds and stores nothing,
 and takes no lock, so you can check a queue while a bench runs. It can use
 existing hash cache entries and leaves the cache untouched. An input can
-change while the dry run checks it. It runs
-no preflight, which may launch programs and so is the run's to make; a
-`preflight not run` line says one was skipped. A dry run that passes says
-the bench takes the invocation. Finding out about the host, the build and
-the inputs as they are when it runs is the run's job.
+change while the dry run checks it. Without `--rounds`, `preflight not run`
+marks a declared preflight that the dry run skips. The real run checks the
+destination, runs preflight, builds and checks lease admission. A dry run's
+`ok` covers the checks above.
 
 ## Contract tests
 
@@ -1265,6 +1268,11 @@ brokkr refuses a `scratch` inside the project's `.brokkr/` unless it is
 removes by fixed name, such as a tool install or cache under the data dir,
 is a misplacement the protections don't cover.
 
+Before the build, and during `--dry-run`, brokkr warns if it sees a file or
+another filesystem obstacle at the iteration container path. A preflight or
+build can prepare scratch. brokkr creates the directory and checks lease
+admission when the iteration starts.
+
 ## Stored runs
 
 brokkr stores every attempted run, a failed build or an interrupted
@@ -1338,7 +1346,9 @@ are its own. The pairing key doesn't include the schedule.
 brokkr opens the store before anything is built: the local `bench.db`, or
 with `results_server` set, it checks that the server answers with this
 brokkr's protocol. A server that can't be reached fails the command before
-any measurement.
+any measurement. The server decides whether it can accept and store a run
+when brokkr publishes it. `--dry-run` skips opening the database and
+contacting the server.
 
 Publishing retries what may succeed on a repeat:
 

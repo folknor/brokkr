@@ -27,10 +27,11 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use super::{
-    Attempt, BenchArgs, Destination, find, freeze, hold_inputs, host, iteration_container,
-    measurement_of, not_run, preflight_arms, publish_arm, unix_ms, validate,
+    Attempt, BenchArgs, Destination, Target, check_measurement, find, freeze, hold_inputs, host,
+    iteration_container, not_run, preflight_arms, publish_arm, unix_ms, validate,
 };
 use crate::bench::{lua, params, store, view};
+use crate::config::bench::Bench;
 use crate::error::DevError;
 use crate::output;
 use crate::project::Detection;
@@ -78,24 +79,41 @@ struct Planned<'a> {
 
 pub(super) fn run(
     args: &BenchArgs,
-    names: &str,
+    intent: Intent<'_>,
     detection: &Detection,
     invocation: &crate::db::RunInvocation,
 ) -> Result<(), DevError> {
-    let mut planned = plan_invocation(args, names, detection)?;
+    let mut planned = plan_invocation(args, intent, detection)?;
+    let container = iteration_container(detection, &planned.hostname)?;
     if args.dry_run {
         return dry_run(&mut planned, detection);
     }
-    execute(planned, detection, invocation)
+    execute(planned, container, detection, invocation)
 }
 
-/// Every bench named, each once, and the one axis the competitors are on.
-fn benches_of<'a>(
-    args: &BenchArgs,
-    names: &str,
-    detection: &'a Detection,
-) -> Result<Vec<&'a crate::config::bench::Bench>, DevError> {
-    if args.rounds.is_some_and(|n| n.get() > store::MAX_ROUNDS) {
+enum Axis<'a> {
+    Param(&'a str),
+    Build,
+    Bench,
+}
+
+pub(super) struct Intent<'a> {
+    names: &'a str,
+    count: NonZeroU32,
+    axis: Axis<'a>,
+    targets: Vec<Target<'a>>,
+    measurement: store::Measurement,
+}
+
+/// Check the one axis and parse every target before dispatch takes a hold.
+pub(super) fn intent<'a>(
+    args: &'a BenchArgs,
+    names: &'a str,
+    count: NonZeroU32,
+    declared: &'a BTreeMap<String, Bench>,
+    measurement: store::Measurement,
+) -> Result<Intent<'a>, DevError> {
+    if count.get() > store::MAX_ROUNDS {
         return Err(DevError::Usage(format!(
             "--rounds takes at most {}",
             store::MAX_ROUNDS
@@ -114,25 +132,68 @@ fn benches_of<'a>(
                 "bench {names}: {name} is listed twice"
             )));
         }
-        benches.push(find(&detection.config.benches, name)?);
+        benches.push(find(declared, name)?);
     }
-    let axes = [
+    let axis = match (
         benches.len() > 1,
         args.commits.len() > 1,
-        args.versus.is_some(),
-    ];
-    match axes.iter().filter(|a| **a).count() {
-        1 => Ok(benches),
-        0 => Err(DevError::Usage(
-            "--rounds needs competitors on one axis: --versus PARAM with that param's values, \
-             --commit given more than once, or NAME a comma list of benches"
-                .into(),
+        args.versus.as_deref(),
+    ) {
+        (true, false, None) => Axis::Bench,
+        (false, true, None) => Axis::Build,
+        (false, false, Some(param)) => Axis::Param(param),
+        (false, false, None) => {
+            return Err(DevError::Usage(
+                "--rounds needs competitors on one axis: --versus PARAM with that param's values, \
+                 --commit given more than once, or NAME a comma list of benches"
+                    .into(),
+            ));
+        }
+        _ => {
+            return Err(DevError::Usage(
+                "--rounds takes competitors on one axis only: --versus, several --commit or a \
+                 bench list, not more than one of them"
+                    .into(),
+            ));
+        }
+    };
+    for bench in &benches {
+        check_measurement(bench, measurement)?;
+    }
+    let mut targets = Vec::with_capacity(benches.len());
+    for bench in benches {
+        let given =
+            params::parse(bench, &args.params).map_err(|error| shared_params(error, &axis))?;
+        if given.help {
+            return Err(DevError::Usage(format!(
+                "bench {}: --help describes a bench without --rounds",
+                bench.name
+            )));
+        }
+        if let Axis::Param(param) = &axis {
+            plan::check_versus(bench, &given, param)?;
+        }
+        targets.push(Target { bench, given });
+    }
+    Ok(Intent {
+        names,
+        count,
+        axis,
+        targets,
+        measurement,
+    })
+}
+
+fn shared_params(error: DevError, axis: &Axis<'_>) -> DevError {
+    match (error, axis) {
+        (DevError::Usage(why), Axis::Bench) => DevError::Usage(format!(
+            "{why}; the params after a bench list are bound by every bench in it, so a param \
+             only some take cannot be given"
         )),
-        _ => Err(DevError::Usage(
-            "--rounds takes competitors on one axis only: --versus, several --commit or a bench \
-             list, not more than one of them"
-                .into(),
+        (DevError::Config(why), Axis::Bench) => DevError::Config(format!(
+            "{why}; the params after a bench list are bound by every bench in it"
         )),
+        (other, _) => other,
     }
 }
 
@@ -180,46 +241,26 @@ fn resolve_commits(
 /// when any of it fails.
 fn plan_invocation<'a>(
     args: &BenchArgs,
-    names: &'a str,
+    Intent {
+        names,
+        count,
+        axis,
+        targets,
+        measurement,
+    }: Intent<'a>,
     detection: &'a Detection,
 ) -> Result<Planned<'a>, DevError> {
-    let benches = benches_of(args, names, detection)?;
-    let mut measurement = None;
-    for bench in &benches {
-        let this = measurement_of(args, bench)?;
-        measurement.get_or_insert(this);
-    }
-    let measurement = measurement.unwrap_or(store::Measurement::Timing);
     let hostname = crate::config::hostname()?;
     let view = view::build(
         detection.config_sources.composed(),
         &hostname,
         detection.project_root.as_path(),
     );
-    let mut entries = Vec::with_capacity(benches.len());
+    let mut entries = Vec::with_capacity(targets.len());
     let mut config = None;
-    let listed = benches.len() > 1;
-    // A bench list binds one set of params in every bench: one a bench does
-    // not take, or a required one it lacks, refuses the list.
-    let shared = |error: DevError| match error {
-        DevError::Usage(why) if listed => DevError::Usage(format!(
-            "{why}; the params after a bench list are bound by every bench in it, so a param \
-             only some take cannot be given"
-        )),
-        DevError::Config(why) if listed => DevError::Config(format!(
-            "{why}; the params after a bench list are bound by every bench in it"
-        )),
-        other => other,
-    };
-    for bench in benches {
-        let given = params::parse(bench, &args.params).map_err(shared)?;
-        if given.help {
-            return Err(DevError::Usage(format!(
-                "bench {}: --help describes a bench without --rounds",
-                bench.name
-            )));
-        }
-        let arms = params::bind(bench, &given, &view).map_err(shared)?;
+    for Target { bench, given } in targets {
+        let arms =
+            params::bind(bench, &given, &view).map_err(|error| shared_params(error, &axis))?;
         let frozen = freeze(bench)?;
         let (this, labels, validated, trims) = validate(&bench.name, bench, &view, &frozen, &arms)?;
         config.get_or_insert(this);
@@ -235,10 +276,10 @@ fn plan_invocation<'a>(
     }
     let config = config.ok_or_else(|| DevError::Internal("--rounds bound no bench".into()))?;
     let (commits, commit_labels) = resolve_commits(args, detection)?;
-    let grid = match (&args.versus, args.commits.len() > 1) {
-        (Some(name), _) => plan::by_param(&entries[0], name, &entries[0].bench.name)?,
-        (None, true) => plan::by_build(&entries[0], &commit_labels)?,
-        (None, false) => plan::by_bench(&entries)?,
+    let grid = match axis {
+        Axis::Param(param) => plan::by_param(&entries[0], param)?,
+        Axis::Build => plan::by_build(&entries[0], &commit_labels)?,
+        Axis::Bench => plan::by_bench(&entries)?,
     };
     trims_agree(&grid, &entries)?;
     // One build per distinct tree and cargo request, in the order the cells
@@ -268,7 +309,7 @@ fn plan_invocation<'a>(
         axis: grid.axis.clone(),
         competitors: grid.competitors.clone(),
         workloads: grid.workloads.clone(),
-        rounds: args.rounds.map_or(1, NonZeroU32::get),
+        rounds: count.get(),
         builds: build_of,
     };
     within_slots(&plan)?;
@@ -535,11 +576,11 @@ impl Run<'_, '_> {
 
 fn execute(
     mut planned: Planned<'_>,
+    container: PathBuf,
     detection: &Detection,
     invocation: &crate::db::RunInvocation,
 ) -> Result<(), DevError> {
     // Opened, or probed, before anything is built or run.
-    let container = iteration_container(detection, &planned.hostname)?;
     let mut destination = Destination::open(&detection.config)?;
     let every_arm: Vec<params::Bound> = planned
         .entries

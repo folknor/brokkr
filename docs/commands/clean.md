@@ -67,8 +67,8 @@ anything does:
 
 | state | what limits it |
 | --- | --- |
-| `.brokkr/check-logs/` | each new log prunes its kind to the newest 10, best effort; a single log's size is not capped. The `bench-` logs an older `brokkr crit` wrote under its old name belong to no kind, so nothing prunes them |
-| `.brokkr/accounting/` | each new check run prunes to the newest 10, itself among them, best effort; a plan or journal's size is not capped |
+| `.brokkr/check-logs/` | see "Run log" in `brokkr man check` for the count and byte limits |
+| `.brokkr/accounting/` | each new accounting run prunes recognized runs to at most ten directories and 512 MiB, best effort. The budget reserves a directory and the full byte allowance for the current run |
 | `$XDG_DATA_HOME/brokkr/history.db` | nothing: every invocation, never pruned |
 | `$XDG_DATA_HOME/brokkr/bench.db` | nothing: every attempted run with its evidence, never pruned |
 | `SCRATCH/bench-iterations/` | each script-bench iteration's directory goes with its lease, at its end or, after a crash, once nothing holding its reservation runs; the empty container stays |
@@ -77,7 +77,7 @@ anything does:
 | `.brokkr/pbfhogg-capabilities` | not read or written; safe to delete |
 | `.brokkr/worktrees.toml` | cutting a new `--commit` worktree drops the vanished records of that checkout only; nothing else does |
 | `.brokkr/parallel-timings.toml` | each parallel sweep's write drops test records unobserved for 30 days, and a binary or entry left empty; safe to delete, at the cost of estimated allocations until the tests run again |
-| `.brokkr/.sidecar.lock`, `.gitignore` | one small file each; the lock persists, and an existing `.gitignore` is never rewritten |
+| `.brokkr/.sidecar.lock`, `.gitignore` | one small file each. The lock persists. Marker setup publishes a complete file, keeps any existing marker, and warns if `.brokkr` is a symlink |
 
 Some files exist only while their writer runs, and a writer killed with
 SIGKILL leaves them behind. Only commands that hold the brokkr lock make
@@ -110,6 +110,8 @@ Nothing sweeps these, and they can accumulate:
   cache, `worktrees.toml` and others), removed once the replacement is
   published. Their writers don't all share one exclusion, and a lockless
   `brokkr env` writes the hash cache, so no sweep can prove one dead.
+- `.brokkr/.gitignore.tmp-PID-TOKEN`, a staged self-ignore marker.
+  Marker setup removes its staging file when it finishes.
 - `.brokkr/hotpath-report.json`, at most one: each hotpath capture removes
   it before and after the run.
 
@@ -193,8 +195,11 @@ The run-artefact trees clean removes, through the reservation gate, are:
   the staging a Chrome capture is written to before it is published into
   `fixtures/ID/`; the published references are never cleaned
 
-Hung-test snapshots also prune their oldest directories as new diagnostics
-arrive, so they keep a bounded recent history even between cleans.
+When brokkr writes a new hung-test snapshot, it keeps it and prunes the
+oldest snapshot directories, best effort.
+
+Clean also removes retired generations under `.brokkr/serve/`, including
+their logs. Starting a new serve sweeps retired generations of that name.
 
 If persistent worktrees exist, a routine clean names them and points at
 `--worktrees` rather than removing them. A routine clean that finds nothing
@@ -271,7 +276,8 @@ dir: about 1.3 GB apiece on the nautilus workload.
 
 ## dry-run
 
-`--dry-run` lists cleanup candidates without taking the global lock.
+`--dry-run` lists cleanup candidates without taking the global lock or
+creating the project's `.brokkr/` directory.
 Brokkr reads the current filesystem and counts entries that match the
 maintenance sweep. Those entries can still have live writers. The preview
 includes only serve generations that are already retired.

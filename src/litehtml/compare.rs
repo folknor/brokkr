@@ -369,7 +369,7 @@ mod tests {
     use std::collections::HashSet;
 
     use super::*;
-    use crate::visual::status::DEFAULT_REGRESSION_TOLERANCE;
+    use crate::visual::policy::DEFAULT_REGRESSION_TOLERANCE;
 
     const PREPARE_JS: &str = include_str!("../../scripts/litehtml-prepare/prepare.js");
 

@@ -11,12 +11,17 @@
 //!   shared by the convention scanners. Its byte cache is keyed by canonical
 //!   file identity, so every spelling of one file (a symlink, `..`, an
 //!   absolute path outside the root the test-code classifier reaches) reads
-//!   the same bytes. `present_files` is the list less what `presence`
-//!   observes absent.
+//!   the same bytes. `presence` observes whether a listed path still
+//!   exists, since git keeps listing an unstaged deletion.
 
 use std::collections::{HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+use crate::error::DevError;
 
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::panic)]
@@ -97,6 +102,14 @@ pub(crate) struct TreeSnapshot {
     unstaged: Option<HashSet<PathBuf>>,
 }
 
+/// Bytes read for repair and the opened target they came from. Keeping the
+/// descriptor open prevents the inode from being reused before the write.
+pub(crate) struct EditSource {
+    key: PathBuf,
+    file: File,
+    pub(crate) bytes: Arc<[u8]>,
+}
+
 impl TreeSnapshot {
     pub(crate) fn load(project_root: &Path) -> Result<Self, crate::error::DevError> {
         let files = crate::gremlins::tracked_files(project_root)?;
@@ -153,18 +166,6 @@ impl TreeSnapshot {
         }
     }
 
-    /// The inventory less every path [`presence`](Self::presence) observes
-    /// absent: the universe `check --audit` judges selectors against.
-    pub(crate) fn present_files(&self) -> Result<Vec<PathBuf>, crate::error::DevError> {
-        let mut out = Vec::with_capacity(self.files.len());
-        for rel in &self.files {
-            if self.presence(rel)? {
-                out.push(rel.clone());
-            }
-        }
-        Ok(out)
-    }
-
     /// The cache key for `rel` (relative to the root, or absolute): the
     /// file's canonical identity, so `a/../b.rs`, a symlinked spelling and the
     /// git spelling of one file share one entry - every reader of this
@@ -205,18 +206,93 @@ impl TreeSnapshot {
         Ok(bytes)
     }
 
-    pub(crate) fn write_file(
+    /// Read an edit source through the selected path, following stable links.
+    /// Cache the bytes for the scan that follows, even when no edit is needed.
+    pub(crate) fn read_for_edit(&self, rel: &Path) -> Result<Option<EditSource>, DevError> {
+        let read = || -> io::Result<EditSource> {
+            let key = std::fs::canonicalize(self.root.join(rel))?;
+            let mut file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&key)?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok(EditSource {
+                key,
+                file,
+                bytes: Arc::from(bytes),
+            })
+        };
+        match read() {
+            Ok(source) => {
+                let mut contents = self
+                    .contents
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                contents.insert(source.key.clone(), Some(Arc::clone(&source.bytes)));
+                Ok(Some(source))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(DevError::Io(io::Error::new(
+                error.kind(),
+                format!("cannot read {}: {error}", crate::output::path(rel)),
+            ))),
+        }
+    }
+
+    pub(crate) fn write_edit(
         &self,
         rel: &Path,
+        source: EditSource,
         bytes: Vec<u8>,
-    ) -> Result<(), crate::error::DevError> {
-        let key = self.key(rel);
+    ) -> Result<(), DevError> {
         let mut contents = self
             .contents
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        std::fs::write(&key, &bytes).map_err(crate::error::DevError::Io)?;
-        contents.insert(key, Some(Arc::from(bytes)));
+        match self.write_edit_target(rel, &source, &bytes) {
+            Ok(()) => {
+                contents.insert(source.key, Some(Arc::from(bytes)));
+                Ok(())
+            }
+            Err(error) => {
+                // A failed write can still change the file. Refresh it on
+                // the next read instead of returning stale cached bytes.
+                contents.remove(&source.key);
+                Err(DevError::Io(io::Error::new(
+                    error.kind(),
+                    format!("cannot rewrite {}: {error}", crate::output::path(rel)),
+                )))
+            }
+        }
+    }
+
+    fn write_edit_target(&self, rel: &Path, source: &EditSource, bytes: &[u8]) -> io::Result<()> {
+        let changed = || io::Error::other("target changed after the read");
+        if std::fs::canonicalize(self.root.join(rel))? != source.key {
+            return Err(changed());
+        }
+        let original = source.file.metadata()?;
+        // A regular file can be swapped for a FIFO before open.
+        let nonblock = if original.is_file() {
+            libc::O_NONBLOCK
+        } else {
+            0
+        };
+        let mut target = OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | nonblock)
+            .open(&source.key)?;
+        let opened = target.metadata()?;
+        if (original.dev(), original.ino()) != (opened.dev(), opened.ino()) {
+            return Err(changed());
+        }
+        // In-place writes preserve hard links and work for a writable target
+        // in a directory where the caller cannot create a sibling temp file.
+        if original.is_file() {
+            target.set_len(0)?;
+        }
+        target.write_all(bytes)?;
         Ok(())
     }
 }
@@ -367,10 +443,70 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &repeated));
         assert_eq!(repeated.as_ref(), b"before");
 
-        tree.write_file(Path::new("src/lib.rs"), b"fixed".to_vec())
-            .unwrap();
+        let rel = Path::new("src/lib.rs");
+        let source = tree.read_for_edit(rel).unwrap().unwrap();
+        assert_eq!(source.bytes.as_ref(), b"external change");
+        tree.write_edit(rel, source, b"fixed".to_vec()).unwrap();
         let fixed = tree.read_file(Path::new("src/lib.rs")).unwrap().unwrap();
         assert_eq!(fixed.as_ref(), b"fixed");
+    }
+
+    #[test]
+    fn repair_follows_a_stable_link_and_preserves_hard_links() {
+        let root = test_git_tree("scope", "stable_repair_link");
+        let outside = crate::test_scratch::scratch("scope", "stable_repair_target");
+        let target = outside.join("target");
+        let alias = outside.join("alias");
+        let selected = Path::new("selected.md");
+        std::fs::write(&target, b"before").unwrap();
+        std::fs::hard_link(&target, &alias).unwrap();
+        std::os::unix::fs::symlink(&target, root.join(selected)).unwrap();
+
+        let tree = TreeSnapshot::load(&root).unwrap();
+        let source = tree.read_for_edit(selected).unwrap().unwrap();
+        tree.write_edit(selected, source, b"fixed".to_vec())
+            .unwrap();
+        assert_eq!(std::fs::read_link(root.join(selected)).unwrap(), target);
+        assert_eq!(std::fs::read(&alias).unwrap(), b"fixed");
+        assert_eq!(tree.read_file(&target).unwrap().unwrap().as_ref(), b"fixed");
+    }
+
+    #[test]
+    fn repair_refuses_to_write_through_a_retargeted_link() {
+        let root = test_git_tree("scope", "retargeted_repair_link");
+        let selected = Path::new("selected.md");
+        std::fs::write(root.join("original"), b"before").unwrap();
+        std::fs::write(root.join("other"), b"other").unwrap();
+        std::os::unix::fs::symlink("original", root.join(selected)).unwrap();
+        let tree = TreeSnapshot::load(&root).unwrap();
+        let source = tree.read_for_edit(selected).unwrap().unwrap();
+
+        std::fs::remove_file(root.join(selected)).unwrap();
+        std::os::unix::fs::symlink("other", root.join(selected)).unwrap();
+        assert!(
+            tree.write_edit(selected, source, b"fixed".to_vec())
+                .is_err()
+        );
+        assert_eq!(std::fs::read(root.join("original")).unwrap(), b"before");
+        assert_eq!(std::fs::read(root.join("other")).unwrap(), b"other");
+    }
+
+    #[test]
+    fn repair_refuses_a_replacement_at_the_same_canonical_path() {
+        let root = test_git_tree("scope", "replaced_repair_target");
+        let selected = Path::new("selected.md");
+        std::fs::write(root.join(selected), b"before").unwrap();
+        let tree = TreeSnapshot::load(&root).unwrap();
+        let source = tree.read_for_edit(selected).unwrap().unwrap();
+
+        std::fs::rename(root.join(selected), root.join("original")).unwrap();
+        std::fs::write(root.join(selected), b"replacement").unwrap();
+        assert!(
+            tree.write_edit(selected, source, b"fixed".to_vec())
+                .is_err()
+        );
+        assert_eq!(std::fs::read(root.join("original")).unwrap(), b"before");
+        assert_eq!(std::fs::read(root.join(selected)).unwrap(), b"replacement");
     }
 
     #[test]

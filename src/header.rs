@@ -98,16 +98,18 @@ pub fn scan(
     Ok(scan_report(tree, cfg, &expected)?.violations)
 }
 
-/// Validate path patterns while config is loaded, before any phase runs.
-pub(crate) fn validate_config(cfg: &HeaderConfig) -> Result<(), DevError> {
+/// Compile the same path selection for config validation, scanning and audit.
+/// The config stores the authored globs, so each entry point compiles them.
+pub(crate) fn selection(cfg: &HeaderConfig) -> Result<globs::Selection<'_>, DevError> {
     if cfg.paths.is_empty() {
         return Err(DevError::Config(
             "[header].paths is empty - list the files that require the header".into(),
         ));
     }
-    globs::build_set(&cfg.paths, "[header].paths")?;
-    globs::build_set(&cfg.exempt, "[header].exempt")?;
-    Ok(())
+    Ok(globs::Selection {
+        paths: globs::Selector::new(&cfg.paths, "[header].paths", None)?,
+        exclude: globs::Selector::new(&cfg.exempt, "[header].exempt", None)?,
+    })
 }
 
 pub(crate) fn scan_report(
@@ -115,28 +117,10 @@ pub(crate) fn scan_report(
     cfg: &HeaderConfig,
     expected: &str,
 ) -> Result<HeaderScan, DevError> {
-    if cfg.paths.is_empty() {
-        return Err(DevError::Config(
-            "[header].paths is empty - list the files that require the header".into(),
-        ));
-    }
-    let paths = globs::build_set(&cfg.paths, "[header].paths")?;
-    let exempt = globs::build_set(&cfg.exempt, "[header].exempt")?;
-
-    let files = tree.files();
-    // Dead scope is an audit finding, not a refusal - see `globs::unmatched`.
-    let selected: Vec<PathBuf> = files
-        .iter()
-        .filter(|rel| globs::matches(&paths, rel))
-        .cloned()
-        .collect();
-
+    let selection = selection(cfg)?;
     let mut out = Vec::new();
     let mut scanned = 0usize;
-    for rel in &selected {
-        if globs::matches(&exempt, rel) {
-            continue;
-        }
+    for rel in tree.files().iter().filter(|rel| selection.selects(rel)) {
         // Bytes, not a `String`: a file that is not valid UTF-8 used to fail
         // `read_to_string` and be skipped - i.e. pass. Matching the header's
         // bytes judges it on content like any other file. An unreadable file
