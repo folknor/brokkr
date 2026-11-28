@@ -336,13 +336,19 @@ pub(crate) fn cfg_args(rustflags: &[String]) -> Vec<String> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct EffectiveEnv<'a> {
     overrides: &'a [(&'a str, &'a str)],
+    unset: &'a [&'a str],
     full: Option<&'a crate::process::spawn::FullEnv>,
 }
 
 impl<'a> EffectiveEnv<'a> {
     pub(crate) fn new(overrides: &'a [(&'a str, &'a str)]) -> Self {
+        Self::unsetting(overrides, &[])
+    }
+
+    pub(crate) fn unsetting(overrides: &'a [(&'a str, &'a str)], unset: &'a [&'a str]) -> Self {
         Self {
             overrides,
+            unset,
             full: None,
         }
     }
@@ -350,6 +356,7 @@ impl<'a> EffectiveEnv<'a> {
     pub(crate) fn full(env: &'a crate::process::spawn::FullEnv) -> Self {
         Self {
             overrides: &[],
+            unset: &[],
             full: Some(env),
         }
     }
@@ -358,11 +365,14 @@ impl<'a> EffectiveEnv<'a> {
         self.full
     }
 
-    /// The final value Cargo sees. The last explicit pair wins, followed by
-    /// the process environment when no pair sets this key.
+    /// The final value Cargo sees. Removals win over explicit pairs, and
+    /// the last explicit pair wins over the process environment.
     pub(crate) fn get_os(self, key: &str) -> Option<std::ffi::OsString> {
         if let Some(env) = self.full {
             return env.get(std::ffi::OsStr::new(key)).cloned();
+        }
+        if self.unset.contains(&key) {
+            return None;
         }
         self.overrides
             .iter()

@@ -25,11 +25,17 @@ The plumbing is spread over these modules:
 
 ## Typed history
 
-No command writes `results.db` or `sidecar.db`; `brokkr results`,
-`brokkr sidecar` and `brokkr invalidate` read and delete what earlier typed
-runs stored. The row and session writers (`ResultsDb::insert`,
-`SidecarDb::store_session`) survive only under `cfg(test)`, as the fixtures
-that seed those stores for the readers' tests. A field only a fixture writer
+Typed reads open the source with SQLite's read-only flag. For an older
+schema, `open_typed_read_only` uses SQLite's backup API to copy the
+database into memory and runs the existing migrations there. Results v9
+drops embedded sidecar tables on that copy. For forced deletion,
+`ResultsDb::open_for_delete` refuses that step if it would drop rows
+from the source. For rows from before UUIDs, both paths derive the same IDs
+from the stored run identity so a preview can select them for deletion.
+
+The row and session writers (`ResultsDb::insert`, `SidecarDb::store_session`)
+survive only under `cfg(test)`, as the fixtures that seed those stores
+for the readers' tests. A field only a fixture writer
 reads carries `cfg_attr(not(test), allow(dead_code))` with a note saying so.
 Don't grow them back into a production writer: a new measuring path stores
 through the bench store (`reference/bench-store.md`).
@@ -76,10 +82,12 @@ copies the value and overrides fields:
 ## Rendering
 
 `--stat` percentiles come from `sidecar::linear_percentile`, which bench and
-sidecar summaries share so they can't disagree on one sample set. Phase
-deltas go through `Running::delta` and `phase_stats` in `src/sidecar_fmt.rs`,
-which clamp to zero, because a cumulative `/proc` counter can read lower when
-the process exits between reads.
+sidecar summaries share so they can't disagree on one sample set. The phase
+summary and the phase comparison share `compute_phase_summary` in
+`src/sidecar_fmt.rs`. It clamps the user and system CPU deltas to zero
+independently before adding them, because a cumulative `/proc` counter can
+read lower when the process exits between reads. Deltas saturate at the upper
+bound of the rendered integer.
 
 Typed sidecar views validate an explicit run index against the session
 count before printing provenance. The header uses session metadata and

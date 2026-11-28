@@ -128,6 +128,21 @@ impl ChildPolicy {
         env: &[(&str, &str)],
         isolation: ChildIsolation<'_>,
     ) -> Result<Command, DevError> {
+        self.command_unsetting(program, args, cwd, env, &[], isolation)
+    }
+
+    /// Let Cargo's config scan and evaluators see the same caller removals
+    /// as the final child. Removals take precedence over caller pairs and
+    /// computed Cargo values.
+    pub(crate) fn command_unsetting(
+        self,
+        program: impl AsRef<std::ffi::OsStr>,
+        args: &[&str],
+        cwd: Option<&Path>,
+        env: &[(&str, &str)],
+        unset: &[&str],
+        isolation: ChildIsolation<'_>,
+    ) -> Result<Command, DevError> {
         let mut cmd = Command::new(program);
         cmd.args(args);
         if let Some(cwd) = cwd {
@@ -137,8 +152,11 @@ impl ChildPolicy {
             cmd.env(name, value);
         }
 
-        cargo_env::apply(&mut cmd, self.cargo, args, cwd, env)?;
+        cargo_env::apply_unsetting(&mut cmd, self.cargo, args, cwd, env, unset)?;
         self.apply_runtime_policy(&mut cmd);
+        for name in unset {
+            cmd.env_remove(name);
+        }
 
         if isolation.is_process_group() {
             use std::os::unix::process::CommandExt;

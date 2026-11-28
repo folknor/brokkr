@@ -544,6 +544,11 @@ pub fn warn(msg: &str) {
     }
 }
 
+/// Startup diagnostics precede CLI parsing and stdout reservation.
+pub(crate) fn startup_warn(msg: &str) {
+    emit_text(Stream::Err, &prefixed("[warn]    ", msg));
+}
+
 /// A late bookkeeping warning on stderr, with bounded log and renderer waits.
 /// For lock metadata and late history writes: shutdown must not wait on a
 /// renderer held by another thread, and stdout may already end in JSON.

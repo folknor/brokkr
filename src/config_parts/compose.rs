@@ -195,15 +195,12 @@ fn compose_layers_with(
         Vec::new()
     };
     let has_user_layer = user_layer.is_some();
-    let user_sources = user_layer.as_ref().map(|(path, table)| {
-        let scripts = surviving_user_entries(table, "script_check", &files);
-        UserLayerSources {
-            path: path.clone(),
-            textlint: surviving_user_entries(table, "textlint", &files).len(),
-            script_checks: scripts.len(),
-            script_check_names: scripts.into_iter().filter_map(entry_name).map(str::to_owned).collect(),
-            results_server: results_server.clone(),
-        }
+    let user_sources = user_layer.as_ref().map(|(path, _)| UserLayerSources {
+        path: path.clone(),
+        textlint: 0,
+        script_checks: 0,
+        script_check_names: BTreeSet::new(),
+        results_server,
     });
     if let Some(user_layer) = user_layer {
         files.insert(0, user_layer);
@@ -220,6 +217,16 @@ fn compose_layers_with(
     for (idx, (path, table)) in files.into_iter().enumerate() {
         sources.files.push(path);
         merge_into(&mut merged, table, idx, &mut Vec::new(), &mut sources);
+    }
+    if let Some(user) = &mut sources.user_layer
+        && let Some(entries) = merged.get("script_check").and_then(toml::Value::as_array)
+    {
+        user.script_check_names = entries
+            .iter()
+            .take(user.script_checks)
+            .filter_map(entry_name)
+            .map(str::to_owned)
+            .collect();
     }
     if has_user_layer {
         drop_orphaned_user_presets(&mut merged, &sources);
@@ -239,42 +246,6 @@ fn selected_user_table() -> Result<Option<(PathBuf, toml::Table)>, DevError> {
 #[allow(clippy::unnecessary_wraps)] // mirrors the production signature
 fn selected_user_table() -> Result<Option<(PathBuf, toml::Table)>, DevError> {
     Ok(None)
-}
-
-/// The user entries that remain after the higher-precedence project layers
-/// have replaced same-named entries, or replaced the whole array with a value
-/// that is not an array of tables. Unnamed entries always survive the array
-/// merge, matching `merge_entries`. A higher layer reusing a name drops every
-/// user entry of that name, so a surviving entry's name is never also a
-/// project entry's.
-fn surviving_user_entries<'a>(
-    user: &'a toml::Table,
-    key: &str,
-    higher_layers: &[(PathBuf, toml::Table)],
-) -> Vec<&'a toml::Value> {
-    let Some(user_entries) = user.get(key).and_then(toml::Value::as_array) else {
-        return Vec::new();
-    };
-    let mut shadowed = HashSet::new();
-    let mut replaced = false;
-    for (_, layer) in higher_layers {
-        let Some(value) = layer.get(key) else {
-            continue;
-        };
-        match value.as_array() {
-            Some(entries) if is_table_array(entries) => {
-                shadowed.extend(entries.iter().filter_map(entry_name).map(str::to_owned));
-            }
-            _ => replaced = true,
-        }
-    }
-    if replaced {
-        return Vec::new();
-    }
-    user_entries
-        .iter()
-        .filter(|entry| entry_name(entry).is_none_or(|name| !shadowed.contains(name)))
-        .collect()
 }
 
 /// Remove `[textlint_preset.*]` blocks that only the user layer (file 0)
@@ -409,6 +380,11 @@ fn merge_into(
     clear_replaced_alternatives(base, &overlay, path, sources);
     for (key, value) in overlay {
         path.push(key.clone());
+        let user_count = match (path.as_slice(), &mut sources.user_layer) {
+            ([key], Some(user)) if key == "textlint" => Some(&mut user.textlint),
+            ([key], Some(user)) if key == "script_check" => Some(&mut user.script_checks),
+            _ => None,
+        };
         match (base.get_mut(&key), value) {
             (Some(toml::Value::Table(b)), toml::Value::Table(o)) if !is_atomic(path) => {
                 merge_into(b, o, idx, path, sources);
@@ -416,9 +392,19 @@ fn merge_into(
             (Some(toml::Value::Array(b)), toml::Value::Array(o))
                 if is_table_array(b) && is_table_array(&o) && !is_whole_value(path) =>
             {
-                merge_entries(b, o);
+                // Both sides are nonempty table arrays, which never enter
+                // the value-origin map. Plain arrays take the replacement
+                // branch below, which clears their origin.
+                merge_entries(b, o, user_count);
             }
             (_, value) => {
+                if let Some(count) = user_count {
+                    *count = if idx == 0 {
+                        value.as_array().map_or(0, Vec::len)
+                    } else {
+                        0
+                    };
+                }
                 sources.forget(path);
                 match value {
                     toml::Value::Table(o) => {
@@ -496,13 +482,30 @@ fn entry_name(item: &toml::Value) -> Option<&str> {
 
 /// Append `overlay` to `base`, dropping every `base` entry whose name an
 /// `overlay` entry reuses. Unnamed entries always survive.
-fn merge_entries(base: &mut Vec<toml::Value>, overlay: Vec<toml::Value>) {
+fn merge_entries(
+    base: &mut Vec<toml::Value>,
+    overlay: Vec<toml::Value>,
+    user_count: Option<&mut usize>,
+) {
     let taken: HashSet<String> = overlay
         .iter()
         .filter_map(entry_name)
         .map(str::to_owned)
         .collect();
-    base.retain(|item| entry_name(item).is_none_or(|n| !taken.contains(n)));
+    // The fold appends every project layer, so surviving user entries
+    // always form a prefix. Count that prefix during the actual retain.
+    let user_prefix = user_count.as_deref().copied().unwrap_or(0);
+    let mut index = 0;
+    let mut kept_users = 0;
+    base.retain(|item| {
+        let keep = entry_name(item).is_none_or(|n| !taken.contains(n));
+        kept_users += usize::from(keep && index < user_prefix);
+        index += 1;
+        keep
+    });
+    if let Some(count) = user_count {
+        *count = kept_users;
+    }
     base.extend(overlay);
 }
 
@@ -633,6 +636,24 @@ mod compose_tests {
         let (_, s) = compose(&replaced.join("brokkr.toml")).unwrap();
         assert!(s.value_origin(&["t", "x"]).is_none());
         assert!(s.value_origin(&["t"]).is_some());
+    }
+
+    #[test]
+    fn a_plain_array_origin_is_cleared_before_table_arrays_join() {
+        let dir = tree("plain_array_origin", &[
+            ("empty.toml", "empty = []\nplain = [1]\n"),
+            ("tables.toml", "[[empty]]\nname = \"lower\"\n[[plain]]\nname = \"lower\"\n"),
+            (
+                "brokkr.toml",
+                "include = [\"empty.toml\", \"tables.toml\"]\n\
+                 [[empty]]\nname = \"upper\"\n[[plain]]\nname = \"upper\"\n",
+            ),
+        ]);
+        let (merged, sources) = compose(&dir.join("brokkr.toml")).unwrap();
+        for key in ["empty", "plain"] {
+            assert_eq!(merged[key].as_array().unwrap().len(), 2);
+            assert!(sources.value_origin(&[key]).is_none());
+        }
     }
 
     #[test]

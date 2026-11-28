@@ -70,34 +70,27 @@ fn emit_traces(
     targets.sort_by(|a, b| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
 
     let reachable = md.normal_reachable_from_members();
-    let traces: Vec<ChainTrace> = targets
-        .iter()
-        .map(|p| ChainTrace {
+    if !json && let Some(note) = prefix_note {
+        output::deps_msg(note);
+    }
+    for p in targets {
+        let t = ChainTrace {
             krate: p.name.clone(),
             version: p.version.clone(),
             source: format_source(p, md.source_kind(&p.id)),
             manifest_path: tildify(&p.manifest_path),
             prefix_note: prefix_note.map(str::to_owned),
             chains: chains_to_workspace(md, &p.id, &reachable),
-        })
-        .collect();
-
-    if json {
-        for t in &traces {
-            let line = serde_json::to_string(t).map_err(|error| {
+        };
+        if json {
+            let line = serde_json::to_string(&t).map_err(|error| {
                 DevError::Internal(format!(
                     "could not serialize dependency focus result: {error}"
                 ))
             })?;
             println!("{line}");
+            continue;
         }
-        return Ok(());
-    }
-
-    if let Some(note) = prefix_note {
-        output::deps_msg(note);
-    }
-    for t in &traces {
         let chain_label = if t.chains.len() == 1 {
             "1 chain".to_string()
         } else {
@@ -212,21 +205,17 @@ fn tildify_with_home(path: &str, home: Option<&Path>) -> String {
     path.to_string()
 }
 
-/// BFS upward from `target_id`. Each branch ends when it reaches a
-/// workspace member. Cycle prevention only applies to non-workspace
-/// nodes so distinct paths can converge on the same workspace root.
+/// Render and deduplicate each route as soon as the graph visits it.
 fn chains_to_workspace(
     metadata: &CargoMetadata,
     target_id: &PackageId,
     reachable: &HashSet<&PackageId>,
 ) -> Vec<Vec<String>> {
-    metadata
-        .normal_paths_to_members(target_id, reachable)
-        .into_iter()
-        .map(|path| path.iter().rev().map(|id| metadata.label(id)).collect())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
+    let mut chains = BTreeSet::new();
+    metadata.visit_normal_paths_to_members(target_id, reachable, |path| {
+        chains.insert(path.iter().rev().map(|id| metadata.label(id)).collect());
+    });
+    chains.into_iter().collect()
 }
 
 #[cfg(test)]
@@ -268,7 +257,7 @@ mod tests {
     }
 
     #[test]
-    fn focus_reports_both_routes_after_a_shared_intermediate() {
+    fn focus_reports_both_converging_routes_even_with_a_back_edge() {
         let md: CargoMetadata = serde_json::from_value(serde_json::json!({
             "packages": [
                 {"id": "member", "name": "member", "version": "1"},
@@ -284,7 +273,10 @@ mod tests {
                     {"pkg": "left", "dep_kinds": [{}]},
                     {"pkg": "right", "dep_kinds": [{}]}
                 ]},
-                {"id": "left", "deps": [{"pkg": "leaf", "dep_kinds": [{}]}]},
+                {"id": "left", "deps": [
+                    {"pkg": "leaf", "dep_kinds": [{}]},
+                    {"pkg": "shared", "dep_kinds": [{}]}
+                ]},
                 {"id": "right", "deps": [{"pkg": "leaf", "dep_kinds": [{}]}]}
             ]}
         }))

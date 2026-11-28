@@ -528,8 +528,7 @@ pub(crate) fn print_field_stat(samples: &[&sidecar::Sample], field: &str) -> Res
     values.sort_unstable();
     let n = values.len();
 
-    #[allow(clippy::cast_precision_loss)]
-    let avg = values.iter().sum::<i64>() as f64 / n as f64;
+    let avg = field_mean(&values);
     let min = values[0];
     let max = values[n - 1];
 
@@ -541,6 +540,12 @@ pub(crate) fn print_field_stat(samples: &[&sidecar::Sample], field: &str) -> Res
     println!("p50      {}", sidecar::linear_percentile(&values, 50));
     println!("p95      {}", sidecar::linear_percentile(&values, 95));
     Ok(())
+}
+
+// The caller supplies at least one value. Keep the sum exact before rounding.
+#[allow(clippy::cast_precision_loss)]
+fn field_mean(values: &[i64]) -> f64 {
+    values.iter().copied().map(i128::from).sum::<i128>() as f64 / values.len() as f64
 }
 
 /// Format a sample as JSONL, optionally projecting only selected fields.
@@ -682,7 +687,7 @@ pub(crate) fn print_call_timelines(streams: &CallStreams<'_>, process: Process, 
                 println!(
                     "  wall {}ms (entry {}ms, return {}ms, sealed {}ms); stream {} drops={} by \
                      its account, terminal {observed}, {sealing} sealing emissions",
-                    (span.return_us - span.entry_us) / 1_000,
+                    span.return_us.saturating_sub(span.entry_us) / 1_000,
                     span.entry_us / 1_000,
                     span.return_us / 1_000,
                     span.seal_us / 1_000,
@@ -698,7 +703,7 @@ pub(crate) fn print_call_timelines(streams: &CallStreams<'_>, process: Process, 
                     .map_or_else(|| "-".to_owned(), |end| format!("{}ms", end / 1_000));
                 let dur = s.end_us.map_or_else(
                     || "-".to_owned(),
-                    |end| format!("{}ms", (end - s.start_us) / 1_000),
+                    |end| format!("{}ms", end.saturating_sub(s.start_us) / 1_000),
                 );
                 println!(
                     "  {:<30} {:>9}ms {end:>11} {dur:>11}",
@@ -717,7 +722,7 @@ pub(crate) fn print_call_timelines(streams: &CallStreams<'_>, process: Process, 
                 "entry_us": span.entry_us,
                 "return_us": span.return_us,
                 "seal_us": span.seal_us,
-                "wall_us": span.return_us - span.entry_us,
+                "wall_us": span.return_us.saturating_sub(span.entry_us),
                 "stream": {"state": span.stream_state, "drops": span.stream_drops.to_string()},
                 "terminal": terminal.map(|(end, drops)| {
                     serde_json::json!({"state": end, "drops": drops.to_string()})
@@ -752,7 +757,7 @@ pub(crate) fn print_call_timelines(streams: &CallStreams<'_>, process: Process, 
                 "name": s.name,
                 "start_us": s.start_us,
                 "end_us": s.end_us,
-                "duration_ms": s.end_us.map(|end| (end - s.start_us) / 1_000),
+                "duration_ms": s.end_us.map(|end| end.saturating_sub(s.start_us) / 1_000),
             });
             stream_fields(&mut obj, run_idx, call);
             println!("{obj}");
@@ -776,7 +781,7 @@ struct PhaseSummary {
     start_us: i64,
     end_us: i64,
     duration_ms: i64,
-    samples: u32,
+    samples: usize,
     /// Fields below are 0 when `samples == 0` (phase too short to land a
     /// sample at the 100ms cadence). Consumers treat `samples == 0` as the
     /// "no measurement" signal rather than sniffing for zero values.
@@ -809,11 +814,11 @@ struct PhaseSummary {
     peak_threads: i64,
 }
 
-/// Running min/max/first/last accumulator for a per-phase scalar field
+/// Running first/last accumulator for a per-phase scalar field
 /// pulled from `/proc`. `first` is set on the first in-phase sample,
 /// `last` tracks every subsequent one. Delta is `last - first` clamped
-/// to zero (historical pre-fix-sidecar samples can regress when the
-/// process exits between /proc reads).
+/// to zero because historical samples can regress when the process exits
+/// between /proc reads. Saturate at the upper bound of the rendered i64.
 #[derive(Default)]
 struct Running {
     first: Option<i64>,
@@ -828,7 +833,9 @@ impl Running {
         self.last = v;
     }
     fn delta(&self) -> i64 {
-        (self.last - self.first.unwrap_or(self.last)).max(0)
+        self.last
+            .saturating_sub(self.first.unwrap_or(self.last))
+            .max(0)
     }
 }
 
@@ -852,7 +859,7 @@ fn compute_phase_summary(
     let mut vol_cs = Running::default();
     let mut nonvol_cs = Running::default();
     let mut ts = Running::default();
-    let mut count: u32 = 0;
+    let mut count: usize = 0;
 
     for s in samples
         .iter()
@@ -862,7 +869,7 @@ fn compute_phase_summary(
         peak_anon = peak_anon.max(s.anon_kb);
         peak_threads = peak_threads.max(s.num_threads);
         if let Some(prev) = prev_majflt {
-            peak_majflt = peak_majflt.max(s.majflt - prev);
+            peak_majflt = peak_majflt.max(s.majflt.saturating_sub(prev));
         }
         prev_majflt = Some(s.majflt);
         rd.observe(s.read_bytes);
@@ -883,7 +890,7 @@ fn compute_phase_summary(
         name: name.to_owned(),
         start_us,
         end_us,
-        duration_ms: (end_us - start_us) / 1_000,
+        duration_ms: end_us.saturating_sub(start_us) / 1_000,
         samples: count,
         peak_rss_kb: peak_rss,
         peak_anon_kb: peak_anon,
@@ -891,7 +898,7 @@ fn compute_phase_summary(
         disk_read_kb: rd.delta() / 1024,
         disk_write_kb: wr.delta() / 1024,
         sample_span_us: ts.delta(),
-        cpu_delta_jiffies: utime_delta + stime_delta,
+        cpu_delta_jiffies: utime_delta.saturating_add(stime_delta),
         utime_delta_jiffies: utime_delta,
         stime_delta_jiffies: stime_delta,
         majflt_delta: majflt_cum.delta(),
@@ -1010,15 +1017,16 @@ fn print_phase_summary_jsonl(
 ) {
     // Top-level summary record: how many phases, total wall time, peak
     // thread count observed across the whole run. Always emitted first so
-    // a streaming parser can allocate based on `phases`. A typed run's wall
-    // is its sample span; a script-bench child's is its actual wall, and
-    // with no sample its peak thread count is unknown, not 0.
+    // a streaming parser can allocate based on `phases`. For typed rows,
+    // the legacy `wall_ms` field reports the sample span. For bench children
+    // it reports the actual wall, and peak thread count is unknown without
+    // samples.
     let header = match process.wall_us() {
         None => {
             let wall_ms = samples
                 .first()
                 .zip(samples.last())
-                .map(|(a, b)| (b.timestamp_us - a.timestamp_us) / 1_000)
+                .map(|(a, b)| b.timestamp_us.saturating_sub(a.timestamp_us) / 1_000)
                 .unwrap_or(0);
             let peak_threads = samples.iter().map(|s| s.num_threads).max().unwrap_or(0);
             serde_json::json!({
@@ -1084,7 +1092,10 @@ fn print_phase_summary_jsonl(
             && let Some(map) = obj.as_object_mut()
         {
             map.insert("end_us".to_owned(), s.end_us.into());
-            map.insert("duration_us".to_owned(), (s.end_us - s.start_us).into());
+            map.insert(
+                "duration_us".to_owned(),
+                s.end_us.saturating_sub(s.start_us).into(),
+            );
             if let Some(w) = host {
                 map.insert("host".to_owned(), host_json(w));
             }
@@ -1147,7 +1158,7 @@ fn print_marker_durations_jsonl(
             "name": span.name,
             "start_us": span.start_us,
             "end_us": span.end_us,
-            "duration_ms": (span.end_us - span.start_us) / 1_000,
+            "duration_ms": span.end_us.saturating_sub(span.start_us) / 1_000,
         });
         stream_fields(&mut obj, run_idx, call);
         println!("{obj}");
@@ -1250,8 +1261,8 @@ fn print_repeated_spans(groups: &DurationGroups<'_>, had_singles: bool) {
         let mut min_us = i64::MAX;
         let mut max_us = 0i64;
         for (start_us, end_us) in spans {
-            let dur_us = end_us - start_us;
-            total_us += dur_us;
+            let dur_us = end_us.saturating_sub(*start_us);
+            total_us = total_us.saturating_add(dur_us);
             min_us = min_us.min(dur_us);
             max_us = max_us.max(dur_us);
         }
@@ -1259,7 +1270,7 @@ fn print_repeated_spans(groups: &DurationGroups<'_>, had_singles: bool) {
             name,
             count: spans.len(),
             total_us,
-            min_us: if min_us == i64::MAX { 0 } else { min_us },
+            min_us: if spans.is_empty() { 0 } else { min_us },
             max_us,
         });
     }
@@ -1284,7 +1295,7 @@ fn print_repeated_spans(groups: &DurationGroups<'_>, had_singles: bool) {
 #[allow(clippy::print_stdout)] // Data output; preserve its bytes and stdout stream.
 fn print_duration_row(name: &str, start_us: i64, end_us: i64) {
     let start_ms = start_us / 1_000;
-    let dur_ms = (end_us - start_us) / 1_000;
+    let dur_ms = end_us.saturating_sub(start_us) / 1_000;
     let end_ms = end_us / 1_000;
     println!("{name:<32} {start_ms:>9}ms {end_ms:>9}ms {dur_ms:>9}ms");
 }
@@ -1367,7 +1378,7 @@ fn clk_tck_per_second() -> i64 {
 }
 
 /// Format the average-cores-used figure over a phase. Takes the CPU
-/// jiffy delta (`utime + stime` at phase end minus at phase start),
+/// jiffy delta (the sum of independently clamped user and system deltas),
 /// the wall-time delta in microseconds, and the system's clock-tick
 /// frequency. Returns a short string like `"3.1"` or `"-"` when the
 /// phase is too short for a stable measurement.
@@ -1394,46 +1405,13 @@ fn avg_cores_f64(cpu_delta_jiffies: i64, wall_us: i64, clk_tck: i64) -> Option<f
 }
 
 fn phase_stats(samples: &[sidecar::Sample], start_us: i64, end_us: i64) -> PhaseStats {
-    let mut peak_anon: i64 = 0;
-    let mut first_rd: Option<i64> = None;
-    let mut last_rd: i64 = 0;
-    let mut first_cpu: Option<i64> = None;
-    let mut last_cpu: i64 = 0;
-    let mut first_ts: Option<i64> = None;
-    let mut last_ts: i64 = 0;
-    let mut count = 0;
-
-    for s in samples
-        .iter()
-        .filter(|s| s.timestamp_us >= start_us && s.timestamp_us < end_us)
-    {
-        count += 1;
-        if s.anon_kb > peak_anon {
-            peak_anon = s.anon_kb;
-        }
-        if first_rd.is_none() {
-            first_rd = Some(s.read_bytes);
-        }
-        last_rd = s.read_bytes;
-        let cpu = s.utime + s.stime;
-        if first_cpu.is_none() {
-            first_cpu = Some(cpu);
-        }
-        last_cpu = cpu;
-        if first_ts.is_none() {
-            first_ts = Some(s.timestamp_us);
-        }
-        last_ts = s.timestamp_us;
-    }
-
+    let summary = compute_phase_summary("", start_us, end_us, samples);
     PhaseStats {
-        samples: count,
-        peak_anon,
-        // Clamp negative deltas (historical pre-fix-sidecar samples could
-        // regress to zero when the process exited between /proc reads).
-        disk_read_kb: ((last_rd - first_rd.unwrap_or(0)).max(0)) / 1024,
-        cpu_delta_jiffies: last_cpu - first_cpu.unwrap_or(last_cpu),
-        sample_span_us: last_ts - first_ts.unwrap_or(last_ts),
+        samples: summary.samples,
+        peak_anon: summary.peak_anon_kb,
+        disk_read_kb: summary.disk_read_kb,
+        cpu_delta_jiffies: summary.cpu_delta_jiffies,
+        sample_span_us: summary.sample_span_us,
     }
 }
 
@@ -1460,8 +1438,8 @@ fn build_phases(
 }
 
 /// Roll up cumulative `*_wait_ns` counters into per-category blocking time and
-/// render as total ms + fraction of run wall-clock. `*_wait_ns` counters are
-/// the stall-accounting channel; markers are reserved for the small set of
+/// render as total ms and a fraction when the run wall is known.
+/// `*_wait_ns` counters are the stall-accounting channel; markers are reserved for the small set of
 /// true phase boundaries (a stall span in the marker stream breaks every
 /// phase-oriented view at once, since each marker is treated as a boundary).
 ///
@@ -1495,14 +1473,14 @@ fn stall_totals_ns(counters: &[sidecar::Counter]) -> std::collections::BTreeMap<
     totals_ns
 }
 
-/// Stalls of one run, one table per stream. Process rows carry `% of wall`;
-/// a call with known boundaries carries `% of` its own wall (return minus
-/// entry); any other call row prints the observed total only, since the
+/// Stalls of one run, one table per stream. Process rows with a recorded wall
+/// carry `% of wall`. A call with known boundaries uses its own wall (return
+/// minus entry); any other call row prints the observed total only, since the
 /// process wall would understate a short call. The observed maximum is a
 /// best-effort reading of the stream, not the call's authoritative total.
 pub(crate) fn print_stalls(
     counters: &[sidecar::Counter],
-    wall_us: i64,
+    wall_us: Option<i64>,
     calls: &[sidecar::CallSpan],
     human: bool,
 ) {
@@ -1531,11 +1509,11 @@ pub(crate) fn print_stalls(
     let headed = streams.len() > 1 || streams.iter().any(|(_, call, _)| call.is_some());
     for (n, (run_idx, call, totals_ns)) in streams.iter().enumerate() {
         let wall = match call {
-            None => Some(wall_us),
+            None => wall_us,
             Some(call) => calls
                 .iter()
                 .find(|s| s.run_idx == *run_idx && s.call == *call)
-                .map(|s| s.return_us - s.entry_us),
+                .and_then(|s| s.return_us.checked_sub(s.entry_us)),
         };
         if human {
             if headed {
@@ -1722,6 +1700,73 @@ mod timeline_arg_tests {
             vol_cs: 0,
             nonvol_cs: 0,
         }
+    }
+
+    #[test]
+    fn comparison_uses_independently_clamped_cpu_deltas() {
+        let samples = [
+            sidecar::Sample {
+                utime: 30,
+                stime: 3,
+                ..zero_sample()
+            },
+            sidecar::Sample {
+                timestamp_us: 100_000,
+                utime: 2,
+                stime: 8,
+                ..zero_sample()
+            },
+        ];
+        let summary = compute_phase_summary("work", 0, 100_001, &samples);
+        let compare = phase_stats(&samples, 0, 100_001);
+        assert_eq!(summary.utime_delta_jiffies, 0);
+        assert_eq!(summary.stime_delta_jiffies, 5);
+        assert_eq!(summary.cpu_delta_jiffies, 5);
+        assert_eq!(compare.cpu_delta_jiffies, 5);
+        assert_eq!(compare.sample_span_us, 100_000);
+    }
+
+    #[test]
+    fn phase_arithmetic_saturates_at_the_rendered_integer_limit() {
+        let samples = [
+            sidecar::Sample {
+                timestamp_us: i64::MIN,
+                utime: i64::MIN,
+                majflt: i64::MIN,
+                ..zero_sample()
+            },
+            sidecar::Sample {
+                timestamp_us: i64::MAX - 1,
+                utime: i64::MAX,
+                stime: 1,
+                majflt: i64::MAX,
+                ..zero_sample()
+            },
+        ];
+        let summary = compute_phase_summary("work", i64::MIN, i64::MAX, &samples);
+        assert_eq!(summary.sample_span_us, i64::MAX);
+        assert_eq!(summary.cpu_delta_jiffies, i64::MAX);
+        assert_eq!(summary.peak_majflt, i64::MAX);
+    }
+
+    #[test]
+    fn sampled_timeline_caps_its_exclusive_end_at_the_timestamp_limit() {
+        let samples = [sidecar::Sample {
+            timestamp_us: i64::MAX,
+            ..zero_sample()
+        }];
+        let timeline = sidecar::Timeline::new(&[], &samples);
+        let segments = timeline.segments();
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].start_us, i64::MAX);
+        assert_eq!(segments[0].end_us, Some(i64::MAX));
+    }
+
+    #[test]
+    fn field_stats_handle_full_width_signed_samples() {
+        assert!((field_mean(&[i64::MAX, i64::MAX]) - 2.0_f64.powi(63)).abs() < f64::EPSILON);
+        assert!((field_mean(&[i64::MIN, i64::MAX]) + 0.5).abs() < f64::EPSILON);
+        assert_eq!(sidecar::linear_percentile(&[i64::MIN, 0], 50), i64::MIN / 2);
     }
 
     // The shared field table drives both validation and value lookup.

@@ -392,12 +392,24 @@ impl SerialShim {
 /// targets itself, and `--tests` would wrongly broaden it. The serial lane's
 /// preparation builds with exactly these ([`build_serial`]).
 pub(crate) fn serial_target_args(sweep: &PlannedSweep, doctests: bool, forwarded: &ForwardedArgs) -> Vec<String> {
-    if matches!(sweep.lane_exec(), crate::profile::LaneExec::DocOnly { .. }) {
+    if sweep.lane_exec().is_doc_only() {
         vec!["--doc".into()]
-    } else if !doctests && sweep.lane_filters().targets.is_empty() && !forwarded.has_target_selector() {
+    } else if !doctests && !serial_has_explicit_targets(sweep, forwarded) {
         vec!["--tests".into()]
     } else {
         Vec::new()
+    }
+}
+
+pub(crate) fn serial_has_explicit_targets(sweep: &PlannedSweep, forwarded: &ForwardedArgs) -> bool {
+    !sweep.lane_filters().targets.is_empty() || forwarded.has_target_selector()
+}
+
+pub(crate) fn lane_selects_only_doctests(sweep: &PlannedSweep, forwarded: &ForwardedArgs) -> bool {
+    match lane_kind(sweep) {
+        LaneKind::DocOnly => true,
+        LaneKind::Serial => forwarded.selects_doctests(),
+        LaneKind::Parallel | LaneKind::Isolated | LaneKind::Nextest => false,
     }
 }
 
@@ -547,8 +559,8 @@ pub(crate) struct SerialPlan {
     pub(crate) hashes: HashMap<String, String>,
     /// The planned binaries that hold expected executions: each must connect.
     pub(crate) expected: Vec<(String, BinaryUnit)>,
-    /// This lane is a planned doctest carrier ([`lane_runs_doctests`]): only
-    /// then may a rustdoc stream connect.
+    /// Rustdoc admission for a complete claim. These claims refuse forwarded
+    /// arguments, so the sweep alone determines it ([`lane_runs_doctests`]).
     pub(crate) rustdoc: bool,
     /// A derived carrier's per-library rustdoc admission
     /// ([`crate::test_runner::StrictPlan::rustdoc_admission`]).

@@ -191,9 +191,10 @@ fn finished(
         exit,
         signal,
         stdout: run.stdout,
-        stdout_truncated: run.stdout_truncated,
+        // A stream that failed to drain may be missing output past the cut.
+        stdout_truncated: run.stdout_truncated || run.stdout_drain_issue.is_some(),
         stderr: run.stderr,
-        stderr_truncated: run.stderr_truncated || run.output_cut,
+        stderr_truncated: run.stderr_truncated || run.stderr_drain_issue.is_some(),
         stderr_tail: None,
         stdout_file: None,
         stderr_file: None,

@@ -427,8 +427,8 @@ pub(crate) struct SupervisedChild {
     /// failed.
     pub ended_boot: Option<crate::boot_clock::BootInstant>,
     pub output_cut: bool,
-    stdout_drain_issue: Option<DrainIssue>,
-    stderr_drain_issue: Option<DrainIssue>,
+    pub stdout_drain_issue: Option<DrainIssue>,
+    pub stderr_drain_issue: Option<DrainIssue>,
     pub stdout_truncated: bool,
     pub stderr_truncated: bool,
 }
@@ -985,10 +985,7 @@ fn run_captured_limited_unsetting(
 ) -> Result<DeadlineCapture, DevError> {
     let start = Instant::now();
     let policy = crate::process::spawn::ChildPolicy::from_cargo_profile(profile);
-    let mut cmd = policy.command(program, args, Some(cwd), env, isolation)?;
-    for name in unset {
-        cmd.env_remove(name);
-    }
+    let mut cmd = policy.command_unsetting(program, args, Some(cwd), env, unset, isolation)?;
     crate::process::spawn::capture_stdio(&mut cmd);
     let child = crate::process::spawn::spawn(cmd, on_spawn)?;
     collect_captured(
@@ -1376,12 +1373,12 @@ pub fn spawn_captured_unsetting(
     profile: SpawnProfile,
 ) -> Result<std::process::Child, DevError> {
     let policy = crate::process::spawn::ChildPolicy::from_cargo_profile(profile);
-    let mut cmd = policy.command(program, args, Some(cwd), env, isolation)?;
-    for name in unset {
-        if !env.iter().any(|(set, _)| set == name) {
-            cmd.env_remove(name);
-        }
-    }
+    let unset: Vec<_> = unset
+        .iter()
+        .copied()
+        .filter(|name| !env.iter().any(|(set, _)| set == name))
+        .collect();
+    let mut cmd = policy.command_unsetting(program, args, Some(cwd), env, &unset, isolation)?;
     crate::process::spawn::capture_stdio(&mut cmd);
     crate::process::spawn::spawn(cmd, None)
 }

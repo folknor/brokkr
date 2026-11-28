@@ -215,6 +215,27 @@ impl ForwardedArgs {
             .any(|arg| matches!(arg, ForwardedCargoArg::Target(_)))
     }
 
+    pub(crate) fn selects_doctests(&self) -> bool {
+        self.classified
+            .iter()
+            .any(|arg| matches!(arg, ForwardedCargoArg::Target(tokens) if tokens[0] == "--doc"))
+    }
+
+    pub(crate) fn positional_test_name(&self) -> Option<&str> {
+        self.classified.iter().find_map(|arg| match arg {
+            ForwardedCargoArg::Other(tokens) if !tokens[0].starts_with('-') => {
+                Some(tokens[0].as_str())
+            }
+            _ => None,
+        })
+    }
+
+    pub(crate) fn no_run(&self) -> bool {
+        self.classified.iter().any(
+            |arg| matches!(arg, ForwardedCargoArg::Unsupported(tokens) if tokens[0] == "--no-run"),
+        )
+    }
+
     /// A package or exclusion selector narrows a bare workspace request;
     /// `--workspace` alone does not narrow it.
     pub(crate) fn narrows_package_selection(&self) -> bool {
@@ -336,10 +357,35 @@ fn classify_cargo_args(args: &[String]) -> Vec<ForwardedCargoArg> {
                 "--target-dir",
             ]
             .contains(&head);
+            // Keep option values from looking like Cargo's positional TESTNAME.
+            let mut tokens = vec![arg.clone()];
+            if [
+                "--target",
+                "--config",
+                "--manifest-path",
+                "--target-dir",
+                "--profile",
+                "--features",
+                "-F",
+                "--jobs",
+                "-j",
+                "-Z",
+                "--color",
+                "--message-format",
+                "--lockfile-path",
+                "-C",
+            ]
+            .contains(&head)
+                && !arg.contains('=')
+                && let Some(value) = args.get(i + 1)
+            {
+                i += 1;
+                tokens.push(value.clone());
+            }
             classified.push(if is_unsupported {
-                ForwardedCargoArg::Unsupported(vec![arg.clone()])
+                ForwardedCargoArg::Unsupported(tokens)
             } else {
-                ForwardedCargoArg::Other(vec![arg.clone()])
+                ForwardedCargoArg::Other(tokens)
             });
         }
         i += 1;
@@ -1397,7 +1443,7 @@ const DERIVED_CARRIER: &str = "derived doctest carrier, linted with the lane it 
 pub(crate) fn derive_doctest_carriers(
     sweeps: &[PlannedSweep],
     reserved: &[&str],
-    facts: &crate::check_cmd::DocFacts,
+    mut owes_doctests: impl FnMut(&PlannedSweep, &Attempt) -> Result<bool, DevError>,
     oracle: &FeatureOracle<'_>,
 ) -> Result<Vec<PlannedSweep>, DevError> {
     let test = PhaseSelection::for_check(SelectionPhase::Test, sweeps, &[], oracle)?;
@@ -1424,11 +1470,7 @@ pub(crate) fn derive_doctest_carriers(
         let Some(attempt) = test.attempt(LaneIdx::new(i)) else {
             continue;
         };
-        if !attempt
-            .runs()
-            .iter()
-            .any(|run| facts.obliges(&run.selection))
-        {
+        if !owes_doctests(sweep, attempt)? {
             continue;
         }
         let build = attempt.effective_build(sweep, sweep.profile(), SupportIdentity::Include);
@@ -2517,7 +2559,13 @@ mod tests {
     }
 
     fn derive(sweeps: &[PlannedSweep], facts: &crate::check_cmd::DocFacts) -> Vec<PlannedSweep> {
-        derive_doctest_carriers(sweeps, &[], facts, &FeatureOracle::unavailable()).unwrap()
+        derive_doctest_carriers(
+            sweeps,
+            &[],
+            |_, attempt| Ok(!facts.obliged_resolutions(attempt).is_empty()),
+            &FeatureOracle::unavailable(),
+        )
+        .unwrap()
     }
 
     /// A lint lane's label is reserved: the carrier takes the next free one
@@ -2530,7 +2578,7 @@ mod tests {
             derive_doctest_carriers(
                 std::slice::from_ref(&a),
                 reserved,
-                &facts,
+                |_, attempt| Ok(!facts.obliged_resolutions(attempt).is_empty()),
                 &FeatureOracle::unavailable(),
             )
             .unwrap()

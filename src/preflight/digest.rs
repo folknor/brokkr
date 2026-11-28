@@ -434,6 +434,18 @@ impl fmt::Display for PathDigest {
 /// could only name one file inside it would either leave the real input
 /// unpinned or read as verified while covering a 4 KB descriptor.
 pub fn cached_path_digest(path: &Path, project_root: &Path) -> Result<PathDigest, DevError> {
+    path_digest(path, project_root, true)
+}
+
+/// Look up existing cache entries and hash misses without publishing them.
+pub(crate) fn read_only_path_digest(
+    path: &Path,
+    project_root: &Path,
+) -> Result<PathDigest, DevError> {
+    path_digest(path, project_root, false)
+}
+
+fn path_digest(path: &Path, project_root: &Path, save_cache: bool) -> Result<PathDigest, DevError> {
     let meta = std::fs::metadata(path)?;
     if meta.is_dir() {
         // Deliberately not cached against the directory's own mtime: a
@@ -441,7 +453,7 @@ pub fn cached_path_digest(path: &Path, project_root: &Path) -> Result<PathDigest
         // rewritten in place leaves it untouched and the cache would serve a
         // digest for data that no longer exists. The per-file caches inside the
         // fold are what keep a multi-gigabyte delivery from being re-read.
-        return compute_tree_digest(path, project_root).map(PathDigest::Tree);
+        return compute_tree_digest(path, project_root, save_cache).map(PathDigest::Tree);
     }
     if !meta.is_file() {
         // A FIFO would block, a device hash whatever it yields (forever, for
@@ -453,7 +465,9 @@ pub fn cached_path_digest(path: &Path, project_root: &Path) -> Result<PathDigest
     }
     let mut cache = HashCache::load(project_root);
     let digest = hash_file_cached(path, &meta, &mut cache)?;
-    cache.save();
+    if save_cache {
+        cache.save();
+    }
     Ok(PathDigest::File(FileDigest::new(digest)))
 }
 
@@ -543,8 +557,8 @@ fn hash_file(path: &Path) -> Result<Xxh128, DevError> {
 ///
 /// Per-file digests go through the hash cache, so re-running over an
 /// unchanged multi-gigabyte delivery is a stat per file rather than a re-read.
-/// The cache is loaded once and saved once for the whole walk, not once per
-/// file.
+/// The cache is loaded once for the whole walk and saved only by callers
+/// that publish cache entries.
 ///
 /// Symlinks are recorded by their TARGET TEXT and never followed. Following
 /// them would admit cycles and would silently pull in data from outside the
@@ -553,13 +567,19 @@ fn hash_file(path: &Path) -> Result<Xxh128, DevError> {
 /// An empty tree is refused. A directory with no files in it is a wrong path
 /// far more often than it is a real input, and a digest over nothing would
 /// verify happily forever.
-pub fn compute_tree_digest(root: &Path, project_root: &Path) -> Result<TreeDigest, DevError> {
+fn compute_tree_digest(
+    root: &Path,
+    project_root: &Path,
+    save_cache: bool,
+) -> Result<TreeDigest, DevError> {
     let mut entries: Vec<(String, Xxh128)> = Vec::new();
     let mut cache = HashCache::load(project_root);
     let walked = collect_tree_entries(root, root, &mut cache, &mut entries);
     // Saved even when the walk failed part-way: the digests it did compute
     // are correct and cost a full read each.
-    cache.save();
+    if save_cache {
+        cache.save();
+    }
     walked?;
 
     if entries.is_empty() {
@@ -892,6 +912,25 @@ mod hash_cache_tests {
     }
 
     #[test]
+    fn read_only_digest_matches_file_and_tree_without_creating_cache_state() {
+        let root = crate::test_scratch::scratch("preflight", "read_only");
+        let tree = root.join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        let file = tree.join("input");
+        std::fs::write(&file, b"input").unwrap();
+
+        let file_digest = read_only_path_digest(&file, &root).unwrap();
+        let tree_digest = read_only_path_digest(&tree, &root).unwrap();
+        assert!(
+            !crate::clean::layout::ProjectState::new(&root)
+                .root()
+                .exists()
+        );
+        assert_eq!(file_digest, cached_path_digest(&file, &root).unwrap());
+        assert_eq!(tree_digest, cached_path_digest(&tree, &root).unwrap());
+    }
+
+    #[test]
     fn a_just_written_file_is_not_cached() {
         let root = crate::test_scratch::scratch("preflight", "fresh_not_cached");
         let file = root.join("f.bin");
@@ -1026,8 +1065,8 @@ mod tree_hash_tests {
         // different paths and being read in whatever order readdir gives -
         // which is a filesystem detail, and is why the fold sorts.
         assert_eq!(
-            compute_tree_digest(&a, &base).unwrap(),
-            compute_tree_digest(&b, &base).unwrap()
+            compute_tree_digest(&a, &base, true).unwrap(),
+            compute_tree_digest(&b, &base, true).unwrap()
         );
     }
 
@@ -1036,9 +1075,9 @@ mod tree_hash_tests {
         let base = tmpdir("changed");
         let root = base.join("d");
         delivery(&root);
-        let before = compute_tree_digest(&root, &base).unwrap();
+        let before = compute_tree_digest(&root, &base, true).unwrap();
         std::fs::write(root.join("mnq-0.csv.zst"), b"different archive").unwrap();
-        assert_ne!(before, compute_tree_digest(&root, &base).unwrap());
+        assert_ne!(before, compute_tree_digest(&root, &base, true).unwrap());
     }
 
     #[test]
@@ -1046,11 +1085,11 @@ mod tree_hash_tests {
         let base = tmpdir("renamed");
         let root = base.join("d");
         delivery(&root);
-        let before = compute_tree_digest(&root, &base).unwrap();
+        let before = compute_tree_digest(&root, &base, true).unwrap();
         std::fs::rename(root.join("mnq-0.csv.zst"), root.join("mnq-2.csv.zst")).unwrap();
         // Same bytes, different layout. A delivery is its layout too - the
         // consuming CLI resolves files inside it by name.
-        assert_ne!(before, compute_tree_digest(&root, &base).unwrap());
+        assert_ne!(before, compute_tree_digest(&root, &base, true).unwrap());
     }
 
     #[test]
@@ -1058,10 +1097,10 @@ mod tree_hash_tests {
         let base = tmpdir("nested");
         let root = base.join("d");
         delivery(&root);
-        let before = compute_tree_digest(&root, &base).unwrap();
+        let before = compute_tree_digest(&root, &base, true).unwrap();
         std::fs::create_dir_all(root.join("sub")).unwrap();
         std::fs::write(root.join("sub/extra.json"), b"{}").unwrap();
-        assert_ne!(before, compute_tree_digest(&root, &base).unwrap());
+        assert_ne!(before, compute_tree_digest(&root, &base, true).unwrap());
     }
 
     #[test]
@@ -1069,7 +1108,7 @@ mod tree_hash_tests {
         let base = tmpdir("empty");
         let root = base.join("d");
         std::fs::create_dir_all(&root).unwrap();
-        let err = compute_tree_digest(&root, &base).unwrap_err();
+        let err = compute_tree_digest(&root, &base, true).unwrap_err();
         let DevError::Preflight(msgs) = err else {
             panic!("expected a preflight refusal, got {err:?}");
         };
@@ -1085,7 +1124,7 @@ mod tree_hash_tests {
         let tree = cached_path_digest(&root, &base).unwrap();
         assert_eq!(
             tree,
-            PathDigest::Tree(compute_tree_digest(&root, &base).unwrap())
+            PathDigest::Tree(compute_tree_digest(&root, &base, true).unwrap())
         );
         // A directory's digest is not any one file's digest - which is exactly
         // the failure mode of pinning `manifest.json` and calling the delivery

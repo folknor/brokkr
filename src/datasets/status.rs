@@ -177,7 +177,7 @@ fn check_hash_status(
     expected: Option<crate::preflight::Xxh128>,
     project_root: &Path,
 ) -> DatasetStatus {
-    let digest = match preflight::cached_path_digest(path, project_root) {
+    let digest = match preflight::digest::read_only_path_digest(path, project_root) {
         Ok(digest) => digest,
         Err(error) => return DatasetStatus::HashError(first_line(&error.to_string())),
     };

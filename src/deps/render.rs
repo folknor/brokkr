@@ -274,7 +274,7 @@ fn render_outdated_text(o: &OutdatedEvent) {
         o.severity.as_str(),
         o.krate,
         o.installed,
-        o.latest,
+        o.target,
         o.source_file,
         o.line_number,
     ));

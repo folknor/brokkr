@@ -94,11 +94,11 @@ impl RunStore {
     ) -> Result<Self, DevError> {
         let results = results_path
             .exists()
-            .then(|| ResultsDb::open(results_path))
+            .then(|| ResultsDb::open_for_delete(results_path))
             .transpose()?;
         let sidecar = sidecar_path
             .exists()
-            .then(|| sidecar::SidecarDb::open(sidecar_path))
+            .then(|| sidecar::SidecarDb::open_for_delete(sidecar_path))
             .transpose()?;
         Ok(Self { results, sidecar })
     }

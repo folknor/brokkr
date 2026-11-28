@@ -158,17 +158,14 @@ pub(crate) fn iteration_lines(iteration: &Iteration) -> Vec<String> {
     if let Some(start) = &trace.start {
         lines.push(format!("  start   {}", gauges(start)));
     }
-    // The block's own readings when the periodic ones are loaded and the
-    // block ran; otherwise the start and end readings, setup included.
+    // Both bounds must use the boot clock. A monotonic wall duration
+    // omits suspend time and can put the end before readings from the block.
     let block = trace
         .block_start_us
-        .zip(iteration.wall_us)
-        .filter(|_| !trace.readings.is_empty());
+        .zip(trace.end.as_ref().map(|reading| reading.at_us))
+        .filter(|(from, to)| from <= to && !trace.readings.is_empty());
     let (label, window) = match block {
-        Some((from, wall)) => (
-            "block",
-            host_trace::window(trace, from, from.saturating_add(wall)),
-        ),
+        Some((from, to)) => ("block", host_trace::window(trace, from, to)),
         None => (
             "around",
             host_trace::summarize(trace.start.iter().chain(&trace.end)),
@@ -185,6 +182,8 @@ pub(crate) fn iteration_lines(iteration: &Iteration) -> Vec<String> {
     }
     if label == "around" {
         during.push_str(" (start and end readings only, setup and extraction included)");
+    } else {
+        during.push_str(" (through the post-block reading, extraction included)");
     }
     if trace.capped {
         during.push_str(" (the run's readings ran out: later ones are missing)");
@@ -299,6 +298,30 @@ mod tests {
             readings: Vec::new(),
             capped: false,
         }
+    }
+
+    #[test]
+    fn block_keeps_boot_readings_past_the_monotonic_wall() {
+        let mut host = trace(None, Some(7));
+        host.start = Some(reading(9_000_000, counters(0, 0, 0, 0)));
+        host.readings = vec![
+            reading(10_500_000, counters(4096, 10, 100, 2048)),
+            reading(19_500_000, counters(8192, 20, 300, 2048)),
+        ];
+        let iteration = Iteration {
+            outcome: crate::bench::store::IterationOutcome::Completed { verdict: None },
+            wall_us: Some(1_000_000),
+            record: None,
+            children: Vec::new(),
+            host: Some(host),
+            reset: None,
+        };
+        let lines = iteration_lines(&iteration);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("  block   3 readings:"))
+        );
     }
 
     fn ended(diskseq: Option<u64>) -> Cursor {

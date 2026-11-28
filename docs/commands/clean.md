@@ -100,7 +100,8 @@ for a command whose spec locks, before that command does anything. Those
 commands are `check`, `test`, `build`, `run`, `clean` and the measured
 commands; not `crit`, `fmt` or `env`, which lock inside their own handler.
 Maintenance prints one line saying how many went and the allocated bytes
-observed. `clean --dry-run` only lists them.
+observed. Store maintenance requires a fresh hold, so its leftovers are
+outside the dry-run inventory.
 
 Nothing sweeps these, and they can accumulate:
 
@@ -196,8 +197,7 @@ arrive, so they keep a bounded recent history even between cleans.
 
 If persistent worktrees exist, a routine clean names them and points at
 `--worktrees` rather than removing them. A routine clean that finds nothing
-prints `nothing to clean` unless a cargo sweep already reported its work; a
-`--dry-run` reports only what it would remove.
+prints `nothing to clean` unless a cargo sweep already reported its work.
 
 ## After an interrupt
 
@@ -268,7 +268,8 @@ dir: about 1.3 GB apiece on the nautilus workload.
 
 ## dry-run
 
-`--dry-run` lists what would go without deleting anything: the output says
-`would remove` or `would clean` where a real run says `removed` or
-`cleaned`. Run it first on any project where you have placed files by hand
-near a brokkr-designated directory.
+`--dry-run` lists cleanup candidates without taking the global lock.
+Brokkr reads Cargo metadata for the target directory and lists candidates
+from the current filesystem. A clean run checks launch reservations and
+backup guards when it removes paths, and separately reclaims free leases.
+The preview includes only serve generations that are already retired.

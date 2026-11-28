@@ -34,9 +34,10 @@ use std::time::Instant;
 /// Also captures the invocation a results row records, here because only the
 /// parse knows which trailing tokens are positional values rather than
 /// brokkr's options (`run_invocation::positional_tail`).
-fn parse_cli(project: Option<&Project>) -> (Cli, cli::CommandId, crate::db::RunInvocation) {
-    let raw_argv: Vec<String> = std::env::args().collect();
-
+fn parse_cli(
+    project: Option<&Project>,
+    raw_argv: Vec<String>,
+) -> (Cli, cli::CommandId, crate::db::RunInvocation) {
     let mut cmd = <Cli as clap::CommandFactory>::command();
     let names: Vec<String> = cmd
         .get_subcommands()
@@ -139,19 +140,37 @@ pub(crate) fn main() {
         std::process::exit(code);
     }
     shed_inherited_run_env();
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let raw_argv: Vec<_> = std::env::args_os().collect();
     // The version banner needs no project, no config beyond the user-wide
     // results server, and no history row: answered before any of them.
-    if matches!(raw_args.as_slice(), [flag] if flag == "--version" || flag == "-V") {
+    if matches!(raw_argv.as_slice(), [_, flag] if flag == "--version" || flag == "-V") {
         crate::version_cmd::print_version();
         std::process::exit(0);
     }
+    // The CLI and its history use UTF-8. Validate before any downstream
+    // consumer can iterate the original process arguments as strings.
+    let raw_argv = match raw_argv
+        .into_iter()
+        .map(std::ffi::OsString::into_string)
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(argv) => argv,
+        Err(_) => clap::Error::raw(
+            clap::error::ErrorKind::InvalidUtf8,
+            "command-line arguments must be valid UTF-8",
+        )
+        .exit(),
+    };
+    let raw_args = raw_argv.iter().skip(1).cloned().collect::<Vec<_>>();
     let start = Instant::now();
 
     // Resolve the project once for help filtering, the toolchain setting, command
     // dispatch and history. Help still fails open on a bad config;
     // the command decides below whether that detection error is fatal.
-    let (detection, detection_error) = match project::detect_optional() {
+    let mut skipped_configs = Vec::new();
+    let (detection, detection_error) = match project::detect_optional(|path, error| {
+        skipped_configs.push((path, error));
+    }) {
         Ok(detection) => (detection, None),
         Err(error) => (None, Some(error)),
     };
@@ -161,10 +180,16 @@ pub(crate) fn main() {
             .map_or(cwd.as_path(), |d| d.project_root.as_path());
         output::set_path_anchor(&cwd, root);
     }
-    let (cli, command_id, invocation) = parse_cli(detection.as_ref().map(|d| &d.project));
+    for (path, error) in skipped_configs {
+        output::startup_warn(&format!(
+            "could not inspect {}, skipping it ({error})",
+            output::path(&path)
+        ));
+    }
+    let (cli, command_id, invocation) = parse_cli(detection.as_ref().map(|d| &d.project), raw_argv);
     cli::set_invocation(command_id);
     // Reserve stdout for data and inherited program output before any command
-    // narration or error can be printed.
+    // handler can print narration or an error.
     if matches!(
         command_id,
         cli::CommandId::Build | cli::CommandId::Run | cli::CommandId::Man

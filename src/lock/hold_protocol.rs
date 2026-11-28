@@ -15,17 +15,17 @@
 //! Until the live owner takes the descriptor, the pre-live owner invalidates
 //! any record it published.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 use super::record::{read_lock_contents, rewrite_from_state};
 use super::{
     AcqId, AuthHash, LockContext, LockGuard, LockInfo, LockInner, LockState, Nonce,
-    compile_lock_path, held_registry, open_lock_file_raw, path_to_cstring, same_agent_hint,
-    snapshot_of,
+    compile_lock_path, held_at, held_registry, open_lock_file_raw, path_to_cstring,
+    same_agent_hint, snapshot_of,
 };
 use crate::error::{AcquireRefusal, DevError, EntropyPurpose, LockError, MetadataStage};
 use crate::process::HostScope;
@@ -59,9 +59,8 @@ pub(super) struct HoldEffects {
     /// Enter the per-acquisition accounting cgroup where delegation allows
     /// (`super::cgroup`), before the hold goes live and spawns anything.
     pub(super) cgroup: CgroupEntry,
-    /// The hold carries a maintenance phase for its acquirer to take: only
-    /// dispatch's acquisition, which takes it before the command runs. Every
-    /// other fresh hold has none, so no later guard can claim one.
+    /// Give the fresh guard a maintenance phase to consume before dispatch
+    /// runs the command.
     pub(super) maintenance: bool,
 }
 
@@ -198,9 +197,27 @@ pub(super) enum FlockWait {
     NonBlocking,
 }
 
+/// Serialize the lookup and fresh protocol for each path. The live registry
+/// stays available to the watchdog and child policy during acquisition.
+static ACQUIRING: Mutex<BTreeMap<PathBuf, Weak<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+
+pub(super) fn acquisition_gate(path: &Path) -> Arc<Mutex<()>> {
+    let mut gates = ACQUIRING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    gates.retain(|_, gate| gate.strong_count() > 0);
+    if let Some(gate) = gates.get(path).and_then(Weak::upgrade) {
+        return gate;
+    }
+    let gate = Arc::new(Mutex::new(()));
+    gates.insert(path.to_owned(), Arc::downgrade(&gate));
+    gate
+}
+
 /// [`acquire_at`] with the flock wait chosen by the caller. A non-blocking
 /// attempt runs the same successful-hold protocol; only a busy flock differs,
-/// returning the typed busy refusal instead of waiting.
+/// returning the typed busy refusal instead of waiting. An in-flight
+/// same-process acquisition is also busy until it registers its hold.
 pub(super) fn acquire_at_with(
     path: &Path,
     ctx: &LockContext<'_>,
@@ -208,16 +225,30 @@ pub(super) fn acquire_at_with(
     wait: FlockWait,
 ) -> Result<LockGuard, DevError> {
     refuse_if_stopping()?;
-    {
-        let mut held = held_registry();
-        held.retain(|w| w.strong_count() > 0);
-        for weak in held.iter() {
-            if let Some(inner) = weak.upgrade()
-                && inner.path == *path
-            {
-                return Ok(LockGuard { inner });
+    if let Some(guard) = held_at(path) {
+        return Ok(guard);
+    }
+    let gate = acquisition_gate(path);
+    let pending = match wait {
+        FlockWait::Block => gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        FlockWait::NonBlocking => match gate.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                refuse_if_stopping()?;
+                return held_at(path).ok_or_else(|| {
+                    DevError::Lock(LockError::acquisition(AcquireRefusal::Busy {
+                        holder: None,
+                    }))
+                });
             }
-        }
+        },
+    };
+    refuse_if_stopping()?;
+    if let Some(guard) = held_at(path) {
+        return Ok(guard);
     }
 
     // Refuse a *fresh* hold from inside an admitted compilation. Placed after
@@ -287,12 +318,11 @@ pub(super) fn acquire_at_with(
     let gated = flocked.gate(ctx, effects.disk_gate)?;
     let drained = gated.drain(ctx, effects.drain)?;
     let authorized = drained.authorize(effects.tree, ctx)?;
-    Ok(authorized.into_live(
-        effects.capability,
-        effects.after_fresh_hold,
-        effects.cgroup,
-        effects.maintenance,
-    ))
+    let guard = authorized.into_live(effects.capability, effects.cgroup, effects.maintenance);
+    // Hooks can consult or re-enter the now-registered hold.
+    drop(pending);
+    (effects.after_fresh_hold)();
+    Ok(guard)
 }
 
 /// A fresh exclusive flock, before the free-space gate has admitted work.
@@ -489,7 +519,6 @@ impl Authorized {
     fn into_live(
         self,
         attach_capability: fn(Nonce) -> Option<Nonce>,
-        after_fresh_hold: fn(),
         enter_cgroup: CgroupEntry,
         maintenance: bool,
     ) -> LockGuard {
@@ -532,12 +561,12 @@ impl Authorized {
             service,
             observed,
             cgroup,
-            maintenance_pending: std::sync::atomic::AtomicBool::new(maintenance),
         });
         held_registry().push(Arc::downgrade(&inner));
-        let guard = LockGuard { inner };
-        after_fresh_hold();
-        guard
+        LockGuard {
+            inner,
+            maintenance_pending: maintenance,
+        }
     }
 }
 

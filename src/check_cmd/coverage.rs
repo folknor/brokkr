@@ -588,7 +588,7 @@ pub(crate) fn advisory_dead_filters(
     sweeps: &[PlannedSweep],
     selection: &PhaseSelection,
     lanes: &Lanes<Option<PreparedLane>>,
-    doctests: bool,
+    runs_doctests: impl Fn(&PlannedSweep) -> bool,
 ) -> Vec<DeadFilterRecord> {
     let mut ledger = FilterLedger::default();
     for (lane_idx, sweep) in sweeps.iter().enumerate().map(|(i, sweep)| (LaneIdx::new(i), sweep)) {
@@ -602,7 +602,7 @@ pub(crate) fn advisory_dead_filters(
         let judgeable = match (prepared, selection.attempt(lane_idx)) {
             (Some(prepared), Some(_)) => {
                 matches!(lane_kind(sweep), LaneKind::Serial | LaneKind::Parallel | LaneKind::Isolated)
-                    && !lane_runs_doctests(sweep, doctests)
+                    && !runs_doctests(sweep)
                     && prepared.libtest_extra.is_empty()
                     && prepared
                         .resolutions
@@ -1080,7 +1080,9 @@ mod coverage_tests {
             &FeatureOracle::unavailable(),
         )
         .unwrap();
-        super::advisory_dead_filters(std::slice::from_ref(sweep), &sel, lanes, doctests)
+        super::advisory_dead_filters(std::slice::from_ref(sweep), &sel, lanes, |s| {
+            super::lane_runs_doctests(s, doctests)
+        })
             .into_iter()
             .map(|d| d.label.to_string())
             .collect()

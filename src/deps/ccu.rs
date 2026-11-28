@@ -117,6 +117,8 @@ pub(super) struct OutdatedEvent {
     pub(super) installed: String,
     /// Newest version available on crates.io.
     pub(super) latest: String,
+    /// Version selected by ccu and used for its severity classification.
+    pub(super) target: String,
     /// `ccu`'s severity classification: `patch`, `minor`, or `major`.
     pub(super) severity: OutdatedSeverity,
     /// Manifest path where this dep is declared (relative to project
@@ -177,6 +179,7 @@ struct CcuCheck {
     dependency: CcuDependency,
     installed: Option<String>,
     latest: Option<String>,
+    target: Option<String>,
     severity: Option<String>,
     #[serde(default)]
     check_failed: bool,
@@ -319,6 +322,7 @@ fn events_from_output(parsed: CcuOutput, now_jdn: Option<i64>) -> (Vec<DepsEvent
             check.dependency,
             &latest,
             check.installed,
+            check.target,
             check.severity.as_deref(),
         ) {
             Ok(Some(event))
@@ -326,6 +330,7 @@ fn events_from_output(parsed: CcuOutput, now_jdn: Option<i64>) -> (Vec<DepsEvent
                     event.krate.clone(),
                     event.installed.clone(),
                     event.latest.clone(),
+                    event.target.clone(),
                 )) =>
             {
                 outdated.push(DepsEvent::Outdated(event));
@@ -376,6 +381,7 @@ fn upgrade_event(
     dependency: CcuDependency,
     latest: &str,
     installed: Option<String>,
+    target: Option<String>,
     severity: Option<&str>,
 ) -> Result<Option<OutdatedEvent>, String> {
     let CcuDependency {
@@ -403,10 +409,16 @@ fn upgrade_event(
             "{name}: installed {installed}, registry latest {latest}, unknown severity {severity:?}"
         ));
     };
+    let Some(target) = target else {
+        return Err(format!(
+            "{name}: installed {installed}, registry latest {latest}, upgrade target unavailable"
+        ));
+    };
     Ok(Some(OutdatedEvent {
         krate: name,
         installed,
         latest: latest.to_owned(),
+        target,
         severity: classification,
         source_file,
         line_number,
@@ -489,7 +501,7 @@ mod tests {
                 {"dependency": {"name": "failed", "source_file": "Cargo.toml", "line_number": 3},
                  "latest": null, "check_failed": true},
                 {"dependency": {"name": "valid", "source_file": "Cargo.toml", "line_number": 4},
-                 "installed": "1.0.0", "latest": "2.0.0", "severity": "major"}
+                 "installed": "1.0.0", "latest": "2.0.0", "target": "2.0.0", "severity": "major"}
             ]
         }"#,
         )
@@ -502,6 +514,45 @@ mod tests {
             matches!(event, DepsEvent::CcuIncomplete(gap) if gap.reason.contains("latest 3.0.0"))
         }));
         assert!(matches!(&stale[0], DepsEvent::Stale(event) if event.krate == "unknown"));
+    }
+
+    #[test]
+    fn upgrade_targets_stay_distinct_from_each_other_and_registry_latest() {
+        let parsed = parse_output(
+            br#"{
+            "schema_version": 1,
+            "checks": [
+                {"dependency": {"name": "sample", "source_file": "Cargo.toml", "line_number": 1},
+                 "installed": "1.0.0", "latest": "3.0.0", "target": "1.0.1", "severity": "patch",
+                 "latest_released_at": "1970-01-01"},
+                {"dependency": {"name": "sample", "source_file": "Cargo.toml", "line_number": 2},
+                 "installed": "1.0.0", "latest": "3.0.0", "target": "1.1.0", "severity": "minor",
+                 "latest_released_at": "1970-01-01"},
+                {"dependency": {"name": "missing", "source_file": "Cargo.toml", "line_number": 3},
+                 "installed": "1.0.0", "latest": "3.0.0", "severity": "major",
+                 "latest_released_at": "1970-01-01"}
+            ]
+        }"#,
+        )
+        .unwrap();
+        let (outdated, stale) = events_from_output(parsed, Some(julian_day(2023, 1, 1)));
+        for (event, target, severity) in [
+            (&outdated[0], "1.0.1", "patch"),
+            (&outdated[1], "1.1.0", "minor"),
+        ] {
+            let value = serde_json::to_value(event).unwrap();
+            assert_eq!(value["target"], target);
+            assert_eq!(value["latest"], "3.0.0");
+            assert_eq!(value["severity"], severity);
+        }
+        assert!(matches!(&outdated[2], DepsEvent::CcuIncomplete(gap)
+            if gap.reason.contains("upgrade target unavailable")));
+        assert_eq!(stale.len(), 2);
+        assert!(
+            stale.iter().all(|event| {
+                matches!(event, DepsEvent::Stale(event) if event.version == "3.0.0")
+            })
+        );
     }
 
     #[test]
@@ -575,6 +626,7 @@ mod tests {
             },
             installed: Some("1.0.0".into()),
             latest: Some("2.0.0".into()),
+            target: Some("2.0.0".into()),
             severity: Some("major".into()),
             check_failed: false,
             latest_released_at: Some("2020-01-01T00:00:00Z".into()),

@@ -69,8 +69,8 @@ port they both want is the servers' clash, which the second one reports in
 its log.
 
 Without `--ready`, the start returns once the supervisor reports the server
-spawned. `--ready TEXT` waits, still under the lock, until the log contains
-TEXT, for up to `--ready-timeout` seconds (default 60). Use
+spawned. `--ready TEXT` requires non-empty text and waits under the lock
+until it appears in the log or `--ready-timeout` seconds pass (default 60). Use
 `--ready 'Listening on'`, for example, for a server that says so once its
 socket is bound.
 
@@ -137,7 +137,8 @@ then does this:
 
 1. Sends the server's process group SIGTERM.
 2. Waits up to the serve's grace for the server to exit (`--grace SECS` at
-   the start, default 5).
+   the start, default 5). The grace must fit in an unsigned 64-bit
+   millisecond count.
 3. Sends the group SIGKILL, at once if the server exited sooner, and reaps
    it.
 4. SIGKILLs any process still carrying the serve's token, and exits.

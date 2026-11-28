@@ -765,9 +765,9 @@ under wall-clock limits. A run with no listing joins them before its verdict,
 and every run joins them before it ends.
 
 Each background entry gets the script_check ceiling, measured from its own
-start. A failure fails the run and names `script_check` as the failed phase,
-even when a later phase also failed, since the entry sits at the front of the
-pipeline.
+start. A background failure takes precedence over ordinary foreground
+failures and names `script_check` as the failed phase. A watchdog stop uses
+the scope of the expired clock.
 
 The `background` stage is opt-in because brokkr can't tell from a command
 what it reads and writes. A `background` command must write nothing that the
@@ -787,9 +787,9 @@ shortcut. A `script-check: N post-test checks skipped` line says so, since
 there is no test phase for them to judge.
 
 All stages share the one `script_check` phase name. A profile's
-`skip_phases = ["script_check"]` drops every stage, and brokkr reports a
-failure as `failed_phase: "script_check"` wherever it happened. The output
-names the failing entry either way.
+`skip_phases = ["script_check"]` drops every stage. When a script failure
+decides the verdict, brokkr reports `failed_phase: "script_check"`. The
+failure block names the failing entry.
 
 ## manifest
 
@@ -850,8 +850,8 @@ are present. brokkr reads bare strings, version fields and inherited
 workspace requirements. For inheritance, include the owning workspace's
 `Cargo.toml` in the scan. brokkr uses the manifest's own workspace, its
 explicit `package.workspace` within the scan, or the nearest scanned
-ancestor workspace. This example keeps `arrow` and `parquet` on one minor
-version:
+ancestor workspace. Workspace declarations can use regular or inline TOML
+tables. This example keeps `arrow` and `parquet` on one minor version:
 
 ```toml
 [[manifest.version_align]]

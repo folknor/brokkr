@@ -222,7 +222,14 @@ pub(crate) fn cmd_clean(
     // Every project's: a script-bench iteration of any project holds an
     // owner lease in the store, and a crashed one is reclaimed here once
     // nothing holds a borrow of it.
-    if !dry_run {
+    if dry_run {
+        // The reservation gate reclaims free leases while it checks for
+        // overlaps. Calling it with a no-op deletion would still mutate the
+        // store, so a preview reports candidates from filesystem inspection.
+        output::dry_run_msg(
+            "listing cleanup candidates (launch leases and removal guards are checked during removal)",
+        );
+    } else {
         reclaim_launch_leases();
     }
     // The retired verify harness wrote only under cargo's resolved target dir

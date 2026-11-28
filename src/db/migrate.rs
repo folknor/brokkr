@@ -1247,6 +1247,31 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
+    fn pre_uuid_reads_and_force_resolve_the_same_identity() {
+        let (dir, path) = test_db("pre_uuid_identity");
+        let source = rusqlite::Connection::open(&path).unwrap();
+        source.execute_batch(V0_SCHEMA).unwrap();
+        source
+            .execute(V0_INSERT, rusqlite::params![rusqlite::types::Null])
+            .unwrap();
+        let read_id = || {
+            let db = ResultsDb::open_read_only(&path).unwrap();
+            let ids = db.uuids_matching_commit_prefix("aabb").unwrap();
+            assert_eq!(ids.len(), 1);
+            ids[0].clone()
+        };
+        let uuid = read_id();
+        assert_eq!(read_id(), uuid);
+        assert!(!column_exists(&source, "runs", "uuid").unwrap());
+        drop(source);
+
+        let db = ResultsDb::open_for_delete(&path).unwrap();
+        assert!(db.has_uuid(&uuid).unwrap());
+        drop(db);
+        cleanup(&dir, &path);
+    }
+
+    #[test]
     fn migrate_v0_to_v3() {
         let (dir, db_path) = test_db("migrate_v0");
 

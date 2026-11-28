@@ -47,6 +47,10 @@ its **immediate parent**. It looks one level up, never all the way to the
 filesystem root. A deeper search would silently attach to a stray
 `brokkr.toml` in a home directory or to an unrelated enclosing project.
 
+If a candidate's metadata lookup fails with an error such as a symbolic
+link loop, brokkr warns on stderr and continues the search. A missing
+file is skipped silently.
+
 The one-level-up layout is for driving a checkout that isn't yours: brokkr's
 state (`.brokkr/`, `data/`) stays in the parent and the foreign repo stays
 clean. That layout splits two roots which coincide in the ordinary case:
@@ -579,15 +583,16 @@ The rules for entries:
   outside it. A `brokkr check` lane that runs its prepared binaries without
   invoking cargo evaluates nothing: those binaries have the value they were
   built with.
-- **Where it runs.** brokkr runs `sh -c` in the directory cargo is about to
-  run in: the worktree for a `--commit` build, so a relative command runs
+- **Where it runs.** brokkr runs `sh -c` in cargo's launch directory,
+  before cargo handles `-C`. For a `--commit` build, a relative command runs
   that tree's own script against that tree. The entries are the current
   tree's, though, so a commit older than the script has no script to run. A
   plain entry that runs it fails there, and with it every `--commit` build
   of that commit.
-- **Its environment.** The command gets the environment cargo gets
-  (brokkr's, the sweep's, the hold capability) with every configured name
-  removed, so no command reads a stale value of itself or another entry.
+- **Its environment.** The command sees the caller's environment additions
+  and removals and the hold capability. brokkr removes every configured name
+  before evaluation, so no command reads a stale value of itself or another
+  entry.
   brokkr evaluates entries in name order, independently.
 - **Where it applies.** The table form names a path that must exist for the
   entry to apply. See "Conditional entries" below.
@@ -609,10 +614,12 @@ The rules for entries:
   environment, which never has the per-invocation value; and in the table
   form a missing `command`, a blank or absolute `if_exists`, or any other
   key.
-- **Refused per invocation:** a cargo config `[env]` entry for the name, in
-  the chain cargo reads or a `--config` it is given. `force = true` there
-  would replace what brokkr hands cargo, and a plain entry would be a second
-  source for one input. This holds for an entry `if_exists` skipped too,
+- **Refused per invocation.** brokkr checks for a cargo config `[env]` entry
+  for the name in the config chain and in each `--config` argument. The check
+  follows `-C` and also reads the package's config chain for `install --path`.
+  `force = true` there would replace what brokkr hands cargo, and a plain
+  entry would be a second source for one input. This holds for an entry
+  `if_exists` skipped too,
   since cargo would hand the build that entry's value where brokkr promised
   it absent.
 

@@ -126,6 +126,11 @@ fn sidecar_schema() -> String {
     format!("{}{SIDECAR_SCHEMA}", sample_table_schema())
 }
 
+fn apply_schema(conn: &rusqlite::Connection, version: i64) -> Result<(), DevError> {
+    conn.execute_batch(&sidecar_schema())?;
+    run_sidecar_migrations(conn, version)
+}
+
 // ---------------------------------------------------------------------------
 // Migrations
 // ---------------------------------------------------------------------------
@@ -300,10 +305,12 @@ fn encode_ending(ending: &Ending) -> String {
     }
 }
 
-/// Read a stored ending back; `None` for a spelling this version does not
-/// know (never guessed into a different ending).
+/// Decode the spellings written by the supervisor.
 fn decode_ending(text: &str) -> Option<Ending> {
-    let (kind, value) = text.split_once(':').unwrap_or((text, ""));
+    if text == "interrupted" {
+        return Some(Ending::Interrupted);
+    }
+    let (kind, value) = text.split_once(':')?;
     match kind {
         "exited" => value.parse().ok().map(Ending::Exited),
         "signal" => value.parse().ok().map(Ending::Signalled),
@@ -312,10 +319,24 @@ fn decode_ending(text: &str) -> Option<Ending> {
             .ok()
             .map(|ms| Ending::Deadline(std::time::Duration::from_millis(ms))),
         "stop_marker" => Some(Ending::StopMarker(value.to_owned())),
-        "interrupted" => Some(Ending::Interrupted),
         "wait_failed" => Some(Ending::WaitFailed(value.to_owned())),
         _ => None,
     }
+}
+
+fn invalid_stored_text(column: usize, message: &'static str) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        column,
+        rusqlite::types::Type::Text,
+        std::io::Error::new(std::io::ErrorKind::InvalidData, message).into(),
+    )
+}
+
+fn decode_drops(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<u64> {
+    let drops: String = row.get(column)?;
+    drops
+        .parse()
+        .map_err(|_| invalid_stored_text(column, "invalid sidecar drop count"))
 }
 
 /// The legacy integer column, still written so older brokkr versions reading
@@ -362,8 +383,8 @@ pub struct RunInfo {
     pub git_commit: Option<crate::git::ShortCommit>,
     pub mode: Option<String>,
     pub dataset: Option<String>,
-    /// How the run ended, as the child supervisor assigned it. `None` when
-    /// the caller could not observe it.
+    /// The typed ending or the recorded legacy exit status. `None` when
+    /// neither column records an ending.
     pub ending: Option<Ending>,
 }
 
@@ -379,25 +400,24 @@ impl SidecarDb {
         &self.conn
     }
 
-    /// Open (or create) the sidecar database at `path`, enable WAL, and apply
-    /// pending migrations.
+    /// Create or migrate a fixture database.
+    #[cfg(test)]
     pub fn open(path: &Path) -> Result<Self, DevError> {
         let conn = super::store::open_read_write(path, "sidecar.db", SIDECAR_VERSION)?;
-        super::store::migrate(&conn, "sidecar.db", SIDECAR_VERSION, |conn, version| {
-            conn.execute_batch(&sidecar_schema())?;
-            run_sidecar_migrations(conn, version)?;
-            Ok(())
-        })?;
+        super::store::migrate(&conn, "sidecar.db", SIDECAR_VERSION, apply_schema)?;
         Ok(Self { conn })
     }
 
-    /// Open an existing sidecar database for reading. An older schema is
-    /// migrated first (through [`Self::open`]); a newer one is refused.
+    pub(crate) fn open_for_delete(path: &Path) -> Result<Self, DevError> {
+        let conn = super::store::open_existing_for_write(path)?;
+        super::store::migrate(&conn, "sidecar.db", SIDECAR_VERSION, apply_schema)?;
+        Ok(Self { conn })
+    }
+
+    /// Open the typed history, upgrading older schemas on a private copy.
     pub(crate) fn open_read_only(path: &Path) -> Result<Self, DevError> {
         let conn =
-            super::store::open_read_only_migrating(path, "sidecar.db", SIDECAR_VERSION, || {
-                Self::open(path).map(drop)
-            })?;
+            super::store::open_typed_read_only(path, "sidecar.db", SIDECAR_VERSION, apply_schema)?;
         Ok(Self { conn })
     }
 
@@ -726,10 +746,14 @@ impl SidecarDb {
                 rusqlite::params![id.as_str()],
                 |row| {
                     let stored: Option<String> = row.get(9)?;
-                    let legacy: Option<i32> = row.get(8)?;
-                    let ending = match stored {
-                        Some(text) => decode_ending(&text),
-                        None => legacy.map(ending_from_legacy_exit_code),
+                    let ending = if let Some(ending) = stored.as_deref().and_then(decode_ending) {
+                        Some(ending)
+                    } else if let Some(code) = row.get::<_, Option<i32>>(8)? {
+                        Some(ending_from_legacy_exit_code(code))
+                    } else if stored.is_some() {
+                        return Err(invalid_stored_text(9, "unknown sidecar ending"));
+                    } else {
+                        None
                     };
                     Ok(RunInfo {
                         run_start_epoch: row.get(0)?,
@@ -915,14 +939,13 @@ impl SidecarDb {
         )?;
         let filter = run_idx.map(sql_run_index).transpose()?;
         let rows = stmt.query_map(rusqlite::params![id.as_str(), filter], |row| {
-            let drops: String = row.get(5)?;
             Ok(crate::sidecar::CallSpan {
                 call: row.get(0)?,
                 entry_us: row.get(1)?,
                 return_us: row.get(2)?,
                 seal_us: row.get(3)?,
                 stream_state: row.get(4)?,
-                stream_drops: drops.parse().unwrap_or(u64::MAX),
+                stream_drops: decode_drops(row, 5)?,
                 run_idx: stored_run_idx(row.get(6)?),
             })
         })?;
@@ -945,24 +968,24 @@ impl SidecarDb {
         let filter = run_idx.map(sql_run_index).transpose()?;
         let rows = stmt.query_map(rusqlite::params![id.as_str(), filter], |row| {
             let kind: String = row.get(4)?;
-            let kind = if kind == "sealing" {
-                crate::sidecar::SinkEndKind::Sealing {
-                    name: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
-                    value: row.get::<_, Option<i64>>(6)?.unwrap_or_default(),
+            let kind = match kind.as_str() {
+                "sealing" => crate::sidecar::SinkEndKind::Sealing {
+                    name: row.get(5)?,
+                    value: row.get(6)?,
+                },
+                "terminal" => {
+                    let end: String = row.get(7)?;
+                    let end = match end.as_str() {
+                        "sealed" => crate::sidecar::SinkEnd::Sealed,
+                        "failed" => crate::sidecar::SinkEnd::Failed,
+                        _ => return Err(invalid_stored_text(7, "unknown sidecar terminal state")),
+                    };
+                    crate::sidecar::SinkEndKind::Terminal {
+                        end,
+                        drops: decode_drops(row, 8)?,
+                    }
                 }
-            } else {
-                let end = row.get::<_, Option<String>>(7)?;
-                crate::sidecar::SinkEndKind::Terminal {
-                    end: if end.as_deref() == Some("failed") {
-                        crate::sidecar::SinkEnd::Failed
-                    } else {
-                        crate::sidecar::SinkEnd::Sealed
-                    },
-                    drops: row
-                        .get::<_, Option<String>>(8)?
-                        .and_then(|d| d.parse().ok())
-                        .unwrap_or(u64::MAX),
-                }
+                _ => return Err(invalid_stored_text(4, "unknown sidecar sink record kind")),
             };
             Ok(crate::sidecar::StoredSinkEnd {
                 run_idx: stored_run_idx(row.get(0)?),
@@ -1158,10 +1181,9 @@ mod tests {
             .unwrap();
     }
 
-    // A read-only open of a store on the previous schema migrates it first and
-    // then reads current rows; existing history stays readable after an upgrade.
+    // An old file stays readable through its upgraded snapshot.
     #[test]
-    fn read_only_open_migrates_an_older_store() {
+    fn read_only_open_migrates_only_a_snapshot() {
         let path = crate::test_scratch::scratch("db-sidecar", "ro_older").join("s.db");
         let db = SidecarDb::open(&path).unwrap();
         insert_session(&db, "old111", "M");
@@ -1188,6 +1210,17 @@ mod tests {
         drop(raw);
 
         let ro = SidecarDb::open_read_only(&path).unwrap();
+        let source = super::super::store::open_read_only(&path).unwrap();
+        let source_version: i64 = source
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(source_version, 5);
+        assert!(!super::super::store::column_exists(&source, "sidecar_meta", "ending").unwrap());
+        assert!(
+            ro.conn()
+                .execute("DELETE FROM sidecar_markers", [])
+                .is_err()
+        );
         let version: i64 = ro
             .conn()
             .pragma_query_value(None, "user_version", |row| row.get(0))
@@ -1405,6 +1438,71 @@ mod tests {
             db.query_clock_outliers_for(&id, run),
             Err(DevError::Usage(_))
         ));
+    }
+
+    #[test]
+    fn malformed_sink_records_and_call_drops_are_refused() {
+        let path = crate::test_scratch::scratch("db-sidecar", "malformed_sink").join("s.db");
+        let db = SidecarDb::open(&path).unwrap();
+        for (kind, name, value, end, drops) in [
+            ("sealing", None, Some(0), None, None),
+            ("sealing", Some("seal"), None, None, None),
+            ("terminal", None, None, None, Some("0")),
+            ("terminal", None, None, Some("unknown"), Some("0")),
+            ("terminal", None, None, Some("sealed"), Some("-1")),
+            ("terminal", None, None, Some("sealed"), None),
+        ] {
+            db.conn
+                .execute(
+                    "INSERT INTO sidecar_sink_records VALUES ('bad', 0, 0, 0, 'a',
+                                                              ?1, ?2, ?3, ?4, ?5)",
+                    rusqlite::params![kind, name, value, end, drops],
+                )
+                .unwrap();
+            let id = RunId::new("bad".to_owned());
+            assert!(db.query_sink_ends_for(&id, None).is_err());
+            db.conn
+                .execute("DELETE FROM sidecar_sink_records", [])
+                .unwrap();
+        }
+        db.conn
+            .execute(
+                "INSERT INTO sidecar_calls VALUES ('bad', 0, 'a', 0, 1, 2, 'sealed', '-1')",
+                [],
+            )
+            .unwrap();
+        assert!(
+            db.query_calls_for(&RunId::new("bad".to_owned()), None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn unknown_ending_uses_recorded_legacy_exit_status() {
+        let path = crate::test_scratch::scratch("db-sidecar", "unknown_ending").join("s.db");
+        let db = SidecarDb::open(&path).unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO sidecar_meta (result_uuid, ending, exit_code)
+                 VALUES ('legacy', NULL, 130), ('future', 'future', 130),
+                        ('typed', 'exited:130', 130), ('bad', 'interrupted:extra', NULL),
+                        ('absent', NULL, NULL)",
+                [],
+            )
+            .unwrap();
+        let read = |id: &str| db.query_run_info_for(&RunId::new(id.to_owned()));
+        for id in ["legacy", "future"] {
+            assert!(matches!(
+                read(id).unwrap().unwrap().ending,
+                Some(Ending::Signalled(2))
+            ));
+        }
+        assert!(matches!(
+            read("typed").unwrap().unwrap().ending,
+            Some(Ending::Exited(130))
+        ));
+        assert!(read("bad").is_err());
+        assert!(read("absent").unwrap().unwrap().ending.is_none());
     }
 
     // A call-tagged session keeps every record kind in its arrival order,

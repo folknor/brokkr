@@ -232,37 +232,152 @@ INSERT INTO runs (\
 // ---------------------------------------------------------------------------
 
 impl ResultsDb {
-    /// Open (or create) the database at `path`. Creates schema and enables WAL
-    /// mode and foreign-key enforcement, then applies pending migrations.
+    /// Create or migrate a fixture database.
+    #[cfg(test)]
     pub fn open(path: &Path) -> Result<Self, DevError> {
         let conn = super::store::open_read_write(path, "results.db", migrate::SCHEMA_VERSION)?;
+        super::store::migrate(&conn, "results.db", migrate::SCHEMA_VERSION, apply_schema)?;
+        Ok(Self { conn })
+    }
+
+    pub(crate) fn open_for_delete(path: &Path) -> Result<Self, DevError> {
+        let conn = super::store::open_existing_for_write(path)?;
         super::store::migrate(
             &conn,
             "results.db",
             migrate::SCHEMA_VERSION,
             |conn, version| {
-                // Migrate existing databases before applying SCHEMA so indexes on
-                // migrated columns exist by the time CREATE INDEX runs.
-                migrate::run_migrations(conn, version)?;
-                conn.execute_batch(SCHEMA)?;
-                conn.execute_batch(HOTPATH_TYPED_DDL)?;
-                conn.execute_batch(RUN_ITERATIONS_DDL)?;
-                conn.execute_batch(LIBRARY_DOCUMENTS_DDL)?;
-                Ok(())
+                // Deleting a selected UUID must not discard other runs' embedded
+                // trajectories. The historical migration only knows how to drop them.
+                if version < 9 && super::store::table_exists(conn, "sidecar_samples")? {
+                    for table in ["sidecar_samples", "sidecar_markers", "sidecar_summary"] {
+                        if super::store::table_exists(conn, table)?
+                            && conn.query_row(
+                                &format!("SELECT EXISTS(SELECT 1 FROM {table})"),
+                                [],
+                                |row| row.get::<_, bool>(0),
+                            )?
+                        {
+                            return Err(DevError::Database(
+                                "cannot invalidate results.db with legacy embedded sidecar data"
+                                    .into(),
+                            ));
+                        }
+                    }
+                }
+                apply_history_schema(conn, version)
             },
         )?;
         Ok(Self { conn })
     }
 
-    /// Open an existing database for reading. An older schema is migrated
-    /// first (through [`Self::open`]); a newer one is refused.
+    /// Open the typed history, upgrading older schemas on a private copy.
     pub(crate) fn open_read_only(path: &Path) -> Result<Self, DevError> {
-        let conn = super::store::open_read_only_migrating(
+        let conn = super::store::open_typed_read_only(
             path,
             "results.db",
             migrate::SCHEMA_VERSION,
-            || Self::open(path).map(drop),
+            apply_history_schema,
         )?;
         Ok(Self { conn })
+    }
+}
+
+fn apply_history_schema(conn: &rusqlite::Connection, version: i64) -> Result<(), DevError> {
+    if super::store::table_exists(conn, "runs")? {
+        let has_uuid = super::store::column_exists(conn, "runs", "uuid")?;
+        if version < 1 || !has_uuid {
+            if !has_uuid {
+                conn.execute_batch("ALTER TABLE runs ADD COLUMN uuid TEXT")?;
+            }
+            // A snapshot cannot persist the IDs the original backfill would
+            // generate. Use the same stable IDs on repeated reads and on the
+            // forced-delete reopen, including a legacy file stamped v1.
+            let mut select = conn.prepare(
+                "SELECT id, printf('%lld:%Q:%Q:%Q:%Q:%Q:%lld',
+                                   id, timestamp, hostname, [commit], subject, command, elapsed_ms)
+                 FROM runs WHERE uuid IS NULL",
+            )?;
+            let rows = select
+                .query_map([], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut update = conn.prepare("UPDATE runs SET uuid = ?1 WHERE id = ?2")?;
+            for (id, identity) in rows {
+                let hash = xxhash_rust::xxh3::xxh3_128(identity.as_bytes());
+                let uuid = format!("{hash:032x}");
+                update.execute(rusqlite::params![uuid, id])?;
+            }
+        }
+    }
+    apply_schema(conn, version)
+}
+
+fn apply_schema(conn: &rusqlite::Connection, version: i64) -> Result<(), DevError> {
+    // Migrate existing databases before applying SCHEMA so indexes on
+    // migrated columns exist by the time CREATE INDEX runs.
+    migrate::run_migrations(conn, version)?;
+    conn.execute_batch(SCHEMA)?;
+    conn.execute_batch(HOTPATH_TYPED_DDL)?;
+    conn.execute_batch(RUN_ITERATIONS_DDL)?;
+    conn.execute_batch(LIBRARY_DOCUMENTS_DDL)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn preview_preserves_embedded_sidecar_rows_and_force_refuses_to_drop_them() {
+        let dir = crate::test_scratch::scratch("db-results", "embedded_sidecar");
+        let results_path = dir.join("results.db");
+        let sidecar_path = dir.join("sidecar.db");
+        let db = ResultsDb::open(&results_path).unwrap();
+        db.conn
+            .execute_batch(
+                "ALTER TABLE runs RENAME COLUMN mode TO variant;
+                 INSERT INTO runs (timestamp, hostname, [commit], subject, command,
+                                   variant, elapsed_ms, uuid)
+                 VALUES ('2026-01-01', 'host', 'abcdef0', '', 'bench inspect',
+                         NULL, 1, 'old111');
+                 CREATE TABLE sidecar_samples (run_id INTEGER);
+                 INSERT INTO sidecar_samples VALUES (1);
+                 PRAGMA user_version = 8;",
+            )
+            .unwrap();
+        drop(db);
+
+        let store = crate::db::RunStore::open_read_only(&results_path, &sidecar_path).unwrap();
+        let targets = store
+            .select_runs(crate::db::RunSelector::Uuid("old"))
+            .unwrap();
+        assert_eq!(targets.len(), 1);
+        let row = store.result_preview(&targets[0]).unwrap().unwrap();
+        assert_eq!(row.command, "inspect");
+        drop(store);
+
+        let error = ResultsDb::open_for_delete(&results_path).err().unwrap();
+        assert!(error.to_string().contains("legacy embedded sidecar data"));
+        let source = super::super::store::open_read_only(&results_path).unwrap();
+        let version: i64 = source
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        let samples: i64 = source
+            .query_row("SELECT COUNT(*) FROM sidecar_samples", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!((version, samples), (8, 1));
+    }
+
+    #[test]
+    fn typed_opens_do_not_create_missing_files() {
+        let dir = crate::test_scratch::scratch("db-results", "missing_typed_store");
+        let path = dir.join("results.db");
+        assert!(ResultsDb::open_read_only(&path).is_err());
+        assert!(ResultsDb::open_for_delete(&path).is_err());
+        assert!(!path.exists());
     }
 }

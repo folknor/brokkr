@@ -832,8 +832,7 @@ fn close_unfinished_suite(
     let mut out = Vec::new();
     if !suspects.is_empty() {
         out.push(format!(
-            "brokkr: this test harness ended with its suite still open; last test seen starting: {} \
-             (a suspect - named by the harness's own output)",
+            "brokkr: this test harness ended with its suite still open; suspects from unfinished tests: {}",
             suspects.join(", ")
         ));
     }
@@ -997,28 +996,58 @@ fn recv_verdict(stream: &UnixStream) -> io::Result<Verdict> {
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = control.as_mut_ptr().cast();
-    msg.msg_controllen = std::mem::size_of_val(&control);
-    if unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg, 0) } != 1 {
-        return Err(io::Error::last_os_error());
-    }
-    match byte[0] {
-        PASSTHROUGH => return Ok(Verdict::Passthrough),
-        REFUSE => return Ok(Verdict::Refuse),
-        DECLINE => return Ok(Verdict::Decline),
-        _ => {}
-    }
-    let cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
-    if cmsg.is_null()
-        || unsafe {
-            (*cmsg).cmsg_level != libc::SOL_SOCKET
-                || (*cmsg).cmsg_type != libc::SCM_RIGHTS
-                || (*cmsg).cmsg_len < libc::CMSG_LEN(FD_SIZE) as usize
+    // Limit the buffer to one descriptor without alignment padding. Linux
+    // closes any excess descriptors and reports MSG_CTRUNC.
+    let fd_message_len = unsafe { libc::CMSG_LEN(FD_SIZE) as usize };
+    msg.msg_controllen = fd_message_len;
+    match unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg, 0) } {
+        0 => {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "missing shim verdict",
+            ));
         }
-    {
-        return Err(io::Error::other("missing stdout fd"));
+        1 => {}
+        _ => return Err(io::Error::last_os_error()),
     }
-    let fd = unsafe { std::ptr::read(libc::CMSG_DATA(cmsg).cast::<RawFd>()) };
-    Ok(Verdict::Accept(unsafe { OwnedFd::from_raw_fd(fd) }))
+
+    // Take ownership before validating the status so a rejected reply also
+    // closes any fd the kernel installed.
+    let cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
+    let fd = if !cmsg.is_null()
+        && unsafe {
+            (*cmsg).cmsg_level == libc::SOL_SOCKET
+                && (*cmsg).cmsg_type == libc::SCM_RIGHTS
+                && (*cmsg).cmsg_len == fd_message_len
+        } {
+        Some(unsafe { OwnedFd::from_raw_fd(std::ptr::read(libc::CMSG_DATA(cmsg).cast::<RawFd>())) })
+    } else {
+        None
+    };
+    if msg.msg_flags & libc::MSG_CTRUNC != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated shim verdict control data",
+        ));
+    }
+    match (byte[0], fd) {
+        (ACCEPT, Some(fd)) => Ok(Verdict::Accept(fd)),
+        (PASSTHROUGH, None) => Ok(Verdict::Passthrough),
+        (REFUSE, None) => Ok(Verdict::Refuse),
+        (DECLINE, None) => Ok(Verdict::Decline),
+        (ACCEPT, None) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing stdout fd",
+        )),
+        (PASSTHROUGH | REFUSE | DECLINE, Some(_)) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected stdout fd on shim verdict",
+        )),
+        (status, _) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unknown shim verdict byte {status}"),
+        )),
+    }
 }
 
 /// Run as the shim when invoked as one: `argv[1]` is [`RUNNER_ARG`] (cargo's
@@ -1607,25 +1636,51 @@ mod tests {
         }
     }
 
-    /// A harness that dies mid-suite has its real failures rendered and its
-    /// suite closed, and the in-flight test appears only as a suspect line -
-    /// never on the failure roster.
     #[test]
-    fn a_dead_suite_is_closed_with_its_real_failures_and_a_suspect() {
+    fn a_verdict_requires_a_known_status_and_the_expected_descriptor() {
+        for (status, with_fd, message) in [
+            (b'?', true, "unknown shim verdict byte"),
+            (b'?', false, "unknown shim verdict byte"),
+            (ACCEPT, false, "missing stdout fd"),
+            (PASSTHROUGH, true, "unexpected stdout fd"),
+            (REFUSE, true, "unexpected stdout fd"),
+            (DECLINE, true, "unexpected stdout fd"),
+        ] {
+            let (parent, shim) = UnixStream::pair().expect("socket pair");
+            send_verdict(&parent, status, with_fd.then(|| parent.as_raw_fd())).expect("send");
+            let error = recv_verdict(&shim).err().expect("invalid verdict");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains(message), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_closed_verdict_socket_reports_eof() {
+        let (parent, shim) = UnixStream::pair().expect("socket pair");
+        drop(parent);
+        let error = recv_verdict(&shim).err().expect("missing verdict");
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    /// A harness that dies mid-suite has its real failures rendered and its
+    /// suite closed. Its in-flight tests appear only as suspects.
+    #[test]
+    fn a_dead_suite_is_closed_with_its_real_failures_and_sorted_suspects() {
         let tracker = Mutex::new(TestTracker::default());
         let mut recon = JsonReconstructor::default();
         for ev in [
-            r#"{"type":"suite","event":"started","test_count":2}"#,
+            r#"{"type":"suite","event":"started","test_count":3}"#,
             r#"{"type":"test","event":"started","name":"a::fails"}"#,
             r#"{"type":"test","name":"a::fails","event":"failed","stdout":"boom\n"}"#,
-            r#"{"type":"test","event":"started","name":"a::aborts"}"#,
+            r#"{"type":"test","event":"started","name":"z::unfinished"}"#,
+            r#"{"type":"test","event":"started","name":"a::unfinished"}"#,
         ] {
             recon.observe(ev, &tracker);
         }
         let closing = close_unfinished_suite(&mut recon, &tracker);
         let text = closing.join("\n");
         assert!(
-            text.contains("suspect") && text.contains("a::aborts"),
+            text.contains("suspects from unfinished tests: a::unfinished, z::unfinished"),
             "{text}"
         );
         assert!(
@@ -1633,8 +1688,8 @@ mod tests {
             "the real failure is on the roster: {text}"
         );
         assert!(
-            !text.contains("    a::aborts"),
-            "the suspect is not on the roster: {text}"
+            !text.contains("    a::unfinished") && !text.contains("    z::unfinished"),
+            "the suspects are not on the roster: {text}"
         );
         assert!(
             closing

@@ -1,7 +1,7 @@
 //! The measurement databases: [`ResultsDb`] (`.brokkr/results.db`) and
 //! `sidecar::SidecarDb` (`.brokkr/sidecar.db`), linked by result UUID.
 //! `store` owns the shared open policy, busy timeout and versioned
-//! migration; a read-only query open migrates an older schema first and
+//! migration; a typed read upgrades a private copy of an older schema and
 //! refuses a newer one. `run_store` is the run identity and selection both
 //! stores share. `schema` and `migrate` are results.db's DDL and migration
 //! steps; `types`, `write`, `query` and `compare` its rows, inserts and

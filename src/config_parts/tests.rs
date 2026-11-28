@@ -451,47 +451,49 @@ when = "off"
         assert!(refuse_gate_scripts_without_gate(&with_scripts(None), Some(&other)).is_err());
     }
 
-    /// The surviving user names are read off the merge rule rather than the
-    /// merge itself, so they are checked against what the merge produced: the
-    /// composed entries are exactly the survivors plus every project entry
-    /// that still stands.
     #[test]
     fn surviving_user_entries_match_the_composed_array() {
-        let user: toml::Table = toml::from_str(
-            "[[script_check]]\nname = \"miri\"\nuser = true\n\n\
-             [[script_check]]\nname = \"fmt\"\nuser = true\n",
-        )
-        .unwrap();
-        let layer = |src: &str| (PathBuf::from("brokkr.toml"), toml::from_str::<toml::Table>(src).unwrap());
-        let check = |layers: Vec<(PathBuf, toml::Table)>, expected: &[&str]| {
-            let survivors: Vec<String> = surviving_user_entries(&user, "script_check", &layers)
-                .into_iter()
-                .filter_map(entry_name)
-                .map(str::to_owned)
-                .collect();
-            assert_eq!(survivors, expected);
-            let mut merged = toml::Table::new();
-            let mut sources = ConfigSources::default();
-            merge_into(&mut merged, user.clone(), 0, &mut Vec::new(), &mut sources);
-            for (idx, (_, table)) in layers.into_iter().enumerate() {
-                merge_into(&mut merged, table, idx + 1, &mut Vec::new(), &mut sources);
-            }
-            let composed_user: Vec<&str> = merged
-                .get("script_check")
-                .and_then(toml::Value::as_array)
-                .into_iter()
-                .flatten()
+        let user = "[[script_check]]\nname = \"miri\"\nuser = true\n\n\
+                    [[script_check]]\nname = \"fmt\"\nuser = true\n";
+        let check = |name, user, files: &[(&str, &str)], expected: &[&str]| {
+            let (merged, sources) = compose_with_user(name, user, files).unwrap();
+            let composed_user: Vec<&str> = merged["script_check"]
+                .as_array()
+                .unwrap()
+                .iter()
                 .filter(|e| e.get("user").is_some())
                 .filter_map(entry_name)
                 .collect();
-            assert_eq!(composed_user, expected);
+            let user_sources = sources.user_layer().unwrap();
+            let source_names: Vec<&str> = user_sources
+                .script_check_names
+                .iter()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(source_names, expected);
+            assert_eq!(user_sources.script_checks, composed_user.len());
+            assert!(composed_user.iter().all(|name| source_names.contains(name)));
         };
-        check(Vec::new(), &["miri", "fmt"]);
-        check(vec![layer("[[script_check]]\nname = \"miri\"\n")], &["fmt"]);
-        // An empty array replaces the user entries; one reintroduced above it
-        // is the project's, not the user's.
+        check("user_only", user, &[("brokkr.toml", "")], &["fmt", "miri"]);
         check(
-            vec![layer("script_check = []\n"), layer("[[script_check]]\nname = \"fmt\"\n")],
+            "shadow_user",
+            user,
+            &[("brokkr.toml", "[[script_check]]\nname = \"miri\"\n")],
+            &["fmt"],
+        );
+        check(
+            "reset_user",
+            user,
+            &[
+                ("base.toml", "script_check = []\n"),
+                ("brokkr.toml", "include = [\"base.toml\"]\n[[script_check]]\nname = \"fmt\"\n"),
+            ],
+            &[],
+        );
+        check(
+            "replace_mixed_user",
+            "script_check = [{ name = \"fmt\", user = true }, 1]\n",
+            &[("brokkr.toml", "[[script_check]]\nname = \"project-check\"\n")],
             &[],
         );
     }

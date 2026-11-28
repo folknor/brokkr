@@ -52,7 +52,10 @@ only the subset deps needs (packages, membership, declared dependencies and
 resolve edges), with no extra crate dependency.
 
 Focus enumerates simple reverse Normal paths with per-path ancestry so
-converging routes stay visible. Each route stops at its first member.
+converging routes stay visible. Each route stops at its first member. The
+walk retains one active path and visits completed routes as it finds them.
+Focus sorts and deduplicates the rendered routes for one matched package at
+a time. Exhaustive output can still grow exponentially.
 Duplicate detection computes Normal reachability once before grouping
 packages by name and version. Its workspace-anchor walk visits each
 nonmember once because its output is a set of anchors.
@@ -78,13 +81,18 @@ response emits `ToolFailed` with the cause. A decoded response can carry
 `CcuIncomplete` events alongside usable results. An unusable wall clock
 skips only `stale`. deps delegates network checks to ccu.
 
+An outdated event uses ccu's `target` for the version associated with
+`severity`. Its `latest` field keeps the registry version, which also
+supplies the release date lookup for `stale`.
+
 The `OutdatedComplete` marker and the flat `rev`, `branch` and `tag` fields
 on a git-dependency event stay for NDJSON consumers that read them.
 
 ## Publish-cycle walk
 
 The graph uses the metadata path of each local declaration to identify its
-workspace target. Cargo encodes both an omitted requirement and an explicit
+workspace target. For different path spellings, the walk compares cached
+canonical directory paths. Cargo encodes both an omitted requirement and an explicit
 wildcard as `req = "*"`. For an ambiguous dev edge, the phase reads the
 member's manifest and follows workspace inheritance before checking for a
 version.

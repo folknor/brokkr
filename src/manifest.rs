@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
-use toml_edit::{DocumentMut, Item, Table};
+use toml_edit::{DocumentMut, Item, Table, TableLike};
 
 use crate::config::{AdapterGroup, ManifestConfig, VersionAlign};
 use crate::deps::DependencyKind;
@@ -68,7 +68,7 @@ pub(crate) enum ManifestDependencyScope {
 pub(crate) struct ManifestDepTable<'a> {
     pub(crate) table_path: String,
     pub(crate) scope: ManifestDependencyScope,
-    table: &'a Table,
+    table: &'a dyn TableLike,
 }
 
 pub(crate) struct ManifestDep<'a> {
@@ -84,7 +84,7 @@ pub(crate) struct ManifestDep<'a> {
 /// declaration table at `workspace.dependencies`.
 pub(crate) struct ManifestDeps<'a> {
     tables: Vec<ManifestDepTable<'a>>,
-    workspace_dependencies: Option<&'a Table>,
+    workspace_dependencies: Option<&'a dyn TableLike>,
 }
 
 impl<'a> ManifestDeps<'a> {
@@ -92,7 +92,10 @@ impl<'a> ManifestDeps<'a> {
         Self::with_workspace(doc, Self::workspace_table(doc.as_table()))
     }
 
-    fn with_workspace(doc: &'a DocumentMut, workspace_dependencies: Option<&'a Table>) -> Self {
+    fn with_workspace(
+        doc: &'a DocumentMut,
+        workspace_dependencies: Option<&'a dyn TableLike>,
+    ) -> Self {
         let root = doc.as_table();
         let mut tables = Vec::new();
 
@@ -163,11 +166,11 @@ impl<'a> ManifestDeps<'a> {
         })
     }
 
-    pub(crate) fn workspace_table(root: &'a Table) -> Option<&'a Table> {
+    pub(crate) fn workspace_table(root: &'a Table) -> Option<&'a dyn TableLike> {
         root.get("workspace")
-            .and_then(Item::as_table)
+            .and_then(Item::as_table_like)
             .and_then(|workspace| workspace.get("dependencies"))
-            .and_then(Item::as_table)
+            .and_then(Item::as_table_like)
     }
 }
 
@@ -347,7 +350,7 @@ impl<'a> WorkspaceRoots<'a> {
     fn new(manifests: &'a [(PathBuf, DocumentMut)]) -> Self {
         let roots = manifests
             .iter()
-            .filter(|(_, doc)| doc.get("workspace").and_then(Item::as_table).is_some())
+            .filter(|(_, doc)| doc.get("workspace").and_then(Item::as_table_like).is_some())
             .map(|(rel, doc)| (rel.as_path(), doc))
             .collect();
         Self { roots }
@@ -355,12 +358,12 @@ impl<'a> WorkspaceRoots<'a> {
 
     fn root_for(&self, rel: &Path, doc: &DocumentMut) -> Option<&'a Path> {
         let dir = rel.parent()?;
-        if doc.get("workspace").and_then(Item::as_table).is_some() {
-            return self.roots.get_key_value(rel).map(|(&path, _)| path);
+        if let Some((&root, _)) = self.roots.get_key_value(rel) {
+            return Some(root);
         }
         if let Some(explicit) = doc
             .get("package")
-            .and_then(Item::as_table)
+            .and_then(Item::as_table_like)
             .and_then(|package| package.get("workspace"))
             .and_then(Item::as_str)
         {
@@ -465,7 +468,7 @@ fn check_adapter_group(
         else {
             continue;
         };
-        let declared: BTreeSet<String> = ManifestDeps::with_workspace(doc, Some(workspace_deps))
+        let declared: BTreeSet<String> = ManifestDeps::with_workspace(doc, Some(*workspace_deps))
             .entries()
             .filter(|dep| dep.scope == ManifestDependencyScope::Package)
             .map(|dep| dep.real_name)
@@ -481,20 +484,24 @@ fn check_adapter_group(
     Ok(())
 }
 
-fn workspace_dependencies(doc: &DocumentMut) -> Option<&Table> {
+fn workspace_dependencies(doc: &DocumentMut) -> Option<&dyn TableLike> {
     ManifestDeps::<'_>::workspace_table(doc.as_table())
 }
 
 fn package_name(doc: &DocumentMut) -> Option<&str> {
     doc.get("package")
-        .and_then(Item::as_table)
+        .and_then(Item::as_table_like)
         .and_then(|package| package.get("name"))
         .and_then(Item::as_str)
 }
 
 /// The effective package name of a dependency declaration, resolving aliases
 /// and workspace inheritance the way Cargo does.
-fn effective_package_name(name: &str, item: &Item, workspace_deps: Option<&Table>) -> String {
+fn effective_package_name(
+    name: &str,
+    item: &Item,
+    workspace_deps: Option<&dyn TableLike>,
+) -> String {
     if let Some(package) = item
         .as_table_like()
         .and_then(|table| table.get("package"))
@@ -520,7 +527,7 @@ fn effective_package_name(name: &str, item: &Item, workspace_deps: Option<&Table
 }
 
 /// The dependency-table group whose header comment contains `marker`.
-fn labelled_group(table: &Table, marker: &str) -> Option<DepGroup> {
+fn labelled_group(table: &dyn TableLike, marker: &str) -> Option<DepGroup> {
     // The configured marker is a substring. Keep the first match so broad
     // legacy markers still select the same group within a workspace.
     dependency_groups(table, true)
@@ -533,7 +540,7 @@ fn check_document(
     doc: &DocumentMut,
     cfg: &ManifestConfig,
     shape_excluded: bool,
-    workspace_deps: Option<&Table>,
+    workspace_deps: Option<&dyn TableLike>,
     out: &mut Vec<ManifestViolation>,
 ) -> Result<(), DevError> {
     // Dependency-content checks (1, 10, 8) apply to every manifest.
@@ -623,7 +630,7 @@ fn dep_version(item: &Item) -> Option<String> {
 fn find_dep_version(
     doc: &DocumentMut,
     name: &str,
-    workspace_deps: Option<&Table>,
+    workspace_deps: Option<&dyn TableLike>,
 ) -> Result<Option<String>, DevError> {
     // Version groups refer to dependency keys, including renamed keys.
     for dep in ManifestDeps::with_workspace(doc, workspace_deps).entries() {
@@ -695,7 +702,7 @@ fn check_version_align(
     rel: &Path,
     doc: &DocumentMut,
     groups: &[VersionAlign],
-    workspace_deps: Option<&Table>,
+    workspace_deps: Option<&dyn TableLike>,
     out: &mut Vec<ManifestViolation>,
 ) -> Result<(), DevError> {
     for g in groups {
@@ -878,7 +885,12 @@ fn check_sorted_dependencies(rel: &Path, doc: &DocumentMut, out: &mut Vec<Manife
     }
 }
 
-fn check_sorted_table(rel: &Path, section: &str, table: &Table, out: &mut Vec<ManifestViolation>) {
+fn check_sorted_table(
+    rel: &Path,
+    section: &str,
+    table: &dyn TableLike,
+    out: &mut Vec<ManifestViolation>,
+) {
     for group in dependency_groups(table, false) {
         // Compare case-insensitively, but report the original spelling.
         let mut prev: Option<(String, &str)> = None;
@@ -911,10 +923,10 @@ struct DepGroup {
 /// order and the comment/whitespace decorations `toml_edit` preserves. The one
 /// reader behind both `sort_dependencies` (order within a group) and
 /// `adapter_group` (find a group by its header comment).
-fn dependency_groups(table: &Table, include_subtables: bool) -> Vec<DepGroup> {
+fn dependency_groups(table: &dyn TableLike, include_subtables: bool) -> Vec<DepGroup> {
     let mut groups: Vec<DepGroup> = Vec::new();
     let mut cur = DepGroup::default();
-    for (key, item) in table {
+    for (key, item) in table.iter() {
         // Sorting compares the inline declaration sequence. The adapter
         // group also reads comments attached to full dependency table headers.
         let prefix = if let Some(subtable) = item.as_table() {
@@ -1543,30 +1555,61 @@ peer = "1"
     }
 
     #[test]
-    fn empty_nested_workspace_stops_inheritance_lookup() {
-        let manifests = [
-            (
-                PathBuf::from("Cargo.toml"),
-                "[workspace.dependencies]\nalias = \"2\"".parse().unwrap(),
-            ),
-            (
-                PathBuf::from("nested/Cargo.toml"),
-                "[workspace]".parse().unwrap(),
-            ),
-        ];
-        let member: DocumentMut = "[package]\nname = \"member\"".parse().unwrap();
-        let workspaces = WorkspaceRoots::new(&manifests);
-        let path = Path::new("nested/member/Cargo.toml");
+    fn inline_workspace_dependencies_resolve_member_versions_and_aliases() {
+        let manifests = [(
+            PathBuf::from("Cargo.toml"),
+            r#"workspace = { dependencies = { alias = { package = "actual", version = "2" } } }"#
+                .parse()
+                .unwrap(),
+        )];
+        let member: DocumentMut = r#"
+[package]
+name = "member"
+
+[dependencies]
+alias = { workspace = true }
+"#
+        .parse()
+        .unwrap();
+        let roots = WorkspaceRoots::new(&manifests);
+        let deps = roots
+            .find(Path::new("member/Cargo.toml"), &member)
+            .and_then(workspace_dependencies);
         assert_eq!(
-            workspaces.root_for(path, &member),
-            Some(Path::new("nested/Cargo.toml"))
+            find_dep_version(&member, "alias", deps).unwrap().as_deref(),
+            Some("2")
         );
-        assert!(
-            workspaces
-                .find(path, &member)
-                .and_then(workspace_dependencies)
-                .is_none()
-        );
+        let walker = ManifestDeps::with_workspace(&member, deps);
+        assert_eq!(walker.entries().next().unwrap().real_name, "actual");
+    }
+
+    #[test]
+    fn empty_nested_workspace_stops_inheritance_lookup() {
+        for declaration in ["[workspace]", "workspace = {}"] {
+            let manifests = [
+                (
+                    PathBuf::from("Cargo.toml"),
+                    "[workspace.dependencies]\nalias = \"2\"".parse().unwrap(),
+                ),
+                (
+                    PathBuf::from("nested/Cargo.toml"),
+                    declaration.parse().unwrap(),
+                ),
+            ];
+            let member: DocumentMut = "[package]\nname = \"member\"".parse().unwrap();
+            let workspaces = WorkspaceRoots::new(&manifests);
+            let path = Path::new("nested/member/Cargo.toml");
+            assert_eq!(
+                workspaces.root_for(path, &member),
+                Some(Path::new("nested/Cargo.toml"))
+            );
+            assert!(
+                workspaces
+                    .find(path, &member)
+                    .and_then(workspace_dependencies)
+                    .is_none()
+            );
+        }
     }
 
     #[test]

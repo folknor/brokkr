@@ -292,7 +292,7 @@ run doesn't print:
 - the `phase NAME: started` line of every phase, followed by
   `phase NAME: not configured` when the phase had nothing to run, so an inert
   phase never reads as one that checked something
-- the `[lints]` sink
+- the `[lints]` sink or why the plain-sweep destination probe refused it
 - per-unit counts, and build and fan-out times
 - the parallel plan and each sweep's slowest binary
 - the roll-call
@@ -358,8 +358,9 @@ object. This is the result contract. Its fields:
   started work on (see "Invocation selection").
 - **`package`**: the CLI `-p` scope, comma-joined for several packages,
   `null` when the run wasn't scoped.
-- **`failed_phase`**: `null` on success, else one of `gremlins`, `header`,
-  `textlint`, `manifest`, `script_check`, `dependency_rules`,
+- **`failed_phase`**: `null` when no phase is attributed, including on
+  success and whole-run deadlines. Otherwise one of `gremlins`, `header`,
+  `textlint`, `manifest`, `bench`, `script_check`, `dependency_rules`,
   `publish_cycle`, `clippy`, `rustdoc`, `prepare`, `test`, `coverage`,
   `member_check` or `fixture_lint`.
 - **`scope`**: `"prose_only"` when the markdown-only shortcut skipped the

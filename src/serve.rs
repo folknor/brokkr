@@ -64,6 +64,8 @@ const LAUNCH_ENV_FILE: &str = "launch.env";
 
 /// The default SIGTERM grace a server gets before its group is SIGKILLed.
 pub(crate) const DEFAULT_GRACE: Duration = Duration::from_secs(5);
+/// Largest whole-second grace the registry's u64 millisecond field can hold.
+pub(crate) const MAX_GRACE_SECS: u64 = u64::MAX / 1000;
 /// The default `--ready` wait.
 pub(crate) const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a start waits for the supervisor to report its server spawned.
@@ -917,7 +919,7 @@ fn wait_ready(dir: &Path, intent: &Intent, req: &StartRequest<'_>) -> Result<(),
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    needle.is_empty() || haystack.windows(needle.len()).any(|w| w == needle)
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 /// A failed start, with the end of the generation's log.
@@ -1022,6 +1024,7 @@ mod tests {
     fn ready_text_is_a_byte_substring() {
         assert!(contains(b"x\nListening on 0.0.0.0:3033\n", b"Listening on"));
         assert!(!contains(b"Listen", b"Listening"));
+        assert!(!contains(b"Listening", b""));
     }
 
     /// A measurement under a hold refuses while a generation's flock is held

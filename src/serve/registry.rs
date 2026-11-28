@@ -344,6 +344,12 @@ fn state_path(dir: &Path, token: &RunToken) -> PathBuf {
 /// caller hands it to the supervisor and drops its own copy.
 pub(super) fn publish(dir: &Path, intent: &Intent) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt as _;
+    if u64::try_from(intent.grace.as_millis()).is_err() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "serve grace exceeds the registry's millisecond range",
+        ));
+    }
     let _registry = RegistryLock::acquire(dir)?;
     let path = lock_path(dir, &intent.token);
     let mut file = std::fs::OpenOptions::new()
@@ -626,6 +632,22 @@ mod tests {
         assert!(!env.exists());
         assert!(!plan.exists());
         assert!(log.exists());
+    }
+
+    #[test]
+    fn publication_refuses_grace_the_reader_cannot_decode() {
+        let dir = crate::test_scratch::scratch("serve", "grace_range");
+        let mut i = intent("srv");
+        i.grace = Duration::from_secs(crate::serve::MAX_GRACE_SECS + 1);
+        assert_eq!(
+            publish(&dir, &i).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert!(!lock_path(&dir, &i.token).exists());
+
+        i.grace = Duration::from_secs(crate::serve::MAX_GRACE_SECS);
+        let _held = publish(&dir, &i).unwrap();
+        assert_eq!(read_entry(&dir, &i.token).unwrap().unwrap().intent, Some(i));
     }
 
     /// A published entry reads as held while its flock lives, as free once

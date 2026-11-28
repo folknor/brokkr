@@ -256,6 +256,10 @@ A tree digest (a plain dataset's `path` naming a directory) records
 internal links by their target text. So naming the tree neither reserves
 nor digests a file reached through a link out of the tree.
 
+A dry run uses any current hash cache entries and keeps cache misses in
+memory. It skips the read hold so it checks the invocation without writing
+a lease. A real run takes the hold and checks the inputs again.
+
 The runner takes the read hold before a script's preflight runs
 (`docs/commands/bench.md`, Preflight), so a preflight child that looks at
 an input's path finds it held against writers. The hold doesn't stop the

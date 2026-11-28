@@ -129,7 +129,8 @@ pub(crate) fn linear_percentile(sorted: &[i64], pct: usize) -> i64 {
     #[allow(clippy::cast_precision_loss)]
     let frac = pos - lo as f64;
     #[allow(clippy::cast_precision_loss)]
-    let result = sorted[lo] as f64 + frac * (sorted[hi] - sorted[lo]) as f64;
+    let result =
+        sorted[lo] as f64 + frac * (i128::from(sorted[hi]) - i128::from(sorted[lo])) as f64;
     result.round() as i64
 }
 
@@ -522,7 +523,10 @@ impl<'a> Timeline<'a> {
     /// valid interval instead of a reversed one.
     pub(crate) fn new(markers: &'a [Marker], samples: &[Sample]) -> Self {
         let markers = chronological(markers);
-        let sampled_end = samples.last().map_or(0, |s| s.timestamp_us + 1);
+        // The exclusive end cannot include a sample stamped at i64::MAX.
+        let sampled_end = samples
+            .last()
+            .map_or(0, |s| s.timestamp_us.saturating_add(1));
         let final_us = markers
             .last()
             .map_or(sampled_end, |last| sampled_end.max(last.timestamp_us));

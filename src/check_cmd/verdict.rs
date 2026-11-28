@@ -3,8 +3,8 @@
 
 use super::{
     ContinuationReport, DoctestAccounting, ExecutionAccounting, Phase, PolicyCoverage, RunReport,
-    SummaryScope, TerminationCause, TerminationSummary, WATCHDOG_EXIT_CODE, fmt_wall,
-    render_continuation,
+    SummaryScope, TerminationCause, TerminationSummary, WATCHDOG_EXIT_CODE, WatchdogDeadline,
+    fmt_wall, render_continuation,
 };
 #[cfg(test)]
 use super::{DoctestObserved, PhaseFailure};
@@ -17,7 +17,7 @@ use crate::output;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RunStop {
     /// A time ceiling fired: exit 124.
-    Watchdog,
+    Watchdog(WatchdogDeadline),
     /// A cooperative interrupt (`brokkr kill`, Ctrl-C): exit 130.
     Interrupt,
 }
@@ -30,15 +30,24 @@ pub(super) enum RunStop {
 /// with exit 0.
 pub(super) fn run_stop(
     outcome: &Result<(), DevError>,
-    watchdog: bool,
+    watchdog: Option<WatchdogDeadline>,
     shutdown: bool,
 ) -> Option<RunStop> {
-    if watchdog {
-        Some(RunStop::Watchdog)
+    if let Some(deadline) = watchdog {
+        Some(RunStop::Watchdog(deadline))
     } else if shutdown || matches!(outcome, Err(DevError::Interrupted)) {
         Some(RunStop::Interrupt)
     } else {
         None
+    }
+}
+
+/// Use the phase the watchdog observed even if the run advanced during unwind.
+fn reported_failure_phase(stop: Option<RunStop>, phase: Option<Phase>) -> Option<Phase> {
+    match stop {
+        Some(RunStop::Watchdog(WatchdogDeadline::Run)) => None,
+        Some(RunStop::Watchdog(WatchdogDeadline::Phase(expired))) => Some(expired),
+        _ => phase,
     }
 }
 
@@ -168,8 +177,9 @@ pub(super) fn finish_check(input: FinishInput<'_>) -> Result<(), DevError> {
     output::disable_status_line();
     // A fired ceiling or an interrupt is how the RUN stopped, whatever a lane
     // recorded on its way down: it outranks the lane-level account.
+    let failing_phase = reported_failure_phase(stop, failing_phase);
     match stop {
-        Some(RunStop::Watchdog) => {
+        Some(RunStop::Watchdog(_)) => {
             report.termination = Some(TerminationSummary {
                 kind: TerminationCause::PhaseDeadline,
                 scope: failing_phase.map_or(SummaryScope::Run, SummaryScope::Phase),
@@ -193,7 +203,7 @@ pub(super) fn finish_check(input: FinishInput<'_>) -> Result<(), DevError> {
         (Err(error), _) => Some(error),
     };
     let failure_kind = failure.map(|_| match stop {
-        Some(RunStop::Watchdog) => FailureKind::Deadline,
+        Some(RunStop::Watchdog(_)) => FailureKind::Deadline,
         Some(RunStop::Interrupt) => FailureKind::Interrupt,
         None => FailureKind::Error,
     });
@@ -726,12 +736,13 @@ mod json_summary_tests {
 #[cfg(test)]
 mod failure_exit_tests {
     use super::{
-        Certifies, FinishInput, Phase, PhaseFailure, RunReport, RunStop, finish_check, run_stop,
+        Certifies, FinishInput, Phase, PhaseFailure, RunReport, RunStop, WatchdogDeadline,
+        finish_check, reported_failure_phase, run_stop,
     };
     use crate::error::DevError;
 
     fn finish(outcome: &Result<(), DevError>) -> Result<(), DevError> {
-        finish_stopped(outcome, run_stop(outcome, false, false), None)
+        finish_stopped(outcome, run_stop(outcome, None, false), None)
     }
 
     fn finish_stopped(
@@ -773,12 +784,16 @@ mod failure_exit_tests {
     #[test]
     fn a_late_stop_fails_a_run_whose_phases_succeeded() {
         let ok: Result<(), DevError> = Ok(());
-        assert_eq!(run_stop(&ok, true, false), Some(RunStop::Watchdog));
-        assert_eq!(run_stop(&ok, false, true), Some(RunStop::Interrupt));
-        assert_eq!(run_stop(&ok, false, false), None);
+        let deadline = WatchdogDeadline::Phase(Phase::Coverage);
+        assert_eq!(
+            run_stop(&ok, Some(deadline), true),
+            Some(RunStop::Watchdog(deadline))
+        );
+        assert_eq!(run_stop(&ok, None, true), Some(RunStop::Interrupt));
+        assert_eq!(run_stop(&ok, None, false), None);
         for certifies in [Some(Certifies::Complete), Some(Certifies::Partial), None] {
             assert!(matches!(
-                finish_stopped(&ok, Some(RunStop::Watchdog), certifies),
+                finish_stopped(&ok, Some(RunStop::Watchdog(deadline)), certifies),
                 Err(DevError::ExitCode(124))
             ));
             assert!(matches!(
@@ -787,6 +802,25 @@ mod failure_exit_tests {
             ));
         }
         assert!(finish_stopped(&ok, None, Some(Certifies::Complete)).is_ok());
+    }
+
+    #[test]
+    fn watchdog_scope_comes_from_the_expired_clock() {
+        let script = Some(Phase::ScriptCheck);
+        let phase_stop = Some(RunStop::Watchdog(WatchdogDeadline::Phase(Phase::Prepare)));
+        assert_eq!(
+            reported_failure_phase(phase_stop, script),
+            Some(Phase::Prepare)
+        );
+        assert_eq!(
+            reported_failure_phase(phase_stop, None),
+            Some(Phase::Prepare)
+        );
+        assert_eq!(
+            reported_failure_phase(Some(RunStop::Watchdog(WatchdogDeadline::Run)), script),
+            None
+        );
+        assert_eq!(reported_failure_phase(None, script), script);
     }
 
     #[test]

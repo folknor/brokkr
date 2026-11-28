@@ -185,11 +185,6 @@ struct LockInner {
     /// The per-acquisition accounting cgroup, where delegation allows one.
     /// Restored on release, before the flock goes.
     cgroup: Option<cgroup::HoldCgroup>,
-    /// Set only on dispatch's fresh acquisition ([`acquire_for_command`]) and
-    /// cleared by the one [`LockGuard::take_maintenance`] that claims it,
-    /// which dispatch makes before the command runs; every other hold starts
-    /// without one, so no re-entered guard can ever claim it.
-    maintenance_pending: std::sync::atomic::AtomicBool,
 }
 
 impl LockInner {
@@ -245,6 +240,8 @@ impl Drop for LockInner {
 /// is simply this guard's drop, as before.
 pub struct LockGuard {
     inner: Arc<LockInner>,
+    /// Only the fresh dispatch guard can authorize store maintenance.
+    maintenance_pending: bool,
 }
 
 /// The locks this process currently holds, weakly. This registry is
@@ -296,15 +293,12 @@ impl LockGuard {
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
-    /// The maintenance phase of a hold [`acquire_for_command`] made, once:
-    /// `None` for any other hold, and on every call after the first.
-    pub(crate) fn take_maintenance(&self) -> Option<MaintenancePhase<'_>> {
-        self.inner
-            .maintenance_pending
-            .swap(false, std::sync::atomic::Ordering::AcqRel)
-            .then_some(MaintenancePhase {
-                _guard: std::marker::PhantomData,
-            })
+    /// Take the phase from the fresh [`acquire_for_command`] guard once.
+    /// Re-entered guards have no phase.
+    pub(crate) fn take_maintenance(&mut self) -> Option<MaintenancePhase<'_>> {
+        std::mem::take(&mut self.maintenance_pending).then_some(MaintenancePhase {
+            _guard: std::marker::PhantomData,
+        })
     }
 
     /// Register an additional edited tree directory for the lifetime of this
@@ -547,8 +541,8 @@ pub(crate) fn test_hold(
 /// sweep's prebuilt harness and its single acquire.)
 ///
 /// The trade-off, deliberately accepted: two *threads* of one process
-/// first-acquiring concurrently used to serialize on the flock and now may
-/// share the hold if one registers before the other checks. Brokkr's command
+/// first-acquiring concurrently serialize registration for the same path
+/// and share the hold once it is registered. Brokkr's command
 /// flow is sequential - every acquire on one thread is part of the same
 /// logical work unit - so sharing is the correct semantics here. Cross-process
 /// serialization (the property benchmarks depend on) is untouched.
@@ -601,8 +595,8 @@ pub(crate) fn acquire_without_tree(ctx: &LockContext<'_>) -> Result<LockGuard, D
 /// ([`LockGuard::take_maintenance`]) dispatch consumes before the command
 /// runs. `nonblocking` refuses a lock another process holds at once, with the
 /// typed busy refusal, instead of waiting; re-entry into this process's own
-/// hold still succeeds. The phase belongs to the hold, not to a guard, and
-/// dispatch claims it before any command code can re-enter.
+/// live hold still succeeds. Only the guard that acquired a fresh hold
+/// receives the phase.
 pub(crate) fn acquire_for_command(
     ctx: &LockContext<'_>,
     nonblocking: bool,
@@ -624,13 +618,19 @@ pub(crate) fn acquire_for_command(
 /// state: for what records a stopping command rather than starting work for
 /// it (its run log). Work asks [`hold_for_new_work`].
 pub(crate) fn live_hold() -> Option<LockGuard> {
-    let path = lock_path().ok()?;
+    held_at(&lock_path().ok()?)
+}
+
+fn held_at(path: &Path) -> Option<LockGuard> {
     let mut held = held_registry();
     held.retain(|w| w.strong_count() > 0);
     held.iter()
         .filter_map(Weak::upgrade)
-        .find(|inner| inner.path == path)
-        .map(|inner| LockGuard { inner })
+        .find(|inner| inner.path.as_path() == path)
+        .map(|inner| LockGuard {
+            inner,
+            maintenance_pending: false,
+        })
 }
 
 /// Why [`hold_for_new_work`] offers no hold.
@@ -1172,6 +1172,39 @@ mod tests {
         );
     }
 
+    #[test]
+    fn nonblocking_acquire_refuses_pending_registration_and_shares_a_live_hold() {
+        use hold_protocol::{FlockWait, acquire_at_with, acquisition_gate};
+
+        let path = tmp_lock("pending-registration.lock");
+        let gate = acquisition_gate(&path);
+        let pending = gate.lock().unwrap();
+        let busy = std::thread::scope(|scope| {
+            scope
+                .spawn(|| acquire_at_with(&path, &ctx(), &INERT, FlockWait::NonBlocking))
+                .join()
+                .unwrap()
+        });
+        assert!(matches!(
+            busy,
+            Err(DevError::Lock(LockError::Acquisition(
+                crate::error::AcquireRefusal::Busy { holder: None }
+            )))
+        ));
+        assert!(!path.exists());
+        drop(pending);
+
+        let outer = acquire_at(&path, &ctx(), &INERT).unwrap();
+        let nested = std::thread::scope(|scope| {
+            scope
+                .spawn(|| acquire_at_with(&path, &ctx(), &INERT, FlockWait::NonBlocking))
+                .join()
+                .unwrap()
+                .unwrap()
+        });
+        assert!(Arc::ptr_eq(&outer.inner, &nested.inner));
+    }
+
     /// The maintenance phase exists only on a hold acquired with it, is taken
     /// once, and a re-entered guard never gets one; a hold acquired without
     /// it has none at all.
@@ -1182,14 +1215,14 @@ mod tests {
             ..INERT
         };
         let path = tmp_lock("maintenance.lock");
-        let outer = acquire_at(&path, &ctx(), &with).unwrap();
-        assert!(outer.take_maintenance().is_some());
-        let nested = acquire_at(&path, &ctx(), &with).unwrap();
+        let mut outer = acquire_at(&path, &ctx(), &with).unwrap();
+        let mut nested = acquire_at(&path, &ctx(), &with).unwrap();
         assert!(nested.take_maintenance().is_none());
+        assert!(outer.take_maintenance().is_some());
         assert!(outer.take_maintenance().is_none());
         drop((nested, outer));
 
-        let plain = acquire_at(&path, &ctx(), &INERT).unwrap();
+        let mut plain = acquire_at(&path, &ctx(), &INERT).unwrap();
         assert!(plain.take_maintenance().is_none());
     }
 
@@ -1365,6 +1398,7 @@ mod tests {
         guard.set_child_pid(me);
         let other = LockGuard {
             inner: Arc::clone(&guard.inner),
+            maintenance_pending: false,
         };
         std::thread::spawn(move || other.set_child_pid(parent))
             .join()

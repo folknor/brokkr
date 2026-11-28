@@ -94,16 +94,22 @@ impl Source<'_> {
         }
     }
 
-    /// The wall `--stalls` reads against: a typed run's sample span, a bench
-    /// child's actual wall.
-    pub(super) fn stall_wall_us(&self, run: usize, samples: &[Sample]) -> i64 {
-        match self.process(run).wall_us() {
-            Some(wall_us) => wall_us,
-            None => samples
-                .first()
-                .zip(samples.last())
-                .map_or(0, |(a, b)| b.timestamp_us - a.timestamp_us),
-        }
+    /// The selected process wall, when a measurement recorded one.
+    pub(super) fn stall_wall_us(&self, run: usize) -> Result<Option<i64>, DevError> {
+        let Self::Typed { store, id } = self else {
+            return Ok(self.process(run).wall_us());
+        };
+        let Some(row) = store.result_preview(id)? else {
+            return Ok(None);
+        };
+        let (best, total) = store.query_sidecar_meta(id)?;
+        Ok(typed_wall_us(
+            run,
+            best,
+            total,
+            row.elapsed,
+            &row.iterations,
+        ))
     }
 
     /// Refuse a `--call` that names no stream in the selected runs, looking
@@ -145,5 +151,49 @@ impl Source<'_> {
                 "--call: no call '{call}' in the selected runs"
             )))
         }
+    }
+}
+
+/// The result row records the best run's wall. Only use positional iteration
+/// data for other runs when the list covers the session. A sample span
+/// measures the sampling window and cannot supply a missing process wall.
+fn typed_wall_us(
+    run: usize,
+    best: usize,
+    total: usize,
+    elapsed: db::Wall,
+    iterations: &[db::Wall],
+) -> Option<i64> {
+    let wall = if run >= total {
+        return None;
+    } else if run == best {
+        elapsed
+    } else if iterations.len() == total {
+        *iterations.get(run)?
+    } else {
+        return None;
+    };
+    i64::try_from(wall.ordering_key()).ok().filter(|&us| us > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_stalls_use_the_selected_runs_recorded_wall() {
+        let best = db::Wall::from_micros(1_234);
+        let other = db::Wall::from_legacy_millis(7);
+        assert_eq!(typed_wall_us(1, 1, 2, best, &[]), Some(1_234));
+        assert_eq!(typed_wall_us(0, 1, 2, best, &[other, best]), Some(7_000));
+        assert_eq!(typed_wall_us(0, 1, 2, best, &[best]), None);
+        assert_eq!(typed_wall_us(2, 1, 2, best, &[other, best]), None);
+    }
+
+    #[test]
+    fn typed_stalls_omit_unusable_walls() {
+        assert_eq!(typed_wall_us(0, 0, 1, db::Wall::from_micros(0), &[]), None);
+        let huge = db::Wall::from_legacy_millis(i64::MAX);
+        assert_eq!(typed_wall_us(0, 0, 1, huge, &[]), None);
     }
 }

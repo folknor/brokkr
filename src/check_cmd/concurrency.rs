@@ -183,6 +183,7 @@ impl BackgroundScripts {
 
     /// Wait for every entry and report the stage once: its green line, or its
     /// failure block. Later calls return the same verdict without printing.
+    /// The caller uses this result for both failure selection and attribution.
     fn join(&self) -> Result<(), DevError> {
         let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let running = match std::mem::replace(&mut *state, BackgroundState::Inert) {
@@ -238,14 +239,6 @@ impl BackgroundScripts {
         };
         *state = BackgroundState::Joined(clone_verdict(&verdict));
         verdict
-    }
-
-    /// Whether the joined stage failed. False before the join.
-    fn failed(&self) -> bool {
-        matches!(
-            &*self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
-            BackgroundState::Joined(Err(_))
-        )
     }
 }
 

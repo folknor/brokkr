@@ -2386,5 +2386,52 @@ mod build_gate_tests {
         let selected = ForwardedArgs::parse(&["--test".to_owned(), "x".to_owned()]);
         assert!(serial_target_args(&plain, false, &selected).is_empty());
     }
+
+    #[test]
+    fn doctest_accounting_follows_serial_cargo_selection() {
+        let sweep = PlannedSweep::from(crate::profile::SweepDecl::default());
+        for (args, inline, runs, only) in [
+            (&[][..], false, false, false),
+            (&[][..], true, true, false),
+            (&["--test", "integration"][..], true, false, false),
+            (&["--test=integration"][..], true, false, false),
+            (&["matching_test"][..], true, true, false),
+            (&["--features", "serde"][..], true, true, false),
+            (&["--config", "build.jobs=2", "matching_test"][..], true, true, false),
+            (&["--", "matching_test"][..], true, true, false),
+            (&["--doc"][..], false, true, true),
+            (&["--doc", "matching_test"][..], false, true, true),
+            (&["--no-run"][..], true, false, false),
+        ] {
+            let args: Vec<_> = args.iter().map(|arg| (*arg).to_owned()).collect();
+            let forwarded = ForwardedArgs::parse(&args);
+            assert_eq!(lane_runs_doctests_with_args(&sweep, inline, &forwarded), runs, "{args:?}");
+            assert_eq!(lane_selects_only_doctests(&sweep, &forwarded), only, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn carrier_derivation_checks_each_sweeps_doctest_facts() {
+        let sweep = |label: &str| PlannedSweep::from(crate::profile::SweepDecl {
+            label: label.into(),
+            packages: vec!["lib".into()],
+            env: [("RUSTUP_TOOLCHAIN".into(), label.into())].into_iter().collect(),
+            ..crate::profile::SweepDecl::default()
+        });
+        let sweeps = [sweep("without-docs"), sweep("with-docs")];
+        let carriers = derive_doctest_carriers(
+            &sweeps,
+            &[],
+            |source, attempt| {
+                let facts = DocFacts::for_members(&[("lib", source.label == "with-docs")]);
+                Ok(!facts.obliged_resolutions(attempt).is_empty())
+            },
+            &FeatureOracle::unavailable(),
+        )
+        .expect("derive from the lane's facts");
+        assert_eq!(carriers.len(), 1);
+        assert_eq!(carriers[0].label, "with-docs (doctests)");
+        assert_eq!(carriers[0].env, sweeps[1].env);
+    }
 }
 

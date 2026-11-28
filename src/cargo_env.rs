@@ -27,15 +27,16 @@
 //! - **cargo launched directly by brokkr.** A cargo a script check, a test or a
 //!   build script runs is outside it, as is the `cargo --version` probe in
 //!   `env.rs`. Invocations that run no build script skip the evaluation
-//!   ([`needs_evaluation`]): `metadata`, `clean`, `tree`, ..., and cargo's own
-//!   `--version`/`--help`.
+//!   ([`CargoPrefix::needs_evaluation`]): `metadata`, `clean`, `tree`, ...,
+//!   and cargo's own `--version`/`--help`.
 //! - **Where it runs.** cwd is cargo's launch directory - the worktree for a
 //!   `--commit` build, so a relative command runs that tree's own script
 //!   against that tree. The entries themselves are the live tree's, so a
 //!   commit older than the script has no script to run, and a plain entry
 //!   that runs it fails there. The environment is the one that cargo gets (inherited
-//!   plus the caller's pairs, the hold capability included), less every
-//!   configured name, so no entry reads a stale value of itself or another.
+//!   with the caller's pairs and removals, the hold capability included),
+//!   less every configured name, so no entry reads a stale value of itself
+//!   or another.
 //! - **Applicability.** `NAME = { command = "...", if_exists = "path" }`
 //!   applies only to a tree in which `path`, relative to cargo's launch
 //!   directory, exists; checked per invocation. Where it does not, the
@@ -73,6 +74,7 @@ use std::time::{Duration, Instant};
 pub use crate::check_cmd::Phase;
 use crate::error::DevError;
 use crate::output;
+use crate::rustflags::{self, EffectiveEnv};
 
 /// Wall limit on one entry's evaluation.
 const EVAL_DEADLINE: Duration = Duration::from_secs(30);
@@ -213,11 +215,26 @@ pub fn apply(
     cwd: Option<&Path>,
     env: &[(&str, &str)],
 ) -> Result<(), DevError> {
+    apply_unsetting(cmd, profile, args, cwd, env, &[])
+}
+
+pub(crate) fn apply_unsetting(
+    cmd: &mut Command,
+    profile: SpawnProfile,
+    args: &[&str],
+    cwd: Option<&Path>,
+    env: &[(&str, &str)],
+    unset: &[&str],
+) -> Result<(), DevError> {
     let SpawnProfile::Cargo { phase } = profile else {
         return Ok(());
     };
     let entries = snapshot();
-    if entries.is_empty() || !needs_evaluation(args) {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let prefix = CargoPrefix::parse(args);
+    if !prefix.needs_evaluation() {
         return Ok(());
     }
     if failure().is_some() {
@@ -233,7 +250,8 @@ pub fn apply(
     // `[env]` entry would hand cargo a value for a skipped name too, and the
     // evaluator must not read a stale value of any of them.
     let names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
-    if let Some(conflict) = config_conflict(&names, &dir, args, env)? {
+    let effective_env = EffectiveEnv::unsetting(env, unset);
+    if let Some(conflict) = config_conflict(&names, &dir, args, &prefix, effective_env)? {
         return Err(record(conflict, phase));
     }
     for (name, entry) in &entries {
@@ -252,7 +270,7 @@ pub fn apply(
                     "cargo_env {name} unset: {} does not exist in {} (for cargo {})",
                     crate::output::path(guard),
                     output::path(&dir),
-                    subcommand(args).unwrap_or("?")
+                    prefix.subcommand.unwrap_or("?")
                 ));
                 continue;
             }
@@ -264,13 +282,13 @@ pub fn apply(
             }
         }
         let started = Instant::now();
-        match evaluate(command, &dir, env, &names) {
+        match evaluate(command, &dir, env, unset, &names) {
             Ok(value) => {
                 output::detail(&format!(
                     "cargo_env {name}={value} ({} in {}, for cargo {})",
                     fmt_ms(started.elapsed()),
                     crate::output::path(&dir),
-                    subcommand(args).unwrap_or("?")
+                    prefix.subcommand.unwrap_or("?")
                 ));
                 cmd.env(name, value);
             }
@@ -346,47 +364,64 @@ const NO_BUILD: &[&str] = &[
     "verify-project",
 ];
 
-/// Cargo's global options that take a value as the next argument.
-const GLOBAL_WITH_VALUE: &[&str] = &["--config", "-Z", "-C", "--color", "--explain"];
-
-/// The subcommand: the first argument past `+toolchain` and cargo's global
-/// options. `None` when there is none before a `--` or the end.
-fn subcommand<'a>(args: &[&'a str]) -> Option<&'a str> {
-    let mut i = 0;
-    while let Some(&a) = args.get(i) {
-        if a == "--" {
-            return None;
-        }
-        if a.starts_with('+') {
-            i += 1;
-        } else if GLOBAL_WITH_VALUE.contains(&a) {
-            i += 2;
-        } else if a.starts_with('-') {
-            i += 1;
-        } else {
-            return Some(a);
-        }
-    }
-    None
+#[derive(Default)]
+struct CargoPrefix<'a> {
+    subcommand: Option<&'a str>,
+    directory: Option<&'a str>,
+    install_path: Option<&'a str>,
+    informational: bool,
 }
 
-/// Whether this cargo invocation may run a build script. Conservative: an
-/// argv brokkr cannot classify evaluates. Cargo's own `--version`/`--help`
-/// count only before the subcommand and before `--` (`cargo test -- --help`
-/// builds, then hands `--help` to the harness).
-fn needs_evaluation(args: &[&str]) -> bool {
-    for &a in args {
-        if a == "--" {
-            break;
+impl<'a> CargoPrefix<'a> {
+    fn parse(args: &[&'a str]) -> Self {
+        let mut prefix = Self::default();
+        let mut args = args.iter().copied().take_while(|&arg| arg != "--");
+        while let Some(arg) = args.next() {
+            match arg {
+                "-V" | "--version" | "-h" | "--help" | "--list" => prefix.informational = true,
+                "-C" => prefix.directory = args.next(),
+                "--config" | "-Z" | "--color" | "--explain" => {
+                    args.next();
+                }
+                arg if arg.starts_with("-C") => {
+                    let value = &arg[2..];
+                    prefix.directory = Some(value.strip_prefix('=').unwrap_or(value));
+                }
+                arg if arg.starts_with('-') || arg.starts_with('+') => {}
+                subcommand => {
+                    prefix.subcommand = Some(subcommand);
+                    break;
+                }
+            }
         }
-        if !a.starts_with('-') && !a.starts_with('+') {
-            break;
+        if prefix.subcommand == Some("install") {
+            while let Some(arg) = args.next() {
+                match arg {
+                    "--path" => {
+                        prefix.install_path = args.next();
+                        break;
+                    }
+                    "--config" | "-Z" | "--color" => {
+                        args.next();
+                    }
+                    arg => {
+                        if let Some(path) = arg.strip_prefix("--path=") {
+                            prefix.install_path = Some(path);
+                            break;
+                        }
+                    }
+                }
+            }
         }
-        if matches!(a, "-V" | "--version" | "-h" | "--help" | "--list") {
-            return false;
-        }
+        prefix
     }
-    !subcommand(args).is_some_and(|s| NO_BUILD.contains(&s))
+
+    /// Unknown commands evaluate. Help and version flags in the cargo
+    /// prefix are Cargo's own. Later flags can belong to the subcommand or
+    /// the launched program, as in `cargo test -- --help`.
+    fn needs_evaluation(&self) -> bool {
+        !self.informational && !self.subcommand.is_some_and(|s| NO_BUILD.contains(&s))
+    }
 }
 
 /// A cargo config `[env]` entry naming a configured variable, in the chain
@@ -395,7 +430,8 @@ fn config_conflict(
     names: &[&str],
     cwd: &Path,
     args: &[&str],
-    env: &[(&str, &str)],
+    prefix: &CargoPrefix<'_>,
+    env: EffectiveEnv<'_>,
 ) -> Result<Option<String>, DevError> {
     let names_in = |doc: &toml::Table| -> Option<String> {
         let table = doc.get("env")?.as_table()?;
@@ -406,18 +442,21 @@ fn config_conflict(
     };
     // Presence is the question, not the launch environment, so the raw
     // documents are scanned: a definition cargo would merge into a complete
-    // entry counts wherever it sits. One physical cwd serves the ambient walk,
-    // file-argument classification and inline includes, as cargo's one
-    // `current_dir()` does.
-    let cwd = &crate::rustflags::physical_cwd(cwd)?;
-    for (config_path, doc) in
-        crate::rustflags::read_config_files_under(cwd, crate::rustflags::EffectiveEnv::new(env))?
-    {
-        if let Some(name) = names_in(&doc) {
-            return Ok(Some(conflict_message(
-                &name,
-                &config_path.display().to_string(),
-            )));
+    // entry counts wherever it sits. Cargo's -C changes its config cwd,
+    // including resolution of relative CARGO_HOME and --config paths.
+    let cwd = &rustflags::physical_cwd(&cwd.join(prefix.directory.unwrap_or(".")))?;
+    let home = rustflags::cargo_home(cwd, env)?;
+    let package_dir = prefix.install_path.map(|path| cwd.join(path));
+    // Cargo reads its ordinary config, then install --path reloads from the
+    // package while retaining the context's cwd and home (see install_root).
+    for root in std::iter::once(cwd.as_path()).chain(package_dir.as_deref()) {
+        for (config_path, doc) in rustflags::read_config_files_from(root, &home)? {
+            if let Some(name) = names_in(&doc) {
+                return Ok(Some(conflict_message(
+                    &name,
+                    &config_path.display().to_string(),
+                )));
+            }
         }
     }
     // File-valued arguments and their includes share one include set, as in
@@ -526,6 +565,7 @@ fn evaluate(
     command: &str,
     cwd: &Path,
     env: &[(&str, &str)],
+    unset: &[&str],
     names: &[&str],
 ) -> Result<String, Failure> {
     // `output` owns the shared deadline, process-group, drain and interrupt
@@ -539,11 +579,12 @@ fn evaluate(
     let observe_spawn = |pid: u32| pgid.set(Some(pid));
     // Capture one byte past each limit: enough to tell "too long" from "at
     // the limit", and no more held in memory however much the command prints.
-    let capture_result = crate::output::child::run_captured_bounded(
+    let capture_result = crate::output::child::run_captured_bounded_unsetting(
         "sh",
         &args,
         cwd,
         env,
+        unset,
         EVAL_DEADLINE,
         Some(&observe_spawn),
         crate::shutdown::ChildIsolation::ProcessGroup(&signal_guard),
@@ -646,6 +687,7 @@ mod tests {
 
     #[test]
     fn only_build_capable_invocations_evaluate() {
+        let needs_evaluation = |args: &[&str]| CargoPrefix::parse(args).needs_evaluation();
         assert!(needs_evaluation(&["test", "--no-run", "--tests"]));
         assert!(needs_evaluation(&["build", "-p", "x"]));
         assert!(needs_evaluation(&["+nightly", "clippy", "--all-targets"]));
@@ -660,6 +702,16 @@ mod tests {
         assert!(!needs_evaluation(&["clean", "-p", "x"]));
         assert!(!needs_evaluation(&["--version"]));
         assert!(!needs_evaluation(&["-V"]));
+        assert!(!needs_evaluation(&["+nightly", "-C", "dir", "--help"]));
+        assert!(!needs_evaluation(&["--color", "auto", "--version"]));
+        assert!(!needs_evaluation(&["--config", "file.toml", "--list"]));
+        assert!(needs_evaluation(&[
+            "--config",
+            "file.toml",
+            "test",
+            "--",
+            "-V"
+        ]));
         // Past the subcommand or past `--`, a help flag is not cargo's: these
         // build first.
         assert!(needs_evaluation(&["test", "--", "--help"]));
@@ -672,12 +724,12 @@ mod tests {
     fn a_value_is_one_trimmed_line() {
         let dir = crate::test_scratch::scratch("cargo_env", "value");
         assert_eq!(
-            evaluate("printf '  abc123 \\n'", &dir, &[], &[])
+            evaluate("printf '  abc123 \\n'", &dir, &[], &[], &[])
                 .ok()
                 .unwrap(),
             "abc123"
         );
-        let fails = |cmd: &str| match evaluate(cmd, &dir, &[], &[]) {
+        let fails = |cmd: &str| match evaluate(cmd, &dir, &[], &[], &[]) {
             Err(Failure::Failed(why)) => why,
             _ => panic!("{cmd} should fail"),
         };
@@ -716,40 +768,103 @@ mod tests {
             "printf '%s' \"${FX_ID:-unset}\"",
             &dir,
             &[("FX_ID", "stale")],
+            &[],
             &["FX_ID"],
         );
         assert_eq!(got.ok().unwrap(), "unset");
     }
 
     #[test]
+    fn the_evaluator_observes_caller_removals() {
+        let dir = crate::test_scratch::scratch("cargo_env", "caller_removals");
+        let got = evaluate(
+            "printf '%s' \"${FX_INPUT-unset}\"",
+            &dir,
+            &[("FX_INPUT", "stale")],
+            &["FX_INPUT"],
+            &[],
+        );
+        assert_eq!(got.ok().unwrap(), "unset");
+        assert!(
+            EffectiveEnv::unsetting(&[("FX_INPUT", "stale")], &["FX_INPUT"])
+                .get_os("FX_INPUT")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn a_cargo_config_env_entry_conflicts() {
         let dir = crate::test_scratch::scratch("cargo_env", "conflict");
-        assert!(
+        let check = |args: &[&str]| {
             config_conflict(
                 &["FX_ID"],
                 &dir,
-                &["--config", "env.FX_ID=\"x\"", "build"],
-                &[]
+                args,
+                &CargoPrefix::parse(args),
+                EffectiveEnv::new(&[]),
             )
             .unwrap()
-            .is_some()
-        );
-        assert!(
-            config_conflict(
-                &["FX_ID"],
-                &dir,
-                &["--config", "env.OTHER=\"x\"", "build"],
-                &[]
-            )
-            .unwrap()
-            .is_none()
-        );
+        };
+        assert!(check(&["--config", "env.FX_ID=\"x\"", "build"]).is_some());
+        assert!(check(&["--config", "env.OTHER=\"x\"", "build"]).is_none());
         std::fs::create_dir_all(dir.join(".cargo")).unwrap();
         std::fs::write(dir.join(".cargo/config.toml"), "[env]\nFX_ID = \"x\"\n").unwrap();
+        assert!(check(&["build"]).is_some());
+    }
+
+    #[test]
+    fn a_changed_cargo_directory_controls_the_config_walk_and_relative_paths() {
+        let dir = crate::test_scratch::scratch("cargo_env", "changed_directory");
+        let project = dir.join("project");
+        std::fs::create_dir_all(project.join(".cargo")).unwrap();
+        std::fs::create_dir_all(project.join("cargo-home")).unwrap();
+        let check = |args: &[&str]| {
+            config_conflict(
+                &["FX_ID"],
+                &dir,
+                args,
+                &CargoPrefix::parse(args),
+                EffectiveEnv::new(&[("CARGO_HOME", "cargo-home")]),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let doc = "[env]\nFX_ID = \"x\"\n";
+        std::fs::write(project.join("extra.toml"), doc).unwrap();
         assert!(
-            config_conflict(&["FX_ID"], &dir, &["build"], &[])
-                .unwrap()
-                .is_some()
+            check(&["-Cproject", "--config", "extra.toml", "build"]).contains("project/extra.toml")
         );
+        std::fs::write(project.join("cargo-home/config.toml"), doc).unwrap();
+        assert!(check(&["-C=project", "build"]).contains("project/cargo-home/config.toml"));
+        std::fs::write(project.join(".cargo/config.toml"), doc).unwrap();
+        assert!(check(&["-C", "project", "build"]).contains("project/.cargo/config.toml"));
+    }
+
+    #[test]
+    fn an_install_package_config_conflicts() {
+        let dir = crate::test_scratch::scratch("cargo_env", "install_config");
+        std::fs::create_dir_all(dir.join("package/.cargo")).unwrap();
+        std::fs::write(
+            dir.join("package/.cargo/config.toml"),
+            "[env]\nFX_ID = { value = \"x\", force = true }\n",
+        )
+        .unwrap();
+        let check = |args: &[&str]| {
+            config_conflict(
+                &["FX_ID"],
+                &dir,
+                args,
+                &CargoPrefix::parse(args),
+                EffectiveEnv::new(&[("CARGO_HOME", "cargo-home")]),
+            )
+            .unwrap()
+        };
+        for args in [
+            &["install", "--path", "package"][..],
+            &["install", "--path=package"][..],
+        ] {
+            assert!(check(args).unwrap().contains("package/.cargo/config.toml"));
+        }
+        assert!(check(&["build", "--", "--path=package"]).is_none());
     }
 }

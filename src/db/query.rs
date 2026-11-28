@@ -580,15 +580,15 @@ fn load_kv(conn: &rusqlite::Connection, run_id: i64) -> Result<Vec<KvPair>, DevE
     )?;
     let rows = stmt.query_map(rusqlite::params![run_id], |row| {
         let key: String = row.get(0)?;
-        let vi: Option<i64> = row.get(1)?;
-        let vr: Option<f64> = row.get(2)?;
-        let vt: Option<String> = row.get(3)?;
-        let value = if let Some(v) = vi {
-            KvValue::Int(v)
-        } else if let Some(v) = vr {
-            KvValue::Real(v)
+        // Match the SQL filters and the historical env redaction step.
+        let value = if let Some(text) = row.get::<_, Option<String>>(3)? {
+            KvValue::Text(text)
+        } else if let Some(integer) = row.get::<_, Option<i64>>(1)? {
+            KvValue::Int(integer)
+        } else if let Some(real) = row.get::<_, Option<f64>>(2)? {
+            KvValue::Real(real)
         } else {
-            KvValue::Text(vt.unwrap_or_default())
+            KvValue::Text(String::new())
         };
         Ok(KvPair {
             key: super::types::KvKey::from_stored(key),
@@ -1182,6 +1182,33 @@ mod tests {
         };
         let (sql, _) = build_query_sql(&filter);
         assert!(sql.starts_with(&format!("SELECT {SELECT_COLS} FROM runs")));
+    }
+
+    #[test]
+    fn kv_rendering_and_filters_prefer_text_over_numeric_columns() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE runs (id INTEGER);
+             CREATE TABLE run_kv (run_id INTEGER, key TEXT, value_int INTEGER,
+                                  value_real REAL, value_text TEXT);
+             INSERT INTO runs VALUES (1);
+             INSERT INTO run_kv VALUES (1, 'env.VALUE', 8, 9.5, 'stored');",
+        )
+        .unwrap();
+        let kv = load_kv(&conn, 1).unwrap();
+        assert!(matches!(&kv[0].value, KvValue::Text(text) if text == "stored"));
+        for (value, expected) in [("stored", true), ("8", false), ("9.5", false)] {
+            let mut params = Vec::new();
+            let clause = kv_equals_expr(&mut params, "env.VALUE", value);
+            let matched: bool = conn
+                .query_row(
+                    &format!("SELECT {clause} FROM runs"),
+                    rusqlite::params_from_iter(params),
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(matched, expected);
+        }
     }
 
     #[test]

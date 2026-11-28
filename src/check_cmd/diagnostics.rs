@@ -2,6 +2,15 @@
 // attribution, merging, rendering and failure excerpts. `check` and
 // `brokkr clippy` both run through here.
 
+/// Assemble the `cargo clippy` argv for one sweep. Always
+/// `--message-format=json` so the lint code is populated on every diagnostic
+/// (cargo's pretty stderr only annotates the first occurrence per crate),
+/// `--keep-going` so a failing unit doesn't hide lints queued behind it, and
+/// `--cap-lints=warn` so a deny-level lint still yields `.rmeta` and every
+/// downstream crate is checked - brokkr recovers the intent by treating any
+/// surfaced diagnostic as a hard failure at the call site. `allow` is the
+/// `[lints] allow` list, emitted as `-A <lint>` so the suppressed lints
+/// never reach the diagnostic stream (no carve-outs in the fail decision).
 fn clippy_args(sweep: &PlannedSweep, run: &ResolutionRun, lints: &LintsConfig) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "clippy".into(),
@@ -645,9 +654,9 @@ impl PhaseRuns {
     }
 }
 
-/// Record the test phase's lint suppressions, and where they were injected, in
-/// the run log. The verdict line is what names the suppressions on the console;
-/// only an injection point that may be inert (below) earns a printed warning.
+/// Log the test phase's lint suppressions and the result of the plain-sweep
+/// destination probe. Warn on the console when the chosen destination may
+/// be inert.
 ///
 /// The clippy phase can say "allowing X" and leave it there - it passes `-A` on
 /// its own argv. The test phase cannot: it has no rustc passthrough, so the
@@ -683,15 +692,13 @@ fn announce_test_allows(
     } else {
         "; allow_exact applies build-wide here"
     };
-    // Logged, not printed: the verdict line names the suppressions, and a
-    // sink brokkr is sure of does what it says. The one case a reader must
-    // see is the sink chosen on a guess - then the allows may do nothing,
-    // and a lint the gate claims to suppress fails the test build instead.
-    if let Ok(Some(destination)) = destination {
-        output::detail(&format!(
-            "test: allowing {} via {destination} ([lints]{widened})",
-            lints.join(", ")
-        ));
+    // The plain-sweep probe is advisory. The actual build resolves its own
+    // destination with the sweep's target and environment.
+    if let Some(note) = test_allow_destination_note(&destination, &lints.join(", "), widened) {
+        output::detail(&note);
+    }
+    if destination.is_err() {
+        return;
     }
     let plain: Vec<&str> = sweeps
         .iter()
@@ -707,6 +714,22 @@ fn announce_test_allows(
             rustflags::Sink::BuildConfig.describe(),
             plain.join(", ")
         ));
+    }
+}
+
+fn test_allow_destination_note(
+    destination: &Result<Option<String>, DevError>,
+    lints: &str,
+    widened: &str,
+) -> Option<String> {
+    match destination {
+        Ok(Some(destination)) => Some(format!(
+            "test: allowing {lints} via {destination} ([lints]{widened})"
+        )),
+        Ok(None) => None,
+        Err(error) => Some(format!(
+            "test: could not place [lints] allows for a plain sweep ({lints}): {error}"
+        )),
     }
 }
 
@@ -1427,6 +1450,22 @@ fn render_build_diagnostics(
     Some(rendered)
 }
 
+
+#[cfg(test)]
+mod test_allow_destination_tests {
+    use super::{DevError, test_allow_destination_note};
+
+    #[test]
+    fn a_refused_destination_logs_the_reason_and_affected_lints() {
+        let destination = Err(DevError::Refused(
+            "cannot merge an array into a string at build.rustflags".into(),
+        ));
+        let note = test_allow_destination_note(&destination, "deprecated, unused", "")
+            .expect("a refused destination has a log line");
+        assert!(note.contains("plain sweep (deprecated, unused)"), "{note}");
+        assert!(note.contains("cannot merge an array into a string at build.rustflags"), "{note}");
+    }
+}
 
 #[cfg(test)]
 mod sited_summary_tests {

@@ -55,13 +55,18 @@ use crate::test_runner::ceilings::UNWIND_GRACE;
 // every lane's `cargo test --no-run`, cold on a fresh store - plus every
 // listing.
 
-/// Why a ceiling fired, once one has. Read by the command's exit path
-/// ([`watchdog_fired`]) to turn the unwound outcome into [`WATCHDOG_EXIT_CODE`].
-static WATCHDOG_FIRED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// The clock that expired, captured before the run can advance to another phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WatchdogDeadline {
+    Run,
+    Phase(Phase),
+}
+
+static WATCHDOG_FIRED: std::sync::Mutex<Option<WatchdogDeadline>> = std::sync::Mutex::new(None);
 static WATCHDOG_FIRED_POISON_REPORTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-fn watchdog_fired_lock() -> std::sync::MutexGuard<'static, Option<String>> {
+fn watchdog_fired_lock() -> std::sync::MutexGuard<'static, Option<WatchdogDeadline>> {
     match WATCHDOG_FIRED.lock() {
         Ok(fired) => fired,
         Err(poisoned) => {
@@ -77,10 +82,8 @@ fn watchdog_fired_lock() -> std::sync::MutexGuard<'static, Option<String>> {
     }
 }
 
-/// Mark `phase` as the phase in flight: points `failing_phase` at it (the
-/// summary's `failed_phase` on an error) and restarts the phase clock. Every
-/// phase entry in `run_convention_phases` / `run_build_phases` goes through
-/// here, so the two bookkeepings cannot drift.
+/// Mark `phase` as the phase in flight for foreground errors and restart its
+/// clock. A watchdog verdict uses the clock recorded at expiry.
 pub(crate) fn begin_phase(failing_phase: &mut Option<Phase>, phase: Phase) {
     begin_phase_with(failing_phase, phase, enter_phase);
     output::detail(&format!("phase {}: started", phase.as_str()));
@@ -148,8 +151,8 @@ fn phase_time_left_at(
 /// Why the watchdog fired, if it has. A command that armed one checks this
 /// on its way out and exits [`WATCHDOG_EXIT_CODE`] when it is set, whatever
 /// error the kill surfaced as.
-pub(crate) fn watchdog_fired() -> Option<String> {
-    watchdog_fired_lock().clone()
+pub(crate) fn watchdog_fired() -> Option<WatchdogDeadline> {
+    *watchdog_fired_lock()
 }
 
 /// Arms the ceilings; dropping it disarms. Hold it for the whole command.
@@ -190,6 +193,7 @@ impl CheckWatchdog {
                         && started.elapsed() >= limit
                     {
                         fire(
+                            WatchdogDeadline::Run,
                             &format!(
                                 "{command} exceeded its {} whole-run ceiling",
                                 crate::output::format_duration(limit),
@@ -204,6 +208,7 @@ impl CheckWatchdog {
                     });
                     if let Some((phase, ceiling)) = overrun {
                         fire(
+                            WatchdogDeadline::Phase(phase),
                             &format!(
                                 "{command}'s {} phase exceeded its {} ceiling",
                                 phase.as_str(),
@@ -245,15 +250,15 @@ impl Drop for CheckWatchdog {
 /// flag, and keep the subtree dead while the main thread unwinds. Returns once
 /// the command disarms the watchdog (it has unwound); exits the process only
 /// if that has not happened within [`UNWIND_GRACE`].
-fn fire(why: &str, disarm: &std::sync::atomic::AtomicBool) {
-    fire_with(why, disarm, &FireEffects::REAL);
+fn fire(deadline: WatchdogDeadline, why: &str, disarm: &std::sync::atomic::AtomicBool) {
+    fire_with(deadline, why, disarm, &FireEffects::REAL);
 }
 
 /// The process-wide effects of a firing, apart so the firing path itself can
 /// run under test without killing the test binary's children, raising its
 /// shutdown flag or marking it fired for every other test.
 struct FireEffects {
-    mark: fn(&str),
+    mark: fn(WatchdogDeadline),
     report: fn(),
     shutdown: fn(),
     kill: fn() -> usize,
@@ -262,8 +267,8 @@ struct FireEffects {
 
 impl FireEffects {
     const REAL: Self = Self {
-        mark: |why| {
-            *watchdog_fired_lock() = Some(why.to_owned());
+        mark: |deadline| {
+            *watchdog_fired_lock() = Some(deadline);
         },
         report: report_in_flight,
         shutdown: crate::shutdown::request_shutdown,
@@ -272,8 +277,13 @@ impl FireEffects {
     };
 }
 
-fn fire_with(why: &str, disarm: &std::sync::atomic::AtomicBool, fx: &FireEffects) {
-    (fx.mark)(why);
+fn fire_with(
+    deadline: WatchdogDeadline,
+    why: &str,
+    disarm: &std::sync::atomic::AtomicBool,
+    fx: &FireEffects,
+) {
+    (fx.mark)(deadline);
     // The cause, durably, before anything else: if the main thread never
     // unwinds, `backstop_exit` leaves this process without the journal's
     // termination the unwind would have written, and the record would hold
@@ -491,6 +501,7 @@ mod watchdog_tests {
         locked_rx.recv().expect("the wedged thread holds the lock");
         let disarmed = std::sync::atomic::AtomicBool::new(true);
         fire_with(
+            WatchdogDeadline::Phase(Phase::Prepare),
             "test's prepare phase exceeded its ceiling",
             &disarmed,
             &FireEffects { mark: |_| {}, report: || {}, shutdown: || {}, kill: || 0, backstop: || {} },

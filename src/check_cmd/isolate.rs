@@ -461,8 +461,8 @@ fn parse_list_output(stdout: &str) -> Option<Vec<String>> {
     for line in stdout.lines().map(str::trim) {
         if let Some((tests, benches)) = list_tally(line) {
             saw_tally = true;
-            tallied.0 += tests;
-            tallied.1 += benches;
+            tallied.0 = tallied.0.checked_add(tests)?;
+            tallied.1 = tallied.1.checked_add(benches)?;
         } else if let Some(name) = line.strip_suffix(": test") {
             listed.0 += 1;
             if !name.is_empty() {
@@ -669,6 +669,14 @@ some_bench: benchmark
             parse_list_output("a: test\nb: test\n2 tests, 0 benchmarks\n"),
             Some(vec!["a".to_owned(), "b".to_owned()])
         );
+    }
+
+    #[test]
+    fn overflowing_tallies_are_rejected() {
+        let too_many_tests = format!("{} tests, 0 benchmarks\n1 test, 0 benchmarks", u64::MAX);
+        let too_many_benchmarks = format!("0 tests, {} benchmarks\n0 tests, 1 benchmark", u64::MAX);
+        assert_eq!(parse_list_output(&too_many_tests), None);
+        assert_eq!(parse_list_output(&too_many_benchmarks), None);
     }
 
     /// Output that is not a libtest listing at all must be distinguishable from

@@ -4,7 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Display, Formatter};
 
 use crate::profile::PlannedSweep;
-use super::super::{lane_kind, selector_kind_of, DeclaredShape, Resolution, ShapeId, TestBinary};
+use super::super::{
+    lane_kind, lane_selects_only_doctests, selector_kind_of, serial_has_explicit_targets,
+    DeclaredShape, ForwardedArgs, Resolution, ShapeId, TestBinary,
+};
 
 /// Index of one lane in the invocation's ordered plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
@@ -363,10 +366,9 @@ pub(crate) struct LaneRecord {
     /// unavailable and partial listing cannot overlap.
     pub(crate) inventory: Inventory,
     pub(crate) include_ignored: bool,
-    /// Will run doctests: a `doc_only` lane, or a serial lane under `[test]
-    /// doctests = true` whose selection carries no target selector (one
-    /// turns cargo's doctest pass off). See [`lane_runs_doctests`]. Only a
-    /// carrier's lane may present a rustdoc stream on a strict session.
+    /// The lane selects doctests, explicitly or as part of Cargo's default
+    /// test selection. Only a carrier may present rustdoc streams on a strict
+    /// session.
     pub(crate) doc_carrier: bool,
     /// The cargo resolutions that must each present at least one rustdoc
     /// stream for the carrier to have completed: a configured `doc_only`
@@ -696,20 +698,24 @@ impl AccountingPlan {
     }
 }
 
-/// Whether a lane will run doctests - the one definition the plan's carrier
-/// flag and the strict shim's rustdoc admission share. A `doc_only` lane does;
-/// a serial libtest lane does under `[test] doctests = true` unless its
-/// selection names a target (`run_one_test_sweep` then leaves cargo's doctest
-/// pass off, and `--tests` is not appended either); no other lane runs any.
+/// Doctest policy for complete claims, which refuse forwarded arguments.
 pub(crate) fn lane_runs_doctests(sweep: &PlannedSweep, doctests: bool) -> bool {
-    match lane_kind(sweep) {
-        LaneKind::DocOnly => true,
-        // The package selection, profile and feature flags never name a
-        // target, so the lane's own target filters decide it, whatever
-        // packages the lane selects.
-        LaneKind::Serial => doctests && sweep.filters.targets.is_empty(),
-        LaneKind::Parallel | LaneKind::Isolated | LaneKind::Nextest => false,
-    }
+    lane_runs_doctests_with_args(sweep, doctests, &ForwardedArgs::parse(&[]))
+}
+
+/// Cargo's default doctest pass is absent for an explicit target selector.
+/// A positional TESTNAME only filters it: rustdoc still runs. An explicit
+/// `--doc` selects only doctests.
+pub(crate) fn lane_runs_doctests_with_args(
+    sweep: &PlannedSweep,
+    doctests: bool,
+    forwarded: &ForwardedArgs,
+) -> bool {
+    !forwarded.no_run()
+        && (lane_selects_only_doctests(sweep, forwarded)
+            || (lane_kind(sweep) == LaneKind::Serial
+                && doctests
+                && !serial_has_explicit_targets(sweep, forwarded)))
 }
 
 /// Every way the artifacts a lane is about to run differ from the ones the

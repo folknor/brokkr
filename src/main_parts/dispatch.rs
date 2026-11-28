@@ -33,6 +33,10 @@ pub(super) fn run(
     } else if let Some(detection) = detection {
         spec.require(&detection.project)?;
     }
+    validate_before_dispatch(&cli.command)?;
+    // Resolve the mode before any project state or lock is created.
+    let reads_only =
+        cli::CommandSpec::reads_only(&cli.command, detection.map(|d| &d.config.benches));
     let fallback_roots = if detection.is_none() && spec.config != cli::ConfigNeed::None {
         Some(project::detect_roots()?)
     } else {
@@ -44,7 +48,8 @@ pub(super) fn run(
     let project = detection.map(|d| d.project.clone());
     // Before anything writes there: the first run log or journal must already
     // land in an ignored directory.
-    if let Some(root) = state_root
+    if !reads_only
+        && let Some(root) = state_root
         && spec.config != cli::ConfigNeed::None
         && let Err(e) =
             crate::clean::layout::ProjectState::new(root.as_path()).ensure_self_ignored()
@@ -54,9 +59,6 @@ pub(super) fn run(
             crate::clean::layout::PROJECT_STATE_DIR
         ));
     }
-    // One answer for the lock, the run log and the tree below.
-    let reads_only =
-        cli::CommandSpec::reads_only(&cli.command, detection.map(|d| &d.config.benches));
     let lock_policy = spec.lock_for(reads_only);
     let _log = match spec.run_log_for(reads_only) {
         Some(kind) => {
@@ -69,7 +71,7 @@ pub(super) fn run(
         }
         None => None,
     };
-    let _lock = match lock_policy {
+    let mut _lock = match lock_policy {
         cli::LockPolicy::None => None,
         cli::LockPolicy::Blocking | cli::LockPolicy::NonBlocking => {
             let Some(project_root) = state_root else {
@@ -102,17 +104,12 @@ pub(super) fn run(
     };
     // A fresh hold's maintenance phase, before the command does anything:
     // what killed brokkr commands left goes now, and nothing this one makes
-    // can be swept. `clean --dry-run` removes nothing, so maintenance only
-    // reports.
+    // can be swept.
     if let Some(phase) = _lock
-        .as_ref()
+        .as_mut()
         .and_then(lockfile::LockGuard::take_maintenance)
     {
-        let mode = match &cli.command {
-            Command::Clean(cli::CleanCmd { dry_run: true, .. }) => crate::maintenance::Mode::Report,
-            _ => crate::maintenance::Mode::Apply,
-        };
-        crate::maintenance::run(phase, mode, state_root.map(project::ProjectRoot::as_path));
+        crate::maintenance::run(phase, state_root.map(project::ProjectRoot::as_path));
     }
     // Every detected tree is carried, active policy or not: activation also
     // recovers a cargo config a crashed run left filtered, which must happen
@@ -403,6 +400,20 @@ pub(super) fn run(
     }
 }
 
+/// Refuse retired flags before creating state, opening a log or taking a hold.
+fn validate_before_dispatch(command: &Command) -> Result<(), DevError> {
+    if let Command::Clean(clean) = command
+        && (clean.archives || clean.keep.is_some())
+    {
+        return Err(DevError::Usage(
+            "brokkr clean --archives and --keep are retired: elivagar-devkit's \
+             clean prunes elivagar's tilegen archive store"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// The program's own feature selection from the shared `run`/`serve` flags.
 fn program_features(program: &cli::ProgramArgs) -> runnables::FeatureArgs<'_> {
     runnables::FeatureArgs {
@@ -677,19 +688,15 @@ fn run_project(command: Command, detection: &project::Detection) -> Result<(), D
         Command::Clean(cli::CleanCmd {
             worktrees,
             cargo,
-            archives,
-            keep,
             all,
             dry_run,
+            ..
         }) => {
-            if archives || keep.is_some() {
-                return Err(DevError::Usage(
-                    "brokkr clean --archives and --keep are retired: elivagar-devkit's \
-                     clean prunes elivagar's tilegen archive store"
-                        .into(),
-                ));
-            }
-            let _lock = context::reenter_command_lock()?;
+            let _lock = if dry_run {
+                None
+            } else {
+                Some(context::reenter_command_lock()?)
+            };
             // `--all` folds in the worktrees and cargo sweeps.
             let cargo = if all {
                 Some(cargo.unwrap_or(None))
@@ -840,5 +847,44 @@ fn run_project(command: Command, detection: &project::Detection) -> Result<(), D
             full,
             selectors,
         }) => litehtml::cmd::outline(project_root, &input, depth, full, selectors),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_preview_skips_the_lock_and_log_and_retired_flags_are_refused() {
+        let preview = cli::CleanCmd {
+            worktrees: true,
+            cargo: Some(None),
+            archives: false,
+            keep: None,
+            all: false,
+            dry_run: true,
+        };
+        let command = Command::Clean(preview);
+        let spec = cli::CommandId::Clean.spec();
+        let reads_only = cli::CommandSpec::reads_only(&command, None);
+        assert!(validate_before_dispatch(&command).is_ok());
+        assert!(matches!(spec.lock_for(reads_only), cli::LockPolicy::None));
+        assert!(spec.run_log_for(reads_only).is_none());
+
+        let Command::Clean(preview) = command else {
+            unreachable!();
+        };
+        for (archives, keep) in [(true, None), (false, Some(0))] {
+            let command = Command::Clean(cli::CleanCmd {
+                archives,
+                keep,
+                cargo: None,
+                ..preview
+            });
+            assert!(matches!(
+                validate_before_dispatch(&command),
+                Err(DevError::Usage(_))
+            ));
+        }
     }
 }

@@ -25,8 +25,8 @@ pub(crate) fn cmd_invalidate(
         db::like::require_prefix(commit, "commit")?;
     }
 
-    // The preview (and a dry run, the default) only reads: neither migrates
-    // nor writes a store. Only an explicit `--force` reopens them for delete.
+    // Preview reads older schemas through private snapshots. Only an explicit
+    // `--force` reopens the source files for deletion.
     let (results_path, sidecar_path) =
         (results_db_path(project_root), sidecar_db_path(project_root));
     let store = RunStore::open_read_only(&results_path, &sidecar_path)?;

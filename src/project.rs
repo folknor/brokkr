@@ -220,12 +220,23 @@ pub struct Detection {
 /// brokkr project). One level up is the documented layout for driving a
 /// foreign checkout and nothing more.
 pub(crate) fn find_config_dir(cwd: &Path) -> Option<PathBuf> {
-    if cwd.join("brokkr.toml").exists() {
-        return Some(cwd.to_path_buf());
-    }
-    let parent = cwd.parent()?;
-    if parent.join("brokkr.toml").exists() {
-        return Some(parent.to_path_buf());
+    // Startup already reports discovery failures. Subsequent root lookups
+    // keep the same precedence without repeating its warnings.
+    find_config_dir_with(cwd, |_, _| {})
+}
+
+fn find_config_dir_with(
+    cwd: &Path,
+    mut skipped: impl FnMut(PathBuf, std::io::Error),
+) -> Option<PathBuf> {
+    for dir in std::iter::once(cwd).chain(cwd.parent()) {
+        let path = dir.join("brokkr.toml");
+        match path.try_exists() {
+            Ok(true) => return Some(dir.to_path_buf()),
+            Ok(false) => {}
+            // Keep the same fallthrough as Path::exists on metadata errors.
+            Err(error) => skipped(path, error),
+        }
     }
     None
 }
@@ -236,12 +247,14 @@ pub(crate) fn find_config_dir(cwd: &Path) -> Option<PathBuf> {
 /// This is the single entry point - `brokkr.toml` is read and parsed exactly
 /// once via [`config::load_with_sources`]. Commands that need a config refuse
 /// the `None` themselves; others work fine without brokkr-specific config
-/// (`check`). A malformed `brokkr.toml` still errors - we only swallow the file-not-found
-/// case.
-pub fn detect_optional() -> Result<Option<Detection>, DevError> {
+/// (`check`). A malformed `brokkr.toml` still errors. Metadata failures on
+/// candidates skipped during discovery are passed to `skipped`.
+pub(crate) fn detect_optional(
+    skipped: impl FnMut(PathBuf, std::io::Error),
+) -> Result<Option<Detection>, DevError> {
     let cwd = std::env::current_dir()
         .map_err(|e| DevError::Config(format!("cannot determine current directory: {e}")))?;
-    let Some(config_dir) = find_config_dir(&cwd) else {
+    let Some(config_dir) = find_config_dir_with(&cwd, skipped) else {
         return Ok(None);
     };
     let detection = Detection::load(config_dir, cwd)?;
@@ -270,8 +283,9 @@ impl Detection {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
-    use super::find_config_dir;
+    use super::{find_config_dir, find_config_dir_with};
     use std::fs;
+    use std::os::unix::fs::symlink;
 
     /// A fresh, empty scratch dir for one test. `test_name` must be unique
     /// within this module - the allocator enforces that.
@@ -322,6 +336,26 @@ mod tests {
         let root = tmpdir("absent");
         let sub = root.join("someproject");
         fs::create_dir_all(&sub).unwrap();
-        assert_eq!(find_config_dir(&sub), None);
+        let found = find_config_dir_with(&sub, |path, error| {
+            panic!("unexpected warning for {path:?} ({error})");
+        });
+        assert_eq!(found, None);
+    }
+
+    #[test]
+    fn reports_a_config_symlink_loop_and_falls_back_to_parent() {
+        let root = tmpdir("loop_in_cwd");
+        fs::write(root.join("brokkr.toml"), "project = \"parent\"\n").unwrap();
+        let sub = root.join("someproject");
+        fs::create_dir_all(&sub).unwrap();
+        let config = sub.join("brokkr.toml");
+        symlink("brokkr.toml", &config).unwrap();
+
+        let mut skipped = Vec::new();
+        let found = find_config_dir_with(&sub, |path, error| {
+            skipped.push((path, error.raw_os_error()));
+        });
+        assert_eq!(found, Some(root));
+        assert_eq!(skipped, vec![(config, Some(libc::ELOOP))]);
     }
 }

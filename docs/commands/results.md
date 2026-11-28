@@ -599,15 +599,14 @@ Then come the iterations, each with its outcome and its host lines:
 - the sampled device
 - the gap from the cell before it
 - its starting `Dirty` and `Writeback`
-- a `block` line of their peaks over the readings inside the block, with the
-  device's writes, discards and mean block-layer write wait per completed
-  request
-- or, read without its periodic readings or with no block, an `around` line
-  from the start and end readings, setup and extraction included
+- a `block` line of their peaks from the start of `bench()` to the
+  post-block reading, including record extraction, with the device's writes,
+  discards and mean block-layer write wait per completed request
+- or, when the block window is unavailable, an `around` line from the start
+  and end readings, setup and extraction included
 
-Each figure is `?` or left out when its readings can't give it. brokkr
-places the block window through one clock anchor taken before `bench()`, so
-a host suspend during the block misplaces the window by its length.
+Each figure is `?` or left out when its readings can't give it. The block
+window uses the boot clock at both ends, which includes host suspend time.
 
 Each child of an iteration shows:
 

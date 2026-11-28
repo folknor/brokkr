@@ -86,7 +86,8 @@ Focus mode suppresses the other phases. For each matched version it emits a
 one-line metadata header, then every distinct Normal-kind chain down to it
 from the nearest workspace member on that route. A workspace member
 matches its own single-package chain. A focus spec requires a package name
-and, if it contains `@`, a version suffix.
+and, if it contains `@`, a version suffix. The number of chains can grow
+exponentially when routes repeatedly split and converge.
 
 The report shows the package header followed by its chains.
 
@@ -202,8 +203,9 @@ the published manifest to exist on the registry already, so a cycle has no
 valid publication order. The failure appears at release time, long after the
 change that introduced it merged, which is why it is worth a phase.
 
-The phase identifies member edges by their declared local dependency paths.
-A same-name dependency from a different source doesn't establish a workspace
+The phase identifies member edges by their declared local dependency paths,
+including paths that resolve to the same directory through a symlink. A
+same-name dependency from a different source does not establish a workspace
 edge. The phase uses unfiltered metadata so a target-specific dependency can
 close a cycle. For a dev-dependency with a wildcard requirement, brokkr reads
 the manifest, including the workspace declaration when inherited. An
@@ -322,14 +324,17 @@ the others, is invisible unless it also sets `links`.
 `outdated` shells out to `ccu --json`, the check-updates tool, pinned at
 `schema_version=1`. If `ccu` is missing, install it and put it on `PATH`.
 The phase emits one outdated event per direct dependency that isn't up to
-date, with its name, installed and latest versions, severity (`patch`,
-`minor` or `major`), source file and line number.
+date, with its name, installed version, source file and line number. The
+upgrade arrow points to the version ccu selected, and the severity describes
+that upgrade as `patch`, `minor` or `major`. JSON includes that version in
+`target` and the newest registry release in `latest`.
 
 The events are informational and don't count as findings. brokkr prints
 `ccu reported no upgrades.` when there are no upgrade candidates or reported
 gaps. A partial response keeps its usable results and emits
 `ccu_incomplete` events with a phase and reason. These include unanswered
-lookups, missing installed versions and unrecognized upgrade severities.
+lookups, missing installed versions, missing upgrade targets and
+unrecognized upgrade severities.
 If the latest version is known for an unclassified upgrade, the reason
 includes it. Upgrade classification gaps leave usable release dates
 available for `stale`.

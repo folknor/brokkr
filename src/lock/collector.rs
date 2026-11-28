@@ -417,6 +417,8 @@ fn cmdline(pid: u32) -> Option<String> {
     if buf.is_empty() {
         return None;
     }
+    // This is display text from another process, whose argv may contain
+    // arbitrary bytes. Replace invalid UTF-8 so the sample still has a row.
     let text = String::from_utf8_lossy(&buf);
     let joined = text
         .split('\0')

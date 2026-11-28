@@ -1226,7 +1226,12 @@ fn digest_one(
     let digest = match hashed.get(&file.path) {
         Some(digest) => *digest,
         None => {
-            let digest = crate::preflight::cached_path_digest(&file.path, project_root)?.value();
+            let digest = if pins_only {
+                crate::preflight::digest::read_only_path_digest(&file.path, project_root)?
+            } else {
+                crate::preflight::cached_path_digest(&file.path, project_root)?
+            }
+            .value();
             hashed.insert(file.path.clone(), digest);
             digest
         }

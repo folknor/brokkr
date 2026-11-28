@@ -40,7 +40,7 @@
 //! caveat covers the scoping case that the missing cycles would mislead.
 
 use std::collections::{HashMap, HashSet, hash_map::Entry};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use toml_edit::{DocumentMut, Item};
@@ -181,6 +181,23 @@ fn has_version(spec: &Item) -> bool {
             .is_some_and(|table| table.contains_key("version"))
 }
 
+fn same_directory<'a>(
+    left: &'a Path,
+    right: &'a Path,
+    canonical_paths: &mut HashMap<&'a Path, Option<PathBuf>>,
+) -> bool {
+    if left == right {
+        return true;
+    }
+    for path in [left, right] {
+        canonical_paths
+            .entry(path)
+            .or_insert_with(|| path.canonicalize().ok());
+    }
+    // A lookup failure is no evidence that two different paths match.
+    canonical_paths[left].is_some() && canonical_paths[left] == canonical_paths[right]
+}
+
 fn analyze<'a>(
     metadata: &'a CargoMetadata,
     mut explicit_version: impl FnMut(&'a super::CargoPackage, &PackageDep) -> Result<bool, DevError>,
@@ -204,6 +221,7 @@ fn analyze<'a>(
     // to the first one seen in kind order, so the report names the edge
     // that would actually have to change.
     let mut edges: HashMap<&str, Vec<(&str, PublishedEdge)>> = HashMap::new();
+    let mut canonical_paths = HashMap::new();
     for (&name, &pkg) in &publishable {
         let mut out: Vec<(&str, PublishedEdge)> = Vec::new();
         for dep in &pkg.dependencies {
@@ -215,11 +233,13 @@ fn analyze<'a>(
             }
             // Registry and git declarations can name an unrelated crate.
             // Require the local dependency directory to identify this member.
-            if !dep
-                .path
-                .as_deref()
-                .is_some_and(|path| Path::new(&member.manifest_path).parent() == Some(path))
-            {
+            let (Some(path), Some(member_dir)) = (
+                dep.path.as_deref(),
+                Path::new(&member.manifest_path).parent(),
+            ) else {
+                continue;
+            };
+            if !same_directory(path, member_dir, &mut canonical_paths) {
                 continue;
             }
             let kind = match dep.kind {
@@ -485,6 +505,43 @@ mod tests {
             pkg("b", vec![dep("a", None, "0.1")]),
         ]);
         assert!(run(&m).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_dependency_with_inline_workspace_version_closes_the_cycle() {
+        let root = crate::test_scratch::scratch("publish_cycle", "inline_workspace_symlink");
+        for member in ["a", "b"] {
+            std::fs::create_dir_all(root.join(member)).expect("member directory");
+        }
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink("b", &alias).expect("dependency symlink");
+        std::fs::write(
+            root.join("Cargo.toml"),
+            r#"workspace = { members = ["a", "b"], dependencies = { b = { path = "alias", version = "*" } } }"#,
+        )
+        .expect("workspace manifest");
+        let manifest_a = root.join("a/Cargo.toml");
+        std::fs::write(
+            &manifest_a,
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n[dev-dependencies]\nb = { workspace = true }\n",
+        )
+        .expect("member manifest");
+
+        let mut dependency_b = dep("b", Some("dev"), "*");
+        dependency_b.path = Some(alias);
+        let mut dependency_a = dep("a", None, "0.1");
+        dependency_a.path = Some(root.join("a"));
+        let mut a = pkg("a", vec![dependency_b]);
+        a.manifest_path = manifest_a.to_string_lossy().into_owned();
+        let mut b = pkg("b", vec![dependency_a]);
+        b.manifest_path = root.join("b/Cargo.toml").to_string_lossy().into_owned();
+        let mut metadata = meta(vec![a, b]);
+        metadata.workspace_root = root.to_string_lossy().into_owned();
+
+        let events = super::run(&metadata).expect("publication analysis");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].edges[0].kind, PublishedEdge::DevVersioned);
     }
 
     #[test]

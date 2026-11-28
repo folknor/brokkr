@@ -765,11 +765,11 @@ pub(crate) struct ServeCmd {
     #[arg(long, value_name = "NAME", requires = "target")]
     pub(crate) name: Option<String>,
 
-    /// Wait until a line of the server's output (stdout or stderr)
-    /// contains TEXT before returning, failing and stopping it if it
-    /// exits first or the wait runs out. A server that buffers its
-    /// output may print it late.
-    #[arg(long, value_name = "TEXT", requires = "target")]
+    /// Wait for non-empty TEXT in the server's output (stdout or stderr).
+    /// Fail and stop the serve if it exits first or the wait runs out.
+    /// A server that buffers its output may print TEXT late.
+    #[arg(long, value_name = "TEXT", requires = "target",
+        value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub(crate) ready: Option<String>,
 
     /// How long `--ready` waits, in seconds (default 60)
@@ -778,7 +778,8 @@ pub(crate) struct ServeCmd {
 
     /// Seconds the server gets to exit after SIGTERM before its process
     /// group is SIGKILLed, on a stop or a replacement (default 5)
-    #[arg(long, value_name = "SECS", requires = "target")]
+    #[arg(long, value_name = "SECS", requires = "target",
+        value_parser = clap::value_parser!(u64).range(..=crate::serve::MAX_GRACE_SECS))]
     pub(crate) grace: Option<u64>,
 
     /// Stop a live serve: bare, this project's only one; or the one
@@ -1632,4 +1633,24 @@ pub(crate) struct LitehtmlVisualArgs {
     /// Force-regenerate Chrome reference artifacts before comparing
     #[arg(long)]
     pub(crate) recapture: bool,
+}
+
+#[cfg(test)]
+mod serve_args_tests {
+    use super::Cli;
+    use clap::{Parser, error::ErrorKind};
+
+    #[test]
+    fn serve_grace_fits_the_registry_and_ready_text_is_nonempty() {
+        let max = crate::serve::MAX_GRACE_SECS.to_string();
+        let above = (crate::serve::MAX_GRACE_SECS + 1).to_string();
+        assert!(Cli::try_parse_from(["brokkr", "serve", "srv", "--grace", &max]).is_ok());
+        assert!(Cli::try_parse_from(["brokkr", "serve", "srv", "--grace", "0"]).is_ok());
+        assert!(matches!(
+            Cli::try_parse_from(["brokkr", "serve", "srv", "--grace", &above]),
+            Err(err) if err.kind() == ErrorKind::ValueValidation
+        ));
+        assert!(Cli::try_parse_from(["brokkr", "serve", "srv", "--ready", "Listening"]).is_ok());
+        assert!(Cli::try_parse_from(["brokkr", "serve", "srv", "--ready", ""]).is_err());
+    }
 }

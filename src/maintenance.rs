@@ -20,31 +20,11 @@ use crate::clean::layout::ProjectState;
 use crate::lockfile::MaintenancePhase;
 use crate::output;
 
-/// Whether maintenance removes what it finds or only says what it would.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Mode {
-    Apply,
-    /// For an invocation whose contract is to remove nothing (`clean
-    /// --dry-run`).
-    Report,
-}
-
 /// Run every store's maintenance, consuming the phase. `state_root` is the
 /// project whose `.brokkr` is maintained; the per-user stores are maintained
 /// regardless.
-pub(crate) fn run(_phase: MaintenancePhase<'_>, mode: Mode, state_root: Option<&Path>) {
-    let found = leftovers(state_root);
-    if found.is_empty() {
-        return;
-    }
-    match mode {
-        Mode::Report => {
-            for path in &found {
-                output::dry_run_msg(&format!("would remove leftover {}", output::path(path)));
-            }
-        }
-        Mode::Apply => apply(&found),
-    }
+pub(crate) fn run(_phase: MaintenancePhase<'_>, state_root: Option<&Path>) {
+    apply(&leftovers(state_root));
 }
 
 /// Every leftover the stores name, the per-user ones first.

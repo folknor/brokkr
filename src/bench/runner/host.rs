@@ -496,6 +496,9 @@ impl TraceStart {
     /// the trace, when it validates, and whether the release completed.
     fn finish(self, host: &mut IterationHost, index: usize) -> (Option<store::HostTrace>, bool) {
         let (readings, capped) = self.sampler.finish();
+        // This boot-clock boundary follows Lua's record extraction and
+        // sampler shutdown. Results use it as the upper bound of the block
+        // evidence window, including the work before this observation.
         let end = host_trace::read(self.device.as_ref());
         host.budget.host_readings = host.budget.host_readings.saturating_sub(readings.len());
         // Read on the boot clock when the block began, never converted from
@@ -691,21 +694,20 @@ impl IterationHost {
             Ok(Some(bytes)) if bytes.is_empty() => store::CaptureOutcome::Missing,
             Ok(Some(bytes)) => match decode_report(&bytes) {
                 Err(reason) => store::CaptureOutcome::Invalid { reason },
-                // Charged as the store will hold it, which may be longer
-                // than the file (`1e9` reserialized as `1000000000.0`).
-                Ok((report, _)) if stored_len(&report) > self.budget.reports => {
-                    store::CaptureOutcome::OverBudget
-                }
                 Ok((report, projection)) => {
-                    self.budget.reports = self.budget.reports.saturating_sub(stored_len(&report));
-                    return (
-                        store::CaptureOutcome::Captured { report },
-                        lua::Capture {
-                            status: "captured",
-                            report: Some(projection),
-                            error: None,
-                        },
-                    );
+                    // JSON reserialization can grow the original bytes.
+                    if let Some(stored) = stored_len_within(&report, limit) {
+                        self.budget.reports -= stored;
+                        return (
+                            store::CaptureOutcome::Captured { report },
+                            lua::Capture {
+                                status: "captured",
+                                report: Some(projection),
+                                error: None,
+                            },
+                        );
+                    }
+                    store::CaptureOutcome::OverBudget
                 }
             },
         };
@@ -1293,9 +1295,23 @@ pub(super) fn external_program(
     Ok((resolved, executable))
 }
 
-/// A report's length as the store serializes it.
-fn stored_len(report: &serde_json::Value) -> usize {
-    serde_json::to_vec(report).map_or(usize::MAX, |bytes| bytes.len())
+/// A report's serialized length, if it fits the capture limit.
+fn stored_len_within(report: &serde_json::Value, limit: usize) -> Option<usize> {
+    let len = serde_json::to_vec(report).ok()?.len();
+    (len <= limit).then_some(len)
+}
+
+#[test]
+fn stored_report_size_can_exceed_the_raw_size() -> Result<(), String> {
+    let raw = br#"{"count":1e9}"#;
+    let (report, _) = decode_report(raw)?;
+    let stored = serde_json::to_vec(&report)
+        .map_err(|error| error.to_string())?
+        .len();
+    assert!(stored > raw.len());
+    assert_eq!(stored_len_within(&report, raw.len()), None);
+    assert_eq!(stored_len_within(&report, stored), Some(stored));
+    Ok(())
 }
 
 /// The report path as the child is told it.

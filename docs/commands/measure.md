@@ -12,10 +12,13 @@ JSON" are the reference for captured data and `brokkr sidecar` queries, and
 Every project measures through script benches (`brokkr bench NAME`, see
 `brokkr man bench`), which keep their runs in the bench store. No brokkr
 command takes the typed `--bench`, `--hotpath`, `--alloc` or `--stop` mode
-flags any more, and nothing writes `.brokkr/results.db` or
-`.brokkr/sidecar.db`. What earlier typed runs stored there keeps reading:
-`brokkr results` lists and compares those rows, `brokkr sidecar` queries
-their trajectories, and `brokkr invalidate` deletes them.
+flags any more. `brokkr results` lists and compares earlier typed rows,
+and `brokkr sidecar` queries their trajectories.
+
+When you read typed history or preview an invalidation, brokkr upgrades
+older schemas in memory. `brokkr invalidate --force` can upgrade a source
+file before it deletes the selected rows. It refuses an older results
+file if the upgrade would discard any embedded sidecar rows.
 
 A typed row is one best-of-N measurement. Its `mode` column is `bench`,
 `hotpath` or `alloc`, and its `elapsed_ms` is the wall rounded to the
@@ -524,7 +527,11 @@ value per name, which is the cumulative total since the counters are
 strictly monotonic. The category is the name minus the `_wait_ns` suffix. It
 reports:
 
-- for the process stream, ms and `% of wall`
+- for the process stream, ms and `% of wall` when the selected run has a
+  usable recorded wall. In a typed session, the best run uses its results
+  row, and other runs use the iteration walls when the list covers the
+  session. Without a usable wall, the view reports totals alone and JSONL
+  omits `wall_us` and `wall_fraction`.
 - for a call with boundaries, ms and `%` of the call's own wall (return minus
   entry)
 - for any other call stream, ms alone, since the process wall would

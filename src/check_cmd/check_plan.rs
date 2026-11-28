@@ -93,7 +93,7 @@ pub(crate) struct CheckPlan<'a> {
     /// The `[[script_check]]` entries the claim owes.
     owed_scripts: Vec<ScriptCheck>,
     sweeps: RunSweeps,
-    /// A complete claim's doc facts, unless a `doctests` quarantine waives them.
+    /// Workspace doctest facts for the structural coverage guard.
     doc_facts: Option<DocFacts>,
     /// Serial lanes run doctests inline.
     doctests: bool,
@@ -152,10 +152,39 @@ pub(crate) fn plan_check<'a>(i: &PlanInputs<'a>, narrate: &Narrator) -> Result<C
     // before anything is selected, so every phase, the plan and the journal
     // see them as lanes like any other.
     let doctests_quarantined = i.quarantine.iter().any(|q| q.category.as_deref() == Some("doctests"));
-    let doc_facts = if claim.enumerates_universe() { Some(workspace_doc_facts(i.project_root, &[])?) } else { None };
-    if let Some(facts) = &doc_facts {
+    let mut doc_facts = if claim.enumerates_universe() {
+        Some(workspace_doc_facts(i.project_root, &[])?)
+    } else {
+        None
+    };
+    if let Some(ambient_facts) = &doc_facts {
+        let mut lane_workspace_facts = None;
         let reserved: Vec<&str> = lint_lanes.iter().map(|l| l.label.as_str()).collect();
-        let derived = derive_doctest_carriers(&active_sweeps, &reserved, facts, &oracle)?;
+        let derived = derive_doctest_carriers(
+            &active_sweeps,
+            &reserved,
+            |sweep, attempt| {
+                let owes = |facts: &DocFacts| {
+                    attempt.runs().iter().any(|run| facts.obliges(&run.selection))
+                };
+                if sweep.env.is_empty() {
+                    return Ok(owes(ambient_facts));
+                }
+                let facts = sweep_doc_facts(i.project_root, sweep)?;
+                let required = owes(&facts);
+                if !ambient_facts.any_doctestable()
+                    && lane_workspace_facts.is_none()
+                    && facts.any_doctestable()
+                {
+                    lane_workspace_facts = Some(facts);
+                }
+                Ok(required)
+            },
+            &oracle,
+        )?;
+        if lane_workspace_facts.is_some() {
+            doc_facts = lane_workspace_facts;
+        }
         if doctests_quarantined {
             // Said, not run: the quarantine's reach is part of what the run is.
             announce_quarantined_carriers(&derived, narrate);

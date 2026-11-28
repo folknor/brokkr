@@ -636,33 +636,42 @@ impl CargoMetadata {
         anchors
     }
 
-    /// All simple Normal paths, tail first, ending at the first member.
-    /// Track ancestry per path so a shared intermediate can be reached
-    /// through more than one route. Skip branches with no member upstream.
-    pub(crate) fn normal_paths_to_members(
-        &self,
-        target: &PackageId,
+    /// Visit all simple Normal paths, tail first, ending at the first member.
+    /// Converging routes can produce exponentially many paths. Keep one
+    /// active route and its parent iterators instead of copying pending paths.
+    pub(crate) fn visit_normal_paths_to_members<'a>(
+        &'a self,
+        target: &'a PackageId,
         reachable: &HashSet<&PackageId>,
-    ) -> Vec<Vec<PackageId>> {
-        let mut pending = vec![vec![target]];
-        let mut paths = Vec::new();
-        while let Some(path) = pending.pop() {
-            let Some(last) = path.last() else {
+        mut visit: impl FnMut(&[&PackageId]),
+    ) {
+        if self.is_member(target) {
+            visit(&[target]);
+            return;
+        }
+        let mut path = vec![target];
+        let mut active = HashSet::from([target]);
+        let mut parents = vec![self.normal_parents(target).iter()];
+        while let Some(frame) = parents.last_mut() {
+            let Some(parent) = frame.next() else {
+                parents.pop();
+                if let Some(id) = path.pop() {
+                    active.remove(id);
+                }
                 continue;
             };
-            if self.is_member(last) {
-                paths.push(path.into_iter().cloned().collect());
+            if !reachable.contains(parent) || active.contains(parent) {
                 continue;
             }
-            for parent in self.normal_parents(last) {
-                if reachable.contains(parent) && !path.contains(&parent) {
-                    let mut next = path.clone();
-                    next.push(parent);
-                    pending.push(next);
-                }
+            path.push(parent);
+            if self.is_member(parent) {
+                visit(&path);
+                path.pop();
+            } else {
+                active.insert(parent);
+                parents.push(self.normal_parents(parent).iter());
             }
         }
-        paths
     }
 }
 
@@ -1025,11 +1034,14 @@ mod tests {
             metadata.source_kind(&PackageId::from("path")),
             PackageSourceKind::Path
         );
+        let mut paths = Vec::new();
+        metadata.visit_normal_paths_to_members(
+            &PackageId::from("leaf"),
+            &metadata.normal_reachable_from_members(),
+            |path| paths.push(path.iter().map(|&id| id.clone()).collect::<Vec<_>>()),
+        );
         assert_eq!(
-            metadata.normal_paths_to_members(
-                &PackageId::from("leaf"),
-                &metadata.normal_reachable_from_members(),
-            ),
+            paths,
             vec![vec![
                 PackageId::from("leaf"),
                 PackageId::from("transitive"),

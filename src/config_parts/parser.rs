@@ -2708,8 +2708,23 @@ fn validate_polygon_name(name: &str) -> Result<(), String> {
 /// name, unredacted: a script-bench run's captured environment, which the
 /// caller redacts before storing it.
 pub fn captured_env_map(config: &DevConfig) -> std::collections::BTreeMap<String, String> {
-    std::env::vars()
-        .filter(|(name, _)| matches_capture(name, &config.capture_env))
+    capture_env_entries(std::env::vars_os(), &config.capture_env)
+}
+
+fn capture_env_entries(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    patterns: &[String],
+) -> std::collections::BTreeMap<String, String> {
+    vars.into_iter()
+        .filter_map(|(name, value)| {
+            let name = name.into_string().ok()?;
+            if matches_capture(&name, patterns) {
+                // Captures store text. Skip binary values without substituting bytes.
+                Some((name, value.into_string().ok()?))
+            } else {
+                None
+            }
+        })
         .collect()
 }
 
@@ -2844,6 +2859,28 @@ fn resolve_relative(base: &Path, rel: &str) -> PathBuf {
 mod universe_tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn captures_only_selected_utf8_environment_entries() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let invalid = OsString::from_vec(b"SELECT_\xff".to_vec());
+        let vars = [
+            ("SELECT_EMPTY".into(), "".into()),
+            ("SELECT_TEXT".into(), "kept".into()),
+            ("SELECT_BINARY".into(), invalid.clone()),
+            ("UNRELATED".into(), invalid.clone()),
+            (invalid, "also skipped".into()),
+        ];
+        assert_eq!(
+            capture_env_entries(vars, &["SELECT_*".into()]),
+            std::collections::BTreeMap::from([
+                ("SELECT_EMPTY".to_owned(), String::new()),
+                ("SELECT_TEXT".to_owned(), "kept".to_owned()),
+            ]),
+        );
+    }
 
     fn check_entries(names: &[&str]) -> Vec<CheckEntry> {
         names

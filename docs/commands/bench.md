@@ -280,7 +280,9 @@ These rules apply to its children:
   the preflight once the lease's release window after its exit passes.
 - Its output is piped rather than spooled. The result has the first MiB of
   stdout and stderr and no `stderr_tail`, `stdout_file` or `stderr_file`,
-  so `r:ok()` names the last stderr line of that first MiB.
+  so `r:ok()` names the last stderr line of that first MiB. If brokkr
+  cannot finish draining one of the child's streams, that stream's
+  truncation flag is true because its preview may be incomplete.
 - brokkr stores nothing a preflight launches.
 
 These rules apply to its arguments and builtins:
@@ -399,8 +401,10 @@ would, up to the build, and stops. It:
    its params and, for a bench with `rustflags`, the tokens it resolved
 5. prints `ok`
 
-It opens no store, reserves no input, builds and stores nothing, and takes
-no lock, so you can check a queue of invocations while a bench runs. It runs
+It opens no results store, reserves no input, builds and stores nothing,
+and takes no lock, so you can check a queue while a bench runs. It can use
+existing hash cache entries and leaves the cache untouched. An input can
+change while the dry run checks it. It runs
 no preflight, which may launch programs and so is the run's to make; a
 `preflight not run` line says one was skipped. A dry run that passes says
 the bench takes the invocation. Finding out about the host, the build and
@@ -1063,9 +1067,9 @@ stores what it found on the child:
 - **`invalid`**: not a JSON object, or not one `json.decode` takes.
 - **`unreadable`**: it couldn't be read, or something the child started
   still held the call.
-- **`over_budget`**: past 16 MiB as read, or past what is left of the run's
-  128 MiB of reports, charged as the store serializes each. brokkr doesn't
-  keep it, and it spends nothing.
+- **`over_budget`**: past 16 MiB on disk or as the store serializes it, or
+  past what is left of the run's 128 MiB of reports. brokkr charges the
+  serialized size for reports it keeps.
 
 The budget bounds the reports alone. Records, evidence and a report a script
 copies into `record` count separately, and nothing bounds a whole run

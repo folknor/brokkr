@@ -172,35 +172,15 @@ pub(crate) fn cmd_check(
             &mut run_report,
         )
     };
-    let mut outcome = run_phases();
-    // Joined on every path, before the verdict and teardown. A background
-    // entry sits at the front of the pipeline, so its failure names the
-    // failed phase whatever later phase also failed.
-    let joined = background.join();
-    if background.failed() {
-        failing_phase = Some(Phase::ScriptCheck);
-    }
-    // A `[cargo_env]` failure a tolerant path swallowed (a non-certifying
-    // preparation, a universe retry) still fails the run, under the phase it
-    // happened in. It was printed when it happened.
-    if let Some((_, phase)) = crate::cargo_env::failure() {
-        if outcome.is_ok() {
-            outcome = Err(phase.map_or_else(
-                || PhaseFailure::Printed(DevError::Reported("cargo_env failed".into())),
-                PhaseFailure::Findings,
-            ));
-        }
-        if !background.failed() {
-            failing_phase = phase.or(failing_phase);
-        }
-    }
-    match joined {
-        Err(e) if outcome.is_ok() => outcome = Err(e.into()),
-        // The run's own error is the one the summary prints; this one would
-        // otherwise go unsaid.
-        Err(e) if e.rendering_policy() != crate::error::RenderingPolicy::AlreadyPrinted && !matches!(e, DevError::Interrupted) => output::error(&e.to_string()),
-        _ => {}
-    }
+    let outcome = run_phases();
+    // Join on every path before the verdict and teardown. Resolve the error
+    // and its phase together.
+    let (outcome, failing_phase) = resolve_phase_outcome(
+        outcome,
+        failing_phase,
+        background.join(),
+        crate::cargo_env::failure().map(|(_, phase)| phase),
+    );
 
     if timings {
         emit_timings(&collected_timings, sweeps.tested().len() > 1);
@@ -209,15 +189,15 @@ pub(crate) fn cmd_check(
     // run: statvfs per store root, no walk.
     crate::health::warn_pressure(state_root);
 
-    let outcome = outcome.map_err(PhaseFailure::into_dev_error);
-
     let ran_labels = ledger.reached_labels(sweeps.linted());
 
     // The summary/trailer scope label: the CLI `-p` set, comma-joined so the
     // `--json` `package` field stays a string.
     let package_label = (!packages.is_empty()).then(|| packages.join(","));
 
-    let stop = run_stop(&outcome, watchdog_fired().is_some(), crate::shutdown::is_shutdown_requested());
+    // The watchdog publishes its deadline before requesting shutdown.
+    let shutdown = crate::shutdown::is_shutdown_requested();
+    let stop = run_stop(&outcome, watchdog_fired(), shutdown);
     finish_check(FinishInput {
         outcome: &outcome,
         stop,
@@ -233,6 +213,39 @@ pub(crate) fn cmd_check(
         json,
         started,
     })
+}
+
+/// Background findings take precedence over ordinary foreground errors.
+/// Cargo env already reported its failure and supplies the verdict only
+/// when both phase paths succeeded.
+fn resolve_phase_outcome(
+    foreground: Result<(), PhaseFailure>,
+    phase: Option<Phase>,
+    background: Result<(), DevError>,
+    cargo_env: Option<Option<Phase>>,
+) -> (Result<(), DevError>, Option<Phase>) {
+    let foreground = foreground.map_err(PhaseFailure::into_dev_error);
+    match (foreground, background) {
+        (Err(DevError::Interrupted), _) | (_, Err(DevError::Interrupted)) => {
+            (Err(DevError::Interrupted), phase)
+        }
+        (foreground, Err(background)) => {
+            // The join already printed the background findings. Keep any
+            // foreground diagnostic that would have printed at the verdict.
+            if let Err(error) = foreground
+                && error.rendering_policy() != crate::error::RenderingPolicy::AlreadyPrinted
+                && !matches!(error, DevError::ExitCode(_))
+            {
+                output::error(&error.to_string());
+            }
+            (Err(background), Some(Phase::ScriptCheck))
+        }
+        (Err(error), Ok(())) => (Err(error), phase),
+        (Ok(()), Ok(())) => match cargo_env {
+            Some(phase) => (Err(DevError::Reported("cargo_env failed".into())), phase),
+            None => (Ok(()), None),
+        },
+    }
 }
 
 /// `check --textlint NAME` / `--script NAME`: run the named `[[textlint]]` rules
@@ -1669,15 +1682,56 @@ fn reject_extra_args_complete(
     Ok(())
 }
 
-/// Assemble the `cargo clippy` argv for one sweep. Always
-/// `--message-format=json` so the lint code is populated on every diagnostic
-/// (cargo's pretty stderr only annotates the first occurrence per crate),
-/// `--keep-going` so a failing unit doesn't hide lints queued behind it, and
-/// `--cap-lints=warn` so a deny-level lint still yields `.rmeta` and every
-/// downstream crate is checked - brokkr recovers the intent by treating any
-/// surfaced diagnostic as a hard failure at the call site. `allow` is the
-/// `[lints] allow` list, emitted as `-A <lint>` so the suppressed lints
-/// never reach the diagnostic stream (no carve-outs in the fail decision).
+#[cfg(test)]
+mod phase_outcome_tests {
+    use super::{DevError, Phase, PhaseFailure, resolve_phase_outcome};
+
+    #[test]
+    fn background_findings_keep_their_phase_and_foreground_diagnostic() {
+        let ((result, phase), diagnostics) = crate::output::capture_errors(|| {
+            resolve_phase_outcome(
+                Err(DevError::Build("foreground build failed".into()).into()),
+                Some(Phase::Clippy),
+                Err(DevError::Reported("script-check failed".into())),
+                Some(Some(Phase::Prepare)),
+            )
+        });
+        assert!(matches!(result, Err(DevError::Reported(message)) if message == "script-check failed"));
+        assert_eq!(phase, Some(Phase::ScriptCheck));
+        assert_eq!(diagnostics.len(), 1);
+        assert!(diagnostics[0].contains("foreground build failed"));
+    }
+
+    #[test]
+    fn saved_cargo_env_failure_only_supplies_a_missing_failure() {
+        let cargo_env = Some(Some(Phase::Prepare));
+        let (result, phase) = resolve_phase_outcome(
+            Err(PhaseFailure::Findings(Phase::Test)),
+            Some(Phase::Test),
+            Ok(()),
+            cargo_env,
+        );
+        assert!(matches!(result, Err(DevError::Reported(message)) if message == "test failed"));
+        assert_eq!(phase, Some(Phase::Test));
+
+        let (result, phase) = resolve_phase_outcome(Ok(()), None, Ok(()), cargo_env);
+        assert!(matches!(result, Err(DevError::Reported(_))));
+        assert_eq!(phase, Some(Phase::Prepare));
+    }
+
+    #[test]
+    fn background_interrupt_keeps_the_foreground_phase() {
+        let (result, phase) = resolve_phase_outcome(
+            Err(PhaseFailure::Findings(Phase::Clippy)),
+            Some(Phase::Clippy),
+            Err(DevError::Interrupted),
+            Some(Some(Phase::Prepare)),
+        );
+        assert!(matches!(result, Err(DevError::Interrupted)));
+        assert_eq!(phase, Some(Phase::Clippy));
+    }
+}
+
 #[cfg(test)]
 mod select_named_tests {
     #![allow(clippy::unwrap_used)]

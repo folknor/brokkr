@@ -173,13 +173,15 @@ impl CommandSpec {
     /// refused anyway). Bare `brokkr serve` and `serve --stop` count too:
     /// they list or signal a serve generation, which the serve registry's
     /// flocks govern and no hold protects, and they build nothing.
+    /// A clean preview inventories candidates without a hold.
     pub(crate) fn reads_only(
         command: &super::Command,
         benches: Option<&std::collections::BTreeMap<String, crate::config::bench::Bench>>,
     ) -> bool {
         match command {
             super::Command::Bench(super::BenchCmd { dry_run: true, .. })
-            | super::Command::Bench(super::BenchCmd { test: true, .. }) => true,
+            | super::Command::Bench(super::BenchCmd { test: true, .. })
+            | super::Command::Clean(super::CleanCmd { dry_run: true, .. }) => true,
             super::Command::Bench(super::BenchCmd { bench, rounds, .. }) => {
                 benches.is_none_or(|benches| {
                     !crate::bench::runner::runs(benches, bench, rounds.is_some())

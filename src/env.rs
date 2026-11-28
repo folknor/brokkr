@@ -92,7 +92,8 @@ pub(crate) fn cmd_env(
     // a tree pinning a toolchain we don't have installed, `env` fails outright
     // unless the pin is moved aside. That window is the *locked* window (see
     // `crate::toolchain`), so reporting the environment has to take the lock
-    // for the same reason `fmt` does, despite touching nothing. The same holds
+    // for the same reason `fmt` does. Dataset status reads the hash cache
+    // without updating it. The same locking rule holds
     // for a stripped cargo config, which `cargo metadata` reads, and for one a
     // killed run left filtered, which the lock's activation recovers whatever
     // the policy says now. Only then: otherwise `env` stays lock-free (its

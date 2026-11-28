@@ -143,11 +143,14 @@ is selected (`derive_doctest_carriers` in `selection.rs`, called from
 as lanes like any other.
 
 Each non-doc, non-curated lane whose resolutions reach a doctested member
-(`DocFacts`, from `cargo metadata`) is keyed on its test-phase effective build
-with support builds included. That key is the clippy key plus
-`build_packages`, since a doctest can run a support binary through
-`BROKKR_TEST_BIN_DIR`. The lane gets a carrier unless a configured `doc_only`
-lane or an earlier carrier holds that key.
+is keyed on its test-phase effective build with support builds included.
+That key is the clippy key plus `build_packages`, since a doctest can run a
+support binary through `BROKKR_TEST_BIN_DIR`. The lane gets a carrier unless
+a configured `doc_only` lane or an earlier carrier holds that key.
+
+Derivation and preparation of a derived carrier both read workspace
+metadata under the sweep's declared environment. The carrier inherits that
+environment from its source.
 
 The carrier is a clone of the planned sweep (`PlannedSweep::doctest_carrier`),
 typed by `SweepOrigin::DoctestCarrier`:
@@ -1432,8 +1435,9 @@ boundary, so brokkr stops sharing it.
 
 brokkr installs itself as cargo's host target runner and as rustdoc
 (`src/test_runner/harness_shim.rs`). Each harness cargo launches is brokkr
-first. It hands brokkr the read end of a fresh pipe over a unix socket, puts
-the write end on its stdout, and execs the real harness, keeping its PID and
+first. It connects to brokkr's listener over a unix socket, receives the
+write end of a fresh pipe whose read end brokkr keeps, puts that write end on
+its stdout, and execs the real harness, keeping its PID and
 parent.
 
 brokkr authenticates each connection from the kernel, once per process
@@ -2424,20 +2428,20 @@ completed and how many rustdoc streams it presented. Doctests can't be
 enumerated, so there's no inventory (`unavailable`) and no accounting
 (`unknown`), never reported as zero.
 
-A lane is a planned carrier only if it will actually run doctests:
+A planned carrier selects doctests through `doc_only`, through a forwarded
+`--doc` on a serial lane, or through Cargo's default selection. Outside a
+complete claim, `[test] doctests = true` enables that default for serial
+lanes. A Cargo target selector suppresses the default doctest pass. A
+positional Cargo test name only filters it, so rustdoc still runs and the
+lane stays a carrier. Preparation skips the binary prebuild for a
+doctest-only invocation because Cargo rejects `--doc --no-run`.
 
-- a `doc_only` lane, configured or derived
-- outside a complete claim, which runs no doctests inline, a serial libtest
-  lane under `[test] doctests = true` whose selection has no target selector.
-  A target selector turns cargo's doctest pass off.
-
-On a strict session, a rustdoc may connect only on a carrier's run; anywhere
-else it's refused as an attribution error. Every rustdoc stream is journaled
-with the cargo resolution of the run it came from. The plan holds, per
-carrier, the resolutions that owe one (`doc_required`). For a configured
-`doc_only` lane that's every resolution, since cargo refuses `--doc` with no
-library. Otherwise it's each resolution whose selection reaches a member with
-a doctested target.
+On a strict session, only a carrier's rustdoc may connect. brokkr journals
+each rustdoc stream with its Cargo resolution. For configured `doc_only`
+and forwarded `--doc` invocations, every resolution owes a stream because
+Cargo requires a library. For a derived carrier or an inline doctest pass,
+each resolution owes a stream if it selects a member with a doctested
+target. The plan records these obligations in `doc_required`.
 
 A carrier **completed** when all of these hold:
 

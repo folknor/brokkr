@@ -99,6 +99,48 @@ pub(crate) fn migrate(
     Ok(())
 }
 
+/// Bring an older typed store up to the reader's schema on a private copy.
+pub(crate) fn open_typed_read_only(
+    path: &Path,
+    store_name: &str,
+    schema_version: i64,
+    apply: impl FnOnce(&Connection, i64) -> Result<(), DevError>,
+) -> Result<Connection, DevError> {
+    let source = open_read_only(path)?;
+    let current: i64 = source.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    ensure_supported_version(store_name, current, schema_version)?;
+    if current == schema_version {
+        return Ok(source);
+    }
+
+    let mut snapshot = Connection::open_in_memory()?;
+    // SQLite cannot change an in-memory destination's page size during backup.
+    let page_size: i64 = source.pragma_query_value(None, "page_size", |row| row.get(0))?;
+    snapshot.pragma_update(None, "page_size", page_size)?;
+    snapshot.pragma_update(None, "temp_store", "MEMORY")?;
+    {
+        let backup = rusqlite::backup::Backup::new(&source, &mut snapshot)?;
+        if backup.step(-1)? != rusqlite::backup::StepResult::Done {
+            return Err(DevError::Database(format!(
+                "could not finish snapshot of {store_name}: {}",
+                path.display()
+            )));
+        }
+    }
+    drop(source);
+    configure_connection(&snapshot)?;
+    migrate(&snapshot, store_name, schema_version, apply)?;
+    snapshot.pragma_update(None, "query_only", true)?;
+    Ok(snapshot)
+}
+
+/// Open for deletion without creating a database if the path disappears.
+pub(crate) fn open_existing_for_write(path: &Path) -> Result<Connection, DevError> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    configure_connection(&conn)?;
+    Ok(conn)
+}
+
 /// Open an existing database for reading at the current schema. A store on an
 /// OLDER schema is first migrated by `migrate_store` (the store's own
 /// read-write open, which runs the versioned migrations), then reopened

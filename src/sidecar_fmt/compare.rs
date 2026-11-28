@@ -138,6 +138,7 @@ struct Side<'a> {
     index: usize,
     name: &'a str,
     start_us: i64,
+    end_us: i64,
     duration_us: i64,
     stats: PhaseStats,
     host: Option<HostWindow>,
@@ -154,7 +155,8 @@ fn side<'a>(
         index,
         name,
         start_us: *start_us,
-        duration_us: end_us - start_us,
+        end_us: *end_us,
+        duration_us: end_us.saturating_sub(*start_us),
         stats: phase_stats(from.samples, *start_us, *end_us),
         host: from.host.map(|h| h.window(*start_us, *end_us)),
     })
@@ -297,7 +299,7 @@ fn side_json(side: Option<&Side>, process: Process, clk_tck: i64) -> serde_json:
         if process.is_child()
             && let Some(map) = obj.as_object_mut()
         {
-            map.insert("end_us".to_owned(), (s.start_us + s.duration_us).into());
+            map.insert("end_us".to_owned(), s.end_us.into());
             map.insert("duration_us".to_owned(), s.duration_us.into());
             map.insert("samples".to_owned(), s.stats.samples.into());
             if let Some(w) = &s.host {

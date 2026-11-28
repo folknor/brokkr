@@ -163,7 +163,8 @@ selector is the exception, and its selector decides the targets: a profile's
 You can opt back in two ways:
 
 - `[test] doctests = true` restores the full `cargo test` default, doctests
-  included.
+  included. A Cargo target selector suppresses the default doctest pass; a
+  positional Cargo test name only filters it.
 - `doc_only = true` on an entry makes a sweep that runs `cargo test --doc` and
   nothing else, whatever the `[test]` flag. That's how a `parallel` or
   nextest build's doctests run outside a complete claim; see `doc_only` in
@@ -333,11 +334,11 @@ brokkr and the engine split the work this way:
   and its reporter. brokkr adds the sweep bookends and decides pass or fail
   from the run's outcome. brokkr records every engine event (a start, a
   finish, a retry, the cancellation) for the execution accounting before the
-  reporter sees it, so a failing reporter can't take the record with it. A
-  death the lane's own fail-fast caused (a signal after the cancellation
-  began) is recorded as `interrupted`, not as the test's failure. An
-  exit-code failure stays the test's own. Any engine timeout is `timed_out`,
-  whatever the engine config would have made of it.
+  reporter sees it, so a failing reporter can't take the record with it.
+  brokkr records a SIGKILL reported after an engine shutdown request as
+  `interrupted`. The engine reports the signal without identifying its
+  sender. Other signals and nonzero exit codes count as failures. brokkr
+  records every engine timeout as `timed_out`.
 - **One listing, kept.** The lane executes the test list its preparation
   built. A second listing at run time could disagree with the plan about what
   the lane selects.
@@ -630,7 +631,8 @@ there would need stating on every field, and
 
 `termination` is how the run stopped, as `{kind, scope}`, and `null` when
 nothing stopped it. It's present outside complete profiles too. The kinds are
-`phase_deadline` (scope: the phase), `interrupt`, `per_test_timeout`,
+`phase_deadline` (scope: the expired phase or `"run"` for the whole-run
+watchdog), `interrupt`, `per_test_timeout`,
 `run_deadline`, `sibling_timeout`, `fail_fast` and `engine_error`. Where the
 stop was a lane's, the scope is the lane it covered.
 

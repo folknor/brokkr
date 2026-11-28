@@ -668,7 +668,7 @@ fn reap_confirmed(document: &store::RunDocument) -> Result<(), DevError> {
         .iter()
         .any(|i| i.reset.as_ref().is_some_and(|r| r.reap_unconfirmed))
     {
-        return Err(DevError::Reported(
+        return Err(DevError::Refused(
             "brokkr could not confirm the trim helper exited, so this invocation runs nothing \
              more; the lock stays held until the helper does exit"
                 .to_owned(),
@@ -798,9 +798,9 @@ fn settle(
 
 /// `brokkr bench NAME --dry-run`, once every arm bound and validated: the
 /// commit resolved, every bound file's shape checked and a pinned one held
-/// to its pin, each arm and what it would build named. Nothing is opened,
-/// held, preflighted, built or stored: the preflight may launch programs, so
-/// it is the run's to make.
+/// to its pin, each arm and what it would build named. A dry run leaves
+/// the inputs unreserved so it can run alongside other commands without
+/// writing a lease. It skips preflight because preflight may launch programs.
 #[allow(clippy::too_many_arguments)] // the bound invocation, each part its own
 fn dry_run(
     name: &str,

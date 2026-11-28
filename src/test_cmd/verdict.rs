@@ -12,8 +12,8 @@ use crate::output;
 use crate::test_runner::{self, LaneVerdict};
 
 use super::display::{
-    LineSink, RepeatState, flush_sink, make_stderr_forwarder, make_stdout_forwarder,
-    stderr_indicates_compile_error,
+    LineSink, RepeatState, flush_sink, is_cargo_running_line, make_stderr_forwarder,
+    make_stdout_forwarder, stderr_indicates_compile_error,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -337,13 +337,6 @@ pub(super) fn run_one(
     // only place the FAIL footer can recover the message/location from.
     let parsed = test_runner::parse_test_output_with_stderr(&stdout_lines, &stderr_lines);
 
-    // Only cargo compiles; a directly run harness printing `error: ...` is a
-    // test talking, never a build failure.
-    let has_compile_error = !direct
-        && stderr_lines
-            .iter()
-            .any(|l| stderr_indicates_compile_error(l));
-
     // Display the test-runtime wall: total minus the cargo build phase
     // (which the `[test] test binaries built in ...s` line already
     // surfaces). Falls back to total if cargo never reported `Finished`.
@@ -365,7 +358,11 @@ pub(super) fn run_one(
     if verdict == LaneVerdict::Stopped {
         return Err(DevError::Interrupted);
     }
-    if !run.outcome.has_test_activity() && has_compile_error {
+    if !direct
+        && !run.captured.ending.success()
+        && !run.outcome.has_test_activity()
+        && has_pre_launch_compile_error(&stderr_lines)
+    {
         // One call: `first_sighting` records the signature, so asking twice
         // would answer `true` then `false` and suppress the block it just
         // decided to show.
@@ -496,6 +493,21 @@ pub(super) fn run_one(
     output::test_msg(&format!("PASS {tag} ({wall})"));
     std::io::stdout().flush().ok();
     Ok(RunReport::bare(Outcome::Pass))
+}
+
+/// Cargo's build and launch markers precede test stderr on the same pipe.
+/// Rustdoc can write diagnostics before it emits any typed suite activity.
+/// With no marker, stderr alone cannot distinguish those from build errors.
+fn has_pre_launch_compile_error(stderr_lines: &[&str]) -> bool {
+    stderr_lines
+        .iter()
+        .take_while(|line| {
+            let trimmed = line.trim_start();
+            !trimmed.starts_with("Finished ")
+                && !trimmed.starts_with("Doc-tests ")
+                && !is_cargo_running_line(line)
+        })
+        .any(|line| stderr_indicates_compile_error(line))
 }
 
 /// Every completed test's wall, then the test a blown budget killed: its
@@ -845,6 +857,26 @@ pub(super) fn print_fail_footer(
 mod tests {
     use super::*;
     use test_runner::{ExecutionOutcome, ObsEvent, StreamEnd, StreamSource, TestResult};
+
+    #[test]
+    fn only_pre_launch_cargo_diagnostics_indicate_a_build_failure() {
+        let error = "error[E0425]: cannot find value";
+        for marker in [
+            "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.10s",
+            "   Doc-tests my_crate",
+            "     Running unittests src/lib.rs (/target/debug/deps/my_crate)",
+        ] {
+            assert!(!has_pre_launch_compile_error(&[marker, error]));
+            assert!(has_pre_launch_compile_error(&[error, marker]));
+        }
+        assert!(has_pre_launch_compile_error(&[
+            "   Compiling my_crate v0.1.0",
+            error,
+        ]));
+        assert!(!has_pre_launch_compile_error(&[
+            "error: test failed, to rerun pass `--doc`",
+        ]));
+    }
 
     #[test]
     fn equal_terminal_counts_do_not_prove_the_exact_test_ran() {

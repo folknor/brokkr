@@ -45,11 +45,12 @@ Clippy's five minutes is set against that hang, not its normal cost: warm, the
 largest consuming workspace finishes clippy in about 20s.
 
 The phase clock restarts at every phase entry, so a `script_check` stage that
-runs three times gets five minutes each time. The same step points the
-summary's `failed_phase` at the phase in flight, so the two can't drift. A
-`background` script check runs across phases, so it isn't on the phase clock:
-it gets the `script_check` ceiling measured from its own start, and the run
-ceiling bounds it like everything else.
+runs three times gets five minutes each time. When the watchdog fires, the
+JSON summary uses the expired clock for both `failed_phase` and
+`termination.scope`. A whole-run ceiling sets `failed_phase` to `null` and
+`termination.scope` to `"run"`. A `background` script check gets its own
+`script_check` ceiling measured from its start and is also bound by the
+whole-run ceiling.
 
 The same phase ceilings bound the two commands that share `check`'s
 pipelines, with no whole-run ceiling:

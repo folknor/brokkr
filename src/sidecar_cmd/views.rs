@@ -214,8 +214,14 @@ pub(super) fn stalls(src: &Source<'_>, q: &SidecarQuery) -> Result<(), DevError>
     if let Some(call) = q.call.as_deref() {
         counters.retain(|c| c.call.as_deref() == Some(call));
     }
-    let (samples, _) = src.samples(run_filter)?;
-    let wall_us = src.stall_wall_us(run, &samples);
+    let wall_us = if counters
+        .iter()
+        .any(|c| c.call.is_none() && c.name.ends_with("_wait_ns"))
+    {
+        src.stall_wall_us(run)?
+    } else {
+        None
+    };
     let calls = src.calls(run_filter)?;
     crate::sidecar_fmt::print_stalls(&counters, wall_us, &calls, q.human);
     Ok(())

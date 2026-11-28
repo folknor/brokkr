@@ -436,6 +436,21 @@ impl ExecState {
     }
 }
 
+/// Reduce a termination the same way in live execution and journal replay.
+pub(crate) fn termination_event(cause: TerminationCause, test: Option<String>) -> ObsEvent {
+    match cause {
+        TerminationCause::PerTestDeadline => ObsEvent::Killed { cause: KillCause::PerTest, test },
+        TerminationCause::RunDeadline => ObsEvent::Killed { cause: KillCause::Wall, test },
+        TerminationCause::PhaseDeadline | TerminationCause::Interrupt => {
+            ObsEvent::Killed { cause: KillCause::Stopped, test: None }
+        }
+        TerminationCause::SiblingTimeout | TerminationCause::FailFast => {
+            ObsEvent::Killed { cause: KillCause::Cancelled, test: None }
+        }
+        TerminationCause::EngineError => ObsEvent::RunFailed { reason: ExecutionFailure::EngineError },
+    }
+}
+
 impl Termination {
     /// Whether this termination is a per-test deadline charged to exactly
     /// this execution.
@@ -717,25 +732,7 @@ pub(crate) fn reconcile(
                     first_termination = Some(t.clone());
                 }
                 if let Some(lane) = t.lane {
-                    let event = match t.cause {
-                        TerminationCause::PerTestDeadline => ObsEvent::Killed {
-                            cause: KillCause::PerTest,
-                            test: t.test.clone(),
-                        },
-                        TerminationCause::RunDeadline => ObsEvent::Killed {
-                            cause: KillCause::Wall,
-                            test: t.test.clone(),
-                        },
-                        TerminationCause::PhaseDeadline | TerminationCause::Interrupt => {
-                            ObsEvent::Killed { cause: KillCause::Stopped, test: None }
-                        }
-                        TerminationCause::SiblingTimeout | TerminationCause::FailFast => {
-                            ObsEvent::Killed { cause: KillCause::Cancelled, test: None }
-                        }
-                        TerminationCause::EngineError => ObsEvent::RunFailed {
-                            reason: ExecutionFailure::EngineError,
-                        },
-                    };
+                    let event = termination_event(t.cause, t.test.clone());
                     lane_outcomes
                         .entry(lane)
                         .or_default()

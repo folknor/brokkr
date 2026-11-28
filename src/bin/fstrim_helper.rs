@@ -61,13 +61,15 @@ struct CapData {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let code = match args
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let Some(args) = args
         .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
+        .map(|arg| arg.to_str())
+        .collect::<Option<Vec<_>>>()
+    else {
+        std::process::exit(refuse("arguments must be valid UTF-8"));
+    };
+    let code = match args.as_slice() {
         ["--probe"] => probe(),
         ["--trim", protocol, ppid, dir, lock] => {
             match (

@@ -809,9 +809,14 @@ fn prepare_lane_from(
     prebuilt: Option<ShapeBuild>,
     digests: Digests<'_>,
 ) -> Result<PreparedLane, DevError> {
-    refuse_target_sweep_args(sweep, &ForwardedArgs::parse(extra_args))?;
+    let forwarded = ForwardedArgs::parse(extra_args);
+    refuse_target_sweep_args(sweep, &forwarded)?;
     let env = lane_env(inputs, sweep)?;
-    let kind = lane_kind(sweep);
+    let kind = if lane_selects_only_doctests(sweep, &forwarded) {
+        LaneKind::DocOnly
+    } else {
+        lane_kind(sweep)
+    };
     let mut prepared = match (kind, prebuilt) {
         (LaneKind::Nextest, Some(ShapeBuild::Nextest(built))) => {
             assemble_nextest_lane(inputs, sweep, built.selection.clone(), &env, &built.as_build(), digests)
@@ -826,13 +831,13 @@ fn prepare_lane_from(
             if sweep.origin.is_derived_carrier() {
                 // Derived only where some resolution owes doctests; it owes
                 // them exactly there, and declines what a manifest opts out.
-                let facts = workspace_doc_facts(inputs.project_root, &prepared.env.refs())?;
+                let facts = sweep_doc_facts(inputs.project_root, sweep)?;
                 prepared.doc_required = facts.obliged_resolutions(attempt);
                 prepared.rustdoc_admission = Some(facts.rustdoc_dispositions());
             } else {
                 // Cargo refuses `--doc` over a selection with no library, so
-                // a configured doc lane that ran presented a stream on every
-                // resolution.
+                // an explicit doctest-only invocation owes a stream on
+                // every resolution.
                 prepared.doc_required = attempt
                     .runs()
                     .iter()
@@ -1170,6 +1175,13 @@ pub(crate) fn workspace_doc_facts(project_root: &Path, env_refs: &[(&str, &str)]
     Ok(DocFacts::from_metadata(&metadata))
 }
 
+/// The source and its derived carrier share the declared environment. For
+/// workspace metadata, the lane adds only artifact paths and compiler flags.
+pub(crate) fn sweep_doc_facts(project_root: &Path, sweep: &PlannedSweep) -> Result<DocFacts, DevError> {
+    let env_refs: Vec<_> = sweep.env.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
+    workspace_doc_facts(project_root, &env_refs)
+}
+
 /// The serial lane's preparation: the same build `cargo test` will do, listed.
 /// A lane whose harnesses cannot be attributed is refused under a certifying
 /// claim and has no inventory otherwise - it still runs, through cargo.
@@ -1190,10 +1202,21 @@ fn prepare_serial(
         return Ok(PreparedLane::without_inventory(env.clone(), u.reason));
     }
     let forwarded = ForwardedArgs::parse(extra_args);
-    let libtest_extra = forwarded.libtest();
+    // Cargo passes its positional TESTNAME before the arguments after `--`.
+    let libtest_extra: Vec<String> = forwarded
+        .positional_test_name()
+        .into_iter()
+        .map(str::to_owned)
+        .chain(forwarded.libtest().iter().cloned())
+        .collect();
+    let libtest_extra = libtest_extra.as_slice();
     let env_refs = env.refs();
-    let doc_facts = workspace_doc_facts(inputs.project_root, &env_refs)?;
-    let doc_required = doc_facts.obliged_resolutions(attempt);
+    let runs_doctests = lane_runs_doctests_with_args(sweep, inputs.doctests, &forwarded);
+    let doc_required = if runs_doctests {
+        workspace_doc_facts(inputs.project_root, &env_refs)?.obliged_resolutions(attempt)
+    } else {
+        Vec::new()
+    };
     let (built, digests) = match prebuilt {
         Some(b) => (b, digests),
         // A build made here is no snapshot's: its files are read.
@@ -1242,8 +1265,7 @@ fn prepare_serial(
     prepared.target_filters.extend(forwarded.partition_targets().0);
     // A lane that also carries doctests applies its filters to them too, and
     // doctests are not listed, so its filters can never be judged dead here.
-    let existence = wants_existence(inputs.certifying, sweep, libtest_extra)
-        && !lane_runs_doctests(sweep, inputs.doctests);
+    let existence = wants_existence(inputs.certifying, sweep, libtest_extra) && !runs_doctests;
     for (resolution, selection, binaries) in built {
         prepared.enumerated += binaries.len();
         let mut out = Vec::new();
@@ -1760,6 +1782,11 @@ pub(crate) trait Preparer {
         sweep.lane_filters().include_ignored
     }
 
+    /// Forwarded Cargo arguments for this invocation. Test seams have none.
+    fn forwarded(&self) -> ForwardedArgs {
+        ForwardedArgs::parse(&[])
+    }
+
     /// Build the lane's declared support binaries (`build_packages`), each
     /// under its own explicit single-package selection - never the lane's
     /// test selection. Runs before the lane's listings: a binary whose static
@@ -1993,9 +2020,14 @@ fn build_lane(
     warm_universes: Option<&std::sync::Mutex<UniverseWarmed>>,
 ) -> Result<LaneBuild, DevError> {
     let universes = warm_universes;
-    refuse_target_sweep_args(sweep, &ForwardedArgs::parse(extra_args))?;
+    let forwarded = ForwardedArgs::parse(extra_args);
+    refuse_target_sweep_args(sweep, &forwarded)?;
     let env = lane_env(inputs, sweep)?;
-    let kind = lane_kind(sweep);
+    let kind = if lane_selects_only_doctests(sweep, &forwarded) {
+        LaneKind::DocOnly
+    } else {
+        lane_kind(sweep)
+    };
     if let Some(universes) = universes
         && inputs.certifying
         && kind != LaneKind::DocOnly
@@ -2071,6 +2103,10 @@ impl<'a> CargoPreparer<'a> {
 }
 
 impl Preparer for CargoPreparer<'_> {
+    fn forwarded(&self) -> ForwardedArgs {
+        ForwardedArgs::parse(self.extra_args)
+    }
+
     fn include_ignored(&self, sweep: &PlannedSweep) -> bool {
         let forwarded = ForwardedArgs::parse(self.extra_args);
         let libtest_extra = forwarded.libtest();
@@ -2233,6 +2269,8 @@ pub(crate) fn prepare_profile(
     let mut lanes = Lanes::from_sweeps(sweeps, |_, _| None);
     let mut error: Option<DevError> = None;
     let mut stopped = false;
+    let forwarded = preparer.forwarded();
+    let runs_doctests = |sweep: &PlannedSweep| lane_runs_doctests_with_args(sweep, doctests, &forwarded);
 
     // Pass one records each lane's executable inventory. Policy universes and
     // filter liveness are deliberately handled after every lane has an
@@ -2242,7 +2280,7 @@ pub(crate) fn prepare_profile(
         let shape = shape_id(sweep);
         let mut record = LaneRecord {
             include_ignored: sweep.lane_filters().include_ignored,
-            doc_carrier: lane_runs_doctests(sweep, doctests),
+            doc_carrier: runs_doctests(sweep),
             ..LaneRecord::empty(lane_idx, sweep.label.clone(), kind, shape.clone())
         };
 
@@ -2258,6 +2296,7 @@ pub(crate) fn prepare_profile(
         }
 
         let Some(lane_attempt) = selection.attempt(lane_idx) else {
+            record.doc_carrier = false;
             record.inventory = Inventory::Skipped(
                 selection
                     .entry(lane_idx)
@@ -2392,7 +2431,7 @@ pub(crate) fn prepare_profile(
         if record.doc_carrier {
             record.doc_required.clone_from(&prepared.doc_required);
         }
-        record.inventory = if kind == LaneKind::DocOnly {
+        record.inventory = if lane_selects_only_doctests(sweep, &forwarded) {
             Inventory::DocTests
         } else {
             Inventory::Prepared { executions, ignored_selected, outside_claim, artifacts, unlisted }
@@ -2412,7 +2451,7 @@ pub(crate) fn prepare_profile(
     if certifying {
         prepare_policy_universes(sweeps, selection, &mut plan, &lanes, preparer, &mut error);
     } else {
-        dead_filters = advisory_dead_filters(sweeps, selection, &lanes, doctests);
+        dead_filters = advisory_dead_filters(sweeps, selection, &lanes, runs_doctests);
     }
     plan.complete = plan.incomplete.is_empty() && plan.lanes.iter().all(|lane| lane.inventory.is_known());
     ProfilePrep { plan, lanes, error, dead_filters }
@@ -2444,6 +2483,7 @@ mod prepare_tests {
         lanes_prepared: Vec<String>,
         support_fails: bool,
         support_artifacts: Vec<SupportArtifact>,
+        extra_args: Vec<String>,
     }
 
     impl Fake {
@@ -2453,6 +2493,7 @@ mod prepare_tests {
                 lanes_prepared: Vec::new(),
                 support_fails: false,
                 support_artifacts: Vec::new(),
+                extra_args: Vec::new(),
             }
         }
     }
@@ -2476,7 +2517,23 @@ mod prepare_tests {
         prepare_profile(sweeps, &selected(sweeps, &[]), false, certifying, preparer)
     }
 
+    #[test]
+    fn profile_plan_records_forwarded_doctests_without_binary_inventory() {
+        let sweep = planned(crate::profile::SweepDecl::default());
+        let mut fake = Fake::new(None);
+        fake.extra_args.push("--doc".into());
+
+        let prep = prepare_all(&[sweep], false, &mut fake);
+        let lane = &prep.plan.lanes[0];
+        assert!(lane.doc_carrier);
+        assert!(matches!(&lane.inventory, Inventory::DocTests));
+    }
+
     impl Preparer for Fake {
+        fn forwarded(&self) -> ForwardedArgs {
+            ForwardedArgs::parse(&self.extra_args)
+        }
+
         fn support(&mut self, sweep: &PlannedSweep, _: &Attempt) -> Result<Vec<SupportArtifact>, DevError> {
             if !sweep.build_packages.is_empty() {
                 self.lanes_prepared.push(format!("support:{}", sweep.label));

@@ -1137,7 +1137,8 @@ above).
 With the key `false`, each sweep's `cargo test` is scoped to `--tests`, with
 no doctests, unless it already has a target selector (`--test NAME`), which
 then decides the targets. Set `true` to restore the full `cargo test`
-default.
+default. A target selector suppresses the default doctest pass; a
+positional Cargo test name only filters it.
 
 With the key `false`, a run outside a complete profile skips doctests unless
 a `doc_only` entry or a forwarded `--doc` selects them, and brokkr doesn't
