@@ -70,9 +70,11 @@ target twice, say two datasets on two ports. A `--name` is 1 to 64 ASCII
 letters, digits, `-` or `_`, checked before anything is built.
 
 Starting an identity that is already served replaces it. brokkr prepares the
-new generation's executable links, launch files and log before asking the
-live one to stop. After that stop succeeds, brokkr publishes and launches
-the new generation. Serves of different identities run side by side. If
+new generation's executable links, launch files and `log.status` before
+asking the live one to stop. After that stop succeeds, brokkr publishes and
+launches the new generation. Its supervisor creates `log` before starting
+the server and refuses anything already at that name, so a failure there
+comes after the old serve has stopped. Serves of different identities run side by side. If
 both want the same port, the second server reports the clash in its log.
 
 Without `--ready`, the start returns once the supervisor reports the server
@@ -227,7 +229,11 @@ Server output starts in `log`. At 8 MiB, brokkr saves that first segment as
 `log.startup` when it rolls over. Further rollovers keep the most recent
 completed segment as `log.previous` and write new output to `log`. Read
 the files in that order for the retained output, up to 24 MiB per
-generation. Use `tail -F` on `log` to follow it across rollovers.
+generation. Use `tail -F` on `log` to follow it across rollovers. The
+supervisor creates each segment new and never writes through a link or
+other entry that replaced one. While a serve is starting, its listed `log`
+may not exist yet. A failure report reads these files only when they are
+regular files, following a symlink.
 
 The supervisor writes startup errors and an ending summary to `log.status`.
 It also writes `exit.json` when it records the server's ending. When brokkr

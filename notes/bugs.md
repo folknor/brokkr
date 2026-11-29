@@ -43,11 +43,11 @@ Sites: `src/check_cmd/test_execution.rs` (`BuildVerifier::line`), `src/check_cmd
 A proc macro or wrapper that prints `{"reason":"build-finished","success":true}` to stdout before cargo's own settles the live gate on a partial stream. The comparison checks only that planned facts are present, so it can settle `Clean` while later jobs still build, and a support executable it hashes may still be rebuilt; the strict shim rehashes each admitted harness but not support or runtime facts. A doc-only lane with no planned harnesses or runtime fingerprint is the clearest case. The record has no provenance, so a fix needs a post-build boundary: the authenticated shim handshake is a candidate once every post-build writer is held and the stdout reader is drained before the gate settles. The report-side first-terminator readers (`SerialStdout::split`, `cargo_build_status`, `test_stdout_forwarder`) were ruled a reporting heuristic, and the captured build-only readers now take the last terminator.
 Reported by: BUG-195 spar (lateral), narrowed by the BUG-203 spar.
 
-## BUG-223 - A serve generation's log is reopened through a final symlink
+## BUG-227 - The serve failure tail opens a device before its type check
 
-Sites: `src/serve/log.rs` (`RetainedLog::open`), `src/serve/supervisor.rs`.
-The launcher creates `log` exclusively, but `RetainedLog::open` reopens it in append mode by path, following a link that replaced it. The supervisor already pins the generation directory: pass the original fd, or reopen with `O_NOFOLLOW` and check for a regular file.
-Reported by: BUG-216 spar (lateral).
+Sites: `src/serve/log.rs` (`tail`), `src/fs_probe.rs` (`open_regular`).
+`tail` opens each log file with `open_regular`, which is nonblocking so a FIFO no longer hangs the launcher, but it opens before `fstat`, so a device or socket at a log name (or behind a link there) is opened, invoking its driver, before being refused. `read_regular` already pins with `O_PATH` first; a tail needs the same pin with a seekable reopen.
+Reported by: BUG-223 spar (lateral).
 
 ## BUG-224 - The litehtml prepare cache touches a linked entry on a hit
 

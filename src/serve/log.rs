@@ -73,8 +73,14 @@ struct RetainedLog {
 }
 
 impl RetainedLog {
+    /// Create the first segment. Every segment is created exclusively by this
+    /// writer, so nothing that replaced the name (a symlink, a hard link, a
+    /// FIFO) is ever written through or waited on; an occupied name fails.
     fn open(generation: &Path) -> io::Result<Self> {
-        let current = OpenOptions::new().append(true).open(generation.join(LOG))?;
+        let current = OpenOptions::new()
+            .append(true)
+            .create_new(true)
+            .open(generation.join(LOG))?;
         Ok(Self {
             dir: generation.to_owned(),
             current,
@@ -277,13 +283,22 @@ fn output_tail(generation: &Path) -> io::Result<String> {
     Ok(last_lines(&bytes))
 }
 
+/// Readers may follow a link, but open without waiting for a FIFO writer and
+/// read only a regular file, so a replaced entry cannot hang the launcher.
 fn tail(path: &Path, cap: u64) -> io::Result<Vec<u8>> {
-    let mut file = match File::open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e),
-    };
-    let end = file.metadata()?.len();
+    let (mut file, meta) =
+        match crate::fs_probe::open_regular(path, crate::fs_probe::LeafSymlinks::Follow) {
+            Ok(Some(opened)) => opened,
+            Ok(None) => {
+                return Err(io::Error::other(format!(
+                    "{} is not a regular file",
+                    path.display()
+                )));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+    let end = meta.len();
     file.seek(SeekFrom::Start(end.saturating_sub(cap)))?;
     let mut bytes = Vec::new();
     file.take(cap).read_to_end(&mut bytes)?;

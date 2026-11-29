@@ -828,8 +828,8 @@ pub(crate) fn start(mut req: StartRequest<'_>) -> Result<(), DevError> {
     let generation = state.serve_dir().join(format!("{name}.{}", token.as_str()));
     let mut pending = UnpublishedGeneration::new(&generation)?;
     let (program, with) = prepare_generation(&generation, &token, &mut req)?;
+    // The supervisor creates the log itself, exclusively, before the server.
     let log = generation.join(log::LOG);
-    std::fs::File::create_new(&log).map_err(io("cannot create the serve log"))?;
     let (mut command, ready) = prepare_supervisor(&dir, &token, &generation, req.ready)?;
     let intent = Intent {
         token: token.clone(),
