@@ -979,13 +979,28 @@ pub(super) fn focused_runtime(
     env: &[(&str, &str)],
     index: check_cmd::BuildRuntimeIndex,
 ) -> Result<check_cmd::DirectRuntime, DevError> {
-    let target = check_cmd::resolve_sweep_target(project_root, sweep)?;
-    let launch_config = crate::rustflags::CargoLaunchConfig::discover_for(
+    // One read of the chain for the target and the launch config. It is
+    // taken here, after the sweep's builds, rather than reusing the plan's
+    // read from before them: the launch envelope and the runner refusal must
+    // see an edit made while the sweep built, which is what lets a recheck
+    // catch a drifted `[env]` entry or a runner added mid-build. The chain is
+    // found by the sweep's own env, as `check`'s lanes find theirs; the
+    // runtime keys `env` adds never move the cwd or CARGO_HOME.
+    let sweep_only = check_cmd::merged_env(&sweep.env, &[]);
+    let sweep_refs: Vec<(&str, &str)> = sweep_only
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let chain =
+        rustflags::ConfigChain::read(project_root, rustflags::EffectiveEnv::new(&sweep_refs));
+    let target = check_cmd::resolve_sweep_target(project_root, sweep, &chain)?;
+    let launch_config = crate::rustflags::CargoLaunchConfig::from_files(
         project_root,
         crate::rustflags::EffectiveEnv::new(env),
         target
             .as_ref()
             .map(crate::target_platform::SweepTarget::facts),
+        chain.files()?,
     )?;
     check_cmd::refuse_configured_runner_with_config(&launch_config)?;
     check_cmd::refuse_target_runner(sweep, &launch_config)?;
@@ -1021,21 +1036,29 @@ pub(super) fn sweep_env(
     profile_dir: &str,
     allow_flags: &[String],
 ) -> Result<SweepEnv, DevError> {
-    let target = check_cmd::resolve_sweep_target(project_root, sweep)?;
-    let facts = target
-        .as_ref()
-        .map(crate::target_platform::SweepTarget::facts);
     let sweep_only = check_cmd::merged_env(&sweep.env, &[]);
     let sweep_refs: Vec<(&str, &str)> = sweep_only
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
+    // One read of the chain for the target and both placements, as `check`'s
+    // `lane_env` takes one. A failed read stays data: each consumer applies
+    // its own policy, so a host sweep is not refused for a chain it never
+    // consults. The launch config is read after the builds instead
+    // (`focused_runtime`).
+    let chain =
+        rustflags::ConfigChain::read(project_root, rustflags::EffectiveEnv::new(&sweep_refs));
+    let target = check_cmd::resolve_sweep_target(project_root, sweep, &chain)?;
+    let facts = target
+        .as_ref()
+        .map(crate::target_platform::SweepTarget::facts);
     let (env_allows, mut config_args) = rustflags::plumbing(
         project_root,
         !sweep.rustflags.is_empty(),
         facts,
         rustflags::EffectiveEnv::new(&sweep_refs),
         allow_flags,
+        Some(&chain),
     )?;
     crate::build_purpose::environment::claim_sweep_target(sweep, target_dir)?;
     let project_env =
@@ -1050,7 +1073,7 @@ pub(super) fn sweep_env(
         &[],
         &mut env,
         &mut config_args,
-        None,
+        Some(&chain),
     )?;
     Ok((env, config_args))
 }

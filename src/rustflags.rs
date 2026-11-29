@@ -59,7 +59,7 @@
 //! `build-dir` and `[env]`) and [`effective_host_rustflags`] (the flags a
 //! host build gets and the source that won, for launch preflight).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::child_env::{RUNNER_ENV_PREFIX, RUNNER_ENV_SUFFIX, RUSTDOC_ENV};
@@ -255,6 +255,12 @@ impl RustflagsEnv {
     /// Include Cargo's config-shaped rustflags environment sources in the
     /// invocation notice, identifying target variables through the same
     /// target/config view as [`decide`].
+    ///
+    /// Its own read of the chain, under the process env, on purpose: the
+    /// note describes the process environment the whole `check` run starts
+    /// from, while each lane reads its chain under its own sweep env when its
+    /// plan is decided. There is no one planned invocation for the two to
+    /// share, and a failed inspection is a note here, not a refusal.
     pub(crate) fn invocation_notes_for(&self, build_root: &Path) -> Vec<String> {
         let mut notes = self.invocation_notes();
         let env = EffectiveEnv::new(&[]);
@@ -660,28 +666,204 @@ fn read_config_documents_from(
     search_root: &Path,
     home: &Path,
 ) -> Result<Vec<ConfigDocument>, crate::error::DevError> {
-    let mut roots = Vec::new();
-    let mut seen_dirs = HashSet::new();
-    for dir in search_root.ancestors() {
-        let config_root = dir.join(".cargo");
-        if let Some(path) = selected_config_file(&config_root) {
-            roots.push(path);
-        }
-        seen_dirs.insert(config_root.canonicalize().unwrap_or(config_root));
-    }
-    let canonical_home = home.canonicalize().unwrap_or_else(|_| home.to_owned());
-    if !seen_dirs.contains(&canonical_home)
-        && !seen_dirs.contains(home)
-        && let Some(path) = selected_config_file(home)
-    {
-        roots.push(path);
-    }
-
+    let roots = ConfigRoots::of(search_root, home);
     let mut files = Vec::new();
-    for path in roots {
-        push_config_document(&path, &mut files, &mut HashSet::new())?;
+    for dir in roots.chain_dirs() {
+        if let Some(path) = selected_config_file(dir) {
+            push_config_document(&path, &mut files, &mut HashSet::new())?;
+        }
     }
     Ok(files)
+}
+
+/// The `.cargo` directories cargo searches from `search_root`, nearest
+/// first, and where its home stands among them.
+struct ConfigRoots {
+    ancestors: Vec<PathBuf>,
+    home: HomeRoot<PathBuf>,
+}
+
+/// Cargo's home: one of the ancestor directories (index into them), which
+/// cargo then reads once, as an ancestor, or a location of its own.
+enum HomeRoot<T> {
+    Ancestor(usize),
+    Own(T),
+}
+
+impl ConfigRoots {
+    fn of(search_root: &Path, home: &Path) -> Self {
+        let mut ancestors = Vec::new();
+        let mut by_dir: HashMap<PathBuf, usize> = HashMap::new();
+        for dir in search_root.ancestors() {
+            let config_root = dir.join(".cargo");
+            by_dir
+                .entry(
+                    config_root
+                        .canonicalize()
+                        .unwrap_or_else(|_| config_root.clone()),
+                )
+                .or_insert(ancestors.len());
+            ancestors.push(config_root);
+        }
+        // Cargo compares directories, not files: canonical, or as spelled.
+        let canonical_home = home.canonicalize().unwrap_or_else(|_| home.to_owned());
+        let home = match by_dir.get(&canonical_home).or_else(|| by_dir.get(home)) {
+            Some(&index) => HomeRoot::Ancestor(index),
+            None => HomeRoot::Own(home.to_owned()),
+        };
+        Self { ancestors, home }
+    }
+
+    /// The directories whose selected files make up the chain, in precedence
+    /// order: every ancestor, then the home unless it is one of them.
+    fn chain_dirs(&self) -> impl Iterator<Item = &Path> {
+        let home = match &self.home {
+            HomeRoot::Own(home) => Some(home.as_path()),
+            HomeRoot::Ancestor(_) => None,
+        };
+        self.ancestors.iter().map(PathBuf::as_path).chain(home)
+    }
+}
+
+/// Every Cargo config location of one invocation, each read once, for a
+/// caller that both runs the chain and records each location: the crit
+/// stamp, whose compiler probe and config digests must come from one
+/// observation, or a config edit between them (by a generator, or by the
+/// probe's own wrapper) would stamp a compiler beside a digest it never
+/// ran under and refuse a later extension that matches.
+///
+/// Unlike [`read_config_files_under`], one location's failure does not stop
+/// the others being read: the chain fails as a whole, as it always did,
+/// while each location keeps its own reading for its record.
+pub(crate) struct ConfigObservation(Result<ObservedRoots, String>);
+
+struct ObservedRoots {
+    cwd: PathBuf,
+    ancestors: Vec<ConfigLocation>,
+    home: Result<HomeRoot<ConfigLocation>, String>,
+}
+
+/// One `.cargo`-shaped directory as observed: the file cargo selects there,
+/// if any, and that file's include tree as read.
+pub(crate) struct ConfigLocation {
+    dir: PathBuf,
+    file: Option<PathBuf>,
+    tree: Result<Vec<ConfigDocument>, String>,
+}
+
+fn error_message(error: crate::error::DevError) -> String {
+    match error {
+        crate::error::DevError::Config(message) => message,
+        other => other.to_string(),
+    }
+}
+
+impl ConfigLocation {
+    pub(crate) fn read(dir: PathBuf) -> Self {
+        let file = selected_config_file(&dir);
+        let mut tree = Vec::new();
+        let read = match &file {
+            Some(path) => push_config_document(path, &mut tree, &mut HashSet::new()),
+            None => Ok(()),
+        };
+        Self {
+            dir,
+            file,
+            tree: read.map(|()| tree).map_err(error_message),
+        }
+    }
+
+    /// The directory, as cargo spells it for the chain.
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The selected file, or `None` when cargo selects none here.
+    pub(crate) fn file(&self) -> Option<&Path> {
+        self.file.as_deref()
+    }
+
+    /// The selected file and everything it includes, highest precedence
+    /// first, with the text read for each; the error when the tree could not
+    /// be read whole.
+    pub(crate) fn texts(&self) -> Result<Vec<(&Path, &str)>, &str> {
+        match &self.tree {
+            Ok(tree) => Ok(tree
+                .iter()
+                .map(|d| (d.path.as_path(), d.text.as_str()))
+                .collect()),
+            Err(message) => Err(message),
+        }
+    }
+}
+
+impl ConfigObservation {
+    pub(crate) fn read(build_root: &Path, env: EffectiveEnv<'_>) -> Self {
+        Self((|| {
+            let cwd = physical_cwd(build_root).map_err(error_message)?;
+            let roots = cargo_home(&cwd, env).map(|home| ConfigRoots::of(&cwd, &home));
+            // A home that cannot be resolved fails the chain, but the
+            // ancestors are still read, for their own records.
+            let ancestor_dirs = match &roots {
+                Ok(roots) => roots.ancestors.clone(),
+                Err(_) => cwd.ancestors().map(|dir| dir.join(".cargo")).collect(),
+            };
+            let ancestors = ancestor_dirs
+                .into_iter()
+                .map(ConfigLocation::read)
+                .collect();
+            let home = roots.map_err(error_message).map(|roots| match roots.home {
+                HomeRoot::Ancestor(index) => HomeRoot::Ancestor(index),
+                HomeRoot::Own(home) => HomeRoot::Own(ConfigLocation::read(home)),
+            });
+            Ok(ObservedRoots {
+                cwd,
+                ancestors,
+                home,
+            })
+        })())
+    }
+
+    /// The chain [`read_config_files_under`] reads, from this observation:
+    /// its first failure in precedence order, as that read reports it.
+    pub(crate) fn files(&self) -> Result<Vec<(PathBuf, toml::Table)>, crate::error::DevError> {
+        let fail = |message: &str| crate::error::DevError::Config(message.to_owned());
+        let roots = self.0.as_ref().map_err(|m| fail(m))?;
+        let home = roots.home.as_ref().map_err(|m| fail(m))?;
+        let own_home = match home {
+            HomeRoot::Own(location) => Some(location),
+            HomeRoot::Ancestor(_) => None,
+        };
+        let mut files = Vec::new();
+        for location in roots.ancestors.iter().chain(own_home) {
+            let tree = location.tree.as_ref().map_err(|m| fail(m))?;
+            files.extend(tree.iter().map(|d| (d.path.clone(), d.doc.clone())));
+        }
+        Ok(files)
+    }
+
+    /// Cargo's physical working directory, or `None` when it could not be
+    /// resolved and nothing was read.
+    pub(crate) fn cwd(&self) -> Option<&Path> {
+        self.0.as_ref().ok().map(|roots| roots.cwd.as_path())
+    }
+
+    /// The ancestor `.cargo` locations, nearest first.
+    pub(crate) fn ancestors(&self) -> &[ConfigLocation] {
+        self.0
+            .as_ref()
+            .map_or(&[], |roots| roots.ancestors.as_slice())
+    }
+
+    /// Cargo's home location, `None` when it could not be resolved. A home
+    /// that is one of the ancestors is that ancestor's one reading.
+    pub(crate) fn home(&self) -> Option<&ConfigLocation> {
+        let roots = self.0.as_ref().ok()?;
+        match roots.home.as_ref().ok()? {
+            HomeRoot::Ancestor(index) => roots.ancestors.get(*index),
+            HomeRoot::Own(location) => Some(location),
+        }
+    }
 }
 
 /// One Cargo config file as read: its path as reached, the bytes read, and
@@ -695,17 +877,6 @@ struct ConfigDocument {
 
 fn parsed(documents: Vec<ConfigDocument>) -> Vec<(PathBuf, toml::Table)> {
     documents.into_iter().map(|d| (d.path, d.doc)).collect()
-}
-
-/// `path` and every file it includes, highest precedence first, each with the
-/// text that was read and parsed for the walk. One read per file, so the
-/// include graph and the bytes beside it come from the same observation.
-pub(crate) fn read_config_tree_texts(
-    path: &Path,
-) -> Result<Vec<(PathBuf, String)>, crate::error::DevError> {
-    let mut out = Vec::new();
-    push_config_document(path, &mut out, &mut HashSet::new())?;
-    Ok(out.into_iter().map(|d| (d.path, d.text)).collect())
 }
 
 /// Read a cargo config file passed explicitly through `--config`, including
@@ -752,38 +923,52 @@ pub(crate) fn selected_config_file(dir: &Path) -> Option<PathBuf> {
 /// loaded under this root, never cleared, as in cargo.
 ///
 /// No byte, document-count or depth bound applies: Cargo's loader has none,
-/// so any finite limit would refuse a config Cargo loads. A FIFO is refused
-/// at open; a device is read as Cargo reads it.
+/// so any finite limit would refuse a config Cargo loads. The walk keeps its
+/// own work stack, so a long include chain is bounded by memory, not by the
+/// thread's stack. A FIFO is refused at open (Cargo would wait on one); a
+/// device is read until the first byte no TOML document holds, so
+/// `/dev/null` reads as empty and `/dev/zero` refuses at once.
 fn push_config_document(
     path: &Path,
     out: &mut Vec<ConfigDocument>,
     seen: &mut HashSet<PathBuf>,
 ) -> Result<(), crate::error::DevError> {
-    if !seen.insert(path.to_owned()) {
-        return Err(crate::error::DevError::Config(format!(
-            "Cargo config include cycle reaches {} (cargo refuses a file included twice under one config root)",
-            crate::output::path(path)
-        )));
+    drain_config_documents(vec![path.to_owned()], out, seen)
+}
+
+/// Load every path in `pending`, last first, each followed by the files it
+/// includes before the next: the precedence-ordered, depth-first walk of
+/// cargo's loader, without recursion.
+fn drain_config_documents(
+    mut pending: Vec<PathBuf>,
+    out: &mut Vec<ConfigDocument>,
+    seen: &mut HashSet<PathBuf>,
+) -> Result<(), crate::error::DevError> {
+    while let Some(path) = pending.pop() {
+        if !seen.insert(path.clone()) {
+            return Err(crate::error::DevError::Config(format!(
+                "Cargo config include cycle reaches {} (cargo refuses a file included twice under one config root)",
+                crate::output::path(&path)
+            )));
+        }
+
+        let text = crate::fs_probe::read_text_input(&path)
+            .map_err(|error| config_read_error(&path, &error))?;
+        let doc = text.parse::<toml::Table>().map_err(|error| {
+            crate::error::DevError::Config(format!(
+                "could not parse Cargo config {}: {error}",
+                crate::output::path(&path)
+            ))
+        })?;
+
+        let anchor = path.parent().unwrap_or_else(|| Path::new("."));
+        let mut targets = include_targets(&path, &doc, anchor)?;
+        out.push(ConfigDocument { path, text, doc });
+        // Popped last-first, so the first target is walked first.
+        targets.reverse();
+        pending.extend(targets);
     }
-
-    let text =
-        crate::fs_probe::read_text_input(path).map_err(|error| config_read_error(path, &error))?;
-    let doc = text.parse::<toml::Table>().map_err(|error| {
-        crate::error::DevError::Config(format!(
-            "could not parse Cargo config {}: {error}",
-            crate::output::path(path)
-        ))
-    })?;
-
-    let anchor = path.parent().unwrap_or_else(|| Path::new("."));
-    let index = out.len();
-    out.push(ConfigDocument {
-        path: path.to_owned(),
-        text,
-        doc,
-    });
-    let doc = out[index].doc.clone();
-    push_includes(path, &doc, anchor, out, seen)
+    Ok(())
 }
 
 /// Load the files `doc` (reached as `path`) includes, resolved against
@@ -795,6 +980,20 @@ fn push_includes(
     out: &mut Vec<ConfigDocument>,
     seen: &mut HashSet<PathBuf>,
 ) -> Result<(), crate::error::DevError> {
+    let mut targets = include_targets(path, doc, anchor)?;
+    targets.reverse();
+    drain_config_documents(targets, out, seen)
+}
+
+/// The files `doc` (reached as `path`) includes, resolved against `anchor`,
+/// in the order cargo walks them: later includes first. An optional include
+/// whose target does not exist is left out.
+fn include_targets(
+    path: &Path,
+    doc: &toml::Table,
+    anchor: &Path,
+) -> Result<Vec<PathBuf>, crate::error::DevError> {
+    let mut targets = Vec::new();
     let includes = match doc.get("include") {
         None => &[][..],
         Some(toml::Value::Array(includes)) => includes.as_slice(),
@@ -859,9 +1058,9 @@ fn push_includes(
         if optional && !target.exists() {
             continue;
         }
-        push_config_document(&target, out, seen)?;
+        targets.push(target);
     }
-    Ok(())
+    Ok(targets)
 }
 
 /// Cargo's `paths::normalize_path`: `.` dropped and `..` popping its textual
@@ -1755,6 +1954,7 @@ pub(crate) fn plumbing<'a>(
     target: Option<&crate::target_platform::TargetFacts>,
     cargo_env: EffectiveEnv<'_>,
     allow_flags: &'a [String],
+    chain: Option<&ConfigChain>,
 ) -> Result<(&'a [String], Vec<String>), crate::error::DevError> {
     let placement = lint_allow_plumbing(
         build_root,
@@ -1762,7 +1962,7 @@ pub(crate) fn plumbing<'a>(
         target,
         cargo_env,
         allow_flags,
-        None,
+        chain,
     )?;
     Ok((placement.env_flags, placement.config_args))
 }

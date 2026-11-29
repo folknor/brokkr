@@ -296,9 +296,8 @@ mod helper {
             const MSG_NOSIGNAL: usize = 0x4000;
             loop {
                 // SAFETY: a connected socket; no destination address.
-                let n = unsafe {
-                    syscall4z(nr::SENDTO, fd, phase.as_ptr() as usize, 1, MSG_NOSIGNAL)
-                };
+                let n =
+                    unsafe { syscall4z(nr::SENDTO, fd, phase.as_ptr() as usize, 1, MSG_NOSIGNAL) };
                 if n != EINTR {
                     break;
                 }
@@ -407,7 +406,8 @@ mod helper {
         fn new(ptr: *const u8, key: usize, idx: usize) -> Self {
             Self {
                 ptr,
-                key: u32::try_from(key).unwrap_or_else(|_| die(b"a variable name is too long", b"", 0)),
+                key: u32::try_from(key)
+                    .unwrap_or_else(|_| die(b"a variable name is too long", b"", 0)),
                 idx: u32::try_from(idx).unwrap_or_else(|_| die(b"too many entries", b"", 0)),
             }
         }
@@ -534,7 +534,11 @@ mod helper {
         loop {
             // A full buffer is refused only when the file has a further byte.
             let full = len == buf.len();
-            let room = if full { &mut probe[..] } else { &mut buf[len..] };
+            let room = if full {
+                &mut probe[..]
+            } else {
+                &mut buf[len..]
+            };
             // SAFETY: `room` is a live, writable slice.
             let n = unsafe { syscall3(nr::READ, fd, room.as_mut_ptr() as usize, room.len()) };
             if n == EINTR {
@@ -621,7 +625,9 @@ mod helper {
 
     /// The entry for `key` in a list sorted by key.
     fn find(list: &[Ent], key: &[u8]) -> Option<Ent> {
-        list.binary_search_by(|e| e.key().cmp(key)).ok().map(|i| list[i])
+        list.binary_search_by(|e| e.key().cmp(key))
+            .ok()
+            .map(|i| list[i])
     }
 
     /// Parse strictly: the magic, then whole `TAG VALUE` pairs, every token
@@ -671,10 +677,18 @@ mod helper {
                     die(b"a plan key is empty or contains `=`", tag, 0)
                 }
                 protocol::KEEP => {
-                    push(field!(keeps), &mut plan.keeps, Ent::new(ptr, value.len(), idx));
+                    push(
+                        field!(keeps),
+                        &mut plan.keeps,
+                        Ent::new(ptr, value.len(), idx),
+                    );
                 }
                 protocol::PIN => {
-                    push(field!(pins), &mut plan.pins, Ent::new(ptr, value.len(), idx));
+                    push(
+                        field!(pins),
+                        &mut plan.pins,
+                        Ent::new(ptr, value.len(), idx),
+                    );
                 }
                 protocol::RUNNER => push(field!(runner), &mut plan.runner, ptr),
                 _ => die(b"unknown plan entry", tag, 0),
@@ -682,8 +696,14 @@ mod helper {
         }
         sort_unique(sets_mut(&plan), b"the plan sets a variable twice");
         sort_unique(base_mut(&plan), b"the plan's base names a variable twice");
-        sort_unique(&mut field!(keeps)[..plan.keeps], b"the plan keeps a variable twice");
-        sort_unique(&mut field!(pins)[..plan.pins], b"the plan pins a variable twice");
+        sort_unique(
+            &mut field!(keeps)[..plan.keeps],
+            b"the plan keeps a variable twice",
+        );
+        sort_unique(
+            &mut field!(pins)[..plan.pins],
+            b"the plan pins a variable twice",
+        );
         for keep in &field!(keeps)[..plan.keeps] {
             if find(&field!(pins)[..plan.pins], keep.key()).is_some() {
                 die(b"the plan both keeps and pins a variable", keep.key(), 0);
@@ -1028,7 +1048,14 @@ mod helper {
         argv[0] = shell.as_ptr();
         argv[1] = path;
         // SAFETY: as above; the shifted array keeps its NULL terminator.
-        let r = unsafe { syscall3(nr::EXECVE, shell.as_ptr() as usize, argv.as_ptr() as usize, envp) };
+        let r = unsafe {
+            syscall3(
+                nr::EXECVE,
+                shell.as_ptr() as usize,
+                argv.as_ptr() as usize,
+                envp,
+            )
+        };
         // Undo the shift so the next candidate sees the argv it was given.
         argv.copy_within(2..len + 2, 1);
         argv[0] = arg0;
@@ -1064,7 +1091,7 @@ mod helper {
             die(b"cannot write the exec marker to the receipt", b"", 0);
         }
         // SAFETY: single-threaded; only plan mode has a failure socket name.
-        unsafe { FAILURE_PHASE =protocol::EXEC_FAILURE };
+        unsafe { FAILURE_PHASE = protocol::EXEC_FAILURE };
         if name.contains(&b'/') {
             let r = exec_file(program);
             die(b"cannot execute", name, r);
@@ -1101,7 +1128,11 @@ mod helper {
             }
             last = r;
         }
-        die(b"cannot find on PATH", name, if denied { EACCES } else { last })
+        die(
+            b"cannot find on PATH",
+            name,
+            if denied { EACCES } else { last },
+        )
     }
 
     /// The PATH a bare program name is searched on: the composed
@@ -1136,23 +1167,39 @@ mod helper {
     fn begin_receipt(plan: &[u8]) {
         // SAFETY: single-threaded and only initialized in plan mode. A setup
         // failure can now be reported even if the receipt cannot be created.
-        unsafe { FAILURE_SOCKET =protocol::failure_socket_name(plan) };
+        unsafe { FAILURE_SOCKET = protocol::failure_socket_name(plan) };
         let path = sibling_path(plan, protocol::RECEIPT_SUFFIX);
         let receipt = create(path, b"cannot create the receipt");
         if !write_all(receipt, protocol::RECEIPT_ARRIVED) {
             // SAFETY: sibling_path wrote a NUL-terminated path.
-            die(b"cannot record arrival in the receipt", unsafe { cstr(path) }, 0);
+            die(
+                b"cannot record arrival in the receipt",
+                unsafe { cstr(path) },
+                0,
+            );
         }
         // SAFETY: single-threaded; set once.
-        unsafe { RECEIPT =Some(receipt) };
+        unsafe { RECEIPT = Some(receipt) };
     }
 
     /// `--plan PLAN EXE ARGS...`.
-    fn plan_mode(plan_path: *const u8, exe: *const u8, args: &[*const u8], live: *const *const u8) -> ! {
+    fn plan_mode(
+        plan_path: *const u8,
+        exe: *const u8,
+        args: &[*const u8],
+        live: *const *const u8,
+    ) -> ! {
         let len = read_file(plan_path, field!(plan));
         let plan = parse(&field!(plan)[..len]);
-        if plan.exe.is_some() || plan.env != EnvMode::Inherit || plan.base + plan.keeps + plan.pins > 0 {
-            die(b"a --plan plan takes its executable from cargo and inherits", b"", 0);
+        if plan.exe.is_some()
+            || plan.env != EnvMode::Inherit
+            || plan.base + plan.keeps + plan.pins > 0
+        {
+            die(
+                b"a --plan plan takes its executable from cargo and inherits",
+                b"",
+                0,
+            );
         }
         // SAFETY: argv strings are NUL-terminated.
         let given = unsafe { cstr(exe) };
@@ -1173,7 +1220,11 @@ mod helper {
         let needs_start = plan.cwd.is_some()
             && (given.first() != Some(&b'/')
                 || search_needs_start(program_name, field!(envp).as_ptr()));
-        let start_cwd: &[u8] = if needs_start { getcwd(field!(start_cwd)) } else { b"" };
+        let start_cwd: &[u8] = if needs_start {
+            getcwd(field!(start_cwd))
+        } else {
+            b""
+        };
 
         // A directory change would break a path relative to cargo's: make it
         // absolute first. Without one, everything stays exactly as cargo gave.
@@ -1224,7 +1275,11 @@ mod helper {
             die(b"a peer plan requires an absolute executable", name, 0);
         }
         if plan.env != EnvMode::Merge || plan.cwd.is_some() || plan.runner > 0 {
-            die(b"a peer plan merges and runs its executable directly", b"", 0);
+            die(
+                b"a peer plan merges and runs its executable directly",
+                b"",
+                0,
+            );
         }
         // No directory change and an absolute executable: the starting
         // directory is never needed, so it is never read.
@@ -1301,7 +1356,11 @@ mod helper {
             };
             plan_mode(plan, exe, args.get(4..).unwrap_or(&[]), envp);
         }
-        die(b"usage: brokkr-launch --plan PLAN EXE [ARGS...] | --probe OUT EXE [ARGS...]", b"", 0)
+        die(
+            b"usage: brokkr-launch --plan PLAN EXE [ARGS...] | --probe OUT EXE [ARGS...]",
+            b"",
+            0,
+        )
     }
 
     #[cfg(target_arch = "x86_64")]

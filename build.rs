@@ -53,6 +53,14 @@ mod companion_targets;
 #[path = "src/build_info/helper_lint.rs"]
 mod helper_lint;
 
+// Never compiled here: `launch_helper` builds the helper as its own crate.
+// The declaration exists for rustfmt, which follows module declarations
+// whatever their cfg, so `cargo fmt` formats the helper and the gate's format
+// check covers it like every other source file.
+#[cfg(false)]
+#[path = "src/launch/helper_main.rs"]
+mod launch_helper_source;
+
 use civil_date::{SECONDS_PER_DAY, unix_date_parts};
 use provenance::{Cleanliness, short_commit, valid_object_id};
 

@@ -13,7 +13,7 @@ use serde::Serialize;
 
 use crate::cargo::metadata::{self, Projection, Query};
 use crate::error::DevError;
-use crate::rustflags::{self, CargoLaunchConfig, EffectiveEnv, Platform};
+use crate::rustflags::{self, EffectiveEnv, Platform};
 use crate::target_platform::{CargoProbe, TargetFacts};
 
 mod ccu;
@@ -198,11 +198,8 @@ fn project_metadata(
         let triple = match target {
             Some(triple) => triple.to_owned(),
             None => {
-                let config_env = if files.iter().any(|(_, file)| file.contains_key("env")) {
-                    CargoLaunchConfig::discover(root, env)?.env
-                } else {
-                    Vec::new()
-                };
+                // The `[env]` of the files just read, not a second discovery.
+                let config_env = rustflags::merged_config_env(&files)?;
                 CargoProbe::new(root, env, &files, &config_env)?.host_triple()?
             }
         };

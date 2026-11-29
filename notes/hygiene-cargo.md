@@ -24,13 +24,6 @@ The host (runner key, placement, rustflags notices, launch preflight, crit's sta
 Enforcement: one compiler context per Cargo invocation shared by the host and sweep probes, typed probe errors, and a wrapper fixture that changes the answer.
 Reported by: check-orchestration, test-runner, cargo-integration, launch-and-install, worktree-clean-git-deps.
 
-## CARGO-003 - Cargo config is read through several views
-
-Sites: `src/rustflags.rs`, `src/test_cmd/plan.rs`, `src/crit_cmd/stamp.rs`, `src/deps/mod.rs`, `src/fs_probe.rs`.
-`check`'s `lane_env` now builds its plan from one `ConfigChain`. Other multi-decision entry points still read per decision: `brokkr test`'s sweep path (`sweep_env`, `focused_runtime`), the crit stamp's compiler probe against its config record, `deps`' files then `CargoLaunchConfig::discover`, and `invocation_notes_for` beside the placement it describes. The reader reads a selected config or include that resolves to a device to the end, so one at `/dev/zero` grows brokkr's memory without limit. That matters where no Cargo run follows, such as the crit stamp after a successful bench. A regular-file size cap is refused, because Cargo has no cap and any limit refuses a config Cargo loads. The device case wants a stream policy that keeps `/dev/null` working.
-Enforcement: hand `ConfigChain` to the remaining multi-decision entry points, and bound device reads without capping regular files.
-Reported by: cargo-integration, launch-and-install, lock, config-cli-startup, convention-gates.
-
 ## CARGO-068 - A sweep rustflags token holding 0x1f reaches rustc as two
 
 Sites: `src/config_parts/parser.rs` (sweep `rustflags` validation), `src/rustflags.rs` (`RustflagsEnv::compose`).
@@ -59,9 +52,3 @@ After the lock only HEAD is rechecked, so a source edit under the same HEAD duri
 Enforcement: tree-state exemptions keyed to the held edit's own paths, then a locked dirt recheck after preparation; a dependency-resolution reading in the stamp.
 Reported by: worktree-clean-git-deps, cargo-integration; narrowed by the per-label store rewrite.
 
-## CARGO-069 - The standalone launch helper is outside rustfmt
-
-Sites: `src/launch/helper_main.rs`, `build.rs` (`launch_helper`).
-No crate root declares the helper as a module, so `cargo fmt` (and `brokkr fmt`) never reaches it; it holds lines over rustfmt's default width. The build script now lints it under Clippy, but nothing formats or format-checks it.
-Enforcement: a format check of the helper source in the gate, or a crate root rustfmt follows to it.
-Reported by: CARGO-065+CARGO-025 scout (L1).

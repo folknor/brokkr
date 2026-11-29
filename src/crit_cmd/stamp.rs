@@ -67,7 +67,12 @@ impl Stamp {
         // `rustc`, `host` and `rustc_commit`: a field one side lacks is no
         // difference, so an old stamp and a new one leave compiler identity
         // unjudged rather than comparing two different observations.
-        let files = crate::rustflags::read_config_files_under(build_root, env);
+        //
+        // One observation of the config locations feeds both the probe and
+        // the config records below, so the stamp never pairs a compiler with
+        // a config digest it was not probed under.
+        let observed = rustflags::ConfigObservation::read(build_root, env);
+        let files = observed.files();
         if let Ok(files) = &files {
             refuse_forced_criterion_home(files)?;
         }
@@ -101,7 +106,7 @@ impl Stamp {
             };
             fields.insert(var.to_lowercase(), val);
         }
-        record_cargo_configs(&mut fields, build_root, env);
+        record_cargo_configs(&mut fields, &observed);
 
         Ok(Self { fields })
     }
@@ -235,17 +240,18 @@ fn recordable(var: &str, value: std::ffi::OsString) -> Result<String, DevError> 
 /// Record the config locations for cargo's working directory and env.
 fn record_cargo_configs(
     fields: &mut BTreeMap<String, String>,
-    build_root: &Path,
-    env: EffectiveEnv<'_>,
+    observed: &rustflags::ConfigObservation,
 ) {
-    let Ok(cwd) = rustflags::physical_cwd(build_root) else {
+    let Some(cwd) = observed.cwd() else {
         return;
     };
-    if let Ok(home) = rustflags::cargo_home(&cwd, env) {
-        if no_config_candidate(&home) {
+    // The home is recorded even when it is one of the ancestors, from that
+    // ancestor's one reading.
+    if let Some(home) = observed.home() {
+        if no_config_candidate(home.dir()) {
             fields.insert("cargo_config".into(), ABSENT.into());
         } else {
-            record_config(fields, &home, "cargo_config");
+            record_config(fields, home, "cargo_config");
         }
     }
     // Depth pairs corresponding locations across baselines even when one
@@ -253,12 +259,8 @@ fn record_cargo_configs(
     // a `--commit` worktree's parent directories are not the live tree's,
     // so an ancestor's absence is no reading, and pairing by path instead
     // would compare nothing across the two.
-    for (depth, dir) in cwd.ancestors().enumerate() {
-        record_config(
-            fields,
-            &dir.join(".cargo"),
-            &format!("repo_cargo_config_d{depth}"),
-        );
+    for (depth, location) in observed.ancestors().iter().enumerate() {
+        record_config(fields, location, &format!("repo_cargo_config_d{depth}"));
     }
     if !fields.contains_key("repo_cargo_config_d0") && no_config_candidate(&cwd.join(".cargo")) {
         fields.insert("repo_cargo_config_d0".into(), ABSENT.into());
@@ -282,14 +284,21 @@ fn no_config_candidate(dir: &Path) -> bool {
 
 /// Keep the root digest in its historical format. Record the include tree
 /// separately so older stamps still compare on the root config they recorded.
-fn record_config(fields: &mut BTreeMap<String, String>, dir: &Path, key: &str) {
-    let Some(path) = crate::rustflags::selected_config_file(dir) else {
+fn record_config(
+    fields: &mut BTreeMap<String, String>,
+    location: &rustflags::ConfigLocation,
+    key: &str,
+) {
+    let Some(path) = location.file() else {
         return;
     };
     // The root digest and the include tree come from one read of each file,
-    // so an edit between them cannot pair an old root with a new tree. When
-    // the tree cannot be read, the root is still digested on its own.
-    match crate::rustflags::read_config_tree_texts(&path) {
+    // the one the compiler probe's chain was built from, so an edit between
+    // them cannot pair an old root with a new tree. When the tree cannot be
+    // read, the root is still digested on its own; that fallback reopens the
+    // root, the one reading not shared, since a tree that failed holds no
+    // bytes of it.
+    match location.texts() {
         Ok(files) => {
             if let Some((_, root)) = files.first() {
                 fields.insert(
@@ -297,22 +306,22 @@ fn record_config(fields: &mut BTreeMap<String, String>, dir: &Path, key: &str) {
                     preflight::bytes_digest(root.as_bytes()).to_string(),
                 );
             }
-            let digest = config_tree_digest(&files, dir);
+            let digest = config_tree_digest(&files, location.dir());
             fields.insert(format!("{key}_include_tree"), format!("{digest:032x}"));
         }
         Err(error) => {
-            if let Ok(digest) = preflight::compute_file_digest(&path) {
+            if let Ok(digest) = preflight::compute_file_digest(path) {
                 fields.insert(key.to_owned(), digest.to_string());
             }
             crate::output::warn(&format!(
                 "crit: could not record the include tree for {}: {error}",
-                crate::output::path(&path)
+                crate::output::path(path)
             ));
         }
     }
 }
 
-fn config_tree_digest(files: &[(PathBuf, String)], dir: &Path) -> u128 {
+fn config_tree_digest(files: &[(&Path, &str)], dir: &Path) -> u128 {
     let mut hash = xxhash_rust::xxh3::Xxh3::new();
 
     // The reader returns the root first. Its bytes are stamped separately.
@@ -633,7 +642,8 @@ mod tests {
 
         let mut stamp = empty();
         let env = EffectiveEnv::new(&[("CARGO_HOME", ""), ("HOME", "user")]);
-        record_cargo_configs(&mut stamp.fields, &build_root, env);
+        let observed = crate::rustflags::ConfigObservation::read(&build_root, env);
+        record_cargo_configs(&mut stamp.fields, &observed);
 
         for (key, dir) in [
             ("cargo_config", user_config),
@@ -660,7 +670,8 @@ mod tests {
 
         let capture = || {
             let mut stamp = empty();
-            super::record_config(&mut stamp.fields, &dir, "repo_cargo_config_d0");
+            let location = crate::rustflags::ConfigLocation::read(dir.clone());
+            super::record_config(&mut stamp.fields, &location, "repo_cargo_config_d0");
             stamp
         };
         let before = capture();

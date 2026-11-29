@@ -79,9 +79,12 @@ The stamp's comparison rules each prevent a specific false answer:
   The include digest uses the shared Cargo config reader to find nested
   includes in precedence order. It hashes their paths relative to the config
   directory and their bytes. A separate field keeps old root digests comparable.
-  Each file is read once: the root digest, the include graph and the include
-  digests come from the same bytes, so an edit during capture can't pair an
-  old root with a new include tree.
+  Each file is read once: the root digest, the include graph, the include
+  digests and the chain the compiler probe runs under come from the same
+  bytes, so an edit during capture, the probe's own wrapper included, can't
+  pair an old root with a new include tree or a compiler with a config it
+  wasn't probed under. The one exception is a root whose include tree fails
+  to read: its fallback root digest reopens the file.
 - "Not there" is a recorded value (`(unset)`, `(absent)`), so unset against
   set refuses. "Could not read" is not a value and doesn't refuse on its
   own. Failed include reads and compiler probes warn and omit their fields.

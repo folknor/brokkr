@@ -181,10 +181,14 @@ fn read_user_table(
     let Some(path) = path else {
         return Ok(None);
     };
-    // A by-name, unbounded read on purpose: the user picks this path and may
-    // point it at a device such as /dev/null, which a regular-file probe
-    // would turn into a silent absence.
-    let text = match std::fs::read_to_string(&path) {
+    // A by-name read with no size bound on purpose: the user picks this path
+    // and may point it at a device such as /dev/null, which a regular-file
+    // probe would turn into a silent absence. The open blocks like any
+    // reader's: a FIFO with a writer loads today, so refusing one would break
+    // a working config, and a FIFO with no writer waits for one. The read
+    // stops at the first byte no TOML document holds, so an endless device
+    // such as /dev/zero refuses instead of filling memory.
+    let text = match std::fs::File::open(&path).and_then(crate::fs_probe::read_toml_text) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // A missing override has always meant an optional layer. Warn

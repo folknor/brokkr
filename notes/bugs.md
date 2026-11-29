@@ -55,12 +55,6 @@ Sites: `docs/brokkr.toml.sweeps.md` (Target preflight), `src/target_platform.rs`
 The preflight text lists the compiler precedence `RUSTC`, `CARGO_BUILD_RUSTC`, `build.rustc`, then `rustc`, but not that a `build` table or a compiler or wrapper key Cargo cannot decode refuses the sweep even when `RUSTC` is set. `reference/check-internals.md` states the refusal; the consumer-facing page does not.
 Reported by: CARGO-060 scout (lateral).
 
-## BUG-236 - A FIFO in brokkr.toml includes can stall startup
-
-Sites: `src/config_parts/compose.rs` (`Walk::visit`).
-The project config walker reads each include to EOF with `read_to_string` before checking its canonical identity. A FIFO with no writer can block startup, and a readable stream with no EOF can grow the read without limit. Canonical path tracking rejects cycles and repeated paths, but the recursive walk also has no depth budget for an acyclic chain. Any new limit must preserve the config contract or receive approval.
-Reported by: config-cli-startup, resurfaced by the CARGO-003 scout (lateral).
-
 ## BUG-243 - Env can report ordinary target placement inside a worktree when HOME is absent
 
 Sites: `src/worktree.rs` (`slot_checkout`, `isolated_target_dir_with`), `src/env.rs` (`cmd_env`).

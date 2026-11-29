@@ -2206,6 +2206,12 @@ refusal, the serial shim decision and the direct runtime, so the lane's plan
 comes from one observation of the files, and such a config
 fails every lane kind, serial included, before it builds. Missing config
 search locations and missing optional includes are accepted as absent.
+`brokkr test` reads the chain twice per sweep, each read shared by the
+decisions taken at that moment: once before the sweep builds, for the
+target and both placements, and once after, for the target and launch
+config behind the runner refusal and the direct runtime. The second read is
+deliberately fresh, so a runner or `[env]` entry edited while the sweep
+built is refused or seen as drift rather than missed.
 
 Forwarded cargo args that direct execution can't honour are rejected:
 `--no-run`, `--target`, `--config`, `--manifest-path` and `--target-dir`.

@@ -681,6 +681,7 @@ fn run_member_check_phase(
         None,
         rustflags::EffectiveEnv::new(&[]),
         allow_flags,
+        None,
     )?;
     let target_dir = member_target_dir(&build::project_info(project_root)?.target_dir);
     crate::isolated_target::claim(&target_dir)?;

@@ -151,7 +151,7 @@ pub(crate) fn lane_env(
         inputs.project_root,
         rustflags::EffectiveEnv::new(&sweep_env_refs),
     );
-    let target = resolve_sweep_target_in(inputs.project_root, sweep, &chain)?;
+    let target = resolve_sweep_target(inputs.project_root, sweep, &chain)?;
     let facts = target.as_ref().map(crate::target_platform::SweepTarget::facts);
     let allows = rustflags::lint_allow_plumbing(
         inputs.project_root,
@@ -216,16 +216,10 @@ pub(crate) fn lane_env(
 
 /// The sweep's `target`, resolved through a tested lane's preflight against
 /// the toolchain cargo picks under the sweep's own env, or `None` for a host
-/// sweep. Test machinery only: the rustdoc phase reads [`sweep_target_facts`].
+/// sweep, over the caller's one read of the chain. Test machinery only: the
+/// rustdoc phase reads [`sweep_target_facts`]. A host sweep never consults
+/// the chain, so a failed read refuses only a sweep with a target.
 pub(crate) fn resolve_sweep_target(
-    project_root: &Path,
-    sweep: &PlannedSweep,
-) -> Result<Option<crate::target_platform::SweepTarget>, DevError> {
-    with_sweep_toolchain(project_root, sweep, crate::target_platform::SweepTarget::resolve)
-}
-
-/// [`resolve_sweep_target`] over the lane's one read of the chain.
-fn resolve_sweep_target_in(
     project_root: &Path,
     sweep: &PlannedSweep,
     chain: &rustflags::ConfigChain,

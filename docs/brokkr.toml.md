@@ -219,6 +219,13 @@ included it:
 - a cycle
 - a file reached twice, whose `[[array]]` entries would be counted twice
 
+A file is read to its end, so `brokkr.toml`, an include or the user-wide file
+may be a link to `/dev/null` (an empty file) or a FIFO, which brokkr waits on
+until its writer finishes. A read stops with an error at the first NUL byte
+or byte that isn't UTF-8, which no TOML file contains, so a link to an
+endless device such as `/dev/zero` fails at once. Include chains have no
+depth limit.
+
 **Dataset registration.** brokkr reads dataset tables from the composed
 config. In pbfhogg, `pbfhogg-datasets` uses `pbfhogg-devkit` to write
 registrations during dataset download and snapshot promotion. See

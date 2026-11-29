@@ -213,13 +213,14 @@ fn compose_layers_with(
     {
         let mut walk = Walk {
             stack: Vec::new(),
+            active: HashSet::new(),
             seen,
             out: &mut files,
             bases: &mut bases,
             inline_lines: &mut inline_lines,
         };
         if let Some(root) = root {
-            walk.visit(root, None)?;
+            walk.visit(root)?;
         }
     }
     // Checked layer by layer, before merging: a higher layer's table of the
@@ -326,9 +327,17 @@ fn toml_syntax_error(text: &str, error: &toml::de::Error) -> String {
 }
 
 /// Depth-first walk of the include graph, collecting files in post-order.
+///
+/// The walk keeps its own work stack rather than recursing, so a long
+/// acyclic chain of distinct files is bounded by memory, not by the thread's
+/// stack. No depth budget applies: a chain that loads today must keep
+/// loading, and any number would be arbitrary.
 struct Walk<'a> {
-    /// Canonical paths of the files currently being expanded, for cycles.
+    /// Canonical paths of the files currently being expanded, outermost
+    /// first, for the cycle message.
     stack: Vec<PathBuf>,
+    /// The same paths as a set, for the cycle check.
+    active: HashSet<PathBuf>,
     /// Canonical paths of every file reached so far.
     seen: HashSet<PathBuf>,
     out: &'a mut Vec<(PathBuf, toml::Table)>,
@@ -337,9 +346,64 @@ struct Walk<'a> {
     inline_lines: &'a mut BTreeMap<PathBuf, InlineLineMaps>,
 }
 
+/// One step of [`Walk::visit`]'s work stack.
+enum Step {
+    /// Read `path`, named by `from`'s `include` (`None` for the root).
+    Enter { path: PathBuf, from: Option<PathBuf> },
+    /// Every include of this file is collected; collect the file itself.
+    Leave(Read),
+}
+
+/// One file as [`Walk::enter`] read it, `include` removed.
+struct Read {
+    /// The path messages and provenance name it by.
+    shown: PathBuf,
+    table: toml::Table,
+    text: String,
+    /// Its canonical directory, the base its includes resolve against.
+    dir: PathBuf,
+}
+
 impl Walk<'_> {
-    /// `from` is the file whose `include` named `path`; `None` for the root.
-    fn visit(&mut self, path: &Path, from: Option<&Path>) -> Result<(), DevError> {
+    /// Walk the graph rooted at `root`: each file's includes, in order, then
+    /// the file.
+    fn visit(&mut self, root: &Path) -> Result<(), DevError> {
+        let mut steps = vec![Step::Enter { path: root.to_path_buf(), from: None }];
+        while let Some(step) = steps.pop() {
+            match step {
+                Step::Enter { path, from } => {
+                    let (leave, includes) = self.enter(&path, from.as_deref())?;
+                    let children: Vec<Step> = includes
+                        .into_iter()
+                        .map(|inc| Step::Enter {
+                            path: leave.dir.join(inc),
+                            from: Some(leave.shown.clone()),
+                        })
+                        .collect();
+                    steps.push(Step::Leave(leave));
+                    // Popped first-to-last, so the first include is walked first.
+                    steps.extend(children.into_iter().rev());
+                }
+                Step::Leave(Read { shown, table, text, dir }) => {
+                    if let Some(canonical) = self.stack.pop() {
+                        self.active.remove(&canonical);
+                    }
+                    let lines = crate::bench::script_lines::map_layer(&text, &table);
+                    if !lines.is_empty() {
+                        self.inline_lines.insert(shown.clone(), lines);
+                    }
+                    self.out.push((shown, table));
+                    self.bases.push(dir);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Check and read one file, marking it active: its leave step and the
+    /// include strings it names. `from` is the file whose `include` named
+    /// `path`; `None` for the root.
+    fn enter(&mut self, path: &Path, from: Option<&Path>) -> Result<(Read, Vec<String>), DevError> {
         let named_by = |msg: String| match from {
             Some(f) => DevError::Config(format!(
                 "{}: include {}: {msg}",
@@ -349,11 +413,13 @@ impl Walk<'_> {
             None => DevError::Config(format!("{}: {msg}", crate::output::path(path))),
         };
 
-        let text = std::fs::read_to_string(path).map_err(|e| named_by(e.to_string()))?;
         // The root keeps its bare path in messages; an include is recorded
-        // canonically, since its spelling depends on who named it.
+        // canonically, since its spelling depends on who named it. Identity
+        // is settled before the file is opened, so a cycle or repeat never
+        // opens it twice, and the bytes are read from the canonical path,
+        // the one the identity and the include base came from.
         let canonical = std::fs::canonicalize(path).map_err(|e| named_by(e.to_string()))?;
-        if self.stack.contains(&canonical) {
+        if self.active.contains(&canonical) {
             let mut chain: Vec<String> =
                 self.stack.iter().map(|p| crate::output::path(p).to_string()).collect();
             chain.push(crate::output::path(&canonical).to_string());
@@ -366,6 +432,15 @@ impl Walk<'_> {
                     .into(),
             ));
         }
+
+        // The open blocks like any reader's: a FIFO with a writer loads today,
+        // so refusing one would break a working config, and a FIFO with no
+        // writer waits for one. The read stops at the first byte no TOML
+        // document holds, so a link to an endless device such as /dev/zero
+        // refuses instead of filling memory; /dev/null still reads as empty.
+        let text = std::fs::File::open(&canonical)
+            .and_then(crate::fs_probe::read_toml_text)
+            .map_err(|e| named_by(e.to_string()))?;
 
         let shown = if from.is_none() { path.to_path_buf() } else { canonical.clone() };
         let at = |msg: &str| DevError::Config(format!("{}: {msg}", crate::output::path(&shown)));
@@ -390,18 +465,9 @@ impl Walk<'_> {
         };
 
         let dir = canonical.parent().map(Path::to_path_buf).unwrap_or_default();
+        self.active.insert(canonical.clone());
         self.stack.push(canonical);
-        for inc in includes {
-            self.visit(&dir.join(inc), Some(&shown))?;
-        }
-        self.stack.pop();
-        let lines = crate::bench::script_lines::map_layer(&text, &table);
-        if !lines.is_empty() {
-            self.inline_lines.insert(shown.clone(), lines);
-        }
-        self.out.push((shown, table));
-        self.bases.push(dir);
-        Ok(())
+        Ok((Read { shown, table, text, dir }, includes))
     }
 }
 
@@ -727,6 +793,41 @@ mod compose_tests {
             ("a.toml", "project = \"q\"\n"),
         ]);
         assert!(err_of(&project).contains("'project' belongs"));
+    }
+
+    #[test]
+    fn a_long_include_chain_loads_without_recursing() {
+        // Deep enough to overflow a recursive walk on a test thread's stack.
+        const DEPTH: usize = 20_000;
+        let dir = crate::test_scratch::scratch("config_compose", "long_chain");
+        std::fs::write(dir.join("brokkr.toml"), "project = \"p\"\ninclude = [\"0.toml\"]\n").unwrap();
+        for n in 0..DEPTH {
+            let text = if n + 1 == DEPTH {
+                "[h]\nport = 7\n".to_owned()
+            } else {
+                format!("include = [\"{}.toml\"]\n", n + 1)
+            };
+            std::fs::write(dir.join(format!("{n}.toml")), text).unwrap();
+        }
+        let (t, _) = compose(&dir.join("brokkr.toml")).unwrap();
+        assert_eq!(t["h"]["port"].as_integer(), Some(7));
+    }
+
+    #[test]
+    fn an_endless_device_include_refuses_and_dev_null_reads_empty() {
+        let dir = tree("devices", &[(
+            "brokkr.toml",
+            "project = \"p\"\ninclude = [\"null.toml\"]\n",
+        )]);
+        std::os::unix::fs::symlink("/dev/null", dir.join("null.toml")).unwrap();
+        assert!(compose(&dir.join("brokkr.toml")).is_ok());
+
+        let zero = tree("device_zero", &[(
+            "brokkr.toml",
+            "project = \"p\"\ninclude = [\"zero.toml\"]\n",
+        )]);
+        std::os::unix::fs::symlink("/dev/zero", zero.join("zero.toml")).unwrap();
+        assert!(err_of(&zero).contains("NUL byte"));
     }
 
     #[test]
