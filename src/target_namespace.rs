@@ -102,7 +102,7 @@ pub(crate) fn is_isolated_leaf(name: &OsStr) -> bool {
 /// possible leftovers to delete by hand; a name proves no ownership there.
 pub(crate) const LEGACY_PREFIXES: &[&str] = &["rustflags-", "unify-", "fixture-"];
 
-/// Per-worktree targets: `brokkr-worktrees/<key>/<short>`.
+/// Per-worktree targets: `brokkr-worktrees/<key>/<commit id>`.
 pub(crate) const WORKTREES: &str = "brokkr-worktrees";
 
 /// The scratch dir exported to tests as `TMPDIR`-style storage.

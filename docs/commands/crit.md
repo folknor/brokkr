@@ -206,8 +206,9 @@ and moves the worktree's pin instead.
 A `--commit` run builds in a persistent worktree. `brokkr crit` uses its
 target directory for final artifacts and intermediate work, as described in
 `brokkr man config worktree_keep`. It sits under the project's own target
-at `TARGET/brokkr-worktrees/CHECKOUT_KEY/SLOT_ID`, reached through the
-worktree slot's `.brokkr-target` link.
+at `TARGET/brokkr-worktrees/CHECKOUT_KEY/SLOT_ID`. The worktree slot's
+`.brokkr-target` link points there, and crit refuses to run if it points
+anywhere else.
 
 The isolation applies even on a host that points every checkout at one
 shared target dir. It stops cargo from reusing another commit's bench binary

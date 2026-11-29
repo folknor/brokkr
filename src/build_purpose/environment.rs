@@ -35,7 +35,7 @@ pub(crate) fn isolated_dir_env<S: AsRef<OsStr> + ?Sized>(
 /// The worktree's pins for callers that discover artifacts with Cargo's
 /// JSON metadata, which also has to represent the worktree paths as text.
 pub(crate) fn worktree_env(build_root: &Path) -> Result<Vec<(String, String)>, DevError> {
-    let Some(dir) = crate::worktree::isolated_target_dir(build_root) else {
+    let Some(dir) = crate::worktree::isolated_target_dir(build_root)? else {
         return Ok(Vec::new());
     };
     let dir = crate::utf8_path::path_str(&dir)?;

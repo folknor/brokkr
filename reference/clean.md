@@ -140,7 +140,10 @@ key and Git gives no distinction, the layout cannot say which root cut it.
 Brokkr constructs each isolated target path under Cargo's currently resolved
 target root. Reuse requires the slot's target link to match that path and the
 directories below the target root to be free of symlinks. That check also
-applies before brokkr recreates a missing target directory. During purge,
+applies before brokkr recreates a missing target directory, and again at
+every build in the slot. A build is pinned to the constructed path itself,
+never to the link, so repointing the link after the check cannot redirect
+it. The link is a derived convenience and records no ownership. During purge,
 brokkr removes an unverified link with the slot and keeps its destination.
 This includes links to a former target root after a configuration change.
 

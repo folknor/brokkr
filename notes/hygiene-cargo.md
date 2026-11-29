@@ -66,13 +66,6 @@ The descriptor walks, mount refusal, alias claim rules and journal validation ha
 Enforcement: filesystem fault fixtures, and a privileged or user-namespace lane for the mount and case-fold cases.
 Reported by: launch-and-install.
 
-## CARGO-040 - Worktree link and container used as ownership records
-
-Sites: `src/worktree.rs`.
-Furnishing trusts an existing `.brokkr-target` and creates its destination. Discovery infers isolation from lexical position under the container. An old slot ignores a change in Cargo placement. The removal defect is in `bugs.md`.
-Enforcement: a slot record with full identity and a verified allocation under a brokkr-owned cache root, with the link derived from it.
-Reported by: worktree-clean-git-deps, cargo-integration.
-
 ## CARGO-043 - Worktree retention and removal depend on call order
 
 Sites: `src/context.rs`, `src/worktree_record.rs`, `src/worktree.rs`, `src/reservations/mod.rs`, `docs/brokkr.toml.md`.
@@ -118,3 +111,9 @@ Reported by: CARGO-025 scout (L3).
 Sites: `src/build_info.rs` (`install_root`), `src/runnables.rs` (`cmd_install`), `src/cargo_env.rs`.
 `install_root` checks `CARGO_INSTALL_ROOT` in the build-purpose env only, while `[cargo_env]` is evaluated at the `cargo install` spawn. A `[cargo_env]` that sets `CARGO_INSTALL_ROOT` is not seen, so brokkr passes `--root` and Cargo's flag wins over it: the bins land where brokkr stamps, but the documented respect-the-user's-root policy is lost. Using the spawned child's environment needs the evaluation moved before the plan, or done once and shared, without changing `[cargo_env]`'s documented timing.
 Reported by: CARGO-029 spar.
+
+## CARGO-067 - Worktree sibling-link validation has no filesystem fixtures
+
+Sites: `src/worktree.rs` (`furnish`, `sibling_link_present`).
+The path-dependency tests cover lexical escape classification. They do not exercise an occupied sibling name that is a regular entry or a link to the wrong target, or acceptance of an existing relative link to the expected sibling. Add filesystem coverage for these admission decisions so reuse cannot silently begin accepting the wrong sibling checkout.
+Reported by: CARGO-036 scout (L4).

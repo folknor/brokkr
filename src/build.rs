@@ -383,7 +383,7 @@ pub(crate) fn cargo_build_on(
 ) -> Result<BuiltArtifact, DevError> {
     with_cargo_hold(hold, |hold| {
         let target = config.target()?;
-        let recipe = BuildRecipe::new(config, project_root, None, target);
+        let recipe = BuildRecipe::new(config, project_root, None, target)?;
         let selector = recipe.executable_selector(config.package.as_ref(), target)?;
         let (captured, elapsed) = recipe.capture(&recipe.args("build"), None, hold)?;
         finish_build(&captured, elapsed, &selector, None)
@@ -468,7 +468,7 @@ impl RustflagsInjection {
                 None => Injected::Config { args: placed.args },
             }
         };
-        let base = match crate::worktree::isolated_target_dir(build_root) {
+        let base = match crate::worktree::isolated_target_dir(build_root)? {
             Some(dir) => dir,
             None => project_info(build_root)?.target_dir,
         };
@@ -507,7 +507,7 @@ pub(crate) fn cargo_build_probed_on(
 ) -> Result<BuiltArtifact, DevError> {
     with_cargo_hold(hold, |hold| {
         let target = config.target()?;
-        let build = BuildRecipe::new(config, project_root, injection, target);
+        let build = BuildRecipe::new(config, project_root, injection, target)?;
         let selector = build.executable_selector(config.package.as_ref(), target)?;
         let recipe = build.prepare_probe(hold)?;
         let args = recipe.build.args("build");
@@ -578,12 +578,12 @@ impl BuildRecipe {
         root: &Path,
         injection: Option<&RustflagsInjection>,
         target: Target<'_>,
-    ) -> Self {
+    ) -> Result<Self, DevError> {
         let mut selection = build_selection(config, target);
         let mut overrides = crate::process::spawn::FullEnv::new();
         let mut inline_rustflags = false;
         let worktree_target = if injection.is_none() {
-            crate::worktree::isolated_target_dir(root)
+            crate::worktree::isolated_target_dir(root)?
         } else {
             None
         };
@@ -619,12 +619,12 @@ impl BuildRecipe {
                 output::path(&dir)
             ));
         }
-        Self {
+        Ok(Self {
             root: root.to_owned(),
             selection,
             overrides,
             inline_rustflags,
-        }
+        })
     }
 
     fn args(&self, verb: &str) -> Vec<String> {
@@ -1215,7 +1215,7 @@ mod probe_recipe_tests {
                 profile,
                 ..BuildConfig::release(Some("app"))
             };
-            let recipe = BuildRecipe::new(&config, root, None, config.target().unwrap());
+            let recipe = BuildRecipe::new(&config, root, None, config.target().unwrap()).unwrap();
             let selection: Vec<&str> = flags.iter().copied().chain(["-p", "app"]).collect();
             assert_eq!(&recipe.args("build")[2..], selection.as_slice());
             assert_eq!(&recipe.args("run")[3..], selection.as_slice());
@@ -1274,7 +1274,7 @@ mod probe_recipe_tests {
             target_dir: "/target/rustflags-recipe".into(),
         };
         let target = config.target().unwrap();
-        let recipe = BuildRecipe::new(&config, root, Some(&injected), target);
+        let recipe = BuildRecipe::new(&config, root, Some(&injected), target).unwrap();
         let build = recipe.args("build");
         let run = recipe.args("run");
         assert_eq!(&build[..2], &["build", "--message-format=json"]);
@@ -1306,7 +1306,7 @@ mod probe_recipe_tests {
             },
             ..injected
         };
-        let recipe = BuildRecipe::new(&config, root, Some(&injected), target);
+        let recipe = BuildRecipe::new(&config, root, Some(&injected), target).unwrap();
         assert!(!recipe.inline_rustflags);
         assert!(
             recipe

@@ -99,9 +99,19 @@ pub(crate) fn cmd_env(
     let hostname = crate::config::hostname()?;
     let host = crate::config::select_host(dev_config, &hostname);
     let paths = host.resolve_paths(&hostname, project_root.as_path());
-    let target_dir = resolve_target_dir(dev_config, &hostname, project_root.as_path(), || {
-        cargo_target_dir(build_root.as_path())
+    // A worktree slot's verified destination, or its refusal, outranks a
+    // host target, which a build in the slot never uses either.
+    // The origin's target root comes from the same bounded probe.
+    let slot = crate::worktree::isolated_target_dir_with(build_root.as_path(), |origin| {
+        cargo_target_dir(origin).map_err(DevError::Config)
     });
+    let target_dir = match slot {
+        Ok(Some(dir)) => Ok(dir),
+        Err(error) => Err(error.to_string()),
+        Ok(None) => resolve_target_dir(dev_config, &hostname, project_root.as_path(), || {
+            cargo_target_dir(build_root.as_path())
+        }),
+    };
     if crate::shutdown::should_unwind() {
         return Err(DevError::Interrupted);
     }
@@ -162,13 +172,6 @@ fn cargo_target_dir(build_root: &Path) -> Result<PathBuf, String> {
             output::path(build_root)
         ));
     }
-    let target_override = crate::worktree::isolated_target_dir(build_root);
-    let env = target_override
-        .as_deref()
-        .map(crate::utf8_path::path_str)
-        .transpose()
-        .map_err(|error| error.to_string())?
-        .map(|dir| ("CARGO_TARGET_DIR", dir));
     let args = Query::workspace().cargo_args();
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     // Keep the shared query, Cargo policy and decoder. The workspace loader
@@ -177,7 +180,7 @@ fn cargo_target_dir(build_root: &Path) -> Result<PathBuf, String> {
         "cargo",
         &args,
         build_root,
-        env.as_slice(),
+        &[],
         output::SpawnProfile::Cargo { phase: None },
         Duration::from_secs(5),
         CaptureCap::CARGO,

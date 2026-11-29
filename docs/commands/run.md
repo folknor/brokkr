@@ -314,6 +314,20 @@ it doesn't resolve cargo-config target overrides. If a reused slot's
 target link points outside the current target root, brokkr refuses reuse.
 Remove the link to let brokkr recreate it under the current root.
 
+Builds use that constructed path directly, not the link. A brokkr command
+run from inside a slot's checkout checks the link the same way, against the
+target root of the checkout that cut the slot. Brokkr finds that checkout
+from Git: the slot's registration must point back at it and the slot's key
+must be its own. A slot cut from a linked Git worktree, a subdirectory of a
+repository, or a checkout with a separate Git directory can't be traced
+that way, so commands run inside it refuse. Running `--commit` from the
+original checkout still works. You can't run `--commit` from inside a slot.
+
+If the target root's path contains braces, brokkr pins only the target dir
+and leaves the intermediate build dir to Cargo, as for any other tree. If
+the resolved path isn't UTF-8, commands that read Cargo's JSON metadata
+refuse.
+
 For a historical build, brokkr uses the worktree's target directory for
 both final artifacts and intermediate files. This applies to `build`,
 `run` and a historical arm selected with `run --with-commit`. The

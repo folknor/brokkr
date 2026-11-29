@@ -759,13 +759,19 @@ fn reap_automatically(scope: ReapScope<'_>) -> bool {
 /// here could itself wait on the lock we are trying to clear.
 pub fn reap_after_lock(build_root: &crate::project::BuildRoot) {
     let root = build_root.as_path();
+    // A worktree slot's destination is verified against its origin
+    // checkout's Cargo placement, which needs Cargo; here nothing is verified
+    // yet, so neither its target link nor an ambient build dir is evidence
+    // of which directories this hold builds in. Its builds verify later.
+    if crate::worktree::in_slot(root) {
+        return;
+    }
     let env_path = |key| {
         std::env::var_os(key)
             .filter(|dir| !dir.is_empty())
             .map(|dir| root.join(dir))
     };
-    let target = crate::worktree::isolated_target_dir(root)
-        .or_else(|| env_path("CARGO_TARGET_DIR"))
+    let target = env_path("CARGO_TARGET_DIR")
         .or_else(|| env_path("CARGO_BUILD_TARGET_DIR"))
         .unwrap_or_else(|| root.join("target"));
     let dirs: Vec<_> = std::iter::once(target)

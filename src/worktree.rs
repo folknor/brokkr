@@ -47,8 +47,10 @@
 //! environment override, but does not resolve cargo-config target overrides.
 //! Each worktree still gets its own directory there: sharing one with the
 //! live tree lets a reused worktree re-link a stale binary (see
-//! `build::cargo_build`). The `.brokkr-target` link is how a build
-//! in the worktree finds it ([`isolated_target_dir`]).
+//! `build::cargo_build`). Builds are pinned to the destination constructed
+//! under the origin checkout's current target root ([`isolated_target_dir`]);
+//! the `.brokkr-target` link is derived from it for people browsing the slot
+//! and is read only as a consistency check, never as the place to build.
 //!
 //! ## Admission and removal
 //!
@@ -151,25 +153,181 @@ pub fn record_name(slot: &Path) -> Option<String> {
     Some(format!("{key}/{id}"))
 }
 
-/// The target dir a build in `build_root` must use, when `build_root` is a
-/// worktree brokkr cut: the slot's [`TARGET_LINK`]. `None` for every other
-/// tree, which keeps whatever target dir its own config gives it.
+/// Slot checkouts this process admitted, by canonical path, with the build
+/// root each was cut from. Filled by [`Worktree::create`] on both its reuse
+/// and cut paths, so a `--commit` run never has to rediscover its origin.
+static ADMITTED: std::sync::Mutex<std::collections::BTreeMap<PathBuf, PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn canonical_or_given(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+}
+
+/// The slot checkout `build_root` is in (itself or a directory inside it),
+/// with the canonical container, compared physically on both sides. Slot-ness
+/// is positional: only brokkr creates entries three levels into its own
+/// container.
+fn slot_checkout(build_root: &Path) -> Option<(PathBuf, PathBuf)> {
+    let container = canonical_or_given(&container().ok()?);
+    let root = canonical_or_given(build_root);
+    root.ancestors()
+        .find(|dir| {
+            dir.parent()
+                .and_then(Path::parent)
+                .and_then(Path::parent)
+                .is_some_and(|above| above == container)
+        })
+        .map(|checkout| (checkout.to_owned(), container))
+}
+
+/// Whether `build_root` is inside a worktree slot's checkout.
+pub(crate) fn in_slot(build_root: &Path) -> bool {
+    slot_checkout(build_root).is_some()
+}
+
+/// The target dir a build in `build_root` must use, when `build_root` is in a
+/// worktree brokkr cut; `None` for every other tree, which keeps whatever
+/// target dir its own config gives it.
+///
+/// The answer is the destination constructed under the *origin* checkout's
+/// current Cargo target root, never the slot's [`TARGET_LINK`] path: the link
+/// is read once, as a consistency check against that construction, so
+/// repointing it later cannot redirect a build. A link that disagrees (a
+/// former target root, a hand edit), a missing link or destination, or an
+/// origin that cannot be established refuses the build.
+///
+/// The origin is the build root [`Worktree::create`] was given in this
+/// process, or else, for a command run inside the slot, the checkout whose
+/// Git registration this one is, accepted only when the slot's key is that
+/// checkout's own. A slot cut from a linked Git worktree, a repo
+/// subdirectory or a checkout with a separate Git directory has no such cold
+/// origin, so direct commands in it refuse; `--commit` from the origin works.
 ///
 /// Used by the shared Cargo build and discovery helpers and `brokkr crit` to
 /// pin `CARGO_TARGET_DIR`, which overrides any inherited `build.target-dir` or
 /// exported `CARGO_TARGET_DIR` that would otherwise put the worktree's build
-/// in the live tree's target. Hand-built Cargo invocations need the same
-/// override as well, since their callers still launch Cargo independently.
-pub fn isolated_target_dir(build_root: &Path) -> Option<PathBuf> {
+/// in the live tree's target. Only brokkr's own pin is covered: a target dir
+/// the operator names explicitly is theirs. Ancestors of the destination
+/// replaced by a non-brokkr process between this check and Cargo's use are
+/// not defended; the global hold serializes brokkr commands only.
+///
+/// No allocation marker or separate slot record backs this. Stamping a
+/// destination that only sits at the constructed name would turn a placement
+/// check into an ownership claim, and a marker naming the slot cannot tell a
+/// current allocation from one under a former target root, so it could not
+/// authorize removing that one either. Moving the targets into a marked cache
+/// root would strand every existing slot's target for the same gain.
+pub fn isolated_target_dir(build_root: &Path) -> Result<Option<PathBuf>, DevError> {
+    isolated_target_dir_with(build_root, |origin| {
+        Ok(crate::build::project_info(origin)?.target_dir)
+    })
+}
+
+/// [`isolated_target_dir`] with the origin's Cargo target root found by
+/// `target_root`, for a caller that bounds its own Cargo query.
+pub(crate) fn isolated_target_dir_with(
+    build_root: &Path,
+    target_root: impl FnOnce(&Path) -> Result<PathBuf, DevError>,
+) -> Result<Option<PathBuf>, DevError> {
     // A test's cargo fixture builds in its own target, never the outer
     // test build's (`test_scratch::cargo_fixture_target`).
     #[cfg(test)]
     if let Some(target) = crate::test_scratch::cargo_fixture_target(build_root) {
-        return Some(target);
+        return Ok(Some(target));
     }
-    let container = container().ok()?;
-    let slot = build_root.parent()?;
-    (slot.parent()?.parent()? == container).then(|| slot.join(TARGET_LINK))
+    let Some((checkout, container)) = slot_checkout(build_root) else {
+        return Ok(None);
+    };
+    let slot = checkout.parent().unwrap_or(&checkout);
+    let admitted = ADMITTED
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&checkout).cloned());
+    let origin = match admitted {
+        Some(origin) => origin,
+        None => cold_origin(&container, &checkout)?.ok_or_else(|| {
+            DevError::Refused(format!(
+                "cannot tell which checkout cut the worktree at {}, so its target dir \
+                 cannot be verified; run it with --commit from that checkout instead",
+                output::path(&checkout)
+            ))
+        })?,
+    };
+    let target_link = slot.join(TARGET_LINK);
+    let linked = std::fs::read_link(&target_link).map_err(|error| {
+        DevError::Io(io::Error::new(
+            error.kind(),
+            format!(
+                "cannot read worktree target link {}: {error}",
+                output::path(&target_link)
+            ),
+        ))
+    })?;
+    let base = target_root(&origin)?;
+    let dest = target_destination(&base, slot, Some(&linked))?
+        .ok_or_else(|| unverified_link(&target_link))?;
+    if !directory_present(&dest)? {
+        return Err(DevError::Refused(format!(
+            "worktree target dir {} is missing; rerun with --commit from {} to recreate it",
+            output::path(&dest),
+            output::path(&origin)
+        )));
+    }
+    Ok(Some(dest))
+}
+
+fn unverified_link(target_link: &Path) -> DevError {
+    DevError::Refused(format!(
+        "worktree target link {} does not point into Cargo's current target root; \
+         remove the link or run `brokkr clean --worktrees`, then rerun",
+        output::path(target_link)
+    ))
+}
+
+/// The build root a slot checkout was cut from, recovered from Git alone:
+/// the checkout's registration must point back at it, the repository's
+/// common dir must be a `.git` directory, and the slot's key must be the
+/// hash of that directory's parent with the checkout named after it.
+fn cold_origin(container: &Path, checkout: &Path) -> Result<Option<PathBuf>, DevError> {
+    let Some(registration) = git_registration(checkout)? else {
+        return Ok(None);
+    };
+    let backlink = registration.join("gitdir");
+    let named = match crate::fs_probe::read_regular(
+        &backlink,
+        crate::fs_probe::LeafSymlinks::Reject,
+        GITFILE_LIMIT,
+    ) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    // Git writes a relative backlink against the registration directory
+    // under `worktree.useRelativePaths`.
+    let named = registration.join(OsStr::from_bytes(
+        named.strip_suffix(b"\n").unwrap_or(&named),
+    ));
+    if canonical_or_given(&named) != canonical_or_given(&checkout.join(".git")) {
+        return Ok(None);
+    }
+    let Some(common) = registration.parent().and_then(Path::parent) else {
+        return Ok(None);
+    };
+    if common.file_name() != Some(OsStr::new(".git")) {
+        return Ok(None);
+    }
+    let Some(origin) = common.parent() else {
+        return Ok(None);
+    };
+    let Some(key) = checkout.parent().and_then(Path::parent) else {
+        return Ok(None);
+    };
+    let keyed = checkout_dirs_at(container, origin)?
+        .iter()
+        .any(|dir| dir == key);
+    let named_after = checkout.file_name() == Some(OsStr::new(&checkout_name(origin)));
+    Ok((keyed && named_after).then(|| origin.to_owned()))
 }
 
 /// A persistent git worktree checked out at a specific commit.
@@ -223,6 +381,14 @@ impl Worktree {
         commit_ref: &str,
         before_cut: impl FnOnce(&Path),
     ) -> Result<Self, DevError> {
+        // The origin of a slot is a live checkout: a slot cut from inside
+        // another would key and place its target from a worktree.
+        if in_slot(git_root) {
+            return Err(DevError::Refused(format!(
+                "{} is inside a brokkr worktree; run --commit from the checkout it was cut from",
+                output::path(git_root)
+            )));
+        }
         let full_hash = crate::git::resolve_commit(git_root, commit_ref)?;
         let short = full_hash.short();
         let subject = crate::git::commit_subject(git_root, &full_hash)?;
@@ -340,6 +506,13 @@ impl Worktree {
     }
 }
 
+/// Record `git_root` as the origin of an admitted checkout ([`ADMITTED`]).
+fn admitted(checkout: &Path, git_root: &Path) {
+    if let Ok(mut map) = ADMITTED.lock() {
+        map.insert(canonical_or_given(checkout), git_root.to_owned());
+    }
+}
+
 /// Reuse a legacy slot only when both its Git repository and full HEAD
 /// match. Leave stale legacy slots for normal retention or explicit clean.
 fn reusable_legacy_slot(
@@ -428,6 +601,8 @@ fn admit(
     }
     // Derive links only after checking that the manifests belong to this cut.
     furnish(git_root, slot, checkout)?;
+    // From here every Cargo call in the checkout is placed from this origin.
+    admitted(checkout, git_root);
     let pointers = crate::worktree_lfs::inspect(checkout)?;
     if let Some(line) = crate::worktree_lfs::warning(checkout, short.as_str(), &pointers) {
         output::warn(&line);
@@ -479,13 +654,8 @@ fn furnish(git_root: &Path, slot: &Path, checkout: &Path) -> Result<(), DevError
         Err(error) => return Err(error.into()),
     };
     let base = crate::build::project_info(git_root)?.target_dir;
-    let dir = target_destination(&base, slot, linked.as_deref())?.ok_or_else(|| {
-        DevError::Refused(format!(
-            "worktree target link {} does not point into Cargo's current target root; \
-             remove the link or run `brokkr clean --worktrees`, then rerun",
-            output::path(&target_link)
-        ))
-    })?;
+    let dir = target_destination(&base, slot, linked.as_deref())?
+        .ok_or_else(|| unverified_link(&target_link))?;
     std::fs::create_dir_all(&dir)?;
     if linked.is_none() {
         std::os::unix::fs::symlink(&dir, &target_link)?;
@@ -789,8 +959,22 @@ fn list_slots(dir: &Path, scan: &mut ScanErrors) -> Result<Vec<PathBuf>, DevErro
 /// is an error rather than `None`: `None` keeps a colliding slot in clean's
 /// legacy inventory, so it must not stand for evidence that was discarded.
 fn legacy_git_dir(checkout: &Path) -> Result<Option<PathBuf>, DevError> {
-    /// Far above a `gitdir: ` line holding a `PATH_MAX` path.
-    const GITFILE_LIMIT: u64 = 64 * 1024;
+    Ok(git_file(checkout)?.map(|(common, _)| common))
+}
+
+/// Far above a `gitdir: ` line holding a `PATH_MAX` path.
+const GITFILE_LIMIT: u64 = 64 * 1024;
+
+/// The canonical `<common dir>/worktrees/<name>` a checkout's `.git` file
+/// names, read as [`legacy_git_dir`] describes. `None` also when the last
+/// component is not a plain name, which the common dir alone tolerates.
+fn git_registration(checkout: &Path) -> Result<Option<PathBuf>, DevError> {
+    Ok(git_file(checkout)?.and_then(|(common, name)| Some(common.join("worktrees").join(name?))))
+}
+
+/// The canonical common dir a checkout's `.git` file names, with the
+/// registration's name when it has one.
+fn git_file(checkout: &Path) -> Result<Option<(PathBuf, Option<OsString>)>, DevError> {
     let link = checkout.join(".git");
     let bytes = match crate::fs_probe::read_regular(
         &link,
@@ -818,8 +1002,10 @@ fn legacy_git_dir(checkout: &Path) -> Result<Option<PathBuf>, DevError> {
     else {
         return Ok(None);
     };
+    let name = path.file_name().map(OsStr::to_owned);
+    // Only the common dir must exist; a pruned registration still names it.
     match std::fs::canonicalize(repo) {
-        Ok(repo) => Ok(Some(repo)),
+        Ok(repo) => Ok(Some((repo, name))),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
@@ -1113,8 +1299,8 @@ pub(crate) fn is_dirty(path: &Path) -> Result<bool, DevError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Escape, checkout_dirs_at, escape_of, is_slot_name, is_worktree_name, legacy_prefix,
-        list_at, reusable_legacy_slot, target_destination,
+        Escape, checkout_dirs_at, cold_origin, escape_of, is_slot_name, is_worktree_name,
+        legacy_prefix, list_at, reusable_legacy_slot, target_destination,
     };
     use std::path::Path;
 
@@ -1303,6 +1489,56 @@ mod tests {
         )
         .expect("redirect target namespace");
         assert!(target_destination(&base, slot, Some(&owned)).is_err());
+    }
+
+    #[test]
+    fn a_cold_origin_needs_the_backlink_the_key_and_the_name() {
+        let scratch = crate::test_scratch::scratch("worktree", "cold_origin");
+        let origin = scratch.join("live");
+        let registration = origin.join(".git/worktrees/x");
+        std::fs::create_dir_all(&registration).expect("registration");
+        let origin = std::fs::canonicalize(&origin).expect("canonical origin");
+        let container = scratch.join("container");
+        let [key, _] = checkout_dirs_at(&container, &origin).expect("key");
+        let checkout = key.join("0123456789").join("live");
+        std::fs::create_dir_all(&checkout).expect("checkout");
+        std::fs::write(
+            checkout.join(".git"),
+            format!("gitdir: {}\n", registration.display()),
+        )
+        .expect("git file");
+        let backlink = registration.join("gitdir");
+
+        std::fs::write(&backlink, format!("{}\n", checkout.join(".git").display()))
+            .expect("backlink");
+        assert_eq!(
+            cold_origin(&container, &checkout).expect("origin"),
+            Some(origin.clone())
+        );
+
+        // `worktree.useRelativePaths` writes the backlink relative to the
+        // registration.
+        let relative = Path::new("../../..")
+            .join(checkout.strip_prefix(&scratch).expect("under scratch"))
+            .join(".git");
+        let registration_depth = registration.strip_prefix(&scratch).expect("under scratch");
+        assert_eq!(registration_depth.components().count(), 4);
+        std::fs::write(&backlink, format!("../{}\n", relative.display())).expect("relative");
+        assert_eq!(
+            cold_origin(&container, &checkout).expect("relative origin"),
+            Some(origin.clone())
+        );
+
+        let other = key.join("0123456789").join("renamed");
+        std::fs::create_dir_all(&other).expect("other checkout");
+        std::fs::copy(checkout.join(".git"), other.join(".git")).expect("git file");
+        assert_eq!(cold_origin(&container, &other).expect("misnamed"), None);
+
+        let elsewhere = scratch.join("elsewhere");
+        assert_eq!(cold_origin(&elsewhere, &checkout).expect("wrong key"), None);
+
+        std::fs::write(&backlink, "/somewhere/else/.git\n").expect("foreign backlink");
+        assert_eq!(cold_origin(&container, &checkout).expect("foreign"), None);
     }
 
     #[test]
