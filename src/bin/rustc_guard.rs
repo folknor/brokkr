@@ -56,6 +56,11 @@ mod lock_record {
     include!("../lock_record_codec.rs");
 }
 
+#[cfg(test)] // Only the tests hold the classifier's allowlists to rustc's arity.
+#[allow(dead_code)] // The walk serves the main crate.
+#[path = "../rustc_args.rs"]
+mod rustc_args;
+
 #[path = "rustc_guard/decision_probe.rs"]
 mod decision_probe;
 
@@ -476,6 +481,14 @@ const VALUE_OPTS: &[&str] = &[
     "--force-warn",
 ];
 
+/// Short options a probe may carry, value attached or separate. With
+/// [`VALUE_OPTS`] this is admission policy, not rustc's grammar: arity is
+/// `rustc_args`'s, and a test holds both lists to it. The classifier stays
+/// hand-written rather than walking `rustc_args::items`, because that walk
+/// accepts every spelling getopts does (`--L=path`), and an admission
+/// allowlist that fails closed must not widen with it.
+const VALUE_LETTERS: &[char] = &['W', 'A', 'D', 'F', 'C', 'Z', 'L', 'l'];
+
 /// Classify the wrapped rustc invocation by parsing its option grammar.
 ///
 /// The shape recognized as a query is the one cargo actually sends when
@@ -600,7 +613,7 @@ fn classify_direct(args: &[std::ffi::OsString]) -> Invocation {
             // first. Any other short flag is unknown here and fails closed.
             let mut chars = short.chars();
             let letter = chars.next();
-            if matches!(letter, Some('W' | 'A' | 'D' | 'F' | 'C' | 'Z' | 'L' | 'l')) {
+            if letter.is_some_and(|l| VALUE_LETTERS.contains(&l)) {
                 if chars.next().is_none() {
                     // Separated form consumes the next arg as its value.
                     if strs.get(i).is_none() {
@@ -872,6 +885,27 @@ mod classify_tests {
 
     fn args(list: &[&str]) -> Vec<std::ffi::OsString> {
         list.iter().map(std::ffi::OsString::from).collect()
+    }
+
+    #[test]
+    fn allowlisted_value_options_take_values_in_rustcs_grammar() {
+        for long in super::VALUE_OPTS {
+            let name = long.trim_start_matches("--");
+            assert!(super::rustc_args::LONG_VALUES.contains(&name), "{long}");
+        }
+        for letter in super::VALUE_LETTERS {
+            assert!(super::rustc_args::SHORT_VALUES.contains(letter), "{letter}");
+        }
+    }
+
+    #[test]
+    fn a_one_letter_long_alias_stays_gated() {
+        // getopts reads `--L=path` as `-L path`; the guard admits only the
+        // spellings it lists, so this print stays a compile.
+        assert_eq!(
+            classify(&args(&["-", "--print=cfg", "--L=path"])),
+            Invocation::Compile
+        );
     }
 
     #[test]

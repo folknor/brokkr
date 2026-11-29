@@ -2059,8 +2059,15 @@ compiled with it off against a library built with it on.
 
 So brokkr places the `--cfg` and `--check-cfg` entries in rustdocflags too
 (`build_purpose::environment::place_sweep_rustdocflags`).
-`rustflags::cfg_args` extracts them, walking options and operands so another
-option's operand is never read as one. They go:
+`rustflags::cfg_args` extracts them, walking the sweep's list by rustc's own
+option grammar (`rustc_args`, copied from rustc's option table at a named
+revision): short clusters end at their first value letter, a value option
+takes the next element even when it is `--`, and an option after a `--` that
+rustc reads as the end of options is no cfg. So another literal option's
+operand is never read as one. The walk sees only the sweep's literal list: a
+config layer Cargo puts ahead of it could take its first element, and an
+`@file` in it is not expanded, so what rustc reads from one is not in view.
+They go:
 
 - in the rustdoc phase, beside `--check`
 - in `lane_env`, and `brokkr test`'s `sweep_env`, for every cargo invocation

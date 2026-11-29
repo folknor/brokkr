@@ -19,7 +19,16 @@
 //! or an immediately preceding option that may take the match as its operand.
 //! They are checks on the physical value, not a proof that the removed tokens
 //! were a flag: what another config layer contributes before this value is
-//! outside the contract.
+//! outside the contract. Cargo concatenates the matching target lists before
+//! rustc parses them, so a triple table ending in `-C` and a `cfg(...)` table
+//! opening with `opt-level=2` form one pair; an entry `opt-level=2` deletes
+//! that second half, because it opens its own value. Reading every layer
+//! would make this Cargo's merge rather than a physical edit, and such a
+//! dangling option is a config rustc misreads on its own.
+//!
+//! A string value is split with `split_whitespace` and its survivors rejoined
+//! with single spaces. That is Cargo's own reading of a config string list
+//! (`StringList`), so the rejoin keeps every token Cargo would pass.
 
 use crate::error::DevError;
 
@@ -111,6 +120,13 @@ fn units(elements: &[&str]) -> Vec<Unit> {
     out
 }
 
+// rustc's arity is owned by `crate::rustc_args`; these two sets are the
+// `strip_rustflags` compatibility set and stay spelled here. Deriving them
+// from the inventory would let a newly declared operand-less option turn an
+// old refusal into a deletion, a change to what the key does, so a test pins
+// them equal to the declared flags and a delta is a config decision. Exact
+// bare spellings only: a cluster such as `-gL` is neither and does not refuse,
+// and getopts' one-letter long alias (`--g`) is not added.
 /// Short options that take no operand.
 const OPERANDLESS_SHORT: &[&str] = &["-O", "-g", "-v", "-V", "-h"];
 /// Long options that take no operand.
@@ -439,6 +455,26 @@ rustflags = [
                 "{elements:?}"
             );
         }
+    }
+
+    #[test]
+    fn operandless_sets_are_rustcs_declared_flags() {
+        let mut short: Vec<String> = OPERANDLESS_SHORT.iter().map(|s| (*s).to_owned()).collect();
+        let mut declared: Vec<String> = crate::rustc_args::SHORT_FLAGS
+            .iter()
+            .map(|c| format!("-{c}"))
+            .collect();
+        short.sort();
+        declared.sort();
+        assert_eq!(short, declared);
+        let mut long: Vec<String> = OPERANDLESS_LONG.iter().map(|s| (*s).to_owned()).collect();
+        let mut declared: Vec<String> = crate::rustc_args::LONG_FLAGS
+            .iter()
+            .map(|n| format!("--{n}"))
+            .collect();
+        long.sort();
+        declared.sort();
+        assert_eq!(long, declared);
     }
 
     #[test]

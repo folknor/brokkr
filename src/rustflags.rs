@@ -301,62 +301,22 @@ fn survives_plain_split(arg: &str) -> bool {
 /// The `--cfg` and `--check-cfg` arguments of a rustflags list, in order and
 /// verbatim, both spellings (`--cfg x`, `--cfg=x`). These are what rustdoc must
 /// see to resolve `cfg` as the sweep's rustc build does; every other rustc flag
-/// stays rustc's. The list is walked as options and their operands, so the
-/// operand of another option (`-C`, `--cap-lints`, ...) is never read as an
-/// option of its own. A trailing `--cfg` with no operand is carried as it is,
-/// for rustdoc to reject as rustc does, never quietly repaired.
+/// stays rustc's. The list is walked by rustc's own option grammar
+/// ([`crate::rustc_args::items`]), so the operand of another option (`-C x`,
+/// `-gL x`, `-L --`) is never read as an option of its own, and nothing after
+/// a `--` rustc reads as the end of options is a cfg. The walk covers this
+/// list alone: a config layer Cargo puts ahead of it, ending in a value
+/// option, could take its first token, and that layer is not in view; nor is
+/// an `@file` in the list expanded, so what rustc reads from one, a dangling
+/// `-L` or a cfg of its own, is outside the walk. A
+/// trailing `--cfg` with no operand is carried as it is, for rustdoc to
+/// reject as rustc does, never quietly repaired.
 pub(crate) fn cfg_args(rustflags: &[String]) -> Vec<String> {
-    /// rustc options that take their operand as the next argument.
-    const TAKES_OPERAND: &[&str] = &[
-        "-A",
-        "-W",
-        "-D",
-        "-F",
-        "-C",
-        "-Z",
-        "-L",
-        "-l",
-        "-o",
-        "--allow",
-        "--warn",
-        "--deny",
-        "--forbid",
-        "--force-warn",
-        "--cap-lints",
-        "--codegen",
-        "--crate-type",
-        "--crate-name",
-        "--edition",
-        "--emit",
-        "--print",
-        "--target",
-        "--extern",
-        "--sysroot",
-        "--error-format",
-        "--json",
-        "--color",
-        "--remap-path-prefix",
-        "--explain",
-        "--out-dir",
-        "--diagnostic-width",
-    ];
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < rustflags.len() {
-        let arg = rustflags[i].as_str();
-        if arg == "--cfg" || arg == "--check-cfg" {
-            out.extend(rustflags[i..].iter().take(2).cloned());
-            i += 2;
-        } else if arg.starts_with("--cfg=") || arg.starts_with("--check-cfg=") {
-            out.push(arg.to_owned());
-            i += 1;
-        } else if TAKES_OPERAND.contains(&arg) {
-            i += 2;
-        } else {
-            i += 1;
-        }
-    }
-    out
+    crate::rustc_args::items(rustflags)
+        .into_iter()
+        .filter(|item| matches!(item.long, Some("cfg" | "check-cfg")))
+        .flat_map(|item| rustflags[item.start..item.end].iter().cloned())
+        .collect()
 }
 
 /// The environment Cargo receives, with the caller's explicit pairs taking
@@ -2792,6 +2752,17 @@ mod tests {
             ]
         );
         assert!(cfg_args(&["-Ctarget-cpu=native".to_owned()]).is_empty());
+        let owned =
+            |args: &[&str]| -> Vec<String> { args.iter().map(|s| (*s).to_owned()).collect() };
+        // rustc reads `--cfg=phantom` as `-L`'s path after a `-g` cluster, and
+        // reads `--` as `-L`'s path, so the cfg after it is still an option.
+        assert!(cfg_args(&owned(&["-gL", "--cfg=phantom"])).is_empty());
+        assert_eq!(
+            cfg_args(&owned(&["-L", "--", "--cfg=visible"])),
+            ["--cfg=visible"]
+        );
+        assert!(cfg_args(&owned(&["--", "--cfg=after_end"])).is_empty());
+        assert!(cfg_args(&owned(&["--remap-path-scope", "--cfg=operand"])).is_empty());
     }
 
     #[test]

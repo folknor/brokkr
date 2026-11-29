@@ -45,12 +45,12 @@ Target facts come from a flagless `rustc --print cfg`. A sweep with `rustflags =
 Enforcement: judge a sweep's own `--cfg` atoms as set when deciding placement, with a fixture for this shape.
 Reported by: the config-snapshot spar.
 
-## CARGO-005 - Rustc argument grammar is implemented three times
+## CARGO-063 - The bench store decodes recorded rustflags unlike Cargo
 
-Sites: `src/rustflags.rs`, `src/cargo_config_strip/matching.rs`, `src/bin/rustc_guard.rs`.
-Cfg extraction keeps an operand-taking list. Strip groups `-C` and `-Z` and keeps operand-less lists. The guard has a conservative probe classifier. Strip matching is confined to one physical value, re-tokenises edited strings with `split_whitespace()` and joins with single spaces, so an operand relationship formed by merging layers is invisible. Its "removed" message records a physical edit even when an env source shadows it.
-Enforcement: a shared argument grammar where the boundary permits, an argv corpus test, and a text rule against new standalone option tables.
-Reported by: convention-gates, cargo-integration, lock.
+Sites: `src/bench/store/document.rs`.
+`carries` splits a recorded `RUSTFLAGS` with `split_whitespace`, where Cargo splits on spaces and trims each piece (`decode_plain_flags` in `src/rustflags.rs`), so a tab inside a token reads as two tokens. It drops empty `CARGO_ENCODED_RUSTFLAGS` fields, which Cargo passes on when the value is nonempty. A run whose additions hold either shape is judged as not carrying them.
+Enforcement: decode through the `rustflags` env decoders.
+Reported by: the rustc argument grammar spar.
 
 ## CARGO-016 - Reserved target-directory names are weaker than ownership
 

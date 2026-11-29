@@ -80,7 +80,10 @@ pub fn activate(dir: &Path, specs: &[StripSpec]) -> Result<Option<Installed>, De
         let noun = if removed == 1 { "match" } else { "matches" };
         // A successful state change belongs in the run log, with a console
         // fallback for locked commands that have no log. Only an unapplied
-        // request or a demonstrated change of effective source is a warning.
+        // request is a warning. The line reports the file edit, which is true
+        // whatever else Cargo reads: when `RUSTFLAGS` shadows config rustflags
+        // the file's flags are not passed at all, and whether the environment
+        // carries the same flag again is outside a file edit.
         output::detail_or_console(&format!(
             "cargo config: strip_rustflags removed {removed} {noun} from {file}"
         ));

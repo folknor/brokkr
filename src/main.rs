@@ -74,6 +74,7 @@ mod results_cmd;
 mod run_invocation;
 mod run_log;
 mod runnables;
+mod rustc_args;
 mod rustc_text;
 mod rustdoc_check;
 mod rustflags;
