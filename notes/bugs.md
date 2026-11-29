@@ -55,8 +55,8 @@ Sites: `notes/hygiene-process.md` (the queue order and liveness entry).
 The line "Scans are unbounded and records are read to EOF" is stale for records: the queue opens a waiter record as a regular file and reads it through its descriptor up to a fixed cap (`read_record` in `src/lock/queue.rs`), and `reference/check-internals.md` says so. The line should drop the records clause or name the cap.
 Reported by: BUG-201 scout (lateral).
 
-## BUG-228 - The -N summary merges identical failure sets from different sweeps
+## BUG-230 - Two composed sweeps can share a label
 
-Sites: `src/test_cmd/verdict.rs` (`format_repeat_summary`, `RunReport`), `src/test_cmd/run.rs` (`run_ready`'s run-wide `reports`).
-The closing `-N` summary groups every sweep's iteration reports on `failure_set_key`, which holds the harness but not the sweep, and its group lines carry no sweep label. Two sweeps failing the same tests the same way fold into one `Nx` group, so the summary cannot say whether a flake is in one sweep or every sweep. Fixing it needs sweep identity in `RunReport` or the summary's grouping; repeat display suppression is already per sweep.
-Reported by: BUG-225 implementer (lateral).
+Sites: `src/profile.rs` (composed sweep labels, `lane/check`), `src/check_cmd/selection.rs` (execution dedupe).
+A composed sweep's label is `{lane}/{check}` and both names may contain `/`, so lane `a` with check `b/c` and lane `a/b` with check `c` both read `a/b/c`. With different environments the execution dedupe keeps both, and the plan line, build line, footer tags and `-N` summary then name two sweeps the same way. The `-N` summary keys its groups on sweep position, so its counts stay apart; only the naming is ambiguous. Not verified against a real config.
+Reported by: BUG-228 spar (lateral).

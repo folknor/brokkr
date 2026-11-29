@@ -135,6 +135,9 @@ pub(super) enum SweepOutcome<'s> {
 /// every sweep can be prepared before the first one runs.
 pub(super) struct ReadySweep<'s> {
     pub(super) sweep: &'s PlannedSweep,
+    /// The sweep's position among the command's planned sweeps: its identity
+    /// in the `-N` summary, which a label shared by two sweeps cannot be.
+    pub(super) ordinal: usize,
     /// The sweep's attempt in the run's selection: its package selection.
     pub(super) attempt: check_cmd::Attempt,
     pub(super) profile: SweepProfile,
@@ -152,6 +155,7 @@ pub(super) struct ReadySweep<'s> {
 /// sweep the selection excludes or dedupes builds nothing.
 pub(super) fn prepare_sweep<'s>(
     sweep: &'s PlannedSweep,
+    ordinal: usize,
     attempt: &check_cmd::Attempt,
     cx: &SweepContext<'_>,
 ) -> Result<SweepOutcome<'s>, DevError> {
@@ -230,6 +234,7 @@ pub(super) fn prepare_sweep<'s>(
     };
     Ok(SweepOutcome::Ready(Box::new(ReadySweep {
         sweep,
+        ordinal,
         attempt: attempt.clone(),
         profile,
         env: env_owned,

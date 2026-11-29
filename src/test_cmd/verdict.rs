@@ -73,15 +73,20 @@ impl Failure {
             (None, None) => self.what.clone(),
         }
     }
+}
 
-    /// The summary form, which spans harnesses and so names the one each
-    /// failure came from.
-    pub(super) fn describe_qualified(&self) -> String {
-        if self.target.is_empty() {
-            self.describe()
-        } else {
-            format!("[{}] {}", self.target, self.describe())
-        }
+/// The summary form of one failure line, which spans harnesses and sweeps and
+/// so names the ones it came from: `[LABEL, HARNESS]`, the footer tag's order,
+/// with either part dropped when absent (a doc-only failure has no harness).
+fn qualify(label: Option<&str>, target: &str, text: &str) -> String {
+    let tags: Vec<&str> = label
+        .into_iter()
+        .chain((!target.is_empty()).then_some(target))
+        .collect();
+    if tags.is_empty() {
+        text.to_owned()
+    } else {
+        format!("[{}] {text}", tags.join(", "))
     }
 }
 
@@ -155,17 +160,31 @@ impl RunReport {
     }
 }
 
-/// The `-N` closing summary: one counts line, then one group per distinct
-/// failure SET with its occurrence count - the first-seen run's failures
-/// represent it, one per line when there are several.
+/// A report as the run collects it: tagged with the sweep it belongs to.
+pub(super) struct SweepReport<'s> {
+    /// The sweep's position among the command's planned sweeps. The summary
+    /// groups on it rather than on the label, which two composed sweeps can
+    /// share (`lane/check` with a slash in either name).
+    pub(super) sweep: usize,
+    /// The sweep's label, set only when several sweeps run - the same rule as
+    /// the footer tags.
+    pub(super) label: Option<&'s str>,
+    pub(super) report: RunReport,
+}
+
+/// The `-N` closing summary: one counts line across every sweep, then one
+/// group per sweep and distinct failure SET with its occurrence count - the
+/// first-seen run's failures represent it, one per line when there are
+/// several, each qualified `[LABEL, HARNESS]` when several sweeps run.
 ///
 /// Grouped on the whole set, not on the first failure: once every harness runs,
 /// one run can fail three tests, and keying on the first of them folded a run
 /// that failed A and B into the group of a run that failed A alone - the flake
-/// report then said nothing about B.
-pub(super) fn format_repeat_summary(reports: &[RunReport]) -> Vec<String> {
+/// report then said nothing about B. Grouped per sweep too, so a flake in one
+/// sweep is told apart from the same flake in every sweep.
+pub(super) fn format_repeat_summary(reports: &[SweepReport<'_>]) -> Vec<String> {
     let total = reports.len();
-    let count = |o: Outcome| reports.iter().filter(|r| r.outcome == o).count();
+    let count = |o: Outcome| reports.iter().filter(|r| r.report.outcome == o).count();
     let mut parts = vec![format!("{} PASS", count(Outcome::Pass))];
     parts.push(format!("{} FAIL", count(Outcome::Fail)));
     let build_failed = count(Outcome::BuildFailed);
@@ -183,20 +202,28 @@ pub(super) fn format_repeat_summary(reports: &[RunReport]) -> Vec<String> {
 
     // (group key, display lines, count) - insertion order, the first-seen
     // run's failures represent the group.
-    let mut groups: Vec<(String, Vec<String>, usize)> = Vec::new();
-    for r in reports {
+    let mut groups: Vec<((usize, String), Vec<String>, usize)> = Vec::new();
+    for SweepReport {
+        sweep,
+        label,
+        report: r,
+    } in reports
+    {
         if r.outcome != Outcome::Fail {
             continue;
         }
-        let key = failure_set_key(&r.failures);
+        let key = (*sweep, failure_set_key(&r.failures));
         if let Some(g) = groups.iter_mut().find(|g| g.0 == key) {
             g.2 += 1;
             continue;
         }
         let display = if r.failures.is_empty() {
-            vec!["unknown failure".to_owned()]
+            vec![qualify(*label, "", "unknown failure")]
         } else {
-            r.failures.iter().map(Failure::describe_qualified).collect()
+            r.failures
+                .iter()
+                .map(|f| qualify(*label, &f.target, &f.describe()))
+                .collect()
         };
         groups.push((key, display, 1));
     }
@@ -697,7 +724,7 @@ fn discovery_mismatch(
 /// a lock nobody will release, a runaway child - is still there for the next
 /// iteration and the next sweep to inherit. The repeat summary still prints, so
 /// the iterations that did run are not lost.
-pub(super) fn stop_for_budget(reports: &[RunReport], repeat: u32, label: &str) -> DevError {
+pub(super) fn stop_for_budget(reports: &[SweepReport<'_>], repeat: u32, label: &str) -> DevError {
     if repeat > 1 {
         for line in format_repeat_summary(reports) {
             output::plain(&line);

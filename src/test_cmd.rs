@@ -203,6 +203,68 @@ mod tests {
         }
     }
 
+    /// Reports from the lone sweep of a single-sweep run: no label.
+    fn one_sweep(reports: Vec<RunReport>) -> Vec<SweepReport<'static>> {
+        in_sweep(0, None, reports)
+    }
+
+    fn in_sweep(
+        sweep: usize,
+        label: Option<&str>,
+        reports: Vec<RunReport>,
+    ) -> Vec<SweepReport<'_>> {
+        reports
+            .into_iter()
+            .map(|report| SweepReport {
+                sweep,
+                label,
+                report,
+            })
+            .collect()
+    }
+
+    /// The same failure set in two sweeps is two groups, each naming its
+    /// sweep on every line, so a flake in one sweep reads apart from one in
+    /// every sweep. Grouping is on the sweep's position, not its label, which
+    /// two composed sweeps can share.
+    #[test]
+    fn repeat_summary_groups_per_sweep() {
+        let a = failure("lib:p", "a", Some("x"), Some("src/a.rs:1:1"));
+        let b = failure("test:cli", "b", Some("y"), Some("tests/cli.rs:2:2"));
+        let set = || vec![a.clone(), b.clone()];
+        let mut reports = in_sweep(
+            0,
+            Some("default"),
+            vec![report(Outcome::Fail, set()), report(Outcome::Fail, set())],
+        );
+        reports.extend(in_sweep(1, Some("ffi"), vec![report(Outcome::Fail, set())]));
+        reports.extend(in_sweep(2, Some("ffi"), vec![report(Outcome::Fail, set())]));
+        // A doc-only failure has no harness, an unattributed one no failures.
+        reports.extend(in_sweep(
+            3,
+            Some("doc"),
+            vec![
+                report(Outcome::Fail, vec![failure("", "d", None, None)]),
+                report(Outcome::Fail, vec![]),
+            ],
+        ));
+        let lines = format_repeat_summary(&reports);
+        assert_eq!(
+            lines,
+            vec![
+                "[test]    summary: 6 runs - 0 PASS, 6 FAIL",
+                "[test]      2x [default, lib:p] a: x @ src/a.rs:1:1",
+                "[test]         + [default, test:cli] b: y @ tests/cli.rs:2:2",
+                "[test]      1x [ffi, lib:p] a: x @ src/a.rs:1:1",
+                "[test]         + [ffi, test:cli] b: y @ tests/cli.rs:2:2",
+                "[test]      1x [ffi, lib:p] a: x @ src/a.rs:1:1",
+                "[test]         + [ffi, test:cli] b: y @ tests/cli.rs:2:2",
+                "[test]      1x [doc] d",
+                "[test]      1x [doc] unknown failure",
+            ]
+        );
+    }
+
     #[test]
     fn repeat_summary_counts_and_groups_by_location() {
         let at = |msg: &str, loc: &str| vec![failure("test:t", "flaky", Some(msg), Some(loc))];
@@ -215,7 +277,7 @@ mod tests {
             report(Outcome::Fail, at("rolled 2", "src/a.rs:7:9")),
             report(Outcome::Fail, at("boom", "src/b.rs:1:1")),
         ];
-        let lines = format_repeat_summary(&reports);
+        let lines = format_repeat_summary(&one_sweep(reports));
         assert_eq!(lines[0], "[test]    summary: 5 runs - 2 PASS, 3 FAIL");
         assert_eq!(
             lines[1],
@@ -241,7 +303,7 @@ mod tests {
             // Same set, reported in the other order: the same group.
             report(Outcome::Fail, vec![b, a]),
         ];
-        let lines = format_repeat_summary(&reports);
+        let lines = format_repeat_summary(&one_sweep(reports));
         assert_eq!(lines[1], "[test]      1x [lib:p] a: x @ src/a.rs:1:1");
         assert_eq!(lines[2], "[test]      2x [lib:p] a: x @ src/a.rs:1:1");
         assert_eq!(
@@ -590,7 +652,7 @@ mod tests {
     #[test]
     fn repeat_summary_all_pass_has_no_group_lines() {
         let reports = vec![report(Outcome::Pass, vec![]), report(Outcome::Pass, vec![])];
-        let lines = format_repeat_summary(&reports);
+        let lines = format_repeat_summary(&one_sweep(reports));
         assert_eq!(lines, vec!["[test]    summary: 2 runs - 2 PASS, 0 FAIL"]);
     }
 
@@ -603,7 +665,7 @@ mod tests {
             // Exit-code failure with nothing attributed.
             report(Outcome::Fail, vec![]),
         ];
-        let lines = format_repeat_summary(&reports);
+        let lines = format_repeat_summary(&one_sweep(reports));
         assert_eq!(
             lines[0],
             "[test]    summary: 4 runs - 1 PASS, 1 FAIL, 1 BUILD FAILED, 1 SKIP"
@@ -1291,6 +1353,7 @@ include_ignored = false
             .clone();
         ReadySweep {
             sweep,
+            ordinal: 0,
             attempt,
             profile: crate::config::SweepProfile::Dev,
             env: Vec::new(),

@@ -21,8 +21,8 @@ use super::plan::{
     run_pre_build, single_run, sweep_env, sweep_plan_line, test_argv,
 };
 use super::verdict::{
-    OneRun, Outcome, RunReport, aggregate_exit, ceilings_for, format_repeat_summary, run_one,
-    stop_for_budget,
+    OneRun, Outcome, RunReport, SweepReport, aggregate_exit, ceilings_for, format_repeat_summary,
+    run_one, stop_for_budget,
 };
 
 /// Run `<NAME>` in every applicable sweep.
@@ -156,7 +156,7 @@ pub(super) fn run_sweeps(
         timings,
     };
 
-    let mut reports: Vec<RunReport> = Vec::new();
+    let mut reports: Vec<SweepReport<'_>> = Vec::new();
 
     if multi {
         output::plain(&sweep_plan_line(&sweeps, &selection, &pkg));
@@ -182,7 +182,9 @@ pub(super) fn run_sweeps(
         return Err(super::plan::doc_only_timeout_refusal(sweep));
     }
     let mut ready: Vec<ReadySweep<'_>> = Vec::new();
-    for (sweep, entry) in sweeps.iter().zip(selection.entries().iter()) {
+    // `ordinal` is the sweep's position among the planned ones, assigned
+    // before the ready partition: it tags the sweep's reports for the summary.
+    for (ordinal, (sweep, entry)) in sweeps.iter().zip(selection.entries().iter()).enumerate() {
         let attempt = match entry {
             LaneEntry::Attempt(a) => a,
             // A sweep whose rules leave the package out doesn't carry this
@@ -198,7 +200,12 @@ pub(super) fn run_sweeps(
                 if !multi {
                     output::test_msg(&format!("SKIP {pkg}::{name} - {}", exclusion_describe(e)));
                 }
-                reports.push(RunReport::bare(Outcome::NoMatch));
+                reports.push(sweep_report(
+                    ordinal,
+                    sweep,
+                    multi,
+                    RunReport::bare(Outcome::NoMatch),
+                ));
                 continue;
             }
             // Runs what an earlier sweep runs: named on the plan line, not run.
@@ -206,9 +213,11 @@ pub(super) fn run_sweeps(
                 continue;
             }
         };
-        match prepare_sweep(sweep, attempt, &cx)? {
+        match prepare_sweep(sweep, ordinal, attempt, &cx)? {
             SweepOutcome::Ready(r) => ready.push(*r),
-            SweepOutcome::Done(report) => reports.push(report),
+            SweepOutcome::Done(report) => {
+                reports.push(sweep_report(ordinal, sweep, multi, report));
+            }
         }
     }
 
@@ -239,7 +248,7 @@ pub(super) fn run_sweeps(
     // the closing error says it once.
     if reports
         .iter()
-        .any(|r| matches!(r.outcome, Outcome::Pass | Outcome::Fail))
+        .any(|r| matches!(r.report.outcome, Outcome::Pass | Outcome::Fail))
     {
         for note in &notes {
             output::test_msg(&format!(
@@ -255,7 +264,7 @@ pub(super) fn run_sweeps(
         }
     }
 
-    let outcomes: Vec<Outcome> = reports.iter().map(|r| r.outcome).collect();
+    let outcomes: Vec<Outcome> = reports.iter().map(|r| r.report.outcome).collect();
     let searched = Searched::of(&ready).describe();
     aggregate_exit(&outcomes, &pkg, name, &searched)
 }
@@ -302,6 +311,21 @@ fn select_for_package(
     Ok((sweeps, selection))
 }
 
+/// `report` tagged with its sweep: `ordinal` among the planned sweeps, and the
+/// label when several run.
+fn sweep_report(
+    ordinal: usize,
+    sweep: &PlannedSweep,
+    multi: bool,
+    report: RunReport,
+) -> SweepReport<'_> {
+    SweepReport {
+        sweep: ordinal,
+        label: multi.then_some(sweep.label.as_str()),
+        report,
+    }
+}
+
 /// Each planned iteration of sweep `si` was blocked by its rebuild failing.
 fn record_rebuild_blocked(inv: &TestInventory, si: usize, repeat: u32) -> Result<(), DevError> {
     for n in 1..=repeat {
@@ -319,16 +343,19 @@ fn record_rebuild_blocked(inv: &TestInventory, si: usize, repeat: u32) -> Result
 /// Run every ready sweep's iterations, recording each in its lane's journal.
 /// A blown time budget, or any error, ends the run; the stop is journaled
 /// run-wide, so everything after it reads as unobserved for that reason.
-pub(super) fn run_ready(
-    ready: &[ReadySweep<'_>],
+pub(super) fn run_ready<'s>(
+    ready: &[ReadySweep<'s>],
     cx: &SweepContext<'_>,
     repeat: u32,
     ceiling: Duration,
     inventory: Option<&TestInventory>,
-    reports: &mut Vec<RunReport>,
+    reports: &mut Vec<SweepReport<'s>>,
     notes: &mut Vec<NoMatchNote>,
 ) -> Result<(), DevError> {
     for (si, prepared) in ready.iter().enumerate() {
+        // A rebuilt sweep is re-prepared from this same planned sweep, so its
+        // reports carry the prepared one's tag.
+        let tagged = |report| sweep_report(prepared.ordinal, prepared.sweep, cx.multi, report);
         // Repeat suppression is per sweep: another sweep failing the same way
         // is news, so each starts with nothing seen.
         let repeat_state = RepeatState::default();
@@ -357,7 +384,7 @@ pub(super) fn run_ready(
                 {
                     record_rebuild_blocked(inv, si, repeat)?;
                 }
-                reports.push(report);
+                reports.push(tagged(report));
                 continue;
             }
             Err(e) => {
@@ -429,7 +456,7 @@ pub(super) fn run_ready(
             if n == 1 && report.outcome == Outcome::NoMatch {
                 notes.push(NoMatchNote::of(r));
             }
-            reports.push(report);
+            reports.push(tagged(report));
             // A blown time budget stops brokkr. Unlike a failing test - where a
             // `-N` run's whole purpose is to keep going and count the flakes -
             // a timeout means the run is already outside the contract, and
@@ -499,7 +526,7 @@ pub(super) fn settle_sweep<'s>(
         prepared.sweep.label
     ));
     Ok(
-        match prepare_sweep(prepared.sweep, &prepared.attempt, cx)? {
+        match prepare_sweep(prepared.sweep, prepared.ordinal, &prepared.attempt, cx)? {
             SweepOutcome::Ready(f) => Settled::Rebuilt(f),
             SweepOutcome::Done(report) => Settled::Failed(report),
         },

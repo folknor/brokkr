@@ -348,8 +348,10 @@ or Ctrl-C exits 130 (`brokkr man hygiene`).
   later iteration failing that harness the same way collapses to its
   `[test] FAIL` footer. Another sweep failing the same way is not a repeat
   and prints in full. A closing `[test] summary:` line gives `PASS` and
-  `FAIL` counts plus one `Nx` group per distinct failure set, counted
-  across every sweep, with its further members on `+` lines. A failure set
+  `FAIL` counts across every sweep, plus one `Nx` group per sweep and
+  distinct failure set, with its further members on `+` lines. When several
+  sweeps run, each group line names its sweep as the footer tags do
+  (`[LABEL, HARNESS]`), so the same flake in two sweeps is two groups. A failure set
   is every failure of an iteration across all harnesses, each keyed by
   harness, test and panic location, or the message when there is no
   location. brokkr keys on the whole set rather than the first failure, so
