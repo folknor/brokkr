@@ -56,6 +56,11 @@ lines that read as cargo JSON records are left out. A build that fails its
 verification against the plan is reported the same way, with no test summary,
 and its verification error ends the run after that report.
 
+Once the build has finished, a compiler error on stderr, such as a doctest
+rustdoc rejected, is reported as test output, not as a build failure. A run
+that failed with no test summary and no failing test named says so, then
+shows stderr and what the tests printed.
+
 When an undefined symbol is rooted at the failing crate and an object that
 references it is an `.rcgu.o` codegen unit, brokkr suspects a stale
 incremental cache. Every build-error report then names the fix after the

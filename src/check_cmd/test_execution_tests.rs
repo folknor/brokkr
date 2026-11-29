@@ -366,6 +366,16 @@ mod serial_stdout_tests {
         let rendered = report(&stdout, "");
         assert!(!rendered.contains("tool FAILED print"), "{rendered}");
     }
+
+    #[test]
+    fn a_stderr_error_block_after_a_confirmed_build_keeps_the_test_part() {
+        let stdout = format!("{FINISHED}\nrunning 1 test\ntest src/lib.rs - a (line 1) ... ok\n");
+        let stderr = "error[E0425]: cannot find value `x` in this scope\n --> src/lib.rs:3:13\n\nerror: doctest failed, to rerun pass `--doc`\n";
+        let rendered = report(&stdout, stderr);
+        assert!(rendered.contains("no test summary"), "{rendered}");
+        assert!(rendered.contains("test src/lib.rs - a (line 1) ... ok"), "{rendered}");
+        assert!(rendered.contains("error[E0425]"), "{rendered}");
+    }
 }
 
 #[cfg(test)]

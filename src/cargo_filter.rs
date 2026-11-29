@@ -104,9 +104,9 @@ fn format_clippy_for(output: &str, tool: &str) -> Option<String> {
 
 /// Format a `cargo test` run that died in the build phase: the clippy-style
 /// one-line diagnostics labeled as `cargo test` - the command that actually
-/// ran - plus [`linker_failure_detail`] when applicable. Shared by
-/// [`crate::test_runner::filter_test`]'s compile-error branch and `brokkr test`'s BUILD FAILED
-/// reporter, so both paths label the failure identically.
+/// ran - plus [`linker_failure_detail`] when applicable. Used by `brokkr
+/// test`'s BUILD FAILED reporter. The check lanes' test renderer never calls
+/// it: they reach that renderer only after the build phase ended.
 pub(crate) fn filter_test_build_failure(stderr: &str) -> String {
     format_cargo_build_failure(
         stderr,
@@ -401,7 +401,6 @@ mod tests {
         clippy::useless_vec
     )]
     use super::*;
-    use crate::test_runner::filter_test;
 
     fn formatted_clippy(output: &str) -> String {
         format_clippy_for(output, "cargo clippy")
@@ -429,7 +428,7 @@ error: linking with `clang` failed: exit status: 1
 
 error: could not compile `broadarrow-web-bridge` (lib test) due to 1 previous error
 ";
-        let result = filter_test("", stderr);
+        let result = filter_test_build_failure(stderr);
         assert!(
             result.contains("Undefined symbol broadarrow_web_bridge::tests::sample_identity"),
             "got: {result}"
@@ -451,7 +450,7 @@ error: linking with `cc` failed: exit status: 1
 
 error: could not compile `mycrate` (bin \"mycrate\") due to 1 previous error
 ";
-        let result = filter_test("", stderr);
+        let result = filter_test_build_failure(stderr);
         assert!(
             result.contains("undefined reference to `sqlite3_open'"),
             "got: {result}"
@@ -485,7 +484,7 @@ error: linking with `clang` failed: exit status: 1
 
 error: could not compile `mycrate` (lib) due to 1 previous error
 ";
-        let result = filter_test("", stderr);
+        let result = filter_test_build_failure(stderr);
         assert!(
             result.contains("invalid linker name in argument '-fuse-ld=lld'"),
             "got: {result}"
@@ -557,7 +556,7 @@ error: linking with `clang` failed: exit status: 1
 
 error: could not compile `second` (lib test) due to 1 previous error
 ";
-        let result = filter_test("", stderr);
+        let result = filter_test_build_failure(stderr);
         assert!(
             result.contains("brokkr clean --cargo second"),
             "got: {result}"

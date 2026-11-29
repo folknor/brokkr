@@ -1393,6 +1393,20 @@ and a failed `brokkr test` harness build replay their non-record stdout the
 same way, after their stderr. The parallel and isolated lanes launch test
 binaries directly, so their stdout holds no cargo records to drop.
 
+The test renderer never reads stderr as a build failure; whether the build
+phase ended is the caller's routing decision. The serial lane routes there
+once a terminator confirmed the build (which a lookalike terminator can
+fake, as above) or a summary exists, the parallel and isolated lanes on
+binaries already built. Reading an error block on stderr as a build failure
+there labelled a doctest's or a test tool's error a build failure and
+dropped the test part. When no suite printed a summary and no failure is
+attributable, the renderer headlines a run that failed with no test summary
+(never zero failures, a count it did not observe) and replays all of stderr
+and the test part. Cargo's per-target wrappers
+`error: test failed` and `error: doctest failed` both count as a harness
+failure beside a passing summary. The parallel lane adds a signalled
+binary's stderr tail unless the report already replayed all of stderr.
+
 stderr, when it holds an `error` block, prints every error block the list
 doesn't already have, plus a trailer counting the warnings withheld
 (`script_check`'s `rustc` rule). The rules for blocks are:

@@ -1,16 +1,13 @@
 //! Libtest output parsing and compact test failure rendering.
 //!
 //! This belongs with test execution: it interprets harness suites, panic
-//! output, and cargo's test-process failure wrapper. It reads no Cargo JSON.
-//! When stdout has no `test result:` line, `filter_test` uses `rustc_text` to
-//! look for build failure evidence on stderr and hands matching cases to
-//! `cargo_filter::filter_test_build_failure`, a rustc-text renderer. The
-//! serial check path reads Cargo JSON from the build part of stdout itself
-//! before calling the test renderer.
+//! output, and cargo's test-process failure wrapper. It reads no Cargo JSON
+//! and never reads stderr as a build failure: whether the build phase ended
+//! is its callers' decision, and they report a build failure themselves.
 
 use std::path::Path;
 
-use crate::rustc_text::{self, BlockKind, Level};
+use crate::rustc_text::{self, BlockKind};
 
 // --- Shared test output parser ---
 
@@ -551,29 +548,15 @@ fn flush_parsed_failure(
 ///   FAILED foo::test_c src/lib.rs:20:9 something went wrong
 /// ```
 ///
-/// On compilation error (no test results):
-/// Falls back to `cargo_filter::filter_test_build_failure` to show the build errors.
-pub(crate) fn filter_test(stdout: &str, stderr: &str) -> String {
-    // Compilation failure - no test results, just build errors.
-    let has_test_result = stdout.lines().any(|l| l.starts_with("test result:"));
-    let has_compile_error = rustc_text::rustc_blocks(stderr).iter().any(|block| {
-        block.level == Level::Error
-            && !block
-                .text
-                .lines()
-                .next()
-                .unwrap_or("")
-                .contains("test run failed")
-            && matches!(
-                rustc_text::classify_block(block),
-                BlockKind::Finding | BlockKind::FailureSummary
-            )
-    });
-
-    if !has_test_result && has_compile_error {
-        return crate::cargo_filter::filter_test_build_failure(stderr);
-    }
-
+/// With no summary and no attributable failure it headlines a run that
+/// failed with no test summary and keeps both streams.
+///
+/// It never reads stderr as a build failure. The serial lane routes here only
+/// once a build-finished record confirmed the build (or a summary exists), and
+/// the parallel and isolated lanes launch already built binaries, so the
+/// phase decision is the caller's; an error block on stderr is replayed as
+/// evidence, not labelled. Each caller reports its own build failures.
+pub(crate) fn filter_test(stdout: &str, stderr: &str) -> TestReport {
     let lines: Vec<&str> = stdout.lines().collect();
     let parsed = parse_test_output(&lines);
 
@@ -596,13 +579,13 @@ pub(crate) fn filter_test(stdout: &str, stderr: &str) -> String {
     // "all passed" summary is how a red run reads as green-ish.
     if parsed.failures.is_empty() && parsed.failed == 0 && parsed.suites > 0 {
         if harness_failure {
-            return format!(
+            return TestReport::condensed(format!(
                 "{} - but the test process exited non-zero:\n{}",
                 format_test_summary(&parsed),
                 harness_failure_excerpt(stderr),
-            );
+            ));
         }
-        return format_test_summary(&parsed);
+        return TestReport::condensed(format_test_summary(&parsed));
     }
 
     // Parser found no failures. Surface a FAILED line the parser missed, or
@@ -622,14 +605,29 @@ pub(crate) fn filter_test(stdout: &str, stderr: &str) -> String {
                 }
                 raw.push_str(stdout);
             }
-            return raw;
+            return TestReport {
+                text: raw,
+                replays_stderr: true,
+            };
         }
-        if harness_failure {
-            return format!(
-                "cargo test: the test process exited non-zero:\n{}",
-                harness_failure_excerpt(stderr),
-            );
+        // Every suite that printed a summary passed was handled above, so
+        // here no suite reported one. Zero failures is not a count the
+        // renderer observed, so the headline says so and both streams follow:
+        // the reason (a rustdoc error behind `error: doctest failed`, a
+        // binary's own fatal message, a harness wrapper) is on one of them.
+        // Stderr replays whole: a direct launch has no cargo progress to
+        // strip, and its own `Running ...` line may be the reason.
+        let mut out = "cargo test: the run failed with no test summary".to_owned();
+        for stream in [stderr.trim(), stdout.trim()] {
+            if !stream.is_empty() {
+                out.push('\n');
+                out.push_str(stream);
+            }
         }
+        return TestReport {
+            text: out,
+            replays_stderr: true,
+        };
     }
 
     // Failures present - format as one-liners. A harness killed by a signal
@@ -642,7 +640,25 @@ pub(crate) fn filter_test(stdout: &str, stderr: &str) -> String {
         out.push_str("\n  ");
         out.push_str(&crash);
     }
-    out
+    TestReport::condensed(out)
+}
+
+/// What [`filter_test`] renders, and whether it replayed the whole of stderr,
+/// so a caller that would add a stderr tail of its own knows the tail is
+/// already there. An excerpt does not count: it drops lines a tail keeps.
+#[derive(Debug)]
+pub(crate) struct TestReport {
+    pub(crate) text: String,
+    pub(crate) replays_stderr: bool,
+}
+
+impl TestReport {
+    fn condensed(text: String) -> Self {
+        Self {
+            text,
+            replays_stderr: false,
+        }
+    }
 }
 
 /// The harnesses a run lost to a signal, from cargo's own "process didn't
@@ -692,6 +708,7 @@ fn stderr_has_harness_failure(stderr: &str) -> bool {
     stderr.lines().any(|l| {
         let t = l.trim_start();
         t.starts_with("error: test failed")
+            || t.starts_with("error: doctest failed")
             || t.starts_with("process didn't exit successfully")
             || t.contains("(signal:")
             || t.contains("non-unwinding panic")
@@ -861,7 +878,7 @@ test utils::test_c ... ok
 
 test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
 ";
-        let result = filter_test(stdout, "");
+        let result = filter_test(stdout, "").text;
         assert_eq!(result, "cargo test: 15 passed (1 suite, 0.01s)");
     }
 
@@ -874,7 +891,7 @@ test result: ok. 50 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 running 30 tests
 test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
 ";
-        let result = filter_test(stdout, "");
+        let result = filter_test(stdout, "").text;
         assert_eq!(result, "cargo test: 80 passed (2 suites, 0.75s)");
     }
 
@@ -896,7 +913,7 @@ failures:
 
 test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
 ";
-        let result = filter_test(stdout, "");
+        let result = filter_test(stdout, "").text;
         assert!(result.contains("1 failure"), "got: {result}");
         assert!(result.contains("FAILED foo::test_b"), "got: {result}");
         // Should be one line per failure, not multi-line.
@@ -1189,7 +1206,7 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         );
 
         // ...and it survives the render, since that is what the user reads.
-        let rendered = filter_test(stdout, "");
+        let rendered = filter_test(stdout, "").text;
         assert!(rendered.contains("cargo test: 2 failures"), "{rendered}");
         assert!(
             rendered.contains("provider_hints_prioritize_binance_for_perpetuals"),
@@ -1228,26 +1245,65 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
     }
 
     #[test]
-    fn test_compile_error_falls_back() {
+    /// An error block on stderr after the build ended (a doctest rustdoc
+    /// rejected, a test tool's compiler run) is not read as a build failure:
+    /// the run headlines a missing summary and keeps both streams verbatim.
+    fn a_stderr_error_block_without_a_summary_keeps_both_streams() {
         let stderr = "\
 error[E0425]: cannot find value `missing_symbol` in this scope
- --> tests/foo.rs:3:13
+ --> src/lib.rs:3:13
   |
 3 |     let _ = missing_symbol;
   |             ^^^^^^^^^^^^^^ not found in this scope
 
-error: could not compile `pbfhogg` (test) due to 1 previous error
+error: doctest failed, to rerun pass `-p pbfhogg --doc`
 ";
-        let result = filter_test("", stderr);
-        assert!(result.contains("cargo test:"), "got: {result}");
-        assert!(result.contains("1 error,"), "got: {result}");
+        let stdout = "running 2 tests\ntest src/lib.rs - a (line 1) ... ok\n";
+        let report = filter_test(stdout, stderr);
+        let result = &report.text;
         assert!(
-            result.contains(
-                "error[E0425] tests/foo.rs:3:13 cannot find value `missing_symbol` in this scope"
-            ),
+            result.starts_with("cargo test: the run failed with no test summary\n"),
             "got: {result}"
         );
-        assert!(!result.contains("could not compile"), "got: {result}");
+        assert!(
+            result.contains("error[E0425]: cannot find value `missing_symbol` in this scope"),
+            "got: {result}"
+        );
+        assert!(result.contains("error: doctest failed"), "got: {result}");
+        assert!(
+            result.contains("test src/lib.rs - a (line 1) ... ok"),
+            "got: {result}"
+        );
+        assert!(!result.contains("0 failures"), "got: {result}");
+        assert!(report.replays_stderr);
+    }
+
+    #[test]
+    fn a_direct_launchs_own_running_line_survives_the_fallback() {
+        let result = filter_test("", "Running cleanup failed: permission denied\n").text;
+        assert!(result.contains("Running cleanup failed"), "got: {result}");
+    }
+
+    #[test]
+    fn a_failed_doctest_after_a_passing_suite_surfaces_its_wrapper() {
+        let stdout = "running 1 test\ntest a ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
+        let stderr = "error: doctest failed, to rerun pass `--doc`\n";
+        let result = filter_test(stdout, stderr).text;
+        assert!(result.contains("exited non-zero"), "got: {result}");
+        assert!(result.contains("error: doctest failed"), "got: {result}");
+    }
+
+    #[test]
+    fn an_empty_failed_run_never_headlines_zero_failures() {
+        let result = filter_test("", "").text;
+        assert_eq!(result, "cargo test: the run failed with no test summary");
+    }
+
+    #[test]
+    fn a_raw_replay_reports_that_it_carries_all_of_stderr() {
+        let report = filter_test("weird FAILED line\n", "boom\n");
+        assert!(report.replays_stderr);
+        assert!(report.text.contains("boom"), "got: {}", report.text);
     }
 
     // brokkr#207: a direct launch has no cargo crash line, so the abort
@@ -1291,7 +1347,7 @@ error: test failed, to rerun pass `-p piners-vm --test compiler`
 Caused by:
   process didn't exit successfully: `compiler-fd3c66bf0d4593bc --test-threads=1` (signal: 6, SIGABRT: process abort signal)
 ";
-        let result = filter_test(stdout, stderr);
+        let result = filter_test(stdout, stderr).text;
         assert!(result.contains("461 passed"), "got: {result}");
         assert!(result.contains("exited non-zero"), "got: {result}");
         assert!(
@@ -1369,7 +1425,7 @@ test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; 
 
     #[test]
     fn the_rendered_report_names_every_failing_test() {
-        let out = filter_test(ONE_DETAIL_TWO_NAMED, "error: test failed");
+        let out = filter_test(ONE_DETAIL_TWO_NAMED, "error: test failed").text;
         assert!(out.starts_with("cargo test: 2 failures"), "got: {out}");
         assert!(out.contains("FAILED alpha"), "got: {out}");
         assert!(out.contains("FAILED beta"), "got: {out}");
@@ -1384,7 +1440,7 @@ running 3 tests
 
 test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
 ";
-        let out = filter_test(stdout, "error: test failed, to rerun pass `-p a --test b`");
+        let out = filter_test(stdout, "error: test failed, to rerun pass `-p a --test b`").text;
         assert!(out.starts_with("cargo test: 2 failures"), "got: {out}");
         assert!(out.contains("libtest counted 2 failed"), "got: {out}");
         // The binary cargo names is the reader's only handle on the unnamed
@@ -1442,7 +1498,7 @@ error: test failed, to rerun pass `--test c_fail`
 Caused by:
   process didn't exit successfully: `/t/debug/deps/c_fail-99aa x` (exit status: 101)
 ";
-        let out = filter_test(stdout, stderr);
+        let out = filter_test(stdout, stderr).text;
         assert!(
             out.contains("CRASHED a_crash (signal: 6, SIGABRT: process abort signal)"),
             "{out}"

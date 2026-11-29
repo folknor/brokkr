@@ -43,11 +43,11 @@ Sites: `src/check_cmd/test_execution.rs` (`BuildVerifier::line`), `src/check_cmd
 A proc macro or wrapper that prints `{"reason":"build-finished","success":true}` to stdout before cargo's own settles the live gate on a partial stream. The comparison checks only that planned facts are present, so it can settle `Clean` while later jobs still build, and a support executable it hashes may still be rebuilt; the strict shim rehashes each admitted harness but not support or runtime facts. A doc-only lane with no planned harnesses or runtime fingerprint is the clearest case. The record has no provenance, so a fix needs a post-build boundary: the authenticated shim handshake is a candidate once every post-build writer is held and the stdout reader is drained before the gate settles. The report-side first-terminator readers (`SerialStdout::split`, `cargo_build_status`, `test_stdout_forwarder`) were ruled a reporting heuristic, and the captured build-only readers now take the last terminator.
 Reported by: BUG-195 spar (lateral), narrowed by the BUG-203 spar.
 
-## BUG-206 - The test renderer re-infers the build phase from stderr
+## BUG-212 - A failed doctest disappears behind an earlier named test failure
 
-Sites: `src/check_cmd/test_execution.rs` (`serial_failure_report`), `src/test_runner/output.rs` (`filter_test`).
-After a confirmed serial build with no test summary, `filter_test` still takes its stderr-only build branch when stderr holds an error block (a doctest compile error, say) and drops the test part, though the caller knows the build phase ended.
-Reported by: BUG-195 spar (lateral).
+Sites: `src/test_runner/output.rs` (`filter_test`'s roster branch, `format_test_failures`).
+With `--no-fail-fast`, a suite can report a fully attributed failure and rustdoc can then fail before printing its own summary. The roster branch keeps stderr only for an attribution shortfall and names only signal crashes, so cargo's `error: doctest failed` wrapper and rustdoc's diagnostics are dropped from the report.
+Reported by: BUG-206 spar (lateral).
 
 ## BUG-210 - State writers under the checkout's `.brokkr` follow a tree-supplied symlink
 

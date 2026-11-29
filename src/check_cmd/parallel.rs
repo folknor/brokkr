@@ -769,14 +769,18 @@ fn report_runs(
                     sweep.label, run.label
                 ));
                 output::error(&run.command);
-                output::error(&test_runner::filter_test(&stdout, &stderr));
+                let report = test_runner::filter_test(&stdout, &stderr);
+                output::error(&report.text);
                 for reason in run.outcome.structural_reasons() {
                     output::error(&format!("test record: {reason}"));
                 }
                 // A direct launch has no cargo to print a crash line, so the
-                // filter above drops stderr; a binary ended by a signal (an
-                // abort guard, a destructor panic) said why at its end.
+                // filter above usually drops or excerpts stderr; a binary
+                // ended by a signal (an abort guard, a destructor panic) said
+                // why at its end. A report that replayed all of stderr has
+                // the tail already.
                 if run.outcome.signalled()
+                    && !report.replays_stderr
                     && let Some(tail) = test_runner::signal_stderr_tail(&stderr, SIGNAL_STDERR_LINES)
                 {
                     output::error(&tail);
