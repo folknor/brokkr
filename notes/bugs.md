@@ -43,12 +43,6 @@ Sites: `src/check_cmd/test_execution.rs` (`BuildVerifier::line`), `src/check_cmd
 A proc macro or wrapper that prints `{"reason":"build-finished","success":true}` to stdout before cargo's own settles the live gate on a partial stream. The comparison checks only that planned facts are present, so it can settle `Clean` while later jobs still build, and a support executable it hashes may still be rebuilt; the strict shim rehashes each admitted harness but not support or runtime facts. A doc-only lane with no planned harnesses or runtime fingerprint is the clearest case. The record has no provenance, so a fix needs a post-build boundary: the authenticated shim handshake is a candidate once every post-build writer is held and the stdout reader is drained before the gate settles. The report-side first-terminator readers (`SerialStdout::split`, `cargo_build_status`, `test_stdout_forwarder`) were ruled a reporting heuristic, and the captured build-only readers now take the last terminator.
 Reported by: BUG-195 spar (lateral), narrowed by the BUG-203 spar.
 
-## BUG-204 - A failed build verification skips the serial failure report
-
-Sites: `src/check_cmd/test_execution.rs` (`gate_outcome`, `run_one_test_sweep`).
-When the build verifier ends in `GateState::Failed` (an undecodable `build-finished` `success` among its causes), `gate_outcome` returns its error before `serial_failure_report` runs, so the build diagnostics, the rest of stderr and the build tool's stdout are never shown beside it.
-Reported by: BUG-195 spar (lateral).
-
 ## BUG-206 - The test renderer re-infers the build phase from stderr
 
 Sites: `src/check_cmd/test_execution.rs` (`serial_failure_report`), `src/test_runner/output.rs` (`filter_test`).

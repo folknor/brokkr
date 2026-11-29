@@ -139,7 +139,7 @@ help: consider removing the dependency on `anyhow`
         let empty = ExecutionOutcome::default();
         assert_eq!(lane_verdict(&empty), LaneVerdict::Incomplete);
         let (errors, result) =
-            failed(serial_sweep_end(false, &empty, &stdout, &stderr, &owners(), CMD, "default"));
+            failed(serial_sweep_end(false, &empty, &stdout, &stderr, &owners(), CMD, "default", Ok(())));
         assert!(matches!(result, Ok(false)));
         assert_eq!(errors[0], CMD);
         let typed = &errors[1];
@@ -165,7 +165,7 @@ help: consider removing the dependency on `anyhow`
         let record = outcome(TestResult::Ok, true);
         assert_eq!(lane_verdict(&record), LaneVerdict::Pass);
         let stdout = format!("{FINISHED}\nrunning 1 test\ntest t ... ok\ntest result: ok. 1 passed\n");
-        let (errors, result) = failed(serial_sweep_end(false, &record, &stdout, "", &owners(), CMD, "u"));
+        let (errors, result) = failed(serial_sweep_end(false, &record, &stdout, "", &owners(), CMD, "u", Ok(())));
         assert!(matches!(result, Ok(false)));
         assert_eq!(errors[0], CMD);
         assert!(errors.len() >= 2, "{errors:?}");
@@ -177,7 +177,7 @@ help: consider removing the dependency on `anyhow`
         let record = outcome(TestResult::Ok, false);
         assert_eq!(lane_verdict(&record), LaneVerdict::Incomplete);
         let stdout = format!("{FINISHED}\ntest result: ok. 1 passed\n");
-        let (errors, result) = failed(serial_sweep_end(true, &record, &stdout, "", &owners(), CMD, "u"));
+        let (errors, result) = failed(serial_sweep_end(true, &record, &stdout, "", &owners(), CMD, "u", Ok(())));
         assert!(matches!(result, Ok(false)));
         assert_eq!(
             errors.last().map(String::as_str),
@@ -190,7 +190,7 @@ help: consider removing the dependency on `anyhow`
         let record = outcome(TestResult::TimedOut, true);
         assert_eq!(lane_verdict(&record), LaneVerdict::BudgetBlown);
         let stdout = format!("{FINISHED}\ntest t ... FAILED\ntest result: FAILED. 0 passed; 1 failed\n");
-        let (errors, result) = failed(serial_sweep_end(false, &record, &stdout, "", &owners(), CMD, "u"));
+        let (errors, result) = failed(serial_sweep_end(false, &record, &stdout, "", &owners(), CMD, "u", Ok(())));
         let message = "a test execution exceeded its deadline in sweep 'u'";
         assert!(matches!(result, Err(DevError::Reported(ref m)) if m == message));
         assert_eq!(errors[0], CMD);
@@ -202,11 +202,38 @@ help: consider removing the dependency on `anyhow`
         let record = outcome(TestResult::Ok, true);
         let stdout = format!("{MEMBER_WARNING}\n{DEP_WARNING}\n{FINISHED}\ntest result: ok. 1 passed\n");
         let SerialSweepEnd::Green(diagnostics) =
-            serial_sweep_end(true, &record, &stdout, MANIFEST_LINT, &owners(), CMD, "u")
+            serial_sweep_end(true, &record, &stdout, MANIFEST_LINT, &owners(), CMD, "u", Ok(()))
         else {
             panic!("a passing sweep must be green");
         };
         assert_eq!(diagnostics.len(), 3, "{diagnostics:?}");
+    }
+
+    #[test]
+    fn a_failed_gate_ends_the_run_after_the_report() {
+        // A typed pass and a clean exit, but the build could not be verified:
+        // the command and what cargo printed lead, then the gate's error ends
+        // the run.
+        let record = outcome(TestResult::Ok, true);
+        let stdout = format!("{ERROR}\ntool print\n{FINISHED}\ntest result: ok. 1 passed\n");
+        let gate = Err(DevError::Build("unverified".into()));
+        let (errors, result) =
+            failed(serial_sweep_end(true, &record, &stdout, "", &owners(), CMD, "u", gate));
+        assert!(matches!(result, Err(DevError::Build(ref m)) if m == "unverified"));
+        assert_eq!(errors[0], CMD);
+        assert!(errors.iter().any(|e| e.contains("cannot find value")), "{errors:?}");
+        assert!(errors.iter().any(|e| e == "tool print"), "{errors:?}");
+        // The tail replays raw; the renderer's summary never appears.
+        assert_eq!(errors.last().map(String::as_str), Some("test result: ok. 1 passed"));
+        assert!(!errors.iter().any(|e| e.contains("cargo test: 1 passed")), "{errors:?}");
+    }
+
+    #[test]
+    fn a_blown_budget_outranks_a_failed_gate() {
+        let record = outcome(TestResult::TimedOut, true);
+        let gate = Err(DevError::Build("unverified".into()));
+        let (_, result) = failed(serial_sweep_end(false, &record, "", "", &owners(), CMD, "u", gate));
+        assert!(matches!(result, Err(DevError::Reported(_))));
     }
 }
 
@@ -220,9 +247,28 @@ mod serial_stdout_tests {
     const FAILED_BUILD: &str = r#"{"reason":"build-finished","success":false}"#;
 
     fn report(stdout: &str, stderr: &str) -> String {
+        report_gated(stdout, stderr, true)
+    }
+
+    fn report_gated(stdout: &str, stderr: &str, gate_accepted: bool) -> String {
         let streams = SerialStdout::split(stdout);
         let diagnostics = crate::cargo_json::parse_cargo_diagnostics(streams.build);
-        serial_failure_report(&streams, &diagnostics, stderr).join("\n")
+        serial_failure_report(&streams, &diagnostics, stderr, gate_accepted).join("\n")
+    }
+
+    #[test]
+    fn a_refused_build_replays_its_output_without_a_test_headline() {
+        // A confirmed terminator and a summary-shaped tail, but the gate
+        // refused the build: nothing proves a harness ran, so the tail and
+        // stderr replay raw and the build tool's stdout is kept.
+        let stdout = format!("tool print\n{FINISHED}\ntest result: ok. 1 passed\n");
+        let stderr = "error: test failed, to rerun pass `--lib`\n";
+        let text = report_gated(&stdout, stderr, false);
+        assert!(text.contains("tool print"), "{text}");
+        assert!(text.contains("error: test failed"), "{text}");
+        assert!(text.contains("test result: ok. 1 passed"), "{text}");
+        assert!(!text.contains("exited non-zero"), "{text}");
+        assert!(!text.contains("cargo test:"), "{text}");
     }
 
     #[test]
@@ -2654,16 +2700,16 @@ mod build_gate_tests {
     fn the_gate_outcome_follows_the_claim() {
         let tap = LaneTap::new(42_002);
         let drift = GateState::Drift(vec!["x was rebuilt".into()]);
-        assert!(gate_outcome(&GateState::Clean, true, true, "u", &tap, "").is_ok());
-        assert!(gate_outcome(&GateState::BuildFailed, true, false, "u", &tap, "").is_ok());
-        assert!(gate_outcome(&GateState::BuildFailed, false, true, "u", &tap, "").is_err());
-        assert!(gate_outcome(&GateState::Pending, true, false, "u", &tap, "").is_ok(), "cargo's own failure");
-        assert!(gate_outcome(&drift, true, true, "u", &tap, "").is_err());
-        assert!(gate_outcome(&GateState::Expired, true, true, "u", &tap, "").is_err());
-        assert!(gate_outcome(&GateState::Pending, true, true, "u", &tap, "").is_err());
-        assert!(gate_outcome(&drift, false, true, "u", &tap, "").is_ok());
-        assert!(gate_outcome(&GateState::Expired, false, true, "u", &tap, "").is_ok());
-        assert!(gate_outcome(&GateState::Failed("gone".into()), false, true, "u", &tap, "").is_err());
+        assert!(gate_outcome(&GateState::Clean, true, true, "u", &tap).is_ok());
+        assert!(gate_outcome(&GateState::BuildFailed, true, false, "u", &tap).is_ok());
+        assert!(gate_outcome(&GateState::BuildFailed, false, true, "u", &tap).is_err());
+        assert!(gate_outcome(&GateState::Pending, true, false, "u", &tap).is_ok(), "cargo's own failure");
+        assert!(gate_outcome(&drift, true, true, "u", &tap).is_err());
+        assert!(gate_outcome(&GateState::Expired, true, true, "u", &tap).is_err());
+        assert!(gate_outcome(&GateState::Pending, true, true, "u", &tap).is_err());
+        assert!(gate_outcome(&drift, false, true, "u", &tap).is_ok());
+        assert!(gate_outcome(&GateState::Expired, false, true, "u", &tap).is_ok());
+        assert!(gate_outcome(&GateState::Failed("gone".into()), false, true, "u", &tap).is_err());
     }
 
     /// The serial lane's target args are the one spelling its preparation

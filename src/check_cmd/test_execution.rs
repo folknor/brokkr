@@ -321,20 +321,31 @@ impl<'a> SerialStdout<'a> {
 /// build, the report is the typed diagnostics, the rest of stderr, those
 /// lines and any test part as raw text; a confirmed build keeps its test
 /// part rendered even beside a build error, since that error is a decoder's.
+///
+/// `gate_accepted` is false when the build gate failed the sweep (an
+/// unverifiable or unplanned build, a refused harness). Such a build is
+/// reported as unconfirmed whatever its terminator says, and its output is
+/// always replayed raw: a refused harness never ran, and no typed signal
+/// (activity can come from a build tool's lookalike libtest events on
+/// cargo's stdout) proves a summary in the tail is an admitted harness's, so
+/// the test renderer would headline a run that may not have happened.
 fn serial_failure_report(
     streams: &SerialStdout<'_>,
     diagnostics: &[crate::diagnostic::Diagnostic],
     stderr: &str,
+    gate_accepted: bool,
 ) -> Vec<String> {
     let mut out = Vec::new();
     // Only a test binary writes a real summary; a build tool's lookalike
     // ahead of the terminator does not count.
-    let has_test_summary = streams.tests.lines().any(|line| line.starts_with("test result:"));
+    let has_test_summary =
+        gate_accepted && streams.tests.lines().any(|line| line.starts_with("test result:"));
     if streams.status == Some(Err(())) {
         out.push("cargo reported a malformed build-finished record".to_owned());
     }
+    let build_confirmed = gate_accepted && streams.build_confirmed();
     let has_compile_error = diagnostics.iter().any(crate::diagnostic::Diagnostic::is_error);
-    let build_stdout = (!streams.build_confirmed() || has_compile_error)
+    let build_stdout = (!build_confirmed || has_compile_error)
         .then(|| crate::cargo_json::non_record_lines(streams.build))
         .filter(|text| !text.trim().is_empty())
         .map(|text| text.trim_end().to_owned());
@@ -343,7 +354,7 @@ fn serial_failure_report(
     {
         out.push(rendered);
     }
-    if !has_test_summary && !streams.build_confirmed() {
+    if !has_test_summary && !build_confirmed {
         // No summary and no confirmed build: the build report leads, since
         // handing the renderer a usually empty test part would headline zero
         // failures for a build cargo said failed. A tail after an undecodable
@@ -379,10 +390,15 @@ enum SerialSweepEnd {
 /// The end of a serial sweep, decided from what the run left: cargo's exit,
 /// the typed record (the verdict derived from it here, so no caller can pair
 /// a record with a verdict it would not yield) and the captured streams.
-/// Either a non-zero exit or a typed verdict short of a pass fails it. The
-/// failure is the failing command, [`serial_failure_report`] over
+/// Either a non-zero exit, a typed verdict short of a pass or a build gate
+/// error ([`gate_outcome`]'s, `Ok` when ungated) fails it. The failure is
+/// the failing command, [`serial_failure_report`] over
 /// [`owned_build_diagnostics`], every structural reason a red test does not
-/// state, then the verdict's own line; a blown budget ends the run.
+/// state, then the verdict's own line. A blown budget ends the run with its
+/// own error; otherwise a gate error ends it, printed by the caller's caller
+/// after this report, so a build that failed its verification still shows
+/// what cargo printed.
+#[allow(clippy::too_many_arguments)]
 fn serial_sweep_end(
     success: bool,
     outcome: &test_runner::ExecutionOutcome,
@@ -391,15 +407,16 @@ fn serial_sweep_end(
     owners: &crate::diagnostic::OwnerIndex,
     full_command: &str,
     unit: &str,
+    gate: Result<(), DevError>,
 ) -> SerialSweepEnd {
     let verdict = test_runner::lane_verdict(outcome);
     let streams = SerialStdout::split(stdout);
     let diagnostics = owned_build_diagnostics(streams.build, stderr, owners);
-    if success && verdict == test_runner::LaneVerdict::Pass {
+    if success && verdict == test_runner::LaneVerdict::Pass && gate.is_ok() {
         return SerialSweepEnd::Green(diagnostics);
     }
     let mut errors = vec![full_command.to_owned()];
-    errors.extend(serial_failure_report(&streams, &diagnostics, stderr));
+    errors.extend(serial_failure_report(&streams, &diagnostics, stderr, gate.is_ok()));
     // A red test speaks for itself; a broken record does not, and cargo's
     // summary above can read all green while it fails the sweep.
     for reason in outcome.structural_reasons() {
@@ -413,12 +430,16 @@ fn serial_sweep_end(
         test_runner::LaneVerdict::BudgetBlown => {
             let message = format!("a test execution exceeded its deadline in sweep '{unit}'");
             errors.push(message.clone());
-            Err(DevError::Reported(message))
+            return SerialSweepEnd::Failed {
+                errors,
+                result: Err(DevError::Reported(message)),
+            };
         }
         test_runner::LaneVerdict::Pass
         | test_runner::LaneVerdict::Fail
         | test_runner::LaneVerdict::Stopped => Ok(false),
     };
+    let result = gate.and(result);
     SerialSweepEnd::Failed { errors, result }
 }
 
@@ -894,33 +915,33 @@ impl BuildVerifier {
 /// - Otherwise the lane's inventory no longer describes it: a drift was
 ///   recorded when it was found, an expiry when a connection waited it out;
 ///   a cargo that succeeded with no build stream at all is recorded here.
+///
+/// It prints no failure itself: an error is the sweep's ending, which
+/// [`serial_sweep_end`] reports after the failing command and what cargo
+/// printed.
 fn gate_outcome(
     state: &crate::test_runner::GateState,
     strict: bool,
     cargo_succeeded: bool,
     unit: &str,
     tap: &LaneTap,
-    full_command: &str,
 ) -> Result<(), DevError> {
     use crate::test_runner::GateState as G;
     match state {
         G::Clean => Ok(()),
         G::BuildFailed if !cargo_succeeded => Ok(()),
         G::BuildFailed => Err(DevError::Build(format!(
-            "cargo reported a failed build but exited successfully for: {full_command}"
+            "test {unit}: cargo reported a failed build but exited successfully"
         ))),
         G::Pending | G::Received if !cargo_succeeded => Ok(()),
         G::Failed(detail) => Err(DevError::Build(format!(
             "test {unit}: the build could not be verified against the plan: {detail}"
         ))),
-        other if strict => {
-            output::error(full_command);
-            Err(DevError::Build(format!(
+        other if strict => Err(DevError::Build(format!(
                 "sweep '{unit}': {}. Its harnesses were refused before any of its tests ran: the run \
                  would execute binaries the plan never enumerated.",
                 other.describe()
-            )))
-        }
+            ))),
         G::Drift(drift) => {
             output::detail(&format!("test {unit}: {}; its inventory is unavailable", superseded_reason(drift)));
             Ok(())
@@ -1294,11 +1315,15 @@ fn run_one_test_sweep(
         )));
     }
 
-    if let Some(gate) = &gate {
-        gate_outcome(&gate.state(), strict, captured.success(), &unit, observe.tap, &full_command)?;
-    }
+    // Judged here, before the missing-stream journal and the lane's close,
+    // but held: a gate error still ends the sweep after its report.
+    let gate_result = match &gate {
+        Some(gate) => gate_outcome(&gate.state(), strict, captured.success(), &unit, observe.tap),
+        None => Ok(()),
+    };
 
     if captured.success()
+        && gate_result.is_ok()
         && matches!(verdict, test_runner::LaneVerdict::Pass | test_runner::LaneVerdict::Incomplete)
     {
         observe.missing_streams();
@@ -1311,6 +1336,7 @@ fn run_one_test_sweep(
         owners,
         &full_command,
         &unit,
+        gate_result,
     ) {
         SerialSweepEnd::Green(diagnostics) => diagnostics,
         SerialSweepEnd::Failed { errors, result } => {

@@ -1382,8 +1382,13 @@ whenever the build is unconfirmed (no terminator, or one not reading
 and stderr when those replace the test report, otherwise after the
 diagnostics and ahead of the test report. In that build-side excerpt, a line recognised as a
 record or reported as malformed stays out whoever wrote it; a broken line the decoder does not take for a
-record is ordinary output. A build verifier that fails the run reports its
-own error instead. A failed support pre-build, in check and in `brokkr test`,
+record is ordinary output. When the build gate fails the sweep (an
+unverifiable build, a strict refusal, a failed build cargo exited zero on),
+the same report runs with the build treated as unconfirmed whatever its
+terminator says, so stderr, the build-side lines and the test part replay raw
+and no test summary is rendered: no typed signal proves a summary in the tail
+came from an admitted harness. The gate's error then ends the run, after the
+failing command and that report; a blown deadline keeps its own error. A failed support pre-build, in check and in `brokkr test`,
 and a failed `brokkr test` harness build replay their non-record stdout the
 same way, after their stderr. The parallel and isolated lanes launch test
 binaries directly, so their stdout holds no cargo records to drop.
