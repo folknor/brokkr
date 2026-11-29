@@ -58,8 +58,8 @@ use super::{
     StreamTap, StrictPlan, TestTracker, WATCHDOG_POLL,
 };
 use crate::child_env::{
-    HARNESS_EXEC_UNSET, HARNESS_SOCKET_ENV, HARNESS_STRICT_ENV, RUNNER_ENV_PREFIX,
-    RUNNER_ENV_SUFFIX,
+    HARNESS_EXEC_UNSET, HARNESS_GATED_ENV, HARNESS_SOCKET_ENV, HARNESS_STRICT_ENV,
+    RUNNER_ENV_PREFIX, RUNNER_ENV_SUFFIX,
 };
 use crate::error::DevError;
 use crate::maintenance::{Candidate, Location, Scan};
@@ -208,6 +208,10 @@ const DECLINE: u8 = 3;
 /// State shared by the session owner, acceptor, watchdog, and drains.
 struct SessionState {
     cargo_pid: AtomicU32,
+    /// The root cargo's start time, read while brokkr holds its unreaped
+    /// child; 0 when unread. A gated or strict session sanctions a non-direct
+    /// peer only when its ancestry reaches this generation.
+    cargo_start: AtomicU64,
     admissions: Mutex<Admissions>,
     /// (pid, starttime) of every accepted peer: once per process identity,
     /// never refusing a recycled pid.
@@ -273,8 +277,8 @@ fn accept_scoped<'scope>(
         let deadline = Instant::now() + HELLO_TIMEOUT;
         let worker_state = Arc::clone(state);
         match thread::Builder::new().spawn_scoped(scope, move || {
-            if let Err(refusal) = accept_before(&stream, &worker_state, deadline) {
-                refuse(&stream, &refusal, &worker_state);
+            if let Err(rejection) = accept_before(&stream, &worker_state, deadline) {
+                answer(&stream, &rejection, &worker_state);
             }
         }) {
             Ok(worker) => workers.push(worker),
@@ -361,6 +365,7 @@ impl Session {
             acceptor: Cell::new(None),
             state: Arc::new(SessionState {
                 cargo_pid: AtomicU32::new(0),
+                cargo_start: AtomicU64::new(0),
                 admissions: Mutex::new(Admissions::default()),
                 seen: Mutex::new(HashSet::new()),
                 accepting: Arc::new(AtomicBool::new(true)),
@@ -382,6 +387,11 @@ impl Session {
         self.paths.rustdoc.clone()
     }
     pub(super) fn set_cargo_pid(&self, pid: u32) {
+        // The caller holds cargo unreaped, so this pid still names it.
+        let start = Pid::new(pid)
+            .and_then(|pid| ProcStat::read(pid).ok())
+            .map_or(0, |stat| stat.start().get());
+        self.state.cargo_start.store(start, Ordering::Release);
         self.state.cargo_pid.store(pid, Ordering::Release);
     }
 
@@ -752,7 +762,47 @@ impl Refusal {
 /// the shared stream, as it always has; a strict one refuses it (the shim then
 /// exits) and records why, because a harness that cannot be attributed cannot
 /// be accounted for. A closing or stopped session refuses in either mode.
+///
+/// A gated permissive session sends nothing to the shared stream ahead of its
+/// gate: an established direct child waits the gate out first, and a peer of
+/// unknown ancestry is refused, since it may be a direct child the gate holds.
+fn answer(stream: &UnixStream, rejection: &Rejection, s: &SessionState) {
+    refuse_as(stream, &rejection.refusal, rejection.direct, s);
+}
+
+/// [`refuse_as`] for a peer established as cargo's direct child.
+#[cfg(test)]
 fn refuse(stream: &UnixStream, refusal: &Refusal, s: &SessionState) {
+    refuse_as(stream, refusal, true, s);
+}
+
+fn refuse_as(stream: &UnixStream, refusal: &Refusal, direct: bool, s: &SessionState) {
+    let mut refusal = refusal;
+    let closing = Refusal::SessionClosing;
+    if matches!(refusal, Refusal::NotCargoChild) {
+        // Proven nested (or an ungated session): no gate wait, but nothing
+        // affirmative once the session closes or a weighty session stops.
+        if admits_nothing(s) {
+            refusal = &closing;
+        }
+    } else if s.strict.is_none() && s.gate.is_some() && !matches!(refusal, Refusal::SessionClosing)
+    {
+        if direct {
+            if await_verified_build(s).is_err() || admits_nothing(s) {
+                refusal = &closing;
+            }
+        } else {
+            if let Err(e) = send_verdict(stream, REFUSE, None) {
+                output::detail(&format!("could not send harness refusal: {e}"));
+            }
+            s.context.warn(&format!(
+                "a test harness of unknown ancestry was refused on a gated session: {}",
+                refusal.detail()
+            ));
+            record_refusal(s, refusal);
+            return;
+        }
+    }
     if matches!(refusal, Refusal::SessionClosing) {
         // A closing session or a stop refuses in either mode: a permissive
         // shim runs its program on a dropped connection or a PASSTHROUGH, and
@@ -764,12 +814,7 @@ fn refuse(stream: &UnixStream, refusal: &Refusal, s: &SessionState) {
             // write for a cancelled admission.
             return;
         }
-        if let Some(sink) = s.sink.as_ref()
-            && let Some(refusal) = refusal.observation()
-        {
-            StreamTap::new(sink, StreamSource::Process)
-                .emit(ObsEvent::AttributionRefused { refusal });
-        }
+        record_refusal(s, refusal);
         return;
     }
     if matches!(refusal, Refusal::NotCargoChild) {
@@ -791,6 +836,10 @@ fn refuse(stream: &UnixStream, refusal: &Refusal, s: &SessionState) {
             )),
         }
     }
+    record_refusal(s, refusal);
+}
+
+fn record_refusal(s: &SessionState, refusal: &Refusal) {
     if let Some(sink) = s.sink.as_ref()
         && let Some(refusal) = refusal.observation()
     {
@@ -897,25 +946,125 @@ fn await_verified_build(s: &SessionState) -> Result<(), Refusal> {
 
 #[cfg(test)]
 fn accept_one(stream: &UnixStream, s: &Arc<SessionState>) -> Result<(), Refusal> {
-    accept_before(stream, s, Instant::now() + HELLO_TIMEOUT)
+    accept_before(stream, s, Instant::now() + HELLO_TIMEOUT).map_err(|r| r.refusal)
+}
+
+/// A refusal and whether the peer had been established as the root cargo's
+/// direct child when it arose. On a gated session only an established direct
+/// child may wait out the gate and then fall back to the shared stream; a
+/// peer of unknown ancestry could be a direct child that the gate must hold.
+struct Rejection {
+    refusal: Refusal,
+    direct: bool,
+}
+
+impl From<Refusal> for Rejection {
+    fn from(refusal: Refusal) -> Self {
+        Self {
+            refusal,
+            direct: true,
+        }
+    }
+}
+
+impl Rejection {
+    fn unestablished(refusal: Refusal) -> Self {
+        Self {
+            refusal,
+            direct: false,
+        }
+    }
+}
+
+/// The longest parent chain a nesting proof walks before giving up.
+const MAX_ANCESTRY: usize = 64;
+
+/// Whether `peer`, which is not the root cargo's child, provably descends from
+/// the root cargo generation through at least one other process. A parent
+/// mismatch alone proves nothing: Linux reparents a dying cargo's children
+/// before cargo reads as a zombie, so an orphaned direct shim can look like a
+/// nested one. Any unreadable link, a parent younger than its child (a reused
+/// pid) or a chain that ends elsewhere is no proof.
+fn nested_under_cargo(s: &SessionState, peer: &ProcStat) -> bool {
+    let (Some(root), start) = (
+        Pid::new(s.cargo_pid.load(Ordering::Acquire)),
+        s.cargo_start.load(Ordering::Acquire),
+    ) else {
+        return false;
+    };
+    if start == 0 {
+        return false;
+    }
+    let mut child_start = peer.start().get();
+    let mut parent = peer.parent();
+    for _ in 0..MAX_ANCESTRY {
+        let Some(pid) = parent else {
+            return false;
+        };
+        let Ok(stat) = ProcStat::read(pid) else {
+            return false;
+        };
+        if stat.start().get() > child_start {
+            return false;
+        }
+        if pid == root {
+            return stat.start().get() == start && !matches!(stat.state(), 'Z' | 'X');
+        }
+        child_start = stat.start().get();
+        parent = stat.parent();
+    }
+    false
+}
+
+/// Whether the session answers nothing affirmative now: it is closing, or a
+/// stop arrived on a session (strict or gated) whose verdicts carry weight.
+fn admits_nothing(s: &SessionState) -> bool {
+    !s.accepting.load(Ordering::Acquire)
+        || ((s.strict.is_some() || s.gate.is_some()) && s.context.stop.is_requested())
 }
 
 fn accept_before(
     stream: &UnixStream,
     s: &Arc<SessionState>,
     deadline: Instant,
-) -> Result<(), Refusal> {
+) -> Result<(), Rejection> {
     // SO_PEERCRED supplies the kernel's PID at connect time. Check the direct
     // cargo parent before trusting a hello or touching the build gate.
-    let pid = peer_pid(stream).map_err(Refusal::AuthenticationIo)?;
-    let stat = ProcStat::read(pid).map_err(Refusal::AuthenticationIo)?;
+    let pid =
+        peer_pid(stream).map_err(|e| Rejection::unestablished(Refusal::AuthenticationIo(e)))?;
+    let stat =
+        ProcStat::read(pid).map_err(|e| Rejection::unestablished(Refusal::AuthenticationIo(e)))?;
     let root = Pid::new(s.cargo_pid.load(Ordering::Acquire));
     if root.is_none() || stat.parent() != root {
         // Nested shims write their hello first, including existing clients.
         // Drain it so closing the stream cannot discard their passthrough.
         recv_hello(stream, deadline).ok();
-        return Err(Refusal::NotCargoChild);
+        // A gated or strict session sanctions a non-direct peer only on
+        // proof of nesting, without waiting on the gate: a nested cargo under
+        // a build script must not hold up the build-finished it needs.
+        let weighty = s.strict.is_some() || s.gate.is_some();
+        if weighty && !nested_under_cargo(s, &stat) {
+            return Err(Rejection::unestablished(Refusal::AuthenticationIo(
+                io::Error::other(
+                    "a peer that is not cargo's direct child could not be traced to the \
+                     session's cargo through its ancestry",
+                ),
+            )));
+        }
+        return Err(Rejection::unestablished(Refusal::NotCargoChild));
     }
+    Ok(admit_direct(stream, s, deadline, pid, &stat, root)?)
+}
+
+/// Admit a peer established as the root cargo's direct child.
+fn admit_direct(
+    stream: &UnixStream,
+    s: &Arc<SessionState>,
+    deadline: Instant,
+    pid: Pid,
+    stat: &ProcStat,
+    root: Option<Pid>,
+) -> Result<(), Refusal> {
     let identity = stat.identity();
     let verified = authenticate_runner(pid, identity);
     let hello = recv_hello(stream, deadline).map_err(Refusal::HandshakeIo);
@@ -986,10 +1135,9 @@ fn accept_before(
     if !fresh {
         return Err(Refusal::DuplicateConnection);
     }
-    // A strict session admits nothing once a stop is requested, even after a
-    // clean verdict: the run is ending and certifies nothing past this point.
-    if !s.accepting.load(Ordering::Acquire) || (s.strict.is_some() && s.context.stop.is_requested())
-    {
+    // A strict or gated session admits nothing once a stop is requested, even
+    // after a settled gate: the run is ending and nothing may run past it.
+    if admits_nothing(s) {
         return Err(Refusal::SessionClosing);
     }
     // A strict decline waives execution, so only an acknowledged journal
@@ -1080,8 +1228,7 @@ fn hand_off_pipe(
             thread: handle,
         });
     }
-    if !s.accepting.load(Ordering::Acquire) || (s.strict.is_some() && s.context.stop.is_requested())
-    {
+    if admits_nothing(s) {
         return Err(Refusal::SessionClosing);
     }
     send_verdict(stream, ACCEPT, Some(writer.as_raw_fd())).map_err(Refusal::SessionIo)?;
@@ -1404,16 +1551,26 @@ fn recv_verdict(stream: &UnixStream) -> io::Result<Verdict> {
     // Limit the buffer to one descriptor without alignment padding. Linux
     // closes any excess descriptors and reports MSG_CTRUNC.
     let fd_message_len = unsafe { libc::CMSG_LEN(FD_SIZE) as usize };
-    msg.msg_controllen = fd_message_len;
-    match unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg, 0) } {
-        0 => {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "missing shim verdict",
-            ));
+    loop {
+        // An interrupted receive is not a missing verdict: retry it, so a
+        // signal cannot turn a live session's answer into a fallback exec.
+        msg.msg_controllen = fd_message_len;
+        msg.msg_flags = 0;
+        match unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg, 0) } {
+            0 => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "missing shim verdict",
+                ));
+            }
+            1 => break,
+            _ => {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
         }
-        1 => {}
-        _ => return Err(io::Error::last_os_error()),
     }
 
     // Take ownership before validating the status so a rejected reply also
@@ -1517,17 +1674,22 @@ enum ShimEnd {
 
 /// Obtain this harness's pipe if the run offers one, then exec the program.
 ///
-/// On a permissive session every way isolation can fail short of a pipe - no
-/// socket in the environment, a socket nobody answers, a passthrough verdict -
-/// execs the program unisolated on the stdout it already has. That is the
-/// doctest runtool (rustdoc captures its output) and any nested cargo. On a
-/// strict session only a passthrough verdict may do that; any failure to get a
-/// verdict, and a refusal, end the shim here instead, without the exec.
+/// On an ungated permissive session every way isolation can fail short of a
+/// pipe - no socket in the environment, a socket nobody answers, a passthrough
+/// verdict - execs the program unisolated on the stdout it already has. That
+/// is the doctest runtool (rustdoc captures its output) and any nested cargo.
+/// On a strict session, and on a gated one (whose build is still being
+/// compared when a lost verdict would let the program run), only a
+/// passthrough verdict may do that; any failure to get a verdict, and a
+/// refusal, end the shim here instead, without the exec. A listener that died
+/// mid-run, an admission worker that panicked or an interrupted receive would
+/// otherwise run a harness ahead of the gate.
 fn run_shim(role: u8, args: &[std::ffi::OsString], handshake: bool) -> ShimEnd {
     let Some((program, rest)) = args.split_first() else {
         return ShimEnd::Failed(io::Error::other("missing harness program"));
     };
     let strict = std::env::var_os(HARNESS_STRICT_ENV).is_some();
+    let gated = std::env::var_os(HARNESS_GATED_ENV).is_some();
     // A harness names the executable cargo asked it to run; a rustdoc names
     // the package directory cargo runs it for (cargo's own environment for
     // the doctest invocation), which a derived carrier admits it by.
@@ -1563,9 +1725,10 @@ fn run_shim(role: u8, args: &[std::ffi::OsString], handshake: bool) -> ShimEnd {
                 program.to_string_lossy()
             )));
         }
-        Err(e) if strict => {
+        Err(e) if strict || gated => {
+            let session = if strict { "strict" } else { "gated" };
             return ShimEnd::Failed(io::Error::other(format!(
-                "no verdict from the strict harness session ({e}); not running {} unisolated",
+                "no verdict from the {session} harness session ({e}); not running {} unisolated",
                 program.to_string_lossy()
             )));
         }
@@ -1602,15 +1765,29 @@ mod tests {
         const FIXTURE: &str = "BROKKR_HARNESS_SHIM_EXEC_TEST_CHILD";
         if std::env::var_os(FIXTURE).is_some() {
             let end = run_shim(ROLE_HARNESS, &["/usr/bin/env".into()], true);
+            let session = if std::env::var_os(HARNESS_STRICT_ENV).is_some() {
+                "strict"
+            } else {
+                "gated"
+            };
             assert!(matches!(end, ShimEnd::Failed(error)
-                if error.to_string().contains("no verdict from the strict harness session")));
+                if error.to_string().contains(&format!("no verdict from the {session} harness session"))));
             return;
         }
 
         let executable = std::env::current_exe().expect("test executable");
         let shim_runner = crate::rustflags::runner_env_var("shim-fixture");
         let plain_runner = crate::rustflags::runner_env_var("plain-fixture");
-        for strict in [None, Some(""), Some("0"), Some("1")] {
+        let cases = [
+            (None, None),
+            (Some(""), None),
+            (Some("0"), None),
+            (Some("1"), None),
+            (None, Some("")),
+            (None, Some("1")),
+        ];
+        for (strict, gated) in cases {
+            let execs = strict.is_none() && gated.is_none();
             let mut cmd = Command::new(&executable);
             cmd.args([
                 "--exact",
@@ -1626,18 +1803,18 @@ mod tests {
             if let Some(value) = strict {
                 cmd.env(HARNESS_STRICT_ENV, value);
             }
+            if let Some(value) = gated {
+                cmd.env(HARNESS_GATED_ENV, value);
+            }
             let output = cmd.output().expect("run shim fixture");
             let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(output.status.success(), "{strict:?}: {stdout}");
-            assert_eq!(stdout.contains("/fifo"), strict.is_none(), "{stdout}");
-            assert_eq!(
-                stdout.contains("other-runner"),
-                strict.is_none(),
-                "{stdout}"
-            );
+            assert!(output.status.success(), "{strict:?} {gated:?}: {stdout}");
+            assert_eq!(stdout.contains("/fifo"), execs, "{stdout}");
+            assert_eq!(stdout.contains("other-runner"), execs, "{stdout}");
             for key in [
                 HARNESS_SOCKET_ENV,
                 HARNESS_STRICT_ENV,
+                HARNESS_GATED_ENV,
                 RUSTDOC_ENV,
                 &shim_runner,
             ] {
@@ -1752,6 +1929,11 @@ mod tests {
         let parent = proc_parent(std::process::id()).expect("own parent");
         Arc::new(SessionState {
             cargo_pid: AtomicU32::new(parent),
+            cargo_start: AtomicU64::new(
+                Pid::new(parent)
+                    .and_then(|pid| ProcStat::read(pid).ok())
+                    .map_or(0, |stat| stat.start().get()),
+            ),
             admissions: Mutex::new(Admissions::default()),
             seen: Mutex::new(HashSet::new()),
             accepting: Arc::new(AtomicBool::new(true)),
@@ -2027,6 +2209,86 @@ mod tests {
     /// comparison is settled. A strict one admits only a clean build; a
     /// permissive one admits whatever the verdict, since the caller records
     /// what a drift means for the lane's inventory.
+    #[test]
+    fn a_gated_permissive_session_sends_nothing_to_the_shared_stream_ahead_of_its_gate() {
+        let permissive_gated = |gate: &Arc<BuildGate>| {
+            let mut state = Arc::into_inner(strict_state(&[], false, None)).expect("sole owner");
+            state.strict = None;
+            state.gate = Some(Arc::clone(gate));
+            Arc::new(state)
+        };
+        let failure = || Refusal::AuthenticationIo(io::Error::other("pidfd_open failed"));
+
+        // A peer of unknown ancestry is refused outright, gate or no verdict.
+        let gate = Arc::new(BuildGate::default());
+        let state = permissive_gated(&gate);
+        let (parent, shim) = UnixStream::pair().expect("socket pair");
+        refuse_as(&parent, &failure(), false, &state);
+        assert!(matches!(
+            recv_verdict(&shim).expect("verdict"),
+            Verdict::Refuse
+        ));
+
+        // An established direct child waits the gate out, then falls back.
+        let state = permissive_gated(&gate);
+        gate.receive();
+        let (parent, shim) = UnixStream::pair().expect("socket pair");
+        let answering = {
+            let state = Arc::clone(&state);
+            thread::spawn(move || refuse_as(&parent, &failure(), true, &state))
+        };
+        thread::sleep(Duration::from_millis(50));
+        shim.set_nonblocking(true).expect("nonblocking");
+        let early = recv_verdict(&shim).err().map(|e| e.kind());
+        assert_eq!(
+            early,
+            Some(io::ErrorKind::WouldBlock),
+            "no verdict ahead of the gate"
+        );
+        shim.set_nonblocking(false).expect("blocking");
+        gate.settle(GateState::Drift(vec!["x was rebuilt".into()]));
+        answering.join().expect("answering");
+        assert!(matches!(
+            recv_verdict(&shim).expect("verdict"),
+            Verdict::Passthrough
+        ));
+
+        // A closing session refuses it, and a nested peer, in teardown.
+        state.accepting.store(false, Ordering::Release);
+        for refusal in [failure(), Refusal::NotCargoChild] {
+            let (parent, shim) = UnixStream::pair().expect("socket pair");
+            refuse_as(&parent, &refusal, true, &state);
+            assert!(matches!(
+                recv_verdict(&shim).expect("verdict"),
+                Verdict::Refuse
+            ));
+        }
+    }
+
+    /// Nesting is proven only through the root cargo generation, never by a
+    /// parent mismatch alone.
+    #[test]
+    fn a_non_direct_peer_is_nested_only_through_the_root_cargo() {
+        let state = strict_state(&[], false, None);
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn a grandchild of the fake cargo");
+        let stat = Pid::new(child.id())
+            .and_then(|pid| ProcStat::read(pid).ok())
+            .expect("child stat");
+        assert!(nested_under_cargo(&state, &stat));
+        state.cargo_start.fetch_add(1, Ordering::AcqRel);
+        assert!(
+            !nested_under_cargo(&state, &stat),
+            "another cargo generation"
+        );
+        state.cargo_start.store(0, Ordering::Release);
+        assert!(!nested_under_cargo(&state, &stat), "an unread generation");
+        child.kill().ok();
+        child.wait().ok();
+    }
+
     #[test]
     fn a_gated_session_answers_only_once_the_build_is_settled() {
         let (path, hash) = planned_file("gated", b"harness");

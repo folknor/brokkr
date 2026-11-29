@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::child_env::{HARNESS_SOCKET_ENV, HARNESS_STRICT_ENV, RUSTDOC_ENV};
+use crate::child_env::{HARNESS_GATED_ENV, HARNESS_SOCKET_ENV, HARNESS_STRICT_ENV, RUSTDOC_ENV};
 
 use super::harness_shim;
 use super::procgroup::Drain;
@@ -241,6 +241,11 @@ where
             cargo_env.push((key, value));
         }
         cargo_env.push((HARNESS_SOCKET_ENV, &socket_env));
+        if observe.gate.is_some() {
+            // A shim that cannot get a verdict from a gated session must not
+            // run ahead of the build comparison, in either mode.
+            cargo_env.push((HARNESS_GATED_ENV, "1"));
+        }
         cargo_env.push((RUSTDOC_ENV, &rustdoc_env));
     }
 

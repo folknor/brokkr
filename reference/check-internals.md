@@ -1720,10 +1720,17 @@ failure list. That closure is display only. It never reaches the execution
 accounting, which reads the records the harness actually wrote.
 
 A connection that isn't cargo's direct child (the doctest runtool under
-rustdoc, anything nested) runs unisolated. Any present `BROKKR_HARNESS_STRICT`
-value selects strict mode, including empty and `0`. When the shim execs the
-program, it removes the socket and strictness keys, `RUSTDOC`, and any Cargo
-target runner variable whose value contains the shim marker.
+rustdoc, anything nested) runs unisolated. On a strict or gated session that
+takes proof: the peer's parent chain must reach the root cargo, by pid and
+start time, through at least one other process. Linux reparents a dying
+cargo's children before cargo reads as exited, so a parent mismatch alone can
+be an orphaned direct child, and a peer without that proof is refused. Any
+present `BROKKR_HARNESS_STRICT` value selects strict mode, including empty and
+`0`; `BROKKR_HARNESS_GATED`, set when the lane verifies its own build, follows
+the same presence rule. When the shim execs the program, it removes the
+socket, strictness and gated keys, `RUSTDOC`, and any Cargo target runner
+variable whose value contains the shim marker, so the doctest runtool rustdoc
+launches after its own admission runs as on an ungated session.
 
 ### Shim handshake
 
@@ -1733,7 +1740,8 @@ executable cargo asked the runner to run. Cargo runs
 `RUNNER EXECUTABLE ARGS`, so the runner argv is the one place cargo states
 which test binary a harness process is, and the stream is attributed to that
 executable. The header and path share a five-second deadline from accept.
-Verdict delivery uses a nonblocking write. The lane watchdog stays active
+Verdict delivery uses a nonblocking write, and the shim retries an
+interrupted receive. The lane watchdog stays active
 during the build gate wait and the admission reads of project paths.
 
 An admission worker delegates the strict executable hash or rustdoc package
@@ -1766,6 +1774,17 @@ lane that verifies its own build (see "Serial lane entry"), direct cargo
 children in either mode wait for that verdict. Strict sessions require a
 clean build. A closing or stopped session refuses a direct cargo child in
 either mode instead of sending it to the shared stream.
+
+A gated session holds the shared-stream fallback to the gate as well. A
+direct child whose isolation fails after its parentage is established waits
+the gate out before it is sent to the shared stream. A peer whose ancestry
+could not be read is refused, since it may be a direct child the gate holds.
+The gated shim, like a strict one, fails closed when no verdict arrives: a
+listener that died mid-run, an admission worker that panicked or a dropped
+connection would otherwise run a harness ahead of the gate. An ungated
+permissive shim keeps the fallback and runs unisolated. The ordering holds
+against the published gate verdict, so it is only as strong as the expiry
+record the gate publishes behind.
 
 ### Rustdoc handshake
 

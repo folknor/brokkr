@@ -49,12 +49,6 @@ Sites: `notes/hygiene-process.md`, `src/guard.rs`.
 The guard-enrolment entry in the process hygiene notes says status "reads one Cargo-home document", but the guard report now reads the Cargo config chain from the current directory, so that entry's premise is partly stale and should be rewritten against the current report.
 Reported by: wrapper-selection scout (lateral), confirmed by its implementer.
 
-## BUG-194 - A permissive shim runs its program when the verdict never arrives
-
-Sites: `src/test_runner/harness_shim.rs`.
-A closing session answers REFUSE in either mode, but a permissive `run_shim` treats any transport failure (EOF, a failed nonblocking `send_verdict`, a connect after the acceptor dropped the listener in teardown) as leave to exec unisolated. A direct cargo child can then still run unverified, ahead of a build-gate expiry record or during a stop, when the refusal is lost in transit. Closing it needs a shim-side policy for direct children that does not fall back on a missing verdict, which changes the deliberate permissive fallback for isolation failures.
-Reported by: build-gate expiry spar (lateral).
-
 ## BUG-195 - A serial build failure with no test summary drops build-side stdout
 
 Sites: `src/check_cmd/test_execution.rs`.
