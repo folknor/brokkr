@@ -27,9 +27,10 @@
 //! (the user's `<NAME>` is the filter), and CLI `--features` is not
 //! accepted. Target selection (`tests`, `lib_tests`, `exclude_tests`) is
 //! kept and projected onto the run's package: a sweep selecting no target
-//! there is excluded, and one selecting some builds and searches only those. Profile-declared `env` vars *are* propagated, so a
-//! profile that gates platform tests behind `BROKKR_TEST_PLATFORM=1`
-//! still works under `brokkr test`. A sweep's configured features are
+//! there is excluded, and one selecting some builds and searches only those.
+//! Profile-declared `env` vars *are* propagated, so a profile that gates
+//! platform tests behind `BROKKR_TEST_PLATFORM=1` still works under
+//! `brokkr test`. A sweep's configured features are
 //! projected onto the one package the run selects (and its support builds
 //! onto each support package), exactly as `check -p` projects them: a token
 //! only another of the sweep's packages routes is dropped, and said so.

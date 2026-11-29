@@ -72,9 +72,3 @@ Reported by: BUG-201 scout (lateral).
 Sites: `src/test_cmd/verdict.rs` (`failure_set_key`, its `first_sighting` in `run_one`), `src/test_cmd/run.rs` (`run_ready`'s one `RepeatState`).
 One `RepeatState` serves every sweep of a `brokkr test` run, and a failure's key holds its harness target but not its sweep. A second sweep failing the same tests the same way drops its buffered or replayed block and prints only the footer, though it is not a repeat of anything. The doc-only build failure was scoped to the sweep index for the same reason; the failure sets were not looked at under that change.
 Reported by: BUG-218 spar (lateral).
-
-## BUG-221 - A test_cmd module doc line runs together after a rewrap
-
-Sites: `src/test_cmd.rs` (module doc, target selection paragraph).
-One `//!` line joins two sentences ("...builds and searches only those. Profile-declared `env` vars *are* propagated, so a") and is far longer than its neighbours.
-Reported by: BUG-215 scout (lateral).
