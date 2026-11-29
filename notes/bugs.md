@@ -49,12 +49,6 @@ Sites: `src/main_parts/dispatch.rs` (`init_project_state`), `src/atomic_write.rs
 The crit stamp and `worktrees.toml` writers no longer follow a final symlink (the hash cache still does, through `atomic_write::replace`), but every writer resolves its parent directories by name, so a checked-out tree that tracks `.brokkr` itself or a directory inside it (`.brokkr/bench`, `.brokkr/bench/stamps`) as a symlink still sends the write outside the checkout. Setup only warns about a symlinked `.brokkr`. Containment needs the directory chain walked without following links, for all writers at once, and criterion's own writes under `CRITERION_HOME` are outside brokkr's opens altogether.
 Reported by: BUG-210 spar (lateral).
 
-## BUG-214 - Build diagnostic dedup can keep a hidden dependency copy over a member's
-
-Sites: `src/check_cmd/diagnostics.rs` (`owned_build_diagnostics`), `src/diagnostic.rs` (`key_as`).
-Dedup runs before the dependency-warning filter, and `DiagnosticKey` holds level, code, site and message but no package or owner. A site-less warning a dependency emits first and a workspace member emits second with the same text collapses to the dependency copy, which `render_build_diagnostics` then hides, so the member's warning never shows.
-Reported by: BUG-209 spar (lateral).
-
 ## BUG-211 - A queue hygiene line says waiter records are read to EOF
 
 Sites: `notes/hygiene-process.md` (the queue order and liveness entry).

@@ -1435,6 +1435,10 @@ fn owned_build_diagnostics(
     for diagnostic in &mut diagnostics {
         diagnostic.classify_owner(owners);
     }
+    // Dependency warnings never print, and they go before the dedupe: the
+    // key holds no owner, so a site-less dependency copy seen first would
+    // otherwise displace a member's warning of the same text.
+    diagnostics.retain(|diagnostic| !diagnostic.is_dependency_warning());
 
     // Link failures are site-less and share their `linking with ...` header,
     // so two targets' failures differ only in package, linker output and
@@ -1471,7 +1475,8 @@ fn stderr_without_manifest_lints(stderr: &str) -> String {
 }
 
 /// Render cargo diagnostics with the shared one-line formatter and typed sort
-/// order. Dependency warnings are the only findings omitted.
+/// order. The input is an [`owned_build_diagnostics`] list, which has already
+/// dropped dependency warnings, so everything in it prints.
 fn render_build_diagnostics(
     tool: &str,
     diagnostics: &[crate::diagnostic::Diagnostic],
@@ -1479,10 +1484,7 @@ fn render_build_diagnostics(
 ) -> Option<String> {
     let mut visible: Vec<&crate::diagnostic::Diagnostic> = diagnostics
         .iter()
-        .filter(|diagnostic| {
-            !diagnostic.is_dependency_warning()
-                && (!warnings_only || diagnostic.is_warning())
-        })
+        .filter(|diagnostic| !warnings_only || diagnostic.is_warning())
         .collect();
     if visible.is_empty() {
         return None;

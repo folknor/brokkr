@@ -1980,7 +1980,10 @@ A passing test sweep and its support pre-builds parse compiler messages from
 cargo JSON, and manifest lints from stderr, into `Diagnostic` values.
 `OwnerIndex` classifies both package ids and manifest paths, so a warning from
 a path dependency outside the workspace is dropped by the same rule clippy
-uses. Workspace member and root-manifest warnings still print. brokkr renders
+uses. The drop comes before deduplication: the typed identity holds no owner,
+so a site-less dependency warning would otherwise stand in for a member's of
+the same text and hide it. Workspace member and root-manifest warnings still
+print. brokkr renders
 the remaining warnings and holds them, once per distinct diagnostic, until
 the phase ends.
 

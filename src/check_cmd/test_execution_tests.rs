@@ -226,7 +226,36 @@ help: consider removing the dependency on `anyhow`
         else {
             panic!("a passing sweep must be green");
         };
-        assert_eq!(diagnostics.len(), 3, "{diagnostics:?}");
+        // The member's compiler warning and manifest lint; the dependency's
+        // warning is dropped with the owner filter.
+        assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+        assert!(!diagnostics.iter().any(|d| d.message.contains("dep_w")), "{diagnostics:?}");
+    }
+
+    /// A site-less warning a dependency emits first and a member emits
+    /// second with the same text: the key holds no owner, so the dependency
+    /// copy must go before the dedupe or the member's never prints.
+    #[test]
+    fn a_dependency_copy_seen_first_does_not_hide_a_members_warning() {
+        let siteless = |package: &str| {
+            format!(
+                r#"{{"reason":"compiler-message","package_id":"{package}","message":{{"level":"warning","code":null,"message":"shared site-less warning","spans":[],"children":[],"rendered":"r"}}}}"#
+            )
+        };
+        let dep = siteless("registry+https://github.com/rust-lang/crates.io-index#regex@1.13.1");
+        let member = siteless("id-core");
+        let record = outcome(TestResult::Ok, true);
+        let stdout = format!("{dep}\n{member}\n{FINISHED}\ntest result: ok. 1 passed\n");
+        let SerialSweepEnd::Green(diagnostics) =
+            serial_sweep_end(true, &record, &stdout, "", &owners(), CMD, "u", Ok(()))
+        else {
+            panic!("a passing sweep must be green");
+        };
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].package_id.as_deref(), Some("id-core"));
+        let rendered = super::render_build_diagnostics("cargo test", &diagnostics, true)
+            .expect("the member's warning prints");
+        assert!(rendered.contains("shared site-less warning"), "{rendered}");
     }
 
     #[test]
@@ -366,7 +395,13 @@ mod serial_stdout_tests {
 
     fn report_gated(stdout: &str, stderr: &str, gate_accepted: bool) -> String {
         let streams = SerialStdout::split(stdout);
-        let diagnostics = crate::cargo_json::parse_cargo_diagnostics(streams.build);
+        let owners = crate::diagnostic::OwnerIndex::from_metadata_at(
+            std::path::Path::new("/ws"),
+            std::path::Path::new("/ws"),
+            &Default::default(),
+            &Default::default(),
+        );
+        let diagnostics = super::owned_build_diagnostics(streams.build, stderr, &owners);
         serial_failure_report(&streams, &diagnostics, stderr, gate_accepted).join("\n")
     }
 
