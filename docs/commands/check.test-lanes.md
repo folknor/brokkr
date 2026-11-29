@@ -69,6 +69,12 @@ rustdoc rejected, is reported as test output, not as a build failure. A run
 that failed with no test summary and no failing test named says so, then
 shows stderr and what the tests printed.
 
+On the serial lane, every target cargo reported as failed is listed after
+the failing tests, with the stderr it wrote and cargo's `to rerun pass`
+line. A doctest run that died before printing its summary therefore still
+shows, even beside another target's named failures. Long stderr is
+shortened, keeping its start and end.
+
 When an undefined symbol is rooted at the failing crate and an object that
 references it is an `.rcgu.o` codegen unit, brokkr suspects a stale
 incremental cache. Every build-error report then names the fix after the

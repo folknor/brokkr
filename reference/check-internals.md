@@ -1939,6 +1939,29 @@ both count as a harness failure beside a passing summary. On a test failure
 the parallel lane adds a signalled binary's nonempty stderr tail, unless the
 report already replayed all of stderr.
 
+**On the serial lane, every wrapper cargo printed is shown with its target's
+stderr.** Under `--no-fail-fast` a target can fail without putting a failure
+on the roster: a rustdoc that dies before its summary after another target's
+named failure, or a harness that exits nonzero after a passing summary. Its
+only record is the wrapper and the diagnostic before it. So the serial lane
+uses a cargo-aware entry point (`filter_cargo_test`, in
+`src/test_runner/cargo_stderr.rs`) that cuts stderr at cargo's status banners
+(`Running`, `Doc-tests`, right-aligned to width 12) and keeps each region
+that ends in a wrapper: banner, the target's stderr, the wrapper and its
+`Caused by:` sections. A verbose `Running` line right after `Doc-tests`
+stays in the same banner. With no banner (`--quiet`), a wrapper's stderr is
+what followed the previous wrapper, and the first wrapper keeps a 4 KiB tail
+of everything before it, labelled as unconfirmed because the build is in it.
+An `error:` line after the last wrapper that no wrapper owns, such as cargo
+failing to start rustdoc, is kept too. Cargo's closing `N targets failed:`
+list is dropped. This evidence follows the roster or the passing summary and
+replaces the attribution-shortfall excerpt. Bodies share a 32 KiB budget,
+each at most 8 KiB, with head and tail kept, and any line over 2 KiB keeps
+both ends. Counting summaries against wrappers was rejected: one rustdoc can
+print several summaries (merged doctest groups) and the harness shim writes
+its own. The parallel and isolated lanes keep `filter_test`, so a direct
+binary's cargo-shaped text never replaces their excerpt.
+
 ### Foreign manifest warnings
 
 A passing test sweep and its support pre-builds parse compiler messages from

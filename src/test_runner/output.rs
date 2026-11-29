@@ -7,6 +7,7 @@
 
 use std::path::Path;
 
+use super::cargo_stderr::{CargoEvidence, cargo_evidence};
 use crate::rustc_text::{self, BlockKind};
 
 // --- Shared test output parser ---
@@ -557,6 +558,22 @@ fn flush_parsed_failure(
 /// phase decision is the caller's; an error block on stderr is replayed as
 /// evidence, not labelled. Each caller reports its own build failures.
 pub(crate) fn filter_test(stdout: &str, stderr: &str) -> TestReport {
+    render_test(stdout, stderr, &CargoEvidence::default())
+}
+
+/// [`filter_test`] for a serial `cargo test` run, whose stderr is cargo's own.
+///
+/// A failed target that left no failure on the roster (a rustdoc that died
+/// before its summary after another target's named failure, a harness that
+/// exited nonzero after a passing summary) is only on stderr, as cargo's
+/// per-target wrapper and the diagnostic before it. Every wrapper cargo
+/// printed is shown with its target's stderr (see `cargo_stderr`), beside the
+/// roster or the passing summary, in place of the shortfall excerpt.
+pub(crate) fn filter_cargo_test(stdout: &str, stderr: &str) -> TestReport {
+    render_test(stdout, stderr, &cargo_evidence(stderr))
+}
+
+fn render_test(stdout: &str, stderr: &str, cargo: &CargoEvidence) -> TestReport {
     let lines: Vec<&str> = stdout.lines().collect();
     let parsed = parse_test_output(&lines);
 
@@ -578,6 +595,13 @@ pub(crate) fn filter_test(stdout: &str, stderr: &str) -> TestReport {
     // failures, not that there were none, and routing that to the compact
     // "all passed" summary is how a red run reads as green-ish.
     if parsed.failures.is_empty() && parsed.failed == 0 && parsed.suites > 0 {
+        if !cargo.is_empty() {
+            return TestReport::condensed(format!(
+                "{} - but cargo reported a failed target:{}",
+                format_test_summary(&parsed),
+                cargo.render(),
+            ));
+        }
         if harness_failure {
             return TestReport::condensed(format!(
                 "{} - but the test process exited non-zero:\n{}",
@@ -635,10 +659,14 @@ pub(crate) fn filter_test(stdout: &str, stderr: &str) -> TestReport {
     // but the crash itself is a verdict line of cargo's on stderr that no
     // roster carries, and a list that omits it reads as "these tests failed"
     // when a whole harness died mid-run.
-    let mut out = format_test_failures(&parsed, stderr);
+    let mut out = format_test_failures(&parsed, stderr, cargo.is_empty());
     for crash in harness_crashes(stdout, stderr) {
         out.push_str("\n  ");
         out.push_str(&crash);
+    }
+    if !cargo.is_empty() {
+        out.push_str("\n  cargo's failed targets:");
+        out.push_str(&cargo.render());
     }
     TestReport::condensed(out)
 }
@@ -788,9 +816,10 @@ fn format_test_summary(parsed: &ParsedTestResults) -> String {
     }
 }
 
-/// Format parsed test failures as one-liner text output. `stderr` is cargo's,
-/// shown only when some failures could not be attributed to a name.
-fn format_test_failures(parsed: &ParsedTestResults, stderr: &str) -> String {
+/// Format parsed test failures as one-liner text output. `stderr` is shown,
+/// as an excerpt, only when some failures could not be attributed to a name
+/// and `excerpt` allows it (cargo's per-target evidence takes its place).
+fn format_test_failures(parsed: &ParsedTestResults, stderr: &str, excerpt: bool) -> String {
     // The headline count is the larger of the parsed roster and libtest's own
     // tally - never the roster alone, which is what let "1 failure" head a run
     // with two tests down.
@@ -828,7 +857,11 @@ fn format_test_failures(parsed: &ParsedTestResults, stderr: &str) -> String {
             parsed.failed,
             parsed.failed - parsed.failures.len(),
         ));
-        let excerpt = harness_failure_excerpt(stderr);
+        let excerpt = if excerpt {
+            harness_failure_excerpt(stderr)
+        } else {
+            String::new()
+        };
         if !excerpt.is_empty() {
             for line in excerpt.lines() {
                 result.push_str("  ");

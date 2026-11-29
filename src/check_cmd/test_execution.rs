@@ -369,7 +369,7 @@ fn serial_failure_report(
         }
     } else {
         out.extend(build_stdout);
-        out.push(crate::test_runner::filter_test(streams.tests, stderr).text);
+        out.push(crate::test_runner::filter_cargo_test(streams.tests, stderr).text);
     }
     out
 }

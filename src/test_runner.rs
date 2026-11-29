@@ -11,6 +11,7 @@
 //! Every libtest lane reads the JSON event stream
 //! (`-Z unstable-options --format json`), so nightly is required.
 
+mod cargo_stderr;
 pub(crate) mod ceilings;
 mod context;
 mod deadline;
@@ -51,8 +52,8 @@ pub(crate) use outcome::{
     ExecutionOutcome, LaneVerdict, ProtocolIssue, StreamOutcome, lane_verdict,
 };
 pub(crate) use output::{
-    Completeness, ParsedTestResults, filter_test, parse_test_output, parse_test_output_with_stderr,
-    signal_stderr_tail,
+    Completeness, ParsedTestResults, filter_cargo_test, filter_test, parse_test_output,
+    parse_test_output_with_stderr, signal_stderr_tail,
 };
 pub(crate) use plan::{
     BuildGate, GATE_PENDING_BOUND, GateState, HashSite, LibraryDoctest, StrictPlan,
