@@ -411,6 +411,42 @@ mod tests {
         assert_eq!(after, "[\"unterminated\n");
     }
 
+    /// A link at `worktrees.toml` is replaced by a regular file. `load`
+    /// follows it, so the target's records seed the new file, and the target
+    /// itself is left as it was.
+    #[test]
+    fn a_link_at_the_store_is_replaced_and_its_target_kept() {
+        let dir = crate::test_scratch::scratch("worktree_record", "leaf_link");
+        let state = crate::clean::layout::ProjectState::new(&dir);
+        std::fs::create_dir_all(state.root()).expect("mkdir");
+        let target = dir.join("elsewhere.toml");
+        let seeded = "[seeded]\nlast_used = 42\n";
+        std::fs::write(&target, seeded).expect("target");
+        std::os::unix::fs::symlink(&target, state.worktrees_file()).expect("link");
+
+        Store::touch(&dir, "touched").expect("touch");
+        let path = state.worktrees_file();
+        assert!(path.symlink_metadata().expect("stat").is_file());
+        let back = Store::load(&dir).expect("load");
+        assert_eq!(back.entries["seeded"].last_used, 42);
+        assert!(back.entries.contains_key("touched"));
+        assert_eq!(std::fs::read_to_string(&target).expect("target"), seeded);
+    }
+
+    #[test]
+    fn a_linked_state_root_refuses_the_save() {
+        let dir = crate::test_scratch::scratch("worktree_record", "linked_root");
+        let state = crate::clean::layout::ProjectState::new(&dir);
+        let elsewhere = dir.join("elsewhere");
+        std::fs::create_dir(&elsewhere).expect("elsewhere");
+        std::os::unix::fs::symlink(&elsewhere, state.root()).expect("link");
+        assert!(matches!(
+            store_with(&[("a", 1)]).save(&dir),
+            Err(crate::error::DevError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput
+        ));
+        assert_eq!(std::fs::read_dir(&elsewhere).expect("list").count(), 0);
+    }
+
     #[test]
     fn a_missing_store_is_empty() {
         let dir = crate::test_scratch::scratch("worktree_record", "missing");

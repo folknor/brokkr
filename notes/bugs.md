@@ -60,9 +60,3 @@ Reported by: BUG-201 scout (lateral).
 Sites: `src/test_cmd/verdict.rs` (`format_repeat_summary`, `RunReport`), `src/test_cmd/run.rs` (`run_ready`'s run-wide `reports`).
 The closing `-N` summary groups every sweep's iteration reports on `failure_set_key`, which holds the harness but not the sweep, and its group lines carry no sweep label. Two sweeps failing the same tests the same way fold into one `Nx` group, so the summary cannot say whether a flake is in one sweep or every sweep. Fixing it needs sweep identity in `RunReport` or the summary's grouping; repeat display suppression is already per sweep.
 Reported by: BUG-225 implementer (lateral).
-
-## BUG-226 - The crit stamp writer and the record-label cap are untested
-
-Sites: `src/crit_cmd/stamp.rs` (`write`, `read`, `validate_record_label`), `src/worktree_record.rs` (`Store::save`).
-No test calls `stamp::write` or `stamp::read`, none covers `validate_record_label` or its 200-byte cap, and none covers a link at the stamp path or at `worktrees.toml` being replaced rather than written through; the only coverage of the replacement is the `atomic_write` unit test of `replace_no_follow_logged`. The criterion tree has a link-refusal test, but the stamp writer itself has none.
-Reported by: BUG-216 scout (lateral).

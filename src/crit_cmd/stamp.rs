@@ -514,6 +514,148 @@ mod tests {
         }
     }
 
+    /// A state root with a `bench` home under it, the shape `measure` uses:
+    /// `write` vets the chain from the home's parent down.
+    fn crit_home(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let state = crate::test_scratch::scratch("crit_stamp", name);
+        let home = state.join("bench");
+        (state, home)
+    }
+
+    fn is_invalid_input(result: Result<(), crate::error::DevError>) -> bool {
+        matches!(result, Err(crate::error::DevError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput)
+    }
+
+    #[test]
+    fn a_written_stamp_reads_back_from_its_fixed_location() {
+        let (_state, home) = crit_home("round_trip");
+        let stamp = Stamp::parse("cpu=Ryzen\nrustc=1.90.0\n");
+        super::write(&home, "pre-4709", &stamp).expect("write");
+        let on_disk =
+            std::fs::read_to_string(home.join("stamps/pre-4709.txt")).expect("literal path");
+        assert_eq!(on_disk, stamp.render());
+        let back = super::read(&home, "pre-4709")
+            .expect("read")
+            .expect("present");
+        assert_eq!(back.render(), stamp.render());
+    }
+
+    #[test]
+    fn a_link_at_the_stamp_path_is_replaced_and_its_target_kept() {
+        let (state, home) = crit_home("leaf_link");
+        let stamps = home.join("stamps");
+        std::fs::create_dir_all(&stamps).expect("stamps");
+        let target = state.join("target.txt");
+        std::fs::write(&target, "outside\n").expect("target");
+        let path = stamps.join("abc.txt");
+        std::os::unix::fs::symlink(&target, &path).expect("link");
+
+        let stamp = Stamp::parse("rustc=1.90.0\n");
+        super::write(&home, "abc", &stamp).expect("write");
+        assert!(path.symlink_metadata().expect("stat").is_file());
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("stamp"),
+            stamp.render()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("target"),
+            "outside\n"
+        );
+    }
+
+    /// A linked state root, `bench` or `stamps` refuses the write, and nothing
+    /// lands in the link's target.
+    #[test]
+    fn a_linked_directory_on_the_chain_refuses_the_write() {
+        for (case, linked) in [("root", ""), ("bench", "bench"), ("stamps", "bench/stamps")] {
+            let base = crate::test_scratch::scratch("crit_stamp", &format!("linked_{case}"));
+            let state = base.join("state");
+            std::fs::create_dir_all(&state).expect("state");
+            let elsewhere = base.join("elsewhere");
+            std::fs::create_dir(&elsewhere).expect("elsewhere");
+            let link = if linked.is_empty() {
+                std::fs::remove_dir(&state).expect("clear root");
+                state.clone()
+            } else {
+                let link = state.join(linked);
+                std::fs::create_dir_all(link.parent().expect("parent")).expect("parents");
+                link
+            };
+            std::os::unix::fs::symlink(&elsewhere, &link).expect("link");
+            let result = super::write(&state.join("bench"), "abc", &Stamp::parse("rustc=1\n"));
+            assert!(is_invalid_input(result), "{case}");
+            assert_eq!(
+                std::fs::read_dir(&elsewhere).expect("list").count(),
+                0,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stamp_at_the_size_limit_round_trips_and_one_byte_over_refuses() {
+        let (_state, home) = crit_home("size_limit");
+        let limit = usize::try_from(super::STAMP_LIMIT).expect("limit");
+        // `k=` plus the value plus a newline renders to exactly the limit.
+        let at_limit = Stamp::parse(&format!("k={}\n", "x".repeat(limit - 3)));
+        assert_eq!(at_limit.render().len(), limit);
+        super::write(&home, "edge", &at_limit).expect("write at limit");
+        assert_eq!(
+            super::read(&home, "edge")
+                .expect("read")
+                .expect("present")
+                .render(),
+            at_limit.render()
+        );
+
+        let over = Stamp::parse(&format!("k={}\n", "x".repeat(limit - 2)));
+        assert!(matches!(
+            super::write(&home, "edge", &over),
+            Err(crate::error::DevError::Config(_))
+        ));
+        let kept = std::fs::read_to_string(super::stamp_path(&home, "edge")).expect("kept");
+        assert_eq!(kept, at_limit.render());
+
+        std::fs::write(super::stamp_path(&home, "edge"), over.render()).expect("seed over");
+        assert!(super::read(&home, "edge").is_err());
+    }
+
+    #[test]
+    fn a_missing_stamp_is_none_and_an_unreadable_one_is_an_error() {
+        let (state, home) = crit_home("read_cases");
+        let stamps = home.join("stamps");
+        std::fs::create_dir_all(&stamps).expect("stamps");
+        assert!(super::read(&home, "absent").expect("missing").is_none());
+        std::os::unix::fs::symlink(state.join("gone.txt"), stamps.join("dangling.txt"))
+            .expect("link");
+        assert!(super::read(&home, "dangling").expect("dangling").is_none());
+
+        std::fs::create_dir(stamps.join("dir.txt")).expect("dir");
+        std::fs::write(stamps.join("bytes.txt"), [0xff, 0xfe, b'\n']).expect("bytes");
+        for name in ["dir", "bytes"] {
+            assert!(
+                matches!(
+                    super::read(&home, name),
+                    Err(crate::error::DevError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData
+                ),
+                "{name}"
+            );
+        }
+    }
+
+    /// The cap counts bytes, not characters: 100 two-byte characters is the
+    /// limit, and one ASCII byte more refuses.
+    #[test]
+    fn a_new_recording_label_is_capped_at_200_bytes() {
+        let at_limit = "\u{e9}".repeat(100);
+        assert_eq!(at_limit.len(), 200);
+        assert!(super::validate_record_label(&at_limit).is_ok());
+        assert!(matches!(
+            super::validate_record_label(&format!("{at_limit}a")),
+            Err(crate::error::DevError::Refused(_))
+        ));
+    }
+
     #[test]
     fn unparseable_lines_are_skipped_not_fatal() {
         let stamp = Stamp::parse("rustc=1.90.0\ngarbage line\n\ncpu=Ryzen\n");

@@ -699,9 +699,6 @@ mod tests {
         path
     }
 
-    /// A run whose filter matched nothing writes no estimates, so nothing
-    /// counts as measured, while another baseline's files and an older copy of
-    /// this one are not mistaken for this run's work.
     #[test]
     fn a_link_anywhere_in_criterions_tree_refuses_the_run() {
         let state = crate::test_scratch::scratch("crit_cmd", "criterion_links");
@@ -730,6 +727,63 @@ mod tests {
         assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
     }
 
+    /// A linked `stamps` refuses before criterion runs, not only when the
+    /// stamp is written after it.
+    #[test]
+    fn a_linked_stamps_directory_refuses_the_run_before_criterion() {
+        let state = crate::test_scratch::scratch("crit_cmd", "stamps_link");
+        let home = state.join("bench");
+        std::fs::create_dir(&home).unwrap();
+        let elsewhere = state.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, home.join("stamps")).unwrap();
+        assert!(matches!(
+            prepare_criterion_home(&home),
+            Err(DevError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput
+        ));
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+    }
+
+    /// `--name` caps a new recording at 200 bytes, while a longer label already
+    /// in the store still resolves for a comparison.
+    #[test]
+    fn the_label_cap_binds_new_recordings_only() {
+        let long = "a".repeat(201);
+        let args = |name: &str| CritArgs {
+            target: Some("sample".into()),
+            commit: None,
+            compare: None,
+            baselines: false,
+            name: Some(name.into()),
+            lenient: false,
+            args: Vec::new(),
+        };
+        let at_limit = "a".repeat(200);
+        assert_eq!(
+            resolve_baseline_name(Path::new("."), &[], None, &args(&at_limit), None).unwrap(),
+            at_limit
+        );
+        assert!(matches!(
+            resolve_baseline_name(Path::new("."), &[], None, &args(&long), None),
+            Err(DevError::Refused(_))
+        ));
+
+        let home = crate::test_scratch::scratch("crit_cmd", "long_label");
+        stamp::write(
+            &home.join("bench"),
+            &long,
+            &stamp::Stamp::parse("rustc=1\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_stored_baseline(&home.join("bench"), Path::new("."), &long).unwrap(),
+            long
+        );
+    }
+
+    /// A run whose filter matched nothing writes no estimates, so nothing
+    /// counts as measured, while another baseline's files and an older copy of
+    /// this one are not mistaken for this run's work.
     #[test]
     fn only_estimates_this_run_wrote_count_as_measured() {
         let dir = crate::test_scratch::scratch("crit_cmd", "measured");
