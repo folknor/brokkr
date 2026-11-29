@@ -180,16 +180,22 @@ where
             // growing therefore never shrinks on its own - `clean --worktrees`
             // is the explicit hammer for that. Never fatal: housekeeping must
             // not fail the measurement that was actually asked for.
-            let wt = build_root.at_commit(&lock, hash, |cutting| {
-                if let Err(e) =
-                    crate::worktree_record::enforce(project_root.as_path(), git_root, keep, cutting)
-                {
+            let wt = build_root.at_commit(&lock, hash, |held, cutting| {
+                if let Err(e) = crate::worktree_record::enforce(
+                    held,
+                    project_root.as_path(),
+                    git_root,
+                    keep,
+                    cutting,
+                ) {
                     output::warn(&format!("worktree retention: {e}"));
                 }
             })?;
-            if let Err(e) =
-                crate::worktree_record::Store::touch(project_root.as_path(), wt.record_name())
-            {
+            if let Err(e) = crate::worktree_record::Store::touch(
+                &lock,
+                project_root.as_path(),
+                wt.record_name(),
+            ) {
                 output::warn(&format!("worktree bookkeeping: {e}"));
             }
             // The one line naming the commit. Neutral wording: this serves

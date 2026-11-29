@@ -150,3 +150,25 @@ This includes links to a former target root after a configuration change.
 The purge doesn't spare a worktree with uncommitted work, unlike retention
 eviction: it was asked for by name, and a purge that quietly kept some
 would misreport what it reclaimed.
+
+Purge, eviction and stale replacement share one removal (`remove_one`, and
+`remove_legacy` for siblings), which takes the hold as a parameter and
+returns removed or kept with a reason; only a real error stops a purge.
+Before deleting anything it keeps a serve-pinned slot, a checkout entry that
+is a symlink or not a directory (Git resolves the whole operand and could
+remove the worktree it leads to), a checkout whose `.git` names another
+repository, and a registration Git has locked. The registration comes from
+the origin's `git worktree list --porcelain -z`, so a checkout whose `.git`
+file is gone still matches; an unreadable list is an error. Only a matched
+registration goes to `git worktree remove`; an unregistered checkout is
+removed from the filesystem. When Git refuses, the list is read again and a
+lock taken since keeps the checkout; any other refusal falls back to a
+directory removal and prune, after which the registration must be gone.
+
+The target dir goes before the checkout because the slot is the only route
+back to it: no allocation record exists, so a failure after the target leaves
+a slot the next purge finds. An interrupted furnish, between creating the
+target and writing the link, is the one gap. Git runs under the reservation
+gate's serial lock with no deadline (see the mutation runner's comment); a
+removal that held a launch-visible claim instead would let unrelated
+admissions proceed meanwhile, and does not exist yet.

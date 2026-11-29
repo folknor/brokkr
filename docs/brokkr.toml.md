@@ -358,7 +358,9 @@ never shrinks on its own; run `brokkr clean --worktrees` for that.
 Eviction makes room for the worktree being cut, so the steady state is
 `worktree_keep` worktrees, not one more. The worktree being cut is never
 itself a victim, including when it replaces a stale directory of the same
-name. The whole sequence (eviction, replacement, creation, bookkeeping) runs
+name. The stale directory is removed, or a Git registration a lost one left
+at that path is cleared, before anything is evicted, so a cut that has to
+refuse evicts nothing. The whole sequence (eviction, replacement, creation, bookkeeping) runs
 under the global lock, which stays held through the build and measurement.
 A concurrent brokkr can therefore neither evict a worktree mid-build nor lose
 a bookkeeping update.
@@ -366,16 +368,31 @@ a bookkeeping update.
 **A growth damper, not a bound.** Retention is per project, so the disk-wide
 total grows with the number of projects that use worktrees. Only a global
 byte budget could promise never to fill the disk; a count is a proxy for the
-real constraint, bytes. The bookkeeping records last-use time but not
-worktree size. Before the Unix epoch, brokkr leaves the last-use record as
-it was.
+real constraint, bytes. The bookkeeping records an order of use and the
+last-use time, but not worktree size.
 
-Eviction obeys three rules:
+**Least recently used** means least recently in the order of use: each create
+or reuse gives the worktree the next number in the file, so a clock step or
+two uses in one second cannot reorder them. Records written before that number
+existed come first, oldest last-use time first; a name breaks any tie. Before
+the Unix epoch the number still advances and the last-use time is left as it
+was.
+
+Eviction obeys four rules:
 
 - **A worktree an outstanding serve was built in is never evicted.** A
   `brokkr serve --commit` generation records its slots, and every removal,
   eviction, purge and stale replacement alike, keeps them until the serve is
   stopped or judged gone (`brokkr man serve`).
+- **A worktree brokkr can't safely hand to Git is never removed**, by
+  eviction, purge or replacement: one Git has locked (`git worktree lock`),
+  one whose checkout entry is a symlink or not a directory, and one whose
+  checkout belongs to another repository. Removing a locked one would leave a
+  registration Git keeps, and every later cut of that commit would fail.
+  brokkr decides this before deleting anything, from the origin repository's
+  own worktree list. A lock taken by someone else after that check can still
+  stop the checkout's removal once its target dir is gone; brokkr then keeps
+  the checkout and says the target went.
 - **A worktree with uncommitted work is never evicted**, whether or not git
   would have managed to remove it. A dirty worktree is the one place where
   removal destroys something unrecoverable. If brokkr can't read the

@@ -178,7 +178,7 @@ impl BuildRoot {
         &self,
         lock: &crate::lockfile::LockGuard,
         commit: &str,
-        on_cut: impl FnOnce(&Path),
+        on_cut: impl FnOnce(&crate::lockfile::LockGuard, &Path),
     ) -> Result<Self, DevError> {
         crate::worktree::Worktree::create(lock, self.as_path(), commit, on_cut).map(|worktree| {
             Self {

@@ -17,7 +17,9 @@ use crate::worktree;
 /// is handled at the dispatch site (it shells out); everything else flows
 /// through here.
 #[derive(Clone, Copy)]
-pub(crate) struct CleanOpts {
+pub(crate) struct CleanOpts<'g> {
+    /// The command's hold; `None` only for a dry run, which removes nothing.
+    pub(crate) hold: Option<&'g crate::lockfile::LockGuard>,
     /// The dispatch site already reported the cargo sweep.
     pub(crate) cargo_swept: bool,
     /// The fresh-hold maintenance pass reported removals or an incomplete scan.
@@ -228,9 +230,10 @@ pub(crate) fn cmd_clean(
     project: &Project,
     project_root: &crate::project::ProjectRoot,
     build_root: &crate::project::BuildRoot,
-    opts: CleanOpts,
+    opts: CleanOpts<'_>,
 ) -> Result<(), DevError> {
     let CleanOpts {
+        hold,
         cargo_swept,
         maintenance_reported,
         worktrees,
@@ -329,7 +332,10 @@ pub(crate) fn cmd_clean(
                 output::count(found, "worktree")
             ));
         } else {
-            let removed = worktree::purge_all(worktree_root, &slots, &legacy)?;
+            let hold = hold.ok_or_else(|| {
+                DevError::Internal("clean --worktrees reached removal without the hold".into())
+            })?;
+            let removed = worktree::purge_all(hold, worktree_root, &slots, &legacy)?;
             // Report found as well as removed. A bare "removed 0" reads as
             // "nothing to do", which is indistinguishable from "looked in the
             // wrong place" - and these worktrees carry an isolated target dir
@@ -626,6 +632,7 @@ mod tests {
             &detected.project_root,
             &detected.build_root,
             CleanOpts {
+                hold: None,
                 cargo_swept: false,
                 maintenance_reported: false,
                 worktrees: false,

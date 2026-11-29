@@ -631,7 +631,7 @@ fn run_project(
             dry_run,
             ..
         }) => {
-            let _lock = if dry_run {
+            let lock = if dry_run {
                 None
             } else {
                 Some(context::reenter_command_lock()?)
@@ -657,6 +657,7 @@ fn run_project(
                 &detection.project_root,
                 &detection.build_root,
                 CleanOpts {
+                    hold: lock.as_ref(),
                     cargo_swept,
                     maintenance_reported,
                     worktrees: worktrees || all,

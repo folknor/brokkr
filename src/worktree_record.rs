@@ -68,10 +68,19 @@ pub const DEFAULT_KEEP: usize = 6;
 /// One worktree's bookkeeping.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Record {
-    /// Unix seconds when a run last created or reused this worktree.
+    /// Unix seconds when a run last created or reused this worktree. Shown
+    /// for a reader; it orders only records written before `seq` existed.
     #[serde(default)]
     pub last_used: u64,
+    /// The store's use counter at this worktree's last use, one more than
+    /// any other record's: the eviction order, so a clock step or two uses
+    /// in one second cannot reorder it. 0 on a record from before the key.
+    #[serde(default)]
+    pub seq: u64,
 }
+
+/// The largest `seq` written: TOML integers are signed 64-bit.
+const SEQ_LIMIT: u64 = i64::MAX as u64;
 
 /// The whole file: worktree directory name -> record.
 #[derive(Debug, Default)]
@@ -162,20 +171,53 @@ impl Store {
         Ok(())
     }
 
-    /// Mark a worktree as used now, and persist.
-    pub fn touch(project_root: &Path, name: &str) -> Result<(), DevError> {
+    /// Mark a worktree as the most recently used, and persist. The hold is
+    /// what makes the read-modify-write safe against another brokkr.
+    pub fn touch(
+        _lock: &crate::lockfile::LockGuard,
+        project_root: &Path,
+        name: &str,
+    ) -> Result<(), DevError> {
         let mut store = Self::load(project_root)?;
-        // Replacing a previous stamp with zero would make this worktree an
-        // eviction candidate even though the command just used it.
-        let Ok(now) = crate::wall_clock::since_unix_epoch(SystemTime::now()) else {
-            output::detail(&format!(
-                "could not update worktree bookkeeping for {name}: the system clock is before the Unix epoch"
-            ));
-            return Ok(());
-        };
-        let entry = store.entries.entry(name.to_owned()).or_default();
-        entry.last_used = now.as_secs();
+        store.mark_used(name, SystemTime::now());
         store.save(project_root)
+    }
+
+    /// Give `name` the next use sequence. The wall time is recorded beside
+    /// it for a reader; before the Unix epoch the earlier time is left as it
+    /// was. The order comes from the sequence alone, so it advances either way.
+    fn mark_used(&mut self, name: &str, now: SystemTime) {
+        let mut next = self.entries.values().map(|r| r.seq).max().unwrap_or(0) + 1;
+        if next > SEQ_LIMIT {
+            self.compact_seq();
+            next = self.entries.values().map(|r| r.seq).max().unwrap_or(0) + 1;
+        }
+        let entry = self.entries.entry(name.to_owned()).or_default();
+        entry.seq = next;
+        match crate::wall_clock::since_unix_epoch(now) {
+            Ok(now) => entry.last_used = now.as_secs(),
+            Err(_) => output::detail(&format!(
+                "worktree bookkeeping for {name}: the system clock is before the Unix epoch; \
+                 its last-use time is left as it was"
+            )),
+        }
+    }
+
+    /// Renumber the sequenced records 1..n in their current order, leaving
+    /// records from before the key at 0, so the counter has room again.
+    fn compact_seq(&mut self) {
+        let mut sequenced: Vec<(u64, String)> = self
+            .entries
+            .iter()
+            .filter(|(_, r)| r.seq > 0)
+            .map(|(name, r)| (r.seq, name.clone()))
+            .collect();
+        sequenced.sort();
+        for (n, (_, name)) in (1u64..).zip(sequenced) {
+            if let Some(record) = self.entries.get_mut(&name) {
+                record.seq = n;
+            }
+        }
     }
 
     /// Drop records for absent slots under this key. A slot that another
@@ -201,9 +243,15 @@ impl Store {
     ///
     /// An existing worktree with no record sorts oldest: it predates the
     /// bookkeeping, so it is the best guess at "least recently wanted".
+    /// Records from before the use sequence sort before every sequenced one,
+    /// by their wall time; the name breaks any tie, so the order never
+    /// depends on directory listing order.
     fn lru_order(&self, existing: &[String]) -> Vec<String> {
         let mut names: Vec<String> = existing.to_vec();
-        names.sort_by_key(|n| self.entries.get(n).map_or(0, |r| r.last_used));
+        names.sort_by(|a, b| {
+            let key = |n: &String| self.entries.get(n).map_or((0, 0), |r| (r.seq, r.last_used));
+            key(a).cmp(&key(b)).then_with(|| a.cmp(b))
+        });
         names
     }
 }
@@ -223,19 +271,30 @@ impl Store {
 /// victims and from the count, and room is made for it: the other worktrees are
 /// brought down to `keep - 1`, so the steady state is `keep`, not `keep + 1`.
 ///
-/// The caller must hold the global lock: the removals and the
-/// read-modify-write of `worktrees.toml` both race a concurrent brokkr
-/// otherwise.
+/// The hold is a parameter: the removals and the read-modify-write of
+/// `worktrees.toml` both race a concurrent brokkr otherwise.
 ///
-/// Keeps worktrees in the active hold and requires a readable, clean
-/// checkout before eviction. Other failures skip the affected worktree so
-/// the benchmark can proceed. The overage report names the reasons.
+/// Keeps worktrees this process has a tree edit on and requires a
+/// readable, clean checkout before eviction; [`crate::worktree::remove_one`]
+/// keeps one a serve pins, Git has locked, or brokkr does not own. Other
+/// failures skip the affected worktree so the benchmark can proceed. The
+/// overage report names the reasons.
+///
+/// The in-use test is a snapshot of this process's tree edits, taken
+/// before the removal, not a claim held through it. That is exact because
+/// worktree preparation runs on one thread: the one live edit it can meet is
+/// a `--with` peer prepared earlier on the same thread, whose closure is the
+/// one running this cut. Preparing worktrees on two threads would need a
+/// removal claim the edit side honours, covering the slot's descendants and
+/// an absent checkout path, which a tree-edit reservation is not (the
+/// watchdog may recover into one).
 ///
 /// Because skips can hold the count above `keep`, this reports the overage
 /// **every** run it persists, not once when a removal fails. A damper that has
 /// quietly stopped working is the original problem, and you should not learn
 /// about it from the volume filling up.
 pub fn enforce(
+    lock: &crate::lockfile::LockGuard,
     project_root: &Path,
     git_root: &Path,
     keep: usize,
@@ -300,12 +359,13 @@ pub fn enforce(
                 continue;
             }
         }
-        match crate::worktree::remove_one(git_root, slot) {
-            Ok(()) => {
+        match crate::worktree::remove_one(lock, git_root, slot) {
+            Ok(crate::worktree::Removal::Removed) => {
                 output::run_msg(&format!("evicted least-recently-used worktree {name}"));
                 store.entries.remove(&name);
                 over -= 1;
             }
+            Ok(kept) => skipped.push(format!("{name} ({kept})")),
             Err(e) => skipped.push(format!("{name} ({e})")),
         }
     }
@@ -331,10 +391,59 @@ mod tests {
                 (*name).to_owned(),
                 Record {
                     last_used: *last_used,
+                    seq: 0,
                 },
             );
         }
         Store { entries }
+    }
+
+    #[test]
+    fn use_order_follows_the_sequence_not_the_clock() {
+        let mut store = store_with(&[("legacy-new", 900), ("legacy-old", 100)]);
+        let later = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000);
+        let earlier = std::time::UNIX_EPOCH + std::time::Duration::from_secs(10);
+        store.mark_used("first", later);
+        // The clock stepped back: the second use is still the most recent.
+        store.mark_used("second", earlier);
+        let existing: Vec<String> = ["second", "first", "legacy-new", "legacy-old", "none"]
+            .map(str::to_owned)
+            .to_vec();
+        assert_eq!(
+            store.lru_order(&existing),
+            vec!["none", "legacy-old", "legacy-new", "first", "second"]
+        );
+    }
+
+    #[test]
+    fn ties_break_by_name() {
+        let store = store_with(&[("b", 5), ("a", 5)]);
+        let existing = vec!["b".to_owned(), "a".to_owned()];
+        assert_eq!(store.lru_order(&existing), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn an_exhausted_sequence_is_compacted_in_order() {
+        let mut store = store_with(&[("legacy", 1)]);
+        store.mark_used("low", std::time::UNIX_EPOCH);
+        store.entries.get_mut("low").expect("low").seq = super::SEQ_LIMIT - 1;
+        store.mark_used("high", std::time::UNIX_EPOCH);
+        assert_eq!(store.entries["high"].seq, super::SEQ_LIMIT);
+        store.mark_used("next", std::time::UNIX_EPOCH);
+        assert_eq!(store.entries["legacy"].seq, 0);
+        assert_eq!(store.entries["low"].seq, 1);
+        assert_eq!(store.entries["high"].seq, 2);
+        assert_eq!(store.entries["next"].seq, 3);
+        assert!(store.render().is_ok());
+    }
+
+    #[test]
+    fn a_pre_epoch_use_still_advances_the_sequence() {
+        let mut store = store_with(&[("a", 42)]);
+        let before = std::time::UNIX_EPOCH - std::time::Duration::from_secs(1);
+        store.mark_used("a", before);
+        assert_eq!(store.entries["a"].last_used, 42);
+        assert_eq!(store.entries["a"].seq, 1);
     }
 
     #[test]
@@ -406,8 +515,6 @@ mod tests {
         std::fs::create_dir_all(state.root()).expect("mkdir");
         std::fs::write(state.worktrees_file(), "[\"unterminated\n").expect("write");
         assert!(Store::load(&dir).is_err());
-        // And touch must not paper over it by rewriting the file.
-        assert!(Store::touch(&dir, "x").is_err());
         let after = std::fs::read_to_string(state.worktrees_file()).expect("read");
         assert_eq!(after, "[\"unterminated\n");
     }
@@ -425,7 +532,9 @@ mod tests {
         std::fs::write(&target, seeded).expect("target");
         std::os::unix::fs::symlink(&target, state.worktrees_file()).expect("link");
 
-        Store::touch(&dir, "touched").expect("touch");
+        let mut store = Store::load(&dir).expect("load through the link");
+        store.mark_used("touched", std::time::SystemTime::now());
+        store.save(&dir).expect("save");
         let path = state.worktrees_file();
         assert!(path.symlink_metadata().expect("stat").is_file());
         let back = Store::load(&dir).expect("load");
