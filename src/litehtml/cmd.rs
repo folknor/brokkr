@@ -925,16 +925,19 @@ fn capture_fixture(
         return Err(DevError::Config("fixture HTML not found".into()));
     }
 
-    let staging = crate::clean::layout::ProjectState::new(project_root)
-        .litehtml()
-        .capture_staging()
-        .join(&fixture.id);
+    let state = crate::clean::layout::ProjectState::new(project_root);
+    let staging_root = state.litehtml().capture_staging().to_path_buf();
+    let staging = staging_root.join(&fixture.id);
+    // Vet the chain before deleting: through a linked `litehtml-capture` the
+    // removal would take a same-named directory in another tree.
+    state.store_dir(staging.parent().unwrap_or(&staging_root))?;
     match std::fs::remove_dir_all(&staging) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    std::fs::create_dir_all(&staging)?;
+    // Claimed exclusively, so the capture starts in a directory it made.
+    std::fs::create_dir(&staging)?;
     let staged = ReferenceFiles::in_dir(&staging);
 
     let vp_str = width.to_string();
@@ -1533,7 +1536,7 @@ pub(crate) fn prepare(
     let cache_dir = state.litehtml().prepare_cache().to_path_buf();
     let cache_str = child_path(&cache_dir)?;
     let script = ensure_litehtml_scripts(project_root)?;
-    std::fs::create_dir_all(&cache_dir)?;
+    state.store_dir(&cache_dir)?;
 
     let ratio_str = litehtml_config
         .effective_fallback_aspect_ratio()

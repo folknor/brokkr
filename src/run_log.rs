@@ -235,8 +235,9 @@ fn open_run_log_with(
     tunables: &RunLogTunables,
     now: impl FnOnce() -> SystemTime,
 ) {
-    let dir = crate::clean::layout::ProjectState::new(state_root).check_logs_dir();
-    if let Err(error) = std::fs::create_dir_all(&dir) {
+    let state = crate::clean::layout::ProjectState::new(state_root);
+    let dir = state.check_logs_dir();
+    if let Err(error) = state.store_dir(&dir) {
         crate::output::warn(&format!(
             "could not create run-log directory {}: {error}; continuing without a run log",
             crate::output::path(&dir)

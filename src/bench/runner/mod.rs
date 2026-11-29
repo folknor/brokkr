@@ -435,6 +435,38 @@ fn iteration_container(detection: &Detection, hostname: &str) -> Result<PathBuf,
             crate::output::path(&state_root)
         )));
     }
+    // At the state root's own container, every directory from the root down
+    // must be real, as for brokkr's other stores there: a linked root or
+    // `bench-iterations` would put leases and their deletions in another tree.
+    // The folded spelling is the one checked, so an alias such as
+    // `.brokkr/alias -> .` is caught on the way rather than resolved past.
+    if folded_container.starts_with(&folded_state)
+        && let Err(e) = crate::clean::layout::ProjectState::existing_store_dir_under(
+            &folded_state,
+            &folded_container,
+        )
+    {
+        return Err(DevError::Config(format!(
+            "host {hostname}'s scratch puts bench iterations in brokkr's state root, but {e}"
+        )));
+    }
+    // And the spelling admission opens: through `.brokkr/alias/..` the folded
+    // path is real while the opened one goes wherever `alias` leads.
+    if let Ok(rest) = container.strip_prefix(state.root()) {
+        let mut walked = state.root().to_path_buf();
+        for component in std::iter::once(None).chain(rest.components().map(Some)) {
+            if let Some(component) = component {
+                walked.push(component);
+            }
+            if std::fs::symlink_metadata(&walked).is_ok_and(|meta| meta.is_symlink()) {
+                return Err(DevError::Config(format!(
+                    "host {hostname}'s scratch passes through {}, a symlink inside brokkr's \
+                     state root: brokkr state directories must be real directories",
+                    crate::output::path(&walked)
+                )));
+            }
+        }
+    }
     if let Some(obstacle) = host::container_obstacle(&container) {
         output::warn(&obstacle);
     }

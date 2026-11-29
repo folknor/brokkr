@@ -277,7 +277,8 @@ fn timings_record(state_root: &Path, entry: &str, observed: &[Observed], now: u6
 
 fn write_timings(path: &Path, store: &Store) -> Result<(), String> {
     let parent = path.parent().ok_or_else(|| "timing store has no parent directory".to_owned())?;
-    std::fs::create_dir_all(parent)
+    // The store sits in the state root, which must be a real directory.
+    crate::clean::layout::store_dir_under(parent, parent)
         .map_err(|error| format!("could not create the directory: {error}"))?;
     let text = toml::to_string(store).map_err(|error| format!("could not serialize: {error}"))?;
     // Atomic publication stages each write at its own name. The brokkr lock

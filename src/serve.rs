@@ -941,7 +941,8 @@ impl<'a> UnpublishedGeneration<'a> {
         let parent = path.parent().ok_or_else(|| {
             DevError::Internal("the serve generation has no parent directory".into())
         })?;
-        std::fs::create_dir_all(parent)?;
+        // `parent` is the state root's `serve`; neither may be a symlink.
+        crate::clean::layout::store_dir_under(parent.parent().unwrap_or(parent), parent)?;
         std::fs::create_dir(path)?;
         Ok(Self {
             path,
@@ -1202,6 +1203,17 @@ fn retired_generations(serve_dir: &Path, name: Option<&str>, report: fn(&str)) -
     let Some(registry) = registry::dir() else {
         return Vec::new();
     };
+    // Only through a real `serve` under a real state root: listing through a
+    // link would name another tree's directories as retired generations.
+    let state_root = serve_dir.parent().unwrap_or(serve_dir);
+    match crate::clean::layout::ProjectState::existing_store_dir_under(state_root, serve_dir) {
+        Ok(true) => {}
+        Ok(false) => return Vec::new(),
+        Err(e) => {
+            report(&format!("serve generation scan skipped: {e}"));
+            return Vec::new();
+        }
+    }
     let mut scan = crate::maintenance::ScanErrors::default();
     let Some(listing) = scan.read_dir(serve_dir, serve_dir) else {
         scan.report("serve generation scan", report);

@@ -101,7 +101,7 @@ fn nextest_engine_version() -> Result<String, DevError> {
 /// shadows - any `.config/nextest.toml` the checkout carries.
 fn write_synthesized_config(state_root: &Path, ceiling: std::time::Duration) -> Result<GeneratedEngineConfig, DevError> {
     let state = crate::clean::layout::ProjectState::new(state_root);
-    std::fs::create_dir_all(state.root())?;
+    state.store_dir(state.root())?;
     let path = state.nextest_synth_file();
     let seconds = ceiling.as_secs();
     let nanos = ceiling.subsec_nanos();
@@ -276,7 +276,7 @@ impl Drop for GeneratedEngineConfig {
 /// store maintenance. Sweep values never share a writable pathname.
 fn write_sweep_env_config(state_root: &Path, env: &[(&str, &str)]) -> Result<GeneratedEngineConfig, DevError> {
     let state = crate::clean::layout::ProjectState::new(state_root);
-    std::fs::create_dir_all(state.root())?;
+    state.store_dir(state.root())?;
     GeneratedEngineConfig::write(&state.nextest_sweep_env_file(), sweep_env_config_body(env).as_bytes())
 }
 

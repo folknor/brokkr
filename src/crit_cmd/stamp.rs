@@ -297,9 +297,12 @@ pub fn stamp_path(crit_home: &Path, baseline: &str) -> PathBuf {
 /// Write a stamp, creating the directory.
 pub fn write(crit_home: &Path, baseline: &str, stamp: &Stamp) -> Result<(), DevError> {
     let path = stamp_path(crit_home, baseline);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    // Real directories from the state root down: a linked `stamps` or `bench`
+    // would send the stamp outside the checkout.
+    crate::clean::layout::store_dir_under(
+        crit_home.parent().unwrap_or(crit_home),
+        &crit_home.join("stamps"),
+    )?;
     let text = stamp.render();
     // Never write a stamp the next `read` would refuse for its size.
     if text.len() as u64 > STAMP_LIMIT {

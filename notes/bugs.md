@@ -43,11 +43,23 @@ Sites: `src/check_cmd/test_execution.rs` (`BuildVerifier::line`), `src/check_cmd
 A proc macro or wrapper that prints `{"reason":"build-finished","success":true}` to stdout before cargo's own settles the live gate on a partial stream. The comparison checks only that planned facts are present, so it can settle `Clean` while later jobs still build, and a support executable it hashes may still be rebuilt; the strict shim rehashes each admitted harness but not support or runtime facts. A doc-only lane with no planned harnesses or runtime fingerprint is the clearest case. The record has no provenance, so a fix needs a post-build boundary: the authenticated shim handshake is a candidate once every post-build writer is held and the stdout reader is drained before the gate settles. The report-side first-terminator readers (`SerialStdout::split`, `cargo_build_status`, `test_stdout_forwarder`) were ruled a reporting heuristic, and the captured build-only readers now take the last terminator.
 Reported by: BUG-195 spar (lateral), narrowed by the BUG-203 spar.
 
-## BUG-216 - Writers under the checkout's `.brokkr` follow a symlinked directory
+## BUG-222 - The visual stores' SQLite open follows a linked database file
 
-Sites: `src/main_parts/dispatch.rs` (`init_project_state`), `src/atomic_write.rs` (`open_dir`), every `.brokkr` writer's `create_dir_all`, `src/crit_cmd/mod.rs` (`CRITERION_HOME` for the child).
-The crit stamp and `worktrees.toml` writers no longer follow a final symlink (the hash cache still does, through `atomic_write::replace`), but every writer resolves its parent directories by name, so a checked-out tree that tracks `.brokkr` itself or a directory inside it (`.brokkr/bench`, `.brokkr/bench/stamps`) as a symlink still sends the write outside the checkout. Setup only warns about a symlinked `.brokkr`. Containment needs the directory chain walked without following links, for all writers at once, and criterion's own writes under `CRITERION_HOME` are outside brokkr's opens altogether.
-Reported by: BUG-210 spar (lateral).
+Sites: `src/visual/db.rs` (`open_writable`), `src/db/store.rs` (`open_read_write`).
+The state directory chain is now vetted, but `Connection::open` resolves a symlink at `litehtml-visual.db` or `sluggrs-visual.db` and writes the target, and its WAL and SHM files land beside the target. `SQLITE_OPEN_NOFOLLOW` refuses links in the whole supplied path, so a fix opens a vetted parent and keeps the basename, and checks the journal, WAL and SHM behaviour of the bundled VFS.
+Reported by: BUG-216 spar (lateral).
+
+## BUG-223 - A serve generation's log is reopened through a final symlink
+
+Sites: `src/serve/log.rs` (`RetainedLog::open`), `src/serve/supervisor.rs`.
+The launcher creates `log` exclusively, but `RetainedLog::open` reopens it in append mode by path, following a link that replaced it. The supervisor already pins the generation directory: pass the original fd, or reopen with `O_NOFOLLOW` and check for a regular file.
+Reported by: BUG-216 spar (lateral).
+
+## BUG-224 - The litehtml prepare cache touches a linked entry on a hit
+
+Sites: `scripts/litehtml-prepare/prepare.js` (the cache-hit `utimesSync`).
+`.brokkr/prepare-cache` is now a vetted real directory, but a cache hit calls `utimesSync` on the entry by path, which follows a symlink the tree put there. It should `lstat` first and treat a link as a miss.
+Reported by: BUG-216 spar (lateral).
 
 ## BUG-211 - A queue hygiene line says waiter records are read to EOF
 
@@ -66,3 +78,21 @@ Reported by: BUG-215 scout (lateral).
 Sites: `src/test_cmd/verdict.rs` (`report_build_failure`, its call in `run_one`).
 The doc-only `cargo test --doc` run's build failure prints the filtered stderr on first sighting, then the BUILD FAILED line, then flushes stdout, but no test calls it. It was left out of the captured builds' report value because its first-sighting decision also drives the sink flush before it and its stdout is forwarded live, so a value for it has to model that lifecycle.
 Reported by: BUG-215 spar (lateral).
+
+## BUG-219 - The shortfall excerpt strips a direct launch's own Running line
+
+Sites: `src/test_runner/output.rs` (`harness_failure_excerpt`, called from the all-passed-but-harness-failed and unattributed-shortfall branches of `render_test`).
+The excerpt drops every line starting `Running ` as cargo progress chatter. The serial lane no longer reaches it for a cargo-reported failure (`filter_cargo_test` shows the wrappers instead), but the parallel and isolated lanes launch binaries directly, where stderr has no cargo banners and a binary's own `Running ...` line may be the reason. The no-summary branch already replays stderr whole for that reason; these two branches still strip.
+Reported by: BUG-212 scout (lateral).
+
+## BUG-220 - The doc-only build failure report keeps a never-skipping empty check
+
+Sites: `src/test_cmd/verdict.rs` (`report_build_failure`).
+`if !filtered.is_empty()` guards the filtered stderr, but `format_cargo_build_failure` always returns at least its no-parsed-diagnostic line, so the guard never skips. The captured-build reports dropped the same check; this one stayed with the doc-only path.
+Reported by: BUG-215 scout (lateral).
+
+## BUG-221 - A test_cmd module doc line runs together after a rewrap
+
+Sites: `src/test_cmd.rs` (module doc, target selection paragraph).
+One `//!` line joins two sentences ("...builds and searches only those. Profile-declared `env` vars *are* propagated, so a") and is far longer than its neighbours.
+Reported by: BUG-215 scout (lateral).

@@ -755,8 +755,9 @@ fn store_path(state: &ProjectState, subject: DbSubject) -> PathBuf {
 }
 
 fn open_writable(path: &Path, layout: &Layout) -> Result<Connection, DevError> {
+    // The store sits in the state root, which must be a real directory.
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        crate::clean::layout::store_dir_under(parent, parent)?;
     }
     let schema_version = layout.schema_version();
     let conn = crate::db::store::open_read_write(path, layout.store_name, schema_version)?;

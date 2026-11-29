@@ -68,7 +68,8 @@ label over 200 bytes, before measuring, so its stamp can always be staged
 beside its final name. A longer label already in the store still compares.
 
 brokkr writes a stamp atomically, and a symlink at the stamp file's own path
-is replaced by the stamp, its target left as it was.
+is replaced by the stamp, its target left as it was. A symlinked `stamps`,
+`bench` or `.brokkr` directory refuses the run before Criterion starts.
 
 brokkr never falls back to a `HASH-dirty` name, so an edit, measure, edit,
 measure loop can't silently overwrite its own baselines: give each iteration
@@ -130,7 +131,11 @@ The gate has these limits:
 ## Baseline store
 
 brokkr sets `CRITERION_HOME` to `.brokkr/bench/criterion` and Criterion
-stores baselines there.
+stores baselines there. Before each run brokkr refuses a symlink anywhere in
+that tree, directories and files alike, and in the directories above it up to
+`.brokkr` itself, since Criterion writes through whatever it finds. Criterion
+never creates a link there itself. A link that appears during the run, or a
+benchmark name that Criterion leaves unsanitised, is outside this check.
 
 `.brokkr/` is anchored to the project root, the directory holding
 `brokkr.toml`, like every other brokkr state directory, not to the build

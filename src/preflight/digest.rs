@@ -862,9 +862,11 @@ fn read_cache_file(path: &Path) -> std::collections::BTreeMap<String, (FileStamp
 
     let mut text = String::new();
     // Open without waiting on a FIFO and inspect the same descriptor we read.
+    // A symlink is a miss: the cache is brokkr's own file, and a link a
+    // checked-out tree put there must not supply digests.
     std::fs::File::options()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
         .open(path)
         .and_then(|mut file| {
             if !file.metadata()?.is_file() {
@@ -935,12 +937,14 @@ impl HashCache {
     fn try_save(&self) -> std::io::Result<()> {
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::OpenOptionsExt as _;
-        std::fs::create_dir_all(self.state.root())?;
+        self.state.store_dir(self.state.root())?;
+        // Never through a symlink, and never repaired by replacing the file:
+        // a waiter may hold the existing inode, so a link fails the save.
         let lock = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .custom_flags(libc::O_NONBLOCK)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
             .open(self.state.hash_cache_lock_file())?;
         if !lock.metadata()?.is_file() {
             return Err(std::io::Error::new(
@@ -966,8 +970,9 @@ impl HashCache {
         for (key, (stamp, digest)) in &merged {
             text.push_str(&format!("{key}\t{}\t{digest}\n", stamp.render()));
         }
-        // Atomic replace so a reader outside the lock never sees a partial file.
-        let written = crate::atomic_write::replace(&cache_path, text.as_bytes());
+        // Atomic replace so a reader outside the lock never sees a partial
+        // file; a link at the cache's path is replaced, its target untouched.
+        let written = crate::atomic_write::replace_no_follow_logged(&cache_path, text.as_bytes());
         drop(lock);
         written
     }

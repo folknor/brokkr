@@ -190,6 +190,119 @@ impl ProjectState {
     pub(crate) fn litehtml(&self) -> LitehtmlLayout {
         LitehtmlLayout::new(&self.root)
     }
+
+    /// Create `dir` (the root itself or a directory below it) and every
+    /// missing directory on the way, refusing a symlink or non-directory
+    /// anywhere on the chain, the root included. A checked-out tree can track
+    /// `.brokkr` or a store inside it as a link, and following one would send
+    /// brokkr's writes and deletions outside the checkout; maintenance and the
+    /// ignore marker already refuse a linked root, so writers agree with them.
+    /// Path-based: the threat is a link the checkout supplies, which is static
+    /// while a command runs. Relocating state takes a bind mount.
+    pub(crate) fn store_dir(&self, dir: &Path) -> io::Result<()> {
+        let names = self.store_suffix(dir)?;
+        let mut current = self.root.clone();
+        create_real_dir(&current)?;
+        for name in names {
+            current.push(name);
+            create_real_dir(&current)?;
+        }
+        Ok(())
+    }
+
+    /// Whether `dir` (the root or below it) exists as a real directory chain,
+    /// creating nothing: `Ok(false)` when some directory on it is absent, an
+    /// error when one is a symlink or not a directory. For callers that only
+    /// enumerate or delete inside a store.
+    pub(crate) fn existing_store_dir(&self, dir: &Path) -> io::Result<bool> {
+        let names = self.store_suffix(dir)?;
+        let mut current = self.root.clone();
+        if !real_dir(&current)? {
+            return Ok(false);
+        }
+        for name in names {
+            current.push(name);
+            if !real_dir(&current)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// [`existing_store_dir`](Self::existing_store_dir) for a caller handed
+    /// the state root's path rather than the layout.
+    pub(crate) fn existing_store_dir_under(state_root: &Path, dir: &Path) -> io::Result<bool> {
+        Self {
+            root: state_root.to_path_buf(),
+        }
+        .existing_store_dir(dir)
+    }
+
+    fn store_suffix<'p>(&self, dir: &'p Path) -> io::Result<Vec<&'p std::ffi::OsStr>> {
+        let outside = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{} is not a directory below {}",
+                    crate::output::path(dir),
+                    crate::output::path(&self.root)
+                ),
+            )
+        };
+        let rest = dir.strip_prefix(&self.root).map_err(|_| outside())?;
+        rest.components()
+            .map(|component| match component {
+                std::path::Component::Normal(name) => Ok(name),
+                _ => Err(outside()),
+            })
+            .collect()
+    }
+}
+
+/// [`ProjectState::store_dir`] for a writer handed the state root's path
+/// rather than the layout.
+pub(crate) fn store_dir_under(state_root: &Path, dir: &Path) -> io::Result<()> {
+    ProjectState {
+        root: state_root.to_path_buf(),
+    }
+    .store_dir(dir)
+}
+
+fn store_link_error(path: &Path, kind: fs::FileType) -> io::Error {
+    let what = if kind.is_symlink() {
+        "is a symlink; brokkr state directories must be real directories"
+    } else {
+        "is not a directory"
+    };
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("{} {what}", crate::output::path(path)),
+    )
+}
+
+/// `Ok(false)` when absent; an error when present but not a real directory.
+fn real_dir(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => Ok(true),
+        Ok(meta) => Err(store_link_error(path, meta.file_type())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn create_real_dir(path: &Path) -> io::Result<()> {
+    if real_dir(path)? {
+        return Ok(());
+    }
+    match fs::create_dir(path) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    if real_dir(path)? {
+        Ok(())
+    } else {
+        Err(io::Error::from(io::ErrorKind::NotFound))
+    }
 }
 
 /// Linking publishes the complete inode and keeps any marker that appeared
@@ -567,6 +680,54 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(fs::read_link(state.root()).unwrap(), elsewhere);
         assert_eq!(fs::read_dir(elsewhere).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_store_directory_chain_is_created_real_and_never_through_a_link() {
+        let root = crate::test_scratch::scratch("layout", "store_dir");
+        let state = ProjectState::new(&root);
+        let stamps = state.crit_dir().join("stamps");
+        assert!(!state.existing_store_dir(&stamps).unwrap());
+        state.store_dir(&stamps).unwrap();
+        assert!(fs::symlink_metadata(&stamps).unwrap().is_dir());
+        assert!(state.existing_store_dir(&stamps).unwrap());
+        state.store_dir(&stamps).unwrap();
+
+        // A link in the middle of the chain is refused and nothing is made
+        // through it.
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::remove_dir(&stamps).unwrap();
+        fs::remove_dir(state.crit_dir()).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, state.crit_dir()).unwrap();
+        assert_eq!(
+            state.store_dir(&stamps).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(state.existing_store_dir(&stamps).is_err());
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+
+        // So is a linked root, for the root itself and below it.
+        fs::remove_file(state.crit_dir()).unwrap();
+        fs::remove_dir(state.root()).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, state.root()).unwrap();
+        assert!(state.store_dir(state.root()).is_err());
+        assert!(state.store_dir(&state.check_logs_dir()).is_err());
+        assert!(state.existing_store_dir(state.root()).is_err());
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_store_directory_outside_the_root_or_climbing_out_is_refused() {
+        let root = crate::test_scratch::scratch("layout", "store_dir_outside");
+        let state = ProjectState::new(&root);
+        for dir in [root.join("other"), state.root().join("..").join("other")] {
+            assert_eq!(
+                state.store_dir(&dir).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        assert!(!root.join("other").exists());
     }
 
     #[test]

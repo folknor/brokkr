@@ -78,6 +78,13 @@ anything does:
 | `.brokkr/parallel-timings.toml` | each parallel sweep's write drops test records unobserved for 30 days, and a binary or entry left empty; safe to delete, at the cost of estimated allocations until the tests run again |
 | `.brokkr/.sidecar.lock`, `.gitignore` | one small file each. The lock persists. Marker setup publishes a complete file, keeps any existing marker, and warns if `.brokkr` is a symlink |
 
+`.brokkr` and every directory brokkr keeps below it must be real
+directories. A writer refuses a symlink anywhere on that chain rather than
+write through it. With a symlinked `.brokkr`, `brokkr clean` leaves brokkr's
+own stores there alone and warns. Scratch configured under `.brokkr` is still
+cleaned by its configured path. To put the state on another disk, bind-mount
+it.
+
 Some files exist only while their writer runs, and a writer killed with
 SIGKILL leaves them behind. Only commands that hold the brokkr lock make
 them:

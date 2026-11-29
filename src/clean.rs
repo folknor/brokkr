@@ -171,12 +171,14 @@ fn clean_io_error(action: &str, path: &Path, source: &std::io::Error) -> DevErro
 /// script version, including the hashed capture script, each with its own
 /// node_modules. There is no project-local `.brokkr/capture.js`; every stale
 /// version goes and the current one stays so the next run does not reinstall.
-fn clean_litehtml(state: &layout::ProjectState, c: &Cleaner) -> Result<(), DevError> {
-    if c.dir(state.litehtml().prepare_cache())? {
-        output::run_msg(&format!("{} litehtml prepare cache", c.verb()));
-    }
-    if c.dir(state.litehtml().capture_staging())? {
-        output::run_msg(&format!("{} litehtml capture staging", c.verb()));
+fn clean_litehtml(state: Option<&layout::ProjectState>, c: &Cleaner) -> Result<(), DevError> {
+    if let Some(state) = state {
+        if c.dir(state.litehtml().prepare_cache())? {
+            output::run_msg(&format!("{} litehtml prepare cache", c.verb()));
+        }
+        if c.dir(state.litehtml().capture_staging())? {
+            output::run_msg(&format!("{} litehtml capture staging", c.verb()));
+        }
     }
     let stale = litehtml::cmd::stale_script_cache_dirs();
     for dir in &stale {
@@ -188,6 +190,35 @@ fn clean_litehtml(state: &layout::ProjectState, c: &Cleaner) -> Result<(), DevEr
             c.verb(),
             output::count(stale.len(), "stale litehtml script cache")
         ));
+    }
+    Ok(())
+}
+
+/// The stores under the project state root, removed by fixed name, so only
+/// under a real root: through a linked `.brokkr` they would be another tree's
+/// directories. A link at a store itself is removed as the link.
+fn clean_project_state(
+    project: &Project,
+    state: &layout::ProjectState,
+    c: &Cleaner,
+) -> Result<(), DevError> {
+    let state_is_real = match state.existing_store_dir(state.root()) {
+        // Absent: every removal below is a no-op, and serve still reconciles.
+        Ok(_) => true,
+        Err(e) => {
+            output::warn(&format!("leaving project state alone: {e}"));
+            false
+        }
+    };
+    if state_is_real {
+        clean_sidecar_fifos(state, c)?;
+        if c.dir(&state.test_hung_dir())? {
+            output::run_msg(&format!("{} test-hung snapshots", c.verb()));
+        }
+        clean_snapshots(project, state, c)?;
+    }
+    if *project == Project::Litehtml {
+        clean_litehtml(state_is_real.then_some(state), c)?;
     }
     Ok(())
 }
@@ -263,19 +294,10 @@ pub(crate) fn cmd_clean(
     }
 
     clean_scratch(project, &paths, &c)?;
-    clean_sidecar_fifos(&state, &c)?;
-
-    if c.dir(&state.test_hung_dir())? {
-        output::run_msg(&format!("{} test-hung snapshots", c.verb()));
-    }
     if let Some(target_dir) = target_dir.as_deref() {
         clean_isolated_targets(target_dir, &c)?;
     }
-    clean_snapshots(project, &state, &c)?;
-
-    if *project == Project::Litehtml {
-        clean_litehtml(&state, &c)?;
-    }
+    clean_project_state(project, &state, &c)?;
 
     let worktree_inventory = if worktrees || !dry_run {
         worktree::list_for_clean(worktree_root, &mut c.scans.borrow_mut())

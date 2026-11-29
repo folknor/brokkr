@@ -582,7 +582,9 @@ pub(crate) fn snapshot_executable(exe: &Path, store: &Path) -> Result<(PathBuf, 
             output::path(exe)
         ))
     })?;
-    std::fs::create_dir_all(store)?;
+    // The store sits in the state root; a linked root or store would put
+    // snapshots where maintenance, which never follows them, cannot reclaim.
+    crate::clean::layout::store_dir_under(store.parent().unwrap_or(store), store)?;
     let mut source = std::fs::File::options()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)

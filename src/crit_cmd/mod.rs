@@ -235,6 +235,8 @@ fn measure(
         target.name
     ));
     let criterion_dir = criterion_dir(home);
+    // Vetted before the inventory too, which reads through the tree's root.
+    prepare_criterion_home(home)?;
     let before = saved_estimates(&criterion_dir, baseline);
     cargo_bench(home, build_root, target, &criterion_args, lock)?;
 
@@ -265,6 +267,40 @@ fn measure(
 /// Criterion's data directory under the bench home (its `CRITERION_HOME`).
 fn criterion_dir(home: &Path) -> PathBuf {
     home.join("criterion")
+}
+
+/// Create the bench home and criterion's data directory as real directories
+/// under the state root, then refuse the run if anything already in criterion's
+/// tree is a symlink. Criterion writes there by path and never makes a link
+/// itself, so a link there came from the checked-out tree and would send its
+/// writes outside the checkout. Covers links present before the run only: a
+/// benchmark name criterion leaves unsanitised, or a harness choosing its own
+/// output directory, is criterion's affair.
+fn prepare_criterion_home(home: &Path) -> Result<(), DevError> {
+    let dir = criterion_dir(home);
+    let state_root = home.parent().unwrap_or(home);
+    crate::clean::layout::store_dir_under(state_root, &dir)?;
+    // The stamp directory too, so a linked `stamps` refuses the run before
+    // criterion changes the baseline rather than after.
+    crate::clean::layout::store_dir_under(state_root, &home.join("stamps"))?;
+    let mut pending = vec![dir];
+    while let Some(next) = pending.pop() {
+        for entry in std::fs::read_dir(&next)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_symlink() {
+                return Err(DevError::Refused(format!(
+                    "{} is a symlink; criterion would write through it outside the \
+                     checkout. Remove it and run again",
+                    output::path(&entry.path())
+                )));
+            }
+            if kind.is_dir() {
+                pending.push(entry.path());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Every `<baseline>/estimates.json` under `dir`, with its modification time:
@@ -571,7 +607,7 @@ fn cargo_bench(
     criterion_args: &[String],
     lock: &crate::lockfile::LockGuard,
 ) -> Result<(), DevError> {
-    std::fs::create_dir_all(home)?;
+    prepare_criterion_home(home)?;
 
     let mut env = vec![(
         "CRITERION_HOME".into(),
@@ -666,6 +702,34 @@ mod tests {
     /// A run whose filter matched nothing writes no estimates, so nothing
     /// counts as measured, while another baseline's files and an older copy of
     /// this one are not mistaken for this run's work.
+    #[test]
+    fn a_link_anywhere_in_criterions_tree_refuses_the_run() {
+        let state = crate::test_scratch::scratch("crit_cmd", "criterion_links");
+        let home = state.join("bench");
+        prepare_criterion_home(&home).unwrap();
+        estimate(&criterion_dir(&home), "group/bench", "abc123");
+        prepare_criterion_home(&home).unwrap();
+
+        let elsewhere = state.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let leaf = criterion_dir(&home).join("group/bench/abc123/estimates.json");
+        std::fs::remove_file(&leaf).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("estimates.json"), &leaf).unwrap();
+        assert!(matches!(
+            prepare_criterion_home(&home),
+            Err(DevError::Refused(_))
+        ));
+        std::fs::remove_file(&leaf).unwrap();
+
+        let group = criterion_dir(&home).join("linked");
+        std::os::unix::fs::symlink(&elsewhere, &group).unwrap();
+        assert!(matches!(
+            prepare_criterion_home(&home),
+            Err(DevError::Refused(_))
+        ));
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+    }
+
     #[test]
     fn only_estimates_this_run_wrote_count_as_measured() {
         let dir = crate::test_scratch::scratch("crit_cmd", "measured");

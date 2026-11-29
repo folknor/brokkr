@@ -33,7 +33,7 @@ the source tree is a result, and a result must not live in a directory
 whose purpose is being safe to delete. Placing such a store in a
 brokkr-designated directory is how clean spares it, with no special case:
 
-- `brokkr crit` points `CRITERION_HOME` at `.brokkr/bench/` rather than
+- `brokkr crit` points `CRITERION_HOME` at `.brokkr/bench/criterion` rather than
   criterion's default `target/criterion`, which also puts the baselines out
   of reach of `cargo clean`.
 

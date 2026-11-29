@@ -454,7 +454,7 @@ impl RunJournal {
         let mut body = LimitedBuffer::new(PLAN_BYTES);
         serde_json::to_writer(&mut body, plan)
             .map_err(|e| DevError::Build(format!("could not serialize the accounting plan: {e}")))?;
-        std::fs::create_dir_all(&base)?;
+        crate::clean::layout::ProjectState::new(state_root).store_dir(&base)?;
         // Claim the exact ID already assigned to the plan. A collision must
         // leave both that plan's identity and the existing directory intact.
         std::fs::create_dir(&dir).map_err(|e| {

@@ -134,6 +134,14 @@ impl SeedJournal {
     }
 
     pub(super) fn recover(&self) -> io::Result<()> {
+        // Only a journal in a real state root is ours to consume; a missing
+        // root has nothing to recover.
+        if let Some(root) = self.path.parent()
+            && !crate::clean::layout::ProjectState::existing_store_dir_under(root, root)
+                .map_err(|e| self.error("open", &e))?
+        {
+            return Ok(());
+        }
         let file = match fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -216,7 +224,8 @@ impl SeedJournal {
             .path
             .parent()
             .ok_or_else(|| io::Error::other("seed journal has no parent directory"))?;
-        fs::create_dir_all(parent)?;
+        // The journal sits in the state root, which must be a real directory.
+        crate::clean::layout::store_dir_under(parent, parent)?;
         // The hold serializes publishers, and recovery must clear any prior
         // record. Reuse one staging name so hard exits leave at most one
         // partial record. Preserve private lockfiles' contents in transit.

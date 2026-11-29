@@ -830,6 +830,10 @@ impl IterationHost {
 
     /// A fresh marker FIFO for one child.
     fn marker_fifo(&self) -> Result<crate::sidecar::SidecarFifo, Abort> {
+        // The FIFO and its namespace lock go in the state root, which must be
+        // a real directory like every brokkr store's.
+        crate::clean::layout::store_dir_under(&self.state_root, &self.state_root)
+            .map_err(|e| Abort::Failed(format!("cannot make the marker FIFO: {e}")))?;
         crate::sidecar::SidecarFifo::create(
             &self.state_root,
             crate::sidecar::DEFAULT_MEASUREMENT_TUNABLES,

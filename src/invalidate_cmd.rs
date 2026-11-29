@@ -62,6 +62,10 @@ pub(crate) fn cmd_invalidate(
     }
 
     drop(store);
+    // Delete only in a real state root: through a linked `.brokkr` the rows
+    // would be another tree's.
+    let state = crate::clean::layout::ProjectState::new(project_root);
+    state.existing_store_dir(state.root())?;
     let store = RunStore::open_for_delete(&results_path, &sidecar_path)?;
     let mut results_removed = 0usize;
     let mut sidecar_sessions_removed = 0usize;

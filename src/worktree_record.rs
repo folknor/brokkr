@@ -145,9 +145,8 @@ impl Store {
 
     fn save(&self, project_root: &Path) -> Result<(), DevError> {
         let path = store_path(project_root);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        let state = crate::clean::layout::ProjectState::new(project_root);
+        state.store_dir(state.root())?;
         let text = self.render()?;
         // Never publish a file the next `load` would refuse for its size.
         if text.len() as u64 > STORE_LIMIT {
@@ -247,6 +246,10 @@ pub fn enforce(
         .iter()
         .filter_map(|p| crate::worktree::record_name(p))
         .collect();
+    // Records read through a linked `.brokkr` are another tree's and must not
+    // order an eviction here; the save would refuse the link anyway.
+    let state = crate::clean::layout::ProjectState::new(project_root);
+    state.existing_store_dir(state.root())?;
     let mut store = Store::load(project_root)?;
     for dir in crate::worktree::checkout_dirs(git_root)? {
         store.prune_missing(&dir);

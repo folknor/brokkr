@@ -391,7 +391,9 @@ paths before refusing. It follows existing symlinks before processing later
 `..` components and treats absent names as directories that can be created.
 
 The state root's own `bench-iterations` is allowed, including when
-`scratch = ".brokkr"`. Other directories there can be removed or pruned by
+`scratch = ".brokkr"`, as long as every directory on its folded spelling,
+from `.brokkr` down, is a real directory: a symlink there refuses the run, as
+it does for every brokkr store under the state root. Other directories there can be removed or pruned by
 fixed name outside the gate. Filesystem probes and iteration placement use
 the configured scratch path.
 

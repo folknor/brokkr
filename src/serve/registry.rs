@@ -534,7 +534,27 @@ pub(super) fn retire_before(
     if !try_lock(&file)? {
         return Ok(false);
     }
-    if let Some(intent) = intent {
+    // Delete inside the generation only through a real chain from the state
+    // root: a link on the way, put there by a checkout change since the
+    // launch, would aim the removals at another tree.
+    let real_generation = intent.and_then(|intent| {
+        let generation = &intent.generation;
+        let serve = generation.parent()?;
+        match crate::clean::layout::ProjectState::existing_store_dir_under(
+            serve.parent()?,
+            generation,
+        ) {
+            Ok(true) => Some(intent),
+            Ok(false) => None,
+            Err(e) => {
+                crate::output::warn(&format!(
+                    "leaving the retired serve generation's files alone: {e}"
+                ));
+                None
+            }
+        }
+    });
+    if let Some(intent) = real_generation {
         match std::fs::remove_file(intent.generation.join(super::LAUNCH_ENV_FILE)) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -549,7 +569,7 @@ pub(super) fn retire_before(
         }
     }
     let state = state_path(dir, token);
-    let exit = intent.map(|intent| intent.generation.join(super::supervisor::EXIT_FILE));
+    let exit = real_generation.map(|intent| intent.generation.join(super::supervisor::EXIT_FILE));
     // The generation flock excludes the supervisor's writes, and the registry
     // flock prevents a new publication during cleanup. Keep the record until
     // after stage cleanup so a killed retirement can retry.

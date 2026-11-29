@@ -494,7 +494,8 @@ fn evidence_file(lines: &[String], gathered: &Gathered) -> String {
 
 /// Claim a new snapshot directory before writing and only prune on success.
 fn write_snapshot(root: &Path, name: &str, evidence: &str) -> io::Result<PathBuf> {
-    fs::create_dir_all(root)?;
+    // `root` is the state root's `test-hung`; neither may be a symlink.
+    crate::clean::layout::store_dir_under(root.parent().unwrap_or(root), root)?;
     let dir = root.join(name);
     fs::create_dir(&dir)?;
     let marker = dir.join(WRITING_MARKER);
