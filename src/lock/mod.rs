@@ -13,7 +13,6 @@
 //! home per test process ([`lock_home`]), so no test takes, reads or drains
 //! the real ones.
 
-use std::collections::HashMap;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -156,18 +155,16 @@ struct LockInner {
     /// lock on a scratch path can never alias the real global lock.
     path: PathBuf,
     state: Mutex<LockState>,
-    /// Tree edits activated under this lock (a disabled toolchain pin, a
-    /// filtered cargo config). Undone on drop *before* the flock is released,
-    /// so they are in force for exactly the locked window. See
+    /// Tree edits a fresh hold's acquisition activated (a disabled toolchain
+    /// pin, a filtered cargo config), `None` when acquisition carried no
+    /// tree: dispatch and `with_worktree` edit through
+    /// [`LockGuard::edit_tree`] instead. Undone on drop *before* the flock is
+    /// released, so they are in force for exactly the locked window. See
     /// [`crate::tree_policy`].
     tree: Option<crate::tree_policy::HeldTree>,
     /// The compilation capability belongs to this hold. Nested guards share
     /// the `LockInner`, and dropping the last guard drops this nonce with it.
     capability: Option<crate::hold::Capability>,
-    /// Directories whose tree edits need watchdog restoration. The primary
-    /// lock-scoped guard is inserted at construction; worktree guards register
-    /// their paths for exactly their own lifetime.
-    active_tree_dirs: Mutex<HashMap<PathBuf, usize>>,
     /// This acquisition's control socket. Dropped first on release, while the
     /// flock is still held: a stop that has not committed by then is refused.
     service: Option<crate::lock_service::Service>,
@@ -243,9 +240,11 @@ pub struct LockGuard {
 }
 
 /// The locks this process currently holds, weakly. This registry is
-/// intentionally process-wide: any thread can re-enter a process-owned flock,
-/// and the watchdog thread also reads the active hold's tree paths. A
-/// thread-local index could miss the existing hold and self-deadlock.
+/// intentionally process-wide: any thread can re-enter a process-owned flock.
+/// A thread-local index could miss the existing hold and self-deadlock. (The
+/// watchdog finds tree edits in the tree policy's own table, not here: a hold
+/// is registered only once its edits are in place, and its entry stops
+/// upgrading as soon as its teardown starts.)
 /// [`acquire`] consults this to re-enter an existing hold instead of opening
 /// a second fd on the same file. `flock(2)` treats each fd as an independent
 /// contender even within one process, so that second fd would block forever
@@ -303,22 +302,25 @@ impl LockGuard {
         })
     }
 
-    /// Register an additional edited tree directory for the lifetime of this
-    /// worktree guard, so the watchdog can restore it if the main thread
-    /// cannot unwind. Registered before the edits are applied, so no applied
-    /// edit is ever invisible to the watchdog.
-    pub(crate) fn track_tree_dir(&self, dir: &Path) -> TreeRegistration {
-        let dir = dir.to_owned();
-        let mut active = self
-            .inner
-            .active_tree_dirs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *active.entry(dir.clone()).or_default() += 1;
-        TreeRegistration {
-            inner: Arc::downgrade(&self.inner),
-            dir,
-        }
+    /// Apply `policy` to `dir` under this hold. The edit borrows the guard,
+    /// so it is undone before this guard (and so the flock) can go; the tree
+    /// policy's reservation makes it visible to the watchdog before the first
+    /// mutation.
+    pub(crate) fn edit_tree(
+        &self,
+        dir: &Path,
+        policy: &crate::tree_policy::TreePolicy,
+    ) -> Result<TreeEdit<'_>, DevError> {
+        Ok(TreeEdit {
+            _held: crate::tree_policy::HeldTree::activate(HoldAuthority::new(), dir, policy)?,
+            _hold: std::marker::PhantomData,
+        })
+    }
+
+    /// Recover interrupted Cargo config edits in a checkout about to be
+    /// reused, refused when this process is editing the same directory.
+    pub(crate) fn recover_tree(&self, dir: &Path) -> Result<(), DevError> {
+        crate::tree_policy::recover_checkout(HoldAuthority::new(), dir)
     }
 
     /// Publish a successfully spawned child under this hold. Keep the
@@ -386,35 +388,24 @@ pub struct LockContext<'a> {
     pub tree: Option<crate::tree_policy::TreeTarget<'a>>,
 }
 
-/// Registration of a directory whose tree edits are currently in force. It is
-/// separate from the editing guard so a watchdog thread can find the
-/// directory while that guard remains on a blocked main-thread stack.
-pub(crate) struct TreeRegistration {
-    inner: Weak<LockInner>,
-    dir: PathBuf,
+/// Proof that the caller holds the global lock, which tree edits require.
+/// Only this module mints one: inside a fresh hold's acquisition and in
+/// [`LockGuard::edit_tree`] and [`LockGuard::recover_tree`].
+pub(crate) struct HoldAuthority {
+    _private: (),
 }
 
-impl Drop for TreeRegistration {
-    fn drop(&mut self) {
-        let Some(inner) = self.inner.upgrade() else {
-            return;
-        };
-        let mut active = inner
-            .active_tree_dirs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let remove = match active.get_mut(&self.dir) {
-            Some(count) if *count > 1 => {
-                *count -= 1;
-                false
-            }
-            Some(_) => true,
-            None => false,
-        };
-        if remove {
-            active.remove(&self.dir);
-        }
+impl HoldAuthority {
+    fn new() -> Self {
+        Self { _private: () }
     }
+}
+
+/// Tree edits in force under a borrowed guard; dropping it undoes them.
+#[must_use = "the edits are undone when this drops"]
+pub(crate) struct TreeEdit<'g> {
+    _held: crate::tree_policy::HeldTree,
+    _hold: std::marker::PhantomData<&'g LockGuard>,
 }
 
 /// Resolve the global lock file path: always `$HOME/.brokkr/brokkr.lock`.
@@ -743,28 +734,6 @@ pub(crate) fn current_hold_cgroup_parent() -> std::io::Result<Option<OwnedFd>> {
     }
     // SAFETY: fcntl just returned this descriptor, owned by nobody else.
     Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) }))
-}
-
-/// Edited tree paths attached to the active global hold, or `None` if no such
-/// hold exists. `Some([])` is meaningful: the live hold intentionally edits
-/// nothing, so a watchdog must not fall back to the command's armed path.
-pub(crate) fn current_hold_tree_dirs() -> Option<Vec<PathBuf>> {
-    // Recovery only needs the registry key. Directory I/O belongs to the
-    // acquisition path and could stall before the watchdog reaches its wait.
-    let path = lock_path().ok()?;
-    let mut held = held_registry();
-    held.retain(|w| w.strong_count() > 0);
-    let inner = held
-        .iter()
-        .filter_map(Weak::upgrade)
-        .find(|inner| inner.path == path)?;
-    let active = inner
-        .active_tree_dirs
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut dirs = active.keys().cloned().collect::<Vec<_>>();
-    dirs.sort();
-    Some(dirs)
 }
 
 /// Check the global lock status. Returns `None` if no lock is held.

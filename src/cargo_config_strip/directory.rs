@@ -1,4 +1,6 @@
-//! Descriptor-relative access to the selected Cargo config directory.
+//! Descriptor-relative access to a directory brokkr's tree policy edits: the
+//! selected Cargo config directory, and the checkout whose toolchain pin
+//! `disable_toolchain` moves.
 
 use std::ffi::{CStr, CString};
 use std::fs::{File, Metadata, OpenOptions};
@@ -9,13 +11,13 @@ use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
-pub(super) struct Directory {
-    pub(super) path: PathBuf,
+pub(crate) struct Directory {
+    pub(crate) path: PathBuf,
     fd: File,
 }
 
 impl Directory {
-    pub(super) fn open(path: &Path) -> io::Result<Self> {
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
         // Follow a symlinked .cargo as Cargo does. O_PATH needs no directory
         // read permission, and all subsequent operations use this directory.
         let fd = OpenOptions::new()
@@ -51,13 +53,20 @@ impl Directory {
             .map(|_| modern)
     }
 
+    /// The device and inode of the directory this descriptor holds, whatever
+    /// its path names now.
+    pub(crate) fn identity(&self) -> io::Result<(u64, u64)> {
+        let pinned = self.fd.metadata()?;
+        Ok((pinned.dev(), pinned.ino()))
+    }
+
     pub(super) fn still_at_path(&self) -> io::Result<bool> {
         let pinned = self.fd.metadata()?;
         let current = self.path.metadata()?;
         Ok((pinned.dev(), pinned.ino()) == (current.dev(), current.ino()))
     }
 
-    pub(super) fn stat(&self, path: &Path, follow: bool) -> io::Result<Option<libc::stat>> {
+    pub(crate) fn stat(&self, path: &Path, follow: bool) -> io::Result<Option<libc::stat>> {
         let name = name(path)?;
         let flags = if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
         let mut stat = std::mem::MaybeUninit::uninit();
@@ -104,11 +113,11 @@ impl Directory {
         Ok(unsafe { File::from_raw_fd(fd) })
     }
 
-    pub(super) fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+    pub(crate) fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         rename_noreplace_at(self.fd.as_raw_fd(), &name(from)?, &name(to)?)
     }
 
-    pub(super) fn remove(&self, path: &Path) -> io::Result<()> {
+    pub(crate) fn remove(&self, path: &Path) -> io::Result<()> {
         let name = name(path)?;
         // SAFETY: the descriptor and name are live. unlinkat does not follow
         // a symlink at the final component.

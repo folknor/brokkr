@@ -17,17 +17,20 @@
 //! matched nothing is warned about, naming any include and response file it
 //! saw as places the flag might live instead.
 
-mod directory;
+pub(crate) mod directory;
 pub mod matching;
 pub mod transaction;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::error::DevError;
 use crate::output;
 
+pub(crate) use directory::Directory;
 pub use matching::StripSpec;
-pub use transaction::{Installed, has_leftovers, recover, take_over_and_recover};
+pub use transaction::{Installed, has_leftovers};
+pub(crate) use transaction::{open_dir, recover_at, recover_fenced};
 
 /// The shared read-only Cargo selector, also used by rustflags discovery.
 pub(crate) fn selected_config_file(cargo_dir: &Path) -> Option<PathBuf> {
@@ -37,20 +40,25 @@ pub(crate) fn selected_config_file(cargo_dir: &Path) -> Option<PathBuf> {
     Some(cargo_dir.join(dir.selected_config()?))
 }
 
-/// Put the filtered copy of `dir`'s selected cargo config in place for the
-/// locked window, or return `None` when no entry matches anything. The
-/// caller has run [`recover`] on `dir` first.
-pub fn activate(dir: &Path, specs: &[StripSpec]) -> Result<Option<Installed>, DevError> {
+/// Put the filtered copy of the selected cargo config in `cargo_dir`, the
+/// `.cargo` directory the tree policy reserved, in place for the locked
+/// window, or return `None` when no entry matches anything. `None` for the
+/// directory means the checkout had no `.cargo` when it was reserved. The
+/// caller has run [`recover_at`] on the same directory first.
+pub(crate) fn activate(
+    checkout: &Path,
+    cargo_dir: Option<&Arc<Directory>>,
+    specs: &[StripSpec],
+) -> Result<Option<Installed>, DevError> {
     if specs.is_empty() {
         return Ok(None);
     }
-    let cargo_dir = dir.join(".cargo");
-    let selected = transaction::open_dir(&cargo_dir)?
-        .and_then(|dir| dir.selected_config().map(|base| (dir, base)));
+    let selected =
+        cargo_dir.and_then(|dir| dir.selected_config().map(|base| (Arc::clone(dir), base)));
     let Some((cargo_dir, base)) = selected else {
         output::warn(&format!(
             "strip_rustflags: {} has no cargo config, so nothing was stripped",
-            crate::output::path(&cargo_dir)
+            crate::output::path(&checkout.join(".cargo"))
         ));
         return Ok(None);
     };

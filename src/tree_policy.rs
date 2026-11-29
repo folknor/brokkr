@@ -1,13 +1,34 @@
-//! What brokkr changes in a code tree for the locked window, and the guard
-//! that changes it back.
+//! What brokkr changes in a code tree for the locked window, and the one
+//! transaction owner that changes it back.
 //!
 //! Two config-derived edits share one lifecycle: `disable_toolchain` moves the
 //! tree's toolchain pin aside ([`crate::toolchain`]), and
 //! `strip_rustflags` puts a filtered copy of its cargo config
-//! in place ([`crate::cargo_config_strip`]). Both are applied when a fresh
-//! hold of the global lock is taken (or, under `--commit`, on the worktree the
-//! hold builds in) and undone before the flock is released. The unlocked
-//! check audit inspects for edits before it probes.
+//! in place ([`crate::cargo_config_strip`]). Both are applied under a hold of
+//! the global lock - by a fresh hold's acquisition, by dispatch on the build
+//! root, or by `with_worktree` on a `--commit` checkout - and undone before
+//! the flock is released. The unlocked check audit inspects for edits before
+//! it probes.
+//!
+//! The lifetime is enforced, not conventional:
+//!
+//! - [`HeldTree::activate`] needs a `HoldAuthority`, which only the lock
+//!   module mints: inside a fresh hold's acquisition (the edit then lives in
+//!   the hold and drops before the descriptor closes) or through
+//!   `LockGuard::edit_tree`, whose edit borrows the guard, so it cannot
+//!   outlive the hold.
+//! - A reservation in this module's table is taken before the first
+//!   mutation, recovery included, and released only after restoration. It
+//!   opens the checkout and its `.cargo` once; every move, the recovery-first
+//!   step, the restore and the watchdog's recovery act through those
+//!   descriptors, so a checkout path redirected meanwhile never sends a
+//!   restore into another directory. A second reservation of a directory
+//!   already held (the same checkout, or two checkouts whose `.cargo`
+//!   resolves to one directory) is refused: its recovery-first step would
+//!   undo the live edit.
+//! - Every pin and Cargo config mutation runs under one process-wide
+//!   [`fence`]. The watchdog takes it over once; later foreground mutations
+//!   see the takeover and refuse or skip.
 //!
 //! Activation always recovers the cargo config first, whatever the current
 //! policy says: a run that died mid-transaction leaves the tree in a state
@@ -16,17 +37,173 @@
 //! the reserved names and changes nothing. A leftover toolchain pin is also
 //! recovered when the current policy has disabling turned off.
 //!
-//! [`HeldTree`] is the guard: the lock owns it, or `with_worktree` does on a
-//! `--commit` checkout. [`restore_active_hold`] is the watchdog backstop's
-//! bounded restore of every registered directory.
+//! Why the edits are physical. Cargo has no layer that subtracts an array
+//! element (`--config` and the environment spellings merge, `RUSTFLAGS`
+//! replaces every source and its target-table selection), and rustup has no
+//! "skip this file" selector: `+toolchain` and `RUSTUP_TOOLCHAIN` name one
+//! winner for every child, including programs that drive Cargo in other
+//! trees, where removing the file lets each child resolve normally (a
+//! directory override, an ancestor's pin, the default). A brokkr-owned copy
+//! of the checkout changes its paths and caches. So the edits stay in the
+//! checkout, and what does not take the brokkr lock (an editor, Git, a
+//! hand-typed cargo) can see them; a read-only checkout refuses at
+//! activation.
+//!
+//! [`restore_active_hold`] is the watchdog backstop's restore of every
+//! reserved directory.
 
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use crate::cargo_config_strip::{self, Installed};
+use crate::cargo_config_strip::{self, Directory, Installed};
 use crate::error::DevError;
 use crate::fs_probe::{LeafSymlinks, open_regular};
+use crate::lockfile::HoldAuthority;
 use crate::toolchain::{self, DisabledToolchain};
+
+/// Serializes every tree mutation in this process: pin moves, Cargo config
+/// installs and restores, and the watchdog's recovery.
+static FENCE: Mutex<()> = Mutex::new(());
+/// Set once the watchdog has taken the fence over. Terminal: the process is
+/// about to exit and the watchdog has done the restoring.
+static TAKEN_OVER: AtomicBool = AtomicBool::new(false);
+
+/// A hold of the mutation fence.
+pub(crate) type Fence = MutexGuard<'static, ()>;
+
+/// The fence, or `None` once the watchdog has taken it over: a foreground
+/// activation then refuses and a foreground restore skips.
+pub(crate) fn fence() -> Option<Fence> {
+    let guard = FENCE.lock().unwrap_or_else(PoisonError::into_inner);
+    (!TAKEN_OVER.load(Ordering::SeqCst)).then_some(guard)
+}
+
+/// Take the fence from a main thread that did not unwind, waiting a bounded
+/// time. The flag is set under the fence, and the guard is released
+/// normally afterwards, so a queued foreground caller acquires it, sees the
+/// flag and returns instead of waiting forever.
+fn take_over(budget: std::time::Duration) -> Option<Fence> {
+    let deadline = std::time::Instant::now() + budget;
+    let guard = loop {
+        match FENCE.try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    };
+    TAKEN_OVER.store(true, Ordering::SeqCst);
+    Some(guard)
+}
+
+/// One live reservation: the descriptors its edits act through.
+struct Entry {
+    token: u64,
+    path: PathBuf,
+    checkout: Arc<Directory>,
+    cargo: Option<Arc<Directory>>,
+    ids: Vec<(u64, u64)>,
+}
+
+/// The reservations of this process. Lock order: this table before the
+/// fence, never the reverse. A foreground thread takes the table only to
+/// claim or release, holding no fence; the watchdog holds the table across
+/// its takeover and restore, so a release (which comes before the hold's
+/// descriptor closes) waits for it, and the watchdog never mutates after the
+/// flock is gone.
+static TABLE: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+static NEXT_TOKEN: AtomicU64 = AtomicU64::new(0);
+
+fn table() -> MutexGuard<'static, Vec<Entry>> {
+    TABLE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A claim on one checkout and the `.cargo` it had when claimed, released on
+/// drop. A `.cargo` created after the claim is not this hold's to edit.
+struct Reservation {
+    token: u64,
+    checkout: Arc<Directory>,
+    cargo: Option<Arc<Directory>>,
+}
+
+impl Reservation {
+    fn claim(dir: &Path) -> Result<Self, DevError> {
+        let inspect = |path: &Path, error: io::Error| {
+            DevError::Io(io::Error::new(
+                error.kind(),
+                format!(
+                    "tree policy: cannot open {}: {error}",
+                    crate::output::path(path)
+                ),
+            ))
+        };
+        let checkout = Arc::new(Directory::open(dir).map_err(|e| inspect(dir, e))?);
+        let cargo = cargo_config_strip::open_dir(&dir.join(".cargo"))?.map(Arc::new);
+        let mut ids = vec![checkout.identity().map_err(|e| inspect(dir, e))?];
+        if let Some(cargo) = &cargo {
+            ids.push(cargo.identity().map_err(|e| inspect(&cargo.path, e))?);
+        }
+        let mut table = table();
+        if let Some(other) = table
+            .iter()
+            .find(|entry| entry.ids.iter().any(|id| ids.contains(id)))
+        {
+            return Err(DevError::Refused(format!(
+                "tree policy: {} shares a directory with {}, which this command is already \
+                 editing; its recovery would undo that edit",
+                crate::output::path(dir),
+                crate::output::path(&other.path),
+            )));
+        }
+        let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+        table.push(Entry {
+            token,
+            path: dir.to_owned(),
+            checkout: Arc::clone(&checkout),
+            cargo: cargo.clone(),
+            ids,
+        });
+        Ok(Self {
+            token,
+            checkout,
+            cargo,
+        })
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        table().retain(|entry| entry.token != self.token);
+    }
+}
+
+/// Whether `checkout` is a directory a live edit of this process holds, by
+/// identity, with the path as given as a fallback. Worktree retention skips
+/// these.
+pub(crate) fn is_reserved(checkout: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let id = std::fs::metadata(checkout).ok().map(|m| (m.dev(), m.ino()));
+    table()
+        .iter()
+        .any(|entry| entry.path == checkout || id.is_some_and(|id| entry.ids[0] == id))
+}
+
+/// Recover interrupted Cargo config edits in a checkout brokkr is about to
+/// reuse, under a reservation, so a live edit of the same directory is
+/// refused rather than undone.
+pub(crate) fn recover_checkout(_: HoldAuthority, dir: &Path) -> Result<(), DevError> {
+    let reservation = Reservation::claim(dir)?;
+    if let Some(cargo) = &reservation.cargo {
+        cargo_config_strip::recover_at(cargo)?;
+    }
+    Ok(())
+}
 
 /// The edits a project's config asks for.
 #[derive(Debug, Clone, Default)]
@@ -126,35 +303,43 @@ pub struct TreeTarget<'a> {
 }
 
 /// The edits in force on one directory. Dropping it undoes them, the cargo
-/// config before the toolchain pin (reverse of activation).
+/// config before the toolchain pin (reverse of activation), and then
+/// releases the reservation.
 pub struct HeldTree {
     // Field order is drop order.
     cargo: Option<Installed>,
     toolchain: Option<DisabledToolchain>,
-    dir: PathBuf,
+    reservation: Reservation,
 }
 
 impl HeldTree {
-    /// Recover leftovers and apply `policy`. An error part-way drops what
-    /// was already applied.
-    pub fn activate(dir: &Path, policy: &TreePolicy) -> Result<Self, DevError> {
-        cargo_config_strip::recover(dir)?;
+    /// Reserve `dir`, recover leftovers and apply `policy`. An error part-way
+    /// drops what was already applied.
+    pub(crate) fn activate(
+        _: HoldAuthority,
+        dir: &Path,
+        policy: &TreePolicy,
+    ) -> Result<Self, DevError> {
+        let reservation = Reservation::claim(dir)?;
+        if let Some(cargo) = &reservation.cargo {
+            cargo_config_strip::recover_at(cargo)?;
+        }
         let mut held = Self {
             cargo: None,
             toolchain: None,
-            dir: dir.to_owned(),
+            reservation,
         };
         if policy.disable_toolchain {
-            held.toolchain = Some(DisabledToolchain::activate(dir)?);
+            held.toolchain = Some(DisabledToolchain::activate(&held.reservation.checkout)?);
         } else {
-            toolchain::recover(dir, crate::output::warn);
+            toolchain::recover(&held.reservation.checkout)?;
         }
-        held.cargo = cargo_config_strip::activate(dir, &policy.strip_rustflags)?;
+        held.cargo = cargo_config_strip::activate(
+            dir,
+            held.reservation.cargo.as_ref(),
+            &policy.strip_rustflags,
+        )?;
         Ok(held)
-    }
-
-    pub fn directory(&self) -> &Path {
-        &self.dir
     }
 }
 
@@ -165,44 +350,126 @@ impl Drop for HeldTree {
     }
 }
 
-/// Activate the lock context's tree, if any. Lock acquisition calls this after
-/// the compiler drain and before publishing the capability.
-pub fn activate_for_lock(target: Option<TreeTarget<'_>>) -> Result<Option<HeldTree>, DevError> {
+/// Activate the lock context's tree, if any. A fresh hold's acquisition calls
+/// this after the compiler drain and before the hold is published, so a
+/// re-entering acquisition never finds a half-edited hold; the reservation
+/// makes the edit visible to the watchdog before the first mutation.
+pub(crate) fn activate_for_lock(
+    authority: HoldAuthority,
+    target: Option<TreeTarget<'_>>,
+) -> Result<Option<HeldTree>, DevError> {
     target
-        .map(|target| HeldTree::activate(target.dir, target.policy))
+        .map(|target| HeldTree::activate(authority, target.dir, target.policy))
         .transpose()
 }
 
-/// Undo the live hold's tree edits for a process about to exit without
+/// Undo this process's tree edits for a process about to exit without
 /// unwinding - the `check` watchdog's backstop, whose main thread (and so the
-/// guards whose drops normally restore) is stuck. Runs on a helper thread and
-/// waits for it a bounded time: the backstop must reach its exit whatever the
-/// filesystem does, and every state left behind is recoverable next run.
+/// guards whose drops normally restore) is stuck. It runs on the backstop's
+/// bounded cleanup worker, which the backstop stops waiting for at its
+/// budget; every state left behind is recoverable by the next locked command
+/// in that tree.
+///
+/// It holds the reservation table throughout, so a foreground release
+/// waits and the flock stays held while this mutates, and it takes the
+/// fence over for a bounded time: a foreground mutation still running past
+/// that is left alone, and nothing is restored. The cargo config goes first,
+/// matching `HeldTree`'s drop order. Diagnostics print after both are
+/// released.
 pub fn restore_active_hold() {
-    let Some(dirs) = crate::lockfile::current_hold_tree_dirs() else {
+    let table = table();
+    if table.is_empty() {
+        return;
+    }
+    let Some(fence) = take_over(std::time::Duration::from_secs(2)) else {
+        drop(table);
+        crate::output::error_forced(
+            "tree policy: an edit was still in progress, so the watchdog restored nothing; \
+             the next locked command in the tree recovers it",
+        );
         return;
     };
-    let (done, finished) = std::sync::mpsc::channel();
-    let spawned = std::thread::Builder::new()
-        .name("tree-restore".into())
-        .spawn(move || {
-            // Match HeldTree drop order, undoing the config edit first.
-            cargo_config_strip::take_over_and_recover(&dirs);
-            toolchain::restore_dirs(&dirs);
-            // A gone receiver means the backstop stopped waiting; fine.
-            done.send(()).is_ok()
-        });
-    if spawned.is_ok() {
-        // Finished or timed out, the backstop proceeds to its exit.
-        match finished.recv_timeout(std::time::Duration::from_secs(5)) {
-            Ok(()) | Err(_) => {}
+    let mut errors = Vec::new();
+    for entry in table.iter() {
+        if let Some(cargo) = &entry.cargo {
+            errors.extend(cargo_config_strip::recover_fenced(cargo, &fence));
         }
+    }
+    for entry in table.iter() {
+        errors.extend(toolchain::recover_fenced(&entry.checkout, &fence));
+    }
+    drop(fence);
+    drop(table);
+    for error in errors {
+        crate::output::error_forced(&error.to_string());
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
+
+    fn hold() -> crate::lockfile::LockGuard {
+        let (project, build) = crate::project::detect_roots().unwrap();
+        crate::lockfile::test_hold(&project, &build)
+    }
+
+    fn pin_policy() -> TreePolicy {
+        TreePolicy {
+            disable_toolchain: true,
+            ..TreePolicy::default()
+        }
+    }
+
+    #[test]
+    fn an_edit_applies_under_the_hold_and_restores_on_drop() {
+        let dir = crate::test_scratch::scratch("tree_policy", "edit_roundtrip");
+        let pin = dir.join("rust-toolchain.toml");
+        std::fs::write(&pin, "pinned").unwrap();
+        let lock = hold();
+        let edit = lock.edit_tree(&dir, &pin_policy()).unwrap();
+        assert!(!pin.exists());
+        assert!(is_reserved(&dir));
+        drop(edit);
+        assert_eq!(std::fs::read_to_string(&pin).unwrap(), "pinned");
+        assert!(!is_reserved(&dir));
+    }
+
+    #[test]
+    fn inactive_policy_restores_an_abandoned_pin() {
+        let dir = crate::test_scratch::scratch("tree_policy", "inactive_recovery");
+        let orig = dir.join("rust-toolchain.toml");
+        let aside = dir.join(format!("rust-toolchain.toml{}", toolchain::SUFFIX));
+        std::fs::write(&aside, "saved").unwrap();
+        let lock = hold();
+        let _edit = lock.edit_tree(&dir, &TreePolicy::default()).unwrap();
+        assert_eq!(std::fs::read_to_string(orig).unwrap(), "saved");
+        assert!(!aside.exists());
+    }
+
+    #[test]
+    fn a_second_edit_of_a_held_directory_is_refused_and_undoes_nothing() {
+        let root = crate::test_scratch::scratch("tree_policy", "overlap");
+        let first = root.join("first");
+        let second = root.join("second");
+        std::fs::create_dir_all(first.join(".cargo")).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        // Two checkouts whose .cargo is one directory.
+        std::os::unix::fs::symlink(first.join(".cargo"), second.join(".cargo")).unwrap();
+        let pin = first.join("rust-toolchain.toml");
+        std::fs::write(&pin, "pinned").unwrap();
+        let lock = hold();
+        let _edit = lock.edit_tree(&first, &pin_policy()).unwrap();
+        for dir in [&first, &second] {
+            let error = lock.edit_tree(dir, &TreePolicy::default()).err().unwrap();
+            assert!(error.to_string().contains("already editing"), "{error}");
+            let error = lock.recover_tree(dir).unwrap_err();
+            assert!(error.to_string().contains("already editing"), "{error}");
+        }
+        // The live edit is intact: the refused recovery did not put the pin back.
+        assert!(!pin.exists());
+    }
 
     #[test]
     fn audit_detects_pin_and_recovery_without_moving_either_file() -> Result<(), DevError> {

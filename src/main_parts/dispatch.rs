@@ -130,14 +130,9 @@ pub(super) fn run(
             .is_some_and(|(dir, policy)| cargo_tree_needs_lock(dir, policy));
     context::set_configured_tree(tree.filter(|_| !reads_only || needs_tree_lock));
     let historical = spec.uses_worktree(&cli.command)?;
-    // Registered before activation, so the watchdog sees every applied edit;
-    // declared first, so it is dropped after the edits are undone.
-    let _tree_registration = match (&_lock, detection) {
-        (Some(lock), Some(d)) if !historical => Some(lock.track_tree_dir(d.build_root.as_path())),
-        _ => None,
-    };
+    // The edit borrows the hold, so it is undone before the hold can go.
     let _tree = match (&_lock, detection) {
-        (Some(_), Some(d)) if !historical => Some(crate::tree_policy::HeldTree::activate(
+        (Some(lock), Some(d)) if !historical => Some(lock.edit_tree(
             d.build_root.as_path(),
             &crate::tree_policy::TreePolicy::of(&d.config),
         )?),

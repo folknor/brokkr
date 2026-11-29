@@ -6,18 +6,20 @@
 //! Recovery works without the policy that installed the copy.
 //!
 //! A directory descriptor pins the target of .cargo for an in-process edit,
-//! even when .cargo is a symlink. Crash recovery finds the sidecars through
-//! the directory's path. If that spelling is redirected after a crash, use
-//! a checkout path that still reaches the directory holding the sidecars.
-//! Edits through an already open descriptor and changes to reserved names
-//! are outside the transaction's pathname replacement guarantee.
+//! even when .cargo is a symlink: the tree policy's reservation opens it once,
+//! and recovery-first, install, restore and the watchdog's recovery all act
+//! through that descriptor. Crash recovery in a later process finds the
+//! sidecars through the directory's path. If that spelling is redirected
+//! after a crash, use a checkout path that still reaches the directory
+//! holding the sidecars. Edits through an already open descriptor and changes
+//! to reserved names are outside the transaction's pathname replacement
+//! guarantee.
 
 use std::fs::{File, Metadata, Permissions};
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use crate::error::DevError;
 use crate::output;
@@ -36,15 +38,10 @@ const INSTALLING: &str = ".brokkr-installing";
 const DISPLACED: &str = ".brokkr-displaced";
 const MARKER: &str = "# brokkr strip_rustflags v1 ";
 
-/// Serializes installs and restores in this process, including watchdog recovery.
-static TXN: Mutex<()> = Mutex::new(());
-static TAKEN_OVER: AtomicBool = AtomicBool::new(false);
-
-fn txn() -> Option<std::sync::MutexGuard<'static, ()>> {
-    let guard = TXN
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    (!TAKEN_OVER.load(Ordering::SeqCst)).then_some(guard)
+/// Installs and restores run under the tree policy's mutation fence, which
+/// they share with the toolchain pin and the watchdog's recovery.
+fn txn() -> Option<crate::tree_policy::Fence> {
+    crate::tree_policy::fence()
 }
 
 #[derive(Debug)]
@@ -78,7 +75,7 @@ fn io_error(context: &str, error: &io::Error) -> DevError {
     DevError::Io(io::Error::new(error.kind(), format!("{context}: {error}")))
 }
 
-pub(super) fn open_dir(path: &Path) -> Result<Option<Directory>, DevError> {
+pub(crate) fn open_dir(path: &Path) -> Result<Option<Directory>, DevError> {
     match Directory::open(path) {
         Ok(dir) => Ok(Some(dir)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -440,15 +437,13 @@ fn recover_names(dir: &Directory) -> impl Iterator<Item = DevError> + '_ {
         .filter_map(|base| recover_name(dir, &Names::new(&dir.path, base)).err())
 }
 
-/// Recover both reserved name sets before anything reads the tree's Cargo config.
-pub fn recover(dir: &Path) -> Result<(), DevError> {
+/// Recover both reserved name sets of the reserved `.cargo` directory before
+/// anything reads the tree's Cargo config.
+pub(crate) fn recover_at(dir: &Directory) -> Result<(), DevError> {
     let Some(_guard) = txn() else {
         return Err(DevError::Interrupted);
     };
-    let Some(dir) = open_dir(&dir.join(".cargo"))? else {
-        return Ok(());
-    };
-    let mut failures = recover_names(&dir);
+    let mut failures = recover_names(dir);
     match (failures.next(), failures.next()) {
         (None, _) => Ok(()),
         (Some(error), None) => Err(error),
@@ -456,43 +451,25 @@ pub fn recover(dir: &Path) -> Result<(), DevError> {
     }
 }
 
-/// Take TXN away from a main thread that did not unwind. If it stays busy,
-/// next-run recovery handles any state left behind.
-pub fn take_over_and_recover(dirs: &[PathBuf]) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    let guard = loop {
-        match TXN.try_lock() {
-            Ok(guard) => break guard,
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                if std::time::Instant::now() >= deadline {
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-        }
-    };
-    TAKEN_OVER.store(true, Ordering::SeqCst);
-    for dir in dirs {
-        // The backstop has checkout paths, as next-run recovery does. The
-        // foreground guard owns the descriptor used for a normal restore.
-        match open_dir(&dir.join(".cargo")) {
-            Ok(Some(dir)) => {
-                for error in recover_names(&dir) {
-                    output::error_forced(&error.to_string());
-                }
-            }
-            Ok(None) => {}
-            Err(error) => output::error_forced(&error.to_string()),
-        }
+/// The watchdog's recovery of one reserved `.cargo` directory, by its
+/// descriptor. The caller holds the fence it took over, so this takes none.
+pub(crate) fn recover_fenced(dir: &Directory, _fence: &crate::tree_policy::Fence) -> Vec<DevError> {
+    recover_names(dir).collect()
+}
+
+/// Recovery by checkout path, as a later process sees the tree.
+#[cfg(test)]
+pub(crate) fn recover(dir: &Path) -> Result<(), DevError> {
+    match open_dir(&dir.join(".cargo"))? {
+        Some(cargo) => recover_at(&cargo),
+        None => Ok(()),
     }
-    std::mem::forget(guard);
 }
 
 /// A filtered config in place. Drop restores through the same directory.
 #[derive(Debug)]
 pub struct Installed {
-    dir: Directory,
+    dir: Arc<Directory>,
     names: Names,
 }
 
@@ -510,7 +487,7 @@ impl Drop for Installed {
 /// Apply filter to the actual file moved aside, and install the returned body.
 /// Returning None restores the original without installing anything.
 pub(super) fn install_selected(
-    dir: Directory,
+    dir: Arc<Directory>,
     n: Names,
     filter: impl FnOnce(&str) -> Result<Option<String>, DevError>,
 ) -> Result<Option<Installed>, DevError> {
@@ -597,7 +574,7 @@ fn install(
         .and_then(|name| name.to_str())
         .ok_or_else(|| changed(live))?;
     install_selected(
-        Directory::open(cargo_dir)?,
+        Arc::new(Directory::open(cargo_dir)?),
         Names::new(cargo_dir, base),
         filter,
     )

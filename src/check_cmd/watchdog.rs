@@ -629,8 +629,20 @@ fn run_backstop_cleanup(
         done.send(()).ok();
     }));
     // Tree restoration and history may also block in filesystem I/O or
-    // logging. Never join the worker on the timed exit path.
-    finished.recv_timeout(budget.saturating_sub(started.elapsed())).ok();
+    // logging. Never join the worker on the timed exit path. A worker that
+    // could not start, or did not finish, is said on a worker of its own, best
+    // effort: the exit follows at once, and stderr may be what is blocked.
+    if finished
+        .recv_timeout(budget.saturating_sub(started.elapsed()))
+        .is_err()
+    {
+        drop(spawn_watchdog_worker("check-watchdog-cleanup-notice", || {
+            output::error_forced(
+                "watchdog cleanup did not finish; the next locked command in the tree \
+                 recovers any tree edit left in place",
+            );
+        }));
+    }
 }
 
 /// How long this process has been running, from `/proc/self/stat`'s starttime

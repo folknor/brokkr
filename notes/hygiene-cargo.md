@@ -52,13 +52,6 @@ Sites: `src/bench/store/document.rs`.
 Enforcement: decode through the `rustflags` env decoders.
 Reported by: the rustc argument grammar spar.
 
-## CARGO-018 - Tree policy edits the user's checkout under a lifetime set by convention
-
-Sites: `src/tree_policy.rs`, `src/context.rs`, `src/lock/hold_protocol.rs`, `src/lock/mod.rs`, `src/main_parts/dispatch.rs`, `src/toolchain.rs`.
-`HeldTree::activate` takes a path and policy with no lock capability. Worktree code registers the path separately and relies on declaration and drop order. In primary acquisition, edits happen before the capability is published. Watchdog restoration does its own active-hold lookup with a blocking mutex before its five-second wait starts, restores the toolchain first (the opposite of the normal guard), and suppresses thread-start failure and timeout. Editors, Git and other tools that don't take the hold can see or race the edits. A read-only checkout refuses at activation. Toolchain activation messages name only the basename. Pin restoration defects are in `bugs.md`.
-Enforcement: prefer explicit toolchain selection and generated Cargo overrides under project state. For unavoidable edits, one transaction owner holding registration, restore and no-clobber authority, with fault tests.
-Reported by: convention-gates, cargo-integration, lock, config-cli-startup, host-fs-output.
-
 ## CARGO-025 - The launch helper implements host process policy by hand
 
 Sites: `src/launch/helper_main.rs`, `src/launch/helper.rs`, `build.rs`.
@@ -118,7 +111,7 @@ Reported by: worktree-clean-git-deps, cargo-integration.
 ## CARGO-043 - Worktree retention and removal depend on call order
 
 Sites: `src/context.rs`, `src/worktree_record.rs`, `src/worktree.rs`, `src/reservations/mod.rs`, `docs/brokkr.toml.md`.
-`create`, `purge_all`, `enforce` and `Store::touch` take no hold capability. The read-modify-write of `worktrees.toml` depends on the wrapper. Eviction ignores active-tree information when its lookup returns `None`. Removal deletes the target first, then calls Git under both reservation serial locks, and every Git error leads on to filesystem deletion, while the `git worktree prune` result is discarded. Retention runs only on a cut, per checkout, can skip dirty or unreadable slots forever, and has no byte budget. LRU uses wall seconds. Purging leaves bookkeeping behind.
+`purge_all`, `enforce` and `Store::touch` take no hold capability (`create` now takes the guard, for its pre-reuse recovery). The read-modify-write of `worktrees.toml` depends on the wrapper. Eviction's in-use skip is a snapshot of the tree policy's reservations, so it would race a concurrent claim if worktree preparation ever ran on two threads. Removal deletes the target first, then calls Git under both reservation serial locks, and every Git error leads on to filesystem deletion, while the `git worktree prune` result is discarded. Retention runs only on a cut, per checkout, can skip dirty or unreadable slots forever, and has no byte budget. LRU uses wall seconds. Purging leaves bookkeeping behind.
 Enforcement: a worktree manager with typed hold and use leases, a journalled removal, and bounded subprocesses outside the reservation lock.
 Reported by: worktree-clean-git-deps, process-and-reservations, config-cli-startup.
 

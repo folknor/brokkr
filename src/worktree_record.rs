@@ -271,7 +271,6 @@ pub fn enforce(
 
     let mut over = existing.len() - allowed;
     let mut skipped: Vec<String> = Vec::new();
-    let active = crate::lockfile::current_hold_tree_dirs().unwrap_or_default();
     for name in store.lru_order(&existing) {
         if over == 0 {
             break;
@@ -284,7 +283,9 @@ pub fn enforce(
         };
 
         let checkout = crate::worktree::checkout_in(git_root, slot);
-        if active.contains(&checkout) {
+        // A checkout this command holds (its tree edit, which with_worktree
+        // takes even under an inactive policy) is in use.
+        if crate::tree_policy::is_reserved(&checkout) {
             skipped.push(format!("{name} (in use)"));
             continue;
         }

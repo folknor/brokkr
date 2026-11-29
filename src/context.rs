@@ -180,7 +180,7 @@ where
             // growing therefore never shrinks on its own - `clean --worktrees`
             // is the explicit hammer for that. Never fatal: housekeeping must
             // not fail the measurement that was actually asked for.
-            let wt = build_root.at_commit(hash, |cutting| {
+            let wt = build_root.at_commit(&lock, hash, |cutting| {
                 if let Err(e) =
                     crate::worktree_record::enforce(project_root.as_path(), git_root, keep, cutting)
                 {
@@ -197,17 +197,12 @@ where
             output::run_msg(&format!("commit {} ({})", wt.commit(), wt.subject()));
             // The worktree is a checkout of `hash`, which carries its own
             // committed toolchain pin and cargo config. Apply the tree policy
-            // to it for the closure. Safe as a bare guard here (unlike the
-            // race `toolchain`'s module doc describes for `fmt`) because it
-            // sits entirely inside the lock held above; declared after `lock`,
-            // it drops - undoing the edits - before the flock is released. The
-            // directory is registered first, so the watchdog can see every
-            // edit that is ever applied.
-            let registration = lock.track_tree_dir(wt.as_path());
-            let tree_guard = crate::tree_policy::HeldTree::activate(wt.as_path(), tree)?;
+            // to it for the closure. The edit borrows `lock`, so it is undone
+            // before the flock is released. An inactive policy still reserves
+            // the checkout, which keeps retention from evicting it meanwhile.
+            let tree_edit = lock.edit_tree(wt.as_path(), tree)?;
             let result = f(&wt);
-            drop(tree_guard);
-            drop(registration);
+            drop(tree_edit);
             drop(lock);
             result
         }

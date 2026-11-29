@@ -28,19 +28,26 @@
 //! root, so [`with_worktree`](crate::context::with_worktree), which holds the
 //! lock across the whole `--commit` run, activates the tree policy on the
 //! worktree path itself for the build closure - otherwise the commit's own
-//! committed pin would be honoured there. (The worktree path is attached to
-//! the active hold for its own lifetime.)
+//! committed pin would be honoured there. (The worktree is reserved, so the
+//! watchdog can restore it, for its own lifetime.)
 //!
 //! ## Serialisation
 //!
-//! Activation is driven by the global command lock, through
-//! [`crate::tree_policy`], which also owns the cargo config strip sharing
-//! this lifecycle. The lock context carries the configured build-root path
-//! and policy into acquisition. After
-//! taking the flock, checking the disk gate and draining compiler leases,
-//! acquisition moves the file aside before publishing the hold capability.
-//! The returned `LockGuard` restores it just before releasing the flock, so
-//! concurrent brokkr invocations cannot observe or race the half-moved state.
+//! Activation is owned by [`crate::tree_policy`], which also owns the cargo
+//! config strip sharing this lifecycle, and needs a hold of the global lock:
+//! either a fresh hold's acquisition moves the file aside before the hold is
+//! published, or dispatch and `with_worktree` move it through
+//! `LockGuard::edit_tree` once the hold is live. Either way it is restored
+//! before the flock is released, so concurrent brokkr invocations cannot
+//! observe or race the half-moved state. Every move is relative to the
+//! checkout descriptor the tree policy's reservation opened, and runs under
+//! its mutation fence, which the watchdog's recovery shares.
+//!
+//! Why the pin is moved rather than overridden: `+toolchain` and
+//! `RUSTUP_TOOLCHAIN` name one toolchain for every child, including a
+//! program that drives cargo in another tree, while removing the file lets
+//! rustup resolve as it would without it (a directory override, an
+//! ancestor's pin, the default) from each child's own directory.
 //!
 //! Every command that runs cargo/rustup against a pinned tree therefore takes
 //! the lock so this activation fires - including the ones that aren't builds in
@@ -54,76 +61,92 @@
 //! recover; with nothing to apply or restore they stay lock-free.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use crate::cargo_config_strip::transaction::rename_noreplace;
+use crate::cargo_config_strip::Directory;
 use crate::error::DevError;
 use crate::output;
+use crate::tree_policy::Fence;
 
-/// Restore the pins for the watchdog backstop.
-pub fn restore_dirs(dirs: &[PathBuf]) {
-    for dir in dirs {
-        recover(dir, output::error_forced);
+/// Restore leftover pins in the reserved checkout when disabling is off.
+pub(crate) fn recover(dir: &Directory) -> Result<(), DevError> {
+    let Some(fence) = crate::tree_policy::fence() else {
+        return Err(DevError::Interrupted);
+    };
+    for error in recover_fenced(dir, &fence) {
+        output::warn(&error.to_string());
     }
+    Ok(())
 }
 
-/// Restore leftover pins when disabling is off, or when the watchdog exits.
-pub fn recover(dir: &Path, report: fn(&str)) {
-    for (name, sidecar) in moved_paths() {
-        if let Err(error) = restore_pin(&dir.join(sidecar), &dir.join(name)) {
-            report(&error.to_string());
-        }
-    }
+/// Restore every leftover pin in the reserved checkout. The caller holds the
+/// fence (the watchdog holds the one it took over).
+pub(crate) fn recover_fenced(dir: &Directory, _fence: &Fence) -> Vec<DevError> {
+    FILES
+        .into_iter()
+        .filter_map(|name| restore_pin(dir, name).err())
+        .collect()
 }
 
-fn restore_pin(aside: &Path, orig: &Path) -> Result<(), DevError> {
-    match rename_noreplace(aside, orig) {
+fn aside_name(name: &str) -> PathBuf {
+    PathBuf::from(format!("{name}{SUFFIX}"))
+}
+
+/// Put one pin back, relative to the reserved checkout's descriptor, so a
+/// checkout path that now names another directory is never touched.
+fn restore_pin(dir: &Directory, name: &str) -> Result<(), DevError> {
+    let aside = aside_name(name);
+    match dir.rename(&aside, Path::new(name)) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             // A recreated pin is current. Use the same precedence here as
             // activation uses for a stale sidecar beside a current pin.
-            discard_superseded_pin(aside, orig)
+            discard_superseded_pin(dir, name)
         }
         Err(error) => Err(DevError::Io(std::io::Error::new(
             error.kind(),
             format!(
                 "disable_toolchain: failed to restore {}: {error}",
-                output::path(orig)
+                output::path(&dir.path.join(name))
             ),
         ))),
     }
 }
 
-fn discard_superseded_pin(aside: &Path, orig: &Path) -> Result<(), DevError> {
-    match std::fs::remove_file(aside) {
+fn discard_superseded_pin(dir: &Directory, name: &str) -> Result<(), DevError> {
+    let aside = aside_name(name);
+    match dir.remove(&aside) {
         Ok(()) => {
             output::warn(&format!(
                 "disable_toolchain: kept the current {}; discarded {}",
-                output::path(orig),
-                output::path(aside)
+                output::path(&dir.path.join(name)),
+                output::path(&dir.path.join(&aside))
             ));
             Ok(())
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(DevError::Io(std::io::Error::new(
             error.kind(),
             format!(
                 "disable_toolchain: cannot remove stale {}: {error}",
-                output::path(aside)
+                output::path(&dir.path.join(&aside))
             ),
         ))),
     }
 }
 
-fn path_exists(path: &Path) -> Result<bool, DevError> {
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(DevError::Io(std::io::Error::new(
-            error.kind(),
-            format!("cannot inspect {}: {error}", crate::output::path(path)),
-        ))),
-    }
+fn exists(dir: &Directory, name: &Path) -> Result<bool, DevError> {
+    dir.stat(name, false)
+        .map(|stat| stat.is_some())
+        .map_err(|error| {
+            DevError::Io(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot inspect {}: {error}",
+                    output::path(&dir.path.join(name))
+                ),
+            ))
+        })
 }
 
 /// The toolchain files rustup recognises, in the order we disable them.
@@ -143,64 +166,98 @@ pub(crate) fn moved_paths() -> impl Iterator<Item = (&'static str, PathBuf)> {
 /// Guard that has moved a project's toolchain file(s) aside and restores them
 /// when dropped. An empty guard (no files found) is a harmless no-op.
 pub struct DisabledToolchain {
-    /// `(moved-aside path, original path)` pairs to rename back on drop.
-    moved: Vec<(PathBuf, PathBuf)>,
+    /// The reserved checkout, whose descriptor every move is relative to.
+    dir: Arc<Directory>,
+    /// The pin names moved aside (or adopted), to rename back on drop.
+    moved: Vec<&'static str>,
 }
 
 impl DisabledToolchain {
-    /// Move any toolchain file in `dir` aside, returning a guard that restores
-    /// it on drop. `dir` is the code tree where cargo runs (the build root).
+    /// Move any toolchain file in the reserved checkout `dir` aside,
+    /// returning a guard that restores it on drop. `dir` is the code tree
+    /// where cargo runs (the build root).
     ///
     /// A leftover `*.brokkr-disabled` sidecar from a previously aborted run is
     /// adopted (tracked for restore) even when the original is already gone, so
     /// the next clean run heals it.
-    pub fn activate(dir: &Path) -> Result<Self, DevError> {
-        // The guard exists before the first move, so an error on a later
-        // file drops it and puts back what was already moved.
-        let mut guard = Self { moved: Vec::new() };
-        let moved = &mut guard.moved;
-        for (name, sidecar) in moved_paths() {
-            let orig = dir.join(name);
-            let aside = dir.join(sidecar);
-            if path_exists(&orig)? {
-                if path_exists(&aside)? {
-                    discard_superseded_pin(&aside, &orig)?;
+    ///
+    /// The whole activation, and the rollback of a part-way failure, runs
+    /// under one hold of the fence, so the watchdog's recovery never
+    /// interleaves with a move (it could otherwise delete, as a stale
+    /// sidecar, a pin moved into that name after it looked).
+    pub(crate) fn activate(dir: &Arc<Directory>) -> Result<Self, DevError> {
+        let Some(fence) = crate::tree_policy::fence() else {
+            return Err(DevError::Interrupted);
+        };
+        let mut moved = Vec::new();
+        if let Err(error) = move_aside(dir, &mut moved) {
+            for name in &moved {
+                if let Err(undo) = restore_pin(dir, name) {
+                    output::warn(&undo.to_string());
                 }
-                // Hide the intact pin for the locked window. A sidecar
-                // created concurrently must not be overwritten.
-                rename_noreplace(&orig, &aside).map_err(|e| {
-                    DevError::Io(std::io::Error::new(
-                        e.kind(),
-                        format!(
-                            "disable_toolchain: cannot move {} aside: {e}",
-                            crate::output::path(&orig)
-                        ),
-                    ))
-                })?;
-                // Config-derived and identical on every run: the run log when
-                // the command keeps one, else the console (most locked
-                // commands keep none, and a log-only line would vanish).
-                output::detail_or_console(&format!("toolchain disabled: {name} moved aside"));
-                moved.push((aside, orig));
-            } else if path_exists(&aside)? {
-                // Leftover from a hard-killed prior run: adopt so drop restores
-                // it. The file stays disabled for this run (its point), then
-                // returns to normal afterwards. Worth saying: it means an
-                // earlier run did not clean up after itself.
-                output::warn(&format!(
-                    "adopting stale {name}{SUFFIX} left by an interrupted run; it is restored when this command ends"
-                ));
-                moved.push((aside, orig));
             }
+            return Err(error);
         }
-        Ok(guard)
+        drop(fence);
+        Ok(Self {
+            dir: Arc::clone(dir),
+            moved,
+        })
     }
+}
+
+fn move_aside(dir: &Directory, moved: &mut Vec<&'static str>) -> Result<(), DevError> {
+    for name in FILES {
+        let orig = Path::new(name);
+        let aside = aside_name(name);
+        if exists(dir, orig)? {
+            if exists(dir, &aside)? {
+                discard_superseded_pin(dir, name)?;
+            }
+            // Hide the intact pin for the locked window. A sidecar created
+            // concurrently must not be overwritten.
+            dir.rename(orig, &aside).map_err(|e| {
+                DevError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "disable_toolchain: cannot move {} aside: {e}",
+                        output::path(&dir.path.join(name))
+                    ),
+                ))
+            })?;
+            // Recorded before it is reported, so a failing report never
+            // leaves a move the rollback does not know about.
+            moved.push(name);
+            // Config-derived and identical on every run: the run log when the
+            // command keeps one, else the console (most locked commands keep
+            // none, and a log-only line would vanish).
+            output::detail_or_console(&format!(
+                "toolchain disabled: {} moved aside",
+                output::path(&dir.path.join(name))
+            ));
+        } else if exists(dir, &aside)? {
+            // Leftover from a hard-killed prior run: adopt so drop restores
+            // it. The file stays disabled for this run (its point), then
+            // returns to normal afterwards. Worth saying: it means an earlier
+            // run did not clean up after itself.
+            moved.push(name);
+            output::warn(&format!(
+                "adopting stale {} left by an interrupted run; it is restored when this command ends",
+                output::path(&dir.path.join(&aside))
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl Drop for DisabledToolchain {
     fn drop(&mut self) {
-        for (aside, orig) in &self.moved {
-            if let Err(error) = restore_pin(aside, orig) {
+        // After a watchdog takeover the watchdog restores; skip.
+        let Some(_fence) = crate::tree_policy::fence() else {
+            return;
+        };
+        for name in &self.moved {
+            if let Err(error) = restore_pin(&self.dir, name) {
                 output::warn(&error.to_string());
             }
         }
@@ -211,13 +268,24 @@ impl Drop for DisabledToolchain {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::{DisabledToolchain, SUFFIX};
+    use crate::cargo_config_strip::Directory;
+    use crate::error::DevError;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
 
     /// A fresh, empty scratch dir for one test. `test_name` must be unique
     /// within this module - the allocator enforces that.
     fn tmpdir(test_name: &str) -> PathBuf {
         crate::test_scratch::scratch("toolchain", test_name)
+    }
+
+    fn open(dir: &Path) -> Arc<Directory> {
+        Arc::new(Directory::open(dir).unwrap())
+    }
+
+    fn activate(dir: &Path) -> Result<DisabledToolchain, DevError> {
+        DisabledToolchain::activate(&open(dir))
     }
 
     #[test]
@@ -227,7 +295,7 @@ mod tests {
         fs::write(&toml, "[toolchain]\nchannel = \"nightly\"\n").unwrap();
 
         {
-            let _guard = DisabledToolchain::activate(&dir).unwrap();
+            let _guard = activate(&dir).unwrap();
             // Disabled: original gone, sidecar present.
             assert!(!toml.exists());
             assert!(dir.join(format!("rust-toolchain.toml{SUFFIX}")).exists());
@@ -244,7 +312,7 @@ mod tests {
     #[test]
     fn no_file_is_a_noop() {
         let dir = tmpdir("noop");
-        let guard = DisabledToolchain::activate(&dir).unwrap();
+        let guard = activate(&dir).unwrap();
         assert!(guard.moved.is_empty());
         drop(guard);
         // Nothing created.
@@ -257,7 +325,7 @@ mod tests {
         fs::write(dir.join("rust-toolchain.toml"), "a").unwrap();
         fs::write(dir.join("rust-toolchain"), "b").unwrap();
         {
-            let _guard = DisabledToolchain::activate(&dir).unwrap();
+            let _guard = activate(&dir).unwrap();
             assert!(!dir.join("rust-toolchain.toml").exists());
             assert!(!dir.join("rust-toolchain").exists());
         }
@@ -278,7 +346,7 @@ mod tests {
         fs::write(&aside, "stale").unwrap();
 
         {
-            let _guard = DisabledToolchain::activate(&dir).unwrap();
+            let _guard = activate(&dir).unwrap();
             // Disabled during the run: original moved aside.
             assert!(!toml.exists());
             assert!(aside.exists());
@@ -296,7 +364,7 @@ mod tests {
         fs::write(&aside, "pinned").unwrap();
 
         {
-            let _guard = DisabledToolchain::activate(&dir).unwrap();
+            let _guard = activate(&dir).unwrap();
             // Still disabled during this run.
             assert!(!dir.join("rust-toolchain.toml").exists());
             assert!(aside.exists());
@@ -304,35 +372,6 @@ mod tests {
         // Healed on drop: the real file is back, sidecar gone.
         assert!(dir.join("rust-toolchain.toml").exists());
         assert!(!aside.exists());
-    }
-
-    #[test]
-    fn explicit_path_drives_lock_activation() {
-        let dir = tmpdir("armed");
-        let toml = dir.join("rust-toolchain.toml");
-        fs::write(&toml, "pinned").unwrap();
-
-        let policy = crate::tree_policy::TreePolicy {
-            disable_toolchain: true,
-            strip_rustflags: Vec::new(),
-        };
-        {
-            let target = crate::tree_policy::TreeTarget {
-                dir: &dir,
-                policy: &policy,
-            };
-            let guard = crate::tree_policy::activate_for_lock(Some(target)).unwrap();
-            assert!(guard.is_some());
-            assert!(!toml.exists());
-            assert!(dir.join(format!("rust-toolchain.toml{SUFFIX}")).exists());
-        }
-        assert!(toml.exists());
-
-        assert!(
-            crate::tree_policy::activate_for_lock(None)
-                .unwrap()
-                .is_none()
-        );
     }
 
     #[test]
@@ -346,10 +385,12 @@ mod tests {
             let orig = dir.join("rust-toolchain.toml");
             let aside = dir.join(format!("rust-toolchain.toml{SUFFIX}"));
             fs::write(&orig, "saved").unwrap();
-            let guard = DisabledToolchain::activate(&dir).unwrap();
+            let guard = activate(&dir).unwrap();
             fs::write(&orig, "current").unwrap();
             if watchdog {
-                super::restore_dirs(std::slice::from_ref(&dir));
+                let fence = crate::tree_policy::fence().unwrap();
+                assert!(super::recover_fenced(&open(&dir), &fence).is_empty());
+                drop(fence);
                 assert!(!aside.exists());
             }
             drop(guard);
@@ -359,18 +400,30 @@ mod tests {
     }
 
     #[test]
-    fn inactive_policy_restores_an_abandoned_pin() {
-        let dir = tmpdir("inactive_recovery");
-        let orig = dir.join("rust-toolchain.toml");
-        let aside = dir.join(format!("rust-toolchain.toml{SUFFIX}"));
-        fs::write(&aside, "saved").unwrap();
-        let _hold = crate::tree_policy::HeldTree::activate(
-            &dir,
-            &crate::tree_policy::TreePolicy::default(),
-        )
-        .unwrap();
-        assert_eq!(fs::read_to_string(orig).unwrap(), "saved");
-        assert!(!aside.exists());
+    fn moves_go_to_the_reserved_directory_not_the_path() {
+        let root = tmpdir("retarget");
+        let first = root.join("first");
+        let second = root.join("second");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        fs::write(first.join("rust-toolchain.toml"), "first").unwrap();
+        let link = root.join("checkout");
+        std::os::unix::fs::symlink(&first, &link).unwrap();
+        let guard = activate(&link).unwrap();
+        // The checkout path now names another directory with its own pin.
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&second, &link).unwrap();
+        fs::write(second.join("rust-toolchain.toml"), "second").unwrap();
+        drop(guard);
+        assert_eq!(
+            fs::read_to_string(first.join("rust-toolchain.toml")).unwrap(),
+            "first"
+        );
+        assert_eq!(
+            fs::read_to_string(second.join("rust-toolchain.toml")).unwrap(),
+            "second"
+        );
+        assert!(!second.join(format!("rust-toolchain.toml{SUFFIX}")).exists());
     }
 
     #[test]
@@ -382,7 +435,7 @@ mod tests {
         // stale sidecar fails after the first pin has moved.
         fs::write(dir.join("rust-toolchain"), "b").unwrap();
         fs::create_dir(dir.join(format!("rust-toolchain{SUFFIX}"))).unwrap();
-        assert!(DisabledToolchain::activate(&dir).is_err());
+        assert!(activate(&dir).is_err());
         assert_eq!(fs::read_to_string(&toml).unwrap(), "a");
     }
 }

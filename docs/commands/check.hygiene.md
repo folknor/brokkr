@@ -123,9 +123,12 @@ thread hasn't unwound and the workers haven't finished 20 seconds after the
 kill, the watchdog takes the backstop. A separate worker times that window,
 so a `/proc` sweep that stalls can't hold the backstop off. If that worker
 can't start, the watchdog checks the window between sweeps. The backstop
-starts a five-second window for a worker to restore the toolchain pin and
-record the history row. The worker reads `/proc` for the history duration
-inside that window. The backstop calls `_exit(124)` without joining the
+starts a five-second window for a worker to restore the tree policy's edits
+(the `strip_rustflags` Cargo config, then the `disable_toolchain` pin) and
+record the history row. If a tree edit is still in progress on the stuck
+thread two seconds in, the worker restores nothing and says so; the next
+locked command in that tree recovers it. The worker reads `/proc` for the
+history duration inside that window. The backstop calls `_exit(124)` without joining the
 worker, so stdio isn't flushed and exit hooks don't run. Pending journal,
 log and console writes can be lost. The kernel releases the flock, and
 lockfile readers fail closed on the stale metadata exactly as after a hard

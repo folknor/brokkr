@@ -512,9 +512,18 @@ written. Both outputs can expose the decision before a write returns.
 
 ### Cargo config recovery
 
-The `strip_rustflags` transaction pins the target of `.cargo` for
-installation and normal restore. The watchdog and next-run recovery reopen
-it by checkout path and try both Cargo config names. The first no-clobber
+The tree policy reserves a checkout before its first edit: it opens the
+checkout and the target of its `.cargo` once, and the `disable_toolchain`
+pin moves, the `strip_rustflags` recovery-first step, installation, normal
+restore and the watchdog's recovery all act through those descriptors. A
+second reservation in the same process of a directory already reserved,
+including two checkouts whose `.cargo` resolves to one directory, is
+refused, since its recovery would undo the live edit. Every pin and Cargo
+config mutation runs under one process-wide fence; the watchdog takes it
+over for a bounded time and holds the reservation table while it restores,
+so a foreground release, which precedes the lock descriptor's close, waits
+for it. Next-run recovery, in a later process, reopens `.cargo` by checkout
+path and tries both Cargo config names. The first no-clobber
 rename checks filesystem support before brokkr writes scratch. Recovery
 still recognizes the v1 marker and sidecar names, including partial scratch
 at the reserved name.

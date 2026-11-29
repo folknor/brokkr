@@ -218,6 +218,7 @@ impl Worktree {
     /// The caller must hold the global lock: this removes and creates
     /// directories another brokkr may be building in.
     pub fn create(
+        lock: &crate::lockfile::LockGuard,
         git_root: &Path,
         commit_ref: &str,
         before_cut: impl FnOnce(&Path),
@@ -246,9 +247,11 @@ impl Worktree {
         // checkout in a state only recovery can read; put it back before any
         // cleanliness question is asked of it, or it reads as modified and is
         // refused forever. Policy-independent, and a no-op without leftovers.
+        // Under a reservation, so a checkout this command is editing (or one
+        // sharing its `.cargo`) refuses instead of having its live edit undone.
         let has_checkout = directory_present(&checkout)?;
         if has_checkout {
-            crate::cargo_config_strip::recover(&checkout)?;
+            lock.recover_tree(&checkout)?;
         }
 
         // Reuse path: if a worktree already exists here and its HEAD matches

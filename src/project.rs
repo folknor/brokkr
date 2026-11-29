@@ -167,11 +167,14 @@ impl BuildRoot {
     }
     pub(crate) fn at_commit(
         &self,
+        lock: &crate::lockfile::LockGuard,
         commit: &str,
         on_cut: impl FnOnce(&Path),
     ) -> Result<Self, DevError> {
-        crate::worktree::Worktree::create(self.as_path(), commit, on_cut).map(|worktree| Self {
-            checkout: Checkout::Worktree(worktree),
+        crate::worktree::Worktree::create(lock, self.as_path(), commit, on_cut).map(|worktree| {
+            Self {
+                checkout: Checkout::Worktree(worktree),
+            }
         })
     }
 }

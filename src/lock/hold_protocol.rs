@@ -8,15 +8,20 @@
 //! 3. The free-space gate (`crate::disk_gate`).
 //! 4. The drain: a draining record is published, the queue place is
 //!    claimed, then earlier compile leases are waited out.
-//! 5. The tree policy is activated and the capability hash, when enabled,
-//!    is published.
+//! 5. The context's tree policy, when it carries one, is activated, and the
+//!    capability hash, when enabled, is published. Activation comes before
+//!    the hold is registered, so a re-entering acquisition never finds a
+//!    half-edited hold; the tree policy's reservation is what lets the
+//!    watchdog see the edits from their first mutation. Dispatch and
+//!    `with_worktree` acquire without a tree and edit through
+//!    `LockGuard::edit_tree` once the hold is live.
 //! 6. The hold goes live: it enters the accounting cgroup before anything is
 //!    spawned, then runs the post-hold reaps and warnings.
 //!
 //! Until the live owner takes the descriptor, the pre-live owner invalidates
 //! any record it published.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
@@ -89,7 +94,7 @@ pub(super) const HOST_EFFECTS: HoldEffects = HoldEffects {
 };
 
 fn activate_tree(ctx: &LockContext<'_>) -> Result<Option<crate::tree_policy::HeldTree>, DevError> {
-    crate::tree_policy::activate_for_lock(ctx.tree)
+    crate::tree_policy::activate_for_lock(super::HoldAuthority::new(), ctx.tree)
 }
 
 fn no_tree(_: &LockContext<'_>) -> Result<Option<crate::tree_policy::HeldTree>, DevError> {
@@ -513,20 +518,22 @@ impl Drained {
 
         drop(self.compile_lease.take());
         Ok(Authorized {
+            tree,
             flocked: self.flocked,
             state: self.state,
             nonce,
-            tree,
         })
     }
 }
 
 /// The only state allowed to publish the capability to child processes.
 struct Authorized {
+    // Declared first, so a drop of this state undoes the edits before the
+    // flocked state closes the descriptor.
+    tree: Option<crate::tree_policy::HeldTree>,
     flocked: Flocked,
     state: LockState,
     nonce: Option<Nonce>,
-    tree: Option<crate::tree_policy::HeldTree>,
 }
 
 impl Authorized {
@@ -542,6 +549,9 @@ impl Authorized {
             ticket: _,
             waited: _,
         } = self.flocked;
+        // Moved out right after the descriptor, so an unwind from here on
+        // drops the edits (a later local) before the descriptor.
+        let tree = self.tree;
         // The live owner invalidates on release from here on.
         unpublish.armed = false;
         let acq = service.as_ref().map(|(id, _)| id.clone());
@@ -558,10 +568,6 @@ impl Authorized {
             }
             hold
         });
-        let mut active_tree_dirs = HashMap::new();
-        if let Some(held) = &self.tree {
-            active_tree_dirs.insert(held.directory().to_owned(), 1);
-        }
         drop(unpublish);
         let capability = self
             .nonce
@@ -570,9 +576,8 @@ impl Authorized {
             fd,
             path,
             state: Mutex::new(self.state),
-            tree: self.tree,
+            tree,
             capability,
-            active_tree_dirs: Mutex::new(active_tree_dirs),
             service,
             observed,
             cgroup,

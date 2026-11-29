@@ -185,12 +185,10 @@ reserved for a lint run whose diagnostics were printed.
   in `check` (`brokkr man hygiene time-ceilings`). A graceful `brokkr kill`
   or Ctrl-C ends it as an interruption, exit 130.
 
-Two limitations come from `brokkr check`'s clippy phase, which shares them:
+A `disable_toolchain` pin is moved aside only once the lock is held, and put
+back before it is released, so two invocations never race on it.
 
-- brokkr moves the toolchain file aside before it acquires the lock, so two
-  near-simultaneous invocations can briefly race on it. The window is
-  opt-in, since only `disable_toolchain` opens it, and the next run heals
-  it.
-- brokkr doesn't register the child cargo process with the lockfile, so
-  `brokkr kill --hard` reaches it only by walking the processes beneath
-  brokkr, not as a named child.
+One limitation comes from `brokkr check`'s clippy phase, which shares it:
+brokkr doesn't register the child cargo process with the lockfile, so
+`brokkr kill --hard` reaches it only by walking the processes beneath
+brokkr, not as a named child.

@@ -465,7 +465,16 @@ there. Any other command prints it as a `[run]` line.
 
 **Worktrees.** A `--commit` build runs in a separate checkout that may have
 its own committed pin. brokkr re-points the disable there for the build, so
-the worktree's pin is disabled too.
+the worktree's pin is disabled too. One command never edits a directory
+twice at once: when two checkouts it holds (a `run --with` peer and its
+program, say) would share one, because their `.cargo` resolves to the same
+directory, brokkr refuses rather than let preparing the second undo the
+first's edit.
+
+**Outside the lock.** The edit is a real rename in the checkout, so a tool
+that doesn't take the lock, such as an editor, Git or a hand-typed `cargo`,
+sees the pin missing while brokkr works. A checkout brokkr can't write
+refuses at the move.
 
 **A newer host toolchain.** When the host toolchain is newer than the pin,
 brokkr builds with lints the pinned toolchain doesn't have. That is often the
