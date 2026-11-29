@@ -55,11 +55,17 @@ Sites: `src/crit_cmd/stamp.rs` (`write`), `src/worktree_record.rs` (`save`, thro
 The readers of these files are now type-checked and bounded, but the writers still follow a final symlink, so a checked-out tree that tracks `.brokkr/bench/stamps/NAME.txt` or `.brokkr/worktrees.toml` as a symlink directs brokkr's write at its target. Whether `.brokkr` paths should refuse a leaf symlink on write, and what that means for a user who links them on purpose, is undecided.
 Reported by: BUG-201 spar (lateral).
 
-## BUG-209 - The support pre-build failure report is untested
+## BUG-213 - Removing a manifest lint from stderr also removes the lines after it
 
-Sites: `src/check_cmd/test_execution.rs` (`run_sweep_pre_build`).
-On a failed pre-build it replays typed diagnostics, stderr and the non-record stdout and returns the reported error, but no test calls it, so which parts print and in what order is pinned only by reading.
-Reported by: BUG-197 scout (lateral).
+Sites: `src/check_cmd/diagnostics.rs` (`stderr_without_manifest_lints`), `src/rustc_text.rs` (`rustc_blocks`).
+`rustc_blocks` attaches every line after a column-zero `warning`/`error` header to that block until the next such header, so a cargo progress line or build-script print that follows a manifest lint joins the lint's block and is dropped with it from the replayed stderr of a failed serial build or support pre-build. The removal needs to know where a manifest lint's own lines end (its `-->`, gutter, `=` note and `help:` lines). The pre-build failure tests keep the lint directly before the next header so they do not pin the swallow.
+Reported by: BUG-209 spar (lateral).
+
+## BUG-214 - Build diagnostic dedup can keep a hidden dependency copy over a member's
+
+Sites: `src/check_cmd/diagnostics.rs` (`owned_build_diagnostics`), `src/diagnostic.rs` (`key_as`).
+Dedup runs before the dependency-warning filter, and `DiagnosticKey` holds level, code, site and message but no package or owner. A site-less warning a dependency emits first and a workspace member emits second with the same text collapses to the dependency copy, which `render_build_diagnostics` then hides, so the member's warning never shows.
+Reported by: BUG-209 spar (lateral).
 
 ## BUG-211 - A queue hygiene line says waiter records are read to EOF
 

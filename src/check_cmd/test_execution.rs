@@ -525,8 +525,8 @@ fn run_sweep_pre_build(
 
     let stdout = String::from_utf8_lossy(&captured.stdout);
     let stderr = String::from_utf8_lossy(&captured.stderr);
-    let diagnostics = owned_build_diagnostics(&stdout, &stderr, owners);
     if captured.success() {
+        let diagnostics = owned_build_diagnostics(&stdout, &stderr, owners);
         if let Some(warnings) = render_build_diagnostics("cargo build", &diagnostics, true) {
             note_warning(&warnings, &sweep.label);
         }
@@ -535,24 +535,50 @@ fn run_sweep_pre_build(
 
     // Printed even under `--commands`: the streamed line is neither adjacent
     // to this failure nor attributable among several runs.
-    // The identity leads and the error is `Reported`: nothing downstream
-    // restates it, so this line is the only place the package and sweep appear
-    // in the failure output.
-    let failed = format!("build failed for package '{package}' in sweep '{}'", sweep.label);
-    output::error(&failed);
-    output::error(&format!("failing command: cargo {}", args.join(" ")));
+    let report = pre_build_failure_report(package, &sweep.label, &args, &stdout, &stderr, owners);
+    output::error(&report.headline);
+    for message in &report.body {
+        output::error(message);
+    }
+    Err(DevError::Reported(report.headline))
+}
+
+/// What a support pre-build cargo exited nonzero on reports, in print order.
+#[derive(Debug)]
+struct PreBuildFailure {
+    /// The package and sweep. It leads the report and is the `Reported`
+    /// error: nothing downstream restates it, so it is the only place the
+    /// package and sweep appear in the failure output.
+    headline: String,
+    /// One `output::error` message each, possibly multi-line: the failing
+    /// command, the typed diagnostics when one is visible, the rest of stderr
+    /// with its manifest lints taken out, then the non-record stdout.
+    body: Vec<String>,
+}
+
+fn pre_build_failure_report(
+    package: &str,
+    sweep_label: &str,
+    args: &[String],
+    stdout: &str,
+    stderr: &str,
+    owners: &crate::diagnostic::OwnerIndex,
+) -> PreBuildFailure {
+    let headline = format!("build failed for package '{package}' in sweep '{sweep_label}'");
+    let mut body = vec![format!("failing command: cargo {}", args.join(" "))];
+    let diagnostics = owned_build_diagnostics(stdout, stderr, owners);
     if let Some(rendered) = render_build_diagnostics("cargo build", &diagnostics, false) {
-        output::error(&rendered);
+        body.push(rendered);
     }
-    let remaining_stderr = stderr_without_manifest_lints(&stderr);
+    let remaining_stderr = stderr_without_manifest_lints(stderr);
     if !remaining_stderr.trim().is_empty() {
-        output::error(remaining_stderr.trim());
+        body.push(remaining_stderr.trim().to_owned());
     }
-    let tool_stdout = crate::cargo_json::non_record_lines(&stdout);
+    let tool_stdout = crate::cargo_json::non_record_lines(stdout);
     if !tool_stdout.trim().is_empty() {
-        output::error(tool_stdout.trim_end());
+        body.push(tool_stdout.trim_end().to_owned());
     }
-    Err(DevError::Reported(failed))
+    PreBuildFailure { headline, body }
 }
 
 /// Whether a serial lane's `cargo test` runs its harnesses through the shim.

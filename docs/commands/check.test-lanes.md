@@ -46,6 +46,14 @@ build reports in text, such as `brokkr test`'s BUILD FAILED reporter, reads
 them from stderr. The build that prepares a nextest, parallel or isolated
 lane prints the compiler's own rendered errors instead, ahead of cargo's stderr.
 
+When cargo exits nonzero on a check support pre-build, the report opens
+with the package and sweep that failed, then the failing command. The
+`cargo build:` summary follows only when a diagnostic is visible, so a
+failure whose only diagnostics are dependency warnings goes straight to the
+rest of stderr. A pre-build cargo exits zero on is judged by its artifacts
+instead, and fails with that error alone. `brokkr test`'s own pre-build
+reads its errors from stderr and ends with its BUILD FAILED line.
+
 In the condensed report a `linking with ... failed` error keeps what the
 linker printed as its detail, the linker command line left out, since that
 output names the actual cause; the rendered errors keep rustc's full text.

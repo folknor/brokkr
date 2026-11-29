@@ -258,6 +258,82 @@ help: consider removing the dependency on `anyhow`
 }
 
 #[cfg(test)]
+mod pre_build_failure_tests {
+    use super::pre_build_failure_report;
+
+    const ERROR: &str = r#"{"reason":"compiler-message","package_id":"id-core","message":{"level":"error","code":{"code":"E0425"},"message":"cannot find value `x`","spans":[{"file_name":"core/src/a.rs","line_start":1,"column_start":1,"line_end":1,"column_end":2,"is_primary":true}],"children":[],"rendered":"RENDERED-E0425"}}"#;
+    const DEP_ERROR: &str = r#"{"reason":"compiler-message","package_id":"registry+https://github.com/rust-lang/crates.io-index#regex@1.13.1","message":{"level":"error","code":{"code":"E0308"},"message":"mismatched types in dep","spans":[{"file_name":"/registry/regex/src/d.rs","line_start":4,"column_start":1,"line_end":4,"column_end":2,"is_primary":true}],"children":[],"rendered":"RENDERED-DEP-ERROR"}}"#;
+    const DEP_WARNING: &str = r#"{"reason":"compiler-message","package_id":"registry+https://github.com/rust-lang/crates.io-index#regex@1.13.1","message":{"level":"warning","code":{"code":"unused_variables"},"message":"unused variable `dep_w`","spans":[{"file_name":"/registry/regex/src/c.rs","line_start":3,"column_start":1,"line_end":3,"column_end":2,"is_primary":true}],"children":[],"rendered":"RENDERED-DEP"}}"#;
+    const BROKEN_RECORD: &str = r#"{"reason":"compiler-message","message":{"rendered":"cut"#;
+    const FAILED_BUILD: &str = r#"{"reason":"build-finished","success":false}"#;
+    const MANIFEST_LINT: &str = "\
+warning: unused dependency `anyhow`
+  --> core/Cargo.toml:25:1
+   |
+25 | anyhow = { workspace = true }
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_dependencies` is set to `warn` by default
+help: consider removing the dependency on `anyhow`
+";
+
+    fn owners() -> crate::diagnostic::OwnerIndex {
+        crate::diagnostic::OwnerIndex::from_metadata_at(
+            std::path::Path::new("/ws"),
+            std::path::Path::new("/ws"),
+            &[("id-core".to_owned(), "core".to_owned())].into(),
+            &[(std::path::PathBuf::from("/ws/core/Cargo.toml"), "id-core".to_owned())].into(),
+        )
+    }
+
+    fn args() -> Vec<String> {
+        vec!["build".into(), "--message-format=json".into(), "-p".into(), "tool".into()]
+    }
+
+    #[test]
+    fn the_report_leads_with_its_identity_then_command_diagnostics_stderr_and_stdout() {
+        let stdout = format!(
+            "{ERROR}\n{ERROR}\n{DEP_ERROR}\n{DEP_WARNING}\n{BROKEN_RECORD}\n{{not a record\ntool print\n{FAILED_BUILD}\n"
+        );
+        let stderr = format!("{MANIFEST_LINT}error: could not compile `core`\n");
+        let report = pre_build_failure_report("tool", "default", &args(), &stdout, &stderr, &owners());
+        assert_eq!(report.headline, "build failed for package 'tool' in sweep 'default'");
+        let body = &report.body;
+        assert_eq!(body[0], "failing command: cargo build --message-format=json -p tool");
+        let typed = &body[1];
+        assert!(typed.starts_with("cargo build:"), "{typed}");
+        // Duplicates collapse; a dependency's error stays and its warning
+        // goes; the manifest lint is typed in once; a broken record with the
+        // reason prefix is reported by line number.
+        assert_eq!(typed.matches("cannot find value").count(), 1, "{typed}");
+        assert!(typed.contains("mismatched types in dep"), "{typed}");
+        assert!(!typed.contains("dep_w"), "{typed}");
+        assert_eq!(typed.matches("core/Cargo.toml:25:1").count(), 1, "{typed}");
+        assert!(typed.contains("stdout line 5"), "{typed}");
+        assert!(!typed.contains("cut"), "{typed}");
+        // The rest of stderr, the typed lint taken out of it.
+        assert_eq!(body[2], "error: could not compile `core`");
+        // Plain stdout last: the unprefixed broken line is tool output.
+        assert_eq!(body[3], "{not a record\ntool print");
+        assert_eq!(body.len(), 4, "{body:?}");
+    }
+
+    #[test]
+    fn blank_streams_report_only_the_identity_and_command() {
+        let report = pre_build_failure_report("tool", "u", &args(), &format!("{FAILED_BUILD}\n"), " \n", &owners());
+        assert_eq!(report.headline, "build failed for package 'tool' in sweep 'u'");
+        assert_eq!(report.body, ["failing command: cargo build --message-format=json -p tool"]);
+    }
+
+    #[test]
+    fn only_hidden_diagnostics_print_no_summary() {
+        let stdout = format!("{DEP_WARNING}\n{FAILED_BUILD}\n");
+        let report = pre_build_failure_report("tool", "u", &args(), &stdout, "\n", &owners());
+        assert_eq!(report.body, ["failing command: cargo build --message-format=json -p tool"]);
+    }
+}
+
+#[cfg(test)]
 mod serial_stdout_tests {
     use super::{SerialStdout, serial_failure_report};
 
