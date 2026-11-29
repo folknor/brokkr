@@ -28,6 +28,9 @@ pub struct Diagnostic {
     pub detail: Option<String>,
     /// Cargo's package id, when the JSON event carried one.
     pub package_id: Option<String>,
+    /// A link failure's stale-incremental-cache hint line, when its linker
+    /// output carries the signature.
+    pub stale_hint: Option<String>,
     /// Filled from workspace metadata at the reporting boundary.
     pub owner: Owner,
 }
@@ -158,6 +161,7 @@ impl Diagnostic {
             site: None,
             detail: None,
             package_id: None,
+            stale_hint: None,
             owner: Owner::Unknown,
         }
     }

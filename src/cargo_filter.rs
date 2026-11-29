@@ -135,12 +135,10 @@ fn format_cargo_build_failure(stderr: &str, tool: &str, empty_message: &str) -> 
 
 /// The stale-incremental hint for a `linking with ...` build failure. The
 /// linker's own output already rides each link diagnostic as its detail
-/// ([`linker_notes`]); this adds the one thing the output does not say. When
-/// a link block's undefined symbol is in the failing crate's own namespace and
-/// referenced by an `.rcgu.o` incremental codegen unit, name the fix:
-/// `brokkr clean --cargo <pkg>`. Each link block is paired with the `could
-/// not compile` line that follows it before any other actionable diagnostic.
-/// A missing symbol from another crate fails the namespace check.
+/// ([`linker_notes`]); this adds the one thing the output does not say, by
+/// the rule the JSON reader also applies ([`crate::cargo_json::stale_cache_hint`]).
+/// Each link block is paired with the `could not compile` line that follows
+/// it before any other actionable diagnostic.
 fn linker_failure_detail(stderr: &str) -> Option<String> {
     let blocks = rustc_text::rustc_blocks(stderr);
     let mut hints = Vec::new();
@@ -154,19 +152,17 @@ fn linker_failure_detail(stderr: &str) -> Option<String> {
         if !is_link {
             continue;
         }
-        let undefined: Vec<&str> = block
-            .text
-            .lines()
-            .filter(|line| {
-                let lower = line.to_lowercase();
-                lower.contains("undefined symbol") || lower.contains("undefined reference")
-            })
-            .collect();
-        if undefined.is_empty() {
+        let lines: Vec<String> = block.text.lines().map(str::to_owned).collect();
+        let Some(detail) =
+            crate::cargo_json::linker_detail(linker_notes(&lines).iter().map(String::as_str))
+        else {
             continue;
-        }
-        // `error: could not compile `pkg` (lib test)` names the crate whose
-        // build cache is suspect; its symbols are `pkg`-with-underscores paths.
+        };
+        // `error: could not compile `pkg` (lib test)` names the package whose
+        // build cache is suspect. Text names no target, so the symbols are
+        // taken as `pkg`-with-underscores paths: a target whose crate name
+        // differs (a renamed lib, a named bin, an integration test) gets no
+        // hint here, while the JSON reader takes the target's own name.
         // Block headers start at column zero. Indented lines are continuations
         // and can contain text that looks like a Cargo summary.
         let package = blocks[index + 1..]
@@ -178,14 +174,11 @@ fn linker_failure_detail(stderr: &str) -> Option<String> {
             .and_then(|later| later.text.strip_prefix("error: could not compile `"))
             .and_then(|rest| rest.lines().next()?.split_once('`'))
             .map(|(pkg, _)| pkg);
-        if let Some(pkg) = package {
-            let ident = format!("{}::", pkg.replace('-', "_"));
-            if block.text.contains(".rcgu.o") && undefined.iter().any(|t| t.contains(&ident)) {
-                hints.push(format!(
-                    "  stale incremental cache suspected (phantom symbol in an \
-                     incremental codegen unit) - run: brokkr clean --cargo {pkg}"
-                ));
-            }
+        if let Some(pkg) = package
+            && let Some(hint) =
+                crate::cargo_json::stale_cache_hint(&detail, &pkg.replace('-', "_"), pkg)
+        {
+            hints.push(hint);
         }
     }
     (!hints.is_empty()).then(|| hints.join("\n"))
@@ -464,6 +457,21 @@ error: could not compile `mycrate` (bin \"mycrate\") due to 1 previous error
             "got: {result}"
         );
         assert!(!result.contains("brokkr clean"), "got: {result}");
+    }
+
+    #[test]
+    fn the_command_line_note_does_not_supply_the_codegen_unit() {
+        // Every incremental link command lists `.rcgu.o` files; the hint
+        // needs the object that references the symbol to be one.
+        let stderr = "\
+error: linking with `cc` failed: exit status: 1
+  |
+  = note: \"cc\" \"/t/deps/mycrate-1.abc.rcgu.o\"
+  = note: wild: error: Undefined symbol mycrate::x, referenced by native.o
+
+error: could not compile `mycrate` (lib) due to 1 previous error
+";
+        assert!(linker_failure_detail(stderr).is_none());
     }
 
     #[test]

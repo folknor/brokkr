@@ -34,30 +34,46 @@ The test phase runs after clippy, one lane per selected sweep:
   are absent from a red run.
 - **Warnings** from a passing sweep and its pre-builds are filtered by owner
   (a path dependency outside the workspace prints nothing) and printed once.
+
 ### Build errors
 
-When a test sweep dies building (no `test result:` lines, compile errors on
-stderr), brokkr condenses the errors one per line, as in the clippy phase. A
-`linking with ... failed` error also keeps its undefined-symbol linker notes,
-prefixed `linker:`. The one-line condensation would drop them, but they name
-the actual cause. Both wild's `Undefined symbol X, referenced by` and GNU
-ld's `undefined reference to` shapes surface. Plain stdout lines printed
-during a failed build, such as a proc macro's or a build wrapper's, follow
-the errors; lines that read as cargo JSON records are left out. A build that
-fails its verification against the plan is reported the same way, with no
-test summary, and its verification error ends the run after that report.
+When a test sweep dies building, brokkr condenses the compiler errors one per
+line, as in the clippy phase, under a summary line labelled with the command
+that failed (`cargo test:`, or `cargo build:` for a support pre-build). The
+serial lane and support pre-builds read the errors from cargo's JSON
+messages, then print the rest of stderr as cargo wrote it. A lane whose
+build reports in text, such as `brokkr test`'s BUILD FAILED reporter, reads
+them from stderr. The build that prepares a nextest, parallel or isolated
+lane prints the compiler's own rendered errors instead, ahead of cargo's stderr.
 
-When the undefined symbol is in the failing crate's own namespace and an
-`.rcgu.o` (an incremental codegen unit) references it, that's the signature
-of a stale incremental cache. The output then names the fix:
-`stale incremental cache suspected ... run: brokkr clean --cargo PKG`. The
-hint names the failing package, usually a workspace member, not the
-`brokkr.toml` project name a bare `clean --cargo` defaults to. A genuinely
-missing foreign symbol matches neither test, so ordinary link errors get the
-notes but no hint. `brokkr test`'s BUILD FAILED reporter uses the same
-detection and labels its summary line `cargo test:`. The support-build
-reporter labels its line `cargo build:` over the same formatter and linker
-detail.
+In the condensed report a `linking with ... failed` error keeps what the
+linker printed as its detail, the linker command line left out, since that
+output names the actual cause; the rendered errors keep rustc's full text.
+Where a captured build is replayed (the serial lane, support pre-builds and
+`brokkr test`'s captured builds), plain stdout lines printed during the
+failed build, such as a proc macro's or a build wrapper's, follow the errors;
+lines that read as cargo JSON records are left out. A build that fails its
+verification against the plan is reported the same way, with no test summary,
+and its verification error ends the run after that report.
+
+When an undefined symbol is rooted at the failing crate and an object that
+references it is an `.rcgu.o` codegen unit, brokkr suspects a stale
+incremental cache. Every build-error report then names the fix after the
+errors: `stale incremental cache suspected ... run: brokkr clean --cargo PKG`.
+The suffix only says the object came from rustc, so the hint is a suspicion,
+not a diagnosis. It reads wild's `Undefined symbol X, referenced by`, LLD's
+`undefined symbol:` with its `>>> referenced by` lines and GNU ld's
+`undefined reference to`. The hint names the failing package, usually a
+workspace member, not the `brokkr.toml` project name a bare `clean --cargo`
+defaults to. A missing foreign symbol, or one only a native object
+references, gets the linker output but no hint. A report read from stderr
+text knows the package but not the target, so it takes the crate name to be
+the package name with `-` as `_`; for a target named otherwise, such as a
+renamed lib, a named binary or an integration test, that guess can miss.
+The suggested `clean --cargo` runs with the cargo configuration and
+environment it is invoked under, so a build directory that neither it nor
+clean's sweep of brokkr's own build directories reaches needs the matching
+cargo clean by hand.
 
 A stale cache has a second form with no hint. Cargo's mtime-based
 fingerprinting can fail to invalidate a dependency crate's rlib, as when a

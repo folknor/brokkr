@@ -1408,8 +1408,20 @@ fn owned_build_diagnostics(
         diagnostic.classify_owner(owners);
     }
 
+    // Link failures are site-less and share their `linking with ...` header,
+    // so two targets' failures differ only in package, linker output and
+    // hint; those join the identity to keep each one.
     let mut seen = std::collections::HashSet::new();
-    diagnostics.retain(|diagnostic| seen.insert(diagnostic.key_as(diagnostic.level)));
+    diagnostics.retain(|diagnostic| {
+        let link = cargo_json::is_link_failure(&diagnostic.message).then(|| {
+            (
+                diagnostic.package_id.clone(),
+                diagnostic.detail.clone(),
+                diagnostic.stale_hint.clone(),
+            )
+        });
+        seen.insert((diagnostic.key_as(diagnostic.level), link))
+    });
     diagnostics
 }
 
@@ -1471,9 +1483,14 @@ fn render_build_diagnostics(
     let errors = visible.iter().filter(|d| d.is_error()).count();
     let warnings = visible.iter().filter(|d| d.is_warning()).count();
     let mut rendered = format!("{tool}: {errors} errors, {warnings} warnings");
-    for diagnostic in visible {
+    for diagnostic in &visible {
         rendered.push_str("\n  ");
         rendered.push_str(&diagnostic.format_one());
+    }
+    // As in the stderr-text formatter, the hints follow the list.
+    for hint in visible.iter().filter(|d| d.is_error()).filter_map(|d| d.stale_hint.as_deref()) {
+        rendered.push('\n');
+        rendered.push_str(hint);
     }
     Some(rendered)
 }

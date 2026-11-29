@@ -161,6 +161,26 @@ help: consider removing the dependency on `anyhow`
     }
 
     #[test]
+    fn a_serial_link_failure_keeps_each_targets_linker_output_and_its_hint() {
+        let link = |target: &str, note: &str| {
+            format!(
+                r#"{{"reason":"compiler-message","package_id":"path+file:///x/core#core@0.1.0","target":{{"name":"{target}","kind":["test"]}},"message":{{"level":"error","code":null,"message":"linking with `cc` failed: exit status: 1","spans":[],"children":[{{"level":"note","message":"{note}","spans":[]}}],"rendered":"rendered"}}}}"#
+            )
+        };
+        let native = link("core", "/usr/bin/ld: main.o: undefined reference to `sqlite3_open'");
+        let stale = link("suite", "wild: error: Undefined symbol suite::x, referenced by /t/suite-1.a.rcgu.o");
+        let stdout = format!("{native}\n{stale}\n{FAILED_BUILD}\n");
+        let empty = ExecutionOutcome::default();
+        let (errors, _) = failed(serial_sweep_end(
+            false, &empty, &stdout, "error: could not compile `core`\n", &owners(), CMD, "default", Ok(()),
+        ));
+        let typed = &errors[1];
+        assert!(typed.contains("sqlite3_open"), "{typed}");
+        assert!(typed.contains("suite::x"), "{typed}");
+        assert_eq!(typed.matches("brokkr clean --cargo core").count(), 1, "{typed}");
+    }
+
+    #[test]
     fn a_failed_exit_fails_a_typed_pass() {
         let record = outcome(TestResult::Ok, true);
         assert_eq!(lane_verdict(&record), LaneVerdict::Pass);

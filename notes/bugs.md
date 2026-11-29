@@ -49,22 +49,16 @@ Sites: `src/check_cmd/test_execution.rs` (`serial_failure_report`), `src/test_ru
 After a confirmed serial build with no test summary, `filter_test` still takes its stderr-only build branch when stderr holds an error block (a doctest compile error, say) and drops the test part, though the caller knows the build phase ended.
 Reported by: BUG-195 spar (lateral).
 
-## BUG-205 - The test-lanes build-error text describes only the stderr formatter
-
-Sites: `docs/commands/check.test-lanes.md` ("Build errors"), `src/check_cmd/test_execution.rs`, `src/cargo_filter.rs`.
-The section says compile errors come from stderr and describes the stderr-text formatter's linker notes and stale-cache hint, but a serial check sweep that did not build reports typed JSON diagnostics plus raw stderr, which has its own linker detail and no stale-cache hint.
-Reported by: BUG-195 spar (lateral).
-
 ## BUG-210 - State writers under the checkout's `.brokkr` follow a tree-supplied symlink
 
 Sites: `src/crit_cmd/stamp.rs` (`write`), `src/worktree_record.rs` (`save`, through `atomic_write::replace`).
 The readers of these files are now type-checked and bounded, but the writers still follow a final symlink, so a checked-out tree that tracks `.brokkr/bench/stamps/NAME.txt` or `.brokkr/worktrees.toml` as a symlink directs brokkr's write at its target. Whether `.brokkr` paths should refuse a leaf symlink on write, and what that means for a user who links them on purpose, is undecided.
 Reported by: BUG-201 spar (lateral).
 
-## BUG-207 - The serial test-lane docs have layout faults
+## BUG-207 - The serial test-lane internals paragraph has layout faults
 
-Sites: `reference/check-internals.md` (the serial `cargo test` paragraph), `docs/commands/check.test-lanes.md` ("Build errors").
-The check internals paragraph on the serial lane sits under the clippy and rustdoc phases' "Unexplained failures" although it describes the serial test lane, and several of its lines are far over the wrapped width. In the test-lanes guide the "Build errors" heading follows the last bullet of the list above it with no blank line, and one line in its first paragraph is unwrapped.
+Sites: `reference/check-internals.md` (the serial `cargo test` paragraph).
+The check internals paragraph on the serial lane sits under the clippy and rustdoc phases' "Unexplained failures" although it describes the serial test lane, and several of its lines are far over the wrapped width.
 Reported by: BUG-195 scout (lateral), BUG-197 scout (lateral).
 
 ## BUG-208 - A process hygiene line says malformed Cargo JSON reports quote raw input
@@ -78,3 +72,9 @@ Reported by: BUG-195 scout (lateral).
 Sites: `src/check_cmd/test_execution.rs` (`run_sweep_pre_build`).
 On a failed pre-build it replays typed diagnostics, stderr and the non-record stdout and returns the reported error, but no test calls it, so which parts print and in what order is pinned only by reading.
 Reported by: BUG-197 scout (lateral).
+
+## BUG-211 - A queue hygiene line says waiter records are read to EOF
+
+Sites: `notes/hygiene-process.md` (the queue order and liveness entry).
+The line "Scans are unbounded and records are read to EOF" is stale for records: the queue opens a waiter record as a regular file and reads it through its descriptor up to a fixed cap (`read_record` in `src/lock/queue.rs`), and `reference/check-internals.md` says so. The line should drop the records clause or name the cap.
+Reported by: BUG-201 scout (lateral).

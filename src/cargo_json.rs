@@ -292,10 +292,32 @@ fn project_diagnostic(record: &serde_json::Value, line_number: usize) -> Option<
         let messages: Vec<String> = children.into_iter().map(|(_, m)| m).collect();
         detail_from_json(primary_label.as_deref(), &messages)
     };
+    // The crate a link failure's symbols are rooted at is the target's crate
+    // name, which a renamed lib, a named bin or an integration test makes
+    // differ from the package; `clean --cargo` takes the package.
+    let stale_hint = if level == Level::Error && is_link_failure(message) {
+        let crate_ident = record
+            .get("target")
+            .and_then(|target| target.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .map(|name| name.replace('-', "_"));
+        let package = message_record
+            .package_id
+            .map(crate::executable_artifact::package_name_from_id);
+        match (detail.as_deref(), crate_ident, package) {
+            (Some(detail), Some(ident), Some(package)) => {
+                stale_cache_hint(detail, &ident, &package)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
     let mut diagnostic = Diagnostic::new(level, code, message.to_owned());
     diagnostic.site = site;
     diagnostic.detail = detail;
     diagnostic.package_id = message_record.package_id.map(str::to_owned);
+    diagnostic.stale_hint = stale_hint;
     Some(diagnostic)
 }
 
@@ -459,6 +481,94 @@ pub(crate) fn is_link_failure(message: &str) -> bool {
     message.starts_with("linking with ")
 }
 
+/// The stale-incremental hint for one link failure, judged over its linker
+/// output (the [`linker_detail`], so the command-line note, which lists every
+/// codegen unit of an incremental build, never counts). It fires when an
+/// undefined symbol is rooted at `crate_ident` and an object referencing that
+/// same symbol is an `.rcgu.o` codegen unit, a heuristic for a phantom symbol
+/// left in incremental state. Each linker's reference shape is read on its
+/// own terms:
+/// - wild: `Undefined symbol SYM, referenced by OBJ`, OBJ inline or on the
+///   next line when that line is a bare continuation;
+/// - LLD: `undefined symbol: SYM` and the `>>> referenced by` lines under it;
+/// - GNU ld: `PREFIX: undefined reference to `SYM'`, where an object PREFIX
+///   names the object itself and a source-location PREFIX inherits the
+///   object of the last `OBJ: in function` header.
+///
+/// A missing symbol from another crate, or one only a native object
+/// references, gets no hint.
+pub(crate) fn stale_cache_hint(detail: &str, crate_ident: &str, package: &str) -> Option<String> {
+    let lines: Vec<&str> = detail.lines().map(str::trim).collect();
+    let rooted = |symbol: &str| {
+        symbol
+            .trim_start_matches(['`', '\'', '"'])
+            .strip_prefix(crate_ident)
+            .is_some_and(|rest| rest.starts_with("::"))
+    };
+    // A line that opens a new reference or diagnostic, never a continuation.
+    let opens = |line: &str| {
+        line.contains("Undefined symbol ")
+            || line.contains("undefined symbol: ")
+            || line.contains("undefined reference to ")
+            || line.contains(": in function")
+            || line.contains("error:")
+    };
+    // GNU ld's object prefix: a `:`-field names an object file or archive
+    // member, where a source-location prefix names a source file.
+    let object_prefix = |prefix: &str| {
+        prefix
+            .split(':')
+            .map(str::trim)
+            .any(|field| field.ends_with(".o") || field.contains(".o(") || field.contains(".a("))
+    };
+    let mut gnu_object: Option<&str> = None;
+    let mut stale = false;
+    for (index, line) in lines.iter().enumerate() {
+        if let Some(at) = line.find("Undefined symbol ") {
+            gnu_object = None;
+            let rest = &line[at + "Undefined symbol ".len()..];
+            if let Some((symbol, object)) = rest.split_once(", referenced by") {
+                let object = match object.trim() {
+                    "" => lines
+                        .get(index + 1)
+                        .copied()
+                        .filter(|next| !opens(next))
+                        .unwrap_or(""),
+                    object => object,
+                };
+                stale |= rooted(symbol) && object.contains(".rcgu.o");
+            }
+        } else if let Some(at) = line.find("undefined symbol: ") {
+            gnu_object = None;
+            let symbol = &line[at + "undefined symbol: ".len()..];
+            let referenced = lines[index + 1..]
+                .iter()
+                .take_while(|next| next.starts_with(">>>"))
+                .any(|next| next.contains(".rcgu.o"));
+            stale |= rooted(symbol) && referenced;
+        } else if let Some(at) = line.find(": in function") {
+            gnu_object = Some(&line[..at]);
+        } else if let Some(at) = line.find("undefined reference to ") {
+            let symbol = &line[at + "undefined reference to ".len()..];
+            let prefix = &line[..at];
+            let object = if object_prefix(prefix) {
+                Some(prefix)
+            } else {
+                gnu_object
+            };
+            stale |= rooted(symbol) && object.is_some_and(|object| object.contains(".rcgu.o"));
+        } else if line.contains("error:") {
+            gnu_object = None;
+        }
+    }
+    stale.then(|| {
+        format!(
+            "  stale incremental cache suspected (phantom symbol in an \
+             incremental codegen unit) - run: brokkr clean --cargo {package}"
+        )
+    })
+}
+
 /// The cause of a link failure, from that diagnostic's own notes: what the
 /// linker printed, which is where a wrong `-fuse-ld`, a missing library or an
 /// undefined symbol is named. The note quoting the linker command line (huge,
@@ -585,6 +695,86 @@ mod tests {
             Some("clang: error: invalid linker name in argument '-fuse-ld=lld'")
         );
         assert!(events[0].format_one().contains("invalid linker name"));
+    }
+
+    #[test]
+    fn a_typed_link_failure_names_its_package_from_the_targets_crate() {
+        // Package `my-pkg` whose lib is renamed `engine`: the symbol is
+        // rooted at the target's crate, the clean takes the package.
+        let input = r#"{"reason":"compiler-message","package_id":"path+file:///x/my-pkg#0.1.0","target":{"name":"engine","kind":["lib"]},"message":{"level":"error","code":null,"message":"linking with `cc` failed: exit status: 1","spans":[],"children":[{"level":"note","message":"wild: error: Undefined symbol engine::tests::x, referenced by\n    /t/deps/engine-1.abc.rcgu.o","spans":[]}],"rendered":"rendered"}}"#;
+        let events = parse_cargo_diagnostics(input);
+        assert!(
+            events[0]
+                .stale_hint
+                .as_deref()
+                .is_some_and(|hint| hint.ends_with("brokkr clean --cargo my-pkg")),
+            "{events:?}"
+        );
+        let foreign = input.replace("engine::tests", "other::engine::tests");
+        assert!(parse_cargo_diagnostics(&foreign)[0].stale_hint.is_none());
+    }
+
+    #[test]
+    fn a_stale_hint_needs_the_symbols_own_object_to_be_a_codegen_unit() {
+        let hint = |detail: &str| stale_cache_hint(detail, "my_crate", "my-crate");
+        assert!(
+            hint(
+                "wild: error: Undefined symbol my_crate::x, referenced by native.o\n\
+             wild: error: Undefined symbol other::y, referenced by other.rcgu.o"
+            )
+            .is_none()
+        );
+        assert!(
+            hint("wild: error: Undefined symbol my_crate::x, referenced by a.rcgu.o").is_some()
+        );
+        assert!(
+            hint(
+                "/t/deps/my_crate-1.abc.rcgu.o: in function `f':\n\
+             src/lib.rs:3:(.text+0x1): undefined reference to `my_crate::x'"
+            )
+            .is_some()
+        );
+        assert!(hint("/t/main.o: undefined reference to `my_crate::x'").is_none());
+        assert!(hint("a.rcgu.o: undefined reference to `other_my_crate::x'").is_none());
+        // A wild reference whose object is on the next line never borrows
+        // the object of the next reference.
+        assert!(
+            hint(
+                "wild: error: Undefined symbol my_crate::x, referenced by\n\
+             wild: error: Undefined symbol other::y, referenced by other.rcgu.o"
+            )
+            .is_none()
+        );
+        // LLD's reference group.
+        assert!(
+            hint(
+                "ld.lld: error: undefined symbol: my_crate::x\n\
+             >>> referenced by lib.rs:3\n\
+             >>>               /t/deps/my_crate-1.abc.rcgu.o:(f)"
+            )
+            .is_some()
+        );
+        assert!(
+            hint("ld.lld: error: undefined symbol: my_crate::x\n>>> referenced by main.o")
+                .is_none()
+        );
+        // GNU ld: every reference under a function header inherits its
+        // object, and an explicit object prefix wins over the header.
+        assert!(
+            hint(
+                "/usr/bin/ld: /t/a.rcgu.o: in function `f':\n\
+             lib.rs:3:(.text+0x1): undefined reference to `other::y'\n\
+             lib.rs:4:(.text+0x9): undefined reference to `my_crate::x'"
+            )
+            .is_some()
+        );
+        assert!(
+            hint(
+                "/usr/bin/ld: /t/a.rcgu.o: in function `f':\n\
+             /usr/bin/ld: native.o: undefined reference to `my_crate::x'"
+            )
+            .is_none()
+        );
     }
 
     #[test]

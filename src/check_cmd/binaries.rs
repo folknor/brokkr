@@ -230,6 +230,10 @@ pub(crate) fn test_binaries_as_selected(
 
     if !captured.success() {
         output::error(&format!("failing command: cargo {}", args.join(" ")));
+        // JSON mode puts the compiler's errors on stdout, so without this the
+        // report would carry only cargo's `could not compile` lines. They
+        // lead, as in the nextest lane's preparation build.
+        crate::build::dump_compiler_errors(&captured.stdout);
         let stderr = String::from_utf8_lossy(&captured.stderr);
         output::error(&stderr);
         // A deliberate hard stop, not a fallback: running the fan-out

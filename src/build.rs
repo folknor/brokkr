@@ -1162,6 +1162,23 @@ pub(crate) fn dump_compiler_errors(stdout: &[u8]) {
     for (_, rendered) in rendered_diagnostics(stdout).into_iter().filter(|(w, _)| !w) {
         output::error(&rendered);
     }
+    for hint in stale_cache_hints(stdout) {
+        output::error(hint.trim_start());
+    }
+}
+
+/// The stale-incremental hints of the link failures in cargo's JSON stdout,
+/// in order and once each.
+pub(crate) fn stale_cache_hints(stdout: &[u8]) -> Vec<String> {
+    let mut hints: Vec<String> = Vec::new();
+    for diagnostic in crate::cargo_json::parse_cargo_diagnostics(&String::from_utf8_lossy(stdout)) {
+        if let Some(hint) = diagnostic.stale_hint
+            && !hints.contains(&hint)
+        {
+            hints.push(hint);
+        }
+    }
+    hints
 }
 
 /// The rendered `compiler-message` diagnostics in cargo's JSON stdout, in
