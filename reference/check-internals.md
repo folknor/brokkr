@@ -1448,7 +1448,7 @@ layer rule):
   `build.rustdocflags`, whichever is live, merged after the project's own
   entries.
 
-Cargo 1.97 and later read cfg-table `rustdocflags`. Earlier versions ignore
+Cargo 1.96 and later read cfg-table `rustdocflags`. Earlier versions ignore
 the `target."cfg(all())".rustdocflags` injection.
 
 Where the layer is a guess and a target table does outrank it, the injection
@@ -2077,9 +2077,22 @@ option grammar (`rustc_args`, copied from rustc's option table at a named
 revision): short clusters end at their first value letter, a value option
 takes the next element even when it is `--`, and an option after a `--` that
 rustc reads as the end of options is no cfg. So another literal option's
-operand is never read as one. The walk sees only the sweep's literal list: a
-config layer Cargo puts ahead of it could take its first element, and an
-`@file` in it is not expanded, so what rustc reads from one is not in view.
+operand is never read as one. The sweep's list is appended to the
+environment rustflags source, so the walk reads that source's decoded flags
+first, as rustc reads the joined value, and selects only items lying wholly
+in the sweep's part. An inherited value option then takes the sweep's first
+element, and an inherited cfg the sweep completes stays inherited.
+
+An `@file` is not expanded, since a relative one names a different file in
+each rustc unit's working directory. rustc expands every `@` element before
+it parses options, so a response file can hide a cfg or swallow a literal
+one. A response file, a sweep element holding the 0x1f separator, which the
+encoded form splits, or a cfg option with no operand makes the reading
+inexact. The selection is forwarded all the same, and the sweep warns once.
+Refusing the token would fail a sweep that runs today. Even an exact
+selection is a choice of arguments, not a promise about rustdoc's argv,
+where Cargo's join decides the option boundaries.
+
 They go:
 
 - in the rustdoc phase, beside `--check`

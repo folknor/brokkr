@@ -159,14 +159,24 @@ passes `--config` at the live `target."cfg(all())".rustdocflags` or
 `build.rustdocflags` layer. A unit that cargo gives no rustflags gets none of
 these either, such as a proc-macro crate under a `target` sweep.
 
-Cargo 1.97 and later read cfg-table `rustdocflags`. On earlier versions,
+Cargo 1.96 and later read cfg-table `rustdocflags`. On earlier versions,
 rustdoc receives none of the flags brokkr adds at
 `target."cfg(all())".rustdocflags`.
 
 When a `target.*.rustdocflags` table in the cargo config has a selector brokkr
 can't evaluate, the flags go in `build.rustdocflags` on a guess, and the run
-warns once per sweep. If that table applies, rustdoc runs without the cfg.
-Setting `RUSTDOCFLAGS` in the sweep's `env` makes the placement exact.
+warns once per sweep. That includes a selector naming the sweep's own cfg,
+such as `cfg(sweep_mode)` beside `rustflags = ["--cfg", "sweep_mode"]`: brokkr
+judges selectors without the sweep's rustflags. If that table applies,
+rustdoc runs without the cfg. Setting `RUSTDOCFLAGS` in the sweep's `env`
+makes the placement exact. It outranks every config source, so it must also
+carry any target or build `rustdocflags` the project needs.
+
+The cfgs brokkr forwards are those it reads in the `rustflags` list, walked
+after any `RUSTFLAGS` the environment already sets, as rustc reads the joined
+value. brokkr does not expand an `@file` response file. When the list holds
+one, a token with the 0x1f separator, or a `--cfg` with no operand, the run
+warns once per sweep that the forwarded set may differ from what rustc reads.
 
 ### feature_unification
 

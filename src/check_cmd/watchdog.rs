@@ -98,7 +98,8 @@ struct CheckRun {
     journal: RunJournal,
     report: Mutex<Option<Report>>,
     report_poison_reported: AtomicBool,
-    rustdoc_guesses: Mutex<std::collections::HashSet<String>>,
+    /// Rustdoc notices already given, by notice kind and sweep label.
+    rustdoc_guesses: Mutex<std::collections::HashSet<(&'static str, String)>>,
 }
 
 // Deep launch and reporting callers use a weak lookup for the CLI's one

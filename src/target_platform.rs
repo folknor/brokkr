@@ -25,7 +25,12 @@
 //! are decided ([`DECIDED_KEYS`], `unix`, `windows`); anything flags can move
 //! (`target_feature`, `panic`, `debug_assertions`, a custom `--cfg`) is left
 //! undecided, which callers treat in the loud direction: an undecided runner
-//! table refuses, an undecided rustflags table falls back with a notice.
+//! table refuses, an undecided rustflags table falls back with a notice. A
+//! sweep's own `--cfg` stays undecided too, though Cargo matches selectors
+//! with it set: reading it as set would predict facts Cargo filters and
+//! decodes on its own terms, and a wrong prediction there is destructive
+//! (`place_sweep_rustdocflags` in `build_purpose::environment` has the
+//! reasoning).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};

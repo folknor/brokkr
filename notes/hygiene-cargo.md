@@ -31,19 +31,19 @@ Sites: `src/rustflags.rs`, `src/test_cmd/plan.rs`, `src/crit_cmd/stamp.rs`, `src
 Enforcement: hand `ConfigChain` to the remaining multi-decision entry points, and bound device reads without capping regular files.
 Reported by: cargo-integration, launch-and-install, lock, config-cli-startup, convention-gates.
 
-## CARGO-062 - Rustdoc placement judges cfg tables without the sweep's own cfg
-
-Sites: `src/rustflags.rs`, `src/target_platform.rs`, `src/build_purpose/environment.rs`.
-Target facts come from a flagless `rustc --print cfg`. A sweep with `rustflags = ["--cfg", "sweep_mode"]` and a `[target.'cfg(sweep_mode)'].rustdocflags` table therefore finds the table undecided and places the sweep's cfg at `build.rustdocflags`. Cargo evaluates cfg with the effective rustflags, sees `sweep_mode`, and picks the cfg table over the build key. Rustdoc then gets the table's flags and not the sweep's cfg. The files are stable in this case and it happens on the installed Cargo.
-Enforcement: judge a sweep's own `--cfg` atoms as set when deciding placement, with a fixture for this shape.
-Reported by: the config-snapshot spar.
-
 ## CARGO-063 - The bench store decodes recorded rustflags unlike Cargo
 
 Sites: `src/bench/store/document.rs`.
 `carries` splits a recorded `RUSTFLAGS` with `split_whitespace`, where Cargo splits on spaces and trims each piece (`decode_plain_flags` in `src/rustflags.rs`), so a tab inside a token reads as two tokens. It drops empty `CARGO_ENCODED_RUSTFLAGS` fields, which Cargo passes on when the value is nonempty. A run whose additions hold either shape is judged as not carrying them.
 Enforcement: decode through the `rustflags` env decoders.
 Reported by: the rustc argument grammar spar.
+
+## CARGO-068 - A sweep rustflags token holding 0x1f reaches rustc as two
+
+Sites: `src/config_parts/parser.rs` (sweep `rustflags` validation), `src/rustflags.rs` (`RustflagsEnv::compose`).
+Sweep validation accepts a token containing the 0x1f unit separator. Compose joins the encoded form with that separator, so Cargo decodes the token as two arguments, and rustc reads a different list from the one configured (`["-Lsomewhere\u001F-L", "--cfg=x"]` makes the cfg a search path). The cfg reading for rustdoc already marks this inexact and warns. Refusing the token at load is a config-contract change (a loading config would fail), though no such token can mean what it says.
+Enforcement: a refusal at load or at compose, with the user's approval for the load-time form.
+Reported by: the rustdoc cfg placement spar.
 
 ## CARGO-025 - The aarch64 launch helper is never run
 
@@ -65,12 +65,6 @@ Sites: `src/crit_cmd/mod.rs` (`run`, `measure`), `src/git/tree_state.rs` (`for_m
 After the lock only HEAD is rechecked, so a source edit under the same HEAD during the lock wait is saved under the automatic commit label. A full dirt recheck after the lock is blocked by scope: the measurement status recognizes brokkr's toolchain move and filtered config only at fixed repository-relative paths, while tree policy edits the build directory, which can be a member below the Git root, so a legitimate locked edit there reads as dirt. The exemption should follow the paths the held edit owns. Separately, an automatic label promises the commit, but a `--commit` checkout can get a seeded or retained `Cargo.lock` after its pristine check, and the live tree's lockfile is not part of the stamp, so two runs of one commit can use different dependency resolutions under equal stamps.
 Enforcement: tree-state exemptions keyed to the held edit's own paths, then a locked dirt recheck after preparation; a dependency-resolution reading in the stamp.
 Reported by: worktree-clean-git-deps, cargo-integration; narrowed by the per-label store rewrite.
-
-## CARGO-064 - Response files can change which sweep flags reach rustdoc
-
-Sites: `src/rustflags.rs` (`cfg_args`), `src/rustc_args.rs`, `reference/check-internals.md` (Rustdoc flags).
-The cfg walk reads literal sweep arguments. Rustc expands response files before it parses option operands. With sweep flags `["@args", "--cfg=phantom"]` and a response file containing `-L`, rustc takes the literal cfg token as the search-path operand, but brokkr forwards it to rustdoc as an active cfg. The same boundary can hide cfg options inside the response file. The reference describes the literal walk and its scope; an expansion that changes the interpretation of a later literal token remains outside that walk.
-Reported by: CARGO-005 scout (lateral) and the rustc argument grammar spar.
 
 ## CARGO-065 - The standalone launch helper bypasses the Clippy gate
 

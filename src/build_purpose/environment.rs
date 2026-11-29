@@ -358,7 +358,27 @@ fn resolve_sweep_env(
 /// config) is warned about once per sweep when the sweep carries cfg flags:
 /// should that table apply, the flags are inert and rustdoc runs without the
 /// cfg. A known unsupported case, not a satisfied promise; a `RUSTDOCFLAGS`
-/// in the sweep's `env` makes the placement exact.
+/// in the sweep's `env` makes the placement exact, since it outranks every
+/// config source, and so must carry whatever target or build rustdocflags
+/// the project needs.
+///
+/// The case includes a table selected by the sweep's own cfg
+/// (`[target.'cfg(sweep_mode)']` beside `rustflags = ["--cfg", "sweep_mode"]`):
+/// Cargo matches it on cfg facts taken with the sweep's rustflags, brokkr on
+/// the flagless baseline. Deciding it was weighed and refused, because each
+/// shape is wrong somewhere, and a wrong target choice is destructive: the
+/// injection at `target."cfg(all())"` makes the target source live and
+/// drops the project's `build.rustdocflags`. Treating the sweep's `--cfg`
+/// atoms as set, or probing rustc with the sweep's flags, both predict
+/// Cargo's facts and miss what Cargo does to them: it filters `proc_macro`
+/// from the report, runs the query through the wrapper chain, decodes a token
+/// holding 0x1f as two, and a built-in cfg added under
+/// `-Aexplicit_builtin_cfgs_in_flags` makes a selector brokkr decides false
+/// live. Appending the cfgs to every undecidable table's own key promotes no
+/// layer but splits an option from its operand where Cargo joins two tables'
+/// arrays (`["--cfg"]` then `["x"]`). Replacing `RUSTDOC` with an appending
+/// wrapper is invisible to Cargo's doc fingerprint, so a fresh doc unit skips
+/// it, and the end of rustdoc's argv can be past a `--`.
 pub(crate) fn place_sweep_rustdocflags<'t>(
     project_root: &Path,
     sweep: &PlannedSweep,
@@ -371,7 +391,27 @@ pub(crate) fn place_sweep_rustdocflags<'t>(
     args: &mut Vec<String>,
     chain: Option<&crate::rustflags::ConfigChain>,
 ) -> Result<Option<(String, String)>, crate::error::DevError> {
-    let cfg = crate::rustflags::cfg_args(&sweep.rustflags);
+    // The sweep's flags are appended to the process's rustflags source
+    // (`composed_rustflags_env`), so that is the prefix rustc reads first. A
+    // non-UTF-8 source refuses in that composition; here it reads as nothing.
+    let inherited = if sweep.rustflags.is_empty() {
+        Vec::new()
+    } else {
+        crate::rustflags::RustflagsEnv::process()
+            .inherited_flags()
+            .unwrap_or_default()
+    };
+    let reading = crate::rustflags::cfg_args(&inherited, &sweep.rustflags);
+    if !reading.exact && crate::check_cmd::first_cfg_reading_notice(&sweep.label) {
+        crate::output::warn(&format!(
+            "sweep '{}': its rustflags hold an @file, a token with the 0x1f separator, or a \
+             `--cfg` / `--check-cfg` with no operand, so the cfg arguments brokkr selects to \
+             forward to rustdoc may not be the set rustc reads. brokkr does not expand response \
+             files; listing the cfgs directly in `rustflags` makes the selection exact.",
+            sweep.label
+        ));
+    }
+    let cfg = reading.args;
     let additions: Vec<String> = cfg
         .iter()
         .cloned()

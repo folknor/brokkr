@@ -37,7 +37,7 @@
 //!
 //! Rustdoc's flags follow the identical rule with the key spelled
 //! `rustdocflags` (`CARGO_ENCODED_RUSTDOCFLAGS`, `RUSTDOCFLAGS`, the target
-//! tables, `build.rustdocflags`) on Cargo 1.97 and later. Cargo 1.96 and
+//! tables, `build.rustdocflags`) on Cargo 1.96 and later. Cargo 1.95 and
 //! earlier skip cfg-table `rustdocflags`; see [`PlacementPlan`] for the
 //! placement policy. Every decision here takes a [`FlagKind`].
 //! Brokkr adds to rustdocflags twice: the rustdoc phase's lint-only `--check`
@@ -172,6 +172,21 @@ impl RustflagsEnv {
             })
     }
 
+    /// The active source's flags as Cargo decodes them: what [`Self::compose`]
+    /// puts ahead of its additions. Empty when no source is set; `None` for a
+    /// non-UTF-8 value, which compose refuses.
+    pub(crate) fn inherited_flags(&self) -> Option<Vec<String>> {
+        let Some((key, value)) = self.active() else {
+            return Some(Vec::new());
+        };
+        let value = value.to_str()?;
+        Some(if key == self.kind.encoded_env() {
+            decode_encoded_flags(value)
+        } else {
+            decode_plain_flags(value)
+        })
+    }
+
     /// Append UTF-8 brokkr flags to the one source cargo reads. A non-Unicode
     /// inherited value cannot be safely copied through the string-based env
     /// interface used by cargo launchers, so refuse instead of falling back
@@ -298,25 +313,66 @@ fn survives_plain_split(arg: &str) -> bool {
     !arg.is_empty() && !arg.contains(' ') && arg.trim() == arg
 }
 
-/// The `--cfg` and `--check-cfg` arguments of a rustflags list, in order and
+/// The cfg arguments brokkr selects to forward from a sweep's rustflags
+/// ([`cfg_args`]), and whether that selection is the one rustc reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CfgArgs {
+    pub(crate) args: Vec<String>,
+    /// False when rustc can read the list differently from the walk: an
+    /// element opening with `@` (rustc expands every one, in any position,
+    /// before it parses options), a sweep element holding the 0x1f separator
+    /// (the encoded form Cargo decodes would split it), or a `--cfg` or
+    /// `--check-cfg` with no operand in the list (whatever Cargo or brokkr
+    /// appends after it, the lint allows first, becomes its operand). The
+    /// selection is then still forwarded, and the caller warns.
+    pub(crate) exact: bool,
+}
+
+/// The `--cfg` and `--check-cfg` arguments of a sweep's rustflags, in order and
 /// verbatim, both spellings (`--cfg x`, `--cfg=x`). These are what rustdoc must
 /// see to resolve `cfg` as the sweep's rustc build does; every other rustc flag
 /// stays rustc's. The list is walked by rustc's own option grammar
 /// ([`crate::rustc_args::items`]), so the operand of another option (`-C x`,
 /// `-gL x`, `-L --`) is never read as an option of its own, and nothing after
-/// a `--` rustc reads as the end of options is a cfg. The walk covers this
-/// list alone: a config layer Cargo puts ahead of it, ending in a value
-/// option, could take its first token, and that layer is not in view; nor is
-/// an `@file` in the list expanded, so what rustc reads from one, a dangling
-/// `-L` or a cfg of its own, is outside the walk. A
-/// trailing `--cfg` with no operand is carried as it is, for rustdoc to
-/// reject as rustc does, never quietly repaired.
-pub(crate) fn cfg_args(rustflags: &[String]) -> Vec<String> {
-    crate::rustc_args::items(rustflags)
-        .into_iter()
-        .filter(|item| matches!(item.long, Some("cfg" | "check-cfg")))
-        .flat_map(|item| rustflags[item.start..item.end].iter().cloned())
-        .collect()
+/// a `--` rustc reads as the end of options is a cfg.
+///
+/// `inherited` is the decoded environment source the sweep's flags are
+/// appended to ([`RustflagsEnv::inherited_flags`]), walked ahead of them as
+/// rustc reads the joined value: an inherited value option ending it takes
+/// the sweep's first token, and an item is selected only when it lies wholly
+/// in the sweep's part, so an inherited `--cfg` whose operand the sweep
+/// supplies is not forwarded. A trailing `--cfg` with no operand is carried as
+/// it is, never quietly repaired, and makes the reading inexact.
+///
+/// An `@file` is not expanded: a relative one names a different file in each
+/// rustc unit's working directory, which Cargo varies, so no single expansion
+/// is the one rustc reads. Refusing the token instead would turn a sweep that
+/// runs today into an error, so the reading is marked inexact and the caller
+/// warns. Exact or not, this is only a selection of arguments: where Cargo
+/// joins them into rustdoc's argv decides whether rustdoc reads them as
+/// options.
+pub(crate) fn cfg_args(inherited: &[String], rustflags: &[String]) -> CfgArgs {
+    let joined: Vec<&str> = inherited
+        .iter()
+        .chain(rustflags)
+        .map(String::as_str)
+        .collect();
+    let offset = inherited.len();
+    let mut exact = !joined.iter().any(|arg| arg.starts_with('@'))
+        && !rustflags.iter().any(|arg| arg.contains('\u{1f}'));
+    let mut args = Vec::new();
+    for item in crate::rustc_args::items(&joined) {
+        if !matches!(item.long, Some("cfg" | "check-cfg")) {
+            continue;
+        }
+        if item.end - item.start == 1 && !joined[item.start].contains('=') {
+            exact = false;
+        }
+        if item.start >= offset {
+            args.extend(joined[item.start..item.end].iter().map(|s| (*s).to_owned()));
+        }
+    }
+    CfgArgs { args, exact }
 }
 
 /// The environment Cargo receives, with the caller's explicit pairs taking
@@ -1485,7 +1541,7 @@ impl<'a> PlacementPlan<'a> {
             // a string key would change how its project flags merge.
             //
             // Benches keep the config keys the result-store validator accepts.
-            // Rustdoc uses the same target fallback on Cargo 1.97 and later.
+            // Rustdoc uses the same target fallback on Cargo 1.96 and later.
             // Earlier Cargo ignores the cfg key, even if an exact-target
             // rustdocflags key established that the target layer is live.
             // A version-aware change needs the Cargo used by this invocation
@@ -2759,8 +2815,9 @@ mod tests {
         .collect();
         // `-C --cfg` is `-C`'s operand, not a cfg; the trailing bare `--cfg`
         // is carried for rustdoc to reject, not dropped.
+        let read = cfg_args(&[], &flags);
         assert_eq!(
-            cfg_args(&flags),
+            read.args,
             [
                 "--cfg",
                 "pbfhogg_test_hooks",
@@ -2771,18 +2828,70 @@ mod tests {
                 "--cfg",
             ]
         );
-        assert!(cfg_args(&["-Ctarget-cpu=native".to_owned()]).is_empty());
-        let owned =
-            |args: &[&str]| -> Vec<String> { args.iter().map(|s| (*s).to_owned()).collect() };
+        assert!(!read.exact, "a trailing bare --cfg takes whatever follows");
+        let sweep = |args: &[&str]| cfg_args(&[], &owned(args));
+        assert!(sweep(&["-Ctarget-cpu=native"]).args.is_empty());
         // rustc reads `--cfg=phantom` as `-L`'s path after a `-g` cluster, and
         // reads `--` as `-L`'s path, so the cfg after it is still an option.
-        assert!(cfg_args(&owned(&["-gL", "--cfg=phantom"])).is_empty());
-        assert_eq!(
-            cfg_args(&owned(&["-L", "--", "--cfg=visible"])),
-            ["--cfg=visible"]
+        assert!(sweep(&["-gL", "--cfg=phantom"]).args.is_empty());
+        let visible = sweep(&["-L", "--", "--cfg=visible"]);
+        assert_eq!(visible.args, ["--cfg=visible"]);
+        assert!(visible.exact);
+        assert!(sweep(&["--", "--cfg=after_end"]).args.is_empty());
+        assert!(
+            sweep(&["--remap-path-scope", "--cfg=operand"])
+                .args
+                .is_empty()
         );
-        assert!(cfg_args(&owned(&["--", "--cfg=after_end"])).is_empty());
-        assert!(cfg_args(&owned(&["--remap-path-scope", "--cfg=operand"])).is_empty());
+        assert!(!sweep(&["--check-cfg"]).exact);
+    }
+
+    fn owned(args: &[&str]) -> Vec<String> {
+        args.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn cfg_args_walk_the_inherited_flags_ahead_of_the_sweep() {
+        // An inherited value option takes the sweep's first token.
+        let read = cfg_args(&owned(&["-L"]), &owned(&["--cfg=swallowed", "--cfg=kept"]));
+        assert_eq!(read.args, ["--cfg=kept"]);
+        assert!(read.exact);
+        // An inherited cfg the sweep completes is not the sweep's to forward,
+        // and inherited cfgs never cross.
+        let read = cfg_args(
+            &owned(&["--cfg=theirs", "--cfg"]),
+            &owned(&["mode", "--cfg=kept"]),
+        );
+        assert_eq!(read.args, ["--cfg=kept"]);
+    }
+
+    #[test]
+    fn response_files_and_split_tokens_make_the_reading_inexact() {
+        // rustc expands `@args` first; a `-L` ending it would take the cfg.
+        let read = cfg_args(&[], &owned(&["@args", "--cfg=phantom"]));
+        assert_eq!(read.args, ["--cfg=phantom"]);
+        assert!(!read.exact);
+        // A response file may hold the only cfg: inexact with nothing selected.
+        let read = cfg_args(&[], &owned(&["@/dev/null"]));
+        assert!(read.args.is_empty() && !read.exact);
+        assert!(!cfg_args(&owned(&["@inherited"]), &owned(&["--cfg=x"])).exact);
+        assert!(!cfg_args(&[], &owned(&["-Lsomewhere\u{1f}-L", "--cfg=x"])).exact);
+    }
+
+    #[test]
+    fn inherited_flags_decode_the_source_compose_appends_to() {
+        let encoded = [
+            ("CARGO_ENCODED_RUSTFLAGS", "-L\u{1f}a b"),
+            ("RUSTFLAGS", "-x"),
+        ];
+        let env = RustflagsEnv::from(EffectiveEnv::new(&encoded));
+        assert_eq!(env.inherited_flags().unwrap(), ["-L", "a b"]);
+        let plain = [("RUSTFLAGS", " -L  a ")];
+        let env = RustflagsEnv::from(EffectiveEnv::unsetting(
+            &plain,
+            &["CARGO_ENCODED_RUSTFLAGS"],
+        ));
+        assert_eq!(env.inherited_flags().unwrap(), ["-L", "a"]);
     }
 
     #[test]

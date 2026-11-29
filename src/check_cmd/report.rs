@@ -290,6 +290,17 @@ pub(crate) fn first_rustdoc_guess_notice(label: &str) -> bool {
         run.rustdoc_guesses
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(label.to_owned())
+            .insert(("placement guess", label.to_owned()))
+    })
+}
+
+/// An inexact cfg reading of a sweep's rustflags is disclosed once per sweep
+/// in a watched command, apart from the placement guess.
+pub(crate) fn first_cfg_reading_notice(label: &str) -> bool {
+    active_check_run().is_none_or(|run| {
+        run.rustdoc_guesses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(("cfg reading", label.to_owned()))
     })
 }

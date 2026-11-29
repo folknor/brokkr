@@ -12,10 +12,9 @@
 //! module is the arity they agree on, not a policy:
 //!
 //! - `rustflags::cfg_args` walks a sweep's rustflags with [`items`] to find
-//!   the `--cfg` and `--check-cfg` rustc reads. The walk sees one fragment,
-//!   assumed to start in option position: a preceding config layer ending in
-//!   a value option, or a response file, can change how rustc reads its first
-//!   tokens, and nothing in the fragment shows that.
+//!   the `--cfg` and `--check-cfg` rustc reads, walking the inherited
+//!   environment flags ahead of them. A response file is not expanded, so
+//!   one in the list marks that reading inexact rather than read.
 //! - `cargo_config_strip::matching` keeps its own operand-less spellings as a
 //!   `strip_rustflags` compatibility set. A test pins them equal to the
 //!   declared flags here, so an inventory change that would turn a refusal
