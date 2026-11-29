@@ -90,11 +90,14 @@ for the same pair contributes no Normal reachability.
 `src/cargo/rustc.rs` caches successful version probes. The cache key samples
 the working directory, toolchain pin, and every regular `PATH` candidate for
 the compiler and wrappers. The metadata key uses the same candidate scan
-for Cargo. It also samples ancestor manifests, Cargo config entry points,
-and ancestor lockfiles for locked queries. These stat checks leave program
-selection to the child spawn. Interpreter, mount and toolchain changes can
-escape the stamp. Use fresh queries where an operation changes inputs during
-one invocation.
+for Cargo. It also samples ancestor manifests and, for locked queries,
+ancestor lockfiles. The key includes the paths and text of the selected
+Cargo config files and their includes. If brokkr cannot read the config
+chain, it runs Cargo without caching the query.
+
+These stat checks leave program selection to the child spawn. Interpreter,
+mount and toolchain changes can escape the stamp. Use fresh queries where
+an operation changes inputs the key misses during one invocation.
 
 `workspace_dep` reads manifests with the `toml_edit`-based `ManifestDeps`
 walker in `src/manifest.rs`, the same one the `[manifest]` convention checks

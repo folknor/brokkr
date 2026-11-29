@@ -31,13 +31,6 @@ Sites: `src/rustflags.rs`, `src/test_cmd/plan.rs`, `src/crit_cmd/stamp.rs`, `src
 Enforcement: hand `ConfigChain` to the remaining multi-decision entry points, and bound device reads without capping regular files.
 Reported by: cargo-integration, launch-and-install, lock, config-cli-startup, convention-gates.
 
-## CARGO-061 - The metadata cache key misses include-only config edits
-
-Sites: `src/cargo/metadata.rs`.
-`metadata_inputs` stats each ancestor's and the Cargo home's two config names, but never the files they include. An edit to an included file that sets `[build] target-dir` leaves every stamp unchanged, so a cached query can return an old `target_directory`.
-Enforcement: key the cache on the include tree as the shared reader walks it, with a test for an include-only edit.
-Reported by: the config-snapshot spar.
-
 ## CARGO-062 - Rustdoc placement judges cfg tables without the sweep's own cfg
 
 Sites: `src/rustflags.rs`, `src/target_platform.rs`, `src/build_purpose/environment.rs`.
@@ -98,12 +91,6 @@ Reported by: CARGO-005 scout (lateral) and the rustc argument grammar spar.
 Sites: `build.rs` (`launch_helper`), `src/launch/helper_main.rs`, `Cargo.toml` (`[lints.clippy]`).
 The build script invokes rustc directly with `-D warnings` to produce the static, panic-abort helper. Cargo's Clippy pass checks the build script but never checks the standalone helper crate, so the project's cast and complexity denials do not cover the helper's syscall and argument handling. The ELF validation checks the resulting binary, and execution tests cover selected paths. Neither applies the source lint policy.
 Reported by: CARGO-025 scout (L3).
-
-## CARGO-066 - Install's root policy does not see `[cargo_env]`
-
-Sites: `src/build_info.rs` (`install_root`), `src/runnables.rs` (`cmd_install`), `src/cargo_env.rs`.
-`install_root` checks `CARGO_INSTALL_ROOT` in the build-purpose env only, while `[cargo_env]` is evaluated at the `cargo install` spawn. A `[cargo_env]` that sets `CARGO_INSTALL_ROOT` is not seen, so brokkr passes `--root` and Cargo's flag wins over it: the bins land where brokkr stamps, but the documented respect-the-user's-root policy is lost. Using the spawned child's environment needs the evaluation moved before the plan, or done once and shared, without changing `[cargo_env]`'s documented timing.
-Reported by: CARGO-029 spar.
 
 ## CARGO-067 - Worktree sibling-link validation has no filesystem fixtures
 

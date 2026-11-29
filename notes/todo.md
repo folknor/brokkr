@@ -178,16 +178,13 @@ Laterals from the config-snapshot spar, each unverified against a failing case:
   under a non-UTF-8 path is corrupted; launch paths should carry `OsString`.
 - Cargo refuses `[env]` entries for `CARGO_HOME`, `RUSTUP_HOME` and
   `RUSTUP_TOOLCHAIN`; the direct lane applies them.
-- `cargo_env`'s conflict scan reads the cwd's chain only; `cargo install
-  --path` reloads config from the package directory, where an `[env]` entry
-  escapes the scan.
-- `triple_source_live` returns live on one proven selector even when another
-  selector's merge is one cargo refuses.
+- `TargetFlags::live` reports a live target layer when one selector proves a
+  nonempty contribution, even if `resolve_target_flags` found an incompatible
+  string/array merge for another selector Cargo would match. The complete
+  flag list remains undecided.
 - A relative `HOME` is joined to the cwd for the cargo home; the `home` crate
   leaves `HOME/.cargo` relative, which changes the definition path cargo
   reports for a relative `[env]` value.
-- `build_info::install_root` resolves its own cwd and package search root and
-  does not take the physical-cwd walk.
 - A config sink whose key a file sets as a string is refused; an env route
   (`CARGO_BUILD_RUSTFLAGS` appends to a string value) would place the flags
   instead, given a per-triple proof that the build key is the live one.
@@ -384,8 +381,8 @@ per-recipe `rustflags-<hash>`; a plain worktree build still does not.
 ### A worktree checkout key names the path as spelled (2026-11-02)
 
 Found while keying sidecar backups per project root (brokkr bz 102).
-`checkout_key` in `src/worktree.rs` hashes the canonical git root but takes
-the readable name from the root as supplied, so a checkout reached through a
+`checkout_dirs_at` in `src/worktree.rs` hashes the canonical git root and
+uses `checkout_name` on the supplied spelling for the readable stem, so a checkout reached through a
 symlink (`/alias/main` leading to `/real/pbfhogg`) gets `main-<hash>` one way
 and `pbfhogg-<hash>` the other: two worktree directories, two record
 prefixes, and a `clean --worktrees` from one spelling that does not see the
@@ -456,7 +453,11 @@ A build with a package but no `--bin` (a harness without `binary`) takes the pac
 
 ### `Worktree` has no `Drop` impl
 
-If the process panics or is killed (SIGKILL/SIGTERM) inside a `--commit` benchmark, the worktree at `.brokkr/worktree/<hash>` is left behind. Mitigated: `Worktree::create` cleans up stale worktrees at the same path before creating a new one. A `Drop` impl would require interior mutability or an `Option` wrapper - probably not worth the complexity.
+If the process panics or is killed during a `--commit` benchmark, its
+checkout can remain in a slot under `~/.brokkr/worktrees`. A cut interrupted
+before admission leaves a `.brokkr-cutting` marker, so `complete_at` refuses
+to reuse that slot as complete. `Worktree::create` treats it as stale and
+checks for uncommitted work and active serve pins before replacement.
 
 ### Hung-script diagnostics on ceiling-kill (ratatoskr orchestration)
 

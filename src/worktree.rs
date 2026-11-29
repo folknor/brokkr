@@ -130,6 +130,8 @@ fn checkout_dirs_at(root: &Path, git_root: &Path) -> Result<[PathBuf; 2], DevErr
         ))
     })?;
     let bytes = canonical.as_os_str().as_encoded_bytes();
+    // Aliases with different basenames share a hash but can have separate
+    // slots because the readable stem comes from the supplied spelling.
     let name = checkout_name(git_root);
     let current = xxhash_rust::xxh3::xxh3_128(bytes);
     let legacy = xxhash_rust::xxh3::xxh3_64(bytes) >> 32;
@@ -444,6 +446,7 @@ impl Worktree {
         // A missing checkout, interrupted cut or different commit makes the
         // slot stale. Replacement of a checkout goes through the same dirty
         // rule eviction obeys, with a status failure refusing replacement.
+        // remove_one below also checks active serve pins before removing it.
         if stale && has_checkout && crate::git::TreeState::read_worktree(&checkout)?.for_deletion()
         {
             return Err(DevError::Refused(format!(
@@ -553,6 +556,7 @@ fn complete_at(
     checkout: &Path,
     commit: &crate::git::Commit,
 ) -> Result<bool, DevError> {
+    // A matching HEAD alone cannot prove a cut finished admission.
     match std::fs::symlink_metadata(slot.join(CUTTING_MARK)) {
         Ok(_) => return Ok(false),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}

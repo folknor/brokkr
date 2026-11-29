@@ -440,6 +440,8 @@ impl Staged {
         // A mode known up front bounds the temp file from creation, so the
         // bytes are never readable more widely than the published file will
         // be; publication then sets the exact mode the umask may have narrowed.
+        // Inherited mode is looked up at publication. It shares the creation
+        // default with an explicitly absent target mode.
         let creation = match self.mode {
             TargetMode::Explicit(Some(mode)) => mode & 0o666,
             _ => 0o666,

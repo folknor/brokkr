@@ -543,13 +543,18 @@ impl BuiltArtifact {
                 dump_build_stderr(&captured.stderr);
                 return Err(DevError::Reported("cargo launch probe failed".into()));
             }
-            // A successful probe verifies freshness and the launch record.
-            // Keep cached warning replay quiet on this path.
-            recipe.probe.finish(
+            let result = recipe.probe.finish(
                 &captured.stdout,
                 &recipe.build.root.join(&self.path),
                 snapshot,
-            )
+            );
+            if result.is_err() {
+                let warnings = prebuild_warnings(&captured.stderr);
+                if !warnings.is_empty() {
+                    output::warn(&warnings);
+                }
+            }
+            result
         })
     }
 }

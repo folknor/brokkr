@@ -177,6 +177,7 @@ fn parse_cargo_env(
         if !valid {
             return Err(DevError::Config(format!("[cargo_env] {name:?} is not an environment variable name")));
         }
+        // Install root selection relies on CARGO_INSTALL_ROOT remaining reserved.
         let owned = [crate::child_env::BROKKR_PREFIX, "CARGO", "RUST", "LD_"].iter().any(|p| name.starts_with(p))
             || matches!(name.as_str(), "PATH" | "HOME");
         if owned {

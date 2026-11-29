@@ -601,6 +601,24 @@ pub(crate) fn read_config_files_from(
     search_root: &Path,
     home: &Path,
 ) -> Result<Vec<(PathBuf, toml::Table)>, crate::error::DevError> {
+    read_config_documents_from(search_root, home).map(parsed)
+}
+
+/// The paths and exact text Cargo config discovery read, in precedence order.
+pub(crate) fn read_config_texts_from(
+    search_root: &Path,
+    home: &Path,
+) -> Result<Vec<(PathBuf, String)>, crate::error::DevError> {
+    Ok(read_config_documents_from(search_root, home)?
+        .into_iter()
+        .map(|document| (document.path, document.text))
+        .collect())
+}
+
+fn read_config_documents_from(
+    search_root: &Path,
+    home: &Path,
+) -> Result<Vec<ConfigDocument>, crate::error::DevError> {
     let mut roots = Vec::new();
     let mut seen_dirs = HashSet::new();
     for dir in search_root.ancestors() {
@@ -622,7 +640,7 @@ pub(crate) fn read_config_files_from(
     for path in roots {
         push_config_document(&path, &mut files, &mut HashSet::new())?;
     }
-    Ok(parsed(files))
+    Ok(files)
 }
 
 /// One Cargo config file as read: its path as reached, the bytes read, and
@@ -1321,6 +1339,8 @@ fn decide_config_platforms(
 
 /// Known flags in Cargo order. A known nonempty contribution proves the
 /// layer live even when an unknown contribution prevents recording full argv.
+/// This answers placement only. A separate selector can have incompatible
+/// config types whose merge Cargo will reject.
 #[derive(Default)]
 struct TargetFlags<'a> {
     flags: Vec<String>,

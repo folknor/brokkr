@@ -118,15 +118,6 @@ impl ProbeContext {
 
     fn metadata_inputs(&self, locked: bool) -> Vec<(PathBuf, FileStamp)> {
         let cwd = self.physical_root.as_deref().unwrap_or(&self.root);
-        let cargo_home =
-            crate::user_dirs::cargo_home(cwd, |key| self.env.get(OsStr::new(key)).cloned());
-        let configs = cwd
-            .ancestors()
-            .map(|dir| dir.join(".cargo"))
-            .chain(cargo_home.ok())
-            .flat_map(|dir| {
-                crate::cargo_config_strip::transaction::BASES.map(|base| dir.join(base))
-            });
         let manifests = cwd.ancestors().map(|dir| dir.join("Cargo.toml"));
         // An unlocked probe can create Cargo.lock itself. Cache it as the
         // invocation's snapshot without making its own write force another query.
@@ -134,11 +125,16 @@ impl ProbeContext {
             .ancestors()
             .filter(|_| locked)
             .map(|dir| dir.join("Cargo.lock"));
-        configs
-            .chain(manifests)
+        manifests
             .chain(locks)
             .filter_map(|path| FileStamp::at(&path).map(|stamp| (path, stamp)))
             .collect()
+    }
+
+    fn config_inputs(&self) -> Result<Vec<(PathBuf, String)>, DevError> {
+        let cwd = self.physical_root.as_deref().unwrap_or(&self.root);
+        let home = crate::user_dirs::cargo_home(cwd, |key| self.env.get(OsStr::new(key)).cloned())?;
+        rustflags::read_config_texts_from(cwd, &home)
     }
 }
 
@@ -229,15 +225,29 @@ struct MetadataKey {
     context: ProbeContext,
     query: Query,
     inputs: Vec<(PathBuf, FileStamp)>,
+    configs: Vec<(PathBuf, String)>,
+}
+
+impl MetadataKey {
+    fn new(context: ProbeContext, query: Query) -> Result<Self, DevError> {
+        let configs = context.config_inputs()?;
+        let inputs = context.metadata_inputs(query.locked);
+        Ok(Self {
+            context,
+            query,
+            inputs,
+            configs,
+        })
+    }
 }
 
 static CACHE: OnceLock<ProbeCache<MetadataKey, CargoMetadata>> = OnceLock::new();
 
 /// Reuse the successful snapshot for callers observing a stable tree and
-/// toolchain. The key uses cheap directory and file identities. Cargo config
-/// includes, member or path manifests, auto-discovered targets and rustup's
-/// selected toolchain require resolving the inputs again. Use [`load_fresh`]
-/// when an operation edits or reseeds any of those inputs.
+/// toolchain. The key uses directory and file identities and the text of
+/// the selected Cargo config files and their includes. Use [`load_fresh`]
+/// after changing member or path manifests, auto-discovered targets or
+/// rustup's selected toolchain.
 pub(crate) fn load(
     root: &Path,
     query: Query,
@@ -247,11 +257,10 @@ pub(crate) fn load(
     let probe_query = query.clone();
     with_workspace_target(root, &probe_query, env, |env| {
         let context = ProbeContext::new(root, env, ["cargo"]);
-        let inputs = context.metadata_inputs(query.locked);
-        let key = MetadataKey {
-            context,
-            query,
-            inputs,
+        let Ok(key) = MetadataKey::new(context, query) else {
+            // When discovery cannot model the inputs, let Cargo decide
+            // whether the query succeeds and keep that result uncached.
+            return load_uncached(root, &probe_query, env, phase).map(Arc::new);
         };
         // Metadata skips [cargo_env] evaluation. Phase is attribution for
         // the actual launch, and its failure is returned to that caller.
@@ -1501,6 +1510,30 @@ mod tests {
         let first = cache.get_or_probe("a", || Ok(1)).unwrap();
         let second = cache.get_or_probe("a", || Ok(2)).unwrap();
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn an_include_only_edit_invalidates_the_metadata_cache() {
+        let root = crate::test_scratch::cargo_fixture("metadata-config-include");
+        let config = root.join(".cargo");
+        fs::create_dir(&config).unwrap();
+        fs::write(config.join("config.toml"), "include = [\"target.toml\"]\n").unwrap();
+        let included = config.join("target.toml");
+        fs::write(&included, "[build]\ntarget-dir = \"old\"\n").unwrap();
+        let key = || {
+            let context = ProbeContext::new(&root, &[("CARGO_HOME", "empty-home")], ["cargo"]);
+            MetadataKey::new(context, Query::resolving()).unwrap()
+        };
+
+        let cache = ProbeCache::new();
+        let first = cache.get_or_probe(key(), || Ok("old")).unwrap();
+        assert!(Arc::ptr_eq(
+            &first,
+            &cache.get_or_probe(key(), || Ok("unused")).unwrap(),
+        ));
+
+        fs::write(included, "[build]\ntarget-dir = \"new\"\n").unwrap();
+        assert_eq!(*cache.get_or_probe(key(), || Ok("new")).unwrap(), "new");
     }
 
     #[test]

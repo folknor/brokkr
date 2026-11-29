@@ -953,6 +953,7 @@ pub fn cmd_install(
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
+        // [cargo_env] cannot supply CARGO_INSTALL_ROOT or change Cargo's home.
         let root = crate::build_info::install_root(
             build_root,
             &package.package_dir,

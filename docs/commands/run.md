@@ -248,6 +248,10 @@ records its device, inode and SHA-256 digest. It writes that receipt with the
 executable path, working directory and environment entries under
 `~/.brokkr/launch/probes/`, then exits. brokkr removes the record after use.
 
+If Cargo succeeds but brokkr refuses the probe, brokkr prints warnings from
+Cargo and its build scripts. brokkr suppresses warning replay for an
+accepted probe.
+
 A direct launch uses a map of `KEY=VALUE` assignments. The first `=`
 separates the nonempty key from the value, which may be empty. Both retain
 their original bytes. brokkr refuses a probe with a malformed assignment or

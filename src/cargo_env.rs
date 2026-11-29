@@ -617,6 +617,7 @@ fn config_conflict(
     let package_dir = prefix.install_path.map(|path| cwd.join(path));
     // Cargo reads its ordinary config, then install --path reloads from the
     // package while retaining the context's cwd and home (see install_root).
+    // Either chain can define a conflicting [env] entry.
     for root in std::iter::once(cwd.as_path()).chain(package_dir.as_deref()) {
         for (config_path, doc) in rustflags::read_config_files_from(root, &home)? {
             if let Some(name) = names_in(&doc) {
