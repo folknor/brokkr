@@ -30,6 +30,38 @@ point for work on the check pipeline. 820-line `brokkr.toml`, 36
 [result]  check passed in 8m11s
 ```
 
+## Decisions waiting on the user (2026-11-29)
+
+Raised by the hygiene spar loop. Each needs a ruling before its work can move.
+
+1. **Committing notes-only fixes.** The bugs entry about a queue hygiene line
+   saying waiter records are read to EOF is a stale line in
+   `notes/hygiene-process.md` and nothing else, so fixing it alone makes a
+   pure-markdown commit. Ruling wanted: may it ride in some other item's commit
+   (one implementer handed two items), or wait for a related code change?
+2. **Relative `HOME` across directories.** The residue of the HOME entry in
+   `notes/hygiene-host.md`: two invocations with the same relative `HOME` from
+   different directories resolve different lock, queue, history and user-config
+   paths. Refusing or anchoring a relative `HOME` changes where state lives for
+   setups that load today (config contract). The loop's recommendation: keep it
+   as is and record that at the code site.
+3. **Wrapped-compiler host triple and rustflags placement.** Residue of the
+   three-compiler-queries entry in `notes/hygiene-cargo.md`: may a host triple reported by the wrapped
+   compiler (rather than plain build-root `rustc -vV`) change which
+   `[target.<host>]` table, or `build.rustflags`, an injected rustflag lands in?
+   Also blocked on the rustc guard classifying a nested wrapper `-vV` correctly
+   (the guard enrolment entry in `notes/hygiene-process.md`).
+4. **`Platform::Host`.** Same entry's residue: switch it from brokkr's own OS and
+   arch mixed with the probed triple to the compiler's reported facts? That
+   decides `target_abi`, allows several `target_family` values, drops the
+   fallback on probe failure, and changes which host `cfg()` tables match
+   existing configs.
+5. **Symlinked `.brokkr`.** Commit e5a83703 made brokkr refuse a symlink
+   anywhere from the checkout's `.brokkr` down, the root included, steering a
+   relocation to a bind mount instead. No doc promised the linked layout
+   worked. Ruling wanted: accept the refusal, or does some setup rely on a
+   linked `.brokkr` or store?
+
 ## Maybe: should a focused `brokkr test` skip package-pinned sweeps by default? (2026-10-08)
 
 Ruled "maybe" 2026-10-28: not now, revisit if the cost keeps coming up.

@@ -238,7 +238,7 @@ impl CargoProbe {
                 chain.push(source.program(root, value));
             }
         }
-        chain.push(compiler(root, env, files));
+        chain.push(compiler(root, env, files)?);
         let pairs = cargo_config_env(env, config_env);
         let full_env = env.full_env().cloned().map(|mut full| {
             full.extend(pairs.iter().map(|(k, v)| (k.as_str().into(), v.clone())));
@@ -320,7 +320,7 @@ fn host_triple(
     env: EffectiveEnv<'_>,
     files: &[(PathBuf, toml::Table)],
 ) -> Result<String, DevError> {
-    let rustc = compiler(root, env, files);
+    let rustc = compiler(root, env, files)?;
     Ok(
         crate::cargo::rustc::load_selected(root, &rustc, env.pairs())?
             .host
@@ -353,7 +353,7 @@ pub(crate) fn differing_host(
     env: EffectiveEnv<'_>,
     files: &[(PathBuf, toml::Table)],
 ) -> Option<String> {
-    let rustc = compiler(root, env, files);
+    let rustc = compiler(root, env, files).ok()?;
     let host =
         TargetCfg::parse_report(&probe(root, env, &rustc, &["--print", "cfg"]).ok()?).ok()?;
     let target = TargetCfg::parse_report(
@@ -394,7 +394,7 @@ impl TargetFacts {
         env: EffectiveEnv<'_>,
         files: &[(PathBuf, toml::Table)],
     ) -> Result<Self, DevError> {
-        let rustc = compiler(root, env, files);
+        let rustc = compiler(root, env, files)?;
         Self::query_with(root, triple, env, &rustc)
     }
 
@@ -480,7 +480,7 @@ impl SweepTarget {
         files: &[(PathBuf, toml::Table)],
     ) -> Result<Self, DevError> {
         require_cargo_version(root, env)?;
-        let rustc = compiler(root, env, files);
+        let rustc = compiler(root, env, files)?;
         let sysroot = probe_path(root, env, &rustc, &["--print", "sysroot"])?;
         let installed = sysroot.join("lib/rustlib").join(triple).join("lib");
         if !installed.is_dir() {
@@ -518,7 +518,7 @@ impl SweepTarget {
 /// directory on its loader path.
 pub(crate) fn host_libdir(root: &Path, env: EffectiveEnv<'_>) -> Result<PathBuf, DevError> {
     let files = crate::rustflags::read_config_files_under(root, env)?;
-    let rustc = compiler(root, env, &files);
+    let rustc = compiler(root, env, &files)?;
     probe_path(root, env, &rustc, &["--print", "target-libdir"])
 }
 
@@ -541,32 +541,16 @@ impl WrapperKind {
 
     /// Resolve one wrapper from the launch environment and the config files
     /// in decreasing precedence. Cargo decodes `build` before consulting
-    /// the direct wrapper override. Keep a malformed setting at the winning
-    /// file instead of falling through to another file or the environment.
+    /// the direct wrapper override, so a malformed setting errors (see
+    /// [`build_setting`]) instead of falling through to the environment.
     pub(crate) fn select<'a>(
         self,
         env: EffectiveEnv<'_>,
         files: &'a [(PathBuf, toml::Table)],
     ) -> Result<Option<WrapperSelection<'a>>, DevError> {
         let key = self.key();
-        let mut configured = None;
-        for (path, doc) in files {
-            let Some(build) = doc.get("build") else {
-                continue;
-            };
-            let build = build.as_table().ok_or_else(|| {
-                DevError::Config(format!("build in {} must be a table", output::path(path)))
-            })?;
-            if configured.is_none()
-                && let Some(value) = build.get(key)
-            {
-                let source = WrapperSource::Config(path);
-                let value = value.as_str().ok_or_else(|| {
-                    DevError::Config(format!("{} must be a string", source.description(key)))
-                })?;
-                configured = Some((value, source));
-            }
-        }
+        let configured =
+            build_setting(files, key)?.map(|(value, path)| (value, WrapperSource::Config(path)));
         let env_keys = match self {
             Self::General => ["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"],
             Self::Workspace => [
@@ -688,14 +672,73 @@ fn is_rustup_proxy(cargo: &Path) -> bool {
 /// The compiler in Cargo's precedence order. A present empty `RUSTC` or
 /// `CARGO_BUILD_RUSTC` wins as an empty program, as in Cargo, so a probe
 /// fails to spawn it where Cargo would, rather than describing another
-/// compiler.
-fn compiler(root: &Path, env: EffectiveEnv<'_>, files: &[(PathBuf, toml::Table)]) -> OsString {
+/// compiler. Cargo decodes `build` before consulting either override, so a
+/// malformed `build.rustc` errors here even under one, rather than the
+/// probe describing a compiler no Cargo invocation runs.
+fn compiler(
+    root: &Path,
+    env: EffectiveEnv<'_>,
+    files: &[(PathBuf, toml::Table)],
+) -> Result<OsString, DevError> {
+    let configured = build_setting(files, "rustc")?;
     for key in ["RUSTC", "CARGO_BUILD_RUSTC"] {
         if let Some(value) = tool_env(env, key) {
-            return absolute_if_path(root, value);
+            return Ok(absolute_if_path(root, value));
         }
     }
-    configured_compiler(root, files).unwrap_or_else(|| "rustc".into())
+    Ok(configured.map_or_else(
+        || "rustc".into(),
+        |(value, path)| {
+            let anchor = path.parent().and_then(Path::parent).unwrap_or(root);
+            absolute_if_path(anchor, value.into())
+        },
+    ))
+}
+
+/// The `build.KEY` string Cargo selects from `files` in decreasing
+/// precedence, with the file holding it, as Cargo's config merge decides it.
+/// The one decoder of `build` for the compiler and both wrappers.
+///
+/// - A `build` that is not a table errors in any file: against another
+///   file's table the merge fails, and alone it fails `[build]` decoding.
+/// - A holder of KEY that is an array, a table, a float or a datetime errors
+///   wherever it sits: Cargo refuses the last two when it reads TOML and
+///   refuses merging the first two with a scalar, and an all-array or
+///   all-table merge still fails to decode as a string.
+/// - A string, integer or boolean may be shadowed by a nearer holder, as
+///   Cargo lets scalars switch type, and the nearest must be a string.
+///
+/// Cargo also decodes every other `build` key; this checks only KEY.
+fn build_setting<'a>(
+    files: &'a [(PathBuf, toml::Table)],
+    key: &str,
+) -> Result<Option<(&'a str, &'a Path)>, DevError> {
+    let mut winner: Option<(&'a toml::Value, &'a Path)> = None;
+    for (path, doc) in files {
+        let Some(build) = doc.get("build") else {
+            continue;
+        };
+        let build = build.as_table().ok_or_else(|| {
+            DevError::Config(format!("build in {} must be a table", output::path(path)))
+        })?;
+        let Some(value) = build.get(key) else {
+            continue;
+        };
+        let shadowable = matches!(
+            value,
+            toml::Value::String(_) | toml::Value::Integer(_) | toml::Value::Boolean(_)
+        );
+        if !shadowable || winner.is_none() {
+            if !value.is_str() {
+                return Err(DevError::Config(format!(
+                    "build.{key} in {} must be a string",
+                    output::path(path)
+                )));
+            }
+            winner.get_or_insert((value, path.as_path()));
+        }
+    }
+    Ok(winner.and_then(|(value, path)| Some((value.as_str()?, path))))
 }
 
 /// Cargo's tool selector ignores an environment value it cannot read as
@@ -704,14 +747,6 @@ fn compiler(root: &Path, env: EffectiveEnv<'_>, files: &[(PathBuf, toml::Table)]
 /// anchor after that text boundary.
 fn tool_env(env: EffectiveEnv<'_>, key: &str) -> Option<OsString> {
     env.get_os(key).filter(|value| value.to_str().is_some())
-}
-
-fn configured_compiler(root: &Path, files: &[(PathBuf, toml::Table)]) -> Option<OsString> {
-    files.iter().find_map(|(path, doc)| {
-        let value = doc.get("build")?.as_table()?.get("rustc")?.as_str()?;
-        let anchor = path.parent().and_then(Path::parent).unwrap_or(root);
-        Some(absolute_if_path(anchor, value.into()))
-    })
 }
 
 /// Anchor a path at its origin and leave a bare program name for PATH lookup.
@@ -978,8 +1013,101 @@ mod tests {
         assert_eq!(cargo_minor("garbage"), None);
     }
 
+    fn config_files(docs: &[(&str, &str)]) -> Vec<(PathBuf, toml::Table)> {
+        docs.iter()
+            .map(|(path, text)| (PathBuf::from(path), text.parse().unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn build_settings_error_where_cargo_config_merge_or_decode_does() {
+        let near = "/w/.cargo/config.toml";
+        let far = "/home/u/.cargo/config.toml";
+        let pick = |docs: &[(&str, &str)], key: &str| {
+            let files = config_files(docs);
+            build_setting(&files, key)
+                .map(|found| found.map(|(value, path)| (value.to_owned(), path.to_path_buf())))
+                .map_err(|e| e.to_string())
+        };
+        let refused = |docs: &[(&str, &str)], key: &str, needle: &str| {
+            let error = pick(docs, key).unwrap_err();
+            assert!(error.contains(needle), "{error}");
+        };
+        // Nearest string wins; a farther scalar of another type is shadowed.
+        assert_eq!(
+            pick(
+                &[(near, "build.rustc = \"a\""), (far, "build.rustc = false")],
+                "rustc"
+            ),
+            Ok(Some(("a".into(), PathBuf::from(near))))
+        );
+        assert_eq!(
+            pick(
+                &[(near, "build.rustc = \"a\""), (far, "build.rustc = 3")],
+                "rustc"
+            ),
+            Ok(Some(("a".into(), PathBuf::from(near))))
+        );
+        // A file without the key or without build contributes nothing.
+        assert_eq!(
+            pick(
+                &[(near, "[build]\njobs = 2"), (far, "build.rustc = \"b\"")],
+                "rustc"
+            ),
+            Ok(Some(("b".into(), PathBuf::from(far))))
+        );
+        assert_eq!(pick(&[(near, "x = 1")], "rustc"), Ok(None));
+        // The winning scalar must be a string.
+        refused(
+            &[(near, "build.rustc = 3"), (far, "build.rustc = \"b\"")],
+            "rustc",
+            "build.rustc in",
+        );
+        // An array, table, float or datetime holder errors even when farther.
+        for bad in [
+            "build.rustc = [\"r\"]",
+            "build.rustc = { a = 1 }",
+            "build.rustc = 1.5",
+            "build.rustc = 1979-05-27",
+        ] {
+            refused(
+                &[(near, "build.rustc = \"a\""), (far, bad)],
+                "rustc",
+                "must be a string",
+            );
+        }
+        // A non-table build errors in any file, for every key.
+        for key in ["rustc", "rustc-wrapper"] {
+            refused(
+                &[(near, "build.rustc = \"a\""), (far, "build = 1")],
+                key,
+                "must be a table",
+            );
+        }
+    }
+
+    #[test]
+    fn compiler_decodes_build_before_the_environment_override() {
+        let files = config_files(&[("/w/.cargo/config.toml", "build.rustc = false")]);
+        for key in ["RUSTC", "CARGO_BUILD_RUSTC"] {
+            let env = [(key, "my-rustc")];
+            assert!(compiler(Path::new("/w"), EffectiveEnv::new(&env), &files).is_err());
+            assert!(
+                WrapperKind::General
+                    .select(
+                        EffectiveEnv::new(&env),
+                        &config_files(&[("/w/.cargo/config.toml", "build = \"x\"")])
+                    )
+                    .is_err()
+            );
+        }
+    }
+
     #[test]
     fn compiler_follows_cargo_precedence() {
+        let compiler = |root: &Path, env: EffectiveEnv<'_>, files: &[(PathBuf, toml::Table)]| {
+            compiler(root, env, files).unwrap()
+        };
         let root = Path::new("/w");
         let config: toml::Table = "[build]\nrustc = \"tools/rustc\"\n".parse().unwrap();
         let files = vec![(PathBuf::from("/w/.cargo/config.toml"), config)];

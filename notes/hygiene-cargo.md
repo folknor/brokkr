@@ -136,9 +136,9 @@ Sites: `src/crit_cmd/mod.rs`, `src/crit_cmd/discover.rs`, `src/crit_cmd/stamp.rs
 Enforcement: resolve a full commit once, a package/target-keyed store of immutable completed measurements, and versioned typed provenance captured from the effective launch.
 Reported by: worktree-clean-git-deps, cargo-integration.
 
-## CARGO-059 - The compiler selector falls through malformed config
+## CARGO-060 - The build decoder checks one key, not Cargo's whole config
 
-Sites: `src/target_platform.rs`.
-`configured_compiler` skips a non-table `build` or a non-string `build.rustc` and takes a farther file's value, where Cargo errors at the winning file; `WrapperKind::select` already errors there. The two selectors over the same `build` table disagree on strictness.
-Enforcement: one `build` decoder shared by the compiler and wrapper selectors, erroring at the winning file.
-Reported by: CARGO-058 implementer (lateral).
+Sites: `src/target_platform.rs`, `src/rustflags.rs`.
+`build_setting` validates `build` and the one key asked for, but Cargo decodes the whole `[build]` schema and refuses floats and datetimes anywhere in a config file, so `build.jobs = false` fails every Cargo command while brokkr's probes still select a compiler. A non-UTF-8 `CARGO_BUILD_RUSTC` is treated as absent by `tool_env`; per a codex reading of Cargo's typed reader, Cargo instead errors with no file setting and falls back to a file string otherwise (unverified here). The `rustflags.rs` readers of `build` (`build_target_value`, the `build-dir` check, `Sink::BuildConfig`, `build_table_flags`) still skip a non-table `build` leniently.
+Enforcement: the config snapshot CARGO-003 calls for decoding `build` once, with the full schema, for every reader.
+Reported by: CARGO-059 implementer (lateral).
