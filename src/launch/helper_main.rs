@@ -52,6 +52,17 @@
 #![no_std]
 #![no_main]
 
+// The ABI this file implements, as `protocol::helper_supported` states it for
+// `build.rs`'s gate. The gate keeps an unsupported target from reaching here;
+// this keeps a gate that admits one from building a wrong helper.
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    target_pointer_width = "64",
+    target_endian = "little"
+)))]
+compile_error!("brokkr-launch implements only 64-bit little-endian Linux on x86_64 or aarch64");
+
 // Store names are used by the parent and its cleaner.
 #[allow(dead_code)]
 mod protocol;
@@ -73,6 +84,7 @@ mod helper {
         pub const FSTAT: usize = 5;
         pub const SOCKET: usize = 41;
         pub const CONNECT: usize = 42;
+        pub const SENDTO: usize = 44;
         pub const EXECVE: usize = 59;
         pub const FTRUNCATE: usize = 77;
         pub const GETCWD: usize = 79;
@@ -96,6 +108,7 @@ mod helper {
         pub const EXIT_GROUP: usize = 94;
         pub const SOCKET: usize = 198;
         pub const CONNECT: usize = 203;
+        pub const SENDTO: usize = 206;
         pub const EXECVE: usize = 221;
     }
 
@@ -111,6 +124,9 @@ mod helper {
     const ENOENT: isize = -2;
     const EACCES: isize = -13;
     const ENOTDIR: isize = -20;
+    const ENODEV: isize = -19;
+    const ETIMEDOUT: isize = -110;
+    const ESTALE: isize = -116;
 
     #[cfg(target_arch = "x86_64")]
     unsafe fn syscall3(n: usize, a: usize, b: usize, c: usize) -> isize {
@@ -130,6 +146,30 @@ mod helper {
         unsafe {
             asm!("syscall", inlateout("rax") n.cast_signed() => ret, in("rdi") a, in("rsi") b,
                  in("rdx") c, in("r10") d, lateout("rcx") _, lateout("r11") _, options(nostack));
+        }
+        ret
+    }
+
+    /// A four-argument syscall whose fifth and sixth arguments are zero.
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn syscall4z(n: usize, a: usize, b: usize, c: usize, d: usize) -> isize {
+        let ret: isize;
+        // SAFETY: the caller passes a valid syscall and arguments.
+        unsafe {
+            asm!("syscall", inlateout("rax") n.cast_signed() => ret, in("rdi") a, in("rsi") b,
+                 in("rdx") c, in("r10") d, in("r8") 0usize, in("r9") 0usize,
+                 lateout("rcx") _, lateout("r11") _, options(nostack));
+        }
+        ret
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    unsafe fn syscall4z(n: usize, a: usize, b: usize, c: usize, d: usize) -> isize {
+        let ret: isize;
+        // SAFETY: the caller passes a valid syscall and arguments.
+        unsafe {
+            asm!("svc 0", in("x8") n, inlateout("x0") a.cast_signed() => ret, in("x1") b,
+                 in("x2") c, in("x3") d, in("x4") 0usize, in("x5") 0usize, options(nostack));
         }
         ret
     }
@@ -249,14 +289,34 @@ mod helper {
         // SAFETY: the address is initialized through len and fd is our socket.
         if unsafe { syscall3(nr::CONNECT, fd, (&raw const addr) as usize, len) } == 0 {
             // SAFETY: single-threaded, as above.
-            write_all(fd, &[unsafe { *(&raw const FAILURE_PHASE) }]);
+            let phase = [unsafe { *(&raw const FAILURE_PHASE) }];
+            // MSG_NOSIGNAL: a listener gone away must not kill the helper
+            // with SIGPIPE before its stderr line. EAGAIN stays best effort,
+            // so the report never blocks.
+            const MSG_NOSIGNAL: usize = 0x4000;
+            loop {
+                // SAFETY: a connected socket; no destination address.
+                let n = unsafe {
+                    syscall4z(nr::SENDTO, fd, phase.as_ptr() as usize, 1, MSG_NOSIGNAL)
+                };
+                if n != EINTR {
+                    break;
+                }
+            }
         }
         // SAFETY: fd is ours and never inherited by the target.
         unsafe { syscall3(nr::CLOSE, fd, 0, 0) };
     }
 
     /// Record the failure where possible, explain it on stderr and exit 127.
+    ///
+    /// The receipt and the socket report come before any stderr write: a
+    /// full stderr pipe could block the helper, or a closed one kill it with
+    /// SIGPIPE, before the records the parent relies on were made. stderr
+    /// writes stay best effort, since nothing is left to report their
+    /// failure to.
     fn die(what: &[u8], detail: &[u8], errno: isize) -> ! {
+        let mut repair: Option<&[u8]> = None;
         // SAFETY: single-threaded; read once on the way out.
         if let Some(fd) = unsafe { *(&raw const RECEIPT) }
             && !write_all(fd, protocol::RECEIPT_FAILED)
@@ -267,12 +327,15 @@ mod helper {
             // with any code the helper could use.
             // SAFETY: the receipt descriptor was opened for writing.
             let result = unsafe { syscall3(nr::FTRUNCATE, fd, 0, 0) };
-            write_all(2, protocol::HELPER_NAME.as_bytes());
-            let message: &[u8] = if result == 0 {
+            repair = Some(if result == 0 {
                 b": cannot record the failure; receipt cleared\n"
             } else {
                 b": cannot record the failure or clear the receipt\n"
-            };
+            });
+        }
+        report_failure();
+        if let Some(message) = repair {
+            write_all(2, protocol::HELPER_NAME.as_bytes());
             write_all(2, message);
         }
         write_all(2, protocol::HELPER_NAME.as_bytes());
@@ -289,7 +352,6 @@ mod helper {
             write_all(2, b")");
         }
         write_all(2, b"\n");
-        report_failure();
         exit(127)
     }
 
@@ -297,7 +359,11 @@ mod helper {
     // Fixed storage: no allocator, so every buffer is static and bounded by
     // what its input can hold, and untouched pages of bss cost nothing. The
     // total address space stays modest, since a process under an
-    // address-space limit must still start the helper.
+    // address-space limit must still start the helper. About 66 MiB in all,
+    // sized by the exec budget so no plan or envp the kernel accepts
+    // overflows it; a process still starts under a 128 MiB address-space
+    // limit. Shrinking it would refuse launches the kernel allows, and the
+    // statics are this way, not an allocator, by the no-libc design above.
     // -----------------------------------------------------------------------
 
     const PATH_MAX: usize = 4096;
@@ -785,7 +851,9 @@ mod helper {
             put(b"/")?;
         }
         put(dir)?;
-        if !dir.is_empty() && dir.last() != Some(&b'/') {
+        // Every nonempty entry gains a `/`, even one ending in `/`, as glibc
+        // builds its candidates.
+        if !dir.is_empty() {
             put(b"/")?;
         }
         put(name)?;
@@ -934,7 +1002,9 @@ mod helper {
     /// does not replace this process. A file the kernel will not execute as
     /// a binary (`ENOEXEC`: a script with no `#!` line) is run with
     /// `/bin/sh`, as execvp does, and as cargo's own launch therefore does:
-    /// argv becomes `/bin/sh PATH ARGS...`.
+    /// argv becomes `/bin/sh PATH ARGS...`. When the shell cannot be run
+    /// either, argv is restored and the shell's error returned, so a PATH
+    /// search goes on to the next entry as glibc's does.
     fn exec_file(path: *const u8) -> isize {
         const ENOEXEC: isize = -8;
         let argv = field!(argv);
@@ -949,22 +1019,31 @@ mod helper {
             return r;
         }
         // Shift ARGS one right over the old argv[0] and the terminator.
+        let arg0 = argv[0];
         argv.copy_within(1..len + 1, 2);
         let shell = b"/bin/sh\0";
         argv[0] = shell.as_ptr();
         argv[1] = path;
         // SAFETY: as above; the shifted array keeps its NULL terminator.
         let r = unsafe { syscall3(nr::EXECVE, shell.as_ptr() as usize, argv.as_ptr() as usize, envp) };
-        // argv is shifted now, so no other candidate may be tried with it.
-        // SAFETY: `path` is NUL-terminated.
-        die(b"cannot execute with /bin/sh", unsafe { cstr(path) }, r)
+        // Undo the shift so the next candidate sees the argv it was given.
+        argv.copy_within(2..len + 2, 1);
+        argv[0] = arg0;
+        r
     }
 
     /// Change directory if the plan says so, then exec `program` with the
     /// composed argv and envp: directly when it names a path, else searched
     /// on the composed `PATH` as execvp does, a relative entry taken against
     /// the starting directory.
+    ///
+    /// `start_cwd` is the directory cargo started the helper in, read before
+    /// the change and only when a relative PATH entry needs it.
     fn exec(plan: &Plan, program: *const u8, start_cwd: &[u8]) -> ! {
+        // SAFETY: argv strings and plan values are NUL-terminated.
+        if unsafe { cstr(program) }.is_empty() {
+            die(b"cannot execute an empty program name", b"", ENOENT);
+        }
         if let Some(dir) = plan.cwd {
             // SAFETY: plan values are NUL-terminated.
             let r = unsafe { syscall3(nr::CHDIR, dir as usize, 0, 0) };
@@ -987,30 +1066,55 @@ mod helper {
             let r = exec_file(program);
             die(b"cannot execute", name, r);
         }
-        // glibc's execvp default for an unset PATH, which cargo's own spawn
-        // of the runner would use. Runner lookup tests candidates by
-        // executing them, preserving that execvp behavior: a missing
-        // interpreter moves on to the next entry, and ENOEXEC takes the
-        // shell fallback.
-        let search = env_value(field!(envp).as_ptr(), b"PATH").unwrap_or(b"/bin:/usr/bin");
+        // glibc's execvpe, which cargo's own spawn of the runner goes
+        // through (Rust's Unix exec calls execvp), as a chosen policy whatever
+        // libc the cargo in use has: `/bin:/usr/bin` for an unset PATH, an
+        // entry of PATH_MAX bytes or more skipped, the errors below moving on
+        // to the next entry, EACCES taking priority at the end and otherwise
+        // the last candidate's error. Runner lookup tests candidates by
+        // executing them: a missing interpreter moves on, and ENOEXEC takes
+        // the shell fallback.
+        let search = path_search(field!(envp).as_ptr());
         let mut last = ENOENT;
+        let mut denied = false;
         // Without a directory change a relative entry stays relative, as glibc
-        // passes it (a script runner sees it in $0); with one, it is anchored
-        // to the directory cargo started the helper in.
+        // passes it (a script runner sees it in $0), an empty one the bare
+        // name; with one, both are anchored to the directory cargo started
+        // the helper in. That anchoring is brokkr's, not glibc's: the helper
+        // changes directory where cargo would not.
         let base: &[u8] = if plan.cwd.is_some() { start_cwd } else { b"" };
         for dir in search.split(|&b| b == b':') {
-            let dir = if dir.is_empty() { b".".as_slice() } else { dir };
+            if dir.len() >= PATH_MAX {
+                continue;
+            }
             let Some(candidate) = join(field!(candidate), base, dir, name) else {
                 continue;
             };
             let r = exec_file(candidate);
             match r {
-                ENOENT | ENOTDIR => {}
-                EACCES => last = EACCES,
+                EACCES => denied = true,
+                ENOENT | ENOTDIR | ESTALE | ENODEV | ETIMEDOUT => {}
                 _ => die(b"cannot execute", name, r),
             }
+            last = r;
         }
-        die(b"cannot find on PATH", name, last)
+        die(b"cannot find on PATH", name, if denied { EACCES } else { last })
+    }
+
+    /// The PATH a bare program name is searched on: the composed
+    /// environment's, or glibc's default when it has none.
+    fn path_search(envp: *const *const u8) -> &'static [u8] {
+        env_value(envp, b"PATH").unwrap_or(b"/bin:/usr/bin")
+    }
+
+    /// Whether launching `program` after the plan's directory change needs
+    /// the starting directory: a bare name searched on a PATH with an empty
+    /// or relative entry.
+    fn search_needs_start(program: &[u8], envp: *const *const u8) -> bool {
+        !program.contains(&b'/')
+            && path_search(envp)
+                .split(|&b| b == b':')
+                .any(|dir| dir.len() < PATH_MAX && dir.first() != Some(&b'/'))
     }
 
     fn sibling_path(path: &[u8], suffix: &str) -> *const u8 {
@@ -1047,12 +1151,29 @@ mod helper {
         if plan.exe.is_some() || plan.env != EnvMode::Inherit || plan.base + plan.keeps + plan.pins > 0 {
             die(b"a --plan plan takes its executable from cargo and inherits", b"", 0);
         }
-        let start_cwd: &[u8] = getcwd(field!(start_cwd));
+        // SAFETY: argv strings are NUL-terminated.
+        let given = unsafe { cstr(exe) };
+        if given.is_empty() {
+            die(b"cannot execute an empty program name", b"", ENOENT);
+        }
+        compose_inherit(&plan, live);
+        // The starting directory is read only when a directory change would
+        // lose it and a relative path needs it, before the change, so a
+        // deleted or overlong cwd fails only a launch that depends on it.
+        let program_name = if plan.runner > 0 {
+            let first = field!(runner)[0];
+            // SAFETY: plan values are NUL-terminated.
+            unsafe { cstr(first) }
+        } else {
+            given
+        };
+        let needs_start = plan.cwd.is_some()
+            && (given.first() != Some(&b'/')
+                || search_needs_start(program_name, field!(envp).as_ptr()));
+        let start_cwd: &[u8] = if needs_start { getcwd(field!(start_cwd)) } else { b"" };
 
         // A directory change would break a path relative to cargo's: make it
         // absolute first. Without one, everything stays exactly as cargo gave.
-        // SAFETY: argv strings are NUL-terminated.
-        let given = unsafe { cstr(exe) };
         let target = if plan.cwd.is_some() && given.first() != Some(&b'/') {
             match join(field!(exe), start_cwd, b"", given) {
                 Some(p) => p,
@@ -1061,7 +1182,6 @@ mod helper {
         } else {
             exe
         };
-        compose_inherit(&plan, live);
         let mut n = 0;
         let mut add = |arg: *const u8| {
             if n == VEC_MAX {
@@ -1103,7 +1223,8 @@ mod helper {
         if plan.env != EnvMode::Merge || plan.cwd.is_some() || plan.runner > 0 {
             die(b"a peer plan merges and runs its executable directly", b"", 0);
         }
-        let start_cwd: &[u8] = getcwd(field!(start_cwd));
+        // No directory change and an absolute executable: the starting
+        // directory is never needed, so it is never read.
         compose_merge(&plan, live);
         let mut n = 0;
         for &arg in core::iter::once(&exe).chain(args) {
@@ -1114,11 +1235,16 @@ mod helper {
             n += 1;
         }
         field!(argv)[n] = core::ptr::null();
-        exec(&plan, exe, start_cwd)
+        exec(&plan, exe, b"")
     }
 
     /// The path this process was executed as, from `/proc/self/exe`, in the
     /// candidate buffer.
+    ///
+    /// Not `AT_EXECFN` or `argv[0]`: those are the caller's spelling, so a
+    /// symlink named `brokkr-launch` would turn a peer into plan mode. The
+    /// kernel's resolved path cannot be respelled that way, and it names the
+    /// sibling plan. A host without procfs fails here, loudly, at launch.
     fn self_path() -> &'static [u8] {
         let link = b"/proc/self/exe\0";
         let buf = field!(candidate);

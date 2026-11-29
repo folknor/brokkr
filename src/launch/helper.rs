@@ -84,11 +84,11 @@ pub(crate) fn scan_obsolete(scan: &mut Scan<'_>, launch: &Location) {
 pub(crate) fn path() -> Result<PathBuf, DevError> {
     #[cfg(not(launch_helper))]
     {
-        Err(DevError::Refused(
-            "brokkr-launch is not built for this platform (it needs Linux on x86_64 or \
-             aarch64), so brokkr cannot launch programs through cargo here"
-                .into(),
-        ))
+        Err(DevError::Refused(format!(
+            "brokkr-launch is not built for this platform (it needs {}), so brokkr \
+             cannot launch programs through cargo here",
+            super::protocol::HELPER_PLATFORM
+        )))
     }
     #[cfg(launch_helper)]
     {
@@ -254,26 +254,57 @@ mod tests {
         assert_eq!(std::fs::read(first).unwrap(), b"partial");
     }
 
-    /// The embedded helper has no ELF interpreter and no dynamic section: a
-    /// target's LD_PRELOAD or loader path cannot run code inside it.
+    /// The embedded helper passes the check `build.rs` gave it: a static
+    /// executable for this machine, with no interpreter or dynamic section.
     #[cfg(launch_helper)]
     #[test]
     fn the_embedded_helper_is_static() {
-        let elf = BYTES;
-        assert_eq!(&elf[..4], b"\x7fELF");
-        assert_eq!(elf[4], 2, "64-bit");
-        let u16_at = |o: usize| u16::from_le_bytes([elf[o], elf[o + 1]]);
-        let u32_at = |o: usize| u32::from_le_bytes(elf[o..o + 4].try_into().unwrap());
-        let u64_at = |o: usize| u64::from_le_bytes(elf[o..o + 8].try_into().unwrap());
-        let phoff = usize::try_from(u64_at(0x20)).unwrap();
-        let phentsize = usize::from(u16_at(0x36));
-        let phnum = usize::from(u16_at(0x38));
-        const PT_DYNAMIC: u32 = 2;
-        const PT_INTERP: u32 = 3;
-        for i in 0..phnum {
-            let kind = u32_at(phoff + i * phentsize);
-            assert_ne!(kind, PT_INTERP, "the helper names an ELF interpreter");
-            assert_ne!(kind, PT_DYNAMIC, "the helper has a dynamic section");
-        }
+        assert_eq!(
+            crate::launch::protocol::check_helper_elf(BYTES, std::env::consts::ARCH),
+            Ok(())
+        );
+    }
+
+    /// The build-time check refuses what a stray link could produce.
+    #[cfg(launch_helper)]
+    #[test]
+    fn the_helper_elf_check_refuses_dynamic_foreign_and_truncated_files() {
+        use crate::launch::protocol::check_helper_elf;
+        let other = if std::env::consts::ARCH == "x86_64" {
+            "aarch64"
+        } else {
+            "x86_64"
+        };
+        assert!(check_helper_elf(BYTES, other).is_err(), "another machine");
+        assert!(check_helper_elf(&BYTES[..40], std::env::consts::ARCH).is_err());
+        let mut dynamic = BYTES.to_vec();
+        let phoff =
+            usize::try_from(u64::from_le_bytes(dynamic[0x20..0x28].try_into().unwrap())).unwrap();
+        dynamic[phoff..phoff + 4].copy_from_slice(&3u32.to_le_bytes());
+        assert_eq!(
+            check_helper_elf(&dynamic, std::env::consts::ARCH),
+            Err("it names an ELF interpreter")
+        );
+        let mut no_headers = BYTES.to_vec();
+        no_headers[0x38..0x3a].copy_from_slice(&0u16.to_le_bytes());
+        assert!(check_helper_elf(&no_headers, std::env::consts::ARCH).is_err());
+    }
+
+    #[test]
+    fn the_helper_platform_excludes_abis_sharing_an_arch_name() {
+        use crate::launch::protocol::helper_supported;
+        assert!(helper_supported("linux", "x86_64", "64", "little"));
+        assert!(helper_supported("linux", "aarch64", "64", "little"));
+        assert!(!helper_supported("linux", "x86_64", "32", "little"), "x32");
+        assert!(
+            !helper_supported("linux", "aarch64", "32", "little"),
+            "ILP32"
+        );
+        assert!(
+            !helper_supported("linux", "aarch64", "64", "big"),
+            "aarch64_be"
+        );
+        assert!(!helper_supported("linux", "riscv64", "64", "little"));
+        assert!(!helper_supported("macos", "aarch64", "64", "little"));
     }
 }

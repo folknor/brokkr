@@ -52,11 +52,11 @@ Sites: `src/bench/store/document.rs`.
 Enforcement: decode through the `rustflags` env decoders.
 Reported by: the rustc argument grammar spar.
 
-## CARGO-025 - The launch helper implements host process policy by hand
+## CARGO-025 - The aarch64 launch helper is never run
 
-Sites: `src/launch/helper_main.rs`, `src/launch/helper.rs`, `build.rs`.
-It assumes Linux x86_64 or aarch64 ABIs, readable `/proc/self/exe`, bounded paths and cwd (4096 bytes), an executable filesystem under `HOME`, `/bin/sh`, and a glibc-style default `PATH` (`/bin:/usr/bin` when unset, cwd when empty). It has its own PATH search, `ENOEXEC` fallback and errno policy. It calls `getcwd` even when keeping cwd. The fixed arrays reserve about 66 MiB of address space. The platform gate and ELF check live apart, and the ELF test reads little-endian headers. Raw global scratch references rely on single-threaded call order. Helper write failures are ignored. `build.rs` compiles it with Cargo's `RUSTC` (or literal `rustc`) and fixed flags, bypassing wrappers, the target linker and encoded rustflags.
-Enforcement: one supported-platform declaration, a host capability check before building, build-time ELF validation, cross-architecture process fixtures, and a declared helper toolchain contract.
+Sites: `src/launch/helper_main.rs`.
+The helper's aarch64 syscall numbers, `svc` conventions, `_start` and `fstat` layout are only compiled and ELF-checked, never executed: every real-helper test runs the gate host's architecture. The build-time check proves machine and static link, not ABI details.
+Enforcement: an aarch64 lane (native or emulated) that runs the real-helper tests.
 Reported by: launch-and-install, cargo-integration, config-cli-startup, host-fs-output.
 
 ## CARGO-028 - Jobserver and ownership variables share string-level handling

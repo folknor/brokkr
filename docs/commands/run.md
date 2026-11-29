@@ -174,6 +174,19 @@ inside it. brokkr carries it built in and writes it to
 looks up the helper in a writable cache, it removes partial copies left by
 interrupted writes.
 
+The helper exists only for 64-bit little-endian Linux on x86_64 or aarch64.
+Built for any other target, brokkr refuses the launches that need it. Its
+build uses the linker configured for the target, as Cargo's
+`target.TRIPLE.linker`, but no rustflags or compiler wrapper, and fails the
+brokkr build if the result is not a static executable for the target. It
+needs `/proc/self/exe` readable when it runs.
+
+A runner with no `/` in its name is searched on `PATH` as glibc's `execvp`
+searches, whichever libc your cargo uses: `/bin:/usr/bin` when `PATH` is
+unset, an empty entry meaning the bare name, and a file with no `#!` line
+run with `/bin/sh`. When the program runs in another directory than cargo's,
+a relative entry is taken against cargo's directory.
+
 brokkr puts each launch's plan and receipt under `~/.brokkr/launch/plans/`,
 outside the source and target trees, and removes both when the launch ends.
 The helper records arrival after identifying its mode and plan path. The

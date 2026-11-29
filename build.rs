@@ -230,18 +230,31 @@ fn rerun_git_path(name: &str, deadline: Instant) {
 /// `-nostartfiles` leaves out. brokkr embeds the bytes
 /// (`crate::launch::helper`).
 ///
-/// Only on the Linux targets whose syscalls the helper implements; elsewhere
-/// the cfg stays unset and brokkr refuses the launches that need it.
+/// Only on the targets `launch_protocol::helper_supported` admits; elsewhere
+/// the cfg stays unset and brokkr refuses the launches that need it. The
+/// built file is checked by `launch_protocol::check_helper_elf` before it is
+/// embedded, so a linker that ignored `-static`, or produced another
+/// machine's code, fails the build instead of a launch.
+///
+/// The toolchain contract: Cargo's `RUSTC` for the target, run directly, and
+/// Cargo's resolved target linker (`RUSTC_LINKER`, from `target.TRIPLE.linker`)
+/// when one is configured, so a cross build links the helper with the linker
+/// that links everything else. Not `RUSTC_WRAPPER`, and not the encoded
+/// rustflags: the helper's codegen and link flags are its contract, and a
+/// forwarded `-C panic`, relocation model, link argument or `--cfg` would
+/// change or break the executable this function validates. A wrapper may do
+/// anything to a compile, so it is not given this one either. A linker set
+/// only through `-C linker` in rustflags is not seen here.
 fn launch_helper() {
     println!("cargo::rustc-check-cfg=cfg(launch_helper)");
     println!("cargo:rerun-if-changed=src/launch/helper_main.rs");
     println!("cargo:rerun-if-changed=src/launch/protocol.rs");
     println!("cargo:rerun-if-changed=src/launch/sha256.rs");
-    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let cfg = |key: &str| std::env::var(format!("CARGO_CFG_TARGET_{key}")).unwrap_or_default();
+    let (os, arch) = (cfg("OS"), cfg("ARCH"));
     // The build script runs on the host, so it gates on Cargo's target.
-    // The helper's syscall tables and assembly use rustc's target_arch.
-    if os != "linux" || !matches!(arch.as_str(), "x86_64" | "aarch64") {
+    // The helper's syscall tables and assembly use rustc's target cfg.
+    if !launch_protocol::helper_supported(&os, &arch, &cfg("POINTER_WIDTH"), &cfg("ENDIAN")) {
         return;
     }
     let source = Path::new("src/launch/helper_main.rs");
@@ -249,10 +262,30 @@ fn launch_helper() {
         .join(launch_protocol::HELPER_NAME);
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let target = std::env::var("TARGET").unwrap_or_default();
-    // This required compilation can use a cross-linker or a caller-supplied
-    // RUSTC outside brokkr's supervision. A fixed deadline would introduce
-    // a build failure for slow toolchains that currently complete.
-    let status = Command::new(rustc)
+    let linker = std::env::var_os("RUSTC_LINKER").filter(|l| !l.is_empty());
+    // rustc infers a direct linker from the file stem (ld, ld.lld, ld.bfd
+    // and ld.gold all stem to ld); a direct linker takes no compiler-driver
+    // option such as -nostartfiles. Any other name gets the driver flavor
+    // rustc gives every other unit, so it gets the driver arguments.
+    let direct = linker.as_deref().is_some_and(|l| {
+        let stem = Path::new(l)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        // rustc drops a version suffix first: lld-19 is lld.
+        let stem = match stem.rsplit_once('-') {
+            Some((name, version))
+                if !version.is_empty()
+                    && version.bytes().all(|b| b.is_ascii_digit() || b == b'.') =>
+            {
+                name
+            }
+            _ => stem,
+        };
+        stem == "ld" || stem.ends_with("-ld") || stem == "lld" || stem == "rust-lld"
+    });
+    let mut command = Command::new(rustc);
+    command
         .args([
             "--edition",
             "2024",
@@ -270,9 +303,26 @@ fn launch_helper() {
             "-C",
             "debuginfo=0",
         ])
-        .args(["-C", "relocation-model=static", "-C", "strip=symbols"])
-        .args(["-C", "link-arg=-nostartfiles", "-C", "link-arg=-nostdlib"])
-        .args(["-C", "link-arg=-static"])
+        .args(["-C", "relocation-model=static", "-C", "strip=symbols"]);
+    if let Some(linker) = &linker {
+        let mut arg = std::ffi::OsString::from("linker=");
+        arg.push(linker);
+        command.arg("-C").arg(arg);
+    }
+    if !direct {
+        command.args(["-C", "link-arg=-nostartfiles"]);
+    }
+    command.args(["-C", "link-arg=-nostdlib", "-C", "link-arg=-static"]);
+    // musl targets default to crt-static, for which rustc puts its own
+    // self-contained CRT objects on the link line; -nostartfiles cannot
+    // remove those.
+    if cfg("ENV") == "musl" {
+        command.args(["-C", "link-self-contained=no"]);
+    }
+    // This required compilation can use a cross-linker or a caller-supplied
+    // RUSTC outside brokkr's supervision. A fixed deadline would introduce
+    // a build failure for slow toolchains that currently complete.
+    let status = command
         .args(["-D", "warnings"])
         .arg("-o")
         .arg(&out)
@@ -291,6 +341,16 @@ fn launch_helper() {
             println!("cargo::error=cannot run rustc for brokkr-launch: {e}");
             return;
         }
+    }
+    let checked = std::fs::read(&out)
+        .map_err(|e| e.to_string())
+        .and_then(|elf| launch_protocol::check_helper_elf(&elf, &arch).map_err(str::to_owned));
+    if let Err(e) = checked {
+        println!(
+            "cargo::error=the built brokkr-launch ({}) is unusable: {e}",
+            out.display()
+        );
+        return;
     }
     println!("cargo::rustc-cfg=launch_helper");
     println!("cargo::rustc-env=BROKKR_LAUNCH_HELPER={}", out.display());

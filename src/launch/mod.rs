@@ -566,6 +566,67 @@ mod tests {
         }
     }
 
+    /// A bare runner is searched as glibc's execvp searches: an empty entry
+    /// is the bare name, a script with no `#!` line runs under `/bin/sh`
+    /// with the candidate as `$0`, and a relative entry is anchored to the
+    /// directory cargo started the helper in when the plan changes directory,
+    /// even with an absolute target that never needs that directory itself.
+    #[cfg(launch_helper)]
+    #[test]
+    fn the_helper_searches_a_bare_runner_as_execvp_does() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = crate::test_scratch::scratch("launch", "runner-search");
+        // The helper and the shell report directories as getcwd does.
+        let root = root.canonicalize().unwrap();
+        let live = root.join("live");
+        std::fs::create_dir_all(root.join("tools")).unwrap();
+        std::fs::create_dir(&live).unwrap();
+        let helper = root.join("brokkr-launch");
+        write_test_helper(&helper).unwrap();
+        for script in [root.join("tools/tool"), root.join("tool")] {
+            std::fs::write(&script, "printf '%s|%s' \"$0\" \"$PWD\"\nexit 127\n").unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for (name, cwd, path, stdout) in [
+            (
+                "empty-entry",
+                None,
+                ":/bin",
+                format!("tool|{}", root.display()),
+            ),
+            (
+                "anchored",
+                Some(live.clone()),
+                "tools:/bin",
+                format!("{}/tools/tool|{}", root.display(), live.display()),
+            ),
+        ] {
+            let body = encode_wire(WirePlan::Cargo(&CargoPlan {
+                cwd,
+                runner: vec!["tool".into()],
+            }))
+            .unwrap();
+            let plan = root.join(format!("{name}.plan"));
+            let receipt = root.join(format!("{name}.plan.receipt"));
+            write_plan(&plan, &receipt, &body).unwrap();
+            let output = std::process::Command::new(&helper)
+                .current_dir(&root)
+                .env_clear()
+                .env("PATH", path)
+                .arg("--plan")
+                .arg(&plan)
+                .arg("/bin/true")
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(127), "{name}: {output:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                stdout,
+                "{name}: {output:?}"
+            );
+        }
+    }
+
     #[cfg(launch_helper)]
     #[test]
     fn the_helper_rejects_duplicate_scalar_fields_and_relative_peer_paths() {
