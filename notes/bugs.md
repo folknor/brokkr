@@ -66,3 +66,9 @@ Reported by: CARGO-003 scout (lateral).
 Sites: `src/config_parts/compose.rs` (`Walk::visit`).
 The project config walker reads each include to EOF with `read_to_string` before checking its canonical identity. A FIFO with no writer can block startup, and a readable stream with no EOF can grow the read without limit. Canonical path tracking rejects cycles and repeated paths, but the recursive walk also has no depth budget for an acyclic chain. Any new limit must preserve the config contract or receive approval.
 Reported by: config-cli-startup, resurfaced by the CARGO-003 scout (lateral).
+
+## BUG-237 - The atomic replacement finding overstates the temporary file creation mode
+
+Sites: `notes/hygiene-host.md` (HOST-018), `src/atomic_write.rs` (`Staged::write_new`).
+HOST-018 says temp files start at `0666` less umask and receive their permission bits only at publication. Since `0d1ddb50`, a known explicit mode bounds creation to that mode masked with `0o666`, further narrowed by the umask. The `0o666` default still applies when no explicit mode is known. Qualify the note so it describes which paths still use the default.
+Reported by: CARGO-030 scout (L2).

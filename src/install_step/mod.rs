@@ -16,6 +16,7 @@
 //! may have changed the filesystem. A copy source an earlier `run` step may
 //! generate is allowed to be missing at preflight.
 
+mod fs;
 mod registry;
 mod transaction;
 mod tree;
@@ -27,7 +28,8 @@ use crate::config::{InstallAction, InstallStep};
 use crate::error::DevError;
 use crate::lockfile::LockGuard;
 use crate::output;
-use registry::{Owner, Registry};
+use fs::Dir;
+use registry::{DirId, Owner, Registry};
 use tree::Observed;
 
 /// The project side of an install: its steps and where they resolve.
@@ -75,12 +77,30 @@ impl Home {
 
 /// A copy destination resolved against the filesystem: the canonical parent
 /// (so a symlinked `~/.claude` works) joined with the final name, which is
-/// never followed.
+/// never followed. `dir` is that parent, opened, once it exists; every later
+/// look at the destination goes through it. `base` is the nearest ancestor
+/// that existed at resolution, opened, which the identity checks read before
+/// any missing parent is created.
 struct Resolved {
     path: PathBuf,
     key: String,
     parent: PathBuf,
     name: OsString,
+    dir: Option<Dir>,
+    base: Dir,
+    /// `base`'s canonical path, and the components below it still missing,
+    /// innermost first.
+    base_path: PathBuf,
+    missing: Vec<OsString>,
+}
+
+/// A copy source: the entry `name` of `dir`, a directory opened beneath the
+/// project root. `dir` is `None` when a directory on the way is missing;
+/// `path` is the canonical spelling, for overlap checks and messages.
+struct SourceAt {
+    dir: Option<Dir>,
+    name: OsString,
+    path: PathBuf,
 }
 
 /// Whether a copy step may write its destination, and how.
@@ -96,7 +116,7 @@ enum Admission {
 /// A copy step that passed every check.
 struct Admitted {
     resolved: Resolved,
-    source: PathBuf,
+    source: SourceAt,
     admission: Admission,
 }
 
@@ -148,6 +168,23 @@ fn preflight_with<'a>(
     };
     if let Some(home) = &plan.home {
         transaction::recover_all(&home.registry)?;
+    }
+    let copies = plan
+        .steps
+        .iter()
+        .any(|s| matches!(s.action, InstallAction::Copy { .. }));
+    if copies && plan.home.is_some() {
+        // Before any cargo install: the descriptor walks need mount ids and
+        // openat2, and a kernel without them is told now, not after the
+        // binaries are published.
+        Dir::open(plan.project_root)
+            .and_then(|root| root.ident().and_then(|_| root.beneath(Path::new(""))))
+            .map_err(|e| {
+                DevError::Refused(format!(
+                    "install copy steps cannot run on this host: {}: {e}",
+                    crate::output::path(plan.project_root)
+                ))
+            })?;
     }
 
     let mut destinations: Vec<(&str, PathBuf)> = Vec::new();
@@ -246,18 +283,28 @@ impl Plan<'_> {
                 (Some(prior), Some(displaced))
             }
         };
+        let (Some(parent_dir), Some(source_dir)) = (&resolved.dir, &source.dir) else {
+            return Err(DevError::Internal(format!(
+                "install step '{step}': admitted without an opened destination parent or source"
+            )));
+        };
         let target = transaction::Target {
             path: &resolved.path,
             key: &resolved.key,
             parent: &resolved.parent,
+            parent_dir,
             name: &resolved.name,
+        };
+        let source = transaction::Source {
+            dir: source_dir,
+            name: &source.name,
         };
         let owner_of = |fingerprint| Owner {
             project: self.project.to_owned(),
             step: step.to_owned(),
             fingerprint,
         };
-        transaction::install(
+        let installed = transaction::install(
             &home.registry,
             step,
             &target,
@@ -265,7 +312,11 @@ impl Plan<'_> {
             owner_of,
             prior.as_ref(),
             displaced.as_deref(),
-        )
+        )?;
+        if installed == transaction::Installed::UpToDate {
+            output::install_msg(&format!("{step}: already up to date"));
+        }
+        Ok(())
     }
 
     /// Resolve and admit one copy step. `source_may_follow` lets a missing
@@ -282,43 +333,49 @@ impl Plan<'_> {
         create: bool,
     ) -> Result<Admitted, DevError> {
         let home = self.home(step)?;
-        let source = self.project_root.join(from);
-        let source_fingerprint = match tree::observe(&source) {
+        let source = resolve_source(self.project_root, from).map_err(|msg| refused(step, &msg))?;
+        let observed = match &source.dir {
+            Some(dir) => tree::observe(dir, &source.name),
+            None => Ok(Observed::Absent),
+        };
+        let source_fingerprint = match observed {
             Ok(Observed::Tree(fingerprint)) => Some(fingerprint),
             Ok(Observed::Absent) if source_may_follow => None,
             Ok(Observed::Absent) => {
                 return Err(refused(
                     step,
-                    &format!("copy.from {} does not exist", crate::output::path(&source)),
+                    &format!(
+                        "copy.from {} does not exist",
+                        crate::output::path(&source.path)
+                    ),
                 ));
             }
             Ok(Observed::Foreign(path)) => {
                 return Err(refused(
                     step,
                     &format!(
-                        "{} is a symlink or special file; a copy payload holds regular files and directories only",
+                        "{} is a symlink, special file or mount; a copy payload holds regular files and \
+                         directories of one mount only",
                         crate::output::path(&path)
                     ),
                 ));
             }
             Err(e) => {
-                return Err(refused(
-                    step,
-                    &format!("cannot read {}: {e}", crate::output::path(&source)),
-                ));
+                return Err(refused(step, &format!("cannot read copy.from: {e}")));
             }
         };
-        let source = std::fs::canonicalize(&source).unwrap_or(source);
 
-        let check = |create: bool| -> Result<(Resolved, Admission), DevError> {
-            let resolved = resolve(to, &home.home, create).map_err(|msg| refused(step, &msg))?;
-            self.refuse_overlaps(step, &resolved, &source)?;
-            let admission = self.ownership(step, &resolved, source_fingerprint.as_deref())?;
-            Ok((resolved, admission))
+        let judge = |resolved: &Resolved| -> Result<Admission, DevError> {
+            self.refuse_overlaps(step, resolved, &source.path)?;
+            self.ownership(step, resolved, source_fingerprint.as_deref())
         };
-        let (mut resolved, mut admission) = check(false)?;
+        let mut resolved = resolve(to, &home.home).map_err(|msg| refused(step, &msg))?;
+        let mut admission = judge(&resolved)?;
         if create {
-            (resolved, admission) = check(true)?;
+            // Created from the very base the first pass checked, then
+            // judged again on what was created.
+            resolved = create_parents(&resolved, &home.home).map_err(|msg| refused(step, &msg))?;
+            admission = judge(&resolved)?;
         }
         Ok(Admitted {
             resolved,
@@ -354,17 +411,19 @@ impl Plan<'_> {
             ));
         }
         let owner = record.and_then(|r| r.owner);
-        match std::fs::symlink_metadata(&dest.path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Admission::Fresh { prior: owner });
-            }
+        let Some(dir) = &dest.dir else {
+            // A missing parent holds no destination.
+            return Ok(Admission::Fresh { prior: owner });
+        };
+        match dir.stat_at(&dest.name) {
+            Ok(None) => return Ok(Admission::Fresh { prior: owner }),
             Err(e) => {
                 return Err(refused(
                     step,
                     &format!("cannot inspect {}: {e}", crate::output::path(&dest.path)),
                 ));
             }
-            Ok(_) => {}
+            Ok(Some(_)) => {}
         }
         let owner = match owner {
             Some(owner) if owner.project == self.project && owner.step == step => owner,
@@ -392,7 +451,7 @@ impl Plan<'_> {
                 ));
             }
         };
-        match tree::observe(&dest.path) {
+        match tree::observe(dir, &dest.name) {
             Ok(Observed::Tree(live)) if live == owner.fingerprint => {
                 if source == Some(live.as_str()) {
                     Ok(Admission::Unchanged)
@@ -407,10 +466,7 @@ impl Plan<'_> {
                     crate::output::path(&dest.path)
                 ),
             )),
-            Err(e) => Err(refused(
-                step,
-                &format!("cannot read {}: {e}", crate::output::path(&dest.path)),
-            )),
+            Err(e) => Err(refused(step, &format!("cannot read the destination: {e}"))),
         }
     }
 
@@ -457,6 +513,89 @@ impl Plan<'_> {
                 ),
             ));
         }
+        let ids = self.identities(step, dest)?;
+        Self::refuse_aliases(step, dest, source, &home.state_dir, &protected, &ids)?;
+        self.refuse_claims(step, dest, &ids)
+    }
+
+    /// The overlap rules by identity, for what the canonical spelling cannot
+    /// see: a bind mount or other alias of a protected directory itself. A
+    /// bind of one of its subdirectories is not seen; ownership still refuses
+    /// replacing anything brokkr did not fingerprint as its own.
+    fn refuse_aliases(
+        step: &str,
+        dest: &Resolved,
+        source: &Path,
+        state_dir: &Path,
+        protected: &[(&str, PathBuf)],
+        ids: &Identities,
+    ) -> Result<(), DevError> {
+        // Absent, or not a directory, is no conflict; any other failure to
+        // look is a refusal, since the conflict cannot be ruled out.
+        let cannot = |p: &Path, e: &std::io::Error| {
+            refused(
+                step,
+                &format!("cannot inspect {}: {e}", crate::output::path(p)),
+            )
+        };
+        let harmless = |e: &std::io::Error| {
+            e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ENOTDIR)
+        };
+        let object = |p: &Path| -> Result<Option<(u64, u64)>, DevError> {
+            use std::os::unix::fs::MetadataExt as _;
+            match std::fs::metadata(p) {
+                Ok(m) => Ok(Some((m.dev(), m.ino()))),
+                Err(e) if harmless(&e) => Ok(None),
+                Err(e) => Err(cannot(p, &e)),
+            }
+        };
+        if let Some(chain) = &ids.parent_chain {
+            for (what, path) in [
+                ("brokkr's state directory", state_dir),
+                ("its own source", source),
+            ] {
+                if object(path)?.is_some_and(|o| chain.contains(&o)) {
+                    return Err(refused(
+                        step,
+                        &format!(
+                            "{} lies inside {what} ({}), reached through another path",
+                            crate::output::path(&dest.path),
+                            crate::output::path(path)
+                        ),
+                    ));
+                }
+            }
+        }
+        if let Some(dest_obj) = ids.dest {
+            for (what, path) in protected
+                .iter()
+                .map(|(w, p)| (*w, p.clone()))
+                .chain([("its own source", source.to_path_buf())])
+            {
+                let inside = match Dir::open(&path).and_then(|d| d.ancestry()) {
+                    Ok(chain) => chain.contains(&dest_obj),
+                    Err(e) if harmless(&e) => false,
+                    Err(e) => return Err(cannot(&path, &e)),
+                };
+                if inside {
+                    return Err(refused(
+                        step,
+                        &format!(
+                            "{} contains {what} ({}), reached through another path",
+                            crate::output::path(&dest.path),
+                            crate::output::path(&path)
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse `dest` when another record's live claim nests with it, or may
+    /// name it under another spelling.
+    fn refuse_claims(&self, step: &str, dest: &Resolved, ids: &Identities) -> Result<(), DevError> {
+        let home = self.home(step)?;
         let scan = home
             .registry
             .all()
@@ -474,6 +613,7 @@ impl Plan<'_> {
                 continue;
             }
             let other = Path::new(&record.destination);
+            Self::refuse_aliased_claim(step, dest, ids, &record)?;
             if !(other.starts_with(&dest.path) || dest.path.starts_with(other)) {
                 continue;
             }
@@ -507,14 +647,384 @@ impl Plan<'_> {
         }
         Ok(())
     }
+
+    /// The destination's identities, read through opened directories: the
+    /// ancestors of its nearest existing ancestor (the parent once it
+    /// exists, so a refusal comes before any parent is created), the parent
+    /// itself, and the destination object when it exists.
+    fn identities(&self, step: &str, dest: &Resolved) -> Result<Identities, DevError> {
+        let fail = |e: std::io::Error| {
+            refused(
+                step,
+                &format!("cannot inspect {}: {e}", crate::output::path(&dest.parent)),
+            )
+        };
+        let chain = dest
+            .dir
+            .as_ref()
+            .unwrap_or(&dest.base)
+            .ancestry()
+            .map_err(fail)?;
+        let Some(dir) = &dest.dir else {
+            // The first missing component will be created in the base, so
+            // the base is the directory whose reserved names it must avoid.
+            let base = dest.base.stat().map_err(fail)?.object();
+            return Ok(Identities {
+                parent_chain: Some(chain),
+                parent: None,
+                creates_in: Some(base),
+                dest: None,
+            });
+        };
+        let parent = dir.stat().map_err(fail)?.object();
+        let object = dir
+            .stat_at(&dest.name)
+            .map_err(|e| {
+                refused(
+                    step,
+                    &format!("cannot inspect {}: {e}", crate::output::path(&dest.path)),
+                )
+            })?
+            .map(|s| s.object());
+        Ok(Identities {
+            parent_chain: Some(chain),
+            parent: Some(parent),
+            creates_in: None,
+            dest: object,
+        })
+    }
+
+    /// Refuse `dest` when `record`, another destination's, may name the same
+    /// slot under another spelling (a case-folding filesystem, a bind mount):
+    /// an existing destination that is the object another live claim names,
+    /// or, while an interrupted install of another name in the same parent
+    /// is unresolved, any absent destination there, since whether the two
+    /// names fold together cannot be told without the object.
+    fn refuse_aliased_claim(
+        step: &str,
+        dest: &Resolved,
+        ids: &Identities,
+        record: &registry::Record,
+    ) -> Result<(), DevError> {
+        let other = Path::new(&record.destination);
+        let by = record.owner.as_ref().map_or_else(String::new, |o| {
+            format!(", installed by project {} step '{}'", o.project, o.step)
+        });
+        let held = |why: &str| {
+            Err(refused(
+                step,
+                &format!(
+                    "{} {why} {}{by}",
+                    crate::output::path(&dest.path),
+                    crate::output::path(other)
+                ),
+            ))
+        };
+        let same_parent = record.pending.is_some()
+            && ids
+                .parent
+                .or(ids.creates_in)
+                .is_some_and(|p| record.parent == Some(DirId { dev: p.0, ino: p.1 }));
+        if same_parent {
+            let Some(dest_obj) = ids.dest else {
+                return held("may be another spelling of the unresolved interrupted install of");
+            };
+            let pending_obj = match (other.file_name(), &dest.dir) {
+                (Some(name), Some(d)) => d
+                    .stat_at(name)
+                    .map_err(|e| {
+                        refused(
+                            step,
+                            &format!("cannot inspect {}: {e}", crate::output::path(&d.join(name))),
+                        )
+                    })?
+                    .map(|s| s.object()),
+                _ => None,
+            };
+            if pending_obj == Some(dest_obj) {
+                return held("is the unresolved interrupted install of");
+            }
+        }
+        if let Some(dest_obj) = ids.dest
+            && (record.owner.is_some() || record.pending.is_some())
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let other_obj = match std::fs::symlink_metadata(other) {
+                Ok(m) => Some((m.dev(), m.ino())),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        || e.raw_os_error() == Some(libc::ENOTDIR) =>
+                {
+                    None
+                }
+                Err(e) => {
+                    return Err(refused(
+                        step,
+                        &format!("cannot inspect {}: {e}", crate::output::path(other)),
+                    ));
+                }
+            };
+            if other_obj == Some(dest_obj) {
+                return held("is the same object as the managed destination");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// See [`Plan::identities`].
+#[derive(Default)]
+struct Identities {
+    parent_chain: Option<Vec<(u64, u64)>>,
+    parent: Option<(u64, u64)>,
+    /// While the parent is missing: the directory its first missing
+    /// component would be created in.
+    creates_in: Option<(u64, u64)>,
+    dest: Option<(u64, u64)>,
+}
+
+/// Resolve `copy.from` (already lexically validated at config load) inside
+/// the project root. The kernel resolves the parent of the source as
+/// spelled, links included, for its canonical spelling; that spelling's
+/// suffix below the canonical root is then opened again beneath the root
+/// with `RESOLVE_BENEATH`, and the two must be one directory on one mount.
+/// Staging reads only through the second, so a link on the way that leaves
+/// the project, or an ancestor swapped in a shared checkout, cannot point a
+/// read elsewhere. The source itself is never followed. A missing directory
+/// on the way is a source that does not exist yet.
+fn resolve_source(project_root: &Path, from: &str) -> Result<SourceAt, String> {
+    if from.contains('\0') {
+        return Err(format!("copy.from {from:?} holds a NUL byte"));
+    }
+    let root = std::fs::canonicalize(project_root)
+        .map_err(|e| format!("cannot resolve {}: {e}", crate::output::path(project_root)))?;
+    let rel = Path::new(from);
+    let name = rel
+        .file_name()
+        .ok_or_else(|| format!("copy.from {from:?} names no file"))?
+        .to_owned();
+    let parent_rel = rel.parent().unwrap_or(Path::new(""));
+    let spelled = root.join(parent_rel);
+    let candidate = match std::fs::canonicalize(&spelled) {
+        Ok(candidate) => candidate,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SourceAt {
+                dir: None,
+                name,
+                path: root.join(rel),
+            });
+        }
+        Err(e) => {
+            return Err(format!(
+                "cannot resolve {}: {e}",
+                crate::output::path(&spelled)
+            ));
+        }
+    };
+    let outside = || {
+        format!(
+            "copy.from {from:?} leads outside the project root {}, to {}",
+            crate::output::path(&root),
+            crate::output::path(&candidate)
+        )
+    };
+    let suffix = candidate.strip_prefix(&root).map_err(|_| outside())?;
+    let root_dir =
+        Dir::open(&root).map_err(|e| format!("cannot open {}: {e}", crate::output::path(&root)))?;
+    let beneath = match root_dir.beneath(suffix) {
+        Ok(dir) => dir,
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EXDEV | libc::ELOOP)) => {
+            return Err(outside());
+        }
+        Err(e) => {
+            return Err(format!(
+                "cannot open {}: {e}",
+                crate::output::path(&candidate)
+            ));
+        }
+    };
+    let spelled_dir = Dir::open(&candidate)
+        .map_err(|e| format!("cannot open {}: {e}", crate::output::path(&candidate)))?;
+    let same = match (spelled_dir.ident(), beneath.ident()) {
+        (Ok(a), Ok(b)) => a == b,
+        (Err(e), _) | (_, Err(e)) => {
+            return Err(format!(
+                "cannot inspect {}: {e}",
+                crate::output::path(&candidate)
+            ));
+        }
+    };
+    if !same {
+        return Err(format!(
+            "{} changed while copy.from was resolved",
+            crate::output::path(&candidate)
+        ));
+    }
+    let path = candidate.join(&name);
+    Ok(SourceAt {
+        dir: Some(beneath),
+        name,
+        path,
+    })
+}
+
+/// Append the `missing` components (innermost first) to the existing
+/// canonical `parent`, opened as `base`. With `create` they are made through
+/// `base`, one component at a time, never through a link, and the result is
+/// opened. Without `create`, the parent is opened only when nothing is
+/// missing.
+fn extend(
+    base: &Dir,
+    mut parent: PathBuf,
+    missing: &[OsString],
+    home: &Path,
+    create: bool,
+) -> Result<(PathBuf, Option<Dir>), String> {
+    if !create {
+        let dir = if missing.is_empty() {
+            Some(
+                base.reopen()
+                    .map_err(|e| format!("cannot open {}: {e}", crate::output::path(&parent)))?,
+            )
+        } else {
+            None
+        };
+        for component in missing.iter().rev() {
+            parent.push(component);
+        }
+        return Ok((parent, dir));
+    }
+    // Below the home, every directory from it down to the parent is created
+    // and synced on each creating call, so one an earlier install created and
+    // died before syncing is made durable now, before any record names it.
+    // Outside the home no directory is known to be durable, so only the ones
+    // this call creates are synced: an install that created a parent outside
+    // the home and died before its sync leaves that parent unsynced for every
+    // retry, and a crash that then loses it leaves a journaled install whose
+    // recorded parent is gone - refused by recovery, blocking its destination
+    // until resolved by hand.
+    // Every directory is made through the checked base, never by path.
+    let anchored = parent.starts_with(home);
+    if anchored {
+        sync_home_prefix(home, &parent, base)?;
+    }
+    let sync = |dir: &Dir| {
+        dir.sync()
+            .map_err(|e| format!("cannot fsync {}: {e}", crate::output::path(dir.path())))
+    };
+    let mut dir = base
+        .reopen()
+        .map_err(|e| format!("cannot open {}: {e}", crate::output::path(&parent)))?;
+    for component in missing.iter().rev() {
+        match dir.mkdir(component, 0o777) {
+            Ok(()) => sync(&dir)?,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if anchored {
+                    sync(&dir)?;
+                }
+            }
+            Err(e) => {
+                return Err(format!(
+                    "cannot create {}: {e}",
+                    crate::output::path(&dir.join(component))
+                ));
+            }
+        }
+        dir = dir.child(component).map_err(|e| {
+            format!(
+                "cannot open {}: {e}",
+                crate::output::path(&dir.join(component))
+            )
+        })?;
+        parent.push(component);
+    }
+    if anchored {
+        sync(&dir)?;
+    }
+    Ok((parent, Some(dir)))
+}
+
+/// Sync every directory from the home down to the checked `base` (at the
+/// canonical `base_path` below it), walking opened directories without
+/// following a link and creating nothing, and confirm the walk ends at
+/// `base`: what is synced is the chain a later crash must not lose.
+fn sync_home_prefix(home: &Path, base_path: &Path, base: &Dir) -> Result<(), String> {
+    let fail = |p: &Path, e: std::io::Error| format!("cannot sync {}: {e}", crate::output::path(p));
+    let rest = base_path.strip_prefix(home).map_err(|_| {
+        format!(
+            "{} is not below {}",
+            crate::output::path(base_path),
+            crate::output::path(home)
+        )
+    })?;
+    let mut dir = Dir::open(home).map_err(|e| fail(home, e))?;
+    for component in rest.components() {
+        dir.sync().map_err(|e| fail(dir.path(), e))?;
+        let next = dir
+            .child(component.as_os_str())
+            .map_err(|e| fail(&dir.join(component.as_os_str()), e))?;
+        dir = next;
+    }
+    let same = match (dir.ident(), base.ident()) {
+        (Ok(a), Ok(b)) => a == b,
+        (Err(e), _) | (_, Err(e)) => return Err(fail(base_path, e)),
+    };
+    if !same {
+        return Err(format!(
+            "{} is no longer the directory that was checked",
+            crate::output::path(base_path)
+        ));
+    }
+    dir.sync().map_err(|e| fail(base_path, e))
+}
+
+/// Create the missing parents of an admitted destination from the base its
+/// first check read, and resolve it again from there.
+fn create_parents(resolved: &Resolved, home: &Path) -> Result<Resolved, String> {
+    let (parent, dir) = extend(
+        &resolved.base,
+        resolved.base_path.clone(),
+        &resolved.missing,
+        home,
+        true,
+    )?;
+    let path = parent.join(&resolved.name);
+    let key = registry_key(&path)?;
+    let base = resolved.base.reopen().map_err(|e| {
+        format!(
+            "cannot open {}: {e}",
+            crate::output::path(&resolved.base_path)
+        )
+    })?;
+    Ok(Resolved {
+        path,
+        key,
+        parent,
+        name: resolved.name.clone(),
+        dir,
+        base,
+        base_path: resolved.base_path.clone(),
+        missing: Vec::new(),
+    })
+}
+
+fn registry_key(path: &Path) -> Result<String, String> {
+    path.to_str().map(str::to_owned).ok_or_else(|| {
+        format!(
+            "{} is not UTF-8, which the install registry cannot record",
+            crate::output::path(path)
+        )
+    })
 }
 
 /// Resolve a `copy.to` (already lexically validated at config load) against
 /// the filesystem. The nearest existing ancestor of the parent is
-/// canonicalized and the missing rest appended; with `create`, the missing
-/// directories are made durably (below `home`, the whole chain from it), and
-/// the parent is canonicalized again.
-fn resolve(to: &str, home: &Path, create: bool) -> Result<Resolved, String> {
+/// canonicalized and opened, and the missing rest appended; nothing is
+/// created ([`create_parents`] does, once the result passed its checks).
+fn resolve(to: &str, home: &Path) -> Result<Resolved, String> {
+    if to.contains('\0') {
+        return Err(format!("copy.to {to:?} holds a NUL byte"));
+    }
     let expanded = match to.strip_prefix("~/") {
         Some(rest) => home.join(rest),
         None => PathBuf::from(to),
@@ -523,6 +1033,14 @@ fn resolve(to: &str, home: &Path, create: bool) -> Result<Resolved, String> {
         .file_name()
         .ok_or_else(|| format!("copy.to {to:?} names no file"))?
         .to_owned();
+    if name
+        .to_string_lossy()
+        .starts_with(registry::CONTAINER_PREFIX)
+    {
+        return Err(format!(
+            "copy.to {to:?} has a name brokkr reserves for its staging directories"
+        ));
+    }
     let lexical_parent = expanded
         .parent()
         .ok_or_else(|| format!("copy.to {to:?} has no parent"))?;
@@ -550,7 +1068,7 @@ fn resolve(to: &str, home: &Path, create: bool) -> Result<Resolved, String> {
             }
         }
     }
-    let mut parent = std::fs::canonicalize(&base)
+    let parent = std::fs::canonicalize(&base)
         .map_err(|e| format!("cannot resolve {}: {e}", crate::output::path(&base)))?;
     if !parent.is_dir() {
         return Err(format!(
@@ -558,55 +1076,21 @@ fn resolve(to: &str, home: &Path, create: bool) -> Result<Resolved, String> {
             crate::output::path(&parent)
         ));
     }
-    // Below the home, every directory from it down to the parent is created
-    // and synced on each creating call, so one an earlier install created and
-    // died before syncing is made durable now, before any record names it.
-    // Outside the home no directory is known to be durable, so only the ones
-    // this call creates are synced: an install that created a parent outside
-    // the home and died before its sync leaves that parent unsynced for every
-    // retry, and a crash that then loses it leaves a journaled install whose
-    // recorded parent is gone - refused by recovery, blocking its destination
-    // until resolved by hand.
-    let anchored = create && parent.starts_with(home);
-    for component in missing.iter().rev() {
-        let next = parent.join(component);
-        if create && !anchored {
-            match std::fs::create_dir(&next) {
-                Ok(()) => tree::fsync_dir(&parent)
-                    .map_err(|e| format!("cannot fsync {}: {e}", crate::output::path(&parent)))?,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(format!("cannot create {}: {e}", crate::output::path(&next))),
-            }
-        }
-        parent = next;
-    }
-    if anchored {
-        crate::atomic_write::create_dir_all_durable(home, &parent).map_err(|e| {
-            format!(
-                "cannot create {} durably: {e}",
-                crate::output::path(&parent)
-            )
-        })?;
-    }
-    if create {
-        parent = std::fs::canonicalize(&parent)
-            .map_err(|e| format!("cannot resolve {}: {e}", crate::output::path(&parent)))?;
-    }
+    let base = Dir::open(&parent)
+        .map_err(|e| format!("cannot open {}: {e}", crate::output::path(&parent)))?;
+    let base_path = parent.clone();
+    let (parent, dir) = extend(&base, parent, &missing, home, false)?;
     let path = parent.join(&name);
-    let key = path
-        .to_str()
-        .ok_or_else(|| {
-            format!(
-                "{} is not UTF-8, which the install registry cannot record",
-                crate::output::path(&path)
-            )
-        })?
-        .to_owned();
+    let key = registry_key(&path)?;
     Ok(Resolved {
         path,
         key,
         parent,
         name,
+        dir,
+        base,
+        base_path,
+        missing,
     })
 }
 
@@ -686,14 +1170,14 @@ mod tests {
         let real = root.join("dotfiles/claude");
         std::fs::create_dir_all(&real).unwrap();
         std::os::unix::fs::symlink(&real, root.join(".claude")).unwrap();
-        let resolved = resolve("~/.claude/skills/mod", &root, false).unwrap();
+        let resolved = resolve("~/.claude/skills/mod", &root).unwrap();
         let canonical_real = std::fs::canonicalize(&real).unwrap();
         assert_eq!(resolved.path, canonical_real.join("skills/mod"));
         assert!(
             !canonical_real.join("skills").exists(),
             "resolution alone creates nothing"
         );
-        let created = resolve("~/.claude/skills/mod", &root, true).unwrap();
+        let created = create_parents(&resolved, &root).unwrap();
         assert_eq!(created.path, resolved.path);
         assert!(canonical_real.join("skills").is_dir());
     }
@@ -791,6 +1275,71 @@ mod tests {
         preflight_with(&hold(), Some(s), &w.project, Some(w.home())).unwrap();
         let missing = [copy("pub", "gen", "~/gen")];
         assert!(message(w.install("p", &missing)).contains("does not exist"));
+    }
+
+    #[test]
+    fn a_source_reached_through_a_link_must_stay_inside_the_project() {
+        let w = world("source_links");
+        let outside = w.root.join("outside");
+        std::fs::create_dir_all(outside.join("secret")).unwrap();
+        std::fs::write(outside.join("secret/key"), "k").unwrap();
+        std::os::unix::fs::symlink(&outside, w.project.join("out")).unwrap();
+        let msg = message(w.install("p", &[copy("leak", "out/secret", "~/leak")]));
+        assert!(msg.contains("leads outside the project root"), "{msg}");
+        assert!(!w.home.join("leak").exists());
+
+        // An absolute link that stays inside the project still works.
+        std::fs::create_dir_all(w.project.join("real/inner")).unwrap();
+        std::fs::write(w.project.join("real/inner/f"), "x").unwrap();
+        std::os::unix::fs::symlink(w.project.join("real"), w.project.join("via")).unwrap();
+        w.install("p", &[copy("ok", "via/inner", "~/ok")]).unwrap();
+        assert_eq!(std::fs::read_to_string(w.home.join("ok/f")).unwrap(), "x");
+
+        // The source itself is never followed.
+        std::os::unix::fs::symlink(w.project.join("mod"), w.project.join("alias")).unwrap();
+        let msg = message(w.install("p", &[copy("leaf", "alias", "~/leaf")]));
+        assert!(msg.contains("symlink"), "{msg}");
+    }
+
+    #[test]
+    fn an_unresolved_install_blocks_absent_names_beside_it() {
+        use std::os::unix::fs::MetadataExt as _;
+        let w = world("pending_sibling");
+        std::fs::create_dir_all(w.home.join("x")).unwrap();
+        let key = w.home.join("x/a").to_str().unwrap().to_owned();
+        let mut record = registry::Record::new(&key, None);
+        // A prepared install whose container is gone stays unresolved.
+        record.pending = Some(registry::Pending::Prepared {
+            container: format!("{}{}", registry::CONTAINER_PREFIX, "e".repeat(32)),
+            id: DirId { dev: 0, ino: 0 },
+            prior: None,
+            staged: Owner {
+                project: "p".into(),
+                step: "a".into(),
+                fingerprint: "0".repeat(64),
+            },
+            displaced: None,
+        });
+        let meta = std::fs::metadata(w.home.join("x")).unwrap();
+        record.parent = Some(DirId {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        });
+        w.home().registry.store(&record).unwrap();
+        let msg = message(w.install("p", &[copy("b", "mod", "~/x/b")]));
+        assert!(msg.contains("may be another spelling"), "{msg}");
+        // A missing parent created beside it is a name in that slot too.
+        let msg = message(w.install("p", &[copy("b", "mod", "~/x/new/b")]));
+        assert!(msg.contains("may be another spelling"), "{msg}");
+        assert!(!w.home.join("x/new").exists());
+        w.install("p", &[copy("b", "mod", "~/y/b")]).unwrap();
+    }
+
+    #[test]
+    fn a_destination_with_a_staging_name_is_refused() {
+        let w = world("reserved_name");
+        let msg = message(w.install("p", &[copy("m", "mod", "~/.brokkr-install-x")]));
+        assert!(msg.contains("reserves for its staging"), "{msg}");
     }
 
     #[test]

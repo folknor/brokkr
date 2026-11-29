@@ -59,11 +59,11 @@ The helper's aarch64 syscall numbers, `svc` conventions, `_start` and `fstat` la
 Enforcement: an aarch64 lane (native or emulated) that runs the real-helper tests.
 Reported by: launch-and-install, cargo-integration, config-cli-startup, host-fs-output.
 
-## CARGO-031 - Install copy steps: admission and transaction boundaries
+## CARGO-031 - Install copy steps: no fault or mount fixtures
 
-Sites: `src/install_step/mod.rs`, `src/install_step/tree.rs`, `src/install_step/transaction.rs`, `src/install_step/registry.rs`, `src/config_parts/parser.rs`, `docs/commands/run.md`.
-Config rejects absolute, `.` and `..` sources, but an intermediate symlink can take `copy.from` outside the project, and containment isn't rechecked after canonicalisation. Destinations follow symlinked parents and overlap guards compare pathnames. The registry owner is project name plus step name, so two checkouts collide and a rename creates a foreign claim. Recovery trusts stored roles, container names and fingerprints. Staging, fingerprinting and cleanup reopen by name, the no-follow-open check is written twice, and `Allocated` recovery has no recorded identity. `renameat2` and directory fsync are discovered during publication. `recover_all` warns and returns success, `same_dir` discards I/O errors, and some errors lack operation and path. Tree copy recurses with no bound. Settled claims stay after the destination is gone.
-Enforcement: typed relative grants, descriptor-relative containment, validated journal records, a structured recovery report, and filesystem fault fixtures.
+Sites: `src/install_step/fs.rs`, `src/install_step/tree.rs`, `src/install_step/transaction.rs`, `src/install_step/mod.rs`.
+The descriptor walks, mount refusal, alias claim rules and journal validation have no fault or filesystem fixtures: no test injects a failing `renameat2`, fsync or `statx`, mounts inside a payload or container (needs mount privilege), or runs on a case-folding directory. Only the unprivileged paths are tested.
+Enforcement: filesystem fault fixtures, and a privileged or user-namespace lane for the mount and case-fold cases.
 Reported by: launch-and-install.
 
 ## CARGO-035 - Passthrough is a live parallel launch implementation

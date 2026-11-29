@@ -872,10 +872,20 @@ command refuses rather than wait on its own parent.
 
 **`copy = { from, to }`** publishes the file or directory `from` at `to`.
 `from` is a plain relative path inside the project root, where `brokkr.toml`
-lives, while `run` starts in the build root instead. `to` is absolute or
-starts with `~/`. The copy has regular files and directories with their
-permission bits; a symlink or special file anywhere in `from` refuses the
-step.
+lives, while `run` starts in the build root instead. A symlink on the way to
+`from` may lead anywhere inside the project root; one that leads out of it
+refuses the step, and so does a symlink at `from` itself. `to` is absolute
+or starts with `~/`, and its last name may not start with
+`.brokkr-install-`. The copy has regular files and directories with their
+permission bits, all on one mount and nested at most 256 levels below
+`from`; a symlink, special file or mount point anywhere in `from` refuses
+the step.
+
+Copy steps need Linux 5.8 or later, for mount ids and `openat2`. On an
+older kernel `install` refuses before the first `cargo install`. brokkr
+reads the source and writes the destination through directories it opened
+and checked, never by looking a path up again, so a directory renamed or
+swapped on the way can't redirect a read or a removal.
 
 brokkr owns the destination exclusively: every install replaces it
 wholesale, so a file deleted from the source is gone from the install.
@@ -904,16 +914,30 @@ fingerprint. A destination may not:
 - lie inside `~/.brokkr`
 - nest with another step's destination, or with a destination any project
   still holds
+- be the object another destination brokkr holds names under another
+  spelling, such as a case-folded name
+- be absent beside an interrupted install brokkr couldn't resolve, in the
+  same directory, since brokkr can't tell whether the two names fold
+  together
 
 brokkr follows a symlinked parent, such as `~/.claude` pointing into a
 dotfiles repo; the destination itself is never a symlink. brokkr creates
 missing parents only once every check has passed.
 
+brokkr judges these rules on canonical paths, and also by the identity of
+the destination and its ancestors, so a bind mount or other alias of a
+protected directory itself is refused. A bind mount of one of its
+subdirectories isn't seen. That can't make brokkr replace anything it
+didn't install: a replaced destination must match its fingerprint, and a
+fingerprint never crosses a mount.
+
 brokkr stages the new copy in a private `.brokkr-install-RANDOM` directory
 beside the destination and swaps it in with one atomic rename, so the
 destination path always names either the old artifact or the new one.
 brokkr journals every step of that exchange, and the next `install`, of any
-project, finishes or undoes one a crash interrupted.
+project, finishes or undoes one a crash interrupted, with an `[install]`
+line for each. When the staged copy turns out equal to the installed one,
+brokkr keeps the installed one and swaps nothing.
 
 For a destination inside the home directory, brokkr syncs its parents and
 the registry under `~/.brokkr` from the home down whenever an install
@@ -935,10 +959,14 @@ What isn't promised:
 - Nothing else may create `.brokkr-install-*` names.
 
 brokkr leaves an install it can't resolve in place, warns about it, and the
-install blocks its destination until you clean it up by hand. A record file
-in `~/.brokkr/install/` that can't be read is warned about on every install
-and refuses every copy step, since brokkr can't rule out a claim it may
-hold. `run` steps and installs without copy steps are unaffected.
+install blocks its destination until you clean it up by hand. That includes
+one whose tree is deeper than the depth limit, which an older brokkr could
+stage, and one whose cleanup meets a mount inside the staging directory;
+brokkr never removes through a mount. A record file in `~/.brokkr/install/`
+that can't be read, or that holds a journal no brokkr transaction writes, is
+warned about on every install and refuses every copy step, since brokkr
+can't rule out a claim it may hold. brokkr never acts on such a journal.
+`run` steps and installs without copy steps are unaffected.
 
 Removing a step from the config doesn't uninstall what it installed. The
 artifact stays, and brokkr refuses a later step that targets the same path

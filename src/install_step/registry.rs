@@ -19,6 +19,13 @@ use crate::error::DevError;
 const VERSION: u32 = 1;
 
 /// Who published the object at a destination, and its fingerprint then.
+///
+/// The owner is the project and step name, not the checkout, by the
+/// documented contract: every checkout of a project, worktrees included,
+/// installs the same artifact, so they share it, and renaming the project or
+/// the step makes it foreign. Keying ownership to a checkout or to a declared
+/// installation identity was refused; it would change what an existing
+/// `[[install]]` step may replace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Owner {
     pub project: String,
@@ -228,6 +235,9 @@ impl Registry {
     /// record was already gone. An absent directory holds no record, so its
     /// absence needs no sync.
     pub(super) fn store(&self, record: &Record) -> Result<(), DevError> {
+        record.validate().map_err(|why| {
+            DevError::Internal(format!("install record for {}: {why}", record.destination))
+        })?;
         let path = self.file_for(&record.destination);
         if record.owner.is_none() && record.pending.is_none() {
             match std::fs::remove_file(&path) {
@@ -235,7 +245,7 @@ impl Registry {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(registry_error(&path, &e.to_string())),
             }
-            return match tree::fsync_dir(&self.dir) {
+            return match super::fs::Dir::open(&self.dir).and_then(|d| d.sync()) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                     Err(registry_error(&self.dir, &e.to_string()))
                 }
@@ -263,7 +273,127 @@ fn parse(path: &Path, text: &str) -> Result<Record, DevError> {
             ),
         ));
     }
+    record
+        .validate()
+        .map_err(|why| registry_error(path, &why))?;
     Ok(record)
+}
+
+/// The staging container name prefix; the rest is a run token.
+pub(super) const CONTAINER_PREFIX: &str = ".brokkr-install-";
+
+/// Whether `name` is a container name brokkr mints.
+pub(super) fn is_container_name(name: &str) -> bool {
+    name.strip_prefix(CONTAINER_PREFIX)
+        .is_some_and(|token| crate::lockfile::RunToken::parse(token).is_some())
+}
+
+fn check_fingerprint(what: &str, fingerprint: &str) -> Result<(), String> {
+    if fingerprint.len() == 64
+        && fingerprint
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "{what} fingerprint {fingerprint:?} is not a SHA-256 in lowercase hex"
+        ))
+    }
+}
+
+fn check_owner(what: &str, owner: &Owner) -> Result<(), String> {
+    check_fingerprint(what, &owner.fingerprint)
+}
+
+impl Record {
+    /// The invariants every record the writer produces holds. A record that
+    /// breaks one was not written by this brokkr's transaction, so recovery
+    /// never acts on it: its container name, roles and fingerprints are the
+    /// authority recovery would act with.
+    pub(super) fn validate(&self) -> Result<(), String> {
+        if self.version != VERSION {
+            return Err(format!(
+                "record version {} is not {VERSION}, which this brokkr reads",
+                self.version
+            ));
+        }
+        let dest = Path::new(&self.destination);
+        let normal = dest.is_absolute()
+            && !self.destination.contains('\0')
+            && dest.components().collect::<PathBuf>().as_os_str() == dest.as_os_str()
+            && dest
+                .components()
+                .skip(1)
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+            && dest.file_name().is_some()
+            && dest.parent().is_some();
+        if !normal {
+            return Err(format!(
+                "destination {:?} is not a normalized absolute path",
+                self.destination
+            ));
+        }
+        // A destination named like a container stays readable: an older
+        // brokkr admitted one. Admission refuses new ones, and recovery
+        // checks the container is not the destination before acting.
+        if let Some(owner) = &self.owner {
+            check_owner("the owner's", owner)?;
+        }
+        if self.parent.is_some() != self.pending.is_some() {
+            return Err("the parent identity and the journal are not recorded together".into());
+        }
+        let Some(pending) = &self.pending else {
+            return Ok(());
+        };
+        if !is_container_name(pending.container()) {
+            return Err(format!(
+                "staging directory name {:?} is not one brokkr mints",
+                pending.container()
+            ));
+        }
+        let prior = match pending {
+            Pending::Allocated { prior, .. }
+            | Pending::Preparing { prior, .. }
+            | Pending::Aborting { prior, .. } => Some(prior),
+            Pending::Prepared {
+                prior,
+                staged,
+                displaced,
+                ..
+            } => {
+                check_owner("the staged", staged)?;
+                if let Some(displaced) = displaced {
+                    check_fingerprint("the displaced", displaced)?;
+                    let consistent = prior.as_ref().is_some_and(|p| {
+                        &p.fingerprint == displaced
+                            && p.project == staged.project
+                            && p.step == staged.step
+                    });
+                    if !consistent {
+                        return Err(
+                            "a replacement's displaced tree is not the prior owner's install of the same step"
+                                .into(),
+                        );
+                    }
+                }
+                Some(prior)
+            }
+            Pending::Retiring { owner, .. } => {
+                check_owner("the retiring", owner)?;
+                None
+            }
+        };
+        if let Some(prior) = prior {
+            if let Some(p) = prior {
+                check_owner("the prior", p)?;
+            }
+            if prior != &self.owner {
+                return Err("the journal's prior owner is not the record's owner".into());
+            }
+        }
+        Ok(())
+    }
 }
 
 fn registry_error(path: &Path, msg: &str) -> DevError {
@@ -285,13 +415,14 @@ mod tests {
         let owner = Owner {
             project: "p".into(),
             step: "s".into(),
-            fingerprint: "ab".into(),
+            fingerprint: "ab".repeat(32),
         };
         let mut record = Record::new("/x/y", Some(owner.clone()));
         record.pending = Some(Pending::Allocated {
-            container: ".brokkr-install-1".into(),
+            container: format!("{CONTAINER_PREFIX}{}", "1".repeat(32)),
             prior: Some(owner),
         });
+        record.parent = Some(DirId { dev: 1, ino: 2 });
         registry.store(&record).unwrap();
         assert_eq!(registry.load("/x/y").unwrap(), Some(record.clone()));
         assert_eq!(registry.all().unwrap().records.len(), 1);
@@ -312,7 +443,7 @@ mod tests {
                 Some(Owner {
                     project: "p".into(),
                     step: "s".into(),
-                    fingerprint: "f".into(),
+                    fingerprint: "f".repeat(64),
                 }),
             ))
             .unwrap();
@@ -330,5 +461,54 @@ mod tests {
             2,
             "an unparseable file is reported, not fatal"
         );
+    }
+
+    #[test]
+    fn a_journal_the_writer_could_not_have_produced_is_broken() {
+        let owner = Owner {
+            project: "p".into(),
+            step: "s".into(),
+            fingerprint: "0".repeat(64),
+        };
+        let journaled = |container: &str| {
+            let mut record = Record::new("/x/y", Some(owner.clone()));
+            record.pending = Some(Pending::Preparing {
+                container: container.into(),
+                id: DirId { dev: 1, ino: 2 },
+                prior: Some(owner.clone()),
+            });
+            record.parent = Some(DirId { dev: 1, ino: 3 });
+            record
+        };
+        let token = "a".repeat(32);
+        assert_eq!(
+            journaled(&format!("{CONTAINER_PREFIX}{token}")).validate(),
+            Ok(())
+        );
+        for bad in [
+            "../escape",
+            ".brokkr-install-feed",
+            "y",
+            &format!("{CONTAINER_PREFIX}{token}/x"),
+        ] {
+            assert!(journaled(bad).validate().is_err(), "{bad}");
+        }
+        let mut no_parent = journaled(&format!("{CONTAINER_PREFIX}{token}"));
+        no_parent.parent = None;
+        assert!(no_parent.validate().is_err());
+        let mut other_prior = journaled(&format!("{CONTAINER_PREFIX}{token}"));
+        other_prior.owner = None;
+        assert!(other_prior.validate().is_err());
+        let mut relative = journaled(&format!("{CONTAINER_PREFIX}{token}"));
+        relative.destination = "/x/../y".into();
+        assert!(relative.validate().is_err());
+
+        let state = crate::test_scratch::scratch("install_step_registry", "invalid");
+        let registry = Registry::at(state.clone(), state.join("install"));
+        std::fs::create_dir_all(state.join("install")).unwrap();
+        let text = serde_json::to_string(&journaled("../escape")).unwrap();
+        std::fs::write(registry.file_for("/x/y"), text).unwrap();
+        assert!(registry.load("/x/y").is_err());
+        assert_eq!(registry.all().unwrap().broken.len(), 1);
     }
 }
