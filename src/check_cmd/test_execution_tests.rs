@@ -43,6 +43,173 @@ mod serial_shim_tests {
     }
 }
 
+/// The serial sweep's end as `run_one_test_sweep` reaches it: what cargo's
+/// exit and the typed record decide, and the ordered error calls, with the
+/// production diagnostic assembly behind the report.
+#[cfg(test)]
+mod serial_sweep_end_tests {
+    use super::{SerialSweepEnd, serial_sweep_end};
+    use crate::error::DevError;
+    use crate::test_runner::{
+        ExecutionOutcome, LaneVerdict, ObsEvent, StreamEnd, StreamSource, TestResult, lane_verdict,
+    };
+
+    const CMD: &str = "cargo test --workspace";
+    const ERROR: &str = r#"{"reason":"compiler-message","package_id":"id-core","message":{"level":"error","code":{"code":"E0425"},"message":"cannot find value `x`","spans":[{"file_name":"core/src/a.rs","line_start":1,"column_start":1,"line_end":1,"column_end":2,"is_primary":true}],"children":[],"rendered":"RENDERED-E0425"}}"#;
+    const MEMBER_WARNING: &str = r#"{"reason":"compiler-message","package_id":"id-core","message":{"level":"warning","code":{"code":"unused_variables"},"message":"unused variable `member_w`","spans":[{"file_name":"core/src/b.rs","line_start":2,"column_start":1,"line_end":2,"column_end":2,"is_primary":true}],"children":[],"rendered":"RENDERED-MEMBER"}}"#;
+    const DEP_WARNING: &str = r#"{"reason":"compiler-message","package_id":"registry+https://github.com/rust-lang/crates.io-index#regex@1.13.1","message":{"level":"warning","code":{"code":"unused_variables"},"message":"unused variable `dep_w`","spans":[{"file_name":"/registry/regex/src/c.rs","line_start":3,"column_start":1,"line_end":3,"column_end":2,"is_primary":true}],"children":[],"rendered":"RENDERED-DEP"}}"#;
+    const FINISHED: &str = r#"{"reason":"build-finished","success":true}"#;
+    const FAILED_BUILD: &str = r#"{"reason":"build-finished","success":false}"#;
+    const MANIFEST_LINT: &str = "\
+warning: unused dependency `anyhow`
+  --> core/Cargo.toml:25:1
+   |
+25 | anyhow = { workspace = true }
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_dependencies` is set to `warn` by default
+help: consider removing the dependency on `anyhow`
+";
+
+    fn owners() -> crate::diagnostic::OwnerIndex {
+        crate::diagnostic::OwnerIndex::from_metadata_at(
+            std::path::Path::new("/ws"),
+            std::path::Path::new("/ws"),
+            &[("id-core".to_owned(), "core".to_owned())].into(),
+            &[(std::path::PathBuf::from("/ws/core/Cargo.toml"), "id-core".to_owned())].into(),
+        )
+    }
+
+    fn harness() -> StreamSource {
+        StreamSource::Harness {
+            executable: "core".into(),
+        }
+    }
+
+    /// One harness that ran a single test to `result`, its stream at EOF.
+    /// Cargo's own stream records a clean exit; `cargo_ended` also closes
+    /// it, and without that the record is incomplete.
+    fn outcome(result: TestResult, cargo_ended: bool) -> ExecutionOutcome {
+        let mut outcome = ExecutionOutcome::default();
+        let failed = u64::from(result != TestResult::Ok);
+        for event in [
+            ObsEvent::SuiteStarted { test_count: 1 },
+            ObsEvent::Started { name: "t".into() },
+            ObsEvent::Finished {
+                name: "t".into(),
+                result,
+            },
+            ObsEvent::SuiteFinished {
+                passed: 1 - failed,
+                failed,
+                ignored: 0,
+            },
+            ObsEvent::StreamEnded {
+                end: StreamEnd::Eof,
+            },
+        ] {
+            outcome.observe_event(2, harness(), &event);
+        }
+        if cargo_ended {
+            outcome.observe_event(1, StreamSource::Cargo, &ObsEvent::StreamEnded { end: StreamEnd::Eof });
+        }
+        outcome.observe_event(
+            1,
+            StreamSource::Cargo,
+            &ObsEvent::Exited {
+                code: Some(0),
+                signal: None,
+            },
+        );
+        outcome
+    }
+
+    fn failed(end: SerialSweepEnd) -> (Vec<String>, Result<bool, DevError>) {
+        match end {
+            SerialSweepEnd::Failed { errors, result } => (errors, result),
+            SerialSweepEnd::Green(_) => panic!("the sweep must fail"),
+        }
+    }
+
+    #[test]
+    fn a_failed_build_reports_owned_diagnostics_then_the_record() {
+        // Cargo never reached a test: an empty record, a failed terminator.
+        let stdout = format!("{ERROR}\n{ERROR}\n{MEMBER_WARNING}\n{DEP_WARNING}\ntool print\n{FAILED_BUILD}\n");
+        let stderr = format!("{MANIFEST_LINT}error: could not compile `core`\n");
+        let empty = ExecutionOutcome::default();
+        assert_eq!(lane_verdict(&empty), LaneVerdict::Incomplete);
+        let (errors, result) =
+            failed(serial_sweep_end(false, &empty, &stdout, &stderr, &owners(), CMD, "default"));
+        assert!(matches!(result, Ok(false)));
+        assert_eq!(errors[0], CMD);
+        let typed = &errors[1];
+        // Duplicate records collapse; the member's warning stays and the
+        // dependency's goes; the stderr-only manifest lint is typed in.
+        assert_eq!(typed.matches("cannot find value").count(), 1, "{typed}");
+        assert!(typed.contains("member_w"), "{typed}");
+        assert!(!typed.contains("dep_w"), "{typed}");
+        assert!(typed.contains("core/Cargo.toml:25:1"), "{typed}");
+        // The rest of stderr, the listed lint taken out of it.
+        assert!(errors[2].contains("could not compile"), "{errors:?}");
+        assert!(!errors[2].contains("consider removing"), "{errors:?}");
+        assert_eq!(errors[3], "tool print");
+        assert_eq!(
+            errors[4],
+            "test record: no libtest suite or terminal test record was observed"
+        );
+        assert_eq!(errors.len(), 5, "{errors:?}");
+    }
+
+    #[test]
+    fn a_failed_exit_fails_a_typed_pass() {
+        let record = outcome(TestResult::Ok, true);
+        assert_eq!(lane_verdict(&record), LaneVerdict::Pass);
+        let stdout = format!("{FINISHED}\nrunning 1 test\ntest t ... ok\ntest result: ok. 1 passed\n");
+        let (errors, result) = failed(serial_sweep_end(false, &record, &stdout, "", &owners(), CMD, "u"));
+        assert!(matches!(result, Ok(false)));
+        assert_eq!(errors[0], CMD);
+        assert!(errors.len() >= 2, "{errors:?}");
+        assert!(!errors.iter().any(|e| e.starts_with("test record:")), "{errors:?}");
+    }
+
+    #[test]
+    fn a_clean_exit_with_an_incomplete_record_fails_after_its_structural_reasons() {
+        let record = outcome(TestResult::Ok, false);
+        assert_eq!(lane_verdict(&record), LaneVerdict::Incomplete);
+        let stdout = format!("{FINISHED}\ntest result: ok. 1 passed\n");
+        let (errors, result) = failed(serial_sweep_end(true, &record, &stdout, "", &owners(), CMD, "u"));
+        assert!(matches!(result, Ok(false)));
+        assert_eq!(
+            errors.last().map(String::as_str),
+            Some("test record: a test observation stream never recorded how it ended")
+        );
+    }
+
+    #[test]
+    fn a_blown_budget_ends_the_run_after_the_report() {
+        let record = outcome(TestResult::TimedOut, true);
+        assert_eq!(lane_verdict(&record), LaneVerdict::BudgetBlown);
+        let stdout = format!("{FINISHED}\ntest t ... FAILED\ntest result: FAILED. 0 passed; 1 failed\n");
+        let (errors, result) = failed(serial_sweep_end(false, &record, &stdout, "", &owners(), CMD, "u"));
+        let message = "a test execution exceeded its deadline in sweep 'u'";
+        assert!(matches!(result, Err(DevError::Reported(ref m)) if m == message));
+        assert_eq!(errors[0], CMD);
+        assert_eq!(errors.last().map(String::as_str), Some(message));
+    }
+
+    #[test]
+    fn a_green_sweep_keeps_its_owned_warnings() {
+        let record = outcome(TestResult::Ok, true);
+        let stdout = format!("{MEMBER_WARNING}\n{DEP_WARNING}\n{FINISHED}\ntest result: ok. 1 passed\n");
+        let SerialSweepEnd::Green(diagnostics) =
+            serial_sweep_end(true, &record, &stdout, MANIFEST_LINT, &owners(), CMD, "u")
+        else {
+            panic!("a passing sweep must be green");
+        };
+        assert_eq!(diagnostics.len(), 3, "{diagnostics:?}");
+    }
+}
+
 #[cfg(test)]
 mod serial_stdout_tests {
     use super::{SerialStdout, serial_failure_report};

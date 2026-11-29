@@ -49,12 +49,6 @@ Sites: `notes/hygiene-process.md`, `src/guard.rs`.
 The guard-enrolment entry in the process hygiene notes says status "reads one Cargo-home document", but the guard report now reads the Cargo config chain from the current directory, so that entry's premise is partly stale and should be rewritten against the current report.
 Reported by: wrapper-selection scout (lateral), confirmed by its implementer.
 
-## BUG-197 - The serial failure branch's wiring has no test
-
-Sites: `src/check_cmd/test_execution.rs`, `src/check_cmd/test_execution_tests.rs`.
-The report itself is tested through `serial_failure_report`, but nothing runs `run_one_test_sweep`'s failure branch, so the diagnostics it hands the report (from `owned_build_diagnostics` over the build part and stderr) and the verdict-driven lines after it are unexercised.
-Reported by: serial stdout split fixer (lateral).
-
 ## BUG-203 - The serial stdout split trusts the first build-finished line
 
 Sites: `src/check_cmd/test_execution.rs` (`SerialStdout::split`).

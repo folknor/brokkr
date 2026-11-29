@@ -315,8 +315,8 @@ impl<'a> SerialStdout<'a> {
 /// print once, when the build is unconfirmed or a build error was found,
 /// after the typed diagnostics. With no test summary and an unconfirmed
 /// build, the report is the typed diagnostics, the rest of stderr, those
-/// lines and any test part verbatim; a confirmed build keeps its test part rendered
-/// even beside a build error, since that error is a decoder's.
+/// lines and any test part as raw text; a confirmed build keeps its test
+/// part rendered even beside a build error, since that error is a decoder's.
 fn serial_failure_report(
     streams: &SerialStdout<'_>,
     diagnostics: &[crate::diagnostic::Diagnostic],
@@ -357,6 +357,65 @@ fn serial_failure_report(
         out.push(crate::test_runner::filter_test(streams.tests, stderr));
     }
     out
+}
+
+/// How a serial `cargo test` run that reached its verdict ends.
+enum SerialSweepEnd {
+    /// Cargo succeeded and the typed record passed; the build diagnostics
+    /// still carry the warnings a green sweep reports.
+    Green(Vec<crate::diagnostic::Diagnostic>),
+    /// The sweep failed: `errors` are its `output::error` calls in order,
+    /// and `result` is what the sweep returns after printing them.
+    Failed {
+        errors: Vec<String>,
+        result: Result<bool, DevError>,
+    },
+}
+
+/// The end of a serial sweep, decided from what the run left: cargo's exit,
+/// the typed record (the verdict derived from it here, so no caller can pair
+/// a record with a verdict it would not yield) and the captured streams.
+/// Either a non-zero exit or a typed verdict short of a pass fails it. The
+/// failure is the failing command, [`serial_failure_report`] over
+/// [`owned_build_diagnostics`], every structural reason a red test does not
+/// state, then the verdict's own line; a blown budget ends the run.
+fn serial_sweep_end(
+    success: bool,
+    outcome: &test_runner::ExecutionOutcome,
+    stdout: &str,
+    stderr: &str,
+    owners: &crate::diagnostic::OwnerIndex,
+    full_command: &str,
+    unit: &str,
+) -> SerialSweepEnd {
+    let verdict = test_runner::lane_verdict(outcome);
+    let streams = SerialStdout::split(stdout);
+    let diagnostics = owned_build_diagnostics(streams.build, stderr, owners);
+    if success && verdict == test_runner::LaneVerdict::Pass {
+        return SerialSweepEnd::Green(diagnostics);
+    }
+    let mut errors = vec![full_command.to_owned()];
+    errors.extend(serial_failure_report(&streams, &diagnostics, stderr));
+    // A red test speaks for itself; a broken record does not, and cargo's
+    // summary above can read all green while it fails the sweep.
+    for reason in outcome.structural_reasons() {
+        errors.push(format!("test record: {reason}"));
+    }
+    let result = match verdict {
+        test_runner::LaneVerdict::Incomplete => {
+            errors.push(format!("test record: {}", outcome.incomplete_reason()));
+            Ok(false)
+        }
+        test_runner::LaneVerdict::BudgetBlown => {
+            let message = format!("a test execution exceeded its deadline in sweep '{unit}'");
+            errors.push(message.clone());
+            Err(DevError::Reported(message))
+        }
+        test_runner::LaneVerdict::Pass
+        | test_runner::LaneVerdict::Fail
+        | test_runner::LaneVerdict::Stopped => Ok(false),
+    };
+    SerialSweepEnd::Failed { errors, result }
 }
 
 /// A shared uplift path can hold only one support executable at launch.
@@ -1237,33 +1296,23 @@ fn run_one_test_sweep(
     {
         observe.missing_streams();
     }
-    let streams = SerialStdout::split(&stdout);
-    let diagnostics = owned_build_diagnostics(streams.build, &stderr, owners);
-    if !captured.success() || verdict != test_runner::LaneVerdict::Pass {
-        output::error(&full_command);
-        for part in serial_failure_report(&streams, &diagnostics, &stderr) {
-            output::error(&part);
-        }
-        // A red test speaks for itself; a broken record does not, and cargo's
-        // summary above can read all green while it fails the sweep.
-        for reason in outcome.structural_reasons() {
-            output::error(&format!("test record: {reason}"));
-        }
-        match verdict {
-            test_runner::LaneVerdict::Incomplete => {
-                output::error(&format!("test record: {}", outcome.incomplete_reason()));
+    let diagnostics = match serial_sweep_end(
+        captured.success(),
+        &outcome,
+        &stdout,
+        &stderr,
+        owners,
+        &full_command,
+        &unit,
+    ) {
+        SerialSweepEnd::Green(diagnostics) => diagnostics,
+        SerialSweepEnd::Failed { errors, result } => {
+            for error in &errors {
+                output::error(error);
             }
-            test_runner::LaneVerdict::BudgetBlown => {
-                let message = format!("a test execution exceeded its deadline in sweep '{unit}'");
-                output::error(&message);
-                return Err(DevError::Reported(message));
-            }
-            test_runner::LaneVerdict::Pass
-            | test_runner::LaneVerdict::Fail
-            | test_runner::LaneVerdict::Stopped => {}
+            return result;
         }
-        return Ok(false);
-    }
+    };
 
     // A green sweep prints no test output. To watch one test run, run it:
     // `brokkr test <NAME>` streams its stdout/stderr live. A gate is not a
