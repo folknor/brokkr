@@ -192,7 +192,7 @@ impl DirectRuntime {
             index,
             libdir: toolchain_libdir(project_root, env_refs)?,
             target,
-            cargo: cargo_program(project_root, effective_env),
+            cargo: crate::target_platform::cargo_program(project_root, effective_env),
             launch_config,
         })
     }
@@ -381,61 +381,6 @@ fn join_dylib_path(search: &[OsString], existing: Option<&OsStr>) -> OsString {
         bytes.extend_from_slice(value.as_bytes());
     }
     OsString::from_vec(bytes)
-}
-
-/// The cargo executable this brokkr run uses, for the child's `CARGO` var.
-///
-/// brokkr spawns the literal `cargo` from PATH - the sweep's PATH when its
-/// `env` sets one. Cargo exports its own resolved executable, so that cargo is
-/// what this names: the PATH hit itself, unless the hit is the rustup proxy
-/// (the same file as the `rustup` beside it), in which case it is resolved the
-/// way the proxy resolves it - from the project root, under the sweep's env, so
-/// a toolchain file or a `RUSTUP_TOOLCHAIN` the build saw is the one named. An
-/// inherited `CARGO` is not trusted: it names whatever cargo launched brokkr,
-/// which is not the one brokkr runs. Without a Cargo launch record the PATH
-/// hit (or bare `cargo`) is the fallback. Wrappers may select a different
-/// executable internally. Keep the fallback for callers that already use
-/// the current `CARGO` value.
-fn cargo_program(project_root: &Path, env: rustflags::EffectiveEnv<'_>) -> OsString {
-    let path_var = env.get_os("PATH");
-    // A candidate probe: the first executable `cargo`, a relative entry
-    // taken against where cargo is launched (`project_root`), and the result
-    // made absolute - a harness runs from its package directory, where a
-    // relative `CARGO` would name another file or none. A missing
-    // interpreter can make a real exec skip this candidate, and the prebuild
-    // supplies no launch record to say which one Cargo ran.
-    let Ok(hit) = crate::process::spawn::lookup_executable("cargo", project_root, path_var.as_deref())
-    else {
-        return "cargo".into();
-    };
-    // The rustup proven to be the proxy is the one asked - not whichever
-    // `rustup` PATH happens to reach first.
-    let rustup = hit.with_file_name("rustup");
-    if is_rustup_proxy(&hit)
-        && let Ok(resolved) = crate::target_platform::probe_path(
-            project_root,
-            env,
-            rustup.as_os_str(),
-            &["which", "cargo"],
-        )
-    {
-        return resolved.into_os_string();
-    }
-    hit.into_os_string()
-}
-
-/// Whether `cargo` is rustup's proxy: the same file (device and inode, through
-/// any symlink) as the `rustup` in its directory. rustup installs its proxies
-/// as hard links to itself.
-fn is_rustup_proxy(cargo: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let Some(rustup) = cargo.parent().map(|d| d.join("rustup")) else {
-        return false;
-    };
-    match (std::fs::metadata(cargo), std::fs::metadata(rustup)) {
-        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
-        _ => false,
-    }
 }
 
 /// Every workspace member's manifest facts, keyed by full package id.

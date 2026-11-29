@@ -221,6 +221,8 @@ pub(crate) struct CargoProbe {
     chain: Vec<OsString>,
     env: Vec<(String, OsString)>,
     full_env: Option<crate::process::spawn::FullEnv>,
+    /// [`cargo_program`] under the probe's environment, for the `-vV` query.
+    cargo: OsString,
 }
 
 impl CargoProbe {
@@ -247,6 +249,7 @@ impl CargoProbe {
             chain,
             env: pairs,
             full_env,
+            cargo: cargo_program(root, env),
         })
     }
 
@@ -275,13 +278,23 @@ impl CargoProbe {
         crate::cargo::rustc::capture(&self.root, program, args, &refs, self.full_env.as_ref())
     }
 
-    /// The host triple the chain reports.
+    /// The host triple the chain reports. Cargo's own `-vV` query sets
+    /// `CARGO` after cargo config `[env]`, and only that query does: its
+    /// target-info query leaves a forced `[env] CARGO` in place. So the
+    /// override is added here, not in [`CargoProbe::new`].
     pub(crate) fn host_triple(&self) -> Result<String, DevError> {
+        let cargo = &self.cargo;
+        let mut pairs: Vec<(&str, &OsStr)> = self
+            .env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_os_str()))
+            .filter(|(k, _)| *k != "CARGO")
+            .collect();
+        pairs.push(("CARGO", cargo.as_os_str()));
         if self.full_env.is_none()
-            && let Some(refs) = self
-                .env
+            && let Some(refs) = pairs
                 .iter()
-                .map(|(k, v)| v.to_str().map(|v| (k.as_str(), v)))
+                .map(|&(k, v)| v.to_str().map(|v| (k, v)))
                 .collect::<Option<Vec<_>>>()
         {
             return Ok(
@@ -290,8 +303,12 @@ impl CargoProbe {
                     .clone(),
             );
         }
+        let full_env = self.full_env.clone().map(|mut full| {
+            full.extend([("CARGO".into(), cargo.clone())]);
+            full
+        });
         let info = crate::cargo::rustc::query_chain(&self.chain, |program, args| {
-            self.capture(program, args)
+            crate::cargo::rustc::capture(&self.root, program, args, &pairs, full_env.as_ref())
         })?;
         Ok(info.host)
     }
@@ -614,10 +631,67 @@ impl WrapperSource<'_> {
     }
 }
 
-/// The compiler in Cargo's precedence order, skipping empty overrides.
+/// The cargo executable brokkr runs in `project_root` under `env`, for the
+/// `CARGO` a child of that cargo sees.
+///
+/// brokkr spawns the literal `cargo` from PATH - the sweep's PATH when its
+/// `env` sets one. Cargo exports its own resolved executable, so that cargo is
+/// what this names: the PATH hit itself, unless the hit is the rustup proxy
+/// (the same file as the `rustup` beside it), in which case it is resolved the
+/// way the proxy resolves it - from the project root, under `env`, so a
+/// toolchain file or a `RUSTUP_TOOLCHAIN` the build saw is the one named. An
+/// inherited `CARGO` is not trusted: it names whatever cargo launched brokkr,
+/// which is not the one brokkr runs. Without a Cargo launch record the PATH
+/// hit (or bare `cargo`) is the fallback.
+///
+/// An estimate, not an observation: a PATH script can exec another cargo, a
+/// proxy symlink without a sibling `rustup` escapes the inode check, and a
+/// caller whose cargo launch applies more environment than `env` (such as
+/// `[cargo_env]`) can name a different file. Wrappers may also select a
+/// different executable internally.
+pub(crate) fn cargo_program(project_root: &Path, env: EffectiveEnv<'_>) -> OsString {
+    let path_var = env.get_os("PATH");
+    // A candidate probe: the first executable `cargo`, a relative entry
+    // taken against where cargo is launched (`project_root`), and the result
+    // made absolute - a harness runs from its package directory, where a
+    // relative `CARGO` would name another file or none.
+    let Ok(hit) =
+        crate::process::spawn::lookup_executable("cargo", project_root, path_var.as_deref())
+    else {
+        return "cargo".into();
+    };
+    // The rustup proven to be the proxy is the one asked - not whichever
+    // `rustup` PATH happens to reach first.
+    let rustup = hit.with_file_name("rustup");
+    if is_rustup_proxy(&hit)
+        && let Ok(resolved) = probe_path(project_root, env, rustup.as_os_str(), &["which", "cargo"])
+    {
+        return resolved.into_os_string();
+    }
+    hit.into_os_string()
+}
+
+/// Whether `cargo` is rustup's proxy: the same file (device and inode, through
+/// any symlink) as the `rustup` in its directory. rustup installs its proxies
+/// as hard links to itself.
+fn is_rustup_proxy(cargo: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Some(rustup) = cargo.parent().map(|d| d.join("rustup")) else {
+        return false;
+    };
+    match (std::fs::metadata(cargo), std::fs::metadata(rustup)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+/// The compiler in Cargo's precedence order. A present empty `RUSTC` or
+/// `CARGO_BUILD_RUSTC` wins as an empty program, as in Cargo, so a probe
+/// fails to spawn it where Cargo would, rather than describing another
+/// compiler.
 fn compiler(root: &Path, env: EffectiveEnv<'_>, files: &[(PathBuf, toml::Table)]) -> OsString {
     for key in ["RUSTC", "CARGO_BUILD_RUSTC"] {
-        if let Some(value) = tool_env(env, key).filter(|v| !v.is_empty()) {
+        if let Some(value) = tool_env(env, key) {
             return absolute_if_path(root, value);
         }
     }
@@ -919,16 +993,28 @@ mod tests {
                 EffectiveEnv::new(&[("RUSTC", ""), ("CARGO_BUILD_RUSTC", "bin/rc")]),
                 &files
             ),
-            OsStr::new("/w/bin/rc")
+            OsStr::new("")
         );
-        // Empty values are unset; the config path is anchored at the
-        // directory holding `.cargo`.
+        // A present empty value wins over every lower setting, as in Cargo.
         assert_eq!(
             compiler(
                 root,
-                EffectiveEnv::new(&[("RUSTC", ""), ("CARGO_BUILD_RUSTC", "")]),
+                EffectiveEnv::new(&[("CARGO_BUILD_RUSTC", "")]),
                 &files
             ),
+            OsStr::new("")
+        );
+        assert_eq!(
+            compiler(
+                root,
+                EffectiveEnv::new(&[("CARGO_BUILD_RUSTC", "bin/rc")]),
+                &files
+            ),
+            OsStr::new("/w/bin/rc")
+        );
+        // The config path is anchored at the directory holding `.cargo`.
+        assert_eq!(
+            compiler(root, EffectiveEnv::new(&[]), &files),
             OsStr::new("/w/tools/rustc")
         );
     }
