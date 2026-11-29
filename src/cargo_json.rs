@@ -384,6 +384,11 @@ fn malformed_compiler_message(line_number: usize, reason: &str) -> Diagnostic {
 /// when that shape names exactly one lint there; an unnamed block with no such
 /// sibling, or an ambiguous one, stays in the stream.
 ///
+/// The arrow and the identity are read from the lint's own lines only
+/// ([`manifest_lint_text`]), never from text `rustc_blocks` attached after
+/// them, so a following line cannot make a block a lint. Read the blocks
+/// through [`stderr_blocks`], which also splits that text off.
+///
 /// Every event has `package_id: None` - stderr text names no package. Check's
 /// clippy, test, and support-build paths classify each one by its manifest
 /// path through `OwnerIndex`; clippy also narrows member findings to the
@@ -405,7 +410,8 @@ pub fn manifest_lints_by_block(blocks: &[crate::rustc_text::Block]) -> Vec<(usiz
         .enumerate()
         .filter_map(|(index, block)| {
             let (level, message) = manifest_lint_header(block)?;
-            let (file, line, column) = manifest_lint_location(&block.text)?;
+            let lint = manifest_lint_text(&block.text);
+            let (file, line, column) = manifest_lint_location(lint)?;
             Some(Candidate {
                 index,
                 level,
@@ -414,7 +420,7 @@ pub fn manifest_lints_by_block(blocks: &[crate::rustc_text::Block]) -> Vec<(usiz
                 line,
                 column,
                 shape: message_shape(message),
-                code: block.text.lines().find_map(named_cargo_lint),
+                code: lint.lines().find_map(named_cargo_lint),
             })
         })
         .collect();
@@ -454,6 +460,92 @@ pub fn manifest_lints_by_block(blocks: &[crate::rustc_text::Block]) -> Vec<(usiz
             Some((c.index, diagnostic))
         })
         .collect()
+}
+
+/// Cargo stderr split into rustc-shaped blocks, with every manifest lint
+/// ([`manifest_lints_by_block`]) cut at the end of its own lines
+/// ([`manifest_lint_text`]): whatever `rustc_text::rustc_blocks` attached
+/// after them - a build script's print, a `Caused by:` section, cargo's
+/// progress - becomes a [`Level::Other`] block right after the lint. Removing
+/// or withholding a lint therefore never takes that text with it.
+///
+/// `rustc_blocks` yields `Level::Other` only as the first block, so an `Other`
+/// block at any later index of this vector is such a cut tail. Every reader
+/// that pairs block indices with manifest lints reads this one vector, and
+/// [`manifest_lints_by_block`] over it gives the same lints at the same
+/// indices (the cut lints are already only their own lines).
+pub fn stderr_blocks(stderr: &str) -> Vec<crate::rustc_text::Block> {
+    let mut blocks = crate::rustc_text::rustc_blocks(stderr);
+    let lints: std::collections::BTreeSet<usize> = manifest_lints_by_block(&blocks)
+        .into_iter()
+        .map(|(index, _)| index)
+        .collect();
+    // From the back, so an insertion never shifts an index still to visit.
+    for index in lints.into_iter().rev() {
+        let text = &blocks[index].text;
+        let own = manifest_lint_text(text).len();
+        let tail = text[own..].trim_start_matches('\n');
+        if tail.is_empty() {
+            continue;
+        }
+        let tail = tail.to_owned();
+        blocks[index].text.truncate(own);
+        blocks.insert(
+            index + 1,
+            crate::rustc_text::Block {
+                level: Level::Other,
+                text: tail,
+            },
+        );
+    }
+    blocks
+}
+
+/// A manifest-lint-shaped block's own text: its header plus the longest run
+/// of the lines cargo's ASCII renderer puts under a diagnostic - blank lines,
+/// `-->` and `:::` origins, gutter rows (`  |` with anything after the bar),
+/// numbered source and suggestion rows (`9 | ...`, `9 - ...`, `9 + ...`,
+/// `10 ~ ...`), `...` fold rows, `= ` notes and column-zero `help:` / `note:`
+/// lines. The first other line ends it.
+///
+/// A heuristic over unframed text: a foreign line that happens to have one of
+/// these shapes (`note: probe failed`, `  | output`) stays with the lint, and
+/// a renderer shape not listed here ends the lint early, which keeps the rest
+/// in the stream rather than hiding it.
+fn manifest_lint_text(text: &str) -> &str {
+    let mut end = 0;
+    for (index, line) in text.split('\n').enumerate() {
+        if index > 0 && !is_lint_line(line) {
+            break;
+        }
+        // Every line after the first follows its `\n` separator.
+        end += line.len() + usize::from(index > 0);
+    }
+    &text[..end]
+}
+
+/// Whether a line has one of the shapes [`manifest_lint_text`] keeps.
+fn is_lint_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty()
+        || trimmed.starts_with("--> ")
+        || trimmed.starts_with("::: ")
+        || trimmed.starts_with("= ")
+        || trimmed == "..."
+        || trimmed.starts_with('|')
+        || line.starts_with("help:")
+        || line.starts_with("note:")
+    {
+        return true;
+    }
+    let after_number = trimmed.trim_start_matches(|c: char| c.is_ascii_digit());
+    if after_number.len() == trimmed.len() {
+        return false;
+    }
+    let mut chars = after_number.chars();
+    chars.next() == Some(' ')
+        && matches!(chars.next(), Some('|' | '-' | '+' | '~'))
+        && chars.next().is_none_or(|c| c == ' ')
 }
 
 /// The level and message of a block's header line (`warning: unused
@@ -654,7 +746,7 @@ mod tests {
 
     /// [`manifest_lints_by_block`] over a whole stderr, block indices dropped.
     fn parse_manifest_lints(stderr: &str) -> Vec<Diagnostic> {
-        let blocks = crate::rustc_text::rustc_blocks(stderr);
+        let blocks = stderr_blocks(stderr);
         manifest_lints_by_block(&blocks)
             .into_iter()
             .map(|(_, e)| e)
@@ -951,6 +1043,72 @@ warning: `jaerlogg-test` (manifest) generated 2 warnings
                 "warning cargo::unused_dependencies crates/shared/jaerlogg-test/Cargo.toml:19:1 unused dependency `toml`",
             ]
         );
+    }
+
+    /// cargo's `non_kebab_case_bins` shape: a `help:` with its own arrow and
+    /// `-`, `+` and `~` suggestion rows, then text no renderer wrote.
+    const SUGGESTION_LINT: &str = "warning: binary `foo_bar` should have a kebab-case name
+   |
+ 1 | target/debug/foo_bar
+   |              ^^^^^^^
+   |
+   = note: `cargo::non_kebab_case_bins` is set to `warn` in `[lints]`
+help: to change the binary name to `foo-bar`, convert `package.name`
+  --> Cargo.toml:3:8
+   |
+ 3 - name = \"foo_bar\"
+ 3 + name = \"foo-bar\"
+   |
+10 ~ non_kebab_case_bins = \"warn\"
+   |
+";
+
+    #[test]
+    fn a_lint_ends_at_the_first_line_it_did_not_render() {
+        let stderr = format!(
+            "{SUGGESTION_LINT}\nbuild script says hi\n   Compiling core v0.1.0\nCaused by:\n  probe failed\nerror: could not compile `core`"
+        );
+        let blocks = stderr_blocks(&stderr);
+        let texts: Vec<&str> = blocks.iter().map(|b| b.text.as_str()).collect();
+        assert_eq!(texts.len(), 3);
+        // The blank line after the last gutter is the lint's own.
+        assert_eq!(texts[0], SUGGESTION_LINT);
+        assert_eq!(blocks[1].level, crate::rustc_text::Level::Other);
+        assert_eq!(
+            texts[1],
+            "build script says hi\n   Compiling core v0.1.0\nCaused by:\n  probe failed"
+        );
+        assert_eq!(texts[2], "error: could not compile `core`");
+        // The split is stable: the cut lint is still the same lint.
+        let lints = manifest_lints_by_block(&blocks);
+        assert_eq!(lints.len(), 1);
+        assert_eq!(lints[0].0, 0);
+        assert_eq!(
+            lints[0].1.code.as_deref(),
+            Some("cargo::non_kebab_case_bins")
+        );
+        assert_eq!(stderr_blocks(&stderr), blocks);
+    }
+
+    /// An identity note after foreign text is not the lint's: an unnamed hit
+    /// gains no code from it, and a later unnamed sibling no witness.
+    #[test]
+    fn identity_after_foreign_text_does_not_count() {
+        let stderr = "warning: unused dependency `toml`
+ --> Cargo.toml:9:1
+  |
+9 | toml = \"1\"
+  | ^^^^
+relayed tool output
+  = note: `cargo::unused_dependencies` is set to `warn` in `[lints]`
+warning: unused dependency `serde`
+ --> Cargo.toml:10:1
+  |
+10 | serde = \"1\"
+   | ^^^^^
+";
+        assert!(parse_manifest_lints(stderr).is_empty());
+        assert_eq!(stderr_blocks(stderr).len(), 2);
     }
 
     #[test]

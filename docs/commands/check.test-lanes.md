@@ -41,7 +41,9 @@ When a test sweep dies building, brokkr condenses the compiler errors one per
 line, as in the clippy phase, under a summary line labelled with the command
 that failed (`cargo test:`, or `cargo build:` for a support pre-build). The
 serial lane and support pre-builds read the errors from cargo's JSON
-messages, then print the rest of stderr as cargo wrote it. A lane whose
+messages, then print the rest of stderr as cargo wrote it, less the
+manifest lints the summary already lists. Only a lint's own lines go: a
+build-script print or progress line right after one stays. A lane whose
 build reports in text, such as `brokkr test`'s BUILD FAILED reporter, reads
 them from stderr. The build that prepares a nextest, parallel or isolated
 lane prints the compiler's own rendered errors instead, ahead of cargo's stderr.

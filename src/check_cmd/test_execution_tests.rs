@@ -318,6 +318,24 @@ help: consider removing the dependency on `anyhow`
         assert_eq!(body.len(), 4, "{body:?}");
     }
 
+    /// Text that follows the lint with no header between stays in the
+    /// replayed stderr, progress and all; only the lint's own lines go.
+    #[test]
+    fn text_after_a_manifest_lint_stays_in_the_replayed_stderr() {
+        let stdout = format!("{ERROR}\n{FAILED_BUILD}\n");
+        let stderr = format!(
+            "{MANIFEST_LINT}   Compiling core v0.1.0\nbuild script says hi\nerror: could not compile `core`\n"
+        );
+        let report = pre_build_failure_report("tool", "default", &args(), &stdout, &stderr, &owners());
+        let body = &report.body;
+        // The report trims each part, so the status line loses its indent.
+        assert_eq!(
+            body[2],
+            "Compiling core v0.1.0\nbuild script says hi\nerror: could not compile `core`"
+        );
+        assert_eq!(body.len(), 3, "{body:?}");
+    }
+
     #[test]
     fn blank_streams_report_only_the_identity_and_command() {
         let report = pre_build_failure_report("tool", "u", &args(), &format!("{FAILED_BUILD}\n"), " \n", &owners());
@@ -951,7 +969,7 @@ skip = ["edit_only::"]
             &info.member_manifests,
         );
         r.suppressed_manifest_blocks =
-            cargo_json::manifest_lints_by_block(&rustc_text::rustc_blocks(&r.stderr))
+            cargo_json::manifest_lints_by_block(&cargo_json::stderr_blocks(&r.stderr))
                 .into_iter()
                 .filter_map(|(block, diagnostic)| diagnostic.is_warning().then_some(block))
                 .collect();
@@ -1033,6 +1051,48 @@ warning: desktop: Exported component 'B' doesn't inherit Window
         // lint, not the tally, not cargo's `build failed` status.
         assert!(out.contains("2 warnings not shown"), "{out}");
         assert!(!out.contains("Exported component"), "{out}");
+    }
+
+    /// Text that follows a listed manifest lint with no header between is not
+    /// the lint's: a build script's indented line prints, and cargo's own
+    /// `Compiling` line alone would not.
+    #[test]
+    fn text_after_a_listed_manifest_lint_is_not_dropped_with_it() {
+        let info = two_member_info();
+        let mut r = run("default", None);
+        r.success = false;
+        r.stderr = "\
+warning: unused dependency `anyhow`
+  --> core/Cargo.toml:25:1
+   |
+25 | anyhow = { workspace = true }
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_dependencies` is set to `warn` by default
+help: consider removing the dependency on `anyhow`
+   Compiling core v0.1.0
+  probe: libfoo not found
+error: could not compile `core`
+"
+        .to_owned();
+        let r = attributed(r, &info);
+        let root = crate::test_scratch::scratch("check-output", "text_after_a_listed_manifest_lint");
+        let out = format_clippy_multi("cargo clippy", &[r], Some(&info), &root, 1, &|_| true);
+        assert!(out.contains("probe: libfoo not found"), "{out}");
+        assert!(!out.contains("consider removing"), "{out}");
+
+        let mut progress = run("default", None);
+        progress.success = false;
+        progress.stderr = "\
+warning: unused dependency `anyhow`
+  --> core/Cargo.toml:25:1
+   |
+   = note: `cargo::unused_dependencies` is set to `warn` by default
+   Compiling core v0.1.0
+"
+        .to_owned();
+        let progress = attributed(progress, &info);
+        assert!(!has_unlisted_stderr_error(&progress, &|_| true));
     }
 
     /// Under `--keep-going` one run can carry a rustc error the list shows and

@@ -213,7 +213,7 @@ fn run_one_diagnostic_cargo(
     let diagnostics = cargo_json::parse_cargo_diagnostics(&stdout);
     let stderr = String::from_utf8_lossy(&captured.stderr).into_owned();
     let suppressed_manifest_blocks =
-        cargo_json::manifest_lints_by_block(&rustc_text::rustc_blocks(&stderr))
+        cargo_json::manifest_lints_by_block(&cargo_json::stderr_blocks(&stderr))
             .into_iter()
             .filter_map(|(block, diagnostic)| diagnostic.is_warning().then_some(block))
             .collect();
@@ -322,7 +322,7 @@ fn attribute_manifest_lints(
     info: &build::ProjectInfo,
     owners: &OwnerIndex,
 ) -> Vec<(usize, Diagnostic)> {
-    let blocks = rustc_text::rustc_blocks(&r.stderr);
+    let blocks = cargo_json::stderr_blocks(&r.stderr);
     cargo_json::manifest_lints_by_block(&blocks)
         .into_iter()
         .filter_map(|(block, mut diagnostic)| {
@@ -1158,16 +1158,32 @@ fn consumed_manifest_blocks(
 /// Whether a failed run's stderr holds an `error` block the list does not
 /// explain: anything but a consumed manifest block and cargo's own summaries of
 /// a failure reported elsewhere (`rustc_text::BlockKind::FailureSummary`).
+/// Text cut off a manifest lint counts too unless it is all cargo progress
+/// ([`is_unexplained_tail`]): a `Caused by:` or a build script's print there
+/// is evidence the list does not carry.
 fn has_unlisted_stderr_error(r: &SweepResult, keep: &dyn Fn(&Diagnostic) -> bool) -> bool {
     let listed = consumed_manifest_blocks(r, keep);
-    rustc_text::rustc_blocks(&r.stderr)
+    cargo_json::stderr_blocks(&r.stderr)
         .iter()
         .enumerate()
         .any(|(i, b)| {
-            b.level == Level::Error
-                && !listed.contains(&i)
-                && rustc_text::classify_block(b) != BlockKind::FailureSummary
+            is_unexplained_tail(i, b)
+                || (b.level == Level::Error
+                    && !listed.contains(&i)
+                    && rustc_text::classify_block(b) != BlockKind::FailureSummary)
         })
+}
+
+/// Whether block `index` of [`cargo_json::stderr_blocks`] is text cut off a
+/// manifest lint (an `Other` block past the first) holding anything but
+/// blank lines and cargo's aligned status lines (`   Compiling x`).
+fn is_unexplained_tail(index: usize, block: &rustc_text::Block) -> bool {
+    index > 0
+        && block.level == Level::Other
+        && block
+            .text
+            .lines()
+            .any(|line| !line.trim().is_empty() && !build::is_progress_line(line))
 }
 
 /// The captured streams of a failed cargo run whose failure the diagnostic
@@ -1195,13 +1211,16 @@ fn has_unlisted_stderr_error(r: &SweepResult, keep: &dyn Fn(&Diagnostic) -> bool
 ///   withheld only when it is self-contained ([`is_self_contained`]); one that
 ///   swallowed unindented text after its header prints whole, since that text
 ///   may be the failure's cause - that check comes before any other reason to
-///   drop a block. Not counted as withheld: manifest lints, cargo's
+///   drop a block. Text that followed a manifest lint with no header between
+///   is its own block ([`cargo_json::stderr_blocks`]) and prints unless it is
+///   all cargo progress ([`is_unexplained_tail`]), so dropping the lint never
+///   drops it. Not counted as withheld: manifest lints, cargo's
 ///   `generated N warnings` tallies and its `build failed, waiting` status.
 ///   With no `error` block, stderr is the evidence and prints without manifest
 ///   lints already handled by the structured path.
 fn failed_run_streams(r: &SweepResult, keep: &dyn Fn(&Diagnostic) -> bool) -> String {
     let mut out = String::new();
-    let blocks = rustc_text::rustc_blocks(&r.stderr);
+    let blocks = cargo_json::stderr_blocks(&r.stderr);
     if blocks.iter().any(|b| b.level == Level::Error) {
         let listed = consumed_manifest_blocks(r, keep);
         let mut withheld = 0usize;
@@ -1218,6 +1237,10 @@ fn failed_run_streams(r: &SweepResult, keep: &dyn Fn(&Diagnostic) -> bool) -> St
                         }
                         !contained
                     }
+                    // Text cut off a manifest lint prints unless it is all
+                    // cargo progress: indented is no sign of containment
+                    // there.
+                    Level::Other if i > 0 => is_unexplained_tail(i, block),
                     // cargo's `Compiling` progress is indented; anything else
                     // ahead of the first header is kept.
                     Level::Other => !is_self_contained(&block.text, false),
@@ -1237,7 +1260,12 @@ fn failed_run_streams(r: &SweepResult, keep: &dyn Fn(&Diagnostic) -> bool) -> St
             out.push_str(&format!("{} not shown\n", output::count(withheld, "warning")));
         }
     } else {
-        out.push_str(&stderr_without_manifest_lints(&r.stderr));
+        let rest = stderr_without_manifest_lints(&r.stderr);
+        // Joined without a final newline; stdout lines follow on their own.
+        if !rest.is_empty() {
+            out.push_str(rest.trim_end_matches('\n'));
+            out.push('\n');
+        }
     }
     for text in cargo_json::cargo_lines(&r.stdout).filter_map(|line| failed_stdout_line(line, keep)) {
         out.push_str(&text);
@@ -1400,7 +1428,7 @@ fn owned_build_diagnostics(
 ) -> Vec<crate::diagnostic::Diagnostic> {
     let mut diagnostics = cargo_json::parse_cargo_diagnostics(stdout);
     diagnostics.extend(
-        cargo_json::manifest_lints_by_block(&rustc_text::rustc_blocks(stderr))
+        cargo_json::manifest_lints_by_block(&cargo_json::stderr_blocks(stderr))
             .into_iter()
             .map(|(_, diagnostic)| diagnostic),
     );
@@ -1425,10 +1453,12 @@ fn owned_build_diagnostics(
     diagnostics
 }
 
-/// The manifest-lint blocks already represented by `owned_build_diagnostics`.
-/// Keep the rest of stderr verbatim for cargo errors and build-script output.
+/// Stderr without the manifest-lint blocks `owned_build_diagnostics` already
+/// represents. The rest stays verbatim for cargo errors and build-script
+/// output, including text that followed a lint with no header between
+/// ([`cargo_json::stderr_blocks`] cuts it off the lint).
 fn stderr_without_manifest_lints(stderr: &str) -> String {
-    let blocks = rustc_text::rustc_blocks(stderr);
+    let blocks = cargo_json::stderr_blocks(stderr);
     let listed: std::collections::HashSet<usize> =
         cargo_json::manifest_lints_by_block(&blocks).into_iter().map(|(index, _)| index).collect();
     blocks

@@ -1369,17 +1369,29 @@ doesn't already have, plus a trailer counting the warnings withheld
   `--- stderr` stay whole.
 - **Any other block** is withheld only when it is self-contained: every line
   after the header is indented, blank, or a `help:`, `note:` or `=`
-  continuation. That test comes first, for listed manifest lints and cargo's
-  bookkeeping lines too.
+  continuation. That test comes first for cargo's bookkeeping lines too.
 - **A block that swallowed unindented text** (relayed tool output with no
   header of its own) prints whole, since that text may be the cause.
+- **A manifest lint ends at its own lines.** stderr is read through
+  `cargo_json::stderr_blocks`, which cuts each manifest lint after the lines
+  cargo's ASCII renderer puts under a diagnostic: blank lines, `-->` and
+  `:::` origins, gutter rows, numbered source and suggestion rows
+  (`9 |`, `9 -`, `9 +`, `10 ~`), `...` folds, `=` notes and column-zero
+  `help:` and `note:`. What follows becomes its own block, so a listed lint
+  is dropped without it. The lint's arrow and `cargo::` identity are read from
+  the lint's own lines only. A cut block prints unless every line is blank or
+  a cargo status line (a known verb right-aligned in the 12-column field), and
+  one that prints also makes the failure unexplained, so the streams replay.
+  The serial and support pre-build reports take the lint out the same way and
+  keep everything after it verbatim.
 - **The trailer** counts neither listed lints nor cargo's bookkeeping: the
   `generated N warnings` tallies, whatever their suffix, and
   `build failed, waiting for other jobs`.
 
-With no `error` block, stderr prints verbatim. Containment is a heuristic:
-foreign text that happens to be indented is still withheld with the block it
-follows.
+With no `error` block, stderr prints verbatim apart from the listed manifest
+lints. Containment is a heuristic: foreign text that happens to be indented
+is still withheld with the block it follows, and a foreign line shaped like a
+lint's own (`note: probe failed`, `  | output`) is dropped with the lint.
 
 ### Lint-only mode
 

@@ -910,7 +910,9 @@ fn aligned_status(line: &str) -> Option<&str> {
     Some(head.trim_start())
 }
 
-fn is_progress_line(line: &str) -> bool {
+/// Whether `line` is one of cargo's status lines: a known verb right-aligned
+/// in the 12-column field, then a space.
+pub(crate) fn is_progress_line(line: &str) -> bool {
     matches!(
         aligned_status(line),
         Some(

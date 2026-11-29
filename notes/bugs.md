@@ -49,12 +49,6 @@ Sites: `src/main_parts/dispatch.rs` (`init_project_state`), `src/atomic_write.rs
 The crit stamp and `worktrees.toml` writers no longer follow a final symlink (the hash cache still does, through `atomic_write::replace`), but every writer resolves its parent directories by name, so a checked-out tree that tracks `.brokkr` itself or a directory inside it (`.brokkr/bench`, `.brokkr/bench/stamps`) as a symlink still sends the write outside the checkout. Setup only warns about a symlinked `.brokkr`. Containment needs the directory chain walked without following links, for all writers at once, and criterion's own writes under `CRITERION_HOME` are outside brokkr's opens altogether.
 Reported by: BUG-210 spar (lateral).
 
-## BUG-213 - Removing a manifest lint from stderr also removes the lines after it
-
-Sites: `src/check_cmd/diagnostics.rs` (`stderr_without_manifest_lints`), `src/rustc_text.rs` (`rustc_blocks`).
-`rustc_blocks` attaches every line after a column-zero `warning`/`error` header to that block until the next such header, so a cargo progress line or build-script print that follows a manifest lint joins the lint's block and is dropped with it from the replayed stderr of a failed serial build or support pre-build. The removal needs to know where a manifest lint's own lines end (its `-->`, gutter, `=` note and `help:` lines). The pre-build failure tests keep the lint directly before the next header so they do not pin the swallow.
-Reported by: BUG-209 spar (lateral).
-
 ## BUG-214 - Build diagnostic dedup can keep a hidden dependency copy over a member's
 
 Sites: `src/check_cmd/diagnostics.rs` (`owned_build_diagnostics`), `src/diagnostic.rs` (`key_as`).
