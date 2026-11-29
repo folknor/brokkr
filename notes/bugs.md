@@ -67,14 +67,26 @@ Sites: `docs/commands/check.test-lanes.md` ("Build errors"), `src/check_cmd/test
 The section says compile errors come from stderr and describes the stderr-text formatter's linker notes and stale-cache hint, but a serial check sweep that did not build reports typed JSON diagnostics plus raw stderr, which has its own linker detail and no stale-cache hint.
 Reported by: BUG-195 spar (lateral).
 
-## BUG-200 - The test output module doc names the wrong diagnostics reader
-
-Sites: `src/test_runner/output.rs`.
-The module doc says compiler diagnostics use the shared cargo JSON reader, but `filter_test`'s compile-error branch reads stderr through `rustc_text` and `cargo_filter::filter_test_build_failure`.
-Reported by: BUG-190 scout (lateral).
-
 ## BUG-201 - A linked checkout's git file is read by name after a separate type check
 
 Sites: `src/worktree.rs` (`legacy_git_dir`).
 `symlink_metadata` checks the `.git` entry is a regular file and `std::fs::read` then opens it by name with no size limit, so a replacement between the two (a FIFO, a large file) can block or grow the read. Other by-name unbounded reads from the same unclassified sweep: `src/test_runner/harness_shim.rs`, `src/launch/mod.rs` (the receipt), `src/test_cmd/focused.rs`, `src/serve/registry.rs`, `src/install_step/registry.rs`, `src/worktree_record.rs`, `src/crit_cmd/stamp.rs`, `src/check_cmd/binary_timings.rs`, `src/check_cmd/accounting/journal.rs`, `src/config_parts/user.rs`.
 Reported by: BUG-193 scout (lateral).
+
+## BUG-207 - The serial test-lane docs have layout faults
+
+Sites: `reference/check-internals.md` (the serial `cargo test` paragraph), `docs/commands/check.test-lanes.md` ("Build errors").
+The check internals paragraph on the serial lane sits under the clippy and rustdoc phases' "Unexplained failures" although it describes the serial test lane, and several of its lines are far over the wrapped width. In the test-lanes guide the "Build errors" heading follows the last bullet of the list above it with no blank line, and one line in its first paragraph is unwrapped.
+Reported by: BUG-195 scout (lateral), BUG-197 scout (lateral).
+
+## BUG-208 - A process hygiene line says malformed Cargo JSON reports quote raw input
+
+Sites: `notes/hygiene-process.md`.
+The line "Fixture seed, clean and clippy failures, textlint excerpts and malformed-Cargo-JSON reports quote raw input" is stale for malformed Cargo JSON: a Cargo line that fails to decode is reported as its line number and the parser's reason, and the line is never echoed. The line should be reworded without that item.
+Reported by: BUG-195 scout (lateral).
+
+## BUG-209 - The support pre-build failure report is untested
+
+Sites: `src/check_cmd/test_execution.rs` (`run_sweep_pre_build`).
+On a failed pre-build it replays typed diagnostics, stderr and the non-record stdout and returns the reported error, but no test calls it, so which parts print and in what order is pinned only by reading.
+Reported by: BUG-197 scout (lateral).

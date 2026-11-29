@@ -1,8 +1,12 @@
 //! Libtest output parsing and compact test failure rendering.
 //!
 //! This belongs with test execution: it interprets harness suites, panic
-//! output, and cargo's test-process failure wrapper. Compiler diagnostics use
-//! the shared cargo JSON reader and [`crate::diagnostic::Diagnostic`].
+//! output, and cargo's test-process failure wrapper. It reads no Cargo JSON.
+//! When stdout has no `test result:` line, `filter_test` uses `rustc_text` to
+//! look for build failure evidence on stderr and hands matching cases to
+//! `cargo_filter::filter_test_build_failure`, a rustc-text renderer. The
+//! serial check path reads Cargo JSON from the build part of stdout itself
+//! before calling the test renderer.
 
 use std::path::Path;
 
