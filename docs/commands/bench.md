@@ -1367,7 +1367,10 @@ handle `brokkr results UUID` finds the run by, with where the run went. A
 run that can't be stored fails the command naming its uuid. One whose
 storing may or may not have succeeded says so, naming the latest attempt
 whose outcome is unknown, the final failure when a later attempt made it,
-and why the retries ended, and `brokkr results UUID` then shows whether it did.
+and why the retries ended. It points at `brokkr results UUID` with the full
+uuid, run from the same project while the same store is configured. A hit
+means the store holds a committed run under that uuid; a miss settles
+nothing, since an uncertain attempt may still commit.
 
 ### Schedule
 

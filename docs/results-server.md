@@ -40,7 +40,9 @@ for a bounded time; there is no offline spool. Before building anything,
 `brokkr bench` checks that the endpoint identifies itself as a
 `brokkr-results-server` speaking this brokkr's protocol. A server lost during
 the run fails the publication, and the error says whether the run may still
-have been stored. Run `brokkr results UUID` to see whether it was.
+have been stored. `brokkr results UUID`, from the same project, then finds
+the run if a document under its uuid has committed; finding none settles
+nothing, since an uncertain attempt may still commit.
 
 An HTTP 4xx without a server error envelope leaves a write's outcome
 unknown. If the status is 408 or 429, brokkr can retry within its ordinary

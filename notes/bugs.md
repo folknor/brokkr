@@ -31,12 +31,6 @@ Defects turned up by the hygiene hunt. Each entry says what the hunter traced; n
 
 ## Visual projects and datasets
 
-## BUG-198 - The uncertain-run hint says a lookup shows whether it landed
-
-Sites: `src/bench/publication.rs`, `docs/commands/bench.md`.
-`Subject::run` tells the operator `brokkr results UUID` "shows whether it landed", and the bench guide repeats it, but a lookup can find different content under the uuid (a final conflict) or run before an outstanding write commits, so it does not settle the question by itself.
-Reported by: unknown-outcome diagnostic spar (lateral).
-
 ## BUG-193 - Sluggrs font sampling has no time bound and guesses at read errors
 
 Sites: `src/sluggrs/inputs.rs`, `src/sluggrs/cmd.rs`.

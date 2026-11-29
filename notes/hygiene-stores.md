@@ -43,7 +43,7 @@ Reported by: bench.
 ## STORE-015 - Publication certainty rests on transport assumptions
 
 Sites: `src/bench/publication.rs`, `src/bench/remote.rs`, `src/bench/store/wire.rs`, `docs/commands/bench.md`, `reference/bench-store.md`.
-The 20 s read and 120 s publish windows decide whether a retry starts, but one exchange can take 330 s, and an uncertain publication can start one more exchange after the window, all with the global lock held. A non-200 whose body fails to read becomes an empty envelope, losing the cause. A bare 4xx counts as proved-unapplied. A 200 settles a write even with an unreadable body or the wrong variant, and the response protocol header isn't checked. There's no total encoded-document budget, so config, source, records, samples and schedule can exceed 256 MiB, which is discovered after measurement, and nothing is persisted for replay if the command then exits.
+The 20 s read and 120 s publish windows decide whether a retry starts, but one exchange can take 330 s, and an uncertain publication can start one more exchange after the window, all with the global lock held. A non-200 whose body fails to read becomes an empty envelope, losing the cause. A 200 settles a write even with an unreadable body or the wrong variant, and the response protocol header isn't checked. There's no total encoded-document budget, so config, source, records, samples and schedule can exceed 256 MiB, which is discovered after measurement, and nothing is persisted for replay if the command then exits.
 Enforcement: one typed transport-proof and retry state machine, a versioned acknowledgement tied to the UUID, a total document budget enforced during collection, and a brokkr-owned per-user outbox.
 Reported by: bench, results-server-and-stores.
 

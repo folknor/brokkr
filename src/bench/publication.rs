@@ -194,13 +194,17 @@ pub(crate) struct Subject<'a> {
 }
 
 impl Subject<'_> {
-    /// A run's publication.
+    /// A run's publication. The hint promises only what a lookup proves: a
+    /// hit is a committed document under the uuid, not necessarily the one
+    /// sent, and a miss settles nothing while an uncertain attempt may still
+    /// commit. The full uuid is named because a short prefix also matches
+    /// typed results and sidecar sessions.
     pub(crate) fn run(uuid: &str) -> (String, String) {
         (
             format!("run {uuid}"),
             format!(
-                "`brokkr results {}` shows whether it landed",
-                crate::db::short_uuid(uuid)
+                "check for a committed run under this uuid with `brokkr results {uuid}`; \
+                 if none is found, an uncertain attempt may still commit"
             ),
         )
     }
