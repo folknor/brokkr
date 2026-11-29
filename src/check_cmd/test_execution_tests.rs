@@ -2832,40 +2832,87 @@ mod build_gate_tests {
             tap: LaneTap::new(42_001),
             strict,
             stream: Some(ArtifactStream::default()),
+            last: None,
         };
         (v, gate)
     }
 
-    static DRAIN_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     const FINISHED: &str = r#"{"reason":"build-finished","success":true}"#;
+    const NEVER: &dyn Fn() -> bool = &|| false;
 
     /// The run's own build stream is what the gate judges: the planned file
     /// is clean, the same path with other content is drift, and nothing is
-    /// decided before `build-finished`.
+    /// decided before the stream ends, a `build-finished` line included.
     #[test]
     fn the_gate_judges_the_runs_own_build() {
         let (_, artifact, line) = planned("clean");
         let (mut v, gate) = verifier(artifact, true);
-        v.line(&line, &DRAIN_ACTIVE);
-        assert_eq!(gate.state(), GateState::Pending, "nothing is decided before build-finished");
-        v.line(FINISHED, &DRAIN_ACTIVE);
+        v.line(&line);
+        v.line(FINISHED);
+        assert_eq!(gate.state(), GateState::Pending, "a terminator line decides nothing");
+        v.drained(false, NEVER);
         assert_eq!(gate.state(), GateState::Clean);
 
         let (exe, artifact, line) = planned("drift");
         std::fs::write(&exe, b"another shape's build").expect("rebuild");
         let (mut v, gate) = verifier(artifact, false);
-        v.line(&line, &DRAIN_ACTIVE);
-        v.line(FINISHED, &DRAIN_ACTIVE);
+        v.line(&line);
+        v.line(FINISHED);
+        v.at_eof(NEVER);
         assert!(matches!(gate.state(), GateState::Drift(d) if d.iter().any(|l| l.contains("different content"))));
+    }
+
+    /// A lookalike terminator a proc macro printed ahead of cargo's neither
+    /// ends the stream nor hides the records after it: an executable the plan
+    /// never held, built after the copy, is still drift.
+    #[test]
+    fn a_lookalike_terminator_does_not_end_the_build_stream() {
+        let (_, artifact, line) = planned("lookalike");
+        let (mut v, gate) = verifier(artifact, true);
+        v.line(&line);
+        v.line(FINISHED);
+        let (_, _, late) = planned("lookalike-late");
+        v.line(&late);
+        v.line(FINISHED);
+        v.drained(false, NEVER);
+        assert!(matches!(gate.state(), GateState::Drift(d) if d.iter().any(|l| l.contains("not in the plan"))));
+
+        // The last terminator decides: an earlier failure copy does not.
+        let (_, artifact, line) = planned("lookalike-failed");
+        let (mut v, gate) = verifier(artifact, true);
+        v.line(r#"{"reason":"build-finished","success":false}"#);
+        v.line(&line);
+        v.line(FINISHED);
+        v.drained(false, NEVER);
+        assert_eq!(gate.state(), GateState::Clean);
+    }
+
+    /// A stream that ends with no terminator, or inside a line, is not a
+    /// build the gate can vouch for.
+    #[test]
+    fn an_unterminated_or_unframed_stream_fails_the_gate() {
+        let (_, artifact, line) = planned("unterminated");
+        let (mut v, gate) = verifier(artifact, true);
+        v.line(&line);
+        v.drained(false, NEVER);
+        assert!(matches!(gate.state(), GateState::Failed(d) if d.contains("no build-finished")));
+
+        let (_, artifact, line) = planned("unframed");
+        let (mut v, gate) = verifier(artifact, true);
+        v.line(&line);
+        v.line(FINISHED);
+        v.drained(true, NEVER);
+        assert!(matches!(gate.state(), GateState::Failed(d) if d.contains("inside a line")));
     }
 
     #[test]
     fn malformed_artifacts_fail_the_gate_even_with_a_success_record() {
         let (_, artifact, line) = planned("malformed");
         let (mut verifier, gate) = verifier(artifact, false);
-        verifier.line(r#"{"reason":"compiler-artifact"}"#, &DRAIN_ACTIVE);
-        verifier.line(&line, &DRAIN_ACTIVE);
-        verifier.line(FINISHED, &DRAIN_ACTIVE);
+        verifier.line(r#"{"reason":"compiler-artifact"}"#);
+        verifier.line(&line);
+        verifier.line(FINISHED);
+        verifier.drained(false, NEVER);
         assert!(matches!(gate.state(), GateState::Failed(detail) if detail.contains("malformed")));
     }
 
@@ -2876,21 +2923,25 @@ mod build_gate_tests {
         let (_, artifact, line) = planned("envelope");
         let (mut v, gate) = verifier(artifact, true);
         v.check.as_mut().expect("check").runtime_fingerprint = Some(vec!["build-script core out_dir=None linked=[] env=0000000000000000".into()]);
-        v.line(&line, &DRAIN_ACTIVE);
-        v.line(FINISHED, &DRAIN_ACTIVE);
+        v.line(&line);
+        v.line(FINISHED);
+        v.drained(false, NEVER);
         assert!(matches!(gate.state(), GateState::Drift(d) if d.iter().any(|l| l.contains("launch envelope"))));
     }
 
-    /// A failed build compares nothing, and what cargo prints once it runs
-    /// tests never amends a verdict.
+    /// A failed build compares nothing, and what is printed once the stream
+    /// has ended never amends a verdict.
     #[test]
     fn a_failed_build_compares_nothing_and_later_output_is_ignored() {
         let (_, artifact, line) = planned("failed");
         let (mut v, gate) = verifier(artifact, true);
-        v.line(&line, &DRAIN_ACTIVE);
-        v.line(r#"{"reason":"build-finished","success":false}"#, &DRAIN_ACTIVE);
+        v.line(&line);
+        v.line(r#"{"reason":"build-finished","success":false}"#);
+        v.drained(false, NEVER);
         assert_eq!(gate.state(), GateState::BuildFailed);
-        v.line(FINISHED, &DRAIN_ACTIVE);
+        v.line(FINISHED);
+        v.drained(false, NEVER);
+        v.at_eof(NEVER);
         assert_eq!(gate.state(), GateState::BuildFailed);
     }
 

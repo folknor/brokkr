@@ -815,15 +815,19 @@ fn superseded_reason(drift: &[String]) -> String {
     format!("artifacts changed since the plan - {}", drift.join("; "))
 }
 
-/// Reads a serial run's cargo stdout up to `build-finished`, then holds the
-/// build that stream describes to the plan and settles the gate the shim's
-/// connections wait on. On drift outside a certifying claim the lane is
-/// recorded as superseded at once - whether or not anything ever connects.
-/// Everything after the first `build-finished` is ignored: by then cargo is
-/// running tests, and nothing they print may amend the verdict. A proc
-/// macro's lookalike terminator ahead of cargo's would settle the gate early
-/// on a partial stream; with no post-build boundary on the shared stream that
-/// stays open (see the serial lane entry in `reference/check-internals.md`).
+/// Decodes a serial run's cargo stdout until the build stream is known
+/// complete, then holds the build that stream describes to the plan and
+/// settles the gate the shim's connections wait on. On drift outside a
+/// certifying claim the lane is recorded as superseded at once - whether or
+/// not anything ever connects.
+///
+/// No `build-finished` line ends the stream: rustc's stdout (a proc macro, a
+/// wrapper) shares it and can print a copy ahead of cargo's. The stream ends
+/// at the drain's boundary after a shim arrived ([`Self::drained`]), or, when
+/// nothing ever connected, at a clean EOF of a successful cargo
+/// ([`Self::at_eof`]); either way cargo's terminator is the last one read, so
+/// the last one decides. Everything after the end is ignored: tests may be
+/// running, and nothing they print may amend the verdict.
 struct BuildVerifier {
     check: Option<GateCheck>,
     resolution: Option<String>,
@@ -831,13 +835,34 @@ struct BuildVerifier {
     tap: LaneTap,
     strict: bool,
     stream: Option<ArtifactStream>,
+    /// The last terminator decoded so far.
+    last: Option<Result<bool, ()>>,
 }
 
 impl BuildVerifier {
-    fn line(&mut self, line: &str, cancel: &std::sync::atomic::AtomicBool) {
+    fn line(&mut self, line: &str) {
         let Some(stream) = &mut self.stream else { return };
-        let Some(status) = stream.line(line) else { return };
+        if let Some(status) = stream.line(line) {
+            self.last = Some(status);
+        }
+    }
+
+    /// The drain found the pipe empty after a shim arrived. `partial` says
+    /// bytes were left after the last line feed, which cargo never writes.
+    fn drained(&mut self, partial: bool, cancelled: &dyn Fn() -> bool) {
         let Some(stream) = self.stream.take() else { return };
+        self.finish(stream, partial, cancelled);
+    }
+
+    /// Cargo exited successfully, its stdout reached a clean EOF and no shim
+    /// ever arrived: nothing ran, and the stream is complete. The caller
+    /// checks those conditions; `cancelled` is the lane's stop.
+    fn at_eof(&mut self, cancelled: &dyn Fn() -> bool) {
+        let Some(stream) = self.stream.take() else { return };
+        self.finish(stream, false, cancelled);
+    }
+
+    fn finish(&mut self, stream: ArtifactStream, partial: bool, cancelled: &dyn Fn() -> bool) {
         // A waiter that already claimed expiry owns the verdict and its
         // supersession record; once the comparison is ours, expiry cannot
         // happen, so nothing below needs to look at the gate again.
@@ -845,14 +870,18 @@ impl BuildVerifier {
             return;
         }
         use crate::test_runner::GateState;
-        let verdict = match status {
-            Ok(false) => GateState::BuildFailed,
-            Err(()) => GateState::Failed("cargo reported a malformed build-finished record".into()),
-            Ok(true) if stream.malformed => GateState::Failed("cargo reported malformed build artifacts".into()),
-            Ok(true) => {
+        let verdict = match self.last {
+            _ if partial => GateState::Failed("cargo's build stream ended inside a line".into()),
+            None => GateState::Failed("cargo's build stream has no build-finished record".into()),
+            Some(Ok(false)) => GateState::BuildFailed,
+            Some(Err(())) => GateState::Failed("cargo reported a malformed build-finished record".into()),
+            Some(Ok(true)) if stream.malformed => {
+                GateState::Failed("cargo reported malformed build artifacts".into())
+            }
+            Some(Ok(true)) => {
                 let Some(check) = self.check.take() else { return };
                 let Some(verdict) =
-                    Self::compare_cancellable(check, self.resolution.take(), stream, cancel)
+                    Self::compare_cancellable(check, self.resolution.take(), stream, cancelled)
                 else {
                     return;
                 };
@@ -873,13 +902,12 @@ impl BuildVerifier {
         check: GateCheck,
         resolution: Option<String>,
         stream: ArtifactStream,
-        cancel: &std::sync::atomic::AtomicBool,
+        cancelled: &dyn Fn() -> bool,
     ) -> Option<crate::test_runner::GateState> {
         use crate::test_runner::GateState;
-        use std::sync::atomic::Ordering;
         use std::sync::mpsc::{self, RecvTimeoutError};
 
-        if cancel.load(Ordering::Acquire) {
+        if cancelled() {
             return None;
         }
         let (send, receive) = mpsc::sync_channel(1);
@@ -895,9 +923,9 @@ impl BuildVerifier {
             return Some(GateState::Failed(format!("cannot start artifact comparison: {error}")));
         }
 
-        while !cancel.load(Ordering::Acquire) {
+        while !cancelled() {
             match receive.recv_timeout(std::time::Duration::from_millis(10)) {
-                Ok(verdict) => return (!cancel.load(Ordering::Acquire)).then_some(verdict),
+                Ok(verdict) => return (!cancelled()).then_some(verdict),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
                     return Some(GateState::Failed("artifact comparison ended without a verdict".into()));
@@ -1146,14 +1174,20 @@ fn run_one_test_sweep(
             });
         });
     }
-    let mut verifier = gate_check.zip(gate.clone()).map(|(check, gate)| BuildVerifier {
-        check: Some(check),
-        resolution: run.resolution.clone(),
-        gate,
-        tap: observe.tap.clone(),
-        strict,
-        stream: Some(ArtifactStream::default()),
-    });
+    // Shared with the stdout drain, and finished here when the stream ends
+    // at EOF with nothing having connected.
+    let verifier = std::sync::Arc::new(std::sync::Mutex::new(gate_check.zip(gate.clone()).map(|(check, gate)| {
+        BuildVerifier {
+            check: Some(check),
+            resolution: run.resolution.clone(),
+            gate,
+            tap: observe.tap.clone(),
+            strict,
+            stream: Some(ArtifactStream::default()),
+            last: None,
+        }
+    })));
+    let drain_verifier = std::sync::Arc::clone(&verifier);
 
     let mut args: Vec<String> = vec!["test".into(), "--message-format=json".into()];
     // Before the selection and the `--` split: `--config` is a cargo option,
@@ -1277,9 +1311,14 @@ fn run_one_test_sweep(
         },
         test_runner::Ceilings::shared_harness(),
         &obs,
-        move |line, cancel| {
-            if let Some(v) = verifier.as_mut() {
-                v.line(line, cancel);
+        move |event, cancel| {
+            let mut slot = drain_verifier.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(v) = slot.as_mut() else { return };
+            match event {
+                test_runner::StdoutEvent::Line(line) => v.line(line),
+                test_runner::StdoutEvent::Drained { partial } => {
+                    v.drained(partial, &|| cancel.load(std::sync::atomic::Ordering::Acquire));
+                }
             }
         },
         |_| {},
@@ -1293,7 +1332,25 @@ fn run_one_test_sweep(
     if verdict == test_runner::LaneVerdict::Stopped {
         return Err(DevError::Interrupted);
     }
-    let test_runner::LibtestRun { captured, hung, completed, outcome, .. } = libtest_run;
+    let test_runner::LibtestRun { captured, hung, completed, outcome, stdout_clean_eof, .. } = libtest_run;
+    // Nothing connected, so nothing ran and no drain boundary ended the build
+    // stream: a successful cargo's clean EOF ends it instead. A failed cargo
+    // leaves the gate pending, which its exit already decides.
+    if let Some(gate) = &gate
+        && captured.success()
+        && stdout_clean_eof
+        && !gate.arrived()
+        && gate.state() == crate::test_runner::GateState::Pending
+    {
+        let stop = test_runner::RunContext::process().stop;
+        let taken = verifier.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let Some(mut v) = taken {
+            v.at_eof(&|| stop.is_requested());
+        }
+        if stop.is_requested() {
+            return Err(DevError::Interrupted);
+        }
+    }
 
     if let Some(out) = timings {
         for (name, elapsed) in completed {

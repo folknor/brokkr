@@ -187,8 +187,22 @@ pub(crate) fn read_chunk<R: Read + std::os::fd::AsRawFd>(
     cancel: &AtomicBool,
 ) -> Chunk {
     loop {
+        if let Some(chunk) = read_chunk_or_idle(pipe, buf, cancel) {
+            return chunk;
+        }
+    }
+}
+
+/// [`read_chunk`], returning `None` when one poll interval passed with
+/// nothing to read, so a reader can act on an idle pipe.
+pub(crate) fn read_chunk_or_idle<R: Read + std::os::fd::AsRawFd>(
+    pipe: &mut R,
+    buf: &mut [u8],
+    cancel: &AtomicBool,
+) -> Option<Chunk> {
+    loop {
         if cancel.load(Ordering::Acquire) {
-            return Chunk::Cancelled;
+            return Some(Chunk::Cancelled);
         }
         let mut pfd = libc::pollfd {
             fd: pipe.as_raw_fd(),
@@ -198,20 +212,39 @@ pub(crate) fn read_chunk<R: Read + std::os::fd::AsRawFd>(
         // SAFETY: one valid pollfd for an fd we own, for the call's duration.
         let ready = unsafe { libc::poll(&mut pfd, 1, 100) };
         if ready == 0 {
-            continue;
+            return None;
         }
         if ready < 0 {
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            return Chunk::Error;
+            return Some(Chunk::Error);
         }
-        return match pipe.read(buf) {
+        return Some(match pipe.read(buf) {
             Ok(0) => Chunk::Eof,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => Chunk::Error,
             Ok(n) => Chunk::Data(n),
+        });
+    }
+}
+
+/// Whether a pipe holds nothing to read right now: a fresh zero-timeout
+/// poll, so it covers every byte written before the call. Readable data,
+/// a hangup or a poll error all answer `false`.
+pub(crate) fn pipe_is_empty(fd: std::os::fd::RawFd) -> bool {
+    loop {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
         };
+        // SAFETY: one valid pollfd for an fd the caller owns.
+        let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if ready < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return ready == 0;
     }
 }
 

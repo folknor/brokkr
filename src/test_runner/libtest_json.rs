@@ -4,8 +4,8 @@ use std::io::Read;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 
-use super::read_chunk;
-use super::{Chunk, ObsEvent, StreamEnd, StreamTap, TestResult, TestTracker};
+use super::procgroup::{pipe_is_empty, read_chunk_or_idle};
+use super::{BuildGate, Chunk, ObsEvent, StreamEnd, StreamTap, TestResult, TestTracker};
 use serde_json::Value;
 
 /// Line-buffered drain of the parallel runner's stdout, which is libtest's
@@ -17,16 +17,28 @@ use serde_json::Value;
 /// events back into the human libtest text the downstream cargo parsers expect.
 /// The reconstructed text - not the raw JSON - is what lands in `buf`; cargo
 /// message lines and any non-JSON output pass through verbatim.
-pub(super) fn drain_libtest_json<R, F>(
+///
+/// With a `boundary` gate, `on_drained` runs once, the first time the pipe is
+/// idle after a shim [arrived](BuildGate::arrive): the arrival is loaded
+/// first and the pipe polled fresh after it, so every byte cargo wrote
+/// before spawning that shim has been read and forwarded. Its argument says
+/// whether bytes after the last line feed were left unframed. Returns
+/// whether the stream ended at EOF on a line boundary.
+#[allow(clippy::too_many_arguments)] // One drain: its pipe, sinks, stop and boundary.
+pub(super) fn drain_libtest_json<R, F, D>(
     mut pipe: R,
     buf: &Mutex<Vec<u8>>,
     tracker: &Mutex<TestTracker>,
     cancel: &AtomicBool,
     tap: Option<StreamTap>,
+    boundary: Option<&BuildGate>,
     mut forward_line: F,
-) where
+    mut on_drained: D,
+) -> bool
+where
     R: Read + std::os::fd::AsRawFd,
     F: FnMut(&str),
+    D: FnMut(bool),
 {
     let mut recon = JsonReconstructor {
         tap,
@@ -44,12 +56,23 @@ pub(super) fn drain_libtest_json<R, F>(
 
     let mut read_buf = [0_u8; 4096];
     let mut line = Vec::<u8>::new();
+    let mut boundary = boundary;
     let end = loop {
-        let n = match read_chunk(&mut pipe, &mut read_buf, cancel) {
-            Chunk::Data(n) => n,
-            Chunk::Eof => break StreamEnd::Eof,
-            Chunk::Error => break StreamEnd::ReadError,
-            Chunk::Cancelled => break StreamEnd::Cancelled,
+        let n = match read_chunk_or_idle(&mut pipe, &mut read_buf, cancel) {
+            None => {
+                if let Some(gate) = boundary
+                    && gate.arrived()
+                    && pipe_is_empty(pipe.as_raw_fd())
+                {
+                    boundary = None;
+                    on_drained(!line.is_empty());
+                }
+                continue;
+            }
+            Some(Chunk::Data(n)) => n,
+            Some(Chunk::Eof) => break StreamEnd::Eof,
+            Some(Chunk::Error) => break StreamEnd::ReadError,
+            Some(Chunk::Cancelled) => break StreamEnd::Cancelled,
         };
         for &byte in &read_buf[..n] {
             if byte == b'\n' {
@@ -64,11 +87,13 @@ pub(super) fn drain_libtest_json<R, F>(
             }
         }
     };
-    if !line.is_empty() {
+    let framed = line.is_empty();
+    if !framed {
         let out = recon.observe(&String::from_utf8_lossy(&line), tracker);
         emit(&out, buf, &mut forward_line);
     }
     recon.report(ObsEvent::StreamEnded { end });
+    end == StreamEnd::Eof && framed
 }
 
 /// Turns libtest's JSON event stream back into the human libtest text the

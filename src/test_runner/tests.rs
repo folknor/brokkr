@@ -113,7 +113,8 @@ fn a_leaked_pipe_holder_does_not_hang_the_drain_join() {
     let tracker = Arc::new(Mutex::new(TestTracker::default()));
     let cancel = Arc::new(AtomicBool::new(false));
     let (b, t, c) = (Arc::clone(&buf), Arc::clone(&tracker), Arc::clone(&cancel));
-    let drain = thread::spawn(move || drain_libtest_json(pipe, &b, &t, &c, None, |_| {}));
+    let drain =
+        thread::spawn(move || drain_libtest_json(pipe, &b, &t, &c, None, None, |_| {}, |_| {}));
     child.wait().expect("sh exits");
     let started = Instant::now();
     join_drains(
@@ -137,6 +138,61 @@ fn a_leaked_pipe_holder_does_not_hang_the_drain_join() {
     {
         crate::process::signal_pid(pid, libc::SIGKILL).ok();
     }
+}
+
+/// The build stream ends only once a shim arrived and the pipe is idle after
+/// it: lines written before the arrival all reach the callback first,
+/// however long the pipe sat idle before it, and an unframed tail is named.
+#[test]
+fn the_build_stream_ends_at_the_first_idle_pipe_after_an_arrival() {
+    use std::io::Write;
+    let (read, mut write) = std::io::pipe().expect("pipe");
+    let gate = Arc::new(BuildGate::default());
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let tracker = Arc::new(Mutex::new(TestTracker::default()));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (b, t, c, g) = (
+        Arc::clone(&buf),
+        Arc::clone(&tracker),
+        Arc::clone(&cancel),
+        Arc::clone(&gate),
+    );
+    let (lines, drained) = (Arc::clone(&events), Arc::clone(&events));
+    let drain = thread::spawn(move || {
+        drain_libtest_json(
+            read,
+            &b,
+            &t,
+            &c,
+            None,
+            Some(&g),
+            |line| lines.lock().unwrap().push(line.to_owned()),
+            |partial| drained.lock().unwrap().push(format!("drained {partial}")),
+        )
+    });
+    writeln!(write, "early").unwrap();
+    // Idle with no arrival: nothing ends.
+    thread::sleep(Duration::from_millis(300));
+    writeln!(write, "late").unwrap();
+    write!(write, "tail").unwrap();
+    gate.arrive();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while events.lock().unwrap().len() < 3 {
+        assert!(
+            Instant::now() < deadline,
+            "the drain never reported the boundary"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    // Written after the boundary: forwarded, never a second boundary.
+    writeln!(write, "after").unwrap();
+    drop(write);
+    assert!(drain.join().unwrap(), "the stream ended framed at EOF");
+    assert_eq!(
+        *events.lock().unwrap(),
+        ["early", "late", "drained true", "tailafter"]
+    );
 }
 
 fn collecting_sink() -> (ObservationSink, Arc<Mutex<Vec<Observation>>>) {
@@ -163,7 +219,9 @@ fn drained_end(script: &str) -> (Option<StreamEnd>, String) {
     let tracker = Arc::new(Mutex::new(TestTracker::default()));
     let cancel = Arc::new(AtomicBool::new(false));
     let (b, t, c) = (Arc::clone(&buf), Arc::clone(&tracker), Arc::clone(&cancel));
-    let drain = thread::spawn(move || drain_libtest_json(pipe, &b, &t, &c, Some(tap), |_| {}));
+    let drain = thread::spawn(move || {
+        drain_libtest_json(pipe, &b, &t, &c, Some(tap), None, |_| {}, |_| {})
+    });
     child.wait().expect("sh exits");
     join_drains(
         vec![procgroup::Drain {

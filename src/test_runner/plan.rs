@@ -227,15 +227,18 @@ pub(crate) struct LibraryDoctest {
 
 /// Where the build a cargo-launched run is about to execute stands against
 /// the plan it runs under. The runner knows no plan: the caller compares the
-/// run's own artifact stream (`build-finished` arrives before cargo spawns
-/// its first test runner) and settles the gate; the harness shim holds every
-/// connection until it is settled, so nothing executes - and nothing a test
-/// does can touch the files being compared - before the comparison is made.
+/// run's own artifact stream and settles the gate; the harness shim holds
+/// every connection until it is settled, so nothing executes - and nothing a
+/// test does can touch the files being compared - before the comparison is
+/// made. The stream is complete once a shim has [arrived](BuildGate::arrive)
+/// and the stdout pipe is drained: cargo spawns a runner only after its
+/// build, and a `build-finished` copy a proc macro printed earlier on the
+/// shared stream cannot end it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum GateState {
-    /// No `build-finished` seen yet.
+    /// The build stream is not known complete yet.
     Pending,
-    /// `build-finished` seen; the comparison is running.
+    /// The build stream is complete; the comparison is running.
     Received,
     /// The build is the planned one.
     Clean,
@@ -272,10 +275,10 @@ impl GateState {
     }
 }
 
-/// How long a connection waits for cargo's `build-finished` record to be
-/// read. Cargo writes it before spawning any runner, so the wait only covers
-/// the stdout drain catching up; once the record is seen, the comparison is
-/// waited for however long it takes (the phase watchdog bounds that).
+/// How long a connection waits for the build stream to be drained. Cargo
+/// writes all of it before spawning any runner, so the wait only covers the
+/// stdout drain catching up; once it has, the comparison is waited for
+/// however long it takes (the phase watchdog bounds that).
 pub(crate) const GATE_PENDING_BOUND: Duration = Duration::from_secs(30);
 
 /// What runs the moment a wait expires the gate.
@@ -299,6 +302,7 @@ pub(crate) struct BuildGate {
     slot: Mutex<Slot>,
     changed: Condvar,
     on_expiry: Mutex<Option<ExpiryHook>>,
+    arrived: std::sync::atomic::AtomicBool,
 }
 
 impl Default for BuildGate {
@@ -310,6 +314,7 @@ impl Default for BuildGate {
             }),
             changed: Condvar::new(),
             on_expiry: Mutex::new(None),
+            arrived: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -344,7 +349,23 @@ impl BuildGate {
             .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
     }
 
-    /// `build-finished` was seen; the comparison starts. Returns whether the
+    /// An authenticated shim, cargo's direct child, connected as a test
+    /// runner or a doctest rustdoc: cargo spawns either only once its build
+    /// is over, so every build record is already in the stdout pipe. A build
+    /// script or wrapper that execs the shim itself breaks that, which the
+    /// serial lane entry in `reference/check-internals.md` states.
+    pub(crate) fn arrive(&self) {
+        self.arrived
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether [`Self::arrive`] has been called. Acquire, so a pipe checked
+    /// after it sees every write that preceded the arrival.
+    pub(crate) fn arrived(&self) -> bool {
+        self.arrived.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The build stream is complete; the comparison starts. Returns whether the
     /// comparison is the caller's to make: `false` once a waiter has claimed
     /// expiry, whose verdict nothing may then amend.
     pub(crate) fn receive(&self) -> bool {

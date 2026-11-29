@@ -83,6 +83,20 @@ pub(crate) struct LibtestRun {
     pub(crate) completed: Vec<(String, Duration)>,
     /// Tests whose start was observed but whose result was not.
     pub(crate) in_flight: Vec<String>,
+    /// The stdout drain returned on its own at EOF with no unframed tail:
+    /// every line the run wrote was forwarded.
+    pub(crate) stdout_clean_eof: bool,
+}
+
+/// What a run's stdout drain hands its caller.
+pub(crate) enum StdoutEvent<'a> {
+    /// One forwarded line.
+    Line(&'a str),
+    /// The build stream is complete: a shim arrived on the run's gate and
+    /// the pipe was then found empty, so every line cargo wrote before
+    /// spawning it came first. Delivered at most once, only with a gate.
+    /// `partial` is set when bytes after the last line feed were unframed.
+    Drained { partial: bool },
 }
 
 /// The `--target` triple on a cargo argv, before the `--` that hands the rest
@@ -126,7 +140,11 @@ where
         invocation,
         ceilings,
         observe,
-        move |line, _| forward_stdout_line(line),
+        move |event, _| {
+            if let StdoutEvent::Line(line) = event {
+                forward_stdout_line(line);
+            }
+        },
         forward_stderr_line,
         on_build_finished,
     )
@@ -145,7 +163,7 @@ pub(crate) fn run_libtest_with_stdout_cancel<Out, Err, Fin>(
     on_build_finished: Fin,
 ) -> Result<LibtestRun, DevError>
 where
-    Out: FnMut(&str, &AtomicBool) + Send + 'static,
+    Out: FnMut(StdoutEvent<'_>, &AtomicBool) + Send + 'static,
     Err: FnMut(&str) + Send + 'static,
     Fin: FnOnce(Duration) + Send + 'static,
 {
@@ -301,15 +319,23 @@ where
     let tracker_t = Arc::clone(&tracker);
     let cancel_t = Arc::clone(&cancel);
     let stdout_tap = Some(primary.clone());
+    let clean_eof = Arc::new(AtomicBool::new(false));
+    let clean_eof_t = Arc::clone(&clean_eof);
+    let boundary = observe.gate.clone();
     let stdout_thread = thread::spawn(move || {
-        drain_libtest_json(
+        let forward = std::cell::RefCell::new(&mut forward_stdout_line);
+        let clean = drain_libtest_json(
             stdout_pipe,
             &stdout_buf_t,
             &tracker_t,
             &cancel_t,
             stdout_tap,
-            |line| forward_stdout_line(line, &cancel_t),
+            boundary.as_deref(),
+            |line| (forward.borrow_mut())(StdoutEvent::Line(line), &cancel_t),
+            |partial| (forward.borrow_mut())(StdoutEvent::Drained { partial }, &cancel_t),
         );
+        // Only on the drain's own return: a panic leaves the end unclean.
+        clean_eof_t.store(clean, Ordering::Release);
     });
 
     let build_elapsed = Arc::new(Mutex::new(None::<Duration>));
@@ -466,6 +492,7 @@ where
         build_elapsed,
         completed,
         in_flight,
+        stdout_clean_eof: clean_eof.load(Ordering::Acquire),
     })
 }
 

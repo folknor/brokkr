@@ -2666,22 +2666,48 @@ and a dylib in a link-search directory.
 A serial or doc-only lane runs `cargo test`, which builds before it runs
 anything, so what it verifies is the build that executes. No build of its own
 happens before it, and the lane enters cargo once. Its `cargo test` already
-streams `--message-format=json`, and cargo writes `build-finished` before it
-spawns its first test runner.
+streams `--message-format=json`, and cargo writes its whole build stream,
+`build-finished` last, before it spawns its first test runner.
 
-The lane decodes artifact records as they arrive, up to the first
-`build-finished`. That first terminator is not proven cargo's: rustc's stdout
-(a proc macro, a wrapper) shares the stream, and the record carries nothing
-that tells a copy from cargo's. A lookalike ahead of cargo's settles the gate
-on a partial stream, so a comparison that only checks for planned facts can
-pass while later jobs still build. The shim's rehash of each admitted harness
-still catches a changed harness, but not later support or runtime facts.
-Closing this needs a post-build boundary the stream does not give. The
-captured build-only readers (`cargo build` for support, `cargo test --no-run`
-for inventories and nextest) have no writer after cargo's terminator, so they
-take the last one and decode every line. A successful record and valid
-artifacts permit the same comparison a rebuild would make for that
-resolution:
+The lane decodes artifact records as they arrive, but no `build-finished`
+line ends the build stream. rustc's stdout (a proc macro, a wrapper) shares
+it, and the record carries nothing that tells a copy from cargo's, so a
+lookalike ahead of cargo's would cut the stream short. The stream ends at a
+boundary instead:
+
+- An authenticated shim connects as a test runner or a doctest rustdoc. It
+  must be cargo's direct child and brokkr's own executable, and its hello
+  must name either role. Cargo spawns either only after its build, so every
+  build record is already in the stdout pipe. The drain marks the arrival
+  first and only then polls the pipe afresh with no timeout. If that poll
+  finds the pipe empty, every byte written before the arrival has been read.
+  Nothing else writes until the verdict, since a gated shim holds its
+  program.
+- Nothing ever connects (a `--no-run` sweep, a doc-only lane with no
+  doctests). Then a successful cargo's stdout reaching EOF on a line
+  boundary ends the stream. The lane makes the comparison after the run,
+  under its stop. A failed cargo, a read error or a cancelled drain leaves
+  the gate pending, which the exit decides.
+
+Cargo's terminator is its last build-phase write, so the last terminator read
+decides. A stream with none, or with bytes after its last line feed, is
+unverifiable. Lines after the boundary never amend the verdict.
+
+The boundary proves cargo's test phase began only if no direct child execs
+the shim during the build. A build script or wrapper that execs `$RUSTDOC
+--test`, or a host runner set to the shim, connects early. Such a connection
+broke a gated lane before as well: it waits on the build it is part of. Now
+the drain ends the stream there. With no lookalike that is unverifiable, so
+a non-certifying lane fails instead of being superseded. Only with a
+lookalike already printed before it can a partial stream pass. The shim's
+rehash of each admitted harness still catches a changed harness then, but
+not later support or runtime facts.
+
+The captured build-only readers (`cargo build` for support, `cargo test
+--no-run` for inventories and nextest) have no writer after cargo's
+terminator, so they take the last one and decode every line. A successful
+record and valid artifacts permit the same comparison a rebuild would make
+for that resolution:
 
 - test executables by path and content hash, under the lane's target
   selectors
@@ -2699,7 +2725,7 @@ verdict. A drift there supersedes
 the lane, journaled the moment it is found, whether or not anything ever
 connects.
 
-A connection that waits 30s with no `build-finished` read settles the gate as
+A connection that waits 30s with the build stream not yet ended settles the gate as
 unverified, and no later verdict overwrites it. A non-certifying lane is
 superseded right then, before any connection is answered: the gate publishes
 the expiry only once that record is written, so every other waiter is held
@@ -2712,8 +2738,9 @@ the lane in either mode.
 The barrier is per resolution: a package-mode lane's earlier resolutions have
 run, each against its own verified build, when a later one is refused. A
 worker compares the artifacts. The stdout drain waits for the result while
-Cargo runs, under the phase watchdog. Drain cancellation abandons the wait.
-The drain records any drift before it settles the gate. The prepare build of
+Cargo runs, under the phase watchdog, and drain cancellation abandons the
+wait. At EOF the lane waits instead, and a stop abandons it. Whichever waits
+records any drift before it settles the gate. The prepare build of
 such a lane is the run's cargo-side argv exactly, `--tests` or not
 (`serial_target_args`), so the two streams describe the same units.
 

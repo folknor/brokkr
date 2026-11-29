@@ -61,8 +61,8 @@ pub(crate) use plan::{
 };
 pub(crate) use procgroup::{Chunk, read_chunk};
 pub(crate) use run::{
-    Launch, Leader, LibtestInvocation, LibtestRun, Observe, ShimMode, effective_test_threads,
-    run_libtest, run_libtest_with_stdout_cancel, run_listing,
+    Launch, Leader, LibtestInvocation, LibtestRun, Observe, ShimMode, StdoutEvent,
+    effective_test_threads, run_libtest, run_libtest_with_stdout_cancel, run_listing,
 };
 
 /// Environment supplied to libtest, with Cargo's text evaluator kept at

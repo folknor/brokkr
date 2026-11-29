@@ -37,12 +37,6 @@ Sites: `src/sluggrs/inputs.rs`, `src/sluggrs/cmd.rs`.
 The samples now share a cooperative five-minute budget and the renderer's `optional font skipped:` stderr lines veto a contradicting unavailable-font record. Still open: a renderer that skips a font both samples read and prints no line, or reads different bytes than they did, keeps the digest; and one syscall blocked on a hung filesystem is not interrupted. Both need the renderer receipt filed as sluggrs#5; the blocked syscall would otherwise need a supervised sampler process.
 Reported by: BUG-193 spar (residue).
 
-## BUG-203 - The serial build gate settles on the first build-finished line
-
-Sites: `src/check_cmd/test_execution.rs` (`BuildVerifier::line`), `src/check_cmd/prepare.rs` (the gate comparison), `src/test_runner/harness_shim.rs` (admission).
-A proc macro or wrapper that prints `{"reason":"build-finished","success":true}` to stdout before cargo's own settles the live gate on a partial stream. The comparison checks only that planned facts are present, so it can settle `Clean` while later jobs still build, and a support executable it hashes may still be rebuilt; the strict shim rehashes each admitted harness but not support or runtime facts. A doc-only lane with no planned harnesses or runtime fingerprint is the clearest case. The record has no provenance, so a fix needs a post-build boundary: the authenticated shim handshake is a candidate once every post-build writer is held and the stdout reader is drained before the gate settles. The report-side first-terminator readers (`SerialStdout::split`, `cargo_build_status`, `test_stdout_forwarder`) were ruled a reporting heuristic, and the captured build-only readers now take the last terminator.
-Reported by: BUG-195 spar (lateral), narrowed by the BUG-203 spar.
-
 ## BUG-211 - A queue hygiene line says waiter records are read to EOF
 
 Sites: `notes/hygiene-process.md` (the queue order and liveness entry).

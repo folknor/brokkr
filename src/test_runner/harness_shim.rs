@@ -1040,8 +1040,9 @@ fn accept_before(
         // Drain it so closing the stream cannot discard their passthrough.
         recv_hello(stream, deadline).ok();
         // A gated or strict session sanctions a non-direct peer only on
-        // proof of nesting, without waiting on the gate: a nested cargo under
-        // a build script must not hold up the build-finished it needs.
+        // proof of nesting, without waiting on the gate or counting as the
+        // arrival that ends the build stream: a nested cargo under a build
+        // script must not hold up the build it is part of.
         let weighty = s.strict.is_some() || s.gate.is_some();
         if weighty && !nested_under_cargo(s, &stat) {
             return Err(Rejection::unestablished(Refusal::AuthenticationIo(
@@ -1070,6 +1071,13 @@ fn admit_direct(
     let hello = recv_hello(stream, deadline).map_err(Refusal::HandshakeIo);
     let pidfd = verified?;
     let (role, named) = hello?;
+    // An authenticated runner or doctest rustdoc proves cargo's build is
+    // over, which is what lets the stdout drain end the build stream.
+    if let Some(gate) = &s.gate
+        && matches!(role, ROLE_HARNESS | ROLE_RUSTDOC)
+    {
+        gate.arrive();
+    }
     // The hello deadline bounds transport. The lane watchdog stays active
     // throughout the build gate wait and the project filesystem reads.
     await_verified_build(s)?;
