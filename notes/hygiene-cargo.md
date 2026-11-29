@@ -26,10 +26,24 @@ Reported by: check-orchestration, test-runner, cargo-integration, launch-and-ins
 
 ## CARGO-003 - Cargo config is read through several views
 
-Sites: `src/rustflags.rs`, `src/cargo_config_strip/transaction.rs`, `src/cargo_config_strip/mod.rs`, `src/cargo_env.rs`, `src/guard.rs`, `src/crit_cmd/mod.rs`, `src/launch/runner.rs`, `src/git/tree_state.rs`.
-Launch reconstruction walks ancestors, home and includes. Guard enrolment edits one home file. `[cargo_env]` parses `--config` arguments itself. The two config basenames are spelled in discovery, strip recovery, guard and crit. Launch preflight reads the files, calls `CargoLaunchConfig::discover` to read them again, and may read a third time for rustflags, so a concurrent edit gives one decision from several versions. The reader models Cargo 1.97 include normalisation and 1.98 `[env] relative` provenance, and its own comments note divergence on 1.94-1.96. The legacy probe opens `config` before checking it's a regular file (a FIFO blocks), modern selection uses `.exists()`, and includes have no byte, count or depth bound.
-Enforcement: one immutable config snapshot per invocation, a bounded discovery interface with typed inspection failures, and supported-version fixtures.
+Sites: `src/rustflags.rs`, `src/test_cmd/plan.rs`, `src/crit_cmd/stamp.rs`, `src/deps/mod.rs`, `src/fs_probe.rs`.
+`check`'s `lane_env` now builds its plan from one `ConfigChain`. Other multi-decision entry points still read per decision: `brokkr test`'s sweep path (`sweep_env`, `focused_runtime`), the crit stamp's compiler probe against its config record, `deps`' files then `CargoLaunchConfig::discover`, and `invocation_notes_for` beside the placement it describes. The reader reads a selected config or include that resolves to a device to the end, so one at `/dev/zero` grows brokkr's memory without limit. That matters where no Cargo run follows, such as the crit stamp after a successful bench. A regular-file size cap is refused, because Cargo has no cap and any limit refuses a config Cargo loads. The device case wants a stream policy that keeps `/dev/null` working.
+Enforcement: hand `ConfigChain` to the remaining multi-decision entry points, and bound device reads without capping regular files.
 Reported by: cargo-integration, launch-and-install, lock, config-cli-startup, convention-gates.
+
+## CARGO-061 - The metadata cache key misses include-only config edits
+
+Sites: `src/cargo/metadata.rs`.
+`metadata_inputs` stats each ancestor's and the Cargo home's two config names, but never the files they include. An edit to an included file that sets `[build] target-dir` leaves every stamp unchanged, so a cached query can return an old `target_directory`.
+Enforcement: key the cache on the include tree as the shared reader walks it, with a test for an include-only edit.
+Reported by: the config-snapshot spar.
+
+## CARGO-062 - Rustdoc placement judges cfg tables without the sweep's own cfg
+
+Sites: `src/rustflags.rs`, `src/target_platform.rs`, `src/build_purpose/environment.rs`.
+Target facts come from a flagless `rustc --print cfg`. A sweep with `rustflags = ["--cfg", "sweep_mode"]` and a `[target.'cfg(sweep_mode)'].rustdocflags` table therefore finds the table undecided and places the sweep's cfg at `build.rustdocflags`. Cargo evaluates cfg with the effective rustflags, sees `sweep_mode`, and picks the cfg table over the build key. Rustdoc then gets the table's flags and not the sweep's cfg. The files are stable in this case and it happens on the installed Cargo.
+Enforcement: judge a sweep's own `--cfg` atoms as set when deciding placement, with a fixture for this shape.
+Reported by: the config-snapshot spar.
 
 ## CARGO-005 - Rustc argument grammar is implemented three times
 

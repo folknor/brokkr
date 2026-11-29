@@ -136,8 +136,6 @@ pub(crate) fn lane_env(
     sweep: &PlannedSweep,
     forwarded: &ForwardedArgs,
 ) -> Result<LaneEnv, DevError> {
-    let target = resolve_sweep_target(inputs.project_root, sweep)?;
-    let facts = target.as_ref().map(crate::target_platform::SweepTarget::facts);
     // A lint allow reaches this build through exactly one layer, and which
     // one is per sweep: a sweep carrying `rustflags` exports an env var, so
     // the env is live for it whatever the config chain says. The sweep's own
@@ -145,12 +143,23 @@ pub(crate) fn lane_env(
     let sweep_env = merged_env(&sweep.env, &[]);
     let sweep_env_refs: Vec<(&str, &str)> =
         sweep_env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    // One read of the chain for the whole lane plan: the target, both
+    // placements and the launch config. The project env added below sets
+    // runtime paths and flags, never the cwd or CARGO_HOME the chain is
+    // found by, so the sweep's env selects the same files.
+    let chain = rustflags::ConfigChain::read(
+        inputs.project_root,
+        rustflags::EffectiveEnv::new(&sweep_env_refs),
+    );
+    let target = resolve_sweep_target_in(inputs.project_root, sweep, &chain)?;
+    let facts = target.as_ref().map(crate::target_platform::SweepTarget::facts);
     let allows = rustflags::lint_allow_plumbing(
         inputs.project_root,
         !sweep.rustflags.is_empty(),
         facts,
         rustflags::EffectiveEnv::new(&sweep_env_refs),
         inputs.allow_flags,
+        Some(&chain),
     )?;
     // Dev unless the sweep pinned a profile: BROKKR_TEST_BIN_DIR must name the
     // directory this sweep's own pre-build wrote into.
@@ -191,13 +200,15 @@ pub(crate) fn lane_env(
         &[],
         &mut env,
         &mut config_args,
+        Some(&chain),
     )?;
     // Cargo sees the merged environment; a sweep CARGO_HOME changes the chain.
     let env_refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let launch_config = rustflags::CargoLaunchConfig::discover_for(
+    let launch_config = rustflags::CargoLaunchConfig::from_files(
         inputs.project_root,
         rustflags::EffectiveEnv::new(&env_refs),
         facts,
+        chain.files()?,
     )?;
     refuse_target_runner(sweep, &launch_config)?;
     Ok(LaneEnv { config_args, env, launch_config, target, allow_placement })
@@ -211,6 +222,23 @@ pub(crate) fn resolve_sweep_target(
     sweep: &PlannedSweep,
 ) -> Result<Option<crate::target_platform::SweepTarget>, DevError> {
     with_sweep_toolchain(project_root, sweep, crate::target_platform::SweepTarget::resolve)
+}
+
+/// [`resolve_sweep_target`] over the lane's one read of the chain.
+fn resolve_sweep_target_in(
+    project_root: &Path,
+    sweep: &PlannedSweep,
+    chain: &rustflags::ConfigChain,
+) -> Result<Option<crate::target_platform::SweepTarget>, DevError> {
+    let Some(triple) = sweep.target() else {
+        return Ok(None);
+    };
+    let env = merged_env(&sweep.env, &[]);
+    let env_refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let effective = rustflags::EffectiveEnv::new(&env_refs);
+    crate::target_platform::SweepTarget::resolve(project_root, triple, effective, chain.files()?)
+        .map(Some)
+        .map_err(|e| DevError::Config(format!("sweep '{}': {e}", sweep.label)))
 }
 
 /// The sweep triple's cfg facts from the toolchain cargo picks under the

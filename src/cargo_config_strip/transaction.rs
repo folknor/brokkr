@@ -24,8 +24,13 @@ use crate::output;
 
 use super::directory::{Directory, same_inode};
 
-/// The two names Cargo reads in a .cargo directory, legacy first.
-pub(crate) const BASES: [&str; 2] = ["config", "config.toml"];
+/// Cargo's legacy extensionless config name, preferred when it opens.
+pub(crate) const LEGACY: &str = "config";
+/// Cargo's modern config name, read when the legacy one is passed over.
+pub(crate) const MODERN: &str = "config.toml";
+/// The two names Cargo reads in a .cargo directory, legacy first. Every
+/// production reader of either name takes it from here.
+pub(crate) const BASES: [&str; 2] = [LEGACY, MODERN];
 pub(crate) const ORIGINAL: &str = ".brokkr-original";
 const INSTALLING: &str = ".brokkr-installing";
 const DISPLACED: &str = ".brokkr-displaced";

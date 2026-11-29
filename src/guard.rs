@@ -73,7 +73,7 @@ fn cargo_config_path() -> Result<PathBuf, DevError> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let cargo_home = crate::user_dirs::cargo_home(&cwd, |name| std::env::var_os(name))?;
     Ok(crate::rustflags::selected_config_file(&cargo_home)
-        .unwrap_or_else(|| cargo_home.join("config.toml")))
+        .unwrap_or_else(|| cargo_home.join(crate::cargo_config_strip::transaction::MODERN)))
 }
 
 /// Refuse to edit a cargo home config brokkr cannot safely write: a legacy
@@ -83,7 +83,7 @@ fn cargo_config_path() -> Result<PathBuf, DevError> {
 /// symlinks are followed. A symlink to a regular file is edited through.
 fn writable_destination(path: &std::path::Path) -> Result<(), DevError> {
     if let Some(dir) = path.parent() {
-        let legacy = dir.join("config");
+        let legacy = dir.join(crate::cargo_config_strip::transaction::LEGACY);
         if legacy != path {
             match std::fs::symlink_metadata(&legacy) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

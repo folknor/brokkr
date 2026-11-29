@@ -2165,9 +2165,11 @@ setting either counts. A sweep's own `target` key isn't an ambient build
 target (see "Target sweeps").
 
 An unreadable or malformed selected cargo config, or a missing required
-include, also refuses launch reconstruction. brokkr reads the chain once per
-lane, when its environment is decided. That one snapshot feeds the runner
-refusal, the serial shim decision and the direct runtime, so such a config
+include, also refuses launch reconstruction. `check` reads the chain once
+per lane, when its environment is decided. That one snapshot feeds the
+sweep target, the lint-allow and rustdoc flag placements, the runner
+refusal, the serial shim decision and the direct runtime, so the lane's plan
+comes from one observation of the files, and such a config
 fails every lane kind, serial included, before it builds. Missing config
 search locations and missing optional includes are accepted as absent.
 

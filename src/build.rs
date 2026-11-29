@@ -467,6 +467,7 @@ impl RustflagsInjection {
                 None,
                 crate::rustflags::EffectiveEnv::new(&[]),
                 additions,
+                None,
             )?;
             if !placed.certain {
                 return Err(DevError::Refused(

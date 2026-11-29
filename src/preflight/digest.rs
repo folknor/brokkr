@@ -376,6 +376,13 @@ pub fn compute_file_digest(path: &Path) -> Result<FileDigest, DevError> {
     hash_file(path).map(FileDigest::new)
 }
 
+/// [`compute_file_digest`] of bytes already read, in the same format.
+pub fn bytes_digest(bytes: &[u8]) -> FileDigest {
+    let mut hasher = Xxh3::new();
+    hasher.update(bytes);
+    FileDigest::new(Xxh128(hasher.digest128().to_be_bytes()))
+}
+
 fn hash_file(path: &Path) -> Result<Xxh128, DevError> {
     let Some((mut file, _)) =
         crate::fs_probe::open_regular(path, crate::fs_probe::LeafSymlinks::Follow)?

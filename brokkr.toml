@@ -121,6 +121,17 @@ exclude = ["src/user_dirs.rs"]
 multiline = true
 message = "resolve Cargo home through crate::user_dirs::cargo_home with the Cargo child's cwd and environment"
 
+# Cargo's two config names have one owner, so discovery, strip recovery,
+# guard, the crit stamp and the metadata cache key cannot drift apart. Tests
+# spell the names to build fixtures.
+[[textlint]]
+name = "cargo-config-names-have-one-owner"
+pattern = '\b(?:join|new)\(\s*"config(?:\.toml)?"\s*\)|\[\s*"config"\s*,\s*"config\.toml"\s*\]'
+paths = ["src/**/*.rs"]
+exclude = ["src/cargo_config_strip/transaction.rs"]
+test_code = "skip"
+message = "name Cargo config files through cargo_config_strip::transaction::LEGACY, MODERN or BASES"
+
 # Keep child transport keys in the catalogue. Build-time metadata and the
 # startup user-config selector have separate owners. Tests can use literal
 # wire inputs and expected output.

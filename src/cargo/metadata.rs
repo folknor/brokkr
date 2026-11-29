@@ -124,7 +124,9 @@ impl ProbeContext {
             .ancestors()
             .map(|dir| dir.join(".cargo"))
             .chain(cargo_home.ok())
-            .flat_map(|dir| [dir.join("config"), dir.join("config.toml")]);
+            .flat_map(|dir| {
+                crate::cargo_config_strip::transaction::BASES.map(|base| dir.join(base))
+            });
         let manifests = cwd.ancestors().map(|dir| dir.join("Cargo.toml"));
         // An unlocked probe can create Cargo.lock itself. Cache it as the
         // invocation's snapshot without making its own write force another query.

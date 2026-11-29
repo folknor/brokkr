@@ -47,9 +47,14 @@
 //! The target layer is chosen only when it is live for every configured
 //! triple; an ambient cross triple decides only platform-free selectors.
 //! Each directory's file is the one cargo's own probe picks
-//! ([`selected_config_file`], shared by `guard`, `crit`'s stamp and
-//! `strip_rustflags`). The module also owns the launch-side reads of the same
-//! chain: [`EffectiveEnv`] (a launch's env over brokkr's own),
+//! ([`selected_config_file`], shared with every other reader of the chain),
+//! and the two file names come from `cargo_config_strip::transaction`.
+//! Discovery mirrors Cargo's own leniency: an unstatable modern file or
+//! optional include reads as absent, and no size, count or depth bound
+//! applies, because Cargo's loader does the same and any stricter rule would
+//! refuse a config Cargo loads. The module also owns the launch-side reads of
+//! the same chain: [`ConfigChain`] (one read shared by a lane's decisions),
+//! [`EffectiveEnv`] (a launch's env over brokkr's own),
 //! [`CargoLaunchConfig`] (one parse for runners, `build.target`, rustdoc,
 //! `build-dir` and `[env]`) and [`effective_host_rustflags`] (the flags a
 //! host build gets and the source that won, for launch preflight).
@@ -483,17 +488,26 @@ impl CargoLaunchConfig {
         target: Option<&crate::target_platform::TargetFacts>,
     ) -> Result<Self, crate::error::DevError> {
         let files = read_config_files_under(root, env)?;
+        Self::from_files(root, env, target, &files)
+    }
 
-        let observed = crate::target_platform::CompilerHost::observe(root, env, &files);
+    /// [`Self::discover_for`] over a chain the caller already read.
+    pub(crate) fn from_files(
+        root: &Path,
+        env: EffectiveEnv<'_>,
+        target: Option<&crate::target_platform::TargetFacts>,
+        files: &[(PathBuf, toml::Table)],
+    ) -> Result<Self, crate::error::DevError> {
+        let observed = crate::target_platform::CompilerHost::observe(root, env, files);
         let host = observed.triple().map(str::to_owned);
         let runner_var = host.as_deref().map(runner_env_var);
         let runner = runner_var
             .as_deref()
             .and_then(|key| env.source(key))
-            .or_else(|| config_runner_source(&files, observed.platform()));
+            .or_else(|| config_runner_source(files, observed.platform()));
         let target_runner = target.and_then(|t| {
             env.source(&runner_env_var(t.triple()))
-                .or_else(|| config_runner_source(&files, Platform::Target(t)))
+                .or_else(|| config_runner_source(files, Platform::Target(t)))
         });
         let build_target = if target.is_some() {
             None
@@ -514,14 +528,14 @@ impl CargoLaunchConfig {
         let rustdoc = env
             .source(RUSTDOC_ENV)
             .or_else(|| env.source("CARGO_BUILD_RUSTDOC"))
-            .or_else(|| config_source(&files, "build", "rustdoc"));
+            .or_else(|| config_source(files, "build", "rustdoc"));
         let build_dir = env.contains("CARGO_BUILD_BUILD_DIR")
             || files.iter().any(|(_, doc)| {
                 doc.get("build")
                     .and_then(toml::Value::as_table)
                     .is_some_and(|build| build.contains_key("build-dir"))
             });
-        let config_env = merged_config_env(&files)?;
+        let config_env = merged_config_env(files)?;
 
         Ok(Self {
             host,
@@ -559,7 +573,9 @@ impl CargoLaunchConfig {
 ///
 /// Cargo 1.94 to 1.96 opened the joined include path without normalizing it,
 /// so `link/../child.toml` through a symlinked `link` names a different file
-/// on those versions; brokkr follows the current loader.
+/// on those versions; brokkr follows the current loader. The tests pin this
+/// loader's behaviour, not a matrix of Cargo versions: the gate runs the one
+/// installed Cargo, so older behaviour is stated here rather than tested.
 pub(crate) fn read_config_files_under(
     build_root: &Path,
     env: EffectiveEnv<'_>,
@@ -567,6 +583,33 @@ pub(crate) fn read_config_files_under(
     let cwd = physical_cwd(build_root)?;
     let home = cargo_home(&cwd, env)?;
     read_config_files_from(&cwd, &home)
+}
+
+/// One read of a Cargo invocation's config chain, for a caller that builds
+/// several decisions about one planned invocation (`check`'s `lane_env`): the
+/// target, the lint-allow and rustdoc placements and the launch config then
+/// come from one observation, so an edit between them cannot give a plan
+/// whose parts disagree. Cargo reads the files again when it runs; this
+/// bounds brokkr's own disagreement, not Cargo's. A failed read is kept, so
+/// each consumer applies its own policy to it: placement falls back to the
+/// inert layer, target resolution and launch reconstruction refuse.
+pub(crate) struct ConfigChain(Result<Vec<(PathBuf, toml::Table)>, String>);
+
+impl ConfigChain {
+    pub(crate) fn read(build_root: &Path, env: EffectiveEnv<'_>) -> Self {
+        Self(
+            read_config_files_under(build_root, env).map_err(|error| match error {
+                crate::error::DevError::Config(message) => message,
+                other => other.to_string(),
+            }),
+        )
+    }
+
+    pub(crate) fn files(&self) -> Result<&[(PathBuf, toml::Table)], crate::error::DevError> {
+        self.0
+            .as_deref()
+            .map_err(|message| crate::error::DevError::Config(message.clone()))
+    }
 }
 
 /// The working directory a cargo child launched in `dir` sees: cargo reads
@@ -619,7 +662,31 @@ pub(crate) fn read_config_files_from(
     for path in roots {
         push_config_document(&path, &mut files, &mut HashSet::new())?;
     }
-    Ok(files)
+    Ok(parsed(files))
+}
+
+/// One Cargo config file as read: its path as reached, the bytes read, and
+/// their parse. The bytes are kept so a caller that digests the tree hashes
+/// what was parsed, not a later reopen of the same path.
+struct ConfigDocument {
+    path: PathBuf,
+    text: String,
+    doc: toml::Table,
+}
+
+fn parsed(documents: Vec<ConfigDocument>) -> Vec<(PathBuf, toml::Table)> {
+    documents.into_iter().map(|d| (d.path, d.doc)).collect()
+}
+
+/// `path` and every file it includes, highest precedence first, each with the
+/// text that was read and parsed for the walk. One read per file, so the
+/// include graph and the bytes beside it come from the same observation.
+pub(crate) fn read_config_tree_texts(
+    path: &Path,
+) -> Result<Vec<(PathBuf, String)>, crate::error::DevError> {
+    let mut out = Vec::new();
+    push_config_document(path, &mut out, &mut HashSet::new())?;
+    Ok(out.into_iter().map(|d| (d.path, d.text)).collect())
 }
 
 /// Read a cargo config file passed explicitly through `--config`, including
@@ -631,7 +698,10 @@ pub(crate) fn read_config_file_into(
     out: &mut Vec<(PathBuf, toml::Table)>,
     seen: &mut HashSet<PathBuf>,
 ) -> Result<(), crate::error::DevError> {
-    push_config_document(path, out, seen)
+    let mut documents = Vec::new();
+    let result = push_config_document(path, &mut documents, seen);
+    out.extend(parsed(documents));
+    result
 }
 
 /// The files an inline `--config` assignment includes (`include=[...]`),
@@ -644,7 +714,7 @@ pub(crate) fn read_inline_includes(
 ) -> Result<Vec<(PathBuf, toml::Table)>, crate::error::DevError> {
     let mut out = Vec::new();
     push_includes(label, doc, cwd, &mut out, &mut HashSet::new())?;
-    Ok(out)
+    Ok(parsed(out))
 }
 
 /// The config file cargo reads in one `.cargo`-shaped directory, by cargo's
@@ -661,9 +731,13 @@ pub(crate) fn selected_config_file(dir: &Path) -> Option<PathBuf> {
 /// Load `path` (as reached, never canonicalized) and its includes into `out`,
 /// highest precedence first. `seen` is the root's include set: every path
 /// loaded under this root, never cleared, as in cargo.
+///
+/// No byte, document-count or depth bound applies: Cargo's loader has none,
+/// so any finite limit would refuse a config Cargo loads. A FIFO is refused
+/// at open; a device is read as Cargo reads it.
 fn push_config_document(
     path: &Path,
-    out: &mut Vec<(PathBuf, toml::Table)>,
+    out: &mut Vec<ConfigDocument>,
     seen: &mut HashSet<PathBuf>,
 ) -> Result<(), crate::error::DevError> {
     if !seen.insert(path.to_owned()) {
@@ -682,8 +756,14 @@ fn push_config_document(
         ))
     })?;
 
-    out.push((path.to_owned(), doc.clone()));
     let anchor = path.parent().unwrap_or_else(|| Path::new("."));
+    let index = out.len();
+    out.push(ConfigDocument {
+        path: path.to_owned(),
+        text,
+        doc,
+    });
+    let doc = out[index].doc.clone();
     push_includes(path, &doc, anchor, out, seen)
 }
 
@@ -693,7 +773,7 @@ fn push_includes(
     path: &Path,
     doc: &toml::Table,
     anchor: &Path,
-    out: &mut Vec<(PathBuf, toml::Table)>,
+    out: &mut Vec<ConfigDocument>,
     seen: &mut HashSet<PathBuf>,
 ) -> Result<(), crate::error::DevError> {
     let includes = match doc.get("include") {
@@ -1123,6 +1203,7 @@ fn decide(
     sweep_sets_env: bool,
     target: Option<&crate::target_platform::TargetFacts>,
     cargo_env: EffectiveEnv<'_>,
+    chain: Option<&ConfigChain>,
 ) -> SinkDecision {
     if let Some(sink) = env_sink(sweep_sets_env, env) {
         return SinkDecision {
@@ -1132,7 +1213,15 @@ fn decide(
             string_destination: None,
         };
     }
-    let files = match read_config_files_under(build_root, cargo_env) {
+    let read;
+    let chain = match chain {
+        Some(chain) => chain,
+        None => {
+            read = ConfigChain::read(build_root, cargo_env);
+            &read
+        }
+    };
+    let files = match chain.files() {
         Ok(files) => files,
         // BuildConfig is the non-destructive fallback: an unseen target table
         // may leave brokkr's flags inert, while a speculative TargetConfig
@@ -1147,9 +1236,9 @@ fn decide(
             };
         }
     };
-    let decided = decide_config_layer(env.kind, build_root, target, cargo_env, &files);
+    let decided = decide_config_layer(env.kind, build_root, target, cargo_env, files);
     SinkDecision {
-        string_destination: string_destination(env.kind, decided.sink, &files),
+        string_destination: string_destination(env.kind, decided.sink, files),
         ..decided
     }
 }
@@ -1392,6 +1481,7 @@ impl<'a> PlacementPlan<'a> {
         cargo_env: EffectiveEnv<'_>,
         additions: &'a [String],
         policy: PlacementPolicy,
+        chain: Option<&ConfigChain>,
     ) -> Result<Self, crate::error::DevError> {
         let env = RustflagsEnv::for_kind(kind, cargo_env);
         let sweep_sets_env = matches!(
@@ -1400,7 +1490,7 @@ impl<'a> PlacementPlan<'a> {
                 sweep_sets_rustflags: true
             }
         );
-        let decision = decide(&env, build_root, sweep_sets_env, target, cargo_env);
+        let decision = decide(&env, build_root, sweep_sets_env, target, cargo_env, chain);
         let destination = if decision.sink.is_env() {
             FlagDestination::Env(env)
         } else if let (PlacementPolicy::LintAllows { .. }, Some(selector)) =
@@ -1445,13 +1535,15 @@ pub(crate) struct Placement {
 /// the flags that invocation already gets: appended to the live env source,
 /// else `--config` at the live config layer. The env value is composed from
 /// `cargo_env`, the same environment the decision read, so selection and
-/// construction cannot disagree about which source is live.
+/// construction cannot disagree about which source is live. `chain` is the
+/// caller's read of the config chain, or `None` to read it here.
 pub(crate) fn place(
     kind: FlagKind,
     build_root: &Path,
     target: Option<&crate::target_platform::TargetFacts>,
     cargo_env: EffectiveEnv<'_>,
     additions: &[String],
+    chain: Option<&ConfigChain>,
 ) -> Result<Placement, crate::error::DevError> {
     let plan = PlacementPlan::resolve(
         kind,
@@ -1460,6 +1552,7 @@ pub(crate) fn place(
         cargo_env,
         additions,
         PlacementPolicy::General,
+        chain,
     )?;
     let (env, args) = match plan.destination {
         FlagDestination::Env(env) => (env.compose(plan.additions)?, Vec::new()),
@@ -1648,6 +1741,7 @@ pub(crate) fn plumbing<'a>(
         target,
         cargo_env,
         allow_flags,
+        None,
     )?;
     Ok((placement.env_flags, placement.config_args))
 }
@@ -1668,6 +1762,7 @@ pub(crate) fn lint_allow_plumbing<'a>(
     target: Option<&crate::target_platform::TargetFacts>,
     cargo_env: EffectiveEnv<'_>,
     allow_flags: &'a [String],
+    chain: Option<&ConfigChain>,
 ) -> Result<LintAllowPlumbing<'a>, crate::error::DevError> {
     let plan = PlacementPlan::resolve(
         FlagKind::Rustc,
@@ -1678,6 +1773,7 @@ pub(crate) fn lint_allow_plumbing<'a>(
         PlacementPolicy::LintAllows {
             sweep_sets_rustflags,
         },
+        chain,
     )?;
     let (env_flags, config_args, config_key) = match plan.destination {
         FlagDestination::Env(_) => (plan.additions, Vec::new(), None),

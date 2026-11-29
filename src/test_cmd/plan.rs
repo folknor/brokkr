@@ -1049,6 +1049,7 @@ pub(super) fn sweep_env(
         &[],
         &mut env,
         &mut config_args,
+        None,
     )?;
     Ok((env, config_args))
 }

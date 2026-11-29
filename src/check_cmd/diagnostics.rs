@@ -174,6 +174,7 @@ fn run_one_diagnostic_cargo(
             extra,
             &mut env_owned,
             &mut args,
+            None,
         )? {
             env_prefix = format!("{key}={value:?} ");
         }

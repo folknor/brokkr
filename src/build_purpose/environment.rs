@@ -347,6 +347,7 @@ pub(crate) fn place_sweep_rustdocflags<'t>(
     extra: &[&str],
     env: &mut Vec<(String, String)>,
     args: &mut Vec<String>,
+    chain: Option<&crate::rustflags::ConfigChain>,
 ) -> Result<Option<(String, String)>, crate::error::DevError> {
     let cfg = crate::rustflags::cfg_args(&sweep.rustflags);
     let additions: Vec<String> = cfg
@@ -366,6 +367,7 @@ pub(crate) fn place_sweep_rustdocflags<'t>(
             target.as_deref(),
             crate::rustflags::EffectiveEnv::new(&refs),
             &additions,
+            chain,
         )?
     };
     if !placement.certain

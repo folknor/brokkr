@@ -77,7 +77,9 @@ impl TreePolicy {
         // symlink or FIFO. Keep the audit's stricter legacy gate before
         // selection. The selected file is checked again on its descriptor.
         let irregular = "strip_rustflags needs a regular, readable Cargo config";
-        match std::fs::symlink_metadata(cargo_dir.join("config")) {
+        match std::fs::symlink_metadata(
+            cargo_dir.join(crate::cargo_config_strip::transaction::LEGACY),
+        ) {
             Ok(meta) if meta.is_file() => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             _ => return Ok(Some(irregular)),

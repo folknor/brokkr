@@ -33,7 +33,7 @@
 //! its own - a missing reading is not evidence of a difference, and a stamp
 //! written before a field existed must stay comparable.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::error::DevError;
@@ -181,12 +181,14 @@ fn record_cargo_configs(
 /// cargo's probe passes over is a file whose contents are unknown, not an
 /// absence.
 fn no_config_candidate(dir: &Path) -> bool {
-    ["config", "config.toml"].iter().all(|name| {
-        matches!(
-            std::fs::symlink_metadata(dir.join(name)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound
-        )
-    })
+    crate::cargo_config_strip::transaction::BASES
+        .iter()
+        .all(|name| {
+            matches!(
+                std::fs::symlink_metadata(dir.join(name)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            )
+        })
 }
 
 /// Keep the root digest in its historical format. Record the include tree
@@ -195,37 +197,47 @@ fn record_config(fields: &mut BTreeMap<String, String>, dir: &Path, key: &str) {
     let Some(path) = crate::rustflags::selected_config_file(dir) else {
         return;
     };
-    if let Ok(digest) = preflight::compute_file_digest(&path) {
-        fields.insert(key.to_owned(), digest.to_string());
-    }
-    match config_tree_digest(&path, dir) {
-        Ok(digest) => {
+    // The root digest and the include tree come from one read of each file,
+    // so an edit between them cannot pair an old root with a new tree. When
+    // the tree cannot be read, the root is still digested on its own.
+    match crate::rustflags::read_config_tree_texts(&path) {
+        Ok(files) => {
+            if let Some((_, root)) = files.first() {
+                fields.insert(
+                    key.to_owned(),
+                    preflight::bytes_digest(root.as_bytes()).to_string(),
+                );
+            }
+            let digest = config_tree_digest(&files, dir);
             fields.insert(format!("{key}_include_tree"), format!("{digest:032x}"));
         }
-        Err(error) => crate::output::warn(&format!(
-            "crit: could not record the include tree for {}: {error}",
-            crate::output::path(&path)
-        )),
+        Err(error) => {
+            if let Ok(digest) = preflight::compute_file_digest(&path) {
+                fields.insert(key.to_owned(), digest.to_string());
+            }
+            crate::output::warn(&format!(
+                "crit: could not record the include tree for {}: {error}",
+                crate::output::path(&path)
+            ));
+        }
     }
 }
 
-fn config_tree_digest(path: &Path, dir: &Path) -> Result<u128, DevError> {
-    let mut files = Vec::new();
-    crate::rustflags::read_config_file_into(path, &mut files, &mut HashSet::new())?;
+fn config_tree_digest(files: &[(PathBuf, String)], dir: &Path) -> u128 {
     let mut hash = xxhash_rust::xxh3::Xxh3::new();
 
-    // The reader returns the root first. Its bytes are already stamped.
+    // The reader returns the root first. Its bytes are stamped separately.
     // Include paths distinguish optional files with identical contents.
     // Use relative paths so moving a checkout preserves the digest.
-    for (included, _) in files.into_iter().skip(1) {
-        let relative = relative_include_path(dir, &included);
+    for (included, text) in files.iter().skip(1) {
+        let relative = relative_include_path(dir, included);
         let name = relative.as_os_str().as_encoded_bytes();
         hash.update(&(name.len() as u64).to_be_bytes());
         hash.update(name);
-        let digest = preflight::compute_file_digest(&included)?;
+        let digest = preflight::bytes_digest(text.as_bytes());
         hash.update(digest.to_string().as_bytes());
     }
-    Ok(hash.digest128())
+    hash.digest128()
 }
 
 fn relative_include_path(dir: &Path, included: &Path) -> PathBuf {

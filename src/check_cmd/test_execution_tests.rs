@@ -2069,6 +2069,7 @@ warning: `b` (manifest) generated 1 warning
             &["--check"],
             &mut env,
             &mut args,
+            None,
         )
         .unwrap();
         let want = ("RUSTDOCFLAGS".to_owned(), "--cfg docsrs --cfg hooks --check".to_owned());
@@ -2089,6 +2090,7 @@ warning: `b` (manifest) generated 1 warning
                 &[],
                 &mut env,
                 &mut args,
+                None,
             )
             .unwrap(),
             None
