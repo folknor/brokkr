@@ -43,12 +43,6 @@ Sites: `src/check_cmd/test_execution.rs` (`BuildVerifier::line`), `src/check_cmd
 A proc macro or wrapper that prints `{"reason":"build-finished","success":true}` to stdout before cargo's own settles the live gate on a partial stream. The comparison checks only that planned facts are present, so it can settle `Clean` while later jobs still build, and a support executable it hashes may still be rebuilt; the strict shim rehashes each admitted harness but not support or runtime facts. A doc-only lane with no planned harnesses or runtime fingerprint is the clearest case. The record has no provenance, so a fix needs a post-build boundary: the authenticated shim handshake is a candidate once every post-build writer is held and the stdout reader is drained before the gate settles. The report-side first-terminator readers (`SerialStdout::split`, `cargo_build_status`, `test_stdout_forwarder`) were ruled a reporting heuristic, and the captured build-only readers now take the last terminator.
 Reported by: BUG-195 spar (lateral), narrowed by the BUG-203 spar.
 
-## BUG-222 - The visual stores' SQLite open follows a linked database file
-
-Sites: `src/visual/db.rs` (`open_writable`), `src/db/store.rs` (`open_read_write`).
-The state directory chain is now vetted, but `Connection::open` resolves a symlink at `litehtml-visual.db` or `sluggrs-visual.db` and writes the target, and its WAL and SHM files land beside the target. `SQLITE_OPEN_NOFOLLOW` refuses links in the whole supplied path, so a fix opens a vetted parent and keeps the basename, and checks the journal, WAL and SHM behaviour of the bundled VFS.
-Reported by: BUG-216 spar (lateral).
-
 ## BUG-223 - A serve generation's log is reopened through a final symlink
 
 Sites: `src/serve/log.rs` (`RetainedLog::open`), `src/serve/supervisor.rs`.
@@ -72,3 +66,9 @@ Reported by: BUG-201 scout (lateral).
 Sites: `src/test_cmd/verdict.rs` (`failure_set_key`, its `first_sighting` in `run_one`), `src/test_cmd/run.rs` (`run_ready`'s one `RepeatState`).
 One `RepeatState` serves every sweep of a `brokkr test` run, and a failure's key holds its harness target but not its sweep. A second sweep failing the same tests the same way drops its buffered or replayed block and prints only the footer, though it is not a repeat of anything. The doc-only build failure was scoped to the sweep index for the same reason; the failure sets were not looked at under that change.
 Reported by: BUG-218 spar (lateral).
+
+## BUG-226 - The crit stamp writer and the record-label cap are untested
+
+Sites: `src/crit_cmd/stamp.rs` (`write`, `read`, `validate_record_label`), `src/worktree_record.rs` (`Store::save`).
+No test calls `stamp::write` or `stamp::read`, none covers `validate_record_label` or its 200-byte cap, and none covers a link at the stamp path or at `worktrees.toml` being replaced rather than written through; the only coverage of the replacement is the `atomic_write` unit test of `replace_no_follow_logged`. The criterion tree has a link-refusal test, but the stamp writer itself has none.
+Reported by: BUG-216 scout (lateral).

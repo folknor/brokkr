@@ -759,6 +759,7 @@ fn open_writable(path: &Path, layout: &Layout) -> Result<Connection, DevError> {
     if let Some(parent) = path.parent() {
         crate::clean::layout::store_dir_under(parent, parent)?;
     }
+    refuse_linked_entries(path)?;
     let schema_version = layout.schema_version();
     let conn = crate::db::store::open_read_write(path, layout.store_name, schema_version)?;
     crate::db::store::migrate(
@@ -771,6 +772,51 @@ fn open_writable(path: &Path, layout: &Layout) -> Result<Connection, DevError> {
     // repair. The idempotent DDL restores those without changing its stamp.
     initialize(&conn, layout)?;
     Ok(conn)
+}
+
+/// Refuse a writable open whose database or SQLite side file is a symlink,
+/// a hard link or anything but a regular file.
+///
+/// SQLite resolves a link at the database name and writes its target, and it
+/// derives the `-journal`, `-wal` and `-shm` names from the resolved path. It
+/// opens those side files with `O_NOFOLLOW`, but its existence probes follow
+/// links and hot-journal or WAL cleanup can unlink a side-file entry without
+/// opening it, so every name is checked before SQLite sees any of them.
+/// `SQLITE_OPEN_NOFOLLOW` is not used: it refuses a link in every component of
+/// the absolute path, including legitimate links above the project root.
+/// A hard link shares the inode with another name whose side files SQLite
+/// keeps separately. The check is path-based like the directory chain's:
+/// links a checkout supplies are static while a command runs. It bounds the
+/// known names only; a super-journal path named inside a journal is not
+/// checked, and brokkr never attaches a second database to write one.
+fn refuse_linked_entries(path: &Path) -> Result<(), DevError> {
+    let mut names = vec![path.to_path_buf()];
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        names.push(PathBuf::from(name));
+    }
+    for name in names {
+        let meta = match std::fs::symlink_metadata(&name) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let what = if meta.file_type().is_symlink() {
+            "is a symlink"
+        } else if !meta.is_file() {
+            "is not a regular file"
+        } else if std::os::unix::fs::MetadataExt::nlink(&meta) > 1 {
+            "has more than one hard link"
+        } else {
+            continue;
+        };
+        return Err(DevError::Database(format!(
+            "{} {what}; brokkr opens its visual store only through a real file. Move it aside",
+            crate::output::path(&name)
+        )));
+    }
+    Ok(())
 }
 
 fn initialize(conn: &Connection, layout: &Layout) -> Result<(), DevError> {
@@ -1303,6 +1349,42 @@ mod tests {
 
             let source = crate::db::store::open_read_only(&path)?;
             assert!(legacy_imported(&source)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_writable_open_refuses_linked_database_and_side_files() -> Result<(), DevError> {
+        let layout = Layout::for_subject(DbSubject::Litehtml);
+        for (case, suffix) in [
+            ("db", ""),
+            ("journal", "-journal"),
+            ("wal", "-wal"),
+            ("shm", "-shm"),
+        ] {
+            let dir = crate::test_scratch::scratch("visual-db", &format!("linked_{case}"));
+            let state = ProjectState::new(&dir);
+            std::fs::create_dir_all(state.root())?;
+            let target = dir.join("elsewhere");
+            std::fs::write(&target, b"keep")?;
+            let path = state.litehtml_visual_db();
+            let mut entry = path.as_os_str().to_owned();
+            entry.push(suffix);
+            let entry = PathBuf::from(entry);
+
+            std::os::unix::fs::symlink(&target, &entry)?;
+            assert!(open_writable(&path, &layout).is_err(), "{case} symlink");
+            std::fs::remove_file(&entry)?;
+
+            std::fs::hard_link(&target, &entry)?;
+            assert!(open_writable(&path, &layout).is_err(), "{case} hard link");
+            std::fs::remove_file(&entry)?;
+
+            assert_eq!(std::fs::read(&target)?, b"keep");
+            assert!(
+                std::fs::symlink_metadata(&path).is_err(),
+                "{case} created the store"
+            );
         }
         Ok(())
     }

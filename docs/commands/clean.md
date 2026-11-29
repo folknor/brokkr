@@ -80,7 +80,9 @@ anything does:
 
 `.brokkr` and every directory brokkr keeps below it must be real
 directories. A writer refuses a symlink anywhere on that chain rather than
-write through it. With a symlinked `.brokkr`, `brokkr clean` leaves brokkr's
+write through it. A writable open of a visual store refuses its database,
+`-journal`, `-wal` or `-shm` file when that is a symlink, a hard link or not a
+regular file; move the entry aside. With a symlinked `.brokkr`, `brokkr clean` leaves brokkr's
 own stores there alone and warns. Scratch configured under `.brokkr` is still
 cleaned by its configured path. To put the state on another disk, bind-mount
 it.
