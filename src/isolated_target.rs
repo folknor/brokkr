@@ -188,6 +188,11 @@ pub(crate) fn sweep(base: &Path) -> Swept {
         }
     };
     for entry in entries {
+        // A stop lets the removal in hand finish and starts no other; the
+        // caller sees the stop itself.
+        if crate::shutdown::should_unwind() {
+            break;
+        }
         let name = match entry {
             Ok(entry) => entry.file_name(),
             Err(e) => {

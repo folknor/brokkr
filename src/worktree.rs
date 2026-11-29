@@ -1035,6 +1035,13 @@ fn git_common_dir(git_root: &Path) -> Result<PathBuf, DevError> {
 
 /// Legacy sibling worktrees of `git_root`
 /// (`<parent>/.brokkr-worktree-<name>-<short>`), from before the container.
+///
+/// Found by name, and that is enough to list them: the name is matched by its
+/// construction rule ([`is_worktree_name`]), never a bare prefix, and the name
+/// only nominates. Ownership is decided at removal ([`remove_legacy`]), which
+/// keeps a checkout whose `.git` names another repository, one Git has
+/// locked, and one that is a link or not a directory. The sweep stays because
+/// hosts that ran an older brokkr still hold these, a whole checkout each.
 fn list_legacy(git_root: &Path, scan: &mut ScanErrors) -> Result<Vec<PathBuf>, DevError> {
     let Some(parent) = git_root.parent() else {
         return Ok(Vec::new());
@@ -1089,7 +1096,8 @@ pub fn is_worktree_name(prefix: &str, name: &str) -> bool {
 }
 
 /// Remove every worktree of `git_root`'s checkout - container slots and legacy
-/// siblings alike. Returns the number removed.
+/// siblings alike, counting each one removed into `removed`, which stays
+/// right when an error stops the purge partway.
 ///
 /// Unlike retention eviction this does **not** skip dirty worktrees: it is the
 /// explicit hammer (`brokkr clean --worktrees`), asked for by name, and a purge
@@ -1103,15 +1111,25 @@ pub(crate) fn purge_all(
     git_root: &Path,
     slots: &[PathBuf],
     legacy: &[PathBuf],
-) -> Result<usize, DevError> {
-    let mut removed = 0usize;
+    removed: &mut usize,
+) -> Result<(), DevError> {
+    // A stop lets the removal in hand finish and starts no other.
+    let stop = || {
+        if crate::shutdown::should_unwind() {
+            Err(DevError::Interrupted)
+        } else {
+            Ok(())
+        }
+    };
     for slot in slots {
+        stop()?;
         let name = record_name(slot).unwrap_or_else(|| crate::output::path(slot).to_string());
         if reported(remove_one(lock, git_root, slot), &name)? {
-            removed += 1;
+            *removed += 1;
         }
     }
     for path in legacy {
+        stop()?;
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -1120,10 +1138,10 @@ pub(crate) fn purge_all(
             remove_legacy(lock, git_root, path),
             &format!("legacy {name}"),
         )? {
-            removed += 1;
+            *removed += 1;
         }
     }
-    Ok(removed)
+    Ok(())
 }
 
 /// What a removal did. A kept worktree is not an error: a purge or an
@@ -1218,13 +1236,34 @@ pub(crate) fn remove_one(
         Ok(registered) => registered,
         Err(why) => return Ok(Removal::kept(why)),
     };
-    let dest = std::fs::read_link(slot.join(TARGET_LINK))
-        .ok()
-        .and_then(|linked| {
+    // The slot's link is the only route back to its target dir. A link that
+    // cannot be checked, because the link or Cargo's target root cannot be
+    // read right now, keeps the whole slot: removing it would strand the
+    // target for good. Only a link checked and found not to match goes with
+    // the slot, its destination kept.
+    let link = slot.join(TARGET_LINK);
+    let dest = match std::fs::read_link(&link) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Ok(Removal::kept(format!(
+                "cannot read its target link {}: {e}",
+                output::path(&link)
+            )));
+        }
+        Ok(linked) => {
             let candidate = crate::build::project_info(git_root)
                 .and_then(|info| target_destination(&info.target_dir, slot, Some(&linked)));
             match candidate {
-                Ok(Some(dest)) => dest.is_dir().then_some(dest),
+                Ok(Some(dest)) => match std::fs::metadata(&dest) {
+                    Ok(meta) => meta.is_dir().then_some(dest),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                    Err(e) => {
+                        return Ok(Removal::kept(format!(
+                            "cannot inspect its target dir {}: {e}",
+                            output::path(&dest)
+                        )));
+                    }
+                },
                 Ok(None) => {
                     output::warn(&format!(
                         "kept unverified worktree target {}",
@@ -1232,15 +1271,16 @@ pub(crate) fn remove_one(
                     ));
                     None
                 }
+                Err(DevError::Interrupted) => return Err(DevError::Interrupted),
                 Err(error) => {
-                    output::warn(&format!(
-                        "kept unverified worktree target {}: {error}",
+                    return Ok(Removal::kept(format!(
+                        "cannot check its target dir {}: {error}",
                         output::path(&linked)
-                    ));
-                    None
+                    )));
                 }
             }
-        });
+        }
+    };
     // A reserved launch can read inputs or write outputs anywhere, a
     // worktree included (`crate::reservations`): the whole removal runs under
     // the gate, refused while a lease overlaps the slot or its target dir.

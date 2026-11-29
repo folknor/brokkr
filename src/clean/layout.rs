@@ -2,7 +2,9 @@
 //!
 //! Writers and clean need to agree on these names. A caller that creates a
 //! scratch path should use the same layout method that contributes it to the
-//! clean plan; clean does not infer ownership by decoding filenames.
+//! clean plan. Clean matches a name its writer constructed, exactly or by
+//! the writer's own construction rule (a retired library `run-N`), and never
+//! decodes a filename for meaning.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
@@ -418,17 +420,29 @@ impl<'a> PbfhoggLayout<'a> {
         scratch_dir.join("library")
     }
 
-    /// Scenario directories under the retired library root, in name order.
+    /// Scenario directories under the retired library root, in name order:
+    /// the names its writer accepted, one UTF-8 component, not dot-led.
     pub(crate) fn library_scenarios(&self, scan: &mut ScanErrors) -> Vec<PathBuf> {
-        Self::library_dirs(&Self::library_runs(self.scratch()), scan)
+        Self::listed(&Self::library_runs(self.scratch()), scan, |name| {
+            name.to_str().is_some_and(is_library_scenario)
+        })
     }
 
-    /// Run directories for one scenario, in name order.
+    /// Run directories for one scenario, in name order: `run-N` exactly as
+    /// the writer formatted a positive run number.
     pub(crate) fn library_dirs(dir: &Path, scan: &mut ScanErrors) -> Vec<PathBuf> {
+        Self::listed(dir, scan, |name| name.to_str().is_some_and(is_library_run))
+    }
+
+    fn listed(
+        dir: &Path,
+        scan: &mut ScanErrors,
+        matches: impl Fn(&std::ffi::OsStr) -> bool,
+    ) -> Vec<PathBuf> {
         let Some(entries) = scan.read_dir(dir, dir) else {
             return Vec::new();
         };
-        let mut found = scan.matching_dirs(dir, entries, |_| true);
+        let mut found = scan.matching_dirs(dir, entries, matches);
         found.sort();
         found
     }
@@ -541,39 +555,18 @@ impl<'a> PbfhoggLayout<'a> {
         dirs.into_iter().collect()
     }
 
+    /// The merged-PBF cache names constructed from configured entries. A
+    /// name that reaches a configured input is not dropped here: clean holds
+    /// every candidate against the inputs by identity before removing it.
     fn add_merged_pbf_caches(&self, files: &mut BTreeSet<PathBuf>) {
-        let mut configured_inputs = BTreeSet::new();
         for dataset in self.paths.datasets.values() {
-            for pbf in dataset.pbf.values() {
-                configured_inputs.insert(self.paths.data_dir.join(&pbf.file));
-            }
-            for osc in dataset.osc.values() {
-                configured_inputs.insert(self.paths.data_dir.join(&osc.file));
-            }
-            for snapshot in dataset.snapshot.values() {
-                for pbf in snapshot.pbf.values() {
-                    configured_inputs.insert(self.paths.data_dir.join(&pbf.file));
-                }
-                for osc in snapshot.osc.values() {
-                    configured_inputs.insert(self.paths.data_dir.join(&osc.file));
-                }
-            }
-        }
-
-        for dataset in self.paths.datasets.values() {
-            self.add_merged_names(
-                files,
-                &configured_inputs,
-                "base",
-                &dataset.pbf,
-                &dataset.osc,
-            );
+            self.add_merged_names(files, "base", &dataset.pbf, &dataset.osc);
             for (key, snapshot) in &dataset.snapshot {
                 // Snapshot PBFs can be diffed with their own OSC chain. A
                 // union of the configured chains also covers the resolver's
                 // base-OSC fallback without trying to decode a filename.
-                self.add_merged_names(files, &configured_inputs, key, &snapshot.pbf, &dataset.osc);
-                self.add_merged_names(files, &configured_inputs, key, &snapshot.pbf, &snapshot.osc);
+                self.add_merged_names(files, key, &snapshot.pbf, &dataset.osc);
+                self.add_merged_names(files, key, &snapshot.pbf, &snapshot.osc);
             }
         }
     }
@@ -581,7 +574,6 @@ impl<'a> PbfhoggLayout<'a> {
     fn add_merged_names(
         &self,
         files: &mut BTreeSet<PathBuf>,
-        configured_inputs: &BTreeSet<PathBuf>,
         snapshot_key: &str,
         pbfs: &HashMap<String, config::PbfEntry>,
         oscs: &HashMap<String, config::OscEntry>,
@@ -589,20 +581,59 @@ impl<'a> PbfhoggLayout<'a> {
         let scratch_dir = self.scratch();
         for pbf in pbfs.values() {
             for seq in oscs.keys() {
-                let candidate =
-                    Self::merged_pbf_cache(scratch_dir, Path::new(&pbf.file), snapshot_key, seq);
-                if !configured_inputs.contains(&candidate) {
-                    files.insert(candidate);
-                }
+                files.insert(Self::merged_pbf_cache(
+                    scratch_dir,
+                    Path::new(&pbf.file),
+                    snapshot_key,
+                    seq,
+                ));
             }
         }
     }
+}
+
+/// A scenario name the retired library's artefact writer accepted.
+fn is_library_scenario(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\', '\0'])
+}
+
+/// `run-N` as the retired writer formatted it: a positive `i64` in canonical
+/// decimal, no sign and no leading zero.
+fn is_library_run(name: &str) -> bool {
+    name.strip_prefix("run-").is_some_and(|n| {
+        !n.starts_with('0')
+            && n.bytes().all(|b| b.is_ascii_digit())
+            && n.parse::<i64>().is_ok_and(|n| n > 0)
+    })
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn library_names_match_what_the_retired_writer_made() {
+        for run in ["run-1", "run-42", "run-9223372036854775807"] {
+            assert!(is_library_run(run), "{run}");
+        }
+        for other in [
+            "run-0",
+            "run-01",
+            "run-+1",
+            "run--1",
+            "run-",
+            "run-9223372036854775808",
+            "run-1x",
+            "keep",
+        ] {
+            assert!(!is_library_run(other), "{other}");
+        }
+        assert!(is_library_scenario("osm-roundtrip"));
+        for other in ["", ".hidden", "a\\b"] {
+            assert!(!is_library_scenario(other), "{other:?}");
+        }
+    }
 
     /// The state directory ignores itself, and a `.gitignore` already there,
     /// written by brokkr or by hand, is never rewritten.

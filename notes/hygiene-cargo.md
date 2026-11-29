@@ -59,13 +59,6 @@ The descriptor walks, mount refusal, alias claim rules and journal validation ha
 Enforcement: filesystem fault fixtures, and a privileged or user-namespace lane for the mount and case-fold cases.
 Reported by: launch-and-install.
 
-## CARGO-047 - Cleanup's ownership claims exceed its evidence
-
-Sites: `reference/clean.md`, `src/clean/layout.rs`, `src/clean.rs`, `docs/commands/clean.md`.
-The retired library sweep accepts anything two levels under `scratch/library`. Legacy sibling slots are inferred from names. Pbfhogg's configured-input exclusion is lexical and covers only PBF and OSC, so an alias or case-folding filesystem defeats it. Pbfhogg scratch and worktrees go through the reservation gate, but hung snapshots, build snapshots and litehtml state are removed directly, though the docs describe run-artefact trees as gated. A real `--cargo` sweep runs first, and routine cleanup requires metadata, so a broken manifest blocks unrelated reclamation. The prose says clean runs in any project, but dispatch requires detection. Several sweeps report a count without the root.
-Enforcement: a dedicated brokkr cache root, a typed cleanup plan with a read-only planning pass, module-level mutation access, and independent step results.
-Reported by: worktree-clean-git-deps, cargo-integration, process-and-reservations, visual-projects.
-
 ## CARGO-052 - Crit baselines can describe a different tree from the one measured
 
 Sites: `src/crit_cmd/mod.rs`, `src/crit_cmd/discover.rs`, `src/crit_cmd/stamp.rs`, `src/worktree.rs`, `reference/crit.md`.

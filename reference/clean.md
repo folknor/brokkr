@@ -41,6 +41,34 @@ root, where older brokkrs put these caches, carry no record. Clean names the
 ones holding a `CACHEDIR.TAG` as possible leftovers and removes none: a
 Cargo-written tag there proves nothing either.
 
+A name nominates a candidate; it is never the whole proof. Exact
+constructed names and construction rules (the retired library's `run-N`,
+a worktree's hex suffix) decide what clean lists, and the removal decides
+the rest. Legacy sibling worktrees stay swept by name for that reason: the
+name matches by construction, and the removal keeps a checkout of another
+repository, a locked one and a linked one, while hosts that ran an older
+brokkr still hold whole checkouts there.
+
+Configured dataset inputs are a second check on every removal the cleaner
+makes (`src/clean/inputs.rs`), whatever produced the candidate: each
+candidate is compared with each configured input by file identity both
+ways (the candidate is the input's object or one of its directories, or
+the input is a directory above the candidate) and by lexical path. It
+protects data, not spelling: a route through a candidate, by `..` or a
+link inside it, may be cut. A bind mount between candidate and input is
+outside it, as it is outside the reservation gate. It replaced a lexical
+PBF and OSC exclusion on merged-cache names, which an alias or a
+case-folding filesystem defeated. Worktree purge, isolated targets,
+`cargo clean`, maintenance, lease reclamation and serve reconciliation
+carry their own ownership proofs and are not checked against inputs.
+
+Steps are independent. A failed removal, a failed listing in the isolated
+target sweep, or a target root Cargo cannot resolve is printed where it
+happens and counted, and the clean goes on; the count makes the exit an
+error. Only the steps under the target root depend on Cargo's metadata.
+An interrupt stops before the next removal or purge victim, and a failed
+`--cargo` sweep is returned after the routine clean.
+
 Cleanup inventories read every entry in their designated directories. A
 fixed entry or time limit could strand a candidate on every invocation.
 Target and library scans retain matching directories, and clean lists one
@@ -125,7 +153,8 @@ creators and can create the namespace lock file.
 purge uses the same inventory as its count. The build root identifies the
 repository and the checkout whose path names the worktree directory. When
 the config sits one level up, the project root gives the wrong key. The
-purge reports `removed N of M worktrees found` when the counts differ.
+purge reports `removed N of M worktrees found for ROOT` when the counts
+differ, counting removals as they happen so an error partway keeps the count.
 
 New slots use a 128-bit hash of the canonical build root in their checkout
 key. `worktree::list` looks under that key and the earlier 32-bit key for
@@ -144,8 +173,11 @@ applies before brokkr recreates a missing target directory, and again at
 every build in the slot. A build is pinned to the constructed path itself,
 never to the link, so repointing the link after the check cannot redirect
 it. The link is a derived convenience and records no ownership. During purge,
-brokkr removes an unverified link with the slot and keeps its destination.
-This includes links to a former target root after a configuration change.
+brokkr removes a link checked and found not to match with the slot and keeps
+its destination. This includes links to a former target root after a
+configuration change. A link that cannot be checked, because it or Cargo's
+target root cannot be read, keeps the whole slot: it is the only route back
+to the target.
 
 The purge doesn't spare a worktree with uncommitted work, unlike retention
 eviction: it was asked for by name, and a purge that quietly kept some

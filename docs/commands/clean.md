@@ -38,6 +38,26 @@ script cache listing is partial, clean names the first failure and uses the
 entries it can confirm. A serve generation whose registry entry can't be read
 is never confirmed retired, so it stays. A missing directory is normal.
 
+Clean never removes a configured dataset input. Every path the routine
+sweep would remove from scratch, the data dir, `.brokkr/` or the litehtml
+cache is first held against every dataset entry the host configures:
+`pbf`, `osc`, `pmtiles`, `polygon`, each snapshot's `pbf` and `osc`, and
+the plain `path`. A candidate that is the file or directory an input
+reaches, holds one, or lies inside a directory input is kept and named.
+Clean compares file identity, so a symlinked spelling or a case-folding
+filesystem doesn't hide the overlap. The rule protects the input's data,
+not its spelling: a dataset path that routes through a directory clean
+removes, with `..` or a link inside it, can lose that route. A bind mount
+between the two is outside the rule. An existing input clean cannot
+inspect keeps every candidate, with one warning. The worktree purge,
+isolated targets, `--cargo`, store maintenance, lease reclamation and the
+retirement of ended serve generations' registry entries have their own
+ownership rules and are not checked against inputs.
+
+Each step runs on its own. A path clean fails to remove is named and the
+rest of the clean goes on; the command then exits with an error counting
+the failures. An interrupt stops it before the next removal.
+
 ## Kept stores
 
 No flag combination removes the measurement stores:
@@ -128,7 +148,10 @@ Nothing sweeps these, and they can accumulate:
 
 ## Routine clean
 
-Bare `brokkr clean` removes the following paths after store maintenance:
+Bare `brokkr clean` removes the following paths after store maintenance.
+The first two need Cargo's resolved target directory; when Cargo can't
+resolve it, for example under a broken manifest, clean says so, skips
+those two and still runs the rest:
 
 - **Verify output**: `TARGET/verify`, the output a pbfhogg verify of an older
   brokkr left, under the current cargo-resolved target root, where it wrote.
@@ -194,8 +217,12 @@ Scratch removal differs per project:
   killed child's staging can be a whole PBF.
 - **Library runs**: the run directories a failed run of the retired
   `brokkr library` kept (`SCRATCH/library/SCENARIO/run-N/`) each go through
-  the gate, so one an orphaned harness still holds stays. A scenario
-  directory left empty goes with them. The brokkr lock clean holds is what
+  the gate, so one an orphaned harness still holds stays. Only the names
+  that command made are taken: `run-N` with `N` a positive number written
+  without leading zeros, under a scenario name that doesn't start with a
+  dot. `SCRATCH/library` itself must be a real directory, not a link. A
+  scenario directory goes when the clean has just emptied it of runs; one
+  that was empty already stays. The brokkr lock clean holds is what
   protects a live run between its launches.
 
 Clean removes these run-artefact trees directly under the global lock:
@@ -240,7 +267,9 @@ history entry, and every retained diagnostic above.
 `--cargo [PKG]` also runs `cargo clean -p PKG`, wiping the package's own
 build artifacts across all profiles while keeping dependency caches. `PKG`
 defaults to the `brokkr.toml` project name; pass one to clean a different
-package.
+package. A failed `cargo clean` doesn't stop the rest of the clean: it is
+reported, the routine clean runs, and the command exits with the cargo
+failure.
 
 This is the fix for stale incremental build state: phantom undefined
 `anon.*.llvm.*` symbols at link time, or a confident false `E0599` from a
@@ -263,7 +292,9 @@ eligible for purge. Each slot's isolated target dir is
 `TARGET/brokkr-worktrees/CHECKOUT_KEY/SLOT_ID`. Clean removes the target
 only when the slot's `.brokkr-target` link still matches the path under
 Cargo's current target root. If the link points
-elsewhere, clean removes the slot and keeps that destination. Clean also
+elsewhere, clean removes the slot and keeps that destination. When the
+link or Cargo's target root can't be read, clean keeps the whole slot with
+a warning, since the link is the only way back to its target. Clean also
 removes dependency symlinks with the slot and keeps the live checkouts.
 
 The purge also finds sibling `.brokkr-worktree-PROJECT-SHORT_HASH`
@@ -289,9 +320,10 @@ shrinks by itself, which is what `--worktrees` is for. The bound can't
 promise the disk stays clear either, since the count is per project.
 
 Worktrees are keyed by the build root, the git repo they're cut from, even
-when `brokkr.toml` sits one level up. The count reads `removed N of M
-worktrees found` whenever the two numbers differ, so a purge that removed
-nothing tells you how many it found. Each worktree has an isolated target
+when `brokkr.toml` sits one level up. The count names that root and reads
+`removed N of M worktrees found for ROOT` whenever the two numbers differ,
+so a purge that removed nothing tells you how many it found and where. An
+error that stops the purge partway still reports the ones it removed. Each worktree has an isolated target
 dir: about 1.3 GB apiece on the nautilus workload.
 
 ## all

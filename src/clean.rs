@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+mod inputs;
 pub(crate) mod layout;
 
 use crate::config;
@@ -29,22 +30,80 @@ pub(crate) struct CleanOpts<'g> {
 }
 
 /// Removal helper that honours `--dry-run`: in dry-run it reports the path and
-/// removes nothing; otherwise it deletes and propagates failures. Counts only
-/// paths that were removed or would be removed so the caller can tell an empty
-/// sweep from a productive one.
+/// removes nothing; otherwise it deletes. Counts only paths that were removed
+/// or would be removed so the caller can tell an empty sweep from a
+/// productive one. A failed removal is recorded and the sweep goes on, so one
+/// unremovable path never stops an independent reclamation; the first
+/// failure is the command's error once every step has run. Only an
+/// interrupt stops it early. Every candidate is held against the configured
+/// dataset inputs first ([`inputs`]).
+///
+/// The preview and the real clean list candidates through these same calls,
+/// so a separate read-only plan type would repeat the inventory without
+/// enforcing anything more: what the two differ on (lease reclamation, the
+/// gate, the FIFO lock, Cargo's target root) depends on the hold, and the
+/// preview says so.
 struct Cleaner {
     dry_run: bool,
     hits: std::cell::Cell<usize>,
     scans: std::cell::RefCell<ScanErrors>,
+    inputs: inputs::Inputs,
+    failures: std::cell::Cell<usize>,
+    /// A scan reported outside `scans` (the sidecar FIFO sweep's) was partial.
+    partial: std::cell::Cell<bool>,
 }
 
 impl Cleaner {
-    fn new(dry_run: bool) -> Self {
+    fn new(dry_run: bool, inputs: inputs::Inputs) -> Self {
         Self {
             dry_run,
             hits: std::cell::Cell::new(0),
             scans: std::cell::RefCell::default(),
+            inputs,
+            failures: std::cell::Cell::new(0),
+            partial: std::cell::Cell::new(false),
         }
+    }
+
+    /// Record a step's failure and carry on; an interrupt is returned.
+    fn absorb<T>(&self, result: Result<T, DevError>) -> Result<Option<T>, DevError> {
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(DevError::Interrupted) => Err(DevError::Interrupted),
+            Err(error) => {
+                self.fail(&error);
+                Ok(None)
+            }
+        }
+    }
+
+    /// An interrupt stops the clean before its next step or removal.
+    fn stop(&self) -> Result<(), DevError> {
+        if crate::shutdown::should_unwind() {
+            Err(DevError::Interrupted)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Print a failure where it happened and count it.
+    fn fail(&self, error: &dyn std::fmt::Display) {
+        output::warn(&format!("clean failed: {error}"));
+        self.failures.set(self.failures.get() + 1);
+    }
+
+    /// Whether `path`, present, may go: an interrupt stops the clean, and a
+    /// configured input keeps it, named.
+    fn admitted(&self, path: &Path) -> Result<bool, DevError> {
+        self.stop()?;
+        if self.inputs.blocked() {
+            return Ok(false);
+        }
+        if let Some(why) = self.inputs.sparing(path) {
+            output::warn(&format!("kept {}: {why}", output::path(path)));
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     fn dir(&self, path: &Path) -> Result<bool, DevError> {
@@ -75,10 +134,14 @@ impl Cleaner {
         let present = match std::fs::symlink_metadata(path) {
             Ok(metadata) => metadata.file_type().is_dir() || metadata.file_type().is_symlink(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-            Err(error) => return Err(clean_io_error("cannot inspect", path, &error)),
+            Err(error) => {
+                self.absorb::<()>(Err(clean_io_error("cannot inspect", path, &error)))?;
+                false
+            }
         };
         let removed = present
-            && (self.dry_run || self.removed(path, remove(path), "cannot remove directory")?);
+            && self.admitted(path)?
+            && (self.dry_run || self.removed(path, remove(path), "cannot remove directory"));
         if removed {
             self.hits.set(self.hits.get() + 1);
         }
@@ -103,10 +166,14 @@ impl Cleaner {
         let present = match std::fs::symlink_metadata(path) {
             Ok(metadata) => !metadata.file_type().is_dir() || metadata.file_type().is_symlink(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-            Err(error) => return Err(clean_io_error("cannot inspect", path, &error)),
+            Err(error) => {
+                self.absorb::<()>(Err(clean_io_error("cannot inspect", path, &error)))?;
+                false
+            }
         };
-        let removed =
-            present && (self.dry_run || self.removed(path, remove(path), "cannot remove file")?);
+        let removed = present
+            && self.admitted(path)?
+            && (self.dry_run || self.removed(path, remove(path), "cannot remove file"));
         if removed {
             self.hits.set(self.hits.get() + 1);
         }
@@ -114,21 +181,20 @@ impl Cleaner {
     }
 
     /// Whether a removal of a present `path` happened: gone meanwhile is
-    /// false, a reservation refusal is named and false, any other error fails.
-    fn removed(
-        &self,
-        path: &Path,
-        result: std::io::Result<()>,
-        action: &str,
-    ) -> Result<bool, DevError> {
+    /// false, a reservation refusal is named and false, any other error is
+    /// recorded as a failure and false.
+    fn removed(&self, path: &Path, result: std::io::Result<()>, action: &str) -> bool {
         match result {
-            Ok(()) => Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) if crate::reservations::is_refusal(&error) => {
                 output::warn(&format!("kept {}: {error}", output::path(path)));
-                Ok(false)
+                false
             }
-            Err(error) => Err(clean_io_error(action, path, &error)),
+            Err(error) => {
+                self.fail(&clean_io_error(action, path, &error));
+                false
+            }
         }
     }
 
@@ -175,22 +241,35 @@ fn clean_io_error(action: &str, path: &Path, source: &std::io::Error) -> DevErro
 /// version goes and the current one stays so the next run does not reinstall.
 fn clean_litehtml(state: Option<&layout::ProjectState>, c: &Cleaner) -> Result<(), DevError> {
     if let Some(state) = state {
-        if c.dir(state.litehtml().prepare_cache())? {
-            output::run_msg(&format!("{} litehtml prepare cache", c.verb()));
+        let litehtml = state.litehtml();
+        let prepare = litehtml.prepare_cache();
+        if c.dir(prepare)? {
+            output::run_msg(&format!(
+                "{} litehtml prepare cache {}",
+                c.verb(),
+                output::path(prepare)
+            ));
         }
-        if c.dir(state.litehtml().capture_staging())? {
-            output::run_msg(&format!("{} litehtml capture staging", c.verb()));
+        let staging = litehtml.capture_staging();
+        if c.dir(staging)? {
+            output::run_msg(&format!(
+                "{} litehtml capture staging {}",
+                c.verb(),
+                output::path(staging)
+            ));
         }
     }
-    let stale = litehtml::cmd::stale_script_cache_dirs();
+    let stale = litehtml::cmd::stale_script_cache_dirs(&mut c.scans.borrow_mut());
+    let mut removed = 0usize;
     for dir in &stale {
-        c.dir(dir)?;
+        removed += usize::from(c.dir(dir)?);
     }
-    if !stale.is_empty() {
+    if let (true, Some(root)) = (removed > 0, stale.first().and_then(|d| d.parent())) {
         output::run_msg(&format!(
-            "{} {}",
+            "{} {} in {}",
             c.verb(),
-            output::count(stale.len(), "stale litehtml script cache")
+            output::count(removed, "stale litehtml script cache"),
+            output::path(root)
         ));
     }
     Ok(())
@@ -199,6 +278,11 @@ fn clean_litehtml(state: Option<&layout::ProjectState>, c: &Cleaner) -> Result<(
 /// The stores under the project state root, removed by fixed name, so only
 /// under a real root: through a linked `.brokkr` they would be another tree's
 /// directories. A link at a store itself is removed as the link.
+///
+/// These fixed-name trees are removed directly, not through the reservation
+/// gate: an iteration container can sit in one only by a configured scratch
+/// colliding with it, which the placement contract states is outside its
+/// guarantee, and gating them would let one unreadable lease stop them all.
 fn clean_project_state(
     project: &Project,
     state: &layout::ProjectState,
@@ -213,14 +297,19 @@ fn clean_project_state(
         }
     };
     if state_is_real {
-        clean_sidecar_fifos(state, c)?;
-        if c.dir(&state.test_hung_dir())? {
-            output::run_msg(&format!("{} test-hung snapshots", c.verb()));
+        c.absorb(clean_sidecar_fifos(state, c))?;
+        let hung = state.test_hung_dir();
+        if c.dir(&hung)? {
+            output::run_msg(&format!(
+                "{} test-hung snapshots {}",
+                c.verb(),
+                output::path(&hung)
+            ));
         }
-        clean_snapshots(project, state, c)?;
+        c.absorb(clean_snapshots(project, state, c))?;
     }
     if *project == Project::Litehtml {
-        clean_litehtml(state_is_real.then_some(state), c)?;
+        c.absorb(clean_litehtml(state_is_real.then_some(state), c))?;
     }
     Ok(())
 }
@@ -239,7 +328,6 @@ pub(crate) fn cmd_clean(
         worktrees,
         dry_run,
     } = opts;
-    let c = Cleaner::new(dry_run);
     // Worktrees are keyed by the *build* root, because that is the git repo
     // `Worktree::create` cuts them from and the checkout whose path names their
     // directory in the container (and, for legacy siblings, their parent and
@@ -256,14 +344,24 @@ pub(crate) fn cmd_clean(
     let worktree_root = build_root.as_path();
     // Cargo's launcher can install a pinned toolchain or update its state.
     // Resolving the effective target also depends on Cargo's workspace and
-    // config rules. Leave that part of the inventory to a real clean.
+    // config rules. Leave that part of the inventory to a real clean. A
+    // tree whose metadata Cargo cannot read loses only the steps under the
+    // target root; the rest of the clean is independent of it.
+    let paths = bootstrap_config(dev_config, project_root)?;
+    let project_root = project_root.as_path();
+    let c = Cleaner::new(dry_run, inputs::Inputs::of(&paths, project_root));
     let target_dir = if dry_run {
         None
     } else {
-        Some(bootstrap(build_root)?.target_dir)
+        c.absorb(bootstrap(build_root).map_err(|e| match e {
+            DevError::Interrupted => e,
+            e => DevError::Config(format!(
+                "cannot resolve Cargo's target directory, so the verify output and isolated \
+                 targets were not checked: {e}"
+            )),
+        }))?
+        .map(|ctx| ctx.target_dir)
     };
-    let paths = bootstrap_config(dev_config, project_root)?;
-    let project_root = project_root.as_path();
     let state = layout::ProjectState::new(project_root);
 
     // Every project's: a script-bench iteration of any project holds an
@@ -281,23 +379,31 @@ pub(crate) fn cmd_clean(
         );
         crate::maintenance::preview(project_root);
     } else {
+        c.stop()?;
         reclaim_launch_leases();
     }
     if let Some(target_dir) = target_dir.as_deref() {
+        c.stop()?;
         // Keep reclaiming the retired verify harness's output at its exact
         // path under Cargo's resolved target. The host `target` key gives
         // no evidence of that location.
         if *project == Project::Pbfhogg {
             let verify_dir = layout::PbfhoggLayout::verify_output(target_dir);
             if c.guarded_dir(&verify_dir)? {
-                output::run_msg(&format!("{} verify output", c.verb()));
+                output::run_msg(&format!(
+                    "{} verify output {}",
+                    c.verb(),
+                    output::path(&verify_dir)
+                ));
             }
         }
+        c.stop()?;
         clean_isolated_targets(target_dir, &c);
     }
 
-    clean_scratch(project, &paths, &c)?;
-    clean_project_state(project, &state, &c)?;
+    c.stop()?;
+    c.absorb(clean_scratch(project, &paths, &c))?;
+    c.absorb(clean_project_state(project, &state, &c))?;
 
     let worktree_inventory = if worktrees || !dry_run {
         worktree::list_for_clean(worktree_root, &mut c.scans.borrow_mut())
@@ -310,7 +416,7 @@ pub(crate) fn cmd_clean(
     } else {
         scans.report("cleanup scan", output::warn);
     }
-    let (slots, legacy) = worktree_inventory?;
+    let (slots, legacy) = c.absorb(worktree_inventory)?.unwrap_or_default();
     let found = slots.len() + legacy.len();
     if !cargo_swept
         && !maintenance_reported
@@ -318,38 +424,15 @@ pub(crate) fn cmd_clean(
         && !dry_run
         && c.hits.get() == 0
         && !scans.incomplete()
+        && c.failures.get() == 0
+        && !c.partial.get()
     {
         output::run_msg("nothing to clean");
     }
+    drop(scans);
 
     if worktrees {
-        // Deep clean: `--worktrees` reclaims the expensive *persistent* state.
-        // Legacy sibling worktrees (from before the `~/.brokkr/worktrees`
-        // container) count and go too, or the move would orphan them.
-        if dry_run {
-            output::run_msg(&format!(
-                "would remove {}",
-                output::count(found, "worktree")
-            ));
-        } else {
-            let hold = hold.ok_or_else(|| {
-                DevError::Internal("clean --worktrees reached removal without the hold".into())
-            })?;
-            let removed = worktree::purge_all(hold, worktree_root, &slots, &legacy)?;
-            // Report found as well as removed. A bare "removed 0" reads as
-            // "nothing to do", which is indistinguishable from "looked in the
-            // wrong place" - and these worktrees carry an isolated target dir
-            // each, so a cleanup that silently reclaims nothing is how the
-            // cargo volume fills up. A worktree's target dir goes with it.
-            if removed == found {
-                output::run_msg(&format!("removed {}", output::count(removed, "worktree")));
-            } else {
-                output::run_msg(&format!(
-                    "removed {removed} of {} found",
-                    output::count(found, "worktree")
-                ));
-            }
-        }
+        purge_worktrees(&c, hold, worktree_root, &slots, &legacy)?;
     } else if found > 0 {
         output::run_msg(&format!(
             "{} persistent; run `brokkr clean --worktrees` to remove",
@@ -357,6 +440,64 @@ pub(crate) fn cmd_clean(
         ));
     }
 
+    c.stop()?;
+    // Each failure was printed where it happened; this is the summary.
+    match c.failures.get() {
+        0 => Ok(()),
+        n => Err(DevError::Refused(format!(
+            "clean finished with {}",
+            output::count(n, "failure")
+        ))),
+    }
+}
+
+/// Deep clean: `--worktrees` reclaims the expensive *persistent* state.
+/// Legacy sibling worktrees (from before the `~/.brokkr/worktrees`
+/// container) count and go too, or the move would orphan them.
+fn purge_worktrees(
+    c: &Cleaner,
+    hold: Option<&crate::lockfile::LockGuard>,
+    worktree_root: &Path,
+    slots: &[std::path::PathBuf],
+    legacy: &[std::path::PathBuf],
+) -> Result<(), DevError> {
+    let found = slots.len() + legacy.len();
+    if c.dry_run {
+        output::run_msg(&format!(
+            "would remove {} of {}",
+            output::count(found, "worktree"),
+            output::path(worktree_root)
+        ));
+        return Ok(());
+    }
+    let hold = hold.ok_or_else(|| {
+        DevError::Internal("clean --worktrees reached removal without the hold".into())
+    })?;
+    let mut removed = 0usize;
+    c.absorb(worktree::purge_all(
+        hold,
+        worktree_root,
+        slots,
+        legacy,
+        &mut removed,
+    ))?;
+    // Report found as well as removed. A bare "removed 0" reads as "nothing
+    // to do", which is indistinguishable from "looked in the wrong place" -
+    // and these worktrees carry an isolated target dir each, so a cleanup
+    // that silently reclaims nothing is how the cargo volume fills up. A
+    // worktree's target dir goes with it.
+    let of = output::path(worktree_root);
+    if removed == found {
+        output::run_msg(&format!(
+            "removed {} of {of}",
+            output::count(removed, "worktree")
+        ));
+    } else {
+        output::run_msg(&format!(
+            "removed {removed} of {} found for {of}",
+            output::count(found, "worktree")
+        ));
+    }
     Ok(())
 }
 
@@ -424,15 +565,19 @@ fn clean_scratch(
         for file in pbfhogg.scratch_files() {
             removed += usize::from(c.guarded_file(&file)?);
         }
-        for dir in pbfhogg.scratch_dirs() {
-            removed += usize::from(c.guarded_dir(&dir)?);
-        }
         if removed > 0 {
             output::run_msg(&format!(
-                "{} {}",
+                "{} {} in {}",
                 c.verb(),
-                output::count(removed, "pbfhogg scratch output")
+                output::count(removed, "pbfhogg scratch output"),
+                output::path(pbfhogg.scratch())
             ));
+        }
+        // Few, and not all under scratch: each is named.
+        for dir in pbfhogg.scratch_dirs() {
+            if c.guarded_dir(&dir)? {
+                output::run_msg(&format!("{} {}", c.past(), output::path(&dir)));
+            }
         }
         // Run directories the retired `brokkr library` left.
         clean_library_runs(paths, c)?;
@@ -449,9 +594,10 @@ fn clean_isolated_targets(target_dir: &Path, c: &Cleaner) {
     if swept.removed > 0 {
         c.hits.set(c.hits.get() + swept.removed);
         output::run_msg(&format!(
-            "{} {}",
+            "{} {} in {}",
             c.verb(),
-            output::count(swept.removed, "isolated target dir")
+            output::count(swept.removed, "isolated target dir"),
+            output::path(&target_dir.join(crate::isolated_target::CONTAINER))
         ));
     }
     if let Some((first, why)) = swept.kept.first() {
@@ -462,24 +608,24 @@ fn clean_isolated_targets(target_dir: &Path, c: &Cleaner) {
             output::path(first)
         ));
     }
+    // A sweep failure is a listing or a removal that went wrong: either way
+    // reclamation the clean was asked for did not happen.
     for failure in swept.failures {
-        c.scans
-            .borrow_mut()
-            .directory(target_dir, std::io::Error::other(failure));
+        c.fail(&failure);
     }
-    report_legacy_isolated_targets(target_dir);
+    report_legacy_isolated_targets(target_dir, &mut c.scans.borrow_mut());
 }
 
 /// Name the flat caches an older brokkr left at the target root. A name
 /// there proves no ownership (a custom profile or target can produce any of
 /// them), so they are reported, never removed.
-fn report_legacy_isolated_targets(target_dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(target_dir) else {
+fn report_legacy_isolated_targets(target_dir: &Path, scan: &mut ScanErrors) {
+    let Some(entries) = scan.read_dir(target_dir, target_dir) else {
         return;
     };
-    let legacy: Vec<_> = entries
-        .flatten()
-        .map(|entry| entry.path())
+    let legacy: Vec<_> = scan
+        .matching_dirs(target_dir, entries, |_| true)
+        .into_iter()
         .filter(|path| {
             path.file_name().is_some_and(|name| {
                 let name = name.to_string_lossy();
@@ -508,26 +654,40 @@ fn clean_snapshots(
     c: &Cleaner,
 ) -> Result<(), DevError> {
     // A script may still be running a snapshot `brokkr build` handed it.
-    if c.dir(&state.artifacts_dir())? {
-        output::run_msg(&format!("{} build artifact snapshots", c.verb()));
+    let artifacts = state.artifacts_dir();
+    if c.dir(&artifacts)? {
+        output::run_msg(&format!(
+            "{} build artifact snapshots {}",
+            c.verb(),
+            output::path(&artifacts)
+        ));
     }
     // A served program runs from its generation's own links, so the store
     // above goes while it serves; only an ended generation's directory (its
     // log, and the links of one whose supervisor was killed) goes here.
     let mut ended = 0usize;
-    for dir in crate::serve::ended_generations(&state.serve_dir(), c.dry_run) {
+    let serve = state.serve_dir();
+    // Listing the ended generations retires their registry entries.
+    c.stop()?;
+    for dir in crate::serve::ended_generations(&serve, c.dry_run) {
         ended += usize::from(c.dir(&dir)?);
     }
     if ended > 0 {
         output::run_msg(&format!(
-            "{} {}",
+            "{} {} in {}",
             c.verb(),
-            output::count(ended, "ended serve generation")
+            output::count(ended, "ended serve generation"),
+            output::path(&serve)
         ));
     }
     // The exact state path lets clean reclaim the retired verify cache.
-    if *project == Project::Pbfhogg && c.guarded_dir(&state.verify_reference_dir())? {
-        output::run_msg(&format!("{} verify reference cache", c.verb()));
+    let reference = state.verify_reference_dir();
+    if *project == Project::Pbfhogg && c.guarded_dir(&reference)? {
+        output::run_msg(&format!(
+            "{} verify reference cache {}",
+            c.verb(),
+            output::path(&reference)
+        ));
     }
     Ok(())
 }
@@ -552,6 +712,7 @@ fn clean_sidecar_fifos(state: &layout::ProjectState, c: &Cleaner) -> Result<(), 
                 "sidecar FIFO scan incomplete: cannot inspect {}: {error}",
                 output::path(root)
             ));
+            c.partial.set(true);
             return Ok(());
         }
     }
@@ -562,6 +723,7 @@ fn clean_sidecar_fifos(state: &layout::ProjectState, c: &Cleaner) -> Result<(), 
             "sidecar FIFO scan incomplete ({}): {error}",
             output::count(scan.failures, "error")
         ));
+        c.partial.set(true);
     }
     let mut removed = 0usize;
     for fifo in scan.paths {
@@ -569,9 +731,10 @@ fn clean_sidecar_fifos(state: &layout::ProjectState, c: &Cleaner) -> Result<(), 
     }
     if removed > 0 {
         output::run_msg(&format!(
-            "{} {}",
+            "{} {} in {}",
             c.verb(),
-            output::count(removed, "sidecar FIFO")
+            output::count(removed, "sidecar FIFO"),
+            output::path(root)
         ));
     }
     Ok(())
@@ -579,21 +742,44 @@ fn clean_sidecar_fifos(state: &layout::ProjectState, c: &Cleaner) -> Result<(), 
 
 /// Remove the run directories the retired `brokkr library` left, each
 /// through the reservation gate, so a run an orphan still holds keeps only
-/// itself; a scenario directory left empty goes through the gate too.
+/// itself. Only names the retired writer constructed are taken, under a real
+/// `library` directory, never one a link redirects. A scenario directory goes
+/// only once this pass emptied it: an empty directory of the right name that
+/// held no run here is not evidence the library made it.
 fn clean_library_runs(paths: &config::ResolvedPaths, c: &Cleaner) -> Result<(), DevError> {
     let layout = layout::PbfhoggLayout::new(paths);
+    let root = layout::PbfhoggLayout::library_runs(layout.scratch());
+    match std::fs::symlink_metadata(&root) {
+        Ok(meta) if meta.is_dir() => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(_) => {
+            output::warn(&format!(
+                "left {} alone: the retired library root is not a real directory",
+                output::path(&root)
+            ));
+            return Ok(());
+        }
+        Err(e) => return Err(clean_io_error("cannot inspect", &root, &e)),
+    }
     let mut removed = 0usize;
     let mut scan = c.scans.borrow_mut();
     for scenario in layout.library_scenarios(&mut scan) {
+        let mut emptied = false;
         for run in layout::PbfhoggLayout::library_dirs(&scenario, &mut scan) {
-            removed += usize::from(c.guarded_dir(&run)?);
+            let gone = c.guarded_dir(&run)?;
+            emptied |= gone;
+            removed += usize::from(gone);
         }
         if !c.dry_run
+            && emptied
             && let Some(mut entries) = scan.read_dir(&scenario, &scenario)
         {
             match entries.next() {
+                // Not recursive: an entry that appeared since keeps it.
                 None => {
-                    c.guarded_dir(&scenario)?;
+                    c.dir_by(&scenario, |p| {
+                        crate::reservations::mutate(&[p], &[], || std::fs::remove_dir(p))
+                    })?;
                 }
                 Some(Err(e)) => scan.entry(&scenario, e),
                 Some(Ok(_)) => {}
@@ -602,9 +788,10 @@ fn clean_library_runs(paths: &config::ResolvedPaths, c: &Cleaner) -> Result<(), 
     }
     if removed > 0 {
         output::run_msg(&format!(
-            "{} {}",
+            "{} {} in {}",
             c.verb(),
-            output::count(removed, "library run directory")
+            output::count(removed, "library run directory"),
+            output::path(&root)
         ));
     }
     Ok(())

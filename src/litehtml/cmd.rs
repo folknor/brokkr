@@ -1315,14 +1315,13 @@ fn script_cache_key() -> String {
 
 /// Cache directories left by other brokkr builds' scripts, for `brokkr
 /// clean`. Only 32-hex-digit names are candidates (the names this module
-/// constructs); anything else under the root is not ours to remove.
-pub(crate) fn stale_script_cache_dirs() -> Vec<PathBuf> {
+/// constructs); anything else under the root is not ours to remove. A
+/// listing failure goes to the caller's `scan`, which reports it.
+pub(crate) fn stale_script_cache_dirs(scan: &mut crate::maintenance::ScanErrors) -> Vec<PathBuf> {
     let Ok(root) = script_cache_root() else {
         return Vec::new();
     };
-    let mut scan = crate::maintenance::ScanErrors::default();
     let Some(entries) = scan.read_dir(&root, &root) else {
-        scan.report("litehtml script cache scan", output::warn);
         return Vec::new();
     };
     let current = script_cache_key();
@@ -1350,7 +1349,6 @@ pub(crate) fn stale_script_cache_dirs() -> Vec<PathBuf> {
             Err(error) => scan.entry(&path, error),
         }
     }
-    scan.report("litehtml script cache scan", output::warn);
     stale
 }
 

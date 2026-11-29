@@ -643,15 +643,22 @@ fn run_project(
                 cargo
             };
             let cargo_swept = cargo.is_some();
+            // The cargo sweep is independent of the rest: its failure is
+            // reported after the routine clean has run, and an interrupt
+            // stops both.
+            let mut cargo_result = Ok(());
             if let Some(pkg) = cargo {
                 let pkg = pkg.unwrap_or_else(|| project.name().to_owned());
                 if dry_run {
                     output::run_msg(&format!("would run cargo clean -p {pkg}"));
                 } else {
-                    cargo_clean_package(build_root, &pkg)?;
+                    cargo_result = cargo_clean_package(build_root, &pkg);
                 }
             }
-            cmd_clean(
+            if let Err(DevError::Interrupted) = cargo_result {
+                return cargo_result;
+            }
+            let clean = cmd_clean(
                 dev_config,
                 project,
                 &detection.project_root,
@@ -663,7 +670,17 @@ fn run_project(
                     worktrees: worktrees || all,
                     dry_run,
                 },
-            )
+            );
+            match (clean, cargo_result) {
+                (Err(DevError::Interrupted), _) => Err(DevError::Interrupted),
+                (clean, Err(error)) => {
+                    if let Err(clean) = clean {
+                        output::warn(&clean.to_string());
+                    }
+                    Err(error)
+                }
+                (clean, Ok(())) => clean,
+            }
         }
         // ----- visual testing commands (litehtml + sluggrs) -----
         Command::Visual(cli::VisualCmd { args, litehtml }) => {
