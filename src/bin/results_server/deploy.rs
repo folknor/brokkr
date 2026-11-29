@@ -14,9 +14,7 @@
 //! bench requests, that the process stays up, or which build serves once
 //! overlapping deploys end.
 
-use std::fs::OpenOptions;
-use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -26,7 +24,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use ureq::http::Uri;
 
-use crate::{endpoint, identity, wire};
+use crate::{endpoint, fs_regular, identity, wire};
 
 /// Where the declaration lives, relative to the home directory.
 pub(crate) const DECLARATION: &str = ".config/brokkr-results-server/deploy.toml";
@@ -195,37 +193,26 @@ pub(crate) fn load(path: &Path) -> Result<Option<Declaration>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("cannot inspect {}: {e}", path.display())),
     }
-    // Nonblocking open also covers a FIFO substituted between inspection and open.
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let metadata = file
-        .metadata()
-        .map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
-    if !metadata.is_file() {
-        return Err(format!(
-            "{}: the deploy declaration must be a regular file",
-            path.display()
-        ));
-    }
-    let too_large = || {
-        format!(
-            "{}: the deploy declaration exceeds {DECLARATION_LIMIT} bytes",
-            path.display()
-        )
-    };
-    if metadata.len() > DECLARATION_LIMIT {
-        return Err(too_large());
-    }
-    let mut bytes = Vec::new();
-    file.take(DECLARATION_LIMIT + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    if !u64::try_from(bytes.len()).is_ok_and(|length| length <= DECLARATION_LIMIT) {
-        return Err(too_large());
-    }
+    // The type check precedes any readable open, so a FIFO, device or socket
+    // here, or behind a link here, is refused without being opened for I/O. Past the
+    // lstat above, NotFound is a link to nothing or a vanished file.
+    let bytes =
+        match fs_regular::read_regular(path, fs_regular::LeafSymlinks::Follow, DECLARATION_LIMIT) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                return Err(format!(
+                    "{}: the deploy declaration must be a regular file",
+                    path.display()
+                ));
+            }
+            Err(e) if fs_regular::is_over_limit(&e) => {
+                return Err(format!(
+                    "{}: the deploy declaration exceeds {DECLARATION_LIMIT} bytes",
+                    path.display()
+                ));
+            }
+            Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+        };
     let text =
         std::str::from_utf8(&bytes).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let declaration: DeclarationFile = toml::from_str(text).map_err(|e| {

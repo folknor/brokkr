@@ -24,6 +24,12 @@ mod store;
 #[path = "../../elf_section.rs"]
 mod elf_section;
 
+// Deploy reads its declaration through the regular-file opens brokkr's
+// `fs_probe` re-exports; the server uses only the bounded read.
+#[allow(dead_code)]
+#[path = "../../fs_regular.rs"]
+mod fs_regular;
+
 mod deploy;
 mod endpoint;
 mod http;

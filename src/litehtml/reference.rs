@@ -293,7 +293,7 @@ fn read_meta(
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return Ok(Err(format!("{META} is missing")));
         }
-        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+        Err(e) if crate::fs_probe::is_over_limit(&e) => {
             return Ok(Err(format!("{META} {e}")));
         }
         Err(e) => return Err(e.into()),

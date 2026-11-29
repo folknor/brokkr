@@ -1,6 +1,9 @@
 //! Descriptor-level filesystem and I/O probes.
+//!
+//! The regular-file opens live in `fs_regular.rs`, shared by path with the
+//! results-server bin, and are re-exported here; their tests stay here.
 
-use std::fs::{File, Metadata, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt as _, OpenOptionsExt as _};
@@ -11,95 +14,10 @@ use std::time::Duration;
 #[path = "process/pipe_capture.rs"]
 mod pipe_capture;
 
-/// How to open a symlink at the final path component.
-#[derive(Clone, Copy)]
-pub(crate) enum LeafSymlinks {
-    Follow,
-    Reject,
-}
+#[path = "fs_regular.rs"]
+mod regular;
 
-/// Open a regular file for reading. A non-regular entry (with `Reject`, a
-/// leaf symlink too) yields `None` without ever being opened for I/O, so a
-/// FIFO cannot block and a device driver or socket is never invoked.
-///
-/// The path is resolved once with `O_PATH`, and only a regular inode is
-/// reopened through `/proc/self/fd`; the returned metadata is the readable
-/// descriptor's. `NotFound` means only the path lookup missed; a failed
-/// reopen is an `Other` error naming the reopen.
-pub(crate) fn open_regular(
-    path: &Path,
-    symlinks: LeafSymlinks,
-) -> io::Result<Option<(File, Metadata)>> {
-    let Some((anchor, _)) = pin_regular(path, symlinks)? else {
-        return Ok(None);
-    };
-    let file = reopen_pinned(&anchor)?;
-    let meta = file.metadata()?;
-    Ok(Some((file, meta)))
-}
-
-/// Resolve `path` with `O_PATH`, which pins the inode without opening a FIFO
-/// or invoking a device driver, and keep it only when it is a regular file.
-fn pin_regular(path: &Path, symlinks: LeafSymlinks) -> io::Result<Option<(File, Metadata)>> {
-    let flags = libc::O_PATH
-        | match symlinks {
-            LeafSymlinks::Follow => 0,
-            LeafSymlinks::Reject => libc::O_NOFOLLOW,
-        };
-    let anchor = OpenOptions::new()
-        .read(true)
-        .custom_flags(flags)
-        .open(path)?;
-    let meta = anchor.metadata()?;
-    Ok(meta.is_file().then_some((anchor, meta)))
-}
-
-/// Reopen a pinned inode for reading. The procfs link resolves to the pinned
-/// inode itself, so a rename or replacement at the path cannot redirect it.
-fn reopen_pinned(anchor: &File) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(format!("/proc/self/fd/{}", anchor.as_raw_fd()))
-        .map_err(|e| io::Error::other(format!("cannot reopen the pinned file through procfs: {e}")))
-}
-
-/// Read a whole regular file of at most `limit` bytes. A non-regular entry
-/// (with `Reject`, a leaf symlink too) yields `None`; a longer file is an
-/// `InvalidData` error naming the limit, and no more than `limit` bytes are
-/// buffered.
-///
-/// The pin and reopen are `open_regular`'s, with the size checked on the
-/// pinned inode before any readable open, so an oversized file reports its
-/// size even when it could not be read. `NotFound` means only the path
-/// lookup missed, so a caller cannot mistake an existing file for an absent
-/// one.
-pub(crate) fn read_regular(
-    path: &Path,
-    symlinks: LeafSymlinks,
-    limit: u64,
-) -> io::Result<Option<Vec<u8>>> {
-    let Some((anchor, meta)) = pin_regular(path, symlinks)? else {
-        return Ok(None);
-    };
-    if meta.len() > limit {
-        return Err(over_limit(limit));
-    }
-    let mut file = reopen_pinned(&anchor)?;
-    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-    (&mut file).take(limit).read_to_end(&mut bytes)?;
-    if file.read(&mut [0])? != 0 {
-        return Err(over_limit(limit));
-    }
-    Ok(Some(bytes))
-}
-
-fn over_limit(limit: u64) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!("exceeds the {limit}-byte file limit"),
-    )
-}
+pub(crate) use regular::{LeafSymlinks, is_over_limit, open_regular, read_regular};
 
 /// Open a text input without waiting for a FIFO writer. Some text inputs
 /// deliberately resolve to a device such as /dev/null, so keep those reads.
@@ -218,8 +136,19 @@ mod tests {
                 .unwrap(),
             b"12345678"
         );
+        assert_eq!(
+            read_regular(&file, LeafSymlinks::Follow, 9)
+                .unwrap()
+                .unwrap(),
+            b"12345678"
+        );
         let error = read_regular(&file, LeafSymlinks::Follow, 7).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(is_over_limit(&error));
+        assert!(!is_over_limit(&io::Error::new(
+            io::ErrorKind::InvalidData,
+            "other"
+        )));
         let link = root.join("link");
         std::os::unix::fs::symlink(&file, &link).unwrap();
         assert!(

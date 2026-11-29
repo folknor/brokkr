@@ -12,10 +12,12 @@ Deploy covers the deploy subcommand.
 The server is a third bin target of this crate, beside `brokkr` and
 `brokkr-rustc-guard`, and like the guard it's self-contained. It includes
 `src/bench/store/` by path (`#[path = "../../bench/store/mod.rs"] mod
-store;`, which keeps the store's own submodules beside its `mod.rs`) and
-links nothing else of brokkr. The included copy has parts only brokkr uses
-(the read-only open, the local loader), so it takes
-`allow(dead_code, unused_imports)` on that module alone.
+store;`, which keeps the store's own submodules beside its `mod.rs`), and
+likewise `src/elf_section.rs` and `src/fs_regular.rs` (the
+regular-file opens brokkr's `fs_probe` re-exports), and links nothing else
+of brokkr. The included copies have parts only brokkr uses (the store's
+read-only open and local loader, the unbounded regular open), so they take a
+dead-code allowance on their own modules alone.
 
 It isn't a brokkr subcommand. A server is a long-running process with its
 own lifecycle, run by whoever hosts one, and brokkr's global lock, project
@@ -253,7 +255,10 @@ is written there rather than guessed here.
 
 The deadline uses the monotonic clock and counts from deploy startup. Deploy
 allows up to 5s to discover the declaration and its timeout. The loader
-opens it nonblocking and checks the open file is regular. It limits the
+resolves it with `O_PATH` and checks the inode is a regular file before any
+readable open, so a FIFO, device or socket at the path or behind a link is
+refused without being opened for I/O; it then reopens an accepted regular
+file through `/proc/self/fd`, so reading one needs procfs. It limits the
 declaration to 64 KiB and reads at most one extra byte to detect overflow.
 If loading exhausts the configured deadline, deploy stops there. Once the
 declaration is known, the remaining time covers the following operations.

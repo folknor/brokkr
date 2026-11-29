@@ -438,6 +438,19 @@ fn the_declaration_allows_regular_symlinks_and_refuses_fifos_and_oversized_files
     // SAFETY: path is NUL-terminated and lives through the call.
     assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
     assert!(deploy::load(&fifo).unwrap_err().contains("regular file"));
+
+    // A readable open of a socket fails with ENXIO, so only a type check
+    // before any open reports it as not a regular file. The scratch path can
+    // exceed SUN_LEN, so bind through a short procfs name for the directory.
+    use std::os::fd::AsRawFd as _;
+    let handle = std::fs::File::open(&dir).unwrap();
+    let short = format!("/proc/self/fd/{}/socket.toml", handle.as_raw_fd());
+    let _listener = std::os::unix::net::UnixListener::bind(short).unwrap();
+    let socket = dir.join("socket.toml");
+    assert!(deploy::load(&socket).unwrap_err().contains("regular file"));
+    let device = dir.join("device.toml");
+    std::os::unix::fs::symlink("/dev/null", &device).unwrap();
+    assert!(deploy::load(&device).unwrap_err().contains("regular file"));
 }
 
 #[test]
