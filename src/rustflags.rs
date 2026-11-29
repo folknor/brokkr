@@ -266,10 +266,14 @@ impl RustflagsEnv {
         let env = EffectiveEnv::new(&[]);
         match read_config_files_under(build_root, env) {
             Ok(files) => {
-                let host =
-                    crate::target_platform::CompilerHost::observe_triple(build_root, env, &files);
-                match target_triples_for_sink(host.as_deref(), &files, env) {
-                    Some(triples) => {
+                let cargo_host = || crate::target_platform::cargo_host(build_root, env).ok();
+                match target_triples_for_sink(&cargo_host, &files, env) {
+                    Some(mut triples) => {
+                        if triples.is_empty() {
+                            triples.extend(crate::target_platform::CompilerHost::observe_triple(
+                                build_root, env, &files,
+                            ));
+                        }
                         for triple in triples {
                             let key = target_rustflags_env_var(&triple);
                             if std::env::var_os(&key).is_some() {
@@ -1496,9 +1500,8 @@ fn decide_config_layer(
     if let Some(t) = target {
         return decide_config_platforms(kind, files, &[Platform::Target(t)], cargo_env);
     }
-    let observed = crate::target_platform::CompilerHost::observe(build_root, cargo_env, files);
-    let host = observed.triple();
-    let Some(triples) = target_triples_for_sink(host, files, cargo_env) else {
+    let cargo_host = || crate::target_platform::cargo_host(build_root, cargo_env).ok();
+    let Some(triples) = target_triples_for_sink(&cargo_host, files, cargo_env) else {
         return SinkDecision {
             sink: Sink::BuildConfig,
             last_cfg: None,
@@ -1506,31 +1509,37 @@ fn decide_config_layer(
             string_destination: None,
         };
     };
-    let platforms = host_build_platforms(&observed, &triples);
+    if triples.is_empty() {
+        let observed = crate::target_platform::CompilerHost::observe(build_root, cargo_env, files);
+        return decide_config_platforms(kind, files, &[observed.platform()], cargo_env);
+    }
+    let facts: Vec<_> = triples
+        .iter()
+        .map(|triple| {
+            crate::target_platform::TargetFacts::query(build_root, triple, cargo_env, files).ok()
+        })
+        .collect();
+    let platforms = configured_target_platforms(&triples, &facts);
     decide_config_platforms(kind, files, &platforms, cargo_env)
 }
 
-/// The platforms a host build's config layer is judged on: each configured
-/// triple, the observed host's facts for the one equal to its triple.
-///
-/// Never an empty list: an empty `all()` would read as a certain target
-/// layer. With no triple at all (a host whose `-vV` failed and no
-/// `build.target`) it is one platform with nothing decided.
-fn host_build_platforms<'a>(
-    observed: &'a crate::target_platform::CompilerHost,
+/// The platforms a build with configured targets is judged on: each
+/// triple with the chain's explicit-target facts, or nothing decided when
+/// its query failed. Never the implicit host's facts, even for a triple
+/// equal to the host's: Cargo asks a requested target with `--target`, and
+/// a wrapper may answer that differently. A build with no configured target
+/// is the observed host alone, which with a failed version query decides
+/// nothing; an empty list would read as a certain `all()` target layer.
+fn configured_target_platforms<'a>(
     triples: &'a [String],
+    facts: &'a [Option<crate::target_platform::TargetFacts>],
 ) -> Vec<Platform<'a>> {
-    if triples.is_empty() {
-        return vec![observed.platform()];
-    }
     triples
         .iter()
-        .map(|triple| {
-            if observed.triple() == Some(triple.as_str()) {
-                observed.platform()
-            } else {
-                Platform::Unknown(Some(triple))
-            }
+        .zip(facts)
+        .map(|(triple, facts)| match facts {
+            Some(facts) => Platform::Target(facts),
+            None => Platform::Unknown(Some(triple)),
         })
         .collect()
 }
@@ -2052,23 +2061,33 @@ fn target_rustflags_env_var(triple: &str) -> String {
 /// appends whitespace-split env entries to a configured array, treats a
 /// scalar as one target, and uses the canonical stem for JSON targets. This
 /// approximation takes the env list first, splits on commas, and uses a
-/// lexical stem. It also uses the compiler chain's host for `host-tuple`,
-/// which Cargo expands to the host it was itself built for; the two agree
-/// for a toolchain's own cargo and rustc. Changing these rules can move the injection
-/// between flag layers for valid configs and change a bench's inputs.
-/// Launch admission uses the shared input lookup and needs only presence.
-/// `None` here means the legacy placement cannot interpret the config shape.
+/// lexical stem, so it is exact only over the entries it decodes. An entry
+/// spelled `host-tuple` asks `cargo_host`, called only then, for the host
+/// Cargo was itself built for, which is what Cargo expands it to and need
+/// not be the rustc chain's host; an unanswered lookup makes the whole list
+/// `None`, since dropping the entry would let the rest decide for it.
+/// Changing these rules can move the injection between flag layers for
+/// valid configs and change a bench's inputs. Launch admission uses the
+/// shared input lookup and needs only presence. An empty list is the
+/// implicit host build (no target configured); `None` means the legacy
+/// placement cannot interpret the config shape.
 fn target_triples_for_sink(
-    host: Option<&str>,
+    cargo_host: &dyn Fn() -> Option<String>,
     files: &[(PathBuf, toml::Table)],
     cargo_env: EffectiveEnv<'_>,
 ) -> Option<Vec<String>> {
-    if let Some(targets) = cargo_env
+    let host = std::cell::OnceCell::new();
+    let host = || host.get_or_init(cargo_host).clone();
+    let host = &host as &dyn Fn() -> Option<String>;
+    if let Some(value) = cargo_env
         .get_os(BUILD_TARGET_ENV)
         .and_then(|value| value.into_string().ok())
-        .and_then(|value| parse_target_values(&value, host))
     {
-        return Some(targets);
+        match parse_target_values(&value, host) {
+            Err(Unresolved) => return None,
+            Ok(Some(targets)) => return Some(targets),
+            Ok(None) => {}
+        }
     }
     let mut merged: Option<Vec<String>> = None;
     let mut was_string: Option<bool> = None;
@@ -2083,52 +2102,56 @@ fn target_triples_for_sink(
         was_string = Some(is_string);
         match value {
             toml::Value::String(value) => {
-                merged = Some(parse_target_values(value, host).unwrap_or_default());
+                merged = Some(parse_target_values(value, host).ok()?.unwrap_or_default());
             }
             toml::Value::Array(values) => {
                 let targets = values
                     .iter()
                     .map(|value| value.as_str())
                     .collect::<Option<Vec<_>>>()?;
-                merged.get_or_insert_with(Vec::new).extend(
-                    targets
-                        .into_iter()
-                        .filter_map(|value| target_key_triple(value, host)),
-                );
+                let list = merged.get_or_insert_with(Vec::new);
+                for value in targets {
+                    list.extend(target_key_triple(value, host).ok()?);
+                }
             }
             _ => return None,
         }
     }
-    Some(
-        merged
-            .filter(|targets| !targets.is_empty())
-            .unwrap_or_else(|| host.into_iter().map(str::to_owned).collect()),
-    )
+    Some(merged.unwrap_or_default())
 }
 
-fn parse_target_values(value: &str, host: Option<&str>) -> Option<Vec<String>> {
-    let targets: Vec<String> = value
-        .split(',')
-        .filter_map(|value| target_key_triple(value, host))
-        .collect();
-    (!targets.is_empty()).then_some(targets)
+/// A `host-tuple` entry whose Cargo host could not be read.
+struct Unresolved;
+
+fn parse_target_values(
+    value: &str,
+    host: &dyn Fn() -> Option<String>,
+) -> Result<Option<Vec<String>>, Unresolved> {
+    let mut targets = Vec::new();
+    for value in value.split(',') {
+        targets.extend(target_key_triple(value, host)?);
+    }
+    Ok((!targets.is_empty()).then_some(targets))
 }
 
-fn target_key_triple(value: &str, host: Option<&str>) -> Option<String> {
+fn target_key_triple(
+    value: &str,
+    host: &dyn Fn() -> Option<String>,
+) -> Result<Option<String>, Unresolved> {
     let target = value.trim();
     if target.is_empty() {
-        return None;
+        return Ok(None);
     }
-    if target == "host-tuple" {
-        return host.map(str::to_owned);
+    if target == crate::target_platform::HOST_TUPLE {
+        return host().map(Some).ok_or(Unresolved);
     }
     let path = Path::new(target);
-    Some(
+    Ok(Some(
         path.file_stem()
             .and_then(std::ffi::OsStr::to_str)
             .unwrap_or(target)
             .to_owned(),
-    )
+    ))
 }
 
 /// The platform a cargo `[target.*]` selector is matched against.
@@ -2511,7 +2534,7 @@ mod tests {
     /// unmodelled rather than the host.
     #[test]
     fn build_target_merges_across_the_chain() {
-        let root = Some("x86_64-unknown-linux-gnu");
+        let root: &dyn Fn() -> Option<String> = &|| Some("x86_64-unknown-linux-gnu".to_owned());
         let none = EffectiveEnv::new(&[]);
         let arrays = vec![
             (
@@ -2541,6 +2564,42 @@ mod tests {
             ),
         ];
         assert_eq!(target_triples_for_sink(root, &mixed, none), None);
+    }
+
+    /// `host-tuple` is Cargo's own host, asked only when an entry names it;
+    /// an unanswered lookup leaves the whole list unmodelled.
+    #[test]
+    fn host_tuple_takes_cargos_host_or_leaves_the_list_unmodelled() {
+        let none = EffectiveEnv::new(&[]);
+        let files = vec![(
+            PathBuf::from("/a"),
+            doc("[build]\ntarget = [\"host-tuple\", \"wasm32-unknown-unknown\"]\n"),
+        )];
+        let asked = std::cell::Cell::new(0);
+        let cargo = || {
+            asked.set(asked.get() + 1);
+            Some("aarch64-unknown-linux-musl".to_owned())
+        };
+        assert_eq!(
+            target_triples_for_sink(&cargo, &files, none),
+            Some(vec![
+                "aarch64-unknown-linux-musl".into(),
+                "wasm32-unknown-unknown".into()
+            ])
+        );
+        assert_eq!(asked.get(), 1);
+        assert_eq!(target_triples_for_sink(&|| None, &files, none), None);
+        let plain = vec![(
+            PathBuf::from("/a"),
+            doc("[build]\ntarget = \"wasm32-unknown-unknown\"\n"),
+        )];
+        let never = || -> Option<String> { panic!("no host-tuple entry, no lookup") };
+        assert_eq!(
+            target_triples_for_sink(&never, &plain, none),
+            Some(vec!["wasm32-unknown-unknown".into()])
+        );
+        // No target configured is the implicit host build.
+        assert_eq!(target_triples_for_sink(&never, &[], none), Some(vec![]));
     }
 
     /// Two symlinked spellings of one file are two documents, each resolving
@@ -2802,11 +2861,10 @@ mod tests {
         let env = EffectiveEnv::new(&[]);
         // A failed `-vV` and no `build.target`: no triples to judge.
         let observed = crate::target_platform::CompilerHost::default();
-        let triples = target_triples_for_sink(observed.triple(), &files, env).unwrap();
+        let triples = target_triples_for_sink(&|| None, &files, env).unwrap();
         assert!(triples.is_empty());
-        let platforms = host_build_platforms(&observed, &triples);
-        assert_eq!(platforms.len(), 1);
-        let decision = decide_config_platforms(FlagKind::Rustc, &files, &platforms, env);
+        let decision =
+            decide_config_platforms(FlagKind::Rustc, &files, &[observed.platform()], env);
         assert_eq!(decision.sink, Sink::BuildConfig);
         assert!(!decision.certain);
     }

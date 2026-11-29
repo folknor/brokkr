@@ -18,7 +18,7 @@
 //! different wrapper already configured (sccache, say) is reported, never
 //! overwritten - chaining wrappers is a decision for a human.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use crate::build_info::companions::{GUARD, sibling_bin_dir};
@@ -333,15 +333,17 @@ enum GuardProbe {
     Stale(String),
 }
 
-/// Exec the enrolled guard's handshake, bounded so an old guard that
-/// misparses the flag - or one blocked on a draining compile lease - becomes
-/// a distinct warning rather than a hang.
-fn probe_guard(wrapper: &str) -> GuardProbe {
+/// Exec a guard's handshake, bounded so an old guard that misparses the
+/// flag - or one blocked on a draining compile lease - becomes a distinct
+/// warning rather than a hang. The enrolment check runs it from `/` with
+/// brokkr's environment; a routed guard runs from the root and under the
+/// environment its chain would.
+fn probe_guard(wrapper: &str, cwd: &Path, env: &[(&str, &str)]) -> GuardProbe {
     let capture = output::run_captured_with_env_and_deadline(
         wrapper,
         &[GUARD_INFO_ARG],
-        std::path::Path::new("/"),
-        &[],
+        cwd,
+        env,
         GUARD_PROBE_TIMEOUT,
         None,
         crate::shutdown::ChildIsolation::Inherit,
@@ -381,6 +383,13 @@ fn interpret_handshake(capture: &output::CapturedOutput) -> GuardProbe {
     };
     // The reply identifies the guard's advertised version. Compile admission
     // happens in the wrapper when it checks the lease and capability.
+    //
+    // The capability list after the number is deliberately not read: the
+    // number names the required behaviour, so a guard answering this
+    // protocol has every capability it implies, and comparing the list
+    // would only check two claims of the same program against each other.
+    // What the guard actually does is what the decision probe script check
+    // exercises.
     if proto == GUARD_PROTOCOL {
         GuardProbe::Current
     } else {
@@ -391,11 +400,23 @@ fn interpret_handshake(capture: &output::CapturedOutput) -> GuardProbe {
 /// The stale-guard warning for the enrolled wrapper, or `None` when the
 /// enrolled guard is current or no brokkr guard is enrolled at all (an
 /// unenrolled or foreign wrapper is `brokkr guard`'s business, not a
-/// per-command warning).
+/// per-command warning). A Cargo home config that cannot be read or decoded
+/// is a warning of its own, not a silent pass.
 fn stale_warning() -> Option<String> {
-    let config_path = cargo_config_path().ok()?;
-    let (doc, _) = load_doc(&config_path).ok()?;
-    let wrapper = configured_wrapper(&doc, &config_path).ok()??;
+    let enrolled = cargo_config_path().and_then(|config_path| {
+        let (doc, _) = load_doc(&config_path)?;
+        Ok(configured_wrapper(&doc, &config_path)?.map(str::to_owned))
+    });
+    let wrapper = match enrolled {
+        Ok(Some(wrapper)) => wrapper,
+        Ok(None) => return None,
+        Err(error) => {
+            return Some(format!(
+                "cannot check the rustc guard enrolled in Cargo's home config: {error}"
+            ));
+        }
+    };
+    let wrapper = wrapper.as_str();
     let install_path = guard_bin_path().ok();
     let ownership = classify_wrapper(Some(wrapper), install_path.as_deref());
     let belongs_to_brokkr = matches!(
@@ -411,7 +432,7 @@ fn stale_warning() -> Option<String> {
         "run `brokkr guard --remove` to clear the other install's path, then `brokkr guard --install` here"
             .to_owned()
     };
-    match probe_guard(wrapper) {
+    match probe_guard(wrapper, Path::new("/"), &[]) {
         GuardProbe::Current => None,
         GuardProbe::Mismatch(proto) => Some(format!(
             "the enrolled rustc guard speaks protocol {proto}, this brokkr expects {GUARD_PROTOCOL} - \
@@ -428,13 +449,133 @@ fn stale_warning() -> Option<String> {
 /// nothing forces them to, and a half-upgraded pair fails in ways that read
 /// as anything but staleness. Detection at the moment checked, not a
 /// guarantee against replacement afterwards; never fails the run.
-pub fn warn_if_guard_stale() {
+///
+/// The enrolment is one check per process. The guards Cargo would route
+/// through for `build_root` under the process environment are checked too
+/// ([`check_routed`], reached through the chain [`CargoProbe`] builds), and
+/// so is every chain brokkr's own compiler probes build later with a lane's
+/// environment. A Cargo launch that builds no probe (a lane's own Cargo
+/// build) is not checked beyond these.
+///
+/// [`CargoProbe`]: crate::target_platform::CargoProbe
+pub fn warn_if_guard_stale(build_root: &Path) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         if let Some(warning) = stale_warning() {
             output::warn(&warning);
         }
     });
+    let env = crate::rustflags::EffectiveEnv::new(&[]);
+    let probe = crate::rustflags::read_config_files_under(build_root, env).and_then(|files| {
+        crate::target_platform::CargoProbe::for_files(build_root, env, &files).map(drop)
+    });
+    if let Err(error) = probe {
+        say_once(format!(
+            "cannot check the rustc wrappers Cargo selects in {}: {error}",
+            crate::output::path(build_root)
+        ));
+    }
+}
+
+/// Warn with `message` unless this process has already said it, so one
+/// stale guard reached by many probes is named once.
+fn say_once(message: String) {
+    static SAID: std::sync::Mutex<std::collections::BTreeSet<String>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut said = SAID
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !said.contains(&message) {
+        output::warn(&message);
+        said.insert(message);
+    }
+}
+
+/// What a wrapper word in a compiler chain resolves to, by the lookup the
+/// spawn will make: a path spelling against `root`, a bare name on `path`.
+fn resolve_routed(program: &OsStr, root: &Path, path: Option<&OsStr>) -> Result<PathBuf, String> {
+    let name = program
+        .to_str()
+        .ok_or_else(|| format!("{} is not UTF-8", program.to_string_lossy()))?;
+    crate::process::spawn::lookup_executable(name, root, path)
+}
+
+/// Whether a routed wrapper is a brokkr guard: its spelling, resolved path or
+/// that path's final target is named [`GUARD`], or it is this install's guard
+/// file. A guard behind another name and another file is not recognised.
+fn is_brokkr_guard(spelling: &OsStr, resolved: Option<&Path>) -> bool {
+    let named = |path: &Path| path.file_name() == Some(OsStr::new(GUARD));
+    if named(Path::new(spelling)) {
+        return true;
+    }
+    let Some(resolved) = resolved else {
+        return false;
+    };
+    let canonical = std::fs::canonicalize(resolved).ok();
+    if named(resolved) || canonical.as_deref().is_some_and(named) {
+        return true;
+    }
+    let install = guard_bin_path()
+        .ok()
+        .and_then(|p| std::fs::canonicalize(p).ok());
+    install.is_some() && install == canonical
+}
+
+/// Check one wrapper word a compiler chain will run, when it is a brokkr
+/// guard: handshake the selected spelling from `root` under `env` (the
+/// chain's own child environment, `None` when it is not plain text), and
+/// warn once per distinct message on a mismatch, a failed handshake or a
+/// guard that cannot be found. `source` names where the selection came from,
+/// and the advice is about that selection: Cargo-home enrolment commands
+/// would not touch a guard a lane's environment or a project config names.
+/// Point in time, and static: an outer wrapper that changes the cwd, PATH
+/// or the inner word can run something else.
+pub(crate) fn check_routed(
+    program: &OsStr,
+    source: &str,
+    root: &Path,
+    env: Option<Vec<(&str, &str)>>,
+) {
+    let path = match &env {
+        Some(pairs) => match pairs.iter().rev().find(|(k, _)| *k == "PATH") {
+            Some((_, value)) => Some(OsString::from(value)),
+            None => std::env::var_os("PATH"),
+        },
+        None => None,
+    };
+    let resolved = env
+        .as_ref()
+        .map(|_| resolve_routed(program, root, path.as_deref()));
+    let found = resolved.as_ref().and_then(|r| r.as_ref().ok());
+    if !is_brokkr_guard(program, found.map(PathBuf::as_path)) {
+        return;
+    }
+    let spelling = program.to_string_lossy();
+    let advice = format!("install a current brokkr guard there or change {source}");
+    let (Some(env), Some(resolved)) = (env, resolved) else {
+        say_once(format!(
+            "cannot check the rustc guard {spelling} selected by {source}: its environment is not plain text"
+        ));
+        return;
+    };
+    if let Err(why) = resolved {
+        say_once(format!(
+            "the rustc guard {spelling} selected by {source} cannot be run: {why} - {advice}"
+        ));
+        return;
+    }
+    let Some(text) = program.to_str() else {
+        return;
+    };
+    match probe_guard(text, root, &env) {
+        GuardProbe::Current => {}
+        GuardProbe::Mismatch(proto) => say_once(format!(
+            "the rustc guard {spelling} selected by {source} speaks protocol {proto}, this brokkr expects {GUARD_PROTOCOL} - {advice}"
+        )),
+        GuardProbe::Stale(why) => say_once(format!(
+            "the rustc guard {spelling} selected by {source} {why} - {advice}"
+        )),
+    }
 }
 
 fn status(config_path: &std::path::Path) -> Result<(), DevError> {
@@ -482,9 +623,18 @@ fn status(config_path: &std::path::Path) -> Result<(), DevError> {
 /// An individual launch may add command-line config or change its environment.
 fn report_effective_wrappers() {
     let env = crate::rustflags::EffectiveEnv::new(&[]);
-    let files = std::env::current_dir()
-        .map_err(DevError::from)
-        .and_then(|cwd| crate::rustflags::read_config_files_under(&cwd, env));
+    let cwd = std::env::current_dir().map_err(DevError::from);
+    let files = cwd
+        .as_ref()
+        .map_err(|e| DevError::Config(e.to_string()))
+        .and_then(|cwd| crate::rustflags::read_config_files_under(cwd, env));
+    // Building the chain checks each brokkr guard it routes through
+    // (`check_routed`), handshaking the executable Cargo would run.
+    if let (Ok(cwd), Ok(files)) = (&cwd, &files)
+        && let Err(error) = crate::target_platform::CargoProbe::for_files(cwd, env, files)
+    {
+        output::guard_msg(&format!("effective compiler chain unavailable: {error}"));
+    }
     let files = match files {
         Ok(files) => files,
         Err(error) => {
@@ -522,7 +672,7 @@ fn report_configured_guard(config_path: &Path, wrapper: &str, heading: &str, upd
         );
         return;
     }
-    match probe_guard(wrapper) {
+    match probe_guard(wrapper, Path::new("/"), &[]) {
         GuardProbe::Current => {
             output::guard_msg(&format!("guard protocol {GUARD_PROTOCOL}: current"));
         }
@@ -601,6 +751,27 @@ mod tests {
             ));
             assert_eq!(std::fs::read_to_string(&path).unwrap(), concurrent);
         }
+    }
+
+    #[test]
+    fn a_routed_guard_is_recognised_by_its_name_or_its_target() {
+        let dir = crate::test_scratch::scratch("guard", "routed_recognition");
+        let guard = dir.join(GUARD);
+        std::fs::write(&guard, "").unwrap();
+        let alias = dir.join("rustc-fence");
+        std::os::unix::fs::symlink(&guard, &alias).unwrap();
+        let other = dir.join("sccache");
+        std::fs::write(&other, "").unwrap();
+        assert!(is_brokkr_guard(OsStr::new(GUARD), None));
+        assert!(is_brokkr_guard(alias.as_os_str(), Some(&alias)));
+        assert!(!is_brokkr_guard(other.as_os_str(), Some(&other)));
+        assert!(!is_brokkr_guard(OsStr::new("not-brokkr-rustc-guard"), None));
+        // A bare name resolves on the chain's PATH, from the root.
+        let path = std::env::join_paths([&dir]).unwrap();
+        assert_eq!(
+            resolve_routed(OsStr::new("missing-tool"), &dir, Some(&path)).ok(),
+            None
+        );
     }
 
     #[test]

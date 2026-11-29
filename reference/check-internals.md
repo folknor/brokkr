@@ -1057,8 +1057,18 @@ key can replace it there.
 The guard answers `brokkr-rustc-guard --brokkr-guard-info` with a protocol
 number. It recognizes the flag before any lease or lock access, so the answer
 comes even when the lock infrastructure is wedged. brokkr compares it against
-`guard::GUARD_PROTOCOL` at `brokkr guard` status, and once per locked command
-after acquisition.
+`guard::GUARD_PROTOCOL` for two different facts. Enrolment is the Cargo-home
+`build.rustc-wrapper` `brokkr guard` edits, checked at status and once per
+process after acquisition. Routing is any brokkr guard a compiler chain
+selects: `guard::check_routed` runs for every wrapper word whenever a
+`CargoProbe` is built (each brokkr compiler query, the base chain after every
+fresh acquisition, and status), resolving the word the way the spawn will (a
+path against the root, a bare name on the chain's `PATH`), recognising a guard
+by its name, its resolved target's name or this install's file, and
+handshaking that spelling from the root under the chain's environment. Its
+warnings name the selection's source and are deduplicated by text. The
+capability list after the number is not read: the number names the
+behaviour, so it implies the list.
 
 brokkr warns, and never fails, on a mismatch or on a guard that doesn't speak
 the handshake. An old guard treats the flag as the executable to wrap and dies
@@ -1652,7 +1662,16 @@ was the live layer would demote it and drop the project's flags.
 
 The target layer is judged per triple the invocation builds for: a sweep's
 `target`, else `build.target` or `CARGO_BUILD_TARGET`, else the host. A
-`cfg(...)` table is judged with the host's values only for the host triple.
+configured triple is judged on the chain's `--target` answer for it
+(`TargetFacts::query`), even one equal to the host's, since Cargo asks a
+requested target with `--target` and a wrapper may answer that differently;
+a failed query leaves its selectors undecided. Only a build with no
+configured target is judged on the host's values. A `host-tuple` entry is
+the host Cargo was built for, read from `cargo -vV` only when an entry names
+it (`target_platform::cargo_host`); an unanswered read leaves the whole
+target list unmodelled, never the remaining entries deciding alone. A scalar
+is still split on commas, so the decoding is exact only over the entries it
+decodes.
 
 The host is what cargo matches its host tables against, the compiler's own
 answer, so brokkr observes it once per decision through the chain cargo
@@ -1673,8 +1692,7 @@ observation; `strip_rustflags` runs inside lock acquisition, where no
 compiler may run under the exclusive compile lease, so it attributes no
 source switch.
 
-For an ambient cross triple, only a selector needing no platform fact
-(`cfg(all())`) decides anything. One `--config` key serves the whole
+One `--config` key serves the whole
 invocation, so brokkr chooses a target key only when the target layer
 is live for every triple; triples that disagree get `build.rustflags`, on the
 inert side. A set-but-empty `CARGO_TARGET_TRIPLE_RUSTFLAGS` doesn't make the
@@ -2243,9 +2261,12 @@ Planning turns it into the concrete triple the `PlannedSweep` holds
 production path from a declaration to a planned sweep, used by
 `resolve_invocation_sweeps` for `check`, by its lint lanes after cadence, by
 `brokkr clippy`, and by `brokkr test`'s sweep decision. A template takes the
-architecture of the host triple reported by the compiler cargo would run under
-the sweep's composed env, read through `cargo::rustc::load_selected`. A
-literal is itself and probes nothing. Every consumer reads the concrete triple
+architecture of the host triple reported by the compiler chain cargo would
+run under the sweep's composed env, wrappers and Cargo config `[env]`
+included (`CargoProbe::host_triple`). `host-tuple` takes the host line of
+`cargo -vV` under that env (`target_platform::cargo_host`), since Cargo
+expands it to the host it was built for. Any other literal is itself and
+probes nothing. Every consumer reads the concrete triple
 through `PlannedSweep::target`. The spelling stays on the declaration
 (`SweepDecl::target_spec`, still reachable through the planned sweep's
 deref), which nothing past planning reads.
@@ -2267,17 +2288,24 @@ string, refuses the sweep
 rather than falling through to a farther file. `CARGO_BUILD_RUSTC` is the
 config-env layer of `build.rustc`, so a non-UTF-8 value takes the file's
 string, anchored at the working directory, and refuses the sweep when no
-file sets one, while a non-UTF-8 `RUSTC` is ignored. brokkr runs these queries
-directly, without Cargo's wrappers or config `[env]`, so a wrapper that
-changes the sysroot can produce a different runtime libdir in Cargo:
+file sets one, while a non-UTF-8 `RUSTC` is ignored. The libdir query runs
+that compiler directly, without Cargo's wrappers or config `[env]`, since
+Cargo never sends a standalone `--print target-libdir` and deriving it from a
+wrapped `--print=sysroot` loses the layouts below; so a wrapper that switches
+toolchains can make the libdir, and the install check, describe another
+toolchain. The cfg query goes through the chain:
 
 - `--print target-libdir --target` gives its libdir, which must exist: rustc
   names it whether or not the standard library is installed, and reading it
   rather than deriving `lib/rustlib/<triple>/lib` from the sysroot keeps a
   `lib64` or relative libdir layout. A missing directory is an install
   instruction; any other failure to inspect it is reported as itself.
-- `rustc --print cfg --target` gives the triple's cfg facts. A report line
-  that is neither a bare name nor `name="value"` refuses.
+- the chain's `- --crate-name ___ --print=cfg --target TRIPLE`, with
+  `RUSTC_LOG` removed after `[env]` as Cargo's target-info query removes it,
+  gives the triple's cfg facts. A report line that is neither a bare name nor
+  `name="value"` refuses. A wrapper that switches compilers only on Cargo's
+  full target-info battery answers this subset from another compiler, the
+  risk the host probe takes too.
 
 brokkr reads libdir reports as Unix paths, a relative one taken against the
 build root, and rejects empty or whitespace-only reports. The embedded nextest engine takes UTF-8 libdirs, so
@@ -2340,11 +2368,11 @@ Executing the lane's binaries decides, and the spawn error names the file and
 the OS error.
 
 What brokkr says instead is a fact. `announce_target_hosts`
-(`src/check_cmd/prepare.rs`) compares `rustc --print cfg` with and without
-`--target` from the selected compiler, on `target_os`, `target_arch`,
+(`src/check_cmd/prepare.rs`) compares one chain's stdin `--print=cfg` with
+and without `--target`, wrappers and Cargo config `[env]` included, on `target_os`, `target_arch`,
 `target_pointer_width` and `target_endian` (`target_platform::differing_host`).
 For each lane the test selection attempts whose facts differ, it narrates one
-line naming the sweep, the triple and the compiler host.
+line naming the sweep, the triple and that chain's host triple.
 
 `plan_check` says it after selection, so the audit shows it, and a disabled
 test phase, an excluded lane or a lint lane says nothing. `brokkr test` says

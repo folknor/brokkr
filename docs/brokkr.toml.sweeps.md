@@ -404,9 +404,9 @@ target = "{host_arch}-unknown-linux-musl"
 ```
 
 `{host_arch}` is the architecture component of the host triple, from the
-`host:` line of `rustc -vV`. brokkr queries the compiler selected under the
-sweep's env directly, as it does in target preflight (see below). These
-queries skip Cargo's wrappers and Cargo config `[env]`. On an x86_64 host
+`host:` line of `rustc -vV`. brokkr asks the compiler chain Cargo runs under
+the sweep's env: Cargo's wrappers and Cargo config `[env]` included, as
+Cargo asks it. On an x86_64 host
 the sweep above is `x86_64-unknown-linux-musl`, and on an aarch64 host it is
 `aarch64-unknown-linux-musl`. The component is the triple's first one as
 spelled, so an armv7 host yields `armv7-unknown-linux-musl`, which is no
@@ -418,6 +418,10 @@ shape, the cargo argv, `check --audit` and every phase see it, so it dedupes
 with a literal entry naming the same triple. A compiler that can't report its
 host fails the run, naming the sweep. `{host_arch}` works the same in a
 `[[lint_sweep]]`.
+
+`target = "host-tuple"`, Cargo's own placeholder, resolves the same way to
+the host Cargo itself was built for, from the `host:` line of `cargo -vV`
+under the sweep's env, which is what Cargo expands it to.
 
 ### Target execution
 
@@ -463,7 +467,11 @@ treatment.
 
 Before anything builds, each test lane resolves the triple against the
 compiler cargo would use under the sweep's env: `RUSTC`, `CARGO_BUILD_RUSTC`,
-`build.rustc`, then `rustc`. The test lanes' preflight refuses:
+`build.rustc`, then `rustc`. The cfg facts come through Cargo's wrappers and
+Cargo config `[env]`; the library directory comes from that compiler
+directly, since Cargo never asks a wrapper for it, so a wrapper that switches
+toolchains can make the install check describe another toolchain. The test
+lanes' preflight refuses:
 
 - a triple the toolchain has no standard library for
   (`rustup target add TRIPLE`)
@@ -487,7 +495,9 @@ the same goes for a sweep's `rustflags`, the `[lints] allow` flags, and the
 cfg entries placed in rustdocflags.
 
 brokkr matches `[target.'cfg(...)']` tables against the triple's facts from
-`rustc --print cfg --target`. The report must include a target architecture.
+the chain's `--print=cfg --target` answer, asked in the stdin shape Cargo
+sends. A wrapper that switches compilers only on Cargo's full target-info
+query answers that shape from another compiler. The report must include a target architecture.
 brokkr uses the names the triple alone fixes:
 `target_arch`, `target_os`, `target_family`, `target_env`, `target_vendor`,
 `target_abi`, `target_pointer_width`, `target_endian`, `unix` and `windows`.

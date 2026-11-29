@@ -580,8 +580,9 @@ pub(crate) fn plan_sweep(
 
 /// The concrete triple a declaration's `target` names here. A literal is
 /// itself, with nothing probed; a `{host_arch}` template asks the compiler
-/// cargo would run under the sweep's own env (profile env and `--env`
-/// overrides already composed into it) for its host triple.
+/// chain cargo would run under the sweep's own env (profile env and `--env`
+/// overrides already composed into it) for its host triple, and Cargo's
+/// `host-tuple` asks that env's cargo for the host it was built for.
 fn resolve_target(
     project_root: &Path,
     declaration: &SweepDecl,
@@ -598,12 +599,13 @@ fn resolve_target(
     let files = crate::rustflags::read_config_files_under(project_root, effective)?;
     spec.resolve(project_root, effective, &files)
         .map(Some)
-        .map_err(|e| {
-            DevError::Config(format!(
+        .map_err(|e| match e {
+            DevError::Interrupted => DevError::Interrupted,
+            e => DevError::Config(format!(
                 "sweep '{}': cannot resolve `target = {:?}`: {e}",
                 declaration.label,
                 spec.configured()
-            ))
+            )),
         })
 }
 

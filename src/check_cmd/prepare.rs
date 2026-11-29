@@ -232,7 +232,16 @@ pub(crate) fn resolve_sweep_target(
     let effective = rustflags::EffectiveEnv::new(&env_refs);
     crate::target_platform::SweepTarget::resolve(project_root, triple, effective, chain.files()?)
         .map(Some)
-        .map_err(|e| DevError::Config(format!("sweep '{}': {e}", sweep.label)))
+        .map_err(|e| sweep_error(&sweep.label, e))
+}
+
+/// A sweep probe's failure as a config error naming the sweep; an
+/// interruption stays one, so a stop is not reported as a bad config.
+fn sweep_error(label: &str, error: DevError) -> DevError {
+    match error {
+        DevError::Interrupted => DevError::Interrupted,
+        other => DevError::Config(format!("sweep '{label}': {other}")),
+    }
 }
 
 /// The sweep triple's cfg facts from the toolchain cargo picks under the
@@ -267,7 +276,7 @@ fn with_sweep_toolchain<T>(
     let files = rustflags::read_config_files_under(project_root, effective)?;
     query(project_root, triple, effective, &files)
         .map(Some)
-        .map_err(|e| DevError::Config(format!("sweep '{}': {e}", sweep.label)))
+        .map_err(|e| sweep_error(&sweep.label, e))
 }
 
 /// The planning line for a tested lane whose target differs from the compiler

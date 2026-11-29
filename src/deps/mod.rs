@@ -14,7 +14,7 @@ use serde::Serialize;
 use crate::cargo::metadata::{self, Projection, Query};
 use crate::error::DevError;
 use crate::rustflags::{self, EffectiveEnv, Platform};
-use crate::target_platform::{CargoProbe, TargetFacts};
+use crate::target_platform::CargoProbe;
 
 mod ccu;
 mod duplicate_version;
@@ -195,15 +195,15 @@ fn project_metadata(
     let env = EffectiveEnv::new(&[]);
     let probes = (|| {
         let files = rustflags::read_config_files_under(root, env)?;
+        // One chain for the triple and its facts, with the `[env]` of the
+        // files just read, not a second discovery. Without a target the
+        // facts are the implicit host's, asked without `--target`.
+        let probe = CargoProbe::for_files(root, env, &files)?;
         let triple = match target {
             Some(triple) => triple.to_owned(),
-            None => {
-                // The `[env]` of the files just read, not a second discovery.
-                let config_env = rustflags::merged_config_env(&files)?;
-                CargoProbe::new(root, env, &files, &config_env)?.host_triple()?
-            }
+            None => probe.host_triple()?,
         };
-        let facts = TargetFacts::query(root, &triple, env, &files);
+        let facts = probe.facts(&triple, target.is_some());
         Ok((triple, facts))
     })();
     let (triple, facts) = match probes {

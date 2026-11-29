@@ -18,19 +18,9 @@ pub(crate) struct RustcInfo {
 
 static CACHE: OnceLock<ProbeCache<(ProbeContext, Vec<OsString>), RustcInfo>> = OnceLock::new();
 
-/// The `-vV` report of one compiler chosen by cargo's own precedence (a
-/// sweep's `RUSTC`, `build.rustc`, else the `rustc` a rustup proxy selects
-/// from `root`), with no wrappers.
-pub(crate) fn load_selected(
-    root: &Path,
-    program: &OsStr,
-    env: &[(&str, &str)],
-) -> Result<Arc<RustcInfo>, DevError> {
-    load_chain(root, &[program.to_owned()], env)
-}
-
-/// As [`load_selected`], through a wrapper chain as cargo runs it: `chain`'s
-/// first word is spawned with the rest, then `-vV`, as arguments.
+/// The `-vV` report of the compiler chain cargo runs (wrappers, then the
+/// compiler cargo's precedence selects): `chain`'s first word is spawned
+/// with the rest, then `-vV`, as arguments.
 /// Reuse a successful report for the same root, command, environment and
 /// visible executable identities. A rustup proxy or wrapper can dispatch to
 /// another file without changing its own identity. Callers editing those
@@ -95,6 +85,19 @@ pub(crate) fn capture(
     env: &[(&str, &OsStr)],
     full: Option<&crate::process::spawn::FullEnv>,
 ) -> Result<output::CapturedOutput, DevError> {
+    capture_unsetting(root, program, args, env, full, &[])
+}
+
+/// [`capture`] with `unset` removed from the child after `env` is applied,
+/// as Cargo removes `RUSTC_LOG` from its target-info query after `[env]`.
+pub(crate) fn capture_unsetting(
+    root: &Path,
+    program: &OsStr,
+    args: &[&OsStr],
+    env: &[(&str, &OsStr)],
+    full: Option<&crate::process::spawn::FullEnv>,
+    unset: &[&str],
+) -> Result<output::CapturedOutput, DevError> {
     use crate::process::spawn::ChildPolicy;
     use crate::shutdown::ChildIsolation;
 
@@ -104,10 +107,26 @@ pub(crate) fn capture(
         None => ChildPolicy::plain_capture(program, root, env),
     };
     cmd.inner.args(args);
+    for key in unset {
+        cmd.inner.env_remove(key);
+    }
     // A probe reads no input. The stdin `-` shape Cargo's cfg query uses
     // makes rustc read to EOF first, so an inherited terminal would stall it.
     cmd.inner.stdin(std::process::Stdio::null());
     output::child::run_captured_full_env(cmd, None, isolation, output::child::ChildOptions::DEFAULT)
+}
+
+/// The host Cargo itself was built for, from the `host:` line of `cargo
+/// -vV`: what Cargo expands a `host-tuple` target to (its compile-time
+/// `RUST_HOST_TARGET`), which need not be the rustc chain's host. Spawned as
+/// the literal `cargo` brokkr launches, from `root`, under `env`.
+pub(crate) fn cargo_host(
+    root: &Path,
+    env: &[(&str, &OsStr)],
+    full: Option<&crate::process::spawn::FullEnv>,
+) -> Result<String, DevError> {
+    let captured = capture(root, OsStr::new("cargo"), &[OsStr::new("-vV")], env, full)?;
+    Ok(parse_captured("cargo", &captured)?.host)
 }
 
 pub(crate) fn parse_captured(

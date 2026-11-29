@@ -641,7 +641,13 @@ behind the guard. A `--print` request that requires compilation still needs
 compile admission. brokkr's own host probes run through the whole wrapper
 chain and need a guard of protocol 3 or later. `brokkr guard`, and the
 first lock acquisition of each brokkr process, warn about an older guard
-enrolled in cargo's home config; one selected another way isn't checked.
+enrolled in cargo's home config, or a home config they can't read. Each lock
+acquisition, `brokkr guard`, and every compiler query brokkr itself sends
+through Cargo's wrapper chain also check a brokkr guard that chain selects
+some other way: by `RUSTC_WRAPPER` or `RUSTC_WORKSPACE_WRAPPER`, a project
+`.cargo` config or a sweep's `env`. Each warning names the selection and is
+said once. A guard reached only by a lane's own Cargo build, with no brokkr
+query through the same chain, isn't checked.
 
 The guard follows these rules:
 

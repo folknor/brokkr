@@ -185,7 +185,7 @@ fn host_drain() -> Result<Option<OwnedFd>, DevError> {
 fn host_after_fresh_hold(build_root: &crate::project::BuildRoot) {
     crate::stray::reap_after_lock(build_root);
     crate::test_orphans::reap_after_lock();
-    crate::guard::warn_if_guard_stale();
+    crate::guard::warn_if_guard_stale(build_root.as_path());
     crate::serve::warn_if_live();
 }
 

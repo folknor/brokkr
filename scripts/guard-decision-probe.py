@@ -242,6 +242,122 @@ def verify_case(case, status, stdout, stderr):
         raise ValueError(f"expected compiler observation {expected!r}, got {actual!r}")
 
 
+FIXTURE_CRATE = "guard_fixture_crate"
+# Ancestor Cargo config keys the real-Cargo stage cannot override: the stage
+# sets RUSTC and both wrapper variables, which outrank build.rustc and the
+# wrapper keys, but no variable can unset build.target. Other keys only add
+# flags the classifier reads.
+INTRUDING_KEYS = ("target",)
+
+
+def resolve_tool(name, owner):
+    """The executable the real launch would run, a rustup proxy resolved to the
+    selected toolchain's file from this checkout, so replacing HOME later
+    cannot change it."""
+    found = shutil.which(name)
+    if found is None:
+        raise ValueError(f"{name} is not on PATH")
+    found = pathlib.Path(found)
+    rustup = found.with_name("rustup")
+    if rustup.exists() and os.path.samefile(found, rustup):
+        code, stdout, stderr = capture(
+            [str(rustup), "which", name], dict(os.environ), owner, timeout=CASE_TIMEOUT,
+        )
+        if code:
+            raise ValueError(f"rustup which {name} failed (exit {code})\n{stderr}")
+        found = pathlib.Path(stdout.decode().strip())
+    return found.resolve(strict=True)
+
+
+def refuse_intruding_ancestors(cwd):
+    import tomllib
+    for directory in [cwd, *cwd.parents]:
+        for name in ("config", "config.toml"):
+            path = directory / ".cargo" / name
+            if not path.is_file():
+                continue
+            try:
+                build = tomllib.loads(path.read_text(encoding="utf-8")).get("build", {})
+            except (OSError, ValueError) as error:
+                raise ValueError(f"cannot read ancestor Cargo config {path}: {error}") from error
+            if isinstance(build, dict) and any(key in build for key in INTRUDING_KEYS):
+                raise ValueError(
+                    f"ancestor Cargo config {path} sets build compiler or target keys "
+                    "the real-Cargo stage cannot unset"
+                )
+
+
+def real_cargo_stage(guard, plan, home, owner):
+    """Drive the guard with real Cargo through a nested wrapper chain: the guard
+    as rustc-wrapper, a recording pass-through as rustc-workspace-wrapper, under
+    an active hold whose capability the child lacks. Cargo's version and
+    target-info queries must reach the recorder through the guard; the fixture
+    crate's compile must be refused before it."""
+    active = next(c for c in plan["cases"] if c["label"] == "active, no capability")
+    cargo, rustc = resolve_tool("cargo", owner), resolve_tool("rustc", owner)
+    home.mkdir(mode=0o700)
+    try:
+        lock_file = home / plan["lock_file"]
+        compile_lock = home / plan["compile_lock"]
+        lock_file.parent.mkdir(parents=True, exist_ok=True)
+        compile_lock.parent.mkdir(parents=True, exist_ok=True)
+        lock_file.write_text(active["record"], encoding="utf-8")
+        crate = home / "fixture"
+        (crate / "src").mkdir(parents=True)
+        (crate / "Cargo.toml").write_text(
+            f'[package]\nname = "{FIXTURE_CRATE}"\nversion = "0.1.0"\nedition = "2021"\n\n'
+            "[workspace]\n",
+            encoding="utf-8",
+        )
+        (crate / "src" / "lib.rs").write_text("pub fn fixture() {}\n", encoding="utf-8")
+        refuse_intruding_ancestors(crate.resolve())
+        log = home / "recorded.jsonl"
+        recorder = home / "recorder"
+        recorder.write_text(
+            "#!/usr/bin/env python3\nimport json, os, sys\n"
+            f"with open({str(log)!r}, 'a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            "os.execv(sys.argv[1], sys.argv[1:])\n",
+            encoding="utf-8",
+        )
+        recorder.chmod(0o700)
+        cargo_home = home / "cargo-home"
+        cargo_home.mkdir()
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            plan["home_env"]: str(home),
+            "CARGO_HOME": str(cargo_home),
+            "CARGO_TARGET_DIR": str(home / "target"),
+            "CARGO_CACHE_RUSTC_INFO": "0",
+            "RUSTC": str(rustc),
+            "RUSTC_WRAPPER": str(guard),
+            "RUSTC_WORKSPACE_WRAPPER": str(recorder),
+        }
+        with lock_file.open("r+b") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            status, _, stderr = capture(
+                [str(cargo), "build", "--offline"], env, owner, timeout=CASE_TIMEOUT * 4,
+                cwd=crate,
+            )
+        recorded = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] \
+            if log.exists() else []
+        tails = [argv[1:] for argv in recorded]
+        if status == 0:
+            raise ValueError("cargo built the fixture crate under a hold it holds no capability for")
+        if not any(tail == ["-vV"] for tail in tails):
+            raise ValueError(f"cargo's nested version query never passed the guard: {tails!r}\n{stderr}")
+        if not any("--print=cfg" in tail and "-" in tail for tail in tails):
+            raise ValueError(f"cargo's nested target-info query never passed the guard: {tails!r}\n{stderr}")
+        if any(any(arg.endswith("lib.rs") for arg in tail) for tail in tails):
+            raise ValueError(f"the fixture crate's compile reached the compiler: {tails!r}")
+        if "carries no brokkr capability" not in stderr or FIXTURE_CRATE not in stderr:
+            raise ValueError(f"cargo did not fail on the guard refusing {FIXTURE_CRATE}:\n{stderr}")
+        if lease_blocks_exclusive(compile_lock):
+            raise ValueError("compile lease still held after cargo exited")
+    finally:
+        remove_home(home)
+
+
 def main():
     cache = CACHE.resolve()
     system_tmp = pathlib.Path("/tmp").resolve()
@@ -270,6 +386,11 @@ def main():
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 raise ValueError(f"{case['label']}: {error}") from error
             print(f"[ok] {case['label']}")
+        try:
+            real_cargo_stage(guard, plan, home, fd)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            raise ValueError(f"real cargo, nested wrapper chain: {error}") from error
+        print("[ok] real cargo, nested wrapper chain")
     print("all guard decision paths behaved as specified")
 
 

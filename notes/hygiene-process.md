@@ -96,12 +96,12 @@ Each represents project scope, root and identity. Queue decoding requires `confi
 Enforcement: typed `Scope`, `AcquisitionId`, `ProcessIdentity` and native paths in one versioned schema, with codec tests.
 Reported by: lock.
 
-## PROC-025 - Guard enrolment and effective routing are different facts
+## PROC-025 - Routed guards reached only by a lane's own Cargo build go unchecked
 
-Sites: `src/guard.rs`, `src/target_platform.rs`, `src/rustflags.rs`, `src/bin/rustc_guard.rs`, `reference/check-internals.md`.
-`brokkr guard` reads the selected Cargo-home document for enrolment, and its effective report reads the current directory's Cargo config chain, includes and the wrapper environment overrides, showing each wrapper slot's selected spelling and source or its disablement. It never checks guard identity or protocol for the effective selections. Status checks the enrolled spelling for existence from its cwd and probes it with child cwd `/`, while `CargoProbe` resolves a relative config path from the supplying file's path base and a bare name on `PATH`, so the checks can inspect different executables. The handshake reader compares the protocol version and ignores the advertised capability list. After lock acquisition the stale warning checks only the Cargo-home enrolment, silently drops config errors, and runs at most once per process, so a pre-protocol-3 guard selected some other way is not named before brokkr's wrapped host probes reach it through a nested chain. The nested-chain query admission (one leading operand read past) is pinned by classifier tests and a stand-in decision-probe case, not by a real Cargo nested-wrapper run.
-Enforcement: resolve each selected wrapper as Cargo would for the described launch and run identity and compatibility checks on that executable, separate enrolment warnings from effective-guard warnings, and exercise nested version and print probes with a real Cargo toolchain.
-Reported by: lock, cargo-integration.
+Sites: `src/guard.rs` (`check_routed`), `src/target_platform.rs` (`CargoProbe::new`).
+A brokkr guard a compiler chain selects is checked whenever a `CargoProbe` is built (every brokkr compiler query, the base chain after each fresh acquisition, and `brokkr guard` status). A lane whose own Cargo build selects a guard through its env, with no brokkr query through the same chain (an explicit-target Clippy lane with an env rustflags source, say), is not checked before Cargo runs it. The check is static: an outer wrapper that changes the cwd, PATH or the inner word runs something else.
+Enforcement: the same check on the lane's Cargo launch path.
+Reported by: lock, cargo-integration; narrowed by the routed-guard check.
 
 ## Reservations
 

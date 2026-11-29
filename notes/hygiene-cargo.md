@@ -17,12 +17,12 @@ Findings from the hygiene hunt: values with more than one owner, and assumptions
 
 Several hunters proposed the same rewrite: a typed Cargo invocation that resolves executable, physical cwd, environment, arguments, toolchain and output directories once, and is carried through preflight, execution, provenance and diagnostics. Most entries below are symptoms of that value not existing.
 
-## CARGO-001 - Sweep and host compiler queries still differ in what they see
+## CARGO-001 - Libdir probes and strip attribution still see another compiler view
 
-Sites: `src/target_platform.rs`, `src/rustflags.rs`, `src/deps/mod.rs`, `src/crit_cmd/stamp.rs`.
-The host (runner key, placement, rustflags notices, launch preflight, crit's stamp) is now the wrapped chain's `-vV` and baseline stdin `--print=cfg` (`CompilerHost`). Still direct, without wrappers or Cargo `[env]`: `{host_arch}`, the sweep target cfg and libdir probes, and deps' cfg query beside its wrapped host. Cargo's combined target-info query is not a drop-in for the direct probes (it carries the build's rustflags and compile kind, and a rustflags `--sysroot` defeats a flagless check). The host facts carry no rustflags, so a `--cfg` adding a built-in value under `-Aexplicit_builtin_cfgs_in_flags` is unseen and Cargo's cfg loop over cfg-selected rustflags is not reproduced. A `host-tuple` build target expands to the chain's host, while Cargo uses the host it was itself built for, so a cargo and rustc built for different hosts can place a flag in a layer Cargo ignores. Probe failures flatten to `Build` text. `strip_rustflags` no longer reports a host rustflags source switch, since no compiler may run inside acquisition; carrying its before and after inputs to the authorized phase would restore it.
-Enforcement: one compiler context per Cargo invocation shared by the host and sweep probes, typed probe errors, and a wrapper fixture that changes the answer.
-Reported by: check-orchestration, test-runner, cargo-integration, launch-and-install, worktree-clean-git-deps.
+Sites: `src/target_platform.rs` (`SweepTarget::resolve`, `host_libdir`), `src/cargo_config_strip/mod.rs` (`activate`), `src/rustflags.rs` (`target_triples_for_sink`).
+Every host-triple and cfg question now goes through the wrapped chain; the libdir probes still ask the selected rustc directly, since Cargo never sends a standalone `--print target-libdir` and a sysroot-derived path misses `lib64` and relative layouts. A toolchain-switching wrapper can therefore make the install check refuse or pass for a toolchain Cargo does not build with, and hand the loader another toolchain's directory. `strip_rustflags` still reports no host rustflags source switch; restoring it needs the successfully moved before and after texts carried to `host_after_fresh_hold`, env rustflags precedence applied first, the comparison labelled as the implicit host build, and attribution given up when the edited file is reached through an ambiguous alias or reselected. Sweep cfg probes at planning use the declaration env, not keys a lane adds later. A `build.target` scalar is still split on commas, unlike Cargo.
+Enforcement: a libdir answer from the chain Cargo runs (or a narrowed preflight claim), the strip attribution as above, and Cargo's scalar decoding.
+Reported by: check-orchestration, test-runner, cargo-integration, launch-and-install, worktree-clean-git-deps; narrowed by the wrapped-probe rework.
 
 ## CARGO-068 - A sweep rustflags token holding 0x1f reaches rustc as two
 
