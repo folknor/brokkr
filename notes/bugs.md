@@ -67,12 +67,6 @@ Sites: `docs/commands/check.test-lanes.md` ("Build errors"), `src/check_cmd/test
 The section says compile errors come from stderr and describes the stderr-text formatter's linker notes and stale-cache hint, but a serial check sweep that did not build reports typed JSON diagnostics plus raw stderr, which has its own linker detail and no stale-cache hint.
 Reported by: BUG-195 spar (lateral).
 
-## BUG-199 - A digest entry's text still describes a reader that no longer exists
-
-Sites: `notes/hygiene-host.md` (HOST-020), `src/preflight/digest.rs`.
-HOST-020 says the stable reader "checks type before opening through a different operation and checks inode only after the read, so a special file can block it". At HEAD `hash_file_stable` and `hash_file` open through `fs_probe::open_regular` (nonblocking, type checked on the descriptor), so that clause no longer holds; the entry's other clauses were not re-verified.
-Reported by: BUG-193 scout (lateral).
-
 ## BUG-200 - The test output module doc names the wrong diagnostics reader
 
 Sites: `src/test_runner/output.rs`.

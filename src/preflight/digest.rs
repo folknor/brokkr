@@ -773,8 +773,9 @@ fn tree_io(action: &str, path: &Path, source: std::io::Error) -> DevError {
 // - Writers serialise on `hash_cache.lock` (flock) and re-read the file under
 //   it, merging their updates into what is on disk - so concurrent brokkr
 //   processes no longer overwrite each other's entries.
-// - Entries whose file no longer exists are pruned on every save, so the file
-//   does not grow without bound.
+// - Entries whose file no longer exists are pruned on every save, so a deleted
+//   file's entry does not linger. Nothing bounds the live entries: every
+//   existing path stays, whatever its age or count.
 // - A save happens once per top-level call, not once per miss, so digesting a
 //   tree of N new files is one write rather than N rewrites of a growing file.
 //
