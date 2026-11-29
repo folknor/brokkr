@@ -370,8 +370,12 @@ real constraint, bytes. The bookkeeping records last-use time but not
 worktree size. Before the Unix epoch, brokkr leaves the last-use record as
 it was.
 
-Eviction obeys two rules:
+Eviction obeys three rules:
 
+- **A worktree an outstanding serve was built in is never evicted.** A
+  `brokkr serve --commit` generation records its slots, and every removal,
+  eviction, purge and stale replacement alike, keeps them until the serve is
+  stopped or judged gone (`brokkr man serve`).
 - **A worktree with uncommitted work is never evicted**, whether or not git
   would have managed to remove it. A dirty worktree is the one place where
   removal destroys something unrecoverable. If brokkr can't read the

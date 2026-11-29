@@ -43,8 +43,15 @@ the executable links and the private launch files. A later build or removal
 of the snapshot store leaves those executable links usable. The saved
 environment doesn't freeze the files it points at: its library search path
 names cargo's build output directories, as under `cargo run`. A server that
-loads a library from there after a later build changed it, or after a
-`--commit` worktree was evicted, gets what is there then, or nothing.
+loads a library from there after a later build changed it gets what is
+there then. Under `--commit`, the generation records the worktree slots the
+server and peer were built in, and while the generation is outstanding,
+brokkr keeps each one: retention skips it, `brokkr clean --worktrees` keeps
+it with a warning, and a stale replacement of that slot refuses. The refusal
+names the serve and its `--stop id:` form. Only deletion is held off: a
+rebuild in the same slot, or `cargo clean` reaching its target dir, still
+changes the files. A plain serve started inside a worktree checkout records
+nothing.
 
 The detached supervisor starts the server directly with the saved
 environment. The saved file follows the assignment rules in How a program

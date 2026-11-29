@@ -66,13 +66,6 @@ The descriptor walks, mount refusal, alias claim rules and journal validation ha
 Enforcement: filesystem fault fixtures, and a privileged or user-namespace lane for the mount and case-fold cases.
 Reported by: launch-and-install.
 
-## CARGO-036 - Historical builds depend on today's host and checkout
-
-Sites: `src/worktree.rs`, `docs/commands/run.md`, `docs/commands/serve.md`.
-Worktree furnishing links live sibling checkouts and supports one-level-up dependency paths, reusing existing links. Untracked conventional lockfiles can be seeded from the live tree. Runner cwd moves to the live tree while recorded loader and manifest paths still reach the build tree. A serve keeps the executable while later builds or eviction can change a library it loads.
-Enforcement: declare historical inputs, resolve actual roots before admission, and use leases or immutable runtime bundles.
-Reported by: launch-and-install, worktree-clean-git-deps.
-
 ## CARGO-040 - Worktree link and container used as ownership records
 
 Sites: `src/worktree.rs`.

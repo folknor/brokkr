@@ -80,6 +80,12 @@ pub(crate) struct Intent {
     /// The `--with` executable, as linked into the generation directory.
     pub(crate) with: Option<PathBuf>,
     pub(crate) args: Vec<String>,
+    /// The `--commit` worktree slots the server and peer were built in, as
+    /// admission chose them. While the generation is outstanding, worktree
+    /// removal refuses each one (`super::pinning`), since the server can
+    /// still read through them: loader paths, or paths a build embedded from
+    /// `CARGO_MANIFEST_DIR`. A record written without the key pins nothing.
+    pub(crate) worktrees: Vec<PathBuf>,
     /// The program's working directory: the build root, as for `run`.
     pub(crate) cwd: PathBuf,
     pub(crate) log: PathBuf,
@@ -134,20 +140,34 @@ impl Intent {
         for arg in &self.args {
             line("arg", escape_value(arg));
         }
+        for slot in &self.worktrees {
+            render_path("worktree", slot, &mut line);
+        }
         out
     }
 
     /// Parse a record; `None` for anything incomplete. The first occurrence
-    /// of a key wins, except `arg`, which repeats in order.
+    /// of a key wins, except `arg` and `worktree`, which repeat in order. Each
+    /// `worktree` or `worktree_bytes` line is one slot of its own, so a list
+    /// mixing UTF-8 and native paths keeps every entry.
     fn parse(text: &str) -> Option<Self> {
         let mut fields: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
         let mut args = Vec::new();
+        let mut worktrees = Vec::new();
         for line in text.lines() {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
             };
             if key == "arg" {
                 args.push(unescape_value(value));
+            } else if key == "worktree" {
+                let value = unescape_value(value);
+                if value.is_empty() {
+                    return None;
+                }
+                worktrees.push(PathBuf::from(value));
+            } else if key == "worktree_bytes" {
+                worktrees.push(decode_path(&unescape_value(value))?);
             } else {
                 fields.entry(key).or_insert_with(|| unescape_value(value));
             }
@@ -182,6 +202,7 @@ impl Intent {
                 secs => Some(secs.parse().ok()?),
             },
             args,
+            worktrees,
         })
     }
 }
@@ -664,6 +685,7 @@ mod tests {
             program: "/r/state/serve/x/program/srv".into(),
             with: None,
             args: vec!["--port".into(), "a\nb".into(), String::new()],
+            worktrees: Vec::new(),
             cwd: "/r".into(),
             log: "/r/state/serve/x/log".into(),
             grace: Duration::from_millis(5000),
@@ -741,6 +763,12 @@ mod tests {
             with: Some(path.join("with/peer")),
             log: path.join("log"),
             generation: path.clone(),
+            worktrees: vec![
+                "/w/a".into(),
+                path.join("slot"),
+                "/w/b=c".into(),
+                path.join("other"),
+            ],
             cwd: path,
             ..intent("srv")
         };

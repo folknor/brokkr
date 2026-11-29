@@ -481,8 +481,12 @@ fn run_with(
         // one uplift path for different recipes, so the later probe can refuse
         // after a collision. Isolating the pair needs the resolved output
         // layout for each recipe, including runtime library search paths.
-        let peer = trees.build_peer(peer_root, with, choice.cloned())?;
-        let outer = trees.build_probed(outer_root, name, choice.cloned(), feat)?;
+        let peer = trees.build_peer(
+            peer_root.map(project::BuildRoot::as_path),
+            with,
+            choice.cloned(),
+        )?;
+        let outer = trees.build_probed(outer_root.as_path(), name, choice.cloned(), feat)?;
         match outer {
             Some(outer) => runnables::cmd_run_built(peer, outer, trees.live.as_path(), args, &lock),
             None => Ok(()),
@@ -515,14 +519,36 @@ pub(super) fn run_serve(req: &ServeRequest<'_>) -> Result<(), DevError> {
     trees.with_build_roots(req.commit, req.with, |outer_root, peer_root| {
         let with = req
             .with
-            .map(|with| trees.build_peer(peer_root, with, req.choice.clone()))
+            .map(|with| {
+                trees.build_peer(
+                    peer_root.map(project::BuildRoot::as_path),
+                    with,
+                    req.choice.clone(),
+                )
+            })
             .transpose()?;
         let program = trees
-            .build_probed(outer_root, Some(req.target), req.choice.clone(), req.feat)?
+            .build_probed(
+                outer_root.as_path(),
+                Some(req.target),
+                req.choice.clone(),
+                req.feat,
+            )?
             .ok_or_else(|| DevError::Internal("serve did not resolve its target".into()))?;
         let with = with.map(runnables::PendingLaunch::probe).transpose()?;
         let program = program.probe()?;
         let project = trees.project.map_or("brokkr", Project::name);
+        // The slots admission chose, held off removal for the generation's
+        // life, not only while these roots are active.
+        let mut worktrees: Vec<std::path::PathBuf> = Vec::new();
+        for slot in std::iter::once(outer_root)
+            .chain(peer_root)
+            .filter_map(project::BuildRoot::worktree_slot)
+        {
+            if !worktrees.iter().any(|known| known == slot) {
+                worktrees.push(slot.to_owned());
+            }
+        }
         crate::serve::start(crate::serve::StartRequest {
             project,
             configured: req.detection.is_some(),
@@ -531,6 +557,7 @@ pub(super) fn run_serve(req: &ServeRequest<'_>) -> Result<(), DevError> {
             name: req.name,
             program,
             with,
+            worktrees,
             args: req.args,
             grace: req.grace,
             ready: req.ready,
@@ -579,7 +606,7 @@ impl<'a> ProgramTrees<'a> {
     fn with_root<T>(
         &self,
         commit: Option<&str>,
-        f: impl FnOnce(&std::path::Path) -> Result<T, DevError>,
+        f: impl FnOnce(&project::BuildRoot) -> Result<T, DevError>,
     ) -> Result<T, DevError> {
         context::with_worktree(
             self.project,
@@ -589,7 +616,7 @@ impl<'a> ProgramTrees<'a> {
             false,
             &self.tree,
             self.keep,
-            |root| f(root.as_path()),
+            f,
         )
     }
 
@@ -597,7 +624,7 @@ impl<'a> ProgramTrees<'a> {
         &self,
         outer: Option<&str>,
         peer: Option<&WithTarget<'_>>,
-        f: impl FnOnce(&std::path::Path, Option<&std::path::Path>) -> Result<(), DevError>,
+        f: impl FnOnce(&project::BuildRoot, Option<&project::BuildRoot>) -> Result<(), DevError>,
     ) -> Result<(), DevError> {
         let Some(peer) = peer else {
             return self.with_root(outer, |root| f(root, None));

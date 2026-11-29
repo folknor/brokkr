@@ -156,6 +156,15 @@ impl BuildRoot {
             Checkout::Live(_) => None,
         }
     }
+    /// The slot admission chose for a `--commit` worktree (the directory
+    /// holding the checkout, its sibling links and target link); `None` for
+    /// the live checkout.
+    pub(crate) fn worktree_slot(&self) -> Option<&Path> {
+        match &self.checkout {
+            Checkout::Worktree(wt) => wt.path.parent(),
+            Checkout::Live(_) => None,
+        }
+    }
     /// Where this checkout's root `Cargo.lock` came from: settled at
     /// admission for a `--commit` worktree, read from the layout for the live
     /// checkout.

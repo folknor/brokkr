@@ -288,6 +288,12 @@ impl Worktree {
 
         crate::disk_gate::check_paths(&[("worktrees", container()?)])?;
 
+        // Before the cut hook, so a replacement that must refuse evicts
+        // nothing on the way.
+        if stale {
+            refuse_if_served(&slot)?;
+        }
+
         before_cut(&slot);
 
         if stale {
@@ -529,7 +535,13 @@ fn sibling_links(
         }
         // A path declaration names a location. Even if the live sibling is
         // absent today, Cargo owns the package checks and the link can await
-        // that sibling. A commit gives no revision to pin for this dependency.
+        // that sibling. A commit gives no revision to pin for this dependency,
+        // so a historical build uses today's sibling by design; any pin
+        // (by date, or by a declared ref) would be brokkr's guess, not the
+        // commit's input. Nor is the sibling's state recorded as provenance: a
+        // file the program reads at runtime from a sibling is a bench input
+        // to bind and digest, which a sibling HEAD and dirty flag would not
+        // identify either.
         let destination = live_parent.join(&dep);
         if !sibling_link_present(slot, &link, &destination)? {
             missing.push((link, destination));
@@ -891,10 +903,12 @@ pub(crate) fn purge_all(
 ) -> Result<usize, DevError> {
     let mut removed = 0usize;
     for slot in slots {
-        output::run_msg(&format!(
-            "removing worktree {}",
-            record_name(slot).unwrap_or_else(|| crate::output::path(slot).to_string())
-        ));
+        let name = record_name(slot).unwrap_or_else(|| crate::output::path(slot).to_string());
+        if let Some(why) = crate::serve::pinning(slot)? {
+            output::warn(&format!("kept worktree {name}: {why}"));
+            continue;
+        }
+        output::run_msg(&format!("removing worktree {name}"));
         if kept_if_reserved(remove_one(git_root, slot), slot)? {
             removed += 1;
         }
@@ -937,7 +951,10 @@ fn kept_if_reserved(result: Result<(), DevError>, path: &Path) -> Result<bool, D
 ///
 /// Only the exact destination constructed under Cargo's current target root
 /// is eligible for removal. Unverified links go with the slot itself.
+/// A slot an outstanding serve generation was built in is refused
+/// ([`refuse_if_served`]).
 pub fn remove_one(git_root: &Path, slot: &Path) -> Result<(), DevError> {
+    refuse_if_served(slot)?;
     let dest = std::fs::read_link(slot.join(TARGET_LINK))
         .ok()
         .and_then(|linked| {
@@ -987,6 +1004,22 @@ pub fn remove_one(git_root: &Path, slot: &Path) -> Result<(), DevError> {
         }
         remove_slot(git_root, slot)
     })
+}
+
+/// Refuse to remove a slot an outstanding serve generation recorded. The
+/// served executable is a link of its own, but its saved loader paths and
+/// any path its build embedded from `CARGO_MANIFEST_DIR` still lead into the
+/// slot and its target dir, so brokkr deleting them would change a running
+/// server under it. Only deletion is held off: a rebuild in the same slot,
+/// or `cargo clean` reaching its target dir, still changes those files.
+fn refuse_if_served(slot: &Path) -> Result<(), DevError> {
+    match crate::serve::pinning(slot)? {
+        Some(why) => Err(DevError::Refused(format!(
+            "worktree {} is in use: {why}",
+            output::path(slot)
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// The git worktree and the slot of [`remove_one`], inside its gate.

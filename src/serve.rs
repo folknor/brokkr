@@ -316,6 +316,57 @@ pub(crate) fn refuse_measurement(what: &str) -> Result<(), DevError> {
     Err(DevError::Refused(message))
 }
 
+/// The outstanding generation, if any, that recorded `slot` as a worktree it
+/// was built in, as a refusal line naming it and its stop. Worktree removal
+/// asks this before deleting a slot, under the global hold, which is also
+/// where generations are published, so no pin appears behind the answer;
+/// retirement outside the hold only shrinks the set.
+///
+/// Inspection only ([`Reconcile::Look`]): a removal path never SIGKILLs. A
+/// free entry here whose census finds nothing pins nothing, an entry whose
+/// standing is unknown keeps its pins. A registry that cannot be read is an
+/// error, never "unpinned". A held entry whose record does not parse names no
+/// slots; it is reported, not taken to pin every slot.
+pub(crate) fn pinning(slot: &Path) -> Result<Option<String>, DevError> {
+    let Some(dir) = registry::dir() else {
+        return Ok(None);
+    };
+    pinning_in(&dir, slot)
+}
+
+fn pinning_in(dir: &Path, slot: &Path) -> Result<Option<String>, DevError> {
+    let canonical = std::fs::canonicalize(slot).ok();
+    let names = |recorded: &PathBuf| {
+        recorded == slot
+            || canonical
+                .as_ref()
+                .is_some_and(|c| std::fs::canonicalize(recorded).is_ok_and(|r| &r == c))
+    };
+    let unreadable = std::cell::Cell::new(0usize);
+    let found = collect_matching(dir, Reconcile::Look, |entry| match &entry.intent {
+        Some(intent) => intent.worktrees.iter().any(names),
+        None => {
+            if entry.held {
+                unreadable.set(unreadable.get() + 1);
+            }
+            false
+        }
+    })?;
+    if unreadable.get() > 0 {
+        output::warn(&format!(
+            "{} with an unreadable record can't name the worktrees it uses; `brokkr serve` lists it",
+            output::count(unreadable.get(), "serve")
+        ));
+    }
+    Ok(found.first().map(|one| {
+        format!(
+            "{} was built in it and is outstanding; stop it with `brokkr serve --stop id:{}`",
+            one.describe(),
+            one.token.as_str()
+        )
+    }))
+}
+
 /// Warn, once per process, when a fresh hold finds serves registered: the
 /// command proceeds beside them, but a measurement would refuse. Reads the
 /// registry only; reconciling is for the commands that act on it.
@@ -736,6 +787,9 @@ pub(crate) struct StartRequest<'a> {
     /// Snapshots in the artifact store, with their validated cargo records.
     pub(crate) program: Program,
     pub(crate) with: Option<Program>,
+    /// The `--commit` worktree slots the program and peer were built in
+    /// ([`Intent::worktrees`]).
+    pub(crate) worktrees: Vec<PathBuf>,
     pub(crate) args: &'a [String],
     pub(crate) grace: Duration,
     pub(crate) ready: Option<&'a str>,
@@ -842,6 +896,7 @@ pub(crate) fn start(mut req: StartRequest<'_>) -> Result<(), DevError> {
         program,
         with,
         args: req.args.to_vec(),
+        worktrees: std::mem::take(&mut req.worktrees),
         cwd: req.cwd.to_owned(),
         log: log.clone(),
         grace: req.grace,
@@ -992,6 +1047,10 @@ fn prepare_generation(
     // Freezing the runtime would require a file manifest beyond the
     // environment probe. Rewriting Cargo's library paths changes loader
     // behavior, and leasing shared target directories blocks other builds.
+    // Copying the library directories would also miss what a server reads
+    // through a path its build embedded from `CARGO_MANIFEST_DIR`. What is
+    // held instead is deletion: a `--commit` slot recorded in the intent is
+    // not removed while the generation is outstanding (`pinning`).
     // `launch.env` stores the composed server environment as a map of unique
     // OS assignments. The supervisor uses it as the entire server environment
     // and the peer plan uses it as its base.
@@ -1307,6 +1366,7 @@ mod tests {
             program: dir.join("gen/program/srv"),
             with: None,
             args: Vec::new(),
+            worktrees: Vec::new(),
             cwd: "/r".into(),
             log: dir.join("gen/log"),
             grace: DEFAULT_GRACE,
@@ -1352,5 +1412,32 @@ mod tests {
         assert_eq!(live.len(), 1);
         assert!(matches!(live[0].standing, Standing::Unknown(_)));
         assert!(stop(&dir, &gap.token).is_err(), "nor does a stop retire it");
+    }
+
+    /// A slot stays pinned while the generation that recorded it is
+    /// outstanding, by any spelling of the same directory, and is released
+    /// once the generation is judged gone, without retiring the entry.
+    #[test]
+    fn a_recorded_worktree_is_pinned_while_its_generation_is_outstanding() {
+        let dir = crate::test_scratch::scratch("serve", "pinning");
+        let slot = dir.join("slot");
+        let other = dir.join("other");
+        std::fs::create_dir_all(&slot).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let intent = Intent {
+            worktrees: vec![slot.clone()],
+            ..fixture(&dir)
+        };
+        let held = registry::publish(&dir, &intent).unwrap();
+        let why = pinning_in(&dir, &slot).unwrap().unwrap();
+        assert!(why.contains(intent.token.as_str()), "{why}");
+        assert!(pinning_in(&dir, &other.join("../slot")).unwrap().is_some());
+        assert!(pinning_in(&dir, &other).unwrap().is_none());
+        drop(held);
+        assert!(pinning_in(&dir, &slot).unwrap().is_none());
+        assert!(
+            registry::read_entry(&dir, &intent.token).unwrap().is_some(),
+            "a pin check only looks"
+        );
     }
 }
