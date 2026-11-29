@@ -37,11 +37,11 @@ Sites: `src/sluggrs/inputs.rs`, `src/sluggrs/cmd.rs`.
 `font_digest` now reads only the length observed at open, so growth cannot hold it, but the samples taken before and after the render run outside the snapshot deadline, so a large or slow font can take longer than the renderer is allowed. A parent-side open or read error counts as an unavailable optional font because the renderer skips on any read error, but both samples can fail while the renderer's read succeeds, giving an absent-font fingerprint for pixels drawn with it. Exact equivalence needs the renderer to report what it loaded.
 Reported by: BUG-193 spar (residue).
 
-## BUG-203 - The serial stdout split trusts the first build-finished line
+## BUG-203 - The serial build gate settles on the first build-finished line
 
-Sites: `src/check_cmd/test_execution.rs` (`SerialStdout::split`).
-A proc macro or wrapper that prints a well-formed `build-finished` line to stdout before cargo's own cuts the split early, so cargo's later records reach the test renderer as test output, and a spoofed `"success":true` makes the build read as confirmed. Cargo gives no provenance for its records on a shared stream.
-Reported by: BUG-195 spar (lateral).
+Sites: `src/check_cmd/test_execution.rs` (`BuildVerifier::line`), `src/check_cmd/prepare.rs` (the gate comparison), `src/test_runner/harness_shim.rs` (admission).
+A proc macro or wrapper that prints `{"reason":"build-finished","success":true}` to stdout before cargo's own settles the live gate on a partial stream. The comparison checks only that planned facts are present, so it can settle `Clean` while later jobs still build, and a support executable it hashes may still be rebuilt; the strict shim rehashes each admitted harness but not support or runtime facts. A doc-only lane with no planned harnesses or runtime fingerprint is the clearest case. The record has no provenance, so a fix needs a post-build boundary: the authenticated shim handshake is a candidate once every post-build writer is held and the stdout reader is drained before the gate settles. The report-side first-terminator readers (`SerialStdout::split`, `cargo_build_status`, `test_stdout_forwarder`) were ruled a reporting heuristic, and the captured build-only readers now take the last terminator.
+Reported by: BUG-195 spar (lateral), narrowed by the BUG-203 spar.
 
 ## BUG-204 - A failed build verification skips the serial failure report
 

@@ -2006,8 +2006,11 @@ warning: `b` (manifest) generated 1 warning
             format!("{valid}\n{missing_executable}\n{finished}\n"),
             format!("{valid}\n{{\"reason\":\"compiler-artifact\"}}\n{finished}\n"),
             format!("{valid}\n"),
-            format!("{valid}\n{{\"reason\":\"build-finished\"}}\n{finished}\n"),
+            format!("{valid}\n{finished}\n{{\"reason\":\"build-finished\"}}\n"),
             format!("{valid}\n{{\"reason\":\"build-finished\",\"success\":false}}\n"),
+            format!("{finished}\n{valid}\n{{\"reason\":\"build-finished\",\"success\":false}}\n"),
+            // A malformed artifact after an early lookalike still counts.
+            format!("{valid}\n{finished}\n{missing_executable}\n{finished}\n"),
         ] {
             let error = checked_support_artifacts(&stdout, "requested-pkg").unwrap_err();
             assert!(error.to_string().contains("requested-pkg"), "{error}");
@@ -2017,11 +2020,14 @@ warning: `b` (manifest) generated 1 warning
                 .unwrap()
                 .is_empty()
         );
+        // A proc macro's lookalike terminator ahead of cargo's does not cut
+        // the inventory short: the last terminator is cargo's.
+        let later = r#"{"reason":"compiler-artifact","package_id":"client","target":{"name":"client","kind":["bin"]},"profile":{"test":false},"executable":"/t/debug/client"}"#;
         assert_eq!(
-            checked_support_artifacts(&format!("{valid}\n{finished}\n{missing_executable}\n"), "server")
+            checked_support_artifacts(&format!("{finished}\n{valid}\n{later}\n{finished}\n"), "server")
                 .unwrap()
                 .len(),
-            1
+            2
         );
     }
 

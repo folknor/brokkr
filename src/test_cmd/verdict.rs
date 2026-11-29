@@ -522,6 +522,8 @@ pub(super) fn run_one(
 /// Hide Cargo's machine records from the live display. The runner keeps
 /// them in the capture for classification. After the first build status,
 /// Cargo shares stdout with rustdoc and JSON can be ordinary test output.
+/// A proc macro's lookalike terminator, which nothing tells from cargo's,
+/// only shows the rest of the build's records live; it decides nothing.
 fn test_stdout_forwarder(
     sink: Option<LineSink>,
     direct: bool,

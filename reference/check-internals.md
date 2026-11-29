@@ -1365,7 +1365,11 @@ renderer, raw `FAILED` fallback included, sees only the test part, so, as
 long as the first terminator is cargo's own, it never replays a recognised
 cargo record and a build tool's text never drives its summary or fallback,
 and a test's own cargo-shaped line is not mistaken for one. A build tool
-that prints a well-formed terminator first moves the cut. Only the test part
+that prints a well-formed terminator first moves the cut: the record carries
+no provenance and rustc's stdout reaches the same stream verbatim, while a
+test can print a terminator after cargo's, so neither the last terminator
+nor any content rule picks cargo's. The cut shapes only the report; cargo's
+exit and the typed record decide the sweep. Only the test part
 can supply the `test result:` summary that selects the test report. A build
 error prints above the test report, and a terminator whose `success` does
 not decode is named on its own line. With no test summary and no
@@ -2559,9 +2563,19 @@ happens before it, and the lane enters cargo once. Its `cargo test` already
 streams `--message-format=json`, and cargo writes `build-finished` before it
 spawns its first test runner.
 
-The lane decodes artifact records as they arrive, up to `build-finished`.
-A successful record and valid artifacts permit the same comparison a rebuild
-would make for that resolution:
+The lane decodes artifact records as they arrive, up to the first
+`build-finished`. That first terminator is not proven cargo's: rustc's stdout
+(a proc macro, a wrapper) shares the stream, and the record carries nothing
+that tells a copy from cargo's. A lookalike ahead of cargo's settles the gate
+on a partial stream, so a comparison that only checks for planned facts can
+pass while later jobs still build. The shim's rehash of each admitted harness
+still catches a changed harness, but not later support or runtime facts.
+Closing this needs a post-build boundary the stream does not give. The
+captured build-only readers (`cargo build` for support, `cargo test --no-run`
+for inventories and nextest) have no writer after cargo's terminator, so they
+take the last one and decode every line. A successful record and valid
+artifacts permit the same comparison a rebuild would make for that
+resolution:
 
 - test executables by path and content hash, under the lane's target
   selectors

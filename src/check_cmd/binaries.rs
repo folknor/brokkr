@@ -277,14 +277,15 @@ pub(crate) fn test_binaries_as_selected(
 /// reconstructs cargo's runtime env from.
 /// The final flag requires a successful terminal record and valid artifact facts.
 fn parse_test_binaries(stdout: &str) -> (Vec<TestBinary>, BuildRuntimeIndex, bool) {
-    let mut stream = ArtifactStream::default();
-    let finished = stdout.lines().find_map(|line| stream.line(line));
+    let Ok((stream, finished)) =
+        ArtifactStream::completed(stdout, |_| Ok::<(), std::convert::Infallible>(()));
     let complete = finished == Some(Ok(true)) && !stream.malformed;
     (stream.binaries, stream.index, complete)
 }
 
 /// Incremental cargo artifact decoder. Keep only facts used by the inventory
-/// and launch envelope, and stop at cargo's terminal record. The inventory
+/// and launch envelope. [`ArtifactStream::line`] reports every terminal
+/// record; the caller decides which one is cargo's. The inventory
 /// validates its own required fields before it can certify a build.
 #[derive(Default)]
 struct ArtifactStream {
@@ -294,6 +295,33 @@ struct ArtifactStream {
 }
 
 impl ArtifactStream {
+    /// Decode the captured stdout of one finished, successful cargo build
+    /// (`cargo build` or `cargo test --no-run`), handing every line to
+    /// `on_line` as well, and return the decoded facts with the status of the
+    /// last terminator. Cargo writes `build-finished` once, after its job
+    /// queue drains, and nothing writes to the capture after it, so the last
+    /// terminator is cargo's own. The first is not: rustc's stdout (a proc
+    /// macro, a wrapper) is forwarded verbatim on the same stream, and the
+    /// record carries no field that tells cargo's from a copy, so an early
+    /// lookalike would otherwise truncate the inventory. Artifact records are
+    /// decoded on every line for the same reason; a forged artifact record
+    /// from rustc's stdout is still taken at its word. Streams that test
+    /// binaries share after the build need a different boundary.
+    pub(crate) fn completed<E>(
+        stdout: &str,
+        mut on_line: impl FnMut(&str) -> Result<(), E>,
+    ) -> Result<(Self, Option<Result<bool, ()>>), E> {
+        let mut stream = Self::default();
+        let mut finished = None;
+        for line in stdout.lines() {
+            on_line(line)?;
+            if let Some(status) = stream.line(line) {
+                finished = Some(status);
+            }
+        }
+        Ok((stream, finished))
+    }
+
     /// Return the build status, or a malformed-record error, at the terminator.
     fn line(&mut self, line: &str) -> Option<Result<bool, ()>> {
         // Only apply inventory rules after decoding a reason. Guessing from
@@ -844,6 +872,16 @@ mod binaries_tests {
         let (bins, _, recognised) = parse_test_binaries(truncated);
         assert_eq!(bins.len(), 1, "the artifact is still parsed");
         assert!(!recognised, "but the stream never said it finished");
+
+        // A lookalike terminator ahead of cargo's neither truncates the
+        // inventory nor overrides cargo's final one.
+        let success = r#"{"reason":"build-finished","success":true}"#;
+        let failure = r#"{"reason":"build-finished","success":false}"#;
+        let (bins, _, recognised) = parse_test_binaries(&format!("{success}\n{truncated}{success}\n"));
+        assert_eq!(bins.len(), 1, "artifacts past the lookalike are kept");
+        assert!(recognised);
+        let (_, _, recognised) = parse_test_binaries(&format!("{success}\n{truncated}{failure}\n"));
+        assert!(!recognised);
     }
 
     #[test]

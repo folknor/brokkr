@@ -326,15 +326,7 @@ fn nextest_lane_artifacts(
     digests: crate::check_cmd::Digests<'_>,
     mut engine_line: impl FnMut(&str) -> Result<(), DevError>,
 ) -> Result<NextestArtifacts, DevError> {
-    let mut stream = ArtifactStream::default();
-    let mut finished = None;
-    for line in stdout.lines() {
-        engine_line(line)?;
-        if let Some(status) = stream.line(line) {
-            finished = Some(status);
-            break;
-        }
-    }
+    let (stream, finished) = ArtifactStream::completed(stdout, &mut engine_line)?;
     if finished != Some(Ok(true)) || stream.malformed {
         return Err(DevError::Build("nextest needs valid cargo artifacts and a successful build-finished record".into()));
     }
@@ -1296,16 +1288,16 @@ mod nextest_lane_tests {
     }
 
     #[test]
-    fn the_engine_reader_stops_at_the_artifact_stream_terminator() {
+    fn the_engine_reader_sees_records_past_a_lookalike_terminator() {
         let terminal = r#"{"reason":"build-finished","success":true}"#;
-        let stdout = format!("cargo text\n{terminal}\ntrailing output");
+        let stdout = format!("cargo text\n{terminal}\nlater record\n{terminal}");
         let mut seen = Vec::new();
         nextest_lane_artifacts(&stdout, crate::check_cmd::Digests::READ, |line| {
             seen.push(line.to_owned());
             Ok(())
         })
         .unwrap();
-        assert_eq!(seen, ["cargo text".to_owned(), terminal.to_owned()]);
+        assert_eq!(seen, ["cargo text", terminal, "later record", terminal]);
     }
 
     #[test]

@@ -236,15 +236,10 @@ fn collect_support_artifacts<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<Su
 
 /// Require an authoritative build stream before using any support artifacts.
 pub(crate) fn checked_support_artifacts(stdout: &str, package: &str) -> Result<Vec<SupportArtifact>, DevError> {
-    let mut stream = ArtifactStream::default();
-    let finished = stdout
-        .lines()
-        .enumerate()
-        .find_map(|(index, line)| stream.line(line).map(|status| (index, status)));
-    if let Some((index, Ok(true))) = finished
-        && !stream.malformed
-    {
-        return Ok(collect_support_artifacts(stdout.lines().take(index)));
+    let Ok((stream, finished)) =
+        ArtifactStream::completed(stdout, |_| Ok::<(), std::convert::Infallible>(()));
+    if finished == Some(Ok(true)) && !stream.malformed {
+        return Ok(collect_support_artifacts(stdout.lines()));
     }
     Err(DevError::Build(format!(
         "incomplete support artifact stream for package '{package}': \
@@ -252,8 +247,11 @@ pub(crate) fn checked_support_artifacts(stdout: &str, package: &str) -> Result<V
     )))
 }
 
-/// The first Cargo build status on stdout is authoritative. Output after it
-/// can come from a test and must not replace it.
+/// The first Cargo build status on stdout is taken as cargo's. Output after
+/// it can come from a test and must not replace it. On a stream test binaries
+/// share, nothing tells cargo's terminator from a proc macro's earlier copy,
+/// so this only classifies a failure for reporting and the journal; cargo's
+/// exit and the typed test record still decide the run.
 pub(crate) fn cargo_build_status<'a>(
     lines: impl IntoIterator<Item = &'a str>,
 ) -> Option<Result<bool, ()>> {
@@ -268,7 +266,13 @@ pub(crate) fn cargo_build_status<'a>(
 /// compiling every target and before running any, so `build` is cargo's record
 /// stream (terminator included) and `tests` is what the test binaries printed,
 /// which can hold cargo-shaped lines of their own. With no terminator the
-/// whole capture is build-side.
+/// whole capture is build-side. The first terminator is taken as cargo's
+/// because neither the last (a test can print one) nor any content or order
+/// rule (a test can print artifact records too, and stderr is a separate
+/// pipe) does better: the record carries no provenance, and rustc's stdout
+/// reaches the same stream verbatim. A proc macro printing a lookalike moves
+/// the cut, which misroutes the failure report; the sweep's verdict comes
+/// from cargo's exit and the typed record, never from this split.
 struct SerialStdout<'a> {
     build: &'a str,
     tests: &'a str,
@@ -769,7 +773,10 @@ fn superseded_reason(drift: &[String]) -> String {
 /// connections wait on. On drift outside a certifying claim the lane is
 /// recorded as superseded at once - whether or not anything ever connects.
 /// Everything after the first `build-finished` is ignored: by then cargo is
-/// running tests, and nothing they print may amend the verdict.
+/// running tests, and nothing they print may amend the verdict. A proc
+/// macro's lookalike terminator ahead of cargo's would settle the gate early
+/// on a partial stream; with no post-build boundary on the shared stream that
+/// stays open (see the serial lane entry in `reference/check-internals.md`).
 struct BuildVerifier {
     check: Option<GateCheck>,
     resolution: Option<String>,
