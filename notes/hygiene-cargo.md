@@ -135,10 +135,3 @@ Sites: `src/crit_cmd/mod.rs`, `src/crit_cmd/discover.rs`, `src/crit_cmd/stamp.rs
 `crit` resolves the ref, or live HEAD and dirt, before locking, and the worktree path resolves it again. A ref moving in between labels one commit and measures another. Criterion writes each benchmark separately while brokkr replaces one global stamp per label, so a stamp can vouch for mixed data. Empty-run detection scans the whole store twice and treats a changed mtime as the only evidence of a rewrite. `stamps` and `.txt` are spelled in two places. The stamp captures ambient `RUSTFLAGS` and the rustc on PATH after the run, resolves a relative `CARGO_HOME` against brokkr's cwd, pairs ancestor configs by depth, and parses an empty or malformed stamp as valid. Crit echoes forwarded arguments and prints raw flags. Duplicate target names are pushed back to the operator, though the owning package is known. `artefacts::validate_test_id` is referenced with no implementation.
 Enforcement: resolve a full commit once, a package/target-keyed store of immutable completed measurements, and versioned typed provenance captured from the effective launch.
 Reported by: worktree-clean-git-deps, cargo-integration.
-
-## CARGO-060 - The build decoder checks one key, not Cargo's whole config
-
-Sites: `src/target_platform.rs`, `src/rustflags.rs`.
-`build_setting` validates `build` and the one key asked for, but Cargo decodes the whole `[build]` schema and refuses floats and datetimes anywhere in a config file, so `build.jobs = false` fails every Cargo command while brokkr's probes still select a compiler. A non-UTF-8 `CARGO_BUILD_RUSTC` is treated as absent by `tool_env`; per a codex reading of Cargo's typed reader, Cargo instead errors with no file setting and falls back to a file string otherwise (unverified here). The `rustflags.rs` readers of `build` (`build_target_value`, the `build-dir` check, `Sink::BuildConfig`, `build_table_flags`) still skip a non-table `build` leniently.
-Enforcement: the config snapshot CARGO-003 calls for decoding `build` once, with the full schema, for every reader.
-Reported by: CARGO-059 implementer (lateral).

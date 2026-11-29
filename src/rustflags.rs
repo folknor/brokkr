@@ -62,6 +62,18 @@ use crate::child_env::{RUNNER_ENV_PREFIX, RUNNER_ENV_SUFFIX, RUSTDOC_ENV};
 pub(crate) const BUILD_TARGET_ENV: &str = "CARGO_BUILD_TARGET";
 
 /// Raw `build.target` from one layer, including values Cargo may reject.
+///
+/// This and the other launch-side readers of `build` (the `build-dir` and
+/// `build.rustdoc` lookups in `CargoLaunchConfig::discover_for`,
+/// `string_destination`, `build_table_flags`) read a non-table `build`
+/// as absent on purpose. Alone, Cargo refuses one only when it decodes
+/// `[build]` (against another file's table, at merge), and some commands
+/// brokkr reconstructs through these readers never decode it (`cargo
+/// metadata --no-deps` under a set `CARGO_TARGET_DIR`, as the `--no-build`
+/// lookup of an existing binary runs, succeeds on Cargo 1.85). Where Cargo
+/// does refuse, an answer here may still shape the arguments brokkr builds,
+/// but Cargo then fails the command itself. Only the compiler and wrapper selection refuses it
+/// (`target_platform`'s `build_setting`), because brokkr runs those programs itself.
 pub(crate) fn build_target_value(doc: &toml::Table) -> Option<&toml::Value> {
     doc.get("build")?.as_table()?.get("target")
 }
@@ -837,7 +849,10 @@ fn config_runner_source(
 /// table or array meeting another kind is an error, as cargo's merge refuses
 /// it. These are the rules brokkr's `[env]` projection needs; cargo's own
 /// refusal of TOML types it does not model (floats, datetimes) is not
-/// reproduced.
+/// reproduced, here or at the document reader: brokkr reads no such value,
+/// and which files Cargo converts (its include support) and how strictly
+/// (array elements) differ across supported Cargo versions, so the check
+/// would refuse configs some of them accept.
 fn merge_config_value(
     lower: &mut toml::Value,
     higher: toml::Value,

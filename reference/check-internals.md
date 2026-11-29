@@ -2185,8 +2185,12 @@ Each test lane resolves the target once, when its environment is decided
 compiler cargo would run by cargo's precedence (`RUSTC`, `CARGO_BUILD_RUSTC`,
 `build.rustc`, `rustc`) under the sweep's env. As in Cargo, the config's
 `build` is decoded before either override is consulted, so a non-table
-`build` or a `build.rustc` Cargo cannot read as a string refuses the sweep
-rather than falling through to a farther file. brokkr runs these queries
+`build`, or a `build.rustc` or either wrapper key Cargo cannot read as a
+string, refuses the sweep
+rather than falling through to a farther file. `CARGO_BUILD_RUSTC` is the
+config-env layer of `build.rustc`, so a non-UTF-8 value takes the file's
+string, anchored at the working directory, and refuses the sweep when no
+file sets one, while a non-UTF-8 `RUSTC` is ignored. brokkr runs these queries
 directly, without Cargo's wrappers or config `[env]`, so a wrapper that
 changes the sysroot can produce a different runtime libdir in Cargo:
 

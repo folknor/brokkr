@@ -548,22 +548,17 @@ impl WrapperKind {
         env: EffectiveEnv<'_>,
         files: &'a [(PathBuf, toml::Table)],
     ) -> Result<Option<WrapperSelection<'a>>, DevError> {
-        let key = self.key();
-        let configured =
-            build_setting(files, key)?.map(|(value, path)| (value, WrapperSource::Config(path)));
-        let env_keys = match self {
-            Self::General => ["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"],
-            Self::Workspace => [
+        let (direct, config_env) = match self {
+            Self::General => ("RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"),
+            Self::Workspace => (
                 "RUSTC_WORKSPACE_WRAPPER",
                 "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
-            ],
+            ),
         };
-        let setting = env_keys
-            .into_iter()
-            .find_map(|name| {
-                tool_env(env, name).map(|value| (value, WrapperSource::Environment(name)))
-            })
-            .or_else(|| configured.map(|(value, source)| (value.into(), source)));
+        let configured = build_setting(files, env, self.key(), config_env)?;
+        let setting = tool_env(env, direct)
+            .map(|value| (value, ToolSource::Environment(direct)))
+            .or(configured);
         Ok(setting.map(|(value, source)| {
             if value.is_empty() {
                 WrapperSelection::Disabled(source)
@@ -576,24 +571,37 @@ impl WrapperKind {
 
 /// The explicit settings. `None` from [`WrapperKind::select`] means absent.
 pub(crate) enum WrapperSelection<'a> {
-    Disabled(WrapperSource<'a>),
+    Disabled(ToolSource<'a>),
     Enabled {
         value: OsString,
-        source: WrapperSource<'a>,
+        source: ToolSource<'a>,
     },
 }
 
+/// The definition a compiler or wrapper setting came from, which also
+/// anchors a relative path: an environment variable anchors at the cwd, a
+/// config file at its `.cargo` directory's parent.
 #[derive(Clone, Copy)]
-pub(crate) enum WrapperSource<'a> {
+pub(crate) enum ToolSource<'a> {
     Environment(&'static str),
     Config(&'a Path),
+    /// A non-UTF-8 config-env variable: Cargo takes the text from the file
+    /// and the definition, so the cwd anchor, from the variable.
+    ConfigText {
+        env: &'static str,
+        file: &'a Path,
+    },
 }
 
-impl WrapperSource<'_> {
+impl ToolSource<'_> {
     pub(crate) fn description(self, key: &str) -> String {
         match self {
             Self::Environment(name) => name.to_owned(),
             Self::Config(path) => format!("build.{key} in {}", output::path(path)),
+            Self::ConfigText { env, file } => format!(
+                "build.{key} in {}, anchored by the non-UTF-8 {env}",
+                output::path(file)
+            ),
         }
     }
 
@@ -602,11 +610,12 @@ impl WrapperSource<'_> {
             // Cargo's direct tool environment overrides also treat a
             // backslash as a path delimiter on Unix.
             Self::Environment(name)
-                if name.starts_with("RUSTC_") && value.as_bytes().contains(&b'\\') =>
+                if (name == "RUSTC" || name.starts_with("RUSTC_"))
+                    && value.as_bytes().contains(&b'\\') =>
             {
                 root.join(value).into_os_string()
             }
-            Self::Environment(_) => absolute_if_path(root, value),
+            Self::Environment(_) | Self::ConfigText { .. } => absolute_if_path(root, value),
             Self::Config(path) => {
                 let anchor = path.parent().and_then(Path::parent).unwrap_or(root);
                 absolute_if_path(anchor, value)
@@ -680,24 +689,26 @@ fn compiler(
     env: EffectiveEnv<'_>,
     files: &[(PathBuf, toml::Table)],
 ) -> Result<OsString, DevError> {
-    let configured = build_setting(files, "rustc")?;
-    for key in ["RUSTC", "CARGO_BUILD_RUSTC"] {
-        if let Some(value) = tool_env(env, key) {
-            return Ok(absolute_if_path(root, value));
-        }
+    let configured = build_setting(files, env, "rustc", "CARGO_BUILD_RUSTC")?;
+    // Cargo decodes the wrapper fields in the same `[build]` pass, before it
+    // runs the compiler, so their failure refuses a direct probe too.
+    for kind in WrapperKind::ALL {
+        kind.select(env, files)?;
     }
-    Ok(configured.map_or_else(
+    let setting = tool_env(env, "RUSTC")
+        .map(|value| (value, ToolSource::Environment("RUSTC")))
+        .or(configured);
+    Ok(setting.map_or_else(
         || "rustc".into(),
-        |(value, path)| {
-            let anchor = path.parent().and_then(Path::parent).unwrap_or(root);
-            absolute_if_path(anchor, value.into())
-        },
+        |(value, source)| source.program(root, value),
     ))
 }
 
-/// The `build.KEY` string Cargo selects from `files` in decreasing
-/// precedence, with the file holding it, as Cargo's config merge decides it.
-/// The one decoder of `build` for the compiler and both wrappers.
+/// The `build.KEY` string Cargo's typed reader decodes: the config files
+/// in decreasing precedence, then the config-env layer `env_key`
+/// (`CARGO_BUILD_KEY`), with the definition that anchors it. The one
+/// decoder of `build` for the compiler and both wrappers; the direct
+/// overrides (`RUSTC`, `RUSTC_WRAPPER`, ...) are the caller's.
 ///
 /// - A `build` that is not a table errors in any file: against another
 ///   file's table the merge fails, and alone it fails `[build]` decoding.
@@ -706,10 +717,50 @@ fn compiler(
 ///   refuses merging the first two with a scalar, and an all-array or
 ///   all-table merge still fails to decode as a string.
 /// - A string, integer or boolean may be shadowed by a nearer holder, as
-///   Cargo lets scalars switch type, and the nearest must be a string.
+///   Cargo lets scalars switch type, and the nearest must be a string. The
+///   file check comes first, so the environment cannot rescue it.
+/// - A present `env_key` wins, empty included. Cargo finds the field by the
+///   variable's presence but reads its text only as UTF-8: a non-UTF-8 value
+///   takes the file string as its text while keeping the environment as the
+///   definition, so the cwd anchors it, and errors as a missing key with no
+///   file string.
 ///
-/// Cargo also decodes every other `build` key; this checks only KEY.
+/// Deliberately not modelled: Cargo's decoding of every other `build` key
+/// and its refusal of floats and datetimes anywhere in a file. brokkr reads
+/// neither, so neither changes a selection, and the conversion grammar and
+/// the files Cargo includes differ across supported Cargo versions, so a
+/// parity check would refuse configs some of them accept. Also left out: a
+/// field Cargo discovers through a longer variable sharing the prefix
+/// (`CARGO_BUILD_RUSTC_EXTRA` alone makes `build.rustc` a missing key).
 fn build_setting<'a>(
+    files: &'a [(PathBuf, toml::Table)],
+    env: EffectiveEnv<'_>,
+    key: &str,
+    env_key: &'static str,
+) -> Result<Option<(OsString, ToolSource<'a>)>, DevError> {
+    let file = build_file_setting(files, key)?;
+    let Some(value) = env.get_os(env_key) else {
+        return Ok(file.map(|(value, path)| (value.into(), ToolSource::Config(path))));
+    };
+    if value.to_str().is_some() {
+        return Ok(Some((value, ToolSource::Environment(env_key))));
+    }
+    let (text, path) = file.ok_or_else(|| {
+        DevError::Config(format!(
+            "{env_key} is not UTF-8 and no config file sets build.{key}, so Cargo reports a missing key"
+        ))
+    })?;
+    Ok(Some((
+        text.into(),
+        ToolSource::ConfigText {
+            env: env_key,
+            file: path,
+        },
+    )))
+}
+
+/// The file layer of [`build_setting`]: the winning string and its file.
+fn build_file_setting<'a>(
     files: &'a [(PathBuf, toml::Table)],
     key: &str,
 ) -> Result<Option<(&'a str, &'a Path)>, DevError> {
@@ -1025,7 +1076,7 @@ mod tests {
         let far = "/home/u/.cargo/config.toml";
         let pick = |docs: &[(&str, &str)], key: &str| {
             let files = config_files(docs);
-            build_setting(&files, key)
+            build_file_setting(&files, key)
                 .map(|found| found.map(|(value, path)| (value.to_owned(), path.to_path_buf())))
                 .map_err(|e| e.to_string())
         };
@@ -1145,5 +1196,61 @@ mod tests {
             compiler(root, EffectiveEnv::new(&[]), &files),
             OsStr::new("/w/tools/rustc")
         );
+        // A direct RUSTC with a backslash is cwd-anchored, as Cargo treats
+        // it as a path on Unix.
+        assert_eq!(
+            compiler(root, EffectiveEnv::new(&[("RUSTC", "bin\\rc")]), &files),
+            OsStr::new("/w/bin\\rc")
+        );
+    }
+
+    #[test]
+    fn a_non_utf8_config_env_takes_the_file_text_and_the_cwd_anchor() {
+        use std::os::unix::ffi::OsStringExt;
+        let root = Path::new("/w/member");
+        let with = |vars: &[(&str, OsString)]| -> crate::process::spawn::FullEnv {
+            vars.iter()
+                .map(|(name, value)| (OsString::from(*name), value.clone()))
+                .collect()
+        };
+        let bad = OsString::from_vec(vec![0xff]);
+        let files = config_files(&[("/w/.cargo/config.toml", "build.rustc = \"tools/rustc\"")]);
+        let env = with(&[("CARGO_BUILD_RUSTC", bad.clone())]);
+        assert_eq!(
+            compiler(root, EffectiveEnv::full(&env), &files).unwrap(),
+            OsStr::new("/w/member/tools/rustc")
+        );
+        // No file string: Cargo reports a missing key, even under RUSTC.
+        let env = with(&[
+            ("CARGO_BUILD_RUSTC", bad.clone()),
+            ("RUSTC", "my-rustc".into()),
+        ]);
+        assert!(compiler(root, EffectiveEnv::full(&env), &[]).is_err());
+        // A non-UTF-8 direct override is ignored.
+        let env = with(&[("RUSTC", bad.clone())]);
+        assert_eq!(
+            compiler(root, EffectiveEnv::full(&env), &files).unwrap(),
+            OsStr::new("/w/tools/rustc")
+        );
+        // The wrapper's config-env layer follows the same rule.
+        let files = config_files(&[("/w/.cargo/config.toml", "build.rustc-wrapper = \"w\"")]);
+        let env = with(&[("CARGO_BUILD_RUSTC_WRAPPER", bad.clone())]);
+        let Some(WrapperSelection::Enabled { value, source }) = WrapperKind::General
+            .select(EffectiveEnv::full(&env), &files)
+            .unwrap()
+        else {
+            panic!("the wrapper is selected");
+        };
+        assert_eq!(value, OsStr::new("w"));
+        assert_eq!(
+            source.description("rustc-wrapper"),
+            "build.rustc-wrapper in /w/.cargo/config.toml, anchored by the non-UTF-8 CARGO_BUILD_RUSTC_WRAPPER"
+        );
+        // A wrapper field Cargo cannot decode refuses the compiler probe.
+        let env = with(&[
+            ("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", bad),
+            ("RUSTC", "my-rustc".into()),
+        ]);
+        assert!(compiler(root, EffectiveEnv::full(&env), &[]).is_err());
     }
 }
