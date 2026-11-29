@@ -3,7 +3,8 @@
 //!
 //! Self-contained on purpose: this module reaches only std, rusqlite, serde,
 //! serde_json and xxhash-rust, never the rest of the brokkr crate (a textlint
-//! rule holds it to that), so a second binary can include it by path, as the
+//! rule holds it to that) beyond the dependency-free `src/cargo_flags.rs`
+//! it includes by path, so a second binary can include it by path, as the
 //! rustc guard includes the lock probe, and put a network layer in front of
 //! the same document, validation, migration chain and transaction. Path
 //! resolution, directory creation and credential redaction stay with the
@@ -20,6 +21,10 @@
 //! [`RunFilter`]. A results server answers the same calls over HTTP through
 //! [`wire`]. `reference/bench-store.md` is the contract.
 
+// The one copy in the crate (Clippy refuses a file loaded twice):
+// `src/rustflags.rs` reaches it through here.
+#[path = "../../cargo_flags.rs"]
+pub(crate) mod cargo_flags;
 mod document;
 mod error;
 mod list;
@@ -83,7 +88,10 @@ impl Store {
 
     /// Publish one attempted run, whole or not at all.
     pub fn publish(&mut self, doc: &RunDocument) -> Result<Published, StoreError> {
-        doc.validate()?;
+        // Validation follows the lookup: a stored run is answered by
+        // equality, so an exact replay stays `AlreadyStored` after a
+        // publication-only check tightens. The transaction keeps a new
+        // document's validation and insert one step.
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -104,6 +112,7 @@ impl Store {
                 })
             };
         }
+        doc.validate()?;
         write::insert(&tx, doc)?;
         tx.commit()
             .map_err(|e| StoreError::CommitUncertain(e.to_string()))?;

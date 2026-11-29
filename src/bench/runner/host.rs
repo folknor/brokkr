@@ -1165,7 +1165,17 @@ impl IterationHost {
         let mut targets: Vec<(crate::bench::cache::Target, (u64, u64))> = Vec::new();
         let mut stdin_inode = None;
         for (mode, handle) in &call.cache {
-            let shown = handle.path().display().to_string();
+            // The stored path is compared across runs (`results --compare`),
+            // so it must be the exact spelling. Every preparable handle is a
+            // bound input, and binding already refuses a non-UTF-8 path; this
+            // keeps the guarantee where the spelling is captured.
+            let Some(shown) = handle.path().to_str().map(str::to_owned) else {
+                return Err(Abort::Failed(format!(
+                    "binary_with(): {} {} is not UTF-8, so its stored path could not name it",
+                    mode.name(),
+                    crate::output::path(handle.path())
+                )));
+            };
             let what = format!("binary_with(): {} {shown}", mode.name());
             let file = self
                 .resources()?

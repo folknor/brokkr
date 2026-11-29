@@ -31,13 +31,6 @@ Sites: `src/rustflags.rs`, `src/test_cmd/plan.rs`, `src/crit_cmd/stamp.rs`, `src
 Enforcement: hand `ConfigChain` to the remaining multi-decision entry points, and bound device reads without capping regular files.
 Reported by: cargo-integration, launch-and-install, lock, config-cli-startup, convention-gates.
 
-## CARGO-063 - The bench store decodes recorded rustflags unlike Cargo
-
-Sites: `src/bench/store/document.rs`.
-`carries` splits a recorded `RUSTFLAGS` with `split_whitespace`, where Cargo splits on spaces and trims each piece (`decode_plain_flags` in `src/rustflags.rs`), so a tab inside a token reads as two tokens. It drops empty `CARGO_ENCODED_RUSTFLAGS` fields, which Cargo passes on when the value is nonempty. A run whose additions hold either shape is judged as not carrying them.
-Enforcement: decode through the `rustflags` env decoders.
-Reported by: the rustc argument grammar spar.
-
 ## CARGO-068 - A sweep rustflags token holding 0x1f reaches rustc as two
 
 Sites: `src/config_parts/parser.rs` (sweep `rustflags` validation), `src/rustflags.rs` (`RustflagsEnv::compose`).

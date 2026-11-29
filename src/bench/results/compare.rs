@@ -393,6 +393,10 @@ fn preparations(run: &StoredRun) -> BTreeSet<Vec<ChildPreparation>> {
 /// One child's part of a sequence: its measured mark and each prepared
 /// file's mode and paths, `None` for no preparation. Compared as values,
 /// so no path spelling can make two different preparations read alike.
+/// The paths are exact for a runner-made document: preparation stores a
+/// bound input's UTF-8 spelling and refuses any other, so equal strings name
+/// equal paths, not equal files or contents. The store cannot tell how a
+/// directly published document got its strings; nothing here claims more.
 type ChildPreparation = (
     bool,
     Option<Vec<(crate::bench::store::CacheMode, Vec<String>)>>,

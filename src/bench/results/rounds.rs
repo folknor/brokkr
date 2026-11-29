@@ -249,7 +249,11 @@ impl<'r> Cells<'r> {
     fn lockfile_lines(&self, lines: &mut Vec<String>) {
         let records = self.build_records();
         // The tree built: a `--commit` worktree is recorded under the live
-        // checkout, so the commit tells the worktrees apart.
+        // checkout, so the commit tells the worktrees apart. The checkout
+        // is a lossy display spelling, but a runner-made invocation records
+        // one project root for every build (one detection), so the key
+        // cannot merge two checkouts; refusing a non-UTF-8 root at capture
+        // would fail benches that run today and decide nothing more.
         let mut reference: BTreeMap<(&str, &str), (u32, &str)> = BTreeMap::new();
         let mut differ = Vec::new();
         let mut unknown = Vec::new();

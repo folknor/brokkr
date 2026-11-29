@@ -186,7 +186,7 @@ from_param = "NAME" }`, which splices in the array of strings at the key the
 scalar `from` param NAME selected. An empty array adds nothing. brokkr
 refuses at load:
 
-- a blank token, or one holding a NUL or 0x1f (cargo's encoded-flags
+- an empty token, or one holding a NUL or 0x1f (cargo's encoded-flags
   separator)
 - a splice naming no param of the bench
 - a splice naming a param without `from`, or a `many` one

@@ -155,16 +155,16 @@ pub enum Placement {
 impl Placement {
     /// Whether this injection hands `additions` to cargo: an env source cargo
     /// reads whose value ends with them, or one `--config` entry at a
-    /// rustflags table whose array is exactly them.
+    /// rustflags table whose array is exactly them. An env value is decoded
+    /// as Cargo decodes it, by the codec composition uses: a tab inside a
+    /// plain token stays in it, and an encoded value keeps its empty fields.
     pub fn carries(&self, additions: &[String]) -> bool {
         match self {
             Self::None => additions.is_empty(),
             Self::Env { key, value } => {
-                let tokens: Vec<&str> = match key.as_str() {
-                    "CARGO_ENCODED_RUSTFLAGS" => {
-                        value.split('\u{1f}').filter(|t| !t.is_empty()).collect()
-                    }
-                    "RUSTFLAGS" => value.split_whitespace().collect(),
+                let tokens = match key.as_str() {
+                    "CARGO_ENCODED_RUSTFLAGS" => super::cargo_flags::decode_encoded_flags(value),
+                    "RUSTFLAGS" => super::cargo_flags::decode_plain_flags(value),
                     _ => return false,
                 };
                 tokens.len() >= additions.len()

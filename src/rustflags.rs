@@ -289,22 +289,7 @@ impl RustflagsEnv {
     }
 }
 
-fn decode_encoded_flags(value: &str) -> Vec<String> {
-    if value.is_empty() {
-        Vec::new()
-    } else {
-        value.split('\u{1f}').map(str::to_owned).collect()
-    }
-}
-
-fn decode_plain_flags(value: &str) -> Vec<String> {
-    value
-        .split(' ')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .map(str::to_owned)
-        .collect()
-}
+use crate::bench::store::cargo_flags::{decode_encoded_flags, decode_plain_flags};
 
 /// Whether one argument comes back unchanged from cargo's decoding of a plain
 /// `RUSTFLAGS` / `RUSTDOCFLAGS` value: split on spaces, each piece trimmed,

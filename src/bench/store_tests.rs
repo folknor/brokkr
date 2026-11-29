@@ -408,6 +408,32 @@ fn a_rustflags_record_must_carry_its_additions() {
     refused(&with(Some(Placement::None), &["-Cx"]), "nothing injected");
     refused(&with(None, &["-Cx"]), "never placed");
     refused(&with(Some(Placement::None), &[""]), "rustflags token");
+    // Env values read as Cargo reads them: a tab stays inside a plain
+    // token, and an encoded value keeps a trailing empty field.
+    let env = |key: &str, value: &str| {
+        Some(Placement::Env {
+            key: key.into(),
+            value: value.into(),
+        })
+    };
+    assert!(
+        with(env("RUSTFLAGS", "-Cinherited -Cx\ty"), &["-Cx\ty"])
+            .validate()
+            .is_ok()
+    );
+    refused(
+        &with(env("RUSTFLAGS", "-Cx\t-Cy"), &["-Cx", "-Cy"]),
+        "does not carry",
+    );
+    refused(
+        &with(env("CARGO_ENCODED_RUSTFLAGS", "-Cx\u{1f}"), &["-Cx"]),
+        "does not carry",
+    );
+    assert!(
+        with(env("CARGO_ENCODED_RUSTFLAGS", "\u{1f}-Cx"), &["-Cx"])
+            .validate()
+            .is_ok()
+    );
 }
 
 /// A plan stored before builds were per cell, one build per competitor,

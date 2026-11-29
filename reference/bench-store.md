@@ -40,7 +40,10 @@ message and source excerpt, which can quote credentials.
 
 `src/bench/store/` reaches only std, rusqlite, serde, serde_json and
 xxhash-rust, never another brokkr module; the `bench-store-self-contained`
-textlint rule enforces this. A second binary in this crate includes the
+textlint rule enforces this. The one shared source is the dependency-free
+`src/cargo_flags.rs`, Cargo's decoding of a flags value: the store
+includes it by path and `src/rustflags.rs` uses the store's copy, so a
+build's composition and the store's judgment of it read one rule. A second binary in this crate includes the
 module by path, as the rustc guard includes the lock probe, and gets the
 same document, validation, migration chain and transaction. A results
 server is that module with a network layer in front, never a second schema.
@@ -150,7 +153,9 @@ Publication refuses:
 - `none` beside tokens, or an injection beside none
 - an injection that doesn't carry the tokens: an env key other than
   `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS`, or a value not ending with
-  them; for config, anything but one `--config` entry at `build.rustflags`
+  them as Cargo decodes it (plain: split on spaces, each piece trimmed, so a
+  tab stays inside a token; encoded: every 0x1f field, empty ones
+  included); for config, anything but one `--config` entry at `build.rustflags`
   or `target."cfg(all())".rustflags` whose array is exactly them
 - an artifact without a placement
 
@@ -573,13 +578,15 @@ under one algorithm, never by matching one tag's string against another's.
 
 ## Publication
 
-`Store::publish` validates the document, then under one `BEGIN IMMEDIATE`
-looks up its uuid, and either inserts every row or none. The uuid is the
-request id:
+`Store::publish`, under one `BEGIN IMMEDIATE`, looks up the document's
+uuid; a new one is validated and then either every row is inserted or none.
+The uuid is the request id:
 
 - A uuid already stored is answered `AlreadyStored` when the stored
-  document equals the submitted one.
-- It's refused as a conflict when the documents differ.
+  document equals the submitted one, unvalidated, so an exact replay
+  keeps its answer when a publication-only check later tightens. A check
+  the read itself applies still decides a replay.
+- It's refused as a conflict when the documents differ, valid or not.
 - A stored run that can't be read back is a store failure, never a
   conflict.
 
