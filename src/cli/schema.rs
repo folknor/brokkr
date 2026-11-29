@@ -247,9 +247,6 @@ In depth: `brokkr man clippy`."
     /// Show environment information
     #[command(display_order = 1)]
     Env,
-    /// Build and run with passthrough args (deprecated - use `run` subcommands instead)
-    #[command(name = "passthrough", display_order = 99, hide = true)]
-    Passthrough(PassthroughCmd),
     /// Query benchmark results
     #[command(
         display_order = 3,
@@ -1033,29 +1030,6 @@ pub(crate) struct DepsCmd {
     /// disambiguating one specific version of a duplicate.
     #[arg(value_name = "PKG")]
     pub(crate) focus: Option<String>,
-}
-
-// `brokkr passthrough`'s arguments; see `Command::Passthrough`.
-#[derive(Args)]
-pub(crate) struct PassthroughCmd {
-    /// Cargo features to enable (e.g. linux-io-uring)
-    #[arg(long, value_delimiter = ',')]
-    pub(crate) features: Vec<String>,
-    /// Print machine-readable timing line (key=value pairs)
-    #[arg(long)]
-    pub(crate) time: bool,
-    /// Print machine-readable JSON timing summary
-    #[arg(long)]
-    pub(crate) json: bool,
-    /// Number of times to run the command (build happens once)
-    #[arg(long, default_value_t = std::num::NonZeroUsize::MIN)]
-    pub(crate) runs: std::num::NonZeroUsize,
-    /// Skip build step and run existing release binary
-    #[arg(long)]
-    pub(crate) no_build: bool,
-    /// Arguments passed to the binary
-    #[arg(last = true, allow_hyphen_values = true)]
-    pub(crate) args: Vec<String>,
 }
 
 // `brokkr results`'s arguments; see `Command::Results`.

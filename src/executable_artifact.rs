@@ -40,8 +40,9 @@ pub(crate) enum Packages<'a> {
     Default(Option<Vec<PackageId>>),
     Named {
         name: &'a str,
-        /// Workspace discovery supplies the ID. Deprecated passthrough
-        /// can name a dependency outside that workspace. Cargo's `pkgid`
+        /// Workspace discovery supplies the ID. A build that names its
+        /// package only by name (`BuildConfig::release`) supplies none, and
+        /// that name need not be a workspace member. Cargo's `pkgid`
         /// requires an existing lockfile and fetched dependencies, which
         /// a first build need not have.
         id: Option<PackageId>,
@@ -171,8 +172,7 @@ pub(crate) fn package_bins(
 /// Which bin a selection naming only `package` means, given the package's
 /// distinct bin names: its sole bin, else the one named like the package,
 /// else none - an undecided choice the caller refuses, never settles by
-/// order. Shared by this lookup and `build::resolve_existing_binary`, which
-/// applies it to cargo metadata's declared bins instead of built records.
+/// order.
 pub(crate) fn package_bin<'a>(names: &[&'a str], package: &str) -> Option<&'a str> {
     match names {
         [one] => Some(*one),
@@ -275,8 +275,8 @@ fn parse(stdout: &[u8]) -> Result<Vec<Record>, DevError> {
 }
 
 /// Recover the package name when Cargo provided only an artifact ID.
-/// Passthrough needs this for a named package outside the workspace, and
-/// test output uses it to label harnesses and diagnostics. Cargo before
+/// A package selected by name alone is matched through it, and test output
+/// uses it to label harnesses and diagnostics. Cargo before
 /// 1.77 serialized IDs as `name version (source)`, including for pinned
 /// toolchains. Keep that form as well as modern URL IDs.
 pub(crate) fn package_name_from_id(id: &str) -> String {

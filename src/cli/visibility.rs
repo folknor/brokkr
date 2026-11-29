@@ -96,7 +96,6 @@ Crit => ("crit", Visibility::Any, Optional, None, true, Some(crate::run_log::run
 Bench => ("bench", Visibility::Any, Required, Blocking, true, Some(crate::run_log::run_log_kind::SCRIPT_BENCH), &["cargo"], Direct),
 Deps => ("deps", Visibility::Any, Optional, Blocking, true, Some(crate::run_log::run_log_kind::MEASURE), &["cargo"]),
 Env => ("env", Visibility::Any, Required, None, false, Some(crate::run_log::run_log_kind::MEASURE), &["cargo"]),
-Passthrough => ("passthrough", Visibility::Any, Required, Blocking, true, Some(crate::run_log::run_log_kind::MEASURE), &["cargo"]),
 Results => ("results", Visibility::Any, Required, None, true, None, &[]),
 Sidecar => ("sidecar", Visibility::Any, Required, None, true, None, &[]),
 Clean => ("clean", Visibility::Any, Required, Blocking, false, Some(crate::run_log::run_log_kind::MEASURE), &["cargo"]),

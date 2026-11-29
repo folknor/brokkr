@@ -1673,7 +1673,7 @@ fn passthrough(
     // The elapsed time is the child's, from its launch: preparation, the
     // `[cargo_env]` evaluation included, is not counted.
     let start = Instant::now();
-    // A passthrough child (`brokkr passthrough`) can be a real, long-running
+    // A passthrough child (a `brokkr run` program) can be a real, long-running
     // workload with no sidecar window around it. Historically
     // this used a bare `cmd.status()`, which left brokkr with the default
     // SIGTERM disposition: a `brokkr kill` (SIGTERM to brokkr's PID only) then

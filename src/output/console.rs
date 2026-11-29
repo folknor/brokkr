@@ -577,6 +577,17 @@ pub fn count(n: usize, noun: &str) -> String {
     }
 }
 
+/// Whole milliseconds for a recorded field, saturating, with any positive
+/// sub-millisecond duration counted as 1 so it never reads as no time.
+pub(crate) fn duration_ms(duration: Duration) -> u64 {
+    let ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+    if ms == 0 && !duration.is_zero() {
+        1
+    } else {
+        ms
+    }
+}
+
 /// Human-facing elapsed duration: milliseconds below one second, tenths of a
 /// second until rounding reaches one minute, then whole minutes/seconds or
 /// hours/minutes.

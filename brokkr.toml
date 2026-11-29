@@ -150,7 +150,7 @@ message = "use the shared child environment catalogue in src/child_env.rs"
 [[textlint]]
 name = "launch-paths-keep-their-spelling"
 pattern = '\.display\(\)\s*\.to_string\(\)'
-paths = ["src/runnables.rs", "src/passthrough_cmd.rs", "src/main_parts/bootstrap.rs"]
+paths = ["src/runnables.rs","src/main_parts/bootstrap.rs"]
 message = "pass the path directly or validate UTF-8 at the text boundary"
 
 # The toolchain probe has one owner, which caches it per invocation. The guard

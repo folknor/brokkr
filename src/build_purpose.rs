@@ -7,8 +7,8 @@
 //! Cargo profile flags, and a sweep's profile precedence and eligibility: a
 //! `profile_required` pin a `brokkr test` flag contradicts leaves the sweep
 //! out (`eligible_sweep_profile`). Host `features` never enter here:
-//! `passthrough` and script benches pass feature lists already merged by
-//! `command_args`, and the standalone
+//! script benches pass feature lists already merged by `command_args`, and
+//! the standalone
 //! purposes (run, install, check, clippy, test, crit) do not inherit them -
 //! the host feature policy in `docs/brokkr.toml.md`. Computed `[cargo_env]`
 //! values remain spawn-time inputs: resolving a shape must not evaluate or

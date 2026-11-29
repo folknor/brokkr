@@ -69,8 +69,7 @@ cover JSON, tables, outline and subprocess protocols. Those exceptions don't
 permit operator narration. Textlint also rejects hand-written operator
 prefixes and warning tags.
 
-`build`, `history`, `results`, `deps --json` and `passthrough` timing reports
-fail if a data write or flush fails. `man` also fails on these errors, except
+`build`, `history`, `results` and `deps --json` reports fail if a data write or flush fails. `man` also fails on these errors, except
 when a downstream reader such as a pager closes the pipe early. In that
 case `man` stops writing and exits successfully.
 

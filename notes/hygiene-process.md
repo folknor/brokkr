@@ -19,7 +19,7 @@ Findings from the hygiene hunt: values with more than one owner, and assumptions
 
 ## PROC-001 - The redaction perimeter has many gaps
 
-Sites: `src/run_log.rs`, `src/history.rs`, `src/history_cmd.rs`, `src/lock/hold_protocol.rs`, `src/lock/mod.rs`, `src/lock/collector.rs`, `src/process/spawn.rs`, `src/process/inflight.rs`, `src/check_cmd/watchdog.rs`, `src/cargo_env.rs`, `src/check_cmd/activation.rs`, `src/check_cmd/binaries.rs`, `src/check_cmd/prepare.rs`, `src/check_cmd/conventions.rs`, `src/script_check.rs`, `src/check_cmd/fixture_lint/lock.rs`, `src/check_cmd/diagnostics.rs`, `src/cargo_json.rs`, `src/textlint.rs`, `src/passthrough_cmd.rs`, `src/install_step/mod.rs`, `src/launch/mod.rs`, `src/launch/probed.rs`, `src/version_cmd.rs`, `src/env.rs`, `src/crit_cmd/mod.rs`, `src/deps/ccu.rs`, `src/serve.rs`, `src/bin/results_server/deploy.rs`, `src/db/format/single.rs`, `src/db/migrate.rs`, `src/bench/runner/host.rs`, `src/bench/runner/stored_config.rs`, `src/bench/external.rs`, `src/bench/results/host.rs`, `scripts/litehtml-prepare/prepare.js`, `src/sluggrs/cmd.rs`, `src/test_runner/hung.rs`, `src/preflight/digest.rs`.
+Sites: `src/run_log.rs`, `src/history.rs`, `src/history_cmd.rs`, `src/lock/hold_protocol.rs`, `src/lock/mod.rs`, `src/lock/collector.rs`, `src/process/spawn.rs`, `src/process/inflight.rs`, `src/check_cmd/watchdog.rs`, `src/cargo_env.rs`, `src/check_cmd/activation.rs`, `src/check_cmd/binaries.rs`, `src/check_cmd/prepare.rs`, `src/check_cmd/conventions.rs`, `src/script_check.rs`, `src/check_cmd/fixture_lint/lock.rs`, `src/check_cmd/diagnostics.rs`, `src/cargo_json.rs`, `src/textlint.rs`, `src/install_step/mod.rs`, `src/launch/mod.rs`, `src/launch/probed.rs`, `src/version_cmd.rs`, `src/env.rs`, `src/crit_cmd/mod.rs`, `src/deps/ccu.rs`, `src/serve.rs`, `src/bin/results_server/deploy.rs`, `src/db/format/single.rs`, `src/db/migrate.rs`, `src/bench/runner/host.rs`, `src/bench/runner/stored_config.rs`, `src/bench/external.rs`, `src/bench/results/host.rs`, `scripts/litehtml-prepare/prepare.js`, `src/sluggrs/cmd.rs`, `src/test_runner/hung.rs`, `src/preflight/digest.rs`.
 History and bench records redact classified credentials in argv. Elsewhere:
 - The run-log header writes raw argv joined with spaces (boundaries lost) plus the absolute cwd, with no private file mode.
 - The holder record (mode 0644 subject to umask), socket and queue carry full argv, roots and Codex ids, and `lock` and `kill` print them.
@@ -28,7 +28,7 @@ History and bench records redact classified credentials in argv. Elsewhere:
 - Runtime fingerprint drift prints raw build-script `rustc-env` pairs. Rustdoc command lines include the composed rustdocflags.
 - Script pass notes strip some controls and redact, failure replay redacts without that normalisation, and `expect` is printed raw on mismatch.
 - Fixture seed, clean and clippy failures and textlint excerpts quote raw input.
-- Passthrough logs forwarded argv. Install prints the whole `sh -c` string. Deploy prints restart argv. Version prints remote stamp text with control characters.
+- Install prints the whole `sh -c` string. Deploy prints restart argv. Version prints remote stamp text with control characters.
 - `env` prints raw mount sources and options.
 - Crit echoes harness arguments and stores raw flags. Deps prints Git and registry URLs, absolute manifest paths and raw `ccu` stderr. Serve replays raw log tails, and its log uses ambient permissions.
 - Probe, peer and serve environment files are 0600, but a killed writer leaves copies, and the plan file goes through a plain `fs::write`. The nextest env file is the same.
@@ -46,7 +46,7 @@ Reported by: all thirteen scopes.
 ## PROC-005 - Publication and child tracking depend on call order
 
 Sites: `src/build.rs`, `src/output/child.rs`, `src/maintenance.rs`, `src/lock/mod.rs`, `src/lock/activity.rs`.
-`Probe::prepare` now takes a guard, install recovery takes one, and the helper staging sweep takes the helper cache's `Publication` flock authority. Guarded build entry points (`cargo_build_on`, `cargo_build_probed_on`, `cargo_captured_on`, `BuiltArtifact::probe_on`, `install_step::preflight_on`) exist. Still open: no caller uses them yet. `src/runnables.rs`, `src/main_parts/bootstrap.rs`, `src/main_parts/dispatch.rs`, the bench runner, `src/litehtml/cmd.rs`, `src/sluggrs/cmd.rs` and `src/passthrough_cmd.rs` still call the ambient adapters, and snapshot publication takes no guard.
+`Probe::prepare` now takes a guard, install recovery takes one, and the helper staging sweep takes the helper cache's `Publication` flock authority. Guarded build entry points (`cargo_build_on`, `cargo_build_probed_on`, `cargo_captured_on`, `BuiltArtifact::probe_on`, `install_step::preflight_on`) exist. Still open: no caller uses them yet. `src/runnables.rs`, `src/main_parts/bootstrap.rs`, `src/main_parts/dispatch.rs`, the bench runner, `src/litehtml/cmd.rs` and `src/sluggrs/cmd.rs` still call the ambient adapters, and snapshot publication takes no guard.
 Enforcement: thread the command's guard to those callers, then delete the ambient adapters and `cargo_hold`.
 Reported by: launch-and-install, lock.
 

@@ -452,7 +452,7 @@ whose identity rides in the qualifier.
 
 ### Make default binary configurable per-project in brokkr.toml
 
-A build with a package but no `--bin` (a harness without `binary`, passthrough) takes the package's sole bin or the one named like the package, and refuses otherwise (`executable_artifact::package_bin`, which `passthrough --no-build` applies to declared bins too). This should be configurable in `brokkr.toml` (e.g. a `default_bin` field per project) so projects with multiple binaries can declare which one brokkr should run by default.
+A build with a package but no `--bin` (a harness without `binary`) takes the package's sole bin or the one named like the package, and refuses otherwise (`executable_artifact::package_bin`). This should be configurable in `brokkr.toml` (e.g. a `default_bin` field per project) so projects with multiple binaries can declare which one brokkr should run by default.
 
 ### `Worktree` has no `Drop` impl
 
@@ -506,10 +506,18 @@ soak failure actually needs it.
 ### `--mem` systemd-run wrapping
 
 Pre-rewrite elivagar invocations had `--mem 8G` support via systemd-run
-for per-run memory caps. Nothing equivalent survives after the
-`Command::Passthrough` consolidation. Could be promoted to a
-project-agnostic flag (e.g. on `ModeArgs` / `Passthrough`) so any
-measured command can cap child RSS.
+for per-run memory caps. Nothing equivalent survives. Could be promoted
+to a project-agnostic option (e.g. on `brokkr run` or a script bench's
+program launch) so any measured command can cap child RSS.
+
+### Supervised replay of an existing executable
+
+The removed `passthrough --no-build` was the one ad hoc way to run an
+already-built binary under the brokkr lock, child registration and
+`brokkr kill` handling, terminal attached, exit code forwarded, without
+rebuilding (which can erase a suspect binary) or writing a bench. Its
+host-layout guess could not say who built the bytes. If the workflow is
+wanted, take an explicit executable path instead of inferring one.
 
 ---
 

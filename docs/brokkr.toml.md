@@ -309,10 +309,9 @@ and `data/tilegen`. Each path defaults independently.
 Only `brokkr env`'s storage report reads `target`. It uses cargo's target
 dir when the key is absent. Builds and `brokkr clean` use cargo's target dir.
 
-**Host features.** brokkr adds a host's `features` only to `passthrough`
-and script bench builds. When the host supplies features, brokkr starts
-with that list and appends distinct extras from `passthrough`'s
-`--features` or the bench's `features`.
+**Host features.** brokkr adds a host's `features` only to script bench
+builds. When the host supplies features, brokkr starts with that list and
+appends distinct extras from the bench's `features`.
 
 **port.** A host's `port` is for the project's own tools, which read it from
 the composed config (nidhogg's do). No built-in command reads it; a script

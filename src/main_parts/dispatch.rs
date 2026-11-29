@@ -8,13 +8,12 @@ use crate::bench::runner::{BenchArgs, Request as BenchRequest};
 use crate::clean::CleanOpts;
 use crate::clean::{cargo_clean_package, cmd_clean};
 use crate::cli::{Cli, Command};
-use crate::command_args::{profile_choice, resolve_features};
+use crate::command_args::profile_choice;
 use crate::config::project_config::ProjectConfig;
 use crate::env::cmd_env;
 use crate::error::DevError;
 use crate::fmt_cmd::cmd_fmt;
 use crate::lock_cmd::{cmd_kill, cmd_lock};
-use crate::passthrough_cmd::{RunOptions, cmd_run};
 use crate::project::Project;
 use crate::request::{ResultsQuery, SidecarQuery};
 use crate::visual_approve_cmd::cmd_approve;
@@ -508,33 +507,6 @@ fn run_project(
             &detection.build_root,
             &detection.config_sources,
         ),
-        Command::Passthrough(cli::PassthroughCmd {
-            features,
-            time,
-            json,
-            runs,
-            no_build,
-            args,
-        }) => {
-            let _lock = context::reenter_command_lock()?;
-            let features = resolve_features(dev_config, &features);
-            let opts = RunOptions {
-                time,
-                json,
-                runs,
-                no_build,
-            };
-            cmd_run(
-                dev_config,
-                project,
-                &detection.project_root,
-                &detection.build_root,
-                &features,
-                &args,
-                &opts,
-                Some(&_lock),
-            )
-        }
         Command::Results(cli::ResultsCmd {
             query,
             commit,

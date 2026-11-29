@@ -63,7 +63,6 @@ mod man;
 mod manifest;
 mod oom;
 mod output;
-mod passthrough_cmd;
 mod pending_lock;
 mod preflight;
 mod process;

@@ -66,13 +66,6 @@ The descriptor walks, mount refusal, alias claim rules and journal validation ha
 Enforcement: filesystem fault fixtures, and a privileged or user-namespace lane for the mount and case-fold cases.
 Reported by: launch-and-install.
 
-## CARGO-035 - Passthrough is a live parallel launch implementation
-
-Sites: `src/passthrough_cmd.rs`, `src/cli/schema.rs`, `src/main_parts/dispatch.rs`.
-It has a CLI entry and dispatch caller, so it's live. It uses a release build or an inferred existing binary, runs it bare, has its own timing and output (raw milliseconds), resolves features for the host, and creates scratch eagerly. Its executable path goes through `display()`, and publication and clearing are separate through an optional guard.
-Enforcement: keep its capabilities through the normal entry points in integration tests, then a module dependency rule keeping launch in one place.
-Reported by: launch-and-install.
-
 ## CARGO-036 - Historical builds depend on today's host and checkout
 
 Sites: `src/worktree.rs`, `docs/commands/run.md`, `docs/commands/serve.md`.

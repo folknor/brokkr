@@ -2099,7 +2099,7 @@ pub struct HostConfig {
     /// in the resolved view.
     pub port: Option<u16>,
     pub drives: Option<DriveConfig>,
-    /// Host features that `passthrough` and script bench builds start with
+    /// Host features that script bench builds start with
     /// before adding their own requested features.
     #[serde(default)]
     pub features: Vec<String>,

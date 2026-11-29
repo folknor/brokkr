@@ -4,7 +4,7 @@ use super::dispatch::run;
 use crate::cli::{Cli, Command};
 use crate::command_args::parse_env_overrides;
 use crate::error::{DevError, EXIT_SUCCESS, ProcessVerdict};
-use crate::passthrough_cmd::duration_ms;
+use crate::output::duration_ms;
 use crate::project::Project;
 use crate::{
     check_cmd, cli, config, context, deps, history_cmd, man, output, project, runnables, shutdown,

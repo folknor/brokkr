@@ -2772,7 +2772,7 @@ fn matches_capture(name: &str, patterns: &[String]) -> bool {
     })
 }
 
-/// Return the current host's base feature list for passthrough and script benches.
+/// Return the current host's base feature list for script benches.
 pub fn host_features(config: &DevConfig) -> Vec<String> {
     // Features are optional on callers that can build without a host name.
     // Commands that need host paths or a recorded name return the read error.
