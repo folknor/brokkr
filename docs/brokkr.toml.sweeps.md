@@ -124,7 +124,7 @@ environment already has the encoded form, brokkr composes with
 `CARGO_ENCODED_RUSTFLAGS` instead.
 
 A non-empty value auto-isolates the sweep into its own target dir,
-`target/rustflags-v1-sweep-HASH`, keyed by the ordered flag tokens. A global
+`target/.brokkr-targets/.rustflags-v1-sweep-HASH`, keyed by the ordered flag tokens. A global
 cfg like `--cfg madsim` reshapes every fingerprint in the build graph, so
 sharing the default `target/` would force a full recompile in both directions
 each time the sweep alternates with a plain one. Sweeps with identical flags
@@ -185,7 +185,7 @@ eligible whole-workspace fan-out to `workspace`.
 `"package"` is the `cargo install` boundary and the only mode that catches a
 crate depending on features a sibling member donates. It requires a
 non-empty `packages` and resolves one cargo invocation per package. It
-auto-isolates the sweep into `target/unify-package` (with a
+auto-isolates the sweep into `target/.brokkr-targets/.unify-package` (with a
 `-v1-sweep-HASH` suffix for a sweep with `rustflags`), for the same
 fingerprint reason as `rustflags`.
 
@@ -1019,7 +1019,7 @@ features = ["opcode-counts", "region-sampling", "hotpath"]
 
 The fold changes these things, so treat it as a decision and not a rename:
 
-- The entry lives in `target/unify-package`, a first compile there. The
+- The entry lives in `target/.brokkr-targets/.unify-package`, a first compile there. The
   plain sweeps stop having their uplifted binaries overwritten by the
   feature builds.
 - brokkr computes the claims and queue order over the merged inventory. The
@@ -1171,7 +1171,7 @@ is in `brokkr man test-lanes`.
 The `[test] serial_builds` key (default `false`) runs every cargo invocation
 of `brokkr check`'s clippy, rustdoc and prepare-build steps one after
 another. By default they run as one chain per target directory, the chains
-concurrent: the shared dir, and each isolated `unify-*` or `rustflags-*` dir.
+concurrent: the shared dir, and each isolated `.unify-*` or `.rustflags-*` dir under `.brokkr-targets`.
 
 A build script can write outside its `OUT_DIR`, into the source tree or a
 shared directory. Set this key if your build scripts do that.

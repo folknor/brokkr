@@ -1034,7 +1034,7 @@ error per run on a large multi-crate graph:
 The phase runs one cargo per build shape, or one per package under package
 mode. brokkr groups these runs by the target directory they write: the shared
 directory Cargo resolves under the sweep's environment, or a sweep's isolated
-`unify-*` or `rustflags-*` dir. brokkr resolves symlinked ancestors even
+`.unify-*` or `.rustflags-*` dir under `TARGET/.brokkr-targets/`. brokkr resolves symlinked ancestors even
 when Cargo has yet to create the directory. Runs sharing a
 directory go one after another in configured order, since cargo would only
 queue them on its build-dir lock; the groups run concurrently. Every run is
@@ -1346,7 +1346,7 @@ The shape is `PACKAGE-SCOPE[, FEATURES][, rustflags ...][, TEST-BITS]`:
   passes. A fragment that merely restates the sweep's name is dropped; the
   legacy no-`[[check]]` path names its synthesized sweep `all-features`.
 - **`rustflags FLAGS (isolated target)`**: always part of the shape, because
-  `rustflags` silently redirects the sweep to `target/rustflags-v1-sweep-HASH`, and the
+  `rustflags` silently redirects the sweep to `target/.brokkr-targets/.rustflags-v1-sweep-HASH`, and the
   log is where an unexplained full recompile gets explained.
 - **Test-phase bits**: `N skips`, `include-ignored`, any `--test NAME`
   filters, and the lane (`serial` under the per-test watchdog, `parallel`

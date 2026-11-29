@@ -744,10 +744,11 @@ The keys:
 since `include` composition can leave both set from different layers.
 `"release"` or `"dev"` here overrides an inherited custom one. brokkr refuses
 at load names cargo or brokkr owns under the target directory: `debug`,
-`test`, `bench`, `doc`, `tmp`, `verify`, `brokkr-worktrees`, and anything
-starting `rustflags-`, `unify-` or `fixture-`. The reserved `rustflags-`
-prefix covers the versioned sweep and bench cache names. cargo checks that
-the profile exists when it builds.
+`test`, `bench`, `doc`, `build`, `package`, `tmp`, `verify` and
+`brokkr-worktrees`. brokkr's isolated caches live in
+`TARGET/.brokkr-targets/` under dot-led names no profile can take, so the
+`rustflags-`, `unify-` and `fixture-` prefixes earlier versions refused are
+ordinary profile names. cargo checks that the profile exists when it builds.
 
 **install_feature_check.** The values are `"off"`, `"gate"` (the default)
 and `"always"`; `"gate"` means only under a `certifies = "complete"`

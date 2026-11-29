@@ -139,7 +139,10 @@ fn run_one_diagnostic_cargo(
     // change the build fingerprint away from the test phase's, costing a
     // rebuild for no change in what is suppressed.
     let brokkr_env = match meta_target_dir {
-        Some(dir) => sweep_cargo_env(sweep, dir, &[])?,
+        Some(dir) => {
+            crate::build_purpose::environment::claim_sweep_target(sweep, dir)?;
+            sweep_cargo_env(sweep, dir, &[])?
+        }
         None => Vec::new(),
     };
     // Composed through `merged_env`, the test phase's rule, so every phase
@@ -526,7 +529,7 @@ fn run_per_build_shape(
     run_one: impl Fn(&PlannedSweep, &ResolutionRun, Option<&Path>) -> Result<SweepResult, DevError> + Sync,
 ) -> Result<PhaseRuns, DevError> {
     // cargo's resolved target dir, so a `rustflags` sweep clippy-checks in the
-    // *same* isolated `<target>/rustflags-<hash>` its test phase builds into -
+    // *same* isolated `<target>/.brokkr-targets/.rustflags-<hash>` its test phase builds into -
     // they must agree on the location, and a workspace can place it off the
     // project root (S3-20). Passed only when some sweep needs it: "any sweep
     // needs an isolated dir", not "any sweep has rustflags" - a package-mode

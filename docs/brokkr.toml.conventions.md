@@ -1007,7 +1007,10 @@ and brokkr refuses any other shape.
 **The run, per variant.** brokkr first runs `cargo clean -p FIXTURE`, then
 `cargo clippy --no-deps --locked TARGET --message-format=json -- LINT_ARGS`.
 Both run under the variant's environment and the persistent target dir
-`TARGET_DIR/fixture-NAME`, whose size the ok line reports. The same
+`TARGET_DIR/.brokkr-targets/.fixture-NAME`, whose size the ok line reports
+(as a lower bound when part of it can't be read). A name with an uppercase
+letter gets `.fixture.HASH` instead, so two names differing only in case
+never share a directory on a case-folding filesystem. The same
 directory holds intermediate files by default. A variant can set or unset
 `CARGO_BUILD_BUILD_DIR`. brokkr resolves the fixture under the base
 environment. For clippy, `[cargo_env]` can

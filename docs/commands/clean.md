@@ -30,8 +30,8 @@ The gate doesn't resolve cargo-config target overrides.
 
 ## Ownership
 
-`clean` identifies candidates by designated directories, reserved target
-prefixes, and exact names constructed from configuration. For example,
+`clean` identifies candidates by designated directories, ownership
+markers, and exact names constructed from configuration. For example,
 the exact match for dataset `foo` leaves dataset `foo-bar`'s files alone.
 If an isolated target, library run, worktree, serve generation or litehtml
 script cache listing is partial, clean names the first failure and uses the
@@ -133,12 +133,15 @@ Bare `brokkr clean` removes the following paths after store maintenance:
 - **Verify output**: `TARGET/verify`, the output a pbfhogg verify of an older
   brokkr left, under the current cargo-resolved target root, where it wrote.
   A host `target` plays no part.
-- **Rustflags targets**: `TARGET/rustflags-*`, including
-  `rustflags-v1-sweep-HASH`, `rustflags-v1-bench-HASH`, and earlier key
-  formats. Clean takes these reproducible caches from Cargo's resolved
-  target directory and removes them under the global lock. A `--commit`
-  bench's cache sits under its worktree target directory, which
-  `--worktrees` can purge.
+- **Isolated targets**: the rustflags, feature-unification, member-check
+  and fixture-lint caches in `TARGET/.brokkr-targets/` under Cargo's
+  resolved target directory, removed under the global lock. Clean removes a
+  cache only when brokkr's ownership marker in it shows brokkr allocated it,
+  and names anything else it finds there. A `--commit` bench's cache sits
+  under its worktree target directory, which `--worktrees` can purge. Flat
+  `TARGET/rustflags-*`, `unify-*` and `fixture-*` Cargo target dirs, where
+  older versions kept these caches, are named as possible leftovers and
+  never removed; delete them by hand if they are brokkr's.
 - **Leases**: in every project, first. Clean reclaims free leases in the
   launch lease store with the private resources their records establish. A
   held borrow keeps its script-bench iteration. Clean names each lease it
@@ -198,9 +201,6 @@ Scratch removal differs per project:
 Clean removes these run-artefact trees directly under the global lock:
 
 - `.brokkr/test-hung/`
-- the isolated feature-unification and fixture-lint targets,
-  `TARGET/unify-*` and `TARGET/fixture-*` under cargo's resolved target
-  root, which nothing else removes
 - `.brokkr/artifacts/`, the `brokkr build` snapshots
 - for litehtml, `.brokkr/prepare-cache/` and `.brokkr/litehtml-capture/`,
   the staging a Chrome capture is written to before it is published into

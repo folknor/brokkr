@@ -7,18 +7,39 @@ store maintenance and the worktree purge. What clean removes is in
 
 ## Ownership by construction
 
-`src/clean.rs` identifies candidates by designated directories, reserved
-target prefixes, and exact names constructed from configuration.
+`src/clean.rs` identifies candidates by designated directories, ownership
+markers, and exact names constructed from configuration.
 
 Dataset names contain hyphens, so clean constructs and compares the full
 filename. Exact comparison keeps a configured dataset `foo` from claiming
 files for `foo-bar`.
 
-For isolated Cargo targets, `PrefixedTargets` matches directories under
-Cargo's resolved target root by reserved prefix and a non-empty suffix.
-Keeping the `rustflags-` prefix lets clean reclaim caches after a flag list
-or key format changes. The same matcher covers the `unify-` and `fixture-`
-namespaces.
+Isolated Cargo caches are owned by record, not by name, because plain
+Cargo can produce any directory name under a shared target root: a custom
+profile names a direct child, and a custom target spec reached through
+`RUST_TARGET_PATH` can name a nested path. `src/isolated_target.rs` keeps
+them in `TARGET/.brokkr-targets/`, one dot-led leaf each, and every writer
+claims its leaf before Cargo builds there. A claim publishes an absent leaf
+complete with its marker and `CACHEDIR.TAG` by a no-replace rename from a
+private `.claim-*` staging dir, accepts a marked leaf, and refuses anything
+else, an empty unmarked directory included, rather than adopting it.
+
+Clean removes only marked leaves. It pins the leaf, renames it to a private
+`.retire-*` name, checks that the renamed directory is the one it inspected,
+deletes the payload, and removes the marker last, so an interrupted removal
+keeps its marker and the next clean resumes it. Empty `.claim-*` and
+`.retire-*` directories go by `rmdir`, which removes no bytes; anything
+unmarked, a link, or a name brokkr does not allocate is kept and named. The
+marker proves who allocated a leaf, not who wrote into it later: a build
+pointed inside a marked leaf goes with it. The guarantee covers process
+interruption, not power loss; a lost marker leaves a named directory, never
+a wrong deletion. Clean and every claimant run under the global lock, which
+already assumes one lock per Cargo target root.
+
+Flat `rustflags-*`, `unify-*` and `fixture-*` directories at the target
+root, where older brokkrs put these caches, carry no record. Clean names the
+ones holding a `CACHEDIR.TAG` as possible leftovers and removes none: a
+Cargo-written tag there proves nothing either.
 
 Cleanup inventories read every entry in their designated directories. A
 fixed entry or time limit could strand a candidate on every invocation.

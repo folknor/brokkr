@@ -87,8 +87,8 @@ pub(crate) fn build_test_env(
 /// `meta_target_dir` is cargo's resolved `target_directory` (from `cargo
 /// metadata`), not `<project_root>/target`: a workspace `.cargo/config.toml`
 /// `[build] target-dir` can place it on another drive entirely, and the
-/// isolated dir must sit beside the real one so `brokkr clean` and the plain
-/// sweeps find it.
+/// isolated dir must sit under the real one (in `crate::isolated_target`'s
+/// container) so `brokkr clean` and the plain sweeps find it.
 ///
 /// A package-mode sweep isolates too, even with no `rustflags`: it resolves a
 /// different feature graph for the same source, so sharing the common dir would
@@ -105,6 +105,23 @@ pub(crate) fn isolated_target_dir(
     location
         .is_isolated()
         .then(|| location.target_dir(meta_target_dir))
+}
+
+/// Claim the sweep's isolated cache (`crate::isolated_target`) before a
+/// Cargo run whose env pins it, unless the sweep's own env names another
+/// target dir. The resolvers below stay pure, so planning and env-only
+/// callers create nothing.
+pub(crate) fn claim_sweep_target(
+    sweep: &PlannedSweep,
+    meta_target_dir: &Path,
+) -> Result<(), DevError> {
+    if sweep.env.contains_key("CARGO_TARGET_DIR") {
+        return Ok(());
+    }
+    match isolated_target_dir(sweep, meta_target_dir) {
+        Some(dir) => crate::isolated_target::claim(&dir),
+        None => Ok(()),
+    }
 }
 
 /// The base to use for check's target placement, retaining the workspace
@@ -202,7 +219,7 @@ pub(crate) fn sweep_cargo_env(
 
 /// The full base env for one sweep's test/pre-build cargo runs: `build_test_env`
 /// computed against the sweep's *effective* target dir (its isolated
-/// `target/rustflags-<hash>` when it carries `rustflags`, else cargo's own
+/// `target/.brokkr-targets/.rustflags-<hash>` when it carries `rustflags`, else cargo's own
 /// `meta_target_dir`), plus the directory and rustflags overlay. The
 /// sweep's own `env` still overlays this via `merged_env`.
 /// `allow_flags` is whatever share of the `[lints] allow` flags belongs in the
@@ -253,6 +270,11 @@ pub(crate) fn check_runtime_env(
             Err(_) => workspace_target.to_owned(),
         }
     };
+    // A `--target-dir` override is where Cargo builds; the isolated leaf is
+    // then unused and left unclaimed.
+    if target_override.is_none() {
+        claim_sweep_target(sweep, &base)?;
+    }
     resolve_sweep_env(
         true,
         sweep,

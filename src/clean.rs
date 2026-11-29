@@ -290,13 +290,10 @@ pub(crate) fn cmd_clean(
                 output::run_msg(&format!("{} verify output", c.verb()));
             }
         }
-        clean_rustflags_target_dirs(target_dir, &c)?;
+        clean_isolated_targets(target_dir, &c);
     }
 
     clean_scratch(project, &paths, &c)?;
-    if let Some(target_dir) = target_dir.as_deref() {
-        clean_isolated_targets(target_dir, &c)?;
-    }
     clean_project_state(project, &state, &c)?;
 
     let worktree_inventory = if worktrees || !dry_run {
@@ -437,31 +434,65 @@ fn clean_scratch(
     Ok(())
 }
 
-/// The isolated unification and fixture-lint targets.
-fn clean_isolated_targets(target_dir: &Path, c: &Cleaner) -> Result<(), DevError> {
-    // The isolated unification and fixture-lint targets under cargo's real
-    // target root, names reserved in `crate::target_namespace`.
-    let mut isolated = 0usize;
-    for prefix in [
-        crate::target_namespace::UNIFY_PREFIX,
-        crate::target_namespace::FIXTURE_PREFIX,
-    ] {
-        for path in layout::PrefixedTargets::new(target_dir, prefix)
-            .existing_dirs(&mut c.scans.borrow_mut())
-        {
-            if c.dir(&path)? {
-                isolated += 1;
-            }
-        }
-    }
-    if isolated > 0 {
+/// The isolated rustflags, unification, member-check and fixture-lint caches
+/// under Cargo's resolved target root: only the leaves brokkr's ownership
+/// marker proves it allocated (`crate::isolated_target`). A real clean only;
+/// the preview never resolves the target root.
+fn clean_isolated_targets(target_dir: &Path, c: &Cleaner) {
+    let swept = crate::isolated_target::sweep(target_dir);
+    if swept.removed > 0 {
+        c.hits.set(c.hits.get() + swept.removed);
         output::run_msg(&format!(
             "{} {}",
             c.verb(),
-            output::count(isolated, "isolated unification or fixture target dir")
+            output::count(swept.removed, "isolated target dir")
         ));
     }
-    Ok(())
+    if let Some((first, why)) = swept.kept.first() {
+        output::warn(&format!(
+            "kept {} in {} that brokkr cannot prove it allocated; first: {} ({why})",
+            output::count(swept.kept.len(), "entry"),
+            crate::isolated_target::CONTAINER,
+            output::path(first)
+        ));
+    }
+    for failure in swept.failures {
+        c.scans
+            .borrow_mut()
+            .directory(target_dir, std::io::Error::other(failure));
+    }
+    report_legacy_isolated_targets(target_dir);
+}
+
+/// Name the flat caches an older brokkr left at the target root. A name
+/// there proves no ownership (a custom profile or target can produce any of
+/// them), so they are reported, never removed.
+fn report_legacy_isolated_targets(target_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(target_dir) else {
+        return;
+    };
+    let legacy: Vec<_> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name().is_some_and(|name| {
+                let name = name.to_string_lossy();
+                crate::target_namespace::LEGACY_PREFIXES
+                    .iter()
+                    .any(|p| name.strip_prefix(p).is_some_and(|rest| !rest.is_empty()))
+            }) && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+                && std::fs::symlink_metadata(path.join("CACHEDIR.TAG")).is_ok_and(|m| m.is_file())
+        })
+        .collect();
+    if let Some(first) = legacy.first() {
+        output::warn(&format!(
+            "{} at the target root may be isolated caches an older brokkr left; brokkr no \
+             longer removes them, since a name proves nothing there. Delete them by hand if \
+             they are brokkr's; first: {}",
+            output::count(legacy.len(), "Cargo target dir"),
+            output::path(first)
+        ));
+    }
 }
 
 /// Build snapshots, ended serve generations and the retired verify cache.
@@ -568,28 +599,6 @@ fn clean_library_runs(paths: &config::ResolvedPaths, c: &Cleaner) -> Result<(), 
             "{} {}",
             c.verb(),
             output::count(removed, "library run directory")
-        ));
-    }
-    Ok(())
-}
-
-/// Remove reproducible rustflags caches for sweeps and live-tree benches.
-/// Match the reserved prefix so clean can reclaim caches after a flag list
-/// changes or a key format retires.
-fn clean_rustflags_target_dirs(target_dir: &Path, c: &Cleaner) -> Result<(), DevError> {
-    let mut removed = 0usize;
-    for path in
-        layout::PrefixedTargets::rustflags(target_dir).existing_dirs(&mut c.scans.borrow_mut())
-    {
-        if c.dir(&path)? {
-            removed += 1;
-        }
-    }
-    if removed > 0 {
-        output::run_msg(&format!(
-            "{} {}",
-            c.verb(),
-            output::count(removed, "isolated rustflags target dir")
         ));
     }
     Ok(())

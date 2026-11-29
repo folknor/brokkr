@@ -1975,9 +1975,9 @@ warning: `b` (manifest) generated 1 warning
             &[],
         )
         .unwrap();
-        // S3-20: the isolated dir sits beside cargo's resolved target dir, not
+        // S3-20: the isolated dir sits under cargo's resolved target dir, not
         // under an assumed `<project_root>/target`.
-        let dir = format!("/meta/target/rustflags-{key}");
+        let dir = format!("/meta/target/.brokkr-targets/.rustflags-{key}");
         assert_eq!(get(&env, "CARGO_TARGET_DIR"), Some(dir.as_str()));
         // BROKKR_TEST_BIN_DIR tracks the isolated dir, not the plain one.
         assert_eq!(get(&env, "BROKKR_TEST_BIN_DIR"), Some(format!("{dir}/debug").as_str()));
@@ -2003,7 +2003,7 @@ warning: `b` (manifest) generated 1 warning
         .unwrap();
         assert_eq!(
             get(&env, "CARGO_TARGET_DIR"),
-            Some(format!("/media/folk/Banan/cargo/rustflags-{key}").as_str())
+            Some(format!("/media/folk/Banan/cargo/.brokkr-targets/.rustflags-{key}").as_str())
         );
     }
 
@@ -2029,7 +2029,7 @@ warning: `b` (manifest) generated 1 warning
         // Clippy shares the same isolated dir the test phase builds into.
         assert_eq!(
             get(&env, "CARGO_TARGET_DIR"),
-            Some(format!("/meta/target/rustflags-{key}").as_str())
+            Some(format!("/meta/target/.brokkr-targets/.rustflags-{key}").as_str())
         );
         assert!(rustflags_value(&env).is_some());
         // Clippy has no test binary to spawn.

@@ -171,11 +171,13 @@ fn lint_fixture(
     let workspace_query = Query::workspace();
     metadata_line(commands, &workspace_query, project_root, &f.name);
     let workspace = metadata::load(project_root, workspace_query, &[], None)?;
-    let target_dir = Path::new(&workspace.target_directory).join(format!(
-        "{}{}",
-        crate::target_namespace::FIXTURE_PREFIX,
-        f.name
-    ));
+    let target_dir = crate::isolated_target::path(
+        Path::new(&workspace.target_directory),
+        &crate::target_namespace::fixture_leaf(&f.name),
+    );
+    // Every variant builds here: the loader refuses a variant's own
+    // `CARGO_TARGET_DIR`.
+    crate::isolated_target::claim(&target_dir)?;
     let target_env = target_dir.to_string_lossy().into_owned();
     let env = crate::build_purpose::environment::isolated_dir_env(target_env.as_str(), |key| {
         std::env::var_os(key)
@@ -322,13 +324,15 @@ fn validate_fixture(
         return Ok(None);
     }
     let expectations: usize = manifest.files.values().map(Vec::len).sum();
+    let (bytes, complete) = dir_size(target_dir);
     Ok(Some(format!(
-        "{}: {}, {}, {}, target {}",
+        "{}: {}, {}, {}, target {}{}",
         f.name,
         output::count(f.variants.len(), "variant"),
         output::count(manifest.files.len(), "file"),
         output::count(expectations, "expectation"),
-        output::format_bytes(dir_size(target_dir))
+        if complete { "" } else { "at least " },
+        output::format_bytes(bytes)
     )))
 }
 
@@ -809,26 +813,32 @@ fn fresh_artifact(stdout: &str, fixture: &Fixture) -> bool {
         })
 }
 
-/// Bytes under a directory, best-effort (a report figure).
-fn dir_size(dir: &Path) -> u64 {
+/// Bytes observed under a directory (a report figure), and whether every
+/// listing and metadata read succeeded; when one failed the total is a
+/// lower bound.
+fn dir_size(dir: &Path) -> (u64, bool) {
     let mut total = 0;
+    let mut complete = true;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&d) else {
+            complete = false;
             continue;
         };
-        for e in entries.flatten() {
-            let Ok(meta) = e.metadata() else {
+        for e in entries {
+            let Ok(meta) = e.and_then(|e| e.metadata().map(|meta| (e.path(), meta))) else {
+                complete = false;
                 continue;
             };
+            let (path, meta) = meta;
             if meta.is_dir() {
-                stack.push(e.path());
+                stack.push(path);
             } else {
                 total += meta.len();
             }
         }
     }
-    total
+    (total, complete)
 }
 
 #[cfg(test)]

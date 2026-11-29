@@ -54,3 +54,15 @@ Reported by: BUG-193 scout (lateral).
 Sites: `docs/brokkr.toml.sweeps.md` (Target preflight), `src/target_platform.rs` (`build_setting`).
 The preflight text lists the compiler precedence `RUSTC`, `CARGO_BUILD_RUSTC`, `build.rustc`, then `rustc`, but not that a `build` table or a compiler or wrapper key Cargo cannot decode refuses the sweep even when `RUSTC` is set. `reference/check-internals.md` states the refusal; the consumer-facing page does not.
 Reported by: CARGO-060 scout (lateral).
+
+## BUG-235 - The Cargo config residue note repeats three settled claims
+
+Sites: `notes/todo.md` (Cargo config consumers: residues after the per-key merge), `src/cargo_env.rs`, `src/rustflags.rs`, `src/build_info.rs`.
+The install conflict scan now checks the package config chain when it sees `cargo install --path`, covered by `an_install_package_config_conflicts`. The note describes `triple_source_live`, a helper absent from the current tree. Install-root discovery resolves the physical build cwd before it resolves Cargo home and walks the build and package chains. Review those three bullets against the current code and keep any surviving behavior under its current name.
+Reported by: CARGO-003 scout (lateral).
+
+## BUG-236 - A FIFO in brokkr.toml includes can stall startup
+
+Sites: `src/config_parts/compose.rs` (`Walk::visit`).
+The project config walker reads each include to EOF with `read_to_string` before checking its canonical identity. A FIFO with no writer can block startup, and a readable stream with no EOF can grow the read without limit. Canonical path tracking rejects cycles and repeated paths, but the recursive walk also has no depth budget for an acyclic chain. Any new limit must preserve the config contract or receive approval.
+Reported by: config-cli-startup, resurfaced by the CARGO-003 scout (lateral).

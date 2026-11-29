@@ -354,8 +354,11 @@ fn parse_fixture_lints(
     let mut names = std::collections::BTreeSet::new();
     for e in &entries {
         let at = format!("[[fixture_lint]] {:?}", e.name);
-        // The name becomes a target-dir component (`fixture-<name>`), so it
-        // must be one plain component that cannot alias another entry's.
+        // The name becomes one plain target-dir component
+        // (`crate::target_namespace::fixture_leaf`). Names differing only in
+        // case stay accepted: refusing them would break a loading config, and
+        // the leaf hashes a mixed-case name so the two never share a
+        // directory on a case-folding store.
         if e.name.is_empty()
             || !e.name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         {

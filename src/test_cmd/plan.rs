@@ -1037,6 +1037,7 @@ pub(super) fn sweep_env(
         rustflags::EffectiveEnv::new(&sweep_refs),
         allow_flags,
     )?;
+    crate::build_purpose::environment::claim_sweep_target(sweep, target_dir)?;
     let project_env =
         check_cmd::sweep_runtime_env(sweep, Some(project), target_dir, profile_dir, env_allows)?;
     let mut env = check_cmd::merged_env(&sweep.env, project_env.as_slice());

@@ -599,41 +599,6 @@ impl<'a> PbfhoggLayout<'a> {
     }
 }
 
-/// A name-prefix namespace under Cargo's target directory. Old hashes cannot
-/// be reconstructed after a sweep changes, so the reserved namespace is the
-/// identity of these isolated targets.
-pub(crate) struct PrefixedTargets<'a> {
-    target_root: &'a Path,
-    prefix: &'a str,
-}
-
-impl<'a> PrefixedTargets<'a> {
-    /// The directories under `target_root` in the reserved `prefix`
-    /// namespace (`crate::target_namespace`).
-    pub(crate) fn new(target_root: &'a Path, prefix: &'a str) -> Self {
-        Self {
-            target_root,
-            prefix,
-        }
-    }
-
-    /// Sweep and live-tree bench caches, including earlier key formats.
-    pub(crate) fn rustflags(target_root: &'a Path) -> Self {
-        Self::new(target_root, crate::target_namespace::RUSTFLAGS_PREFIX)
-    }
-
-    pub(crate) fn existing_dirs(&self, scan: &mut ScanErrors) -> Vec<PathBuf> {
-        let Some(entries) = scan.read_dir(self.target_root, self.target_root) else {
-            return Vec::new();
-        };
-        scan.matching_dirs(self.target_root, entries, |name| {
-            name.to_string_lossy()
-                .strip_prefix(self.prefix)
-                .is_some_and(|rest| !rest.is_empty())
-        })
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

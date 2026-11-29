@@ -1603,7 +1603,7 @@ one, and the first match wins:
 That's why brokkr doesn't export `RUSTFLAGS`. Doing so promotes its own flags
 to source 2 and discards the project's `-Dwarnings`, its `-fuse-ld=lld` and
 its `relocation-model=pic`, all at once. It's also why `[[check]] rustflags`
-isolates a sweep into `target/rustflags-v1-sweep-HASH` and shouldn't be used for a
+isolates a sweep into `target/.brokkr-targets/.rustflags-v1-sweep-HASH` and shouldn't be used for a
 lint allow.
 
 Instead, brokkr adds flags at the live layer. A `--config` array appends
@@ -2084,8 +2084,9 @@ it.
 
 A global cfg such as `--cfg madsim` reshapes every fingerprint in the build
 graph. A sweep with non-empty `rustflags` therefore **auto-isolates** into its
-own target dir, `target/rustflags-v1-sweep-HASH`, keyed by the ordered flag
-tokens.
+own target dir, `target/.brokkr-targets/.rustflags-v1-sweep-HASH`, keyed by
+the ordered flag tokens and claimed through `src/isolated_target.rs` before
+Cargo builds there (`reference/clean.md` "Ownership by construction").
 Sharing the default `target/` would force a full recompile in both directions
 every time the sweep alternated with the plain sweeps. Isolation keeps the two
 caches apart, and brokkr recomputes `BROKKR_TEST_BIN_DIR` and

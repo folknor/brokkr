@@ -52,13 +52,6 @@ Sites: `src/bench/store/document.rs`.
 Enforcement: decode through the `rustflags` env decoders.
 Reported by: the rustc argument grammar spar.
 
-## CARGO-016 - Reserved target-directory names are weaker than ownership
-
-Sites: `src/target_namespace.rs`, `src/clean/layout.rs`, `src/clean.rs`, `src/check_cmd/fixture_lint/mod.rs`, `src/test_scratch.rs`.
-The reservation applies to profiles selected through brokkr. Cargo or another user of a shared target root can create `fixture-*`, `unify-*` or `rustflags-*` dirs that cleanup will claim. Comparison is case-sensitive, so two fixture names that differ only in case alias on a case-insensitive store. The bare prefix is rejected as a profile but skipped by cleanup. `read_dir` errors are lost and size walks undercount silently. Removed fixture entries leave output until an explicit clean. `target/test-tmp` is spelled by both the scratch allocator and the fixture classifier. The guard probe script writes a checkout-keyed dir under the target root under a name absent from the namespace.
-Enforcement: allocate isolated outputs in a brokkr-owned cache root and clean only through it, or through positive ownership records.
-Reported by: convention-gates, cargo-integration, test-runner, worktree-clean-git-deps, launch-and-install, lock.
-
 ## CARGO-018 - Tree policy edits the user's checkout under a lifetime set by convention
 
 Sites: `src/tree_policy.rs`, `src/context.rs`, `src/lock/hold_protocol.rs`, `src/lock/mod.rs`, `src/main_parts/dispatch.rs`, `src/toolchain.rs`.
@@ -139,7 +132,7 @@ Reported by: worktree-clean-git-deps.
 ## CARGO-047 - Cleanup's ownership claims exceed its evidence
 
 Sites: `reference/clean.md`, `src/clean/layout.rs`, `src/clean.rs`, `docs/commands/clean.md`.
-Prefix matches claim any directory with a nonempty suffix. The retired library sweep accepts anything two levels under `scratch/library`. Legacy sibling slots are inferred from names. Pbfhogg's configured-input exclusion is lexical and covers only PBF and OSC, so an alias or case-folding filesystem defeats it. Pbfhogg scratch and worktrees go through the reservation gate, but rustflags, fixture and unification targets, hung snapshots, build snapshots and litehtml state are removed directly, though the docs describe run-artefact trees as gated. A real `--cargo` sweep runs first, and routine cleanup requires metadata, so a broken manifest blocks unrelated reclamation. The prose says clean runs in any project, but dispatch requires detection. Purge prints "removing" before knowing whether a lease prevents it, and several sweeps report a count without the root.
+The retired library sweep accepts anything two levels under `scratch/library`. Legacy sibling slots are inferred from names. Pbfhogg's configured-input exclusion is lexical and covers only PBF and OSC, so an alias or case-folding filesystem defeats it. Pbfhogg scratch and worktrees go through the reservation gate, but hung snapshots, build snapshots and litehtml state are removed directly, though the docs describe run-artefact trees as gated. A real `--cargo` sweep runs first, and routine cleanup requires metadata, so a broken manifest blocks unrelated reclamation. The prose says clean runs in any project, but dispatch requires detection. Purge prints "removing" before knowing whether a lease prevents it, and several sweeps report a count without the root.
 Enforcement: a dedicated brokkr cache root, a typed cleanup plan with a read-only planning pass, module-level mutation access, and independent step results.
 Reported by: worktree-clean-git-deps, cargo-integration, process-and-reservations, visual-projects.
 
@@ -149,3 +142,9 @@ Sites: `src/crit_cmd/mod.rs`, `src/crit_cmd/discover.rs`, `src/crit_cmd/stamp.rs
 `crit` resolves the ref, or live HEAD and dirt, before locking, and the worktree path resolves it again. A ref moving in between labels one commit and measures another. Criterion writes each benchmark separately while brokkr replaces one global stamp per label, so a stamp can vouch for mixed data. Empty-run detection scans the whole store twice and treats a changed mtime as the only evidence of a rewrite. `stamps` and `.txt` are spelled in two places. The stamp captures ambient `RUSTFLAGS` and the rustc on PATH after the run, resolves a relative `CARGO_HOME` against brokkr's cwd, pairs ancestor configs by depth, and parses an empty or malformed stamp as valid. Crit echoes forwarded arguments and prints raw flags. Duplicate target names are pushed back to the operator, though the owning package is known. `artefacts::validate_test_id` is referenced with no implementation.
 Enforcement: resolve a full commit once, a package/target-keyed store of immutable completed measurements, and versioned typed provenance captured from the effective launch.
 Reported by: worktree-clean-git-deps, cargo-integration.
+
+## CARGO-064 - Response files can change which sweep flags reach rustdoc
+
+Sites: `src/rustflags.rs` (`cfg_args`), `src/rustc_args.rs`, `reference/check-internals.md` (Rustdoc flags).
+The cfg walk reads literal sweep arguments. Rustc expands response files before it parses option operands. With sweep flags `["@args", "--cfg=phantom"]` and a response file containing `-L`, rustc takes the literal cfg token as the search-path operand, but brokkr forwards it to rustdoc as an active cfg. The same boundary can hide cfg options inside the response file. The reference describes the literal walk and its scope; an expansion that changes the interpretation of a later literal token remains outside that walk.
+Reported by: CARGO-005 scout (lateral) and the rustc argument grammar spar.

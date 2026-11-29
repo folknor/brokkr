@@ -50,6 +50,7 @@ mod host;
 mod hotpath_fmt;
 mod install_step;
 mod invalidate_cmd;
+mod isolated_target;
 mod launch;
 mod lex;
 mod litehtml;

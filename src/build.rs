@@ -6,8 +6,9 @@
 //! selection. `cargo_build_probed` applies a script bench's
 //! `rustflags`: [`RustflagsInjection::place`] puts them through
 //! [`crate::rustflags::place`], refuses an uncertain placement, and builds
-//! with target and build dir both in a per-recipe `rustflags-v1-bench-HASH`
-//! under the checkout's target base. `project_info` reads the shared metadata
+//! with target and build dir both in a per-recipe
+//! `.brokkr-targets/.rustflags-v1-bench-HASH` under the checkout's target
+//! base, claimed through `crate::isolated_target`. `project_info` reads the shared metadata
 //! snapshot ([`crate::cargo::metadata`]).
 //!
 //! The profile types:
@@ -436,7 +437,7 @@ fn with_cargo_hold<T>(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RustflagsInjection {
     pub placement: Injected,
-    /// `<base>/rustflags-v1-bench-<hash>`, under the worktree's isolated target
+    /// `<base>/.brokkr-targets/.rustflags-v1-bench-<hash>`, under the worktree's isolated target
     /// for a `--commit` build, or under Cargo's target directory otherwise.
     pub target_dir: PathBuf,
 }
@@ -492,12 +493,15 @@ impl RustflagsInjection {
         // inside this cache. The placement probe identifies an injection layer
         // and can succeed with several configured compilation targets.
         let key = crate::target_namespace::RustflagsKeyDomain::Bench.key(additions);
+        let target_dir = crate::isolated_target::path(
+            &base,
+            &format!("{}{key}", crate::target_namespace::RUSTFLAGS_LEAF),
+        );
+        // Only an executing bench places a recipe, and it builds there next.
+        crate::isolated_target::claim(&target_dir)?;
         Ok(Self {
             placement,
-            target_dir: base.join(format!(
-                "{}{key}",
-                crate::target_namespace::RUSTFLAGS_PREFIX
-            )),
+            target_dir,
         })
     }
 }
@@ -1314,12 +1318,14 @@ mod profile_tests {
         let corpus = RustProfile::parse("corpus").unwrap();
         assert_eq!((corpus.label(), corpus.target_dir()), ("corpus", "corpus"));
         assert_eq!(RustProfile::Dev.target_dir(), "debug");
+        // Isolated caches moved under `.brokkr-targets`, so their old flat
+        // names are ordinary profiles now.
+        assert!(RustProfile::parse("unify-package").is_ok());
         for bad in [
             "debug",
             "test",
             "tmp",
-            "unify-package",
-            "fixture-x",
+            "brokkr-worktrees",
             "",
             "a b",
             "cargo:x",

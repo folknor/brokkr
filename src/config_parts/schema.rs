@@ -1294,7 +1294,7 @@ pub struct CheckEntry {
     /// Extra `rustc` flags, appended to any inherited `RUSTFLAGS` and scoped
     /// to this sweep's cargo processes only (clippy, pre-build, tests). Given
     /// as a token list (`["--cfg", "madsim"]`). A non-empty value auto-isolates
-    /// the sweep into its own target dir (`target/rustflags-<hash>`, keyed by
+    /// the sweep into its own target dir (`target/.brokkr-targets/.rustflags-<hash>`, keyed by
     /// the flag content) so a global cfg change does not thrash the shared
     /// target cache of the other sweeps; sweeps sharing the same flags share
     /// the dir. Setting `RUSTFLAGS` or `CARGO_TARGET_DIR` in `env` alongside

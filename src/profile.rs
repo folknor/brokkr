@@ -495,7 +495,9 @@ impl TargetLocation {
     pub(crate) fn target_dir(&self, meta_target_dir: &Path) -> PathBuf {
         match self {
             Self::Shared => meta_target_dir.to_path_buf(),
-            Self::Isolated(key) => meta_target_dir.join(key.directory_name()),
+            Self::Isolated(key) => {
+                crate::isolated_target::path(meta_target_dir, &key.directory_name())
+            }
         }
     }
 }
@@ -504,7 +506,7 @@ impl IsolatedTargetKey {
     fn directory_name(&self) -> String {
         match self {
             Self::Rustflags(hash) => {
-                format!("{}{hash}", crate::target_namespace::RUSTFLAGS_PREFIX)
+                format!("{}{hash}", crate::target_namespace::RUSTFLAGS_LEAF)
             }
             Self::Unify {
                 mode,
@@ -512,10 +514,10 @@ impl IsolatedTargetKey {
             } => match rustflags_hash {
                 Some(hash) => format!(
                     "{}{}-{hash}",
-                    crate::target_namespace::UNIFY_PREFIX,
+                    crate::target_namespace::UNIFY_LEAF,
                     mode.as_str()
                 ),
-                None => format!("{}{}", crate::target_namespace::UNIFY_PREFIX, mode.as_str()),
+                None => format!("{}{}", crate::target_namespace::UNIFY_LEAF, mode.as_str()),
             },
         }
     }
@@ -1848,11 +1850,10 @@ skip = [{ package = "a", pattern = "slow" }]
         );
         assert_eq!(
             pkg.target_location().target_dir(Path::new("/target")),
-            PathBuf::from("/target/unify-package")
+            PathBuf::from("/target/.brokkr-targets/.unify-package")
         );
 
-        // The rustflags-only name is unchanged, so no existing isolated dir
-        // is re-derived by this feature.
+        // A rustflags-only sweep has its own leaf.
         let flags = vec!["--cfg".to_owned(), "madsim".to_owned()];
         let plain = plan_decl(SweepDecl {
             rustflags: flags.clone(),
@@ -1865,7 +1866,7 @@ skip = [{ package = "a", pattern = "slow" }]
         );
         assert_eq!(
             plain.target_location().target_dir(Path::new("/target")),
-            PathBuf::from(format!("/target/rustflags-{hash}"))
+            PathBuf::from(format!("/target/.brokkr-targets/.rustflags-{hash}"))
         );
         // ...and the two inputs compose rather than colliding: a package-mode
         // sweep carrying the same flags gets its own dir, not the plain one.
@@ -1884,7 +1885,7 @@ skip = [{ package = "a", pattern = "slow" }]
             pkg_with_flags
                 .target_location()
                 .target_dir(Path::new("/target")),
-            PathBuf::from(format!("/target/unify-package-{hash}"))
+            PathBuf::from(format!("/target/.brokkr-targets/.unify-package-{hash}"))
         );
     }
 
