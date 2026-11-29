@@ -590,7 +590,7 @@ pub(super) fn run_pre_build(
 ) -> Result<Option<Vec<check_cmd::SupportArtifact>>, DevError> {
     let package = req.package();
     let args = pre_build_argv(sweep, req, config_args, profile);
-    let line = format!("cargo {} (sweep build: {})", args.join(" "), sweep.label);
+    let line = CapturedBuild::Support.command_line(&args, &sweep.label);
     output::detail(&line);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     // The command goes to the run log on success; a build that fails or errors
@@ -608,24 +608,90 @@ pub(super) fn run_pre_build(
         .map(Some)
         .inspect_err(|_| output::run_msg(&line));
     }
-    output::run_msg(&line);
-
-    let stderr = String::from_utf8_lossy(&captured.stderr);
-    let filtered = cargo_filter::filter_cargo_build_failure(&stderr);
-    if !filtered.is_empty() {
-        output::error(&filtered);
-    }
-    report_tool_stdout(&captured.stdout);
-    output::test_msg(&format!("BUILD FAILED {package} (sweep: {})", sweep.label));
+    build_failed_report(
+        CapturedBuild::Support,
+        &args,
+        package,
+        &sweep.label,
+        &captured.stdout,
+        &captured.stderr,
+    )
+    .print();
     Ok(None)
 }
 
-/// A failed captured build's non-record stdout, after its stderr report: what
-/// a build tool printed there can be the only explanation of the failure.
-fn report_tool_stdout(stdout: &[u8]) {
-    let text = crate::cargo_json::non_record_lines(&String::from_utf8_lossy(stdout));
-    if !text.trim().is_empty() {
-        output::error(text.trim_end());
+/// Which of `brokkr test`'s two captured builds failed. One value owns both
+/// branch-specific choices - the console command line's suffix and the tool
+/// label the stderr report carries - so a branch cannot pair one kind's line
+/// with the other's label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CapturedBuild {
+    /// The sweep's support `cargo build` pre-build.
+    Support,
+    /// The harness `cargo test --no-run` prebuild.
+    Harness,
+}
+
+impl CapturedBuild {
+    /// The command line a failing or erroring build names on the console.
+    fn command_line(self, args: &[String], sweep_label: &str) -> String {
+        let what = match self {
+            Self::Support => "sweep build",
+            Self::Harness => "sweep",
+        };
+        format!("cargo {} ({what}: {sweep_label})", args.join(" "))
+    }
+
+    /// Stderr read as text into one-line diagnostics under the command's
+    /// label. Never empty: an unparsed failure says so.
+    fn stderr_report(self, stderr: &str) -> String {
+        match self {
+            Self::Support => cargo_filter::filter_cargo_build_failure(stderr),
+            Self::Harness => cargo_filter::filter_test_build_failure(stderr),
+        }
+    }
+}
+
+/// What a captured `brokkr test` build that cargo exited nonzero on reports.
+/// [`Self::print`] emits the fields in declaration order.
+#[derive(Debug, PartialEq, Eq)]
+struct BuildFailedReport {
+    /// The command that ran, as a run message.
+    command: String,
+    /// The stderr diagnostics, one error message.
+    stderr_report: String,
+    /// Non-record stdout, after stderr: what a build tool printed there can be
+    /// the only explanation of the failure. Only its end is trimmed.
+    tool_stdout: Option<String>,
+    /// The `BUILD FAILED` line, last.
+    verdict: String,
+}
+
+fn build_failed_report(
+    kind: CapturedBuild,
+    args: &[String],
+    package: &str,
+    sweep_label: &str,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> BuildFailedReport {
+    let tool_stdout = crate::cargo_json::non_record_lines(&String::from_utf8_lossy(stdout));
+    BuildFailedReport {
+        command: kind.command_line(args, sweep_label),
+        stderr_report: kind.stderr_report(&String::from_utf8_lossy(stderr)),
+        tool_stdout: (!tool_stdout.trim().is_empty()).then(|| tool_stdout.trim_end().to_owned()),
+        verdict: format!("BUILD FAILED {package} (sweep: {sweep_label})"),
+    }
+}
+
+impl BuildFailedReport {
+    fn print(&self) {
+        output::run_msg(&self.command);
+        output::error(&self.stderr_report);
+        if let Some(text) = &self.tool_stdout {
+            output::error(text);
+        }
+        output::test_msg(&self.verdict);
     }
 }
 
@@ -842,40 +908,27 @@ pub(super) fn prebuild_targets(
     label: Option<&str>,
 ) -> Result<Option<(Vec<check_cmd::TestBinary>, check_cmd::BuildRuntimeIndex)>, DevError> {
     let args = prebuild_argv(shape);
-    output::detail(&format!(
-        "cargo {} (sweep: {})",
-        args.join(" "),
-        shape.sweep.label
-    ));
+    let line = CapturedBuild::Harness.command_line(&args, &shape.sweep.label);
+    output::detail(&line);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let started = std::time::Instant::now();
     // The command is routine on success and goes to the run log; a build that
     // fails or errors out names what it ran on the console, beside its
     // diagnostics - the rule `brokkr check` follows.
-    let announce = || {
-        output::run_msg(&format!(
-            "cargo {} (sweep: {})",
-            args.join(" "),
-            shape.sweep.label
-        ));
-    };
     let captured =
         cargo_with_deadline(&arg_refs, project_root, env, "test build").inspect_err(|_| {
-            announce();
+            output::run_msg(&line);
         })?;
     if !captured.success() {
-        announce();
-        let stderr = String::from_utf8_lossy(&captured.stderr);
-        let filtered = cargo_filter::filter_test_build_failure(&stderr);
-        if !filtered.is_empty() {
-            output::error(&filtered);
-        }
-        report_tool_stdout(&captured.stdout);
-        output::test_msg(&format!(
-            "BUILD FAILED {} (sweep: {})",
+        build_failed_report(
+            CapturedBuild::Harness,
+            &args,
             shape.pkg(),
-            shape.sweep.label
-        ));
+            &shape.sweep.label,
+            &captured.stdout,
+            &captured.stderr,
+        )
+        .print();
         return Ok(None);
     }
     // An unrecognised stream is not an empty one: treating it as "no harnesses"
@@ -1375,5 +1428,92 @@ mod tests {
                 assert_eq!(checked.unwrap().stdout, b"artifacts");
             }
         }
+    }
+
+    const MISMATCH: &str = "error[E0308]: mismatched types\n --> src/foo.rs:20:5\n  |\n20|     \"hello\"\n  |     ^^^^^^^ expected `i32`, found `&str`\n  |\nerror: aborting due to 1 previous error\n";
+
+    /// A record, a cut record (exact prefix, so malformed and left out), a
+    /// broken lookalike without the exact prefix (tool output, kept) and two
+    /// indented tool lines with trailing spaces.
+    const MIXED_STDOUT: &str = concat!(
+        "{\"reason\":\"compiler-artifact\",\"executable\":null}\n",
+        "  wrapper: linking failed   \n",
+        "{\"reason\":\"build-finished\n",
+        "{\"reason\" : \"lookalike\n",
+        "    see the log   \n",
+        "\n",
+    );
+
+    fn args() -> Vec<String> {
+        vec!["build".into(), "-p".into(), "app".into()]
+    }
+
+    #[test]
+    fn a_failed_captured_build_reports_command_stderr_tool_stdout_then_verdict() {
+        for (kind, command, label) in [
+            (
+                CapturedBuild::Support,
+                "cargo build -p app (sweep build: unit)",
+                "cargo build: 1 error, 0 warnings",
+            ),
+            (
+                CapturedBuild::Harness,
+                "cargo build -p app (sweep: unit)",
+                "cargo test: 1 error, 0 warnings",
+            ),
+        ] {
+            let report = build_failed_report(
+                kind,
+                &args(),
+                "app",
+                "unit",
+                MIXED_STDOUT.as_bytes(),
+                MISMATCH.as_bytes(),
+            );
+            assert_eq!(report.command, command);
+            assert!(
+                report.stderr_report.starts_with(label),
+                "{kind:?}: {}",
+                report.stderr_report
+            );
+            assert!(report.stderr_report.contains("src/foo.rs:20"));
+            assert_eq!(
+                report.tool_stdout.as_deref(),
+                Some("  wrapper: linking failed   \n{\"reason\" : \"lookalike\n    see the log")
+            );
+            assert_eq!(report.verdict, "BUILD FAILED app (sweep: unit)");
+        }
+    }
+
+    #[test]
+    fn a_failed_build_with_blank_streams_still_reports_a_failure() {
+        for (kind, literal) in [
+            (
+                CapturedBuild::Support,
+                "cargo build: build failed without a parsed diagnostic",
+            ),
+            (
+                CapturedBuild::Harness,
+                "cargo test: build failed without a parsed diagnostic",
+            ),
+        ] {
+            let report = build_failed_report(kind, &args(), "app", "unit", b"\n", b"");
+            assert_eq!(report.stderr_report, literal);
+            assert_eq!(report.tool_stdout, None);
+            assert_eq!(report.verdict, "BUILD FAILED app (sweep: unit)");
+        }
+    }
+
+    #[test]
+    fn records_alone_replay_no_tool_stdout() {
+        let report = build_failed_report(
+            CapturedBuild::Harness,
+            &args(),
+            "app",
+            "unit",
+            b"{\"reason\":\"build-finished\",\"success\":false}\n",
+            MISMATCH.as_bytes(),
+        );
+        assert_eq!(report.tool_stdout, None);
     }
 }
