@@ -36,6 +36,9 @@ struct Case<'a> {
     override_value: Option<&'static str>,
     args: &'static [&'static str],
     state_dir: bool,
+    /// A holder home hint: `anchored` runs the guard from another cwd with
+    /// the holder's relative spelling, `foreign` gives it a different one.
+    hint: Option<&'static str>,
     exit: i32,
     lease: Option<bool>,
     diagnostic: Option<&'static str>,
@@ -51,6 +54,7 @@ impl<'a> Case<'a> {
             override_value: None,
             args: COMPILE_ARGS,
             state_dir: true,
+            hint: None,
             exit: 0,
             lease: Some(true),
             diagnostic: None,
@@ -87,6 +91,8 @@ pub(super) fn emit() -> io::Result<()> {
         "capability_env": child_env::CAPABILITY_ENV,
         "override_env": child_env::CARGO_OVERRIDE_ENV,
         "lease_env": child_env::LEASE_MARKER_ENV,
+        "hold_home_env": child_env::HOLD_HOME_ENV,
+        "hold_cwd_env": child_env::HOLD_CWD_ENV,
         "lock_file": paths.lock_file,
         "compile_lock": paths.compile_lock,
         "cases": cases,
@@ -106,7 +112,7 @@ fn record(auth: &str, draining: bool) -> io::Result<String> {
     String::from_utf8(record.encode()).map_err(io::Error::other)
 }
 
-fn cases<'a>(active: &'a str, draining: &'a str, invalid: &'a str) -> [Case<'a>; 14] {
+fn cases<'a>(active: &'a str, draining: &'a str, invalid: &'a str) -> [Case<'a>; 16] {
     [
         Case::compile("idle, unlocked record", Some(draining), false),
         Case::compile("idle, stale active record", Some(active), false),
@@ -140,6 +146,24 @@ fn cases<'a>(active: &'a str, draining: &'a str, invalid: &'a str) -> [Case<'a>;
         Case {
             capability: Some(MATCHING_NONCE),
             ..Case::compile("active, matching capability", Some(active), true)
+        },
+        Case {
+            capability: Some(MATCHING_NONCE),
+            hint: Some("anchored"),
+            ..Case::compile(
+                "active, matching capability, relative home from another cwd",
+                Some(active),
+                true,
+            )
+        },
+        Case {
+            hint: Some("foreign"),
+            ..Case::refuses(
+                "active, other capability, hint for another home",
+                active,
+                Some(OTHER_NONCE),
+                "for a different hold",
+            )
         },
         Case {
             args: VERSION_PROBE_ARGS,

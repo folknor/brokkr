@@ -163,7 +163,7 @@ struct LockInner {
     tree: Option<crate::tree_policy::HeldTree>,
     /// The compilation capability belongs to this hold. Nested guards share
     /// the `LockInner`, and dropping the last guard drops this nonce with it.
-    capability: Option<Nonce>,
+    capability: Option<crate::hold::Capability>,
     /// Directories whose tree edits need watchdog restoration. The primary
     /// lock-scoped guard is inserted at construction; worktree guards register
     /// their paths for exactly their own lifetime.
@@ -435,7 +435,12 @@ impl Drop for TreeRegistration {
 /// A non-empty `$HOME` is the one input, and it is per-user by construction,
 /// which is what keeps the file writable and the lock scoped to the user whose
 /// builds it serialises. If `$HOME` is unset or empty there is no defensible
-/// default, so this errors rather than inventing a cwd-relative one.
+/// default, so this errors rather than inventing a cwd-relative one. A
+/// relative `$HOME` is taken as given, resolved against the invocation cwd:
+/// refusing it would break setups that work today, and brokkr never changes
+/// its cwd, so it has one meaning within this process. The compilers this
+/// hold admits run elsewhere, so the capability carries the anchor to them
+/// (`crate::hold`).
 fn lock_path() -> Result<PathBuf, DevError> {
     crate::user_dirs::lock_file_at(lock_home().as_deref()).ok_or_else(|| {
         DevError::Lock(LockError::from(
@@ -680,7 +685,7 @@ pub(crate) fn announce_stopped() {
 /// by `hold_for_new_work`. A committed stop forbids new work, but retaining the
 /// capability until the hold drops preserves the child-stamping contract for
 /// any spawn already in progress.
-pub(crate) fn current_capability() -> Option<Nonce> {
+pub(crate) fn current_capability() -> Option<crate::hold::Capability> {
     let mut held = held_registry();
     held.retain(|w| w.strong_count() > 0);
     held.iter()
@@ -696,7 +701,8 @@ pub(crate) fn current_observed() -> Option<Arc<observe::Observed>> {
 
 /// The live hold's observation table and capability, from the same
 /// `LockInner`, so a child stamped with both names one acquisition.
-pub(crate) fn current_observed_and_capability() -> Option<(Arc<observe::Observed>, Option<Nonce>)> {
+pub(crate) fn current_observed_and_capability()
+-> Option<(Arc<observe::Observed>, Option<crate::hold::Capability>)> {
     let mut held = held_registry();
     held.retain(|w| w.strong_count() > 0);
     held.iter().filter_map(Weak::upgrade).find_map(|inner| {
@@ -1225,13 +1231,17 @@ mod tests {
         let path = tmp_lock("capability.lock");
         let guard = acquire_at(&path, &ctx(), &INERT).unwrap();
         assert_eq!(
-            crate::hold::capability().as_ref().map(Nonce::expose),
-            before.as_ref().map(Nonce::expose)
+            crate::hold::capability()
+                .as_ref()
+                .map(crate::hold::Capability::expose),
+            before.as_ref().map(crate::hold::Capability::expose)
         );
         drop(guard);
         assert_eq!(
-            crate::hold::capability().as_ref().map(Nonce::expose),
-            before.as_ref().map(Nonce::expose),
+            crate::hold::capability()
+                .as_ref()
+                .map(crate::hold::Capability::expose),
+            before.as_ref().map(crate::hold::Capability::expose),
             "a hold without a capability must not replace another hold's nonce"
         );
     }

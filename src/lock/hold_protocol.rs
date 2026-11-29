@@ -563,12 +563,15 @@ impl Authorized {
             active_tree_dirs.insert(held.directory().to_owned(), 1);
         }
         drop(unpublish);
+        let capability = self
+            .nonce
+            .map(|nonce| crate::hold::Capability::for_lock(nonce, &path));
         let inner = Arc::new(LockInner {
             fd,
             path,
             state: Mutex::new(self.state),
             tree: self.tree,
-            capability: self.nonce,
+            capability,
             active_tree_dirs: Mutex::new(active_tree_dirs),
             service,
             observed,

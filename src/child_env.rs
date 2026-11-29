@@ -8,6 +8,13 @@ pub(crate) const HOTPATH_PREFIX: &str = "HOTPATH_";
 // The hold stamps a nonce if it owns one. Without a hold, inheritance is
 // allowed, but only a matching, nonempty canonical nonce admits compilation.
 pub(crate) const CAPABILITY_ENV: &str = "BROKKR_HOLD_NONCE";
+// Stamped with every owned nonce: the holder's relative HOME spelling and the
+// absolute cwd it resolved against, both empty when the holder's HOME needs
+// no anchoring. The guard reads them to find the holder's lock from another
+// cwd (`crate::hold`). Kept out of the sweep refusal and nextest filter sets,
+// which would change what a config that loads today passes through.
+pub(crate) const HOLD_HOME_ENV: &str = "BROKKR_HOLD_HOME";
+pub(crate) const HOLD_CWD_ENV: &str = "BROKKR_HOLD_CWD";
 // The guard stamps 1 on a compiler holding a lease. Any nonempty inherited
 // value prevents a nested brokkr from taking a fresh hold against that lease.
 pub(crate) const LEASE_MARKER_ENV: &str = "BROKKR_COMPILE_LEASE";
@@ -95,8 +102,10 @@ pub(crate) const RESERVED_SWEEP_ENV: &[&str] = &[
 pub(crate) const NEXTEST_POLICY_ENV: &[&str] =
     &[CAPABILITY_ENV, RUSTC_INFO_CACHE_ENV, TEST_RUN_ENV, EXEC_ENV];
 
-const HOLD_BOUND_ENV: [&str; 5] = [
+const HOLD_BOUND_ENV: [&str; 7] = [
     CAPABILITY_ENV,
+    HOLD_HOME_ENV,
+    HOLD_CWD_ENV,
     EXEC_ENV,
     TEST_RUN_ENV,
     LEASE_MARKER_ENV,

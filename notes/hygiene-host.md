@@ -17,9 +17,9 @@ Findings from the hygiene hunt: values with more than one owner, and assumptions
 
 ## HOST-002 - HOME has several meanings in one invocation
 
-Sites: `src/user_dirs/paths.rs`, `src/user_dirs.rs`, `src/history.rs` (redaction), `src/bin/results_server/deploy.rs`, `src/config_parts/user.rs` (`BROKKR_USER_CONFIG`).
-The shared lock and state resolver (also compiled into the rustc guard) accepts any nonempty `HOME`, relative included, with no passwd fallback. So the cross-project lock, queue, serve registry, worktree container, reservation store, history and local bench store can resolve under the invocation directory and split by cwd. XDG overrides must be absolute, but their fallback inherits the relative home. History redaction recognises only an absolute UTF-8 home. Deploy requires an absolute home and uses a literal `~/.config`, ignoring `XDG_CONFIG_HOME`. `BROKKR_USER_CONFIG` treats empty as disabled and accepts a relative path. A holder and its Cargo child in different directories can open different locks.
-Enforcement: resolve an absolute account context once and give each intentional policy a name. Run the same environment matrix across all binaries. Changing the live lock path needs coordinating with the guard.
+Sites: `src/user_dirs/paths.rs`, `src/lock/mod.rs` (`lock_path`).
+Within one brokkr process a relative `HOME` has one meaning (brokkr never changes its cwd), and the holder now hands its anchor to the rustc guard with the capability, so a holder and its compilers agree, except where the holder's `HOME` or cwd is not UTF-8 and the guard falls back to its own lookup. The litehtml cache path that Rust and Node resolve against different cwds is `hygiene-stores.md`'s (relative HOME). Still open, and a user decision under the config contract: two brokkr invocations with the same relative `HOME` from different directories use different locks, state, history and user config, since refusing or anchoring a relative `HOME` changes where setups that work today read and write. The per-site reasons for keeping each policy (redaction, deploy, `BROKKR_USER_CONFIG`) sit at those sites.
+Enforcement: approval to refuse a relative `HOME` for brokkr state, or to keep it as given.
 Reported by: lock, process-and-reservations, results-server-and-stores, config-cli-startup, host-fs-output, worktree-clean-git-deps, visual-projects, launch-and-install.
 
 ## HOST-006 - Startup OS inputs are captured in several places

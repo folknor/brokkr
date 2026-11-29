@@ -28,7 +28,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use crate::cargo_env::{self, Admission, Phase, SpawnProfile as CargoProfile};
-use crate::child_env::{CAPABILITY_ENV, EXEC_ENV, detached_keys};
+use crate::child_env::{CAPABILITY_ENV, EXEC_ENV, HOLD_CWD_ENV, HOLD_HOME_ENV, detached_keys};
+
+/// The capability's entries, replaced or removed as one unit.
+const CAPABILITY_KEYS: [&str; 3] = [CAPABILITY_ENV, HOLD_HOME_ENV, HOLD_CWD_ENV];
 use crate::error::DevError;
 use crate::shutdown::ChildIsolation;
 
@@ -298,9 +301,9 @@ impl ChildPolicy {
         let mut env = crate::hold::child_env();
         if let Some(launch) = launch {
             // The capability of the same hold the cohort names.
-            env.retain(|(name, _)| name != CAPABILITY_ENV);
-            if let Some(nonce) = launch.capability {
-                env.push((CAPABILITY_ENV.to_owned(), nonce.expose().to_owned()));
+            env.retain(|(name, _)| !CAPABILITY_KEYS.contains(&name.as_str()));
+            if let Some(capability) = launch.capability {
+                env.extend(capability.env());
             }
             env.push((EXEC_ENV.to_owned(), launch.exec));
         }
@@ -830,9 +833,17 @@ fn stamp_launch_context(command: &mut Command) {
     if let Some(launch) = crate::lockfile::activity::launch_context(&launch_label(command)) {
         command.env(EXEC_ENV, launch.exec);
         match launch.capability {
-            Some(nonce) => command.env(CAPABILITY_ENV, nonce.expose()),
-            None => command.env_remove(CAPABILITY_ENV),
-        };
+            Some(capability) => {
+                for (name, value) in capability.env() {
+                    command.env(name, value);
+                }
+            }
+            None => {
+                for name in CAPABILITY_KEYS {
+                    command.env_remove(name);
+                }
+            }
+        }
     }
 }
 

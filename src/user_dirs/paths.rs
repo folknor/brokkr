@@ -10,7 +10,13 @@ mod protocol {
     include!("../lock_protocol.rs");
 }
 
-/// `$HOME`, if set to something non-empty.
+/// `$HOME`, if set to something non-empty. A relative value is kept, not
+/// refused or anchored: brokkr never changes its cwd, so it names one
+/// directory throughout a brokkr process, and refusing it would silently drop
+/// the history, the user config and the lock of setups that work today. The
+/// one consumer in another cwd, the rustc guard, receives the holder's anchor
+/// with the capability instead of calling this. No passwd fallback either:
+/// an unset home has no defensible lock location (`lock_path`).
 pub(crate) fn home() -> Option<PathBuf> {
     std::env::var_os(protocol::HOME_ENV)
         .filter(|home| !home.is_empty())

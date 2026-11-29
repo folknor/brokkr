@@ -178,7 +178,7 @@ pub(crate) fn launch_context(label: &str) -> Option<LaunchContext> {
 
 pub(crate) struct LaunchContext {
     pub(crate) exec: String,
-    pub(crate) capability: Option<super::Nonce>,
+    pub(crate) capability: Option<crate::hold::Capability>,
 }
 
 /// The observations owned by one open marker FIFO on the hold that made it.

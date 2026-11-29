@@ -731,6 +731,8 @@ pub(crate) fn redact_secret_text(text: &str) -> String {
     };
 
     let mut rendered = text.to_owned();
+    // Only an absolute UTF-8 home is replaced: this is a text substitution,
+    // and a relative spelling such as `h` would rewrite unrelated text.
     if let Some(home) = std::env::var_os("HOME")
         .and_then(|home| home.into_string().ok())
         .filter(|home| !home.is_empty() && std::path::Path::new(home).is_absolute())

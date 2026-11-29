@@ -715,12 +715,14 @@ mod tests {
     #[test]
     fn a_detached_record_carries_nothing_of_the_hold() {
         use crate::child_env::{
-            CAPABILITY_ENV, EXEC_ENV, HARNESS_ARTEFACT_DIR_ENV, LEASE_MARKER_ENV, MARKER_FIFO_ENV,
-            RUSTC_INFO_CACHE_ENV, TEST_RUN_ENV,
+            CAPABILITY_ENV, EXEC_ENV, HARNESS_ARTEFACT_DIR_ENV, HOLD_CWD_ENV, HOLD_HOME_ENV,
+            LEASE_MARKER_ENV, MARKER_FIFO_ENV, RUSTC_INFO_CACHE_ENV, TEST_RUN_ENV,
         };
 
         let dropped = [
             (CAPABILITY_ENV, "nonce"),
+            (HOLD_HOME_ENV, "state"),
+            (HOLD_CWD_ENV, "/work"),
             (EXEC_ENV, "cohort"),
             (TEST_RUN_ENV, "token"),
             (LEASE_MARKER_ENV, "1"),
@@ -792,7 +794,8 @@ mod tests {
         let base = FullEnv::from([("OUTER".into(), "o".into())]);
         let expected = b"brokkr-launch-plan-v1\0exe\0/snapshot/peer\0env\0merge\0\
             keep\0MAKEFLAGS\0keep\0MFLAGS\0keep\0CARGO_MAKEFLAGS\0\
-            pin\0BROKKR_HOLD_NONCE\0pin\0BROKKR_EXEC\0pin\0BROKKR_TEST_RUN\0\
+            pin\0BROKKR_HOLD_NONCE\0pin\0BROKKR_HOLD_HOME\0pin\0BROKKR_HOLD_CWD\0\
+            pin\0BROKKR_EXEC\0pin\0BROKKR_TEST_RUN\0\
             pin\0BROKKR_COMPILE_LEASE\0pin\0BROKKR_MARKER_FIFO\0pin\0BROKKR_SERVE\0\
             pin\0BROKKR_HARNESS_ARTEFACT_DIR\0base\0OUTER=o\0set\0NATIVE=\xff\0";
         assert_eq!(

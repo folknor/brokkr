@@ -28,10 +28,10 @@ SHORT_OUTPUT_CAP = 64 * 1024
 BUILD_JSON_CAP = 16 * 1024 * 1024
 
 
-def capture(argv, env, owner, *, timeout, stdout_cap=SHORT_OUTPUT_CAP):
+def capture(argv, env, owner, *, timeout, stdout_cap=SHORT_OUTPUT_CAP, cwd=ROOT):
     """Bound retained output without letting bytes on either pipe block the child."""
     with subprocess.Popen(
-        argv, cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, pass_fds=(owner,),
     ) as child:
         try:
@@ -183,6 +183,24 @@ def run_case(guard, plan, case, home, owner):
         env = dict(os.environ)
         env[plan["home_env"]] = str(home)
         env.pop(plan["lease_env"], None)
+        # The running check's own hold stamps a home hint; no case may inherit it.
+        env.pop(plan["hold_home_env"], None)
+        env.pop(plan["hold_cwd_env"], None)
+        cwd = ROOT
+        if case["hint"] == "anchored":
+            # The holder ran in home's parent with HOME spelled as home's name;
+            # the guard runs inside home, where that spelling names nothing.
+            env[plan["home_env"]] = home.name
+            env[plan["hold_home_env"]] = home.name
+            env[plan["hold_cwd_env"]] = str(home.parent)
+            cwd = home
+        elif case["hint"] == "foreign":
+            # The guard's own relative HOME names the fixture; the hint is for
+            # another spelling, anchored where no lock exists, and must not win.
+            env[plan["home_env"]] = home.name
+            env[plan["hold_home_env"]] = "elsewhere"
+            env[plan["hold_cwd_env"]] = str(home)
+            cwd = home.parent
         for key, value in (
             ("capability_env", case["capability"]),
             ("override_env", case["override_value"]),
@@ -198,6 +216,7 @@ def run_case(guard, plan, case, home, owner):
                 fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
             status, stdout, stderr = capture(
                 [guard, compiler, *case["args"]], env, owner, timeout=CASE_TIMEOUT,
+                cwd=cwd,
             )
             verify_case(case, status, stdout, stderr)
             if lease_blocks_exclusive(compile_lock):

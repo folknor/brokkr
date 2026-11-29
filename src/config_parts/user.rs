@@ -48,6 +48,12 @@ impl UserConfigAbsence {
 
 /// Resolve an already-read override. Kept separate so tests can cover the
 /// explicit opt-out without mutating the process-wide environment.
+///
+/// Empty disables the layer, as documented, unlike the XDG variables, where
+/// empty means unset. A relative override is opened against the invocation
+/// cwd like any path in an environment variable; it is read once at startup
+/// and brokkr never changes its cwd, so it has one meaning per invocation.
+/// Refusing either would break a setup that loads today.
 fn user_config_path_from_override(override_path: Option<std::ffi::OsString>) -> Option<PathBuf> {
     if let Some(v) = override_path {
         if v.is_empty() {

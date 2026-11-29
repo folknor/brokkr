@@ -692,7 +692,8 @@ brokkr shows at most five note lines per entry, then
 `and N more note line(s)`. For each shown line, brokkr does the following:
 
 - strips terminal escapes and control characters
-- redacts recognized credential forms and the current home path
+- redacts recognized credential forms and the current home path, when it
+  is absolute and UTF-8
 - clips it to 240 characters
 
 If capture is incomplete, brokkr scans only complete retained lines from
@@ -712,7 +713,7 @@ rule applies to both views.
 
 | `diagnostics` | Failure shows |
 | --- | --- |
-| `opaque` (default) | Both captured streams, with recognized credentials and the current home path redacted for display |
+| `opaque` (default) | Both captured streams, with recognized credentials and the current absolute home path redacted for display |
 | `rustc` | Every `error:` / `error[CODE]:` block, then a line counting the warnings not shown |
 
 Both views redact the following:
@@ -720,7 +721,7 @@ Both views redact the following:
 - recognized credential fields and credential flags
 - URL user information and credential query parameters
 - bearer and basic values
-- the current `HOME` path
+- the current `HOME` path, when it is absolute and UTF-8
 
 Redaction affects display only; the check still matches the original
 captured streams. Neither value caps by line or block count.

@@ -43,6 +43,12 @@ Sites: `src/sluggrs/inputs.rs`, `src/sluggrs/cmd.rs`.
 `font_digest` now reads only the length observed at open, so growth cannot hold it, but the samples taken before and after the render run outside the snapshot deadline, so a large or slow font can take longer than the renderer is allowed. A parent-side open or read error counts as an unavailable optional font because the renderer skips on any read error, but both samples can fail while the renderer's read succeeds, giving an absent-font fingerprint for pixels drawn with it. Exact equivalence needs the renderer to report what it loaded.
 Reported by: BUG-193 spar (residue).
 
+## BUG-202 - A process hygiene entry misdescribes the guard status read
+
+Sites: `notes/hygiene-process.md`, `src/guard.rs`.
+The guard-enrolment entry in the process hygiene notes says status "reads one Cargo-home document", but the guard report now reads the Cargo config chain from the current directory, so that entry's premise is partly stale and should be rewritten against the current report.
+Reported by: wrapper-selection scout (lateral), confirmed by its implementer.
+
 ## BUG-194 - A permissive shim runs its program when the verdict never arrives
 
 Sites: `src/test_runner/harness_shim.rs`.

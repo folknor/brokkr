@@ -637,9 +637,62 @@ impl fmt::Display for Refusal {
 }
 
 fn decide() -> Decision {
-    let home = user_dirs::home();
+    let home = protocol_home(
+        std::env::var_os(protocol::HOME_ENV),
+        |key| std::env::var_os(key),
+        another_directory,
+    );
     let paths = ProtocolPaths::from_home(home.as_deref());
     decide_with(paths.as_ref(), |key| std::env::var_os(key))
+}
+
+/// The home whose lock this compile leases. A relative `HOME` resolves
+/// against the cwd, and rustc runs in the package directory, so a holder's
+/// relative `HOME` would name another directory here. The holder stamps its
+/// spelling and absolute cwd beside its nonce (`crate::hold` in the main
+/// crate); when this process carries a well-formed nonce, the same relative
+/// spelling, and a cwd that is another directory, the home is anchored at the
+/// holder's cwd. A different `HOME` is a deliberate choice of another lock
+/// and is left alone. So is the holder's own directory, compared by identity
+/// rather than spelling so a renamed cwd keeps the lookup that reaches the
+/// held lock, and so is any case where either directory cannot be examined.
+/// The lease and hash checks that follow are unchanged: the hint only
+/// chooses which lock they run against.
+fn protocol_home<F, D>(home: Option<OsString>, mut env: F, elsewhere: D) -> Option<PathBuf>
+where
+    F: FnMut(&str) -> Option<OsString>,
+    D: FnOnce(&Path) -> bool,
+{
+    let home = home.filter(|home| !home.is_empty()).map(PathBuf::from)?;
+    if home.is_absolute() {
+        return Some(home);
+    }
+    let well_formed = env(child_env::CAPABILITY_ENV)
+        .and_then(|nonce| nonce.into_string().ok())
+        .and_then(|nonce| Nonce::parse(&nonce))
+        .is_some();
+    let same_spelling = env(child_env::HOLD_HOME_ENV).is_some_and(|held| held == home.as_os_str());
+    let holder_cwd = env(child_env::HOLD_CWD_ENV)
+        .map(PathBuf::from)
+        .filter(|cwd| cwd.is_absolute());
+    match holder_cwd {
+        Some(holder_cwd) if well_formed && same_spelling && elsewhere(&holder_cwd) => {
+            Some(holder_cwd.join(home))
+        }
+        _ => Some(home),
+    }
+}
+
+/// Whether `holder_cwd` is an existing directory other than this process's
+/// cwd, by device and inode. Unknown on either side is not elsewhere.
+fn another_directory(holder_cwd: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata("."), std::fs::metadata(holder_cwd)) {
+        (Ok(here), Ok(there)) => {
+            there.is_dir() && (here.dev(), here.ino()) != (there.dev(), there.ino())
+        }
+        _ => false,
+    }
 }
 
 /// The guard's admission decision, with filesystem locations and environment
@@ -963,6 +1016,57 @@ mod decision_tests {
             .iter()
             .map(|(name, value)| ((*name).to_owned(), OsString::from(*value)))
             .collect()
+    }
+
+    #[test]
+    fn a_holder_relative_home_is_anchored_at_its_cwd_only_for_the_same_spelling() {
+        let pair = |home: &str, cwd: &str, nonce: &str| {
+            vars(&[
+                (child_env::CAPABILITY_ENV, nonce),
+                (child_env::HOLD_HOME_ENV, home),
+                (child_env::HOLD_CWD_ENV, cwd),
+            ])
+        };
+        // `cwd` stands for this process's directory; a holder cwd is
+        // elsewhere when it names another one.
+        let resolve = |home: Option<&str>, cwd: &str, variables: &HashMap<String, OsString>| {
+            super::protocol_home(
+                home.map(OsString::from),
+                |name| variables.get(name).cloned(),
+                |holder: &Path| holder != Path::new(cwd),
+            )
+        };
+        let hint = pair("state", "/work", NONCE);
+        assert_eq!(
+            resolve(Some("state"), "/work/pkg", &hint),
+            Some(PathBuf::from("/work/state"))
+        );
+        // The same cwd already agrees; another spelling chose another lock.
+        assert_eq!(
+            resolve(Some("state"), "/work", &hint),
+            Some(PathBuf::from("state"))
+        );
+        assert_eq!(
+            resolve(Some("other"), "/work/pkg", &hint),
+            Some(PathBuf::from("other"))
+        );
+        assert_eq!(
+            resolve(Some("/home/u"), "/work/pkg", &hint),
+            Some(PathBuf::from("/home/u"))
+        );
+        assert_eq!(resolve(None, "/work/pkg", &hint), None);
+        // No usable hint: an empty pair, a relative holder cwd, a malformed nonce.
+        for variables in [
+            pair("", "", NONCE),
+            pair("state", "work", NONCE),
+            pair("state", "/work", "short"),
+            vars(&[]),
+        ] {
+            assert_eq!(
+                resolve(Some("state"), "/work/pkg", &variables),
+                Some(PathBuf::from("state"))
+            );
+        }
     }
 
     fn decide_with_vars(paths: &ProtocolPaths, variables: &HashMap<String, OsString>) -> Decision {

@@ -12,10 +12,11 @@ pub const AUTH_KEY: &str = "auth";
 pub const GUARD_INFO_ARG: &str = "--brokkr-guard-info";
 /// Version of the guard handshake. The lock file and status reply use their
 /// own field contracts.
-pub const GUARD_PROTOCOL: u32 = 1;
+/// Version 2: the guard follows the holder's relative-`HOME` anchor.
+pub const GUARD_PROTOCOL: u32 = 2;
 pub const GUARD_HANDSHAKE_PREFIX: &str = "brokkr-rustc-guard protocol=";
 pub const GUARD_CAPABILITIES_KEY: &str = "capabilities";
-pub const GUARD_CAPABILITIES: &str = "capability-lease-v1,query-bypass-v1";
+pub const GUARD_CAPABILITIES: &str = "capability-lease-v1,query-bypass-v1,holder-home-v1";
 
 pub fn guard_handshake() -> String {
     format!(
