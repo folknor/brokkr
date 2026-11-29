@@ -1,7 +1,7 @@
 //! Pixel comparison and artifact identity shared by visual subjects.
 
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, BufWriter, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::error::DevError;
@@ -92,23 +92,80 @@ fn decode_png(path: &Path) -> Result<DecodedPng, DevError> {
                 output::path(path)
             ))
         })?;
-    decode_png_reader(BufReader::new(file), path)
+    decode_png_reader(file, path)
 }
 
+/// Decode the PNG from `input`'s position to its end, which may hold at most
+/// [`MAX_ENCODED_PNG_BYTES`]. The size is checked before decoding and again
+/// after, whether or not decoding succeeded, and the decoder is never handed
+/// a byte past the limit, so a file growing in place stays bounded.
 pub(crate) fn decode_png_reader(
-    mut input: impl BufRead + Seek,
+    mut input: impl Read + Seek,
     path: &Path,
 ) -> Result<DecodedPng, DevError> {
     let seek_error = |e| DevError::Verify(format!("cannot seek PNG {}: {e}", output::path(path)));
     let start = input.stream_position().map_err(seek_error)?;
-    let end = input.seek(SeekFrom::End(0)).map_err(seek_error)?;
-    if end.saturating_sub(start) > MAX_ENCODED_PNG_BYTES {
-        return Err(DevError::Verify(format!(
-            "PNG {} exceeds the {MAX_ENCODED_PNG_BYTES}-byte file limit",
-            output::path(path)
-        )));
-    }
+    let check_size = |input: &mut dyn SeekRead| -> Result<(), DevError> {
+        let end = input.seek(SeekFrom::End(0)).map_err(seek_error)?;
+        if end.saturating_sub(start) > MAX_ENCODED_PNG_BYTES {
+            return Err(DevError::Verify(format!(
+                "PNG {} exceeds the {MAX_ENCODED_PNG_BYTES}-byte file limit",
+                output::path(path)
+            )));
+        }
+        Ok(())
+    };
+    check_size(&mut input)?;
     input.seek(SeekFrom::Start(start)).map_err(seek_error)?;
+    let decoded = decode_png_window(
+        BufReader::new(Window {
+            inner: &mut input,
+            remaining: MAX_ENCODED_PNG_BYTES,
+            position: 0,
+        }),
+        path,
+    );
+    // A tail past IEND, or one the window cut a chunk short at, shows here.
+    check_size(&mut input)?;
+    decoded
+}
+
+trait SeekRead: Read + Seek {}
+impl<T: Read + Seek> SeekRead for T {}
+
+/// The decoder's view of its input: at most `remaining` more bytes, then EOF,
+/// so buffering cannot fetch past the limit. Only position queries seek.
+struct Window<R> {
+    inner: R,
+    remaining: u64,
+    position: u64,
+}
+
+impl<R: Read> Read for Window<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let cap = usize::try_from(self.remaining)
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
+        let n = self.inner.read(&mut buf[..cap])?;
+        self.remaining -= n as u64;
+        self.position += n as u64;
+        Ok(n)
+    }
+}
+
+impl<R> Seek for Window<R> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        match pos {
+            SeekFrom::Current(0) => Ok(self.position),
+            _ => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the PNG window only reports its position",
+            )),
+        }
+    }
+}
+
+fn decode_png_window(input: impl BufRead + Seek, path: &Path) -> Result<DecodedPng, DevError> {
     let decode_error = |e| DevError::Verify(format!("invalid PNG {}: {e}", output::path(path)));
 
     let mut decoder = png::Decoder::new(input);
@@ -361,6 +418,26 @@ mod tests {
         let image = decode_png_reader(Cursor::new(encoded), Path::new("legacy.png"))
             .expect("read legacy RGB PNG");
         assert_eq!(image.rgba, [7, 8, 9, 255]);
+    }
+
+    #[test]
+    fn the_decoder_window_ends_at_its_budget() {
+        let mut encoded = Vec::new();
+        let mut encoder = png::Encoder::new(&mut encoded, 1, 1);
+        encoder.set_color(png::ColorType::Rgb);
+        let mut writer = encoder.write_header().expect("write header");
+        writer.write_image_data(&[1, 2, 3]).expect("write pixel");
+        writer.finish().expect("finish PNG");
+        let window = |remaining| {
+            BufReader::new(Window {
+                inner: Cursor::new(&encoded),
+                remaining,
+                position: 0,
+            })
+        };
+        let path = Path::new("window.png");
+        assert!(decode_png_window(window(encoded.len() as u64), path).is_ok());
+        assert!(decode_png_window(window(encoded.len() as u64 - 1), path).is_err());
     }
 
     #[test]

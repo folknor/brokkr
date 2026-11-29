@@ -53,11 +53,32 @@ impl FileHash {
         let mut bytes = 0_u64;
         let result = (|| {
             check()?;
-            let mut file = fs::File::open(path)?;
+            // Never wait on a FIFO, and hash exactly the length observed at
+            // open: a file that grows or shrinks meanwhile has no digest, so
+            // an endless append cannot hold the read open.
+            let changed = || {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "file changed while hashing",
+                )
+            };
+            let (file, meta) =
+                crate::fs_probe::open_regular(path, crate::fs_probe::LeafSymlinks::Follow)?
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "expected a regular file",
+                        )
+                    })?;
+            let len = meta.len();
+            let mut file = file.take(len.saturating_add(1));
             let hasher = hash_stream(1 << 20, |buf| {
                 check()?;
                 file.read(buf).inspect(|&n| bytes += n as u64)
             })?;
+            if bytes != len {
+                return Err(changed());
+            }
             Ok(format!("{:016x}", hasher.digest()))
         })();
         Self {

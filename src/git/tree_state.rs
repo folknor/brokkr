@@ -410,9 +410,7 @@ impl TreeState {
             DevError::ContractViolation(_) => DevError::ContractViolation(message.clone()),
             error => error,
         })?;
-        parser
-            .finish()
-            .ok_or(DevError::ContractViolation(message))
+        parser.finish().ok_or(DevError::ContractViolation(message))
     }
 
     #[cfg(test)]

@@ -1,7 +1,7 @@
 //! The declared render and comparison inputs behind a sluggrs result.
 
 use std::fs::OpenOptions;
-use std::io;
+use std::io::{self, Read as _};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -65,17 +65,22 @@ fn font_digest(path: &Path) -> Option<Option<u128>> {
     else {
         return Some(None);
     };
-    let kind = file.metadata().ok()?.file_type();
+    let meta = file.metadata().ok()?;
+    let kind = meta.file_type();
     if kind.is_dir() {
         return Some(None);
     }
     if !kind.is_file() {
         return None;
     }
+    // Read the length observed at open and no more: a font growing in place
+    // cannot hold the sample open, and one whose length changed has no
+    // stable digest. A read error stays an unavailable font, as the renderer
+    // skips an optional font on any read error.
+    let len = meta.len();
     let mut hash = Xxh3::new();
-    Some(
-        io::copy(&mut file, &mut hash)
-            .ok()
-            .map(|_| hash.digest128()),
-    )
+    let Ok(read) = io::copy(&mut (&mut file).take(len.saturating_add(1)), &mut hash) else {
+        return Some(None);
+    };
+    (read == len).then(|| Some(hash.digest128()))
 }

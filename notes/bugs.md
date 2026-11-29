@@ -37,11 +37,11 @@ Sites: `src/bench/publication.rs`, `docs/commands/bench.md`.
 `Subject::run` tells the operator `brokkr results UUID` "shows whether it landed", and the bench guide repeats it, but a lookup can find different content under the uuid (a final conflict) or run before an outstanding write commits, so it does not settle the question by itself.
 Reported by: unknown-outcome diagnostic spar (lateral).
 
-## BUG-193 - More readers still open by name or read past their size check
+## BUG-193 - Sluggrs font sampling has no time bound and guesses at read errors
 
-Sites: `src/test_runner/plan.rs`, `src/launch/probed.rs`, `src/litehtml/cmd.rs`, `src/litehtml/reference.rs`, `src/visual/compare.rs`, `src/sluggrs/inputs.rs`.
-`FileHash::read` and `load_env` open by name with no regular-file check, so a FIFO swapped in stops focused test preparation or a saved serve environment read. `write_cached_file` reads its cache file with a blocking open. `read_meta` checks for a regular file but sets no size budget for the sidecar. `decode_png_reader` checks the encoded size before decoding, so a PNG growing in place can exceed it, and `font_digest` can read a growing font past the renderer's wall limit.
-Reported by: wave 18 fixers (lateral).
+Sites: `src/sluggrs/inputs.rs`, `src/sluggrs/cmd.rs`.
+`font_digest` now reads only the length observed at open, so growth cannot hold it, but the samples taken before and after the render run outside the snapshot deadline, so a large or slow font can take longer than the renderer is allowed. A parent-side open or read error counts as an unavailable optional font because the renderer skips on any read error, but both samples can fail while the renderer's read succeeds, giving an absent-font fingerprint for pixels drawn with it. Exact equivalence needs the renderer to report what it loaded.
+Reported by: BUG-193 spar (residue).
 
 ## BUG-194 - A permissive shim runs its program when the verdict never arrives
 

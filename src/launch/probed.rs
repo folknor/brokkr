@@ -141,22 +141,7 @@ impl Probe {
         snapshot: &Path,
     ) -> Result<FrozenEnv, DevError> {
         require_fresh(stdout)?;
-        let read_record = || -> std::io::Result<Vec<u8>> {
-            let mut file = std::fs::File::options()
-                .read(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(&self.record)?;
-            if !file.metadata()?.is_file() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "expected a regular file",
-                ));
-            }
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)?;
-            Ok(bytes)
-        };
-        let bytes = read_record().map_err(|error| {
+        let bytes = read_env_file(&self.record).map_err(|error| {
             DevError::Refused(format!(
                 "cannot read cargo's launch probe record {}: {error}",
                 crate::output::path(&self.record)
@@ -369,8 +354,27 @@ pub(crate) fn save_env(path: &Path, env: &FullEnv) -> Result<(), DevError> {
     write_private(path, &encode_env(env)?)
 }
 
+/// The most a probe record or saved launch environment may hold. A default
+/// 8 MiB stack gives execve a 2 MiB budget for arguments and environment, so
+/// this leaves room for a composed map while bounding what a read buffers.
+const ENV_FILE_LIMIT: u64 = 16 << 20;
+
+/// Read a probe record or saved environment: a regular file, never waited on
+/// as a FIFO, within [`ENV_FILE_LIMIT`].
+fn read_env_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    crate::fs_probe::read_regular(path, crate::fs_probe::LeafSymlinks::Follow, ENV_FILE_LIMIT)?
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "expected a regular file")
+        })
+}
+
 pub(crate) fn load_env(path: &Path) -> Result<FullEnv, DevError> {
-    let bytes = std::fs::read(path)?;
+    let bytes = read_env_file(path).map_err(|error| {
+        DevError::Refused(format!(
+            "cannot read the saved launch environment {}: {error}",
+            crate::output::path(path)
+        ))
+    })?;
     decode_env(&bytes)
         .ok_or_else(|| DevError::Refused("the saved launch environment is malformed".into()))
 }
@@ -383,6 +387,12 @@ fn encode_env(env: &FullEnv) -> Result<Vec<u8>, DevError> {
             return Err(DevError::Refused(
                 "the launch environment has an invalid entry".into(),
             ));
+        }
+        let entry = key.len() as u64 + value.len() as u64 + 2;
+        if bytes.len() as u64 + entry > ENV_FILE_LIMIT {
+            return Err(DevError::Refused(format!(
+                "the launch environment exceeds the {ENV_FILE_LIMIT}-byte limit"
+            )));
         }
         bytes.extend_from_slice(key);
         bytes.push(b'=');

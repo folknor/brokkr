@@ -2421,6 +2421,11 @@ Every check is a full content read. No digest is ever served from a file stamp
 been noticed, not that the bytes are the same: a store through a live writable
 shared mapping changes them with no timestamp update.
 
+A hashed path must open as a regular file, without waiting on a FIFO, and
+the read covers exactly the length seen at open: a file that grows or
+shrinks during the read gets no digest, so an endless append cannot hold a
+hash open.
+
 What brokkr doesn't repeat is a read within one observation. A lane listed
 from its snapshot records the snapshot's digests as its inventory's executable
 identities, in its runtime-index fingerprint and in its support fingerprint,

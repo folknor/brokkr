@@ -29,6 +29,36 @@ pub(crate) fn open_regular(
     Ok(meta.is_file().then_some((file, meta)))
 }
 
+/// Read a whole regular file of at most `limit` bytes. An opened non-regular
+/// file yields `None`; a longer file is an `InvalidData` error naming the
+/// limit, and no more than `limit` bytes are buffered.
+pub(crate) fn read_regular(
+    path: &Path,
+    symlinks: LeafSymlinks,
+    limit: u64,
+) -> io::Result<Option<Vec<u8>>> {
+    let Some((file, meta)) = open_regular(path, symlinks)? else {
+        return Ok(None);
+    };
+    if meta.len() > limit {
+        return Err(over_limit(limit));
+    }
+    let mut file = file;
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    (&mut file).take(limit).read_to_end(&mut bytes)?;
+    if file.read(&mut [0])? != 0 {
+        return Err(over_limit(limit));
+    }
+    Ok(Some(bytes))
+}
+
+fn over_limit(limit: u64) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("exceeds the {limit}-byte file limit"),
+    )
+}
+
 /// Open a text input without waiting for a FIFO writer. Some text inputs
 /// deliberately resolve to a device such as /dev/null, so keep those reads.
 pub(crate) fn open_text_input(path: &Path, symlinks: LeafSymlinks) -> io::Result<File> {
@@ -71,4 +101,35 @@ pub(crate) fn read_unless_cancelled<R: Read + AsRawFd>(
     pipe_capture::read_until(pipe, buf, || {
         (!cancel.load(Ordering::Acquire)).then_some(Duration::from_millis(100))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    #[test]
+    fn a_bounded_regular_read_refuses_fifos_and_oversize() {
+        let root = crate::test_scratch::scratch("fs_probe", "read_regular");
+        let fifo = root.join("fifo");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: the path is a live NUL-terminated string.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        assert!(
+            read_regular(&fifo, LeafSymlinks::Follow, 8)
+                .unwrap()
+                .is_none()
+        );
+        let file = root.join("file");
+        std::fs::write(&file, b"12345678").unwrap();
+        assert_eq!(
+            read_regular(&file, LeafSymlinks::Follow, 8)
+                .unwrap()
+                .unwrap(),
+            b"12345678"
+        );
+        let error = read_regular(&file, LeafSymlinks::Follow, 7).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
 }

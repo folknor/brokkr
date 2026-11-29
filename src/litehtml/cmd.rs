@@ -1365,10 +1365,15 @@ fn runtime_scripts_dir() -> Result<PathBuf, DevError> {
 }
 
 fn write_cached_file(path: &Path, contents: &str) -> Result<(), DevError> {
-    if std::fs::read(path).is_ok_and(|old| old.as_slice() == contents.as_bytes()) {
+    // The cache owns its leaves: compare without following a link or waiting
+    // on a FIFO, read no more than the expected bytes, and replace whatever
+    // entry differs rather than its target. A directory there fails the rename.
+    let limit = contents.len() as u64;
+    let current = crate::fs_probe::read_regular(path, crate::fs_probe::LeafSymlinks::Reject, limit);
+    if current.is_ok_and(|old| old.as_deref() == Some(contents.as_bytes())) {
         return Ok(());
     }
-    crate::atomic_write::replace(path, contents.as_bytes())?;
+    crate::atomic_write::replace_no_follow(path, contents.as_bytes(), None)?;
     Ok(())
 }
 

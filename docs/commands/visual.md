@@ -217,7 +217,9 @@ Older sidecars without digests remain usable if their artifacts validate.
 Capturing again records digests. A usable sidecar without a reference id
 gets an id and digests on the fixture's next run. A sidecar with an id field
 requires a nonempty string. The sidecar and both artifacts must resolve to
-regular files.
+regular files. The sidecar can be up to 1 MiB, as read and as brokkr
+rewrites it; a larger one is unusable, and adding an id to one that would
+outgrow the limit fails before the published sidecar is touched.
 
 ## Approvals and width
 

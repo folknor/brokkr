@@ -13,12 +13,12 @@
 //! still match their digests. Legacy markers can lack digests or an id.
 
 use std::fs::{File, Metadata};
-use std::io::{self, BufReader, Read as _, Seek as _};
+use std::io::{self, Read as _, Seek as _};
 use std::path::{Path, PathBuf};
 
 use crate::atomic_write::Staged;
 use crate::error::DevError;
-use crate::fs_probe::{LeafSymlinks, open_regular};
+use crate::fs_probe::{LeafSymlinks, open_regular, read_regular};
 use crate::visual::compare::{MAX_ENCODED_PNG_BYTES, decode_png_reader};
 
 use super::compare::MAX_LAYOUT_BYTES;
@@ -28,6 +28,8 @@ const JSON: &str = "chrome.json";
 const META: &str = "chrome.meta.json";
 const PNG_DIGEST: &str = "png_xxh128";
 const JSON_DIGEST: &str = "json_xxh128";
+/// The sidecar holds a few generated fields; this bounds what a read buffers.
+const MAX_META_BYTES: u64 = 1 << 20;
 
 /// The three files of one reference generation in `dir`.
 pub(crate) struct ReferenceFiles {
@@ -214,7 +216,7 @@ fn check_artifacts(
         // Validate legacy contents on the same descriptors as the size checks.
         (false, false) => {
             let (layout, info) = json;
-            let validated = decode_png_reader(BufReader::new(png), &files.png).and_then(|_| {
+            let validated = decode_png_reader(png, &files.png).and_then(|_| {
                 super::compare::validate_reference_layout(&layout, info.len(), &files.json)
             });
             Ok(validated.map_err(|error| error.to_string()))
@@ -230,7 +232,7 @@ fn stamp_artifacts(
 ) -> Result<(), DevError> {
     // Validate and hash through the same open descriptors.
     let (mut image, _) = open_artifact(png)?;
-    decode_png_reader(BufReader::new(&mut image), png)?;
+    decode_png_reader(&mut image, png)?;
     image.rewind()?;
     let (mut layout, info) = open_artifact(json)?;
     super::compare::validate_reference_layout(&layout, info.len(), json)?;
@@ -285,22 +287,20 @@ fn artifact_digest(file: impl io::Read, path: &Path, limit: u64) -> Result<Strin
 fn read_meta(
     path: &Path,
 ) -> Result<Result<serde_json::Map<String, serde_json::Value>, String>, DevError> {
-    let mut file = match open_regular(path, LeafSymlinks::Follow) {
-        Ok(Some((file, _))) => file,
+    let bytes = match read_regular(path, LeafSymlinks::Follow, MAX_META_BYTES) {
+        Ok(Some(bytes)) => bytes,
         Ok(None) => return Ok(Err(format!("{META} is not a regular file"))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return Ok(Err(format!("{META} is missing")));
         }
-        Err(e) => return Err(e.into()),
-    };
-    let mut text = String::new();
-    match file.read_to_string(&mut text) {
-        Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-            return Ok(Err(format!("{META} is not UTF-8")));
+            return Ok(Err(format!("{META} {e}")));
         }
         Err(e) => return Err(e.into()),
-    }
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Ok(Err(format!("{META} is not UTF-8")));
+    };
     Ok(match serde_json::from_str::<serde_json::Value>(&text) {
         Ok(serde_json::Value::Object(map)) => Ok(map),
         Ok(_) => Err(format!("{META} is not a JSON object")),
@@ -350,6 +350,14 @@ fn meta_bytes(meta: &serde_json::Map<String, serde_json::Value>) -> Result<Vec<u
     let mut bytes = serde_json::to_vec_pretty(meta)
         .map_err(|e| DevError::Internal(format!("cannot serialize {META}: {e}")))?;
     bytes.push(b'\n');
+    // Both writers serialize here, before the published marker is retired,
+    // so brokkr never writes a sidecar its own reader rejects.
+    if bytes.len() as u64 > MAX_META_BYTES {
+        return Err(DevError::Verify(format!(
+            "{META} would be {} bytes, over the {MAX_META_BYTES}-byte limit",
+            bytes.len()
+        )));
+    }
     Ok(bytes)
 }
 
