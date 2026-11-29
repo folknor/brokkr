@@ -52,13 +52,6 @@ Sites: `src/tree_policy.rs`, `src/context.rs`, `src/lock/hold_protocol.rs`, `src
 Enforcement: prefer explicit toolchain selection and generated Cargo overrides under project state. For unavoidable edits, one transaction owner holding registration, restore and no-clobber authority, with fault tests.
 Reported by: convention-gates, cargo-integration, lock, config-cli-startup, host-fs-output.
 
-## CARGO-023 - Probe freshness and executable identity are checked at different times
-
-Sites: `src/launch/probed.rs`, `src/main_parts/bootstrap.rs`.
-The launch helper now opens the executable, and its v2 receipt records device, inode and SHA-256, which the parent checks against the open build file and the snapshot. Paired `run --with` and `serve --with` builds still precede both probes, deliberately: with Cargo's shared uplift path, the final-state check is the guarantee for a colliding pair. Snapshot launches exec by path, as the `Program` contract in `src/runnables.rs` records. Focused `test` repeats also exec by path, deliberately: descriptor execution would change the child's AT_EXECFN and break or reshape interpreter scripts, as `src/test_cmd/run.rs` records. Still open: a rename between the pre-sweep hash and a repeat's spawn can select a different executable.
-Enforcement: an explicit change to the focused launch contract that passes the descriptor which supplied the content check to every repeat.
-Reported by: launch-and-install, test-runner.
-
 ## CARGO-025 - The launch helper implements host process policy by hand
 
 Sites: `src/launch/helper_main.rs`, `src/launch/helper.rs`, `build.rs`.

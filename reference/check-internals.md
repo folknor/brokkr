@@ -3017,6 +3017,14 @@ their total size, paid twice per sweep.
 Test processes use the original executable and support paths. Loader search
 directories can reference shared libraries outside Cargo's artifact stream.
 The recheck verifies the launch inputs brokkr can reconstruct at sweep entry.
+Launches exec those paths, so a later rename can change what a subsequent
+launch executes, including the first launch after a drifted sweep's
+rediscovery and every `-N` repeat. The writer can be an outside process or a
+child brokkr launched, including a test or listing run compiling under the
+hold it inherits. Executing the descriptor that supplied the hash would pin
+only that inode, not in-place writes, support binaries or shared libraries,
+and would change `AT_EXECFN` and can change or break a script interpreter's
+filename argument.
 
 ## Parallel allocator rationale
 

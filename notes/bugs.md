@@ -66,3 +66,21 @@ Reported by: serial stdout split fixer (lateral).
 Sites: `src/check_cmd/test_execution.rs`, `src/check_cmd/test_execution_tests.rs`.
 The `SerialStdout` split is tested, but the failure-branch dispatch that routes its two sides to the build diagnostics and the test renderer is not.
 Reported by: serial stdout split fixer (lateral).
+
+## BUG-199 - A digest entry's text still describes a reader that no longer exists
+
+Sites: `notes/hygiene-host.md` (HOST-020), `src/preflight/digest.rs`.
+HOST-020 says the stable reader "checks type before opening through a different operation and checks inode only after the read, so a special file can block it". At HEAD `hash_file_stable` and `hash_file` open through `fs_probe::open_regular` (nonblocking, type checked on the descriptor), so that clause no longer holds; the entry's other clauses were not re-verified.
+Reported by: BUG-193 scout (lateral).
+
+## BUG-200 - The test output module doc names the wrong diagnostics reader
+
+Sites: `src/test_runner/output.rs`.
+The module doc says compiler diagnostics use the shared cargo JSON reader, but `filter_test`'s compile-error branch reads stderr through `rustc_text` and `cargo_filter::filter_test_build_failure`.
+Reported by: BUG-190 scout (lateral).
+
+## BUG-201 - A linked checkout's git file is read by name after a separate type check
+
+Sites: `src/worktree.rs` (`legacy_git_dir`).
+`symlink_metadata` checks the `.git` entry is a regular file and `std::fs::read` then opens it by name with no size limit, so a replacement between the two (a FIFO, a large file) can block or grow the read. Other by-name unbounded reads from the same unclassified sweep: `src/test_runner/harness_shim.rs`, `src/launch/mod.rs` (the receipt), `src/test_cmd/focused.rs`, `src/serve/registry.rs`, `src/install_step/registry.rs`, `src/worktree_record.rs`, `src/crit_cmd/stamp.rs`, `src/check_cmd/binary_timings.rs`, `src/check_cmd/accounting/journal.rs`, `src/config_parts/user.rs`.
+Reported by: BUG-193 scout (lateral).
