@@ -18,7 +18,8 @@ mod pipe_capture;
 mod regular;
 
 pub(crate) use regular::{
-    LeafSymlinks, PathPin, Pinned, is_over_limit, open_regular, read_regular,
+    LeafSymlinks, PathPin, Pinned, ProcCandidate, is_not_pinned, is_over_limit, open_regular,
+    read_regular,
 };
 
 /// Open a text input without waiting for a FIFO writer. Some text inputs
@@ -169,5 +170,40 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn the_reopen_runs_only_under_a_procfs_root() {
+        let root = crate::test_scratch::scratch("fs_probe", "proc_root");
+        // A plain directory, as in a chroot without procfs, fails the type.
+        assert!(
+            ProcCandidate::open_path(&root)
+                .unwrap()
+                .check_type()
+                .is_err()
+        );
+        // A procfs entry that is not the root, as a planted link to another
+        // process's directory would be, fails the root check.
+        let typed = ProcCandidate::open_path(Path::new("/proc/self"))
+            .unwrap()
+            .check_type()
+            .unwrap();
+        assert!(typed.check_root().is_err());
+        let file = root.join("file");
+        std::fs::write(&file, b"abc").unwrap();
+        let Pinned::Regular(pin) = PathPin::open(&file, LeafSymlinks::Follow)
+            .unwrap()
+            .inspect()
+            .unwrap()
+        else {
+            panic!("a regular file pins as regular");
+        };
+        let proc_root = regular::ProcRoot::acquire().unwrap();
+        let (mut opened, meta) = pin.reopen(&proc_root).unwrap().verify().unwrap();
+        assert_eq!(meta.len(), 3);
+        let mut text = String::new();
+        opened.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "abc");
+        assert!(!is_not_pinned(&io::Error::other("other")));
     }
 }

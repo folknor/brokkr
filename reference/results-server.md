@@ -258,7 +258,9 @@ allows up to 5s to discover the declaration and its timeout. The loader
 resolves it with `O_PATH` and checks the inode is a regular file before any
 readable open, so a FIFO, device or socket at the path or behind a link is
 refused without being opened for I/O; it then reopens an accepted regular
-file through `/proc/self/fd`, so reading one needs procfs. It limits the
+file through `thread-self/fd` under a `/proc` first checked to be a procfs
+root, so reading one needs procfs and a `/proc` that is not one is refused
+before any readable open. It limits the
 declaration to 64 KiB and reads at most one extra byte to detect overflow.
 If loading exhausts the configured deadline, deploy stops there. Once the
 declaration is known, the remaining time covers the following operations.

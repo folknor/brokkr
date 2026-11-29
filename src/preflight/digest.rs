@@ -460,8 +460,8 @@ fn read_historical_file_digest(
     max_bytes: u64,
     expired: impl Fn() -> bool,
 ) -> Result<FileDigest, HistoricalDigestError> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use crate::fs_probe::{LeafSymlinks, PathPin, Pinned, ProcCandidate};
+    use std::os::unix::fs::MetadataExt;
 
     let check_deadline = || {
         if expired() {
@@ -471,31 +471,47 @@ fn read_historical_file_digest(
         }
     };
     check_deadline()?;
-    // O_PATH pins the resolved inode without opening a FIFO or invoking a
-    // device driver. Reopen that same inode only after checking its type.
-    let anchor = std::fs::File::options()
-        .read(true)
-        .custom_flags(libc::O_PATH)
-        .open(path)
+    // fs_regular's staged pin: O_PATH pins the resolved inode without
+    // opening a FIFO or invoking a device driver, and only a regular inode is
+    // reopened, under a /proc checked to be a procfs root, then checked to be
+    // the pinned inode before the first read. The pin's metadata stays the
+    // baseline, so a change between pin and reopen is caught.
+    let pin = PathPin::open(path, LeafSymlinks::Follow)
         .map_err(historical_io("cannot resolve the recorded path"))?;
     check_deadline()?;
-    let opened = anchor
-        .metadata()
-        .map_err(historical_io("cannot inspect the recorded file"))?;
-    if !opened.is_file() {
-        return Err(HistoricalDigestError::NotRegular);
-    }
+    let regular = match pin
+        .inspect()
+        .map_err(historical_io("cannot inspect the recorded file"))?
+    {
+        Pinned::Regular(regular) => regular,
+        Pinned::Other(_) => return Err(HistoricalDigestError::NotRegular),
+    };
+    let opened = regular.meta().clone();
     if opened.len() > max_bytes {
         return Err(HistoricalDigestError::TooLarge(max_bytes));
     }
     check_deadline()?;
-    let file = std::fs::File::options()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(format!("/proc/self/fd/{}", anchor.as_raw_fd()))
-        .map_err(historical_io(
-            "cannot open the resolved file through procfs",
-        ))?;
+    let candidate = ProcCandidate::open().map_err(historical_io("cannot open /proc"))?;
+    check_deadline()?;
+    let typed = candidate
+        .check_type()
+        .map_err(historical_io("cannot verify /proc is procfs"))?;
+    check_deadline()?;
+    let root = typed
+        .check_root()
+        .map_err(historical_io("cannot verify /proc is a procfs root"))?;
+    check_deadline()?;
+    let pending = regular.reopen(&root).map_err(historical_io(
+        "cannot open the resolved file through procfs",
+    ))?;
+    check_deadline()?;
+    let (file, _) = pending.verify().map_err(|error| {
+        if crate::fs_probe::is_not_pinned(&error) {
+            HistoricalDigestError::Changed
+        } else {
+            historical_io("cannot inspect the reopened file")(error)
+        }
+    })?;
     let before = FileStamp::of(&opened);
     let mut reader = file.take(max_bytes.saturating_add(1));
     let mut seen = 0_u64;

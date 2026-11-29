@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use xxhash_rust::xxh3::Xxh3;
 
 use crate::config::project_config::sluggrs::{SluggrsConfig, SluggrsSnapshot};
-use crate::fs_probe::{LeafSymlinks, PathPin, Pinned};
+use crate::fs_probe::{LeafSymlinks, PathPin, Pinned, ProcCandidate};
 
 /// Wall time the font samples behind one fingerprint use between them. It
 /// is separate from the renderer's own limit: a render whose samples run out
@@ -172,7 +172,8 @@ impl SnapshotFonts {
 // ran out is expiry, not an unavailable font.
 //
 // The path is pinned with O_PATH and only a regular inode is reopened for
-// reading (fs_regular's staged pin, one syscall per stage), so a device,
+// reading (fs_regular's staged pin, one syscall per stage, the reopen under
+// a /proc checked to be a procfs root), so a device,
 // FIFO or socket at a font path is never opened for I/O by brokkr. Only a
 // pin failure that names the path itself (missing, not a directory, denied
 // search, a symlink loop, too long) is an unavailable font; any other error
@@ -206,7 +207,30 @@ fn font_digest(path: &Path, deadline: Instant) -> FontRead {
         Ok(Pinned::Other(meta)) if meta.is_dir() => return FontRead::Unavailable,
         Ok(Pinned::Other(_)) | Err(_) => return FontRead::Unstable,
     };
-    let reopened = regular.reopen();
+    // The procfs root is checked before any readable open, one stage per
+    // syscall like the pin; any failure there withholds.
+    let candidate = ProcCandidate::open();
+    if expired() {
+        return FontRead::Expired;
+    }
+    let Ok(candidate) = candidate else {
+        return FontRead::Unstable;
+    };
+    let typed = candidate.check_type();
+    if expired() {
+        return FontRead::Expired;
+    }
+    let Ok(typed) = typed else {
+        return FontRead::Unstable;
+    };
+    let root = typed.check_root();
+    if expired() {
+        return FontRead::Expired;
+    }
+    let Ok(root) = root else {
+        return FontRead::Unstable;
+    };
+    let reopened = regular.reopen(&root);
     if expired() {
         return FontRead::Expired;
     }
