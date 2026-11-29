@@ -66,3 +66,4 @@ Reported by: config-cli-startup, resurfaced by the CARGO-003 scout (lateral).
 Sites: `src/worktree.rs` (`slot_checkout`, `isolated_target_dir_with`), `src/env.rs` (`cmd_env`).
 An unset or empty HOME prevents worktree container discovery. The slot lookup then returns the same result as for a confirmed ordinary checkout. When the conditional tree lock is unnecessary, `brokkr env` can proceed inside an existing slot and report the host override or that checkout's Cargo metadata target as if ordinary placement applied. Expose the unavailable worktree check in the report. The missing HOME already prevents locked builds and the locked stray scan.
 Reported by: CARGO-040 scout (L5).
+

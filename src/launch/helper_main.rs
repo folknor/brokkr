@@ -255,7 +255,7 @@ mod helper {
     fn report_failure() {
         // SAFETY: the single-threaded plan mode initializes the socket name
         // before creating the receipt, and changes phase before any exec.
-        let Some(name) = (unsafe { *(&raw const FAILURE_SOCKET) }) else {
+        let Some(name) = (unsafe { FAILURE_SOCKET }) else {
             return;
         };
         const AF_UNIX: u16 = 1;
@@ -289,7 +289,7 @@ mod helper {
         // SAFETY: the address is initialized through len and fd is our socket.
         if unsafe { syscall3(nr::CONNECT, fd, (&raw const addr) as usize, len) } == 0 {
             // SAFETY: single-threaded, as above.
-            let phase = [unsafe { *(&raw const FAILURE_PHASE) }];
+            let phase = [unsafe { FAILURE_PHASE }];
             // MSG_NOSIGNAL: a listener gone away must not kill the helper
             // with SIGPIPE before its stderr line. EAGAIN stays best effort,
             // so the report never blocks.
@@ -318,7 +318,7 @@ mod helper {
     fn die(what: &[u8], detail: &[u8], errno: isize) -> ! {
         let mut repair: Option<&[u8]> = None;
         // SAFETY: single-threaded; read once on the way out.
-        if let Some(fd) = unsafe { *(&raw const RECEIPT) }
+        if let Some(fd) = unsafe { RECEIPT }
             && !write_all(fd, protocol::RECEIPT_FAILED)
         {
             // Invalidate the receipt if we cannot record a failure. If this
@@ -467,6 +467,9 @@ mod helper {
 
     /// The shared table, read only: once parsing has sorted it, both halves
     /// are read together, so no `&mut` to it may be live.
+    // Clippy's `&STORAGE.assigns` is a reference to a `static mut`, which
+    // the edition refuses; the raw pointer is the sanctioned route.
+    #[allow(clippy::deref_addrof)]
     fn assigns() -> &'static [Ent; ASSIGN_MAX] {
         // SAFETY: after parsing nothing writes the table again.
         unsafe { &*(&raw const STORAGE.assigns) }
@@ -668,10 +671,10 @@ mod helper {
                     die(b"a plan key is empty or contains `=`", tag, 0)
                 }
                 protocol::KEEP => {
-                    push(field!(keeps), &mut plan.keeps, Ent::new(ptr, value.len(), idx))
+                    push(field!(keeps), &mut plan.keeps, Ent::new(ptr, value.len(), idx));
                 }
                 protocol::PIN => {
-                    push(field!(pins), &mut plan.pins, Ent::new(ptr, value.len(), idx))
+                    push(field!(pins), &mut plan.pins, Ent::new(ptr, value.len(), idx));
                 }
                 protocol::RUNNER => push(field!(runner), &mut plan.runner, ptr),
                 _ => die(b"unknown plan entry", tag, 0),
@@ -1055,13 +1058,13 @@ mod helper {
         // SAFETY: argv strings and plan values are NUL-terminated.
         let name = unsafe { cstr(program) };
         // SAFETY: single-threaded; plan mode set the descriptor at entry.
-        if let Some(fd) = unsafe { *(&raw const RECEIPT) }
+        if let Some(fd) = unsafe { RECEIPT }
             && !write_all(fd, protocol::RECEIPT_EXEC)
         {
             die(b"cannot write the exec marker to the receipt", b"", 0);
         }
         // SAFETY: single-threaded; only plan mode has a failure socket name.
-        unsafe { *(&raw mut FAILURE_PHASE) = protocol::EXEC_FAILURE };
+        unsafe { FAILURE_PHASE =protocol::EXEC_FAILURE };
         if name.contains(&b'/') {
             let r = exec_file(program);
             die(b"cannot execute", name, r);
@@ -1133,7 +1136,7 @@ mod helper {
     fn begin_receipt(plan: &[u8]) {
         // SAFETY: single-threaded and only initialized in plan mode. A setup
         // failure can now be reported even if the receipt cannot be created.
-        unsafe { *(&raw mut FAILURE_SOCKET) = protocol::failure_socket_name(plan) };
+        unsafe { FAILURE_SOCKET =protocol::failure_socket_name(plan) };
         let path = sibling_path(plan, protocol::RECEIPT_SUFFIX);
         let receipt = create(path, b"cannot create the receipt");
         if !write_all(receipt, protocol::RECEIPT_ARRIVED) {
@@ -1141,7 +1144,7 @@ mod helper {
             die(b"cannot record arrival in the receipt", unsafe { cstr(path) }, 0);
         }
         // SAFETY: single-threaded; set once.
-        unsafe { *(&raw mut RECEIPT) = Some(receipt) };
+        unsafe { RECEIPT =Some(receipt) };
     }
 
     /// `--plan PLAN EXE ARGS...`.

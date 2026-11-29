@@ -38,7 +38,7 @@ pub(super) fn emit() -> Result<(), String> {
     Ok(())
 }
 
-fn read_manifest() -> io::Result<String> {
+pub(super) fn read_manifest() -> io::Result<String> {
     let mut options = std::fs::File::options();
     options.read(true);
     #[cfg(unix)]

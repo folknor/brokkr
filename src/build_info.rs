@@ -318,6 +318,10 @@ pub(crate) use stage::{BinDir, sweep as sweep_stages};
 
 mod stage;
 
+// The build script's own module; compiled here so its tests run.
+#[cfg(test)]
+mod helper_lint;
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]

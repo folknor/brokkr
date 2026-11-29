@@ -9,7 +9,9 @@
 //! abbreviated commit observed when the build script ran.
 //!
 //! Also exports the shipped companion binary names, read from `Cargo.toml`'s
-//! bin targets by source path, for `build_info::companions`.
+//! bin targets by source path, for `build_info::companions`, and compiles the
+//! static launch helper brokkr embeds (`launch_helper`), linting it first
+//! under `cargo clippy`.
 //!
 //! Falls back to `unknown` outside a checkout (e.g. a `cargo install` tarball
 //! with no `.git`, or no `git` on PATH) so a release never fails to build for
@@ -47,6 +49,9 @@ mod launch_protocol;
 
 #[path = "src/build_info/companion_targets.rs"]
 mod companion_targets;
+
+#[path = "src/build_info/helper_lint.rs"]
+mod helper_lint;
 
 use civil_date::{SECONDS_PER_DAY, unix_date_parts};
 use provenance::{Cleanliness, short_commit, valid_object_id};
@@ -245,6 +250,11 @@ fn rerun_git_path(name: &str, deadline: Instant) {
 /// change or break the executable this function validates. A wrapper may do
 /// anything to a compile, so it is not given this one either. A linker set
 /// only through `-C linker` in rustflags is not seen here.
+///
+/// Not being a Cargo target, the helper is outside `cargo clippy`, so under
+/// Clippy (a `clippy-driver` workspace wrapper) this also lints it with the
+/// manifest's lint table before building it ([`lint_helper`]). The lint pass
+/// is a check of the source; the artifact is still built as above.
 fn launch_helper() {
     println!("cargo::rustc-check-cfg=cfg(launch_helper)");
     println!("cargo:rerun-if-changed=src/launch/helper_main.rs");
@@ -263,27 +273,9 @@ fn launch_helper() {
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let target = std::env::var("TARGET").unwrap_or_default();
     let linker = std::env::var_os("RUSTC_LINKER").filter(|l| !l.is_empty());
-    // rustc infers a direct linker from the file stem (ld, ld.lld, ld.bfd
-    // and ld.gold all stem to ld); a direct linker takes no compiler-driver
-    // option such as -nostartfiles. Any other name gets the driver flavor
-    // rustc gives every other unit, so it gets the driver arguments.
-    let direct = linker.as_deref().is_some_and(|l| {
-        let stem = Path::new(l)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
-        // rustc drops a version suffix first: lld-19 is lld.
-        let stem = match stem.rsplit_once('-') {
-            Some((name, version))
-                if !version.is_empty()
-                    && version.bytes().all(|b| b.is_ascii_digit() || b == b'.') =>
-            {
-                name
-            }
-            _ => stem,
-        };
-        stem == "ld" || stem.ends_with("-ld") || stem == "lld" || stem == "rust-lld"
-    });
+    let direct = linker.as_deref().is_some_and(direct_linker);
+    // One compile spec for the shipped build and the Clippy pass; only the
+    // emitted kind, the output and the lint flags differ between them.
     let mut command = Command::new(rustc);
     command
         .args([
@@ -318,6 +310,18 @@ fn launch_helper() {
     // remove those.
     if cfg("ENV") == "musl" {
         command.args(["-C", "link-self-contained=no"]);
+    }
+    let spec: Vec<std::ffi::OsString> = command.get_args().map(OsStr::to_owned).collect();
+    let driver = std::env::var_os("RUSTC_WORKSPACE_WRAPPER")
+        .map(PathBuf::from)
+        .filter(|w| helper_lint::is_clippy_driver(w));
+    if let Some(driver) = driver
+        && let Err(lines) = lint_helper(&driver, &spec, source)
+    {
+        for line in lines {
+            println!("cargo::error={line}");
+        }
+        return;
     }
     // This required compilation can use a cross-linker or a caller-supplied
     // RUSTC outside brokkr's supervision. A fixed deadline would introduce
@@ -354,6 +358,84 @@ fn launch_helper() {
     }
     println!("cargo::rustc-cfg=launch_helper");
     println!("cargo::rustc-env=BROKKR_LAUNCH_HELPER={}", out.display());
+}
+
+/// rustc infers a direct linker from the file stem (ld, ld.lld, ld.bfd and
+/// ld.gold all stem to ld); a direct linker takes no compiler-driver option
+/// such as -nostartfiles. Any other name gets the driver flavor rustc gives
+/// every other unit, so it gets the driver arguments.
+fn direct_linker(linker: &OsStr) -> bool {
+    let stem = Path::new(linker)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    // rustc drops a version suffix first: lld-19 is lld.
+    let stem = match stem.rsplit_once('-') {
+        Some((name, version))
+            if !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit() || b == b'.') =>
+        {
+            name
+        }
+        _ => stem,
+    };
+    stem == "ld" || stem.ends_with("-ld") || stem == "lld" || stem == "rust-lld"
+}
+
+/// The Clippy pass over the helper under `cargo clippy` (`helper_lint` says
+/// which flags and why): a metadata-only compile of the shipped spec through
+/// the driver, run standalone so it compiles with its own linked compiler as
+/// it does for every unit Cargo hands it. Diagnostics from a build-script
+/// child reach no one unless the script fails, so any output fails it, the
+/// rule the brokkr gate applies to every other Clippy diagnostic.
+fn lint_helper(
+    driver: &Path,
+    spec: &[std::ffi::OsString],
+    source: &Path,
+) -> Result<(), Vec<String>> {
+    let manifest = companion_targets::read_manifest()
+        .map_err(|e| e.to_string())
+        .and_then(|text| toml::from_str::<toml::Table>(&text).map_err(|e| e.to_string()))
+        .map_err(|e| {
+            vec![format!(
+                "cannot read Cargo.toml lints for brokkr-launch: {e}"
+            )]
+        })?;
+    let manifest_flags = helper_lint::manifest_lint_flags(&manifest).map_err(|e| vec![e])?;
+    let controls = std::env::var("CLIPPY_ARGS")
+        .map(|args| helper_lint::lint_controls(&args))
+        .unwrap_or_default();
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap_or_default())
+        .join("brokkr_launch_clippy.rmeta");
+    let output = Command::new(driver)
+        .args(spec)
+        .args(["--emit=metadata", "--error-format=human", "--color=never"])
+        .arg("-o")
+        .arg(&out)
+        .args(manifest_flags)
+        .args(controls)
+        .arg(source)
+        .env_remove("CLIPPY_ARGS")
+        .output()
+        .map_err(|e| {
+            vec![format!(
+                "cannot run {} for brokkr-launch: {e}",
+                driver.display()
+            )]
+        })?;
+    if output.status.success() && output.stderr.is_empty() {
+        return Ok(());
+    }
+    let mut lines = vec![format!(
+        "clippy on brokkr-launch ({}) reported findings ({})",
+        source.display(),
+        output.status
+    )];
+    lines.extend(
+        String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .map(str::to_owned),
+    );
+    Err(lines)
 }
 
 /// Git emits branch headers before changed paths. Compare the full ID

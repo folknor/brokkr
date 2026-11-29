@@ -59,8 +59,9 @@ After the lock only HEAD is rechecked, so a source edit under the same HEAD duri
 Enforcement: tree-state exemptions keyed to the held edit's own paths, then a locked dirt recheck after preparation; a dependency-resolution reading in the stamp.
 Reported by: worktree-clean-git-deps, cargo-integration; narrowed by the per-label store rewrite.
 
-## CARGO-065 - The standalone launch helper bypasses the Clippy gate
+## CARGO-069 - The standalone launch helper is outside rustfmt
 
-Sites: `build.rs` (`launch_helper`), `src/launch/helper_main.rs`, `Cargo.toml` (`[lints.clippy]`).
-The build script invokes rustc directly with `-D warnings` to produce the static, panic-abort helper. Cargo's Clippy pass checks the build script but never checks the standalone helper crate, so the project's cast and complexity denials do not cover the helper's syscall and argument handling. The ELF validation checks the resulting binary, and execution tests cover selected paths. Neither applies the source lint policy.
-Reported by: CARGO-025 scout (L3).
+Sites: `src/launch/helper_main.rs`, `build.rs` (`launch_helper`).
+No crate root declares the helper as a module, so `cargo fmt` (and `brokkr fmt`) never reaches it; it holds lines over rustfmt's default width. The build script now lints it under Clippy, but nothing formats or format-checks it.
+Enforcement: a format check of the helper source in the gate, or a crate root rustfmt follows to it.
+Reported by: CARGO-065+CARGO-025 scout (L1).

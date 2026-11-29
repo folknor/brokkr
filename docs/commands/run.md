@@ -181,6 +181,12 @@ build uses the linker configured for the target, as Cargo's
 brokkr build if the result is not a static executable for the target. It
 needs `/proc/self/exe` readable when it runs.
 
+The helper isn't a Cargo target, so under `cargo clippy` brokkr's build
+script lints its source itself, with the `[lints.clippy]` table of brokkr's
+`Cargo.toml` and the lint-level flags given after `--`, and fails on any
+finding. No other flag after `--` reaches it, and `[lints] allow_exact`
+doesn't apply to it.
+
 A runner with no `/` in its name is searched on `PATH` as glibc's `execvp`
 searches, whichever libc your cargo uses: `/bin:/usr/bin` when `PATH` is
 unset, an empty entry meaning the bare name, and a file with no `#!` line

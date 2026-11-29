@@ -125,7 +125,7 @@ stop reading output, and the failure it prevents is a documentation error,
 which the project's own docs fix.
 
 ### Inconsistent path-to-string conversion
-All paths are constructed from known UTF-8 components, so `.display().to_string()` won't corrupt in practice. 100+ occurrences across 30+ files - not worth the churn.
+Paths are not all UTF-8: a checkout, scratch or dataset path can hold any bytes. `.display().to_string()` is lossy, which is right for operator text, and a lossy string is also stored on purpose where it is a label nothing compares across invocations (the bench runner's build checkout). Where a recorded path string is compared, the conversion refuses a non-UTF-8 path instead (`to_str`, as page-cache preparation does). The conversions are spread across many files and a blanket cleanup would not change which of the two each site needs, so it is not worth the churn; a new site picks by whether its string is compared.
 
 ### Hand-rolled UUID via `/dev/urandom`
 10 correct lines in `src/db.rs`. Not worth adding the `uuid` crate as a dependency.
