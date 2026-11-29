@@ -20,27 +20,36 @@ use super::{protocol, runner::Preflight};
 
 const ENV_MAGIC: &[u8] = b"brokkr-launch-env-v1\0";
 
-/// A validated record, with cargo's jobserver variables removed.
+/// A validated record, with cargo's jobserver variables removed, and whether
+/// the process it starts stays under the hold or outlives it. Composition is
+/// the one place the jobserver and ownership rules apply to a snapshot.
 #[derive(Debug, Clone)]
-pub(crate) struct FrozenEnv(FullEnv);
+pub(crate) struct FrozenEnv {
+    env: FullEnv,
+    detached: bool,
+}
 
 impl FrozenEnv {
     fn from_record(mut env: FullEnv) -> Self {
         for key in JOBSERVER_KEYS {
             env.remove(OsStr::new(key));
         }
-        Self(env)
+        Self {
+            env,
+            detached: false,
+        }
     }
 
     /// For a process that outlives the hold (a `brokkr serve` server and its
     /// peer): drop every variable that ties a process to a hold, a run, a
-    /// sidecar or a harness. The probe recorded the hold's capability.
+    /// sidecar or a harness, now and again after any later additions, and
+    /// add no jobserver variables: the server outlives the make job whose
+    /// tokens they name. The probe recorded the hold's capability.
     /// A server that keeps it could compile under that hold. The supervisor
     /// drops the same keys in `spawn_detached`.
     pub(crate) fn detach(&mut self) {
-        for key in detached_keys() {
-            self.0.remove(OsStr::new(key));
-        }
+        scrub_detached(&mut self.env);
+        self.detached = true;
     }
 
     pub(crate) fn with_additions<K, V>(
@@ -63,23 +72,42 @@ impl FrozenEnv {
         K: Into<OsString>,
         V: Into<OsString>,
     {
-        let mut env = self.0.clone();
-        env.extend(
-            JOBSERVER_KEYS
-                .into_iter()
-                .filter_map(|key| live(key).map(|v| (key.into(), v))),
-        );
+        let mut env = self.env.clone();
+        if !self.detached {
+            env.extend(
+                JOBSERVER_KEYS
+                    .into_iter()
+                    .filter_map(|key| live(key).map(|v| (key.into(), v))),
+            );
+        }
         env.extend(
             additions
                 .into_iter()
                 .map(|(key, value)| (key.into(), value.into())),
         );
+        if self.detached {
+            scrub_detached(&mut env);
+        } else {
+            // The snapshot gets its own cohort and the current hold's
+            // capability at its spawn, as any ordinary child does, over what
+            // the record carried, a Cargo `[env]` override included. The
+            // build and probe instead share one frozen cohort: they are one
+            // Cargo transaction, and a crate reading the cohort through
+            // `env!` would see a changed input and refuse the probe.
+            env.stamp_at_spawn();
+        }
         env
     }
 
     /// An explicit value for a peer plan, such as a serve's carrier token.
     pub(crate) fn set(&mut self, name: &str, value: &str) {
-        self.0.insert(name.into(), value.into());
+        self.env.insert(name.into(), value.into());
+    }
+}
+
+fn scrub_detached(env: &mut FullEnv) {
+    for key in detached_keys().chain(JOBSERVER_KEYS) {
+        env.remove(OsStr::new(key));
     }
 }
 
@@ -439,7 +467,7 @@ fn peer_plan(snapshot: &Path, env: &FrozenEnv, base: &FullEnv) -> Result<Vec<u8>
     super::encode(&super::PeerPlan {
         exe: std::path::absolute(snapshot)?,
         base: pairs(base),
-        sets: pairs(&env.0),
+        sets: pairs(&env.env),
     })
 }
 
@@ -540,7 +568,7 @@ impl Drop for PeerLauncher {
 
 #[cfg(test)]
 pub(crate) fn test_env() -> FrozenEnv {
-    FrozenEnv(FullEnv::new())
+    FrozenEnv::from_record(FullEnv::new())
 }
 
 #[cfg(test)]
@@ -737,8 +765,15 @@ mod tests {
                 .collect(),
         );
         frozen.detach();
-        let env = frozen.compose(|_| None, std::iter::empty::<(&str, &str)>());
+        // Neither the live jobserver nor an addition brings a dropped key back.
+        let env = frozen.compose(
+            |_| Some("live jobs".into()),
+            [(EXEC_ENV, "added"), ("MAKEFLAGS", "added")],
+        );
         for (key, _) in dropped {
+            assert!(!env.contains_key(OsStr::new(key)), "{key} survived");
+        }
+        for key in JOBSERVER_KEYS {
             assert!(!env.contains_key(OsStr::new(key)), "{key} survived");
         }
         assert_eq!(
@@ -787,7 +822,7 @@ mod tests {
 
     #[test]
     fn peer_plan_merges_over_the_outer_base_keeping_jobserver_and_pinning_ownership() {
-        let frozen = FrozenEnv(FullEnv::from([(
+        let frozen = FrozenEnv::from_record(FullEnv::from([(
             "NATIVE".into(),
             OsString::from_vec(vec![0xff]),
         )]));
@@ -819,7 +854,7 @@ mod tests {
         };
         let program = Program {
             path: "/usr/bin/env".into(),
-            env: FrozenEnv(pairs(&[
+            env: FrozenEnv::from_record(pairs(&[
                 ("UNTOUCHED", "record"),
                 ("CHANGED", "record"),
                 ("DROPPED", "record"),

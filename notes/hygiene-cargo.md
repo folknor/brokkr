@@ -59,13 +59,6 @@ The helper's aarch64 syscall numbers, `svc` conventions, `_start` and `fstat` la
 Enforcement: an aarch64 lane (native or emulated) that runs the real-helper tests.
 Reported by: launch-and-install, cargo-integration, config-cli-startup, host-fs-output.
 
-## CARGO-028 - Jobserver and ownership variables share string-level handling
-
-Sites: `src/launch/probed.rs`, `src/serve.rs`, `src/process/spawn.rs`, `src/main_parts/bootstrap.rs`.
-Direct launch discards probe jobserver strings and applies live values last. A peer takes live jobserver keys and pins ownership keys. Serve serialises the outer map for a detached supervisor. Nothing checks that the named descriptors or FIFO are still valid at exec. `freeze_env` stamps capability and cohort before the build, so build, probe and program carry the recorded cohort instead of being stamped at their own spawn, and `[cargo_env]` evaluation precedes that stamp. See also `hygiene-process.md` (child environment keys).
-Enforcement: separate verified live jobserver handles, detachable environment and hold-bound data in the API.
-Reported by: launch-and-install.
-
 ## CARGO-029 - Install guesses what Cargo published
 
 Sites: `src/build_info.rs`, `src/runnables.rs`, `src/config_parts/parser.rs`, `docs/commands/run.md`.
@@ -141,3 +134,9 @@ Reported by: worktree-clean-git-deps, cargo-integration.
 Sites: `src/rustflags.rs` (`cfg_args`), `src/rustc_args.rs`, `reference/check-internals.md` (Rustdoc flags).
 The cfg walk reads literal sweep arguments. Rustc expands response files before it parses option operands. With sweep flags `["@args", "--cfg=phantom"]` and a response file containing `-L`, rustc takes the literal cfg token as the search-path operand, but brokkr forwards it to rustdoc as an active cfg. The same boundary can hide cfg options inside the response file. The reference describes the literal walk and its scope; an expansion that changes the interpretation of a later literal token remains outside that walk.
 Reported by: CARGO-005 scout (lateral) and the rustc argument grammar spar.
+
+## CARGO-065 - The standalone launch helper bypasses the Clippy gate
+
+Sites: `build.rs` (`launch_helper`), `src/launch/helper_main.rs`, `Cargo.toml` (`[lints.clippy]`).
+The build script invokes rustc directly with `-D warnings` to produce the static, panic-abort helper. Cargo's Clippy pass checks the build script but never checks the standalone helper crate, so the project's cast and complexity denials do not cover the helper's syscall and argument handling. The ELF validation checks the resulting binary, and execution tests cover selected paths. Neither applies the source lint policy.
+Reported by: CARGO-025 scout (L3).

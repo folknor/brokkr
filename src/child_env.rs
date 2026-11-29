@@ -85,7 +85,12 @@ pub(crate) const HOTPATH_OUTPUT_FORMAT_ENV: &str = "HOTPATH_OUTPUT_FORMAT";
 pub(crate) const HOTPATH_OUTPUT_PATH_ENV: &str = "HOTPATH_OUTPUT_PATH";
 
 // Probe-time jobserver values describe the probe's descriptors. Live values,
-// including empty, come from the caller. Serve drops them from its saved map.
+// including empty, come from the caller. A detached server and its
+// supervisor get none, since they outlive the make job the tokens belong to.
+// brokkr forwards these values and never validates the descriptors or FIFO
+// they name, deliberately: it does not own them, and checking them is the
+// jobserver client's job (make, Cargo's jobserver crate), as for any process
+// a make recipe runs through an intermediary.
 pub(crate) const JOBSERVER_KEYS: [&str; 3] = ["MAKEFLAGS", "MFLAGS", "CARGO_MAKEFLAGS"];
 
 // Presence in a sweep or profile env map is a config error, even for empty

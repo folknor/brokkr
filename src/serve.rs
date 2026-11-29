@@ -41,7 +41,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use crate::child_env::{JOBSERVER_KEYS, SERVE_ENV};
+use crate::child_env::SERVE_ENV;
 use crate::error::DevError;
 use crate::launch::probed::{self, Program};
 use crate::lockfile::RunToken;
@@ -985,12 +985,10 @@ fn prepare_generation(
     } else {
         None
     };
-    let mut env = req.program.env.with_additions(additions);
-    // The detached supervisor cannot inherit the jobserver descriptors these
-    // name, so neither the saved server environment nor the peer base keeps them.
-    for key in JOBSERVER_KEYS {
-        env.remove(std::ffi::OsStr::new(key));
-    }
+    // Detached composition adds no jobserver variables: the server outlives
+    // the make job whose tokens they name, so neither the saved server
+    // environment nor the peer base keeps them.
+    let env = req.program.env.with_additions(additions);
     // Freezing the runtime would require a file manifest beyond the
     // environment probe. Rewriting Cargo's library paths changes loader
     // behavior, and leasing shared target directories blocks other builds.

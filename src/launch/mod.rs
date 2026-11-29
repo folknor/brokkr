@@ -360,6 +360,11 @@ fn encode_wire(plan: WirePlan<'_>) -> Result<Vec<u8>, DevError> {
             }
             push(protocol::EXE, peer.exe.as_os_str())?;
             push(protocol::ENV, OsStr::from_bytes(protocol::MERGE))?;
+            // The outer snapshot is restamped with its own cohort and
+            // capability at spawn, after this base was taken. Every key that
+            // stamp writes or removes is pinned, so the peer takes the
+            // record's value and the restamp never reads as a caller change.
+            // The two processes can therefore carry different cohorts.
             for key in crate::child_env::JOBSERVER_KEYS {
                 push(protocol::KEEP, OsStr::new(key))?;
             }

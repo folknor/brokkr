@@ -268,7 +268,12 @@ SHA-256 digest.
 The program starts with the recorded environment. brokkr replaces
 `MAKEFLAGS`, `MFLAGS` and `CARGO_MAKEFLAGS` with its own live values where
 present. Each explicit launch addition wins for its key, including an
-addition that sets the library search path. Runtime libraries remain in
+addition that sets the library search path. Under a hold, the program then
+gets its own launch cohort (`BROKKR_EXEC`) and the hold's capability at its
+spawn, as any child brokkr starts does, over the recorded values and a
+Cargo `[env]` override of them. The build and its probe share one cohort,
+since a crate that reads it would otherwise see a changed input and the
+probe would find the build stale. Runtime libraries remain in
 cargo's output directories. The snapshot stores only the executable.
 
 ## --commit
@@ -420,7 +425,8 @@ Two kinds of variable are exempt from the merge. `MAKEFLAGS`, `MFLAGS` and
 `CARGO_MAKEFLAGS` are the caller's live values, or absent. The variables
 that tie a process to a hold, a run, a sidecar, a harness artefact
 directory or a serve generation (`BROKKR_SERVE`) always have the peer's
-recorded value, or are absent, whatever the caller passes. The launcher is
+recorded value, or are absent, whatever the caller passes, so the peer's
+cohort is its probe's, not the outer program's. The launcher is
 available for the lifetime of the run.
 
 The program's own flags keep applying to the program: `--commit`,

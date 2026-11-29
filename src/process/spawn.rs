@@ -69,6 +69,12 @@ impl FullEnv {
         std::env::vars_os().collect()
     }
 
+    /// Give the child spawned from this map its own launch cohort and the
+    /// current hold's capability, over whatever the map carries.
+    pub(crate) fn stamp_at_spawn(&mut self) {
+        self.stamp_launch = true;
+    }
+
     /// Overlay explicit changes, including unsets, on the captured base.
     fn apply(&mut self, command: &Command) {
         for (name, value) in command.get_envs() {
@@ -711,7 +717,9 @@ pub(crate) fn spawn_detached(
     use std::os::unix::process::CommandExt as _;
 
     let program = command.get_program().to_string_lossy().into_owned();
-    for name in detached_keys() {
+    // The supervisor outlives the make job whose tokens jobserver variables
+    // name, so it gets none, like the server's saved map.
+    for name in detached_keys().chain(crate::child_env::JOBSERVER_KEYS) {
         command.env_remove(name);
     }
     let cgroup =
@@ -849,6 +857,11 @@ fn stamp_launch_context(command: &mut Command) {
 
 /// Retain all inputs of a prepared Cargo command, including policy stamps
 /// and explicit unsets, so its build and probe spawn from the same value.
+/// The cohort is frozen too, deliberately: build and probe are one Cargo
+/// transaction, and a crate reading `BROKKR_EXEC` through `env!` would make
+/// a per-spawn cohort a changed input, so the probe would find its build
+/// stale. The probed snapshot is restamped at its own spawn instead
+/// (`crate::launch::probed::FrozenEnv`).
 pub(crate) fn freeze_env(mut command: Command, admission: Admission) -> FullEnv {
     crate::hold::stamp(&mut command);
     stamp_launch_context(&mut command);

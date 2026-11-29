@@ -1148,9 +1148,13 @@ for, which is the failure the per-acquisition nonce exists to prevent.
 
 Ordinary and exact spawns restamp the cohort and capability under the
 current hold. A frozen program starts with its recorded environment plus
-explicit additions. A reserved spawn stamps the orphan token for both
-exact and full-environment commands. The detached serve supervisor and
-frozen server and peer records drop the same hold, run and harness keys.
+explicit additions, and is restamped at its own spawn; a frozen Cargo
+build and probe share the cohort stamped when they were frozen, since they
+are one Cargo transaction whose inputs must not change between them. A
+reserved spawn stamps the orphan token for both exact and full-environment
+commands. The detached serve supervisor and frozen server and peer records
+drop the same hold, run, harness and jobserver keys, the records again
+after any additions (`launch::probed::FrozenEnv`).
 
 Ordinary and exact spawns adjust the child's OOM score before the final
 launch-gate check. A failed adjustment sends its errno through the existing

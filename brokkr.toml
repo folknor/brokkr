@@ -137,7 +137,7 @@ message = "name Cargo config files through cargo_config_strip::transaction::LEGA
 # wire inputs and expected output.
 [[textlint]]
 name = "child-environment-keys-use-catalogue"
-pattern = '"(?:BROKKR_[A-Z0-9_]*|HOTPATH_[A-Z0-9_]*|CARGO_CACHE_RUSTC_INFO|RUSTDOC)"'
+pattern = '"(?:BROKKR_[A-Z0-9_]*|HOTPATH_[A-Z0-9_]*|CARGO_CACHE_RUSTC_INFO|RUSTDOC|MAKEFLAGS|MFLAGS|CARGO_MAKEFLAGS)"'
 paths = ["src/**/*.rs"]
 exclude = ["src/child_env.rs"]
 except = ['env!\("BROKKR_(?:BIN_[A-Z_]+|LAUNCH_HELPER|LONG_VERSION)"\)', '^\s*\("src/bin/.*", "BROKKR_BIN_[A-Z_]+"\),$', '^\s*"BROKKR_BIN_[A-Z_]+",$', '^const USER_CONFIG_ENV: &str = "BROKKR_USER_CONFIG";$']

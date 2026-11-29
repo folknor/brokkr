@@ -50,9 +50,10 @@ The detached supervisor starts the server directly with the saved
 environment. The saved file follows the assignment rules in How a program
 is launched in `brokkr man run`. brokkr removes hold, test-run, sidecar and
 harness ownership keys from both the supervisor's environment and the
-saved server and peer environments. The saved environment also omits
-jobserver variables (`MAKEFLAGS`, `MFLAGS` and `CARGO_MAKEFLAGS`), because
-the detached supervisor cannot inherit the jobserver descriptors.
+saved server and peer environments, including any a launch addition would
+set. The supervisor's environment and the saved one also omit jobserver
+variables (`MAKEFLAGS`, `MFLAGS` and `CARGO_MAKEFLAGS`), because the server
+outlives the make job whose tokens they name.
 
 The peer launcher's merge works against the saved environment (see `--with`
 in `brokkr man run`). brokkr adds the generation's `BROKKR_SERVE` token to
