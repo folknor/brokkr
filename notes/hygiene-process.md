@@ -27,7 +27,7 @@ History and bench records redact classified credentials in argv. Elsewhere:
 - `[cargo_env]` logs `NAME=value` on success, and the failing command and up to 16 KiB of stderr on failure. Inline conflicts print the full `--config` assignment, and env conflicts print both values.
 - Runtime fingerprint drift prints raw build-script `rustc-env` pairs. Rustdoc command lines include the composed rustdocflags.
 - Script pass notes strip some controls and redact, failure replay redacts without that normalisation, and `expect` is printed raw on mismatch.
-- Fixture seed, clean and clippy failures, textlint excerpts and malformed-Cargo-JSON reports quote raw input.
+- Fixture seed, clean and clippy failures and textlint excerpts quote raw input.
 - Passthrough logs forwarded argv. Install prints the whole `sh -c` string. Deploy prints restart argv. Version prints remote stamp text with control characters.
 - `env` prints raw mount sources and options.
 - Crit echoes harness arguments and stores raw flags. Deps prints Git and registry URLs, absolute manifest paths and raw `ccu` stderr. Serve replays raw log tails, and its log uses ambient permissions.

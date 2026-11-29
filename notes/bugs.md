@@ -55,12 +55,6 @@ Sites: `src/crit_cmd/stamp.rs` (`write`), `src/worktree_record.rs` (`save`, thro
 The readers of these files are now type-checked and bounded, but the writers still follow a final symlink, so a checked-out tree that tracks `.brokkr/bench/stamps/NAME.txt` or `.brokkr/worktrees.toml` as a symlink directs brokkr's write at its target. Whether `.brokkr` paths should refuse a leaf symlink on write, and what that means for a user who links them on purpose, is undecided.
 Reported by: BUG-201 spar (lateral).
 
-## BUG-208 - A process hygiene line says malformed Cargo JSON reports quote raw input
-
-Sites: `notes/hygiene-process.md`.
-The line "Fixture seed, clean and clippy failures, textlint excerpts and malformed-Cargo-JSON reports quote raw input" is stale for malformed Cargo JSON: a Cargo line that fails to decode is reported as its line number and the parser's reason, and the line is never echoed. The line should be reworded without that item.
-Reported by: BUG-195 scout (lateral).
-
 ## BUG-209 - The support pre-build failure report is untested
 
 Sites: `src/check_cmd/test_execution.rs` (`run_sweep_pre_build`).
