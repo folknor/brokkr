@@ -49,12 +49,6 @@ Sites: `src/serve/log.rs` (`tail`), `src/fs_probe.rs` (`open_regular`).
 `tail` opens each log file with `open_regular`, which is nonblocking so a FIFO no longer hangs the launcher, but it opens before `fstat`, so a device or socket at a log name (or behind a link there) is opened, invoking its driver, before being refused. `read_regular` already pins with `O_PATH` first; a tail needs the same pin with a seekable reopen.
 Reported by: BUG-223 spar (lateral).
 
-## BUG-224 - The litehtml prepare cache touches a linked entry on a hit
-
-Sites: `scripts/litehtml-prepare/prepare.js` (the cache-hit `utimesSync`).
-`.brokkr/prepare-cache` is now a vetted real directory, but a cache hit calls `utimesSync` on the entry by path, which follows a symlink the tree put there. It should `lstat` first and treat a link as a miss.
-Reported by: BUG-216 spar (lateral).
-
 ## BUG-211 - A queue hygiene line says waiter records are read to EOF
 
 Sites: `notes/hygiene-process.md` (the queue order and liveness entry).

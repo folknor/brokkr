@@ -248,20 +248,24 @@ function clearInterruptedCacheWrites(cacheDir) {
 	}
 }
 
-function pruneImageCache(
-	cacheDir,
-	requiredBytes = 0,
-	protectedPath = null,
-	requiredEntries = 0,
-) {
-	const entries = fs.readdirSync(cacheDir, { withFileTypes: true });
+// The quota covers regular entries named by key. Each name is judged by
+// lstat, so a link is never counted, followed or pruned; a name that
+// vanished between readdir and lstat is skipped.
+function pruneImageCache(cacheDir, protectedPath) {
 	const files = [];
 	let totalBytes = 0;
 
-	for (const entry of entries) {
-		if (!entry.isFile() || !IMAGE_CACHE_KEY.test(entry.name)) continue;
-		const filePath = path.join(cacheDir, entry.name);
-		const stats = fs.statSync(filePath);
+	for (const entry of fs.readdirSync(cacheDir)) {
+		if (!IMAGE_CACHE_KEY.test(entry)) continue;
+		const filePath = path.join(cacheDir, entry);
+		let stats;
+		try {
+			stats = fs.lstatSync(filePath);
+		} catch (error) {
+			if (error.code === "ENOENT") continue;
+			throw error;
+		}
+		if (!stats.isFile()) continue;
 		files.push({ filePath, size: stats.size, modified: stats.mtimeMs });
 		totalBytes += stats.size;
 	}
@@ -269,10 +273,7 @@ function pruneImageCache(
 	files.sort((a, b) => a.modified - b.modified);
 	let totalEntries = files.length;
 	for (const file of files) {
-		if (
-			totalBytes + requiredBytes <= MAX_IMAGE_CACHE_BYTES &&
-			totalEntries + requiredEntries <= MAX_IMAGE_CACHE_ENTRIES
-		) {
+		if (totalBytes <= MAX_IMAGE_CACHE_BYTES && totalEntries <= MAX_IMAGE_CACHE_ENTRIES) {
 			break;
 		}
 		if (file.filePath === protectedPath) continue;
@@ -282,35 +283,125 @@ function pruneImageCache(
 	}
 }
 
+function tryPruneImageCache(cacheDir, protectedPath) {
+	try {
+		pruneImageCache(cacheDir, protectedPath);
+	} catch (error) {
+		warn(`image cache prune failed: ${error.message}`);
+	}
+}
+
+// Without both flags an open could follow a link or wait on a FIFO, so the
+// cache is never read.
+const CACHE_OPEN_FLAGS =
+	fs.constants.O_NOFOLLOW !== undefined && fs.constants.O_NONBLOCK !== undefined
+		? fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK
+		: null;
+
+// A hit is a regular file with one link, opened without following a link
+// and read through its descriptor to at most MAX_IMAGE_BYTES. Anything else
+// is a miss: only a regular entry that fails to decode is unlinked, any other
+// entry is left alone, and publishing a fresh response
+// replaces its name by rename, never writing through it. Returns the
+// dimensions or null.
+function readCachedImage(url, cachePath) {
+	if (CACHE_OPEN_FLAGS === null) return null;
+	let fd;
+	try {
+		fd = fs.openSync(cachePath, CACHE_OPEN_FLAGS);
+	} catch (error) {
+		if (error.code !== "ENOENT" && error.code !== "ELOOP") {
+			warn(`cannot open cached image for ${url}: ${error.message}`);
+		}
+		return null;
+	}
+	try {
+		const stats = fs.fstatSync(fd);
+		if (!stats.isFile() || stats.nlink !== 1 || stats.size > MAX_IMAGE_BYTES) {
+			return null;
+		}
+		// One byte past the limit tells a file that grew from one at it.
+		const buf = Buffer.alloc(MAX_IMAGE_BYTES + 1);
+		let length = 0;
+		while (length < buf.length) {
+			const n = fs.readSync(fd, buf, length, buf.length - length, null);
+			if (n === 0) break;
+			length += n;
+		}
+		if (length > MAX_IMAGE_BYTES) return null;
+		let dims;
+		try {
+			dims = imageDimensions(buf.subarray(0, length));
+		} catch (error) {
+			warn(`discarding cached image for ${url}: ${error.message}`);
+			// unlink removes the name, never a link's target, and the name
+			// held this regular file when it was opened.
+			try {
+				fs.unlinkSync(cachePath);
+			} catch (unlinkError) {
+				if (unlinkError.code !== "ENOENT") {
+					warn(`cannot remove cached image for ${url}: ${unlinkError.message}`);
+				}
+			}
+			return null;
+		}
+		try {
+			const now = new Date();
+			fs.futimesSync(fd, now, now);
+		} catch (error) {
+			warn(`cannot touch cached image for ${url}: ${error.message}`);
+		}
+		return dims;
+	} catch (error) {
+		warn(`cannot read cached image for ${url}: ${error.message}`);
+		return null;
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
+// Stage beside the entry and rename over it. A failure costs the cache
+// entry, not the image: the caller keeps the dimensions.
+function publishCachedImage(url, cachePath, buf) {
+	const stagedPath = `${cachePath}.${crypto.randomBytes(8).toString("hex")}.part`;
+	let fd;
+	try {
+		fd = fs.openSync(stagedPath, "wx");
+	} catch (error) {
+		warn(`cannot cache image for ${url}: ${error.message}`);
+		return;
+	}
+	try {
+		try {
+			fs.writeFileSync(fd, buf);
+		} finally {
+			fs.closeSync(fd);
+		}
+		fs.renameSync(stagedPath, cachePath);
+	} catch (error) {
+		warn(`cannot cache image for ${url}: ${error.message}`);
+		try {
+			fs.rmSync(stagedPath, { force: true });
+		} catch (cleanupError) {
+			warn(`cannot remove ${stagedPath}: ${cleanupError.message}`);
+		}
+	}
+}
+
 async function cachedImageDimensions(url, cacheDir) {
 	const cachePath = path.join(cacheDir, cacheKey(url));
 
-	pruneImageCache(cacheDir, 0, cachePath);
-	if (fs.existsSync(cachePath)) {
-		if (fs.statSync(cachePath).size <= MAX_IMAGE_BYTES) {
-			try {
-				const dims = imageDimensions(fs.readFileSync(cachePath));
-				const now = new Date();
-				fs.utimesSync(cachePath, now, now);
-				return dims;
-			} catch (error) {
-				warn(`discarding cached image for ${url}: ${error.message}`);
-			}
-		}
-		// Re-fetch invalid responses and files from before the per-image limit.
-		fs.rmSync(cachePath, { force: true });
-	}
+	tryPruneImageCache(cacheDir, cachePath);
+	const cached = readCachedImage(url, cachePath);
+	if (cached !== null) return cached;
 
 	const buf = await fetchUrl(url);
 	const dims = imageDimensions(buf);
-	pruneImageCache(cacheDir, buf.length, cachePath, 1);
-	const stagedPath = `${cachePath}.${crypto.randomBytes(8).toString("hex")}.part`;
-	try {
-		fs.writeFileSync(stagedPath, buf, { flag: "wx" });
-		fs.renameSync(stagedPath, cachePath);
-	} finally {
-		fs.rmSync(stagedPath, { force: true });
-	}
+	// Publish, then prune what is actually there, so a failed publish
+	// evicts nothing. An interruption between them leaves the cache over
+	// quota until the next prune.
+	publishCachedImage(url, cachePath, buf);
+	tryPruneImageCache(cacheDir, cachePath);
 	return dims;
 }
 

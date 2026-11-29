@@ -59,6 +59,7 @@ const rawStyle = '\n  .literal::after {\n    content: " keep  ";  \n\n  }\n  ';
 const cacheOrigin = "http://prepare-smoke.invalid/";
 const cacheUrl = new URL("cached.png", cacheOrigin).href;
 const brokenCacheUrl = new URL("broken.png", cacheOrigin).href;
+const linkedCacheUrl = new URL("linked.png", cacheOrigin).href;
 
 const input = `<!DOCTYPE html>
 <html>
@@ -79,6 +80,7 @@ img { background-color: #d0d0d0; }
 <img id="natural" src="${redUri}">
 <img id="cache-hit" src="${cacheUrl}">
 <img id="broken-cache" src="${brokenCacheUrl}">
+<img id="linked-cache" src="${linkedCacheUrl}">
 <img id="missing-iend" src="${missingIend}" width="24" height="12">
 <img id="duplicate-ihdr" src="${duplicateIhdr}">
 <img id="missing-checksum" src="${missingChecksum}">
@@ -122,6 +124,13 @@ fs.writeFileSync(cachePath, redBytes);
 fs.writeFileSync(brokenCachePath, redBytes.subarray(0, -12));
 fs.writeFileSync(orphan, "unfinished");
 fs.writeFileSync(unrelated, "outside the cache naming scheme");
+// A linked entry is a miss: never read through, its target never touched.
+const linkTarget = path.join(tmpDir, "link-target.png");
+const linkedCachePath = cacheFile(linkedCacheUrl);
+fs.writeFileSync(linkTarget, redBytes);
+const linkTargetTime = new Date(0);
+fs.utimesSync(linkTarget, linkTargetTime, linkTargetTime);
+fs.symlinkSync(linkTarget, linkedCachePath);
 
 // The broken cache entry triggers a refetch. Let prepare parse the URL, then
 // fail at the HTTP client without a DNS lookup or a socket.
@@ -222,6 +231,12 @@ check("valid cached PNG supplies dimensions", hasPlaceholderSize("#cache-hit", 4
 check(
 	"truncated cached PNG is discarded and falls back",
 	!fs.existsSync(brokenCachePath) && hasPlaceholderSize("#broken-cache", 200, 100),
+);
+check(
+	"linked cache entry is a miss and its target is untouched",
+	hasPlaceholderSize("#linked-cache", 200, 100) &&
+		fs.statSync(linkTarget).mtimeMs === 0 &&
+		fs.lstatSync(linkedCachePath).isSymbolicLink(),
 );
 check("interrupted cache stage removed", !fs.existsSync(orphan));
 check(

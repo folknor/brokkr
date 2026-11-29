@@ -162,7 +162,7 @@ Bare `brokkr clean` removes the following paths after store maintenance:
 - **Piners**: nothing. The in-tree corpus tool's own `clean` removes the run
   directories under `.brokkr/piners/corpus/`.
 - **Run-artefact trees**: described after this list.
-- **Litehtml prepare cache**: under `$XDG_CACHE_HOME/brokkr/litehtml-prepare/`,
+- **Litehtml Node script cache**: under `$XDG_CACHE_HOME/brokkr/litehtml-prepare/`,
   every version directory (a constructed 32-hex-digit name) other than the
   one this brokkr's bundled Node scripts hash to. The current one stays, so
   the next `prepare` or `visual` doesn't reinstall its dependencies. The

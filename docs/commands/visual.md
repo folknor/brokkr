@@ -393,7 +393,11 @@ their image dimensions. Downloads, cache hits and base64 image data URIs
 have a 20 MiB per-image limit. Brokkr checks the PNG pixel data and uses
 image headers for other formats. It clears interrupted cache writes at
 startup, discards invalid entries on lookup and prunes older entries as
-needed. A later run retries failed fetches. Fetches send a browser-like
+needed. A hit is a regular file with one link, read without following a
+symlink; any other entry is a miss and is never read or touched through.
+A fresh response replaces that name by rename, and a failure to store it
+costs only the cache entry. Pruning counts and removes regular entries
+only. A later run retries failed fetches. Fetches send a browser-like
 User-Agent.
 
 Each placeholder has at most 4,194,304 pixels and 16,384 pixels per edge.
