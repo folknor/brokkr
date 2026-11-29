@@ -1072,7 +1072,9 @@ pub fn resolve(
     // (load-time validation guarantees lanes carry no run-shaping fields,
     // don't nest, and exist), concatenated in declaration order. Labels are
     // lane-qualified (`tier1/default`) so the log can tell two runs of the
-    // same `[[check]]` entry apart.
+    // same `[[check]]` entry apart. Both names may hold a `/`, so two lanes
+    // can qualify to one label (lane `a` with `b/c`, lane `a/b` with `c`);
+    // `unique_labels` numbers the later ones.
     if let Some(def) = cfg.profiles.get(name)
         && let Some(lanes) = &def.lanes
     {
@@ -1084,9 +1086,38 @@ pub fn resolve(
             }
             out.extend(lane_sweeps);
         }
+        unique_labels(&mut out);
         return Ok(out);
     }
     resolve_single(cfg, checks, name)
+}
+
+/// Make a lanes profile's qualified labels unique, since preparation hands
+/// builds over by label, `brokkr test --sweep` selects by it and every report
+/// names a sweep by it. The first sweep with a label keeps it; a later one
+/// becomes `LABEL (N)`, the lowest N from 2 that no sweep's natural label and
+/// no earlier assignment holds. Every natural label is reserved first, so a
+/// suffix never takes a label another sweep already answers to.
+fn unique_labels(sweeps: &mut [SweepDecl]) {
+    let mut taken: std::collections::HashSet<String> =
+        sweeps.iter().map(|s| s.label.clone()).collect();
+    let mut kept = std::collections::HashSet::new();
+    for s in sweeps {
+        if kept.insert(s.label.clone()) {
+            continue;
+        }
+        let mut n = 2;
+        let label = loop {
+            let candidate = format!("{} ({n})", s.label);
+            if !taken.contains(&candidate) {
+                break candidate;
+            }
+            n += 1;
+        };
+        taken.insert(label.clone());
+        kept.insert(label.clone());
+        s.label = label;
+    }
 }
 
 /// Validate every runnable profile's resolved lane execution policy. Profile
@@ -1483,6 +1514,37 @@ mod tests {
             .map(|t| t.clone().try_into().unwrap())
             .unwrap_or_default();
         (checks, test_cfg)
+    }
+
+    #[test]
+    fn resolve_lanes_numbers_a_shared_qualified_label() {
+        // `a` + `b/c` and `a/b` + `c` both qualify to `a/b/c`; a third lane
+        // naturally answers to `a/b/c (2)`, so the second takes `(3)`.
+        let (checks, cfg) = parse_fragment(
+            r#"
+[[check]]
+name = "b/c"
+
+[[check]]
+name = "c"
+
+[[check]]
+name = "c (2)"
+
+[test.profiles.a]
+sweeps = ["b/c"]
+
+[test.profiles."a/b"]
+sweeps = ["c", "c (2)"]
+
+[test.profiles.all]
+lanes = ["a", "a/b", "a"]
+"#,
+        );
+        let sweeps = resolve(&cfg, &checks, "all").unwrap();
+        let labels: Vec<&str> = sweeps.iter().map(|s| s.label.as_str()).collect();
+        // The fourth skips both the reserved `(2)` and the assigned `(3)`.
+        assert_eq!(labels, ["a/b/c", "a/b/c (3)", "a/b/c (2)", "a/b/c (4)"]);
     }
 
     #[test]

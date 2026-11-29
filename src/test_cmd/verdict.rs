@@ -163,8 +163,8 @@ impl RunReport {
 /// A report as the run collects it: tagged with the sweep it belongs to.
 pub(super) struct SweepReport<'s> {
     /// The sweep's position among the command's planned sweeps. The summary
-    /// groups on it rather than on the label, which two composed sweeps can
-    /// share (`lane/check` with a slash in either name).
+    /// groups on it rather than on the label, which is display text: resolve
+    /// keeps a profile's labels unique, but nothing types that guarantee.
     pub(super) sweep: usize,
     /// The sweep's label, set only when several sweeps run - the same rule as
     /// the footer tags.

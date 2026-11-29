@@ -48,9 +48,3 @@ Reported by: BUG-195 spar (lateral), narrowed by the BUG-203 spar.
 Sites: `notes/hygiene-process.md` (the queue order and liveness entry).
 The line "Scans are unbounded and records are read to EOF" is stale for records: the queue opens a waiter record as a regular file and reads it through its descriptor up to a fixed cap (`read_record` in `src/lock/queue.rs`), and `reference/check-internals.md` says so. The line should drop the records clause or name the cap.
 Reported by: BUG-201 scout (lateral).
-
-## BUG-230 - Two composed sweeps can share a label
-
-Sites: `src/profile.rs` (composed sweep labels, `lane/check`), `src/check_cmd/selection.rs` (execution dedupe).
-A composed sweep's label is `{lane}/{check}` and both names may contain `/`, so lane `a` with check `b/c` and lane `a/b` with check `c` both read `a/b/c`. With different environments the execution dedupe keeps both, and the plan line, build line, footer tags and `-N` summary then name two sweeps the same way. The `-N` summary keys its groups on sweep position, so its counts stay apart; only the naming is ambiguous. Not verified against a real config.
-Reported by: BUG-228 spar (lateral).

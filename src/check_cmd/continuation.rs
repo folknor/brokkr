@@ -336,15 +336,25 @@ pub(crate) fn render_continuation(report: &ContinuationReport) -> Vec<String> {
     // lane -> resolution -> binary, in the plan's order. A group none of whose
     // executions was ever seen was never reached: the binary a stop actually
     // killed is the one with an `interrupted` line.
+    // Grouped on the execution's typed lane, resolution and unit, then
+    // rendered: the heading is display only, and two lanes can render the
+    // same one (lane `a/b` with resolution `p` against lane `a/b / p` with
+    // none), which as a key would merge their groups and mark a binary that
+    // never ran as reached.
     let mut groups: Vec<(String, Vec<&CandidateOut>)> = Vec::new();
+    let mut keys = Vec::new();
     for c in &report.candidates {
-        let key = match &c.resolution {
-            Some(r) => format!("{} / {r} / {} / {}", c.lane, c.package, c.binary),
-            None => format!("{} / {} / {}", c.lane, c.package, c.binary),
-        };
-        match groups.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, v)) => v.push(c),
-            None => groups.push((key, vec![c])),
+        let id = (c.execution.lane, &c.execution.pair.resolution, &c.execution.pair.unit);
+        match keys.iter().position(|k| *k == id) {
+            Some(i) => groups[i].1.push(c),
+            None => {
+                let heading = match &c.resolution {
+                    Some(r) => format!("{} / {r} / {} / {}", c.lane, c.package, c.binary),
+                    None => format!("{} / {} / {}", c.lane, c.package, c.binary),
+                };
+                keys.push(id);
+                groups.push((heading, vec![c]));
+            }
         }
     }
     for (key, members) in &groups {
@@ -518,6 +528,28 @@ mod continuation_tests {
         assert!(text.contains("  interrupted  detector::alpha  phase deadline"), "{text}");
         assert!(text.contains("  unobserved   detector::gamma  phase deadline"), "{text}");
         assert!(text.contains("certifies nothing"), "{text}");
+    }
+
+    /// Two lanes whose groups render the same heading stay two groups: the
+    /// one never reached reads so, rather than borrowing the other's start.
+    #[test]
+    fn groups_key_on_the_execution_not_its_heading() {
+        let u = unit("integration");
+        let p = plan_of(vec![
+            lane(0, "dup", LaneKind::Serial, &[(&u, "a")]),
+            lane(1, "dup", LaneKind::Serial, &[(&u, "a")]),
+        ]);
+        let records = vec![
+            obs(0, 1, &u, ObsEvent::SuiteStarted { test_count: 1 }),
+            obs(0, 1, &u, ObsEvent::Started { name: "a".into() }),
+            deadline(),
+        ];
+        let recon = reconcile(&p, &records, false, Vec::new());
+        let report = build_continuation(&p, &recon, &records).unwrap();
+        assert_eq!(report.candidates.len(), 2);
+        let text = render_continuation(&report).join("\n");
+        assert!(text.contains("dup / crate-a / test:integration\n"), "{text}");
+        assert!(text.contains("dup / crate-a / test:integration (not reached)"), "{text}");
     }
 
     /// Validation case: a lane with no attribution reports its inventory

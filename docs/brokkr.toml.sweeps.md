@@ -1308,7 +1308,10 @@ it on a profile of its own over those entries and compose the two with
 
 `lanes = ["tier1", "serial"]` composes profiles as a list of runs. Each lane
 resolves independently, and the test phase runs every lane's sweeps in order,
-with lane-qualified labels such as `tier1/default`. The clippy phase dedupes
+with lane-qualified labels such as `tier1/default`. Either name may hold a
+`/`, so two lanes can qualify to one label (lane `a` with entry `b/c`, lane
+`a/b` with entry `c`). The first sweep keeps it and each later one gets
+`LABEL (N)`, the lowest N from 2 that no other sweep's label holds. The clippy phase dedupes
 on build shape, so two lanes sharing a `[[check]]` entry are linted once.
 
 Lanes are the opposite of `extends`: tier1's `skip` and serial's `only`

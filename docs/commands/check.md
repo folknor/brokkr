@@ -1497,4 +1497,5 @@ surfaces, so brokkr lints them separately.
   sweep and its `doc_only` twin never fold, nor do two sweeps with different
   `build_packages` (see "Invocation selection").
 - `--sweep` applies before that fold, and its labels under a lanes profile
-  are the lane-qualified form.
+  are the lane-qualified form, numbered where qualified labels collide
+  (`'a/b/c (2)'`; see `brokkr man sweeps test-lanes`).
