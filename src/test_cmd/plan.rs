@@ -260,11 +260,6 @@ pub(super) struct SweepContext<'a> {
     pub(super) timings: Option<&'a std::cell::RefCell<Vec<check_cmd::TestTiming>>>,
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    clippy::cognitive_complexity
-)]
 /// A sweep whose search found no match, held until it is known whether another
 /// sweep did.
 pub(super) struct NoMatchNote {

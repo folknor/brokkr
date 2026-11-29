@@ -67,12 +67,6 @@ Sites: `notes/hygiene-process.md` (the queue order and liveness entry).
 The line "Scans are unbounded and records are read to EOF" is stale for records: the queue opens a waiter record as a regular file and reads it through its descriptor up to a fixed cap (`read_record` in `src/lock/queue.rs`), and `reference/check-internals.md` says so. The line should drop the records clause or name the cap.
 Reported by: BUG-201 scout (lateral).
 
-## BUG-217 - A clippy allow sits on a struct that triggers none of its lints
-
-Sites: `src/test_cmd/plan.rs` (`NoMatchNote`).
-`#[allow(clippy::too_many_arguments, clippy::too_many_lines, clippy::cognitive_complexity)]` is attached to `NoMatchNote`, a two-field struct, apparently left behind when a function moved. If the function it was meant for still needs it, the allow belongs there; otherwise it goes.
-Reported by: BUG-215 scout (lateral).
-
 ## BUG-218 - The doc-only BUILD FAILED report is untested
 
 Sites: `src/test_cmd/verdict.rs` (`report_build_failure`, its call in `run_one`).
