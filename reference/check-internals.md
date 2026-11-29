@@ -1946,10 +1946,27 @@ Without one, the renderer headlines a run that failed with no test summary
 (never zero failures, a count it did not observe) and replays all of stderr
 and the test part.
 
-Cargo's per-target wrappers `error: test failed` and `error: doctest failed`
-both count as a harness failure beside a passing summary. On a test failure
-the parallel lane adds a signalled binary's nonempty stderr tail, unless the
-report already replayed all of stderr.
+The renderer has two entry points, by whose stderr it reads. `filter_test`
+is the direct launch's: its stderr is the binary's own, so nothing on it is
+stripped as cargo chatter or parsed as cargo's crash line (a binary that
+prints `process didn't exit successfully` names no `CRASHED` harness), and a
+line such as `Running cleanup failed` may be the reason. Only failed launches
+reach it, so a passing summary never stands alone: it reads as the run
+failed (the lane verdict, not the exit status, decides failure, so it claims
+no nonzero exit) and replays all of stderr, as does an unattributed
+shortfall. `filter_cargo_test` is the serial lane's, below.
+
+On cargo's stderr, the wrappers `error: test failed` and
+`error: doctest failed` both count as a harness failure beside a passing
+summary, again headlined as the run failed, since a failed verdict can come
+with cargo exiting zero. With no structured cargo evidence (no wrapper and
+no unowned `error:` tail), the harness failure or shortfall shows an
+excerpt of stderr less cargo's status lines: only the width-12 shape, judged
+with colour codes dropped, for `Running`, `Doc-tests` and the build progress
+labels, since the stream also carries the targets' own lines; a line with a
+carriage return is always kept. On a test
+failure the parallel lane adds a signalled binary's nonempty stderr tail,
+unless the report already replayed all of stderr; an excerpt does not count.
 
 **On the serial lane, every wrapper cargo printed is shown with its target's
 stderr.** Under `--no-fail-fast` a target can fail without putting a failure
@@ -1972,7 +1989,7 @@ each at most 8 KiB, with head and tail kept, and any line over 2 KiB keeps
 both ends. Counting summaries against wrappers was rejected: one rustdoc can
 print several summaries (merged doctest groups) and the harness shim writes
 its own. The parallel and isolated lanes keep `filter_test`, so a direct
-binary's cargo-shaped text never replaces their excerpt.
+binary's cargo-shaped text is never read as cargo evidence.
 
 ### Foreign manifest warnings
 

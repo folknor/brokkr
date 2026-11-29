@@ -775,7 +775,7 @@ fn report_runs(
                     output::error(&format!("test record: {reason}"));
                 }
                 // A direct launch has no cargo to print a crash line, so the
-                // filter above usually drops or excerpts stderr; a binary
+                // filter above drops stderr beside a named roster; a binary
                 // ended by a signal (an abort guard, a destructor panic) said
                 // why at its end. A report that replayed all of stderr has
                 // the tail already.

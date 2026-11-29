@@ -7,8 +7,7 @@
 
 use std::path::Path;
 
-use super::cargo_stderr::{CargoEvidence, cargo_evidence};
-use crate::rustc_text::{self, BlockKind};
+use super::cargo_stderr::{CargoEvidence, cargo_evidence, is_cargo_status_line};
 
 // --- Shared test output parser ---
 
@@ -535,12 +534,16 @@ fn flush_parsed_failure(
     });
 }
 
-/// Filter cargo test output - one line per failure, compact summary on success.
+/// The report for a failed direct launch of a test binary (the parallel and
+/// isolated lanes), one line per failure.
 ///
-/// On success:
-/// ```text
-/// cargo test: 137 passed (4 suites, 1.45s)
-/// ```
+/// Its stderr is wholly the binary's own: no cargo wraps it, so nothing on it
+/// is cargo chatter to strip or a cargo crash line to parse, and a line such
+/// as `Running cleanup failed` may be the reason. Only failed launches come
+/// here, so a passing summary never stands alone: it says the run failed
+/// anyway and replays all of stderr, as does a tally the roster falls short
+/// of. The run's verdict, not its exit status, decides failure, so the
+/// headline does not claim a nonzero exit.
 ///
 /// On failure:
 /// ```text
@@ -558,7 +561,15 @@ fn flush_parsed_failure(
 /// phase decision is the caller's; an error block on stderr is replayed as
 /// evidence, not labelled. Each caller reports its own build failures.
 pub(crate) fn filter_test(stdout: &str, stderr: &str) -> TestReport {
-    render_test(stdout, stderr, &CargoEvidence::default())
+    render_test(stdout, stderr, &StderrOrigin::Direct)
+}
+
+/// Whose stderr the renderer reads.
+enum StderrOrigin {
+    /// A directly launched test binary's own.
+    Direct,
+    /// Cargo's, with the per-target evidence found on it.
+    Cargo(CargoEvidence),
 }
 
 /// [`filter_test`] for a serial `cargo test` run, whose stderr is cargo's own.
@@ -570,15 +581,33 @@ pub(crate) fn filter_test(stdout: &str, stderr: &str) -> TestReport {
 /// printed is shown with its target's stderr (see `cargo_stderr`), beside the
 /// roster or the passing summary, in place of the shortfall excerpt.
 pub(crate) fn filter_cargo_test(stdout: &str, stderr: &str) -> TestReport {
-    render_test(stdout, stderr, &cargo_evidence(stderr))
+    render_test(stdout, stderr, &StderrOrigin::Cargo(cargo_evidence(stderr)))
 }
 
-fn render_test(stdout: &str, stderr: &str, cargo: &CargoEvidence) -> TestReport {
+/// All of a direct launch's stderr with only its leading and trailing blank
+/// lines dropped; a kept line keeps its trailing whitespace.
+fn whole_stderr(stderr: &str) -> String {
+    let mut lines: Vec<&str> = stderr.lines().collect();
+    while lines.first().is_some_and(|l| l.trim().is_empty()) {
+        lines.remove(0);
+    }
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+fn render_test(stdout: &str, stderr: &str, origin: &StderrOrigin) -> TestReport {
+    let no_evidence = CargoEvidence::default();
+    let cargo = match origin {
+        StderrOrigin::Direct => &no_evidence,
+        StderrOrigin::Cargo(evidence) => evidence,
+    };
+    let direct = matches!(origin, StderrOrigin::Direct);
     let lines: Vec<&str> = stdout.lines().collect();
     let parsed = parse_test_output(&lines);
 
-    // `filter_test` only runs on the failure path (cargo exited
-    // non-zero). So even when libtest recorded every test as passing,
+    // The renderer only runs on the failure path (a failed verdict). So even when libtest recorded every test as passing,
     // *something* failed - the evidence is a harness/process-level
     // error that never produced a per-test `FAILED` line: a destructor
     // that double-panics into SIGABRT, an at-exit nonzero, cargo's own
@@ -595,6 +624,20 @@ fn render_test(stdout: &str, stderr: &str, cargo: &CargoEvidence) -> TestReport 
     // failures, not that there were none, and routing that to the compact
     // "all passed" summary is how a red run reads as green-ish.
     if parsed.failures.is_empty() && parsed.failed == 0 && parsed.suites > 0 {
+        // A direct launch reaches here only failed, and its stderr may hold
+        // the reason in a shape no harness marker matches, so all of it shows.
+        if direct {
+            let mut text = format!("{} - but the run failed", format_test_summary(&parsed));
+            let stderr = whole_stderr(stderr);
+            if !stderr.is_empty() {
+                text.push_str(":\n");
+                text.push_str(&stderr);
+            }
+            return TestReport {
+                text,
+                replays_stderr: true,
+            };
+        }
         if !cargo.is_empty() {
             return TestReport::condensed(format!(
                 "{} - but cargo reported a failed target:{}",
@@ -604,7 +647,7 @@ fn render_test(stdout: &str, stderr: &str, cargo: &CargoEvidence) -> TestReport 
         }
         if harness_failure {
             return TestReport::condensed(format!(
-                "{} - but the test process exited non-zero:\n{}",
+                "{} - but the run failed:\n{}",
                 format_test_summary(&parsed),
                 harness_failure_excerpt(stderr),
             ));
@@ -659,8 +702,17 @@ fn render_test(stdout: &str, stderr: &str, cargo: &CargoEvidence) -> TestReport 
     // but the crash itself is a verdict line of cargo's on stderr that no
     // roster carries, and a list that omits it reads as "these tests failed"
     // when a whole harness died mid-run.
-    let mut out = format_test_failures(&parsed, stderr, cargo.is_empty());
-    for crash in harness_crashes(stdout, stderr) {
+    let shortfall = match origin {
+        StderrOrigin::Direct => Shortfall::Whole,
+        StderrOrigin::Cargo(evidence) if evidence.is_empty() => Shortfall::Excerpt,
+        StderrOrigin::Cargo(_) => Shortfall::Omitted,
+    };
+    let mut out = format_test_failures(&parsed, stderr, shortfall);
+    let replays_stderr = direct && parsed.failed > parsed.failures.len();
+    // Only cargo prints `process didn't exit successfully`; a direct binary
+    // that printed one is not a crash cargo saw.
+    let crash_stderr = if direct { "" } else { stderr };
+    for crash in harness_crashes(stdout, crash_stderr) {
         out.push_str("\n  ");
         out.push_str(&crash);
     }
@@ -668,7 +720,21 @@ fn render_test(stdout: &str, stderr: &str, cargo: &CargoEvidence) -> TestReport 
         out.push_str("\n  cargo's failed targets:");
         out.push_str(&cargo.render());
     }
-    TestReport::condensed(out)
+    TestReport {
+        text: out,
+        replays_stderr,
+    }
+}
+
+/// What the failure report shows of stderr beside an unattributed shortfall.
+#[derive(Clone, Copy)]
+enum Shortfall {
+    /// All of it: a direct launch's stderr is the binary's own.
+    Whole,
+    /// Cargo's, less its status lines.
+    Excerpt,
+    /// Nothing: cargo's per-target evidence is shown instead.
+    Omitted,
 }
 
 /// What [`filter_test`] renders, and whether it replayed the whole of stderr,
@@ -730,8 +796,9 @@ fn harness_crashes(stdout: &str, stderr: &str) -> Vec<String> {
 /// otherwise all-passing libtest count: a process that aborts during
 /// teardown (`panic in a destructor` -> SIGABRT), a non-unwinding
 /// panic, or cargo's `test failed` / `process didn't exit successfully`
-/// wrapper. `filter_test` only runs when cargo already exited non-zero,
-/// so these are the failure-without-a-FAILED-line cases.
+/// wrapper. The renderer only runs on a failed verdict (which, on the
+/// serial lane, can come with cargo exiting zero), so these are the
+/// failure-without-a-FAILED-line cases.
 fn stderr_has_harness_failure(stderr: &str) -> bool {
     stderr.lines().any(|l| {
         let t = l.trim_start();
@@ -744,26 +811,19 @@ fn stderr_has_harness_failure(stderr: &str) -> bool {
     })
 }
 
-/// The meaningful lines of a harness-level failure, with cargo's build
-/// and per-suite progress chatter (`Compiling`, `Running tests/...`,
-/// `Finished`) stripped so only the panic / abort / `Caused by` lines
-/// remain. Leading and trailing blank lines are trimmed.
+/// Cargo's stderr for a harness-level failure with its status lines
+/// (`Compiling`, `Finished`, `Running tests/...`, `Doc-tests`) dropped, so
+/// the panic, abort and `Caused by` lines remain. Only cargo's width-12
+/// status shape is dropped: the stream also carries the targets' own stderr,
+/// and a target's `Running cleanup failed` is kept. Leading and trailing
+/// blank lines are trimmed.
 fn harness_failure_excerpt(stderr: &str) -> String {
-    let mut out: Vec<&str> = Vec::new();
-    for line in stderr.lines() {
-        let t = line.trim_start();
-        if is_noise(t) || t.starts_with("Running ") {
-            continue;
-        }
-        out.push(line);
-    }
-    while out.first().is_some_and(|l| l.trim().is_empty()) {
-        out.remove(0);
-    }
-    while out.last().is_some_and(|l| l.trim().is_empty()) {
-        out.pop();
-    }
-    out.join("\n")
+    let kept: String = stderr
+        .lines()
+        .filter(|line| !is_cargo_status_line(line))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    whole_stderr(&kept)
 }
 
 /// The last `max` lines, leading blanks dropped, of a directly launched binary's own
@@ -817,9 +877,9 @@ fn format_test_summary(parsed: &ParsedTestResults) -> String {
 }
 
 /// Format parsed test failures as one-liner text output. `stderr` is shown,
-/// as an excerpt, only when some failures could not be attributed to a name
-/// and `excerpt` allows it (cargo's per-target evidence takes its place).
-fn format_test_failures(parsed: &ParsedTestResults, stderr: &str, excerpt: bool) -> String {
+/// as `shortfall` says, only when some failures could not be attributed to a
+/// name.
+fn format_test_failures(parsed: &ParsedTestResults, stderr: &str, shortfall: Shortfall) -> String {
     // The headline count is the larger of the parsed roster and libtest's own
     // tally - never the roster alone, which is what let "1 failure" head a run
     // with two tests down.
@@ -857,10 +917,10 @@ fn format_test_failures(parsed: &ParsedTestResults, stderr: &str, excerpt: bool)
             parsed.failed,
             parsed.failed - parsed.failures.len(),
         ));
-        let excerpt = if excerpt {
-            harness_failure_excerpt(stderr)
-        } else {
-            String::new()
+        let excerpt = match shortfall {
+            Shortfall::Whole => whole_stderr(stderr),
+            Shortfall::Excerpt => harness_failure_excerpt(stderr),
+            Shortfall::Omitted => String::new(),
         };
         if !excerpt.is_empty() {
             for line in excerpt.lines() {
@@ -871,13 +931,8 @@ fn format_test_failures(parsed: &ParsedTestResults, stderr: &str, excerpt: bool)
         }
     }
 
-    result.trim_end().to_string()
-}
-
-// --- helpers ---
-
-fn is_noise(trimmed: &str) -> bool {
-    rustc_text::classify_line(trimmed) == BlockKind::Progress
+    // Newlines only: the last stderr line shown keeps its own whitespace.
+    result.trim_end_matches('\n').to_string()
 }
 
 #[cfg(test)]
@@ -911,7 +966,7 @@ test utils::test_c ... ok
 
 test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
 ";
-        let result = filter_test(stdout, "").text;
+        let result = filter_cargo_test(stdout, "").text;
         assert_eq!(result, "cargo test: 15 passed (1 suite, 0.01s)");
     }
 
@@ -924,7 +979,7 @@ test result: ok. 50 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 running 30 tests
 test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
 ";
-        let result = filter_test(stdout, "").text;
+        let result = filter_cargo_test(stdout, "").text;
         assert_eq!(result, "cargo test: 80 passed (2 suites, 0.75s)");
     }
 
@@ -1322,8 +1377,76 @@ error: doctest failed, to rerun pass `-p pbfhogg --doc`
         let stdout = "running 1 test\ntest a ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
         let stderr = "error: doctest failed, to rerun pass `--doc`\n";
         let result = filter_test(stdout, stderr).text;
-        assert!(result.contains("exited non-zero"), "got: {result}");
+        assert!(result.contains("but the run failed:"), "got: {result}");
         assert!(result.contains("error: doctest failed"), "got: {result}");
+    }
+
+    /// A failed direct launch whose summary passed shows all of its stderr,
+    /// even a line with no harness marker shaped like a cargo status.
+    #[test]
+    fn a_direct_launch_with_a_passing_summary_replays_its_stderr() {
+        let stdout = "running 1 test\ntest a ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
+        let report = filter_test(stdout, "\n     Running cleanup failed: EPERM  \n\n");
+        assert_eq!(
+            report.text,
+            "cargo test: 1 passed (1 suite, 0.01s) - but the run failed:\n     Running cleanup failed: EPERM  "
+        );
+        assert!(report.replays_stderr);
+        let report = filter_test(stdout, "");
+        assert_eq!(
+            report.text,
+            "cargo test: 1 passed (1 suite, 0.01s) - but the run failed"
+        );
+        assert!(report.replays_stderr);
+    }
+
+    /// A direct launch's unattributed shortfall shows all of its stderr.
+    #[test]
+    fn a_direct_shortfall_keeps_every_stderr_line() {
+        let stdout = "running 3 tests\n\ntest result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
+        let report = filter_test(
+            stdout,
+            "Running cleanup failed\n    Finished teardown badly\n",
+        );
+        assert!(
+            report.text.contains("  Running cleanup failed"),
+            "{}",
+            report.text
+        );
+        assert!(
+            report.text.contains("      Finished teardown badly"),
+            "{}",
+            report.text
+        );
+        assert!(report.replays_stderr);
+    }
+
+    /// Cargo's excerpt drops only cargo's status lines, coloured or not.
+    #[test]
+    fn the_cargo_excerpt_drops_only_status_lines() {
+        let stdout = "running 1 test\ntest a ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
+        let stderr = "\
+\u{1b}[1m\u{1b}[32m   Compiling\u{1b}[0m a v0.1.0
+    Finished `test` profile [unoptimized] target(s) in 0.10s
+     Running tests/a.rs (target/debug/deps/a-1)
+Running cleanup failed: \u{1b}[31mEPERM\u{1b}[0m
+  process didn't exit successfully: `a-1` (exit status: 1)
+";
+        let report = filter_cargo_test(stdout, stderr);
+        let text = &report.text;
+        assert!(text.contains("but the run failed:"), "{text}");
+        assert!(!text.contains("Compiling"), "{text}");
+        assert!(!text.contains("Finished"), "{text}");
+        assert!(!text.contains("tests/a.rs"), "{text}");
+        assert!(
+            text.contains("Running cleanup failed: \u{1b}[31mEPERM\u{1b}[0m"),
+            "{text}"
+        );
+        assert!(!report.replays_stderr);
+        // A carriage-return line is kept whole, whatever its first segment.
+        let cr = "    Finished build\rRunning cleanup failed: EPERM\n  process didn't exit successfully: `a-1` (exit status: 1)\n";
+        let text = filter_cargo_test(stdout, cr).text;
+        assert!(text.contains("Running cleanup failed: EPERM"), "{text}");
     }
 
     #[test]
@@ -1380,9 +1503,12 @@ error: test failed, to rerun pass `-p piners-vm --test compiler`
 Caused by:
   process didn't exit successfully: `compiler-fd3c66bf0d4593bc --test-threads=1` (signal: 6, SIGABRT: process abort signal)
 ";
-        let result = filter_test(stdout, stderr).text;
+        let result = filter_cargo_test(stdout, stderr).text;
         assert!(result.contains("461 passed"), "got: {result}");
-        assert!(result.contains("exited non-zero"), "got: {result}");
+        assert!(
+            result.contains("cargo reported a failed target"),
+            "got: {result}"
+        );
         assert!(
             result.contains("panic in a destructor during cleanup"),
             "got: {result}"
@@ -1392,12 +1518,8 @@ Caused by:
             "got: {result}"
         );
         assert!(result.contains("SIGABRT"), "got: {result}");
-        // Build/progress chatter is stripped from the surfaced excerpt.
+        // The build stays out of the target's evidence.
         assert!(!result.contains("Compiling piners-vm"), "got: {result}");
-        assert!(
-            !result.contains("Running tests/compiler.rs"),
-            "got: {result}"
-        );
     }
 
     #[test]
@@ -1419,7 +1541,7 @@ Caused by:
 #[cfg(test)]
 mod failure_completeness_tests {
     #![allow(clippy::unwrap_used)]
-    use super::{filter_test, parse_test_output, parse_test_output_with_stderr};
+    use super::{filter_cargo_test, filter_test, parse_test_output, parse_test_output_with_stderr};
 
     /// Two tests down, but only one produced a `---- name stdout ----`
     /// detail block the parser could read. The `failures:` name list is the
@@ -1531,7 +1653,7 @@ error: test failed, to rerun pass `--test c_fail`
 Caused by:
   process didn't exit successfully: `/t/debug/deps/c_fail-99aa x` (exit status: 101)
 ";
-        let out = filter_test(stdout, stderr).text;
+        let out = filter_cargo_test(stdout, stderr).text;
         assert!(
             out.contains("CRASHED a_crash (signal: 6, SIGABRT: process abort signal)"),
             "{out}"
@@ -1540,6 +1662,11 @@ Caused by:
             !out.contains("CRASHED c_fail"),
             "an exit status is not a crash: {out}"
         );
+        assert!(out.contains("last test seen starting: b_aborts"), "{out}");
+        // A direct binary printing cargo's crash line is not a crash cargo
+        // saw; the suite-open marker on stdout is brokkr's own and stays.
+        let out = filter_test(stdout, stderr).text;
+        assert!(!out.contains("CRASHED"), "{out}");
         assert!(out.contains("last test seen starting: b_aborts"), "{out}");
     }
 

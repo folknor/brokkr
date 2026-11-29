@@ -71,6 +71,11 @@ rustdoc rejected, is reported as test output, not as a build failure. A run
 that failed with no test summary and no failing test named says so, then
 shows stderr and what the tests printed.
 
+A test binary the parallel or isolated lane launched itself has no cargo
+around it, so all of its stderr is its own. When such a binary fails though
+every test passed, or with failures no test name accounts for, the report
+shows all of its stderr, nothing dropped as cargo chatter.
+
 On the serial lane, every target cargo reported as failed is listed after
 the failing tests, with the stderr it wrote and cargo's `to rerun pass`
 line. A doctest run that died before printing its summary therefore still
@@ -316,7 +321,7 @@ its output and a Cargo repro command with the libtest arguments it ran with.
 Run the command from the project root with the sweep's environment set.
 brokkr reports failures after the join in plan order, so concurrent failures
 never interleave. When a signal ends a binary, brokkr also prints the last
-40 lines of its stderr. That output includes messages the binary wrote
+40 lines of its stderr, unless the report already showed all of it. That output includes messages the binary wrote
 before the crash, such as an abort guard's message.
 
 The lane is mutually exclusive with `isolation = "process"`. Doctests can't

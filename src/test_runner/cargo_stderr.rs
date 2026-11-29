@@ -180,16 +180,50 @@ fn banner_kind(line: &str) -> Option<Banner> {
         ("Running", Banner::Running),
         ("Doc-tests", Banner::DocTests),
     ] {
-        let pad = 12 - label.len();
-        if line.len() > 12
-            && line.as_bytes()[..pad].iter().all(|b| *b == b' ')
-            && line[pad..].starts_with(label)
-            && line.as_bytes()[12] == b' '
-        {
+        if has_status_shape(line, label) {
             return Some(kind);
         }
     }
     None
+}
+
+/// `line` is cargo's status line for `label`: the label right-aligned to
+/// width 12, then a space. Cargo prints every status this way; a test
+/// binary's own text starting with the same word is not padded to it.
+fn has_status_shape(line: &str, label: &str) -> bool {
+    let Some(pad) = 12usize.checked_sub(label.len()) else {
+        return false;
+    };
+    line.len() > 12
+        && line.as_bytes()[..pad].iter().all(|b| *b == b' ')
+        && line[pad..].starts_with(label)
+        && line.as_bytes()[12] == b' '
+}
+
+/// True for a cargo build or per-target status line (`Compiling`,
+/// `Finished`, `Running`, `Doc-tests` and the other progress labels), judged
+/// on the line with its colour codes dropped. Only the width-12 shape counts,
+/// so a target's own `Running cleanup failed` is not one. A line holding a
+/// carriage return (forced progress updates) is never one: dropping it could
+/// drop a diagnostic in another segment.
+pub(super) fn is_cargo_status_line(line: &str) -> bool {
+    if line.contains('\r') {
+        return false;
+    }
+    let plain = strip_ansi(line);
+    [
+        "Running",
+        "Doc-tests",
+        "Compiling",
+        "Checking",
+        "Downloading",
+        "Downloaded",
+        "Finished",
+        "Locking",
+        "Updating",
+    ]
+    .iter()
+    .any(|label| has_status_shape(&plain, label))
 }
 
 fn is_wrapper(line: &str) -> bool {
