@@ -55,12 +55,6 @@ Sites: `src/crit_cmd/stamp.rs` (`write`), `src/worktree_record.rs` (`save`, thro
 The readers of these files are now type-checked and bounded, but the writers still follow a final symlink, so a checked-out tree that tracks `.brokkr/bench/stamps/NAME.txt` or `.brokkr/worktrees.toml` as a symlink directs brokkr's write at its target. Whether `.brokkr` paths should refuse a leaf symlink on write, and what that means for a user who links them on purpose, is undecided.
 Reported by: BUG-201 spar (lateral).
 
-## BUG-207 - The serial test-lane internals paragraph has layout faults
-
-Sites: `reference/check-internals.md` (the serial `cargo test` paragraph).
-The check internals paragraph on the serial lane sits under the clippy and rustdoc phases' "Unexplained failures" although it describes the serial test lane, and several of its lines are far over the wrapped width.
-Reported by: BUG-195 scout (lateral), BUG-197 scout (lateral).
-
 ## BUG-208 - A process hygiene line says malformed Cargo JSON reports quote raw input
 
 Sites: `notes/hygiene-process.md`.

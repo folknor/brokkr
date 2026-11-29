@@ -12,8 +12,8 @@ and `docs/brokkr.toml.sweeps.md`. The sections cover, in order:
 - **The lock queue**: how waiters are recorded and cancelled
 - **Platform tunables index**: where the constants live
 - **Clippy and rustdoc phases**: unexplained failures and lint-only rustdoc
-- **The test phase**: lint injection, the failure list, lanes, the plan and
-  execution accounting
+- **The test phase**: lint injection, the failure list and failure reports,
+  lanes, the plan and execution accounting
 - **Parallel allocator rationale**: why the allocator weighs what it does
 
 ## Invocation selection
@@ -1358,55 +1358,6 @@ and parser error, including when a macro backtrace exceeds serde_json's
 nesting limit. The line itself is never echoed: it can carry environment
 values or unbounded text.
 
-A failed serial `cargo test` run cuts stdout at its first `build-finished`
-record. The part before it is cargo's record stream and feeds the build
-diagnostics; the part after is what the test binaries printed. The test
-renderer, raw `FAILED` fallback included, sees only the test part, so, as
-long as the first terminator is cargo's own, it never replays a recognised
-cargo record and a build tool's text never drives its summary or fallback,
-and a test's own cargo-shaped line is not mistaken for one. A build tool
-that prints a well-formed terminator first moves the cut: the record carries
-no provenance and rustc's stdout reaches the same stream verbatim, while a
-test can print a terminator after cargo's, so neither the last terminator
-nor any content rule picks cargo's. The cut shapes only the report; cargo's
-exit and the typed record decide the sweep. Only the test part
-can supply the `test result:` summary that selects the test report. A build
-error prints above the test report, and a terminator whose `success` does
-not decode is named on its own line. With no test summary and no
-terminator reading `success: true`, the build diagnostics and the rest of
-stderr replace the test report, and any test part (a tail after an
-undecodable terminator) follows them as raw text. The build part's non-record lines, such
-as what a proc macro or wrapper printed during the build, print once
-whenever the build is unconfirmed (no terminator, or one not reading
-`success: true`) or a build error was found: after the build diagnostics
-and stderr when those replace the test report, otherwise after the
-diagnostics and ahead of the test report. In that build-side excerpt, a line recognised as a
-record or reported as malformed stays out whoever wrote it; a broken line the decoder does not take for a
-record is ordinary output. When the build gate fails the sweep (an
-unverifiable build, a strict refusal, a failed build cargo exited zero on),
-the same report runs with the build treated as unconfirmed whatever its
-terminator says, so stderr, the build-side lines and the test part replay raw
-and no test summary is rendered: no typed signal proves a summary in the tail
-came from an admitted harness. The gate's error then ends the run, after the
-failing command and that report; a blown deadline keeps its own error. A failed support pre-build, in check and in `brokkr test`,
-and a failed `brokkr test` harness build replay their non-record stdout the
-same way, after their stderr. The parallel and isolated lanes launch test
-binaries directly, so their stdout holds no cargo records to drop.
-
-The test renderer never reads stderr as a build failure; whether the build
-phase ended is the caller's routing decision. The serial lane routes there
-once a terminator confirmed the build (which a lookalike terminator can
-fake, as above) or a summary exists, the parallel and isolated lanes on
-binaries already built. Reading an error block on stderr as a build failure
-there labelled a doctest's or a test tool's error a build failure and
-dropped the test part. When no suite printed a summary and no failure is
-attributable, the renderer headlines a run that failed with no test summary
-(never zero failures, a count it did not observe) and replays all of stderr
-and the test part. Cargo's per-target wrappers
-`error: test failed` and `error: doctest failed` both count as a harness
-failure beside a passing summary. The parallel lane adds a signalled
-binary's stderr tail unless the report already replayed all of stderr.
-
 stderr, when it holds an `error` block, prints every error block the list
 doesn't already have, plus a trailer counting the warnings withheld
 (`script_check`'s `rustc` rule). The rules for blocks are:
@@ -1539,8 +1490,9 @@ ceiling as clippy.
 ## The test phase
 
 This section covers how the test phase compiles and runs: lint injection, the
-failure list, rustflags and direct execution, the parallel lane, the plan
-`prepare` writes, and the execution accounting that audits it.
+failure list and how a failed run is reported, rustflags and direct
+execution, the parallel lane, the plan `prepare` writes, and the execution
+accounting that audits it.
 
 ### Lint suppression
 
@@ -1913,6 +1865,79 @@ summary when the tally is non-zero.
 `the_name_list_completes_a_short_failure_roster`,
 `the_rendered_report_names_every_failing_test` and
 `an_unattributable_failure_is_counted_not_dropped` pin these rules.
+
+### Serial failure report
+
+A failed serial `cargo test` run cuts stdout just after its first recognised
+`build-finished` record. The part up to and including it is cargo's record
+stream and feeds the build diagnostics. The part after is what the test
+binaries printed. With no terminator, all of stdout is build-side.
+
+The test renderer, raw `FAILED` fallback included, sees only the test part.
+As long as the first terminator is cargo's own, it never replays a recognised
+cargo record, a build tool's text never drives its summary or fallback, and a
+test's own cargo-shaped line is not mistaken for one.
+
+A build tool that prints a well-formed terminator first moves the cut, since
+the record can't tell a copy from cargo's ([Serial lane
+entry](#serial-lane-entry)). Taking the last terminator fails too, because a
+test can print one after cargo's, and no content rule picks cargo's either.
+The cut shapes only the report. The sweep is decided by cargo's exit, the
+typed record and the build gate's acceptance.
+
+A terminator whose `success` does not decode is named on its own line first.
+brokkr selects the test report when the gate accepted the build and either
+the terminator reads `success: true` or a test-part line starts with
+`test result:`, and a build error prints above it. Otherwise the build
+diagnostics and stderr, its manifest lints removed, replace the test report.
+Any test part (a tail after a failed or undecodable terminator) follows them
+as raw text.
+
+The build part's non-record lines, such as what a proc macro or wrapper
+printed during the build, print once whenever the build is unconfirmed or a
+build error was found. Unconfirmed means no terminator, one not reading
+`success: true`, or a build the gate did not accept. They print after the
+build diagnostics and stderr when those replace the test report, otherwise
+after the diagnostics and ahead of the test report.
+
+In that excerpt, a line recognised as a record or reported as malformed stays
+out whoever wrote it. A broken line the decoder does not take for a record is
+ordinary output.
+
+When the build gate fails the sweep (an unverifiable build, a strict refusal,
+a failed build cargo exited zero on), the build counts as unconfirmed
+whatever its terminator says. The report is then the replacement form above,
+with no test summary rendered. No typed signal proves a summary in the tail
+came from an admitted harness.
+
+The gate's error then ends the run, after the failing command and that
+report. A deadline error takes precedence over a gate error.
+
+A failed support pre-build, in check and in `brokkr test`, and a failed
+`brokkr test` harness build replay their non-record stdout the same way,
+after their stderr.
+
+### Test renderer routing
+
+The test renderer never reads stderr as a build failure; whether the build
+phase ended is the caller's routing decision. The serial lane routes there
+under the selection rule in [Serial failure report](#serial-failure-report),
+where a lookalike terminator can fake the confirmed build. The parallel and
+isolated lanes launch built test binaries directly, so their stdout holds no
+cargo records, and a run whose verdict is a test failure goes straight to
+the renderer. Timeouts, stops and incomplete records take their own paths.
+
+The renderer never classifies a doctest's or a test tool's error on stderr
+as a build failure. When no suite printed a summary and no failure is
+attributable, a `FAILED` line in stdout replays both streams raw.
+Without one, the renderer headlines a run that failed with no test summary
+(never zero failures, a count it did not observe) and replays all of stderr
+and the test part.
+
+Cargo's per-target wrappers `error: test failed` and `error: doctest failed`
+both count as a harness failure beside a passing summary. On a test failure
+the parallel lane adds a signalled binary's nonempty stderr tail, unless the
+report already replayed all of stderr.
 
 ### Foreign manifest warnings
 
@@ -2607,8 +2632,8 @@ children, including harnesses and rustdoc. The comparison reads live files,
 which a test could change if it started early. A strict session then admits
 only a clean build. A drifted, unverifiable or failed comparison refuses
 every direct child of that resolution before any of its tests runs, and the
-lane fails with the reason. A
-non-certifying session admits whatever the verdict. A drift there supersedes
+lane fails with the reason. A non-certifying session admits whatever the
+verdict. A drift there supersedes
 the lane, journaled the moment it is found, whether or not anything ever
 connects.
 
@@ -2627,8 +2652,8 @@ run, each against its own verified build, when a later one is refused. A
 worker compares the artifacts. The stdout drain waits for the result while
 Cargo runs, under the phase watchdog. Drain cancellation abandons the wait.
 The drain records any drift before it settles the gate. The prepare build of
-such a lane is the run's cargo-side argv exactly, `--tests` or not (`serial_target_args`), so the two
-streams describe the same units.
+such a lane is the run's cargo-side argv exactly, `--tests` or not
+(`serial_target_args`), so the two streams describe the same units.
 
 The `build_packages` support builds run again first only when the lane's
 snapshot shows a planned file changed, since `cargo test` never rebuilds a
