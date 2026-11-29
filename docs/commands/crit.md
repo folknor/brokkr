@@ -63,7 +63,12 @@ label with an ambiguous prefix, give its exact stored name.
 For a run against the working tree, brokkr refuses a dirty tree unless you
 pass `--name LABEL`. A label must be a single path component, since brokkr
 joins it into its store and hands it to criterion for its own paths. An
-absolute or `../` label would relocate both.
+absolute or `../` label would relocate both. A new recording also refuses a
+label over 200 bytes, before measuring, so its stamp can always be staged
+beside its final name. A longer label already in the store still compares.
+
+brokkr writes a stamp atomically, and a symlink at the stamp file's own path
+is replaced by the stamp, its target left as it was.
 
 brokkr never falls back to a `HASH-dirty` name, so an edit, measure, edit,
 measure loop can't silently overwrite its own baselines: give each iteration

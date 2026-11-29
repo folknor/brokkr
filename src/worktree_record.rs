@@ -157,7 +157,9 @@ impl Store {
             )));
         }
         // Atomic: a torn file now makes `load` refuse, rather than read empty.
-        crate::atomic_write::replace(&path, text.as_bytes())?;
+        // A final symlink a checked-out tree put here is replaced, never
+        // written through; `load` follows one, so its contents seed the file.
+        crate::atomic_write::replace_no_follow_logged(&path, text.as_bytes())?;
         Ok(())
     }
 

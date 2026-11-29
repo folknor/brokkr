@@ -49,11 +49,11 @@ Sites: `src/test_runner/output.rs` (`filter_test`'s roster branch, `format_test_
 With `--no-fail-fast`, a suite can report a fully attributed failure and rustdoc can then fail before printing its own summary. The roster branch keeps stderr only for an attribution shortfall and names only signal crashes, so cargo's `error: doctest failed` wrapper and rustdoc's diagnostics are dropped from the report.
 Reported by: BUG-206 spar (lateral).
 
-## BUG-210 - State writers under the checkout's `.brokkr` follow a tree-supplied symlink
+## BUG-216 - Writers under the checkout's `.brokkr` follow a symlinked directory
 
-Sites: `src/crit_cmd/stamp.rs` (`write`), `src/worktree_record.rs` (`save`, through `atomic_write::replace`).
-The readers of these files are now type-checked and bounded, but the writers still follow a final symlink, so a checked-out tree that tracks `.brokkr/bench/stamps/NAME.txt` or `.brokkr/worktrees.toml` as a symlink directs brokkr's write at its target. Whether `.brokkr` paths should refuse a leaf symlink on write, and what that means for a user who links them on purpose, is undecided.
-Reported by: BUG-201 spar (lateral).
+Sites: `src/main_parts/dispatch.rs` (`init_project_state`), `src/atomic_write.rs` (`open_dir`), every `.brokkr` writer's `create_dir_all`, `src/crit_cmd/mod.rs` (`CRITERION_HOME` for the child).
+The crit stamp and `worktrees.toml` writers no longer follow a final symlink (the hash cache still does, through `atomic_write::replace`), but every writer resolves its parent directories by name, so a checked-out tree that tracks `.brokkr` itself or a directory inside it (`.brokkr/bench`, `.brokkr/bench/stamps`) as a symlink still sends the write outside the checkout. Setup only warns about a symlinked `.brokkr`. Containment needs the directory chain walked without following links, for all writers at once, and criterion's own writes under `CRITERION_HOME` are outside brokkr's opens altogether.
+Reported by: BUG-210 spar (lateral).
 
 ## BUG-213 - Removing a manifest lint from stderr also removes the lines after it
 
@@ -72,3 +72,9 @@ Reported by: BUG-209 spar (lateral).
 Sites: `notes/hygiene-process.md` (the queue order and liveness entry).
 The line "Scans are unbounded and records are read to EOF" is stale for records: the queue opens a waiter record as a regular file and reads it through its descriptor up to a fixed cap (`read_record` in `src/lock/queue.rs`), and `reference/check-internals.md` says so. The line should drop the records clause or name the cap.
 Reported by: BUG-201 scout (lateral).
+
+## BUG-215 - The `brokkr test` pre-build failure report is untested
+
+Sites: `src/test_cmd/plan.rs` (`run_pre_build`'s failure branch, `report_tool_stdout`, and the harness build's BUILD FAILED branch).
+On a failed build `brokkr test` prints the stderr-formatted build errors, replays the non-record stdout and then the BUILD FAILED line, but no test reaches these branches, so which parts print and in what order is pinned only by reading. The check support pre-build's report was made a value and tested; this form reads stderr text instead of typed diagnostics and has no equivalent seam.
+Reported by: BUG-209 scout (lateral).

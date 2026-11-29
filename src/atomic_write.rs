@@ -113,8 +113,32 @@ pub(crate) fn clear_per_process_stages(target: &Path) -> std::io::Result<()> {
 
 /// The same replacement with best-effort durability and cleanup failures
 /// sent to the run log. The caller still handles publication errors.
+///
+/// A regular file at the entry keeps its permissions, read before the temp
+/// file exists so the new bytes are never more widely readable than the old
+/// ones; a symlink or an absent entry gets the creation default. This is the
+/// writer for files brokkr owns under the checkout's `.brokkr`, which a
+/// checked-out tree can supply: a link there is replaced, its target never
+/// written.
 pub(crate) fn replace_no_follow_logged(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    replace_no_follow_with_log_policy(path, contents, None, true)
+    let mode = regular_mode(path)?;
+    replace_no_follow_with_log_policy(path, contents, mode, true)
+}
+
+/// The permission bits of the regular file at `path`, not following a final
+/// symlink. `None` for a symlink, another file type, or no entry.
+fn regular_mode(path: &Path) -> std::io::Result<Option<u32>> {
+    let dir = match open_dir(parent_dir(path)) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    match stat_at(&dir, &file_name(path)?, false) {
+        Ok(st) if st.st_mode & libc::S_IFMT == libc::S_IFREG => Ok(Some(st.st_mode & 0o7777)),
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 fn replace_no_follow_with_log_policy(
@@ -413,10 +437,18 @@ impl Staged {
         let dir = open_dir(&self.dir)?;
         let name = file_name(&self.tmp)?;
         clear_at(&dir, &name)?;
-        let created = open_at(
+        // A mode known up front bounds the temp file from creation, so the
+        // bytes are never readable more widely than the published file will
+        // be; publication then sets the exact mode the umask may have narrowed.
+        let creation = match self.mode {
+            TargetMode::Explicit(Some(mode)) => mode & 0o666,
+            _ => 0o666,
+        };
+        let created = open_at_mode(
             &dir,
             &name,
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
+            creation,
         );
         let mut file = match created {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -553,8 +585,17 @@ fn open_dir(path: &Path) -> std::io::Result<File> {
 /// `openat` with `flags`, the result owned; a file it creates gets `0o666`
 /// less the umask, as `File::create` gives.
 fn open_at(dir: &File, name: &OsStr, flags: libc::c_int) -> std::io::Result<File> {
+    open_at_mode(dir, name, flags, 0o666)
+}
+
+/// [`open_at`] with `mode` as the creation mode, still narrowed by the umask.
+fn open_at_mode(
+    dir: &File,
+    name: &OsStr,
+    flags: libc::c_int,
+    mode: libc::c_uint,
+) -> std::io::Result<File> {
     let name = c_name(name)?;
-    let mode: libc::c_uint = 0o666;
     // SAFETY: an open descriptor, a NUL-terminated name and the mode the
     // variadic argument takes; the returned descriptor is checked and then
     // owned by the File alone.
@@ -693,7 +734,10 @@ pub(crate) fn publish_prepared(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
-    use super::{DurableError, Staged, create_dir_all_durable, replace, replace_durable};
+    use super::{
+        DurableError, Staged, create_dir_all_durable, replace, replace_durable,
+        replace_no_follow_logged,
+    };
 
     #[test]
     fn replaces_contents_and_leaves_no_temp_behind() {
@@ -737,6 +781,28 @@ mod tests {
                 .is_symlink()
         );
         assert_eq!(std::fs::read_to_string(&real).unwrap(), "new\n");
+    }
+
+    #[test]
+    fn a_logged_no_follow_replacement_replaces_a_link_and_keeps_a_files_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::test_scratch::scratch("atomic_write", "logged_no_follow");
+        let real = dir.join("elsewhere.txt");
+        let link = dir.join("stamp.txt");
+        std::fs::write(&real, "theirs\n").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        replace_no_follow_logged(&link, b"ours\n").unwrap();
+
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_file());
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "ours\n");
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "theirs\n");
+
+        std::fs::set_permissions(&link, std::fs::Permissions::from_mode(0o600)).unwrap();
+        replace_no_follow_logged(&link, b"again\n").unwrap();
+        let meta = std::fs::metadata(&link).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o7777, 0o600);
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "again\n");
     }
 
     #[test]

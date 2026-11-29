@@ -476,6 +476,7 @@ fn resolve_baseline_name(
 ) -> Result<String, DevError> {
     if let Some(name) = &args.name {
         stamp::validate_label(name)?;
+        stamp::validate_record_label(name)?;
         return Ok(name.clone());
     }
     if let Some(commit) = pinned_commit {

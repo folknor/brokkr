@@ -394,7 +394,8 @@ record sorts as oldest, since treating it as freshest would make it
 permanently un-evictable. A file that exists but doesn't parse is reported as
 an error on every `--commit` run and left untouched: eviction and bookkeeping
 are skipped and the run itself proceeds. brokkr never reads it as empty and
-overwrites it; delete it to recover.
+overwrites it; delete it to recover. A symlink at that path is read through,
+but a save replaces the link with a regular file and never writes its target.
 
 Where one project root governs several checkouts (the one-level-up layout in
 `brokkr man config location`), they share that one file. Each checkout's

@@ -270,6 +270,24 @@ pub fn validate_label(label: &str) -> Result<(), DevError> {
     Ok(())
 }
 
+/// The longest baseline name a new recording takes, in bytes. The stamp is
+/// staged as `.NAME.txt.tmp-PID-N` beside its final name, at most 41 bytes
+/// over the name, and refusing here, before criterion runs, never leaves
+/// fresh measurements beside a stamp that could not be staged. Only new
+/// recordings are capped, so a longer existing baseline still compares.
+const RECORD_LABEL_LIMIT: usize = 200;
+
+/// Refuse a name too long to stage its stamp under; see [`RECORD_LABEL_LIMIT`].
+pub fn validate_record_label(label: &str) -> Result<(), DevError> {
+    if label.len() > RECORD_LABEL_LIMIT {
+        return Err(DevError::Refused(format!(
+            "baseline name is {} bytes; a new baseline takes at most {RECORD_LABEL_LIMIT}",
+            label.len()
+        )));
+    }
+    Ok(())
+}
+
 /// Where a baseline's stamp lives. Keyed by baseline name alone, matching
 /// criterion's own scoping: a baseline name spans every bench in a run.
 pub fn stamp_path(crit_home: &Path, baseline: &str) -> PathBuf {
@@ -290,7 +308,10 @@ pub fn write(crit_home: &Path, baseline: &str, stamp: &Stamp) -> Result<(), DevE
             crate::output::path(&path)
         )));
     }
-    std::fs::write(&path, text)?;
+    // Atomic, so a kill never leaves a torn stamp `read` would parse, and
+    // without following a final symlink: the stamp store is brokkr's own, so
+    // a link a checked-out tree put there is replaced, its target untouched.
+    crate::atomic_write::replace_no_follow_logged(&path, text.as_bytes())?;
     Ok(())
 }
 
