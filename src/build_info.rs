@@ -19,7 +19,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crate::cargo::metadata::CargoPackage;
-use crate::elf_section::{BuildStamp, SECTION, read_stamp_section};
+use crate::elf_section::BuildStamp;
 use crate::error::{DevError, ProcessEnding};
 use crate::git::{ReadDeadline, TreeState};
 use crate::rustflags::{self, EffectiveEnv};
@@ -312,96 +312,9 @@ pub(crate) fn objcopy() -> Result<PathBuf, DevError> {
     })
 }
 
-/// Write `stamp` into the installed file at `path` as [`SECTION`]: through a
-/// copy beside it that `objcopy` writes, checked to hold exactly the stamp,
-/// given the file's permissions and renamed over it, so the path always
-/// names either cargo's file or the stamped one.
-pub(crate) fn stamp_file(objcopy: &Path, path: &Path, stamp: &Stamp) -> Result<(), DevError> {
-    let dir = path
-        .parent()
-        .ok_or_else(|| DevError::Build(format!("{} has no parent", crate::output::path(path))))?;
-    let name = path
-        .file_name()
-        .ok_or_else(|| DevError::Build(format!("{} has no file name", crate::output::path(path))))?
-        .to_string_lossy()
-        .into_owned();
-    let scratch = Scratch::new(dir, &name);
-    // A successful cargo install --path replaces the bin even on a rerun.
-    // An existing section is unexpected input, not evidence of a no-op.
-    if read_stamp_section(path).map_err(DevError::Build)?.is_some() {
-        return Err(DevError::Build(format!(
-            "{} already carries {SECTION}; cargo installed a file brokkr did not expect",
-            crate::output::path(path)
-        )));
-    }
-    let content = stamp.content.as_bytes();
-    std::fs::write(&scratch.content, content)?;
-    let mut section = std::ffi::OsString::from(format!("{SECTION}="));
-    section.push(scratch.content.as_os_str());
-    let out = crate::output::child::command_output(
-        crate::process::spawn::ChildPolicy::plain_command(objcopy)
-            .arg("--add-section")
-            .arg(&section)
-            .arg(path)
-            .arg(&scratch.stamped),
-    )
-    .map_err(|e| {
-        DevError::Build(format!(
-            "cannot run objcopy to stamp {}: {e}",
-            crate::output::path(path)
-        ))
-    })?;
-    if !out.status.success() {
-        return Err(DevError::Build(format!(
-            "objcopy could not stamp {}: {}",
-            crate::output::path(path),
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
-    let read_back = read_stamp_section(&scratch.stamped).map_err(DevError::Build)?;
-    if read_back.as_deref() != Some(content) {
-        return Err(DevError::Build(format!(
-            "the stamped copy of {} does not read back its {SECTION}",
-            crate::output::path(path)
-        )));
-    }
-    let permissions = std::fs::metadata(path)?.permissions();
-    std::fs::set_permissions(&scratch.stamped, permissions)?;
-    std::fs::rename(&scratch.stamped, path)?;
-    Ok(())
-}
+pub(crate) use stage::{BinDir, sweep as sweep_stages};
 
-/// The scratch files one stamp uses beside the installed file, removed
-/// however the stamp ends.
-struct Scratch {
-    content: PathBuf,
-    stamped: PathBuf,
-}
-
-impl Scratch {
-    fn new(dir: &Path, name: &str) -> Self {
-        let base = format!(".brokkr-stamp-{}-{name}", std::process::id());
-        Self {
-            content: dir.join(format!("{base}.info")),
-            stamped: dir.join(&base),
-        }
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        for path in [&self.content, &self.stamped] {
-            match std::fs::remove_file(path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => crate::output::warn(&format!(
-                    "could not remove stamp scratch {}: {e}",
-                    crate::output::path(path)
-                )),
-            }
-        }
-    }
-}
+mod stage;
 
 #[cfg(test)]
 mod tests {

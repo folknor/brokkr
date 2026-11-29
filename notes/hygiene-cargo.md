@@ -59,13 +59,6 @@ The helper's aarch64 syscall numbers, `svc` conventions, `_start` and `fstat` la
 Enforcement: an aarch64 lane (native or emulated) that runs the real-helper tests.
 Reported by: launch-and-install, cargo-integration, config-cli-startup, host-fs-output.
 
-## CARGO-030 - Install stamping writes into Cargo's install tree
-
-Sites: `src/build_info.rs`, `src/atomic_write.rs`.
-Stamping creates PID/name scratch in Cargo's `bin`, runs `objcopy`, checks, chmods and renames, with no explicit sync, no binding to the file Cargo published, and no metadata contract. A killed process leaves scratch in another tool's directory.
-Enforcement: a brokkr install staging area and a destination backend with explicit authority over the install root.
-Reported by: launch-and-install, host-fs-output.
-
 ## CARGO-031 - Install copy steps: admission and transaction boundaries
 
 Sites: `src/install_step/mod.rs`, `src/install_step/tree.rs`, `src/install_step/transaction.rs`, `src/install_step/registry.rs`, `src/config_parts/parser.rs`, `docs/commands/run.md`.

@@ -641,19 +641,40 @@ The last argument is where `objcopy` writes a copy of `BIN`. `/dev/null`
 discards it, and leaving it out rewrites `BIN` in place.
 
 Nothing in the build changes. After cargo installs the file, brokkr adds the
-section with `objcopy --add-section`, writing a copy beside it. brokkr
-reads the copy's stamp itself and checks the exact bytes before renaming
-the copy over the original with its permissions. The section isn't loaded
-at run time. The project needs `objcopy` (binutils) on `PATH`.
+section with `objcopy --add-section`. The work happens in a private stage
+directory brokkr creates inside `ROOT/bin`, named `.brokkr-stamp-` and a
+random token, and marked as brokkr's. A copy of the installed file goes in,
+`objcopy` writes the stamped copy beside it there, and brokkr reads the
+copy's stamp itself and checks the exact bytes. The stamped copy gets the
+original's permission bits, is synced, and is renamed over the original
+only if that name still holds the file brokkr checked and `ROOT/bin` still
+leads to the same directory. Then brokkr tries to remove the stage, and
+warns if it can't. The section isn't loaded at run time. The project needs
+`objcopy` (binutils) on `PATH`.
+
+The stamped file is a new file, as Cargo's own copy is. It keeps the
+permission bits. An owner, ACL or extended attribute set on Cargo's file by
+hand isn't carried over, and nor are file capabilities or extra hard links.
+It inherits `bin`'s default ACL, so it matches Cargo's file as long as that
+default wasn't changed between the two. A file with a set-ID or sticky bit
+isn't stamped. A killed install can leave a stage behind. The next install
+into a root brokkr chose tries to remove it under the lock, before its first
+`cargo install`, and warns about any it can't remove. An empty directory
+under a stage name is removed. A stage holding anything a stage never
+holds is kept, possibly under a `.brokkr-stamp-retire-` name. Anything else
+under a `.brokkr-stamp-` name that isn't empty and has no ownership marker
+is kept too. brokkr names each one it keeps.
 
 The bins brokkr stamps are the ones Cargo reports building for the package
 in its JSON artifact records, at `ROOT/bin` under the executable's file
-name, which is what Cargo copies there. brokkr checks every such file
-exists before it stamps the first, and fails naming the bin when one is
-missing or isn't a regular file. When those bins differ from what `--names`
-predicts, install warns that the listing is wrong for that package. That the
-file is the one this install wrote assumes nothing else installs into the
-root while brokkr runs.
+name, which is what Cargo copies there. brokkr opens and checks every such
+file before it stamps the first, and fails naming the bin when one is
+missing, isn't a regular file or has a set-ID or sticky bit. When those
+bins differ from what `--names` predicts, install warns that the listing
+is wrong for that package. That the file is the one this install wrote
+assumes nothing else installs into the root or changes where `ROOT/bin`
+leads while brokkr runs, and that the file's bytes don't change while it is
+stamped.
 
 Before the first `cargo install`, brokkr plans every package: its arguments,
 its root, and whether it needs `objcopy`. A path Cargo can't take, a failed

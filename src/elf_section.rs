@@ -97,13 +97,22 @@ pub(crate) fn read_stamp_section(path: &Path) -> Result<Option<Vec<u8>>, String>
         .custom_flags(libc::O_NONBLOCK)
         .open(path)
         .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    read_stamp_file(&mut file, path)
+}
+
+/// [`read_stamp_section`] of a file already open, read from its start;
+/// `shown` names it in errors.
+pub(crate) fn read_stamp_file(
+    file: &mut std::fs::File,
+    shown: &Path,
+) -> Result<Option<Vec<u8>>, String> {
     let metadata = file
         .metadata()
-        .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+        .map_err(|e| format!("cannot stat {}: {e}", shown.display()))?;
     if !metadata.is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
+        return Err(format!("{} is not a regular file", shown.display()));
     }
-    read_stamp(&mut file, metadata.len()).map_err(|e| format!("{}: {e}", path.display()))
+    read_stamp(file, metadata.len()).map_err(|e| format!("{}: {e}", shown.display()))
 }
 
 fn read_stamp(reader: &mut (impl Read + Seek), len: u64) -> Result<Option<Vec<u8>>, String> {

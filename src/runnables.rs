@@ -977,6 +977,17 @@ pub fn cmd_install(
             && package.bins.as_ref().is_ok_and(|bins| !bins.is_empty());
         planned.push((package, stamp, root, cargo_args, shape.env));
     }
+    // A killed stamp's stage can hold whole binaries in Cargo's bin; clear
+    // it under the lock before Cargo needs the space, stamp or no stamp.
+    let mut swept = Vec::new();
+    for (_, _, root, _, _) in &planned {
+        if let crate::build_info::InstallRoot::Default(root) = root
+            && !swept.contains(root)
+        {
+            crate::build_info::sweep_stages(&root.join("bin"));
+            swept.push(root.clone());
+        }
+    }
     let mut objcopy = if needs_objcopy {
         Some(crate::build_info::objcopy()?)
     } else {
@@ -1011,10 +1022,12 @@ pub fn cmd_install(
 /// The bins are the ones Cargo's own artifact records name for the package's
 /// ID, at `ROOT/bin/` under the executable's file name, which is what Cargo
 /// copies; the feature model behind `--names` is only compared, never
-/// trusted. Every destination is checked before the first is stamped. That
-/// the file at a destination is the one this `cargo install` wrote rests on
-/// the precondition that nothing else installs into the root while a brokkr
-/// command runs; Cargo's tracker lock ends with its own run.
+/// trusted. Every destination is bound, opened and checked, before the first
+/// is stamped, and each is replaced only while its name still holds the
+/// bound file (`crate::build_info::BinDir`). That the bound file is the one
+/// this `cargo install` wrote rests on the precondition that nothing else
+/// installs into the root while a brokkr command runs; Cargo's tracker lock
+/// ends with its own run.
 fn stamp_installed(
     package: &InstallPackage,
     stamp: Option<&crate::build_info::Stamp>,
@@ -1056,6 +1069,12 @@ fn stamp_installed(
             ));
         }
     }
+    let bin_path = root.join("bin");
+    let bin_dir = if built.is_empty() {
+        None
+    } else {
+        crate::build_info::BinDir::open(&bin_path)?
+    };
     let mut targets = Vec::with_capacity(built.len());
     for artifact in &built {
         let bin = &artifact.target;
@@ -1066,26 +1085,23 @@ fn stamp_installed(
                 output::path(&artifact.path)
             ))
         })?;
-        let path = root.join("bin").join(file);
-        match std::fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_file() => {}
-            Ok(_) => {
-                return Err(DevError::Build(format!(
-                    "{bin} is installed but unstamped, so it reads as unknown: {} is not \
-                     a regular file",
-                    output::path(&path)
-                )));
-            }
-            Err(e) => {
-                return Err(DevError::Build(format!(
-                    "cargo built {bin} for {}, but {} is not there to stamp: {e}",
-                    package.name,
-                    output::path(&path)
-                )));
-            }
-        }
-        targets.push((bin, path));
+        let Some(dir) = &bin_dir else {
+            return Err(DevError::Build(format!(
+                "cargo built {bin} for {}, but {} is not there to stamp",
+                package.name,
+                output::path(&bin_path.join(file))
+            )));
+        };
+        let bound = dir.bind(file).map_err(|why| {
+            DevError::Build(format!(
+                "{bin} is installed but unstamped, so it reads as unknown: {why}"
+            ))
+        })?;
+        targets.push((bin, bound));
     }
+    let Some(bin_dir) = &bin_dir else {
+        return Ok(());
+    };
     if targets.is_empty() {
         return Ok(());
     }
@@ -1093,12 +1109,14 @@ fn stamp_installed(
         Some(path) => path.clone(),
         None => objcopy.insert(crate::build_info::objcopy()?).clone(),
     };
-    for (bin, path) in &targets {
-        crate::build_info::stamp_file(&objcopy, path, stamp).map_err(|e| {
-            DevError::Build(format!(
-                "{bin} is installed but unstamped, so it reads as unknown: {e}"
-            ))
-        })?;
+    for (bin, bound) in &mut targets {
+        bin_dir
+            .stamp(&objcopy, bound, stamp.content.as_bytes())
+            .map_err(|e| {
+                DevError::Build(format!(
+                    "{bin} is installed but unstamped, so it reads as unknown: {e}"
+                ))
+            })?;
     }
     output::run_msg(&format!(
         "stamped {} with {}",
