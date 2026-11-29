@@ -19,9 +19,12 @@
 //!
 //! ## Where baselines live
 //!
-//! `CRITERION_HOME` points at `.brokkr/bench/criterion`. The baseline store
-//! lives outside the Cargo target directory, so it survives both brokkr and
-//! cargo clean. See `reference/crit.md` for the storage contract.
+//! Each label has its own criterion home and stamp under `.brokkr/bench`
+//! ([`store`]). A measuring run writes a staged copy and publishes it whole;
+//! a comparison runs criterion in a scratch home holding copies of exactly
+//! the two labels' results. The store lives outside the Cargo target
+//! directory, so it survives both brokkr and cargo clean. See
+//! `reference/crit.md` for the storage contract.
 //!
 //! ## The invocation brokkr constructs
 //!
@@ -30,24 +33,50 @@
 //! is set. Everything after `--` is forwarded untouched, which is where
 //! `--sample-size` / `--measurement-time` / `--noise-threshold` go: those are
 //! precisely the knobs a near-noise-floor effect needs, and fixing them in
-//! brokkr would defeat the reason for having them.
+//! brokkr would defeat the reason for having them. The launch is prepared
+//! once, `[cargo_env]` included, and the stamp is read from that same frozen
+//! environment before cargo starts.
 
 mod discover;
 mod stamp;
+mod store;
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 use crate::context::{acquire_cmd_lock_opt, with_worktree};
 use crate::error::DevError;
 use crate::output;
+use crate::process::spawn::CargoInputs;
+use store::{Source, Store};
 
 pub use discover::BenchTarget;
 
+/// The internal baseline names a comparison's scratch home gives its two
+/// sides, so a stored label criterion would misread (an old `change`, the
+/// same label on both sides) never reaches it.
+const SIDE_A: &str = "brokkr-a";
+const SIDE_B: &str = "brokkr-b";
+
+/// Forwarded criterion flags a comparison refuses: modes that run or list
+/// benchmarks instead of loading stored data, and baseline flags brokkr sets.
+/// Past these, the comparison returns criterion's exit status: a filter
+/// matching nothing exits 0, and a benchmark criterion cannot analyse is
+/// logged by criterion, as under plain criterion.
+const COMPARE_OVERRIDES: [&str; 9] = [
+    "-h",
+    "--help",
+    "--test",
+    "--list",
+    "--profile-time",
+    "--save-baseline",
+    "--baseline",
+    "--baseline-lenient",
+    "--load-baseline",
+];
+
 /// Parsed `brokkr crit` invocation.
 pub struct CritArgs {
-    /// Bench target name; `None` is the bare index.
+    /// Bench target name, or `PACKAGE/TARGET`; `None` is the bare index.
     pub target: Option<String>,
     /// Measure this commit in a persistent worktree instead of the live tree.
     pub commit: Option<String>,
@@ -59,6 +88,8 @@ pub struct CritArgs {
     pub name: Option<String>,
     /// Downgrade an environment mismatch from a refusal to a warning.
     pub lenient: bool,
+    /// Start the label afresh with this run's measurements alone.
+    pub replace: bool,
     /// Verbatim passthrough to the criterion harness.
     pub args: Vec<String>,
 }
@@ -107,41 +138,38 @@ pub fn run(args: &CritArgs, detection: Option<&crate::project::Detection>) -> Re
                 ));
             }
         };
-    // The project root anchors `.brokkr/bench`, which contains the criterion
-    // directory and the stamp store. Baselines from different worktrees
-    // share that store, even when the config sits above a foreign checkout.
-    let home = project_root.crit_home();
+    // The project root anchors `.brokkr/bench`. Baselines from different
+    // worktrees share that store, even when the config sits above a foreign
+    // checkout.
+    let store = Store::new(project_root.crit_home());
 
     // Listing what we recorded needs neither cargo nor the lock.
     if args.baselines {
-        return list_baselines(&home);
+        list_baselines(&store);
+        return Ok(());
     }
 
     let compare = args.compare.clone();
 
     // Resolve the baseline name HERE, before the lock and therefore before
     // brokkr has touched the tree. Taking the lock activates the tree policy,
-    // which renames `rust-toolchain.toml` to a `.brokkr-disabled` sidecar (a
-    // deletion plus an untracked file) and may put a filtered cargo config in
-    // place - exactly what `git status --porcelain` reports as a dirty tree.
-    // Asking afterwards means the guard reads brokkr's own side effect as the
-    // user's uncommitted work and refuses every run in such a project.
+    // which renames `rust-toolchain.toml` to a `.brokkr-disabled` sidecar and
+    // may put a filtered cargo config in place. The measurement status read
+    // recognizes those edits at the repository root, but tree policy edits
+    // the build directory, which can be a member below it, where its edits
+    // read as dirt; so the dirty check stays before activation, and after the
+    // lock only HEAD is checked again.
     //
     // The guard exists to catch changes that make a commit hash a lie about
     // what was measured. Check before activation also for untracked local
     // pins that Git cannot verify against HEAD once brokkr moves them.
-    // A moving ref must name the same commit for the label and the checkout.
-    let pinned_commit = match (
-        args.commit.as_deref(),
-        args.target.as_deref(),
-        &compare,
-        &args.name,
-    ) {
-        (Some(rev), Some(_), None, None) => {
-            Some(crate::git::resolve_commit(build_root.as_path(), rev)?)
-        }
-        _ => None,
-    };
+    // A `--commit` ref resolves once, in every mode, so the label and the
+    // checkout name the same commit however the ref moves while waiting.
+    let pinned_commit = args
+        .commit
+        .as_deref()
+        .map(|rev| crate::git::resolve_commit(build_root.as_path(), rev))
+        .transpose()?;
     let baseline = match (&compare, args.target.as_deref()) {
         // Comparison samples nothing, and the bare index measures nothing;
         // neither needs a name, and neither should be blocked by a dirty tree.
@@ -154,6 +182,9 @@ pub fn run(args: &CritArgs, detection: Option<&crate::project::Detection>) -> Re
             pinned_commit.as_ref(),
         )?),
     };
+    // Revisions in `--compare` name commits of the invoking checkout, never
+    // of the `--commit` worktree that only supplies the harness.
+    let git_root = build_root.as_path().to_path_buf();
 
     // Under `--commit`, `with_worktree` holds the lock and moves the
     // worktree's pin aside itself, so the lock taken *inside* re-enters that
@@ -168,10 +199,8 @@ pub fn run(args: &CritArgs, detection: Option<&crate::project::Detection>) -> Re
         project.as_ref(),
         project_root,
         build_root,
-        pinned_commit
-            .as_ref()
-            .map(crate::git::Commit::as_str)
-            .or(args.commit.as_deref()),
+        // The full ID: the checkout resolves it again, to itself.
+        pinned_commit.as_ref().map(crate::git::Commit::as_str),
         false,
         &tree,
         keep,
@@ -196,9 +225,14 @@ pub fn run(args: &CritArgs, detection: Option<&crate::project::Detection>) -> Re
 
             match (&compare, &baseline) {
                 (Some((a, b)), _) => {
-                    compare_baselines(&home, build_root, target, a, b, args, &_lock)
+                    let sides = Sides {
+                        a,
+                        b,
+                        git_root: &git_root,
+                    };
+                    compare_baselines(&store, build_root, target, &sides, args, &_lock)
                 }
-                (None, Some(name)) => measure(&home, build_root, target, name, args, &_lock),
+                (None, Some(name)) => measure(&store, build_root, target, name, args, &_lock),
                 // Unreachable: a named target with no `--compare` always
                 // resolved a baseline above.
                 (None, None) => Ok(()),
@@ -207,9 +241,50 @@ pub fn run(args: &CritArgs, detection: Option<&crate::project::Detection>) -> Re
     )
 }
 
+/// What a measuring run extends, decided before anything runs.
+enum Extend {
+    /// A new label, or `--replace`: the stage starts empty and takes the
+    /// run's own stamp. `exchange` says a current-layout home is replaced.
+    Fresh { exchange: bool },
+    /// An existing label with a readable stamp: the stage is seeded with its
+    /// results and keeps its stamp.
+    Merge { source: Source, old: stamp::Stamp },
+}
+
+/// Decide how a run measures into `baseline`. A label found only in the
+/// older layout, a label whose stamp is missing or unreadable, and (later,
+/// once the run's own stamp is read) one recorded under other conditions
+/// are refused unless `--replace` starts it afresh: merging into them would
+/// leave a stamp that does not hold for every measurement it covers.
+fn plan_extension(store: &Store, baseline: &str, replace: bool) -> Result<Extend, DevError> {
+    let replace_hint = "pass --replace to start it afresh with this run's measurements, or \
+                        measure under another --name";
+    match store.lookup(baseline)? {
+        None => Ok(Extend::Fresh { exchange: false }),
+        Some(source) if replace => Ok(Extend::Fresh {
+            exchange: matches!(source, Source::Current(_)),
+        }),
+        Some(Source::Legacy { .. }) => Err(DevError::Refused(format!(
+            "baseline '{baseline}' was recorded in brokkr's older shared layout, which a new \
+             run never extends; {replace_hint}"
+        ))),
+        Some(source) => match source.read_stamp() {
+            Ok(Some(old)) => Ok(Extend::Merge { source, old }),
+            Ok(None) => Err(DevError::Refused(format!(
+                "baseline '{baseline}' has no stamp, so nothing says how its measurements \
+                 were built; {replace_hint}"
+            ))),
+            Err(error) => Err(DevError::Refused(format!(
+                "{error}; measuring into baseline '{baseline}' would vouch for measurements \
+                 nobody can check. {replace_hint}"
+            ))),
+        },
+    }
+}
+
 /// Sample the current tree (or the `--commit` worktree) into a named baseline.
 fn measure(
-    home: &Path,
+    store: &Store,
     build_root: &Path,
     target: &BenchTarget,
     baseline: &str,
@@ -227,191 +302,228 @@ fn measure(
         check_baseline_head(build_root, baseline)?;
     }
 
+    let extend = plan_extension(store, baseline, args.replace)?;
+    store.fresh_stage()?;
+    let result = measure_staged(store, build_root, target, baseline, args, &extend, lock);
+    if result.is_err() {
+        store.discard_stage();
+    }
+    let saved = result?;
+    output::bench_msg(&format!(
+        "saved {saved} benchmark{} into baseline '{baseline}' - compare with \
+         `brokkr crit {} --compare {baseline} <other>`",
+        if saved == 1 { "" } else { "s" },
+        target.selector()
+    ));
+    Ok(())
+}
+
+/// The run inside the fresh stage `measure` made, up to and including the
+/// publishing rename.
+fn measure_staged(
+    store: &Store,
+    build_root: &Path,
+    target: &BenchTarget,
+    baseline: &str,
+    args: &CritArgs,
+    extend: &Extend,
+    lock: &crate::lockfile::LockGuard,
+) -> Result<usize, DevError> {
+    let stage = &store.stage();
+    let criterion_dir = Store::criterion_of(stage);
     let mut criterion_args = vec!["--save-baseline".to_owned(), baseline.to_owned()];
     criterion_args.extend(args.args.iter().cloned());
+    let launch = prepare_bench(&criterion_dir, build_root, target, &criterion_args)?;
+    let new = stamp::Stamp::capture(
+        build_root,
+        crate::rustflags::EffectiveEnv::full(launch.inputs.env()),
+    )?;
 
+    // A merged label keeps the stamp it has: every field it records holds
+    // for every result it already covers, and is required to hold for this
+    // run's too, so the stamp stays true of the whole label at every step.
+    // A field it lacks stays unjudged; `--replace` is how a label gains it.
+    let (stamp, exchange) = match extend {
+        Extend::Fresh { exchange } => (&new, *exchange),
+        Extend::Merge { source, old } => {
+            let unmet = old.unmet_by(&new);
+            if !unmet.is_empty() {
+                let mut lines = vec![format!(
+                    "baseline '{baseline}' was measured under other conditions; adding to it \
+                     would mix them:"
+                )];
+                for (field, recorded, now) in &unmet {
+                    let now = now.as_deref().unwrap_or("(not read)");
+                    lines.push(format!("  {field}: recorded {recorded} / now {now}"));
+                }
+                lines.push(
+                    "pass --replace to start it afresh, or measure under another --name".into(),
+                );
+                return Err(DevError::Preflight(lines));
+            }
+            let results = store::project(&source.criterion_root(), baseline)?;
+            let plan: Vec<_> = results.iter().map(|r| (r, baseline)).collect();
+            store::place(&criterion_dir, &plan)?;
+            (old, true)
+        }
+    };
     output::bench_msg(&format!(
         "measuring {} into baseline '{baseline}'",
         target.name
     ));
-    let criterion_dir = criterion_dir(home);
-    // Vetted before the inventory too, which reads through the tree's root.
-    prepare_criterion_home(home)?;
-    let before = saved_estimates(&criterion_dir, baseline);
-    cargo_bench(home, build_root, target, &criterion_args, lock)?;
+    run_bench(&launch, build_root, lock)?;
 
     // Criterion exits 0 when a filter matches no benchmark, so success alone
-    // does not mean anything was measured. Each benchmark it measures rewrites
-    // its `<baseline>/estimates.json`; none written means nothing ran, and a
-    // stamp then would vouch for an empty (or older) baseline.
-    let measured = rewritten(&before, &saved_estimates(&criterion_dir, baseline));
-    if measured == 0 {
+    // does not mean anything was saved.
+    let saved = store::saved_results(stage, baseline)?;
+    if saved == 0 {
         return Err(DevError::Refused(format!(
-            "cargo bench measured nothing into baseline '{baseline}' - no benchmark in {} \
-             matched the arguments after `--`; nothing saved",
+            "cargo bench saved nothing into baseline '{baseline}' from {}; nothing \
+             published. Check that the arguments after `--` match a benchmark",
             target.name
         )));
     }
-
-    // Written only after a run that measured something: a stamp for a baseline
-    // that doesn't exist would make a later comparison claim comparability it
-    // can't have.
-    stamp::write(home, baseline, &stamp::Stamp::capture(build_root))?;
-    output::bench_msg(&format!(
-        "saved baseline '{baseline}' - compare with `brokkr crit {} --compare {baseline} <other>`",
-        target.name
-    ));
-    Ok(())
+    // Written after the child and its checks, so nothing it did reaches the
+    // stamp; the writer replaces whatever stands at the path.
+    stamp::write_file(&Store::stamp_of(stage), stamp)?;
+    store.publish(baseline, exchange)?;
+    Ok(saved)
 }
 
-/// Criterion's data directory under the bench home (its `CRITERION_HOME`).
-fn criterion_dir(home: &Path) -> PathBuf {
-    home.join("criterion")
-}
-
-/// Create the bench home and criterion's data directory as real directories
-/// under the state root, then refuse the run if anything already in criterion's
-/// tree is a symlink. Criterion writes there by path and never makes a link
-/// itself, so a link there came from the checked-out tree and would send its
-/// writes outside the checkout. Covers links present before the run only: a
-/// benchmark name criterion leaves unsanitised, or a harness choosing its own
-/// output directory, is criterion's affair.
-fn prepare_criterion_home(home: &Path) -> Result<(), DevError> {
-    let dir = criterion_dir(home);
-    let state_root = home.parent().unwrap_or(home);
-    crate::clean::layout::store_dir_under(state_root, &dir)?;
-    // The stamp directory too, so a linked `stamps` refuses the run before
-    // criterion changes the baseline rather than after.
-    crate::clean::layout::store_dir_under(state_root, &home.join("stamps"))?;
-    let mut pending = vec![dir];
-    while let Some(next) = pending.pop() {
-        for entry in std::fs::read_dir(&next)? {
-            let entry = entry?;
-            let kind = entry.file_type()?;
-            if kind.is_symlink() {
-                return Err(DevError::Refused(format!(
-                    "{} is a symlink; criterion would write through it outside the \
-                     checkout. Remove it and run again",
-                    output::path(&entry.path())
-                )));
-            }
-            if kind.is_dir() {
-                pending.push(entry.path());
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Every `<baseline>/estimates.json` under `dir`, with its modification time:
-/// the files a `--save-baseline <baseline>` run writes, one per benchmark.
-/// Symlinks are not followed. An unreadable directory contributes nothing.
-fn saved_estimates(dir: &Path, baseline: &str) -> HashMap<PathBuf, Option<SystemTime>> {
-    let mut found = HashMap::new();
-    let mut pending = vec![dir.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.filter_map(Result::ok) {
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            if !kind.is_dir() {
-                continue;
-            }
-            let path = entry.path();
-            if entry.file_name() == baseline {
-                let estimates = path.join("estimates.json");
-                if let Ok(meta) = std::fs::metadata(&estimates) {
-                    found.insert(estimates, meta.modified().ok());
-                }
-            }
-            pending.push(path);
-        }
-    }
-    found
-}
-
-/// How many estimate files `after` holds that `before` did not, or holds
-/// with a different modification time.
-fn rewritten(
-    before: &HashMap<PathBuf, Option<SystemTime>>,
-    after: &HashMap<PathBuf, Option<SystemTime>>,
-) -> usize {
-    after
-        .iter()
-        .filter(|(path, modified)| before.get(*path) != Some(*modified))
-        .count()
+/// The two sides of `--compare` and the checkout their revisions name.
+struct Sides<'a> {
+    a: &'a str,
+    b: &'a str,
+    git_root: &'a Path,
 }
 
 /// Diff two stored baselines without sampling.
 fn compare_baselines(
-    home: &Path,
+    store: &Store,
     build_root: &Path,
     target: &BenchTarget,
-    a: &str,
-    b: &str,
+    sides: &Sides<'_>,
     args: &CritArgs,
     lock: &crate::lockfile::LockGuard,
 ) -> Result<(), DevError> {
-    let a = &resolve_stored_baseline(home, build_root, a)?;
-    let b = &resolve_stored_baseline(home, build_root, b)?;
-    check_environments(home, a, b, args.lenient)?;
+    // Criterion modes that run or list benchmarks instead of comparing, and
+    // baseline flags that would override the ones brokkr sets, would make a
+    // successful exit mean something other than a comparison.
+    if let Some(flag) = args.args.iter().find(|a| {
+        let flag = a.split_once('=').map_or(a.as_str(), |(f, _)| f);
+        COMPARE_OVERRIDES.contains(&flag)
+    }) {
+        return Err(DevError::Refused(format!(
+            "`{flag}` after `--` would stop --compare from comparing the stored baselines"
+        )));
+    }
+    // Resolved under the lock, so no measuring run publishes in between.
+    let (a, source_a) = resolve_stored_baseline(store, sides.git_root, sides.a)?;
+    let (b, source_b) = resolve_stored_baseline(store, sides.git_root, sides.b)?;
+    check_environments((&a, &source_a), (&b, &source_b), args.lenient)?;
 
-    // `--load-baseline` supplies the *new* side from storage; `--baseline` is
-    // the reference. So `--compare A B` reads "B against A", matching the
-    // argument order of `brokkr results --compare`.
-    let mut criterion_args = vec![
-        "--load-baseline".to_owned(),
-        b.to_owned(),
-        "--baseline".to_owned(),
-        a.to_owned(),
-    ];
-    criterion_args.extend(args.args.iter().cloned());
+    let stage = store.fresh_stage()?;
+    let result = (|| {
+        let results_a = store::project(&source_a.criterion_root(), &a)?;
+        let results_b = store::project(&source_b.criterion_root(), &b)?;
+        // Criterion takes `BENCH/brokkr-a` existing to mean side A has a
+        // result for `BENCH`. A benchmark whose own path has a component of
+        // that name would create the directory for another benchmark and
+        // let a comparison pass without its reference.
+        if let Some(clash) = results_a.iter().chain(&results_b).find(|r| {
+            r.bench()
+                .components()
+                .any(|c| c.as_os_str() == SIDE_A || c.as_os_str() == SIDE_B)
+        }) {
+            return Err(DevError::Refused(format!(
+                "benchmark path {} uses a name brokkr reserves for comparing ({SIDE_A}, \
+                 {SIDE_B}); these baselines cannot be compared through brokkr",
+                output::path(clash.bench())
+            )));
+        }
+        let mut plan: Vec<_> = results_a.iter().map(|r| (r, SIDE_A)).collect();
+        plan.extend(results_b.iter().map(|r| (r, SIDE_B)));
+        store::place(&Store::criterion_of(&stage), &plan)?;
 
-    output::bench_msg(&format!("comparing '{b}' against '{a}' (no sampling)"));
-    cargo_bench(home, build_root, target, &criterion_args, lock)
+        // `--load-baseline` supplies the *new* side from storage; `--baseline`
+        // is the reference. So `--compare A B` reads "B against A", matching
+        // the argument order of `brokkr results --compare`.
+        let mut criterion_args = vec![
+            "--load-baseline".to_owned(),
+            SIDE_B.to_owned(),
+            "--baseline".to_owned(),
+            SIDE_A.to_owned(),
+        ];
+        criterion_args.extend(args.args.iter().cloned());
+        let launch = prepare_bench(
+            &Store::criterion_of(&stage),
+            build_root,
+            target,
+            &criterion_args,
+        )?;
+        stamp::check_criterion_home(
+            build_root,
+            crate::rustflags::EffectiveEnv::full(launch.inputs.env()),
+        )?;
+        output::bench_msg(&format!(
+            "comparing '{b}' ({SIDE_B}) against '{a}' ({SIDE_A}) (no sampling)"
+        ));
+        run_bench(&launch, build_root, lock)
+    })();
+    store.discard_stage();
+    result
 }
 
-/// The recorded baseline `name` refers to.
+/// The recorded baseline `name` refers to, and where it is.
 ///
-/// An exact label wins. A revision looks up the full object id first, then
-/// historical labels that uniquely abbreviate that object in this repo.
-fn resolve_stored_baseline(home: &Path, build_root: &Path, name: &str) -> Result<String, DevError> {
-    stamp::validate_label(name)?;
-    if stamp::stamp_path(home, name).exists() {
-        return Ok(name.to_owned());
+/// An exact label wins, in either layout. A revision, read in the invoking
+/// checkout, looks up the full object id first, then historical labels that
+/// uniquely abbreviate that object in this repo.
+fn resolve_stored_baseline(
+    store: &Store,
+    git_root: &Path,
+    name: &str,
+) -> Result<(String, Source), DevError> {
+    // Only a spelling that can be a label is looked up as one; a revision
+    // such as `feature/x` goes straight to Git.
+    if stamp::validate_label(name).is_ok()
+        && let Some(source) = store.lookup(name)?
+    {
+        return Ok((name.to_owned(), source));
     }
     let missing = || {
         DevError::Refused(format!(
             "no baseline '{name}' recorded; `brokkr crit --baselines` lists what exists"
         ))
     };
-    let Ok(commit) = crate::git::resolve_commit(build_root, name) else {
+    let Ok(commit) = crate::git::resolve_commit(git_root, name) else {
         return Err(missing());
     };
-    if stamp::stamp_path(home, commit.as_str()).exists() {
-        return Ok(commit.as_str().to_owned());
+    if let Some(source) = store.lookup(commit.as_str())? {
+        return Ok((commit.as_str().to_owned(), source));
     }
     let short = commit.short();
-    if stamp::stamp_path(home, short.as_str()).exists()
-        && crate::git::uniquely_abbreviates(build_root, short.as_str(), &commit)
+    if crate::git::uniquely_abbreviates(git_root, short.as_str(), &commit)
+        && let Some(source) = store.lookup(short.as_str())?
     {
-        return Ok(short.as_str().to_owned());
+        return Ok((short.as_str().to_owned(), source));
     }
-    let legacy: Vec<String> = stored_baseline_names(home)
+    let legacy: Vec<String> = store
+        .names()
         .into_iter()
         .filter(|n| {
             n.len() >= 4
                 && n.bytes().all(|b| b.is_ascii_hexdigit())
                 && n.as_str() != short.as_str()
                 && commit.as_str().starts_with(n.as_str())
-                && crate::git::uniquely_abbreviates(build_root, n, &commit)
+                && crate::git::uniquely_abbreviates(git_root, n, &commit)
         })
         .collect();
     match legacy.as_slice() {
-        [one] => Ok(one.clone()),
+        [one] => match store.lookup(one)? {
+            Some(source) => Ok((one.clone(), source)),
+            None => Err(missing()),
+        },
         [] => Err(missing()),
         many => Err(DevError::Refused(format!(
             "'{name}' matches several recorded baselines ({}); name one exactly",
@@ -420,36 +532,26 @@ fn resolve_stored_baseline(home: &Path, build_root: &Path, name: &str) -> Result
     }
 }
 
-/// Every baseline name with a stamp on disk, unsorted.
-fn stored_baseline_names(home: &Path) -> Vec<String> {
-    match std::fs::read_dir(home.join("stamps")) {
-        Ok(entries) => entries
-            .filter_map(Result::ok)
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                name.strip_suffix(".txt").map(str::to_owned)
-            })
-            .collect(),
-        Err(_) => Vec::new(),
-    }
-}
-
 /// Refuse a comparison across differing build environments.
 ///
-/// Fails closed: the caller has already established that both stamps exist,
-/// so a stamp that cannot be read now (permissions, I/O, removed in between)
-/// is a comparability question left unanswered, not a pass. `--lenient`
-/// downgrades that to a warning exactly as it does a mismatch.
-fn check_environments(home: &Path, a: &str, b: &str, lenient: bool) -> Result<(), DevError> {
-    let read = |name: &str| -> Result<stamp::Stamp, DevError> {
-        stamp::read(home, name)?.ok_or_else(|| {
+/// Fails closed: both sources were found, so a stamp that cannot be read now
+/// (permissions, I/O, malformed, missing) is a comparability question left
+/// unanswered, not a pass. `--lenient` downgrades that to a warning exactly
+/// as it does a mismatch.
+fn check_environments(
+    (a, source_a): (&str, &Source),
+    (b, source_b): (&str, &Source),
+    lenient: bool,
+) -> Result<(), DevError> {
+    let read = |name: &str, source: &Source| -> Result<stamp::Stamp, DevError> {
+        source.read_stamp()?.ok_or_else(|| {
             DevError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
-                format!("baseline stamp for '{name}' disappeared before it could be read"),
+                format!("baseline '{name}' has no stamp"),
             ))
         })
     };
-    let (sa, sb) = match (read(a), read(b)) {
+    let (sa, sb) = match (read(a, source_a), read(b, source_b)) {
         (Ok(sa), Ok(sb)) => (sa, sb),
         (Err(e), _) | (_, Err(e)) => {
             if lenient {
@@ -512,7 +614,7 @@ fn resolve_baseline_name(
 ) -> Result<String, DevError> {
     if let Some(name) = &args.name {
         stamp::validate_label(name)?;
-        stamp::validate_record_label(name)?;
+        stamp::validate_record_label(name, false)?;
         return Ok(name.clone());
     }
     if let Some(commit) = pinned_commit {
@@ -571,47 +673,48 @@ fn is_dirty(
 }
 
 /// Print the recorded baselines and the environment each was taken under.
-fn list_baselines(home: &Path) -> Result<(), DevError> {
-    let mut names = stored_baseline_names(home);
+/// Unlocked and best effort: a run publishing meanwhile can be missed.
+fn list_baselines(store: &Store) {
+    let names = store.names();
     if names.is_empty() {
         output::run_msg("no baselines recorded; `brokkr crit <target>` measures one");
-        return Ok(());
+        return;
     }
-    names.sort();
 
     let mut msg = format!("{} baselines:\n", names.len());
     for name in &names {
-        let summary = match stamp::read(home, name) {
+        let summary = match store.lookup(name).and_then(|s| match s {
+            Some(source) => source.read_stamp(),
+            None => Ok(None),
+        }) {
             Ok(Some(s)) => s.render().lines().collect::<Vec<_>>().join(", "),
-            Ok(None) => String::new(),
+            Ok(None) => "(no stamp)".to_owned(),
             Err(e) => format!("(unreadable: {e})"),
         };
         msg.push_str(&format!("  {name}  {summary}\n"));
     }
     output::run_msg(msg.trim_end());
-    Ok(())
 }
 
-/// Spawn `cargo bench` with stdio inherited and `CRITERION_HOME` pointed at
-/// brokkr's store.
-///
-/// Goes through the protected passthrough runner, not a bare `Command`: a bench
-/// is the longest-running child brokkr spawns, so it is the worst one to leave
-/// unkillable. Without this the cargo PID never reaches the lockfile, so
-/// `brokkr lock` can't show it and `kill --hard` can't target it, and a SIGTERM
-/// to brokkr orphans a benchmark that then runs on unattended.
-fn cargo_bench(
-    home: &Path,
+/// One `cargo bench`, prepared once: its arguments and the frozen
+/// environment both the stamp and the spawn read, `[cargo_env]` evaluated
+/// with them.
+struct BenchLaunch {
+    args: Vec<String>,
+    inputs: CargoInputs,
+    // Covers the `[cargo_env]` evaluation as well as the run.
+    _interrupts: crate::shutdown::SigtermGuard,
+}
+
+fn prepare_bench(
+    criterion_home: &Path,
     build_root: &Path,
     target: &BenchTarget,
     criterion_args: &[String],
-    lock: &crate::lockfile::LockGuard,
-) -> Result<(), DevError> {
-    prepare_criterion_home(home)?;
-
+) -> Result<BenchLaunch, DevError> {
     let mut env = vec![(
-        "CRITERION_HOME".into(),
-        criterion_dir(home).display().to_string(),
+        stamp::CRITERION_HOME.into(),
+        criterion_home.display().to_string(),
     )];
     env.extend(crate::build_purpose::environment::worktree_env(build_root)?);
     let shape = crate::build_purpose::resolve(crate::build_purpose::Request {
@@ -630,26 +733,48 @@ fn cargo_bench(
         cargo_args.push("--".into());
         cargo_args.extend(criterion_args.iter().cloned());
     }
-
-    output::build_msg(&format!("cargo {}", cargo_args.join(" ")));
-
     if let Some((_, dir)) = shape.env.iter().find(|(key, _)| key == "CARGO_TARGET_DIR") {
         output::detail(&format!("isolating worktree build target dir -> {dir}"));
     }
-    let env: Vec<(&str, &str)> = shape
-        .env
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
+    let interrupts = crate::shutdown::SigtermGuard::install();
+    let inputs = CargoInputs::prepare(&cargo_args, build_root, &shape.env)?;
+    // `[cargo_env]` may name the variable too; criterion must get the home
+    // brokkr staged and checked, or it writes or reads somewhere else.
+    let frozen = crate::rustflags::EffectiveEnv::full(inputs.env()).get_os(stamp::CRITERION_HOME);
+    if frozen.as_deref() != Some(criterion_home.as_os_str()) {
+        return Err(DevError::Refused(format!(
+            "[cargo_env] sets or removes {}; criterion would not use the baseline home \
+             brokkr prepared. Remove that entry",
+            stamp::CRITERION_HOME
+        )));
+    }
+    Ok(BenchLaunch {
+        args: cargo_args,
+        inputs,
+        _interrupts: interrupts,
+    })
+}
 
-    let arg_refs: Vec<&str> = cargo_args.iter().map(String::as_str).collect();
-    let out = output::run_passthrough_in(
-        "cargo",
+/// Spawn the prepared `cargo bench` with stdio inherited.
+///
+/// Goes through the protected passthrough runner, not a bare `Command`: a bench
+/// is the longest-running child brokkr spawns, so it is the worst one to leave
+/// unkillable. Without this the cargo PID never reaches the lockfile, so
+/// `brokkr lock` can't show it and `kill --hard` can't target it, and a SIGTERM
+/// to brokkr orphans a benchmark that then runs on unattended.
+fn run_bench(
+    launch: &BenchLaunch,
+    build_root: &Path,
+    lock: &crate::lockfile::LockGuard,
+) -> Result<(), DevError> {
+    output::build_msg(&format!("cargo {}", launch.args.join(" ")));
+    let arg_refs: Vec<&str> = launch.args.iter().map(String::as_str).collect();
+    let out = output::child::run_passthrough_full_env(
+        Path::new("cargo"),
         &arg_refs,
-        Some(build_root),
-        &env,
-        output::SpawnProfile::Cargo { phase: None },
-        Some(lock),
+        build_root,
+        launch.inputs.env(),
+        lock,
     )?;
     let Some(code) = out.failed_code(crate::output::child::Exits::SUCCESS) else {
         return Ok(());
@@ -666,6 +791,19 @@ fn cargo_bench(
 mod tests {
     use super::*;
 
+    fn args(name: Option<&str>) -> CritArgs {
+        CritArgs {
+            target: Some("sample".into()),
+            commit: name.is_none().then(|| "sample-ref".into()),
+            compare: None,
+            baselines: false,
+            name: name.map(str::to_owned),
+            lenient: false,
+            replace: false,
+            args: Vec::new(),
+        }
+    }
+
     #[test]
     fn colliding_short_ids_get_distinct_automatic_baseline_names() {
         let first: crate::git::Commit = format!("012345678{}", "a".repeat(31))
@@ -676,72 +814,11 @@ mod tests {
             .expect("second id");
         assert_eq!(first.short(), second.short());
 
-        let args = CritArgs {
-            target: Some("sample".into()),
-            commit: Some("sample-ref".into()),
-            compare: None,
-            baselines: false,
-            name: None,
-            lenient: false,
-            args: Vec::new(),
-        };
         for commit in [&first, &second] {
-            let name = resolve_baseline_name(Path::new("."), &[], None, &args, Some(commit))
+            let name = resolve_baseline_name(Path::new("."), &[], None, &args(None), Some(commit))
                 .expect("automatic baseline name");
             assert_eq!(name, commit.as_str());
         }
-    }
-
-    fn estimate(dir: &Path, bench: &str, baseline: &str) -> PathBuf {
-        let path = dir.join(bench).join(baseline).join("estimates.json");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, b"{}").unwrap();
-        path
-    }
-
-    #[test]
-    fn a_link_anywhere_in_criterions_tree_refuses_the_run() {
-        let state = crate::test_scratch::scratch("crit_cmd", "criterion_links");
-        let home = state.join("bench");
-        prepare_criterion_home(&home).unwrap();
-        estimate(&criterion_dir(&home), "group/bench", "abc123");
-        prepare_criterion_home(&home).unwrap();
-
-        let elsewhere = state.join("elsewhere");
-        std::fs::create_dir(&elsewhere).unwrap();
-        let leaf = criterion_dir(&home).join("group/bench/abc123/estimates.json");
-        std::fs::remove_file(&leaf).unwrap();
-        std::os::unix::fs::symlink(elsewhere.join("estimates.json"), &leaf).unwrap();
-        assert!(matches!(
-            prepare_criterion_home(&home),
-            Err(DevError::Refused(_))
-        ));
-        std::fs::remove_file(&leaf).unwrap();
-
-        let group = criterion_dir(&home).join("linked");
-        std::os::unix::fs::symlink(&elsewhere, &group).unwrap();
-        assert!(matches!(
-            prepare_criterion_home(&home),
-            Err(DevError::Refused(_))
-        ));
-        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
-    }
-
-    /// A linked `stamps` refuses before criterion runs, not only when the
-    /// stamp is written after it.
-    #[test]
-    fn a_linked_stamps_directory_refuses_the_run_before_criterion() {
-        let state = crate::test_scratch::scratch("crit_cmd", "stamps_link");
-        let home = state.join("bench");
-        std::fs::create_dir(&home).unwrap();
-        let elsewhere = state.join("elsewhere");
-        std::fs::create_dir(&elsewhere).unwrap();
-        std::os::unix::fs::symlink(&elsewhere, home.join("stamps")).unwrap();
-        assert!(matches!(
-            prepare_criterion_home(&home),
-            Err(DevError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput
-        ));
-        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
     }
 
     /// `--name` caps a new recording at 200 bytes, while a longer label already
@@ -749,62 +826,83 @@ mod tests {
     #[test]
     fn the_label_cap_binds_new_recordings_only() {
         let long = "a".repeat(201);
-        let args = |name: &str| CritArgs {
-            target: Some("sample".into()),
-            commit: None,
-            compare: None,
-            baselines: false,
-            name: Some(name.into()),
-            lenient: false,
-            args: Vec::new(),
-        };
         let at_limit = "a".repeat(200);
         assert_eq!(
-            resolve_baseline_name(Path::new("."), &[], None, &args(&at_limit), None).unwrap(),
+            resolve_baseline_name(Path::new("."), &[], None, &args(Some(&at_limit)), None).unwrap(),
             at_limit
         );
         assert!(matches!(
-            resolve_baseline_name(Path::new("."), &[], None, &args(&long), None),
+            resolve_baseline_name(Path::new("."), &[], None, &args(Some(&long)), None),
             Err(DevError::Refused(_))
         ));
 
-        let home = crate::test_scratch::scratch("crit_cmd", "long_label");
-        stamp::write(
-            &home.join("bench"),
-            &long,
-            &stamp::Stamp::parse("rustc=1\n"),
+        let state = crate::test_scratch::scratch("crit_cmd", "long_label");
+        let home = state.join("bench").join("labels").join(&long);
+        std::fs::create_dir_all(&home).unwrap();
+        stamp::write_file(
+            &Store::stamp_of(&home),
+            &stamp::Stamp::parse("rustc=1\n").unwrap(),
         )
         .unwrap();
-        assert_eq!(
-            resolve_stored_baseline(&home.join("bench"), Path::new("."), &long).unwrap(),
-            long
-        );
+        let store = Store::new(state.join("bench"));
+        let (found, _) = resolve_stored_baseline(&store, Path::new("."), &long).unwrap();
+        assert_eq!(found, long);
     }
 
-    /// A run whose filter matched nothing writes no estimates, so nothing
-    /// counts as measured, while another baseline's files and an older copy of
-    /// this one are not mistaken for this run's work.
+    /// An operator label cannot take a full commit id or a directory
+    /// criterion writes itself.
     #[test]
-    fn only_estimates_this_run_wrote_count_as_measured() {
-        let dir = crate::test_scratch::scratch("crit_cmd", "measured");
-        estimate(&dir, "group/old_bench", "abc123");
-        estimate(&dir, "group/other", "def456");
-        let before = saved_estimates(&dir, "abc123");
-        assert_eq!(before.len(), 1);
+    fn an_operator_label_cannot_claim_an_automatic_name() {
+        for bad in ["a".repeat(40), "new".to_owned(), "change".to_owned()] {
+            assert!(matches!(
+                resolve_baseline_name(Path::new("."), &[], None, &args(Some(&bad)), None),
+                Err(DevError::Refused(_))
+            ));
+        }
+    }
 
-        // An unmatched filter: nothing written.
-        assert_eq!(rewritten(&before, &saved_estimates(&dir, "abc123")), 0);
+    /// A label only the older layout holds, or one with no stamp, is refused
+    /// unless replaced; a readable one merges.
+    #[test]
+    fn extension_refuses_what_a_stamp_cannot_cover() {
+        let state = crate::test_scratch::scratch("crit_cmd", "extension");
+        let home = state.join("bench");
+        let store = Store::new(home.clone());
+        assert!(matches!(
+            plan_extension(&store, "x", false).unwrap(),
+            Extend::Fresh { exchange: false }
+        ));
 
-        // A matched one: a new benchmark appears and the old one is rewritten.
-        estimate(&dir, "group/new_bench", "abc123");
-        let old = dir.join("group/old_bench/abc123/estimates.json");
-        let later = SystemTime::now() + std::time::Duration::from_secs(5);
-        std::fs::File::options()
-            .write(true)
-            .open(&old)
-            .unwrap()
-            .set_modified(later)
-            .unwrap();
-        assert_eq!(rewritten(&before, &saved_estimates(&dir, "abc123")), 2);
+        std::fs::create_dir_all(home.join("stamps")).unwrap();
+        std::fs::write(home.join("stamps/old.txt"), "k=1\n").unwrap();
+        assert!(matches!(
+            plan_extension(&store, "old", false),
+            Err(DevError::Refused(_))
+        ));
+        assert!(matches!(
+            plan_extension(&store, "old", true).unwrap(),
+            Extend::Fresh { exchange: false }
+        ));
+
+        std::fs::create_dir_all(home.join("labels/bare")).unwrap();
+        assert!(matches!(
+            plan_extension(&store, "bare", false),
+            Err(DevError::Refused(_))
+        ));
+        assert!(matches!(
+            plan_extension(&store, "bare", true).unwrap(),
+            Extend::Fresh { exchange: true }
+        ));
+
+        std::fs::write(home.join("labels/bare/stamp.txt"), "k=1\n").unwrap();
+        assert!(matches!(
+            plan_extension(&store, "bare", false).unwrap(),
+            Extend::Merge { .. }
+        ));
+        std::fs::write(home.join("labels/bare/stamp.txt"), "garbage\n").unwrap();
+        assert!(matches!(
+            plan_extension(&store, "bare", false),
+            Err(DevError::Refused(_))
+        ));
     }
 }

@@ -904,7 +904,8 @@ pub(crate) struct ManCmd {
 // `brokkr crit`'s arguments; see `Command::Crit`.
 #[derive(Args)]
 pub(crate) struct CritCmd {
-    /// Bench target to run. Omit for the index.
+    /// Bench target to run, or PACKAGE/TARGET when several packages share
+    /// the name. Omit for the index.
     #[arg(value_name = "TARGET")]
     pub(crate) target: Option<String>,
 
@@ -931,6 +932,11 @@ pub(crate) struct CritCmd {
     /// instead of refusing.
     #[arg(long)]
     pub(crate) lenient: bool,
+
+    /// Start the baseline afresh with this run's measurements alone,
+    /// replacing what it held once the run has saved something.
+    #[arg(long, conflicts_with_all = ["compare", "baselines"])]
+    pub(crate) replace: bool,
 
     /// Arguments forwarded verbatim to the criterion harness
     /// (`--sample-size`, `--measurement-time`, `--noise-threshold`, ...).

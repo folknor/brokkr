@@ -49,11 +49,15 @@ pub struct Stamp {
 }
 
 impl Stamp {
-    /// Read the current environment.
+    /// Read the environment of the `cargo bench` about to launch.
     ///
-    /// Called under the global lock, after tree policy, so the `-vV` comes
-    /// from the toolchain the bench's cargo selects.
-    pub fn capture(build_root: &Path) -> Self {
+    /// Called under the global lock, after tree policy and before the run,
+    /// with `env` the frozen environment that launch spawns with, so the
+    /// `-vV`, the flag variables and the config record all describe the
+    /// invocation that builds the measured code. Refuses a value a stamp line
+    /// cannot carry exactly, and a Cargo config that forces `CRITERION_HOME`
+    /// away from the home brokkr checked.
+    pub fn capture(build_root: &Path, env: EffectiveEnv<'_>) -> Result<Self, DevError> {
         let mut fields = BTreeMap::new();
 
         // The compiler identity is the `-vV` of the chain Cargo runs: the
@@ -62,11 +66,12 @@ impl Stamp {
         // stamps written before recorded the directory-selected `rustc` as
         // `rustc`, `host` and `rustc_commit`: a field one side lacks is no
         // difference, so an old stamp and a new one leave compiler identity
-        // unjudged rather than comparing two different observations. The
-        // probe sees no bench invocation environment (`CRITERION_HOME`,
-        // worktree overrides), as the config record below does not.
-        let env = EffectiveEnv::new(&[]);
-        let info = crate::rustflags::read_config_files_under(build_root, env).and_then(|files| {
+        // unjudged rather than comparing two different observations.
+        let files = crate::rustflags::read_config_files_under(build_root, env);
+        if let Ok(files) = &files {
+            refuse_forced_criterion_home(files)?;
+        }
+        let info = files.and_then(|files| {
             let config_env = rustflags::merged_config_env(&files)?;
             crate::target_platform::CargoProbe::new(build_root, env, &files, &config_env)?.version()
         });
@@ -90,13 +95,15 @@ impl Stamp {
         // such, so unset against set is a difference rather than a field one
         // side lacks.
         for var in ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"] {
-            let val = std::env::var_os(var)
-                .map_or_else(|| UNSET.to_owned(), |v| v.to_string_lossy().into_owned());
+            let val = match env.get_os(var) {
+                None => UNSET.to_owned(),
+                Some(v) => recordable(var, v)?,
+            };
             fields.insert(var.to_lowercase(), val);
         }
-        record_cargo_configs(&mut fields, build_root, EffectiveEnv::new(&[]));
+        record_cargo_configs(&mut fields, build_root, env);
 
-        Self { fields }
+        Ok(Self { fields })
     }
 
     /// Serialise to the `key=value` form brokkr uses elsewhere for machine
@@ -109,17 +116,43 @@ impl Stamp {
         out
     }
 
-    /// Parse a stamp file back. Unparseable lines are skipped rather than
-    /// fatal: a stamp is advisory metadata, and a corrupt one should not make
-    /// an otherwise-usable baseline unreadable.
-    pub fn parse(text: &str) -> Self {
+    /// Parse a stamp file back, strictly. `render` never writes an empty
+    /// stamp, a line without `=`, an empty key or a repeated key, so any of
+    /// them means the file is not a stamp brokkr wrote, and a stamp that
+    /// compares on nothing would pass every comparison. Values are taken as
+    /// written, untrimmed, so what was captured is what compares. No schema
+    /// version is recorded: absence is an explicit value, and a stamp
+    /// written before a key existed simply lacks it and stays comparable.
+    pub fn parse(text: &str) -> Result<Self, String> {
         let mut fields = BTreeMap::new();
         for line in text.lines() {
-            if let Some((k, v)) = line.split_once('=') {
-                fields.insert(k.trim().to_owned(), v.trim().to_owned());
+            let Some((k, v)) = line.split_once('=') else {
+                return Err(format!("line {line:?} is not key=value"));
+            };
+            if k.is_empty() {
+                return Err(format!("line {line:?} has an empty key"));
+            }
+            if fields.insert(k.to_owned(), v.to_owned()).is_some() {
+                return Err(format!("key {k:?} appears twice"));
             }
         }
-        Self { fields }
+        if fields.is_empty() {
+            return Err("the stamp records nothing".into());
+        }
+        Ok(Self { fields })
+    }
+
+    /// The fields of `self` that `other` does not record with the same value:
+    /// `(key, mine, theirs)`, `theirs` `None` when `other` lacks the key.
+    /// Empty exactly when every reading of `self` also holds for `other`,
+    /// which is what lets measurements under `other` join a label `self`
+    /// describes without making it claim anything false.
+    pub fn unmet_by(&self, other: &Self) -> Vec<(String, String, Option<String>)> {
+        self.fields
+            .iter()
+            .filter(|(k, mine)| other.fields.get(*k) != Some(*mine))
+            .map(|(k, mine)| (k.clone(), mine.clone(), other.fields.get(k).cloned()))
+            .collect()
     }
 
     /// Fields present in both stamps whose values disagree.
@@ -146,6 +179,59 @@ const UNSET: &str = "(unset)";
 /// The value of a config file that does not exist.
 const ABSENT: &str = "(absent)";
 
+/// The variable that points criterion at its baseline store.
+pub const CRITERION_HOME: &str = "CRITERION_HOME";
+
+/// Refuse a Cargo config whose `[env]` forces `CRITERION_HOME`: criterion
+/// would then write and read baselines outside the home whose stamps brokkr
+/// checked. A plain entry only fills a hole, and brokkr always sets the
+/// variable. A config that cannot be read decides nothing here; Cargo
+/// reports it.
+pub fn check_criterion_home(build_root: &Path, env: EffectiveEnv<'_>) -> Result<(), DevError> {
+    match crate::rustflags::read_config_files_under(build_root, env) {
+        Ok(files) => refuse_forced_criterion_home(&files),
+        Err(_) => Ok(()),
+    }
+}
+
+fn refuse_forced_criterion_home(files: &[(PathBuf, toml::Table)]) -> Result<(), DevError> {
+    let Ok(config_env) = rustflags::merged_config_env(files) else {
+        return Ok(());
+    };
+    if config_env
+        .iter()
+        .any(|entry| entry.key == CRITERION_HOME && entry.force)
+    {
+        return Err(DevError::Refused(format!(
+            "a cargo config [env] forces {CRITERION_HOME}; criterion would write and read \
+             baselines outside the store brokkr checks. Remove the entry"
+        )));
+    }
+    Ok(())
+}
+
+/// An environment value as a stamp line records it, or a refusal when the
+/// line could not carry it exactly: not UTF-8 (a lossy form would let two
+/// different values compare equal), a line break (it would split the line),
+/// or the spelling of a recorded absence.
+fn recordable(var: &str, value: std::ffi::OsString) -> Result<String, DevError> {
+    let refuse = |why: &str| {
+        Err(DevError::Refused(format!(
+            "{var} {why}, which a baseline stamp cannot record exactly; unset or fix it"
+        )))
+    };
+    let Ok(value) = value.into_string() else {
+        return refuse("is not UTF-8");
+    };
+    if value.contains(['\n', '\r']) {
+        return refuse("contains a line break");
+    }
+    if value == UNSET || value == ABSENT {
+        return refuse(&format!("is literally {value}"));
+    }
+    Ok(value)
+}
+
 /// Record the config locations for cargo's working directory and env.
 fn record_cargo_configs(
     fields: &mut BTreeMap<String, String>,
@@ -163,7 +249,10 @@ fn record_cargo_configs(
         }
     }
     // Depth pairs corresponding locations across baselines even when one
-    // side has fewer configs. Only the build root has a comparable absence.
+    // side has fewer configs. Only the build root has a comparable absence:
+    // a `--commit` worktree's parent directories are not the live tree's,
+    // so an ancestor's absence is no reading, and pairing by path instead
+    // would compare nothing across the two.
     for (depth, dir) in cwd.ancestors().enumerate() {
         record_config(
             fields,
@@ -269,8 +358,6 @@ fn relative_include_path(dir: &Path, included: &Path) -> PathBuf {
 /// user's own shell either way - but both quietly relocate a store the rest of
 /// the command assumes it owns, and `--baselines` would then list a baseline
 /// whose data is not where it says.
-///
-/// Same rule and same reasoning as `artefacts::validate_test_id`.
 pub fn validate_label(label: &str) -> Result<(), DevError> {
     if label.is_empty() {
         return Err(DevError::Refused("baseline name is empty".into()));
@@ -293,81 +380,92 @@ pub fn validate_label(label: &str) -> Result<(), DevError> {
     Ok(())
 }
 
-/// The longest baseline name a new recording takes, in bytes. The stamp is
-/// staged as `.NAME.txt.tmp-PID-N` beside its final name, at most 41 bytes
-/// over the name, and refusing here, before criterion runs, never leaves
-/// fresh measurements beside a stamp that could not be staged. Only new
-/// recordings are capped, so a longer existing baseline still compares.
+/// The longest baseline name a new recording takes, in bytes. A name is a
+/// directory under the label store and, in the older layout, the stem of a
+/// stamp staged as `.NAME.txt.tmp-PID-N`; refusing here, before criterion
+/// runs, keeps every name a recording makes representable in both. Only
+/// new recordings are capped, so a longer existing baseline still compares.
 const RECORD_LABEL_LIMIT: usize = 200;
 
-/// Refuse a name too long to stage its stamp under; see [`RECORD_LABEL_LIMIT`].
-pub fn validate_record_label(label: &str) -> Result<(), DevError> {
+/// Names criterion itself writes beside a saved baseline (`new` is the
+/// scratch every run rewrites, `change` and `report` its comparison and
+/// report output), so a baseline of that name would be overwritten by runs
+/// saving other names, or mistaken for one.
+const CRITERION_DIRS: [&str; 3] = ["new", "change", "report"];
+
+/// Refuse a name a new recording cannot take: too long (see
+/// [`RECORD_LABEL_LIMIT`]), one of criterion's own directory names, or, as an
+/// operator `--name`, a full-length Git object id, which only an automatic
+/// recording of that commit may claim. `automatic` is true for the name
+/// brokkr derived from a commit.
+pub fn validate_record_label(label: &str, automatic: bool) -> Result<(), DevError> {
     if label.len() > RECORD_LABEL_LIMIT {
         return Err(DevError::Refused(format!(
             "baseline name is {} bytes; a new baseline takes at most {RECORD_LABEL_LIMIT}",
             label.len()
         )));
     }
+    if CRITERION_DIRS.contains(&label) {
+        return Err(DevError::Refused(format!(
+            "baseline name '{label}' is a directory criterion writes itself; pick another"
+        )));
+    }
+    let object_id = matches!(label.len(), 40 | 64) && label.bytes().all(|b| b.is_ascii_hexdigit());
+    if object_id && !automatic {
+        return Err(DevError::Refused(format!(
+            "'{label}' is spelled as a full commit id, which names the automatic baseline of \
+             that commit; pick a label of your own"
+        )));
+    }
     Ok(())
 }
 
-/// Where a baseline's stamp lives. Keyed by baseline name alone, matching
-/// criterion's own scoping: a baseline name spans every bench in a run.
-pub fn stamp_path(crit_home: &Path, baseline: &str) -> PathBuf {
-    crit_home.join("stamps").join(format!("{baseline}.txt"))
-}
-
-/// Write a stamp, creating the directory.
-pub fn write(crit_home: &Path, baseline: &str, stamp: &Stamp) -> Result<(), DevError> {
-    let path = stamp_path(crit_home, baseline);
-    // Real directories from the state root down: a linked `stamps` or `bench`
-    // would send the stamp outside the checkout.
-    crate::clean::layout::store_dir_under(
-        crit_home.parent().unwrap_or(crit_home),
-        &crit_home.join("stamps"),
-    )?;
+/// Write a stamp file atomically. The caller has made its directory real
+/// from the state root down.
+pub fn write_file(path: &Path, stamp: &Stamp) -> Result<(), DevError> {
     let text = stamp.render();
     // Never write a stamp the next `read` would refuse for its size.
     if text.len() as u64 > STAMP_LIMIT {
         return Err(DevError::Config(format!(
             "baseline stamp would exceed {STAMP_LIMIT} bytes; not writing {}",
-            crate::output::path(&path)
+            crate::output::path(path)
         )));
     }
     // Atomic, so a kill never leaves a torn stamp `read` would parse, and
     // without following a final symlink: the stamp store is brokkr's own, so
     // a link a checked-out tree put there is replaced, its target untouched.
-    crate::atomic_write::replace_no_follow_logged(&path, text.as_bytes())?;
+    crate::atomic_write::replace_no_follow_logged(path, text.as_bytes())?;
     Ok(())
 }
 
 /// The largest stamp `read` accepts and `write` produces.
 const STAMP_LIMIT: u64 = 1024 * 1024;
 
-/// Read a stamp. `Ok(None)` when none was recorded; any other failure to read
-/// it is an error, so a caller gating on the stamp cannot mistake "could not
-/// read" for "nothing to compare".
-pub fn read(crit_home: &Path, baseline: &str) -> Result<Option<Stamp>, DevError> {
-    let path = stamp_path(crit_home, baseline);
+/// Read a stamp file. `Ok(None)` when none was recorded; any other failure to
+/// read or parse it is an error, so a caller gating on the stamp cannot
+/// mistake "could not read" for "nothing to compare".
+pub fn read_file(path: &Path) -> Result<Option<Stamp>, DevError> {
     // Stamps sit under the checkout's `.brokkr`, which a checked-out tree can
     // supply, so the read is type-checked and bounded.
     let read =
-        crate::fs_probe::read_regular(&path, crate::fs_probe::LeafSymlinks::Follow, STAMP_LIMIT)
+        crate::fs_probe::read_regular(path, crate::fs_probe::LeafSymlinks::Follow, STAMP_LIMIT)
             .and_then(|bytes| {
                 let bytes = bytes.ok_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::InvalidData, "not a regular file")
                 })?;
-                String::from_utf8(bytes)
+                let text = String::from_utf8(bytes)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                Stamp::parse(&text)
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
             });
     match read {
-        Ok(t) => Ok(Some(Stamp::parse(&t))),
+        Ok(stamp) => Ok(Some(stamp)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(DevError::Io(std::io::Error::new(
             e.kind(),
             format!(
                 "cannot read baseline stamp {}: {e}",
-                crate::output::path(&path)
+                crate::output::path(path)
             ),
         ))),
     }
@@ -377,17 +475,89 @@ pub fn read(crit_home: &Path, baseline: &str) -> Result<Option<Stamp>, DevError>
 mod tests {
     use super::{EffectiveEnv, Stamp, record_cargo_configs};
 
+    fn parse(text: &str) -> Stamp {
+        Stamp::parse(text).expect("a valid stamp")
+    }
+
+    fn empty() -> Stamp {
+        Stamp {
+            fields: std::collections::BTreeMap::new(),
+        }
+    }
+
     #[test]
     fn roundtrips_through_render_and_parse() {
-        let text = "cpu=Ryzen\nhost=x86_64\nrustc=1.90.0\n";
-        let stamp = Stamp::parse(text);
+        let text = "cpu=Ryzen\nhost=x86_64\nrustc=1.90.0\nrustflags= -g \n";
+        let stamp = parse(text);
         assert_eq!(stamp.render(), text);
+    }
+
+    /// Every reading of the label's stamp must hold for the run: a value
+    /// that moved or a field the run could not read is unmet; a field only
+    /// the run has is not.
+    #[test]
+    fn a_label_stamp_is_met_only_by_every_recorded_reading() {
+        let old = parse("cpu=Ryzen\nrustc=1\n");
+        assert!(
+            old.unmet_by(&parse("cpu=Ryzen\nrustc=1\nextra=x\n"))
+                .is_empty()
+        );
+        let moved = old.unmet_by(&parse("cpu=Ryzen\nrustc=2\n"));
+        assert_eq!(moved, [("rustc".into(), "1".into(), Some("2".into()))]);
+        let lost = old.unmet_by(&parse("cpu=Ryzen\n"));
+        assert_eq!(lost, [("rustc".into(), "1".into(), None)]);
+    }
+
+    /// A value a stamp line cannot carry exactly refuses the capture.
+    #[test]
+    fn unrecordable_values_refuse() {
+        use std::os::unix::ffi::OsStringExt as _;
+        for bad in [
+            std::ffi::OsString::from("-g\n-O"),
+            std::ffi::OsString::from("(unset)"),
+            std::ffi::OsString::from_vec(vec![0xff]),
+        ] {
+            assert!(super::recordable("RUSTFLAGS", bad).is_err());
+        }
+        assert_eq!(
+            super::recordable("RUSTFLAGS", " -g ".into()).expect("ok"),
+            " -g "
+        );
+    }
+
+    /// The flag variables come from the launch environment, not brokkr's.
+    #[test]
+    fn a_capture_reads_the_launch_environment() {
+        let root = crate::test_scratch::scratch("crit_stamp", "launch_env");
+        let stamp = Stamp::capture(&root, EffectiveEnv::new(&[("RUSTFLAGS", "-Cfrom-launch")]))
+            .expect("capture");
+        assert_eq!(stamp.fields["rustflags"], "-Cfrom-launch");
+    }
+
+    /// A Cargo config that forces criterion's home refuses.
+    #[test]
+    fn a_forced_criterion_home_refuses() -> std::io::Result<()> {
+        let root = crate::test_scratch::scratch("crit_stamp", "forced_home");
+        std::fs::create_dir_all(root.join(".cargo"))?;
+        std::fs::write(
+            root.join(".cargo/config.toml"),
+            "[env]\nCRITERION_HOME = { value = 'elsewhere', force = true }\n",
+        )?;
+        let env = EffectiveEnv::new(&[]);
+        assert!(super::check_criterion_home(&root, env).is_err());
+        assert!(Stamp::capture(&root, env).is_err());
+        std::fs::write(
+            root.join(".cargo/config.toml"),
+            "[env]\nCRITERION_HOME = 'fills-a-hole'\n",
+        )?;
+        assert!(super::check_criterion_home(&root, env).is_ok());
+        Ok(())
     }
 
     #[test]
     fn differing_shared_fields_are_reported() {
-        let a = Stamp::parse("rustc=1.90.0\ncpu=Ryzen\n");
-        let b = Stamp::parse("rustc=1.91.0\ncpu=Ryzen\n");
+        let a = parse("rustc=1.90.0\ncpu=Ryzen\n");
+        let b = parse("rustc=1.91.0\ncpu=Ryzen\n");
         let diff = a.differences(&b);
         assert_eq!(diff.len(), 1);
         assert_eq!(diff[0].0, "rustc");
@@ -399,8 +569,8 @@ mod tests {
     fn a_field_only_one_side_recorded_is_not_a_difference() {
         // The older stamp predates the field. Refusing on that would make every
         // comparison against a pre-existing baseline fail for no real reason.
-        let old = Stamp::parse("rustc=1.90.0\n");
-        let new = Stamp::parse("rustc=1.90.0\ncargo_config=abc123\n");
+        let old = parse("rustc=1.90.0\n");
+        let new = parse("rustc=1.90.0\ncargo_config=abc123\n");
         assert!(old.differences(&new).is_empty());
         assert!(new.differences(&old).is_empty());
     }
@@ -410,8 +580,8 @@ mod tests {
     /// both through.
     #[test]
     fn unset_against_set_is_a_difference() {
-        let unset = Stamp::parse("rustflags=(unset)\nrepo_cargo_config_d0=(absent)\n");
-        let set = Stamp::parse("rustflags=-Ctarget-cpu=native\nrepo_cargo_config_d0=abc\n");
+        let unset = parse("rustflags=(unset)\nrepo_cargo_config_d0=(absent)\n");
+        let set = parse("rustflags=-Ctarget-cpu=native\nrepo_cargo_config_d0=abc\n");
         let keys: Vec<String> = unset.differences(&set).into_iter().map(|d| d.0).collect();
         assert_eq!(keys, ["repo_cargo_config_d0", "rustflags"]);
     }
@@ -421,7 +591,11 @@ mod tests {
     #[test]
     fn a_capture_records_absence_explicitly() {
         let root = crate::test_scratch::scratch("crit_stamp", "absence");
-        let stamp = Stamp::capture(&root);
+        let stamp = Stamp::capture(
+            &root,
+            EffectiveEnv::unsetting(&[], &["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"]),
+        )
+        .expect("capture");
         for key in [
             "rustflags",
             "cargo_encoded_rustflags",
@@ -457,7 +631,7 @@ mod tests {
         let build_root = spelled.join("build");
         std::os::unix::fs::symlink("../physical/build", &build_root)?;
 
-        let mut stamp = Stamp::parse("");
+        let mut stamp = empty();
         let env = EffectiveEnv::new(&[("CARGO_HOME", ""), ("HOME", "user")]);
         record_cargo_configs(&mut stamp.fields, &build_root, env);
 
@@ -485,7 +659,7 @@ mod tests {
         )?;
 
         let capture = || {
-            let mut stamp = Stamp::parse("");
+            let mut stamp = empty();
             super::record_config(&mut stamp.fields, &dir, "repo_cargo_config_d0");
             stamp
         };
@@ -537,44 +711,30 @@ mod tests {
         }
     }
 
-    /// A state root with a `bench` home under it, the shape `measure` uses:
-    /// `write` vets the chain from the home's parent down.
-    fn crit_home(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-        let state = crate::test_scratch::scratch("crit_stamp", name);
-        let home = state.join("bench");
-        (state, home)
-    }
-
-    fn is_invalid_input(result: Result<(), crate::error::DevError>) -> bool {
-        matches!(result, Err(crate::error::DevError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput)
-    }
-
     #[test]
-    fn a_written_stamp_reads_back_from_its_fixed_location() {
-        let (_state, home) = crit_home("round_trip");
-        let stamp = Stamp::parse("cpu=Ryzen\nrustc=1.90.0\n");
-        super::write(&home, "pre-4709", &stamp).expect("write");
-        let on_disk =
-            std::fs::read_to_string(home.join("stamps/pre-4709.txt")).expect("literal path");
-        assert_eq!(on_disk, stamp.render());
-        let back = super::read(&home, "pre-4709")
-            .expect("read")
-            .expect("present");
+    fn a_written_stamp_reads_back() {
+        let dir = crate::test_scratch::scratch("crit_stamp", "round_trip");
+        let path = dir.join("stamp.txt");
+        let stamp = parse("cpu=Ryzen\nrustc=1.90.0\n");
+        super::write_file(&path, &stamp).expect("write");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            stamp.render()
+        );
+        let back = super::read_file(&path).expect("read").expect("present");
         assert_eq!(back.render(), stamp.render());
     }
 
     #[test]
     fn a_link_at_the_stamp_path_is_replaced_and_its_target_kept() {
-        let (state, home) = crit_home("leaf_link");
-        let stamps = home.join("stamps");
-        std::fs::create_dir_all(&stamps).expect("stamps");
+        let state = crate::test_scratch::scratch("crit_stamp", "leaf_link");
         let target = state.join("target.txt");
         std::fs::write(&target, "outside\n").expect("target");
-        let path = stamps.join("abc.txt");
+        let path = state.join("abc.txt");
         std::os::unix::fs::symlink(&target, &path).expect("link");
 
-        let stamp = Stamp::parse("rustc=1.90.0\n");
-        super::write(&home, "abc", &stamp).expect("write");
+        let stamp = parse("rustc=1.90.0\n");
+        super::write_file(&path, &stamp).expect("write");
         assert!(path.symlink_metadata().expect("stat").is_file());
         assert_eq!(
             std::fs::read_to_string(&path).expect("stamp"),
@@ -586,79 +746,58 @@ mod tests {
         );
     }
 
-    /// A linked state root, `bench` or `stamps` refuses the write, and nothing
-    /// lands in the link's target.
-    #[test]
-    fn a_linked_directory_on_the_chain_refuses_the_write() {
-        for (case, linked) in [("root", ""), ("bench", "bench"), ("stamps", "bench/stamps")] {
-            let base = crate::test_scratch::scratch("crit_stamp", &format!("linked_{case}"));
-            let state = base.join("state");
-            std::fs::create_dir_all(&state).expect("state");
-            let elsewhere = base.join("elsewhere");
-            std::fs::create_dir(&elsewhere).expect("elsewhere");
-            let link = if linked.is_empty() {
-                std::fs::remove_dir(&state).expect("clear root");
-                state.clone()
-            } else {
-                let link = state.join(linked);
-                std::fs::create_dir_all(link.parent().expect("parent")).expect("parents");
-                link
-            };
-            std::os::unix::fs::symlink(&elsewhere, &link).expect("link");
-            let result = super::write(&state.join("bench"), "abc", &Stamp::parse("rustc=1\n"));
-            assert!(is_invalid_input(result), "{case}");
-            assert_eq!(
-                std::fs::read_dir(&elsewhere).expect("list").count(),
-                0,
-                "{case}"
-            );
-        }
-    }
-
     #[test]
     fn a_stamp_at_the_size_limit_round_trips_and_one_byte_over_refuses() {
-        let (_state, home) = crit_home("size_limit");
+        let dir = crate::test_scratch::scratch("crit_stamp", "size_limit");
+        let path = dir.join("edge.txt");
         let limit = usize::try_from(super::STAMP_LIMIT).expect("limit");
         // `k=` plus the value plus a newline renders to exactly the limit.
-        let at_limit = Stamp::parse(&format!("k={}\n", "x".repeat(limit - 3)));
+        let at_limit = parse(&format!("k={}\n", "x".repeat(limit - 3)));
         assert_eq!(at_limit.render().len(), limit);
-        super::write(&home, "edge", &at_limit).expect("write at limit");
+        super::write_file(&path, &at_limit).expect("write at limit");
         assert_eq!(
-            super::read(&home, "edge")
+            super::read_file(&path)
                 .expect("read")
                 .expect("present")
                 .render(),
             at_limit.render()
         );
 
-        let over = Stamp::parse(&format!("k={}\n", "x".repeat(limit - 2)));
+        let over = parse(&format!("k={}\n", "x".repeat(limit - 2)));
         assert!(matches!(
-            super::write(&home, "edge", &over),
+            super::write_file(&path, &over),
             Err(crate::error::DevError::Config(_))
         ));
-        let kept = std::fs::read_to_string(super::stamp_path(&home, "edge")).expect("kept");
+        let kept = std::fs::read_to_string(&path).expect("kept");
         assert_eq!(kept, at_limit.render());
 
-        std::fs::write(super::stamp_path(&home, "edge"), over.render()).expect("seed over");
-        assert!(super::read(&home, "edge").is_err());
+        std::fs::write(&path, over.render()).expect("seed over");
+        assert!(super::read_file(&path).is_err());
     }
 
     #[test]
     fn a_missing_stamp_is_none_and_an_unreadable_one_is_an_error() {
-        let (state, home) = crit_home("read_cases");
-        let stamps = home.join("stamps");
-        std::fs::create_dir_all(&stamps).expect("stamps");
-        assert!(super::read(&home, "absent").expect("missing").is_none());
-        std::os::unix::fs::symlink(state.join("gone.txt"), stamps.join("dangling.txt"))
+        let stamps = crate::test_scratch::scratch("crit_stamp", "read_cases");
+        assert!(
+            super::read_file(&stamps.join("absent.txt"))
+                .expect("missing")
+                .is_none()
+        );
+        std::os::unix::fs::symlink(stamps.join("gone.txt"), stamps.join("dangling.txt"))
             .expect("link");
-        assert!(super::read(&home, "dangling").expect("dangling").is_none());
+        assert!(
+            super::read_file(&stamps.join("dangling.txt"))
+                .expect("dangling")
+                .is_none()
+        );
 
         std::fs::create_dir(stamps.join("dir.txt")).expect("dir");
         std::fs::write(stamps.join("bytes.txt"), [0xff, 0xfe, b'\n']).expect("bytes");
-        for name in ["dir", "bytes"] {
+        std::fs::write(stamps.join("garbage.txt"), "no equals\n").expect("garbage");
+        for name in ["dir", "bytes", "garbage"] {
             assert!(
                 matches!(
-                    super::read(&home, name),
+                    super::read_file(&stamps.join(format!("{name}.txt"))),
                     Err(crate::error::DevError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData
                 ),
                 "{name}"
@@ -672,16 +811,25 @@ mod tests {
     fn a_new_recording_label_is_capped_at_200_bytes() {
         let at_limit = "\u{e9}".repeat(100);
         assert_eq!(at_limit.len(), 200);
-        assert!(super::validate_record_label(&at_limit).is_ok());
+        assert!(super::validate_record_label(&at_limit, false).is_ok());
         assert!(matches!(
-            super::validate_record_label(&format!("{at_limit}a")),
+            super::validate_record_label(&format!("{at_limit}a"), false),
             Err(crate::error::DevError::Refused(_))
         ));
     }
 
+    /// What `render` never writes is not a stamp: an empty file, a line
+    /// without `=`, an empty key, a repeated key.
     #[test]
-    fn unparseable_lines_are_skipped_not_fatal() {
-        let stamp = Stamp::parse("rustc=1.90.0\ngarbage line\n\ncpu=Ryzen\n");
-        assert_eq!(stamp.render(), "cpu=Ryzen\nrustc=1.90.0\n");
+    fn a_malformed_stamp_does_not_parse() {
+        for bad in [
+            "",
+            "rustc=1.90.0\ngarbage line\n",
+            "rustc=1\n\ncpu=x\n",
+            "=x\n",
+            "k=1\nk=2\n",
+        ] {
+            assert!(Stamp::parse(bad).is_err(), "{bad:?}");
+        }
     }
 }

@@ -13,6 +13,18 @@ separate invocation that samples nothing (criterion's `--load-baseline`).
 The expensive work happens once per commit. A change must not add a mode
 that measures into a name another run already owns without being asked.
 
+Measuring into a label that already exists extends it: the benchmarks the
+run measures replace their earlier results and the rest stay, as criterion
+itself does. A label's stamp must hold for every measurement it covers, so
+extending is allowed only while every field the stamp records holds for the
+new run too, and the label keeps the stamp it has. Anything else, a
+differing value, a field the run could not read, a stamp that is missing or
+unreadable, or a label only the older layout holds, refuses before
+anything runs. `--replace` is the asking: it starts the label afresh with
+the run's own stamp, the old measurements discarded only once the run has
+saved something. Replacement is also how a label gains a field its first
+stamp could not record.
+
 ## Baseline naming
 
 Automatic names use the full Git object ID. Fixed-width prefixes can collide
@@ -20,11 +32,21 @@ and cause saves to overwrite another commit's data. `--compare` takes exact
 stored names and can find an old abbreviated label by revision when its
 prefix uniquely identifies the commit in the repository.
 
+A `--commit` ref resolves to a full ID once, before the lock, in every
+mode, and that ID names the baseline and the checkout, so a ref moving
+during the lock wait cannot label one commit and measure another.
+
 Live automatic naming compares full HEAD IDs around the status and policy
 blob reads. It checks HEAD again after the lock wait and bench discovery.
 The lock coordinates brokkr commands. External changes after the latest
 read, edits under the same HEAD and a checkout that moves away and back can
 still race the measurement.
+
+A `--name` label is the operator's. A new recording refuses one spelled as
+a full-length object ID, which only the automatic recording of that commit
+may take, and `new`, `change` and `report`, which criterion writes beside
+every saved result. Reusing a `--name` label across different code under
+one environment is not detected.
 
 A dirty tree is refused rather than named `HASH-dirty`. Edit, measure, edit,
 measure is the most common way to use the command, and a dirty-suffixed name
@@ -40,6 +62,13 @@ reports a confident percentage between incomparable baselines. At the effect
 sizes crit exists to resolve, a percent or two against criterion's 1%
 default noise threshold, a toolchain bump is larger than the signal. Hence
 the stamp, and `--compare` refusing on a mismatch.
+
+The stamp is read before cargo starts, from the environment the launch is
+frozen with: `cargo bench` is prepared once, `[cargo_env]` evaluated, and
+the stamp's flag variables, compiler probe and config record all read that
+environment, which the spawn then uses unchanged. A stamp read after the
+run, or from brokkr's own environment, describes a different invocation
+the moment the two differ.
 
 The stamp's comparison rules each prevent a specific false answer:
 
@@ -63,13 +92,77 @@ The stamp's comparison rules each prevent a specific false answer:
   or passing one that did not. With new keys an old-new pair leaves the
   compiler unjudged.
 - A stamp that exists but can't be read refuses, since the environments
-  were never checked.
+  were never checked. Parsing is strict: an empty stamp, a line without
+  `=`, an empty or repeated key is not one brokkr wrote, and an empty one
+  would pass every comparison. Values compare as written, untrimmed.
+- A value a stamp line cannot carry exactly refuses the capture: non-UTF-8
+  (a lossy form lets two values compare equal), a line break, or the
+  literal spelling of `(unset)` or `(absent)`.
+- A Cargo config `[env]` that forces `CRITERION_HOME`, or a `[cargo_env]`
+  entry that sets or removes it in the frozen launch environment, refuses,
+  since
+  criterion would then read and write outside the store whose stamps were
+  checked. A harness that sets its own output directory is outside the
+  contract.
+- Ancestor configs above the build root pair by depth and stay one-sided
+  when absent, since a `--commit` worktree's parents are not the live
+  tree's. A schema version is not recorded: explicit absence values made
+  it unnecessary, and old stamps simply lack the newer keys.
 
 ## Baseline location
 
-`CRITERION_HOME` points at `.brokkr/bench/criterion`. brokkr keeps its
-environment stamps in the same `.brokkr/bench/` store. Keep these paths
-stable so comparisons can find existing baselines and stamps.
+Each label has its own home, `.brokkr/bench/labels/LABEL/`, holding its
+stamp `stamp.txt` and its criterion tree `criterion/`. Only runs saving that
+label write there. A tree criterion shares between labels cannot be
+divided safely, because criterion maps benchmark IDs to nested paths: `G/L`
+can be both benchmark `G`'s result under label `L` and the parent of
+benchmark `G/L`'s results, so moving or deleting one label's results there
+can take another's with it.
+
+A measuring run never writes a live home. It builds a staged home at
+`labels/.stage` (no label starts with a dot), seeded for an extension with
+copies of the label's results, runs criterion there, checks the staged
+tree holds only real directories and regular files, writes the stamp into
+it last, and publishes it with one rename: no-replace for a new label,
+exchange over an existing one. The stamp and its data move together, so a
+reader finds one whole generation; the rename is the commit point, so an
+interruption after it leaves the new home. The contract is interruption,
+not power loss: the staged tree is not synced before the rename. A run counts as saved only for a benchmark whose
+fresh `BENCH/new/` scratch and `BENCH/LABEL/` hold the same
+`estimates.json`, `sample.json` and `benchmark.json`, each a whole JSON
+object, so the data a comparison loads is the run's own and readable
+(criterion logs a failed write and carries on, so a torn scratch file can
+be copied faithfully); a scratch estimate without its saved copy
+refuses the publish, and none at all is the empty-run refusal. The seed
+never carries scratch, so a stale earlier run cannot count.
+
+A comparison builds a scratch home in the same place holding copies of
+exactly the two labels' results, under internal names, and runs criterion
+there, so the live homes are never written and a result missing from one
+side's generation stays missing rather than coming from another. Reading a
+label's results out of a tree is projection: a real directory named for the
+label that directly holds `estimates.json` and `sample.json`, only its
+direct files copied, the whole plan checked for file and directory
+collisions before anything is copied. A link anywhere refuses, and so does
+a directory of the label's name holding only part of a result. Criterion
+reads an existing `BENCH/NAME` as a result for `BENCH` and logs and
+continues when its files fail to load, so a comparison refuses a benchmark
+path using one of its internal names, and forwarded flags that run or
+list benchmarks or set baselines, and a sample without matching,
+non-empty `iters` and `times`. Beyond that the payload schema is
+criterion's: brokkr supplies the checked baselines and returns criterion's
+exit status, and a benchmark criterion fails to analyse is criterion's to
+report, which it does by logging and carrying on. A filter selecting
+nothing still exits 0, as under plain criterion. Stored
+results are keyed by criterion's benchmark path, which two bench targets
+can share, the same as plain criterion.
+
+The older layout, every label in one shared `.brokkr/bench/criterion` beside
+`stamps/LABEL.txt`, stays readable for comparison and listing. Nothing
+writes it, and a measuring run never extends a label found only there. A
+current-layout home owns its name even when its stamp is missing, so a
+replacement never rolls back to older data. Keep these paths stable so
+comparisons can find existing baselines and stamps.
 
 `.brokkr/` is anchored to the project root, not the build root, so driving a
 checkout from a config one level up leaves the foreign repo with no
@@ -77,11 +170,10 @@ untracked files. That also keeps the build root's cleanliness, which decides
 whether a baseline may be named after its commit, unaffected by crit's own
 writes.
 
-`--baselines` lists brokkr's stamp store, not criterion's tree, so a
-criterion layout change can't break the listing. The empty-run check, which
-looks for `BENCHMARK_ID/NAME/estimates.json`, is the one place brokkr reads
-criterion's tree, and a layout change there refuses every save rather than
-accepting empty ones.
+`--baselines` lists label names from both layouts, not criterion's tree,
+unlocked and best effort. The saved-results check and projection are the
+only places brokkr reads criterion's tree, and a layout change there
+refuses every save rather than accepting empty ones.
 
 ## Cargo invocation
 
@@ -92,7 +184,8 @@ worktree directory pins from `src/build_purpose/environment.rs`.
 building several bench targets in one cargo invocation can link a crate
 declaring `panic = "abort"` against a harness compiled to unwind, which
 fails at link time. Deriving the package makes the one-crate-at-a-time rule
-structural. Criterion knobs (`--sample-size`, `--measurement-time`,
+structural. A target name several packages share is selected as
+`PACKAGE/TARGET`, which no package or target name can spell otherwise. Criterion knobs (`--sample-size`, `--measurement-time`,
 `--noise-threshold`) pass through after `--` and are never fixed by brokkr,
 because a near-noise-floor effect needs them tuned per study.
 
@@ -100,10 +193,13 @@ because a near-noise-floor effect needs them tuned per study.
 
 Taking the global lock moves a `disable_toolchain` project's
 `rust-toolchain.toml` aside as a `.brokkr-disabled` sidecar, which `git
-status` sees as a deletion plus an untracked file. So crit resolves the
-baseline name, and runs the dirty-tree check, before it takes the lock,
-while only you could have dirtied the tree. A `--commit` run leaves the live
-root's pin alone and moves the worktree's pin once the checkout exists.
+status` sees as a deletion plus an untracked file. The measurement status
+read recognizes brokkr's own edits, but only at the repository root, while
+tree policy edits the build directory, which can be a member below it,
+where those edits read as dirt. So crit resolves the baseline name, and
+runs the dirty-tree check, before it takes the lock, and after the lock
+checks only HEAD again. A `--commit` run leaves the live root's pin alone
+and moves the worktree's pin once the checkout exists.
 
 ## Worktree target isolation
 

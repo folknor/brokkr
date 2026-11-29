@@ -305,6 +305,7 @@ pub(super) fn run(
             baselines,
             name,
             lenient,
+            replace,
             args,
         }) => crit_cmd::run(
             &crit_cmd::CritArgs {
@@ -317,6 +318,7 @@ pub(super) fn run(
                 baselines: *baselines,
                 name: name.clone(),
                 lenient: *lenient,
+                replace: *replace,
                 args: args.clone(),
             },
             detection,

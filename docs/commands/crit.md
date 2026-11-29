@@ -13,6 +13,7 @@ These are the forms the command takes:
 brokkr crit                       # list the workspace's bench targets
 brokkr crit NAME                  # measure, saving a baseline named for HEAD
 brokkr crit NAME --commit REF     # measure REF in a worktree
+brokkr crit NAME --replace        # measure, discarding what the baseline held
 brokkr crit NAME --compare A B    # diff two stored baselines, sampling nothing
 brokkr crit --baselines           # list what has been recorded
 ```
@@ -45,18 +46,49 @@ being judged, the same verb and argument order as `brokkr results
 --compare`.
 
 A comparison still builds and launches the bench binary. Sampling nothing
-makes it cheap, not instant.
+makes it cheap, not instant. It runs criterion in a scratch copy of the two
+baselines, where criterion's output calls them `brokkr-a` (A) and
+`brokkr-b` (B); brokkr's own line before the run names which is which.
+A comparison refuses forwarded criterion flags that would make it run or
+list benchmarks instead (`--test`, `--list`, `--profile-time`, `--help`)
+or override the baselines brokkr sets, and a benchmark path that itself
+uses one of those two names. A filter that matches no benchmark compares
+nothing and still succeeds, as it does under plain criterion. A stored
+result whose sample has no matching, non-empty `iters` and `times` refuses.
+Past that, brokkr returns criterion's exit status: a benchmark criterion
+cannot analyse is reported in criterion's own output, not as a failure.
+
+## Extending a baseline
+
+Measuring into a baseline that already exists extends it: the benchmarks
+this run measures replace their earlier results, and the others stay. That
+is how you re-measure a commit after a noisy run, or measure its benchmarks
+in several filtered runs.
+
+Extending is allowed only while every field the baseline's stamp records
+still holds for this run, since the stamp has to be true of every
+measurement under the name; the baseline keeps its stamp. The run refuses
+before measuring when a field moved, when it could not read a field the
+stamp has, when the stamp is missing or unreadable, or when the baseline
+was recorded by an older brokkr. `--replace` starts the baseline afresh
+with this run's measurements and stamp. The old ones are discarded only
+once the run has saved something, so a failed or empty run leaves them as
+they were. Replacing is also how a baseline gains a field its first stamp
+lacked, such as a compiler identity the probe could not read then.
 
 ## Baseline names
 
 A clean tree names its baseline after its full Git commit ID. A `--commit`
-run uses the resolved commit ID for both the name and the checkout.
+ref is resolved once, before brokkr waits for the lock, and that commit ID
+is both the name and the checkout, with `--name` or `--compare` too.
 For an automatic name in the live tree, brokkr checks HEAD again after
 reading status and before it starts the build. A different commit ID
 requires a retry.
 
-`--compare` accepts an exact stored label or a Git revision. For a revision,
-brokkr looks for the full ID first. It can also find a baseline saved under
+`--compare` accepts an exact stored label or a Git revision. A revision is
+read in the checkout you run from, never in the `--commit` worktree, which
+only supplies the bench harness. For a revision, brokkr looks for the full
+ID first. It can also find a baseline saved under
 an abbreviated ID if Git still resolves the prefix uniquely. To use an old
 label with an ambiguous prefix, give its exact stored name.
 
@@ -64,12 +96,10 @@ For a run against the working tree, brokkr refuses a dirty tree unless you
 pass `--name LABEL`. A label must be a single path component, since brokkr
 joins it into its store and hands it to criterion for its own paths. An
 absolute or `../` label would relocate both. A new recording also refuses a
-label over 200 bytes, before measuring, so its stamp can always be staged
-beside its final name. A longer label already in the store still compares.
-
-brokkr writes a stamp atomically, and a symlink at the stamp file's own path
-is replaced by the stamp, its target left as it was. A symlinked `stamps`,
-`bench` or `.brokkr` directory refuses the run before Criterion starts.
+label over 200 bytes, before measuring. It refuses `new`, `change` and
+`report`, directories criterion writes itself, and a label spelled as a
+full commit ID, which only the automatic baseline of that commit may take.
+A label already in the store still compares.
 
 brokkr never falls back to a `HASH-dirty` name, so an edit, measure, edit,
 measure loop can't silently overwrite its own baselines: give each iteration
@@ -84,13 +114,15 @@ criterion would report a confident percentage between, say, a
 `-Ctarget-cpu=native` build and one from another toolchain, and a toolchain
 bump easily outweighs a one or two percent effect.
 
-The stamp records:
+brokkr reads the stamp just before `cargo bench` starts, from the
+environment that cargo is launched with, `[cargo_env]` values included. The
+stamp records:
 
 - the compiler's version, commit and host triple, as the compiler chain
   cargo runs reports them: the compiler `RUSTC` or `build.rustc` selects,
   behind any rustc wrappers, with cargo's `[env]`
 - the CPU model
-- any `RUSTFLAGS` in the environment
+- any `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS` cargo gets
 - a digest of the `$CARGO_HOME` cargo config
 - a digest of every `.cargo/` config from the build root upwards
 
@@ -127,20 +159,39 @@ The gate has these limits:
   on its own. brokkr warns when the compiler probe or include digest fails.
   Older stamps recorded the `rustc` on `PATH` under other field names, so
   against one of them the compiler isn't compared at all.
-- The compiler probe doesn't see the bench invocation's own environment,
-  such as `CRITERION_HOME` or a worktree's overrides.
-- A stamp that exists but can't be read (permissions, I/O) isn't a pass:
+- A stamp that exists but can't be read (permissions, I/O) or isn't one
+  brokkr wrote (empty, a line without `=`, a repeated key) isn't a pass:
   `--compare` refuses, since the environments were never checked.
   `--lenient` downgrades that to a warning like any other mismatch.
+- A flag variable a stamp line can't carry exactly refuses the run: one
+  that isn't UTF-8, holds a line break, or is literally `(unset)` or
+  `(absent)`.
+- A cargo config `[env]` entry that forces `CRITERION_HOME`, or a
+  `[cargo_env]` entry for it, refuses the run, since criterion would use another store than the one brokkr checks.
+  A harness that sets its own criterion output directory is beyond what
+  brokkr can check.
 
 ## Baseline store
 
-brokkr sets `CRITERION_HOME` to `.brokkr/bench/criterion` and Criterion
-stores baselines there. Before each run brokkr refuses a symlink anywhere in
-that tree, directories and files alike, and in the directories above it up to
-`.brokkr` itself, since Criterion writes through whatever it finds. Criterion
-never creates a link there itself. A link that appears during the run, or a
-benchmark name that Criterion leaves unsanitised, is outside this check.
+Each baseline has its own directory, `.brokkr/bench/labels/LABEL/`,
+holding its stamp and its own criterion tree. A measuring run never writes
+there directly: criterion runs in a staged copy, `labels/.stage`, and
+brokkr swaps the whole directory into place in one step once the run has
+saved something. A run interrupted before that swap leaves the baseline as
+it was; after it, the baseline is the new one. The next run clears the
+stage. A measuring run's HTML report, when criterion writes one, moves with
+the baseline; a comparison's is written into a scratch copy and not kept.
+
+A symlink in a criterion tree brokkr copies from, or in the staged tree
+after the run, refuses, as does a symlinked `labels`, `bench` or `.brokkr`
+directory. Criterion never creates a link itself. A benchmark name that
+Criterion leaves unsanitised is outside this check.
+
+Baselines recorded by older brokkr, in the shared
+`.brokkr/bench/criterion` with stamps in `.brokkr/bench/stamps/`, still
+list and compare. A new run never adds to one: measure under another name,
+or pass `--replace` to record it afresh in the new layout, which then takes
+the name.
 
 `.brokkr/` is anchored to the project root, the directory holding
 `brokkr.toml`, like every other brokkr state directory, not to the build
@@ -150,8 +201,9 @@ parent and the foreign repo gets no untracked files.
 
 Neither `brokkr clean` nor `cargo clean` removes the baselines.
 
-`--baselines` lists brokkr's own stamp store, not criterion's directory
-tree.
+`--baselines` lists the baselines of both layouts with their stamps, not
+criterion's directory tree. It takes no lock, so a run publishing at the
+same moment can be missed.
 
 ## Empty runs
 
@@ -160,11 +212,18 @@ filter after `--` matches no benchmark, so a mistyped filter or a renamed
 benchmark id would otherwise save an empty baseline, stamped as if it were
 real.
 
-Every benchmark measured into baseline `NAME` writes
-`BENCHMARK_ID/NAME/estimates.json` under the criterion home. A run that
-wrote or rewrote none of them is refused with `cargo bench measured nothing
-into baseline ...` and leaves no new stamp. If every save is refused this
-way after a criterion upgrade, criterion has moved those files.
+Every benchmark criterion measures writes `BENCHMARK_ID/new/` and copies
+it to `BENCHMARK_ID/NAME/` for baseline `NAME`. brokkr counts a benchmark
+as saved when the copy's `estimates.json`, `sample.json` and
+`benchmark.json` match the fresh ones and read as whole JSON files. A run
+that saved none is refused with `cargo bench saved nothing into baseline
+...`, and one where criterion
+measured a benchmark but did not save it is refused naming it. Either way
+the baseline is left as it was. If every save is refused this way after a
+criterion upgrade, criterion has moved those files.
+
+Stored results are keyed by criterion's benchmark ID. Two bench targets
+that register the same ID share it, as they do under plain criterion.
 
 ## Cargo invocation
 
@@ -180,7 +239,9 @@ CLI feature surface and inherits no host features.
 
 brokkr derives `-p` from the bench target's own package; you never supply
 it, and each invocation builds one bench target, which avoids the link
-failure several targets with mixed `panic` strategies can cause.
+failure several targets with mixed `panic` strategies can cause. When
+several packages have a bench target of the same name, name the one you
+mean as `PACKAGE/TARGET`; the index lists shared names that way.
 
 brokkr forwards everything after `--` to the criterion harness untouched.
 That is where `--sample-size`, `--measurement-time` and `--noise-threshold`
