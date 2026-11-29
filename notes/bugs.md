@@ -31,10 +31,10 @@ Defects turned up by the hygiene hunt. Each entry says what the hunter traced; n
 
 ## Visual projects and datasets
 
-## BUG-193 - Sluggrs font sampling has no time bound and guesses at read errors
+## BUG-193 - Sluggrs font sampling cannot see what the renderer loaded
 
 Sites: `src/sluggrs/inputs.rs`, `src/sluggrs/cmd.rs`.
-`font_digest` now reads only the length observed at open, so growth cannot hold it, but the samples taken before and after the render run outside the snapshot deadline, so a large or slow font can take longer than the renderer is allowed. A parent-side open or read error counts as an unavailable optional font because the renderer skips on any read error, but both samples can fail while the renderer's read succeeds, giving an absent-font fingerprint for pixels drawn with it. Exact equivalence needs the renderer to report what it loaded.
+The samples now share a cooperative five-minute budget and the renderer's `optional font skipped:` stderr lines veto a contradicting unavailable-font record. Still open: a renderer that skips a font both samples read and prints no line, or reads different bytes than they did, keeps the digest; and one syscall blocked on a hung filesystem is not interrupted. Both need the renderer receipt filed as sluggrs#5; the blocked syscall would otherwise need a supervised sampler process.
 Reported by: BUG-193 spar (residue).
 
 ## BUG-203 - The serial build gate settles on the first build-finished line

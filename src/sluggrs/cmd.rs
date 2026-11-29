@@ -18,7 +18,7 @@ use crate::visual::failure::{Phase, VisualFailure, check_child};
 use crate::visual::{compare, status};
 
 use super::db::SnapshotDb;
-use super::inputs::SnapshotFonts;
+use super::inputs::{FONT_SAMPLING_BUDGET, SamplingBudget, SnapshotFonts};
 
 fn open_db(project_root: &Path) -> Result<SnapshotDb, DevError> {
     engine::open_visual_db(project_root, SnapshotDb::open)
@@ -415,7 +415,10 @@ fn run_snapshot(
     }
 
     output::sluggrs_msg(&format!("  rendering {}", snapshot.id));
-    let input_digest = fonts.fingerprint(config);
+    // The samples share one budget apart from the renderer's limit, and
+    // the time the render takes between them is not charged to it.
+    let mut sampling = SamplingBudget::new(FONT_SAMPLING_BUDGET);
+    let input_sample = fonts.fingerprint(config, &mut sampling);
     let captured = match output::child::run_captured_in_group(
         binary,
         &args,
@@ -496,9 +499,13 @@ fn run_snapshot(
     }
     // The child opens the font files itself. Matching reads on both sides
     // detect changes that persist across the render, but an exact receipt
-    // for the bytes the renderer consumed has to come from the child.
-    let input_digest =
-        input_digest.filter(|before| fonts.fingerprint(config).as_ref() == Some(before));
+    // for the bytes the renderer consumed has to come from the child. Its
+    // skip diagnostics can still veto an unavailable-font record they
+    // contradict.
+    let input_digest = input_sample
+        .filter(|before| !fonts.skips_contradict(before, &captured.stderr))
+        .filter(|before| fonts.fingerprint(config, &mut sampling).as_ref() == Some(before))
+        .map(|sample| sample.digest);
 
     let policy = config.comparison_policy();
     let comparison = output::with_absolute_paths(|| -> Result<_, DevError> {
@@ -828,10 +835,13 @@ fn prepare_approval<'a>(
     let input_digest = render
         .as_ref()
         .and_then(|render| render.input_digest.as_deref());
-    let current_inputs = SnapshotFonts::resolve(project_root, snapshot).fingerprint(config);
-    let Some(input_digest) =
-        input_digest.filter(|digest| current_inputs.as_deref() == Some(*digest))
-    else {
+    let fonts = SnapshotFonts::resolve(project_root, snapshot);
+    let Some(input_digest) = input_digest.filter(|digest| {
+        let mut sampling = SamplingBudget::new(FONT_SAMPLING_BUDGET);
+        fonts
+            .fingerprint(config, &mut sampling)
+            .is_some_and(|current| current.digest == *digest)
+    }) else {
         return Err(DevError::Verify(format!(
             "latest completed render of '{}' has different or unrecorded render inputs. \
              Rerun it with readable regular font files before approval.",

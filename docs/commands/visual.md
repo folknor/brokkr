@@ -160,7 +160,9 @@ For sluggrs, rerun `visual` if the requested dimensions, comparison
 settings, or ordered font paths and file contents changed since the render.
 The inputs also record which optional fonts were unavailable. A result that
 predates input tracking or whose font inputs could not be verified requires
-a fresh render before approval.
+a fresh render before approval. That includes fonts that took longer than
+five minutes to read, and an optional font the renderer reported skipping
+when brokkr read it, or the reverse.
 
 ## report
 

@@ -189,10 +189,18 @@ It decodes the same bytes it hashes before scoring and verifies both PNG
 dimensions even when no baseline exists.
 
 Store version 5 records the declared input fingerprint if reads before and
-after the render agree. Approval requires matching inputs and output bytes
-from the latest eligible row. Older rows lack the fingerprint and require a
-fresh render before approval. An exact record of the fonts the renderer
-consumed would have to come from the renderer.
+after the render agree and the renderer's `optional font skipped:` stderr
+lines name, byte for byte and in order, exactly the optional fonts the reads
+found unavailable. The lines only withhold a fingerprint: a path holding a
+line feed, or an unavailable path listed twice, always withholds it. The two
+reads share a five-minute sampling budget apart from the renderer's limit,
+and approval's read gets its own. Running out withholds the fingerprint
+rather than recording a font as unavailable. The budget is checked after
+each open, metadata lookup and read, so one syscall blocked on a hung
+filesystem is not interrupted. Approval requires matching inputs and output
+bytes from the latest eligible row. Older rows lack the fingerprint and
+require a fresh render before approval. An exact record of the fonts the
+renderer consumed would have to come from the renderer.
 
 The renderer sends an adapter and backend in a JSON object on stdout. Brokkr
 ignores unrelated lines and requires a single valid metadata object. It stores
