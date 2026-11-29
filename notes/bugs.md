@@ -49,23 +49,41 @@ Sites: `notes/hygiene-process.md`, `src/guard.rs`.
 The guard-enrolment entry in the process hygiene notes says status "reads one Cargo-home document", but the guard report now reads the Cargo config chain from the current directory, so that entry's premise is partly stale and should be rewritten against the current report.
 Reported by: wrapper-selection scout (lateral), confirmed by its implementer.
 
-## BUG-195 - A serial build failure with no test summary drops build-side stdout
-
-Sites: `src/check_cmd/test_execution.rs`.
-When a failed serial `cargo test` run has a build error and no test summary, only the build diagnostics and stderr are printed, so non-record stdout a build tool printed before `build-finished` is lost.
-Reported by: serial stdout split fixer (lateral).
-
 ## BUG-196 - Malformed Cargo records are recognised by one exact prefix
 
 Sites: `src/cargo_json.rs`.
 `parse_cargo_json_line` treats a line as a malformed Cargo record only when it starts with `{"reason":` exactly, so a malformed record with the key spaced or reordered is classed as ordinary output and can be replayed.
 Reported by: serial stdout split fixer (lateral).
 
-## BUG-197 - The serial failure dispatch has no test
+## BUG-197 - The serial failure branch's wiring has no test
 
 Sites: `src/check_cmd/test_execution.rs`, `src/check_cmd/test_execution_tests.rs`.
-The `SerialStdout` split is tested, but the failure-branch dispatch that routes its two sides to the build diagnostics and the test renderer is not.
+The report itself is tested through `serial_failure_report`, but nothing runs `run_one_test_sweep`'s failure branch, so the diagnostics it hands the report (from `owned_build_diagnostics` over the build part and stderr) and the verdict-driven lines after it are unexercised.
 Reported by: serial stdout split fixer (lateral).
+
+## BUG-203 - The serial stdout split trusts the first build-finished line
+
+Sites: `src/check_cmd/test_execution.rs` (`SerialStdout::split`).
+A proc macro or wrapper that prints a well-formed `build-finished` line to stdout before cargo's own cuts the split early, so cargo's later records reach the test renderer as test output, and a spoofed `"success":true` makes the build read as confirmed. Cargo gives no provenance for its records on a shared stream.
+Reported by: BUG-195 spar (lateral).
+
+## BUG-204 - A failed build verification skips the serial failure report
+
+Sites: `src/check_cmd/test_execution.rs` (`gate_outcome`, `run_one_test_sweep`).
+When the build verifier ends in `GateState::Failed` (an undecodable `build-finished` `success` among its causes), `gate_outcome` returns its error before `serial_failure_report` runs, so the build diagnostics, the rest of stderr and the build tool's stdout are never shown beside it.
+Reported by: BUG-195 spar (lateral).
+
+## BUG-206 - The test renderer re-infers the build phase from stderr
+
+Sites: `src/check_cmd/test_execution.rs` (`serial_failure_report`), `src/test_runner/output.rs` (`filter_test`).
+After a confirmed serial build with no test summary, `filter_test` still takes its stderr-only build branch when stderr holds an error block (a doctest compile error, say) and drops the test part, though the caller knows the build phase ended.
+Reported by: BUG-195 spar (lateral).
+
+## BUG-205 - The test-lanes build-error text describes only the stderr formatter
+
+Sites: `docs/commands/check.test-lanes.md` ("Build errors"), `src/check_cmd/test_execution.rs`, `src/cargo_filter.rs`.
+The section says compile errors come from stderr and describes the stderr-text formatter's linker notes and stale-cache hint, but a serial check sweep that did not build reports typed JSON diagnostics plus raw stderr, which has its own linker detail and no stale-cache hint.
+Reported by: BUG-195 spar (lateral).
 
 ## BUG-199 - A digest entry's text still describes a reader that no longer exists
 

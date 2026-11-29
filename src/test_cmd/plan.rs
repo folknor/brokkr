@@ -615,8 +615,18 @@ pub(super) fn run_pre_build(
     if !filtered.is_empty() {
         output::error(&filtered);
     }
+    report_tool_stdout(&captured.stdout);
     output::test_msg(&format!("BUILD FAILED {package} (sweep: {})", sweep.label));
     Ok(None)
+}
+
+/// A failed captured build's non-record stdout, after its stderr report: what
+/// a build tool printed there can be the only explanation of the failure.
+fn report_tool_stdout(stdout: &[u8]) {
+    let text = crate::cargo_json::non_record_lines(&String::from_utf8_lossy(stdout));
+    if !text.trim().is_empty() {
+        output::error(text.trim_end());
+    }
 }
 
 /// Capture Cargo during sweep preparation under the output inactivity limit.
@@ -860,6 +870,7 @@ pub(super) fn prebuild_targets(
         if !filtered.is_empty() {
             output::error(&filtered);
         }
+        report_tool_stdout(&captured.stdout);
         output::test_msg(&format!(
             "BUILD FAILED {} (sweep: {})",
             shape.pkg(),

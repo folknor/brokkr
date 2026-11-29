@@ -1356,14 +1356,28 @@ values or unbounded text.
 A failed serial `cargo test` run cuts stdout at its first `build-finished`
 record. The part before it is cargo's record stream and feeds the build
 diagnostics; the part after is what the test binaries printed. The test
-renderer, raw `FAILED` fallback included, sees only the test part plus any
-non-record line from the build part, so it never replays a cargo record, and
-a test's own cargo-shaped line is not mistaken for one. Only the test part
+renderer, raw `FAILED` fallback included, sees only the test part, so, as
+long as the first terminator is cargo's own, it never replays a recognised
+cargo record and a build tool's text never drives its summary or fallback,
+and a test's own cargo-shaped line is not mistaken for one. A build tool
+that prints a well-formed terminator first moves the cut. Only the test part
 can supply the `test result:` summary that selects the test report. A build
-error beside a test summary, such as an undecodable record ahead of the
-terminator, prints above the test report, and a terminator whose `success`
-does not decode is named on its own line. The parallel and isolated lanes launch test binaries
-directly, so their stdout holds no cargo records to drop.
+error prints above the test report, and a terminator whose `success` does
+not decode is named on its own line. With no test summary and no
+terminator reading `success: true`, the build diagnostics and the rest of
+stderr replace the test report, and any test part (a tail after an
+undecodable terminator) follows them as raw text. The build part's non-record lines, such
+as what a proc macro or wrapper printed during the build, print once
+whenever the build is unconfirmed (no terminator, or one not reading
+`success: true`) or a build error was found: after the build diagnostics
+and stderr when those replace the test report, otherwise after the
+diagnostics and ahead of the test report. In that build-side excerpt, a line recognised as a
+record or reported as malformed stays out whoever wrote it; a broken line the decoder does not take for a
+record is ordinary output. A build verifier that fails the run reports its
+own error instead. A failed support pre-build, in check and in `brokkr test`,
+and a failed `brokkr test` harness build replay their non-record stdout the
+same way, after their stderr. The parallel and isolated lanes launch test
+binaries directly, so their stdout holds no cargo records to drop.
 
 stderr, when it holds an `error` block, prints every error block the list
 doesn't already have, plus a trailer counting the warnings withheld

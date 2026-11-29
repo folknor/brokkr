@@ -95,6 +95,23 @@ pub(crate) fn cargo_lines(stdout: &str) -> impl Iterator<Item = CargoLine<'_>> {
     })
 }
 
+/// The lines of a cargo JSON stream that are not recognised cargo records,
+/// in order, one per line: what a build tool (a proc macro, a wrapper) printed
+/// to stdout during the build. A failed build's report replays them after its
+/// diagnostics and stderr, since they can be the only explanation. A line the
+/// decoder reports as malformed stays out; one it does not recognise as a
+/// record at all is ordinary output.
+pub(crate) fn non_record_lines(stdout: &str) -> String {
+    let mut out = String::new();
+    for line in cargo_lines(stdout) {
+        if matches!(line.event, CargoEvent::OtherOutput) {
+            out.push_str(line.text);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// The header shared by structured findings and rustc's rendered messages.
 /// Each caller decides which severities to display and how to report malformed
 /// headers. A rendered message can still be useful with an empty summary.

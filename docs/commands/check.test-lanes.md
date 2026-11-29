@@ -41,7 +41,10 @@ stderr), brokkr condenses the errors one per line, as in the clippy phase. A
 `linking with ... failed` error also keeps its undefined-symbol linker notes,
 prefixed `linker:`. The one-line condensation would drop them, but they name
 the actual cause. Both wild's `Undefined symbol X, referenced by` and GNU
-ld's `undefined reference to` shapes surface.
+ld's `undefined reference to` shapes surface. Unless the build fails its
+verification against the plan, which reports that error alone, plain stdout
+lines printed during a failed build, such as a proc macro's or a build wrapper's, follow
+the errors; lines that read as cargo JSON records are left out.
 
 When the undefined symbol is in the failing crate's own namespace and an
 `.rcgu.o` (an incremental codegen unit) references it, that's the signature

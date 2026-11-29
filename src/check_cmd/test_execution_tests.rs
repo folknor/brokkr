@@ -45,11 +45,18 @@ mod serial_shim_tests {
 
 #[cfg(test)]
 mod serial_stdout_tests {
-    use super::SerialStdout;
+    use super::{SerialStdout, serial_failure_report};
 
     const ARTIFACT: &str = r#"{"reason":"compiler-artifact","target":{"name":"FAILED_crate"}}"#;
     const BROKEN: &str = r#"{"reason":"compiler-message","message":{"rendered":"secret FAILED"#;
     const FINISHED: &str = r#"{"reason":"build-finished","success":true}"#;
+    const FAILED_BUILD: &str = r#"{"reason":"build-finished","success":false}"#;
+
+    fn report(stdout: &str, stderr: &str) -> String {
+        let streams = SerialStdout::split(stdout);
+        let diagnostics = crate::cargo_json::parse_cargo_diagnostics(streams.build);
+        serial_failure_report(&streams, &diagnostics, stderr).join("\n")
+    }
 
     #[test]
     fn cargo_records_never_reach_the_test_renderer() {
@@ -57,12 +64,13 @@ mod serial_stdout_tests {
         let streams = SerialStdout::split(&stdout);
         assert!(streams.build.ends_with(&format!("{FINISHED}\n")));
         assert_eq!(streams.tests, "running 1 test\n");
-        let out = streams.test_output();
-        assert_eq!(out, "tool print\nrunning 1 test\n");
-        // The raw fallback has no FAILED to key on and nothing to echo.
-        let rendered = crate::test_runner::filter_test(&out, "");
+        assert!(streams.build_confirmed());
+        let rendered = report(&stdout, "");
         assert!(!rendered.contains("secret"), "{rendered}");
         assert!(!rendered.contains("compiler-artifact"), "{rendered}");
+        // The undecodable record is a build error, so the tool's line is
+        // evidence and prints once.
+        assert_eq!(rendered.matches("tool print").count(), 1, "{rendered}");
     }
 
     #[test]
@@ -71,7 +79,6 @@ mod serial_stdout_tests {
         let stdout = format!("{FINISHED}\n{own}\n");
         let streams = SerialStdout::split(&stdout);
         assert_eq!(streams.tests, format!("{own}\n"));
-        assert!(streams.test_output().contains(own));
     }
 
     #[test]
@@ -80,16 +87,51 @@ mod serial_stdout_tests {
         let streams = SerialStdout::split(&stdout);
         assert_eq!(streams.build, stdout);
         assert_eq!(streams.tests, "");
-        assert_eq!(streams.test_output(), "");
-        assert!(!streams.malformed_terminator);
+        assert_eq!(streams.status, None);
+        assert!(!streams.build_confirmed());
     }
 
     #[test]
     fn an_undecodable_success_is_flagged() {
         let stdout = "{\"reason\":\"build-finished\",\"success\":\"true\"}\nrunning 1 test\n";
         let streams = SerialStdout::split(stdout);
-        assert!(streams.malformed_terminator);
+        assert_eq!(streams.status, Some(Err(())));
+        assert!(!streams.build_confirmed());
         assert_eq!(streams.tests, "running 1 test\n");
+        assert!(report(stdout, "").contains("malformed build-finished"));
+        let tail = format!("{stdout}fixture FAILED\n");
+        assert!(report(&tail, "").contains("fixture FAILED"));
+    }
+
+    #[test]
+    fn a_build_error_without_a_summary_keeps_the_tools_stdout() {
+        let stdout = format!("{BROKEN}\nproc macro says why\n{FAILED_BUILD}\n");
+        let rendered = report(&stdout, "error: could not compile `x`\n");
+        assert!(rendered.contains("proc macro says why"), "{rendered}");
+        assert!(rendered.contains("could not compile"), "{rendered}");
+        assert!(!rendered.contains("secret"), "{rendered}");
+    }
+
+    #[test]
+    fn a_stderr_only_build_failure_keeps_the_tools_stdout() {
+        let stdout = format!("wrapper note\n{FAILED_BUILD}\n");
+        let rendered = report(&stdout, "error: failed to run custom build command\n");
+        assert_eq!(rendered.matches("wrapper note").count(), 1, "{rendered}");
+        assert!(rendered.contains("failed to run custom build command"), "{rendered}");
+    }
+
+    #[test]
+    fn a_failed_build_never_headlines_zero_failures() {
+        let rendered = report(&format!("wrapper note\n{FAILED_BUILD}\n"), "");
+        assert!(!rendered.contains("0 failures"), "{rendered}");
+        assert!(rendered.contains("wrapper note"), "{rendered}");
+    }
+
+    #[test]
+    fn a_confirmed_build_keeps_tool_text_out_of_a_test_failure() {
+        let stdout = format!("tool FAILED print\n{FINISHED}\nrunning 1 test\ntest t ... FAILED\n");
+        let rendered = report(&stdout, "");
+        assert!(!rendered.contains("tool FAILED print"), "{rendered}");
     }
 }
 

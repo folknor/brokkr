@@ -272,10 +272,10 @@ pub(crate) fn cargo_build_status<'a>(
 struct SerialStdout<'a> {
     build: &'a str,
     tests: &'a str,
-    /// The terminator was a `build-finished` record whose `success` did not
-    /// decode. The diagnostic reader sees it as an ordinary record, so the
-    /// failure report has to name it.
-    malformed_terminator: bool,
+    /// The terminator's `success`: `None` with no terminator, `Err` when it
+    /// did not decode. The diagnostic reader sees a terminator as an ordinary
+    /// record, so the failure report has to name an undecodable one.
+    status: Option<Result<bool, ()>>,
 }
 
 impl<'a> SerialStdout<'a> {
@@ -289,32 +289,74 @@ impl<'a> SerialStdout<'a> {
                 return Self {
                     build: &stdout[..offset],
                     tests: &stdout[offset..],
-                    malformed_terminator: status.is_err(),
+                    status: Some(status),
                 };
             }
         }
         Self {
             build: stdout,
             tests: "",
-            malformed_terminator: false,
+            status: None,
         }
     }
 
-    /// What the test renderer may replay: the build side's non-record lines
-    /// (a tool's own stdout during the build), then the tests' output
-    /// verbatim. Cargo records stay out, so a raw fallback never echoes one,
-    /// an undecodable one included; the build diagnostics report those.
-    fn test_output(&self) -> String {
-        let mut out = String::new();
-        for line in crate::cargo_json::cargo_lines(self.build) {
-            if matches!(line.event, crate::cargo_json::CargoEvent::OtherOutput) {
-                out.push_str(line.text);
-                out.push('\n');
-            }
-        }
-        out.push_str(self.tests);
-        out
+    /// Cargo confirmed its build phase succeeded. A missing or undecodable
+    /// terminator leaves the build unconfirmed.
+    fn build_confirmed(&self) -> bool {
+        self.status == Some(Ok(true))
     }
+}
+
+/// The failure report of a serial `cargo test` run, one entry per
+/// `output::error` call, after the failing command. The test renderer sees
+/// only the test part, so a build tool's text never drives its summary or
+/// raw `FAILED` fallback and recognised cargo records never reach it (given
+/// the split found cargo's own terminator). The build part's non-record lines
+/// print once, when the build is unconfirmed or a build error was found,
+/// after the typed diagnostics. With no test summary and an unconfirmed
+/// build, the report is the typed diagnostics, the rest of stderr, those
+/// lines and any test part verbatim; a confirmed build keeps its test part rendered
+/// even beside a build error, since that error is a decoder's.
+fn serial_failure_report(
+    streams: &SerialStdout<'_>,
+    diagnostics: &[crate::diagnostic::Diagnostic],
+    stderr: &str,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    // Only a test binary writes a real summary; a build tool's lookalike
+    // ahead of the terminator does not count.
+    let has_test_summary = streams.tests.lines().any(|line| line.starts_with("test result:"));
+    if streams.status == Some(Err(())) {
+        out.push("cargo reported a malformed build-finished record".to_owned());
+    }
+    let has_compile_error = diagnostics.iter().any(crate::diagnostic::Diagnostic::is_error);
+    let build_stdout = (!streams.build_confirmed() || has_compile_error)
+        .then(|| crate::cargo_json::non_record_lines(streams.build))
+        .filter(|text| !text.trim().is_empty())
+        .map(|text| text.trim_end().to_owned());
+    if has_compile_error
+        && let Some(rendered) = render_build_diagnostics("cargo test", diagnostics, false)
+    {
+        out.push(rendered);
+    }
+    if !has_test_summary && !streams.build_confirmed() {
+        // No summary and no confirmed build: the build report leads, since
+        // handing the renderer a usually empty test part would headline zero
+        // failures for a build cargo said failed. A tail after an undecodable
+        // terminator is still what a test printed, so it follows verbatim.
+        let remaining_stderr = stderr_without_manifest_lints(stderr);
+        if !remaining_stderr.trim().is_empty() {
+            out.push(remaining_stderr.trim().to_owned());
+        }
+        out.extend(build_stdout);
+        if !streams.tests.trim().is_empty() {
+            out.push(streams.tests.trim_end().to_owned());
+        }
+    } else {
+        out.extend(build_stdout);
+        out.push(crate::test_runner::filter_test(streams.tests, stderr));
+    }
+    out
 }
 
 /// A shared uplift path can hold only one support executable at launch.
@@ -421,6 +463,10 @@ fn run_sweep_pre_build(
     let remaining_stderr = stderr_without_manifest_lints(&stderr);
     if !remaining_stderr.trim().is_empty() {
         output::error(remaining_stderr.trim());
+    }
+    let tool_stdout = crate::cargo_json::non_record_lines(&stdout);
+    if !tool_stdout.trim().is_empty() {
+        output::error(tool_stdout.trim_end());
     }
     Err(DevError::Reported(failed))
 }
@@ -1195,32 +1241,8 @@ fn run_one_test_sweep(
     let diagnostics = owned_build_diagnostics(streams.build, &stderr, owners);
     if !captured.success() || verdict != test_runner::LaneVerdict::Pass {
         output::error(&full_command);
-        let test_stdout = streams.test_output();
-        // Only a test binary writes a real summary; a build tool's lookalike
-        // ahead of the terminator does not count.
-        let has_test_summary = streams.tests.lines().any(|line| line.starts_with("test result:"));
-        if streams.malformed_terminator {
-            output::error("cargo reported a malformed build-finished record");
-        }
-        let has_compile_error = diagnostics.iter().any(crate::diagnostic::Diagnostic::is_error);
-        if has_test_summary && has_compile_error {
-            // A build error beside a test report: an undecodable record ahead
-            // of `build-finished` is reported here, since the test renderer
-            // never sees cargo's records.
-            if let Some(rendered) = render_build_diagnostics("cargo test", &diagnostics, false) {
-                output::error(&rendered);
-            }
-        }
-        if !has_test_summary && has_compile_error {
-            if let Some(rendered) = render_build_diagnostics("cargo test", &diagnostics, false) {
-                output::error(&rendered);
-            }
-            let remaining_stderr = stderr_without_manifest_lints(&stderr);
-            if !remaining_stderr.trim().is_empty() {
-                output::error(remaining_stderr.trim());
-            }
-        } else {
-            output::error(&crate::test_runner::filter_test(&test_stdout, &stderr));
+        for part in serial_failure_report(&streams, &diagnostics, &stderr) {
+            output::error(&part);
         }
         // A red test speaks for itself; a broken record does not, and cargo's
         // summary above can read all green while it fails the sweep.
