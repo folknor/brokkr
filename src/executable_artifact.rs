@@ -148,6 +148,26 @@ pub(crate) fn find(
     }
 }
 
+/// Every bin executable cargo's JSON `stdout` reports for the package `id`,
+/// test-profile units skipped, one per executable path: what `cargo install
+/// --path` builds for its root package. Exact package-ID equality keeps out a
+/// dependency of the same name from another source or version.
+pub(crate) fn package_bins(
+    stdout: &[u8],
+    id: &PackageId,
+) -> Result<Vec<CargoExecutableArtifact>, DevError> {
+    let mut out: Vec<CargoExecutableArtifact> = Vec::new();
+    for record in parse(stdout)? {
+        if &record.package_id != id || !record.kinds.iter().any(|k| k == "bin") {
+            continue;
+        }
+        if !out.iter().any(|a| a.path == record.artifact.path) {
+            out.push(record.artifact);
+        }
+    }
+    Ok(out)
+}
+
 /// Which bin a selection naming only `package` means, given the package's
 /// distinct bin names: its sole bin, else the one named like the package,
 /// else none - an undecided choice the caller refuses, never settles by
@@ -412,6 +432,20 @@ mod tests {
             target: Target::Default,
         };
         assert_eq!(find(&out, &selector).expect("selected").target, "cli");
+    }
+
+    #[test]
+    fn package_bins_keep_the_root_package_bins_only() {
+        let out = stdout(&[
+            record(ENGINE2, "bin", "worker", "/w/target/debug/worker", false),
+            record(ENGINE2, "bin", "worker", "/w/target/debug/worker", false),
+            record(ENGINE2, "lib", "engine", "/w/target/debug/x", false),
+            record(ENGINE2, "bin", "worker", "/w/target/debug/deps/w-1", true),
+            record(ENGINE1, "bin", "engine", "/w/target/debug/engine", false),
+        ]);
+        let bins = super::package_bins(&out, &ENGINE2.into()).expect("parsed");
+        let names: Vec<&str> = bins.iter().map(|b| b.target.as_str()).collect();
+        assert_eq!(names, ["worker"]);
     }
 
     #[test]

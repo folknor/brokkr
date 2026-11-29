@@ -646,6 +646,27 @@ reads the copy's stamp itself and checks the exact bytes before renaming
 the copy over the original with its permissions. The section isn't loaded
 at run time. The project needs `objcopy` (binutils) on `PATH`.
 
+The bins brokkr stamps are the ones Cargo reports building for the package
+in its JSON artifact records, at `ROOT/bin` under the executable's file
+name, which is what Cargo copies there. brokkr checks every such file
+exists before it stamps the first, and fails naming the bin when one is
+missing or isn't a regular file. When those bins differ from what `--names`
+predicts, install warns that the listing is wrong for that package. That the
+file is the one this install wrote assumes nothing else installs into the
+root while brokkr runs.
+
+Before the first `cargo install`, brokkr plans every package: its arguments,
+its root, and whether it needs `objcopy`. A path Cargo can't take, a failed
+config read, or a missing `objcopy` for a package `--names` says has bins
+stops the install before anything is published. What Cargo decides itself,
+such as a failed build or a bin another package already installed, still
+fails partway, and the packages before it stay installed and stamped.
+There is no resume record: rerunning install runs every package again from
+that moment's inputs.
+
+A package listed twice in `[bin] install` is installed twice, in place, and
+`--names` lists its bins twice.
+
 brokkr samples the commit and the clean bit once per package, under the
 lock and before the first cargo runs. It samples at the git top level of the
 package's own directory, which need not be the directory you ran install
@@ -724,8 +745,8 @@ bin rather than guess:
 - a bin whose answer depends on whether a `dep/feat` entry also enables an
   optional dependency's implicit feature
 
-`install` itself still installs such a package and warns that its bins have
-no stamp.
+`install` itself still installs and stamps such a package, since it stamps
+what Cargo reports building rather than this prediction.
 
 ### Locked by default
 

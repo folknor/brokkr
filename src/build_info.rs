@@ -171,6 +171,13 @@ pub(crate) enum InstallRoot {
 /// directory, where `install --path` reloads config, and from the build root,
 /// cargo's cwd. Reading both is conservative: an override in either keeps
 /// brokkr out of the choice.
+///
+/// Cargo's `--root` beats both, so the override answer is brokkr's policy of
+/// leaving a user's chosen root alone, not a Cargo necessity. brokkr does not
+/// resolve that root itself to stamp there: Cargo offers no stable query for
+/// it, and its precedence and relative-path anchoring would be modelled
+/// again. Cargo's own install ledger (`.crates2.json`) is no substitute: its
+/// format is internal and it keeps bins from earlier installs of the package.
 pub(crate) fn install_root(
     build_root: &Path,
     package_dir: &Path,
@@ -204,9 +211,15 @@ pub(crate) fn install_root(
     Ok(InstallRoot::Default(home))
 }
 
-/// The bin names `cargo install --path` installs for `package`: every bin
-/// target whose `required-features` are all enabled by the package's default
-/// features, since install passes no feature flags.
+/// The bin names `cargo install --path` is predicted to install for
+/// `package`: every bin target whose `required-features` are all enabled by
+/// the package's default features, since install passes no feature flags.
+///
+/// A prediction, used where no build runs: `install --names`, and install's
+/// choice to look objcopy up before the first `cargo install`. Install stamps
+/// what Cargo reports building, never this answer, and warns when the two
+/// disagree. Cargo offers no stable way to ask without building
+/// (`cargo install --dry-run` is unstable).
 ///
 /// Exact where it answers, refusing where it cannot be: a requirement on a
 /// dependency's feature (`dep/feat`) depends on the resolved graph, and an
@@ -282,11 +295,28 @@ fn default_closure(features: &HashMap<String, Vec<String>>, implicit: bool) -> H
     on
 }
 
+/// The `objcopy` stamping runs, found on brokkr's own PATH and cwd, as the
+/// stamp's spawn would find it. Install looks it up before the first `cargo
+/// install` when it already knows a bin will need a stamp, so a host without
+/// binutils fails before anything is published. The answer is availability at
+/// lookup time: it pins a pathname, not the file, so a selected package that
+/// itself installs an `objcopy` into the root on PATH is the one it runs.
+pub(crate) fn objcopy() -> Result<PathBuf, DevError> {
+    let cwd = std::env::current_dir()
+        .map_err(|e| DevError::Build(format!("cannot read the cwd to find objcopy: {e}")))?;
+    let path = std::env::var_os("PATH");
+    crate::process::spawn::lookup_executable("objcopy", &cwd, path.as_deref()).map_err(|why| {
+        DevError::Build(format!(
+            "the build stamp needs objcopy (binutils) on PATH: {why}"
+        ))
+    })
+}
+
 /// Write `stamp` into the installed file at `path` as [`SECTION`]: through a
 /// copy beside it that `objcopy` writes, checked to hold exactly the stamp,
 /// given the file's permissions and renamed over it, so the path always
 /// names either cargo's file or the stamped one.
-pub(crate) fn stamp_file(path: &Path, stamp: &Stamp) -> Result<(), DevError> {
+pub(crate) fn stamp_file(objcopy: &Path, path: &Path, stamp: &Stamp) -> Result<(), DevError> {
     let dir = path
         .parent()
         .ok_or_else(|| DevError::Build(format!("{} has no parent", crate::output::path(path))))?;
@@ -309,7 +339,7 @@ pub(crate) fn stamp_file(path: &Path, stamp: &Stamp) -> Result<(), DevError> {
     let mut section = std::ffi::OsString::from(format!("{SECTION}="));
     section.push(scratch.content.as_os_str());
     let out = crate::output::child::command_output(
-        crate::process::spawn::ChildPolicy::plain_command("objcopy")
+        crate::process::spawn::ChildPolicy::plain_command(objcopy)
             .arg("--add-section")
             .arg(&section)
             .arg(path)

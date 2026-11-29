@@ -291,7 +291,8 @@ pub fn cmd_run(
         build_root,
         "cargo build failed",
         crate::build::CompilerWarnings::LeaveToRun,
-    )?;
+    )
+    .map(drop)?;
     if crate::shutdown::should_unwind() {
         return Err(DevError::Interrupted);
     }
@@ -747,15 +748,23 @@ impl Drop for Staging {
 
 struct InstallPackage {
     name: String,
+    /// Cargo's package ID, which install matches against the artifact
+    /// records of its own `cargo install`.
+    id: crate::cargo::metadata::PackageId,
     package_dir: PathBuf,
-    /// The bins `cargo install` installs for it, or why brokkr cannot name
-    /// them ([`crate::build_info::installable_bins`]).
+    /// The bins `cargo install` is predicted to install for it, or why
+    /// brokkr cannot name them ([`crate::build_info::installable_bins`]).
     bins: Result<Vec<String>, DevError>,
 }
 
 /// Resolve configured install package names against one metadata snapshot:
 /// package names, never bin names or directory basenames, and an unknown
 /// package refused.
+///
+/// A package listed twice is resolved twice, so install runs it twice and
+/// `--names` lists its bins twice. Collapsing repeats would change what an
+/// existing `[bin] install` list does: each run evaluates `[cargo_env]` and
+/// builds again, so the final files need not match a single run.
 fn resolve_install_packages(
     metadata: &crate::cargo::metadata::CargoMetadata,
     runnables: &[Runnable],
@@ -785,6 +794,7 @@ fn resolve_install_packages(
             })?;
         out.push(InstallPackage {
             name: pkg.clone(),
+            id: package.id.clone(),
             package_dir: first.package_dir.clone(),
             bins: crate::build_info::installable_bins(package),
         });
@@ -903,16 +913,20 @@ pub fn cmd_install(
     // of one workspace, and `cargo install --path <member>` reads that
     // workspace's `Cargo.lock` at metadata's `workspace_root` - not the member
     // directory, and not wherever brokkr happened to be invoked from.
+    // Stable Cargo has no other lockfile location for a workspace member.
     let has_lock = workspace_root.join("Cargo.lock").is_file();
+    // Plan every package before the first `cargo install` publishes
+    // anything: arguments, root and whether objcopy is needed, so a path
+    // Cargo cannot take, a config read that fails or a host without objcopy
+    // stops the install while nothing has changed. What Cargo decides
+    // itself (a bin another package already owns, a failed build) still
+    // surfaces in the loop, and a failure there leaves earlier packages
+    // installed. There is no resume record: a rerun is a fresh install from
+    // the inputs of that moment over whatever the failed run left, which is
+    // what Cargo itself does after it replaces some bins and fails on one.
+    let mut planned = Vec::with_capacity(selected.len());
+    let mut needs_objcopy = false;
     for (package, stamp) in selected.into_iter().zip(stamps) {
-        let locked = !unlocked && has_lock;
-        if !unlocked && !locked {
-            output::run_msg(&format!(
-                "no Cargo.lock for {} - installing with cargo's own \
-                 dependency resolution, not the one check validated",
-                package.name
-            ));
-        }
         let mut cargo_args: Vec<String> = vec!["install".into()];
         // Cargo always reinstalls a successful --path install, even when
         // its build artifacts are fresh, so stamping sees the new file.
@@ -931,7 +945,7 @@ pub fn cmd_install(
             env: Vec::new(),
         });
         cargo_args.extend(shape.args);
-        if locked {
+        if !unlocked && has_lock {
             cargo_args.push("--locked".into());
         }
         let env_refs: Vec<(&str, &str)> = shape
@@ -955,14 +969,36 @@ pub fn cmd_install(
             1..1,
             ["--color=never".into(), "--message-format=json".into()],
         );
-        crate::build::cargo_captured(
+        // A prediction of no bins, or none brokkr can make, does not
+        // require objcopy up front: Cargo may publish nothing, and that
+        // install succeeds without binutils today.
+        needs_objcopy |= stamp.is_some()
+            && matches!(root, crate::build_info::InstallRoot::Default(_))
+            && package.bins.as_ref().is_ok_and(|bins| !bins.is_empty());
+        planned.push((package, stamp, root, cargo_args, shape.env));
+    }
+    let mut objcopy = if needs_objcopy {
+        Some(crate::build_info::objcopy()?)
+    } else {
+        None
+    };
+
+    for (package, stamp, root, cargo_args, env) in planned {
+        if !unlocked && !has_lock {
+            output::run_msg(&format!(
+                "no Cargo.lock for {} - installing with cargo's own \
+                 dependency resolution, not the one check validated",
+                package.name
+            ));
+        }
+        let stdout = crate::build::cargo_captured(
             &cargo_args,
-            crate::build::CargoCaptureEnv::Evaluate(&shape.env),
+            crate::build::CargoCaptureEnv::Evaluate(&env),
             build_root,
             &format!("cargo install failed for {}", package.name),
             crate::build::CompilerWarnings::Print,
         )?;
-        stamp_installed(&package, stamp.as_ref(), &root)?;
+        stamp_installed(&package, stamp.as_ref(), &root, &stdout, &mut objcopy)?;
     }
     plan.execute(lock)
 }
@@ -971,10 +1007,20 @@ pub fn cmd_install(
 /// no stamp. A stamp brokkr should write and cannot fails the install: the
 /// file is already in place, unstamped, and a fleet audit reads it as
 /// unknown, so the failure has to be as loud as a failed build.
+///
+/// The bins are the ones Cargo's own artifact records name for the package's
+/// ID, at `ROOT/bin/` under the executable's file name, which is what Cargo
+/// copies; the feature model behind `--names` is only compared, never
+/// trusted. Every destination is checked before the first is stamped. That
+/// the file at a destination is the one this `cargo install` wrote rests on
+/// the precondition that nothing else installs into the root while a brokkr
+/// command runs; Cargo's tracker lock ends with its own run.
 fn stamp_installed(
     package: &InstallPackage,
     stamp: Option<&crate::build_info::Stamp>,
     root: &crate::build_info::InstallRoot,
+    cargo_stdout: &[u8],
+    objcopy: &mut Option<PathBuf>,
 ) -> Result<(), DevError> {
     let Some(stamp) = stamp else {
         output::run_msg(&format!(
@@ -993,24 +1039,62 @@ fn stamp_installed(
             return Ok(());
         }
     };
-    let bins = match &package.bins {
-        Ok(bins) => bins,
-        Err(e) => {
+    let built = crate::executable_artifact::package_bins(cargo_stdout, &package.id)?;
+    let mut names: Vec<&str> = built.iter().map(|a| a.target.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    if let Ok(predicted) = &package.bins {
+        let mut predicted: Vec<&str> = predicted.iter().map(String::as_str).collect();
+        predicted.sort_unstable();
+        if predicted != names {
             output::warn(&format!(
-                "{e} - {}'s bins carry no build stamp",
-                package.name
+                "cargo built {} for {}, where install --names lists {}; \
+                 the listing is wrong for this package",
+                list_or_none(&names),
+                package.name,
+                list_or_none(&predicted)
             ));
-            return Ok(());
         }
-    };
-    if bins.is_empty() {
+    }
+    let mut targets = Vec::with_capacity(built.len());
+    for artifact in &built {
+        let bin = &artifact.target;
+        let file = artifact.path.file_name().ok_or_else(|| {
+            DevError::Build(format!(
+                "cargo reported bin {bin} of {} at {}, which has no file name",
+                package.name,
+                output::path(&artifact.path)
+            ))
+        })?;
+        let path = root.join("bin").join(file);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_file() => {}
+            Ok(_) => {
+                return Err(DevError::Build(format!(
+                    "{bin} is installed but unstamped, so it reads as unknown: {} is not \
+                     a regular file",
+                    output::path(&path)
+                )));
+            }
+            Err(e) => {
+                return Err(DevError::Build(format!(
+                    "cargo built {bin} for {}, but {} is not there to stamp: {e}",
+                    package.name,
+                    output::path(&path)
+                )));
+            }
+        }
+        targets.push((bin, path));
+    }
+    if targets.is_empty() {
         return Ok(());
     }
-    for bin in bins {
-        let path = root
-            .join("bin")
-            .join(format!("{bin}{}", std::env::consts::EXE_SUFFIX));
-        crate::build_info::stamp_file(&path, stamp).map_err(|e| {
+    let objcopy = match objcopy {
+        Some(path) => path.clone(),
+        None => objcopy.insert(crate::build_info::objcopy()?).clone(),
+    };
+    for (bin, path) in &targets {
+        crate::build_info::stamp_file(&objcopy, path, stamp).map_err(|e| {
             DevError::Build(format!(
                 "{bin} is installed but unstamped, so it reads as unknown: {e}"
             ))
@@ -1018,10 +1102,18 @@ fn stamp_installed(
     }
     output::run_msg(&format!(
         "stamped {} with {}",
-        bins.join(", "),
+        names.join(", "),
         stamp.content.trim_end()
     ));
     Ok(())
+}
+
+fn list_or_none(names: &[&str]) -> String {
+    if names.is_empty() {
+        "no bins".to_owned()
+    } else {
+        names.join(", ")
+    }
 }
 
 /// Spawn cargo with inherited stdio and return its exit code. A signal death

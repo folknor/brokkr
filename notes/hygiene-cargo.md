@@ -59,13 +59,6 @@ The helper's aarch64 syscall numbers, `svc` conventions, `_start` and `fstat` la
 Enforcement: an aarch64 lane (native or emulated) that runs the real-helper tests.
 Reported by: launch-and-install, cargo-integration, config-cli-startup, host-fs-output.
 
-## CARGO-029 - Install guesses what Cargo published
-
-Sites: `src/build_info.rs`, `src/runnables.rs`, `src/config_parts/parser.rs`, `docs/commands/run.md`.
-`install_root` copies the nonempty `CARGO_INSTALL_ROOT` and `install.root` rules, then forces `--root` or skips stamping. `installable_bins` supplies lower and upper default-feature closures and refuses dependency-feature ambiguity. That ambiguity fails `--names` but only warns after a real install. Duplicate configured package entries are accepted and installed repeatedly. Each package's root is resolved inside the publication loop, `--locked` is decided from the conventional `Cargo.lock`, and `objcopy` and ELF errors appear after Cargo installs. A later failure leaves earlier binaries replaced, with no resume record.
-Enforcement: consume the resolved install plan and Cargo's publication ledger, and preflight the whole plan before any publication.
-Reported by: launch-and-install.
-
 ## CARGO-030 - Install stamping writes into Cargo's install tree
 
 Sites: `src/build_info.rs`, `src/atomic_write.rs`.
@@ -140,3 +133,9 @@ Reported by: CARGO-005 scout (lateral) and the rustc argument grammar spar.
 Sites: `build.rs` (`launch_helper`), `src/launch/helper_main.rs`, `Cargo.toml` (`[lints.clippy]`).
 The build script invokes rustc directly with `-D warnings` to produce the static, panic-abort helper. Cargo's Clippy pass checks the build script but never checks the standalone helper crate, so the project's cast and complexity denials do not cover the helper's syscall and argument handling. The ELF validation checks the resulting binary, and execution tests cover selected paths. Neither applies the source lint policy.
 Reported by: CARGO-025 scout (L3).
+
+## CARGO-066 - Install's root policy does not see `[cargo_env]`
+
+Sites: `src/build_info.rs` (`install_root`), `src/runnables.rs` (`cmd_install`), `src/cargo_env.rs`.
+`install_root` checks `CARGO_INSTALL_ROOT` in the build-purpose env only, while `[cargo_env]` is evaluated at the `cargo install` spawn. A `[cargo_env]` that sets `CARGO_INSTALL_ROOT` is not seen, so brokkr passes `--root` and Cargo's flag wins over it: the bins land where brokkr stamps, but the documented respect-the-user's-root policy is lost. Using the spawned child's environment needs the evaluation moved before the plan, or done once and shared, without changing `[cargo_env]`'s documented timing.
+Reported by: CARGO-029 spar.

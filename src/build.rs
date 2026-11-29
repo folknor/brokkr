@@ -805,14 +805,15 @@ pub(crate) enum CargoCaptureEnv<'a> {
 /// On failure everything cargo said is printed, once, and the error is the
 /// bare label `failure`. On success build-script `cargo::warning` lines and
 /// cargo's own warnings are printed, and compiler warnings as `compiler`
-/// says.
+/// says. Returns cargo's captured JSON stdout, which `install` reads for the
+/// bins Cargo built.
 pub(crate) fn cargo_captured(
     args: &[String],
     env: CargoCaptureEnv<'_>,
     project_root: &Path,
     failure: &str,
     compiler: CompilerWarnings,
-) -> Result<(), DevError> {
+) -> Result<Vec<u8>, DevError> {
     cargo_captured_on(&cargo_hold()?, args, env, project_root, failure, compiler)
 }
 
@@ -823,7 +824,7 @@ pub(crate) fn cargo_captured_on(
     project_root: &Path,
     failure: &str,
     compiler: CompilerWarnings,
-) -> Result<(), DevError> {
+) -> Result<Vec<u8>, DevError> {
     use crate::process::spawn::ChildPolicy;
     use crate::shutdown::ChildIsolation;
 
@@ -870,7 +871,7 @@ pub(crate) fn cargo_captured_on(
             "done in {}",
             output::format_duration(start.elapsed())
         ));
-        Ok(())
+        Ok(captured.stdout)
     })
 }
 
