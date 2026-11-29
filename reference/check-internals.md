@@ -1174,7 +1174,12 @@ deserializes alone, leaving a `force` with no `value`.
 ### The guard command
 
 `brokkr guard` bare shows status, including a warning when the configured
-guard binary is missing. It works with no `brokkr.toml`. The flags:
+guard binary is missing. It also reports the general and workspace wrapper
+selections from the current directory's Cargo config chain and environment:
+the selected spelling and source, explicit disablement, absence, or a lookup
+error. The missing-binary and protocol checks apply to the Cargo-home
+enrolment only, and a Cargo launch can supply its own `--config` values or
+environment. It works with no `brokkr.toml`. The flags:
 
 - **`--install`**: writes the config line, resolving the guard as the binary
   next to the running `brokkr` executable. It refuses to overwrite a wrapper

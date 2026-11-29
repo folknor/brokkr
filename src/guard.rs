@@ -53,8 +53,7 @@ pub fn cmd_guard(install: bool, remove: bool) -> Result<(), DevError> {
     status(&config_path)
 }
 
-/// The shipped guard to enroll. An effective wrapper depends on Cargo's
-/// working directory and environment, including overrides of user config.
+/// The guard executable next to the running brokkr binary.
 fn guard_bin_path() -> Result<PathBuf, DevError> {
     sibling_bin_dir().map(|dir| dir.join(GUARD))
 }
