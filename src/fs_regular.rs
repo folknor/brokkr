@@ -5,7 +5,8 @@
 //! `fs_probe.rs`. Every open here resolves the path with `O_PATH`, which pins
 //! the inode without opening a FIFO or invoking a device driver or socket,
 //! and reopens only a regular inode through `/proc/self/fd`, so reading an
-//! accepted file needs procfs.
+//! accepted file needs procfs. The reopened descriptor is checked to be the
+//! pinned inode (device and inode number) before any caller reads it.
 
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Read};
@@ -32,37 +33,125 @@ pub(crate) fn open_regular(
     path: &Path,
     symlinks: LeafSymlinks,
 ) -> io::Result<Option<(File, Metadata)>> {
-    let Some((anchor, _)) = pin_regular(path, symlinks)? else {
+    let Some(pin) = pin_regular(path, symlinks)? else {
         return Ok(None);
     };
-    let file = reopen_pinned(&anchor)?;
-    let meta = file.metadata()?;
-    Ok(Some((file, meta)))
+    reopen_named(&pin).map(Some)
 }
 
-/// Resolve `path` with `O_PATH` and keep it only when it is a regular file.
-fn pin_regular(path: &Path, symlinks: LeafSymlinks) -> io::Result<Option<(File, Metadata)>> {
-    let flags = libc::O_PATH
-        | match symlinks {
-            LeafSymlinks::Follow => 0,
-            LeafSymlinks::Reject => libc::O_NOFOLLOW,
-        };
-    let anchor = OpenOptions::new()
-        .read(true)
-        .custom_flags(flags)
-        .open(path)?;
-    let meta = anchor.metadata()?;
-    Ok(meta.is_file().then_some((anchor, meta)))
+/// Pin and inspect `path`, keeping it only when it is a regular file.
+fn pin_regular(path: &Path, symlinks: LeafSymlinks) -> io::Result<Option<RegularPin>> {
+    match PathPin::open(path, symlinks)?.inspect()? {
+        Pinned::Regular(pin) => Ok(Some(pin)),
+        Pinned::Other(_) => Ok(None),
+    }
 }
 
-/// Reopen a pinned inode for reading. The procfs link resolves to the pinned
-/// inode itself, so a rename or replacement at the path cannot redirect it.
-fn reopen_pinned(anchor: &File) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(format!("/proc/self/fd/{}", anchor.as_raw_fd()))
+/// Both reopen stages, with any failure an `Other` error naming the reopen,
+/// so a procfs `NotFound` cannot read as a missing input path.
+fn reopen_named(pin: &RegularPin) -> io::Result<(File, Metadata)> {
+    pin.reopen()
+        .and_then(PendingReopen::verify)
         .map_err(|e| io::Error::other(format!("cannot reopen the pinned file through procfs: {e}")))
+}
+
+// The staged API below exists for a caller that checks a deadline after
+// every syscall (the sluggrs font sampler): each stage performs exactly one
+// syscall, so the caller can stop between them. The stages are opaque types
+// so a `RegularPin` can only come from an `O_PATH` pin that inspected as a
+// regular file.
+
+/// A path resolved with `O_PATH`: one `open` syscall, no I/O open.
+pub(crate) struct PathPin(File);
+
+/// What a `PathPin` turned out to be.
+pub(crate) enum Pinned {
+    Regular(RegularPin),
+    /// A directory, device, FIFO, socket or (with `Reject`) leaf symlink,
+    /// never opened for I/O.
+    Other(Metadata),
+}
+
+/// A pinned regular inode, the only thing that can be reopened for reading.
+pub(crate) struct RegularPin {
+    anchor: File,
+    meta: Metadata,
+}
+
+/// A readable descriptor opened from a `RegularPin`, not yet checked to be
+/// the pinned inode.
+pub(crate) struct PendingReopen {
+    file: File,
+    dev: u64,
+    ino: u64,
+}
+
+impl PathPin {
+    pub(crate) fn open(path: &Path, symlinks: LeafSymlinks) -> io::Result<Self> {
+        let flags = libc::O_PATH
+            | match symlinks {
+                LeafSymlinks::Follow => 0,
+                LeafSymlinks::Reject => libc::O_NOFOLLOW,
+            };
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(flags)
+            .open(path)
+            .map(Self)
+    }
+
+    /// One `fstat` on the pin.
+    pub(crate) fn inspect(self) -> io::Result<Pinned> {
+        let meta = self.0.metadata()?;
+        Ok(if meta.is_file() {
+            Pinned::Regular(RegularPin {
+                anchor: self.0,
+                meta,
+            })
+        } else {
+            Pinned::Other(meta)
+        })
+    }
+}
+
+impl RegularPin {
+    /// The pinned inode's metadata, from the `O_PATH` descriptor.
+    pub(crate) fn meta(&self) -> &Metadata {
+        &self.meta
+    }
+
+    /// One readable `open` through `/proc/self/fd`, nonblocking. The procfs
+    /// link resolves to the pinned inode itself, so a rename or replacement
+    /// at the path cannot redirect it; `PendingReopen::verify` checks that.
+    pub(crate) fn reopen(&self) -> io::Result<PendingReopen> {
+        use std::os::unix::fs::MetadataExt as _;
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(format!("/proc/self/fd/{}", self.anchor.as_raw_fd()))?;
+        Ok(PendingReopen {
+            file,
+            dev: self.meta.dev(),
+            ino: self.meta.ino(),
+        })
+    }
+}
+
+impl PendingReopen {
+    /// One `fstat` on the readable descriptor, refusing anything but the
+    /// pinned regular inode, so a `/proc` that is not procfs cannot hand a
+    /// caller a different file. The readable open of whatever such a `/proc`
+    /// resolved has already happened by then.
+    pub(crate) fn verify(self) -> io::Result<(File, Metadata)> {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = self.file.metadata()?;
+        if !meta.is_file() || meta.dev() != self.dev || meta.ino() != self.ino {
+            return Err(io::Error::other(
+                "the reopened descriptor is not the pinned file",
+            ));
+        }
+        Ok((self.file, meta))
+    }
 }
 
 /// Read a whole regular file of at most `limit` bytes. A non-regular entry
@@ -80,14 +169,15 @@ pub(crate) fn read_regular(
     symlinks: LeafSymlinks,
     limit: u64,
 ) -> io::Result<Option<Vec<u8>>> {
-    let Some((anchor, meta)) = pin_regular(path, symlinks)? else {
+    let Some(pin) = pin_regular(path, symlinks)? else {
         return Ok(None);
     };
-    if meta.len() > limit {
+    let size = pin.meta().len();
+    if size > limit {
         return Err(over_limit(limit));
     }
-    let mut file = reopen_pinned(&anchor)?;
-    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    let (mut file, _) = reopen_named(&pin)?;
+    let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
     (&mut file).take(limit).read_to_end(&mut bytes)?;
     if u64::try_from(bytes.len()).is_ok_and(|read| read == limit) && probe_byte(&mut file)? {
         return Err(over_limit(limit));

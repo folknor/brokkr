@@ -17,7 +17,9 @@ mod pipe_capture;
 #[path = "fs_regular.rs"]
 mod regular;
 
-pub(crate) use regular::{LeafSymlinks, is_over_limit, open_regular, read_regular};
+pub(crate) use regular::{
+    LeafSymlinks, PathPin, Pinned, is_over_limit, open_regular, read_regular,
+};
 
 /// Open a text input without waiting for a FIFO writer. Some text inputs
 /// deliberately resolve to a device such as /dev/null, so keep those reads.

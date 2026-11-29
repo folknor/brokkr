@@ -174,7 +174,14 @@ The sluggrs code is split across these modules:
 - **`src/sluggrs/inputs.rs`** fingerprints resolved dimensions, scoring
   settings, and ordered required and optional fonts. It hashes the font
   path bytes and reads the files through the same paths passed to the
-  renderer. It records skipped optional fonts. UTF-8 paths retain their
+  renderer, but pins each path with `O_PATH` and reopens only a regular file
+  for reading, so a device, FIFO or socket at a font path is never opened
+  for I/O and gives no fingerprint. A directory, or a lookup that fails on
+  the path itself (missing, not a directory, denied search, a symlink loop,
+  too long), is an unavailable font; any other failure, a reopen failure
+  included, withholds the fingerprint, so a font the sampler cannot read for
+  lack of read permission is not approvable. It records skipped optional
+  fonts. UTF-8 paths retain their
   previous fingerprint representation.
 
 ## sluggrs run and approval identity

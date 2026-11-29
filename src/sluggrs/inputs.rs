@@ -1,15 +1,14 @@
 //! The declared render and comparison inputs behind a sluggrs result.
 
-use std::fs::OpenOptions;
 use std::io::{self, Read as _};
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use xxhash_rust::xxh3::Xxh3;
 
 use crate::config::project_config::sluggrs::{SluggrsConfig, SluggrsSnapshot};
+use crate::fs_probe::{LeafSymlinks, PathPin, Pinned};
 
 /// Wall time the font samples behind one fingerprint use between them. It
 /// is separate from the renderer's own limit: a render whose samples run out
@@ -171,32 +170,56 @@ impl SnapshotFonts {
 // The deadline is checked after each syscall and before its result is
 // classified, so an open or read that returns an error only after the budget
 // ran out is expiry, not an unavailable font.
+//
+// The path is pinned with O_PATH and only a regular inode is reopened for
+// reading (fs_regular's staged pin, one syscall per stage), so a device,
+// FIFO or socket at a font path is never opened for I/O by brokkr. Only a
+// pin failure that names the path itself (missing, not a directory, denied
+// search, a symlink loop, too long) is an unavailable font; any other error
+// says nothing about what the renderer saw and withholds the digest. Every
+// reopen or verify failure withholds too: a reopen EACCES cannot be told
+// apart from a denial on the /proc route, so a mode-000 font is not
+// approvable, deliberately, rather than risk matching a stored absence.
 fn font_digest(path: &Path, deadline: Instant) -> FontRead {
     let expired = || Instant::now() >= deadline;
-    let opened = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path);
+    let pinned = PathPin::open(path, LeafSymlinks::Follow);
     if expired() {
         return FontRead::Expired;
     }
-    let Ok(mut file) = opened else {
-        return FontRead::Unavailable;
+    let pin = match pinned {
+        Ok(pin) => pin,
+        Err(error) => {
+            return match error.raw_os_error() {
+                Some(
+                    libc::ENOENT | libc::ENOTDIR | libc::EACCES | libc::ELOOP | libc::ENAMETOOLONG,
+                ) => FontRead::Unavailable,
+                _ => FontRead::Unstable,
+            };
+        }
     };
-    let meta = file.metadata();
+    let inspected = pin.inspect();
     if expired() {
         return FontRead::Expired;
     }
-    let Ok(meta) = meta else {
+    let regular = match inspected {
+        Ok(Pinned::Regular(regular)) => regular,
+        Ok(Pinned::Other(meta)) if meta.is_dir() => return FontRead::Unavailable,
+        Ok(Pinned::Other(_)) | Err(_) => return FontRead::Unstable,
+    };
+    let reopened = regular.reopen();
+    if expired() {
+        return FontRead::Expired;
+    }
+    let Ok(pending) = reopened else {
         return FontRead::Unstable;
     };
-    let kind = meta.file_type();
-    if kind.is_dir() {
-        return FontRead::Unavailable;
+    let verified = pending.verify();
+    if expired() {
+        return FontRead::Expired;
     }
-    if !kind.is_file() {
+    let Ok((mut file, meta)) = verified else {
         return FontRead::Unstable;
-    }
+    };
     // Read the length observed at open and no more: a font growing in place
     // cannot hold the sample open, and one whose length changed has no
     // stable digest. A read error stays an unavailable font, as the renderer
@@ -272,9 +295,9 @@ mod tests {
 
     #[test]
     fn an_expired_budget_is_not_an_unavailable_font() {
-        let dir = std::env::current_dir().expect("cwd").join("Cargo.toml");
+        let font = std::env::current_dir().expect("cwd").join("Cargo.toml");
         assert!(matches!(
-            font_digest(&dir, Instant::now()),
+            font_digest(&font, Instant::now()),
             FontRead::Expired
         ));
         let missing = Path::new("/nonexistent/brokkr-font.ttf");
@@ -284,6 +307,22 @@ mod tests {
         ));
         let later = Instant::now() + Duration::from_secs(60);
         assert!(matches!(font_digest(missing, later), FontRead::Unavailable));
-        assert!(matches!(font_digest(&dir, later), FontRead::Digest(_)));
+        assert!(matches!(font_digest(&font, later), FontRead::Digest(_)));
+    }
+
+    #[test]
+    fn special_files_withhold_and_directories_are_unavailable() {
+        let later = Instant::now() + Duration::from_secs(60);
+        let cwd = std::env::current_dir().expect("cwd");
+        assert!(matches!(font_digest(&cwd, later), FontRead::Unavailable));
+        assert!(matches!(
+            font_digest(Path::new("/dev/null"), later),
+            FontRead::Unstable
+        ));
+        let not_dir = cwd.join("Cargo.toml").join("font.ttf");
+        assert!(matches!(
+            font_digest(&not_dir, later),
+            FontRead::Unavailable
+        ));
     }
 }
