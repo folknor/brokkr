@@ -45,18 +45,7 @@ Raised by the hygiene spar loop. Each needs a ruling before its work can move.
    paths. Refusing or anchoring a relative `HOME` changes where state lives for
    setups that load today (config contract). The loop's recommendation: keep it
    as is and record that at the code site.
-3. **Wrapped-compiler host triple and rustflags placement.** Residue of the
-   three-compiler-queries entry in `notes/hygiene-cargo.md`: may a host triple reported by the wrapped
-   compiler (rather than plain build-root `rustc -vV`) change which
-   `[target.<host>]` table, or `build.rustflags`, an injected rustflag lands in?
-   Also blocked on the rustc guard classifying a nested wrapper `-vV` correctly
-   (the guard enrolment entry in `notes/hygiene-process.md`).
-4. **`Platform::Host`.** Same entry's residue: switch it from brokkr's own OS and
-   arch mixed with the probed triple to the compiler's reported facts? That
-   decides `target_abi`, allows several `target_family` values, drops the
-   fallback on probe failure, and changes which host `cfg()` tables match
-   existing configs.
-5. **Symlinked `.brokkr`.** Commit e5a83703 made brokkr refuse a symlink
+3. **Symlinked `.brokkr`.** Commit e5a83703 made brokkr refuse a symlink
    anywhere from the checkout's `.brokkr` down, the root included, steering a
    relocation to a bind mount instead. No doc promised the linked layout
    worked. Ruling wanted: accept the refusal, or does some setup rely on a

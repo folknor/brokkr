@@ -1824,7 +1824,8 @@ windows_dep = { path = "../windows_dep" }
         }
 
         let triple = "x86_64-unknown-linux-gnu";
-        let (platform, _) = metadata.filtered_for_platform(Some(triple), Platform::Unknown(triple));
+        let (platform, _) =
+            metadata.filtered_for_platform(Some(triple), Platform::Unknown(Some(triple)));
         let resolve = platform.resolve.unwrap();
         let kind = &resolve.nodes[0].deps[0].dep_kinds[0];
         assert_eq!(

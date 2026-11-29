@@ -86,8 +86,9 @@ bump easily outweighs a one or two percent effect.
 
 The stamp records:
 
-- the `rustc` version
-- the host triple
+- the compiler's version, commit and host triple, as the compiler chain
+  cargo runs reports them: the compiler `RUSTC` or `build.rustc` selects,
+  behind any rustc wrappers, with cargo's `[env]`
 - the CPU model
 - any `RUSTFLAGS` in the environment
 - a digest of the `$CARGO_HOME` cargo config
@@ -124,6 +125,10 @@ The gate has these limits:
   existing baseline. A reading that failed, such as a digest brokkr
   couldn't compute or a CPU model the host doesn't report, doesn't refuse
   on its own. brokkr warns when the compiler probe or include digest fails.
+  Older stamps recorded the `rustc` on `PATH` under other field names, so
+  against one of them the compiler isn't compared at all.
+- The compiler probe doesn't see the bench invocation's own environment,
+  such as `CRITERION_HOME` or a worktree's overrides.
 - A stamp that exists but can't be read (permissions, I/O) isn't a pass:
   `--compare` refuses, since the environments were never checked.
   `--lenient` downgrades that to a warning like any other mismatch.

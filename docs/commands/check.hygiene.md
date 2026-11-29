@@ -633,8 +633,12 @@ While a brokkr holds the lock, the guard admits a compile only if it
 descends from that hold, which means it has the hold's capability in its
 environment. With no hold, everything compiles. The guard always admits pure
 compiler-information queries, such as `rustc -vV`, because cargo caches a
-refused probe. A `--print` request that requires compilation still needs
-compile admission.
+refused probe, including one reached through a `rustc-workspace-wrapper`
+behind the guard. A `--print` request that requires compilation still needs
+compile admission. brokkr's own host probes run through the whole wrapper
+chain and need a guard of protocol 3 or later. `brokkr guard`, and the
+first lock acquisition of each brokkr process, warn about an older guard
+enrolled in cargo's home config; one selected another way isn't checked.
 
 The guard follows these rules:
 

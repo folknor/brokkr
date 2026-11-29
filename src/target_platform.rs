@@ -10,8 +10,11 @@
 //! also checks the toolchain and resolves the libdir.
 //! Sweep probes of the target cfg, sysroot and libdir call the selected
 //! rustc directly, as does the host triple query for `{host_arch}`. The
-//! doctest version gate asks `cargo --version`. Launch runner selection
-//! uses [`CargoProbe`], which applies wrappers and cargo config `[env]`.
+//! doctest version gate asks `cargo --version`. The compiler host that
+//! cargo's host tables are matched against ([`CompilerHost`]: runner keys,
+//! rustflags placement, launch runner selection) and crit's compiler stamp
+//! use [`CargoProbe`], which applies wrappers and cargo config `[env]` and
+//! sends only the `-vV` and stdin `--print=cfg` shapes Cargo itself sends.
 //! Cargo discovers target facts with a combined query that includes
 //! filenames and sysroot. Routing brokkr's standalone `--print` requests
 //! through wrappers would require those wrappers to accept arguments Cargo
@@ -87,6 +90,27 @@ impl TargetCfg {
     }
 
     fn parse_report(text: &str) -> Result<Self, DevError> {
+        // A report line is a bare name or `name="value"`, as rustc prints
+        // them. Anything else (a wrapper's banner, a warning on stdout) is
+        // not a cfg, and reading it as a flag name would invent one. Names
+        // are Rust identifiers, so a Unicode `--cfg` is a valid line.
+        let ident = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_');
+        if let Some(line) = text.lines().map(str::trim).find(|line| {
+            !line.is_empty()
+                && !match line.split_once('=') {
+                    Some((key, value)) => {
+                        ident(key)
+                            && value.len() >= 2
+                            && value.starts_with('"')
+                            && value.ends_with('"')
+                    }
+                    None => ident(line),
+                }
+        }) {
+            return Err(DevError::Build(format!(
+                "`rustc --print cfg` reported a line that is not a cfg: {line:?}"
+            )));
+        }
         let cfg = Self::parse(text);
         // Every target reports an architecture. Optional cfgs can be absent
         // from a valid report, so their absence still means no match.
@@ -283,6 +307,12 @@ impl CargoProbe {
     /// target-info query leaves a forced `[env] CARGO` in place. So the
     /// override is added here, not in [`CargoProbe::new`].
     pub(crate) fn host_triple(&self) -> Result<String, DevError> {
+        Ok(self.version()?.host)
+    }
+
+    /// The chain's whole `-vV` report, under the environment described at
+    /// [`CargoProbe::host_triple`].
+    pub(crate) fn version(&self) -> Result<crate::cargo::rustc::RustcInfo, DevError> {
         let cargo = &self.cargo;
         let mut pairs: Vec<(&str, &OsStr)> = self
             .env
@@ -297,20 +327,90 @@ impl CargoProbe {
                 .map(|&(k, v)| v.to_str().map(|v| (k, v)))
                 .collect::<Option<Vec<_>>>()
         {
-            return Ok(
-                crate::cargo::rustc::load_chain(&self.root, &self.chain, &refs)?
-                    .host
-                    .clone(),
-            );
+            return Ok((*crate::cargo::rustc::load_chain(&self.root, &self.chain, &refs)?).clone());
         }
         let full_env = self.full_env.clone().map(|mut full| {
             full.extend([("CARGO".into(), cargo.clone())]);
             full
         });
-        let info = crate::cargo::rustc::query_chain(&self.chain, |program, args| {
+        crate::cargo::rustc::query_chain(&self.chain, |program, args| {
             crate::cargo::rustc::capture(&self.root, program, args, &pairs, full_env.as_ref())
-        })?;
-        Ok(info.host)
+        })
+    }
+}
+
+/// The compiler host Cargo builds for, observed once for one decision
+/// through the chain Cargo runs ([`CargoProbe`]): the triple from its `-vV`
+/// and the baseline cfg facts from its `--print cfg`. The two are kept apart,
+/// so a working `-vV` still names the bare `[target.<triple>]` table when the
+/// cfg probe fails.
+///
+/// The facts are baseline: the probe carries no rustflags, so only what the
+/// triple decides is answered. A rustflags `--cfg` that adds a built-in value
+/// (permitted under `-Aexplicit_builtin_cfgs_in_flags`) is not seen, and
+/// Cargo's own cfg loop over cfg-selected rustflags is not reproduced.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CompilerHost {
+    triple: Option<String>,
+    facts: Option<TargetFacts>,
+}
+
+impl CompilerHost {
+    /// Observe the host for a Cargo launch in `root`. Any failure, the chain
+    /// selection included, leaves the part it blocks unknown.
+    pub(crate) fn observe(
+        root: &Path,
+        env: EffectiveEnv<'_>,
+        files: &[(PathBuf, toml::Table)],
+    ) -> Self {
+        let Some((probe, triple)) = Self::probe_triple(root, env, files) else {
+            return Self::default();
+        };
+        // Cargo's own query shape, so a wrapper sees arguments Cargo sends.
+        let facts = probe
+            .run(&["-", "--crate-name", "___", "--print=cfg"])
+            .and_then(|text| TargetCfg::parse_report(&text))
+            .ok()
+            .map(|cfg| TargetFacts {
+                triple: triple.clone(),
+                cfg,
+            });
+        Self {
+            triple: Some(triple),
+            facts,
+        }
+    }
+
+    /// The triple alone, for a caller that matches no cfg selector.
+    pub(crate) fn observe_triple(
+        root: &Path,
+        env: EffectiveEnv<'_>,
+        files: &[(PathBuf, toml::Table)],
+    ) -> Option<String> {
+        Self::probe_triple(root, env, files).map(|(_, triple)| triple)
+    }
+
+    fn probe_triple(
+        root: &Path,
+        env: EffectiveEnv<'_>,
+        files: &[(PathBuf, toml::Table)],
+    ) -> Option<(CargoProbe, String)> {
+        let config_env = crate::rustflags::merged_config_env(files).ok()?;
+        let probe = CargoProbe::new(root, env, files, &config_env).ok()?;
+        let triple = probe.host_triple().ok()?;
+        Some((probe, triple))
+    }
+
+    pub(crate) fn triple(&self) -> Option<&str> {
+        self.triple.as_deref()
+    }
+
+    /// The platform host selectors are matched against.
+    pub(crate) fn platform(&self) -> crate::rustflags::Platform<'_> {
+        match &self.facts {
+            Some(facts) => crate::rustflags::Platform::Target(facts),
+            None => crate::rustflags::Platform::Unknown(self.triple.as_deref()),
+        }
     }
 }
 
@@ -445,6 +545,16 @@ impl TargetFacts {
         })
     }
 
+    /// Baseline facts (what the triple decides) from a triple and `rustc
+    /// --print cfg` text, for tests.
+    #[cfg(test)]
+    pub(crate) fn baseline(triple: &str, cfg: &str) -> Self {
+        Self {
+            triple: triple.to_owned(),
+            cfg: TargetCfg::parse(cfg),
+        }
+    }
+
     /// Complete host facts from a triple and `rustc --print cfg` text, for
     /// tests.
     #[cfg(test)]
@@ -481,22 +591,39 @@ impl SweepTarget {
     ) -> Result<Self, DevError> {
         require_cargo_version(root, env)?;
         let rustc = compiler(root, env, files)?;
-        let sysroot = probe_path(root, env, &rustc, &["--print", "sysroot"])?;
-        let installed = sysroot.join("lib/rustlib").join(triple).join("lib");
-        if !installed.is_dir() {
-            return Err(DevError::Config(format!(
-                "target `{triple}` is not installed for the toolchain at {} (`rustup target add \
-                 {triple}`)",
-                sysroot.display()
-            )));
-        }
-        let facts = TargetFacts::query_with(root, triple, env, &rustc)?;
+        // The directory rustc itself names for the triple's libraries, not
+        // one derived from the sysroot: a toolchain can lay them out under
+        // `lib64` or a relative libdir. rustc names it whether or not the
+        // standard library is installed, so its absence is the signal; any
+        // other failure to inspect it is reported as itself.
         let libdir = probe_path(
             root,
             env,
             &rustc,
             &["--print", "target-libdir", "--target", triple],
         )?;
+        let libdir = if libdir.is_relative() {
+            root.join(libdir)
+        } else {
+            libdir
+        };
+        match std::fs::metadata(&libdir) {
+            Ok(meta) if meta.is_dir() => {}
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(DevError::Config(format!(
+                    "cannot inspect the `{triple}` library directory {}: {error}",
+                    output::path(&libdir)
+                )));
+            }
+            _ => {
+                return Err(DevError::Config(format!(
+                    "target `{triple}` is not installed for this toolchain: {} does not exist \
+                     (`rustup target add {triple}`)",
+                    output::path(&libdir)
+                )));
+            }
+        }
+        let facts = TargetFacts::query_with(root, triple, env, &rustc)?;
         Ok(Self { facts, libdir })
     }
 
@@ -876,8 +1003,8 @@ fn check_probe_status(
 /// sweep's doctests and then not run them.
 fn require_cargo_version(root: &Path, env: EffectiveEnv<'_>) -> Result<(), DevError> {
     let text = probe(root, env, OsStr::new("cargo"), &["--version"])?;
-    match cargo_minor(&text) {
-        Some(minor) if minor >= MIN_CARGO_MINOR => Ok(()),
+    match cargo_version(&text) {
+        Some((major, minor)) if major > 1 || minor >= MIN_CARGO_MINOR => Ok(()),
         Some(_) => Err(DevError::Config(format!(
             "{} does not run doctests for a `--target` other than the host; a `[[check]] target` \
              sweep needs cargo 1.{MIN_CARGO_MINOR} or newer",
@@ -890,12 +1017,14 @@ fn require_cargo_version(root: &Path, env: EffectiveEnv<'_>) -> Result<(), DevEr
     }
 }
 
-/// The minor version of `cargo 1.<minor>.<patch> ...`.
-fn cargo_minor(text: &str) -> Option<u64> {
+/// The major and minor version of `cargo <major>.<minor>.<patch> ...`. A
+/// major past 1 is newer than every 1.x floor.
+fn cargo_version(text: &str) -> Option<(u64, u64)> {
     let version = text.split_whitespace().nth(1)?;
     let mut parts = version.split('.');
-    (parts.next()? == "1").then_some(())?;
-    parts.next()?.parse().ok()
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    (major >= 1).then_some((major, minor))
 }
 
 #[cfg(test)]
@@ -1012,8 +1141,9 @@ mod tests {
         );
     }
 
-    // A triple whose standard library is not in the sysroot still has its
-    // cfg facts read; only a tested lane's preflight refuses it.
+    // A triple whose standard library is not installed still has its cfg
+    // facts read; only a tested lane's preflight refuses it, by the libdir
+    // rustc names (here under `lib64`) being absent.
     #[cfg(unix)]
     #[test]
     fn target_facts_refuse_nothing_the_preflight_refuses() {
@@ -1027,7 +1157,7 @@ mod tests {
             format!(
                 "#!/bin/sh\n\
                  case \"$*\" in\n\
-                 '--print sysroot') printf '%s\\n' '{}' ;;\n\
+                 '--print target-libdir --target '*) printf '%s\\n' '{}/lib64/rustlib/x/lib' ;;\n\
                  *) printf 'target_arch=\"riscv64\"\\ntarget_os=\"linux\"\\nunix\\n' ;;\n\
                  esac\n",
                 sysroot.display()
@@ -1055,13 +1185,17 @@ mod tests {
 
     #[test]
     fn cargo_minor_reads_release_and_nightly_spellings() {
-        assert_eq!(cargo_minor("cargo 1.89.0 (abc 2025-06-01)\n"), Some(89));
         assert_eq!(
-            cargo_minor("cargo 1.101.0-nightly (e9bbadf68 2026-10-12)"),
-            Some(101)
+            cargo_version("cargo 1.89.0 (abc 2025-06-01)\n"),
+            Some((1, 89))
         );
-        assert_eq!(cargo_minor("cargo 2.0.0"), None);
-        assert_eq!(cargo_minor("garbage"), None);
+        assert_eq!(
+            cargo_version("cargo 1.101.0-nightly (e9bbadf68 2026-10-12)"),
+            Some((1, 101))
+        );
+        assert_eq!(cargo_version("cargo 2.0.0"), Some((2, 0)));
+        assert_eq!(cargo_version("cargo 0.9.0"), None);
+        assert_eq!(cargo_version("garbage"), None);
     }
 
     fn config_files(docs: &[(&str, &str)]) -> Vec<(PathBuf, toml::Table)> {

@@ -13,10 +13,13 @@ pub const GUARD_INFO_ARG: &str = "--brokkr-guard-info";
 /// Version of the guard handshake. The lock file and status reply use their
 /// own field contracts.
 /// Version 2: the guard follows the holder's relative-`HOME` anchor.
-pub const GUARD_PROTOCOL: u32 = 2;
+/// Version 3: a query reached through a nested wrapper chain is admitted as
+/// a query, which brokkr's own wrapped compiler probes rely on.
+pub const GUARD_PROTOCOL: u32 = 3;
 pub const GUARD_HANDSHAKE_PREFIX: &str = "brokkr-rustc-guard protocol=";
 pub const GUARD_CAPABILITIES_KEY: &str = "capabilities";
-pub const GUARD_CAPABILITIES: &str = "capability-lease-v1,query-bypass-v1,holder-home-v1";
+pub const GUARD_CAPABILITIES: &str =
+    "capability-lease-v1,query-bypass-v1,holder-home-v1,nested-query-v1";
 
 pub fn guard_handshake() -> String {
     format!(

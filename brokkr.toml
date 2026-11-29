@@ -150,7 +150,7 @@ pattern = '-vV\b'
 paths = ["src/**/*.rs"]
 exclude = ["src/cargo/rustc.rs", "src/bin/rustc_guard.rs"]
 region = "string"
-message = "query the toolchain through crate::cargo::rustc::load, not a fresh rustc -vV"
+message = "query the toolchain through crate::cargo::rustc (load_chain, or CargoProbe for the wrapped chain), not a fresh rustc -vV"
 
 # The linked dellingr crate (the Lua VM script benches run on) is reached
 # through one seam, src/bench/lua.rs, by its absolute `::dellingr` path, so a

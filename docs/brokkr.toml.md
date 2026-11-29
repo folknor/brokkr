@@ -543,8 +543,9 @@ interpretation of rustc's command line. The values are `build.rustflags`,
   naming any `include` or response file it saw as places the flag might live
   instead.
 - When a removal empties every matching target table, cargo falls through to
-  `build.rustflags`. brokkr names the tree and both sources when it can
-  determine that a host build switched rustflags sources.
+  `build.rustflags`. brokkr doesn't report such a switch: which table a host
+  build matches is the compiler's answer, and the edit happens while the
+  lock is being taken, when no compiler may run.
 
 **Config errors.** brokkr rejects a non-array value, empty entries, entries
 that aren't strings or string arrays, and two entries naming the same flag.

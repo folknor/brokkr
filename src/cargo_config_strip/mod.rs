@@ -63,8 +63,11 @@ pub fn activate(dir: &Path, specs: &[StripSpec]) -> Result<Option<Installed>, De
         return Ok(None);
     }
 
-    let env = crate::rustflags::EffectiveEnv::new(&[]);
-    let before = crate::rustflags::effective_rustflags(dir, env);
+    // No source-switch attribution here: which target table a host build
+    // matches is the compiler chain's answer, and this runs while
+    // acquisition holds the exclusive compile lease, where a configured
+    // compiler or wrapper that enters the rustc guard as a compile would
+    // wait on this process.
     let installed = transaction::install_selected(cargo_dir, names, |moved| {
         if moved != text.as_str() {
             scan = matching::filter_document(moved, specs, &file)?;
@@ -81,15 +84,6 @@ pub fn activate(dir: &Path, specs: &[StripSpec]) -> Result<Option<Installed>, De
         output::detail_or_console(&format!(
             "cargo config: strip_rustflags removed {removed} {noun} from {file}"
         ));
-        let after = crate::rustflags::effective_rustflags(dir, env);
-        if before.flags.is_some() && after.flags.is_some() && before.source != after.source {
-            output::warn(&format!(
-                "host rustflags source in {} changed from {} to {} during strip_rustflags",
-                output::path(dir),
-                before.source,
-                after.source,
-            ));
-        }
     }
     Ok(installed)
 }

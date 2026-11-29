@@ -7,7 +7,10 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use super::{Nonce, ProtocolPaths, VERSION_PROBE_ARGS, child_env, lock_record::Record, protocol};
+use super::{
+    NESTED_VERSION_ARGS, Nonce, ProtocolPaths, VERSION_PROBE_ARGS, child_env, lock_record::Record,
+    protocol,
+};
 
 pub(super) const ARG: &str = "--decision-probe";
 
@@ -26,7 +29,6 @@ const TARGET_ARGS: &[&str] = &[
     "-Wwarnings",
 ];
 const LINK_ARGS: &[&str] = &["lib.rs", "--print=link-args"];
-
 #[derive(Serialize)]
 struct Case<'a> {
     label: &'static str,
@@ -112,7 +114,7 @@ fn record(auth: &str, draining: bool) -> io::Result<String> {
     String::from_utf8(record.encode()).map_err(io::Error::other)
 }
 
-fn cases<'a>(active: &'a str, draining: &'a str, invalid: &'a str) -> [Case<'a>; 16] {
+fn cases<'a>(active: &'a str, draining: &'a str, invalid: &'a str) -> [Case<'a>; 17] {
     [
         Case::compile("idle, unlocked record", Some(draining), false),
         Case::compile("idle, stale active record", Some(active), false),
@@ -169,6 +171,11 @@ fn cases<'a>(active: &'a str, draining: &'a str, invalid: &'a str) -> [Case<'a>;
             args: VERSION_PROBE_ARGS,
             lease: Some(false),
             ..Case::compile("active, version query", Some(active), true)
+        },
+        Case {
+            args: NESTED_VERSION_ARGS,
+            lease: Some(false),
+            ..Case::compile("active, nested chain version query", Some(active), true)
         },
         Case {
             args: TARGET_ARGS,

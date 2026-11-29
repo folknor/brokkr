@@ -972,9 +972,24 @@ toolchain. Two reasons, and the second is the one that forced the rule:
   compiles first to answer them) and stay gated, as does any option or print
   name the parser doesn't know. Misreading a query as a compile costs one
   refusal. The reverse would run real work outside the exclusion guarantee,
-  so unknown shapes fail toward `Compile`.
+  so unknown shapes fail toward `Compile`. A raw `@file` token anywhere,
+  an option's value slot included, is a compile before anything else is
+  read, since rustc expands it before parsing.
+- **A nested chain is read through one operand.** With both
+  `rustc-wrapper` (the guard) and `rustc-workspace-wrapper` set, cargo runs
+  `guard W rustc ARGS`, and the guard sees the compiler path ahead of the
+  query. When the whole argv isn't a query and its first word is a plain
+  UTF-8 operand, the rest is classified alone. Cargo never opens a direct
+  rustc argv with a bare operand, and either reading leaves a tail rustc
+  answers before codegen, so a source file in that slot gains nothing. The
+  guard learns the chain from argv only, since a wrapper set in a config
+  file reaches it through nothing else, so it trusts the inner wrapper to
+  forward a query as it trusts the outer one. brokkr's own compiler probes
+  run through the whole chain (`CompilerHost`, under the rustflags layer),
+  and they rely on this: guard protocol 3 advertises it as `nested-query-v1`.
 - **Refusing a query poisons cargo's cache.** Cargo **persists a failed
-  probe**, stderr and all, in `target/.rustc_info.json`, keyed by a
+  probe**, stderr and all, in `.rustc_info.json` under its target
+  directory, keyed by a
   fingerprint that is blind to inherited env vars, and **replays it without
   re-running the probe**. A foreign nonce-less cargo refused at its probe
   during anyone's hold would poison the shared cache. Every later cargo with
@@ -1625,6 +1640,26 @@ was the live layer would demote it and drop the project's flags.
 The target layer is judged per triple the invocation builds for: a sweep's
 `target`, else `build.target` or `CARGO_BUILD_TARGET`, else the host. A
 `cfg(...)` table is judged with the host's values only for the host triple.
+
+The host is what cargo matches its host tables against, the compiler's own
+answer, so brokkr observes it once per decision through the chain cargo
+runs (`CompilerHost` in `src/target_platform.rs`): the compiler `RUSTC` or
+`build.rustc` selects, behind both wrappers, with cargo `[env]`. Its triple
+comes from that chain's `-vV`. Its cfg values come from the chain's stdin
+`--print=cfg` with no rustflags, so only what the triple decides is
+answered: `target_abi` and every reported `target_family` included,
+`target_feature` and other flag-movable names left undecided. A rustflags
+`--cfg` that adds a built-in value, allowed under
+`-Aexplicit_builtin_cfgs_in_flags`, isn't seen, and cargo's loop that
+re-probes cfg with cfg-selected rustflags isn't reproduced. The triple and
+the cfg values fail apart: a failed cfg probe still names the bare
+`[target.<triple>]` table, and a failed `-vV` leaves a host with no triple
+and nothing decided, never brokkr's own build facts. The runner key, the
+lint-allow and sweep placement and the rustflags notices share this
+observation; `strip_rustflags` runs inside lock acquisition, where no
+compiler may run under the exclusive compile lease, so it attributes no
+source switch.
+
 For an ambient cross triple, only a selector needing no platform fact
 (`cfg(all())`) decides anything. One `--config` key serves the whole
 invocation, so brokkr chooses a target key only when the target layer
@@ -2194,12 +2229,16 @@ file sets one, while a non-UTF-8 `RUSTC` is ignored. brokkr runs these queries
 directly, without Cargo's wrappers or config `[env]`, so a wrapper that
 changes the sysroot can produce a different runtime libdir in Cargo:
 
-- the sysroot must hold the triple's standard library
-- `rustc --print cfg --target` gives the triple's cfg facts
-- `--print target-libdir --target` gives its libdir
+- `--print target-libdir --target` gives its libdir, which must exist: rustc
+  names it whether or not the standard library is installed, and reading it
+  rather than deriving `lib/rustlib/<triple>/lib` from the sysroot keeps a
+  `lib64` or relative libdir layout. A missing directory is an install
+  instruction; any other failure to inspect it is reported as itself.
+- `rustc --print cfg --target` gives the triple's cfg facts. A report line
+  that is neither a bare name nor `name="value"` refuses.
 
-brokkr reads sysroot and libdir reports as Unix paths and rejects empty or
-whitespace-only reports. The embedded nextest engine takes UTF-8 libdirs, so
+brokkr reads libdir reports as Unix paths, a relative one taken against the
+build root, and rejects empty or whitespace-only reports. The embedded nextest engine takes UTF-8 libdirs, so
 its adapter retains replacement text for invalid bytes.
 
 `cargo --version` must be 1.89 or newer, since an older cargo builds a cross

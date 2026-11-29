@@ -51,20 +51,31 @@ pub struct Stamp {
 impl Stamp {
     /// Read the current environment.
     ///
-    /// Called under the global lock, so the toolchain pin is already moved
-    /// aside and `rustc -vV` reports the toolchain that will really build the
-    /// bench - not the one the tree asks for and may not have installed.
+    /// Called under the global lock, after tree policy, so the `-vV` comes
+    /// from the toolchain the bench's cargo selects.
     pub fn capture(build_root: &Path) -> Self {
         let mut fields = BTreeMap::new();
 
-        // Probe the directory-selected rustc. Cargo may select a different
-        // compiler via RUSTC or build.rustc.
-        match crate::cargo::rustc::load(build_root) {
+        // The compiler identity is the `-vV` of the chain Cargo runs: the
+        // compiler `RUSTC` or `build.rustc` selects, behind both wrappers,
+        // with Cargo `[env]`. It is recorded under the `chain_` keys because
+        // stamps written before recorded the directory-selected `rustc` as
+        // `rustc`, `host` and `rustc_commit`: a field one side lacks is no
+        // difference, so an old stamp and a new one leave compiler identity
+        // unjudged rather than comparing two different observations. The
+        // probe sees no bench invocation environment (`CRITERION_HOME`,
+        // worktree overrides), as the config record below does not.
+        let env = EffectiveEnv::new(&[]);
+        let info = crate::rustflags::read_config_files_under(build_root, env).and_then(|files| {
+            let config_env = rustflags::merged_config_env(&files)?;
+            crate::target_platform::CargoProbe::new(build_root, env, &files, &config_env)?.version()
+        });
+        match info {
             Ok(info) => {
-                fields.insert("rustc".into(), info.release.clone());
-                fields.insert("host".into(), info.host.clone());
+                fields.insert("chain_rustc".into(), info.release.clone());
+                fields.insert("chain_host".into(), info.host.clone());
                 if let Some(commit_hash) = &info.commit_hash {
-                    fields.insert("rustc_commit".into(), commit_hash.clone());
+                    fields.insert("chain_rustc_commit".into(), commit_hash.clone());
                 }
             }
             Err(error) => crate::output::warn(&format!(

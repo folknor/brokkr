@@ -53,6 +53,12 @@ The stamp's comparison rules each prevent a specific false answer:
   own. Failed include reads and compiler probes warn and omit their fields.
 - Only fields both stamps recorded are compared, so adding a stamp field
   never invalidates the existing baselines.
+- The compiler identity is the `-vV` of the chain cargo runs, under the
+  `chain_` keys. Old stamps recorded the `PATH` rustc as `rustc`, `host` and
+  `rustc_commit`; reusing those keys would compare two different
+  observations, refusing a pair that built with the same wrapped compiler
+  or passing one that did not. With new keys an old-new pair leaves the
+  compiler unjudged.
 - A stamp that exists but can't be read refuses, since the environments
   were never checked.
 

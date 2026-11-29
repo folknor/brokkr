@@ -51,8 +51,8 @@
 //! `strip_rustflags`). The module also owns the launch-side reads of the same
 //! chain: [`EffectiveEnv`] (a launch's env over brokkr's own),
 //! [`CargoLaunchConfig`] (one parse for runners, `build.target`, rustdoc,
-//! `build-dir` and `[env]`) and [`effective_rustflags`] (the flags a host
-//! build gets and the source that won, for build provenance).
+//! `build-dir` and `[env]`) and [`effective_host_rustflags`] (the flags a
+//! host build gets and the source that won, for launch preflight).
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -237,9 +237,12 @@ impl RustflagsEnv {
     /// target/config view as [`decide`].
     pub(crate) fn invocation_notes_for(&self, build_root: &Path) -> Vec<String> {
         let mut notes = self.invocation_notes();
-        match read_config_files_under(build_root, EffectiveEnv::new(&[])) {
+        let env = EffectiveEnv::new(&[]);
+        match read_config_files_under(build_root, env) {
             Ok(files) => {
-                match target_triples_for_sink(build_root, &files, EffectiveEnv::new(&[])) {
+                let host =
+                    crate::target_platform::CompilerHost::observe_triple(build_root, env, &files);
+                match target_triples_for_sink(host.as_deref(), &files, env) {
                     Some(triples) => {
                         for triple in triples {
                             let key = target_rustflags_env_var(&triple);
@@ -481,12 +484,13 @@ impl CargoLaunchConfig {
     ) -> Result<Self, crate::error::DevError> {
         let files = read_config_files_under(root, env)?;
 
-        let host = host_triple_for(root);
+        let observed = crate::target_platform::CompilerHost::observe(root, env, &files);
+        let host = observed.triple().map(str::to_owned);
         let runner_var = host.as_deref().map(runner_env_var);
         let runner = runner_var
             .as_deref()
             .and_then(|key| env.source(key))
-            .or_else(|| config_runner_source(&files, Platform::Host(host.as_deref())));
+            .or_else(|| config_runner_source(&files, observed.platform()));
         let target_runner = target.and_then(|t| {
             env.source(&runner_env_var(t.triple()))
                 .or_else(|| config_runner_source(&files, Platform::Target(t)))
@@ -1180,34 +1184,48 @@ fn decide_config_layer(
     cargo_env: EffectiveEnv<'_>,
     files: &[(PathBuf, toml::Table)],
 ) -> SinkDecision {
-    let host = host_triple_for(build_root);
-    let triples = match target {
-        Some(t) => vec![t.triple().to_owned()],
-        None => match target_triples_for_sink(build_root, files, cargo_env) {
-            Some(triples) => triples,
-            None => {
-                return SinkDecision {
-                    sink: Sink::BuildConfig,
-                    last_cfg: None,
-                    certain: false,
-                    string_destination: None,
-                };
-            }
-        },
+    // A sweep target's facts decide alone; only a host build asks the
+    // compiler host.
+    if let Some(t) = target {
+        return decide_config_platforms(kind, files, &[Platform::Target(t)], cargo_env);
+    }
+    let observed = crate::target_platform::CompilerHost::observe(build_root, cargo_env, files);
+    let host = observed.triple();
+    let Some(triples) = target_triples_for_sink(host, files, cargo_env) else {
+        return SinkDecision {
+            sink: Sink::BuildConfig,
+            last_cfg: None,
+            certain: false,
+            string_destination: None,
+        };
     };
-    let platforms: Vec<_> = if triples.is_empty() {
-        vec![Platform::Host(None)]
-    } else {
-        triples
-            .iter()
-            .map(|triple| match target {
-                Some(t) => Platform::Target(t),
-                None if host.as_deref() == Some(triple.as_str()) => Platform::Host(host.as_deref()),
-                None => Platform::Unknown(triple),
-            })
-            .collect()
-    };
+    let platforms = host_build_platforms(&observed, &triples);
     decide_config_platforms(kind, files, &platforms, cargo_env)
+}
+
+/// The platforms a host build's config layer is judged on: each configured
+/// triple, the observed host's facts for the one equal to its triple.
+///
+/// Never an empty list: an empty `all()` would read as a certain target
+/// layer. With no triple at all (a host whose `-vV` failed and no
+/// `build.target`) it is one platform with nothing decided.
+fn host_build_platforms<'a>(
+    observed: &'a crate::target_platform::CompilerHost,
+    triples: &'a [String],
+) -> Vec<Platform<'a>> {
+    if triples.is_empty() {
+        return vec![observed.platform()];
+    }
+    triples
+        .iter()
+        .map(|triple| {
+            if observed.triple() == Some(triple.as_str()) {
+                observed.platform()
+            } else {
+                Platform::Unknown(Some(triple))
+            }
+        })
+        .collect()
 }
 
 fn decide_config_platforms(
@@ -1454,8 +1472,8 @@ pub(crate) fn place(
     })
 }
 
-/// The rustflags cargo applies to a host build rooted at `build_root`, and the
-/// source that supplied them - cargo's precedence, first match wins:
+/// The rustflags cargo applies to a host build, and the source that supplied
+/// them - cargo's precedence, first match wins:
 /// `CARGO_ENCODED_RUSTFLAGS`, `RUSTFLAGS`, every matching `target.<triple>` /
 /// `target.<cfg>` table joined (with `CARGO_TARGET_<triple>_RUSTFLAGS`), then
 /// `build.rustflags` (with `CARGO_BUILD_RUSTFLAGS`). A target source that comes
@@ -1479,29 +1497,6 @@ const UNDECIDED_RUSTFLAGS: EffectiveRustflags = EffectiveRustflags {
     flags: None,
 };
 
-pub(crate) fn effective_rustflags(build_root: &Path, env: EffectiveEnv<'_>) -> EffectiveRustflags {
-    if let Some(flags) = effective_env_rustflags(env) {
-        return flags;
-    }
-    let Ok(files) = read_config_files_under(build_root, env) else {
-        return UNDECIDED_RUSTFLAGS;
-    };
-    let host = host_triple_for(build_root);
-    let Some(triples) = target_triples_for_sink(build_root, &files, env) else {
-        return UNDECIDED_RUSTFLAGS;
-    };
-    let [triple] = triples.as_slice() else {
-        // Several configured targets build several ways; no one answer.
-        return UNDECIDED_RUSTFLAGS;
-    };
-    // The cfg evaluator answers for the host; a configured cross target's
-    // `cfg(...)` tables are not the host's to judge.
-    if host.as_deref() != Some(triple.as_str()) {
-        return UNDECIDED_RUSTFLAGS;
-    }
-    effective_config_rustflags(&files, triple, env)
-}
-
 /// Resolve flags from the same config and compiler host as runner preflight.
 /// The caller has already ruled out a configured build target.
 pub(crate) fn effective_host_rustflags(
@@ -1509,7 +1504,11 @@ pub(crate) fn effective_host_rustflags(
     triple: &str,
     env: EffectiveEnv<'_>,
 ) -> EffectiveRustflags {
-    effective_env_rustflags(env).unwrap_or_else(|| effective_config_rustflags(files, triple, env))
+    // Launch preflight refuses any `cfg()` rustflags table before asking, so
+    // only the bare triple decides and no cfg facts are needed.
+    effective_env_rustflags(env).unwrap_or_else(|| {
+        effective_config_rustflags(files, triple, Platform::Unknown(Some(triple)), env)
+    })
 }
 
 fn effective_env_rustflags(env: EffectiveEnv<'_>) -> Option<EffectiveRustflags> {
@@ -1532,9 +1531,9 @@ fn effective_env_rustflags(env: EffectiveEnv<'_>) -> Option<EffectiveRustflags> 
 fn effective_config_rustflags(
     files: &[(PathBuf, toml::Table)],
     triple: &str,
+    platform: Platform<'_>,
     env: EffectiveEnv<'_>,
 ) -> EffectiveRustflags {
-    let platform = Platform::Host(Some(triple));
     match target_table_flags(files, triple, platform, env) {
         None => return UNDECIDED_RUSTFLAGS,
         Some(Some(flags)) => {
@@ -1736,21 +1735,21 @@ fn target_rustflags_env_var(triple: &str) -> String {
 /// appends whitespace-split env entries to a configured array, treats a
 /// scalar as one target, and uses the canonical stem for JSON targets. This
 /// approximation takes the env list first, splits on commas, and uses a
-/// lexical stem. It also uses rustc's host for `host-tuple`, which Cargo
-/// expands to its own host. Changing these rules can move the injection
+/// lexical stem. It also uses the compiler chain's host for `host-tuple`,
+/// which Cargo expands to the host it was itself built for; the two agree
+/// for a toolchain's own cargo and rustc. Changing these rules can move the injection
 /// between flag layers for valid configs and change a bench's inputs.
 /// Launch admission uses the shared input lookup and needs only presence.
 /// `None` here means the legacy placement cannot interpret the config shape.
 fn target_triples_for_sink(
-    build_root: &Path,
+    host: Option<&str>,
     files: &[(PathBuf, toml::Table)],
     cargo_env: EffectiveEnv<'_>,
 ) -> Option<Vec<String>> {
-    let host = host_triple_for(build_root);
     if let Some(targets) = cargo_env
         .get_os(BUILD_TARGET_ENV)
         .and_then(|value| value.into_string().ok())
-        .and_then(|value| parse_target_values(&value, host.as_deref()))
+        .and_then(|value| parse_target_values(&value, host))
     {
         return Some(targets);
     }
@@ -1767,7 +1766,7 @@ fn target_triples_for_sink(
         was_string = Some(is_string);
         match value {
             toml::Value::String(value) => {
-                merged = Some(parse_target_values(value, host.as_deref()).unwrap_or_default());
+                merged = Some(parse_target_values(value, host).unwrap_or_default());
             }
             toml::Value::Array(values) => {
                 let targets = values
@@ -1777,7 +1776,7 @@ fn target_triples_for_sink(
                 merged.get_or_insert_with(Vec::new).extend(
                     targets
                         .into_iter()
-                        .filter_map(|value| target_key_triple(value, host.as_deref())),
+                        .filter_map(|value| target_key_triple(value, host)),
                 );
             }
             _ => return None,
@@ -1786,7 +1785,7 @@ fn target_triples_for_sink(
     Some(
         merged
             .filter(|targets| !targets.is_empty())
-            .unwrap_or_else(|| host.into_iter().collect()),
+            .unwrap_or_else(|| host.into_iter().map(str::to_owned).collect()),
     )
 }
 
@@ -1815,72 +1814,37 @@ fn target_key_triple(value: &str, host: Option<&str>) -> Option<String> {
     )
 }
 
-/// The host of the `rustc` a rustup proxy selects in `root`, by a plain
-/// `rustc -vV` there. A failure degrades the bare-triple check to "no match",
-/// never to a wrong match.
-///
-/// Deliberately not the wrapped `-vV` Cargo runs: the rustc guard, as the
-/// outer wrapper of a nested chain, reads `workspace-wrapper rustc -vV` as a
-/// compile, and these callers run without a hold (`check --audit`) or while
-/// lock acquisition holds the exclusive compile lease (`strip_rustflags`),
-/// where that probe would be refused or would wait on the lease. Answering
-/// with another compiler would also move existing rustflags placement, which
-/// needs the user's approval under the config contract.
-pub(crate) fn host_triple_for(root: &Path) -> Option<String> {
-    crate::cargo::rustc::load(root)
-        .ok()
-        .map(|info| info.host.clone())
-}
-
-/// Evaluate a cargo `cfg(...)` selector body against the host.
-///
-/// `Some(true)` / `Some(false)` are confident answers; `None` means the
-/// expression uses something this evaluator does not model, and the caller must
-/// take the non-destructive branch. brokkr runs on the host it builds for, so
-/// the host's values are brokkr's own `cfg!` values - no triple parsing beyond
-/// the `target_env` / `target_vendor` fields, which the consts do not expose.
-#[cfg(test)]
-pub(crate) fn eval_cfg(expr: &str) -> Option<bool> {
-    let host = std::env::current_dir()
-        .ok()
-        .and_then(|root| host_triple_for(&root));
-    eval_cfg_for_host(expr, host.as_deref())
-}
-
-/// Evaluate a cargo `cfg(...)` selector against a known host triple.
-#[cfg(test)]
-pub(crate) fn eval_cfg_for_host(expr: &str, host: Option<&str>) -> Option<bool> {
-    eval_cfg_on(expr, Platform::Host(host))
-}
-
 /// The platform a cargo `[target.*]` selector is matched against.
+///
+/// The host is a [`CompilerHost`](crate::target_platform::CompilerHost)
+/// observed through the chain Cargo runs, never brokkr's own build facts:
+/// Cargo matches the compiler's answer, which a selected `RUSTC` or a
+/// wrapper can make differ from the binary brokkr is.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Platform<'a> {
-    /// The host: brokkr's own `cfg!` values plus the host triple (`None` when
-    /// it could not be read).
-    Host(Option<&'a str>),
-    /// A `[[check]]` sweep's `target`, with rustc's facts for it.
+    /// A triple with the compiler's cfg facts for it: a `[[check]]` sweep's
+    /// `target`, or the observed compiler host.
     Target(&'a crate::target_platform::TargetFacts),
-    /// A configured triple brokkr has no facts for (an ambient `build.target`
-    /// other than the host): every cfg atom is undecided, so only selectors
-    /// that need none (`cfg(all())`) are judged.
-    Unknown(&'a str),
+    /// A triple brokkr has no facts for (an ambient `build.target` other than
+    /// the host, or a host whose cfg probe failed), or `None` for a host whose
+    /// `-vV` failed: every cfg atom is undecided, so only selectors that need
+    /// none (`cfg(all())`) are judged, and with no triple no bare table
+    /// matches.
+    Unknown(Option<&'a str>),
 }
 
 impl<'a> Platform<'a> {
     /// The triple a bare `[target.<triple>]` selector must equal.
     fn triple(self) -> Option<&'a str> {
         match self {
-            Self::Host(host) => host,
             Self::Target(target) => Some(target.triple()),
-            Self::Unknown(triple) => Some(triple),
+            Self::Unknown(triple) => triple,
         }
     }
 
     /// Whether `key = "value"` holds, or `None` when unmodelled.
     fn key_matches(self, key: &str, value: &str) -> Option<bool> {
         match self {
-            Self::Host(host) => Some(cfg_key(key, host)? == value),
             Self::Target(target) => target.cfg().key_matches(key, value),
             Self::Unknown(_) => None,
         }
@@ -1889,7 +1853,6 @@ impl<'a> Platform<'a> {
     /// Whether bare `name` holds, or `None` when unmodelled.
     fn flag(self, name: &str) -> Option<bool> {
         match self {
-            Self::Host(_) => cfg_flag(name),
             Self::Target(target) => target.cfg().flag(name),
             Self::Unknown(_) => None,
         }
@@ -1973,48 +1936,6 @@ fn parse_args<'a>(mut s: &'a str, host: Platform<'_>) -> Option<(Vec<bool>, &'a 
     }
 }
 
-/// The host's value for a `key = "value"` cfg key, or `None` if unmodelled.
-fn cfg_key(key: &str, host: Option<&str>) -> Option<String> {
-    let v = match key {
-        "target_os" => std::env::consts::OS.to_string(),
-        "target_arch" => std::env::consts::ARCH.to_string(),
-        "target_family" => std::env::consts::FAMILY.to_string(),
-        "target_pointer_width" => usize::BITS.to_string(),
-        "target_endian" => {
-            if cfg!(target_endian = "little") {
-                "little".into()
-            } else {
-                "big".into()
-            }
-        }
-        "target_env" => triple_field(2, host)?,
-        "target_vendor" => triple_field(1, host)?,
-        _ => return None,
-    };
-    Some(v)
-}
-
-/// A dash-separated field of the host triple (`arch-vendor-os[-env]`), used for
-/// the two cfg keys `std::env::consts` does not carry. A triple short of the
-/// requested field yields the empty string, which is the correct answer for
-/// `target_env` on e.g. `x86_64-apple-darwin`.
-fn triple_field(index: usize, host: Option<&str>) -> Option<String> {
-    let triple = host?;
-    let parts: Vec<&str> = triple.split('-').collect();
-    // Field 2 is the OS; `target_env` is field 3 when present.
-    let idx = if index == 2 { 3 } else { index };
-    Some(parts.get(idx).unwrap_or(&"").to_string())
-}
-
-/// The host's value for a bare cfg flag, or `None` if unmodelled.
-fn cfg_flag(name: &str) -> Option<bool> {
-    match name {
-        "unix" => Some(cfg!(unix)),
-        "windows" => Some(cfg!(windows)),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -2060,7 +1981,8 @@ mod tests {
     #[test]
     fn the_target_source_is_decided_on_merged_flags() {
         let doc = |text: &str| (PathBuf::from("c"), text.parse::<toml::Table>().unwrap());
-        let host = Platform::Host(Some("x86_64-unknown-linux-gnu"));
+        let facts = linux_host();
+        let host = Platform::Target(&facts);
         let none: [(&str, &str); 0] = [];
         let live = |files: &[(PathBuf, toml::Table)]| {
             resolve_target_flags(FlagKind::Rustc, files, host, EffectiveEnv::new(&none)).live()
@@ -2104,7 +2026,7 @@ mod tests {
             doc("[target.'cfg(all())']\nrustflags = [\"-Cfirst\"]\n\
              [target.'cfg(not(any()))']\nrustflags = [\"-Dwarnings\"]\n"),
         )];
-        let platform = Platform::Unknown(triple);
+        let platform = Platform::Unknown(Some(triple));
         let resolved = resolve_target_flags(FlagKind::Rustc, &files, platform, env);
         assert_eq!(resolved.flags, ["-Cfirst", "-Dwarnings"]);
         let decision = decide_config_platforms(FlagKind::Rustc, &files, &[platform], env);
@@ -2121,7 +2043,7 @@ mod tests {
             doc("[target.'cfg(all())']\nrustflags = [\"-Cfirst\"]\n\
              [target.'cfg(unix)']\nrustflags = [\"-Dwarnings\"]\n"),
         )];
-        let platform = Platform::Unknown(triple);
+        let platform = Platform::Unknown(Some(triple));
         let decision = decide_config_platforms(FlagKind::Rustc, &files, &[platform], env);
         assert_eq!(decision.sink, Sink::TargetConfig);
         assert!(decision.certain);
@@ -2272,7 +2194,7 @@ mod tests {
     /// unmodelled rather than the host.
     #[test]
     fn build_target_merges_across_the_chain() {
-        let root = crate::test_scratch::scratch("rustflags", "build_target_merge");
+        let root = Some("x86_64-unknown-linux-gnu");
         let none = EffectiveEnv::new(&[]);
         let arrays = vec![
             (
@@ -2285,7 +2207,7 @@ mod tests {
             ),
         ];
         assert_eq!(
-            target_triples_for_sink(&root, &arrays, none),
+            target_triples_for_sink(root, &arrays, none),
             Some(vec![
                 "wasm32-unknown-unknown".into(),
                 "x86_64-unknown-none".into()
@@ -2301,7 +2223,7 @@ mod tests {
                 doc("[build]\ntarget = [\"wasm32-unknown-unknown\"]\n"),
             ),
         ];
-        assert_eq!(target_triples_for_sink(&root, &mixed, none), None);
+        assert_eq!(target_triples_for_sink(root, &mixed, none), None);
     }
 
     /// Two symlinked spellings of one file are two documents, each resolving
@@ -2415,17 +2337,14 @@ mod tests {
 
     #[test]
     fn effective_rustflags_follow_cargos_precedence() {
-        let root = crate::test_scratch::scratch("rustflags", "effective");
-        std::fs::create_dir_all(root.join(".cargo")).unwrap();
-        let home = ("CARGO_HOME", "no-cargo-home");
         // The environment wins outright, whatever the config says.
-        std::fs::write(
-            root.join(".cargo/config.toml"),
-            "[build]\nrustflags = [\"-Cbuild\"]\n",
-        )
-        .unwrap();
-        let env = [home, ("RUSTFLAGS", "-Cfrom-env  -Cmore")];
-        let got = effective_rustflags(&root, EffectiveEnv::new(&env));
+        let files = vec![(
+            PathBuf::from("/c/.cargo/config.toml"),
+            toml::from_str("[build]\nrustflags = [\"-Cbuild\"]\n").unwrap(),
+        )];
+        let env = [("RUSTFLAGS", "-Cfrom-env  -Cmore")];
+        let got =
+            effective_host_rustflags(&files, "x86_64-unknown-linux-gnu", EffectiveEnv::new(&env));
         assert_eq!(got.source, "env:RUSTFLAGS");
         assert_eq!(got.flags.unwrap(), ["-Cfrom-env", "-Cmore"]);
     }
@@ -2442,7 +2361,8 @@ mod tests {
         };
         let none: [(&str, &str); 0] = [];
         let env = EffectiveEnv::new(&none);
-        let host = Platform::Host(Some("x86_64-unknown-linux-gnu"));
+        let facts = linux_host();
+        let host = Platform::Target(&facts);
         let triple = "x86_64-unknown-linux-gnu";
         // Arrays from two files join, lowest precedence first...
         let files = chain(&[
@@ -2515,10 +2435,25 @@ mod tests {
         assert_eq!(eval_cfg("any()"), Some(false));
     }
 
+    /// The baseline facts an x86_64 Linux compiler host reports.
+    fn linux_host() -> crate::target_platform::TargetFacts {
+        crate::target_platform::TargetFacts::baseline(
+            "x86_64-unknown-linux-gnu",
+            "debug_assertions\npanic=\"unwind\"\ntarget_abi=\"\"\ntarget_arch=\"x86_64\"\n\
+             target_endian=\"little\"\ntarget_env=\"gnu\"\ntarget_family=\"unix\"\n\
+             target_feature=\"sse2\"\ntarget_os=\"linux\"\ntarget_pointer_width=\"64\"\n\
+             target_vendor=\"unknown\"\nunix\n",
+        )
+    }
+
+    /// Evaluate a selector against [`linux_host`].
+    fn eval_cfg(expr: &str) -> Option<bool> {
+        eval_cfg_on(expr, Platform::Target(&linux_host()))
+    }
+
     #[test]
     fn cfg_matches_host_os() {
-        let os = std::env::consts::OS;
-        assert_eq!(eval_cfg(&format!("target_os = \"{os}\"")), Some(true));
+        assert_eq!(eval_cfg("target_os = \"linux\""), Some(true));
         assert_eq!(
             eval_cfg("target_os = \"definitely-not-an-os\""),
             Some(false)
@@ -2526,12 +2461,43 @@ mod tests {
     }
 
     #[test]
+    fn the_host_answers_what_its_compiler_reports() {
+        // Keys brokkr's own build facts never answered are the compiler's.
+        assert_eq!(eval_cfg("target_abi = \"\""), Some(true));
+        assert_eq!(eval_cfg("target_env = \"gnu\""), Some(true));
+        assert_eq!(eval_cfg("unix"), Some(true));
+        assert_eq!(eval_cfg("windows"), Some(false));
+        // Rustflags can move a feature, so the flagless baseline leaves it.
+        assert_eq!(eval_cfg("target_feature = \"sse2\""), None);
+        // A host whose `-vV` failed decides nothing and names no table.
+        let unknown = Platform::Unknown(None);
+        assert_eq!(eval_cfg_on("unix", unknown), None);
+        assert_eq!(eval_cfg_on("all()", unknown), Some(true));
+        assert_eq!(unknown.triple(), None);
+    }
+
+    #[test]
+    fn a_host_with_no_triple_never_reads_as_a_certain_target_layer() {
+        let files = [(
+            PathBuf::from("c"),
+            doc("[target.x86_64-unknown-linux-gnu]\nrustflags = [\"-Cx\"]\n"),
+        )];
+        let env = EffectiveEnv::new(&[]);
+        // A failed `-vV` and no `build.target`: no triples to judge.
+        let observed = crate::target_platform::CompilerHost::default();
+        let triples = target_triples_for_sink(observed.triple(), &files, env).unwrap();
+        assert!(triples.is_empty());
+        let platforms = host_build_platforms(&observed, &triples);
+        assert_eq!(platforms.len(), 1);
+        let decision = decide_config_platforms(FlagKind::Rustc, &files, &platforms, env);
+        assert_eq!(decision.sink, Sink::BuildConfig);
+        assert!(!decision.certain);
+    }
+
+    #[test]
     fn cfg_nested_combinators() {
-        let os = std::env::consts::OS;
         assert_eq!(
-            eval_cfg(&format!(
-                "all(not(target_os = \"nope\"), any(target_os = \"{os}\"))"
-            )),
+            eval_cfg("all(not(target_os = \"nope\"), any(target_os = \"linux\"))"),
             Some(true)
         );
     }
@@ -2563,7 +2529,7 @@ mod tests {
         resolve_target_flags(
             FlagKind::Rustc,
             &[(PathBuf::from("c"), doc.clone())],
-            Platform::Host(triple),
+            Platform::Unknown(triple),
             EffectiveEnv::new(&none),
         )
         .live()
@@ -2580,7 +2546,7 @@ mod tests {
             resolve_target_flags(
                 FlagKind::Rustdoc,
                 &[(PathBuf::from("c"), doc(text))],
-                Platform::Unknown("aarch64-pc-windows-msvc"),
+                Platform::Unknown(Some("aarch64-pc-windows-msvc")),
                 env,
             )
             .live()
@@ -2616,7 +2582,7 @@ mod tests {
             resolve_target_flags(
                 FlagKind::Rustdoc,
                 &[],
-                Platform::Host(Some(triple)),
+                Platform::Unknown(Some(triple)),
                 EffectiveEnv::new(&pairs),
             )
             .live()
@@ -2674,7 +2640,7 @@ mod tests {
     #[test]
     fn encoded_flags_keep_empty_fields_when_the_value_is_nonempty() {
         let pairs = [("CARGO_ENCODED_RUSTFLAGS", "-Dwarnings\u{1f}\u{1f}-Aval")];
-        let effective = effective_rustflags(Path::new("."), EffectiveEnv::new(&pairs));
+        let effective = effective_env_rustflags(EffectiveEnv::new(&pairs)).unwrap();
         assert_eq!(effective.source, "env:CARGO_ENCODED_RUSTFLAGS");
         assert_eq!(effective.flags.unwrap(), ["-Dwarnings", "", "-Aval"]);
     }

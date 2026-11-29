@@ -18,14 +18,9 @@ pub(crate) struct RustcInfo {
 
 static CACHE: OnceLock<ProbeCache<(ProbeContext, Vec<OsString>), RustcInfo>> = OnceLock::new();
 
-/// Read the `rustc` on `PATH` from `root`. A rustup proxy selects its
-/// toolchain from that directory tree.
-pub(crate) fn load(root: &Path) -> Result<Arc<RustcInfo>, DevError> {
-    load_selected(root, OsStr::new("rustc"), &[])
-}
-
-/// As [`load`], for a compiler chosen by cargo's own precedence rather than
-/// the `rustc` on `PATH` (a sweep's `RUSTC`, `build.rustc`).
+/// The `-vV` report of one compiler chosen by cargo's own precedence (a
+/// sweep's `RUSTC`, `build.rustc`, else the `rustc` a rustup proxy selects
+/// from `root`), with no wrappers.
 pub(crate) fn load_selected(
     root: &Path,
     program: &OsStr,
@@ -109,6 +104,9 @@ pub(crate) fn capture(
         None => ChildPolicy::plain_capture(program, root, env),
     };
     cmd.inner.args(args);
+    // A probe reads no input. The stdin `-` shape Cargo's cfg query uses
+    // makes rustc read to EOF first, so an inherited terminal would stall it.
+    cmd.inner.stdin(std::process::Stdio::null());
     output::child::run_captured_full_env(cmd, None, isolation, output::child::ChildOptions::DEFAULT)
 }
 

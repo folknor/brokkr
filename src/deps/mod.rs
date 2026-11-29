@@ -228,10 +228,9 @@ fn project_metadata(
     // A successful metadata query remains usable when the extra compiler
     // probe fails. Mark cfg selectors undecided instead of substituting the
     // architecture or cfg values brokkr itself was compiled with.
-    let platform = facts.as_ref().map_or_else(
-        || Platform::Unknown(triple.as_deref().unwrap_or_default()),
-        Platform::Target,
-    );
+    let platform = facts
+        .as_ref()
+        .map_or(Platform::Unknown(triple.as_deref()), Platform::Target);
     Ok(metadata.filtered_for_platform(triple.as_deref(), platform))
 }
 

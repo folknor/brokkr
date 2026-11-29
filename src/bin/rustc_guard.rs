@@ -140,21 +140,24 @@ fn main() {
                  holder; {}=1 overrides.",
                 child_env::CARGO_OVERRIDE_ENV
             );
-            // A refused invocation carrying a `--print` request is one
-            // `classify` did not recognize as a query - which means cargo may
-            // PERSIST this refusal in target/.rustc_info.json and replay it
+            // A refused invocation carrying a `--print` or version request is
+            // one `classify` did not recognize as a query - which means cargo
+            // may PERSIST this refusal in its rustc info cache and replay it
             // later, holder or no holder, hatch or no hatch. Say so in the
             // message itself, because the message is exactly what gets
             // replayed: the reader of the cached copy sees no hold and no way
             // this text should apply, and this line is their explanation.
             if rest.iter().any(|a| {
-                a.to_str()
-                    .is_some_and(|s| s == "--print" || s.starts_with("--print="))
+                a.to_str().is_some_and(|s| {
+                    s == "--print"
+                        || s.starts_with("--print=")
+                        || matches!(s, "-vV" | "-V" | "--version")
+                })
             }) {
                 eprintln!(
                     "brokkr-rustc-guard: note: cargo may cache this refusal in \
-                     target/.rustc_info.json and replay it after the hold ends; if you are \
-                     reading this with no brokkr running, re-probe with \
+                     .rustc_info.json under its target directory and replay it after the \
+                     hold ends; if you are reading this with no brokkr running, re-probe with \
                      {}=0 {}=1",
                     child_env::RUSTC_INFO_CACHE_ENV,
                     child_env::CARGO_OVERRIDE_ENV
@@ -446,6 +449,9 @@ const EARLY_PRINTS: &[&str] = &[
 // The decision probe passes this to a stand-in compiler without querying the
 // toolchain. The source-level classifier tests pin the literal rustc spelling.
 const VERSION_PROBE_ARGS: &[&str] = &["-vV"];
+// The guard as the outer wrapper of a nested chain: Cargo's `-vV` reaches it
+// with the inner compiler path ahead of the query.
+const NESTED_VERSION_ARGS: &[&str] = &["rustc", "-vV"];
 
 /// Long options (`--opt value` / `--opt=value`) a probe legitimately carries
 /// and that cannot, by themselves, request codegen or output.
@@ -484,7 +490,46 @@ const VALUE_OPTS: &[&str] = &[
 /// direction is deliberate: misreading a query as a compile costs one
 /// refusal-and-repoke, misreading a compile as a query would let real work
 /// run outside the exclusion guarantee.
+///
+/// A nested wrapper chain is read through one leading operand. With both
+/// `rustc-wrapper` (this guard) and `rustc-workspace-wrapper` set, Cargo runs
+/// `guard W rustc ARGS`, so `rest` opens with the compiler path. When the
+/// whole argv is not a query and its first word is a plain operand (UTF-8,
+/// not `-`, not an option), the remainder is classified alone. Cargo never
+/// opens a direct rustc argv with a bare operand, and either way the tail
+/// must itself be a query shape stock rustc answers before expansion: a
+/// stripped source file before `-vV` or an early print is still answered
+/// early. The guard learns the chain from argv only, since a wrapper set in
+/// a Cargo config file reaches it through nothing else, so this trusts a
+/// nested wrapper to forward a query as it trusts the direct one to.
+///
+/// rustc expands a raw `@file` token before parsing options, including one
+/// in an option's value position, so any token opening with `@` is a
+/// compile before anything else is read.
 fn classify(args: &[std::ffi::OsString]) -> Invocation {
+    if args
+        .iter()
+        .any(|a| a.as_encoded_bytes().first() == Some(&b'@'))
+    {
+        return Invocation::Compile;
+    }
+    if classify_direct(args) == Invocation::Query {
+        return Invocation::Query;
+    }
+    match args.split_first() {
+        Some((first, tail))
+            if first
+                .to_str()
+                .is_some_and(|word| !word.is_empty() && !word.starts_with('-')) =>
+        {
+            classify_direct(tail)
+        }
+        _ => Invocation::Compile,
+    }
+}
+
+/// [`classify`] for an argv that opens with rustc's own arguments.
+fn classify_direct(args: &[std::ffi::OsString]) -> Invocation {
     let mut strs = Vec::with_capacity(args.len());
     for a in args {
         match a.to_str() {
@@ -912,9 +957,15 @@ mod classify_tests {
             ])),
             Invocation::Compile
         );
-        // A source file alongside an early print is still an input.
+        // A source file after an early print is still an input. Leading the
+        // argv it reads as a nested compiler operand, and rustc answers the
+        // query tail before reading it either way.
         assert_eq!(
-            classify(&args(&["src/lib.rs", "--print=cfg"])),
+            classify(&args(&["--print=cfg", "src/lib.rs"])),
+            Invocation::Compile
+        );
+        assert_eq!(
+            classify(&args(&["src/lib.rs", "--print=cfg", "src/main.rs"])),
             Invocation::Compile
         );
         // Output requests, argfiles and unknown options fail closed.
@@ -938,6 +989,49 @@ mod classify_tests {
         // No print request at all: nothing was asked, assume the worst.
         assert_eq!(
             classify(&args(&["--crate-name", "foo"])),
+            Invocation::Compile
+        );
+    }
+
+    #[test]
+    fn a_nested_chain_query_is_read_past_the_compiler_operand() {
+        // `guard W rustc -vV`: the guard execs W with the rest.
+        assert_eq!(classify(&args(&["rustc", "-vV"])), Invocation::Query);
+        assert_eq!(
+            classify(&args(&[
+                "/opt/rust/bin/rustc",
+                "-",
+                "--crate-name",
+                "___",
+                "--print=cfg"
+            ])),
+            Invocation::Query
+        );
+        // Only one operand is read past, and the tail must be a query.
+        assert_eq!(
+            classify(&args(&["w2", "rustc", "-vV"])),
+            Invocation::Compile
+        );
+        assert_eq!(
+            classify(&args(&["rustc", "--crate-name", "foo", "src/lib.rs"])),
+            Invocation::Compile
+        );
+        assert_eq!(classify(&args(&["rustc"])), Invocation::Compile);
+    }
+
+    #[test]
+    fn a_response_file_anywhere_is_a_compile() {
+        // rustc expands a raw `@` token before parsing, value slots included.
+        assert_eq!(
+            classify(&args(&["--print", "@cfg.txt"])),
+            Invocation::Compile
+        );
+        assert_eq!(
+            classify(&args(&["-", "--cfg", "@more", "--print=cfg"])),
+            Invocation::Compile
+        );
+        assert_eq!(
+            classify(&args(&["rustc", "@args.txt"])),
             Invocation::Compile
         );
     }
