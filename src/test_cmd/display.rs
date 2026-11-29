@@ -18,6 +18,11 @@ pub(super) struct RepeatState {
     /// Reproduction lines already printed, so a harness failing on every
     /// iteration names its command once.
     pub(super) seen_hints: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Doc-only build failures already shown in full: the sweep's index in
+    /// the run, then the formatted diagnostics. Scoped to the sweep because
+    /// one state serves every sweep of the command, and another sweep's build
+    /// failing is news even when its diagnostics read the same.
+    pub(super) seen_build_failures: std::sync::Mutex<std::collections::HashSet<(usize, String)>>,
 }
 
 impl RepeatState {
@@ -34,6 +39,15 @@ impl RepeatState {
         self.seen_failures
             .lock()
             .map(|mut s| s.insert(sig.to_owned()))
+            .unwrap_or(true)
+    }
+
+    /// Record a doc-only build failure; true the first time this sweep
+    /// reports these diagnostics.
+    pub(super) fn first_build_failure(&self, sweep: usize, diagnostics: &str) -> bool {
+        self.seen_build_failures
+            .lock()
+            .map(|mut s| s.insert((sweep, diagnostics.to_owned())))
             .unwrap_or(true)
     }
 }

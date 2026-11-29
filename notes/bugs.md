@@ -67,23 +67,17 @@ Sites: `notes/hygiene-process.md` (the queue order and liveness entry).
 The line "Scans are unbounded and records are read to EOF" is stale for records: the queue opens a waiter record as a regular file and reads it through its descriptor up to a fixed cap (`read_record` in `src/lock/queue.rs`), and `reference/check-internals.md` says so. The line should drop the records clause or name the cap.
 Reported by: BUG-201 scout (lateral).
 
-## BUG-218 - The doc-only BUILD FAILED report is untested
-
-Sites: `src/test_cmd/verdict.rs` (`report_build_failure`, its call in `run_one`).
-The doc-only `cargo test --doc` run's build failure prints the filtered stderr on first sighting, then the BUILD FAILED line, then flushes stdout, but no test calls it. It was left out of the captured builds' report value because its first-sighting decision also drives the sink flush before it and its stdout is forwarded live, so a value for it has to model that lifecycle.
-Reported by: BUG-215 spar (lateral).
-
 ## BUG-219 - The shortfall excerpt strips a direct launch's own Running line
 
 Sites: `src/test_runner/output.rs` (`harness_failure_excerpt`, called from the all-passed-but-harness-failed and unattributed-shortfall branches of `render_test`).
 The excerpt drops every line starting `Running ` as cargo progress chatter. The serial lane no longer reaches it for a cargo-reported failure (`filter_cargo_test` shows the wrappers instead), but the parallel and isolated lanes launch binaries directly, where stderr has no cargo banners and a binary's own `Running ...` line may be the reason. The no-summary branch already replays stderr whole for that reason; these two branches still strip.
 Reported by: BUG-212 scout (lateral).
 
-## BUG-220 - The doc-only build failure report keeps a never-skipping empty check
+## BUG-225 - A seen failure set hides its block in another sweep
 
-Sites: `src/test_cmd/verdict.rs` (`report_build_failure`).
-`if !filtered.is_empty()` guards the filtered stderr, but `format_cargo_build_failure` always returns at least its no-parsed-diagnostic line, so the guard never skips. The captured-build reports dropped the same check; this one stayed with the doc-only path.
-Reported by: BUG-215 scout (lateral).
+Sites: `src/test_cmd/verdict.rs` (`failure_set_key`, its `first_sighting` in `run_one`), `src/test_cmd/run.rs` (`run_ready`'s one `RepeatState`).
+One `RepeatState` serves every sweep of a `brokkr test` run, and a failure's key holds its harness target but not its sweep. A second sweep failing the same tests the same way drops its buffered or replayed block and prints only the footer, though it is not a repeat of anything. The doc-only build failure was scoped to the sweep index for the same reason; the failure sets were not looked at under that change.
+Reported by: BUG-218 spar (lateral).
 
 ## BUG-221 - A test_cmd module doc line runs together after a rewrap
 

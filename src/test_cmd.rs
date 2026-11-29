@@ -1620,6 +1620,7 @@ include_ignored = false
         let render = |name: &str, wall: &str| format!("pkg::{name} ({wall})");
         let mut shape = OneRun {
             tag: "pkg::filter",
+            sweep: 0,
             test_tag: Some(&render),
             target: "lib",
             ceilings: Ceilings::one_test(Duration::from_secs(20), "tests::hang"),

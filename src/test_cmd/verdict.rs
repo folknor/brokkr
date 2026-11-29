@@ -218,6 +218,9 @@ pub(super) type TestTag<'a> = dyn Fn(&str, &str) -> String + 'a;
 /// How one invocation is labelled and bounded.
 pub(super) struct OneRun<'a> {
     pub(super) tag: &'a str,
+    /// The sweep's index in the run: repeat suppression of a build failure
+    /// is scoped to it.
+    pub(super) sweep: usize,
     /// The footer tag a single failing test leads with instead of `tag`,
     /// rendered from the run's structured context given the test's full name
     /// and the wall time; `None` where the run has no such context (a doc-only
@@ -383,17 +386,14 @@ pub(super) fn run_one(
         && !run.outcome.has_test_activity()
         && cargo_build_failed(build_status, &stderr_lines)
     {
-        // One call: `first_sighting` records the signature, so asking twice
-        // would answer `true` then `false` and suppress the block it just
-        // decided to show.
-        let first = repeat_state.first_sighting("build failed");
+        let report = doc_build_failure(tag, &wall, stderr_text.as_ref());
+        // One call: `first_build_failure` records the sighting, so asking
+        // twice would answer `true` then `false` and suppress the block it
+        // just decided to show.
+        let first = repeat_state.first_build_failure(shape.sweep, &report.diagnostics);
         flush_sink(sink, !first);
-        return Ok(report_build_failure(
-            tag,
-            &wall,
-            first,
-            stderr_text.as_ref(),
-        ));
+        report.print(first);
+        return Ok(RunReport::bare(Outcome::BuildFailed));
     }
 
     // Every failure this harness reported, not the first: the footer is how a
@@ -725,24 +725,36 @@ pub(super) fn ceilings_for(exact: &Option<String>, ceiling: Duration) -> test_ru
     }
 }
 
-/// Report a run that failed to build. Compile errors are identical across `-N`
-/// repeats by construction (same source, same flags), so the block prints once
-/// and later repeats collapse to the footer.
-pub(super) fn report_build_failure(
-    tag: &str,
-    wall: &str,
-    first: bool,
-    stderr_text: &str,
-) -> RunReport {
-    if first {
-        let filtered = cargo_filter::filter_test_build_failure(stderr_text);
-        if !filtered.is_empty() {
-            output::error(&filtered);
-        }
+/// What a doc-only run that failed to build reports. Its sweep shows the
+/// diagnostics once; a later `-N` repeat failing the same way collapses to
+/// the verdict line, while different diagnostics or another sweep print in
+/// full.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct DocBuildFailure {
+    /// Stderr read into one-line diagnostics. Never empty: an unparsed
+    /// failure says so. Also the repeat-suppression key within the sweep.
+    pub(super) diagnostics: String,
+    /// The `BUILD FAILED` line, last.
+    pub(super) verdict: String,
+}
+
+pub(super) fn doc_build_failure(tag: &str, wall: &str, stderr_text: &str) -> DocBuildFailure {
+    DocBuildFailure {
+        diagnostics: cargo_filter::filter_test_build_failure(stderr_text),
+        verdict: format!("BUILD FAILED {tag} ({wall})"),
     }
-    output::test_msg(&format!("BUILD FAILED {tag} ({wall})"));
-    std::io::stdout().flush().ok();
-    RunReport::bare(Outcome::BuildFailed)
+}
+
+impl DocBuildFailure {
+    /// Print the report after the held display was flushed. `first` is the
+    /// sweep's first sighting of these diagnostics.
+    fn print(&self, first: bool) {
+        if first {
+            output::error(&self.diagnostics);
+        }
+        output::test_msg(&self.verdict);
+        std::io::stdout().flush().ok();
+    }
 }
 
 /// Report a run whose stream never finished describing itself.
@@ -911,6 +923,36 @@ mod tests {
     use super::*;
     use crate::error::ProcessVerdict;
     use test_runner::{ExecutionOutcome, ObsEvent, StreamEnd, StreamSource, TestResult};
+
+    const E0425: &str = "error[E0425]: cannot find value `x` in this scope\n --> src/lib.rs:3:5\n";
+
+    #[test]
+    fn a_doc_build_failure_reports_its_diagnostics_then_the_verdict() {
+        let report = doc_build_failure("pkg::name [doc]", "1.2s", E0425);
+        assert_eq!(report.verdict, "BUILD FAILED pkg::name [doc] (1.2s)");
+        assert_eq!(
+            report.diagnostics,
+            cargo_filter::filter_test_build_failure(E0425)
+        );
+        assert!(report.diagnostics.contains("cannot find value"));
+        // Unparsed stderr still has something to show.
+        assert!(!doc_build_failure("pkg", "0s", "").diagnostics.is_empty());
+    }
+
+    #[test]
+    fn a_doc_build_failure_collapses_only_within_its_sweep() {
+        let state = RepeatState::default();
+        let same = doc_build_failure("a run 1/3", "1s", E0425);
+        let repeat = doc_build_failure("a run 2/3", "2s", E0425);
+        let changed = doc_build_failure("a run 3/3", "1s", "error: could not compile `pkg`\n");
+        assert!(state.first_build_failure(0, &same.diagnostics));
+        assert!(!state.first_build_failure(0, &repeat.diagnostics));
+        assert!(
+            state.first_build_failure(1, &same.diagnostics),
+            "another sweep failing the same way still shows its diagnostics"
+        );
+        assert!(state.first_build_failure(0, &changed.diagnostics));
+    }
 
     #[test]
     fn an_expired_test_budget_exits_as_a_test_failure() {
