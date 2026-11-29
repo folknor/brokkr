@@ -283,8 +283,9 @@ fn output_tail(generation: &Path) -> io::Result<String> {
     Ok(last_lines(&bytes))
 }
 
-/// Readers may follow a link, but open without waiting for a FIFO writer and
-/// read only a regular file, so a replaced entry cannot hang the launcher.
+/// Readers may follow a link, but open only a regular file, type-checked
+/// before any readable open, so a FIFO, device or socket that replaced an
+/// entry can neither hang the launcher nor be opened.
 fn tail(path: &Path, cap: u64) -> io::Result<Vec<u8>> {
     let (mut file, meta) =
         match crate::fs_probe::open_regular(path, crate::fs_probe::LeafSymlinks::Follow) {

@@ -233,7 +233,8 @@ generation. Use `tail -F` on `log` to follow it across rollovers. The
 supervisor creates each segment new and never writes through a link or
 other entry that replaced one. While a serve is starting, its listed `log`
 may not exist yet. A failure report reads these files only when they are
-regular files, following a symlink.
+regular files, following a symlink, and never opens a FIFO, device or
+socket at those names.
 
 The supervisor writes startup errors and an ending summary to `log.status`.
 It also writes `exit.json` when it records the server's ending. When brokkr
