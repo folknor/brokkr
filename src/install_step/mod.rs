@@ -20,6 +20,8 @@ mod fs;
 mod registry;
 mod transaction;
 mod tree;
+#[cfg(test)]
+mod userns;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -1333,6 +1335,42 @@ mod tests {
         assert!(msg.contains("may be another spelling"), "{msg}");
         assert!(!w.home.join("x/new").exists());
         w.install("p", &[copy("b", "mod", "~/y/b")]).unwrap();
+    }
+
+    #[test]
+    fn on_a_case_folding_directory_another_spelling_of_a_managed_destination_is_refused() {
+        use std::os::unix::fs::MetadataExt as _;
+        if !userns::inside(
+            module_path!(),
+            "on_a_case_folding_directory_another_spelling_of_a_managed_destination_is_refused",
+        ) {
+            return;
+        }
+        let w = world("casefold");
+        let cf = w.home.join("cf");
+        std::fs::create_dir_all(&cf).unwrap();
+        if let Err(e) = userns::tmpfs(&cf, "casefold") {
+            userns::skip(
+                "case folding",
+                &format!("this kernel's tmpfs has no casefold option: {e}"),
+            );
+            return;
+        }
+        let d = cf.join("d");
+        std::fs::create_dir(&d).unwrap();
+        userns::casefold(&d).unwrap();
+        w.install("p", &[copy("a", "mod", "~/cf/d/Skill")]).unwrap();
+        assert_eq!(
+            std::fs::metadata(d.join("Skill")).unwrap().ino(),
+            std::fs::metadata(d.join("skill")).unwrap().ino(),
+            "the directory folds the two spellings together"
+        );
+        let msg = message(w.install("p", &[copy("b", "mod", "~/cf/d/skill")]));
+        assert!(
+            msg.contains("is the same object as the managed destination"),
+            "{msg}"
+        );
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
     }
 
     #[test]

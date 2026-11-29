@@ -70,6 +70,67 @@ impl Stat {
     }
 }
 
+/// The system calls a fault plan can fail, one per kind of effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Op {
+    /// `openat`, including the readable descriptions enumeration, fsync and
+    /// mode changes open.
+    Open,
+    /// `openat2` beneath a directory.
+    Beneath,
+    /// `statx` for an identity.
+    Ident,
+    /// `fstatat` and `fstat`.
+    Stat,
+    Mkdir,
+    Unlink,
+    Rmdir,
+    Rename,
+    /// `fsync` of a directory or a staged file.
+    Fsync,
+}
+
+#[cfg(test)]
+impl Op {
+    pub(super) const ALL: [Self; 9] = [
+        Self::Open,
+        Self::Beneath,
+        Self::Ident,
+        Self::Stat,
+        Self::Mkdir,
+        Self::Unlink,
+        Self::Rmdir,
+        Self::Rename,
+        Self::Fsync,
+    ];
+}
+
+#[cfg(not(test))]
+mod fault {
+    #[inline]
+    pub(super) fn hit(_: super::Op) -> Option<i32> {
+        None
+    }
+
+    #[inline]
+    pub(super) fn renamed() {}
+}
+
+/// The injected failure for `op`, if the fault plan has one.
+#[inline]
+fn injected(op: Op) -> io::Result<()> {
+    match fault::hit(op) {
+        Some(errno) => Err(io::Error::from_raw_os_error(errno)),
+        None => Ok(()),
+    }
+}
+
+/// `fsync` a staged file.
+pub(super) fn sync_file(file: &File) -> io::Result<()> {
+    injected(Op::Fsync)?;
+    file.sync_all()
+}
+
 fn cstr(name: &OsStr) -> io::Result<CString> {
     CString::new(name.as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "nul in a path"))
@@ -85,6 +146,7 @@ fn check(rc: libc::c_int) -> io::Result<libc::c_int> {
 
 fn openat(dir: RawFd, name: &OsStr, flags: libc::c_int, mode: libc::c_uint) -> io::Result<OwnedFd> {
     let name = cstr(name)?;
+    injected(Op::Open)?;
     // SAFETY: a valid directory descriptor (or AT_FDCWD) and a NUL-terminated
     // name; a returned descriptor is owned by nothing else.
     let fd = check(unsafe { libc::openat(dir, name.as_ptr(), flags | libc::O_CLOEXEC, mode) })?;
@@ -93,6 +155,7 @@ fn openat(dir: RawFd, name: &OsStr, flags: libc::c_int, mode: libc::c_uint) -> i
 }
 
 fn ident_of(fd: RawFd) -> io::Result<Ident> {
+    injected(Op::Ident)?;
     // SAFETY: a zeroed statx is a valid output buffer; the empty path with
     // AT_EMPTY_PATH addresses the descriptor itself.
     let mut stx: libc::statx = unsafe { std::mem::zeroed() };
@@ -158,6 +221,7 @@ impl Dir {
         let mut how: libc::open_how = unsafe { std::mem::zeroed() };
         how.flags = (libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64;
         how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_MAGICLINKS;
+        injected(Op::Beneath)?;
         // SAFETY: a valid directory descriptor, a NUL-terminated name and an
         // open_how of the size passed.
         let rc = unsafe {
@@ -236,6 +300,7 @@ impl Dir {
         // SAFETY: a zeroed stat is a valid output buffer; valid descriptor
         // and NUL-terminated name.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        injected(Op::Stat)?;
         let rc = unsafe {
             libc::fstatat(
                 self.fd.as_raw_fd(),
@@ -259,6 +324,7 @@ impl Dir {
     pub(super) fn stat(&self) -> io::Result<Stat> {
         // SAFETY: as in `stat_at`, the descriptor itself.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        injected(Op::Stat)?;
         check(unsafe { libc::fstat(self.fd.as_raw_fd(), &raw mut st) })?;
         Ok(Stat::of(&st))
     }
@@ -363,18 +429,21 @@ impl Dir {
 
     pub(super) fn mkdir(&self, name: &OsStr, mode: libc::mode_t) -> io::Result<()> {
         let c = cstr(name)?;
+        injected(Op::Mkdir)?;
         // SAFETY: valid descriptor and NUL-terminated name.
         check(unsafe { libc::mkdirat(self.fd.as_raw_fd(), c.as_ptr(), mode) }).map(drop)
     }
 
     pub(super) fn unlink(&self, name: &OsStr) -> io::Result<()> {
         let c = cstr(name)?;
+        injected(Op::Unlink)?;
         // SAFETY: valid descriptor and NUL-terminated name.
         check(unsafe { libc::unlinkat(self.fd.as_raw_fd(), c.as_ptr(), 0) }).map(drop)
     }
 
     pub(super) fn rmdir(&self, name: &OsStr) -> io::Result<()> {
         let c = cstr(name)?;
+        injected(Op::Rmdir)?;
         // SAFETY: valid descriptor and NUL-terminated name.
         check(unsafe { libc::unlinkat(self.fd.as_raw_fd(), c.as_ptr(), libc::AT_REMOVEDIR) })
             .map(drop)
@@ -386,7 +455,7 @@ impl Dir {
         use std::os::unix::fs::PermissionsExt as _;
         let file = self.readable()?;
         file.set_permissions(std::fs::Permissions::from_mode(mode))?;
-        file.sync_all()
+        sync_file(&file)
     }
 
     /// Grant the owner rwx on a directory that may deny reading it, through
@@ -401,7 +470,7 @@ impl Dir {
 
     /// Make the entries created or removed in this directory durable.
     pub(super) fn sync(&self) -> io::Result<()> {
-        self.readable()?.sync_all()
+        sync_file(&self.readable()?)
     }
 
     /// Whether `path` still names this directory, through the same mount
@@ -467,6 +536,14 @@ pub(super) fn rename(
 ) -> io::Result<()> {
     let a = cstr(from_name)?;
     let b = cstr(to_name)?;
+    injected(Op::Rename)?;
     // SAFETY: valid directory descriptors and NUL-terminated names.
-    check(unsafe { libc::renameat2(from.raw(), a.as_ptr(), to.raw(), b.as_ptr(), flags) }).map(drop)
+    check(unsafe { libc::renameat2(from.raw(), a.as_ptr(), to.raw(), b.as_ptr(), flags) })?;
+    fault::renamed();
+    Ok(())
 }
+
+/// The fault plan tests arm; a no-op outside tests.
+#[cfg(test)]
+#[path = "fs_fault.rs"]
+pub(super) mod fault;

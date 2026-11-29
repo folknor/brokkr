@@ -298,9 +298,7 @@ fn stage_at(
         output
             .set_permissions(std::fs::Permissions::from_mode(stat.perm()))
             .map_err(|e| io_err(at("cannot set the mode of", &out, &e)))?;
-        return output
-            .sync_all()
-            .map_err(|e| io_err(at("cannot fsync", &out, &e)));
+        return super::fs::sync_file(&output).map_err(|e| io_err(at("cannot fsync", &out, &e)));
     }
     if !stat.is_dir() {
         return Err(foreign_source(&path));
@@ -537,6 +535,55 @@ mod tests {
         assert!(observe(&dir, OsStr::new("src")).is_err());
         assert!(stage(&dir, OsStr::new("src"), &dir, OsStr::new("dst"), NONE).is_err());
         remove(&dir, OsStr::new("dst")).unwrap();
+    }
+
+    #[test]
+    fn a_mount_inside_a_tree_is_foreign_to_every_walk() {
+        use crate::install_step::userns;
+        if !userns::inside(
+            module_path!(),
+            "a_mount_inside_a_tree_is_foreign_to_every_walk",
+        ) {
+            return;
+        }
+        let dir = scratch("mount_inside");
+        let src = dir.path().join("src");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(src.join("bound")).unwrap();
+        std::fs::create_dir_all(src.join("tmp")).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("keep"), "k").unwrap();
+        // A bind mount of the same filesystem: the device matches, only the
+        // mount id tells it apart.
+        userns::bind(&elsewhere, &src.join("bound")).unwrap();
+        assert_eq!(
+            observe(&dir, OsStr::new("src")).unwrap(),
+            Observed::Foreign(src.join("bound"))
+        );
+        let msg = stage(&dir, OsStr::new("src"), &dir, OsStr::new("dst"), NONE)
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("mount"), "{msg}");
+        remove(&dir, OsStr::new("dst")).unwrap();
+        let msg = remove(&dir, OsStr::new("src")).unwrap_err().to_string();
+        assert!(msg.contains("is a mount"), "{msg}");
+        assert!(
+            elsewhere.join("keep").exists(),
+            "nothing is removed through it"
+        );
+        userns::unmount(&src.join("bound")).unwrap();
+
+        // Another filesystem altogether.
+        userns::tmpfs(&src.join("tmp"), "").unwrap();
+        assert_eq!(
+            observe(&dir, OsStr::new("src")).unwrap(),
+            Observed::Foreign(src.join("tmp"))
+        );
+        userns::unmount(&src.join("tmp")).unwrap();
+        assert!(matches!(
+            observe(&dir, OsStr::new("src")).unwrap(),
+            Observed::Tree(_)
+        ));
     }
 
     #[test]

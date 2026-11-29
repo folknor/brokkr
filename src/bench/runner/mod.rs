@@ -1493,9 +1493,10 @@ impl Attempt<'_> {
             crate::history::HistoryDb::at_bench_start(unix_ms);
         let live = self.detection.build_root.as_path();
         let subject = crate::git::commit_subject(live, commit).ok();
-        // A `--commit` worktree counts as clean; the live tree is read again
-        // once the build is done (`built_as_recorded`).
-        let dirty = !self.committed && self.live_dirty();
+        // Clean until read: the live tree is read just before the build
+        // (`execute`) and again once it is done (`built_as_recorded`); a
+        // `--commit` worktree counts as clean.
+        let dirty = false;
         let config = &self.detection.config;
         let profile = self.profile();
         let features = build_features(config, self.bench, self.measurement);
@@ -1568,6 +1569,23 @@ impl Attempt<'_> {
         commit: &crate::git::Commit,
         document: &mut store::RunDocument,
     ) -> Option<crate::launch::probed::Program> {
+        // The live tree's first dirt reading, bracketed by HEAD reads and
+        // recorded only once both match, so a reading taken while another
+        // commit was checked out never enters the record. A checkout away
+        // and back between two reads is not seen. A `--commit` worktree reads
+        // no dirt.
+        if !self.committed {
+            let during = "the dirt check before the build";
+            let so = "that dirt reading cannot be attributed to the recorded commit";
+            if !Self::head_still_at(build_root, commit, during, so, document) {
+                return None;
+            }
+            let dirty = self.live_dirty();
+            if !Self::head_still_at(build_root, commit, during, so, document) {
+                return None;
+            }
+            document.dirty = dirty;
+        }
         let profile = self.profile();
         let features = document.build.features.clone();
         let program = match self.build(build_root, source, &profile, &features, document) {
@@ -1591,8 +1609,9 @@ impl Attempt<'_> {
     /// Whether the build just made is still what the document records,
     /// observed again once it and its snapshot are done: the tree built must
     /// still be at the recorded commit, else the arm fails with no iteration
-    /// run, and the live tree is dirty if it was before the build or is now.
-    /// Two observations, so a change present at neither is not seen.
+    /// run, and the live tree is dirty if it was before the build or is now,
+    /// each dirt read bracketed by HEAD reads. Two dirt observations, so a
+    /// change present at neither is not seen.
     fn built_as_recorded(
         &self,
         build_root: &Path,
@@ -1604,6 +1623,46 @@ impl Attempt<'_> {
             document.outcome = store::RunOutcome::Interrupted;
             return false;
         }
+        if !Self::head_still_at(
+            build_root,
+            commit,
+            "the build",
+            "what the build read cannot be verified as the commit recorded",
+            document,
+        ) {
+            return false;
+        }
+        if !self.committed {
+            // Read even when already dirty, then joined once HEAD is read
+            // again and unmoved: once dirty, a run stays dirty, since the
+            // build may have read what was there, and the second HEAD read
+            // keeps another commit's dirt out of this commit's record. A
+            // `--commit` worktree reads no dirt, so its one HEAD read stands.
+            let dirty_after = self.live_dirty();
+            if !Self::head_still_at(
+                build_root,
+                commit,
+                "the dirt check after the build",
+                "that dirt reading cannot be attributed to the recorded commit",
+                document,
+            ) {
+                return false;
+            }
+            document.dirty = document.dirty || dirty_after;
+        }
+        true
+    }
+
+    /// Whether `build_root`'s HEAD is still `commit`, deciding the
+    /// document's outcome when it is not or cannot be read. `during` names
+    /// what the move would have happened across, `so` what it costs.
+    fn head_still_at(
+        build_root: &Path,
+        commit: &crate::git::Commit,
+        during: &str,
+        so: &str,
+        document: &mut store::RunDocument,
+    ) -> bool {
         let head = match crate::git::resolve_commit(build_root, "HEAD") {
             Ok(head) => head,
             Err(error) => {
@@ -1612,7 +1671,7 @@ impl Attempt<'_> {
                 } else {
                     store::RunOutcome::Failed {
                         reason: format!(
-                            "HEAD could not be read after the build: {}",
+                            "HEAD could not be read after {during}: {}",
                             reason_of(&error)
                         ),
                     }
@@ -1620,24 +1679,17 @@ impl Attempt<'_> {
                 return false;
             }
         };
-        // An observed move fails the arm whatever a stop does meanwhile: the
-        // build may have read either tree, so the commit it records is false.
+        // An observed move fails the arm whatever a stop does meanwhile: what
+        // was read across it may belong to either commit.
         if head != *commit {
             document.outcome = store::RunOutcome::Failed {
                 reason: format!(
-                    "HEAD moved from {} to {} during the build, so what was built is not the \
-                     commit recorded",
+                    "HEAD moved from {} to {} during {during}, so {so}",
                     commit.as_str(),
                     head.as_str()
                 ),
             };
             return false;
-        }
-        if !self.committed {
-            // Read even when already dirty, then joined: once dirty, a run
-            // stays dirty, since the build may have read what was there.
-            let dirty_after = self.live_dirty();
-            document.dirty = document.dirty || dirty_after;
         }
         true
     }

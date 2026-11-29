@@ -25,8 +25,9 @@
 //!
 //! - Probing `renameat2` flags or directory fsync before the first `cargo
 //!   install`. A filesystem that rejects the exchange fails the rename, which
-//!   aborts cleanly and restores the prior owner; the probe would have to
-//!   write into the destination parent before admission has passed.
+//!   aborts cleanly and restores the prior owner (a test fails every rename
+//!   with `EINVAL` to hold it to that); the probe would have to write into
+//!   the destination parent before admission has passed.
 //! - An identity for the allocated phase. Nothing exists to identify before
 //!   `mkdirat`; recovery only removes an empty directory of the recorded,
 //!   128-bit token name, from the verified parent, and keeps a non-empty one.
@@ -1122,6 +1123,142 @@ mod tests {
         recover_all(&f.registry).unwrap();
         assert!(f.registry.load(&f.key).unwrap().unwrap().pending.is_some());
         assert!(moved.join(&name).is_dir());
+    }
+
+    #[test]
+    fn a_rejected_exchange_aborts_and_keeps_the_prior_install() {
+        let f = fixture("rejected_exchange");
+        run(&f, None, None).unwrap();
+        let p = f.registry.load(&f.key).unwrap().unwrap().owner.unwrap();
+        std::fs::write(f.source.join("SKILL.md"), "v2").unwrap();
+        // A filesystem without RENAME_EXCHANGE answers EINVAL every time.
+        let msg = {
+            let _armed = fs::fault::arm(fs::Op::Rename, 0, usize::MAX, libc::EINVAL);
+            run(&f, Some(&p), Some(&p.fingerprint))
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(msg.contains("cannot publish"), "{msg}");
+        assert_eq!(
+            std::fs::read_to_string(f.dest.join("SKILL.md")).unwrap(),
+            "v1"
+        );
+        assert_eq!(siblings(&f), vec!["mod".to_owned()], "no stage is left");
+        let record = f.registry.load(&f.key).unwrap().unwrap();
+        assert_eq!(record.owner, Some(p));
+        assert_eq!(record.pending, None, "settled without recovery");
+    }
+
+    /// Fail each call of each kind once, in turn, during an install, then
+    /// recover with nothing failing: the side the rename decided is the one
+    /// left, whole, with its owner recorded and nothing beside it. One fault
+    /// per install, so the error handling a fault starts never meets a
+    /// second; `openat2` is admission's, before `install`, and never fires.
+    fn sweep(replace: bool) {
+        let kind = if replace { "replace" } else { "fresh" };
+        for op in fs::Op::ALL {
+            for skip in 0.. {
+                assert!(skip < 10_000, "{op:?}: the sweep does not end");
+                let f = fixture(&format!("sweep_{kind}_{op:?}_{skip}"));
+                let prior = replace.then(|| {
+                    run(&f, None, None).unwrap();
+                    f.registry.load(&f.key).unwrap().unwrap().owner.unwrap()
+                });
+                std::fs::write(f.source.join("SKILL.md"), "v2").unwrap();
+                // What the new side must be, taken from the source before
+                // anything fails: a staged copy fingerprints like its source.
+                let new = owner(fingerprint(&f.root, "src"));
+                let (result, fired, renamed) = {
+                    let armed = fs::fault::arm(op, skip, 1, libc::EIO);
+                    let result = run(
+                        &f,
+                        prior.as_ref(),
+                        prior.as_ref().map(|p| p.fingerprint.as_str()),
+                    );
+                    (result, armed.fired(), armed.renamed())
+                };
+                let at = format!("{kind}, {op:?} call {skip}");
+                if fired == 0 {
+                    result.unwrap();
+                    break;
+                }
+                assert!(result.is_err(), "{at}: the failure was not reported");
+                recover_all(&f.registry).unwrap();
+                let record = f.registry.load(&f.key).unwrap();
+                let side = if renamed > 0 {
+                    Some(&new)
+                } else {
+                    prior.as_ref()
+                };
+                if let Some(side) = side {
+                    assert_eq!(fingerprint(&f.parent_dir, "mod"), side.fingerprint, "{at}");
+                    let record = record.unwrap();
+                    assert_eq!(record.pending, None, "{at}");
+                    assert_eq!(record.owner.as_ref(), Some(side), "{at}");
+                    assert_eq!(siblings(&f), vec!["mod".to_owned()], "{at}");
+                } else {
+                    assert_eq!(record, None, "{at}");
+                    assert_eq!(siblings(&f), Vec::<String>::new(), "{at}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_fresh_install_failing_at_any_call_recovers_to_one_side() {
+        sweep(false);
+    }
+
+    #[test]
+    fn a_replacement_failing_at_any_call_recovers_to_one_side() {
+        sweep(true);
+    }
+
+    #[test]
+    fn recovery_never_removes_through_a_mount_in_the_container() {
+        use crate::install_step::userns;
+        if !userns::inside(
+            module_path!(),
+            "recovery_never_removes_through_a_mount_in_the_container",
+        ) {
+            return;
+        }
+        let f = fixture("recover_through_mount");
+        let name = container_name('a');
+        f.parent_dir.mkdir(OsStr::new(&name), 0o700).unwrap();
+        let container = f.parent.join(&name);
+        std::fs::create_dir_all(container.join("payload/sub")).unwrap();
+        let elsewhere = f.root.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("keep"), "k").unwrap();
+        userns::bind(&elsewhere, &container.join("payload/sub")).unwrap();
+        let id = dir_id(
+            f.parent_dir
+                .stat_at(OsStr::new(&name))
+                .unwrap()
+                .unwrap()
+                .object(),
+        );
+        journal(
+            &f,
+            None,
+            Pending::Aborting {
+                container: name,
+                id,
+                prior: None,
+            },
+        );
+        recover_all(&f.registry).unwrap();
+        assert!(elsewhere.join("keep").exists());
+        assert!(
+            f.registry.load(&f.key).unwrap().unwrap().pending.is_some(),
+            "the journal stays while the mount is there"
+        );
+        userns::unmount(&container.join("payload/sub")).unwrap();
+        recover_all(&f.registry).unwrap();
+        assert_eq!(f.registry.load(&f.key).unwrap(), None);
+        assert!(!container.exists());
+        assert!(elsewhere.join("keep").exists());
     }
 
     /// Store a journaled record for `f`'s destination, its parent identity

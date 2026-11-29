@@ -760,7 +760,10 @@ the commit resolved for the invocation, the build may have read either
 tree, so the arm fails there, stored with what it built and no iteration.
 Otherwise, without `--commit`, brokkr reads the live tree's state again,
 and the run is dirty if the tree was dirty before the build or is now (see
-Stored runs).
+Stored runs). Each live dirt reading, the first just before the build and
+this one, sits between two HEAD reads and is recorded only if both are
+still the commit; a move fails the arm the same way, since the reading
+could belong to another commit, the first before anything builds.
 
 An arm whose build, snapshot or probe fails gets neither second reading.
 The check compares two observations, so it doesn't see a change present at neither,
@@ -1347,7 +1350,7 @@ children captured a report, since its build was instrumented by other
 means. A run whose iterations trimmed (see Trimming scratch) pairs only
 with runs trimmed the same way.
 
-A run of a dirty tree, dirty as its attempt starts or after its build (see
+A run of a dirty tree, dirty just before its build or after it (see
 Build), is stored and marked dirty. `brokkr results` lists it with `-dirty`
 and never compares it. Dirty follows the measurement policy, so these don't
 make a tree dirty:

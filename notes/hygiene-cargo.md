@@ -38,19 +38,12 @@ The helper's aarch64 syscall numbers, `svc` conventions, `_start` and `fstat` la
 Enforcement: an aarch64 lane (native or emulated) that runs the real-helper tests.
 Reported by: launch-and-install, cargo-integration, config-cli-startup, host-fs-output.
 
-## CARGO-031 - Install copy steps: no fault or mount fixtures
+## CARGO-031 - Install copy steps: no process-death or registry-write fault fixtures
 
-Sites: `src/install_step/fs.rs`, `src/install_step/tree.rs`, `src/install_step/transaction.rs`, `src/install_step/mod.rs`.
-The descriptor walks, mount refusal, alias claim rules and journal validation have no fault or filesystem fixtures: no test injects a failing `renameat2`, fsync or `statx`, mounts inside a payload or container (needs mount privilege), or runs on a case-folding directory. Only the unprivileged paths are tested.
-Enforcement: filesystem fault fixtures, and a privileged or user-namespace lane for the mount and case-fold cases.
-Reported by: launch-and-install.
-
-## CARGO-071 - The script bench's post-build dirt read is not bracketed by HEAD reads
-
-Sites: `src/bench/runner/mod.rs` (the post-build HEAD check and `live_dirty`).
-After the build the runner reads HEAD, compares it with the recorded commit, then reads status and its policy blobs. A checkout that moves after the HEAD read pairs the recorded commit with another commit's dirt answer. Crit's live label and `git.rs` measurement provenance read HEAD on both sides of the status read.
-Enforcement: read HEAD again after `live_dirty` and fail the arm on a move.
-Reported by: CARGO-052 spar.
+Sites: `src/install_step/transaction.rs`, `src/install_step/registry.rs`, `src/atomic_write.rs`.
+The fault sweep fails each syscall once with `EIO` and lets the returned error run its abort path; a killed writer never runs that path, and crash states are tested only from hand-built journals, never from the journal the real writer left at a cut (after the exchange before either directory fsync, mid-staging, mid-retirement). Registry writes go through `atomic_write`, outside the fault plan, so an error reported after the new journal became visible is untested. The namespace fixtures skip on a host that refuses user namespaces unless `BROKKR_TEST_REQUIRE_USERNS` is set, and nothing sets it.
+Enforcement: a child-process writer killed at chosen transaction boundaries and recovered in a fresh process; a fault hook at the durable-write boundary.
+Reported by: launch-and-install; narrowed by the fault sweep and namespace fixtures.
 
 
 ## CARGO-070 - Some lane launch decisions still read Cargo config apart from the lane's observation
