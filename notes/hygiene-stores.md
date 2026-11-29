@@ -38,6 +38,13 @@ The writer builds four tagged JSON array layouts. Marks knows the name's positio
 Enforcement: one versioned key codec with an explicit opaque historical case, one typed read and write codec, and a versioned snapshot type. Migration fingerprints already protect historical SQL.
 Reported by: bench.
 
+## STORE-048 - Lossy stored paths that compare and rounds treat as identity
+
+Sites: `src/bench/runner/host.rs` (`prepare_cache`), `src/bench/results/compare.rs` (`preparations`), `src/bench/runner/mod.rs` (the build `checkout`), `src/bench/results/rounds.rs` (the `Cargo.lock` baseline key).
+Page-cache preparation stores each path with `display().to_string()`, and compare's preparation equality check uses those strings, so two runs warming distinct non-UTF-8 files of the same lossy spelling hide the preparation difference. The build checkout is stored the same way and rounds keys its lockfile baseline by checkout and commit, though only within one invocation. Executable paths already refuse non-UTF-8 at capture (`to_str()`), which is the precedent. Git LFS pointer paths are lossy too but are a label nobody compares, settled at their sites.
+Enforcement: refuse a non-UTF-8 path where it is captured as identity, as the executable capture does, or carry native bytes under a protocol bump.
+Reported by: the Git LFS stored-path spar (lateral).
+
 ## Results server and wire
 
 ## STORE-015 - Publication certainty rests on transport assumptions

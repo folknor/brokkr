@@ -48,7 +48,9 @@ collide with a param. brokkr's options are:
   --commit` does, and run it. The benches are always the working tree's:
   HEAD's scripts serve every commit, and branch on `since()` (see
   Builtins). The run's `build.lfs_pointers` records the path and object ID
-  of each Git LFS pointer brokkr finds in the checkout. brokkr seeds an
+  of each Git LFS pointer brokkr finds in the checkout. The path is text,
+  each invalid UTF-8 sequence replaced, so it labels the file rather than
+  naming it exactly. brokkr seeds an
   untracked root `Cargo.lock` from the live tree's. See `brokkr man run commit`
   for the worktree warning and lockfile rules. Given more than once, only
   with `--rounds`, the commits are the competitors (see Rounds).

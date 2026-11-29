@@ -59,13 +59,6 @@ The descriptor walks, mount refusal, alias claim rules and journal validation ha
 Enforcement: filesystem fault fixtures, and a privileged or user-namespace lane for the mount and case-fold cases.
 Reported by: launch-and-install.
 
-## CARGO-046 - LFS admission speaks with more certainty than it has
-
-Sites: `src/worktree_lfs.rs`.
-The admission warning now previews native pointer path bytes and escapes malformed bytes as hex, and the `ls-tree` inventory streams NUL records through the supervised Git runner with a per-record bound. Still open: the stored pointer path stays lossy text, since `deny_unknown_fields` on `Build` and `LfsPointer` rules out a new optional wire field.
-Enforcement: a nullable raw-path column in the local bench store and an opt-in wire version for raw paths.
-Reported by: worktree-clean-git-deps.
-
 ## CARGO-047 - Cleanup's ownership claims exceed its evidence
 
 Sites: `reference/clean.md`, `src/clean/layout.rs`, `src/clean.rs`, `docs/commands/clean.md`.

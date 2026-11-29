@@ -116,7 +116,14 @@ artifact digest only as far as the build got. Three more fields follow.
 **`lfs_pointers`**, for a `--commit` run, lists the path and oid of each
 Git LFS pointer found in the worktree at admission. An empty list means
 none were found. Absent means the scan result is unavailable: a live-tree
-run, or an older document without the field.
+run, or an older document without the field. The path is the
+repository-relative path as text, each invalid UTF-8 sequence replaced, so
+two non-UTF-8 paths can share one spelling. It is a label: results compare
+prints an escaped preview of the first and a count, and nothing keys,
+groups or compares on it. Storing native bytes would be a new
+`PROTOCOL_VERSION` (see Strict, one protocol at a time) and buys no
+decision, so it is not done; the admission warning previews native bytes
+while the checkout is live.
 
 **`lockfile`** is the build root's `Cargo.lock` as `{source, digest}`:
 

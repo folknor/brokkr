@@ -37,11 +37,14 @@ const VERSIONS: [&str; 3] = [
 pub struct Pointer {
     /// Native repository-relative path for admission diagnostics.
     raw_path: PathBuf,
-    /// Legacy bench-history field. Its wire format carries a string, so
-    /// distinct non-UTF-8 paths can still share this stored spelling.
-    /// Bench readers reject unknown fields in both the build and pointer
-    /// records. Preserving native bytes in history needs separate local
-    /// storage and an opt-in wire format.
+    /// The bench-history label: lossy text, so distinct non-UTF-8 paths can
+    /// share this stored spelling. Kept lossy on purpose. Its one reader,
+    /// results compare, prints a preview of the first and a count, and no
+    /// stored decision keys or compares on it, while the oid and the count
+    /// stay exact. Native bytes in history would be a protocol version bump
+    /// under the bench store's one-protocol rule, never an opt-in field, and
+    /// would buy no decision. A consumer that needs exact identity of the
+    /// pointer file is what would change that.
     pub path: String,
     /// The object the pointer names, `sha256:<hex>`.
     pub oid: String,

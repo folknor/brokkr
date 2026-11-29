@@ -70,7 +70,10 @@ fn opt(value: Option<&String>) -> &str {
 
 /// A compared run whose `--commit` worktree held Git LFS pointers: its
 /// numbers may be of a build or script that read pointer text. Silent for an
-/// empty list and for a run that did not record one.
+/// empty list and for a run that did not record one. The stored path is a
+/// lossy label (see `worktree_lfs::Pointer::path`), so the preview may show a
+/// replacement character where the file name had invalid UTF-8; the line
+/// never compares paths across sides.
 fn lfs_line(run: &StoredRun, side: &str) -> Option<String> {
     let pointers = run.doc.build.lfs_pointers.as_ref()?;
     let first = pointers.first()?;
