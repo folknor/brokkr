@@ -212,9 +212,14 @@ pub fn digest(root: &Path, source: Source) -> Option<String> {
     if source == Source::Unmanaged {
         return None;
     }
-    let path = root.join(ROOT_LOCKFILE);
+    lockfile_digest(&root.join(ROOT_LOCKFILE))
+}
+
+/// The xxh3-128 digest of the lockfile at `path`, with [`digest`]'s rules
+/// for an absent, non-regular or unreadable file, whatever the layout.
+pub fn lockfile_digest(path: &Path) -> Option<String> {
     let read = || -> Result<Option<String>, DevError> {
-        let Some(mut file) = open_lock(&path)? else {
+        let Some(mut file) = open_lock(path)? else {
             return Ok(None);
         };
         let mut bytes = Vec::new();
@@ -230,7 +235,7 @@ pub fn digest(root: &Path, source: Source) -> Option<String> {
         Err(e) => {
             crate::output::warn(&format!(
                 "lockfile: cannot read {}: {e}",
-                crate::output::path(&path)
+                crate::output::path(path)
             ));
             None
         }

@@ -7,7 +7,10 @@
 //! are recognized, not counted as dirt: toolchain sidecar names come from
 //! `toolchain::moved_paths`, and a filtered cargo config is exempt only when
 //! its v1 marker verifies it as brokkr's untouched install over an original
-//! equal to `HEAD`.
+//! equal to `HEAD`. Every read recognizes them at the repository root; a
+//! measurement read also recognizes them, and untracked brokkr state, in
+//! the build directory it was asked about and (for state) its ancestors,
+//! since tree policy edits that directory and it can be a workspace member.
 //!
 //! Status is streamed record by record and reduced as it arrives, so a dirty
 //! listing of any size reaches its policy answer rather than a capture limit.
@@ -95,6 +98,14 @@ pub(crate) struct TreeState {
     /// Dirt from every path outside `deferred`, per policy.
     other: [bool; POLICIES.len()],
     deferred: Vec<Deferred>,
+    /// Root-relative directories whose brokkr tree edits are recognized: the
+    /// repository root, and for a measurement read the build directory it
+    /// was asked about, which is where tree policy edits.
+    edit_dirs: Vec<PathBuf>,
+    /// Root-relative directories whose untracked `.brokkr` is brokkr state:
+    /// the root, and for a measurement read every directory from the build
+    /// directory up, any of which can hold the detected `brokkr.toml`.
+    state_dirs: Vec<PathBuf>,
 }
 
 /// Paths with worktree changes below the scan scope, relative to it.
@@ -145,20 +156,31 @@ impl Parser {
         included_configs: HashSet<PathBuf>,
         baseline_prefix: Option<PathBuf>,
         unstaged_prefix: Option<PathBuf>,
+        edit_prefix: &Path,
     ) -> Self {
-        let deferred = crate::toolchain::moved_paths()
-            .flat_map(|(original, sidecar)| [PathBuf::from(original), sidecar])
-            .chain(
-                crate::cargo_config_strip::transaction::BASES
-                    .into_iter()
-                    .flat_map(|base| {
-                        let names = crate::cargo_config_strip::transaction::Names::new(
-                            Path::new(".cargo"),
-                            base,
-                        );
-                        [names.live, names.original]
-                    }),
-            )
+        let mut edit_dirs = vec![PathBuf::new()];
+        if !edit_prefix.as_os_str().is_empty() {
+            edit_dirs.push(edit_prefix.to_owned());
+        }
+        let state_dirs = edit_prefix.ancestors().map(Path::to_owned).collect();
+        let deferred = edit_dirs
+            .iter()
+            .flat_map(|dir| {
+                moved_paths_in(dir)
+                    .flat_map(|(original, sidecar)| [original, sidecar])
+                    .chain(
+                        crate::cargo_config_strip::transaction::BASES
+                            .into_iter()
+                            .flat_map(|base| {
+                                let names = crate::cargo_config_strip::transaction::Names::new(
+                                    &dir.join(".cargo"),
+                                    base,
+                                );
+                                [names.live, names.original]
+                            }),
+                    )
+                    .collect::<Vec<_>>()
+            })
             .map(|path| Deferred {
                 path,
                 first: None,
@@ -172,6 +194,8 @@ impl Parser {
                 all_prose: true,
                 other: [false; POLICIES.len()],
                 deferred,
+                edit_dirs,
+                state_dirs,
             },
             included_configs,
             baseline_prefix,
@@ -214,6 +238,7 @@ impl Parser {
             path,
             &self.included_configs,
             self.baseline_prefix.as_deref(),
+            &self.state,
         );
         let untracked = (index, worktree) == (b'?', b'?');
         let dirt = POLICIES.map(|policy| policy.counts(path, class, untracked));
@@ -255,6 +280,7 @@ impl TreeState {
             None,
             ReadDeadline::Standard,
             None,
+            Path::new(""),
         )
         .map(|(state, _)| state)
     }
@@ -280,6 +306,7 @@ impl TreeState {
             None,
             ReadDeadline::Standard,
             Some(prefix.to_owned()),
+            Path::new(""),
         )?;
         unstaged_paths(&root, unstaged)
     }
@@ -317,6 +344,19 @@ impl TreeState {
         let baseline_prefix = approved_baseline_root
             .and_then(|path| path.canonicalize().ok())
             .and_then(|path| path.strip_prefix(&root).ok().map(Path::to_owned));
+        // Every measurement caller asks about its build root, the directory
+        // tree policy edits, which can be a workspace member below the Git
+        // root. Its edits are recognized there as well as at the root. The
+        // recognition is by shape and bytes, not by the hold: a lookalike of
+        // brokkr's edit leaves the same build, and what the edit changes
+        // (compiler, Cargo config) is what a measurement's own record holds.
+        // A `.cargo` linked elsewhere is seen by status, if at all, at its
+        // target's path and stays dirt.
+        let edit_prefix = cwd
+            .canonicalize()
+            .ok()
+            .and_then(|cwd| cwd.strip_prefix(&root).ok().map(Path::to_owned))
+            .unwrap_or_default();
         Self::read_at_root(
             &root,
             Submodules::AllChanges,
@@ -324,6 +364,7 @@ impl TreeState {
             baseline_prefix.as_deref(),
             deadline,
             None,
+            &edit_prefix,
         )
         .map(|(state, _)| state)
     }
@@ -339,6 +380,7 @@ impl TreeState {
             None,
             ReadDeadline::Standard,
             None,
+            Path::new(""),
         )
         .map(|(state, _)| state)
     }
@@ -360,6 +402,7 @@ impl TreeState {
             None,
             ReadDeadline::Standard,
             None,
+            Path::new(""),
         )
         .map(|(state, _)| state)
     }
@@ -371,6 +414,7 @@ impl TreeState {
         baseline_prefix: Option<&Path>,
         deadline: ReadDeadline,
         unstaged_prefix: Option<PathBuf>,
+        edit_prefix: &Path,
     ) -> Result<(Self, Option<Unstaged>), DevError> {
         let message = format!(
             "git status returned invalid porcelain in {}",
@@ -398,6 +442,7 @@ impl TreeState {
                 included_configs.clone(),
                 baseline_prefix.map(Path::to_owned),
                 unstaged_prefix,
+                edit_prefix,
             ),
             move |parser: &mut Parser, record| {
                 parser
@@ -420,8 +465,15 @@ impl TreeState {
         included_configs: &HashSet<PathBuf>,
         baseline_prefix: Option<&Path>,
     ) -> Option<Self> {
-        parse_porcelain_z(root, bytes, included_configs, baseline_prefix, None)
-            .map(|(state, _)| state)
+        parse_porcelain_z(
+            root,
+            bytes,
+            included_configs,
+            baseline_prefix,
+            None,
+            Path::new(""),
+        )
+        .map(|(state, _)| state)
     }
 
     /// Check's shortcut considers every path, including brokkr state and
@@ -444,6 +496,7 @@ impl TreeState {
             &HashSet::new(),
             None,
             Some(PathBuf::new()),
+            Path::new(""),
         )
         .map(|(state, unstaged)| {
             (
@@ -474,7 +527,7 @@ impl TreeState {
     }
 
     pub(crate) fn for_measurement_with_deadline(&self, deadline: ReadDeadline) -> bool {
-        let tree_edits = brokkr_tree_edits(&self.root, &self.deferred, deadline);
+        let tree_edits = brokkr_tree_edits(self, deadline);
         self.dirty(Policy::Measurement, &tree_edits)
     }
 
@@ -484,7 +537,7 @@ impl TreeState {
     /// verified locked-window edits stay exempt, since they are the
     /// project's configured install policy at this commit.
     pub(crate) fn for_install(&self) -> bool {
-        let tree_edits = brokkr_tree_edits(&self.root, &self.deferred, ReadDeadline::Standard);
+        let tree_edits = brokkr_tree_edits(self, ReadDeadline::Standard);
         self.dirty(Policy::Install, &tree_edits)
     }
 
@@ -495,8 +548,7 @@ impl TreeState {
     /// accept a generated file here, then let the seeder check its type.
     /// That acceptance grants no authority to discard the file.
     pub(crate) fn for_reuse(&self) -> bool {
-        let toolchain_moves =
-            unchanged_toolchain_moves(&self.root, &self.deferred, ReadDeadline::Standard);
+        let toolchain_moves = unchanged_toolchain_moves(self, ReadDeadline::Standard);
         self.dirty(Policy::Reuse, &toolchain_moves)
     }
 
@@ -535,12 +587,14 @@ fn parse_porcelain_z(
     included_configs: &HashSet<PathBuf>,
     baseline_prefix: Option<&Path>,
     unstaged_prefix: Option<PathBuf>,
+    edit_prefix: &Path,
 ) -> Option<(TreeState, Option<Unstaged>)> {
     let mut parser = Parser::new(
         root,
         included_configs.clone(),
         baseline_prefix.map(Path::to_owned),
         unstaged_prefix,
+        edit_prefix,
     );
     if !bytes.is_empty() {
         for field in bytes.strip_suffix(b"\0")?.split(|byte| *byte == 0) {
@@ -560,6 +614,7 @@ fn classify_path(
     path: &Path,
     included_configs: &HashSet<PathBuf>,
     baseline_prefix: Option<&Path>,
+    state: &TreeState,
 ) -> PathClass {
     if is_toolchain_original(path) {
         PathClass::ToolchainOriginal
@@ -571,7 +626,11 @@ fn classify_path(
         PathClass::RootConfig
     } else if included_configs.contains(path) {
         PathClass::IncludedConfig
-    } else if is_brokkr_store(path) {
+    } else if state
+        .state_dirs
+        .iter()
+        .any(|dir| path.strip_prefix(dir).is_ok_and(is_brokkr_store))
+    {
         PathClass::BrokkrStore
     } else if crate::globs::is_prose_path(path) {
         PathClass::Prose
@@ -594,14 +653,16 @@ fn is_toolchain_sidecar(path: &Path) -> bool {
 }
 
 /// Every path brokkr's locked-window tree edits account for.
-fn brokkr_tree_edits(
-    root: &Path,
-    deferred: &[Deferred],
-    deadline: ReadDeadline,
-) -> HashSet<PathBuf> {
-    let mut paths = unchanged_toolchain_moves(root, deferred, deadline);
-    paths.extend(unchanged_cargo_config_strips(root, deferred, deadline));
+fn brokkr_tree_edits(state: &TreeState, deadline: ReadDeadline) -> HashSet<PathBuf> {
+    let mut paths = unchanged_toolchain_moves(state, deadline);
+    paths.extend(unchanged_cargo_config_strips(state, deadline));
     paths
+}
+
+/// The toolchain pin names and their sidecars in root-relative `dir`.
+fn moved_paths_in(dir: &Path) -> impl Iterator<Item = (PathBuf, PathBuf)> + '_ {
+    crate::toolchain::moved_paths()
+        .map(|(original, sidecar)| (dir.join(original), dir.join(sidecar)))
 }
 
 /// Compare a moved file with the original's committed bytes and Git mode.
@@ -710,16 +771,17 @@ fn untracked_sidecar(
 /// them, the original's bytes and executable bit equal to HEAD's, and the
 /// live file verifying as brokkr's untouched install over that original (its
 /// bytes and its mode). Any edit to either file stays dirty.
-fn unchanged_cargo_config_strips(
-    root: &Path,
-    deferred: &[Deferred],
-    deadline: ReadDeadline,
-) -> HashSet<PathBuf> {
+fn unchanged_cargo_config_strips(state: &TreeState, deadline: ReadDeadline) -> HashSet<PathBuf> {
     use crate::cargo_config_strip::transaction::{BASES, Names, verified_original};
+    let (root, deferred) = (state.root.as_path(), state.deferred.as_slice());
     let mut unchanged = HashSet::new();
-    let cargo_dir = root.join(".cargo");
-    for base in BASES {
-        let relative = Names::new(Path::new(".cargo"), base);
+    for (dir, base) in state
+        .edit_dirs
+        .iter()
+        .flat_map(|dir| BASES.into_iter().map(move |base| (dir, base)))
+    {
+        let relative = Names::new(&dir.join(".cargo"), base);
+        let cargo_dir = root.join(dir).join(".cargo");
         if entry_status(deferred, &relative.live) != Some((b' ', b'M'))
             || !untracked_sidecar(root, deferred, &relative.original, deadline)
         {
@@ -744,14 +806,10 @@ fn unchanged_cargo_config_strips(
 /// Paths from a toolchain pin and its sidecar are exempt only when the sidecar
 /// still contains the committed bytes. A hand edit made during the locked
 /// window must remain visible as dirty.
-fn unchanged_toolchain_moves(
-    root: &Path,
-    deferred: &[Deferred],
-    deadline: ReadDeadline,
-) -> HashSet<PathBuf> {
+fn unchanged_toolchain_moves(state: &TreeState, deadline: ReadDeadline) -> HashSet<PathBuf> {
+    let (root, deferred) = (state.root.as_path(), state.deferred.as_slice());
     let mut unchanged = HashSet::new();
-    for (name, sidecar) in crate::toolchain::moved_paths() {
-        let original = PathBuf::from(name);
+    for (original, sidecar) in state.edit_dirs.iter().flat_map(|dir| moved_paths_in(dir)) {
         if entry_status(deferred, &original) == Some((b' ', b'D'))
             && untracked_sidecar(root, deferred, &sidecar, deadline)
             && matches_head_blob(root, &original, &sidecar, deadline)
@@ -900,6 +958,7 @@ mod tests {
             &HashSet::new(),
             None,
             Some(PathBuf::new()),
+            Path::new(""),
         )
         .expect("valid porcelain fixture");
         assert_eq!(state.for_check(), Dirt::Code);
@@ -986,6 +1045,46 @@ mod tests {
         assert!(state().for_install());
         std::fs::remove_file(&sidecar).expect("remove sidecar");
         assert!(state().for_reuse());
+    }
+
+    /// Tree policy edits the build directory, which can be a member below
+    /// the Git root: a measurement read asked about the member recognizes
+    /// the moved pin there and the member's untracked brokkr state, and a
+    /// read asked about the root does not.
+    #[test]
+    fn a_measurement_read_recognizes_edits_in_the_member_it_was_asked_about() {
+        let root = test_git_tree("git_tree_state", "member_pin");
+        let member = root.join("crates/m");
+        std::fs::create_dir_all(&member).expect("member");
+        let original = member.join("rust-toolchain.toml");
+        std::fs::write(&original, b"[toolchain]\nchannel = 'stable'\n").expect("pin");
+        std::fs::set_permissions(&original, std::fs::Permissions::from_mode(0o644))
+            .expect("non-executable pin");
+        commit(&root);
+
+        std::fs::rename(
+            &original,
+            member.join("rust-toolchain.toml.brokkr-disabled"),
+        )
+        .expect("move pin");
+        let state = member
+            .join(crate::clean::layout::PROJECT_STATE_DIR)
+            .join("bench");
+        std::fs::create_dir_all(&state).expect("state");
+        std::fs::write(state.join("x"), b"").expect("state file");
+        let read = |cwd: &Path| {
+            TreeState::read_for_measurement(cwd, &[], None).expect("measurement status")
+        };
+        assert!(!read(&member).for_measurement());
+        assert!(read(&root).for_measurement());
+        assert!(TreeState::read_worktree(&root).expect("status").for_reuse());
+
+        std::fs::write(
+            member.join("rust-toolchain.toml.brokkr-disabled"),
+            b"edited",
+        )
+        .expect("edit sidecar");
+        assert!(read(&member).for_measurement());
     }
 
     #[test]

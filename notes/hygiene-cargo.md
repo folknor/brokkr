@@ -45,12 +45,12 @@ The descriptor walks, mount refusal, alias claim rules and journal validation ha
 Enforcement: filesystem fault fixtures, and a privileged or user-namespace lane for the mount and case-fold cases.
 Reported by: launch-and-install.
 
-## CARGO-052 - Crit baselines can describe a different tree from the one measured
+## CARGO-071 - The script bench's post-build dirt read is not bracketed by HEAD reads
 
-Sites: `src/crit_cmd/mod.rs` (`run`, `measure`), `src/git/tree_state.rs` (`for_measurement`), `src/worktree.rs` (lockfile seeding), `reference/crit.md` (Baseline naming, Toolchain pin and dirty check).
-After the lock only HEAD is rechecked, so a source edit under the same HEAD during the lock wait is saved under the automatic commit label. A full dirt recheck after the lock is blocked by scope: the measurement status recognizes brokkr's toolchain move and filtered config only at fixed repository-relative paths, while tree policy edits the build directory, which can be a member below the Git root, so a legitimate locked edit there reads as dirt. The exemption should follow the paths the held edit owns. Separately, an automatic label promises the commit, but a `--commit` checkout can get a seeded or retained `Cargo.lock` after its pristine check, and the live tree's lockfile is not part of the stamp, so two runs of one commit can use different dependency resolutions under equal stamps.
-Enforcement: tree-state exemptions keyed to the held edit's own paths, then a locked dirt recheck after preparation; a dependency-resolution reading in the stamp.
-Reported by: worktree-clean-git-deps, cargo-integration; narrowed by the per-label store rewrite.
+Sites: `src/bench/runner/mod.rs` (the post-build HEAD check and `live_dirty`).
+After the build the runner reads HEAD, compares it with the recorded commit, then reads status and its policy blobs. A checkout that moves after the HEAD read pairs the recorded commit with another commit's dirt answer. Crit's live label and `git.rs` measurement provenance read HEAD on both sides of the status read.
+Enforcement: read HEAD again after `live_dirty` and fail the arm on a move.
+Reported by: CARGO-052 spar.
 
 
 ## CARGO-070 - Some lane launch decisions still read Cargo config apart from the lane's observation

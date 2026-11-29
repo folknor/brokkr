@@ -83,9 +83,10 @@ brokkr resolves the ref once before waiting for the lock and uses that ID
 for the checkout. A measurement saves under that ID by default or under
 `--name LABEL` when you supply a label.
 
-For an automatic name in the live tree, brokkr checks HEAD again after
-reading status and before it starts the build. A different commit ID
-requires a retry.
+For an automatic name in the live tree, brokkr checks HEAD and the tree
+again just before it starts the build and once more after the run, before
+it saves. A different commit ID requires a retry; an edit left in the tree
+refuses the save, so measure under `--name` or commit first.
 
 `--compare` accepts an exact stored label or a Git revision. A revision is
 read in the checkout you run from, never in the `--commit` worktree, which
@@ -116,7 +117,7 @@ criterion would report a confident percentage between, say, a
 `-Ctarget-cpu=native` build and one from another toolchain, and a toolchain
 bump easily outweighs a one or two percent effect.
 
-brokkr reads the stamp just before `cargo bench` starts, from the
+brokkr reads the stamp, the lockfile digest aside, just before `cargo bench` starts, from the
 environment that cargo is launched with, `[cargo_env]` values included. The
 stamp records:
 
@@ -127,6 +128,8 @@ stamp records:
 - any `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS` cargo gets
 - a digest of the `$CARGO_HOME` cargo config
 - a digest of every `.cargo/` config from the build root upwards
+- a digest of the `Cargo.lock` at the Cargo workspace root, read once
+  `cargo bench` returns, since cargo may update it while it resolves
 
 In each directory brokkr digests the file cargo reads: the extensionless
 legacy `config` when both it and `config.toml` exist (cargo warns and
@@ -140,6 +143,14 @@ the same.
 
 `--lenient` downgrades the refusal to a warning, because "these differ and I
 know why" is a legitimate position. Not being told is not.
+
+The `Cargo.lock` digest is the exception: two commits legitimately differ
+in their lockfiles, so `--compare` only warns that the bytes differ and
+that dependency resolution may account for part of the delta. Extending a
+baseline that recorded one requires the same bytes after the run, and
+refuses before saving otherwise. The digest records the file's bytes after
+the run, not which versions the build used, and a `resolver.lockfile-path`
+override is outside it.
 
 The gate has these limits:
 
@@ -259,9 +270,11 @@ process perturbs the measurement. `--compare` and `--baselines` sample
 nothing and aren't refused (`brokkr man serve`).
 
 The move renames the pin to a `.brokkr-disabled` sidecar, which `git status`
-shows as a deletion plus an untracked file while cargo runs. brokkr resolves
-the baseline name and checks for a dirty tree before that, so the move never
-makes a run read as dirty. A `--commit` run leaves the live root's pin alone
+shows as a deletion plus an untracked file while cargo runs. brokkr
+recognizes its own move, and a filtered cargo config, at the repository
+root and in the build directory, a workspace member included, so neither
+makes a run read as dirty while the sidecar still holds the committed pin.
+A `--commit` run leaves the live root's pin alone
 and moves the worktree's pin instead.
 
 ## Worktree isolation

@@ -155,10 +155,9 @@ pub fn run(args: &CritArgs, detection: Option<&crate::project::Detection>) -> Re
     // brokkr has touched the tree. Taking the lock activates the tree policy,
     // which renames `rust-toolchain.toml` to a `.brokkr-disabled` sidecar and
     // may put a filtered cargo config in place. The measurement status read
-    // recognizes those edits at the repository root, but tree policy edits
-    // the build directory, which can be a member below it, where its edits
-    // read as dirt; so the dirty check stays before activation, and after the
-    // lock only HEAD is checked again.
+    // recognizes those edits in the build directory it is asked about, so an
+    // automatic live label is checked again, dirt and HEAD, just before the
+    // run and once more before publication (`check_live_label`).
     //
     // The guard exists to catch changes that make a commit hash a lie about
     // what was measured. Check before activation also for untracked local
@@ -185,6 +184,10 @@ pub fn run(args: &CritArgs, detection: Option<&crate::project::Detection>) -> Re
     // Revisions in `--compare` name commits of the invoking checkout, never
     // of the `--commit` worktree that only supplies the harness.
     let git_root = build_root.as_path().to_path_buf();
+    let live_check = (args.name.is_none() && args.commit.is_none()).then(|| LiveCheck {
+        included_config_files: &included_config_files,
+        approved_baseline_root: detection.and_then(crate::git::sluggrs_baseline_root),
+    });
 
     // Under `--commit`, `with_worktree` holds the lock and moves the
     // worktree's pin aside itself, so the lock taken *inside* re-enters that
@@ -211,12 +214,7 @@ pub fn run(args: &CritArgs, detection: Option<&crate::project::Detection>) -> Re
             let _lock = acquire_cmd_lock_opt(project.as_ref(), project_root, wt)?;
             let build_root = wt.as_path();
 
-            let targets = discover::discover(build_root)?;
-            if targets.is_empty() {
-                return Err(DevError::Refused(
-                    "no bench targets in this workspace - nothing to benchmark".into(),
-                ));
-            }
+            let (targets, workspace_root) = discover::discover_some(build_root)?;
             let Some(wanted) = args.target.as_deref() else {
                 output::run_msg(discover::index(&targets).trim_end());
                 return Ok(());
@@ -232,7 +230,16 @@ pub fn run(args: &CritArgs, detection: Option<&crate::project::Detection>) -> Re
                     };
                     compare_baselines(&store, build_root, target, &sides, args, &_lock)
                 }
-                (None, Some(name)) => measure(&store, build_root, target, name, args, &_lock),
+                (None, Some(name)) => {
+                    let run = Measurement {
+                        build_root,
+                        workspace_root: &workspace_root,
+                        target,
+                        baseline: name,
+                        live_check: live_check.as_ref(),
+                    };
+                    measure(&store, &run, args, &_lock)
+                }
                 // Unreachable: a named target with no `--compare` always
                 // resolved a baseline above.
                 (None, None) => Ok(()),
@@ -282,29 +289,69 @@ fn plan_extension(store: &Store, baseline: &str, replace: bool) -> Result<Extend
     }
 }
 
+/// What the live tree's dirt is read with, for an automatic live label.
+/// That label promises the commit, so it is checked again under the lock.
+/// A `--name` label makes no such claim, and a `--commit` label names the
+/// revision brokkr admitted into its own slot.
+struct LiveCheck<'a> {
+    included_config_files: &'a [PathBuf],
+    approved_baseline_root: Option<&'a Path>,
+}
+
+/// One measuring run: where it builds and what it saves.
+struct Measurement<'a> {
+    build_root: &'a Path,
+    /// The Cargo workspace root, whose `Cargo.lock` the stamp reads.
+    workspace_root: &'a Path,
+    target: &'a BenchTarget,
+    baseline: &'a str,
+    live_check: Option<&'a LiveCheck<'a>>,
+}
+
+impl Measurement<'_> {
+    /// For an automatic live label, refuse unless the tree is still clean at
+    /// the commit the label names, `when` saying which point of the run.
+    /// The checks are endpoints: the hold coordinates brokkr runs, and an
+    /// edit made and undone between two of them goes unseen.
+    fn check_live_label(&self, when: &str) -> Result<(), DevError> {
+        let Some(check) = self.live_check else {
+            return Ok(());
+        };
+        check_baseline_head(self.build_root, self.baseline)?;
+        let dirty = is_dirty(
+            self.build_root,
+            check.included_config_files,
+            check.approved_baseline_root,
+        )?;
+        check_baseline_head(self.build_root, self.baseline)?;
+        if dirty {
+            return Err(DevError::Preflight(vec![
+                format!(
+                    "the tree changed {when}, so commit {} would not identify what was \
+                     measured; nothing published",
+                    self.baseline
+                ),
+                "name this baseline with `--name <label>`, or commit first".into(),
+            ]));
+        }
+        Ok(())
+    }
+}
+
 /// Sample the current tree (or the `--commit` worktree) into a named baseline.
 fn measure(
     store: &Store,
-    build_root: &Path,
-    target: &BenchTarget,
-    baseline: &str,
+    run: &Measurement<'_>,
     args: &CritArgs,
     lock: &crate::lockfile::LockGuard,
 ) -> Result<(), DevError> {
     // Under the hold `lock` is a guard of, before anything is sampled.
     crate::serve::refuse_measurement("a criterion sampling run")?;
 
-    // The lock wait and target discovery can outlast the status sample.
-    // Recheck the live automatic label before building. The hold coordinates
-    // brokkr runs; Git and editors can still change the tree after a read,
-    // edit files under the same HEAD, or move HEAD away and back.
-    if args.name.is_none() && args.commit.is_none() {
-        check_baseline_head(build_root, baseline)?;
-    }
-
+    let (target, baseline) = (run.target, run.baseline);
     let extend = plan_extension(store, baseline, args.replace)?;
     store.fresh_stage()?;
-    let result = measure_staged(store, build_root, target, baseline, args, &extend, lock);
+    let result = measure_staged(store, run, args, &extend, lock);
     if result.is_err() {
         store.discard_stage();
     }
@@ -322,19 +369,18 @@ fn measure(
 /// publishing rename.
 fn measure_staged(
     store: &Store,
-    build_root: &Path,
-    target: &BenchTarget,
-    baseline: &str,
+    run: &Measurement<'_>,
     args: &CritArgs,
     extend: &Extend,
     lock: &crate::lockfile::LockGuard,
 ) -> Result<usize, DevError> {
+    let (build_root, target, baseline) = (run.build_root, run.target, run.baseline);
     let stage = &store.stage();
     let criterion_dir = Store::criterion_of(stage);
     let mut criterion_args = vec!["--save-baseline".to_owned(), baseline.to_owned()];
     criterion_args.extend(args.args.iter().cloned());
     let launch = prepare_bench(&criterion_dir, build_root, target, &criterion_args)?;
-    let new = stamp::Stamp::capture(
+    let mut new = stamp::Stamp::capture(
         build_root,
         crate::rustflags::EffectiveEnv::full(launch.inputs.env()),
     )?;
@@ -343,8 +389,8 @@ fn measure_staged(
     // for every result it already covers, and is required to hold for this
     // run's too, so the stamp stays true of the whole label at every step.
     // A field it lacks stays unjudged; `--replace` is how a label gains it.
-    let (stamp, exchange) = match extend {
-        Extend::Fresh { exchange } => (&new, *exchange),
+    let exchange = match extend {
+        Extend::Fresh { exchange } => *exchange,
         Extend::Merge { source, old } => {
             let unmet = old.unmet_by(&new);
             if !unmet.is_empty() {
@@ -364,14 +410,49 @@ fn measure_staged(
             let results = store::project(&source.criterion_root(), baseline)?;
             let plan: Vec<_> = results.iter().map(|r| (r, baseline)).collect();
             store::place(&criterion_dir, &plan)?;
-            (old, true)
+            true
         }
     };
+    // As close to the spawn as the run allows: the lock wait, discovery and
+    // launch preparation can all outlast the status read before the lock.
+    run.check_live_label("while waiting to measure")?;
     output::bench_msg(&format!(
         "measuring {} into baseline '{baseline}'",
         target.name
     ));
     run_bench(&launch, build_root, lock)?;
+    run.check_live_label("during the measurement")?;
+
+    // Read after cargo returns, since Cargo may amend the lockfile while it
+    // resolves; at the workspace root Cargo reported, whatever seeded it.
+    let lockfile = crate::worktree_lock::lockfile_digest(
+        &run.workspace_root.join(crate::worktree_lock::ROOT_LOCKFILE),
+    );
+    let stamp = match extend {
+        Extend::Fresh { .. } => {
+            new.record_lockfile(lockfile);
+            &new
+        }
+        Extend::Merge { old, .. } => {
+            if let Some((recorded, now)) = old.lockfile_unmet_by(lockfile.as_deref()) {
+                return Err(DevError::Preflight(vec![
+                    format!(
+                        "baseline '{baseline}' was measured with other Cargo.lock bytes after \
+                         its runs; adding to it would mix them:"
+                    ),
+                    format!(
+                        "  {}: recorded {recorded} / now {}",
+                        stamp::CARGO_LOCK,
+                        now.unwrap_or("(not read)")
+                    ),
+                    "nothing published. Pass --replace to start it afresh, or measure under \
+                     another --name"
+                        .into(),
+                ]));
+            }
+            old
+        }
+    };
 
     // Criterion exits 0 when a filter matches no benchmark, so success alone
     // does not mean anything was saved.
@@ -569,7 +650,18 @@ fn check_environments(
             ]));
         }
     };
-    let diffs = sa.differences(&sb);
+    // Lockfile bytes legitimately differ between two commits, so they are a
+    // note, not a refusal: the delta may come from dependency resolution.
+    let (lockfile, diffs): (Vec<_>, Vec<_>) = sa
+        .differences(&sb)
+        .into_iter()
+        .partition(|(field, _, _)| field == stamp::CARGO_LOCK);
+    if !lockfile.is_empty() {
+        output::warn(&format!(
+            "'{a}' and '{b}' read different Cargo.lock bytes after their runs; dependency \
+             resolution may account for part of the delta"
+        ));
+    }
     if diffs.is_empty() {
         return Ok(());
     }

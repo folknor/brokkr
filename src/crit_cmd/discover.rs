@@ -17,7 +17,7 @@
 //! bench target, and a baseline verb aimed at a non-criterion one fails when
 //! the child rejects the flag. See `docs/commands/crit.md`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::cargo::metadata::{self, Query};
 use crate::error::DevError;
@@ -30,8 +30,9 @@ pub struct BenchTarget {
     pub package: String,
 }
 
-/// Discover every bench target in the workspace.
-pub fn discover(build_root: &Path) -> Result<Vec<BenchTarget>, DevError> {
+/// Discover every bench target in the workspace, and the Cargo workspace
+/// root, whose `Cargo.lock` the build resolves against.
+pub fn discover(build_root: &Path) -> Result<(Vec<BenchTarget>, PathBuf), DevError> {
     let pins = crate::build_purpose::environment::worktree_env(build_root)?;
     let env: Vec<_> = pins
         .iter()
@@ -52,7 +53,18 @@ pub fn discover(build_root: &Path) -> Result<Vec<BenchTarget>, DevError> {
         }
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(out)
+    Ok((out, PathBuf::from(&metadata.workspace_root)))
+}
+
+/// [`discover`], refusing a workspace with no bench target.
+pub fn discover_some(build_root: &Path) -> Result<(Vec<BenchTarget>, PathBuf), DevError> {
+    let found = discover(build_root)?;
+    if found.0.is_empty() {
+        return Err(DevError::Refused(
+            "no bench targets in this workspace - nothing to benchmark".into(),
+        ));
+    }
+    Ok(found)
 }
 
 impl BenchTarget {

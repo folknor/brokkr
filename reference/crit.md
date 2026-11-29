@@ -39,10 +39,15 @@ even if the ref moves during the lock wait. A named measurement saves under
 the `--compare` arguments select the stored baselines.
 
 Live automatic naming compares full HEAD IDs around the status and policy
-blob reads. It checks HEAD again after the lock wait and bench discovery.
-The lock coordinates brokkr commands. External changes after the latest
-read, edits under the same HEAD and a checkout that moves away and back can
-still race the measurement.
+blob reads. Under the lock it reads HEAD, dirt and HEAD again twice: just
+before `cargo bench` starts and after it returns, before anything is
+published, so an edit left in the tree during the lock wait, the build or
+the run refuses the save. These are endpoint checks. The lock coordinates
+brokkr commands, so an edit made and undone between two reads, or a
+checkout that moves away and back, can still race the measurement. A
+`--commit` label names the revision brokkr admitted into its own slot and
+is not rechecked: what a build script then writes into the slot is part of
+building that revision.
 
 A `--name` label is the operator's. A new recording refuses one spelled as
 a full-length object ID, which only the automatic recording of that commit
@@ -71,6 +76,16 @@ the stamp's flag variables, compiler probe and config record all read that
 environment, which the spawn then uses unchanged. A stamp read after the
 run, or from brokkr's own environment, describes a different invocation
 the moment the two differ.
+
+The one reading taken after the run is `cargo_lock`, the digest of the
+`Cargo.lock` at the workspace root Cargo metadata reports, whatever seeded
+it, since Cargo may amend the file while it resolves. It observes the file's
+bytes after the run, not the resolution the build used, and a
+`resolver.lockfile-path` override is outside it. Extending a label that
+recorded one requires the same post-run bytes, a missing reading included,
+and refuses before publishing otherwise; a label without one keeps its
+stamp and leaves the lockfile unjudged. `--compare` only notes a differing
+`cargo_lock`, since two commits legitimately differ in their lockfiles.
 
 The stamp's comparison rules each prevent a specific false answer:
 
@@ -198,13 +213,18 @@ because a near-noise-floor effect needs them tuned per study.
 
 Taking the global lock moves a `disable_toolchain` project's
 `rust-toolchain.toml` aside as a `.brokkr-disabled` sidecar, which `git
-status` sees as a deletion plus an untracked file. The measurement status
-read recognizes brokkr's own edits, but only at the repository root, while
-tree policy edits the build directory, which can be a member below it,
-where those edits read as dirt. So crit resolves the baseline name, and
-runs the dirty-tree check, before it takes the lock, and after the lock
-checks only HEAD again. A `--commit` run leaves the live root's pin alone
-and moves the worktree's pin once the checkout exists.
+status` sees as a deletion plus an untracked file. Tree policy edits the
+build directory, which can be a member below the repository root, and the
+measurement status read recognizes brokkr's own edits both at the root and
+in the build directory it is asked about, with untracked `.brokkr` state
+there and in the directories above it. So the dirty-tree check runs before
+the lock, where it decides the name, and again under the lock (see
+Baseline naming). Recognition is by shape and committed bytes, not by the
+hold: a hand-made copy of brokkr's edit is the same tree, and what the edit
+changes, the compiler and the Cargo config, is recorded in the stamp. A
+`.cargo` linked outside the build directory is not recognized and reads as
+dirt where status sees it. A `--commit` run leaves the live root's pin
+alone and moves the worktree's pin once the checkout exists.
 
 ## Worktree target isolation
 

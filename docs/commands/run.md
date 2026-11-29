@@ -382,7 +382,9 @@ allows an untracked root lockfile. Automatic retention still counts it as a
 change when Git reports it. It doesn't detect a `resolver.lockfile-path`
 override. The run log says which case applied, and a script bench stores it,
 with the file's digest after the build for a regular lockfile in a managed
-layout (`brokkr man results`).
+layout (`brokkr man results`). A crit baseline's stamp records the digest
+of the workspace root's lockfile after the run, whatever its source
+(`brokkr man crit`).
 
 Without `--commit` you would hand-roll the A/B with a second
 `CARGO_TARGET_DIR` or a tarball of the old source, and those leftovers pile

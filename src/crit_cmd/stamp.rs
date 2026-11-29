@@ -152,12 +152,33 @@ impl Stamp {
     /// Empty exactly when every reading of `self` also holds for `other`,
     /// which is what lets measurements under `other` join a label `self`
     /// describes without making it claim anything false.
+    /// The lockfile reading is not judged here: a run reads it only after
+    /// cargo returns, and [`Self::lockfile_unmet_by`] judges it then.
     pub fn unmet_by(&self, other: &Self) -> Vec<(String, String, Option<String>)> {
         self.fields
             .iter()
+            .filter(|(k, _)| k.as_str() != CARGO_LOCK)
             .filter(|(k, mine)| other.fields.get(*k) != Some(*mine))
             .map(|(k, mine)| (k.clone(), mine.clone(), other.fields.get(k).cloned()))
             .collect()
+    }
+
+    /// Record the post-run lockfile reading; `None` is no reading.
+    pub fn record_lockfile(&mut self, digest: Option<String>) {
+        if let Some(digest) = digest {
+            self.fields.insert(CARGO_LOCK.into(), digest);
+        }
+    }
+
+    /// `(recorded, now)` when this stamp recorded a lockfile digest and the
+    /// run's post-run reading is missing or differs. A stamp without one
+    /// leaves the lockfile unjudged.
+    pub fn lockfile_unmet_by<'a>(
+        &'a self,
+        now: Option<&'a str>,
+    ) -> Option<(&'a str, Option<&'a str>)> {
+        let recorded = self.fields.get(CARGO_LOCK)?;
+        (now != Some(recorded.as_str())).then_some((recorded.as_str(), now))
     }
 
     /// Fields present in both stamps whose values disagree.
@@ -177,6 +198,13 @@ impl Stamp {
         out
     }
 }
+
+/// The stamp key of the Cargo workspace root's `Cargo.lock` digest, read
+/// after `cargo bench` returns: a post-run observation of the file's bytes,
+/// not of the resolution the build used: something that rewrites the file
+/// during the run decides what it reads. A resolver.lockfile-path override
+/// is outside the reading.
+pub const CARGO_LOCK: &str = "cargo_lock";
 
 /// The value of an environment variable that was not set.
 const UNSET: &str = "(unset)";
@@ -515,6 +543,24 @@ mod tests {
         assert_eq!(moved, [("rustc".into(), "1".into(), Some("2".into()))]);
         let lost = old.unmet_by(&parse("cpu=Ryzen\n"));
         assert_eq!(lost, [("rustc".into(), "1".into(), None)]);
+    }
+
+    /// The lockfile reading is judged after the run, not with the other
+    /// fields: a missing or moved post-run digest is unmet, a stamp that
+    /// recorded none leaves it unjudged.
+    #[test]
+    fn the_lockfile_reading_is_judged_on_its_own() {
+        let old = parse("cpu=Ryzen\ncargo_lock=aa\n");
+        assert!(old.unmet_by(&parse("cpu=Ryzen\n")).is_empty());
+        assert_eq!(old.lockfile_unmet_by(Some("aa")), None);
+        assert_eq!(old.lockfile_unmet_by(Some("bb")), Some(("aa", Some("bb"))));
+        assert_eq!(old.lockfile_unmet_by(None), Some(("aa", None)));
+        assert_eq!(parse("cpu=Ryzen\n").lockfile_unmet_by(None), None);
+        let mut fresh = parse("cpu=Ryzen\n");
+        fresh.record_lockfile(None);
+        assert_eq!(fresh.render(), "cpu=Ryzen\n");
+        fresh.record_lockfile(Some("cc".into()));
+        assert_eq!(fresh.render(), "cargo_lock=cc\ncpu=Ryzen\n");
     }
 
     /// A value a stamp line cannot carry exactly refuses the capture.
