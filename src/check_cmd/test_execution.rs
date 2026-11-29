@@ -431,7 +431,9 @@ fn run_sweep_pre_build(
 /// its runs read the same answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SerialShim {
-    Attach,
+    /// Install the shim as the runner for `host`, the triple the lane's
+    /// launch config approved it for.
+    Attach { host: String },
     /// Cargo-mediated test threads: the unisolated runner by design.
     CargoThreaded,
     /// The shim cannot be installed, for this reason.
@@ -543,7 +545,7 @@ pub(crate) fn serial_shim_fallback_with_config(
     if let Some(reason) = crate::test_runner::shim_unavailable_on_host() {
         return Some(reason.into());
     }
-    if crate::rustflags::host_triple().is_none() {
+    if launch.host.is_none() {
         return Some("host target could not be determined".into());
     }
     if let Some(runner) = &launch.runner {
@@ -941,9 +943,13 @@ fn run_one_test_sweep(
     let parallel_threads = *shim == SerialShim::CargoThreaded;
     let shim_reason = match shim {
         SerialShim::Unavailable(reason) => Some(reason.clone()),
-        SerialShim::Attach | SerialShim::CargoThreaded => None,
+        SerialShim::Attach { .. } | SerialShim::CargoThreaded => None,
     };
-    let use_shim = *shim == SerialShim::Attach;
+    let shim_host = match shim {
+        SerialShim::Attach { host } => Some(host.clone()),
+        _ => None,
+    };
+    let use_shim = shim_host.is_some();
     let sink = observe.sink();
     // A run whose own build is held to the plan: the shim holds every
     // connection until the build stream says what was built and it has been
@@ -966,6 +972,7 @@ fn run_one_test_sweep(
             (_, true) => crate::test_runner::ShimMode::Permissive,
         },
         gate: gate.clone(),
+        shim_host,
     };
     // Outside a certifying claim a connection that waited out the bound runs
     // anyway: the lane is superseded right then, before it does, so an

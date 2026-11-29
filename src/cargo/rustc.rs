@@ -125,13 +125,21 @@ pub(crate) fn parse_captured(
     let mut host = None;
     let mut release = None;
     let mut commit_hash = None;
+    // The first occurrence of a field is the answer, as in Cargo's decoder,
+    // and it is validated below as it stands: a later repeat cannot rescue an
+    // empty first value.
     for line in text.lines() {
-        if let Some(value) = line.strip_prefix("host: ") {
-            host = Some(value.trim().to_owned());
+        let slot = if let Some(value) = line.strip_prefix("host: ") {
+            (&mut host, value)
         } else if let Some(value) = line.strip_prefix("release: ") {
-            release = Some(value.trim().to_owned());
+            (&mut release, value)
         } else if let Some(value) = line.strip_prefix("commit-hash: ") {
-            commit_hash = Some(value.trim().to_owned());
+            (&mut commit_hash, value)
+        } else {
+            continue;
+        };
+        if slot.0.is_none() {
+            *slot.0 = Some(slot.1.trim().to_owned());
         }
     }
 
@@ -144,4 +152,36 @@ pub(crate) fn parse_captured(
             .ok_or_else(|| DevError::Build(format!("{program} -vV did not report a release")))?,
         commit_hash: commit_hash.filter(|value| !value.is_empty()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn report(stdout: &str) -> output::CapturedOutput {
+        output::CapturedOutput {
+            ending: output::Ending::Exited(0),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: Vec::new(),
+            elapsed: std::time::Duration::ZERO,
+        }
+    }
+
+    #[test]
+    fn the_first_occurrence_of_a_field_decides() {
+        let info = parse_captured(
+            "rustc",
+            &report("release: 1.99.0\nhost: a-b-c\nhost: x-y-z\nrelease: 2.0.0\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            (info.host.as_str(), info.release.as_str()),
+            ("a-b-c", "1.99.0")
+        );
+        // An empty first host is not rescued by a repeat.
+        assert!(
+            parse_captured("rustc", &report("release: 1.99.0\nhost: \nhost: x-y-z\n")).is_err()
+        );
+    }
 }

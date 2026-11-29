@@ -359,8 +359,10 @@ fn run_test_lane(
             SerialShim::CargoThreaded
         } else if let Some(reason) = serial_shim_fallback_with_config(&forwarded, &env.launch_config) {
             SerialShim::Unavailable(reason)
+        } else if let Some(host) = env.launch_config.host.clone() {
+            SerialShim::Attach { host }
         } else {
-            SerialShim::Attach
+            SerialShim::Unavailable("host target could not be determined".into())
         }
     };
     let shim = matches!(kind, LaneKind::Serial | LaneKind::DocOnly)
@@ -391,7 +393,7 @@ fn run_test_lane(
     // happens here - except its `build_packages` support builds when the
     // snapshot shows something the plan listed changed, since `cargo test`
     // never rebuilds a support package outside its selection.
-    let gated = shim == Some(SerialShim::Attach)
+    let gated = matches!(shim, Some(SerialShim::Attach { .. }))
         && prepared.is_some_and(|p| p.verify && p.unavailable.is_none() && p.snapshot.is_some());
     let mut gated_support: Option<Vec<SupportArtifact>> = None;
     let own;

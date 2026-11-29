@@ -317,6 +317,7 @@ fn run_one_binary(
         sink: Some(sink),
         shim: test_runner::ShimMode::Off,
         gate: None,
+        shim_host: None,
     };
     let run_result = test_runner::run_libtest(
         launch,

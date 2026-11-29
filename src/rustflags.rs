@@ -435,6 +435,10 @@ pub(crate) struct ConfigEnvEntry {
 /// precedence, and each file is parsed once for this discovery.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CargoLaunchConfig {
+    /// The host triple the runner key was chosen for (`None` when the probe
+    /// failed). The serial shim installs its runner under this same key, so
+    /// the approval and the installation rest on one observation.
+    pub(crate) host: Option<String>,
     /// The host's runner: what cargo runs host binaries (a proc-macro's test
     /// harness, or every test of a host sweep) through.
     pub(crate) runner: Option<Source>,
@@ -504,6 +508,7 @@ impl CargoLaunchConfig {
         let config_env = merged_config_env(&files)?;
 
         Ok(Self {
+            host,
             runner,
             target_runner,
             build_target,
@@ -1795,14 +1800,17 @@ fn target_key_triple(value: &str, host: Option<&str>) -> Option<String> {
     )
 }
 
-/// The rustc host selected from the current working directory. A failure here
-/// degrades the bare-triple check to "no match", never to a wrong match.
-pub(crate) fn host_triple() -> Option<String> {
-    std::env::current_dir()
-        .ok()
-        .and_then(|root| host_triple_for(&root))
-}
-
+/// The host of the `rustc` a rustup proxy selects in `root`, by a plain
+/// `rustc -vV` there. A failure degrades the bare-triple check to "no match",
+/// never to a wrong match.
+///
+/// Deliberately not the wrapped `-vV` Cargo runs: the rustc guard, as the
+/// outer wrapper of a nested chain, reads `workspace-wrapper rustc -vV` as a
+/// compile, and these callers run without a hold (`check --audit`) or while
+/// lock acquisition holds the exclusive compile lease (`strip_rustflags`),
+/// where that probe would be refused or would wait on the lease. Answering
+/// with another compiler would also move existing rustflags placement, which
+/// needs the user's approval under the config contract.
 pub(crate) fn host_triple_for(root: &Path) -> Option<String> {
     crate::cargo::rustc::load(root)
         .ok()

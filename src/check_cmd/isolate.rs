@@ -316,6 +316,7 @@ fn run_one_isolated_test(
         sink: Some(sink),
         shim: test_runner::ShimMode::Off,
         gate: None,
+        shim_host: None,
     };
     let run = test_runner::run_libtest(
         test_runner::Launch::Direct {

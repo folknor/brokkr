@@ -42,6 +42,9 @@ pub(crate) struct Observe {
     /// Set by a caller that compares the run's own build against a plan
     /// (`BuildGate`); meaningful only with the shim on.
     pub(crate) gate: Option<Arc<BuildGate>>,
+    /// The host triple the shim's runner key is installed under: the one the
+    /// caller's launch config approved the shim for, never probed again here.
+    pub(crate) shim_host: Option<String>,
 }
 
 /// What the process a run launched is, which decides where a hang snapshot is
@@ -216,8 +219,8 @@ where
         cargo_env.push((HARNESS_STRICT_ENV, "1"));
     }
     if let Some(session) = &session {
-        let host = crate::rustflags::host_triple().ok_or_else(|| {
-            DevError::Config("cannot determine host triple for harness runner".into())
+        let host = observe.shim_host.as_deref().ok_or_else(|| {
+            DevError::Internal("the shim was requested without an approved host triple".into())
         })?;
         let runner = format!(
             "{} {}",
@@ -230,7 +233,7 @@ where
         target_runner_env = cargo_target(args)
             .filter(|triple| *triple != host)
             .map(|triple| (crate::rustflags::runner_env_var(triple), runner.clone()));
-        runner_env = (crate::rustflags::runner_env_var(&host), runner);
+        runner_env = (crate::rustflags::runner_env_var(host), runner);
         socket_env = session.socket();
         rustdoc_env = session.rustdoc();
         cargo_env.push((&runner_env.0, &runner_env.1));
