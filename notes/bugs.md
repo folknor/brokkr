@@ -42,3 +42,15 @@ Reported by: BUG-193 spar (residue).
 Sites: `notes/hygiene-process.md` (the queue order and liveness entry).
 The line "Scans are unbounded and records are read to EOF" is stale for records: the queue opens a waiter record as a regular file and reads it through its descriptor up to a fixed cap (`read_record` in `src/lock/queue.rs`), and `reference/check-internals.md` says so. The line should drop the records clause or name the cap.
 Reported by: BUG-201 scout (lateral).
+
+## BUG-233 - A visual-store note says sluggrs output dimensions are not checked
+
+Sites: `notes/hygiene-stores.md` (the litehtml layout contract entry, the sentence on the producer's viewport and sluggrs' output dimensions).
+The sentence "neither the producer's viewport nor sluggrs' output dimensions are checked" is stale for sluggrs: the render path compares the decoded PNG size to the requested width and height and refuses a mismatch in `src/sluggrs/cmd.rs`. The sentence should name only the litehtml producer's viewport.
+Reported by: BUG-193 scout (lateral).
+
+## BUG-234 - The target preflight docs omit that a malformed Cargo build table refuses compiler selection
+
+Sites: `docs/brokkr.toml.sweeps.md` (Target preflight), `src/target_platform.rs` (`build_setting`).
+The preflight text lists the compiler precedence `RUSTC`, `CARGO_BUILD_RUSTC`, `build.rustc`, then `rustc`, but not that a `build` table or a compiler or wrapper key Cargo cannot decode refuses the sweep even when `RUSTC` is set. `reference/check-internals.md` states the refusal; the consumer-facing page does not.
+Reported by: CARGO-060 scout (lateral).
