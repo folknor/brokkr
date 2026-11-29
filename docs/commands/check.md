@@ -350,8 +350,9 @@ when stdout is a pipe or a file, so captured output doesn't change.
 Each diagnostic becomes one line, with compilation noise stripped and passing
 tests aggregated. There is no unfiltered mode: these renderers don't use
 rustc's rendered form (source excerpt, carets, `help:` spans). brokkr reports
-a Cargo record it can't decode with its original JSON line, so the compiler's
-message is visible even for a deeply nested macro backtrace.
+a Cargo record it can't decode as an error naming its stdout line number and
+the parser's reason, without echoing the line, so a failure is never silent
+even for a deeply nested macro backtrace.
 
 A failed nextest pre-build prints the rendered compiler errors instead, with
 their notes and help, and omits that build's warning-level messages. The

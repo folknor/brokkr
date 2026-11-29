@@ -49,12 +49,6 @@ Sites: `notes/hygiene-process.md`, `src/guard.rs`.
 The guard-enrolment entry in the process hygiene notes says status "reads one Cargo-home document", but the guard report now reads the Cargo config chain from the current directory, so that entry's premise is partly stale and should be rewritten against the current report.
 Reported by: wrapper-selection scout (lateral), confirmed by its implementer.
 
-## BUG-196 - Malformed Cargo records are recognised by one exact prefix
-
-Sites: `src/cargo_json.rs`.
-`parse_cargo_json_line` treats a line as a malformed Cargo record only when it starts with `{"reason":` exactly, so a malformed record with the key spaced or reordered is classed as ordinary output and can be replayed.
-Reported by: serial stdout split fixer (lateral).
-
 ## BUG-197 - The serial failure branch's wiring has no test
 
 Sites: `src/check_cmd/test_execution.rs`, `src/check_cmd/test_execution_tests.rs`.

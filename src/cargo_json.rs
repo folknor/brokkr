@@ -305,8 +305,15 @@ fn project_diagnostic(record: &serde_json::Value, line_number: usize) -> Option<
 /// cargo serializes every record (`{"reason":`), in which case it is a cargo
 /// record we could not decode. Report the parser failure and position without
 /// echoing the record, which can contain arbitrarily long or sensitive text.
-/// Keep the exact prefix check for broken JSON. A wider heuristic could turn
-/// unrelated stdout that happens to look like JSON into a build failure.
+/// Keep the exact prefix check for broken JSON: it is Cargo's wire format,
+/// not a guess. Cargo's `Message::to_json_string` writes the literal
+/// `{"reason":` ahead of compact serde output, so a Cargo record that fails
+/// here (truncated, or past the nesting limit) still opens with it, given
+/// intact line framing. A broken line with the key spaced, reordered or
+/// absent was written by something else on the shared stream (a proc macro, a
+/// wrapper, a test) and is that tool's output, which failure replay exists to
+/// show. Widening the check would hide such lines and turn them into build
+/// failures here and in the artifact and freshness readers.
 pub(crate) fn parse_cargo_json_line(
     line: &str,
     line_number: usize,
