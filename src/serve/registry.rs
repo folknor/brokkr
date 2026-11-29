@@ -475,6 +475,8 @@ pub(crate) fn entries(dir: &Path) -> std::io::Result<Vec<Entry>> {
 /// Read one entry; `None` when it was retired between the listing and here.
 pub(crate) fn read_entry(dir: &Path, token: &RunToken) -> std::io::Result<Option<Entry>> {
     let lock = lock_path(dir, token);
+    // By name and unbounded: the registry lives under the user's home, which
+    // no checked-out tree supplies, and only brokkr writes its records.
     let mut file = match std::fs::File::open(&lock) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),

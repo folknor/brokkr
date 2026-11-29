@@ -1649,7 +1649,9 @@ pub(crate) fn maybe_run() -> Option<i32> {
 /// `@path` argument file (cargo moves a long rustdoc command line into one).
 /// An argument file that cannot be read counts as running them: the
 /// handshake then decides, so an unreadable file can never slip a doctest run
-/// past a strict session.
+/// past a strict session. The file is read by name and unbounded on purpose:
+/// rustdoc reads the same path next, so a FIFO or huge file would hold it up
+/// just the same, and the shim adds no hazard of its own.
 fn rustdoc_runs_doctests(args: &[std::ffi::OsString]) -> bool {
     args.iter().any(|arg| {
         let bytes = arg.as_bytes();

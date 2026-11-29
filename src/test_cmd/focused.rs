@@ -116,6 +116,9 @@ pub(crate) fn eligibility(binaries: &[TestBinary]) -> Result<Eligibility<'_>, De
     for b in binaries {
         let path = b.manifest_dir.join("Cargo.toml");
         if !manifests.contains_key(&path) {
+            // Read by name like cargo itself reads it: cargo has already
+            // loaded this manifest for the same run, so a FIFO or oversized
+            // one never reaches here.
             let text = std::fs::read_to_string(&path).map_err(|e| {
                 DevError::Config(format!(
                     "cannot read {} to tell whether `{}` is a libtest harness: {e}",

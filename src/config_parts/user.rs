@@ -181,6 +181,9 @@ fn read_user_table(
     let Some(path) = path else {
         return Ok(None);
     };
+    // A by-name, unbounded read on purpose: the user picks this path and may
+    // point it at a device such as /dev/null, which a regular-file probe
+    // would turn into a silent absence.
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {

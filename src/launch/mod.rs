@@ -157,13 +157,26 @@ impl Prepared {
         if let Some(failure) = self.failures.as_ref().and_then(FailureChannel::read) {
             return Ok(failure);
         }
-        match std::fs::read(&self.receipt) {
+        // The longest valid receipt bounds the read; anything longer or not a
+        // regular file is malformed rather than something to wait on.
+        let limit = (protocol::RECEIPT_ARRIVED.len()
+            + protocol::RECEIPT_EXEC.len()
+            + protocol::RECEIPT_FAILED.len()) as u64;
+        match crate::fs_probe::read_regular(
+            &self.receipt,
+            crate::fs_probe::LeafSymlinks::Reject,
+            limit,
+        ) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Receipt::Missing),
+            Ok(None) => Err(DevError::Internal(format!(
+                "brokkr-launch's receipt {} is not a regular file",
+                crate::output::path(&self.receipt)
+            ))),
             Err(e) => Err(DevError::Internal(format!(
                 "cannot read brokkr-launch's receipt {}: {e}",
                 crate::output::path(&self.receipt)
             ))),
-            Ok(bytes) => Receipt::parse(&bytes).map_err(|offset| {
+            Ok(Some(bytes)) => Receipt::parse(&bytes).map_err(|offset| {
                 DevError::Internal(format!(
                     "malformed brokkr-launch receipt {} at byte {offset}",
                     crate::output::path(&self.receipt)
@@ -487,9 +500,17 @@ mod tests {
         assert!(matches!(
             prepared.receipt(),
             Err(DevError::Internal(message))
-                if message.contains("cannot read") && message.contains("id.plan.receipt")
+                if message.contains("not a regular file") && message.contains("id.plan.receipt")
         ));
         std::fs::remove_dir(&prepared.receipt).unwrap();
+        // One byte past the longest valid receipt is refused before parsing.
+        std::fs::write(&prepared.receipt, b"arrived\nexec\nfailed\n\n").unwrap();
+        assert!(matches!(
+            prepared.receipt(),
+            Err(DevError::Internal(message))
+                if message.contains("cannot read") && message.contains("byte file limit")
+        ));
+        std::fs::remove_file(&prepared.receipt).unwrap();
     }
 
     #[cfg(launch_helper)]

@@ -767,15 +767,31 @@ fn list_slots(dir: &Path, scan: &mut ScanErrors) -> Result<Vec<PathBuf>, DevErro
 /// A linked checkout's `.git` file points into its repository's `worktrees`
 /// directory. The earlier key can coincide across repositories, even when
 /// both contain the same commit. An abandoned cut may have no Git metadata.
+///
+/// The entry is pinned once and type-checked on that descriptor, so a swap
+/// cannot turn the read into a FIFO wait or an unbounded one. Missing and
+/// non-regular entries are `None`, as an abandoned cut is. An oversized file
+/// is an error rather than `None`: `None` keeps a colliding slot in clean's
+/// legacy inventory, so it must not stand for evidence that was discarded.
 fn legacy_git_dir(checkout: &Path) -> Result<Option<PathBuf>, DevError> {
+    /// Far above a `gitdir: ` line holding a `PATH_MAX` path.
+    const GITFILE_LIMIT: u64 = 64 * 1024;
     let link = checkout.join(".git");
-    match std::fs::symlink_metadata(&link) {
-        Ok(meta) if meta.is_file() => {}
-        Ok(_) => return Ok(None),
+    let bytes = match crate::fs_probe::read_regular(
+        &link,
+        crate::fs_probe::LeafSymlinks::Reject,
+        GITFILE_LIMIT,
+    ) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(None),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    }
-    let bytes = std::fs::read(link)?;
+        Err(error) => {
+            return Err(DevError::Io(io::Error::new(
+                error.kind(),
+                format!("cannot read {}: {error}", crate::output::path(&link)),
+            )));
+        }
+    };
     let Some(raw) = bytes.strip_prefix(b"gitdir: ") else {
         return Ok(None);
     };

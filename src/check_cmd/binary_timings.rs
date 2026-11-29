@@ -101,8 +101,20 @@ enum TimingHistory {
 }
 
 impl TimingHistory {
+    /// The file sits under the checkout's `.brokkr`, which a checked-out tree
+    /// can supply, so the read is type-checked and bounded. Past the bound
+    /// the allocator falls back to test counts, as for any unreadable file.
     fn read(path: &Path) -> Self {
-        match std::fs::read_to_string(path) {
+        const LIMIT: u64 = 16 * 1024 * 1024;
+        let read = crate::fs_probe::read_regular(path, crate::fs_probe::LeafSymlinks::Follow, LIMIT)
+            .and_then(|bytes| {
+                let bytes = bytes.ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "not a regular file")
+                })?;
+                String::from_utf8(bytes)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+            });
+        match read {
             Ok(text) => match toml::from_str(&text) {
                 Ok(store) => Self::Loaded(store),
                 Err(error) => Self::Invalid(error),

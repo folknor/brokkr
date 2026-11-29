@@ -153,6 +153,8 @@ impl Registry {
     /// The record for `destination`, if one exists.
     pub(super) fn load(&self, destination: &str) -> Result<Option<Record>, DevError> {
         let path = self.file_for(destination);
+        // By name and unbounded: the registry lives under the user's home,
+        // which no checked-out tree supplies, and only brokkr writes it.
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),

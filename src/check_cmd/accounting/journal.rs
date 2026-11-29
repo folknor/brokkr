@@ -697,13 +697,18 @@ enum WatchdogMarker {
 
 fn read_watchdog(journal: &Path) -> io::Result<WatchdogMarker> {
     let path = journal.with_file_name(WATCHDOG_FILE);
-    let file = match File::open(&path) {
-        Ok(file) => file,
+    // Under the checkout's `.brokkr`: type-checked before any read open, so a
+    // FIFO here cannot block the reader.
+    let bytes = match crate::fs_probe::read_regular(
+        &path,
+        crate::fs_probe::LeafSymlinks::Follow,
+        WATCHDOG_MARKER.len() as u64,
+    ) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Err(io::Error::other("watchdog marker is not a regular file")),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(WatchdogMarker::Legacy),
         Err(e) => return Err(e),
     };
-    let mut bytes = Vec::new();
-    file.take(2).read_to_end(&mut bytes)?;
     match bytes.as_slice() {
         [] => Ok(WatchdogMarker::Armed),
         marker if marker == WATCHDOG_MARKER => Ok(WatchdogMarker::Fired),
@@ -724,8 +729,12 @@ pub(super) struct JournalReader<'a> {
 
 impl<'a> JournalReader<'a> {
     pub(super) fn open(path: &'a Path, plan: Option<&'a AccountingPlan>) -> io::Result<Self> {
+        // Opened without waiting on a FIFO and type-checked on the descriptor.
+        let file = crate::fs_probe::open_regular(path, crate::fs_probe::LeafSymlinks::Follow)?
+            .map(|(file, _)| file)
+            .ok_or_else(|| io::Error::other("journal is not a regular file"))?;
         Ok(Self {
-            file: BufReader::new(File::open(path)?),
+            file: BufReader::new(file),
             path,
             run_id: plan.map(|p| p.run_id.as_str()),
             known_lanes: plan.map(|p| p.lanes.iter().map(|lane| lane.lane.get()).collect()),

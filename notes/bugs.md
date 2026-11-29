@@ -67,11 +67,11 @@ Sites: `docs/commands/check.test-lanes.md` ("Build errors"), `src/check_cmd/test
 The section says compile errors come from stderr and describes the stderr-text formatter's linker notes and stale-cache hint, but a serial check sweep that did not build reports typed JSON diagnostics plus raw stderr, which has its own linker detail and no stale-cache hint.
 Reported by: BUG-195 spar (lateral).
 
-## BUG-201 - A linked checkout's git file is read by name after a separate type check
+## BUG-210 - State writers under the checkout's `.brokkr` follow a tree-supplied symlink
 
-Sites: `src/worktree.rs` (`legacy_git_dir`).
-`symlink_metadata` checks the `.git` entry is a regular file and `std::fs::read` then opens it by name with no size limit, so a replacement between the two (a FIFO, a large file) can block or grow the read. Other by-name unbounded reads from the same unclassified sweep: `src/test_runner/harness_shim.rs`, `src/launch/mod.rs` (the receipt), `src/test_cmd/focused.rs`, `src/serve/registry.rs`, `src/install_step/registry.rs`, `src/worktree_record.rs`, `src/crit_cmd/stamp.rs`, `src/check_cmd/binary_timings.rs`, `src/check_cmd/accounting/journal.rs`, `src/config_parts/user.rs`.
-Reported by: BUG-193 scout (lateral).
+Sites: `src/crit_cmd/stamp.rs` (`write`), `src/worktree_record.rs` (`save`, through `atomic_write::replace`).
+The readers of these files are now type-checked and bounded, but the writers still follow a final symlink, so a checked-out tree that tracks `.brokkr/bench/stamps/NAME.txt` or `.brokkr/worktrees.toml` as a symlink directs brokkr's write at its target. Whether `.brokkr` paths should refuse a leaf symlink on write, and what that means for a user who links them on purpose, is undecided.
+Reported by: BUG-201 spar (lateral).
 
 ## BUG-207 - The serial test-lane docs have layout faults
 

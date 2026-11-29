@@ -282,16 +282,38 @@ pub fn write(crit_home: &Path, baseline: &str, stamp: &Stamp) -> Result<(), DevE
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&path, stamp.render())?;
+    let text = stamp.render();
+    // Never write a stamp the next `read` would refuse for its size.
+    if text.len() as u64 > STAMP_LIMIT {
+        return Err(DevError::Config(format!(
+            "baseline stamp would exceed {STAMP_LIMIT} bytes; not writing {}",
+            crate::output::path(&path)
+        )));
+    }
+    std::fs::write(&path, text)?;
     Ok(())
 }
+
+/// The largest stamp `read` accepts and `write` produces.
+const STAMP_LIMIT: u64 = 1024 * 1024;
 
 /// Read a stamp. `Ok(None)` when none was recorded; any other failure to read
 /// it is an error, so a caller gating on the stamp cannot mistake "could not
 /// read" for "nothing to compare".
 pub fn read(crit_home: &Path, baseline: &str) -> Result<Option<Stamp>, DevError> {
     let path = stamp_path(crit_home, baseline);
-    match std::fs::read_to_string(&path) {
+    // Stamps sit under the checkout's `.brokkr`, which a checked-out tree can
+    // supply, so the read is type-checked and bounded.
+    let read =
+        crate::fs_probe::read_regular(&path, crate::fs_probe::LeafSymlinks::Follow, STAMP_LIMIT)
+            .and_then(|bytes| {
+                let bytes = bytes.ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "not a regular file")
+                })?;
+                String::from_utf8(bytes)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+            });
+    match read {
         Ok(t) => Ok(Some(Stamp::parse(&t))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(DevError::Io(std::io::Error::new(

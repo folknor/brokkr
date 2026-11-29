@@ -83,6 +83,9 @@ fn store_path(project_root: &Path) -> PathBuf {
     crate::clean::layout::ProjectState::new(project_root).worktrees_file()
 }
 
+/// The largest store `load` reads and `save` writes.
+const STORE_LIMIT: u64 = 16 * 1024 * 1024;
+
 const STORE_HEADER: &str =
     "# brokkr worktree bookkeeping. Written by `--commit` runs; safe to delete.\n";
 
@@ -95,7 +98,21 @@ impl Store {
     /// it - it is safe to delete, which is the fix the message names.
     pub fn load(project_root: &Path) -> Result<Self, DevError> {
         let path = store_path(project_root);
-        let text = match std::fs::read_to_string(&path) {
+        // The file sits under the checkout's `.brokkr`, which a checked-out
+        // tree can supply, so the read is type-checked and bounded.
+        let read = crate::fs_probe::read_regular(
+            &path,
+            crate::fs_probe::LeafSymlinks::Follow,
+            STORE_LIMIT,
+        )
+        .and_then(|bytes| {
+            let bytes = bytes.ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "not a regular file")
+            })?;
+            String::from_utf8(bytes)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        });
+        let text = match read {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => {
@@ -131,8 +148,16 @@ impl Store {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        let text = self.render()?;
+        // Never publish a file the next `load` would refuse for its size.
+        if text.len() as u64 > STORE_LIMIT {
+            return Err(DevError::Config(format!(
+                "worktree bookkeeping would exceed {STORE_LIMIT} bytes; not saving {}",
+                crate::output::path(&path)
+            )));
+        }
         // Atomic: a torn file now makes `load` refuse, rather than read empty.
-        crate::atomic_write::replace(&path, self.render()?.as_bytes())?;
+        crate::atomic_write::replace(&path, text.as_bytes())?;
         Ok(())
     }
 

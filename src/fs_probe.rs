@@ -29,21 +29,45 @@ pub(crate) fn open_regular(
     Ok(meta.is_file().then_some((file, meta)))
 }
 
-/// Read a whole regular file of at most `limit` bytes. An opened non-regular
-/// file yields `None`; a longer file is an `InvalidData` error naming the
-/// limit, and no more than `limit` bytes are buffered.
+/// Read a whole regular file of at most `limit` bytes. A non-regular entry
+/// (with `Reject`, a leaf symlink too) yields `None`; a longer file is an
+/// `InvalidData` error naming the limit, and no more than `limit` bytes are
+/// buffered.
+///
+/// The path is resolved once with `O_PATH`, which pins the inode without
+/// opening a FIFO or invoking a device driver, and only a regular inode is
+/// reopened for reading through `/proc/self/fd`. `NotFound` therefore means
+/// the path lookup missed; a failed reopen is an `Other` error naming the
+/// reopen, never `NotFound`, so a caller cannot mistake an existing file for
+/// an absent one.
 pub(crate) fn read_regular(
     path: &Path,
     symlinks: LeafSymlinks,
     limit: u64,
 ) -> io::Result<Option<Vec<u8>>> {
-    let Some((file, meta)) = open_regular(path, symlinks)? else {
+    let flags = libc::O_PATH
+        | match symlinks {
+            LeafSymlinks::Follow => 0,
+            LeafSymlinks::Reject => libc::O_NOFOLLOW,
+        };
+    let anchor = OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)?;
+    let meta = anchor.metadata()?;
+    if !meta.is_file() {
         return Ok(None);
-    };
+    }
     if meta.len() > limit {
         return Err(over_limit(limit));
     }
-    let mut file = file;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(format!("/proc/self/fd/{}", anchor.as_raw_fd()))
+        .map_err(|e| {
+            io::Error::other(format!("cannot reopen the pinned file through procfs: {e}"))
+        })?;
     let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
     (&mut file).take(limit).read_to_end(&mut bytes)?;
     if file.read(&mut [0])? != 0 {
@@ -131,5 +155,23 @@ mod tests {
         );
         let error = read_regular(&file, LeafSymlinks::Follow, 7).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(
+            read_regular(&link, LeafSymlinks::Reject, 8)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            read_regular(&link, LeafSymlinks::Follow, 8)
+                .unwrap()
+                .unwrap(),
+            b"12345678"
+        );
+        assert!(
+            read_regular(&root, LeafSymlinks::Follow, 8)
+                .unwrap()
+                .is_none()
+        );
     }
 }
