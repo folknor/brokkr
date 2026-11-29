@@ -328,8 +328,10 @@ pub(super) fn run_ready(
     reports: &mut Vec<RunReport>,
     notes: &mut Vec<NoMatchNote>,
 ) -> Result<(), DevError> {
-    let repeat_state = RepeatState::default();
     for (si, prepared) in ready.iter().enumerate() {
+        // Repeat suppression is per sweep: another sweep failing the same way
+        // is news, so each starts with nothing seen.
+        let repeat_state = RepeatState::default();
         // Sweeps can share build outputs (two feature sweeps with one
         // `build_packages` binary), so the build the up-front preparation did
         // for this sweep may have been overwritten by a later sweep's since.
@@ -378,7 +380,6 @@ pub(super) fn run_ready(
                 jobs: cx.jobs,
                 profile: r.profile,
             },
-            index: si,
             name: cx.name,
             focused: r.focused.as_ref(),
             env: &env_refs,
@@ -788,8 +789,6 @@ pub(super) fn test_lane_record(
 /// One sweep, built and ready: what every `-N` iteration of it shares.
 pub(super) struct SweepPlan<'a> {
     pub(super) shape: BuildShape<'a>,
-    /// The sweep's index in the run, stable across its `-N` iterations.
-    pub(super) index: usize,
     pub(super) name: &'a str,
     /// The harnesses holding a match, run directly; `None` for a doc-only
     /// sweep's single `cargo test --doc`.
@@ -887,7 +886,6 @@ pub(super) fn run_iteration(
             plan.state_root,
             test_runner::LibtestEnv::Cargo(plan.env),
             &OneRun {
-                sweep: plan.index,
                 tag: &tag(None, name),
                 test_tag: None,
                 target: "",
@@ -971,7 +969,6 @@ pub(super) fn run_iteration(
             plan.state_root,
             test_runner::LibtestEnv::Direct(&env),
             &OneRun {
-                sweep: plan.index,
                 // Under `--timeout` each process is one test: it names it.
                 tag: &tag(Some(&run.label), filter),
                 test_tag: Some(&test_tag),

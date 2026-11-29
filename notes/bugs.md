@@ -55,11 +55,11 @@ Sites: `notes/hygiene-process.md` (the queue order and liveness entry).
 The line "Scans are unbounded and records are read to EOF" is stale for records: the queue opens a waiter record as a regular file and reads it through its descriptor up to a fixed cap (`read_record` in `src/lock/queue.rs`), and `reference/check-internals.md` says so. The line should drop the records clause or name the cap.
 Reported by: BUG-201 scout (lateral).
 
-## BUG-225 - A seen failure set hides its block in another sweep
+## BUG-228 - The -N summary merges identical failure sets from different sweeps
 
-Sites: `src/test_cmd/verdict.rs` (`failure_set_key`, its `first_sighting` in `run_one`), `src/test_cmd/run.rs` (`run_ready`'s one `RepeatState`).
-One `RepeatState` serves every sweep of a `brokkr test` run, and a failure's key holds its harness target but not its sweep. A second sweep failing the same tests the same way drops its buffered or replayed block and prints only the footer, though it is not a repeat of anything. The doc-only build failure was scoped to the sweep index for the same reason; the failure sets were not looked at under that change.
-Reported by: BUG-218 spar (lateral).
+Sites: `src/test_cmd/verdict.rs` (`format_repeat_summary`, `RunReport`), `src/test_cmd/run.rs` (`run_ready`'s run-wide `reports`).
+The closing `-N` summary groups every sweep's iteration reports on `failure_set_key`, which holds the harness but not the sweep, and its group lines carry no sweep label. Two sweeps failing the same tests the same way fold into one `Nx` group, so the summary cannot say whether a flake is in one sweep or every sweep. Fixing it needs sweep identity in `RunReport` or the summary's grouping; repeat display suppression is already per sweep.
+Reported by: BUG-225 implementer (lateral).
 
 ## BUG-226 - The crit stamp writer and the record-label cap are untested
 

@@ -257,7 +257,8 @@ harness's invocation line (`BINARY ARGS (cwd DIR)`) go to the run log. The
 console shows a build's command only when the build fails or errors out,
 beside its diagnostics, the rule `brokkr check` follows. It shows a
 harness's invocation only when that harness fails, after its `FAIL` footer,
-as the reproduction line: once per distinct invocation under `-N`. Spawn
+as the reproduction line: once per distinct invocation per sweep under
+`-N`, so another sweep's failure names it again. Spawn
 and runner errors also print the invocation, and a doc-only build failure
 prints its cargo command. A passing single test reads as its build line,
 its match line and the `PASS` footer.
@@ -342,11 +343,13 @@ or Ctrl-C exits 130 (`brokkr man hygiene`).
 
 - **`-N COUNT`**: repeat the test, per sweep, to hunt a flaky test. The
   sweep builds and discovers once; each iteration re-runs every matching
-  harness. The build and match lines print for run 1 only. The first
-  occurrence of each distinct failure set prints its full block, and repeats
-  of the same set collapse to their `[test] FAIL` footer. A closing `[test]
-  summary:` line gives `PASS` and `FAIL` counts plus one `Nx` group per
-  distinct failure set, with its further members on `+` lines. A failure set
+  harness. The build and match lines print for run 1 only. Within a sweep,
+  the first time a harness fails a given way its full block prints, and a
+  later iteration failing that harness the same way collapses to its
+  `[test] FAIL` footer. Another sweep failing the same way is not a repeat
+  and prints in full. A closing `[test] summary:` line gives `PASS` and
+  `FAIL` counts plus one `Nx` group per distinct failure set, counted
+  across every sweep, with its further members on `+` lines. A failure set
   is every failure of an iteration across all harnesses, each keyed by
   harness, test and panic location, or the message when there is no
   location. brokkr keys on the whole set rather than the first failure, so

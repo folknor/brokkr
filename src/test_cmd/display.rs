@@ -7,22 +7,22 @@ use crate::test_runner;
 
 use super::run::SweepPlan;
 
-/// Shared across the `-N` repeat loop: failure signatures (panic
-/// location, falling back to message) whose full streamed block has
-/// already been shown once. Later runs failing with a seen signature
-/// have their block suppressed - the FAIL footer alone carries the
-/// per-run message.
+/// What one sweep has already shown in full, shared across its `-N`
+/// iterations: failure sets, reproduction lines and doc-only build failures.
+/// A later iteration repeating one has its block suppressed - the FAIL footer
+/// alone carries the per-run message. One state per sweep, never per command:
+/// another sweep (other features, env or profile) failing the same way is
+/// news, not a repeat, so every rule here is "first sighting in this sweep".
 #[derive(Default)]
 pub(super) struct RepeatState {
+    /// Failure sets (`failure_set_key`) whose streamed block has printed.
     pub(super) seen_failures: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Reproduction lines already printed, so a harness failing on every
     /// iteration names its command once.
     pub(super) seen_hints: std::sync::Mutex<std::collections::HashSet<String>>,
-    /// Doc-only build failures already shown in full: the sweep's index in
-    /// the run, then the formatted diagnostics. Scoped to the sweep because
-    /// one state serves every sweep of the command, and another sweep's build
-    /// failing is news even when its diagnostics read the same.
-    pub(super) seen_build_failures: std::sync::Mutex<std::collections::HashSet<(usize, String)>>,
+    /// Doc-only build failures already shown in full, by their formatted
+    /// diagnostics.
+    pub(super) seen_build_failures: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl RepeatState {
@@ -44,10 +44,10 @@ impl RepeatState {
 
     /// Record a doc-only build failure; true the first time this sweep
     /// reports these diagnostics.
-    pub(super) fn first_build_failure(&self, sweep: usize, diagnostics: &str) -> bool {
+    pub(super) fn first_build_failure(&self, diagnostics: &str) -> bool {
         self.seen_build_failures
             .lock()
-            .map(|mut s| s.insert((sweep, diagnostics.to_owned())))
+            .map(|mut s| s.insert(diagnostics.to_owned()))
             .unwrap_or(true)
     }
 }
@@ -58,8 +58,9 @@ impl RepeatState {
 pub(super) type LineSink = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 
 /// Print a failed run's invocation on the console: the reproduction line. A
-/// passing run's goes to the run log only. Once per distinct line per command,
-/// so a test failing on every `-N` iteration names its invocation once.
+/// passing run's goes to the run log only. Once per distinct line per sweep,
+/// so a test failing on every `-N` iteration names its invocation once, and
+/// another sweep's failure names it again beside its own block.
 pub(super) fn show_reproduction(repeat_state: &RepeatState, failed: bool, invocation: &str) {
     if failed {
         show_failed_invocation(repeat_state, invocation);

@@ -218,9 +218,6 @@ pub(super) type TestTag<'a> = dyn Fn(&str, &str) -> String + 'a;
 /// How one invocation is labelled and bounded.
 pub(super) struct OneRun<'a> {
     pub(super) tag: &'a str,
-    /// The sweep's index in the run: repeat suppression of a build failure
-    /// is scoped to it.
-    pub(super) sweep: usize,
     /// The footer tag a single failing test leads with instead of `tag`,
     /// rendered from the run's structured context given the test's full name
     /// and the wall time; `None` where the run has no such context (a doc-only
@@ -390,7 +387,7 @@ pub(super) fn run_one(
         // One call: `first_build_failure` records the sighting, so asking
         // twice would answer `true` then `false` and suppress the block it
         // just decided to show.
-        let first = repeat_state.first_build_failure(shape.sweep, &report.diagnostics);
+        let first = repeat_state.first_build_failure(&report.diagnostics);
         flush_sink(sink, !first);
         report.print(first);
         return Ok(RunReport::bare(Outcome::BuildFailed));
@@ -459,7 +456,8 @@ pub(super) fn run_one(
     }
     if !failures.is_empty() {
         // Suppress the streamed block when this exact failure set already
-        // printed in full on an earlier run - the footer carries the list.
+        // printed in full on an earlier iteration of this sweep - the footer
+        // carries the list. The state is per sweep, so the key needs no sweep.
         let first = repeat_state.first_sighting(&failure_set_key(&failures));
         flush_sink(sink, !first);
         replay_stderr(first);
@@ -601,7 +599,8 @@ pub(super) fn failure_kind(name: &str, listed: Option<&[String]>) -> FailureKind
 }
 
 /// Report a run the watchdog killed for blowing its budget. The hang's
-/// diagnosis prints once per signature across `-N` repeats.
+/// diagnosis prints in full: a hang stops the run, so no later iteration or
+/// sweep reaches this with the signature already recorded.
 pub(super) fn report_hung(
     shape: &OneRun<'_>,
     hung: &test_runner::HungTest,
@@ -941,17 +940,18 @@ mod tests {
 
     #[test]
     fn a_doc_build_failure_collapses_only_within_its_sweep() {
-        let state = RepeatState::default();
+        // `run_ready` builds one state per sweep.
+        let (sweep_a, sweep_b) = (RepeatState::default(), RepeatState::default());
         let same = doc_build_failure("a run 1/3", "1s", E0425);
         let repeat = doc_build_failure("a run 2/3", "2s", E0425);
         let changed = doc_build_failure("a run 3/3", "1s", "error: could not compile `pkg`\n");
-        assert!(state.first_build_failure(0, &same.diagnostics));
-        assert!(!state.first_build_failure(0, &repeat.diagnostics));
+        assert!(sweep_a.first_build_failure(&same.diagnostics));
+        assert!(!sweep_a.first_build_failure(&repeat.diagnostics));
         assert!(
-            state.first_build_failure(1, &same.diagnostics),
+            sweep_b.first_build_failure(&same.diagnostics),
             "another sweep failing the same way still shows its diagnostics"
         );
-        assert!(state.first_build_failure(0, &changed.diagnostics));
+        assert!(sweep_a.first_build_failure(&changed.diagnostics));
     }
 
     #[test]
