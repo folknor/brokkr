@@ -89,7 +89,7 @@ impl Stamp {
                 }
             }
             Err(error) => crate::output::warn(&format!(
-                "crit: could not record compiler identity from the rustc probe:{error}"
+                "crit: could not record compiler identity from the rustc probe: {error}"
             )),
         }
         if let Some(cpu) = crate::host::cpu::collect().model {

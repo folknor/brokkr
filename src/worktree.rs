@@ -1633,6 +1633,79 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn admission_refreshes_retains_or_preserves_the_slots_lockfile() {
+        use crate::worktree_lock::{ROOT_LOCKFILE, Source};
+
+        let slot = crate::test_scratch::scratch("worktree", "seed_slot");
+        let checkout = slot.join("checkout");
+        let live = slot.join("live");
+        for root in [&live, &checkout] {
+            std::fs::create_dir(root).expect("create fixture tree");
+            std::fs::write(root.join("Cargo.toml"), "[workspace]\n").expect("write manifest");
+        }
+        crate::git::run(&checkout, "init", ["init", "--quiet", "--template="])
+            .expect("init fixture checkout");
+        let commit = |message: &str| {
+            crate::git::run(
+                &checkout,
+                "commit",
+                [
+                    "-c",
+                    "user.name=Tester",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "commit",
+                    "--quiet",
+                    "--no-gpg-sign",
+                    "-m",
+                    message,
+                ],
+            )
+            .expect("commit fixture");
+        };
+        crate::git::run(&checkout, "add", ["add", "--force", "Cargo.toml"])
+            .expect("stage manifest");
+        commit("Untracked lockfile");
+
+        let live_lock = live.join(ROOT_LOCKFILE);
+        let slot_lock = checkout.join(ROOT_LOCKFILE);
+        let seed = || super::seed_lock(&live, &slot, &checkout).expect("seed lockfile");
+        std::fs::write(&live_lock, b"initial seed\n").expect("write live lock");
+        assert_eq!(seed(), Source::Seeded);
+        assert_eq!(
+            std::fs::read(&slot_lock).expect("initial lock"),
+            b"initial seed\n"
+        );
+
+        std::fs::write(&live_lock, b"updated seed\n").expect("update live lock");
+        assert_eq!(seed(), Source::Seeded);
+        assert_eq!(
+            std::fs::read(&slot_lock).expect("refreshed lock"),
+            b"updated seed\n"
+        );
+
+        std::fs::remove_file(&live_lock).expect("remove live lock");
+        assert_eq!(seed(), Source::Retained);
+        assert_eq!(
+            std::fs::read(&slot_lock).expect("retained lock"),
+            b"updated seed\n"
+        );
+
+        std::fs::write(&slot_lock, b"committed lock\n").expect("write tracked lock");
+        crate::git::run(&checkout, "add", ["add", "--force", ROOT_LOCKFILE])
+            .expect("stage lockfile");
+        commit("Tracked lockfile");
+        std::fs::write(&live_lock, b"different live lock\n").expect("restore live lock");
+        assert_eq!(seed(), Source::Tracked);
+        assert_eq!(
+            std::fs::read(&slot_lock).expect("tracked lock"),
+            b"committed lock\n"
+        );
+    }
+
+    #[test]
     fn existing_sibling_entries_must_link_to_the_live_sibling() {
         let root = crate::test_scratch::scratch("worktree", "sibling_links");
         let slot = root.join("slot");

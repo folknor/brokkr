@@ -54,4 +54,3 @@ Reported by: BUG-193 scout (lateral).
 Sites: `docs/brokkr.toml.sweeps.md` (Target preflight), `src/target_platform.rs` (`build_setting`).
 The preflight text lists the compiler precedence `RUSTC`, `CARGO_BUILD_RUSTC`, `build.rustc`, then `rustc`, but not that a `build` table or a compiler or wrapper key Cargo cannot decode refuses the sweep even when `RUSTC` is set. `reference/check-internals.md` states the refusal; the consumer-facing page does not.
 Reported by: CARGO-060 scout (lateral).
-

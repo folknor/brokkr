@@ -8,7 +8,9 @@ Status lines use a fixed 100-character cap and an ANSI clear whenever stdout is 
 
 ## Kernel capability probing at startup
 
-`setpgid`, `/dev/tty`, serve's boot and namespace identity, `renameat2` exchange and no-replace, directory fsync, `faccessat2`, `mmap` and `mincore`, pidfds and `/proc/self/exe` are all discovered at the operation that needs them. A startup capability record would distinguish absence from a failed probe and let admission refuse early. Sites: `src/shutdown.rs`, `src/serve.rs`, `src/cargo_config_strip/transaction.rs`, `src/install_step/transaction.rs`, `src/bench/cache.rs`, `src/test_runner/harness_shim.rs`, `src/launch/helper_main.rs`.
+`setpgid`, `/dev/tty`, serve's boot and namespace identity, `renameat2` exchange and no-replace, directory fsync, `faccessat2`, `mmap` and `mincore`, pidfds and `/proc/self/exe` are all discovered at the operation that needs them. A startup capability record would distinguish absence from a failed probe and let admission refuse early. Sites: `src/shutdown.rs`, `src/serve.rs`, `src/cargo_config_strip/transaction.rs`, `src/bench/cache.rs`, `src/test_runner/harness_shim.rs`, `src/launch/helper_main.rs`.
+
+Install copy steps discover rename and directory fsync support during the operation. A preflight probe would write to the destination parent before admission. See `src/install_step/transaction.rs`.
 
 ## Capture and spool quotas
 

@@ -1167,6 +1167,80 @@ mod tests {
     }
 
     #[test]
+    fn a_parent_creation_fault_leaves_the_prefix_for_retry() {
+        for (name, op, skip, diagnostic, prefix) in [
+            (
+                "parent_mkdir_fault",
+                fs::Op::Mkdir,
+                1,
+                "cannot create",
+                "outer",
+            ),
+            (
+                "parent_sync_fault",
+                fs::Op::Fsync,
+                // Sync the checked base, then sync it again after the first mkdir.
+                2,
+                "cannot fsync",
+                "outer/middle",
+            ),
+        ] {
+            let w = world(name);
+            let steps = [copy("mod", "mod", "~/outer/middle/inner/mod")];
+            let dest = w.home.join("outer/middle/inner/mod");
+            let hold = hold();
+            let plan = preflight_with(
+                &hold,
+                Some(Steps {
+                    steps: &steps,
+                    project: "p",
+                    project_root: &w.project,
+                }),
+                &w.project,
+                Some(w.home()),
+            )
+            .expect("preflight");
+
+            let armed = fs::fault::arm(op, skip, 1, libc::EIO);
+            let msg = message(plan.execute(Some(&hold)));
+            assert_eq!(armed.fired(), 1, "{name}");
+            assert_eq!(armed.renamed(), 0, "{name}");
+            drop(armed);
+            assert!(msg.contains(diagnostic), "{name}: {msg}");
+            assert!(
+                msg.contains(&std::io::Error::from_raw_os_error(libc::EIO).to_string()),
+                "{name}: {msg}"
+            );
+            assert!(w.home.join(prefix).is_dir(), "{name}");
+            assert_eq!(
+                std::fs::read_dir(w.home.join(prefix))
+                    .expect("prefix")
+                    .count(),
+                0
+            );
+            assert!(!dest.exists(), "{name}");
+            assert!(!w.home.join("state/install").exists(), "{name}");
+
+            plan.execute(Some(&hold)).expect("retry copy");
+            assert_eq!(
+                std::fs::read(dest.join("SKILL.md")).expect("payload"),
+                b"v1"
+            );
+            let key = registry_key(&dest).expect("destination key");
+            let record = w
+                .home()
+                .registry
+                .load(&key)
+                .expect("registry")
+                .expect("record");
+            let owner = record.owner.expect("recorded owner");
+            assert_eq!(owner.project, "p");
+            assert_eq!(owner.step, "mod");
+            assert!(record.pending.is_none());
+        }
+    }
+
+    #[test]
     fn a_tilde_destination_resolves_through_a_symlinked_parent() {
         let root = crate::test_scratch::scratch("install_step", "resolve_symlink");
         let real = root.join("dotfiles/claude");
