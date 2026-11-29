@@ -314,7 +314,10 @@ processing a later `..`. The respective defaults are `data`, `data/scratch`
 and `data/tilegen`. Each path defaults independently.
 
 Only `brokkr env`'s storage report reads `target`. It uses cargo's target
-dir when the key is absent. Builds and `brokkr clean` use cargo's target dir.
+dir when the key is absent. Inside a worktree slot it reports the slot's
+verified target dir instead. When HOME is unset or empty, brokkr cannot
+tell whether the tree is a slot, so it reports the ordinary placement with a
+warning saying so. Builds and `brokkr clean` use cargo's target dir.
 
 **Host features.** brokkr adds a host's `features` only to script bench
 builds. When the host supplies features, brokkr starts with that list and

@@ -52,3 +52,9 @@ After the lock only HEAD is rechecked, so a source edit under the same HEAD duri
 Enforcement: tree-state exemptions keyed to the held edit's own paths, then a locked dirt recheck after preparation; a dependency-resolution reading in the stamp.
 Reported by: worktree-clean-git-deps, cargo-integration; narrowed by the per-label store rewrite.
 
+
+## CARGO-070 - Some lane launch decisions still read Cargo config apart from the lane's observation
+
+Sites: `src/check_cmd/nextest_lane.rs` (`engine_cargo_configs`), `src/check_cmd/direct_runtime.rs` (`target_roots`), `src/build_purpose/environment.rs` (`check_target_base`), `src/check_cmd/prepare.rs` (inline direct build in `prepare_direct`).
+The direct runtime's host libdir now comes from the lane's own config read. Still apart: the nextest engine rediscovers Cargo config for its runner and environment map after lane preflight; the direct runtime's target and build roots and shared-lane support placement ask Cargo metadata separately. An inline direct build uses the pre-build lane read for its launch `[env]`, runner and libdir, so a metadata or build-script edit of `build.rustc` before it builds can pair artifacts from one compiler with another's loader path; the prebuilt route refreshes after the build, this one does not. Enforcement: refresh the lane observation after an inline build, and feed the engine and placement reads from that observation.
+Reported by: CARGO-001+PROC-025 residue scout (L5); narrowed by the shared lane libdir.

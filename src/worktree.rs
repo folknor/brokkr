@@ -168,28 +168,45 @@ fn canonical_or_given(path: &Path) -> PathBuf {
 /// The slot checkout `build_root` is in (itself or a directory inside it),
 /// with the canonical container, compared physically on both sides. Slot-ness
 /// is positional: only brokkr creates entries three levels into its own
-/// container.
-fn slot_checkout(build_root: &Path) -> Option<(PathBuf, PathBuf)> {
-    let container = canonical_or_given(&container().ok()?);
+/// container. Without a container (HOME unset or empty) slot-ness cannot be
+/// told, which is an error, never "not a slot".
+fn slot_checkout(build_root: &Path) -> Result<Option<(PathBuf, PathBuf)>, DevError> {
+    let container = canonical_or_given(&container()?);
     let root = canonical_or_given(build_root);
-    root.ancestors()
+    Ok(root
+        .ancestors()
         .find(|dir| {
             dir.parent()
                 .and_then(Path::parent)
                 .and_then(Path::parent)
                 .is_some_and(|above| above == container)
         })
-        .map(|checkout| (checkout.to_owned(), container))
+        .map(|checkout| (checkout.to_owned(), container)))
 }
 
-/// Whether `build_root` is inside a worktree slot's checkout.
-pub(crate) fn in_slot(build_root: &Path) -> bool {
-    slot_checkout(build_root).is_some()
+/// Whether `build_root` is inside a worktree slot's checkout; an error when
+/// the container cannot be located.
+pub(crate) fn in_slot(build_root: &Path) -> Result<bool, DevError> {
+    Ok(slot_checkout(build_root)?.is_some())
+}
+
+/// Where a build in a tree must put its target, as [`isolated_target_dir_with`]
+/// decides it.
+pub(crate) enum SlotTarget {
+    /// A worktree slot's verified destination.
+    Pinned(PathBuf),
+    /// Not in a slot: the tree's own config decides.
+    Ordinary,
+    /// The container cannot be located (HOME unset or empty), so whether the
+    /// tree is a slot is unknown. The reason is the container error.
+    Undetermined(String),
 }
 
 /// The target dir a build in `build_root` must use, when `build_root` is in a
 /// worktree brokkr cut; `None` for every other tree, which keeps whatever
-/// target dir its own config gives it.
+/// target dir its own config gives it. When slot-ness cannot be told (no
+/// worktree container without HOME) this refuses: a build never guesses
+/// ordinary placement for what may be a slot.
 ///
 /// The answer is the destination constructed under the *origin* checkout's
 /// current Cargo target root, never the slot's [`TARGET_LINK`] path: the link
@@ -220,25 +237,39 @@ pub(crate) fn in_slot(build_root: &Path) -> bool {
 /// authorize removing that one either. Moving the targets into a marked cache
 /// root would strand every existing slot's target for the same gain.
 pub fn isolated_target_dir(build_root: &Path) -> Result<Option<PathBuf>, DevError> {
-    isolated_target_dir_with(build_root, |origin| {
+    match isolated_target_dir_with(build_root, |origin| {
         Ok(crate::build::project_info(origin)?.target_dir)
-    })
+    })? {
+        SlotTarget::Pinned(dir) => Ok(Some(dir)),
+        SlotTarget::Ordinary => Ok(None),
+        SlotTarget::Undetermined(reason) => Err(DevError::Config(format!(
+            "cannot tell whether {} is a worktree slot: {reason}",
+            output::path(build_root)
+        ))),
+    }
 }
 
 /// [`isolated_target_dir`] with the origin's Cargo target root found by
-/// `target_root`, for a caller that bounds its own Cargo query.
+/// `target_root`, for a caller that bounds its own Cargo query, and with an
+/// unlocatable container kept apart from every other failure as
+/// [`SlotTarget::Undetermined`], for a read-only caller that may describe
+/// ordinary placement under that caveat. An origin or link that cannot be
+/// verified is still an error.
 pub(crate) fn isolated_target_dir_with(
     build_root: &Path,
     target_root: impl FnOnce(&Path) -> Result<PathBuf, DevError>,
-) -> Result<Option<PathBuf>, DevError> {
+) -> Result<SlotTarget, DevError> {
     // A test's cargo fixture builds in its own target, never the outer
     // test build's (`test_scratch::cargo_fixture_target`).
     #[cfg(test)]
     if let Some(target) = crate::test_scratch::cargo_fixture_target(build_root) {
-        return Ok(Some(target));
+        return Ok(SlotTarget::Pinned(target));
     }
-    let Some((checkout, container)) = slot_checkout(build_root) else {
-        return Ok(None);
+    let (checkout, container) = match slot_checkout(build_root) {
+        Ok(Some(found)) => found,
+        Ok(None) => return Ok(SlotTarget::Ordinary),
+        Err(DevError::Config(reason)) => return Ok(SlotTarget::Undetermined(reason)),
+        Err(error) => return Ok(SlotTarget::Undetermined(error.to_string())),
     };
     let slot = checkout.parent().unwrap_or(&checkout);
     let admitted = ADMITTED
@@ -275,7 +306,7 @@ pub(crate) fn isolated_target_dir_with(
             output::path(&origin)
         )));
     }
-    Ok(Some(dest))
+    Ok(SlotTarget::Pinned(dest))
 }
 
 fn unverified_link(target_link: &Path) -> DevError {
@@ -387,7 +418,7 @@ impl Worktree {
     ) -> Result<Self, DevError> {
         // The origin of a slot is a live checkout: a slot cut from inside
         // another would key and place its target from a worktree.
-        if in_slot(git_root) {
+        if in_slot(git_root)? {
             return Err(DevError::Refused(format!(
                 "{} is inside a brokkr worktree; run --commit from the checkout it was cut from",
                 output::path(git_root)

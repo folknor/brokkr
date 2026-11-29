@@ -473,12 +473,18 @@ pub(crate) fn prebuilt_harnesses(stdout: &str) -> Option<(Vec<TestBinary>, Build
 /// and cargo supplies this path itself when it runs test binaries. Found
 /// the hard way on nautilus's only `proc-macro = true` crate. Asked of the
 /// compiler cargo itself runs (`RUSTC`, `CARGO_BUILD_RUSTC`, `build.rustc`,
-/// then `rustc` under rustup in the project root), under the lane's env.
+/// then `rustc` under rustup in the project root), under the lane's env and
+/// the config read the lane's launch config came from.
 fn toolchain_libdir(
     project_root: &Path,
     env_refs: &[(&str, &str)],
+    files: &[(PathBuf, toml::Table)],
 ) -> Result<PathBuf, DevError> {
-    crate::target_platform::host_libdir(project_root, crate::rustflags::EffectiveEnv::new(env_refs))
+    crate::target_platform::host_libdir_for(
+        project_root,
+        crate::rustflags::EffectiveEnv::new(env_refs),
+        files,
+    )
 }
 
 /// Did cargo reject the unification flags themselves, rather than fail to

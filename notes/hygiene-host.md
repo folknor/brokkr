@@ -60,7 +60,7 @@ Reported by: check-orchestration, lock, process-and-reservations, results-server
 ## HOST-016 - The disk gate guesses where builds write
 
 Sites: `src/disk_gate.rs`, `src/env.rs`, `src/worktree.rs`, `src/build.rs`, `src/config_parts/parser.rs`.
-The gate probes `<build root>/target` plus a nonempty ambient `CARGO_TARGET_DIR` and skips paths it can't probe. It doesn't resolve Cargo's config target, build dir, per-request overrides or the historical build's location. `env` uses Cargo metadata, then prefers the host `target` key. So the gate can refuse over a full unused disk or admit work onto a full real destination. The worktree cut adds a separate container probe. The gate deliberately excludes project state, which can still hold unbounded logs and caches.
+The gate probes `<build root>/target` plus a nonempty ambient `CARGO_TARGET_DIR` and skips paths it can't probe. It doesn't resolve Cargo's config target, build dir, per-request overrides or the historical build's location. `env` reports a worktree slot's verified target first, then the host `target` key, then Cargo metadata. So the gate can refuse over a full unused disk or admit work onto a full real destination. The worktree cut adds a separate container probe. The gate deliberately excludes project state, which can still hold unbounded logs and caches.
 Enforcement: give one admission check the planned write destinations from the build plan, and report unknown probes. See also `hygiene-cargo.md` (target and build dir isolation).
 Reported by: cargo-integration, lock, config-cli-startup, host-fs-output, worktree-clean-git-deps, launch-and-install.
 

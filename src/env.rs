@@ -105,12 +105,22 @@ pub(crate) fn cmd_env(
     let slot = crate::worktree::isolated_target_dir_with(build_root.as_path(), |origin| {
         cargo_target_dir(origin).map_err(DevError::Config)
     });
-    let target_dir = match slot {
-        Ok(Some(dir)) => Ok(dir),
-        Err(error) => Err(error.to_string()),
-        Ok(None) => resolve_target_dir(dev_config, &hostname, project_root.as_path(), || {
+    let ordinary = || {
+        resolve_target_dir(dev_config, &hostname, project_root.as_path(), || {
             cargo_target_dir(build_root.as_path())
-        }),
+        })
+    };
+    // Without a worktree container the tree may be a slot; the row then
+    // shows ordinary placement and says so, rather than passing for it.
+    let mut slot_unknown = None;
+    let target_dir = match slot {
+        Ok(crate::worktree::SlotTarget::Pinned(dir)) => Ok(dir),
+        Err(error) => Err(error.to_string()),
+        Ok(crate::worktree::SlotTarget::Ordinary) => ordinary(),
+        Ok(crate::worktree::SlotTarget::Undetermined(reason)) => {
+            slot_unknown = Some(reason);
+            ordinary()
+        }
     };
     if crate::shutdown::should_unwind() {
         return Err(DevError::Interrupted);
@@ -130,6 +140,11 @@ pub(crate) fn cmd_env(
     print(&info);
     if let Err(reason) = target_dir {
         output::warn(&format!("target storage is unavailable ({reason})"));
+    }
+    if let Some(reason) = slot_unknown {
+        output::warn(&format!(
+            "worktree slot check unavailable ({reason}); the target row assumes this is not a brokkr worktree"
+        ));
     }
     print_fstrim(&crate::fstrim::env_status());
     crate::health::print_env(project_root.as_path());

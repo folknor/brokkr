@@ -56,6 +56,9 @@ pub(crate) struct LaneEnv {
     /// direct runtime of the lane read this one snapshot, and a malformed or
     /// unreadable config fails the lane here instead of at each consumer.
     pub(crate) launch_config: rustflags::CargoLaunchConfig,
+    /// The read `launch_config` came from, for the direct runtime's host
+    /// loader path, so it names the compiler the same read selects.
+    pub(crate) chain: std::sync::Arc<rustflags::ConfigChain>,
     /// The sweep's `target`, resolved against the toolchain cargo uses.
     pub(crate) target: Option<crate::target_platform::SweepTarget>,
     /// The lint placement for this environment, from the build's own decision.
@@ -211,7 +214,14 @@ pub(crate) fn lane_env(
         chain.files()?,
     )?;
     refuse_target_runner(sweep, &launch_config)?;
-    Ok(LaneEnv { config_args, env, launch_config, target, allow_placement })
+    Ok(LaneEnv {
+        config_args,
+        env,
+        launch_config,
+        chain: std::sync::Arc::new(chain),
+        target,
+        allow_placement,
+    })
 }
 
 /// The sweep's `target`, resolved through a tested lane's preflight against
@@ -290,7 +300,8 @@ fn with_sweep_toolchain<T>(
 /// or reject individual files of one triple), and refusing on the facts alone
 /// would refuse emulated hosts that run such sweeps today. Executing the
 /// lane's binaries is what decides, and a failure there names the file and
-/// the OS error.
+/// the OS error. Advisory, so it keeps its own read of the config chain at
+/// planning rather than the lane's, which is taken later.
 fn target_host_note(project_root: &Path, sweep: &PlannedSweep) -> Option<String> {
     let triple = sweep.target()?;
     let env = merged_env(&sweep.env, &[]);
@@ -1362,6 +1373,7 @@ fn prepare_serial(
             index,
             env.launch_config.clone(),
             env.target.clone(),
+            env.chain.files()?,
         )?;
     let filter_args = lane_filter_args(sweep, libtest_extra);
     let mut prepared = PreparedLane::bare(env.clone());
@@ -1514,6 +1526,7 @@ fn prepare_direct(
             index,
             env.launch_config.clone(),
             env.target.clone(),
+            env.chain.files()?,
         )?;
     let mut prepared = PreparedLane::bare(env.clone());
     prepared.runtime_fingerprint = fingerprint;
@@ -1842,6 +1855,7 @@ fn list_universe(
         built.index,
         env.launch_config.clone(),
         env.target.clone(),
+        env.chain.files()?,
     )?;
     universe_from_binaries(sweep, &built.binaries, &env_refs, &runtime)
 }

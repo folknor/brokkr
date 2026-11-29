@@ -604,7 +604,15 @@ pub(crate) fn read_config_files_under(
 /// bounds brokkr's own disagreement, not Cargo's. A failed read is kept, so
 /// each consumer applies its own policy to it: placement falls back to the
 /// inert layer, target resolution and launch reconstruction refuse.
+#[derive(Debug, Clone)]
 pub(crate) struct ConfigChain(Result<Vec<(PathBuf, toml::Table)>, String>);
+
+/// No read at all: a placeholder that refuses every consumer.
+impl Default for ConfigChain {
+    fn default() -> Self {
+        Self(Err("no Cargo config chain was read for this lane".into()))
+    }
+}
 
 impl ConfigChain {
     pub(crate) fn read(build_root: &Path, env: EffectiveEnv<'_>) -> Self {

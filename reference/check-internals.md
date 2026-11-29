@@ -2350,7 +2350,12 @@ The facts feed three consumers:
   output root. `BASE/TRIPLE/PROFILE` is the target's and `BASE/PROFILE` the
   host's, for `BASE` each of the target dir and build dir cargo metadata
   reports under the lane's env. A root matching neither, or both with
-  different libdirs, refuses the envelope.
+  different libdirs, refuses the envelope. The host libdir is asked of the
+  compiler selected by the same config read the lane's launch config came
+  from, so one child's `[env]` and loader path share an observation. The
+  nextest engine instead reads the chain fresh when it builds a shape, after
+  the lane's support builds, and keeps that libdir paired with the shape's
+  graph and harnesses.
 
 Forwarded `--target`, `--config`, `--manifest-path` and `--target-dir` are
 refused on a target sweep in every lane, since each moves something the

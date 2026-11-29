@@ -287,14 +287,32 @@ impl CargoProbe {
         files: &[(PathBuf, toml::Table)],
         config_env: &[ConfigEnvEntry],
     ) -> Result<Self, DevError> {
-        let mut chain = Vec::new();
-        let mut wrappers = Vec::new();
+        let mut routes = Vec::new();
         for kind in WrapperKind::ALL {
             if let Some(WrapperSelection::Enabled { value, source }) = kind.select(env, files)? {
-                wrappers.push((chain.len(), source.description(kind.key())));
-                chain.push(source.program(root, value));
+                routes.push(RoutedWrapper::route(
+                    kind,
+                    value,
+                    source,
+                    root,
+                    env,
+                    Ok(config_env),
+                ));
             }
         }
+        Self::from_routes(root, env, files, config_env, &routes)
+    }
+
+    /// [`CargoProbe::new`] over wrappers the caller already routed from the
+    /// same `files` and `config_env`, so a reported lookup is the one checked.
+    pub(crate) fn from_routes(
+        root: &Path,
+        env: EffectiveEnv<'_>,
+        files: &[(PathBuf, toml::Table)],
+        config_env: &[ConfigEnvEntry],
+        routes: &[RoutedWrapper],
+    ) -> Result<Self, DevError> {
+        let mut chain: Vec<OsString> = routes.iter().map(|r| r.word.clone()).collect();
         chain.push(compiler(root, env, files)?);
         let pairs = cargo_config_env(env, config_env);
         let full_env = env.full_env().cloned().map(|mut full| {
@@ -311,8 +329,8 @@ impl CargoProbe {
         // A brokkr guard this chain reaches is checked before the chain runs:
         // one selected by a lane's environment or a project config is not
         // the Cargo-home enrolment `brokkr guard` edits.
-        for (index, source) in wrappers {
-            crate::guard::check_routed(&probe.chain[index], &source, root, probe.text_env());
+        for route in routes {
+            crate::guard::check_routed(route, root, probe.text_env());
         }
         Ok(probe)
     }
@@ -724,9 +742,26 @@ impl SweepTarget {
 /// directory on its loader path. Direct for the reason at
 /// [`SweepTarget::resolve`], with the same limit: a toolchain-switching
 /// wrapper can make it name another toolchain's directory.
+///
+/// This reads the chain fresh, for a caller at its own build boundary:
+/// nextest's build platforms are probed after a lane's support builds, which
+/// can run scripts that edit Cargo config, and stay paired with the graph
+/// and harnesses of that shape build. Handing such a caller an earlier read
+/// would pair its harnesses with a compiler selected before they were built.
 pub(crate) fn host_libdir(root: &Path, env: EffectiveEnv<'_>) -> Result<PathBuf, DevError> {
     let files = crate::rustflags::read_config_files_under(root, env)?;
-    let rustc = compiler(root, env, &files)?;
+    host_libdir_for(root, env, &files)
+}
+
+/// [`host_libdir`] over a chain the caller already read, so a launch that
+/// takes its `[env]` and runner from that read gets the loader path of the
+/// compiler the same read selects.
+pub(crate) fn host_libdir_for(
+    root: &Path,
+    env: EffectiveEnv<'_>,
+    files: &[(PathBuf, toml::Table)],
+) -> Result<PathBuf, DevError> {
+    let rustc = compiler(root, env, files)?;
     probe_path(root, env, &rustc, &["--print", "target-libdir"])
 }
 
@@ -786,6 +821,64 @@ pub(crate) enum WrapperSelection<'a> {
     },
 }
 
+/// An enabled wrapper as the chain spawns it: the selected value anchored by
+/// its source ([`ToolSource::program`]), where that came from, and the
+/// first candidate executable for it (a regular executable file; the
+/// kernel's own search can pass one whose interpreter is missing). The
+/// lookup is made once here,
+/// so `brokkr guard` status prints and the guard check classifies the same
+/// file. Static: an outer wrapper that changes the cwd, PATH or the inner
+/// word can run something else.
+pub(crate) struct RoutedWrapper {
+    pub(crate) word: OsString,
+    pub(crate) source: String,
+    pub(crate) executable: Result<PathBuf, String>,
+}
+
+impl RoutedWrapper {
+    /// Route `value` from `source` for a Cargo launch in `root` under `env`
+    /// and the decoded cargo config `[env]` (`Err` when it failed to decode,
+    /// which leaves a bare name's PATH unknown). PATH is the last `[env]`
+    /// entry Cargo applies, else the launch environment's own.
+    pub(crate) fn route(
+        kind: WrapperKind,
+        value: OsString,
+        source: ToolSource<'_>,
+        root: &Path,
+        env: EffectiveEnv<'_>,
+        config_env: Result<&[ConfigEnvEntry], &str>,
+    ) -> Self {
+        let word = source.program(root, value);
+        let executable = match word.to_str() {
+            None => Err(format!(
+                "{} is not UTF-8, so it cannot be looked up",
+                word.to_string_lossy()
+            )),
+            Some(name) if name.contains('/') => {
+                crate::process::spawn::lookup_executable(name, root, None)
+            }
+            Some(name) => match config_env {
+                Err(why) => Err(format!(
+                    "{name} cannot be looked up: cargo config [env] is unreadable: {why}"
+                )),
+                Ok(config_env) => {
+                    let path = config_env_overrides(env, config_env)
+                        .filter(|entry| entry.key == "PATH")
+                        .last()
+                        .map(|entry| entry.value.clone())
+                        .or_else(|| env.get_os("PATH"));
+                    crate::process::spawn::lookup_executable(name, root, path.as_deref())
+                }
+            },
+        };
+        Self {
+            word,
+            source: source.description(kind.key()),
+            executable,
+        }
+    }
+}
+
 /// The definition a compiler or wrapper setting came from, which also
 /// anchors a relative path: an environment variable anchors at the cwd, a
 /// config file at its `.cargo` directory's parent.
@@ -813,7 +906,7 @@ impl ToolSource<'_> {
         }
     }
 
-    fn program(self, root: &Path, value: OsString) -> OsString {
+    pub(crate) fn program(self, root: &Path, value: OsString) -> OsString {
         match self {
             // Cargo's direct tool environment overrides also treat a
             // backslash as a path delimiter on Unix.

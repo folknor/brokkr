@@ -296,7 +296,7 @@ fn with_workspace_target<T>(
     if !query.no_deps || env.iter().any(|&(key, _)| key == "CARGO_TARGET_DIR") {
         return run(env);
     }
-    let pins = crate::build_purpose::environment::worktree_env(root)?;
+    let pins = crate::build_purpose::environment::metadata_worktree_env(root)?;
     if pins.is_empty() {
         return run(env);
     }

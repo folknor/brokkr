@@ -979,7 +979,8 @@ pub(super) fn focused_runtime(
     env: &[(&str, &str)],
     index: check_cmd::BuildRuntimeIndex,
 ) -> Result<check_cmd::DirectRuntime, DevError> {
-    // One read of the chain for the target and the launch config. It is
+    // One read of the chain for the target, the launch config and the host
+    // loader path. It is
     // taken here, after the sweep's builds, rather than reusing the plan's
     // read from before them: the launch envelope and the runner refusal must
     // see an edit made while the sweep built, which is what lets a recheck
@@ -1004,7 +1005,14 @@ pub(super) fn focused_runtime(
     )?;
     check_cmd::refuse_configured_runner_with_config(&launch_config)?;
     check_cmd::refuse_target_runner(sweep, &launch_config)?;
-    check_cmd::DirectRuntime::load_with_config(project_root, env, index, launch_config, target)
+    check_cmd::DirectRuntime::load_with_config(
+        project_root,
+        env,
+        index,
+        launch_config,
+        target,
+        chain.files()?,
+    )
 }
 
 /// A sweep's environment pairs and the cargo args that ride with them.

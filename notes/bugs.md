@@ -55,9 +55,3 @@ Sites: `docs/brokkr.toml.sweeps.md` (Target preflight), `src/target_platform.rs`
 The preflight text lists the compiler precedence `RUSTC`, `CARGO_BUILD_RUSTC`, `build.rustc`, then `rustc`, but not that a `build` table or a compiler or wrapper key Cargo cannot decode refuses the sweep even when `RUSTC` is set. `reference/check-internals.md` states the refusal; the consumer-facing page does not.
 Reported by: CARGO-060 scout (lateral).
 
-## BUG-243 - Env can report ordinary target placement inside a worktree when HOME is absent
-
-Sites: `src/worktree.rs` (`slot_checkout`, `isolated_target_dir_with`), `src/env.rs` (`cmd_env`).
-An unset or empty HOME prevents worktree container discovery. The slot lookup then returns the same result as for a confirmed ordinary checkout. When the conditional tree lock is unnecessary, `brokkr env` can proceed inside an existing slot and report the host override or that checkout's Cargo metadata target as if ordinary placement applied. Expose the unavailable worktree check in the report. The missing HOME already prevents locked builds and the locked stray scan.
-Reported by: CARGO-040 scout (L5).
-

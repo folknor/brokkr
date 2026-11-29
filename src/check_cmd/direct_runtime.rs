@@ -172,13 +172,17 @@ impl DirectRuntime {
     /// facts, the prebuild's artifact index, and the launch config snapshot
     /// already validated during lane setup, so config values are not
     /// rediscovered before each direct lane action. `target` is the sweep's
-    /// resolved `target`, if it has one.
+    /// resolved `target`, if it has one. `files` is the Cargo config read
+    /// `launch_config` came from: the host loader path is asked of the
+    /// compiler that read selects, so one child's `[env]` and loader
+    /// directory never come from two observations of the config.
     pub(crate) fn load_with_config(
         project_root: &Path,
         env_refs: &[(&str, &str)],
         index: BuildRuntimeIndex,
         launch_config: rustflags::CargoLaunchConfig,
         target: Option<crate::target_platform::SweepTarget>,
+        files: &[(std::path::PathBuf, toml::Table)],
     ) -> Result<Self, DevError> {
         let linked_paths = index.all_linked_paths();
         let effective_env = rustflags::EffectiveEnv::new(env_refs);
@@ -190,7 +194,7 @@ impl DirectRuntime {
             packages: workspace_pkg_meta(project_root)?,
             linked_paths,
             index,
-            libdir: toolchain_libdir(project_root, env_refs)?,
+            libdir: toolchain_libdir(project_root, env_refs, files)?,
             target,
             cargo: crate::target_platform::cargo_program(project_root, effective_env),
             launch_config,

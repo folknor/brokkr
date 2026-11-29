@@ -672,8 +672,14 @@ The guard follows these rules:
 
 Bare `brokkr guard` reports enrollment in cargo's home config and the
 general and workspace wrappers cargo selects from the current directory and
-environment. Each selection shows the configured spelling and its source.
-An empty setting disables that wrapper. If the highest-priority file value
+environment. Each selection shows the configured spelling, its source and
+the first candidate executable for it: a path anchored where Cargo anchors
+it, or the first regular executable file for a bare name on the PATH Cargo's
+`[env]` leaves. A failed lookup says why. It's a static inspection: a
+candidate whose interpreter is missing makes the kernel's own search move on
+to a later PATH entry. The inner wrapper is looked up as brokkr sees it; the outer
+wrapper may run it from another directory or PATH. The guard check
+handshakes the same candidate. An empty setting disables that wrapper. If the highest-priority file value
 has the wrong type, brokkr names that file even with a wrapper environment
 variable set.
 The report assumes cargo is invoked without command-line config overrides.

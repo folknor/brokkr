@@ -763,7 +763,8 @@ pub fn reap_after_lock(build_root: &crate::project::BuildRoot) {
     // checkout's Cargo placement, which needs Cargo; here nothing is verified
     // yet, so neither its target link nor an ambient build dir is evidence
     // of which directories this hold builds in. Its builds verify later.
-    if crate::worktree::in_slot(root) {
+    // A tree whose slot-ness cannot be told is treated as a slot.
+    if !matches!(crate::worktree::in_slot(root), Ok(false)) {
         return;
     }
     let env_path = |key| {

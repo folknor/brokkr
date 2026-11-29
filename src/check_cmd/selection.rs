@@ -583,6 +583,13 @@ pub(crate) fn plan_sweep(
 /// chain cargo would run under the sweep's own env (profile env and `--env`
 /// overrides already composed into it) for its host triple, and Cargo's
 /// `host-tuple` asks that env's cargo for the host it was built for.
+/// The sweep's triple, a template resolved once at planning and frozen.
+/// Later reads of the config chain (the lane's preflight, the host note, the
+/// loader path) do not share this one, on purpose: every lane build passes
+/// `--target` with the frozen triple, and the lane's own read judges that
+/// triple against the toolchain it builds with, so no build or run decision
+/// rests on this observation. Re-resolving the template at the lane would
+/// change which triple a planned lane builds for partway through the plan.
 fn resolve_target(
     project_root: &Path,
     declaration: &SweepDecl,

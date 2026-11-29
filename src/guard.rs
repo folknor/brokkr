@@ -18,14 +18,14 @@
 //! different wrapper already configured (sccache, say) is reported, never
 //! overwritten - chaining wrappers is a decision for a human.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use crate::build_info::companions::{GUARD, sibling_bin_dir};
 use crate::error::DevError;
 use crate::lockfile::{GUARD_HANDSHAKE_PREFIX, GUARD_INFO_ARG, GUARD_PROTOCOL};
 use crate::output;
-use crate::target_platform::{WrapperKind, WrapperSelection};
+use crate::target_platform::{RoutedWrapper, WrapperKind, WrapperSelection};
 
 const WRAPPER_KEY: &str = WrapperKind::General.key();
 const GUARD_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
@@ -491,15 +491,6 @@ fn say_once(message: String) {
     }
 }
 
-/// What a wrapper word in a compiler chain resolves to, by the lookup the
-/// spawn will make: a path spelling against `root`, a bare name on `path`.
-fn resolve_routed(program: &OsStr, root: &Path, path: Option<&OsStr>) -> Result<PathBuf, String> {
-    let name = program
-        .to_str()
-        .ok_or_else(|| format!("{} is not UTF-8", program.to_string_lossy()))?;
-    crate::process::spawn::lookup_executable(name, root, path)
-}
-
 /// Whether a routed wrapper is a brokkr guard: its spelling, resolved path or
 /// that path's final target is named [`GUARD`], or it is this install's guard
 /// file. A guard behind another name and another file is not recognised.
@@ -521,50 +512,44 @@ fn is_brokkr_guard(spelling: &OsStr, resolved: Option<&Path>) -> bool {
     install.is_some() && install == canonical
 }
 
-/// Check one wrapper word a compiler chain will run, when it is a brokkr
-/// guard: handshake the selected spelling from `root` under `env` (the
-/// chain's own child environment, `None` when it is not plain text), and
-/// warn once per distinct message on a mismatch, a failed handshake or a
-/// guard that cannot be found. `source` names where the selection came from,
-/// and the advice is about that selection: Cargo-home enrolment commands
-/// would not touch a guard a lane's environment or a project config names.
-/// Point in time, and static: an outer wrapper that changes the cwd, PATH
-/// or the inner word can run something else.
+/// Check one wrapper a compiler chain will run, when it is a brokkr guard:
+/// handshake the executable its lookup found ([`RoutedWrapper`]) from
+/// `root` under `env` (the chain's own child environment, `None` when it is
+/// not plain text), and warn once per distinct message on a mismatch, a
+/// failed handshake or a guard that cannot be found. The route's source
+/// names where the selection came from, and the advice is about that
+/// selection: Cargo-home enrolment commands would not touch a guard a lane's
+/// environment or a project config names. Point in time, and static: an
+/// outer wrapper that changes the cwd, PATH or the inner word can run
+/// something else.
+///
+/// [`RoutedWrapper`]: crate::target_platform::RoutedWrapper
 pub(crate) fn check_routed(
-    program: &OsStr,
-    source: &str,
+    route: &crate::target_platform::RoutedWrapper,
     root: &Path,
     env: Option<Vec<(&str, &str)>>,
 ) {
-    let path = match &env {
-        Some(pairs) => match pairs.iter().rev().find(|(k, _)| *k == "PATH") {
-            Some((_, value)) => Some(OsString::from(value)),
-            None => std::env::var_os("PATH"),
-        },
-        None => None,
-    };
-    let resolved = env
-        .as_ref()
-        .map(|_| resolve_routed(program, root, path.as_deref()));
-    let found = resolved.as_ref().and_then(|r| r.as_ref().ok());
+    let program = route.word.as_os_str();
+    let source = &route.source;
+    let found = route.executable.as_ref().ok();
     if !is_brokkr_guard(program, found.map(PathBuf::as_path)) {
         return;
     }
     let spelling = program.to_string_lossy();
     let advice = format!("install a current brokkr guard there or change {source}");
-    let (Some(env), Some(resolved)) = (env, resolved) else {
-        say_once(format!(
-            "cannot check the rustc guard {spelling} selected by {source}: its environment is not plain text"
-        ));
-        return;
+    let resolved = match &route.executable {
+        Ok(resolved) => resolved,
+        Err(why) => {
+            say_once(format!(
+                "the rustc guard {spelling} selected by {source} cannot be run: {why} - {advice}"
+            ));
+            return;
+        }
     };
-    if let Err(why) = resolved {
+    let (Some(env), Some(text)) = (env, resolved.to_str()) else {
         say_once(format!(
-            "the rustc guard {spelling} selected by {source} cannot be run: {why} - {advice}"
+            "cannot check the rustc guard {spelling} selected by {source}: its environment or path is not plain text"
         ));
-        return;
-    }
-    let Some(text) = program.to_str() else {
         return;
     };
     match probe_guard(text, root, &env) {
@@ -628,20 +613,17 @@ fn report_effective_wrappers() {
         .as_ref()
         .map_err(|e| DevError::Config(e.to_string()))
         .and_then(|cwd| crate::rustflags::read_config_files_under(cwd, env));
-    // Building the chain checks each brokkr guard it routes through
-    // (`check_routed`), handshaking the executable Cargo would run.
-    if let (Ok(cwd), Ok(files)) = (&cwd, &files)
-        && let Err(error) = crate::target_platform::CargoProbe::for_files(cwd, env, files)
-    {
-        output::guard_msg(&format!("effective compiler chain unavailable: {error}"));
-    }
-    let files = match files {
-        Ok(files) => files,
-        Err(error) => {
+    let (cwd, files) = match (cwd, files) {
+        (Ok(cwd), Ok(files)) => (cwd, files),
+        (_, Err(error)) | (Err(error), _) => {
             output::guard_msg(&format!("effective Cargo wrappers unavailable: {error}"));
             return;
         }
     };
+    let config_env = crate::rustflags::merged_config_env(&files).map_err(|e| e.to_string());
+    let config_env_ref = config_env.as_deref().map_err(String::as_str);
+    let mut routes = Vec::new();
+    let mut selected = true;
     for kind in WrapperKind::ALL {
         let key = kind.key();
         match kind.select(env, &files) {
@@ -650,14 +632,45 @@ fn report_effective_wrappers() {
                 output::guard_msg(&format!("effective {key}: disabled by {source}"));
             }
             Ok(Some(WrapperSelection::Enabled { value, source })) => {
-                let source = source.description(key);
-                output::guard_msg(&format!("effective {key}: {value:?} from {source}"));
+                let shown = format!("{value:?}");
+                let route = RoutedWrapper::route(kind, value, source, &cwd, env, config_env_ref);
+                let found = match &route.executable {
+                    Ok(path) => format!("first candidate {}", output::path(path)),
+                    Err(why) => format!("lookup failed: {why}"),
+                };
+                // The outer wrapper spawns the inner word itself, with
+                // whatever cwd and PATH it chooses.
+                let caveat = if matches!(kind, WrapperKind::Workspace) && !routes.is_empty() {
+                    " (looked up here; the outer wrapper may run something else)"
+                } else {
+                    ""
+                };
+                output::guard_msg(&format!(
+                    "effective {key}: {shown} from {}, {found}{caveat}",
+                    route.source
+                ));
+                routes.push(route);
             }
             Ok(None) => output::guard_msg(&format!("effective {key}: none selected")),
             Err(error) => {
+                selected = false;
                 output::guard_msg(&format!("effective {key} unavailable: {error}"));
             }
         }
+    }
+    // Building the chain checks each brokkr guard it routes through
+    // (`check_routed`), handshaking the executable reported above.
+    let chain = match (&config_env, selected) {
+        (Err(error), _) => Err(format!("cargo config [env] is unreadable: {error}")),
+        (Ok(_), false) => return,
+        (Ok(config_env), true) => {
+            crate::target_platform::CargoProbe::from_routes(&cwd, env, &files, config_env, &routes)
+                .map(drop)
+                .map_err(|e| e.to_string())
+        }
+    };
+    if let Err(error) = chain {
+        output::guard_msg(&format!("effective compiler chain unavailable: {error}"));
     }
 }
 
@@ -766,12 +779,41 @@ mod tests {
         assert!(is_brokkr_guard(alias.as_os_str(), Some(&alias)));
         assert!(!is_brokkr_guard(other.as_os_str(), Some(&other)));
         assert!(!is_brokkr_guard(OsStr::new("not-brokkr-rustc-guard"), None));
-        // A bare name resolves on the chain's PATH, from the root.
-        let path = std::env::join_paths([&dir]).unwrap();
-        assert_eq!(
-            resolve_routed(OsStr::new("missing-tool"), &dir, Some(&path)).ok(),
-            None
+    }
+
+    #[test]
+    fn a_routed_bare_name_is_looked_up_on_the_forced_config_env_path() {
+        use crate::target_platform::ToolSource;
+        use std::ffi::OsString;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::test_scratch::scratch("guard", "routed_lookup");
+        let tool = dir.join("tool");
+        std::fs::write(&tool, "").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let entries = [crate::rustflags::ConfigEnvEntry {
+            key: "PATH".into(),
+            value: dir.clone().into_os_string(),
+            force: true,
+        }];
+        let env = crate::rustflags::EffectiveEnv::new(&[("PATH", "/nonexistent")]);
+        let route = |config_env| {
+            RoutedWrapper::route(
+                WrapperKind::General,
+                OsString::from("tool"),
+                ToolSource::Environment("RUSTC_WRAPPER"),
+                &dir,
+                env,
+                config_env,
+            )
+        };
+        assert_eq!(route(Ok(&entries)).executable, Ok(tool));
+        assert!(
+            route(Err("bad"))
+                .executable
+                .unwrap_err()
+                .contains("[env] is unreadable")
         );
+        assert!(route(Ok(&[])).executable.is_err());
     }
 
     #[test]

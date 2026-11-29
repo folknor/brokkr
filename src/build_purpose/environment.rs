@@ -35,10 +35,34 @@ pub(crate) fn isolated_dir_env<S: AsRef<OsStr> + ?Sized>(
 /// The worktree's pins for callers that discover artifacts with Cargo's
 /// JSON metadata, which also has to represent the worktree paths as text.
 pub(crate) fn worktree_env(build_root: &Path) -> Result<Vec<(String, String)>, DevError> {
-    let Some(dir) = crate::worktree::isolated_target_dir(build_root)? else {
-        return Ok(Vec::new());
-    };
-    let dir = crate::utf8_path::path_str(&dir)?;
+    match crate::worktree::isolated_target_dir(build_root)? {
+        Some(dir) => pins_for(&dir),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// [`worktree_env`] for workspace metadata, which describes placement but
+/// authorizes no build: a tree whose slot-ness cannot be told (no worktree
+/// container without HOME) gets no pins, so its `target_directory` and
+/// `build_directory` are what its own config gives. Every brokkr build path
+/// needs a command hold, which needs HOME, and pins through the strict
+/// [`worktree_env`] or [`crate::worktree::isolated_target_dir`], so this
+/// answer never places one. Unlocked read-only commands (listing, deps,
+/// `install --names`) keep working without HOME.
+pub(crate) fn metadata_worktree_env(build_root: &Path) -> Result<Vec<(String, String)>, DevError> {
+    let slot = crate::worktree::isolated_target_dir_with(build_root, |origin| {
+        Ok(crate::build::project_info(origin)?.target_dir)
+    })?;
+    match slot {
+        crate::worktree::SlotTarget::Pinned(dir) => pins_for(&dir),
+        crate::worktree::SlotTarget::Ordinary | crate::worktree::SlotTarget::Undetermined(_) => {
+            Ok(Vec::new())
+        }
+    }
+}
+
+fn pins_for(dir: &Path) -> Result<Vec<(String, String)>, DevError> {
+    let dir = crate::utf8_path::path_str(dir)?;
     Ok(isolated_dir_env(dir, |key| std::env::var_os(key))
         .map(|(key, value)| (key.to_owned(), value.to_owned()))
         .collect())
