@@ -163,8 +163,8 @@ pub fn run(args: &CritArgs, detection: Option<&crate::project::Detection>) -> Re
     // The guard exists to catch changes that make a commit hash a lie about
     // what was measured. Check before activation also for untracked local
     // pins that Git cannot verify against HEAD once brokkr moves them.
-    // A `--commit` ref resolves once, in every mode, so the label and the
-    // checkout name the same commit however the ref moves while waiting.
+    // A `--commit` ref resolves once for the checkout and any automatic
+    // measurement label, even if the ref moves while waiting.
     let pinned_commit = args
         .commit
         .as_deref()

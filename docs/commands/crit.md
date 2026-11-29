@@ -78,9 +78,11 @@ lacked, such as a compiler identity the probe could not read then.
 
 ## Baseline names
 
-A clean tree names its baseline after its full Git commit ID. A `--commit`
-ref is resolved once, before brokkr waits for the lock, and that commit ID
-is both the name and the checkout, with `--name` or `--compare` too.
+An automatic baseline name is the full Git commit ID. With `--commit`,
+brokkr resolves the ref once before waiting for the lock and uses that ID
+for the checkout. A measurement saves under that ID by default or under
+`--name LABEL` when you supply a label.
+
 For an automatic name in the live tree, brokkr checks HEAD again after
 reading status and before it starts the build. A different commit ID
 requires a retry.

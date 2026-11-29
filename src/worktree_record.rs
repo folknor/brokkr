@@ -171,16 +171,28 @@ impl Store {
         Ok(())
     }
 
+    /// Load once per worktree use under the command hold. A failed read
+    /// skips both retention and the last-use update.
+    pub fn load_for_use(_lock: &crate::lockfile::LockGuard, project_root: &Path) -> Option<Self> {
+        match Self::load(project_root) {
+            Ok(store) => Some(store),
+            Err(e) => {
+                output::warn(&format!("worktree bookkeeping: {e}"));
+                None
+            }
+        }
+    }
+
     /// Mark a worktree as the most recently used, and persist. The hold is
     /// what makes the read-modify-write safe against another brokkr.
     pub fn touch(
+        &mut self,
         _lock: &crate::lockfile::LockGuard,
         project_root: &Path,
         name: &str,
     ) -> Result<(), DevError> {
-        let mut store = Self::load(project_root)?;
-        store.mark_used(name, SystemTime::now());
-        store.save(project_root)
+        self.mark_used(name, SystemTime::now());
+        self.save(project_root)
     }
 
     /// Give `name` the next use sequence. The wall time is recorded beside
@@ -294,6 +306,7 @@ impl Store {
 /// quietly stopped working is the original problem, and you should not learn
 /// about it from the volume filling up.
 pub fn enforce(
+    store: &mut Store,
     lock: &crate::lockfile::LockGuard,
     project_root: &Path,
     git_root: &Path,
@@ -309,7 +322,6 @@ pub fn enforce(
     // order an eviction here; the save would refuse the link anyway.
     let state = crate::clean::layout::ProjectState::new(project_root);
     state.existing_store_dir(state.root())?;
-    let mut store = Store::load(project_root)?;
     for dir in crate::worktree::checkout_dirs(git_root)? {
         store.prune_missing(&dir);
     }

@@ -61,18 +61,6 @@ Sites: `src/config_parts/compose.rs` (`Walk::visit`).
 The project config walker reads each include to EOF with `read_to_string` before checking its canonical identity. A FIFO with no writer can block startup, and a readable stream with no EOF can grow the read without limit. Canonical path tracking rejects cycles and repeated paths, but the recursive walk also has no depth budget for an acyclic chain. Any new limit must preserve the config contract or receive approval.
 Reported by: config-cli-startup, resurfaced by the CARGO-003 scout (lateral).
 
-## BUG-241 - The worktree build-directory todo describes the old pinning behavior
-
-Sites: `notes/todo.md` (A `--commit` worktree shares a configured cargo build dir), `src/build_purpose/environment.rs` (`isolated_dir_env`, `worktree_env`), `reference/crit.md` (Worktree target isolation).
-The todo says a plain worktree build leaves Cargo's configured intermediate build directory shared with the live checkout. The worktree environment now pins `CARGO_BUILD_BUILD_DIR` alongside `CARGO_TARGET_DIR` when the path is representable by Cargo's build-directory setting. Update the todo to reflect the pin and its remaining path limits.
-Reported by: CARGO-040 scout (L1).
-
-## BUG-242 - A corrupt worktree store produces two warnings on one cut
-
-Sites: `src/context.rs` (worktree cut hook and post-cut bookkeeping), `src/worktree_record.rs` (`enforce`, `Store::touch`).
-On a successful cut, retention and post-cut bookkeeping independently load `worktrees.toml` under the same hold. If the store fails to parse, retention warns and skips eviction. After the cut, bookkeeping reparses the same file and warns again about the same error. Report the shared read failure once while preserving the damaged file and allowing the requested cut.
-Reported by: CARGO-043 scout (L4).
-
 ## BUG-243 - Env can report ordinary target placement inside a worktree when HOME is absent
 
 Sites: `src/worktree.rs` (`slot_checkout`, `isolated_target_dir_with`), `src/env.rs` (`cmd_env`).

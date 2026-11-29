@@ -77,9 +77,3 @@ Reported by: CARGO-005 scout (lateral) and the rustc argument grammar spar.
 Sites: `build.rs` (`launch_helper`), `src/launch/helper_main.rs`, `Cargo.toml` (`[lints.clippy]`).
 The build script invokes rustc directly with `-D warnings` to produce the static, panic-abort helper. Cargo's Clippy pass checks the build script but never checks the standalone helper crate, so the project's cast and complexity denials do not cover the helper's syscall and argument handling. The ELF validation checks the resulting binary, and execution tests cover selected paths. Neither applies the source lint policy.
 Reported by: CARGO-025 scout (L3).
-
-## CARGO-067 - Worktree sibling-link validation has no filesystem fixtures
-
-Sites: `src/worktree.rs` (`furnish`, `sibling_link_present`).
-The path-dependency tests cover lexical escape classification. They do not exercise an occupied sibling name that is a regular entry or a link to the wrong target, or acceptance of an existing relative link to the expected sibling. Add filesystem coverage for these admission decisions so reuse cannot silently begin accepting the wrong sibling checkout.
-Reported by: CARGO-036 scout (L4).

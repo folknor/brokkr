@@ -411,10 +411,10 @@ Eviction obeys four rules:
 project root, written on both create and reuse. The file is safe to delete;
 losing it costs a suboptimal eviction order, never data. A worktree with no
 record sorts as oldest, since treating it as freshest would make it
-permanently un-evictable. A file that exists but doesn't parse is reported as
-an error on every `--commit` run and left untouched: eviction and bookkeeping
-are skipped and the run itself proceeds. brokkr never reads it as empty and
-overwrites it; delete it to recover. A symlink at that path is read through,
+permanently un-evictable. If brokkr cannot read or parse the file during
+worktree preparation, it warns once for that worktree, leaves the file
+untouched and proceeds without eviction or bookkeeping. Delete a damaged
+file to recover. A symlink at that path is read through,
 but a save replaces the link with a regular file and never writes its target.
 A symlinked `.brokkr` fails the save. As with every brokkr store there, the
 directories from `.brokkr` down must be real directories.

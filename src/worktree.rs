@@ -1602,6 +1602,37 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn existing_sibling_entries_must_link_to_the_live_sibling() {
+        let root = crate::test_scratch::scratch("worktree", "sibling_links");
+        let slot = root.join("slot");
+        let destination = root.join("sibling");
+        std::fs::create_dir(&slot).expect("slot directory");
+        std::fs::create_dir(&destination).expect("live sibling");
+        let link = slot.join("sibling");
+
+        assert!(!super::sibling_link_present(&slot, &link, &destination).expect("missing entry"));
+
+        std::fs::write(&link, b"occupied").expect("regular entry");
+        assert!(matches!(
+            super::sibling_link_present(&slot, &link, &destination),
+            Err(crate::error::DevError::Refused(_))
+        ));
+        std::fs::remove_file(&link).expect("remove regular entry");
+
+        let other = root.join("other");
+        std::fs::create_dir(&other).expect("other checkout");
+        std::os::unix::fs::symlink(&other, &link).expect("misdirected link");
+        assert!(matches!(
+            super::sibling_link_present(&slot, &link, &destination),
+            Err(crate::error::DevError::Refused(_))
+        ));
+        std::fs::remove_file(&link).expect("remove misdirected link");
+
+        std::os::unix::fs::symlink("../sibling", &link).expect("relative link");
+        assert!(super::sibling_link_present(&slot, &link, &destination).expect("correct link"));
+    }
+
+    #[test]
     fn porcelain_records_mark_bare_and_reasoned_locks() {
         let mut found = Vec::new();
         for record in [

@@ -32,9 +32,11 @@ and cause saves to overwrite another commit's data. `--compare` takes exact
 stored names and can find an old abbreviated label by revision when its
 prefix uniquely identifies the commit in the repository.
 
-A `--commit` ref resolves to a full ID once, before the lock, in every
-mode, and that ID names the baseline and the checkout, so a ref moving
-during the lock wait cannot label one commit and measure another.
+brokkr resolves a `--commit` ref to a full ID once before the lock and uses
+that ID for the checkout. Automatic measurement naming uses the same ID
+even if the ref moves during the lock wait. A named measurement saves under
+`--name LABEL`. In comparison mode, the checkout supplies the harness and
+the `--compare` arguments select the stored baselines.
 
 Live automatic naming compares full HEAD IDs around the status and policy
 blob reads. It checks HEAD again after the lock wait and bench discovery.
