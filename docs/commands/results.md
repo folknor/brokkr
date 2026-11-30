@@ -540,19 +540,18 @@ its key:
 - `--grep` and `--grep-v` are literal substrings of the run's invocation:
   each element of brokkr's argv, each element of every child's argv, each
   child's environment addition and each captured variable as `NAME=VALUE`.
-- `--param NAME=VALUE` matches a bound param whose value, as the table lists
-  it, is exactly VALUE (see the next paragraph).
+- `--param NAME=VALUE` matches a bound param by shape and keys.
 - `--mode`, `--dataset` and `--meta` have no meaning for a script bench and
   exclude every bench run. With any of these filters, brokkr skips the bench
   store and the results server.
 
-A param's listed value is a scalar's key, a collection's keys joined by `,`
-in bound order (`--param osc=12,10` doesn't match `10,12`), or the empty
-string for an empty collection. `--param` filters what is displayed; it is
-not a pairing identity. A scalar `""` and an empty collection both match
-`NAME=`, and a scalar `a` and a one-key collection both match `NAME=a`. A
-key holding a comma (bound only through `all`) matches like the keys its
-pieces would name.
+Use `--param dataset=denmark` for a scalar key. Use `--param osc=12,10`
+for a collection with those two keys in bound order. Write a JSON array for
+a one-key or empty collection, or when a key contains a comma. For example,
+`--param 'osc=["12,10"]'` matches a collection whose only key is `12,10`,
+and `--param 'osc=[]'` matches an empty collection. Use `--param name=`
+for an empty scalar key, or a JSON string such as `--param 'name="12,10"'`
+for a literal scalar key containing a comma or starting with `[` or `"`.
 
 Each arm of a fan-out is a run of its own, so `--param` picks arms apart.
 `--param` is case-sensitive, since keys are data, and excludes every typed

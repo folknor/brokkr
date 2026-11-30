@@ -359,6 +359,10 @@ pub(super) fn log(
 }
 
 /// `project`'s marks in effect at mark row `through`.
+///
+/// Replay keeps historical reads and append validation on the same fold.
+/// Work grows with operator mark actions. A second persisted view would
+/// need its own revision and recovery rules.
 pub(super) fn view(conn: &Connection, project: &str, through: i64) -> Result<MarkView, StoreError> {
     let mut view = MarkView::default();
     for request in log(conn, project, through)? {

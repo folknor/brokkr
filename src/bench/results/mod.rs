@@ -43,7 +43,7 @@ pub(crate) struct BenchFilter {
     pub(crate) bench: Option<String>,
     pub(crate) env: Vec<(String, String)>,
     /// `--param NAME=VALUE`.
-    pub(crate) params: Vec<(String, String)>,
+    pub(crate) params: Vec<(String, store::ParamMatch)>,
     pub(crate) grep: Vec<String>,
     pub(crate) grep_v: Vec<String>,
     /// A filter no bench run can answer (`--mode`, `--dataset`, `--meta`)
@@ -130,6 +130,8 @@ fn mismatched(client: &super::remote::Client, asked: &str, answer: &wire::Answer
 }
 
 fn require_prefix(value: &str, what: &str) -> Result<(), DevError> {
+    // A literal that cannot name a stored identifier gets an empty result.
+    // Empty CLI input is special because it would select every identifier.
     if value.is_empty() {
         return Err(DevError::Usage(format!(
             "an empty {what} prefix would match every run; give at least one digit"
@@ -545,7 +547,9 @@ impl BenchReader {
             )?;
             // With children, every run: what the pairing key leaves out and
             // a pair names (each child's executable and page-cache
-            // preparation) lives on them, whatever the run's class.
+            // preparation) lives on them, whatever the run's class. Loading
+            // one run at a time reuses the same revision-independent read
+            // for immutable runs on both backends.
             let runs = self.load(&selection.uuids, true)?;
             Ok((runs, selection))
         };
@@ -601,7 +605,7 @@ fn hidden_detail(kind: &str, origin: &store::MarkOrigin) -> String {
     )
 }
 
-/// A param's value as the table lists it and `--param` matches it: its keys
+/// A param's value as the table lists it and the summary prints it: its keys
 /// joined by `,` in bound order.
 pub(crate) fn param_value(param: &store::BoundParam) -> String {
     param

@@ -50,6 +50,9 @@ impl ResultsDb {
         let read = |conn: &rusqlite::Connection| {
             let mut rows_a = query_commit_filtered(console, conn, &sql, a, &params)?;
             let mut rows_b = query_commit_filtered(console, conn, &sql, b, &params)?;
+            // Comparison uses captured metadata and child evidence from both
+            // complete sides. Per-row loads reuse the ordinary typed decoder
+            // on this local connection.
             for row in rows_a.iter_mut().chain(rows_b.iter_mut()) {
                 load_children(conn, row)?;
             }

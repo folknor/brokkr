@@ -30,7 +30,7 @@ pub(crate) use server::WIRE_SERVER_POLICIES;
 pub use server::{MAX_REQUEST_BYTES, PATH, Reply, serve};
 
 /// The protocol both sides speak. A request naming another is refused.
-pub const PROTOCOL_VERSION: u32 = 15;
+pub const PROTOCOL_VERSION: u32 = 16;
 
 /// The header carrying [`PROTOCOL_VERSION`], on every request and on every
 /// answer the server itself writes.
@@ -383,4 +383,5 @@ pub(crate) const SHIPPED_PROTOCOLS: &[&str] = &[
     "74b2f8d079082cd82de8026d8988a1aa",
     "8126a1d80b1a61905f62ba4c702d55d8",
     "54d4f8158b9e426b61783f1855bc4f7b",
+    "1cc1d83077df7b214cacff9ce8f63be3",
 ];

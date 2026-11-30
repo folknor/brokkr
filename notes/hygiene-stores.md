@@ -19,13 +19,6 @@ Findings from the hygiene hunt: values with more than one owner, and assumptions
 
 ## Results server and wire
 
-## STORE-016 - Query and response sizes are unbounded
-
-Sites: `src/bench/remote.rs`, `src/bench/store/list.rs`, `src/bench/results/mod.rs`, `src/bin/results_server/http.rs`, `src/bench/store/marks.rs`, `src/db/query.rs`, `src/db/compare.rs`, `src/db/migrate.rs`, `src/history.rs`.
-Client reads set the body limit to `u64::MAX`, error replies included. The server materialises and serialises entire replies. `--limit` applies after all UUIDs are selected. Comparison fetches every matching run with children before pairing, one round trip per run. Marks are replayed for selection and append. A worker keeps running a job after the caller's wait expires. Typed UUID lookup chunks by 250 with an unchecked number of extra binds and truncates after merging. Historical migrations collect whole tables. `history --all` builds all output in memory. `--param` flattens keys with commas so different collections can match one string. CLI prefix validation only rejects empty, while wire requests can omit filters.
-Enforcement: row, byte and execution budgets on server operations, revision-pinned pagination, typed identifiers and prefixes in both backends, and a structured param filter.
-Reported by: bench, results-server-and-stores, host-fs-output.
-
 ## Typed stores and history
 
 ## Sidecar capture

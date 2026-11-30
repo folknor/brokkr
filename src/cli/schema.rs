@@ -9,8 +9,7 @@
 //! structs each `Args` impl builds its own arguments in its own frame.
 
 use super::validation::{
-    validate_env_kv, validate_meta_filter, validate_param_filter, validate_since,
-    validate_test_name,
+    parse_param_filter, validate_env_kv, validate_meta_filter, validate_since, validate_test_name,
 };
 use clap::{ArgGroup, Args, Parser, Subcommand};
 
@@ -1128,11 +1127,11 @@ pub(crate) struct ResultsCmd {
     pub(crate) env: Vec<String>,
 
     /// Filter script-bench runs by a bound param, NAME=VALUE (multiple
-    /// allowed, AND semantics). VALUE is the param's value as the table
-    /// lists it: a collection's keys joined by `,` in bound order.
+    /// allowed, AND semantics). Use a key or JSON string for a scalar,
+    /// and comma-separated keys or a JSON array for an ordered collection.
     /// Typed rows carry no params, so this excludes all of them.
-    #[arg(long, value_parser = validate_param_filter)]
-    pub(crate) param: Vec<String>,
+    #[arg(long, value_parser = parse_param_filter)]
+    pub(crate) param: Vec<(String, crate::bench::store::ParamMatch)>,
 
     /// Substring match against the run's invocation: the subprocess
     /// invocation (`cli_args`), the brokkr invocation (`brokkr_args`), or a

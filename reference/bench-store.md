@@ -723,7 +723,7 @@ project, and selects by:
 - commit prefix, of the full sha
 - bench substring, matched against the run's resolved name (Marks)
 - captured env
-- a bound param's value, its keys joined by `,` in bound order
+- a bound param's shape and exact keys in bound order
 - literal invocation terms: brokkr's argv, every child's argv and
   environment additions, and the captured env, each element matched as
   stored rather than as JSON text
@@ -735,7 +735,12 @@ Hidden runs are left out unless `hidden` is set. A uuid lookup sets it, so
 a hidden run is still found by its uuid. `Store::select` answers a
 `Selection`: the uuids, the revision it was made at, and the `MarkView` in
 effect there, which a reader resolves every run it shows against.
-`has_runs` and `elsewhere` count every run, hidden or not.
+`has_runs` and `elsewhere` count every run, hidden or not. A selection with
+omitted prefixes can list the whole project. Prefixes are literal strings so
+short and nonmatching probes can use the same lookup. The client caps table
+and lookup display after selection, preserving the exact candidate count.
+Comparisons need both candidate sets before pairing. This keeps the whole
+set under one revision without a separate pagination contract.
 
 Every listing is in one total order, newest first by `started_unix_ms` then
 uuid, never by insertion, since a publication may arrive late or be
@@ -745,7 +750,8 @@ read only on request.
 
 Two runs pair when their stored pairing keys are equal. The algorithm tag is
 inside the key, so rows of two algorithms never match; a reader that needs
-the tag reads it from the key.
+the tag reads it from the key. Comparison reads one immutable run at a time
+through the same local or remote run lookup, including child evidence.
 
 ## On the wire
 
@@ -786,7 +792,11 @@ in place rather than being buffered to find its tag. The kinds:
   as in Marks above.
 - `marks`: a project, answered with its log.
 
-Protocol 15 answers a successful publication with
+Protocol 16 encodes each `RunFilter.params` entry as a pair of a name and
+either a JSON string for a scalar or an ordered array of strings for a
+collection. A scalar and a one-key collection are distinct filters.
+
+The server answers a successful publication with
 `{"published":{"uuid":UUID,"outcome":"stored"}}`, or `already_stored` on
 replay. The `marked` answer uses the same shape with the mark UUID and
 `applied` or `already_applied`.

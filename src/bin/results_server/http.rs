@@ -234,6 +234,8 @@ fn reply(shared: &Shared, id: u64, code: StatusCode, answer: Reply) -> Response<
             kind.name()
         ));
     }
+    // Send the complete serialized reply so a successful read preserves
+    // all requested evidence. Connection admission limits concurrent replies.
     respond(code, answer.body)
 }
 
@@ -392,7 +394,8 @@ async fn read_body(body: Incoming, length: u64, timeout: Duration) -> Result<Byt
 
 /// Queue a body for the worker and wait for its reply until the job's
 /// deadline. However this future ends, its `Waiting` withdraws a job that has
-/// not started.
+/// not started. A claimed job owns admission until it finishes, which lets
+/// a write reach its normal transaction outcome after the caller times out.
 pub(crate) async fn submit(shared: &Shared, id: u64, body: Bytes, admission: Admission) -> Reply {
     match shared
         .queue

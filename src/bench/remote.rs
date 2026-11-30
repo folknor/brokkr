@@ -311,8 +311,10 @@ fn answer(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u32>().ok());
     let current = protocol == Some(wire::PROTOCOL_VERSION) && protocols.next().is_none();
-    let body = if read_refusal {
-        // Read requests can return a whole run and its evidence.
+    let body = if status == 200 && read_refusal {
+        // Successful store reads can return a whole run and its evidence.
+        // A fixed cap could make locally readable history inaccessible remotely.
+        // Refusals use the transport's default cap since they carry diagnostics.
         response
             .body_mut()
             .with_config()

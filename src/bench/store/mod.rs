@@ -53,7 +53,7 @@ pub use document::{
     STDERR_TAIL_BYTES, Sample, SidecarCounts, SinkEnd, StderrCapture, StderrTail,
 };
 pub use error::StoreError;
-pub use list::{RunFilter, Selection, StoredRun};
+pub use list::{ParamMatch, RunFilter, Selection, StoredRun};
 pub use marks::{Mark, MarkOrigin, MarkRequest, MarkView, Marked, Revision};
 pub use schedule::{Axis, MAX_ROUNDS, MAX_SLOTS, Phase, Plan, Schedule, Slot, position};
 

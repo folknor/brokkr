@@ -1,5 +1,7 @@
 //! Parse-time validation of command-line values.
 
+use crate::bench::store::ParamMatch;
+
 /// Validate `--meta key=value`: must contain exactly one `=`. Both sides may
 /// be empty (the empty-value case is legitimate for filtering rows where the
 /// stored value is the empty string).
@@ -12,16 +14,21 @@ pub(super) fn validate_meta_filter(s: &str) -> Result<String, String> {
     Ok(s.to_owned())
 }
 
-/// Validate `results --param NAME=VALUE`: a non-empty NAME before the first
-/// `=` (a param name holds none), then VALUE, which may hold `=` itself
-/// since a plain param's key is any string.
-pub(super) fn validate_param_filter(s: &str) -> Result<String, String> {
-    match s.split_once('=') {
-        Some((name, _)) if !name.is_empty() => Ok(s.to_owned()),
-        _ => Err(format!(
-            "expected NAME=VALUE with a non-empty NAME, got '{s}' (use --param NAME=VALUE)"
-        )),
-    }
+/// Parse an exact bound param match from `results --param NAME=VALUE`.
+pub(super) fn parse_param_filter(s: &str) -> Result<(String, ParamMatch), String> {
+    let (name, value) = s
+        .split_once('=')
+        .filter(|(name, _)| !name.is_empty())
+        .ok_or_else(|| format!("expected NAME=VALUE with a non-empty NAME, got '{s}'"))?;
+    let value = match value.as_bytes().first() {
+        Some(b'[' | b'"') => serde_json::from_str(value)
+            .map_err(|_| "expected a JSON string or an array of strings after '='".to_owned())?,
+        _ if value.contains(',') => {
+            ParamMatch::Collection(value.split(',').map(str::to_owned).collect())
+        }
+        _ => ParamMatch::Scalar(value.to_owned()),
+    };
+    Ok((name.to_owned(), value))
 }
 
 /// Validate `--env KEY=VALUE` for `brokkr clippy`: exactly one `=`, a
@@ -145,6 +152,45 @@ mod tests {
 
     fn parse(argv: impl IntoIterator<Item = &'static str>) -> Result<Cli, clap::Error> {
         Cli::try_parse_from(argv)
+    }
+
+    #[test]
+    fn results_param_filters_preserve_binding_shape() {
+        let parsed = parse([
+            "brokkr",
+            "results",
+            "--param",
+            "osc=12,10",
+            "--param",
+            r#"single=["12,10"]"#,
+            "--param",
+            r#"scalar="12,10""#,
+            "--param",
+            "none=[]",
+            "--param",
+            "empty=",
+        ])
+        .unwrap();
+        let Command::Results(command) = parsed.command else {
+            panic!("expected results command");
+        };
+        assert_eq!(
+            command.param,
+            vec![
+                (
+                    "osc".into(),
+                    ParamMatch::Collection(vec!["12".into(), "10".into()])
+                ),
+                (
+                    "single".into(),
+                    ParamMatch::Collection(vec!["12,10".into()])
+                ),
+                ("scalar".into(), ParamMatch::Scalar("12,10".into())),
+                ("none".into(), ParamMatch::Collection(vec![])),
+                ("empty".into(), ParamMatch::Scalar(String::new())),
+            ]
+        );
+        assert!(parse(["brokkr", "results", "--param", "osc=[12]"]).is_err());
     }
 
     /// `brokkr bench --dry-run` reads only, so it takes no lock and writes no

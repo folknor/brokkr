@@ -604,13 +604,6 @@ fn run_project(
                 // clap rejects an explicit --top or --limit beside --json.
                 return results_cmd::cmd_results_json(console, dev_config, project.name(), prefix);
             }
-            let params = param
-                .iter()
-                .filter_map(|s| {
-                    s.split_once('=')
-                        .map(|(name, value)| (name.to_owned(), value.to_owned()))
-                })
-                .collect();
             let filter = crate::db::QueryFilter {
                 commit,
                 command,
@@ -648,7 +641,7 @@ fn run_project(
             let rq = ResultsQuery {
                 view,
                 filter,
-                params,
+                params: param,
                 top,
                 hidden,
                 project: project.name().to_owned(),

@@ -32,7 +32,9 @@ first file stays pinned while brokkr pins the second. SQLite must acquire
 exclusive locks on every changed file before it can commit a deletion.
 A reader that can't acquire a consistent snapshot reports the SQLite
 error. A typed comparison reads both commits and their children in the
-same snapshot.
+same snapshot. It reads both candidate sets before applying the pair
+limit. Typed UUID lookup counts each chunk and merges its newest rows
+before loading children, retaining the overall newest rows and exact count.
 
 For older schemas, `src/db/store.rs` uses SQLite's backup API to copy
 the pinned database into memory and runs the migrations there. Results v9
@@ -41,7 +43,9 @@ pre-v9 files with embedded sidecar rows, including partial table sets.
 The split store has no columns for the embedded summary metrics, and
 the embedded writer kept the best-run index only in its console output.
 For rows from before UUIDs, both paths derive the same IDs from the stored
-run identity so a preview can select them for deletion.
+run identity so a preview can select them for deletion. Migration steps
+that collect rows do so before rewriting those rows on the same connection.
+This keeps the traversal stable for one-time local schema upgrades.
 
 Forced invalidation checks both database names before recovery or deletion.
 It requires a real project state directory and single-link regular database
@@ -103,6 +107,8 @@ copies. Visual queries also import legacy rows there, even when the
 destination is missing or already on the current schema. Only a writable
 visual command persists the import. A bench warns if it can't read the
 previous command for provenance and still records its start time.
+The default history listing limits rows in SQL. `history --all` collects
+the full selection so it can align columns across the listing.
 
 ## Child supervisor
 

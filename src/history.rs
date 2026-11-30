@@ -321,6 +321,9 @@ impl HistoryDb {
             format!(" WHERE {}", clauses.join(" AND "))
         };
 
+        // The default query limits rows in SQL. The explicit --all view
+        // collects the selected history so the formatter can size columns
+        // across the whole result before printing.
         let limit = if filter.all {
             String::new()
         } else {

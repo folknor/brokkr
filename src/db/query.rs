@@ -45,8 +45,10 @@ impl ResultsDb {
             return Ok((Vec::new(), 0));
         }
 
-        // Keep the placeholder count comfortably below SQLite's variable
-        // limit even when a very short prefix names many UUIDs.
+        // Chunk the UUIDs that a short prefix can expand into. SQLite checks
+        // the remaining, operator-supplied filter binds when preparing SQL.
+        // Each chunk contributes at most its newest limit rows. Merge before
+        // loading children to keep the global newest rows and exact count.
         let mut total = 0usize;
         let mut selected = Vec::new();
         for chunk in ids.chunks(250) {

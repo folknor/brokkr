@@ -425,6 +425,10 @@ fn env_param_and_grep_filters_reach_every_invocation_source() {
         param(true, &[("12", Some("aa")), ("10", Some("bb"))]),
     );
     many.params.insert("none".into(), param(true, &[]));
+    env.params
+        .insert("osc".into(), param(true, &[("12,10", None)]));
+    env.params
+        .insert("none".into(), param(false, &[("", None)]));
     publish(&path, &[env, many]);
     let reader = reader(&path);
     let by = |f: BenchFilter| benches(&reader.table(&f).unwrap().runs);
@@ -436,15 +440,30 @@ fn env_param_and_grep_filters_reach_every_invocation_source() {
         }),
         vec![("cat".into(), 1_000)]
     );
-    // A collection matches in bound order, and an empty one as "".
-    let param = |name: &str, value: &str| BenchFilter {
-        params: vec![(name.into(), value.into())],
+    use super::store::ParamMatch::{Collection, Scalar};
+    let param = |name: &str, value| BenchFilter {
+        params: vec![(name.into(), value)],
         ..filter()
     };
-    assert_eq!(by(param("osc", "12,10")).len(), 1);
-    assert!(by(param("osc", "10,12")).is_empty());
-    assert_eq!(by(param("none", "")).len(), 1);
-    assert_eq!(by(param("dataset", "denmark")).len(), 2);
+    assert_eq!(
+        by(param("osc", Collection(vec!["12".into(), "10".into()]))),
+        vec![("merge".into(), 2_000)]
+    );
+    assert_eq!(
+        by(param("osc", Collection(vec!["12,10".into()]))),
+        vec![("cat".into(), 1_000)]
+    );
+    assert!(by(param("osc", Collection(vec!["10".into(), "12".into()]))).is_empty());
+    assert_eq!(
+        by(param("none", Collection(vec![]))),
+        vec![("merge".into(), 2_000)]
+    );
+    assert_eq!(
+        by(param("none", Scalar(String::new()))),
+        vec![("cat".into(), 1_000)]
+    );
+    assert_eq!(by(param("dataset", Scalar("denmark".into()))).len(), 2);
+    assert!(by(param("dataset", Collection(vec!["denmark".into()]))).is_empty());
 
     let grep = |terms: &[&str], not: &[&str]| {
         by(BenchFilter {

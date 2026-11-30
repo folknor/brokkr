@@ -161,6 +161,10 @@ them:
   `compare_sides` needs every candidate before pairing. So a small `run`
   request can produce a large answer. The connection cap and deadline bound
   how many answers are in flight and for how long, not their size.
+  This preserves complete evidence for successful reads, including runs
+  readable locally that would exceed a fixed response cap. The client
+  uses its HTTP transport's default body cap for error diagnostics. Keep
+  the service on the private network described in [deployment](../docs/results-server.md).
 - The wait bounds a caller's wait, not the work: a running job holds the
   worker until it finishes. `BUSY_TIMEOUT` (5s) bounds SQLite's lock
   waits, not an insert or a read.

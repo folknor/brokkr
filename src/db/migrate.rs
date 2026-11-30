@@ -8,6 +8,11 @@ use super::types::DEFAULT_PROJECT;
 use crate::error::DevError;
 use crate::run_invocation::{QUALIFIED_ARM_KEY_TAG, historical_arm_key, qualified_arm_key};
 
+// The collecting migrations snapshot the rows a step will rewrite before
+// updating them on the same connection. These are one-time upgrades of
+// local history and run within the schema transaction; paging them would
+// need a stable traversal through rows whose values the step changes.
+
 /// Current schema version. Increment when adding new migrations.
 pub(super) const SCHEMA_VERSION: i64 = 27;
 

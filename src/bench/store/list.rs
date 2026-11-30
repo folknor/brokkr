@@ -11,6 +11,14 @@ use super::document::RunDocument;
 use super::marks::{self, MarkView, Revision};
 use super::search::{CommitPrefix, Substring};
 
+/// The exact shape and ordered keys of a bound param.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ParamMatch {
+    Scalar(String),
+    Collection(Vec<String>),
+}
+
 /// Which runs a listing selects. Every condition ANDs; an empty filter
 /// selects every run of the project.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,9 +36,8 @@ pub struct RunFilter {
     pub bench: Option<String>,
     /// A captured environment variable with exactly this value.
     pub env: Vec<(String, String)>,
-    /// A bound param whose value as listed (its keys joined by `,` in bound
-    /// order) equals this exactly.
-    pub params: Vec<(String, String)>,
+    /// A bound param with exactly this shape and these ordered keys.
+    pub params: Vec<(String, ParamMatch)>,
     /// Each term appears literally in the run's invocation: an element of
     /// brokkr's argv, an element of any child's argv, a child's environment
     /// addition or a captured variable as `NAME=VALUE`.
@@ -114,6 +121,10 @@ pub(super) fn select(
     filter: &RunFilter,
     at: Option<Revision>,
 ) -> Result<Selection, StoreError> {
+    // Select returns the complete UUID set for lookup counts and pairing.
+    // The reader caps display and loads children only for the view it needs.
+    // Omitted prefixes deliberately select across the project. Present
+    // prefixes are literal strings, including those that match no identifier.
     // A deferred transaction: its first read fixes the snapshot every later
     // read here shares. Dropped, it rolls back, on every path.
     let tx = conn.unchecked_transaction()?;
@@ -180,12 +191,19 @@ fn candidates(
     }
     for (name, value) in &filter.params {
         let k = bind(&mut params, name.clone());
-        let v = bind(&mut params, value.clone());
+        let (many, keys) = match value {
+            ParamMatch::Scalar(key) => (0, std::slice::from_ref(key)),
+            ParamMatch::Collection(keys) => (1, keys.as_slice()),
+        };
+        // Both encoders emit compact JSON strings. The array preserves key
+        // boundaries and order, including commas and empty keys.
+        let v = bind(&mut params, serde_json::to_string(keys)?);
         clauses.push(format!(
             "EXISTS (SELECT 1 FROM run_params p WHERE p.run_id = runs.id AND p.name = ?{k}
-                     AND COALESCE((SELECT group_concat(v.key, ',' ORDER BY v.position)
-                                   FROM run_param_values v
-                                   WHERE v.run_id = p.run_id AND v.name = p.name), '') = ?{v})"
+                     AND p.many = {many}
+                     AND (SELECT json_group_array(v.key ORDER BY v.position)
+                          FROM run_param_values v
+                          WHERE v.run_id = p.run_id AND v.name = p.name) = ?{v})"
         ));
     }
     for term in &filter.grep {

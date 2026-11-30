@@ -443,7 +443,16 @@ fn frozen_filter() -> RunFilter {
         commit_prefix: None,
         bench: Some("cat".into()),
         env: vec![("A".into(), "1".into())],
-        params: vec![("osc".into(), "12,10".into())],
+        params: vec![
+            (
+                "osc".into(),
+                super::store::ParamMatch::Collection(vec!["12".into(), "10".into()]),
+            ),
+            (
+                "dataset".into(),
+                super::store::ParamMatch::Scalar("denmark".into()),
+            ),
+        ],
         grep: vec!["--jobs".into()],
         grep_v: Vec::new(),
         with_result: true,
