@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::error::{DevError, LockError};
+use crate::lock_service::termination::Permit;
 use crate::lockfile;
 use crate::lockfile::schema::{Identity, RecordedProcess, Scope};
 use crate::output;
@@ -753,7 +754,7 @@ fn kill_graceful(console: &ConsoleSession, info: &lockfile::LockInfo) -> Result<
     } else {
         "the holder records no control socket".to_owned()
     };
-    // No answer (no socket, or a stopped holder): the numeric path,
+    // No answer (no socket, or a stopped holder): the direct path,
     // only where the recorded PID means the same thing here.
     if !info.identity.host.shares_namespace() {
         return Err(refuse_kill(&format!(
@@ -761,8 +762,13 @@ fn kill_graceful(console: &ConsoleSession, info: &lockfile::LockInfo) -> Result<
              verify"
         )));
     }
-    let holder = preflight_holder(info).map_err(|why| refuse_kill(&why))?;
-    match signal_target(&holder, libc::SIGTERM) {
+    let delivery = {
+        let Some(stop) = claim_stop(console, info)? else {
+            return Ok(());
+        };
+        stop.holder.process.send_signal(libc::SIGTERM)
+    };
+    match delivery {
         Ok(true) => console.lock_msg(&format!(
             "SIGTERM sent to brokkr PID {}, cleanup in progress: {label}",
             info.pid(),
@@ -779,6 +785,67 @@ fn kill_graceful(console: &ConsoleSession, info: &lockfile::LockInfo) -> Result<
         }
     }
     Ok(())
+}
+
+struct ClaimedStop {
+    _permit: Permit,
+    info: lockfile::LockInfo,
+    holder: KillTarget,
+}
+
+/// Pin the acquisition before opening signal targets. Service retirement
+/// takes the same exclusion before the holder can leave this acquisition.
+/// The fresh record must still name the scope and generation selected by
+/// the caller. Use its current set of tracked children for preflight.
+fn claim_stop(
+    console: &ConsoleSession,
+    info: &lockfile::LockInfo,
+) -> Result<Option<ClaimedStop>, DevError> {
+    let id = info
+        .acq_id
+        .as_ref()
+        .ok_or_else(|| refuse_kill("the holder records no acquisition ID"))?;
+    let state = lockfile::layout()?.directory(false)?;
+    let permit = Permit::claim(&state, id);
+    let current = lockfile::status()?;
+    if lockfile::confirms_release(current.as_ref(), Some(id)) {
+        drop(permit);
+        console.lock_msg(&format!(
+            "the holder already released the lock: {}",
+            holder_stop_label(info)
+        ));
+        return Ok(None);
+    }
+    let permit = permit
+        .map_err(|error| {
+            refuse_kill(&format!(
+                "cannot claim acquisition {} for a direct stop ({error})",
+                id.as_str()
+            ))
+        })?
+        .ok_or_else(|| refuse_kill("the holder's termination file has no live owner"))?;
+    let current = current
+        .filter(|current| {
+            current.acq_id.as_ref() == Some(id)
+                && current.process_identity() == info.process_identity()
+                && current.identity.scope == info.identity.scope
+        })
+        .ok_or_else(|| refuse_kill("the acquisition could not be confirmed after claiming it"))?;
+    let holder = preflight_holder(&current).map_err(|why| refuse_kill(&why))?;
+    // The permit blocks retirement, but the holder can still die. Confirm
+    // its ownership after opening the pidfd so a PID reused during preflight
+    // cannot replace it.
+    let active = permit.owner_is_active().map_err(|error| {
+        refuse_kill(&format!("cannot recheck the holder's termination file ({error})"))
+    })?;
+    if !active {
+        return Err(refuse_kill("the holder exited during preflight"));
+    }
+    Ok(Some(ClaimedStop {
+        _permit: permit,
+        info: current,
+        holder,
+    }))
 }
 
 /// A `stop` reached the holder but no answer came back, so it may well have
@@ -817,6 +884,9 @@ fn stop_unconfirmed(
 /// SIGSTOP the holder, SIGKILL its recorded children, everything beneath it,
 /// then the holder. Callers have checked `ProcessScope::shares_namespace`.
 fn hard_kill(console: &ConsoleSession, info: &lockfile::LockInfo) -> Result<(), DevError> {
+    let Some(stop) = claim_stop(console, info)? else {
+        return Ok(());
+    };
     // Preflight every advertised target: verify identity, open and retain a
     // pidfd (pinning the process generation for the whole operation, PG
     // leaders included), re-verify. Any failure refuses the whole hard kill
@@ -824,9 +894,32 @@ fn hard_kill(console: &ConsoleSession, info: &lockfile::LockInfo) -> Result<(), 
     // gone (see `provably_gone`), which is skipped: a wedged holder keeps a
     // slot whose process has exited, and refusing on it would leave exactly
     // the holder `--hard` exists for unkillable.
-    let holder = preflight_holder(info).map_err(|why| refuse_kill(&why))?;
-    let (targets, leaderless) = preflight_recorded(console, info)?;
-    hard_kill_signal(console, info, &holder, &targets, leaderless)
+    let mut report = HardKillReport::default();
+    let (targets, leaderless) = preflight_recorded(&stop.info, &mut report.messages)?;
+    hard_kill_signal(&stop, &targets, leaderless, &mut report);
+    // Output can block. Release the acquisition before printing anything.
+    drop(stop);
+    for detail in report.details {
+        console.detail(&detail);
+    }
+    for message in report.messages {
+        console.lock_msg(&message);
+    }
+    if report.failures.is_empty() {
+        Ok(())
+    } else {
+        Err(DevError::Lock(LockError::from(format!(
+            "the hard kill encountered errors:\n{}",
+            report.failures.join("\n")
+        ))))
+    }
+}
+
+#[derive(Default)]
+struct HardKillReport {
+    messages: Vec<String>,
+    details: Vec<String>,
+    failures: Vec<String>,
 }
 
 /// A recorded process (role, pid, start) whose group may outlive it.
@@ -835,8 +928,8 @@ type Leaderless = (&'static str, u32, crate::process::StartTicks);
 /// Preflights every recorded child and mock, returning the live targets and
 /// the recorded processes whose group may still have members.
 fn preflight_recorded(
-    console: &ConsoleSession,
     info: &lockfile::LockInfo,
+    messages: &mut Vec<String>,
 ) -> Result<(Vec<KillTarget>, Vec<Leaderless>), DevError> {
     let recorded = info
         .children
@@ -870,7 +963,7 @@ fn preflight_recorded(
             .push(preflight_identity(role, pid, identity, boot).map_err(|why| refuse_kill(&why))?);
     }
     for (role, pid) in skipped {
-        console.lock_msg(&format!(
+        messages.push(format!(
             "{role} PID {pid}: recorded process is gone (exited or PID reused); skipped"
         ));
     }
@@ -878,18 +971,21 @@ fn preflight_recorded(
 }
 
 fn hard_kill_signal(
-    console: &ConsoleSession,
-    info: &lockfile::LockInfo,
-    holder: &KillTarget,
+    stop: &ClaimedStop,
     targets: &[KillTarget],
     mut leaderless: Vec<Leaderless>,
-) -> Result<(), DevError> {
-    console.lock_msg(&format!("hard stop target: {}", holder_stop_label(info)));
+    report: &mut HardKillReport,
+) {
+    let info = &stop.info;
+    let holder = &stop.holder;
+    report
+        .messages
+        .push(format!("hard stop target: {}", holder_stop_label(info)));
     // Freeze brokkr first, so it cannot start anything new (the next sweep,
     // a respawned mock) while its tree is being taken down.
     // Keep failures for the final report after every target has been tried.
-    let mut failed = Vec::new();
-    match signal_target(holder, libc::SIGSTOP) {
+    let failed = &mut report.failures;
+    match holder.process.send_signal(libc::SIGSTOP) {
         Err(e) => {
             failed.push(format!("SIGSTOP brokkr PID {}: {e}", info.pid()));
         }
@@ -904,7 +1000,7 @@ fn hard_kill_signal(
     }
     // Capture the whole tree before killing any recorded child. Those
     // signals can reparent a descendant that left its parent's group.
-    let initial = hard_kill_census(holder, &mut failed);
+    let initial = hard_kill_census(holder, failed);
     let recorded: HashSet<_> = targets
         .iter()
         .map(|target| target.process.identity())
@@ -923,20 +1019,20 @@ fn hard_kill_signal(
     // (and anyone peeking at `brokkr lock` sees stale state pointing at a
     // live child with no owner).
     for target in targets {
-        let delivery = signal_target(target, libc::SIGKILL);
-        let kind = if target.group.is_some() { "PG" } else { "PID" };
+        let (delivery, group_sent) = kill_recorded_target(target);
+        let kind = if group_sent { "PG" } else { "PID" };
         // Undelivered, or delivered to the leader alone (its pgid lookup was
         // lost, or it leads no group): either way no group signal went out,
         // so the member sweep covers its group once it is gone. A process
         // that led no group leaves no members carrying its pid as pgid.
-        if !matches!(delivery, Ok(true)) || target.group.is_none() {
+        if !group_sent {
             leaderless.push((target.role, target.pid, target.process.identity().start()));
         }
         report_kill_delivery(
-            console,
             &format!("SIGKILL {} {kind} {}", target.role, target.pid),
             &delivery,
-            &mut failed,
+            &mut report.messages,
+            failed,
         );
     }
     // Then everything else beneath brokkr. The recorded child is only the
@@ -946,18 +1042,15 @@ fn hard_kill_signal(
     // later forks and include descendants that reparented after the first
     // census. A process that escaped before a census saw it needs separate
     // ownership evidence, such as the group sweep below.
-    let first_census = hard_kill_census(holder, &mut failed);
+    let first_census = hard_kill_census(holder, failed);
     let still_beneath: HashSet<_> = first_census.iter().map(|row| row.identity).collect();
     retained.retain(|identity| !still_beneath.contains(identity));
     retained.extend(first_census.into_iter().map(|row| row.identity));
-    let mut swept = hard_kill_descendants(retained, &mut failed);
-    let second_census = hard_kill_census(holder, &mut failed);
-    swept += hard_kill_descendants(
-        second_census.into_iter().map(|row| row.identity),
-        &mut failed,
-    );
+    let mut swept = hard_kill_descendants(retained, failed);
+    let second_census = hard_kill_census(holder, failed);
+    swept += hard_kill_descendants(second_census.into_iter().map(|row| row.identity), failed);
     if swept > 0 {
-        console.lock_msg(&format!(
+        report.messages.push(format!(
             "SIGKILL sent to {} beneath brokkr",
             output::count(swept, "process")
         ));
@@ -965,29 +1058,23 @@ fn hard_kill_signal(
     leaderless.extend(unrecorded_leaders);
     // Give all known leaders both descendant passes to stop them before
     // looking for reparented members. Both member scans cover every group.
-    kill_leaderless_groups(console, info, leaderless, &mut failed);
+    kill_leaderless_groups(info, leaderless, report);
     report_kill_delivery(
-        console,
         &format!("SIGKILL brokkr PID {}", info.pid()),
-        &signal_target(holder, libc::SIGKILL),
-        &mut failed,
+        &holder.process.send_signal(libc::SIGKILL),
+        &mut report.messages,
+        &mut report.failures,
     );
-    console.lock_msg("follow up with `brokkr clean` to wipe scratch");
-    if failed.is_empty() {
-        Ok(())
-    } else {
-        Err(DevError::Lock(LockError::from(format!(
-            "the hard kill encountered errors:\n{}",
-            failed.join("\n")
-        ))))
-    }
+    report
+        .messages
+        .push("follow up with `brokkr clean` to wipe scratch".into());
 }
 
 fn hard_kill_census(
     holder: &KillTarget,
     failed: &mut Vec<String>,
 ) -> Vec<crate::shutdown::Descendant> {
-    match crate::shutdown::descendants(holder.process.identity()) {
+    match pinned_descendants(&holder.process) {
         Ok(targets) => targets,
         Err(error) => {
             failed.push(format!(
@@ -997,6 +1084,21 @@ fn hard_kill_census(
             Vec::new()
         }
     }
+}
+
+/// A census joins parent links by PID. Discard it if the pinned root exits
+/// during the walk, when its number could start naming another parent.
+fn pinned_descendants(
+    root: &crate::process::VerifiedProcess,
+) -> std::io::Result<Vec<crate::shutdown::Descendant>> {
+    if root.has_exited()? {
+        return Ok(Vec::new());
+    }
+    let targets = crate::shutdown::descendants(root.identity())?;
+    if root.has_exited()? {
+        return Ok(Vec::new());
+    }
+    Ok(targets)
 }
 
 fn hard_kill_descendants(
@@ -1131,10 +1233,9 @@ fn provably_gone(info: &lockfile::LockInfo, process: RecordedProcess) -> bool {
 /// re-read before the signal, so PID reuse during the walk cannot redirect
 /// it. Two sweeps can catch a member forked during the first walk.
 fn kill_leaderless_groups(
-    console: &ConsoleSession,
     info: &lockfile::LockInfo,
     candidates: Vec<Leaderless>,
-    failed: &mut Vec<String>,
+    report: &mut HardKillReport,
 ) {
     use crate::process::ProcTable;
 
@@ -1158,14 +1259,18 @@ fn kill_leaderless_groups(
         let table = match ProcTable::snapshot() {
             Ok(table) => table,
             Err(error) => {
-                failed.push(format!("scan leaderless groups (pass {pass}): {error}"));
+                report
+                    .failures
+                    .push(format!("scan leaderless groups (pass {pass}): {error}"));
                 continue;
             }
         };
         if let Some(reason) = table.incomplete() {
             // An unreadable unrelated row is common with filtered procfs.
             // Positive member evidence remains usable for this pass.
-            console.detail(&format!("scan leaderless groups (pass {pass}): {reason}"));
+            report
+                .details
+                .push(format!("scan leaderless groups (pass {pass}): {reason}"));
         }
         for (pid, row) in table.iter() {
             let Some(pgid) = row.group().map(crate::process::Pid::get) else {
@@ -1180,7 +1285,7 @@ fn kill_leaderless_groups(
             match kill_leaderless_member(row, pgid, *leader_start, info.acq(), boot) {
                 Ok(true) => *killed += 1,
                 Ok(false) => {}
-                Err(error) => failed.push(format!(
+                Err(error) => report.failures.push(format!(
                     "SIGKILL {role} PG {pgid} member PID {}: {error}",
                     pid.get()
                 )),
@@ -1189,8 +1294,8 @@ fn kill_leaderless_groups(
     }
     for (pgid, (role, _, killed)) in groups {
         if killed > 0 {
-            console.lock_msg(&format!(
-                "SIGKILL sent to {} left in {role} PG {pgid} after its leader exited",
+            report.messages.push(format!(
+                "SIGKILL sent to {} left in {role} PG {pgid}",
                 output::count(killed, "process")
             ));
         }
@@ -1290,39 +1395,27 @@ fn preflight_identity(
     })
 }
 
-/// Signal a preflighted target. `Ok(true)` delivered, `Ok(false)` the target
-/// was already gone, `Err` a real failure (EPERM, say) - reported, never
-/// counted as delivered.
-///
-/// Use the verified pidfd for the process or its group. If the group syscall
-/// is unavailable, recheck the generation immediately before the numeric
-/// fallback. The number can still be recycled between that check and kill.
-fn signal_target(target: &KillTarget, signal: libc::c_int) -> std::io::Result<bool> {
-    if let Some(group) = target.group {
-        match target.process.signal_group(signal) {
-            Ok(GroupDelivery::Sent) => return Ok(true),
-            Ok(GroupDelivery::Gone) => return Ok(false),
-            Ok(GroupDelivery::Unavailable) | Err(_) => {}
-        }
-        // Keep the working numeric send when a sandbox blocks the pidfd
-        // syscall. This process does not own the leader's wait lifecycle.
-        if !crate::process::identity_matches(target.process.identity()) {
-            return Ok(false);
-        }
-        return group.signal_numeric(signal);
+/// Kill a verified process or its group. When group delivery fails, the
+/// separate member sweep supplies acquisition evidence for each target.
+/// A numeric group send could reach a reused PGID after a generation check.
+fn kill_recorded_target(target: &KillTarget) -> (std::io::Result<bool>, bool) {
+    if target.group.is_some()
+        && matches!(target.process.signal_group(libc::SIGKILL), Ok(GroupDelivery::Sent))
+    {
+        return (Ok(true), true);
     }
-    target.process.send_signal(signal)
+    (target.process.send_signal(libc::SIGKILL), false)
 }
 
 fn report_kill_delivery(
-    console: &ConsoleSession,
     label: &str,
     result: &std::io::Result<bool>,
+    messages: &mut Vec<String>,
     failed: &mut Vec<String>,
 ) {
     match result {
-        Ok(true) => console.lock_msg(&format!("{label}: sent")),
-        Ok(false) => console.lock_msg(&format!("{label}: not running")),
+        Ok(true) => messages.push(format!("{label}: sent")),
+        Ok(false) => messages.push(format!("{label}: not running")),
         Err(e) => failed.push(format!("{label}: {e}")),
     }
 }

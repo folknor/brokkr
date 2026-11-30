@@ -715,9 +715,10 @@ unconfirmed. `kill` watches the lock for a few seconds and says whether the
 holder let go. It never follows up with a signal of its own, since a second
 SIGTERM would escalate a holder already handling the first.
 
-Only when the request never reached the socket (a missing socket, say) does `kill` fall back to a numeric SIGTERM. It does so only when the
-holder's recorded PID and time namespaces match the caller's, and `/proc`
-numbers processes for the caller's own namespace.
+When the request never reached the socket, `kill` can send SIGTERM through
+a pidfd. The recorded PID and time namespaces must match the caller's, and
+`/proc` must number processes for the caller's PID namespace. The direct
+stop also has to claim the same live acquisition before it can signal.
 
 `brokkr lock` asks the same socket for the holder's own account of itself:
 invocation, how long it has held, its own CPU and RSS, run progress, its open
@@ -761,18 +762,19 @@ brokkr, then brokkr. Nothing is flushed; follow up with `brokkr clean`.
 brokkr records a child's start time only when procfs uses brokkr's PID
 namespace.
 
-It signals by PID, so it refuses unless the holder shares the caller's PID
-and time namespaces, the same check as the SIGTERM fallback. Against a
-sandboxed holder, use the graceful `kill` or stop the session that owns it.
+Hard kill uses the same namespace and acquisition checks as the SIGTERM
+fallback. Against a sandboxed holder, use the graceful `kill` or stop the
+session that owns it.
 Delivery failures (EPERM) are reported, never counted as sent, and fail the
 kill once every other target has had its signal.
 
-Known gaps: a process group is signalled with `kill(-pid)` after a starttime
-re-check, and starttime is a clock-tick token, not a unique generation
-number. A brokkr SIGKILLed by anything else (the OOM killer) gets no walk at
-all. Only the test runners' processes have a backstop for that case: a
-parent-death signal, and the orphan reap at the next locked command (see
-`brokkr man hygiene strays`).
+Group delivery uses the leader's pidfd. If the kernel can't deliver a group
+signal, hard kill verifies and signals individual targets (see
+`brokkr man hygiene time-ceilings-interrupts`). Starttime measures clock
+ticks and serves as a generation check when opening a pidfd. Outside
+`brokkr kill --hard`, a SIGKILL such as the OOM killer's relies on the test
+runners' parent-death signal and the orphan reap at the next locked
+command (see `brokkr man hygiene strays`).
 
 ### Crash preservation
 

@@ -307,8 +307,9 @@ exited or left the tree is reachable only through the record.
 
 Hard kill retains descendant identities before signalling recorded children.
 It includes those identities in the first of two fresh sweeps, even if they
-reparent. It reports descendant signalling errors after attempting the
-remaining targets.
+reparent. It discards a walk if the holder's pidfd reports exit during the
+scan. It reports descendant signalling errors after attempting the remaining
+targets.
 
 A cooperative stop refuses new work before its fork or just before exec.
 A child that passed the last check may start just after the stop, and the
@@ -577,6 +578,11 @@ was stopped or cancelled, including when there was nothing to stop. It exits
 After the holder commits to stopping, a failed self-`SIGTERM` prints a warning.
 The commitment still takes effect when the holder next checks it.
 
+Hard kill and the direct SIGTERM fallback claim the acquisition before they
+send a signal. The holder waits for a direct stop to finish before it
+retires that acquisition. If the acquisition changes before the claim, kill
+reports the release. If it cannot verify the claim, kill refuses the signal.
+
 A read-only state directory still lets kill stop the holder over its socket.
 Cancelling a queued command needs permission to rename its waiter record.
 
@@ -731,7 +737,8 @@ fills in:
 | `PATH/brokkr.toml does not load, so a bare brokkr kill cannot know this project's key` | A bare `brokkr kill` found a `brokkr.toml` that doesn't load, so it has no scope (see "kill"). | Fix the config, or name the scope with `brokkr kill --project NAME` or `--all`. |
 | `lock: the holder runs in another PID or time namespace (a sandboxed command)` | `--hard` signals by PID, and the holder's PIDs mean nothing in your namespace. | Run `brokkr kill` without `--hard`, or stop the session that owns the holder. |
 | `lock: ROLE PID N: identity could not be verified from this namespace - ... no signals were sent` | `--hard` couldn't verify a recorded process by starttime, so it sent nothing (see "Interrupts"). The same suffix follows `could not open a pidfd` and `process changed identity during verification`. | Run `brokkr lock` to see the holder, then retry, or use `brokkr kill` without `--hard`. |
-| `lock: ..., and the holder runs in a PID or time namespace this process cannot verify` | The holder didn't answer its control socket, and the numeric SIGTERM fallback needs your namespace. | Stop the session that owns the holder, or run the kill from the holder's namespace. |
+| `lock: ..., and the holder runs in a PID or time namespace this process cannot verify` | The holder didn't answer its control socket, and the direct SIGTERM fallback needs your namespace. | Stop the session that owns the holder, or run the kill from the holder's namespace. |
+| `lock: cannot claim acquisition ID for a direct stop` | The termination file is unavailable or a stop already claims the acquisition. | Run `brokkr lock` to see the holder. Retry, use the cooperative stop, or stop the session that owns the holder. |
 | `lock: stop delivered but not confirmed` | The holder got the stop but didn't answer, and kill couldn't confirm that it released the lock. | Run `brokkr lock` to see whether it is stopping. Use `brokkr kill --hard` if it is wedged. |
 | `lock: the lock is held, but its holder's record cannot be read` | brokkr couldn't read a stable, parseable holder record within the 32 MiB limit, so kill couldn't determine its scope. | Wait a moment and rerun `brokkr kill`. |
 | `lock: cannot take the brokkr lock independently while the hold you were started under is active` | A locked brokkr was started beneath the command holding the lock (see "Descendant refusal"). | Run the inner command outside the outer one, or invoke `target/debug/brokkr` directly. |

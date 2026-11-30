@@ -48,8 +48,8 @@ Reported by: all thirteen scopes.
 ## PROC-006 - Process identity verification sits outside the signalling API
 
 Sites: `src/process/reap.rs`, `src/process/mod.rs`, `src/stray.rs`, `src/test_orphans.rs`, `src/shutdown.rs`, `src/lock/collector.rs`, `src/check_cmd/watchdog.rs`, `src/lock_cmd.rs`.
-`VerifiedProcess::open` reads `/proc/PID/stat` before and after `pidfd_open`. With procfs mounted from an ancestor namespace, the reads verify one process while the syscall reads the number in the caller's namespace. Stray, orphan and watchdog reaping reach `kill_verified` without the holder verification `kill --hard` uses. The collector sometimes infers the namespace from equality with `getpid`, and the watchdog walks from `getpid`. Missing namespace tokens enable a legacy procfs-only check. A pidfd pins a process generation, not ownership of an acquisition: a holder can release between scope lookup and numeric SIGTERM or SIGSTOP, and hard kill resumes its descendant walk from a bare root PID.
-Enforcement: require a verified local PID view before building a signalable identity, and make termination an acquisition-scoped operation. Namespace fixtures.
+`VerifiedProcess::open` reads `/proc/PID/stat` before and after `pidfd_open`. With procfs mounted from an ancestor namespace, the reads verify one process while the syscall reads the number in the caller's namespace. Stray, orphan and watchdog reaping reach `kill_verified` without the holder verification `kill --hard` uses. The collector sometimes infers the namespace from equality with `getpid`, and the watchdog walks from `getpid`. Missing namespace tokens enable a legacy procfs-only check.
+Enforcement: require a verified local PID view before building a signalable identity. Namespace fixtures.
 Reported by: process-and-reservations, lock.
 
 ## PROC-014 - Supervisor deadlines are deadlines to start termination

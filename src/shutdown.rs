@@ -9,7 +9,8 @@
 //!    control socket (`crate::lock_service`): the holder commits a sticky stop
 //!    ([`commit_stop`]) and sends itself `SIGTERM`. Only when the socket does
 //!    not answer, and the holder's identity verifies from the caller's own
-//!    namespaces, does `kill` send that `SIGTERM` to the brokkr PID itself.
+//!    namespaces, does `kill` send that `SIGTERM` itself. The direct path
+//!    holds the acquisition's termination permit through the pidfd send.
 //! 2. A [`SigtermGuard`] is installed for the lifetime of each tracked-child
 //!    window - a sidecar run, a passthrough child, an orchestrator's whole
 //!    run, and the whole of `brokkr check` / `brokkr test` / `brokkr clippy`.
@@ -36,9 +37,9 @@
 //! Stop requests close the launch gate, shared with every forked child.
 //! `crate::process::spawn` checks it before the fork and just before exec.
 //!
-//! `brokkr kill --hard` bypasses this entirely: it SIGSTOPs the brokkr PID,
-//! SIGKILLs the recorded child PID and brokkr's observed, identity-checked
-//! descendants ([`signal_descendants`]), then the brokkr PID. Scratch remains
+//! `brokkr kill --hard` holds the acquisition's termination permit. It
+//! SIGSTOPs the holder, SIGKILLs the recorded children and identity-checked
+//! descendants ([`signal_descendants`]), then SIGKILLs the holder. Scratch remains
 //! in whatever state the tool left it (follow up with `brokkr clean`).
 //! Against a brokkr SIGKILLed by
 //! anything else (the OOM killer) there are two backstops: a test runner's

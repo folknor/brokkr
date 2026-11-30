@@ -2,5 +2,7 @@
 
 #[path = "lock/service.rs"]
 mod service;
+#[path = "lock/termination.rs"]
+pub(crate) mod termination;
 
 pub use self::service::*;

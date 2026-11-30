@@ -130,6 +130,18 @@ impl VerifiedProcess {
         pidfd::signal_process(&self.pidfd, signal)
     }
 
+    /// Test whether the process behind this descriptor has exited.
+    pub(crate) fn has_exited(&self) -> std::io::Result<bool> {
+        loop {
+            match pidfd::wait(&self.pidfd, Duration::ZERO) {
+                pidfd::PidfdWait::Exited => return Ok(true),
+                pidfd::PidfdWait::TimedOut => return Ok(false),
+                pidfd::PidfdWait::Interrupted => {}
+                pidfd::PidfdWait::Failed(error) => return Err(error),
+            }
+        }
+    }
+
     pub(crate) fn signal_group(
         &self,
         signal: libc::c_int,

@@ -1384,6 +1384,25 @@ at once while one reporting worker streams status, with one status job
 queued behind it. A stop commits once per acquisition, answers before it
 signals, and replays the same commitment and signal outcome to a retry.
 
+The holder also opens an acquisition-specific termination file beside its
+socket. Its first open file description (OFD) byte lock proves the service
+still belongs to that acquisition. The second serializes retirement with
+direct signals. Kill takes the second lock without waiting, checks the first
+lock and reads the holder record again. It verifies the acquisition ID,
+scope and holder generation, then checks the active lock again after
+opening the holder's pidfd. Service retirement takes the same exclusion and
+closes the active description before releasing the exclusion. A stale
+descriptor cannot authorize a subsequent stop. The next acquisition sweeps
+files an exited holder leaves behind. When the filesystem lacks OFD locks,
+the holder can still accept cooperative stops over its socket.
+
+Hard kill holds the exclusion while it signals the holder and workloads,
+then releases the exclusion before writing its report.
+It keeps the holder's pidfd across each descendant census and discards a
+census if that generation exits during it. For groups without pidfd group
+delivery, hard kill signals verified leaders individually and checks group
+members for the acquisition's launch token before sending each signal.
+
 ### Cancellation
 
 A cancel sends no signal. The handshake has three parts:

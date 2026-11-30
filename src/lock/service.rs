@@ -35,11 +35,10 @@
 //!   `SIGTERM`'s default action, exactly as a numeric `brokkr kill` always did
 //!   there - which is why the answer is written before the signal.
 //!
-//! Release never waits long on the service. The service thread owns the
-//! listener and holds no reference to the lock guard. Release flips `live`,
-//! unlinks the path and moves on. A separate worker builds and writes status
-//! replies, leaving the listener free to commit stops. Each request and reply
-//! has an absolute deadline.
+//! The service thread owns the listener and holds no reference to the lock
+//! guard. A separate worker writes status replies, leaving the listener free
+//! to commit stops. Each request and reply has an absolute deadline. Release
+//! retires the termination file, then flips `live` and unlinks the socket.
 
 use std::io::{self, BufWriter, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -61,6 +60,8 @@ use crate::lockfile::schema::{
 };
 use crate::lockfile::{AcqId, LockInfo};
 use crate::user_dirs::{LockLayout, PrivateDir};
+
+use super::termination;
 
 crate::policy::declare! {
     SERVICE_POLICIES in "src/lock/service.rs" {
@@ -151,6 +152,7 @@ struct Shared {
 pub struct Service {
     shared: Arc<Shared>,
     path: PathBuf,
+    termination: Option<termination::Owner>,
     // Keep the directory descriptor alive through Drop's unlink.
     _directory: PrivateDir,
 }
@@ -165,21 +167,22 @@ fn socket_path(dir: &PrivateDir, id: &AcqId) -> PathBuf {
 }
 
 /// The caller holds this layout's flock, so it can retire sockets left by
-/// previous acquisitions. Only validated socket names are removed.
+/// previous acquisitions. Only validated socket and termination names are removed.
 fn sweep_leftovers(dir: &PrivateDir) {
     use std::os::unix::fs::FileTypeExt as _;
     let Ok(entries) = std::fs::read_dir(dir.fd_path()) else {
         return;
     };
     for entry in entries.flatten() {
-        let name = entry.file_name();
-        let valid = name
-            .to_str()
-            .and_then(|name| name.strip_suffix(".sock"))
-            .and_then(AcqId::parse)
-            .is_some();
+        let filename = entry.file_name();
+        let Some(name) = filename.to_str() else {
+            continue;
+        };
+        let valid = name.strip_suffix(".sock").and_then(AcqId::parse).is_some();
         if valid && entry.file_type().is_ok_and(|kind| kind.is_socket()) {
             std::fs::remove_file(entry.path()).ok();
+        } else {
+            termination::sweep(&entry, name);
         }
     }
 }
@@ -263,6 +266,9 @@ impl Service {
         Ok(Self {
             shared,
             path,
+            // The socket still works on filesystems without OFD locks.
+            // A direct signal needs positive proof from this file.
+            termination: termination::Owner::start(&directory, id).ok(),
             _directory: directory,
         })
     }
@@ -284,6 +290,13 @@ impl Service {
 
 impl Drop for Service {
     fn drop(&mut self) {
+        if let Some(owner) = self.termination.take()
+            && owner.retire().is_err()
+        {
+            // A failed kernel interlock cannot certify that a direct stop
+            // is finished. Refuse new work or a later acquisition here.
+            crate::shutdown::commit_stop();
+        }
         // Ordered against a concurrent stop by the `live` mutex: either the
         // stop committed first, or it finds the service dead and refuses.
         *self
