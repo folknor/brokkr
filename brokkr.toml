@@ -298,7 +298,31 @@ message = "use output::warn rather than embedding a warning tag in another level
 [[textlint]]
 name = "preserve-io-error-causes"
 pattern = '\bio::Error::new\s*\(\s*\w+\.kind\(\),\s*(?:format!\s*\(|\w+\.to_string\(\))'
-paths = ["src/preflight/digest.rs", "src/scope.rs", "src/reservations/launch.rs", "src/history.rs", "src/maintenance.rs", "src/error.rs", "src/cargo/metadata.rs", "src/cargo_env.rs", "src/check_cmd/check_plan.rs", "src/check_cmd/concurrency.rs"]
+paths = [
+    "src/boot_clock.rs",
+    "src/build.rs",
+    "src/cargo/metadata.rs",
+    "src/cargo_env.rs",
+    "src/check_cmd/accounting/journal.rs",
+    "src/check_cmd/binaries.rs",
+    "src/check_cmd/check_plan.rs",
+    "src/check_cmd/concurrency.rs",
+    "src/check_cmd/fixture_lint/mod.rs",
+    "src/check_cmd/prepare.rs",
+    "src/check_cmd/test_execution.rs",
+    "src/crit_cmd/stamp.rs",
+    "src/crit_cmd/store.rs",
+    "src/error.rs",
+    "src/fs_regular.rs",
+    "src/history.rs",
+    "src/launch/helper.rs",
+    "src/launch/probed.rs",
+    "src/maintenance.rs",
+    "src/preflight/digest.rs",
+    "src/reservations/launch.rs",
+    "src/runnables.rs",
+    "src/scope.rs",
+]
 region = "code"
 multiline = true
 test_code = "skip"

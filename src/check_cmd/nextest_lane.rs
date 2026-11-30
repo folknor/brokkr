@@ -518,9 +518,10 @@ fn build_nextest_shape(
 
     let report_launch = |command: &str, e: DevError| {
         if !matches!(e, DevError::Interrupted) {
-            output::error(&format!("sweep '{label}' could not be prepared: {e}"));
-            output::error(&format!("failing command: {command}"));
-            DevError::Reported(format!("sweep '{label}' could not be prepared"))
+            DevError::ReportedDiagnostic(output::report_errors([
+                format!("sweep '{label}' could not be prepared: {e}"),
+                format!("failing command: {command}"),
+            ]))
         } else {
             e
         }
@@ -557,16 +558,12 @@ fn build_nextest_shape(
         .map_err(|e| report_launch(&command, e))?;
     if !build.success() {
         let failed = format!("sweep '{label}' could not be prepared: build failed");
-        output::error(&failed);
-        output::error(&format!("failing command: {command}"));
-        // Errors only, through the held-aware error channel: outside a
-        // certifying claim this attempt's output is held back and replayed by
-        // the lane, and a warning (never held) would print here, detached
-        // from the failure it belongs to. A failed build's warnings are not
-        // its failure.
-        crate::build::dump_compiler_errors(&build.stdout);
-        output::error(&String::from_utf8_lossy(&build.stderr));
-        return Err(DevError::Reported(failed));
+        // Keep the compiler report and Cargo stderr together for preparation
+        // replay. Warning events go directly to the console, outside capture.
+        let mut lines = vec![failed, format!("failing command: {command}")];
+        lines.extend(crate::build::compiler_errors(&build.stdout));
+        lines.push(String::from_utf8_lossy(&build.stderr).into_owned());
+        return Err(DevError::ReportedDiagnostic(output::report_errors(lines)));
     }
     // Cargo exited 0; did it actually say anything? Without a `build-finished`
     // record this stdout is not cargo's artifact stream, and an empty case set
@@ -1122,18 +1119,14 @@ fn run_nextest_engine(
 
     let verdict = crate::test_runner::lane_verdict(&execution);
     if verdict == crate::test_runner::LaneVerdict::BudgetBlown {
-        if let Some(test) = &timed_out_test {
-            output::error(&format!(
+        let message = match &timed_out_test {
+            Some(test) => format!(
                 "test `{test}` exceeded its {} budget in sweep '{label}' - stopping",
                 output::format_duration(np.per_test_timeout),
-            ));
-            return Err(DevError::Reported(format!(
-                "sweep '{label}' exceeded its per-test budget - stopping"
-            )));
-        }
-        let message = format!("sweep '{label}' exceeded its run budget - stopping");
-        output::error(&message);
-        return Err(DevError::Reported(message));
+            ),
+            None => format!("sweep '{label}' exceeded its run budget - stopping"),
+        };
+        return Err(DevError::ReportedDiagnostic(output::report_error(message)));
     }
     if verdict == crate::test_runner::LaneVerdict::Stopped {
         return Err(DevError::Interrupted);
@@ -1378,7 +1371,7 @@ mod nextest_lane_tests {
         let sweep = planned(crate::profile::SweepDecl { label: "engine".into(), ..Default::default() });
         let rebuild = |_: &PreparedResolution| {
             let (bins, index, _) = parse_test_binaries(&stdout);
-            Ok(Some((bins, index)))
+            Ok((bins, index))
         };
         verify_lane_with(&sweep, &p, rebuild, &[]).unwrap();
         std::fs::write(&support, b"another lane's server").unwrap();
@@ -1561,7 +1554,7 @@ mod nextest_lane_tests {
         let np = prepared.nextest.as_ref().expect("an engine lane");
         let tap = LaneTap::new(0);
         let timed_out = run_nextest_engine("engine", Some(1), np, &tap).unwrap_err();
-        assert!(matches!(timed_out, DevError::Reported(_)));
+        assert!(matches!(timed_out, DevError::ReportedDiagnostic(_)));
         assert_eq!(
             tap.decisive_termination().map(|t| t.cause),
             Some(TerminationCause::PerTestDeadline),

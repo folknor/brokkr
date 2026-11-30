@@ -58,7 +58,24 @@ fn pin_regular(path: &Path, symlinks: LeafSymlinks) -> io::Result<Option<Regular
 fn reopen_named(pin: &RegularPin) -> io::Result<(File, Metadata)> {
     ProcRoot::acquire()
         .and_then(|root| pin.reopen_verified(&root))
-        .map_err(|e| io::Error::other(format!("cannot reopen the pinned file through procfs: {e}")))
+        .map_err(|source| io::Error::other(ReopenError(source)))
+}
+
+// The outer kind distinguishes a procfs failure from a missing input path.
+// Keep the syscall error available to callers through the source chain.
+#[derive(Debug)]
+struct ReopenError(io::Error);
+
+impl std::fmt::Display for ReopenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "cannot reopen the pinned file through procfs: {}", self.0)
+    }
+}
+
+impl std::error::Error for ReopenError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
 }
 
 // The staged API below exists for a caller that checks a deadline after

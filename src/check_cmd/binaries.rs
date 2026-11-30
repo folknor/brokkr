@@ -139,7 +139,7 @@ impl BuildRuntimeIndex {
     pub(crate) fn fingerprint(&self) -> Result<Vec<String>, DevError> {
         self.fingerprint_with(&mut |exe| {
             crate::test_runner::hash_file_at(crate::test_runner::HashSite::RuntimeIndex, Path::new(exe))
-                .map_err(|e| DevError::Build(format!("could not hash support bin {exe}: {e}")))
+                .map_err(|e| DevError::io_at("cannot hash a support executable", Path::new(exe), e))
         })
     }
 
@@ -210,13 +210,12 @@ impl BuildRuntimeIndex {
 /// Build the selection's test binaries with package attribution and the
 /// [`BuildRuntimeIndex`] used to launch them. The caller supplies the complete
 /// target selection because appending `--tests` here could broaden it.
-/// `Ok(None)` means the build failed and was already reported.
 pub(crate) fn test_binaries_as_selected(
     project_root: &Path,
     selection: &[String],
     env_refs: &[(&str, &str)],
     commands: bool,
-) -> Result<Option<(Vec<TestBinary>, BuildRuntimeIndex)>, DevError> {
+) -> Result<(Vec<TestBinary>, BuildRuntimeIndex), DevError> {
     let mut args: Vec<String> = vec![
         "test".into(),
         "--no-run".into(),
@@ -231,13 +230,12 @@ pub(crate) fn test_binaries_as_selected(
     let captured = run_check_cargo(&arg_refs, project_root, env_refs)?;
 
     if !captured.success() {
-        output::error(&format!("failing command: {command}"));
-        // JSON mode puts the compiler's errors on stdout, so without this the
-        // report would carry only cargo's `could not compile` lines. They
-        // lead, as in the nextest lane's preparation build.
-        crate::build::dump_compiler_errors(&captured.stdout);
+        // JSON mode puts the compiler's errors on stdout. Keep them with
+        // the failing command and Cargo's own stderr.
         let stderr = String::from_utf8_lossy(&captured.stderr);
-        output::error(&stderr);
+        let mut report = vec![format!("failing command: {command}")];
+        report.extend(crate::build::compiler_errors(&captured.stdout));
+        report.push(stderr.to_string());
         // A deliberate hard stop, not a fallback: running the fan-out
         // without the unification pin recreates the mismatched-graph run it
         // exists to prevent (see parallel.rs's module header). Scoped to
@@ -248,14 +246,14 @@ pub(crate) fn test_binaries_as_selected(
                 cargo_json::parse_cargo_diagnostics(&String::from_utf8_lossy(&captured.stdout))
                     .iter().any(crate::diagnostic::Diagnostic::is_error))
         {
-            output::error(
+            report.push(
                 "this cargo does not support -Zfeature-unification, which the \
                  selected build shape requires to keep execution on the \
                  prebuild's feature graph. Update the nightly toolchain to one \
-                 supporting the selected feature-unification mode.",
+                 supporting the selected feature-unification mode.".into(),
             );
         }
-        return Ok(None);
+        return Err(DevError::ReportedDiagnostic(output::report_errors(report)));
     }
     let (binaries, index, recognised) =
         parse_test_binaries(&String::from_utf8_lossy(&captured.stdout));
@@ -265,15 +263,14 @@ pub(crate) fn test_binaries_as_selected(
     // certifies over that set - so an unparsed stream became an empty universe
     // and a green audit attesting to nothing.
     if !recognised {
-        output::error(&format!(
+        return Err(DevError::ContractViolation(format!(
             "cargo exited successfully but produced no recognisable artifact stream \
              (expected valid artifacts and a successful build-finished record) for: {command}. brokkr cannot tell an empty \
              selection from an unparsed one, and the coverage audit certifies over \
              this set, so this is a hard stop rather than an empty universe."
-        ));
-        return Ok(None);
+        )));
     }
-    Ok(Some((binaries, index)))
+    Ok((binaries, index))
 }
 
 /// Parse the artifact stream: test-profile executables become
@@ -532,14 +529,14 @@ pub(crate) fn is_feature_unification_refusal(stderr: &str, has_rustc_errors: boo
 /// without it).
 ///
 /// The listing gets its own wall limit, [`LISTING_WALL_TIMEOUT`], measured
-/// from process launch. `Ok(None)` means the listing failed and was already
-/// reported.
+/// from process launch. Failed listings return a report with that command
+/// and the evidence available from the run.
 fn binary_list(
     binary: &TestBinary,
     libtest_args: &[&str],
     env_refs: &[(&str, &str)],
     runtime: &DirectRuntime,
-) -> Result<Option<Listing>, DevError> {
+) -> Result<Listing, DevError> {
     let args = test_runner::LibtestArgs::listing_args(libtest_args);
     let (cwd, env_owned) = runtime.envelope(binary, env_refs)?;
     let env: Vec<_> = env_owned
@@ -570,33 +567,37 @@ fn binary_list(
             output::error(&format!("failing command: {}", command()));
         }
     })?;
+    let failed = |reason: String, stderr: &str| {
+        DevError::ReportedDiagnostic(output::report_errors([
+            format!("failing command: {}", command()),
+            reason,
+            stderr.to_owned(),
+        ]))
+    };
     if run.unsettled {
-        output::error(&format!("failing command: {}", command()));
-        output::error(
+        return Err(failed(
             "the listing's output did not close after it exited - something it started still \
-             holds the pipe - so the listing may be truncated and is not used",
-        );
-        return Ok(None);
+             holds the pipe - so the listing may be truncated and is not used".into(),
+            "",
+        ));
     }
     let captured = run;
     if captured.timed_out {
-        output::error(&format!("failing command: {}", command()));
-        output::error(&format!(
-            "the listing ran past {}s and was killed - a libtest `--list` answers at once, so a \
-             static constructor or a custom harness is doing work (or hanging) before it lists",
-            LISTING_WALL_TIMEOUT.as_secs()
+        return Err(failed(
+            format!(
+                "the listing ran past {}s and was killed - a libtest `--list` answers at once, so a \
+                 static constructor or a custom harness is doing work (or hanging) before it lists",
+                LISTING_WALL_TIMEOUT.as_secs()
+            ),
+            "",
         ));
-        return Ok(None);
     }
 
     if !captured.success() {
-        output::error(&format!("failing command: {}", command()));
-        output::error(&format!(
-            "the listing exited unsuccessfully ({})",
-            captured.status
+        return Err(failed(
+            format!("the listing exited unsuccessfully ({})", captured.status),
+            &String::from_utf8_lossy(&captured.stderr),
         ));
-        output::error(&String::from_utf8_lossy(&captured.stderr));
-        return Ok(None);
     }
     // A listing that is not a libtest listing must fail enumeration rather than
     // contribute an empty set. Silently treating "this binary does not speak
@@ -604,18 +605,16 @@ fn binary_list(
     // universe it never saw - and a green audit is taken as evidence.
     let stdout = String::from_utf8_lossy(&captured.stdout);
     let Some(listing) = Listing::parse(&stdout) else {
-        output::error(&format!("failing command: {}", command()));
-        output::error(&format!(
+        return Err(failed(format!(
             "{} did not produce a complete libtest listing (no `N tests, M benchmarks` tally, or \
              one that disagrees with the entries listed above it). A target \
              built with `harness = false`, or any custom harness that ignores `--list`, cannot be \
              enumerated - so it cannot be audited or run through the isolated lane. Exclude the \
              target from this sweep, or give it a libtest harness.",
             output::path(Path::new(&binary.executable))
-        ));
-        return Ok(None);
+        ), ""));
     };
-    Ok(Some(listing))
+    Ok(listing)
 }
 
 /// One binary's `--list` answer: its tests, and its `#[bench]` functions -
@@ -1073,10 +1072,9 @@ mod binaries_tests {
             }
             .run(
                 &[None],
-                |_| Ok(Some((vec![kept.clone(), slow.clone()], super::BuildRuntimeIndex::default()))),
+                |_| Ok((vec![kept.clone(), slow.clone()], super::BuildRuntimeIndex::default())),
                 &[],
             )
-            .unwrap()
             .unwrap()
         };
         assert!(check(&excluded).is_empty(), "the excluded binary is not drift");

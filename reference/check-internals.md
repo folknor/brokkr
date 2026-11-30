@@ -3082,9 +3082,11 @@ thousands of `unobserved` executions and unfinished doctest carriers.
 Under a profile that doesn't certify, preparation records an unpreparable
 lane as unavailable and holds its diagnostics. A serial lane can still run
 through Cargo without an inventory (see "Inventory and certification").
-Parallel, isolated and nextest lanes replay the held diagnostics and return
-the original operational error for the verdict. If a legacy summary is all
-the attempt recorded, the verdict prints that summary.
+Parallel, isolated and nextest lanes replay the held diagnostics. The
+report receipt tells the verdict whether that replay reached the renderer.
+Preparation keeps a short inventory marker for reports that already
+include a build or listing transcript. For a phase whose individual
+findings already printed, the phase identity supplies the failure summary.
 
 ### Direct lane entry
 

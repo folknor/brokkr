@@ -127,5 +127,5 @@ brokkr refuses before any trim runs in these cases:
 
 After a stage fails, brokkr reports the failure and tries the next
 filesystem once it confirms the helper exited. If the helper fails to
-start, brokkr ends the command immediately. A command with any failure
-exits non-zero.
+start, brokkr ends the command immediately. After all targets finish,
+brokkr counts the failed trims and exits 1 if any failed.

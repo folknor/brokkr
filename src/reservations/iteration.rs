@@ -553,7 +553,7 @@ impl Iteration {
         )?;
         let area = self.verified(Area::Out)?;
         let failed =
-            |e: io::Error| io_error(&format!("cannot write {}", crate::output::path(path)), e);
+            |e: io::Error| DevError::io_at("cannot write iteration file", path, e);
         let stage = staging_name(name).map_err(failed)?;
         let mut made = area.create(stage, libc::O_WRONLY).map_err(failed)?;
         io::Write::write_all(&mut made.file, contents).map_err(failed)?;
@@ -916,7 +916,7 @@ fn open_regular(
                 crate::output::path(path)
             ))
         } else {
-            io_error(&format!("cannot open {}", crate::output::path(path)), e)
+            DevError::io_at("cannot open iteration input", path, e)
         }
     };
     let file = open(libc::O_RDONLY | libc::O_NONBLOCK).map_err(failed)?;
@@ -962,7 +962,7 @@ fn spell(path: &Path) -> Result<Spelled, DevError> {
         )));
     }
     Spelled::of(path, Path::new("/"))
-        .map_err(|e| io_error(&format!("cannot resolve {}", crate::output::path(path)), e))
+        .map_err(|e| DevError::io_at("cannot resolve iteration path", path, e))
 }
 
 /// A call's declared resources against its owner's: no write overlapping an
@@ -1047,7 +1047,7 @@ fn lay_out(dir: &Path, identity: (u64, u64)) -> io::Result<Vec<AreaDir>> {
 /// inspection of a different inode establishes replacement.
 fn verify_name(path: &Path, identity: (u64, u64), expected: &str) -> Result<(), DevError> {
     let found = std::fs::symlink_metadata(path)
-        .map_err(|e| io_error(&format!("cannot inspect {}", crate::output::path(path)), e))?;
+        .map_err(|e| DevError::io_at("cannot inspect", path, e))?;
     if identity_of(&found) == identity {
         Ok(())
     } else {

@@ -22,32 +22,12 @@ The embedded nextest engine uses replacement text for the host and target libdir
 Enforcement: native libdirs upstream in nextest and a lossless path field in Cargo's artifact and metadata formats.
 Reported by: cargo-integration, launch-and-install, bench.
 
-## HOST-023 - Legacy labels still reach the final diagnostic
-
-Sites: `src/error.rs` and the legacy `DevError::Reported` producers outside
-`check`.
-Enforcement: distinguish command summaries and first diagnostics from echoes
-at the remaining producers. The entry point still prints legacy labels
-until those producers provide a report or return an explicit exit status.
-Reported by: test-runner, launch-and-install, lock, results-server-and-stores, config-cli-startup, host-fs-output, visual-projects.
-
 ## HOST-025 - Console producers use a process-wide session
 
 Sites: `src/output/console.rs`.
 The shared printers submit typed events to a process-wide session.
 Enforcement: pass the session explicitly to output producers.
 Reported by: host-fs-output, config-cli-startup.
-
-## HOST-027 - Reported failures can lose their evidence
-
-Sites: `src/error.rs` and `DevError::Reported` producers.
-Legacy verdicts still depend on separate output for their evidence. Some
-phase reports are assembled across several calls or come from child streams.
-Low-level helpers returning plain I/O still rely on callers to add context.
-Enforcement: retain evidence for the remaining reports or use a receipt from
-the renderer. Extend the scoped source rule as more APIs preserve typed
-context.
-Reported by: host-fs-output, results-server-and-stores, process-and-reservations, cargo-integration, config-cli-startup.
 
 ## HOST-029 - Tunable policies are not uniformly typed
 

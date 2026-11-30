@@ -704,6 +704,21 @@ pub(crate) fn report_error(message: String) -> ErrorReport {
     ErrorReport { message, rendered }
 }
 
+/// Submit the lines of one report in order and keep the full diagnostic.
+pub(crate) fn report_errors(messages: impl IntoIterator<Item = String>) -> ErrorReport {
+    let mut report = String::new();
+    for message in messages {
+        if message.is_empty() {
+            continue;
+        }
+        if !report.is_empty() && !report.ends_with('\n') {
+            report.push('\n');
+        }
+        report.push_str(&message);
+    }
+    report_error(report)
+}
+
 fn submit_error(msg: &str) -> bool {
     if msg.is_empty() {
         return false;

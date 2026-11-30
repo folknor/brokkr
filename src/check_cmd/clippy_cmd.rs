@@ -100,8 +100,8 @@ pub(crate) fn cmd_clippy(
         // also returns `Build` from `project_info` ("cargo metadata failed:
         // ...", "no Cargo.toml ..."), and those carry their whole diagnostic
         // in the message - swallowing them printed `clippy failed in 0.0s`
-        // with no cause in a non-Rust directory. The verdict is a
-        // `DevError::Reported`, the variant for "detail already printed".
+        // with no cause in a non-Rust directory. The findings verdict means
+        // the phase already rendered the lint diagnostics.
         Err(PhaseFailure::Findings(Phase::Clippy)) => {
             output::error(&format!("clippy failed in {}", fmt_wall(started.elapsed())));
             Err(DevError::ExitCode(1))

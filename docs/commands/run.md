@@ -50,9 +50,9 @@ makes every resolution brokkr makes an explicit one.
 brokkr captures the build's output. Before the run, it runs a `cargo build
 --color=never --message-format=json` of the same selection with its output
 held back, announced by one `[build]` line and closed by a `done in` line.
-A failing build prints its diagnostics and a
-closing `cargo build failed` line and exits 1, as under `--commit`. A
-successful one prints only the warnings the quiet run wouldn't: build-script
+A failing build prints `cargo build failed` with Cargo's diagnostics and
+exits 1, as under `--commit`. A successful build prints only the warnings
+the quiet run wouldn't: build-script
 `cargo::warning` lines and cargo's own, such as an unused `[patch]`. brokkr
 leaves compiler warnings to the run, which replays a local crate's warnings
 from cargo's cache, so each prints once.
@@ -644,10 +644,10 @@ Brokkr warns when Cargo config selects the publication root. See
 
 Each `cargo install` runs with `--color=never --message-format=json` and
 its output captured, as `run`'s build is. A `[build]` line announces it and
-a `done in` line closes it. A failure prints
-cargo's diagnostics and a closing `cargo install failed for PACKAGE` line,
-and exits 1. A success prints the compiler warnings, build-script
-`cargo::warning` lines and cargo's own warnings, a `PATH` hint among them,
+a `done in` line closes it. A failure prints `cargo install failed for
+PACKAGE` with Cargo's diagnostics and exits 1. A success prints the compiler
+warnings, build-script `cargo::warning` lines and cargo's own warnings,
+a `PATH` hint among them,
 and nothing of cargo's progress.
 
 ### Build stamp

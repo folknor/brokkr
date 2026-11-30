@@ -1400,15 +1400,14 @@ include_ignored = false
         let sweep = crate::profile::PlannedSweep::from(crate::profile::SweepDecl::default());
         let prepared = ready_sweep(&sweep, &harness, &support);
         let rebuild = |_: usize| {
-            Ok(Some((
+            Ok((
                 vec![harness.clone()],
                 check_cmd::BuildRuntimeIndex::default(),
-            )))
+            ))
         };
 
         assert!(
             sweep_drift(&prepared, rebuild, &support)
-                .unwrap()
                 .unwrap()
                 .is_empty(),
             "an untouched sweep"
@@ -1416,7 +1415,7 @@ include_ignored = false
 
         // The second sweep's build re-uplifted the shared support binary.
         std::fs::write(&server, b"second sweep's server").unwrap();
-        let drift = sweep_drift(&prepared, rebuild, &support).unwrap().unwrap();
+        let drift = sweep_drift(&prepared, rebuild, &support).unwrap();
         assert!(
             drift.iter().any(|d| d.contains("support build")),
             "{drift:?}"
@@ -1426,13 +1425,12 @@ include_ignored = false
         assert!(
             sweep_drift(&prepared, rebuild, &support)
                 .unwrap()
-                .unwrap()
                 .is_empty()
         );
 
         // A harness rebuilt with other content.
         std::fs::write(&harness_path, b"another sweep's suite").unwrap();
-        let drift = sweep_drift(&prepared, rebuild, &support).unwrap().unwrap();
+        let drift = sweep_drift(&prepared, rebuild, &support).unwrap();
         assert!(
             drift
                 .iter()
@@ -1442,9 +1440,8 @@ include_ignored = false
 
         // A rebuild that fails is not drift, it is a failed build.
         assert!(
-            sweep_drift(&prepared, |_| Ok(None), &support)
-                .unwrap()
-                .is_none()
+            sweep_drift(&prepared, |_| Err(DevError::Build("rebuild failed".into())), &support)
+                .is_err()
         );
 
         // A doc-only sweep has no harness to rebuild but still has its support.
@@ -1452,15 +1449,13 @@ include_ignored = false
         let mut doc = ready_sweep(&sweep, &harness, &support);
         doc.focused = None;
         assert!(
-            sweep_drift(&doc, |_| Ok(None), &support)
-                .unwrap()
+            sweep_drift(&doc, |_| panic!("doc-only sweep has no rebuild"), &support)
                 .unwrap()
                 .is_empty()
         );
         std::fs::write(&server, b"second sweep's server").unwrap();
         assert!(
-            !sweep_drift(&doc, |_| Ok(None), &support)
-                .unwrap()
+            !sweep_drift(&doc, |_| panic!("doc-only sweep has no rebuild"), &support)
                 .unwrap()
                 .is_empty()
         );

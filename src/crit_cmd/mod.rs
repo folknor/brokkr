@@ -871,14 +871,12 @@ fn run_bench(
         launch.inputs.env(),
         lock,
     )?;
-    let Some(code) = out.failed_code(crate::output::child::Exits::SUCCESS) else {
-        return Ok(());
-    };
-    // Cargo and criterion printed their own diagnostics; echoing the exit code
-    // back as `cargo bench exited with code N` under `[error]` added nothing.
-    Err(DevError::Reported(format!(
-        "cargo bench failed (exit code {code})"
-    )))
+    if out.failed_code(crate::output::child::Exits::SUCCESS).is_some() {
+        // Cargo and Criterion own these inherited streams. Their exit status
+        // is sufficient for the verdict even when they printed nothing.
+        return Err(DevError::ExitCode(crate::error::EXIT_FAILURE));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

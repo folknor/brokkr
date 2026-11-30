@@ -311,22 +311,19 @@ fn join_background(running: Vec<(ScriptCheck, std::io::Result<BackgroundWorker>)
         // whatever happened to the others.
         let failures: Vec<(&ScriptCheck, crate::script_check::Outcome)> =
             checks.iter().zip(outcomes).filter(|(_, o)| !o.passed).collect();
-        let script_failed = (unrun.is_empty() || !failures.is_empty())
-            && report_script_stage(total - unrun.len(), &failures, "background check").is_err();
-        let mut reasons = Vec::new();
+        let (_, mut diagnostics) = output::capture_errors(|| {
+            if unrun.is_empty() || !failures.is_empty() {
+                // This capture retains the same report that the stage returns.
+                drop(report_script_stage(total - unrun.len(), &failures, "background check"));
+            }
+        });
         if !unrun.is_empty() {
-            let message = format!("script-check: {}", unrun.join("\n"));
-            output::error(&message);
-            reasons.push(message);
+            diagnostics.push(format!("script-check: {}", unrun.join("\n")));
         }
-        if script_failed {
-            let names = failures.iter().map(|(check, _)| check.name.as_str()).collect::<Vec<_>>();
-            reasons.push(format!("script-check failed: {}", names.join(", ")));
-        }
-        if reasons.is_empty() {
+        if diagnostics.is_empty() {
             Ok(())
         } else {
-            Err(DevError::Reported(reasons.join("\n")))
+            Err(DevError::ReportedDiagnostic(output::report_errors(diagnostics)))
         }
     }
 }
@@ -404,8 +401,8 @@ mod concurrency_tests {
         };
         let first = background.join().unwrap_err();
         let second = background.join().unwrap_err();
-        assert!(matches!(first.original(), DevError::Reported(message)
-            if message == "script-check: gate: could not start its runner: injected start failure"));
+        assert!(matches!(first.original(), DevError::ReportedDiagnostic(report)
+            if report.message().trim_end() == "script-check: gate: could not start its runner: injected start failure"));
         assert!(std::ptr::eq(first.original(), second.original()));
     }
 

@@ -27,9 +27,20 @@ failure applies to the whole invocation, so it goes straight to the console
 and run log through `output::error_now`.
 
 `output::report_error` keeps the diagnostic text and records whether it
-reached the renderer. A `DevError::ReportedDiagnostic` uses that evidence
-if capture held the report. Command and check verdicts skip another print
-after the renderer received it. Renderer writes remain best-effort.
+reached the renderer. `output::report_errors` retains the lines of a
+multi-part report in order. A `DevError::ReportedDiagnostic` uses the
+retained evidence when capture deferred the report. Command and check
+verdicts skip a second print once the renderer accepts the report.
+Renderer writes remain best-effort.
+
+A `DevError::Diagnostic` supplies the first print of an operational failure.
+A failed captured Cargo build submits its headline, compiler diagnostics
+and stderr as one report. A script bench stores the headline as its
+build failure reason.
+A command that closes with its own summary prints it and returns an
+explicit exit status. Criterion runs Cargo with inherited streams, so
+Cargo and the harness own that output and brokkr uses the child outcome
+for its verdict.
 
 Dispatch owns one typed log reservation for the command. The fresh hold
 that receives it opens and prunes logs under the flock. Directory work
@@ -162,8 +173,14 @@ script-bench run's failure reason and the unreadable reason of a capture or
 a stderr tail. A new store of error text must do the same.
 
 `DevError::io_at` keeps the action, native path and original I/O error
-together until rendering. The original error supplies the OS error code
-through `Error::source`. SQLite errors also keep their result code and
+together until rendering. `DevError::io_during` does the same for actions
+without a file, such as reading the boot clock. At low-level interfaces,
+brokkr uses `io::Result` for syscall operations whose callers classify
+failures by kind. The caller that knows the operation and resource
+attaches that context before returning the error to the command.
+For regular-file probes, a failed procfs reopen has the outer kind
+`Other` so it cannot read as a missing input. The source chain retains
+the syscall error. SQLite errors also keep their result code and
 source so callers such as the history recorder can classify them directly.
 The check audit shares Git inventory and path probe failures across its
 selectors. Reusing the original error preserves the source chain and keeps

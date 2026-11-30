@@ -127,7 +127,7 @@ help: consider removing the dependency on `anyhow`
     fn failed(end: SerialSweepEnd) -> (Vec<String>, Result<bool, DevError>) {
         match end {
             SerialSweepEnd::Failed { errors, result } => (errors, result),
-            SerialSweepEnd::Green(_) => panic!("the sweep must fail"),
+            _ => panic!("expected an ordinary sweep failure"),
         }
     }
 
@@ -210,9 +210,12 @@ help: consider removing the dependency on `anyhow`
         let record = outcome(TestResult::TimedOut, true);
         assert_eq!(lane_verdict(&record), LaneVerdict::BudgetBlown);
         let stdout = format!("{FINISHED}\ntest t ... FAILED\ntest result: FAILED. 0 passed; 1 failed\n");
-        let (errors, result) = failed(serial_sweep_end(false, &record, &stdout, "", &owners(), CMD, "u", Ok(())));
+        let SerialSweepEnd::BudgetBlown(errors) =
+            serial_sweep_end(false, &record, &stdout, "", &owners(), CMD, "u", Ok(()))
+        else {
+            panic!("expected a deadline report");
+        };
         let message = "a test execution exceeded its deadline in sweep 'u'";
-        assert!(matches!(result, Err(DevError::Reported(ref m)) if m == message));
         assert_eq!(errors[0], CMD);
         assert_eq!(errors.last().map(String::as_str), Some(message));
     }
@@ -281,8 +284,10 @@ help: consider removing the dependency on `anyhow`
     fn a_blown_budget_outranks_a_failed_gate() {
         let record = outcome(TestResult::TimedOut, true);
         let gate = Err(DevError::Build("unverified".into()));
-        let (_, result) = failed(serial_sweep_end(false, &record, "", "", &owners(), CMD, "u", gate));
-        assert!(matches!(result, Err(DevError::Reported(_))));
+        assert!(matches!(
+            serial_sweep_end(false, &record, "", "", &owners(), CMD, "u", gate),
+            SerialSweepEnd::BudgetBlown(_)
+        ));
     }
 }
 

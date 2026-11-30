@@ -815,7 +815,12 @@ fn prepare_policy_universes(
                 let universe = match planned.and_then(|run| preparer.universe(sweep, run, &prepared.env)) {
                     Ok(universe) => Some(universe),
                     Err(e) => {
-                        plan.incomplete.push(format!("sweep '{}': universe: {e}", sweep.label).into());
+                        let reason = if matches!(e.original(), DevError::ReportedDiagnostic(_)) {
+                            "could not enumerate the universe".to_owned()
+                        } else {
+                            format!("universe: {e}")
+                        };
+                        plan.incomplete.push(format!("sweep '{}': {reason}", sweep.label).into());
                         if matches!(e, DevError::Interrupted) || crate::shutdown::should_unwind() {
                             stopped = true;
                         }

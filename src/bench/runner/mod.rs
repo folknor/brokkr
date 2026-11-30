@@ -198,13 +198,10 @@ fn run_tests(detection: &Detection) -> Result<(), DevError> {
         ));
         return Ok(());
     }
-    for finding in &findings {
-        output::error(&finding.to_string());
-    }
-    Err(DevError::Reported(format!(
-        "{} failed",
-        output::count(findings.len(), "contract test")
-    )))
+    let lines = findings.iter().map(ToString::to_string).chain(std::iter::once(
+        format!("{} failed", output::count(findings.len(), "contract test")),
+    ));
+    Err(DevError::ReportedDiagnostic(output::report_errors(lines)))
 }
 
 crate::policy::declare! {
@@ -607,13 +604,15 @@ fn build_features(
 /// printed as it failed, so this names them only.
 fn summary(name: &str, total: usize, failed: &[&str]) -> Result<(), DevError> {
     match failed.len() {
-        0 => Ok(()),
-        _ if total == 1 => Err(DevError::Reported(format!("bench {name} failed"))),
-        n => Err(DevError::Reported(format!(
+        0 => return Ok(()),
+        // publish_arm already reported this arm by name with its cause.
+        _ if total == 1 => {}
+        n => output::error(&format!(
             "{n} of {total} arms of bench {name} failed: {}",
             failed.join("; ")
-        ))),
+        )),
     }
+    Err(DevError::ExitCode(crate::error::EXIT_FAILURE))
 }
 
 /// Reserve every arm's bound files for reading, before any preflight can
@@ -1605,8 +1604,16 @@ impl Attempt<'_> {
                     if matches!(error, DevError::Interrupted) || crate::shutdown::should_unwind() {
                         store::RunOutcome::Interrupted
                     } else {
+                        // The build report retains the full Cargo transcript.
+                        // Store its headline to keep the run document bounded.
+                        let reason = match error.original() {
+                            DevError::ReportedDiagnostic(report) => {
+                                report.message().lines().next().unwrap_or_default().to_owned()
+                            }
+                            _ => reason_of(&error),
+                        };
                         store::RunOutcome::Failed {
-                            reason: format!("build: {}", reason_of(&error)),
+                            reason: format!("build: {reason}"),
                         }
                     };
                 return None;

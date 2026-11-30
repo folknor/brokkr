@@ -244,11 +244,7 @@ pub(super) fn make_private_dir(
 }
 
 pub(super) fn io_error(action: &str, source: io::Error) -> DevError {
-    DevError::IoContext {
-        action: action.to_owned().into(),
-        path: None,
-        source: std::sync::Arc::new(source),
-    }
+    DevError::io_during(action.to_owned(), source)
 }
 
 /// Refuse when any reservation's resource overlaps one of `ours` and either

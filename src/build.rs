@@ -544,9 +544,7 @@ impl BuiltArtifact {
             args.extend(recipe.probe.config_args());
             let (captured, _) = recipe.build.capture(&args, Some(&recipe.env), hold)?;
             if !captured.success() {
-                dump_compiler_messages(&captured.stdout);
-                dump_build_stderr(&captured.stderr);
-                return Err(DevError::Reported("cargo launch probe failed".into()));
+                return Err(build_failure("cargo launch probe failed", &captured));
             }
             let result = recipe.probe.finish(
                 &captured.stdout,
@@ -758,9 +756,7 @@ fn finish_build(
     probe_recipe: Option<ProbedRecipe>,
 ) -> Result<BuiltArtifact, DevError> {
     if !captured.success() {
-        dump_compiler_messages(&captured.stdout);
-        dump_build_stderr(&captured.stderr);
-        return Err(DevError::Reported("cargo build failed".into()));
+        return Err(build_failure("cargo build failed", captured));
     }
     // Keep the generic success path quiet. Explicit warning replay for
     // install and the run prebuild belongs to cargo_captured's caller policy.
@@ -798,8 +794,8 @@ pub(crate) enum CargoCaptureEnv<'a> {
 /// `cargo` with `args` (built `--color=never --message-format=json`) in
 /// `project_root`, its output captured: `run`'s prebuild and `install`.
 ///
-/// On failure everything cargo said is printed, once, and the error is the
-/// bare label `failure`. On success build-script `cargo::warning` lines and
+/// On failure the diagnostic retains Cargo's compiler errors and stderr
+/// under the headline `failure`. On success build-script `cargo::warning` lines and
 /// cargo's own warnings are printed, and compiler warnings as `compiler`
 /// says. Returns cargo's captured JSON stdout, which `install` reads for the
 /// bins Cargo built.
@@ -853,9 +849,7 @@ pub(crate) fn cargo_captured_on(
             }
         };
         if !captured.success() {
-            dump_compiler_messages(&captured.stdout);
-            dump_build_stderr(&captured.stderr);
-            return Err(DevError::Reported(failure.into()));
+            return Err(build_failure(failure, &captured));
         }
         if compiler == CompilerWarnings::Print {
             dump_compiler_messages(&captured.stdout);
@@ -1009,16 +1003,17 @@ fn dump_compiler_messages(stdout: &[u8]) {
     }
 }
 
-/// The non-warning rendered diagnostics in cargo's JSON stdout, through
-/// [`output::error`] alone, for a caller whose error output may be held back
-/// (`output::capture_errors`) and replayed: warnings bypass that hold.
-pub(crate) fn dump_compiler_errors(stdout: &[u8]) {
-    for (_, rendered) in rendered_diagnostics(stdout).into_iter().filter(|(w, _)| !w) {
-        output::error(&rendered);
-    }
-    for hint in stale_cache_hints(stdout) {
-        output::error(hint.trim_start());
-    }
+/// The non-warning rendered diagnostics in Cargo's JSON stdout, followed by
+/// hints about stale incremental state. Callers add these to their reports.
+pub(crate) fn compiler_errors(stdout: &[u8]) -> impl Iterator<Item = String> + use<> {
+    rendered_diagnostics(stdout)
+        .into_iter()
+        .filter_map(|(warning, rendered)| (!warning).then_some(rendered))
+        .chain(
+            stale_cache_hints(stdout)
+                .into_iter()
+                .map(|hint| hint.trim_start().to_owned()),
+        )
 }
 
 /// The stale-incremental hints of the link failures in cargo's JSON stdout,
@@ -1074,16 +1069,23 @@ fn rendered_diagnostics(stdout: &[u8]) -> Vec<(bool, String)> {
     out
 }
 
-/// Print captured stderr through the error output channel, minus cargo's
-/// progress chatter. This is the only place the cause appears when cargo dies
-/// before it emits any JSON diagnostic (a lockfile or rustc-guard refusal, a
-/// resolver error, a bad manifest), so it is printed whether or not
-/// diagnostics were rendered.
-fn dump_build_stderr(stderr: &[u8]) {
-    let text = filtered_build_stderr(stderr);
-    if !text.is_empty() {
-        output::error(&text);
+/// Submit the build report and keep the evidence with the returned error.
+/// Cargo can refuse before it emits compiler records, so its filtered stderr
+/// belongs in the report too.
+fn build_failure(headline: &str, captured: &output::CapturedOutput) -> DevError {
+    let mut lines = vec![headline.to_owned()];
+    for (warning, rendered) in rendered_diagnostics(&captured.stdout) {
+        if warning {
+            output::warn(&rendered);
+        } else {
+            lines.push(rendered);
+        }
     }
+    let stderr = filtered_build_stderr(&captured.stderr);
+    if !stderr.is_empty() {
+        lines.push(stderr);
+    }
+    DevError::ReportedDiagnostic(output::report_errors(lines))
 }
 
 /// `stderr` without aligned `Compiling`, `Fresh` and `Finished` lines.

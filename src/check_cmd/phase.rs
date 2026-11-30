@@ -777,7 +777,7 @@ impl CheckRun {
         phase: Phase,
         work: impl FnOnce() -> Result<(), DevError>,
     ) -> Result<(), CheckFailure> {
-        self.in_phase(phase, || work().map_err(|error| PhaseFailure::for_phase(phase, error)))
+        self.in_phase(phase, || work().map_err(Into::into))
     }
 }
 
@@ -992,7 +992,7 @@ fn run_build_phases(
                 }
                 outcome.map_err(|error| match error {
                     TestPhaseFailure::TestsFailed => {
-                        PhaseFailure::Printed(DevError::Reported("tests failed".into()))
+                        PhaseFailure::Findings(Phase::Test)
                     }
                     TestPhaseFailure::Error(other) => other.into(),
                 })
@@ -1259,14 +1259,13 @@ fn finish_build_phases(
                 &crate::config::check::test_phase_allow_flags(a.lints),
                 a.commands,
             )
-            .map_err(Into::into)
         })?;
     }
     if !schedule.skips(Phase::FixtureLint) {
         // Fixture preflight reads the live tree before its own Cargo work.
         // Keep it after the scripts that can prepare fixture inputs.
         run.in_phase(Phase::FixtureLint, || {
-            run_fixture_lint_phase(a.project_root, &a.selections.fixtures, a.commands).map_err(Into::into)
+            run_fixture_lint_phase(a.project_root, &a.selections.fixtures, a.commands)
         })?;
     }
 
@@ -1769,14 +1768,14 @@ mod phase_outcome_tests {
                     Phase::Clippy,
                     DevError::Build("foreground build failed".into()).into(),
                 )),
-                Err(DevError::Reported("script-check failed".into())),
+                Err(DevError::ReportedDiagnostic(crate::output::report_error("script-check failed".into()))),
                 Some((DevError::Refused("saved cargo_env failure".into()), Some(Phase::Prepare))),
             )
         });
-        assert!(matches!(result, Err(DevError::Reported(message)) if message == "script-check failed"));
+        assert!(matches!(result, Err(DevError::ReportedDiagnostic(report)) if report.message() == "script-check failed"));
         assert_eq!(phase, Some(Phase::ScriptCheck));
-        assert_eq!(diagnostics.len(), 1);
-        assert!(diagnostics[0].contains("foreground build failed"));
+        assert_eq!(diagnostics.len(), 2);
+        assert!(diagnostics[1].contains("foreground build failed"));
     }
 
     #[test]
@@ -1787,7 +1786,7 @@ mod phase_outcome_tests {
             Ok(()),
             cargo_env(),
         );
-        assert!(matches!(result, Err(DevError::Reported(message)) if message == "test failed"));
+        assert!(matches!(result, Err(DevError::ExitCode(1))));
         assert_eq!(phase, Some(Phase::Test));
 
         let (result, phase) = resolve_phase_outcome(Ok(()), Ok(()), cargo_env());

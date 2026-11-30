@@ -381,7 +381,9 @@ fn runtime_line(
     let duration = output::format_duration(elapsed);
     match receipt {
         None | Some(Receipt::Exec) => Ok(format!("{name} finished after {duration} (exit {code})")),
-        Some(Receipt::SetupFailed | Receipt::ExecFailed) => Err(DevError::Reported(format!(
+        // The helper owns its inherited stderr. Its receipt supplies the
+        // first brokkr diagnostic about which program failed to start.
+        Some(Receipt::SetupFailed | Receipt::ExecFailed) => Err(DevError::Diagnostic(format!(
             "brokkr-launch could not start {name}"
         ))),
         Some(Receipt::Arrived) => Err(DevError::Internal(format!(
@@ -587,8 +589,10 @@ pub(crate) fn snapshot_executable(exe: &Path, store: &Path) -> Result<(PathBuf, 
     let mut source = std::fs::File::options()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
-        .open(exe)?;
-    let metadata = source.metadata()?;
+        .open(exe)
+        .map_err(|e| DevError::io_at("cannot open executable for snapshot", exe, e))?;
+    let metadata = source.metadata()
+        .map_err(|e| DevError::io_at("cannot inspect executable for snapshot", exe, e))?;
     if !metadata.is_file() {
         return Err(DevError::Build(format!(
             "built executable is not a regular file: {}",
@@ -603,7 +607,8 @@ pub(crate) fn snapshot_executable(exe: &Path, store: &Path) -> Result<(PathBuf, 
     crate::clean::layout::store_dir_under(state, store)?;
     let permissions = metadata.permissions();
     let (staging, mut copy) = Staging::create(store)?;
-    std::io::copy(&mut source, &mut copy)?;
+    std::io::copy(&mut source, &mut copy)
+        .map_err(|e| DevError::io_at("cannot copy executable into snapshot stage", staging.path(), e))?;
     let digest = crate::preflight::compute_file_digest(staging.path())?;
     let digest_name = digest.to_string();
     let dir = store.join(&digest_name);
@@ -618,7 +623,8 @@ pub(crate) fn snapshot_executable(exe: &Path, store: &Path) -> Result<(PathBuf, 
     {
         return Ok((dest, digest_name));
     }
-    copy.set_permissions(permissions)?;
+    copy.set_permissions(permissions)
+        .map_err(|e| DevError::io_at("cannot set snapshot permissions", staging.path(), e))?;
     staging.publish(&copy, &dest)?;
     Ok((dest, digest_name))
 }
@@ -630,20 +636,19 @@ pub(crate) fn is_snapshot_dir_name(name: &str) -> bool {
 }
 
 /// Make a cache directory or reuse a real directory already at that path.
-pub(crate) fn ensure_cache_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn ensure_cache_dir(dir: &Path) -> Result<(), DevError> {
     match std::fs::create_dir(dir) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            if std::fs::symlink_metadata(dir)?.is_dir() {
+            let meta = std::fs::symlink_metadata(dir)
+                .map_err(|e| DevError::io_at("cannot inspect cache directory", dir, e))?;
+            if meta.is_dir() {
                 Ok(())
             } else {
-                Err(std::io::Error::new(
-                    e.kind(),
-                    format!("cache directory {} is occupied", output::path(dir)),
-                ))
+                Err(DevError::io_at("cache directory is occupied at", dir, e))
             }
         }
-        Err(e) => Err(e),
+        Err(e) => Err(DevError::io_at("cannot create cache directory", dir, e)),
     }
 }
 
@@ -670,10 +675,11 @@ pub(crate) struct Staging {
 }
 
 impl Staging {
-    pub(crate) fn create(dir: &Path) -> std::io::Result<(Self, std::fs::File)> {
+    pub(crate) fn create(dir: &Path) -> Result<(Self, std::fs::File), DevError> {
         use std::os::unix::fs::OpenOptionsExt;
 
-        let dir_handle = open_directory(dir)?;
+        let dir_handle = open_directory(dir)
+            .map_err(|e| DevError::io_at("cannot open staging directory", dir, e))?;
         static NEXT: AtomicU64 = AtomicU64::new(0);
         loop {
             let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -694,7 +700,7 @@ impl Staging {
                     ));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
+                Err(e) => return Err(DevError::io_at("cannot create staging file", &path, e)),
             }
         }
     }
@@ -705,12 +711,12 @@ impl Staging {
 
     /// Rename the still-open `staged` copy to `dest`. The stage is cleared
     /// only after the rename succeeds; on failure Drop removes it.
-    pub(crate) fn publish(mut self, staged: &std::fs::File, dest: &Path) -> std::io::Result<()> {
+    pub(crate) fn publish(mut self, staged: &std::fs::File, dest: &Path) -> Result<(), DevError> {
         let name = |path: &Path| {
             path.file_name()
                 .map(std::ffi::OsStr::to_owned)
                 .ok_or_else(|| {
-                    std::io::Error::other(format!("{} names no file", output::path(path)))
+                    DevError::Internal(format!("{} names no file", output::path(path)))
                 })
         };
         let from = name(&self.path)?;
@@ -718,8 +724,11 @@ impl Staging {
         let parent = dest
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty());
-        let to_dir = open_directory(parent.unwrap_or_else(|| Path::new(".")))?;
-        crate::atomic_write::publish_prepared(&self.dir, &from, staged, &to_dir, &to)?;
+        let parent = parent.unwrap_or_else(|| Path::new("."));
+        let to_dir = open_directory(parent)
+            .map_err(|e| DevError::io_at("cannot open publication directory", parent, e))?;
+        crate::atomic_write::publish_prepared(&self.dir, &from, staged, &to_dir, &to)
+            .map_err(|e| DevError::io_at("cannot publish staged executable at", dest, e))?;
         self.path.clear();
         Ok(())
     }
@@ -1248,7 +1257,7 @@ mod tests {
         for state in [Receipt::SetupFailed, Receipt::ExecFailed] {
             assert!(matches!(
                 line(127, state),
-                Err(DevError::Reported(message)) if message == "brokkr-launch could not start app"
+                Err(DevError::Diagnostic(message)) if message == "brokkr-launch could not start app"
             ));
         }
         for code in [0, 42, 127] {

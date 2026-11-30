@@ -47,17 +47,20 @@ pub(crate) struct Publication<'a> {
 }
 
 impl<'a> Publication<'a> {
-    fn lock(helpers: &'a Path) -> std::io::Result<Self> {
+    fn lock(helpers: &'a Path) -> Result<Self, DevError> {
         use std::os::unix::fs::OpenOptionsExt as _;
 
+        let path = helpers.join(".publish.lock");
         let lock = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(helpers.join(".publish.lock"))?;
-        lock.lock()?;
+            .open(&path)
+            .map_err(|e| DevError::io_at("cannot open helper publication lock", &path, e))?;
+        lock.lock()
+            .map_err(|e| DevError::io_at("cannot acquire helper publication lock", &path, e))?;
         Ok(Self {
             helpers,
             _lock: lock,
@@ -106,7 +109,8 @@ fn install_at(base: &Path, bytes: &[u8]) -> Result<PathBuf, DevError> {
     use std::io::{Read as _, Write as _};
     use std::os::unix::fs::PermissionsExt;
 
-    std::fs::create_dir_all(base)?;
+    std::fs::create_dir_all(base)
+        .map_err(|e| DevError::io_at("cannot create launch cache", base, e))?;
     let helpers = base.join(HELPERS_DIR);
     ensure_cache_dir(&helpers)?;
     let dir = helpers.join(digest_name(bytes));
@@ -127,7 +131,7 @@ fn install_at(base: &Path, bytes: &[u8]) -> Result<PathBuf, DevError> {
         Ok(lock) => lock,
         // A valid copy can still be reused when the cache is read-only.
         Err(_) if matches() => return Ok(file),
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(e),
     };
     remove_staging(&publication);
     if matches() {
@@ -138,8 +142,10 @@ fn install_at(base: &Path, bytes: &[u8]) -> Result<PathBuf, DevError> {
     // fsync. This rebuildable copy needs private creation, an explicit
     // executable mode and atomic visibility under the publication lock.
     let (staging, mut copy) = Staging::create(&dir)?;
-    copy.write_all(bytes)?;
-    copy.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+    copy.write_all(bytes)
+        .map_err(|e| DevError::io_at("cannot write staged launch helper", staging.path(), e))?;
+    copy.set_permissions(std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| DevError::io_at("cannot set launch helper permissions", staging.path(), e))?;
     staging.publish(&copy, &file)?;
     Ok(file)
 }

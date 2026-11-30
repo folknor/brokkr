@@ -32,9 +32,6 @@ impl<'a> ProcessVerdict<'a> {
         match error.original() {
             DevError::ExitCode(code) => Self::SilentExit(*code),
             DevError::Interrupted => Self::SilentExit(EXIT_INTERRUPTED),
-            // A legacy label may supply the first diagnostic or a command's
-            // closing summary. Keep it visible until its producer is typed.
-            DevError::Reported(_) => Self::Failure(error),
             _ if error.has_pending_diagnostic() => Self::Failure(error),
             _ => Self::SilentExit(EXIT_FAILURE),
         }
@@ -433,7 +430,9 @@ impl StdError for WaitFailure {
 /// A command failure. Cached failures can share their original error.
 #[derive(Debug)]
 pub enum DevError {
-    /// An I/O error.
+    /// An I/O cause from an interface that supplies its own context.
+    /// At an operator boundary, prefer `io_at` or `io_during` when the
+    /// operation is known here.
     Io(io::Error),
     /// An I/O failure with the operation and, when applicable, its path.
     IoContext {
@@ -482,15 +481,13 @@ pub enum DevError {
     Spawn { program: String, error: io::Error },
     /// A child started, but brokkr could not confirm how it ended.
     Wait { program: String, failure: WaitFailure },
-    /// A legacy summary label. Check phases may rely on diagnostics emitted
-    /// separately. Use `ReportedDiagnostic` when the report itself is available.
-    Reported(String),
+    /// A command diagnostic awaiting its first rendering.
+    Diagnostic(String),
     /// A failure report with its evidence and delivery recorded by the
     /// console, including evidence that a lane-local capture held back.
     ReportedDiagnostic(crate::output::ErrorReport),
     /// A request refused before execution: an unknown or ambiguous selection,
     /// a missing baseline, or a modified worktree that cannot safely be reused.
-    /// Renders bare; unlike [`DevError::Reported`], this is its first print.
     Refused(String),
     /// Lock file conflict (another dev instance is running).
     Lock(LockError),
@@ -586,7 +583,7 @@ impl fmt::Display for DevError {
             DevError::Wait { program, failure } => {
                 write!(f, "could not wait for {program}: {failure}")
             }
-            DevError::Reported(label) | DevError::Refused(label) => write!(f, "{label}"),
+            DevError::Diagnostic(label) | DevError::Refused(label) => write!(f, "{label}"),
             DevError::ReportedDiagnostic(report) => f.write_str(report.message()),
             DevError::Lock(msg) => write_message(f, policy, &msg.to_string()),
             DevError::Database(msg) => write_message(f, policy, msg),
@@ -617,10 +614,22 @@ impl DevError {
         }
     }
 
-    pub(crate) fn io_at(action: &'static str, path: &Path, source: io::Error) -> Self {
+    pub(crate) fn io_at(
+        action: impl Into<Cow<'static, str>>,
+        path: &Path,
+        source: io::Error,
+    ) -> Self {
         Self::IoContext {
             action: action.into(),
             path: Some(path.to_owned()),
+            source: Arc::new(source),
+        }
+    }
+
+    pub(crate) fn io_during(action: impl Into<Cow<'static, str>>, source: io::Error) -> Self {
+        Self::IoContext {
+            action: action.into(),
+            path: None,
             source: Arc::new(source),
         }
     }
@@ -634,10 +643,11 @@ impl DevError {
     /// diagnostic was already emitted.
     pub fn rendering_policy(&self) -> RenderingPolicy {
         match self {
-            Self::Reported(_) | Self::CargoEnv(_) => RenderingPolicy::AlreadyPrinted,
+            Self::CargoEnv(_) => RenderingPolicy::AlreadyPrinted,
             Self::ReportedDiagnostic(report) if report.rendered() => RenderingPolicy::AlreadyPrinted,
             Self::Shared(error) => error.rendering_policy(),
             Self::ReportedDiagnostic(_)
+            | Self::Diagnostic(_)
             | Self::Refused(_)
             | Self::Subprocess { .. }
             | Self::ChildFailure { .. }
@@ -699,7 +709,7 @@ impl StdError for DevError {
             | DevError::ChildFailure { .. }
             | DevError::Database(_)
             | DevError::Verify(_)
-            | DevError::Reported(_)
+            | DevError::Diagnostic(_)
             | DevError::ReportedDiagnostic(_)
             | DevError::Refused(_)
             | DevError::ExitCode(_)
@@ -787,13 +797,14 @@ mod tests {
 
     #[test]
     fn a_captured_report_keeps_its_evidence_for_the_final_diagnostic() {
-        let (report, held) =
-            crate::output::capture_errors(|| crate::output::report_error("gate: evidence".into()));
-        assert_eq!(held, ["gate: evidence"]);
+        let (report, held) = crate::output::capture_errors(|| {
+            crate::output::report_errors(["gate: summary\n".into(), "gate: evidence".into()])
+        });
+        assert_eq!(held, ["gate: summary\ngate: evidence"]);
         let result = Err(DevError::ReportedDiagnostic(report));
         assert!(matches!(
             ProcessVerdict::from_result(&result),
-            ProcessVerdict::Failure(error) if error.to_string() == "gate: evidence"
+            ProcessVerdict::Failure(error) if error.to_string() == "gate: summary\ngate: evidence"
         ));
 
         let replayed = crate::output::report_error(held.join("\n"));
@@ -886,10 +897,11 @@ mod tests {
     }
 
     #[test]
-    fn reported_renders_its_label_alone() {
-        assert_eq!(
-            DevError::Reported("tests failed".into()).to_string(),
-            "tests failed"
-        );
+    fn a_pending_diagnostic_renders_at_the_entry_point() {
+        let error = DevError::Diagnostic("cargo build failed".into());
+        assert!(matches!(
+            ProcessVerdict::from_error(&error),
+            ProcessVerdict::Failure(error) if error.to_string() == "cargo build failed"
+        ));
     }
 }

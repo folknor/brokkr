@@ -626,19 +626,14 @@ pub(super) fn recheck_sweep(
 /// Every way a rebuild differs from the prepared sweep: a harness gone or
 /// rebuilt with other content, the runtime index (build-script facts, support
 /// bins behind `CARGO_BIN_EXE_*`), and the `build_packages` executables the
-/// tests spawn. `Ok(None)` is a build that failed. A doc-only sweep has no
-/// harnesses to rebuild; its support binaries are still held to the record.
+/// tests spawn. A failed build returns its diagnostic. A doc-only sweep has
+/// no harnesses to rebuild and still compares its support binaries.
 #[cfg(test)]
 pub(super) fn sweep_drift(
     prepared: &ReadySweep<'_>,
-    build: impl FnMut(
-        usize,
-    ) -> Result<
-        Option<(Vec<check_cmd::TestBinary>, check_cmd::BuildRuntimeIndex)>,
-        DevError,
-    >,
+    build: impl FnMut(usize) -> Result<(Vec<check_cmd::TestBinary>, check_cmd::BuildRuntimeIndex), DevError>,
     support: &[check_cmd::SupportArtifact],
-) -> Result<Option<Vec<String>>, DevError> {
+) -> Result<Vec<String>, DevError> {
     let resolutions = if prepared.focused.is_some() {
         &[None][..]
     } else {

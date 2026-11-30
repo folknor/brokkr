@@ -36,7 +36,10 @@ impl BootInstant {
         };
         // SAFETY: `ts` is a valid, writable timespec for the call's duration.
         if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &raw mut ts) } != 0 {
-            return Err(DevError::Io(std::io::Error::last_os_error()));
+            return Err(DevError::io_during(
+                "cannot read CLOCK_BOOTTIME",
+                std::io::Error::last_os_error(),
+            ));
         }
         Ok(Self(
             ts.tv_sec

@@ -624,7 +624,7 @@ fn warn_serialized_claims(sweep: &PlannedSweep, budget: u32, planned: &[(&TestBi
 /// scope (`sweep 'x': build: ...`).
 fn error_detail(e: &DevError) -> String {
     match e {
-        DevError::Build(m) | DevError::Verify(m) | DevError::Config(m) | DevError::Reported(m) => {
+        DevError::Build(m) | DevError::Verify(m) | DevError::Config(m) | DevError::Diagnostic(m) => {
             m.clone()
         }
         other => other.to_string(),
@@ -663,7 +663,7 @@ fn report_runs(
     // Set when any binary blew its budget: the lane stops rather than reporting
     // an ordinary failed sweep, and the remaining reports are still rendered
     // first so the operator sees what did run.
-    let mut budget_blown: Option<String> = None;
+    let mut budget_blown = None;
     let mut skipped = 0usize;
     // Binaries whose run errored rather than reported (a spawn failure, a
     // panicked thread, a poisoned budget). Collected, not returned at once:
@@ -706,15 +706,17 @@ fn report_runs(
         match run.verdict {
             LaneVerdict::Pass => {}
             LaneVerdict::BudgetBlown => {
-                output::error(&format!("sweep '{}' binary {}:", sweep.label, run.label));
-                if let Some(hung) = &run.hung {
-                    output::error(&test_runner::format_hung_test(hung, project_root));
-                } else {
-                    output::error("the test runner observed a timed-out execution");
-                }
-                output::error(&run.command);
+                let detail = run.hung.as_ref().map_or_else(
+                    || "the test runner observed a timed-out execution".to_owned(),
+                    |hung| test_runner::format_hung_test(hung, project_root),
+                );
+                let report = output::report_errors([
+                    format!("sweep '{}' binary {}:", sweep.label, run.label),
+                    detail,
+                    run.command,
+                ]);
                 ok = false;
-                budget_blown = Some(run.label.clone());
+                budget_blown = Some((run.label, report));
                 continue;
             }
             LaneVerdict::Stopped => return Err(DevError::Interrupted),
@@ -776,7 +778,7 @@ fn report_runs(
 
     // A blown budget ends the run rather than failing a sweep. Reported after the
     // loop so every binary that did run has already spoken.
-    if let Some(label) = budget_blown {
+    if let Some((label, report)) = budget_blown {
         if let Some(e) = &first_error {
             output::error(&format!("sweep '{}': {}", sweep.label, error_detail(e)));
         }
@@ -787,11 +789,7 @@ fn report_runs(
                 sweep.label
             ));
         }
-        // `Reported`: the budget diagnosis and the failing command printed above.
-        return Err(DevError::Reported(format!(
-            "binary {label} exceeded its time budget in sweep '{}' - stopping",
-            sweep.label
-        )));
+        return Err(DevError::ReportedDiagnostic(report));
     }
     if let Some(e) = first_error {
         return Err(e);
@@ -858,7 +856,7 @@ mod parallel_lane_tests {
     #[test]
     fn error_detail_drops_the_variant_prefix() {
         assert_eq!(error_detail(&DevError::Build("spawn failed".into())), "spawn failed");
-        assert_eq!(error_detail(&DevError::Reported("stopping".into())), "stopping");
+        assert_eq!(error_detail(&DevError::Diagnostic("stopping".into())), "stopping");
         assert!(error_detail(&DevError::Lock("held".into())).contains("held"));
     }
 

@@ -634,7 +634,7 @@ fn run_member_check_phase(
     selection: &MemberSelection,
     allow_flags: &[String],
     commands: bool,
-) -> Result<(), DevError> {
+) -> Result<(), PhaseFailure> {
     let (cfg, cli): (&MemberCheckConfig, &[String]) = match selection {
         MemberSelection::NotApplicable(reason) => {
             output::detail(&format!("member-check: not applicable ({reason})"));
@@ -663,7 +663,7 @@ fn run_member_check_phase(
             if let Some(unknown) = only.iter().find(|p| !workspace.contains(p)) {
                 return Err(DevError::Config(format!(
                     "[bin] install names '{unknown}', which is not a workspace member"
-                )));
+                )).into());
             }
             only.clone()
         }
@@ -715,8 +715,8 @@ fn run_member_check_phase(
         ok &= check_one_member(project_root, plan, cfg.profile, &allow_args, &env_refs, commands)?;
     }
     if !ok {
-        // Every failing member already reported itself above.
-        return Err(DevError::Reported("member-check failed".into()));
+        // Each member reports its diagnostics as its build completes.
+        return Err(PhaseFailure::Findings(Phase::MemberCheck));
     }
 
     // The explanation never changes, so it is log-only; the counts are the

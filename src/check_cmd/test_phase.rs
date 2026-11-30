@@ -416,7 +416,7 @@ fn run_test_lane(
             // (re-uplifting the support binaries first) and prove it is about
             // to run what was enumerated.
             let support = build_lane_support(a, sweep, &env, owners)?;
-            let drift = lane_drift_of(&inputs, sweep, p, &support)?;
+            let drift = lane_drift_of(&inputs, p, &support)?;
             if drift.is_empty() {
                 Some(p)
             } else if a.certifying {

@@ -597,9 +597,10 @@ vary, and its result and failure lines name them (`bench cat
 (dataset=denmark)`).
 
 An arm that fails, at its worktree, its build, the check after its build
-(see Build) or an iteration, doesn't stop the rest. brokkr prints its cause
-when it fails, and once every arm has run the command fails naming the
-failed arms.
+(see Build) or an iteration, doesn't stop the rest. brokkr prints the arm's
+cause when it fails. After a run with several arms, brokkr lists the ones
+that failed and exits 1. With one arm, its failure report supplies the cause
+and the command exits 1.
 
 These end the invocation after the arm in flight is stored, the arms after
 it named but not run and not stored:

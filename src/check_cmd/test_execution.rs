@@ -392,6 +392,7 @@ enum SerialSweepEnd {
         errors: Vec<String>,
         result: Result<bool, DevError>,
     },
+    BudgetBlown(Vec<String>),
 }
 
 /// The end of a serial sweep, decided from what the run left: cargo's exit,
@@ -435,12 +436,8 @@ fn serial_sweep_end(
             Ok(false)
         }
         test_runner::LaneVerdict::BudgetBlown => {
-            let message = format!("a test execution exceeded its deadline in sweep '{unit}'");
-            errors.push(message.clone());
-            return SerialSweepEnd::Failed {
-                errors,
-                result: Err(DevError::Reported(message)),
-            };
+            errors.push(format!("a test execution exceeded its deadline in sweep '{unit}'"));
+            return SerialSweepEnd::BudgetBlown(errors);
         }
         test_runner::LaneVerdict::Pass
         | test_runner::LaneVerdict::Fail
@@ -473,7 +470,7 @@ fn verify_support_paths(artifacts: &[SupportArtifact]) -> Result<(), DevError> {
 pub(crate) fn support_fingerprint(artifacts: &[SupportArtifact]) -> Result<Vec<String>, DevError> {
     support_fingerprint_with(artifacts, &mut |exe| {
         crate::test_runner::hash_file_at(crate::test_runner::HashSite::Support, Path::new(exe))
-            .map_err(|e| DevError::Build(format!("could not hash support executable {exe}: {e}")))
+            .map_err(|e| DevError::io_at("cannot hash a support executable", Path::new(exe), e))
     })
 }
 
@@ -545,19 +542,14 @@ fn run_sweep_pre_build(
     // Printed even under `--commands`: the streamed line is neither adjacent
     // to this failure nor attributable among several runs.
     let report = pre_build_failure_report(package, &sweep.label, &command, &stdout, &stderr, owners);
-    output::error(&report.headline);
-    for message in &report.body {
-        output::error(message);
-    }
-    Err(DevError::Reported(report.headline))
+    let messages = std::iter::once(report.headline).chain(report.body);
+    Err(DevError::ReportedDiagnostic(output::report_errors(messages)))
 }
 
 /// What a support pre-build cargo exited nonzero on reports, in print order.
 #[derive(Debug)]
 struct PreBuildFailure {
-    /// The package and sweep. It leads the report and is the `Reported`
-    /// error: nothing downstream restates it, so it is the only place the
-    /// package and sweep appear in the failure output.
+    /// The package and sweep lead the report and identify the failed build.
     headline: String,
     /// One `output::error` message each, possibly multi-line: the failing
     /// command, the typed diagnostics when one is visible, the rest of stderr
@@ -1398,20 +1390,16 @@ fn run_one_test_sweep(
     // the next sweep to inherit. `Err` propagates out of the sweep loop and ends
     // the run.
     if let Some(hung) = hung {
-        // The sweep leads: `check` does not echo the `Reported` label below,
-        // and neither the hung-test block nor the cargo line names it.
-        output::error(&format!(
-            "a test execution exceeded its {}s deadline in sweep '{}' - stopping",
-            hung.ceiling.as_secs(),
-            sweep.label
-        ));
-        output::error(&test_runner::format_hung_test(&hung, project_root));
-        output::error(&full_command);
-        return Err(DevError::Reported(format!(
-            "a test execution exceeded its {}s deadline in sweep '{}' - stopping",
-            hung.ceiling.as_secs(),
-            sweep.label
-        )));
+        let report = output::report_errors([
+            format!(
+                "a test execution exceeded its {}s deadline in sweep '{}' - stopping",
+                hung.ceiling.as_secs(),
+                sweep.label
+            ),
+            test_runner::format_hung_test(&hung, project_root),
+            full_command,
+        ]);
+        return Err(DevError::ReportedDiagnostic(report));
     }
 
     // Judged here, before the missing-stream journal and the lane's close,
@@ -1438,6 +1426,9 @@ fn run_one_test_sweep(
         gate_result,
     ) {
         SerialSweepEnd::Green(diagnostics) => diagnostics,
+        SerialSweepEnd::BudgetBlown(errors) => {
+            return Err(DevError::ReportedDiagnostic(output::report_errors(errors)));
+        }
         SerialSweepEnd::Failed { errors, result } => {
             for error in &errors {
                 output::error(error);

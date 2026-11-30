@@ -108,16 +108,9 @@ fn run_isolated_sweep(
             // returning an ordinary failed-sweep result at the end. Whatever
             // wedged the killed test is still there for its successors to
             // inherit, and the contract says stop.
-            IsolatedOutcome::TimedOut => {
+            IsolatedOutcome::TimedOut(report) => {
                 record_isolated_timeout(tap, case);
-                // `Reported`: run_one_isolated_test printed the diagnosis, which
-                // names the test, its package/target and sweep, and the failing
-                // command. `check` does not echo a `Reported` label, so that
-                // printed line is the only place the sweep appears.
-                return Err(DevError::Reported(format!(
-                    "test '{name}' in {}/{} exceeded its time budget in sweep '{}' - stopping",
-                    case.binary.package, case.binary.target, sweep.label
-                )));
+                return Err(DevError::ReportedDiagnostic(report));
             }
             IsolatedOutcome::Failed => failed += 1,
             IsolatedOutcome::Passed(elapsed) => {
@@ -216,7 +209,7 @@ enum IsolatedOutcome {
     Failed,
     /// Blew its time budget. Distinct from `Failed` because it ends the lane:
     /// see the loop in [`run_isolated_sweep`].
-    TimedOut,
+    TimedOut(output::ErrorReport),
 }
 
 /// The runnable binary/test pairs and the package-qualified-skipped count.
@@ -352,15 +345,15 @@ fn run_one_isolated_test(
     let stdout = String::from_utf8_lossy(&run.captured.stdout);
     match test_runner::lane_verdict(&run.outcome) {
         test_runner::LaneVerdict::BudgetBlown => {
-            output::error(&format!(
+            let mut lines = vec![format!(
                 "test '{name}' in {}/{} exceeded its time budget in sweep '{sweep_label}' - stopping",
                 case.binary.package, case.binary.target
-            ));
+            )];
             if let Some(hung) = &run.hung {
-                output::error(&test_runner::format_hung_test(hung, project_root));
+                lines.push(test_runner::format_hung_test(hung, project_root));
             }
-            output::error(&format!("failing command: {command}"));
-            return Ok(IsolatedOutcome::TimedOut);
+            lines.push(format!("failing command: {command}"));
+            return Ok(IsolatedOutcome::TimedOut(output::report_errors(lines)));
         }
         test_runner::LaneVerdict::Stopped => return Err(DevError::Interrupted),
         test_runner::LaneVerdict::Fail => {

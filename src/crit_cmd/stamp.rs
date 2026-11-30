@@ -498,13 +498,7 @@ pub fn read_file(path: &Path) -> Result<Option<Stamp>, DevError> {
     match read {
         Ok(stamp) => Ok(Some(stamp)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(DevError::Io(std::io::Error::new(
-            e.kind(),
-            format!(
-                "cannot read baseline stamp {}: {e}",
-                crate::output::path(path)
-            ),
-        ))),
+        Err(e) => Err(DevError::io_at("cannot read baseline stamp", path, e)),
     }
 }
 
@@ -855,7 +849,8 @@ mod tests {
             assert!(
                 matches!(
                     super::read_file(&stamps.join(format!("{name}.txt"))),
-                    Err(crate::error::DevError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData
+                    Err(crate::error::DevError::IoContext { source, .. })
+                        if source.kind() == std::io::ErrorKind::InvalidData
                 ),
                 "{name}"
             );

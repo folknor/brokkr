@@ -493,6 +493,10 @@ impl Ran {
         }
     }
 
+    fn exited_with_failure(&self) {
+        assert!(matches!(self.result, Err(DevError::ExitCode(1))), "{:?}", self.result);
+    }
+
     fn says(&self, line: &str) {
         assert!(
             self.console.contains(line),
@@ -730,7 +734,8 @@ fn every_arm_runs_and_is_stored_and_the_failed_ones_are_named() {
     let head = fixture.head();
 
     let ran = fixture.bench("fan-out", "probe", 2, &["--mode", "a,fail,b"]);
-    assert_eq!(ran.error(), "1 of 3 arms of bench probe failed: mode=fail");
+    ran.exited_with_failure();
+    ran.says("1 of 3 arms of bench probe failed: mode=fail");
     ran.says("arm 1/3: mode=a");
     ran.says("arm 3/3: mode=b");
     ran.says("bench probe (mode=fail) failed: iteration 1/2: ");
@@ -758,9 +763,11 @@ fn every_arm_runs_and_is_stored_and_the_failed_ones_are_named() {
         "the run stops at its first failure"
     );
 
-    // One arm: the summary names the bench alone.
+    // One arm: its report already names the bench and the cause.
     let ran = fixture.bench("single", "probe", 1, &["--mode", "fail"]);
-    assert_eq!(ran.error(), "bench probe failed");
+    ran.exited_with_failure();
+    ran.says("bench probe failed: ");
+    assert!(!ran.console.lines().any(|line| line.ends_with("bench probe failed")));
     assert!(!ran.console.contains("arm 1/1"), "{}", ran.console);
 }
 
@@ -802,12 +809,8 @@ fn rounds_interleave_the_competitors_and_store_every_cell_with_its_slot() {
     }
 
     let ran = fixture.rounds("rounds-fail", "probe", 2, "mode", &["--mode", "a,fail"]);
-    assert!(
-        ran.error()
-            .starts_with("bench probe: 2 failed: fail, round 1/2"),
-        "{}",
-        ran.error()
-    );
+    ran.exited_with_failure();
+    ran.says("bench probe: 2 failed: fail, round 1/2");
     let ran = fixture.rounds("rounds-one", "probe", 2, "mode", &["--mode", "a"]);
     assert!(
         ran.error().contains("the competitors need two or more"),
@@ -1158,12 +1161,11 @@ fn a_build_failure_fails_its_arm_and_the_rest_still_run() {
         &fixture.detection.build_root,
     );
     let ran = fixture.bench("broken", "broken", 1, &["--mode", "a,b"]);
-    assert_eq!(
-        ran.error(),
-        "2 of 2 arms of bench broken failed: mode=a; mode=b"
-    );
+    ran.exited_with_failure();
+    ran.says("2 of 2 arms of bench broken failed: mode=a; mode=b");
     ran.says("arm 2/2: mode=b");
     ran.says("bench broken (mode=b) failed: build: ");
+    ran.says("the broken feature does not build");
     let broken: Vec<_> = fixture
         .stored()
         .into_iter()
@@ -1171,7 +1173,7 @@ fn a_build_failure_fails_its_arm_and_the_rest_still_run() {
         .collect();
     assert_eq!(broken.iter().map(mode).collect::<Vec<_>>(), ["a", "b"]);
     for run in &broken {
-        assert!(failed_reason(run).starts_with("build: "), "{run:?}");
+        assert_eq!(failed_reason(run), "build: cargo build failed");
         assert!(run.build.resolved.is_none() && run.build.artifact.is_none());
         assert!(run.iterations.is_empty());
     }

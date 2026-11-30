@@ -41,7 +41,7 @@ use crate::config::FixtureLint;
 use crate::error::DevError;
 use crate::output;
 
-use super::{Phase, TargetClass, cargo_line, fmt_wall, phase_elapsed};
+use super::{Phase, PhaseFailure, TargetClass, cargo_line, fmt_wall, phase_elapsed};
 
 /// Run every selected `[[fixture_lint]]` entry; each failure is reported as
 /// it is found and the phase fails once at the end.
@@ -49,9 +49,11 @@ pub(super) fn run_fixture_lint_phase(
     project_root: &Path,
     fixtures: &[FixtureLint],
     commands: bool,
-) -> Result<(), DevError> {
-    let seed_journal = lock::SeedJournal::for_checkout(project_root)?;
-    seed_journal.recover()?;
+) -> Result<(), PhaseFailure> {
+    let seed_journal = lock::SeedJournal::for_checkout(project_root).map_err(|error| {
+        DevError::io_at("cannot locate the fixture seed journal for", project_root, error)
+    })?;
+    seed_journal.recover().map_err(DevError::from)?;
     if fixtures.is_empty() {
         output::detail(
             "fixture-lint: not applicable (no [[fixture_lint]] entry runs under this claim)",
@@ -67,7 +69,7 @@ pub(super) fn run_fixture_lint_phase(
         }
     }
     if !ok {
-        return Err(DevError::Reported("fixture-lint failed".into()));
+        return Err(PhaseFailure::Findings(Phase::FixtureLint));
     }
     output::run_msg(&format!(
         "fixture-lint: ok ({}) in {}",
@@ -294,13 +296,7 @@ fn validate_fixture(
     if let Some(main_packages) = seed_packages {
         let fixture_lock_path = dir.join("Cargo.lock");
         let fixture_lock = lock::read_lock(&fixture_lock_path).map_err(|error| {
-            std::io::Error::new(
-                error.kind(),
-                format!(
-                    "cannot read fixture lock {}: {error}",
-                    output::path(&fixture_lock_path)
-                ),
-            )
+            DevError::io_at("cannot read fixture lock", &fixture_lock_path, error)
         })?;
         match lock::containment_failures(main_packages, &fixture_lock) {
             Ok(drift) => findings.extend(drift),
@@ -347,13 +343,7 @@ fn lint_variants(
 ) -> Result<bool, DevError> {
     let fixture_lock_path = fixture.dir.join("Cargo.lock");
     let lock_before = lock::LockSnapshot::capture(&fixture_lock_path).map_err(|e| {
-        std::io::Error::new(
-            e.kind(),
-            format!(
-                "cannot read {} before linting: {e}",
-                output::path(&fixture_lock_path)
-            ),
-        )
+        DevError::io_at("cannot snapshot the pre-lint fixture lock", &fixture_lock_path, e)
     })?;
     let mut ok = true;
     for variant in &f.variants {

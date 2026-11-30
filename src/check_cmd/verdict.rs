@@ -842,7 +842,7 @@ mod failure_exit_tests {
     #[test]
     fn any_other_failure_exits_one() {
         for e in [
-            DevError::Reported("gremlins found".into()),
+            DevError::ExitCode(1),
             DevError::Config("printed by the summary".into()),
         ] {
             assert!(matches!(finish(&Err(e)), Err(DevError::ExitCode(1))));
@@ -853,7 +853,7 @@ mod failure_exit_tests {
     fn typed_findings_keep_their_phase_at_the_command_boundary() {
         assert!(matches!(
             PhaseFailure::Findings(Phase::Clippy).into_dev_error(),
-            DevError::Reported(message) if message == "clippy failed"
+            DevError::ExitCode(1)
         ));
         assert!(matches!(
             PhaseFailure::from(DevError::Build("cargo metadata failed".into())),

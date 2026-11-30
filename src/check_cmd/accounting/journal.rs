@@ -465,21 +465,25 @@ impl RunJournal {
         crate::clean::layout::ProjectState::new(state_root).store_dir(&base)?;
         // Claim the exact ID already assigned to the plan. A collision must
         // leave both that plan's identity and the existing directory intact.
-        std::fs::create_dir(&dir).map_err(|e| {
-            io::Error::new(e.kind(), format!("cannot create {}: {e}", output::path(&dir)))
-        })?;
+        std::fs::create_dir(&dir)
+            .map_err(|e| DevError::io_at("cannot create accounting run", &dir, e))?;
         let journal_path = dir.join("journal.jsonl");
-        let prepared = (|| -> io::Result<_> {
-            crate::atomic_write::replace_no_follow_logged(&plan_path, &body.bytes)?;
+        let prepared = (|| -> Result<_, DevError> {
+            crate::atomic_write::replace_no_follow_logged(&plan_path, &body.bytes)
+                .map_err(|e| DevError::io_at("cannot write accounting plan", &plan_path, e))?;
             let mut journal = JournalFile {
-                file: File::create_new(&journal_path)?,
+                file: File::create_new(&journal_path)
+                    .map_err(|e| DevError::io_at("cannot create accounting journal", &journal_path, e))?,
                 path: journal_path.clone(),
                 bytes_left: JOURNAL_BYTES,
                 watchdog_recorded: false,
                 failed: None,
             };
-            journal.append(&JournalRecord::Opened { run_id: plan.run_id.clone() })?;
-            let marker = File::create_new(dir.join(WATCHDOG_FILE))?;
+            journal.append(&JournalRecord::Opened { run_id: plan.run_id.clone() })
+                .map_err(|e| DevError::io_at("cannot start accounting journal", &journal_path, e))?;
+            let marker_path = dir.join(WATCHDOG_FILE);
+            let marker = File::create_new(&marker_path)
+                .map_err(|e| DevError::io_at("cannot create watchdog marker", &marker_path, e))?;
             Ok((journal, marker))
         })();
         let (journal, marker) = match prepared {
@@ -491,7 +495,7 @@ impl RunJournal {
                         output::path(&dir)
                     ));
                 }
-                return Err(e.into());
+                return Err(e);
             }
         };
         *writer = Some(journal);
@@ -535,7 +539,8 @@ fn accounting_keeps_legacy_ids_and_refuses_to_overwrite_a_run() {
         };
         assert!(matches!(
             journal.open(&root, &plan),
-            Err(DevError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists
+            Err(DevError::IoContext { path: Some(path), source, .. })
+                if path == dir && source.raw_os_error() == Some(libc::EEXIST)
         ));
         assert_eq!(std::fs::read(&plan_path).unwrap(), b"old plan");
         assert_eq!(std::fs::read(&journal_path).unwrap(), b"old journal");
@@ -610,7 +615,7 @@ pub(super) fn prune_accounting_runs(base: &Path, opening: &str, keep: usize) -> 
     let mut failures = Vec::new();
     let mut runs = Vec::new();
     for entry in entries {
-        let run = (|| -> io::Result<_> {
+        let run = (|| -> Result<_, DevError> {
             let entry = entry?;
             let name = entry.file_name();
             let Some(name) = name.to_str().filter(|name| is_run_id(name)) else {
@@ -623,9 +628,8 @@ pub(super) fn prune_accounting_runs(base: &Path, opening: &str, keep: usize) -> 
                 0
             } else {
                 let path = entry.path();
-                accounting_run_bytes(&path).map_err(|e| {
-                    io::Error::new(e.kind(), format!("{}: {e}", output::path(&path)))
-                })?
+                accounting_run_bytes(&path)
+                    .map_err(|e| DevError::io_at("cannot size accounting run", &path, e))?
             };
             Ok(Some((name.to_owned(), bytes)))
         })();

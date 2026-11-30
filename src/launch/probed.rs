@@ -146,7 +146,8 @@ impl Probe {
             DevError::Config("cannot write a launch probe: $HOME is not set".into())
         })?;
         let base = std::path::absolute(launch.join(PROBES_DIR))?;
-        std::fs::create_dir_all(&base)?;
+        std::fs::create_dir_all(&base)
+            .map_err(|e| DevError::io_at("cannot create launch probe directory", &base, e))?;
         // A random name the helper creates exclusively. Drop unlinks it
         // unconditionally, so it must never name another probe's record.
         let id = crate::lockfile::RunToken::try_mint()?;
@@ -170,10 +171,7 @@ impl Probe {
     ) -> Result<FrozenEnv, DevError> {
         require_fresh(stdout)?;
         let bytes = read_env_file(&self.record).map_err(|error| {
-            DevError::Refused(format!(
-                "cannot read cargo's launch probe record {}: {error}",
-                crate::output::path(&self.record)
-            ))
+            DevError::io_at("cannot read Cargo launch probe record", &self.record, error)
         })?;
         let record = Record::parse(&bytes).map_err(|why| {
             DevError::Refused(format!(
@@ -325,12 +323,7 @@ fn verify_executable(record: &Record, built: &Path, snapshot: &Path) -> Result<(
             .custom_flags(flags)
             .open(path)
             .and_then(|file| file.metadata().map(|meta| (file, meta)))
-            .map_err(|error| {
-                refused(&format!(
-                    "could not inspect {}: {error}",
-                    crate::output::path(path),
-                ))
-            })
+            .map_err(|error| DevError::io_at("cannot inspect launch probe executable", path, error))
     };
     // O_PATH keeps the build-side check metadata-only. Nonblocking reads
     // let a FIFO replacement fail the regular-file check without waiting.
@@ -347,7 +340,7 @@ fn verify_executable(record: &Record, built: &Path, snapshot: &Path) -> Result<(
     let mut hash = protocol::sha256::Sha256State::new();
     let mut remaining = snapshot_meta.len();
     let mut buf = [0; 8192];
-    let read_failed = |error| refused(&format!("could not read the snapshot: {error}"));
+    let read_failed = |error| DevError::io_at("cannot read launch probe snapshot", snapshot, error);
     while remaining > 0 {
         let count = usize::try_from(remaining)
             .unwrap_or(usize::MAX)
@@ -397,12 +390,8 @@ fn read_env_file(path: &Path) -> std::io::Result<Vec<u8>> {
 }
 
 pub(crate) fn load_env(path: &Path) -> Result<FullEnv, DevError> {
-    let bytes = read_env_file(path).map_err(|error| {
-        DevError::Refused(format!(
-            "cannot read the saved launch environment {}: {error}",
-            crate::output::path(path)
-        ))
-    })?;
+    let bytes = read_env_file(path)
+        .map_err(|error| DevError::io_at("cannot read saved launch environment", path, error))?;
     decode_env(&bytes)
         .ok_or_else(|| DevError::Refused("the saved launch environment is malformed".into()))
 }
@@ -443,8 +432,10 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), DevError> {
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(path)?
-        .write_all(bytes)?;
+        .open(path)
+        .map_err(|e| DevError::io_at("cannot create private launch file", path, e))?
+        .write_all(bytes)
+        .map_err(|e| DevError::io_at("cannot write private launch file", path, e))?;
     Ok(())
 }
 
@@ -483,13 +474,15 @@ pub(crate) fn peer_launcher_path(dir: &Path) -> PathBuf {
 pub(crate) fn place_peer(program: &Program, dir: &Path, base: &FullEnv) -> Result<(), DevError> {
     let helper = super::helper::path()?;
     let plan = peer_plan(&program.path, &program.env, base)?;
-    std::fs::create_dir_all(dir)?;
+    std::fs::create_dir_all(dir)
+        .map_err(|e| DevError::io_at("cannot create peer launch directory", dir, e))?;
     let launcher = peer_launcher_path(dir);
     write_private(
         &super::with_suffix(&launcher, protocol::PEER_PLAN_SUFFIX),
         &plan,
     )?;
-    std::fs::copy(helper, launcher)?;
+    std::fs::copy(helper, &launcher)
+        .map_err(|e| DevError::io_at("cannot copy peer launcher to", &launcher, e))?;
     Ok(())
 }
 
@@ -544,7 +537,8 @@ impl PeerLauncher {
         crate::runnables::ensure_cache_dir(&base)?;
         let id = crate::lockfile::RunToken::try_mint()?;
         let dir = base.join(id.as_str());
-        std::fs::create_dir(&dir)?;
+        std::fs::create_dir(&dir)
+            .map_err(|e| DevError::io_at("cannot create peer launch directory", &dir, e))?;
         let path = peer_launcher_path(&dir);
         Ok(Self { dir, path })
     }
@@ -731,8 +725,13 @@ mod tests {
         };
         let fresh = b"{\"reason\":\"compiler-artifact\",\"fresh\":true}\n";
         let finish = || probe.finish(fresh, &dir.join("built"), &dir.join("snapshot"));
-        assert!(matches!(finish(), Err(DevError::Refused(reason))
-                if reason.contains("probe record") && reason.contains("unwritten")));
+        assert!(matches!(
+            finish(),
+            Err(DevError::IoContext { action, path: Some(path), source })
+                if action == "cannot read Cargo launch probe record"
+                    && path == probe.record
+                    && source.raw_os_error() == Some(libc::ENOENT)
+        ));
         std::fs::write(&probe.record, b"brokkr-launch-probe-v2\0cwd\0/root\0").unwrap();
         assert!(matches!(finish(), Err(DevError::Refused(reason))
             if reason.contains("unwritten") && reason.contains("field 2: expected exe")));

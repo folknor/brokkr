@@ -58,18 +58,12 @@ enum PhaseFailure {
 }
 
 impl PhaseFailure {
-    fn for_phase(phase: Phase, error: crate::error::DevError) -> Self {
-        match error.original() {
-            crate::error::DevError::Reported(_) => Self::Findings(phase),
-            _ => error.into(),
-        }
-    }
-
     fn into_dev_error(self) -> crate::error::DevError {
         match self {
-            Self::Findings(phase) => {
-                crate::error::DevError::Reported(format!("{} failed", phase.as_str()))
-            }
+            // Findings phases render individual results as work completes,
+            // including output streamed by test runners. The check verdict
+            // adds the phase summary and keeps the phase on CheckFailure.
+            Self::Findings(_) => crate::error::DevError::ExitCode(crate::error::EXIT_FAILURE),
             Self::Printed(error) => error,
             Self::Error(error) | Self::Stopped(error) => error,
         }

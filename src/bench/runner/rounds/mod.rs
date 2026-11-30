@@ -636,12 +636,13 @@ fn execute(
     if failed.is_empty() {
         return Ok(());
     }
-    Err(DevError::Reported(format!(
+    output::error(&format!(
         "bench {}: {} failed: {}",
         planned.names,
         failed.len(),
         failed.join("; ")
-    )))
+    ));
+    Err(DevError::ExitCode(crate::error::EXIT_FAILURE))
 }
 
 /// Every build, once each: the snapshot each made, `None` for one that

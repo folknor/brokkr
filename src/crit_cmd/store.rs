@@ -226,14 +226,7 @@ impl Store {
             libc::RENAME_NOREPLACE
         };
         rename2(&stage, &home, flags).map_err(|error| {
-            DevError::Io(std::io::Error::new(
-                error.kind(),
-                format!(
-                    "could not publish baseline '{label}' at {}: {error}; the previous \
-                     baseline is unchanged",
-                    crate::output::path(&home)
-                ),
-            ))
+            DevError::io_at(format!("could not publish baseline '{label}' at"), &home, error)
         })?;
         self.discard_stage();
         Ok(())
@@ -245,10 +238,7 @@ fn present(path: &Path) -> Result<bool, DevError> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(DevError::Io(std::io::Error::new(
-            e.kind(),
-            format!("cannot inspect {}: {e}", crate::output::path(path)),
-        ))),
+        Err(e) => Err(DevError::io_at("cannot inspect", path, e)),
     }
 }
 

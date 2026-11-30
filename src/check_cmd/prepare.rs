@@ -537,14 +537,11 @@ pub(crate) struct PrepareFailure {
 
 impl PrepareFailure {
     fn report(&self) -> DevError {
-        if matches!(self.error.original(), DevError::Reported(_)) {
-            // The legacy label assumes a report was shown. If capture has
-            // no evidence to replay, the label is the pending diagnostic.
-            return if self.held.is_empty() {
-                DevError::Refused(self.error.to_string())
-            } else {
-                DevError::ReportedDiagnostic(output::report_error(self.held.join("\n")))
-            };
+        if !self.held.is_empty()
+            && matches!(self.error.original(), DevError::ReportedDiagnostic(_))
+        {
+            // Capture contains the report itself and any earlier diagnostics.
+            return DevError::ReportedDiagnostic(output::report_errors(self.held.iter().cloned()));
         }
         for line in &self.held {
             output::error(line);
@@ -757,11 +754,11 @@ fn existence_listing(
         let (listed, mut held) =
             output::capture_errors(|| binary_list(binary, &[flag], env_refs, runtime));
         match listed {
-            Ok(Some(listing)) => return Ok(Ok(listing)),
+            Ok(listing) => return Ok(Ok(listing)),
             Err(DevError::Interrupted) => return Err(DevError::Interrupted),
             _ if crate::shutdown::should_unwind() => return Err(DevError::Interrupted),
+            Err(DevError::ReportedDiagnostic(_)) if !held.is_empty() => {}
             Err(error) => held.push(error.to_string()),
-            Ok(None) => {}
         }
         if held.is_empty() {
             held.push("no complete listing returned".into());
@@ -780,7 +777,6 @@ fn existence_listing(
 
 /// List one binary under a lane's filters: its selected names (qualified skips
 /// out) and its ignored ones, plus its unfiltered listing when `existence`.
-/// `Ok(None)` = a listing failed, already reported.
 #[allow(clippy::too_many_arguments)]
 fn list_binary(
     sweep: &PlannedSweep,
@@ -791,15 +787,11 @@ fn list_binary(
     pkg_skipped: &mut usize,
     existence: bool,
     digests: Digests<'_>,
-) -> Result<Option<PreparedBinary>, DevError> {
+) -> Result<PreparedBinary, DevError> {
     let args: Vec<&str> = filter_args.iter().map(String::as_str).collect();
-    let Some(listed) = binary_list(binary, &args, env_refs, runtime)? else {
-        return Ok(None);
-    };
+    let listed = binary_list(binary, &args, env_refs, runtime)?;
     let ignored_args = ignored_listing_args(&args);
-    let Some(ignored) = binary_list(binary, &ignored_args, env_refs, runtime)? else {
-        return Ok(None);
-    };
+    let ignored = binary_list(binary, &ignored_args, env_refs, runtime)?;
     let mut selected = Vec::new();
     let filters = sweep.lane_filters();
     for t in listed.tests {
@@ -815,7 +807,7 @@ fn list_binary(
     }
     let hash = digests.of(&binary.executable, HashSite::Listing)?;
     let existence = if existence { Some(existence_listing(binary, env_refs, runtime)?) } else { None };
-    Ok(Some(PreparedBinary {
+    Ok(PreparedBinary {
         unit: BinaryUnit::of(binary),
         binary: binary.clone(),
         hash,
@@ -824,7 +816,7 @@ fn list_binary(
         ignored: ignored.tests.into_iter().collect(),
         benchmarks: listed.benchmarks,
         existence,
-    }))
+    })
 }
 
 /// [`list_binary`] for a lane that is not certifying: a binary that cannot be
@@ -847,8 +839,7 @@ fn list_binary_or_unlisted(
         // A certifying lane cannot keep an unenumerable binary (its tests
         // would be outside the claim): it lists every binary, a custom harness
         // included, and a listing that is not a libtest one fails the lane.
-        return list_binary(sweep, binary, filter_args, env_refs, runtime, pkg_skipped, false, digests)?
-            .ok_or_else(|| not_prepared(sweep));
+        return list_binary(sweep, binary, filter_args, env_refs, runtime, pkg_skipped, false, digests);
     }
     // The one place preparation executes binaries where nothing listed them
     // before: a serial lane under a partial profile ran them through cargo
@@ -862,10 +853,18 @@ fn list_binary_or_unlisted(
     let (listed, held) = output::capture_errors(|| {
         list_binary(sweep, binary, filter_args, env_refs, runtime, pkg_skipped, existence, digests)
     });
-    if let Some(p) = listed? {
-        return Ok(p);
+    match listed {
+        Err(DevError::ReportedDiagnostic(report)) => {
+            unlisted_binary(binary, report.message().trim_end().to_owned(), digests)
+        }
+        Err(error) => {
+            for line in &held {
+                output::error(line);
+            }
+            Err(error)
+        }
+        Ok(binary) => Ok(binary),
     }
-    unlisted_binary(binary, held.join(" - "), digests)
 }
 
 /// Why `binary` is known not to be a libtest harness from its manifest alone,
@@ -898,11 +897,6 @@ fn unlisted_binary(binary: &TestBinary, why: String, digests: Digests<'_>) -> Re
         benchmarks: Vec::new(),
         existence: None,
     })
-}
-
-/// A build or listing failure already printed: the lane cannot be prepared.
-fn not_prepared(sweep: &PlannedSweep) -> DevError {
-    DevError::Reported(format!("sweep '{}' could not be prepared", sweep.label))
 }
 
 /// Prepare one attempted lane: build its shape and list what it selects.
@@ -1064,13 +1058,13 @@ impl CargoBuilt {
 /// Build every resolution of a libtest lane. `selection_of` spells one
 /// resolution's complete cargo selection, target args included, and the
 /// build runs exactly it, so the saved selection is the argv every rebuild
-/// uses. `Ok(None)` is a build failure already reported.
+/// uses.
 fn build_resolutions(
     inputs: &LaneInputs<'_>,
     attempt: &Attempt,
     env_refs: &[(&str, &str)],
     selection_of: &dyn Fn(&ResolutionRun) -> Vec<String>,
-) -> Result<Option<CargoBuilt>, DevError> {
+) -> Result<CargoBuilt, DevError> {
     let mut built: BuiltResolutions = Vec::new();
     let mut index = BuildRuntimeIndex::default();
     let mut by_resolution = Vec::new();
@@ -1079,16 +1073,13 @@ fn build_resolutions(
     // mode exists for, so it would enumerate binaries no run uses.
     for run in attempt.runs() {
         let selection = selection_of(run);
-        let Some((binaries, idx)) =
-            test_binaries_as_selected(inputs.project_root, &selection, env_refs, inputs.commands)?
-        else {
-            return Ok(None);
-        };
+        let (binaries, idx) =
+            test_binaries_as_selected(inputs.project_root, &selection, env_refs, inputs.commands)?;
         by_resolution.push((run.resolution.clone(), idx.clone()));
         index.merge(idx);
         built.push((run.resolution.clone(), selection, binaries));
     }
-    Ok(Some(CargoBuilt { built, index, by_resolution }))
+    Ok(CargoBuilt { built, index, by_resolution })
 }
 
 /// Why a serial lane's harnesses cannot be attributed, as the short reason
@@ -1362,7 +1353,7 @@ fn prepare_serial(
         Some(b) => (b, digests),
         // A build made here is no snapshot's: its files are read.
         None => (
-            build_serial(inputs, sweep, attempt, extra_args, env)?.ok_or_else(|| not_prepared(sweep))?,
+            build_serial(inputs, sweep, attempt, extra_args, env)?,
             Digests::READ,
         ),
     };
@@ -1434,15 +1425,14 @@ fn prepare_serial(
 /// The serial lane's build: exactly the cargo-level argv `run_one_test_sweep`
 /// hands `cargo test`, target args included ([`serial_target_args`]), so the
 /// prebuild names the same units, its artifact stream is the one the run's
-/// build will carry, and the run is a no-op rebuild. `Ok(None)` is a build
-/// failure already reported.
+/// build will carry, and the run is a no-op rebuild.
 fn build_serial(
     inputs: &LaneInputs<'_>,
     sweep: &PlannedSweep,
     attempt: &Attempt,
     extra_args: &[String],
     env: &LaneEnv,
-) -> Result<Option<CargoBuilt>, DevError> {
+) -> Result<CargoBuilt, DevError> {
     let forwarded = ForwardedArgs::parse(extra_args);
     let cargo_extra = forwarded.cargo();
     let target_args = serial_target_args(sweep, inputs.doctests, &forwarded);
@@ -1473,15 +1463,14 @@ fn direct_preflight(
     refuse_configured_runner_with_config(&env.launch_config)
 }
 
-/// The direct lanes' build, after [`direct_preflight`]. `Ok(None)` is a build
-/// failure already reported.
+/// The direct lanes' build, after [`direct_preflight`].
 fn build_direct(
     inputs: &LaneInputs<'_>,
     sweep: &PlannedSweep,
     attempt: &Attempt,
     extra_args: &[String],
     env: &LaneEnv,
-) -> Result<Option<CargoBuilt>, DevError> {
+) -> Result<CargoBuilt, DevError> {
     let forwarded = ForwardedArgs::parse(extra_args);
     direct_preflight(sweep, &forwarded, env)?;
     let per_package = attempt.runs().iter().any(|run| run.resolution.is_some());
@@ -1531,7 +1520,7 @@ fn prepare_direct(
         Some(b) => (b, digests),
         // A build made here is no snapshot's: its files are read.
         None => (
-            build_direct(inputs, sweep, attempt, extra_args, env)?.ok_or_else(|| not_prepared(sweep))?,
+            build_direct(inputs, sweep, attempt, extra_args, env)?,
             Digests::READ,
         ),
     };
@@ -1597,12 +1586,9 @@ fn list_direct_binaries(
         let mut out = Vec::new();
         let selected = filter_binaries(&binaries, &prepared.target_filters);
         for b in drop_excluded(selected, sweep.lane_filters()) {
-            let Some(p) =
+            out.push(
                 list_binary(sweep, b, &filter_args, env_refs, runtime, &mut prepared.pkg_skipped, existence, digests)?
-            else {
-                return Err(not_prepared(sweep));
-            };
-            out.push(p);
+            );
         }
         prepared.resolutions.push(PreparedResolution { resolution, selection, binaries: out });
     }
@@ -1639,14 +1625,12 @@ fn list_direct_binaries(
 /// failures (a build that does not build) are errors.
 pub(crate) fn lane_drift_of(
     inputs: &LaneInputs<'_>,
-    sweep: &PlannedSweep,
     prepared: &PreparedLane,
     support: &[SupportArtifact],
 ) -> Result<Vec<String>, DevError> {
     let env_refs = prepared.env.refs();
     // Every lane's recorded selection is the complete argv its build used.
     lane_drift_with(
-        sweep,
         prepared,
         |r| test_binaries_as_selected(inputs.project_root, &r.selection, &env_refs, inputs.commands),
         support,
@@ -1668,10 +1652,10 @@ fn drift_error(label: &str, drift: &[String]) -> DevError {
 fn verify_lane_with(
     sweep: &PlannedSweep,
     prepared: &PreparedLane,
-    build: impl FnMut(&PreparedResolution) -> Result<Option<(Vec<TestBinary>, BuildRuntimeIndex)>, DevError>,
+    build: impl FnMut(&PreparedResolution) -> Result<(Vec<TestBinary>, BuildRuntimeIndex), DevError>,
     support: &[SupportArtifact],
 ) -> Result<(), DevError> {
-    match lane_drift_with(sweep, prepared, build, support)? {
+    match lane_drift_with(prepared, build, support)? {
         drift if drift.is_empty() => Ok(()),
         drift => Err(drift_error(&sweep.label, &drift)),
     }
@@ -1679,9 +1663,8 @@ fn verify_lane_with(
 
 /// [`lane_drift_of`] over a given build step.
 fn lane_drift_with(
-    sweep: &PlannedSweep,
     prepared: &PreparedLane,
-    mut build: impl FnMut(&PreparedResolution) -> Result<Option<(Vec<TestBinary>, BuildRuntimeIndex)>, DevError>,
+    mut build: impl FnMut(&PreparedResolution) -> Result<(Vec<TestBinary>, BuildRuntimeIndex), DevError>,
     support: &[SupportArtifact],
 ) -> Result<Vec<String>, DevError> {
     let resolutions: Vec<Option<String>> = prepared.resolutions.iter().map(|r| r.resolution.clone()).collect();
@@ -1692,10 +1675,7 @@ fn lane_drift_with(
         runtime_fingerprint: prepared.runtime_fingerprint.as_ref(),
         support_fingerprint: &prepared.support_fingerprint,
     };
-    match check.run(&resolutions, |i| build(&prepared.resolutions[i]), support)? {
-        Some(drift) => Ok(drift),
-        None => Err(not_prepared(sweep)),
-    }
+    check.run(&resolutions, |i| build(&prepared.resolutions[i]), support)
 }
 
 /// What a lane was planned as, to be held against a fresh build of it: the
@@ -1714,21 +1694,19 @@ impl DriftCheck<'_> {
     pub(crate) fn run(
         &self,
         resolutions: &[Option<String>],
-        mut build: impl FnMut(usize) -> Result<Option<(Vec<TestBinary>, BuildRuntimeIndex)>, DevError>,
+        mut build: impl FnMut(usize) -> Result<(Vec<TestBinary>, BuildRuntimeIndex), DevError>,
         support: &[SupportArtifact],
-    ) -> Result<Option<Vec<String>>, DevError> {
+    ) -> Result<Vec<String>, DevError> {
         // Every build first, then every hash: hashing between builds would
         // certify a file the next resolution's build then rewrote.
         let mut rebuilt: Vec<(Option<String>, Vec<TestBinary>)> = Vec::new();
         let mut index = BuildRuntimeIndex::default();
         for (i, resolution) in resolutions.iter().enumerate() {
-            let Some((binaries, idx)) = build(i)? else {
-                return Ok(None);
-            };
+            let (binaries, idx) = build(i)?;
             index.merge(idx);
             rebuilt.push((resolution.clone(), binaries));
         }
-        self.compare_built(&rebuilt, &index, support).map(Some)
+        self.compare_built(&rebuilt, &index, support)
     }
 
     /// Hash what a build produced - `rebuilt`, its runtime `index` and the
@@ -1749,7 +1727,7 @@ impl DriftCheck<'_> {
         for (resolution, binaries) in rebuilt {
             for b in drop_excluded(filter_binaries(binaries, self.target_filters), &exclusions) {
                 let hash = crate::test_runner::hash_file_at(HashSite::Compare, Path::new(&b.executable))
-                    .map_err(|e| DevError::Build(format!("could not hash {}: {e}", b.executable)))?;
+                    .map_err(|e| DevError::io_at("cannot hash test executable", Path::new(&b.executable), e))?;
                 current.push(ArtifactFingerprint::new(
                     resolution.as_deref(),
                     b.executable.clone(),
@@ -1853,16 +1831,14 @@ fn build_universe(
             }
         }
     }
-    match test_binaries_as_selected(inputs.project_root, &bare, &env.refs(), inputs.commands)? {
-        Some((binaries, index)) => Ok(UniverseBuilt { binaries, index }),
-        None => Err(DevError::Reported(format!("the universe of sweep '{}' could not be enumerated", sweep.label))),
-    }
+    let (binaries, index) =
+        test_binaries_as_selected(inputs.project_root, &bare, &env.refs(), inputs.commands)?;
+    Ok(UniverseBuilt { binaries, index })
 }
 
 /// The listing half of a universe.
 fn list_universe(
     inputs: &LaneInputs<'_>,
-    sweep: &PlannedSweep,
     env: &LaneEnv,
     built: UniverseBuilt,
 ) -> Result<Universe, DevError> {
@@ -1875,7 +1851,7 @@ fn list_universe(
         env.target.clone(),
         env.chain.files()?,
     )?;
-    universe_from_binaries(sweep, &built.binaries, &env_refs, &runtime)
+    universe_from_binaries(&built.binaries, &env_refs, &runtime)
 }
 
 /// The listing half of [`list_universe`], behind a seam so it can be
@@ -1885,19 +1861,14 @@ fn list_universe(
 /// anything else fails the enumeration cleanly ([`binary_list`]) rather than
 /// contribute an empty set.
 fn universe_from_binaries(
-    sweep: &PlannedSweep,
     binaries: &[TestBinary],
     env_refs: &[(&str, &str)],
     runtime: &DirectRuntime,
 ) -> Result<Universe, DevError> {
     let mut out = Universe::default();
     for b in binaries {
-        let Some(all) = binary_list(b, &["--include-ignored"], env_refs, runtime)? else {
-            return Err(DevError::Reported(format!("the universe of sweep '{}' could not be listed", sweep.label)));
-        };
-        let Some(ignored) = binary_list(b, &["--ignored"], env_refs, runtime)? else {
-            return Err(DevError::Reported(format!("the universe of sweep '{}' could not be listed", sweep.label)));
-        };
+        let all = binary_list(b, &["--include-ignored"], env_refs, runtime)?;
+        let ignored = binary_list(b, &["--ignored"], env_refs, runtime)?;
         out.binaries.push((BinaryUnit::of(b), all.tests, ignored.tests.into_iter().collect()));
     }
     Ok(out)
@@ -2037,7 +2008,7 @@ impl<'a> Digests<'a> {
                 .map(|i| snapshot[i].1.clone())
                 .map_err(|_| DevError::Build(format!("{path} is not in the lane's snapshot: its plan would record a file no check covers"))),
             None => hash_file_at(site, Path::new(path))
-                .map_err(|e| DevError::Build(format!("could not hash {path}: {e}"))),
+                .map_err(|e| DevError::io_at("cannot hash test-plan input", Path::new(path), e)),
         }
     }
 }
@@ -2182,12 +2153,11 @@ fn build_lane(
             Some(ShapeBuild::Nextest(Box::new(build_nextest(inputs, sweep, attempt, extra_args, &env)?)))
         }
         LaneKind::Parallel | LaneKind::Isolated => Some(ShapeBuild::Cargo(
-            build_direct(inputs, sweep, attempt, extra_args, &env)?
-                .ok_or_else(|| not_prepared(sweep))?,
+            build_direct(inputs, sweep, attempt, extra_args, &env)?,
         )),
         LaneKind::Serial if serial_unattributable(sweep, &env, extra_args).is_some() => None,
         LaneKind::Serial => Some(ShapeBuild::Cargo(
-            build_serial(inputs, sweep, attempt, extra_args, &env)?.ok_or_else(|| not_prepared(sweep))?,
+            build_serial(inputs, sweep, attempt, extra_args, &env)?,
         )),
     };
     let snapshot = if warm_universes.is_some() {
@@ -2281,7 +2251,7 @@ impl Preparer for CargoPreparer<'_> {
         // lane's is (`support`). The build step only warmed it.
         let built = build_universe(&self.inputs, sweep, run, env)?;
         let snapshot = take_snapshot(built.tracked_paths())?;
-        let universe = list_universe(&self.inputs, sweep, env, built)?;
+        let universe = list_universe(&self.inputs, env, built)?;
         let changed = snapshot_drift(&snapshot)?;
         if !changed.is_empty() {
             return Err(DevError::Build(format!(
@@ -2439,6 +2409,11 @@ pub(crate) fn prepare_profile(
             }
             Err(e) => {
                 let was_stopped = matches!(e, DevError::Interrupted) || crate::shutdown::should_unwind();
+                // The report retains the transcript. The plan names the lane.
+                let reason = match e.original() {
+                    DevError::ReportedDiagnostic(_) => "lane could not be prepared".to_owned(),
+                    _ => e.to_string(),
+                };
                 if was_stopped {
                     stopped = true;
                     plan.incomplete.push(format!(
@@ -2446,10 +2421,10 @@ pub(crate) fn prepare_profile(
                         sweep.label
                     ).into());
                 } else {
-                    plan.incomplete.push(format!("sweep '{}': {e}", sweep.label).into());
+                    plan.incomplete.push(format!("sweep '{}': {reason}", sweep.label).into());
                 }
                 record.include_ignored = preparer.include_ignored(sweep);
-                let why = if held.is_empty() { e.to_string() } else { held.join(" - ") };
+                let why = if held.is_empty() { reason } else { held.join(" - ") };
                 record.inventory = Inventory::Unavailable(if was_stopped {
                     UnavailableReason::Stopped
                 } else {
@@ -3099,7 +3074,8 @@ mod prepare_tests {
         .unwrap_err()
         .to_string();
         assert!(marker.exists(), "it was asked, as before");
-        assert!(err.contains("sweep 'par' could not be prepared"), "{err}");
+        assert!(err.contains("failing command:"), "{err}");
+        assert!(err.contains("did not produce a complete libtest listing"), "{err}");
         assert!(prepared.resolutions.is_empty());
     }
 
@@ -3130,7 +3106,6 @@ mod prepare_tests {
     fn the_universe_lists_a_harness_false_target() {
         let (_dir, _calls, target, runtime) = listing_harness("universe_harness_listing");
         let u = universe_from_binaries(
-            &planned(crate::profile::SweepDecl { label: "full".into(), ..Default::default() }),
             std::slice::from_ref(&target),
             &[],
             &runtime,
@@ -3149,8 +3124,9 @@ mod prepare_tests {
         impl Preparer for Failing {
             fn prepare(&mut self, _: &PlannedSweep, _: &Attempt) -> Result<PreparedLane, DevError> {
                 self.0 += 1;
-                output::error("failing command: ./custom --list");
-                Err(DevError::Reported("sweep 'one' could not be prepared".into()))
+                Err(DevError::ReportedDiagnostic(output::report_error(
+                    "failing command: ./custom --list".into(),
+                )))
             }
             fn universe(&mut self, _: &PlannedSweep, _: &ResolutionRun, _: &LaneEnv) -> Result<Universe, DevError> {
                 Ok(Universe::default())
@@ -3256,7 +3232,7 @@ mod prepare_tests {
                 std::fs::write(&a_path, b"another shape's a").unwrap();
             }
             let b = r.binaries[0].binary.clone();
-            Ok(Some((vec![b], BuildRuntimeIndex::default())))
+            Ok((vec![b], BuildRuntimeIndex::default()))
         }, &[])
         .unwrap_err()
         .to_string();
@@ -3266,7 +3242,7 @@ mod prepare_tests {
         // Untouched, the same plan verifies.
         let dir = crate::test_scratch::scratch("prepare", "verify_untouched");
         let p = prepared_from(&dir, &[("a", b"a planned")], &[None]);
-        verify_lane_with(&s, &p, |r| Ok(Some((vec![r.binaries[0].binary.clone()], BuildRuntimeIndex::default()))), &[])
+        verify_lane_with(&s, &p, |r| Ok((vec![r.binaries[0].binary.clone()], BuildRuntimeIndex::default())), &[])
             .unwrap();
     }
 
@@ -3292,7 +3268,7 @@ mod prepare_tests {
 
         let mut p = prepared_from(&dir, &[("a", b"a planned")], &[None]);
         p.support_fingerprint = lane.support_fingerprint.clone();
-        let build = |r: &PreparedResolution| Ok(Some((vec![r.binaries[0].binary.clone()], BuildRuntimeIndex::default())));
+        let build = |r: &PreparedResolution| Ok((vec![r.binaries[0].binary.clone()], BuildRuntimeIndex::default()));
         verify_lane_with(&with_support, &p, build, &support).unwrap();
         std::fs::write(&server, b"another lane's server").unwrap();
         let err = verify_lane_with(&with_support, &p, build, &support).unwrap_err().to_string();
@@ -3321,7 +3297,7 @@ mod prepare_tests {
         };
         p.runtime_fingerprint = Some(index().fingerprint().unwrap());
         let s = sweep("one");
-        let build = |r: &PreparedResolution| Ok(Some((vec![r.binaries[0].binary.clone()], index())));
+        let build = |r: &PreparedResolution| Ok((vec![r.binaries[0].binary.clone()], index()));
         verify_lane_with(&s, &p, build, &[]).unwrap();
         std::fs::write(&support, b"another shape's server").unwrap();
         let err = verify_lane_with(&s, &p, build, &[]).unwrap_err().to_string();
@@ -3510,8 +3486,9 @@ mod prepare_tests {
         struct Failing;
         impl Preparer for Failing {
             fn prepare(&mut self, _: &PlannedSweep, _: &Attempt) -> Result<PreparedLane, DevError> {
-                output::error("failing command: cargo test --no-run");
-                Err(DevError::Reported("sweep 'one' could not be prepared".into()))
+                Err(DevError::ReportedDiagnostic(output::report_error(
+                    "failing command: cargo test --no-run".into(),
+                )))
             }
             fn universe(&mut self, _: &PlannedSweep, _: &ResolutionRun, _: &LaneEnv) -> Result<Universe, DevError> {
                 Ok(Universe::default())

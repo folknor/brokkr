@@ -715,17 +715,18 @@ pub(crate) fn cmd_fstrim(paths: &[PathBuf], default: Option<PathBuf>) -> Result<
             return Err(DevError::Interrupted);
         }
         if result.reap_unconfirmed() {
-            return Err(DevError::Reported(
+            return Err(DevError::Diagnostic(
                 "brokkr could not confirm the helper exited, so no further trim starts; \
                  the lock stays held until it does"
                     .to_owned(),
             ));
         }
     }
+    // Report each helper outcome before starting another trim. This final
+    // count covers the whole command, whose status needs no extra diagnostic.
     if failed > 0 {
-        return Err(DevError::Reported(format!(
-            "{failed} trim(s) did not complete"
-        )));
+        crate::output::error(&format!("{failed} trim(s) did not complete"));
+        return Err(DevError::ExitCode(crate::error::EXIT_FAILURE));
     }
     Ok(())
 }

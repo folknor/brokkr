@@ -55,8 +55,9 @@ or override the baselines brokkr sets, and a benchmark path that itself
 uses one of those two names. A filter that matches no benchmark compares
 nothing and still succeeds, as it does under plain criterion. A stored
 result whose sample has no matching, non-empty `iters` and `times` refuses.
-Past that, brokkr returns criterion's exit status: a benchmark criterion
-cannot analyse is reported in criterion's own output, not as a failure.
+Cargo and Criterion write directly to the terminal streams. brokkr exits 1
+when Cargo returns a failure. Criterion can report a benchmark it cannot
+analyse and still exit successfully.
 
 ## Extending a baseline
 
