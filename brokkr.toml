@@ -268,7 +268,23 @@ message = "leave operator tag padding to crate::output"
 [[textlint]]
 name = "diagnostic-paths-use-output"
 pattern = '\.\s*display\s*\('
-paths = ["src/error.rs", "src/diagnostic.rs", "src/cargo_env.rs", "src/test_cmd/run.rs", "src/invalidate_cmd.rs", "src/sidecar.rs"]
+paths = [
+  "src/error.rs",
+  "src/diagnostic.rs",
+  "src/cargo_env.rs",
+  "src/invalidate_cmd.rs",
+  "src/sidecar.rs",
+  "src/check_cmd/binaries.rs",
+  "src/check_cmd/conventions.rs",
+  "src/check_cmd/diagnostics.rs",
+  "src/check_cmd/fixture_lint/mod.rs",
+  "src/check_cmd/isolate.rs",
+  "src/check_cmd/member_check.rs",
+  "src/check_cmd/nextest_lane.rs",
+  "src/test_cmd/focused.rs",
+  "src/test_cmd/run.rs",
+  "src/test_runner/hung.rs",
+]
 region = "code"
 multiline = true
 test_code = "skip"

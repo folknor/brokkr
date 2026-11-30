@@ -224,12 +224,14 @@ pub(crate) fn test_binaries_as_selected(
     ];
     args.extend(selection.iter().cloned());
 
-    cargo_line(commands, &format!("cargo {}", args.join(" ")));
+    let command = output::CommandLine::cargo(project_root, &args)
+        .with_environment(env_refs.iter().map(|&(key, _)| key), &[]);
+    cargo_line(commands, &command);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let captured = run_check_cargo(&arg_refs, project_root, env_refs)?;
 
     if !captured.success() {
-        output::error(&format!("failing command: cargo {}", args.join(" ")));
+        output::error(&format!("failing command: {command}"));
         // JSON mode puts the compiler's errors on stdout, so without this the
         // report would carry only cargo's `could not compile` lines. They
         // lead, as in the nextest lane's preparation build.
@@ -265,10 +267,9 @@ pub(crate) fn test_binaries_as_selected(
     if !recognised {
         output::error(&format!(
             "cargo exited successfully but produced no recognisable artifact stream \
-             (expected valid artifacts and a successful build-finished record) for: cargo {}. brokkr cannot tell an empty \
+             (expected valid artifacts and a successful build-finished record) for: {command}. brokkr cannot tell an empty \
              selection from an unparsed one, and the coverage audit certifies over \
-             this set, so this is a hard stop rather than an empty universe.",
-            args.join(" ")
+             this set, so this is a hard stop rather than an empty universe."
         ));
         return Ok(None);
     }
@@ -545,6 +546,15 @@ fn binary_list(
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_os_str()))
         .collect();
+    let command = || {
+        let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        output::CommandLine {
+            program: binary.executable.as_ref(),
+            args: &args,
+            cwd: &cwd,
+        }
+        .with_environment(env.iter().map(|&(key, _)| key), &[])
+    };
     // Launched as a test run is (own process group, run token, hold
     // capability), with its output bounded after exit: see `run_listing`.
     let run = crate::test_runner::run_listing(
@@ -554,13 +564,14 @@ fn binary_list(
         &env,
         LISTING_WALL_TIMEOUT,
         &crate::test_runner::RunContext::process(),
-    )?;
+    )
+    .inspect_err(|error| {
+        if !matches!(error, DevError::Interrupted) {
+            output::error(&format!("failing command: {}", command()));
+        }
+    })?;
     if run.unsettled {
-        output::error(&format!(
-            "failing command: {} {}",
-            binary.executable,
-            args.join(" ")
-        ));
+        output::error(&format!("failing command: {}", command()));
         output::error(
             "the listing's output did not close after it exited - something it started still \
              holds the pipe - so the listing may be truncated and is not used",
@@ -569,11 +580,7 @@ fn binary_list(
     }
     let captured = run;
     if captured.timed_out {
-        output::error(&format!(
-            "failing command: {} {}",
-            binary.executable,
-            args.join(" ")
-        ));
+        output::error(&format!("failing command: {}", command()));
         output::error(&format!(
             "the listing ran past {}s and was killed - a libtest `--list` answers at once, so a \
              static constructor or a custom harness is doing work (or hanging) before it lists",
@@ -583,11 +590,7 @@ fn binary_list(
     }
 
     if !captured.success() {
-        output::error(&format!(
-            "failing command: {} {}",
-            binary.executable,
-            args.join(" ")
-        ));
+        output::error(&format!("failing command: {}", command()));
         output::error(&format!(
             "the listing exited unsuccessfully ({})",
             captured.status
@@ -601,13 +604,14 @@ fn binary_list(
     // universe it never saw - and a green audit is taken as evidence.
     let stdout = String::from_utf8_lossy(&captured.stdout);
     let Some(listing) = Listing::parse(&stdout) else {
+        output::error(&format!("failing command: {}", command()));
         output::error(&format!(
             "{} did not produce a complete libtest listing (no `N tests, M benchmarks` tally, or \
              one that disagrees with the entries listed above it). A target \
              built with `harness = false`, or any custom harness that ignores `--list`, cannot be \
              enumerated - so it cannot be audited or run through the isolated lane. Exclude the \
              target from this sweep, or give it a libtest harness.",
-            binary.executable
+            output::path(Path::new(&binary.executable))
         ));
         return Ok(None);
     };

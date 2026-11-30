@@ -68,19 +68,13 @@ Enforcement: decide which callers need stronger directory authority or
 durable reachability guarantees before restricting their supported layouts.
 Reported by: host-fs-output, convention-gates, visual-projects.
 
-## HOST-022 - Remaining output presentation owners
+## HOST-022 - Diagnostic path coverage
 
-Other check phases and harness discovery still assemble command lines outside
-the shared renderer. Direct test reproductions omit launch environment values,
-which may contain credentials under arbitrary names. Run IDs outside the
-invalidation preview can still have ambiguous short forms. The path source
-rule covers a subset of diagnostic modules.
-Enforcement: migrate the remaining command producers and diagnose required
-environment overrides without disclosing values. Use collision-aware short
-IDs where a displayed prefix also serves as a selector hint. Extend the
-diagnostic path rule as more producers distinguish operator locations from
-wire paths. Carry typed console events through fan-out as described below.
-Reported by: check-orchestration, test-runner, convention-gates, launch-and-install, lock, config-cli-startup, host-fs-output, results-server-and-stores, worktree-clean-git-deps, visual-projects, bench.
+The diagnostic path rule covers selected operator modules. Other modules
+still assemble operator locations alongside wire paths.
+Enforcement: distinguish operator locations from wire paths in the remaining
+producers and extend the rule.
+Reported by: host-fs-output, worktree-clean-git-deps, visual-projects.
 
 ## HOST-023 - Legacy labels still reach the final diagnostic
 

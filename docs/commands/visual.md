@@ -171,8 +171,9 @@ when brokkr read it, or the reverse.
 ## report
 
 `report RUN_ID` shows the run's commit, dirty-tree flag, and recorded results.
-Use the full ID or a unique prefix, including the short ID shown by
-`visual`. If the prefix is ambiguous, retry with the full run ID.
+Use the full ID or a unique prefix. `visual` prints the first eight
+characters when they identify the run, and the full ID otherwise. If a
+prefix becomes ambiguous, retry with the full run ID.
 
 A run with zero rows still shows its metadata and completion diagnostic.
 Litehtml also shows the width and reference ID for each scored fixture.

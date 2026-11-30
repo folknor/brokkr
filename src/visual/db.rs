@@ -633,6 +633,26 @@ impl VisualDb {
         })
     }
 
+    /// Show a short ID only when a report lookup would select this run.
+    /// An exact legacy result can override a prefix even without a run row.
+    pub(crate) fn report_selector(&self, run_id: &str) -> String {
+        let short = crate::db::short_uuid(run_id);
+        let unique = self.conn.query_row(
+            &format!(
+                "SELECT NOT EXISTS (SELECT 1 FROM {} WHERE instr(run_id, ?1) = 1 AND run_id != ?2)
+                    AND NOT EXISTS (SELECT 1 FROM {} WHERE run_id = ?1)",
+                self.layout.runs, self.layout.results,
+            ),
+            [short.as_str(), run_id],
+            |row| row.get::<_, bool>(0),
+        );
+        if matches!(unique, Ok(true)) {
+            short
+        } else {
+            run_id.to_owned()
+        }
+    }
+
     /// Resolve a unique literal prefix after checking for exact matches.
     fn resolve_report_prefix(&self, id: &str) -> Result<RunSummary, DevError> {
         if !id.is_empty() {
@@ -1442,6 +1462,7 @@ mod tests {
             db.insert_run("1234567\u{e9}-run", "abc", true, None)?;
             db.insert_run("1234567x-run", "def", false, None)?;
             db.insert_run("%_literal", "def", false, None)?;
+            assert_eq!(db.report_selector("1234567\u{e9}-run"), "1234567\u{e9}");
 
             let report = db.run_report("1234567\u{e9}")?;
             assert_eq!(
@@ -1476,6 +1497,15 @@ mod tests {
             assert_eq!(report.completion, RunCompletion::Complete);
             assert_eq!(report.results.len(), 1);
             assert_eq!(report.results[0].subject_id, "subject");
+
+            db.insert_run("1234567\u{e9}-other", "def", false, None)?;
+            assert_eq!(db.report_selector("1234567\u{e9}-run"), "1234567\u{e9}-run");
+            // Legacy imports can contain result rows with no run record.
+            db.conn.pragma_update(None, "foreign_keys", false)?;
+            db.insert_result("1234567x", "legacy", None, None, Status::Error, None)?;
+            db.conn.pragma_update(None, "foreign_keys", true)?;
+            assert!(db.run_report("1234567x")?.summary.is_none());
+            assert_eq!(db.report_selector("1234567x-run"), "1234567x-run");
         }
         Ok(())
     }

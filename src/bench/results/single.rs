@@ -247,14 +247,14 @@ fn context(out: &mut String, run: &StoredRun) {
         "brokkr",
         &format!("{} {}", doc.brokkr_version, doc.argv.join(" ")),
     );
-    // Where a child's evidence is read, as a typed block names its sidecar.
+    // Use the full ID for the sidecar lookup across both stores.
     if run.children_loaded && doc.iterations.iter().any(|i| !i.children.is_empty()) {
         field(
             out,
             "sidecar",
             &format!(
                 "brokkr sidecar {} [--run ITER] [--child N] ({})",
-                doc.uuid.chars().take(8).collect::<String>(),
+                doc.uuid,
                 crate::sidecar_cmd::view_selector_hint()
             ),
         );

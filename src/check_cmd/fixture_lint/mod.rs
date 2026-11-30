@@ -95,11 +95,10 @@ fn fail(name: &str, msg: &str) {
 
 /// Label the working directory because the main and fixture resolves use
 /// identical arguments. A cached workspace query can reuse an earlier probe.
-fn metadata_line(commands: bool, query: &Query, dir: &Path, name: &str) {
-    let cwd = crate::lockfile::shell_quote(dir.as_os_str());
+fn metadata_line(commands: bool, query: &Query, dir: &Path, name: &str, env: &[(&str, &str)]) {
     cargo_line(
         commands,
-        &format!("{} (fixture-lint {name} in {cwd})", query.display()),
+        &format!("{} # fixture-lint {name:?}", query.command_line(dir, env)),
     );
 }
 
@@ -115,7 +114,7 @@ fn resolve_seed(
     use crate::process::spawn::{self, ChildPolicy};
 
     let query = Query::resolving();
-    metadata_line(commands, &query, dir, &f.name);
+    metadata_line(commands, &query, dir, &f.name, env);
     let args = query.cargo_args();
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let mut cmd = ChildPolicy::plain_command("cargo");
@@ -169,7 +168,7 @@ fn lint_fixture(
     };
     let dir = &preflight.dir;
     let workspace_query = Query::workspace();
-    metadata_line(commands, &workspace_query, project_root, &f.name);
+    metadata_line(commands, &workspace_query, project_root, &f.name, &[]);
     let workspace = metadata::load(project_root, workspace_query, &[], None)?;
     let target_dir = crate::isolated_target::path(
         Path::new(&workspace.target_directory),
@@ -188,7 +187,7 @@ fn lint_fixture(
         locked: true,
         ..Query::resolving()
     };
-    metadata_line(commands, &main_query, project_root, &f.name);
+    metadata_line(commands, &main_query, project_root, &f.name, &[]);
     let main_meta = metadata::load(project_root, main_query, &[], Some(Phase::FixtureLint))?;
     let inputs = FixtureInputs {
         project_root,
@@ -280,7 +279,7 @@ fn validate_fixture(
         locked: true,
         ..Query::resolving()
     };
-    metadata_line(commands, &fixture_query, dir, &f.name);
+    metadata_line(commands, &fixture_query, dir, &f.name, env);
     let fixture_meta = metadata::load_fresh(dir, &fixture_query, env, Some(Phase::FixtureLint))?;
     let fixture = match shape(dir, &fixture_meta) {
         Ok(fx) => fx,
@@ -642,11 +641,6 @@ impl<'a> FixtureInvocation<'a> {
     }
 
     fn run(&self, args: &[String]) -> Result<output::CapturedOutput, DevError> {
-        let shown: Vec<String> = args
-            .iter()
-            .map(|arg| crate::lockfile::shell_quote(std::ffi::OsStr::new(arg)))
-            .collect();
-        cargo_line(self.commands, &format!("cargo {}", shown.join(" ")));
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let mut values: Vec<(&str, &str)> = Vec::with_capacity(self.values.len());
         for (name, value) in &self.values {
@@ -661,6 +655,9 @@ impl<'a> FixtureInvocation<'a> {
             })
             .collect();
         env.extend(values.iter().copied());
+        let command = output::CommandLine::cargo(self.cwd, args)
+            .with_environment(env.iter().map(|&(key, _)| key), &self.unset);
+        cargo_line(self.commands, &command);
         // Keep the shared Cargo hook on clippy for dependency build scripts.
         // Its computed values can override additions, and removals apply last.
         output::run_cargo_unsetting(&refs, self.cwd, &env, &self.unset, Some(Phase::FixtureLint))

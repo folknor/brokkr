@@ -61,9 +61,10 @@ impl Query {
         args
     }
 
-    /// `cargo <args>` as a display line.
-    pub(crate) fn display(&self) -> String {
-        format!("cargo {}", self.cargo_args().join(" "))
+    /// Render the query from the same arguments the loader uses.
+    pub(crate) fn command_line(&self, cwd: &Path, env: &[(&str, &str)]) -> String {
+        output::CommandLine::cargo(cwd, &self.cargo_args())
+            .with_environment(env.iter().map(|&(key, _)| key), &[])
     }
 }
 

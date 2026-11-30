@@ -170,14 +170,17 @@ working directory and the validated public CLI argv.
 
 ## Command lines
 
-Focused test invocations, check support builds and serial or parallel test
-reproduction lines use `output::CommandLine`. It quotes each argv element
-and the working directory for Bash or zsh. The runner determines the
-libtest protocol options before the line is rendered. The line for a
-parallel binary is a Cargo reproduction constructed from the lane's
-selection. The history argv redactor replaces recognized credentials.
-Launch environment values stay out of these lines because sweep config and
-build scripts can pass credentials under arbitrary variable names.
+The check phases and focused test harnesses render diagnostic commands
+with `output::CommandLine`. It quotes each argument and the working
+directory for Bash or zsh. The runner determines the libtest protocol
+options before rendering. A parallel binary's Cargo reproduction comes
+from the lane's selection.
+
+The history argv redactor replaces recognized credentials. Direct test
+invocations, harness listings and check phase commands can append a shell
+comment with the names of explicit environment overrides. A fixture
+variant can also name removals. The renderer accepts names only because
+sweep config and build scripts can pass credentials under arbitrary names.
 
 ## Cargo diagnostic levels
 

@@ -30,6 +30,10 @@ impl SnapshotDb {
         })
     }
 
+    pub(crate) fn report_selector(&self, run_id: &str) -> String {
+        self.inner.report_selector(run_id)
+    }
+
     pub fn insert_run(
         &self,
         run_id: &str,

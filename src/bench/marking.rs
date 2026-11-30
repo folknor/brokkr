@@ -142,12 +142,11 @@ impl MarkAction {
                     "recorded: unretire {name}, which no longer hides its runs by retirement (invalidated runs stay hidden)"
                 )
             }
-            Self::Invalidate { run, .. } => {
-                let short = crate::db::short_uuid(run);
-                format!(
-                    "recorded: invalidate {short}, which leaves the run out of listings and --compare (--hidden shows it, --revalidate {short} undoes it)"
-                )
-            }
+            // The undo command names the same run even if a matching prefix
+            // is published after this mark resolves.
+            Self::Invalidate { run, .. } => format!(
+                "recorded: invalidate {run}, which leaves the run out of listings and --compare (--hidden shows it, --revalidate {run} undoes it)"
+            ),
             Self::Revalidate { run } => format!(
                 "recorded: revalidate {}, which no longer hides the run by invalidation (a retired bench's runs stay hidden)",
                 crate::db::short_uuid(run)

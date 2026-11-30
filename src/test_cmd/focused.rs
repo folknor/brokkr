@@ -159,22 +159,21 @@ pub(super) fn discover(
 ) -> Result<Discovery, DevError> {
     let (cwd, envelope) = runtime.envelope(binary, env).map_err(|error| {
         DevError::Build(format!(
-            "could not prepare discovery for {}: {error}\ncommand: {} {}",
-            binary.label(),
-            binary.executable,
-            DISCOVERY_ARGS.join(" ")
+            "could not prepare discovery for {}: {error}",
+            binary.label()
         ))
     })?;
     let env_pairs: Vec<_> = envelope
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_os_str()))
         .collect();
-    let command = format!(
-        "{} {} (cwd {})",
-        binary.executable,
-        DISCOVERY_ARGS.join(" "),
-        crate::output::path(&cwd)
-    );
+    let args = DISCOVERY_ARGS.map(str::to_owned);
+    let command = crate::output::CommandLine {
+        program: binary.executable.as_ref(),
+        args: &args,
+        cwd: &cwd,
+    }
+    .with_environment(env_pairs.iter().map(|&(key, _)| key), &[]);
     let run = test_runner::run_listing(
         &binary.executable,
         &DISCOVERY_ARGS,

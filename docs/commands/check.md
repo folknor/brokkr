@@ -1361,10 +1361,11 @@ The shape is `PACKAGE-SCOPE[, FEATURES][, rustflags ...][, TEST-BITS]`:
 ### On failure
 
 Failures print the shape and the command, as
-`[error] PHASE NAME: SHAPE` and `[error] failing command: COMMAND`. Support
-builds and the serial and parallel test lanes include the working directory
-and quote each argument for the shell.
-This covers:
+`[error] PHASE NAME: SHAPE` and `[error] failing command: COMMAND`. The command
+includes its working directory and shell-quoted arguments. When it names
+environment overrides, supply their values in your shell.
+
+These lines appear for the following failures.
 
 - clippy and rustdoc failures and test failures
 - hung tests and parallel-sweep timeouts
@@ -1381,12 +1382,11 @@ attributable among several runs.
 
 ### commands
 
-`--commands` prints each cargo command on stdout before it runs: every
-sweep's, the pre-builds', the enumeration's, member-check's and its probes',
-fixture-lint's, and the `cargo metadata` invocations of the dependency-rule
-and publish-cycle phases. brokkr streams them rather than collecting them, so
-a run the watchdog kills still shows what it was running. The grouped green
-lines don't change.
+`--commands` streams Cargo invocations for sweeps, support builds, test
+prebuilds, member-check and fixture-lint. It also shows process-isolated test
+invocations and the Cargo metadata queries that nextest, dependency rules
+and publish-cycle read. A run the watchdog kills still shows what it was
+running. The grouped pass lines use the same format.
 
 `brokkr clippy` ignores the flag and always prints its command, once and
 after the run. It's the investigative runner, invoked to find out what a

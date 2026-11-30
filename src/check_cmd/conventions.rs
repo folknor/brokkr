@@ -760,8 +760,8 @@ pub(super) fn run_dependency_rules(
     cargo_line(
         commands,
         &format!(
-            "{} (dependency rules)",
-            crate::cargo::metadata::Query::workspace().display()
+            "{} # dependency rules",
+            crate::cargo::metadata::Query::workspace().command_line(project_root, &[])
         ),
     );
     let report = dependency_rules::check(project_root, rules)?;
@@ -818,8 +818,8 @@ pub(super) fn run_publish_cycle(project_root: &Path, commands: bool) -> Result<(
     cargo_line(
         commands,
         &format!(
-            "{} (publish cycle)",
-            crate::cargo::metadata::Query::workspace().display()
+            "{} # publish cycle",
+            crate::cargo::metadata::Query::workspace().command_line(project_root, &[])
         ),
     );
     let cycles = crate::deps::publication_cycles(project_root)?;

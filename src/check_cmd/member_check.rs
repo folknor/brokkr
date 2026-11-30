@@ -305,7 +305,10 @@ fn explain_lost_features(project_root: &Path, package: &str, env: &[(&str, &str)
     scoped.extend(unify.iter().map(String::as_str));
 
     let features_of = |args: &[&str]| -> Option<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>> {
-        cargo_line(commands, &format!("cargo {}", args.join(" ")));
+        let owned = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        let command = output::CommandLine::cargo(project_root, &owned)
+            .with_environment(env.iter().map(|&(key, _)| key), &[]);
+        cargo_line(commands, &command);
         let captured = run_check_cargo(args, project_root, env).ok()?;
         if !captured.success() {
             return None;
@@ -436,7 +439,9 @@ fn probe_missing_bin(
 ) -> Result<BinVerdict, DevError> {
     let selector = vec!["--bin".to_owned(), bin.to_owned()];
     let args = member_check_args(&member.name, &selector, profile, allow_args);
-    cargo_line(commands, &format!("cargo {}", args.join(" ")));
+    let command = output::CommandLine::cargo(project_root, &args)
+        .with_environment(env_refs.iter().map(|&(key, _)| key), &[]);
+    cargo_line(commands, &command);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let captured = run_check_cargo(&arg_refs, project_root, env_refs)?;
     let stdout = String::from_utf8_lossy(&captured.stdout);
@@ -465,7 +470,7 @@ fn probe_missing_bin(
         return Ok(BinVerdict::Ineligible);
     }
 
-    output::error(&format!("failing command: cargo {}", args.join(" ")));
+    output::error(&format!("failing command: {command}"));
     if errors.is_empty() {
         output::error(&stderr);
     } else {
@@ -514,7 +519,9 @@ fn check_one_member(
         return Ok(false);
     }
     let args = member_check_args(&member.name, &member.selectors(), profile, allow_args);
-    cargo_line(commands, &format!("cargo {}", args.join(" ")));
+    let command = output::CommandLine::cargo(project_root, &args)
+        .with_environment(env_refs.iter().map(|&(key, _)| key), &[]);
+    cargo_line(commands, &command);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let captured = run_check_cargo(&arg_refs, project_root, env_refs)?;
     let stdout = String::from_utf8_lossy(&captured.stdout);
@@ -528,7 +535,7 @@ fn check_one_member(
             // workspace-unified graph this phase exists to leave. A hard
             // stop rather than a per-member failure - it would repeat
             // verbatim for every remaining member.
-            output::error(&format!("failing command: cargo {}", args.join(" ")));
+            output::error(&format!("failing command: {command}"));
             output::error(&stderr);
             return Err(DevError::Build(
                 "this cargo does not support -Zfeature-unification's \
@@ -540,7 +547,7 @@ fn check_one_member(
                     .into(),
             ));
         }
-        output::error(&format!("failing command: cargo {}", args.join(" ")));
+        output::error(&format!("failing command: {command}"));
         if errors.is_empty() {
             // Nothing structured to show - a spawn-level or resolve failure.
             // stderr carries cargo's own words.
@@ -637,7 +644,7 @@ fn run_member_check_phase(
     };
 
     let query = crate::cargo::metadata::Query::workspace();
-    cargo_line(commands, &query.display());
+    cargo_line(commands, &query.command_line(project_root, &[]));
     let metadata = crate::cargo::metadata::load(
         project_root,
         query,

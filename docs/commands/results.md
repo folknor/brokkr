@@ -168,8 +168,9 @@ That selects the arm distinguished only by an absent flag, which neither
 
 When `brokkr results UUID_PREFIX` matches one result row, it prints a
 labelled block instead of a table row. The block has the full multi-line
-`cli_args`, the brokkr argv array, and the sidecar hint as a field. For a
-`--bench N` row it adds the per-iteration walls and the `prev.*` provenance
+`cli_args` and the brokkr argv array. The sidecar hint uses the full UUID
+when the run has sidecar data. For a `--bench N` row the block adds the
+per-iteration walls and the `prev.*` provenance
 of what ran immediately before: the neighbouring run is often the
 explanation for an outlier. A stored distribution row (the retired nidhogg
 `api` bench's) also shows its `samples`, `min`, `p50`, `p95` and `max`.
@@ -908,4 +909,5 @@ whichever flag it is given to. A prefix naming several is refused with every
 full uuid it names, and one naming none says so; typed rows aren't marked.
 brokkr fixes the run the prefix names before it mints the request, and the
 stored mark has its full uuid, so a run published later never changes what
-the request names.
+the request names. The recorded invalidation prints the full UUID in
+its `--revalidate` hint.

@@ -517,7 +517,8 @@ fn build_nextest_shape(
         all_features: true,
         ..Default::default()
     };
-    let metadata_command = metadata_query.display();
+    let metadata_command = metadata_query.command_line(project_root, &env_refs);
+    cargo_line(inputs.commands, &metadata_command);
     let metadata = crate::cargo::metadata::load(
         project_root,
         metadata_query,
@@ -535,14 +536,16 @@ fn build_nextest_shape(
     // ids, build meta, dylib paths) are nextest's own reading of it.
     let mut args: Vec<String> = vec!["test".into(), "--no-run".into(), "--message-format=json".into()];
     args.extend(selection.iter().cloned());
-    cargo_line(inputs.commands, &format!("cargo {}", args.join(" ")));
+    let command = output::CommandLine::cargo(project_root, &args)
+        .with_environment(env_refs.iter().map(|&(key, _)| key), &[]);
+    cargo_line(inputs.commands, &command);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let build = run_check_cargo(&arg_refs, project_root, &env_refs)
-        .map_err(|e| report_launch(&format!("cargo {}", args.join(" ")), e))?;
+        .map_err(|e| report_launch(&command, e))?;
     if !build.success() {
         let failed = format!("sweep '{label}' could not be prepared: build failed");
         output::error(&failed);
-        output::error(&format!("failing command: cargo {}", args.join(" ")));
+        output::error(&format!("failing command: {command}"));
         // Errors only, through the held-aware error channel: outside a
         // certifying claim this attempt's output is held back and replayed by
         // the lane, and a warning (never held) would print here, detached
@@ -555,7 +558,7 @@ fn build_nextest_shape(
     // Cargo exited 0; did it actually say anything? Without a `build-finished`
     // record this stdout is not cargo's artifact stream, and an empty case set
     // read from it would be accepted as an empty selection.
-    require_build_finished(&build.stdout, &args)?;
+    require_build_finished(&build.stdout, &command)?;
     let stdout = String::from_utf8_lossy(&build.stdout).into_owned();
     Ok(NextestBuilt {
         selection,
@@ -1142,15 +1145,14 @@ fn run_nextest_engine(
 
 /// A successful cargo status alone cannot establish which binaries were built.
 /// Both execution and coverage enumeration need the completed artifact stream.
-fn require_build_finished(stdout: &[u8], args: &[String]) -> Result<(), DevError> {
+fn require_build_finished(stdout: &[u8], command: &str) -> Result<(), DevError> {
     let (_, _, complete) = parse_test_binaries(&String::from_utf8_lossy(stdout));
     if complete {
         return Ok(());
     }
     Err(DevError::Build(format!(
         "cargo exited successfully but produced no recognisable artifact stream \
-         (expected valid artifacts and a successful build-finished record) for: cargo {}",
-        args.join(" ")
+         (expected valid artifacts and a successful build-finished record) for: {command}"
     )))
 }
 
@@ -1295,7 +1297,7 @@ mod nextest_lane_tests {
 
     #[test]
     fn artifact_stream_requires_build_finished() {
-        let args = vec!["test".to_owned(), "--no-run".to_owned()];
+        let command = "(cd -- /tree && cargo test --no-run)";
         for invalid in [
             br#"{"reason":"compiler-artifact"}"#.as_slice(),
             br#"{"reason":"build-finished","success":false}"#,
@@ -1303,13 +1305,13 @@ mod nextest_lane_tests {
             br#"{"nested":{"reason":"build-finished","success":true}}"#,
             b"{\"reason\":\"compiler-artifact\"}\n{\"reason\":\"build-finished\",\"success\":true}",
         ] {
-            let err = require_build_finished(invalid, &args).unwrap_err();
+            let err = require_build_finished(invalid, command).unwrap_err();
             let message = err.to_string();
             assert!(message.contains("successful build-finished record"), "{message}");
-            assert!(message.contains("cargo test --no-run"), "{message}");
+            assert!(message.contains(command), "{message}");
         }
         let complete = br#" { "success": true, "reason": "build-finished" } "#;
-        assert!(require_build_finished(complete, &args).is_ok());
+        assert!(require_build_finished(complete, command).is_ok());
     }
 
     /// The engine lane's preparation captures the runtime fingerprint from its

@@ -74,7 +74,8 @@ fn run_one_clippy(
             Phase::Clippy,
             &sweep.label,
             &describe_sweep(sweep, false, &run.selection, run.feature_args()),
-            &format!("cargo {}", args.join(" ")),
+            &output::CommandLine::cargo(project_root, &args)
+                .with_environment(sweep.env.keys().map(String::as_str), &[]),
         );
     }
     result
@@ -156,8 +157,7 @@ fn run_one_diagnostic_cargo(
     // rustdoc's flags: the sweep's cfg rustflags, which cargo never hands
     // rustdoc on its own, and the lint-only mode when the toolchain has it -
     // the phase reads the diagnostics and never the rendered site
-    // (`rustdoc_check`). An env placement is shown on the command line, since
-    // it changes what ran.
+    // (`rustdoc_check`). The command line names environment overrides.
     //
     // A target sweep's triple is read for its cfg facts alone, which placing
     // the flags needs, and never through the tested lanes' preflight: this
@@ -165,12 +165,11 @@ fn run_one_diagnostic_cargo(
     // the installed-std check has anything to protect, and a lint lane, which
     // has no preflight, would otherwise get one here. rustc reports a missing
     // standard library itself wherever a crate needs one, as in clippy.
-    let mut env_prefix = String::new();
     let doc_check =
         phase == Phase::Rustdoc && crate::rustdoc_check::supported(project_root, &env_owned);
     if phase == Phase::Rustdoc {
         let extra: &[&str] = if doc_check { &crate::rustdoc_check::FLAGS } else { &[] };
-        if let Some((key, value)) = crate::build_purpose::environment::place_sweep_rustdocflags(
+        crate::build_purpose::environment::place_sweep_rustdocflags(
             project_root,
             sweep,
             || Ok(sweep_target_facts(project_root, sweep)?.map(std::borrow::Cow::Owned)),
@@ -178,12 +177,11 @@ fn run_one_diagnostic_cargo(
             &mut env_owned,
             &mut args,
             None,
-        )? {
-            env_prefix = format!("{key}={value:?} ");
-        }
+        )?;
     }
     let shape = describe_sweep(sweep, false, selection, run.feature_args());
-    let command = format!("{env_prefix}cargo {}", args.join(" "));
+    let command = output::CommandLine::cargo(project_root, &args)
+        .with_environment(env_owned.iter().map(|(key, _)| key.as_str()), &[]);
     let line_shape = format!("{}: {shape}", phase_sweep_tag(phase, &sweep.label));
     reporter.diagnostic_invocation(&line_shape, &command);
 

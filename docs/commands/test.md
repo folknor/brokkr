@@ -257,9 +257,10 @@ in `brokkr man check` for the byte limit and what survives a watchdog exit.
 The cargo commands (the support builds, the test prebuild) and each
 harness's invocation line go to the run log. A harness line gives its
 working directory, sweep and shell-quoted argv, including the libtest JSON
-options. Recognized credentials in argv are redacted. To reproduce a run
-with a custom environment, supply those values in your shell. The
-console shows a build's command only when the build fails or errors out,
+options. Recognized credentials in argv are redacted. The harness line
+names its explicit environment overrides. Supply their values in your
+shell to reproduce the run. The console shows a build's command when the
+build fails or errors out,
 beside its diagnostics, the rule `brokkr check` follows. It shows a
 harness's invocation only when that harness fails, after its `FAIL` footer,
 as the reproduction line: once per distinct invocation per sweep under

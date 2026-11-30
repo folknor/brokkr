@@ -673,7 +673,7 @@ fn snapshot_line(hung: &HungTest, cwd: &Path) -> String {
                 .snapshot_dir
                 .strip_prefix(cwd)
                 .unwrap_or(&hung.snapshot_dir);
-            format!("full snapshot: {}", path.display())
+            format!("full snapshot: {}", crate::output::path(path))
         }
     }
 }

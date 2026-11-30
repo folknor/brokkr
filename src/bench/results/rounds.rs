@@ -35,8 +35,7 @@ pub(crate) fn format_rounds(prefix: &str, listing: &Listing) -> String {
                 .min()
                 .unwrap_or(0);
             lines.push(format!(
-                "  {}  {}  {}",
-                crate::db::short_uuid(id),
+                "  {id}  {}  {}",
                 timestamp(started),
                 runs.first().map_or("", |r| r.doc.bench.as_str())
             ));

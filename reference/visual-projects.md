@@ -16,9 +16,10 @@ How the commands and config are used is in `docs/projects/litehtml.md`,
   `src/visual/db.rs`
 - common command formatting
 
-Run IDs use the shared UUID helpers in `src/db/types.rs`. sluggrs doesn't
-depend on litehtml's comparison module; element geometry comparison is
-litehtml's alone.
+Run IDs use the shared UUID helpers in `src/db/types.rs`. The store checks
+whether the eight-character report selector overlaps another run or an exact
+legacy result ID. It prints the full ID if the selector overlaps or the
+check fails. Element geometry comparison belongs to litehtml.
 
 Both backends resolve pixel fuzz and ratchet tolerance through
 `src/visual/policy.rs`. Exact configured IDs take precedence over prefixes

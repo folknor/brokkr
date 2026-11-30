@@ -134,7 +134,7 @@ Bare `brokkr serve` lists every outstanding serve of this user, in every
 project. Each line shows:
 
 - the project and name
-- a short id
+- a short ID, or `id:TOKEN` if another serve's token or name matches it
 - whether it is serving, and the server's PID
 - the target and its age, when the wall-clock readings are available
 - the state root and the log
@@ -145,7 +145,7 @@ takes the lock.
 `brokkr serve --stop` stops the current project's one live serve. It refuses,
 listing them, when the project has none or several. `--stop WHICH` stops the
 serve named WHICH in the current project, or the one in any project whose
-listed id starts with WHICH (four characters at least). A full token that
+token starts with WHICH (four characters at least). A full token that
 matches a live serve takes precedence over a name. Other ambiguous matches
 list the full tokens. `--stop id:TOKEN` looks up that generation directly,
 even when its token is also a serve name. An expired `id:TOKEN` reports no

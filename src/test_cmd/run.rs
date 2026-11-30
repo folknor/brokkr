@@ -957,13 +957,14 @@ pub(super) fn run_iteration(
             program: &run.program,
         };
         let libtest = test_runner::LibtestArgs::from_argv(launch, &arg_refs)?;
-        // Show the argv after the runner adds its protocol options. The
-        // reconstructed environment may contain secrets under any name.
+        // Show the runner's effective argv and the names of the environment
+        // overrides. The reconstructed values may contain credentials.
         let command = output::CommandLine {
             program: run.program.as_ref(),
             args: &libtest.render(launch),
             cwd: &run.cwd,
-        };
+        }
+        .with_environment(run.env.iter().map(|(key, _)| key.as_str()), &[]);
         let invocation = format!(
             "{command} # sweep {:?}, harness {:?}",
             plan.shape.sweep.label, run.label

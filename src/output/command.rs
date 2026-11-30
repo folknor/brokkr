@@ -15,6 +15,43 @@ pub(crate) struct CommandLine<'a> {
     pub(crate) cwd: &'a Path,
 }
 
+impl<'a> CommandLine<'a> {
+    pub(crate) fn cargo(cwd: &'a Path, args: &'a [String]) -> Self {
+        Self {
+            program: OsStr::new("cargo"),
+            args,
+            cwd,
+        }
+    }
+
+    /// Names are diagnostic context only. Even build scripts can supply
+    /// credentials under arbitrary keys, so callers never pass their values.
+    pub(crate) fn with_environment<'key>(
+        &self,
+        set: impl IntoIterator<Item = &'key str>,
+        unset: &[&str],
+    ) -> String {
+        let mut line = self.to_string();
+        let names = |keys: std::collections::BTreeSet<&str>| {
+            keys.into_iter()
+                .map(|key| shell_quote(OsStr::new(key)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let set: std::collections::BTreeSet<_> =
+            set.into_iter().filter(|key| !unset.contains(key)).collect();
+        let has_set = !set.is_empty();
+        if has_set {
+            line.push_str(&format!(" # supply environment overrides for {}", names(set)));
+        }
+        if !unset.is_empty() {
+            let separator = if has_set { ", " } else { " # " };
+            line.push_str(&format!("{separator}unset {}", names(unset.iter().copied().collect())));
+        }
+        line
+    }
+}
+
 impl fmt::Display for CommandLine<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "(cd -- {} && ", shell_quote(self.cwd.as_os_str()))?;
@@ -49,6 +86,16 @@ mod tests {
         assert_eq!(
             line.to_string(),
             r"(cd -- '/tree with spaces' && $'/harness\377' '' 'two words' 'a'\''b' --api-token '<redacted>' --format json)"
+        );
+    }
+
+    #[test]
+    fn command_line_names_effective_environment_overrides() {
+        let args = ["test".into()];
+        let line = CommandLine::cargo(Path::new("/tree"), &args);
+        assert_eq!(
+            line.with_environment(["Z", "A", "A", "REMOVED"], &["REMOVED"]),
+            "(cd -- /tree && cargo test) # supply environment overrides for A, Z, unset REMOVED"
         );
     }
 }

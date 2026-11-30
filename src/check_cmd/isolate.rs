@@ -298,13 +298,20 @@ fn run_one_isolated_test(
     let mut args = isolated_args(name, add_include_ignored);
     args.extend_from_slice(options);
 
-    let command = format!("{} {}", case.binary.executable, args.join(" "));
-    cargo_line(commands, &command);
+    let launch = test_runner::Launch::Direct { program: &case.binary.executable };
+    let libtest = test_runner::LibtestArgs::from_argv(launch, &args)?;
     let (cwd, env) = runtime.envelope(&case.binary, env_refs)?;
     let env_pairs: Vec<_> = env
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_os_str()))
         .collect();
+    let command = output::CommandLine {
+        program: case.binary.executable.as_ref(),
+        args: &libtest.render(launch),
+        cwd: &cwd,
+    }
+    .with_environment(env_pairs.iter().map(|&(key, _)| key), &[]);
+    cargo_line(commands, &command);
     let origin = StreamOrigin::Binary {
         resolution: case.resolution.clone(),
         unit: case.unit.clone(),
@@ -319,14 +326,9 @@ fn run_one_isolated_test(
         shim_host: None,
     };
     let run = test_runner::run_libtest(
-        test_runner::Launch::Direct {
-            program: &case.binary.executable,
-        },
+        launch,
         test_runner::LibtestInvocation {
-            args: test_runner::LibtestArgs::from_argv(
-                test_runner::Launch::Direct { program: &case.binary.executable },
-                &args,
-            )?,
+            args: libtest,
             cwd: &cwd,
             state_root,
             env: test_runner::LibtestEnv::Direct(&env_pairs),

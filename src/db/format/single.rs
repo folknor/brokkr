@@ -23,12 +23,13 @@ pub fn format_single_result(row: &StoredRow, has_sidecar: bool) -> String {
     let env = env_fields(row);
     let invo = invocation_fields(row);
     let extras = extras_fields(row);
+    // The sidecar lookup spans both stores. Use the full ID in its command.
     let sidecar: Vec<(String, String)> = if has_sidecar {
-        let short = short_uuid(&row.uuid);
         vec![(
             "sidecar".into(),
             format!(
-                "brokkr sidecar {short} ({})",
+                "brokkr sidecar {} ({})",
+                row.uuid,
                 crate::sidecar_cmd::view_selector_hint()
             ),
         )]

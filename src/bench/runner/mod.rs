@@ -2033,7 +2033,7 @@ fn report(document: &store::RunDocument, shown: &str, place: &str, started: Inst
         if document.dirty { ", dirty tree" } else { "" },
         output::format_duration(started.elapsed()),
         place,
-        crate::db::short_uuid(&document.uuid),
+        document.uuid,
     ));
 }
 

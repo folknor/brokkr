@@ -282,7 +282,7 @@ impl BenchRun {
                 continue;
             };
             let e = &child.evidence;
-            let label = format!("sidecar {} --run {i} --child {c}", short(self.uuid()));
+            let label = format!("sidecar {} --run {i} --child {c}", self.uuid());
             let mut causes = capture_loss(&e.loss).causes();
             if e.calls_overflowed {
                 causes.push("more call ids arrived than the census holds".to_owned());

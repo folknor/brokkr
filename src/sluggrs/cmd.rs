@@ -649,14 +649,14 @@ pub(crate) fn test(
     let binary = build_snapshot_binary(build_root)?;
 
     let run_id = crate::db::generate_uuid()?;
-    let short_id = crate::db::short_uuid(&run_id);
     let dirty = !git_info.is_clean;
 
     db.insert_run(&run_id, git_info.commit.as_str(), dirty, None)?;
+    let report_id = db.report_selector(&run_id);
 
     let dirty_label = if dirty { ", dirty" } else { "" };
     output::sluggrs_msg(&format!(
-        "SNAPSHOT TEST RESULTS  (run {short_id}, commit {}{dirty_label})",
+        "SNAPSHOT TEST RESULTS  (run {report_id}, commit {}{dirty_label})",
         git_info.commit.short(),
     ));
     output::sluggrs_msg("");

@@ -147,7 +147,26 @@ impl Outstanding {
         registry::short_id(&self.token)
     }
 
+    /// Listing IDs double as stop selectors. A bare short ID can match
+    /// another token or a name, so use the explicit token if either matches.
+    fn listed_id(&self, live: &[Self]) -> String {
+        let short = self.short_id();
+        if live.iter().any(|other| {
+            other.token != self.token
+                && (other.token.as_str().starts_with(short)
+                    || other.intent.as_ref().is_some_and(|intent| intent.name == short))
+        }) {
+            format!("id:{}", self.token.as_str())
+        } else {
+            short.to_owned()
+        }
+    }
+
     fn describe(&self) -> String {
+        self.describe_with_id(self.short_id())
+    }
+
+    fn describe_with_id(&self, id: &str) -> String {
         let standing = match &self.standing {
             Standing::Starting => "starting".to_owned(),
             Standing::Supervised(state) => match (state.phase, state.server) {
@@ -162,7 +181,7 @@ impl Outstanding {
             ),
             Standing::Unknown(why) => format!("unknown: {why}"),
         };
-        format!("{} [{}] {standing}", self.name(), self.short_id())
+        format!("{} [{id}] {standing}", self.name())
     }
 }
 
@@ -403,15 +422,18 @@ pub(crate) fn lock_report() -> Vec<String> {
         return Vec::new();
     };
     match collect(&dir, Reconcile::Look) {
-        Ok(live) => live.iter().map(Outstanding::describe).collect(),
+        Ok(live) => live
+            .iter()
+            .map(|serve| serve.describe_with_id(&serve.listed_id(&live)))
+            .collect(),
         Err(e) => vec![format!("serves: {e}")],
     }
 }
 
 /// The outstanding generations `brokkr kill` reports as left running: those
 /// whose intent `in_scope` accepts (configured, project, state root), one
-/// line each naming the full token, since a stop by a listed short id refuses
-/// when two tokens share it. Looks only, like [`lock_report`]. A kill never
+/// line each naming the exact token for the stop command. Looks only, like
+/// [`lock_report`]. A kill never
 /// stops an established serve: it cancels commands, and a serve whose start
 /// returned is no command in flight.
 pub(crate) fn kill_report(in_scope: &dyn Fn(bool, &str, &Path) -> bool) -> Vec<String> {
@@ -449,7 +471,7 @@ pub(crate) fn cmd_list() -> Result<(), DevError> {
     output::serve_msg(&format!("{}:", output::count(live.len(), "serve")));
     let now = unix_now();
     for one in &live {
-        output::serve_msg(&format!("  {}", one.describe()));
+        output::serve_msg(&format!("  {}", one.describe_with_id(&one.listed_id(&live))));
         if let Some(i) = &one.intent {
             let age = match now.zip(i.launched) {
                 Some((now, launched)) => format!(
@@ -1310,6 +1332,23 @@ fn retired_generations(serve_dir: &Path, name: Option<&str>, report: fn(&str)) -
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn listed_ids_keep_stop_selectors_distinct() {
+        let generation = |token| Outstanding {
+            token: RunToken::parse(token).unwrap(),
+            intent: None,
+            standing: Standing::Starting,
+        };
+        let live = [
+            generation("12345678000000000000000000000000"),
+            generation("12345678000000000000000000000001"),
+            generation("87654321000000000000000000000000"),
+        ];
+        assert_eq!(live[0].listed_id(&live), "id:12345678000000000000000000000000");
+        assert_eq!(live[1].listed_id(&live), "id:12345678000000000000000000000001");
+        assert_eq!(live[2].listed_id(&live), "87654321");
+    }
 
     #[test]
     fn names_are_target_shaped_words() {

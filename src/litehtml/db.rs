@@ -75,6 +75,10 @@ impl MechanicalDb {
         })
     }
 
+    pub(crate) fn report_selector(&self, run_id: &str) -> String {
+        self.inner.report_selector(run_id)
+    }
+
     pub fn insert_run(&self, run_id: &str, commit: &str, dirty: bool) -> Result<(), DevError> {
         self.inner.insert_run(run_id, commit, dirty, None)
     }

@@ -694,8 +694,8 @@ order. Its cells are blocked, never run and never stored, and the rest still
 run. A failed cell doesn't stop the rest either. The command fails once
 everything ran, naming the failed builds and cells. A stop, or a run that
 can't be stored, ends the invocation after the run in flight is stored,
-naming how many cells were left. The last line names the invocation's id,
-which `brokkr results --invocation ID` summarizes.
+naming how many cells were left. The last line gives the full invocation ID
+for `brokkr results --invocation ID`.
 
 `--dry-run` prints the plan and stops as for arms (see Dry run). The plan
 shows each competitor, each workload, with its builds when they differ by
