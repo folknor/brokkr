@@ -54,6 +54,10 @@ pub use list::{RunFilter, Selection, StoredRun};
 pub use marks::{Mark, MarkOrigin, MarkRequest, MarkView, Marked, Revision};
 pub use schedule::{Axis, MAX_ROUNDS, MAX_SLOTS, Phase, Plan, Schedule, Slot, position};
 
+/// The depth allowed for records and hotpath reports. This leaves room for
+/// document nesting within the reader's JSON parser depth limit of 128.
+pub(crate) const MAX_RECORD_DEPTH: usize = 64;
+
 /// What a publication did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]

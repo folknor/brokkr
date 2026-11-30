@@ -30,8 +30,13 @@ const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(wire::CONNECTION_DEADLINE.
 /// Connecting alone, after which the attempt is known never sent.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-const _: () = assert!(ATTEMPT_TIMEOUT.as_secs() > wire::CONNECTION_DEADLINE.as_secs());
-const _: () = assert!(CONNECT_TIMEOUT.as_secs() < ATTEMPT_TIMEOUT.as_secs());
+const _: () = {
+    assert!(ATTEMPT_TIMEOUT.as_nanos() > wire::CONNECTION_DEADLINE.as_nanos());
+    // A failed connect can leave time to retry. A full attempt can run
+    // past retry admission and still wait for the server's own deadline.
+    assert!(CONNECT_TIMEOUT.as_nanos() < Policy::READ.window.as_nanos());
+    assert!(Policy::READ.window.as_nanos() < ATTEMPT_TIMEOUT.as_nanos());
+};
 
 // Keep ureq's environment precedence, bypass matching, and environment-origin
 // flag. Rebuilding a proxy by hand would lose some of that behavior. The

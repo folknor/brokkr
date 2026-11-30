@@ -27,7 +27,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use super::lua;
+use super::{json, lua};
 
 /// A config path as segments: a key may hold a dot, so a joined string
 /// would alias two nodes.
@@ -288,17 +288,15 @@ fn path_value(path: &Path) -> toml::Value {
     toml::Value::String(path.to_string_lossy().into_owned())
 }
 
-/// The largest integer a Lua number (an f64) holds exactly, with every
-/// smaller one.
-const EXACT: i64 = 1 << 53;
-
 /// A TOML value as the script sees it: integers a number while exact, their
 /// decimal text beyond; datetimes their TOML text.
 pub(crate) fn value(value: &toml::Value) -> lua::Value {
     match value {
         toml::Value::String(text) => lua::Value::Text(text.clone()),
-        #[allow(clippy::cast_precision_loss)] // Exact within EXACT.
-        toml::Value::Integer(n) if (-EXACT..=EXACT).contains(n) => lua::Value::Number(*n as f64),
+        #[allow(clippy::cast_precision_loss)] // Exact within 2^53.
+        toml::Value::Integer(n) if n.unsigned_abs() <= json::EXACT_INTEGER => {
+            lua::Value::Number(*n as f64)
+        }
         toml::Value::Integer(n) => lua::Value::Text(n.to_string()),
         toml::Value::Float(n) => lua::Value::Number(*n),
         toml::Value::Boolean(b) => lua::Value::Bool(*b),

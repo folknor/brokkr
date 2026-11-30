@@ -13,17 +13,26 @@
 
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 
-use super::lua::Value;
+use super::lua::{MAX_STRING_BYTES, Value};
+use super::store::MAX_RECORD_DEPTH;
 
 /// The deepest a value may nest, the root being level 1: the bench store
 /// refuses a record past 64 levels.
 pub(crate) const MAX_DEPTH: usize = 64;
 
-/// The largest text `json.encode` produces, dellingr's string limit.
+/// The largest text `json.encode` produces. It must fit in a Lua string.
 pub(crate) const MAX_ENCODED: usize = 16 * 1024 * 1024;
 
-/// 2^53: integers up to it in magnitude are exact as doubles.
-const EXACT: f64 = 9_007_199_254_740_992.0;
+/// 2^53 is the end of the contiguous range of exact Lua integers.
+pub(super) const EXACT_INTEGER: u64 = 1 << 53;
+#[allow(clippy::cast_precision_loss)] // The power of two is exact.
+pub(super) const EXACT_INTEGER_F64: f64 = EXACT_INTEGER as f64;
+
+const _: () = {
+    assert!(EXACT_INTEGER == 1 << f64::MANTISSA_DIGITS);
+    assert!(MAX_ENCODED <= MAX_STRING_BYTES);
+    assert!(MAX_DEPTH == MAX_RECORD_DEPTH);
+};
 
 /// `value` as JSON: object keys sorted, a whole number within 2^53 written
 /// as an integer.
@@ -66,7 +75,7 @@ fn number(n: f64) -> Result<serde_json::Value, String> {
     if !n.is_finite() {
         return Err(format!("holds {n}, which JSON cannot"));
     }
-    if n.fract() == 0.0 && n.abs() <= EXACT {
+    if n.fract() == 0.0 && n.abs() <= EXACT_INTEGER_F64 {
         #[allow(clippy::cast_possible_truncation)] // Whole and within 2^53.
         let int = n as i64;
         return Ok(serde_json::Value::from(int));
@@ -225,7 +234,7 @@ impl<'de> Visitor<'de> for ParsedVisitor {
 /// An exact integer token: a number within 2^53, else its decimal text.
 fn integer(n: i128) -> Value {
     #[allow(clippy::cast_precision_loss)] // Within 2^53, exact.
-    if n.unsigned_abs() <= 9_007_199_254_740_992 {
+    if n.unsigned_abs() <= u128::from(EXACT_INTEGER) {
         Value::Number(n as f64)
     } else {
         Value::Text(n.to_string())

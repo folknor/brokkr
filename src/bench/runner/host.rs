@@ -387,6 +387,11 @@ pub(super) const REPORT_BYTES: usize = 16 * 1024 * 1024;
 /// publication, which bounds the reports, not the whole run.
 pub(super) const RUN_REPORT_BYTES: usize = 128 * 1024 * 1024;
 
+const _: () = {
+    assert!(REPORT_BYTES <= RUN_REPORT_BYTES);
+    assert!(RUN_REPORT_BYTES as u64 <= store::wire::MAX_REQUEST_BYTES / 2);
+};
+
 /// Observe an existing obstacle without creating or reserving anything.
 pub(super) fn container_obstacle(container: &Path) -> Option<String> {
     use std::io::ErrorKind::NotFound;

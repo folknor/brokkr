@@ -1677,7 +1677,7 @@ fn word_at(state: &mut State, idx: isize, what: &str) -> Result<Word, Error> {
 /// Exact decimal for integral values within 2^53; otherwise Lua spelling.
 fn number_text(state: &mut State, idx: isize) -> Result<String, Error> {
     let number = state.to_number(idx)?;
-    if number.is_finite() && number.fract() == 0.0 && number.abs() <= 9_007_199_254_740_992.0 {
+    if number.is_finite() && number.fract() == 0.0 && number.abs() <= json::EXACT_INTEGER_F64 {
         // The range is exact in both f64 and i64; also normalise negative zero.
         #[allow(clippy::cast_possible_truncation)]
         let integer = number as i64;
@@ -2235,7 +2235,7 @@ fn lua_filesize<H: Host>(state: &mut State) -> Result<u8, Error> {
     let handle = handle_arg(state, 1, "filesize")?;
     let size = bench_host::<H>(state, "filesize")?.filesize(handle);
     let size = size.map_err(|abort| raise(state, abort))?;
-    if size > 1 << 53 {
+    if size > json::EXACT_INTEGER {
         return Err(raise_failed(
             state,
             format!(

@@ -1358,18 +1358,88 @@ configured.
 
 ## Platform tunables index
 
-The constants stay with the subsystem whose behavior they shape. This index
-points to those owners; their source definitions are authoritative, so the
-values aren't copied here:
+The index points to the code that owns each policy and names the inputs that
+can override it. Read the source for the current values.
 
-| Area | Tunable owners |
+### Check, tests and convention gates
+
+These settings bound work and evidence collection from the watchdog through
+the individual runners.
+
+| Policy | Owner |
 | --- | --- |
-| Child output and supervision | `STATUS_WIDTH` in `src/output/console.rs`. Deadline polling, output-drain settling, capture limits and the forwarded SIGTERM budget are in `src/output/child.rs`. |
-| Lock acquisition and status service | lock polling and compile-lease drain policy in `src/lock/hold_protocol.rs`; request size, service polling, and request/reply budgets in `src/lock/service.rs`; the waiter record size limit in `src/lock/queue.rs`; the status extension budget in `src/lock/report.rs`; stable lock-record read retries in `src/lock/record.rs`; cgroup member scan bounds for PID rows, depth and directories in `src/lock/cgroup.rs` |
-| Guard protocol | handshake probe budget in `src/guard.rs`; protocol fields shared with `src/bin/rustc_guard.rs` |
-| Process cleanup | ancestry and descendant depth limits in `src/stray.rs`; orphan grace and target selection in `src/test_orphans.rs`; signal retry, settle and sample limits in `src/process/reap.rs`; the shutdown and diagnostic process row limit in `src/process/table.rs`; child OOM adjustment in `src/oom.rs` |
-| User-facing defaults | worktree retention in `src/worktree_record.rs`; short config-filter rejection in `src/config_parts/parser.rs`; `brokkr wc` default in `src/wc.rs`; man section-index threshold in `src/man.rs` |
-| Check/test accounting limits | Plan, journal, record and retention limits in `src/check_cmd/accounting/journal.rs` |
+| Per-test, listing, Cargo idle, phase and whole-run ceilings, watchdog poll and unwind grace | `src/test_runner/ceilings.rs` (`phase_ceiling` assigns the phase tiers). Focused `test --timeout` overrides the per-test cap within `MAX_TEST_TIMEOUT` |
+| Check watchdog idle poll, kill-sweep interval, report wait and backstop cleanup window for tree restore and history | `src/check_cmd/watchdog.rs` |
+| Listing process and result polling, artifact hash workers and per-name timing retention and file size | `run_listing` in `src/test_runner/run.rs`, `src/check_cmd/test_execution.rs`, `MAX_HASH_READERS` in `src/test_runner/plan.rs`, and `src/check_cmd/binary_timings.rs` |
+| Nextest retries, stop after the first failure, and zero grace at the test ceiling | Generated engine profile and runner setup in `src/check_cmd/nextest_lane.rs` |
+| Signal crash tail, diagnostic argument preview, partial-result preview and status width | `SIGNAL_STDERR_LINES` in `src/check_cmd/parallel.rs`, `src/check_cmd/phase.rs`, `src/check_cmd/verdict.rs`, and `STATUS_WIDTH` in `src/output/console.rs` |
+| Plan, journal, record and retention limits | `src/check_cmd/accounting/journal.rs` |
+| Pipe cancellation poll, drain grace and join tick for test streams | `src/test_runner/procgroup.rs`. General child captures have their own drain grace, settle tick, deadline poll and forwarded SIGTERM budget in `src/output/child.rs` |
+| Slot budget and gate waits, leader exit poll, shim hello timeout, receive cap, admission count and settle polls | `src/test_runner/budget.rs`, `src/test_runner/plan.rs`, `src/test_runner/leader.rs`, and `src/test_runner/harness_shim.rs` |
+| Hung-test evidence lead, live and post-stop cutoffs, task and per-file byte caps, and concurrent collectors | `src/test_runner/evidence.rs` |
+| Whole-suite filter floor and minimum config-filter length | `WHOLE_SUITE_FLOOR` in `src/test_cmd/plan.rs` and `MIN_FILTER_LEN` in `src/config_parts/parser.rs` |
+| Serial script ceiling margin and floor, capture caps per stream, and script note count and width | `src/check_cmd/conventions.rs`, `src/script_check.rs` for scripts, and `src/output/child.rs` for plain and Cargo captures |
+| Textlint diagnostic excerpt and binary-file NUL probe | `DISPLAY_CAP` and `BINARY_PROBE` in `src/textlint.rs`. Textlint reads the file before probing its prefix |
+| Watchdog config takeover wait and poll | `restore_active_hold` and `take_over` in `src/tree_policy.rs` |
+| Cargo environment evaluator deadline and stream caps | `src/cargo_env.rs` (`EVAL_DEADLINE`, `STDOUT_LIMIT`, `STDERR_LIMIT`). The limits apply per evaluation of a configured `[cargo_env]` value |
+| Cargo toolchain probe limits and cross-target doctest toolchain floor | `src/cargo/rustc.rs` and `MIN_CARGO_MINOR` in `src/target_platform.rs`. Untimed captured probes use the `Duration::MAX` policy in `src/output/child.rs` |
+
+### Lock, guard and process management
+
+These policies govern lock handoff, status sampling, child supervision and
+cleanup.
+
+| Policy | Owner |
+| --- | --- |
+| Acquisition polling and compile-lease drain budget, reap delay and poll | `src/lock/hold_protocol.rs` |
+| Queue heartbeat grace, join attempts, waiter record cap and cancellation confirmation poll | `src/lock/queue.rs`. Pending lock artifacts have a separate `PENDING_GRACE` in `src/pending_lock.rs` |
+| Kill confirmation, unreadable-record retries and status cache age and second-request delay | `src/lock_cmd.rs`. The status delay uses `SAMPLE_GAP` from `src/lock/collector.rs`; that collector rate-limits starts with `MIN_REFRESH` |
+| Status request size, pending clients, request/reply deadlines, reply allowance and service poll | `src/lock/service.rs` |
+| Holder record byte cap and stability retries, guard probe and authorization-prefix byte cap | `src/lock/record.rs`, `GUARD_PROBE_TIMEOUT` in `src/guard.rs`, and `MAX_AUTH_PREFIX_BYTES` in `src/bin/rustc_guard.rs`. Both binaries use `src/lock_protocol.rs` for protocol fields |
+| Status extension and row budgets, activity nesting and label clipping | `src/lock/report.rs` and `src/lock/observe.rs`. The latter also caps tracked activities and launches |
+| Cgroup traversal bounds for PID rows, directory count, member depth and leftover groups | `src/lock/cgroup.rs` |
+| Process traversal depth, descendant row cap, procfs read budgets and clipping | `src/stray.rs`, `src/process/table.rs`, `src/lock/collector.rs`, and `src/test_runner/evidence.rs`. The service's `/proc/self/status` read in `src/lock/service.rs` has no explicit byte cap |
+| Shutdown process group registry and marker reap passes, settle budget and diagnostic sample size | `src/shutdown.rs` allocates a record per registered group. `src/test_orphans.rs` selects orphan targets and uses the bounds in `src/process/reap.rs` |
+| Reservation lock wait, release window and poll | `src/reservations/store.rs` |
+| Child out-of-memory adjustment, trim-helper probe and trim execution policy | `src/oom.rs` and `src/fstrim.rs`. The trim itself waits for the helper without a deadline |
+
+### Bench, results server and sidecar
+
+The bench runner, shared store and standalone server each enforce bounds at
+their own boundary.
+
+| Policy | Owner |
+| --- | --- |
+| Default iterations and scheduling caps | `src/config_parts/bench.rs` reads `iterations` from `[bench.NAME]`; `src/bench/runner/mod.rs` applies the CLI override. `MAX_ROUNDS` and `MAX_SLOTS` in `src/bench/store/schedule.rs` cap round plans |
+| Lua stop poll and host sample interval and reading cap | `STOP_POLL` in `src/bench/lua.rs` and `src/bench/host_trace.rs`. The host sample interval comes from `DEFAULT_MEASUREMENT_TUNABLES` in `src/sidecar.rs` |
+| Report-stop grace, preview cap, per-child and per-run report and stderr budgets | `src/bench/runner/host.rs`, `PREVIEW_BYTES` in `src/bench/runner/mod.rs`, and `STDERR_TAIL_BYTES` and `STDERR_RUN_BYTES` in `src/bench/store/document.rs`. Compile-time checks bound each report by the run budget and reserve at most half the wire request cap for reports |
+| Lua exact-integer range, JSON byte and depth caps, VM string cap and stored record and report depth | `src/bench/json.rs`, `src/bench/lua.rs` and `src/bench/store/mod.rs`. Compile-time checks keep encoded JSON within the VM string cap and require matching depth limits |
+| Page residency scan and warm-read windows, borrow release and SQLite busy waits | `src/bench/cache.rs`, `src/reservations/store.rs`, and `BUSY_TIMEOUT` in `src/bench/store/schema.rs` |
+| Result cell width, config change count and stderr excerpt | `src/bench/results/table.rs`, `src/bench/results/config_diff.rs`, and `STDERR_DISPLAY_CHARS` in `src/bench/evidence.rs` |
+| HTTP head buffer, connection and phase budgets, reservation units, admission limits and accept retry | `Limits::DEFAULT` in `src/bin/results_server/main.rs` and wire caps in `src/bench/store/wire.rs` and `src/bench/store/wire/server.rs`. Server startup uses Tokio's host-sized worker pool |
+| Client connect and attempt deadlines, version identity deadlines and retry admission windows | `src/bench/remote.rs` and `Policy` in `src/bench/publication.rs` |
+| Deployment deadline, identity probe budget and backoff | `src/bin/results_server/deploy.rs`. The deploy declaration can override the overall deadline with `timeout_secs` |
+| Sidecar FIFO pipe size request, tick and final drain budgets, call census, clock tolerance and suspend notice | `src/sidecar.rs`. `SidecarCounts::RUN` in `src/bench/store/document.rs` also supplies the census limit |
+| Sidecar namespace retry | `RETRY` in `src/sidecar/namespace.rs` |
+
+### Storage, serve, visual tools and CLI defaults
+
+The remaining policies cover filesystem admission, server lifecycle,
+visual preparation and command-line defaults.
+
+| Policy | Owner |
+| --- | --- |
+| Build disk headroom, state pressure warning and Cargo destination probe budget | `src/disk_gate.rs` |
+| Worktree retention, LFS pointer size cutoff and warning path sample | `DEFAULT_KEEP` in `src/worktree_record.rs` supplies the `worktree_keep` default. `src/worktree_lfs.rs` owns the LFS limits |
+| Dependency census timeout and stale and abandoned age thresholds | `src/deps/ccu.rs` |
+| Serve start, state publication, stop margin, kill confirmation and cleanup waits | `src/serve.rs` |
+| Serve state and cancellable pipe polls, name length, stop prefix and log tail | `src/serve.rs`, `src/serve/registry.rs`, and `src/serve/log.rs`. The pipe poll uses `read_unless_cancelled` in `src/fs_probe.rs` |
+| Package and browser install deadlines | `PNPM_INSTALL_DEADLINE` and `PUPPETEER_INSTALL_DEADLINE` in `src/litehtml/cmd.rs` |
+| Browser navigation and target wait, viewport height and width selection | `src/litehtml/capture.js` and `src/litehtml/cmd.rs`. Litehtml config supplies the width |
+| Image HTTP inactivity and transfer deadlines, redirect and response caps, user agent and cache limits | `fetchUrl` and the image constants in `scripts/litehtml-prepare/prepare.js` |
+| Image and SVG fallback dimensions, tracking image cutoff and outline widths | `scripts/litehtml-prepare/prepare.js`. Litehtml config supplies the fallback aspect ratio |
+| Results and history listing counts, and outline depth | `src/cli/schema.rs`. Override with `results -n`, `history -n` or `litehtml outline --depth` |
+| Line-count threshold, serve readiness and stop grace, and man section index threshold | `DEFAULT_THRESHOLD` in `src/wc.rs`, `DEFAULT_READY_TIMEOUT` and `DEFAULT_GRACE` in `src/serve.rs`, and the section index policy in `src/man.rs`. `wc` takes a positional threshold and `serve` accepts `--ready-timeout` and `--grace` |
 
 ## Clippy and rustdoc phases
 

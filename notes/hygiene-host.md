@@ -114,22 +114,13 @@ Sites: `src/error.rs`, `src/cargo/metadata.rs`, `src/cargo_env.rs`.
 Enforcement: keep the evidence in the reported verdict or require the rendering boundary to supply a receipt. Share cached failures without reconstructing their causes, and extend the scoped source rule as more APIs preserve typed context.
 Reported by: host-fs-output, results-server-and-stores, process-and-reservations, cargo-integration, config-cli-startup.
 
-## HOST-029 - The tunables inventory is partial
+## HOST-029 - Tunable policies are not uniformly typed
 
-Sites: `reference/check-internals.md` (platform tunables index), `src/test_runner/ceilings.rs`, plus every subsystem below.
-An index exists, and `ceilings.rs` asserts ordering at compile time. It omits, per hunter:
-- check: the watchdog's 1 s poll, 100 ms kill sweep and 2 s report budget, 10 ms listing polls, the hash worker cap, the 40-line signal tail, 30-day timing retention, nextest's zero retries, first failure and zero grace, and renderer limits.
-- test runner: 2 s drain in two owners, 100 ms pipe poll, 10 ms ticks, 50 ms waits, 5 s hello, 64 KiB receive, 30 s gate wait, 250 ms shim settle with 5 ms poll, 5 s evidence lead, 250/500 ms cutoffs, 4,096 tasks, 64 KiB per task file, eight collectors, 60 s pending grace, three reap passes, the five-test filter floor, 40-line crash tail.
-- convention gates: per-phase ceilings, the serial script `-10 s` with a 1 s floor, capture caps (1 MiB script, 16 MiB plain, 128 MiB Cargo), five note lines of 240 chars, the 200-char excerpt, an 8,000-byte NUL probe after a full read, 5 s tree restore, and 2 s / 20 ms config takeover.
-- cargo: `[cargo_env]` 30 s, 4 KiB and 16 KiB, `Duration::MAX` probes, the doctest floor and disk headroom, with no cumulative evaluator bound.
-- lock: queue heartbeat, pending grace and join attempts, kill confirmation, collector refresh (750 ms floor against a ~500 ms client sleep and a 2 s cache-age tolerance, while the manual claims under one second), record and report limits, cgroup traversal, activity bounds, label clipping, and no size cap on the guard and status record readers.
-- process: reservation wait, grace and poll, the 256-entry group table, traversal bounds (256, 64, 65,536), procfs byte budgets, and unbounded trim and probe policies.
-- bench: 3 iterations, 10,000 rounds and 100,000 slots, 10 ms Lua stop poll, 100 ms host sampling, 30 s report-stop grace, 1 MiB previews, 64 KiB and 16 MiB stderr tails, 16 MiB and 128 MiB reports, 1 GiB scan and 8 MiB warm windows, 2 s borrow release, 5 s SQLite busy, and display caps (40-char cells, six config changes, 2,000-char stderr).
-- results server: 64 KiB header buffer, 1 KiB reservation unit, 100 ms accept retry, the host-sized Tokio pool, deploy's 300 s and 10 s budgets with 100 ms to 2 s backoff, and the client's 10 s, 330 s, 3 s and 10 s.
-- sidecar: 1 MiB pipe request, 4 and 16 MiB drains, the call census, 1 s clock tolerance, 1 s suspend notice, 10 ms namespace retry.
-- worktree, clean and serve: `worktree_keep`, 5% disk floor, 1,024-byte LFS cutoff, the LFS warning's path sample size, ccu's 120 s, 240 and 730 days, and serve's 15 s, 5 s, 10 s and 3 s waits, 50 and 100 ms polls, 64-byte names, 4-char stop prefix and 20-line tail.
-- visual: two separate 600 s installs, 30 s navigation, 10 s HTTP inactivity, five redirects, 20 MiB responses, a 128 MiB / 512-entry image cache, the 600 px viewport, fallback sizes, a 3 px tracking rule, the Chrome 126 user agent, and outline widths.
-- CLI defaults: results 20, history 25, outline depth 4, wc 800 and serve 60/5 are repeated in help text.
-Some couplings are unchecked: the client's 330 s attempt against a 20 s read window, egress left out of the server's phase assertion, and the 2^53 exact-integer bound plus the 16 MiB and depth-64 caps spelled across layers in bench.
-Enforcement: typed policy catalogues per owner (purpose, unit, default, override) that generate the index and expose effective values. Inject clocks and sleepers. A source rule against new policy literals at call sites. Assert the relationships between coupled values.
+Sites: the platform tunables index in `reference/check-internals.md` and
+the subsystem owners it lists.
+Enforcement: finish typing policies per owner with purpose, unit, default
+and override metadata. Generate the index from those policies and expose
+their effective values. Inject clocks and sleepers where test seams are
+still missing. Add a scoped source rule against new policy literals at
+call sites.
 Reported by: all thirteen scopes.

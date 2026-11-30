@@ -877,7 +877,10 @@ rules of its own:
 - **An attempt is never cut short of the server's deadline.** An attempt
   may take `wire::CONNECTION_DEADLINE` (the server's connection deadline,
   300s) plus 30s for a proxy, so a server that isn't stuck always answers
-  or closes first.
+  or closes first. A compile-time check places the read retry window
+  between the connect deadline and the full attempt deadline. A failed
+  connect can leave time for another attempt, and an admitted attempt can
+  finish after the retry window closes.
 - **Retries** (`src/bench/publication.rs`) start only inside a window from
   the first attempt and under a cap: 120s and 8 attempts for a
   publication, 20s and 6 for a read or the probe, with a backoff from

@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use crate::bench::lua::Value;
+use crate::bench::{json, lua::Value};
 
 /// One `run()`'s fixtures.
 #[derive(Debug, Default)]
@@ -390,7 +390,7 @@ fn toml_value(value: &Value, what: &str) -> Result<toml::Value, String> {
     Ok(match value {
         Value::Bool(b) => toml::Value::Boolean(*b),
         Value::Text(text) => toml::Value::String(text.clone()),
-        Value::Number(n) if n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_992.0 => {
+        Value::Number(n) if n.fract() == 0.0 && n.abs() <= json::EXACT_INTEGER_F64 => {
             #[allow(clippy::cast_possible_truncation)] // Integral and within 2^53.
             toml::Value::Integer(*n as i64)
         }

@@ -140,9 +140,13 @@ impl Limits {
         connection: store::wire::CONNECTION_DEADLINE,
     };
 
-    fn validate(self) -> Result<usize, String> {
+    const fn phases_fit_connection(self) -> bool {
         let phases = self.head.as_nanos() + self.body.as_nanos() + self.wait.as_nanos();
-        if self.egress.is_zero() || phases + self.egress.as_nanos() > self.connection.as_nanos() {
+        !self.egress.is_zero() && phases + self.egress.as_nanos() <= self.connection.as_nanos()
+    }
+
+    fn validate(self) -> Result<usize, String> {
+        if !self.phases_fit_connection() {
             return Err("request phases and egress exceed the connection budget".into());
         }
         // Hyper's HTTP/1 builder requires at least 8 KiB.
@@ -173,6 +177,8 @@ impl Limits {
         Ok(budget)
     }
 }
+
+const _: () = assert!(Limits::DEFAULT.phases_fit_connection());
 
 const LOG_QUEUE_LINES: usize = 256;
 static SERVE_LOG: OnceLock<mpsc::SyncSender<String>> = OnceLock::new();

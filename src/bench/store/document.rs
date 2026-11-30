@@ -14,7 +14,7 @@ use std::num::NonZeroU32;
 
 use serde::{Deserialize, Serialize};
 
-use super::StoreError;
+use super::{MAX_RECORD_DEPTH, StoreError};
 
 /// The document format this store reads and writes.
 pub const DOCUMENT_FORMAT: u32 = 1;
@@ -1737,11 +1737,6 @@ impl StderrCapture {
         }
     }
 }
-
-/// How deeply a record may nest: the reader's JSON parser refuses past 128,
-/// and a record is refused at publication well before, so whatever is stored
-/// reads back.
-const MAX_RECORD_DEPTH: usize = 64;
 
 /// The nesting depth of a JSON value: a scalar is 0.
 fn depth(value: &serde_json::Value) -> usize {
