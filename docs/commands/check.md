@@ -1297,10 +1297,9 @@ has under 10% free. That state is the project's `.brokkr` stores,
 store on that filesystem and what shrinks it, or that nothing does, and never
 changes the exit code.
 
-It costs one `statvfs` per store root, probed at the nearest existing
-ancestor of a root not yet made, and never walks a store; `brokkr env` lists
-the sizes. The free-space gate every locked command passes already guards the
-cargo target disk, at 5% (see `brokkr man clean`).
+Check probes the nearest existing ancestor of a store root it has yet to
+create. It warns when it cannot read free space. `brokkr env` lists store
+sizes. See `brokkr man clean` for the admission gate.
 
 ## Sweep log lines
 

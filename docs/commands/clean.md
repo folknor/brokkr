@@ -14,19 +14,23 @@ brokkr clean [--worktrees] [--cargo [PKG]] [--all] [--dry-run]
 
 ## Disk gate
 
-Every other locked command refuses to start when the disk holding the
-invocation cwd's `target` has under 5% of its size available. brokkr
-resolves symlinks first, so a `target` linked elsewhere is measured where it
-points. `clean` is exempt, being the remedy, and so is `env`, which shows the
-free space.
+Brokkr refuses a build when a filesystem it checks has less than 5% of
+its size available to the caller. Before a captured Cargo build for
+`build`, `run`, `serve` or `bench`, brokkr asks Cargo where that build
+writes its target files and intermediates. This includes Cargo config,
+environment overrides and the isolated destination for a `--commit`
+build. Cutting a worktree also checks the checkout container.
 
-The gate probes these places and no others:
+Other locked commands still check the invocation's `target` at lock
+acquisition. A nonempty `CARGO_TARGET_DIR` takes its place, with relative
+values resolved from the invocation directory. `clean`, `env` and
+`fstrim` are exempt.
 
-- the cwd's `target`, even when the config was found in the parent
-  directory; the project root's own disk is not gated
-- an environment `CARGO_TARGET_DIR`, a relative one resolved from cwd
-
-The gate doesn't resolve cargo-config target overrides.
+Brokkr follows symlinks and checks the nearest existing ancestor of a
+directory it will create. If brokkr cannot determine a destination or
+read its free space, it warns and allows work to proceed. `brokkr env`
+shows free space for configured paths. Its data, scratch and host target
+rows describe storage and can differ from the destinations a build uses.
 
 ## Ownership
 

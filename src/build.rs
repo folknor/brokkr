@@ -723,6 +723,7 @@ impl BuildRecipe {
         output::build_msg(&format!("cargo {}", refs.join(" ")));
         let start = Instant::now();
         let captured = if let Some(env) = full_env {
+            crate::disk_gate::check_cargo(&self.root, &refs, env)?;
             let isolation = crate::shutdown::ChildIsolation::Inherit;
             let cmd = crate::process::spawn::ChildPolicy::full_env(
                 "cargo",
@@ -829,6 +830,7 @@ pub(crate) fn cargo_captured_on(
                 output::child::run_cargo_locked(&arg_refs, project_root, &env_refs, hold)?
             }
             CargoCaptureEnv::Prepared(inputs) => {
+                crate::disk_gate::check_cargo(project_root, &arg_refs, inputs.env())?;
                 let cmd = ChildPolicy::full_env(
                     "cargo",
                     &arg_refs,

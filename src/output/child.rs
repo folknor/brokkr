@@ -245,6 +245,7 @@ pub(crate) fn run_cargo_locked(
     let start = Instant::now();
     let isolation = ChildIsolation::Inherit;
     let mut command = ChildPolicy::cargo(None).command("cargo", args, Some(cwd), env, isolation)?;
+    crate::disk_gate::check_prepared_cargo(cwd, args, &command)?;
     spawn::capture_stdio(&mut command);
     let (child, registration) = spawn_tracked(Some(hold), |notify| spawn::spawn(command, notify))?;
     let dc = collect_captured(
@@ -1816,6 +1817,37 @@ pub(crate) fn run_probe(
     command.stdin(std::process::Stdio::null());
     crate::process::spawn::capture_stdio(&mut command);
     let child = crate::process::spawn::spawn(command, None).map_err(ProbeFailure::from_launch)?;
+    finish_probe(child, program, start, deadline, isolation, capture_cap)
+}
+
+/// Run a diagnostic with the same environment as a prepared Cargo command.
+pub(crate) fn run_probe_full_env(
+    args: &[&str],
+    cwd: &Path,
+    env: &crate::process::spawn::FullEnv,
+    deadline: Duration,
+    capture_cap: CaptureCap,
+) -> Result<CapturedOutput, ProbeFailure> {
+    use crate::process::spawn::{self, ChildPolicy};
+
+    let guard = crate::shutdown::SigtermGuard::install();
+    let isolation = ChildIsolation::ProcessGroup(&guard);
+    let start = Instant::now();
+    let mut command = ChildPolicy::full_env("cargo", args, Some(cwd), env, isolation);
+    command.inner.stdin(std::process::Stdio::null());
+    spawn::capture_stdio(&mut command.inner);
+    let child = spawn::spawn_full_env(command, None).map_err(ProbeFailure::from_launch)?;
+    finish_probe(child, "cargo", start, deadline, isolation, capture_cap)
+}
+
+fn finish_probe(
+    child: std::process::Child,
+    program: &str,
+    start: Instant,
+    deadline: Duration,
+    isolation: ChildIsolation<'_>,
+    capture_cap: CaptureCap,
+) -> Result<CapturedOutput, ProbeFailure> {
     let run = supervise_child(
         child,
         program,

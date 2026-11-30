@@ -76,7 +76,7 @@ impl FullEnv {
     }
 
     /// Overlay explicit changes, including unsets, on the captured base.
-    fn apply(&mut self, command: &Command) {
+    pub(crate) fn apply(&mut self, command: &Command) {
         for (name, value) in command.get_envs() {
             if let Some(value) = value {
                 self.values.insert(name.to_owned(), value.to_owned());

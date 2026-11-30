@@ -1,94 +1,132 @@
 //! Filesystem and backing-device facts for paths brokkr may use.
 
-use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt;
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::fd::AsRawFd as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[path = "mountinfo.rs"]
 pub(crate) mod mountinfo;
 
-/// Refuse a filesystem when less than this share of its size is available.
-pub(crate) const MIN_FREE_PERCENT: u64 = 5;
+pub(crate) use mountinfo::MountId;
 
-/// Probed details for the filesystem holding a configured path.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Available space on a filesystem that reports a positive capacity.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Space {
+    pub available: u64,
+    pub total: std::num::NonZeroU64,
+}
+
+/// The same mount can have several source or path spellings. Linux's mount
+/// ID also distinguishes stacked mounts and separate bind mounts.
+#[derive(Debug, Clone)]
 pub(crate) struct StorageInfo {
-    pub label: String,
-    /// Keep the kernel path bytes for matching and deduplication.
+    pub mount_id: MountId,
     pub mount_point: PathBuf,
     pub device: String,
     pub fstype: String,
     pub options: String,
     pub model: Option<String>,
     pub rotational: Option<bool>,
-    pub free_bytes: u64,
-    pub total_bytes: u64,
+    pub space: Result<Space, Arc<io::Error>>,
 }
 
-/// Probe several labeled paths, returning only paths whose mount could be
-/// identified.
-pub(crate) fn probe_paths(paths: &[(&str, &Path)]) -> Vec<StorageInfo> {
-    let content = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
-    let mounts: Vec<_> = mountinfo::entries(&content).collect();
+pub(crate) type StorageProbe = Result<StorageInfo, Arc<io::Error>>;
+
+/// Probe each path in input order using one mount-table snapshot. A missing
+/// path uses the nearest existing ancestor. Hold that inode open so mount
+/// identity and free-space figures refer to the same mount.
+pub(crate) fn probe_paths(paths: &[&Path]) -> Vec<StorageProbe> {
+    let content = match std::fs::read("/proc/self/mountinfo") {
+        Ok(content) => content,
+        Err(error) => return vec![Err(Arc::new(error)); paths.len()],
+    };
+    let mounts: std::collections::HashMap<_, _> = mountinfo::entries(&content)
+        .map(|mount| (mount.id, mount))
+        .collect();
     paths
         .iter()
-        .filter_map(|(label, path)| probe_storage(label, path, &mounts))
+        .map(|path| probe_storage(path, &mounts).map_err(Arc::new))
         .collect()
 }
 
-/// Probe the filesystem holding `path`, following symlinks and checking the
-/// nearest existing ancestor. `None` means no containing mount was found; a
-/// zero `total_bytes` means `statvfs` failed.
-pub(crate) fn probe_path(label: &str, path: &Path) -> Option<StorageInfo> {
-    let content = std::fs::read("/proc/self/mountinfo").ok()?;
-    let mounts: Vec<_> = mountinfo::entries(&content).collect();
-    probe_storage(label, path, &mounts)
-}
-
-/// True when `free` is below [`MIN_FREE_PERCENT`] of `total`. A zero total
-/// means the size could not be read, which fails open.
-pub(crate) fn is_low(free: u64, total: u64) -> bool {
-    total > 0 && u128::from(free) * 100 < u128::from(total) * u128::from(MIN_FREE_PERCENT)
-}
-
-/// `free` as a percentage of a nonzero `total`, for display.
-#[allow(clippy::cast_precision_loss)] // a display percentage
-pub(crate) fn percent(free: u64, total: u64) -> f64 {
-    free as f64 * 100.0 / total as f64
-}
-
-fn probe_storage(label: &str, path: &Path, mounts: &[mountinfo::Mount<'_>]) -> Option<StorageInfo> {
-    let existing = existing_ancestor(path)?;
-    let canonical = std::fs::canonicalize(&existing).unwrap_or(existing);
-    let mount = find_mount_for(&canonical, mounts)?;
-    let (model, rotational) = block_device_info(mount.source);
-    let (free, total) = statvfs_bytes(&canonical).unwrap_or((0, 0));
-    Some(StorageInfo {
-        label: label.to_owned(),
+fn probe_storage(
+    path: &Path,
+    mounts: &std::collections::HashMap<MountId, mountinfo::Mount<'_>>,
+) -> io::Result<StorageInfo> {
+    let file = pin_existing_ancestor(path)?;
+    let id = mount_id(&file)?;
+    let mount = mounts
+        .get(&id)
+        .ok_or_else(|| io::Error::other("mount is absent from the mount table snapshot"))?;
+    let (model, rotational) = file
+        .metadata()
+        .ok()
+        .and_then(|meta| block_device(meta.dev()))
+        .map_or((None, None), |disk| block_device_info(&disk.node));
+    Ok(StorageInfo {
+        mount_id: id,
         mount_point: mount.point.clone(),
         device: String::from_utf8_lossy(mount.source).into_owned(),
         fstype: String::from_utf8_lossy(mount.fstype).into_owned(),
         options: storage_options(mount),
         model,
         rotational,
-        free_bytes: free,
-        total_bytes: total,
+        space: statvfs_bytes(&file).map_err(Arc::new),
     })
 }
 
-/// The nearest ancestor of `path` that exists, `path` itself included. Only a
-/// missing component is climbed past: one that cannot be read (a permission,
-/// a symlink loop) is `None`, unavailable, rather than a parent on what may
-/// be another filesystem.
-fn existing_ancestor(path: &Path) -> Option<PathBuf> {
-    let mut cur: &Path = path;
+/// Climb past missing components only. A dangling link has an unknown
+/// destination, and reporting its parent's free space could reject work
+/// based on the wrong filesystem.
+fn pin_existing_ancestor(path: &Path) -> io::Result<File> {
+    let mut cur = path;
     loop {
-        match std::fs::metadata(cur) {
-            Ok(_) => return Some(cur.to_path_buf()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => cur = cur.parent()?,
-            Err(_) => return None,
+        match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH)
+            .open(cur)
+        {
+            Ok(file) => return Ok(file),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if cur
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+                    || std::fs::symlink_metadata(cur).is_ok_and(|meta| meta.is_symlink())
+                {
+                    return Err(error);
+                }
+                cur = cur
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .ok_or(error)?;
+            }
+            Err(error) => return Err(error),
         }
     }
+}
+
+fn mount_id(file: &File) -> io::Result<MountId> {
+    let mut stat: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: the descriptor stays open and stat is a valid output buffer.
+    if unsafe {
+        libc::statx(
+            file.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH,
+            libc::STATX_MNT_ID,
+            &mut stat,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if stat.stx_mask & libc::STATX_MNT_ID == 0 {
+        return Err(io::Error::other("kernel did not report a mount ID"));
+    }
+    Ok(MountId(stat.stx_mnt_id))
 }
 
 /// Keep one effective access mode, followed by both sets of mount options.
@@ -102,34 +140,21 @@ fn storage_options(mount: &mountinfo::Mount<'_>) -> String {
     options
 }
 
-fn find_mount_for<'a, 'b>(
-    path: &Path,
-    mounts: &'a [mountinfo::Mount<'b>],
-) -> Option<&'a mountinfo::Mount<'b>> {
-    mounts
-        .iter()
-        .filter(|m| path.starts_with(&m.point))
-        .max_by_key(|m| m.point.as_os_str().len())
-}
-
-fn statvfs_bytes(path: &Path) -> Option<(u64, u64)> {
-    use std::ffi::CString;
-
-    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+fn statvfs_bytes(file: &File) -> io::Result<Space> {
     let mut buf: libc::statvfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statvfs(c_path.as_ptr(), &mut buf) } != 0 {
-        return None;
+    // SAFETY: the descriptor stays open and buf is a valid output buffer.
+    if unsafe { libc::fstatvfs(file.as_raw_fd(), &mut buf) } != 0 {
+        return Err(io::Error::last_os_error());
     }
-    let frsize = buf.f_frsize as u64;
-    let total = (buf.f_blocks as u64).saturating_mul(frsize);
-    let free = (buf.f_bavail as u64).saturating_mul(frsize);
-    Some((free, total))
+    let fragment_size = buf.f_frsize as u64;
+    let total = (buf.f_blocks as u64).saturating_mul(fragment_size);
+    let total = std::num::NonZeroU64::new(total)
+        .ok_or_else(|| io::Error::other("filesystem reports zero capacity"))?;
+    let available = (buf.f_bavail as u64).saturating_mul(fragment_size);
+    Ok(Space { available, total })
 }
 
-fn block_device_info(device: &[u8]) -> (Option<String>, Option<bool>) {
-    let Some(disk) = block_device_path(device).and_then(|path| whole_disk(&path)) else {
-        return (None, None);
-    };
+fn block_device_info(disk: &Path) -> (Option<String>, Option<bool>) {
     let model = std::fs::read_to_string(disk.join("device/model"))
         .ok()
         .map(|s| s.trim().to_owned())
@@ -144,68 +169,55 @@ fn block_device_info(device: &[u8]) -> (Option<String>, Option<bool>) {
     (model, rotational)
 }
 
-/// Decode the path for lookup. Keep the procfs spelling in the report so
-/// embedded whitespace does not split a storage row.
-fn block_device_path(field: &[u8]) -> Option<PathBuf> {
-    let bytes = mountinfo::decode_field(field);
-    bytes
-        .starts_with(b"/dev/")
-        .then(|| PathBuf::from(OsStr::from_bytes(&bytes)))
+pub(crate) struct BlockDevice {
+    pub node: PathBuf,
+    pub major: u32,
+    pub minor: u32,
 }
 
-/// The sysfs node for a block device, following an alias such as a path
-/// under `/dev/mapper`. A partition uses its parent node, as identified by
-/// sysfs, so digits in a disk's name never imply that it is a partition.
-fn whole_disk(device: &Path) -> Option<PathBuf> {
-    let dev = std::fs::canonicalize(device).ok()?;
-    let node = std::fs::canonicalize(Path::new("/sys/class/block").join(dev.file_name()?)).ok()?;
-    if node.join("partition").exists() {
-        node.parent().map(Path::to_path_buf)
-    } else {
-        Some(node)
+/// The sysfs node for a filesystem's device number. Use a partition's
+/// parent for disk facts and counters. A synthetic device has no single
+/// backing disk that sysfs can identify this way.
+pub(crate) fn block_device(dev: u64) -> Option<BlockDevice> {
+    let (major, minor) = (libc::major(dev), libc::minor(dev));
+    if major == 0 {
+        return None;
     }
+    let node = std::fs::canonicalize(format!("/sys/dev/block/{major}:{minor}")).ok()?;
+    if !node.join("partition").exists() {
+        return Some(BlockDevice { node, major, minor });
+    }
+    let node = node.parent()?.to_path_buf();
+    let (major, minor) = block_device_numbers(&node)?;
+    Some(BlockDevice { node, major, minor })
+}
+
+/// Read the numbers of the sysfs block node at its current path.
+pub(crate) fn block_device_numbers(node: &Path) -> Option<(u32, u32)> {
+    let text = std::fs::read_to_string(node.join("dev")).ok()?;
+    let (major, minor) = text.trim().split_once(':')?;
+    Some((major.parse().ok()?, minor.parse().ok()?))
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
     #[test]
-    fn mount_lookup_preserves_raw_path_bytes() {
-        let fixture = b"\
-            1 0 8:1 / / rw - ext4 root rw\n\
-            2 1 8:1 /bind /caf\xc3\xa9\xc2\xa0name\\040disk rw - ext4 utf8 rw\n\
-            3 1 8:2 / /disk\xff rw - ext4 raw rw\n";
-        let mounts: Vec<_> = mountinfo::entries(fixture).collect();
-        for (path, device) in [
-            (b"/caf\xc3\xa9\xc2\xa0name disk/target".as_slice(), "utf8"),
-            (b"/disk\xff/target".as_slice(), "raw"),
-        ] {
-            let path = Path::new(OsStr::from_bytes(path));
-            assert_eq!(
-                find_mount_for(path, &mounts).map(|m| m.source),
-                Some(device.as_bytes())
-            );
-        }
+    fn missing_leaf_uses_its_mount_and_a_dangling_symlink_is_unknown() {
+        let root = crate::test_scratch::scratch("storage", "ancestor");
+        let missing = root.join("missing");
+        let dangling = root.join("dangling");
+        std::os::unix::fs::symlink(&missing, &dangling).unwrap();
+        let probes = probe_paths(&[&root, &missing, &dangling.join("child")]);
+        let root = probes[0].as_ref().unwrap();
+        assert!(root.space.is_ok());
+        assert_eq!(root.mount_id, probes[1].as_ref().unwrap().mount_id);
+        assert!(probes[2].is_err());
     }
 
     #[test]
-    #[allow(clippy::unwrap_used)]
-    fn device_lookup_decodes_the_kernel_source_without_losing_path_bytes() {
-        let field = b"/dev/mapper/my\\040disk\\011\\012\\134\xff";
-        let line = [b"1 0 8:1 / /data rw - ext4 ".as_slice(), field, b" rw"].concat();
-        let mount = mountinfo::entries(&line).next().unwrap();
-        assert_eq!(mount.source, field);
-        let path = block_device_path(mount.source).unwrap();
-        assert_eq!(
-            path.as_os_str().as_bytes(),
-            b"/dev/mapper/my disk\t\n\\\xff"
-        );
-        assert!(block_device_path(b"server:/share\\040name").is_none());
-    }
-
-    #[test]
-    #[allow(clippy::unwrap_used)]
     fn storage_options_include_both_sets_and_one_effective_mode() {
         for fixture in [
             b"1 0 8:1 /bind /data ro,nosuid - ext4 /dev/sda rw,errors=remount-ro".as_slice(),

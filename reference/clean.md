@@ -88,10 +88,21 @@ brokkr-designated directory is how clean spares it, with no special case:
 
 ## Disk gate
 
-`src/disk_gate.rs` is the lock-time free-space gate every locked command but
-`clean` and `env` runs. It probes the invocation cwd's `target` and an
-environment `CARGO_TARGET_DIR` only, and doesn't resolve cargo-config
-target overrides.
+`src/disk_gate.rs` owns the admission and state-pressure thresholds. The
+probe in `src/host/storage.rs` reads one mount table per batch. It gets
+the kernel mount ID and available bytes from the same open path
+descriptor. The ID groups reports even when source names or path
+spellings differ. Separate bind mounts have their own IDs. Storage and
+bench host sampling both resolve backing block devices from `st_dev` and
+use the parent of a partition.
+
+Captured Cargo builds probe from their effective environment after
+`cargo_env` evaluation. The metadata query uses the same cwd and Cargo
+config arguments. The gate also checks the worktree container at a cut.
+Commands that still gate at lock acquisition use the earlier target
+probe, before the command has resolved a build plan. State pressure is
+advisory. A missing observation produces a warning and leaves
+admission open.
 
 ## Store maintenance
 

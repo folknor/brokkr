@@ -23,11 +23,9 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use crate::clean::layout::{ProjectState, TEST_HUNG_SNAPSHOTS_KEPT};
-use crate::host::storage::StorageInfo;
+use crate::disk_gate::{PRESSURE_FREE_PERCENT, below, percent};
+use crate::host::storage::{MountId, Space};
 use crate::output;
-
-/// A filesystem holding brokkr state is under pressure below this share free.
-pub(crate) const PRESSURE_FREE_PERCENT: u64 = 10;
 
 /// What one walk of a store found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -258,42 +256,41 @@ fn user_stores() -> Vec<Store> {
         .collect()
 }
 
-/// A filesystem under pressure and the stores on it.
-pub(crate) struct Pressure<'s> {
-    pub storage: StorageInfo,
-    pub stores: Vec<&'s Store>,
+struct Filesystem<'s> {
+    id: MountId,
+    mount_point: PathBuf,
+    space: Space,
+    stores: Vec<&'s Store>,
 }
 
-/// The probe of every store: its filesystem when one was found, grouped by
-/// mount; and the stores whose filesystem could not be identified, reported
-/// as unavailable evidence rather than as free.
-pub(crate) struct Probe<'s> {
-    pub filesystems: Vec<(StorageInfo, Vec<&'s Store>)>,
-    pub unavailable: Vec<&'s Store>,
+struct Probe<'s> {
+    filesystems: Vec<Filesystem<'s>>,
+    unavailable: Vec<(&'s Store, std::sync::Arc<io::Error>)>,
 }
 
-/// Probe each store's filesystem: no walk, one `statvfs` per store.
-pub(crate) fn probe(stores: &[Store]) -> Probe<'_> {
-    let labelled: Vec<(&str, &Path)> = stores.iter().map(|s| (s.name, s.path.as_path())).collect();
-    let found = crate::host::storage::probe_paths(&labelled);
-    let mut filesystems: Vec<(StorageInfo, Vec<&Store>)> = Vec::new();
+/// Probe each store's filesystem and group readings by mount ID.
+fn probe(stores: &[Store]) -> Probe<'_> {
+    let paths: Vec<_> = stores.iter().map(|s| s.path.as_path()).collect();
+    let found = crate::host::storage::probe_paths(&paths);
+    let mut filesystems: Vec<Filesystem<'_>> = Vec::new();
     let mut unavailable = Vec::new();
-    for store in stores {
-        let Some(info) = found.iter().find(|info| info.label == store.name) else {
-            unavailable.push(store);
-            continue;
-        };
-        if info.total_bytes == 0 {
-            unavailable.push(store);
-            continue;
-        }
-        let key = (&info.mount_point, &info.device);
-        match filesystems
-            .iter_mut()
-            .find(|(fs, _)| (&fs.mount_point, &fs.device) == key)
-        {
-            Some((_, on)) => on.push(store),
-            None => filesystems.push((info.clone(), vec![store])),
+    for (store, result) in stores.iter().zip(found) {
+        let (info, space) =
+            match result.and_then(|info| info.space.clone().map(|space| (info, space))) {
+                Ok(known) => known,
+                Err(error) => {
+                    unavailable.push((store, error));
+                    continue;
+                }
+            };
+        match filesystems.iter_mut().find(|fs| fs.id == info.mount_id) {
+            Some(fs) => fs.stores.push(store),
+            None => filesystems.push(Filesystem {
+                id: info.mount_id,
+                mount_point: info.mount_point,
+                space,
+                stores: vec![store],
+            }),
         }
     }
     Probe {
@@ -302,33 +299,22 @@ pub(crate) fn probe(stores: &[Store]) -> Probe<'_> {
     }
 }
 
-/// The evaluator: every probed filesystem under [`PRESSURE_FREE_PERCENT`]
-/// free.
-pub(crate) fn pressure<'s>(probe: &Probe<'s>) -> Vec<Pressure<'s>> {
+fn pressure<'a, 's>(probe: &'a Probe<'s>) -> impl Iterator<Item = &'a Filesystem<'s>> {
     probe
         .filesystems
         .iter()
-        .filter(|(fs, _)| {
-            u128::from(fs.free_bytes) * 100
-                < u128::from(fs.total_bytes) * u128::from(PRESSURE_FREE_PERCENT)
-        })
-        .map(|(fs, stores)| Pressure {
-            storage: fs.clone(),
-            stores: stores.clone(),
-        })
-        .collect()
+        .filter(|fs| below(fs.space, PRESSURE_FREE_PERCENT))
 }
 
-/// The finding's lines: the filesystem, then each store on it with its
-/// remedy.
-pub(crate) fn describe(pressure: &Pressure<'_>) -> Vec<String> {
-    let fs = &pressure.storage;
+/// The finding's lines include each store on the mount and its remedy.
+fn describe(pressure: &Filesystem<'_>) -> Vec<String> {
+    let space = pressure.space;
     let mut lines = vec![format!(
         "{} has {:.1}% free ({} of {}), under {PRESSURE_FREE_PERCENT}%; brokkr state there:",
-        fs.mount_point.display(),
-        crate::host::storage::percent(fs.free_bytes, fs.total_bytes),
-        output::format_bytes(fs.free_bytes),
-        output::format_bytes(fs.total_bytes),
+        output::path(&pressure.mount_point),
+        percent(space),
+        output::format_bytes(space.available),
+        output::format_bytes(space.total.get()),
     )];
     for store in &pressure.stores {
         lines.push(format!(
@@ -382,24 +368,27 @@ pub(crate) fn write_env(out: &mut impl Write, state_root: &Path) -> io::Result<V
         writeln!(out, "{:<12} absent: {}", "", absent.join(", "))?;
     }
     let probe = probe(&stores);
-    for (fs, on) in &probe.filesystems {
-        let names: Vec<&str> = on.iter().map(|s| s.name).collect();
+    for fs in &probe.filesystems {
+        let names: Vec<&str> = fs.stores.iter().map(|s| s.name).collect();
         writeln!(
             out,
             "{:<12} {}  {} free / {} ({:.1}%)  {}",
             "",
             fs.mount_point.display(),
-            output::format_bytes(fs.free_bytes),
-            output::format_bytes(fs.total_bytes),
-            crate::host::storage::percent(fs.free_bytes, fs.total_bytes),
+            output::format_bytes(fs.space.available),
+            output::format_bytes(fs.space.total.get()),
+            percent(fs.space),
             names.join(", "),
         )?;
     }
-    for store in &probe.unavailable {
-        writeln!(out, "{:<12} {}: filesystem could not be read", "", store.name)?;
+    for (store, error) in &probe.unavailable {
+        writeln!(
+            out,
+            "{:<12} {}: free space could not be read ({error})",
+            "", store.name
+        )?;
     }
     Ok(pressure(&probe)
-        .iter()
         .map(|finding| describe(finding).join("\n"))
         .collect())
 }
@@ -410,8 +399,15 @@ pub(crate) fn warn_pressure(state_root: &Path) {
     let stores = state_stores(state_root);
     let probe = probe(&stores);
     for finding in pressure(&probe) {
-        let mut lines = describe(&finding);
+        let mut lines = describe(finding);
         lines.push("  sizes: brokkr env".to_owned());
+        output::warn(&lines.join("\n"));
+    }
+    if !probe.unavailable.is_empty() {
+        let mut lines = vec!["could not read free space for brokkr state at".to_owned()];
+        lines.extend(probe.unavailable.iter().map(|(store, error)| {
+            format!("  {} ({}): {error}", store.name, output::path(&store.path))
+        }));
         output::warn(&lines.join("\n"));
     }
 }
@@ -469,20 +465,6 @@ mod tests {
         assert_eq!(usage(&root.join("absent")), Measured::Absent);
     }
 
-    fn info(mount: &str, free: u64, total: u64) -> StorageInfo {
-        StorageInfo {
-            label: String::new(),
-            mount_point: mount.into(),
-            device: "/dev/x".into(),
-            fstype: "ext4".into(),
-            options: String::new(),
-            model: None,
-            rotational: None,
-            free_bytes: free,
-            total_bytes: total,
-        }
-    }
-
     /// Only a filesystem under the threshold is a finding, with every store
     /// on it.
     #[test]
@@ -499,17 +481,26 @@ mod tests {
                 remedy: "r".into(),
             },
         ];
+        let filesystem = |id, mount: &str, available, stores| Filesystem {
+            id: MountId(id),
+            mount_point: mount.into(),
+            space: Space {
+                available,
+                total: std::num::NonZeroU64::new(100).unwrap(),
+            },
+            stores,
+        };
         let probe = Probe {
             filesystems: vec![
-                (info("/full", 9, 100), vec![&stores[0], &stores[1]]),
-                (info("/roomy", 10, 100), vec![]),
+                filesystem(1, "/full", 9, vec![&stores[0], &stores[1]]),
+                filesystem(2, "/roomy", 10, vec![]),
             ],
             unavailable: vec![],
         };
-        let found = pressure(&probe);
+        let found: Vec<_> = pressure(&probe).collect();
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].storage.mount_point.as_path(), Path::new("/full"));
-        let lines = describe(&found[0]);
+        assert_eq!(found[0].mount_point.as_path(), Path::new("/full"));
+        let lines = describe(found[0]);
         assert_eq!(lines.len(), 3, "{lines:?}");
     }
 }

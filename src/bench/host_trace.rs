@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::bench::store::{Cell, Cursor, Device, DeviceCounters, DeviceLayer, Reading};
 use crate::host::memory::ProcMeminfo;
+use crate::host::storage::{BlockDevice, block_device, block_device_numbers};
 
 /// How often the sampler reads, as the sidecar samples a child.
 const INTERVAL: Duration = crate::sidecar::DEFAULT_MEASUREMENT_TUNABLES.sample_interval;
@@ -37,20 +38,7 @@ pub(crate) const RUN_READINGS: usize = 100_000;
 pub(crate) fn resolve_device(path: &Path) -> Option<Device> {
     use std::os::unix::fs::MetadataExt;
     let dev = std::fs::metadata(path).ok()?.dev();
-    let (major, minor) = (libc::major(dev), libc::minor(dev));
-    // A synthetic filesystem can span several backing stores or have no
-    // device at all. Keep memory readings without guessing a backing disk.
-    if major == 0 {
-        return None;
-    }
-    let node = std::fs::canonicalize(format!("/sys/dev/block/{major}:{minor}")).ok()?;
-    let (node, major, minor) = if node.join("partition").exists() {
-        let parent = node.parent()?.to_path_buf();
-        let (pmaj, pmin) = dev_numbers(&parent)?;
-        (parent, pmaj, pmin)
-    } else {
-        (node, major, minor)
-    };
+    let BlockDevice { node, major, minor } = block_device(dev)?;
     let name = node.file_name()?.to_str()?.to_owned();
     let layer = if node
         .join("slaves")
@@ -72,13 +60,6 @@ pub(crate) fn resolve_device(path: &Path) -> Option<Device> {
         layer,
         diskseq,
     })
-}
-
-/// A sysfs block node's `dev` file, `MAJOR:MINOR`.
-fn dev_numbers(node: &Path) -> Option<(u32, u32)> {
-    let text = std::fs::read_to_string(node.join("dev")).ok()?;
-    let (major, minor) = text.trim().split_once(':')?;
-    Some((major.parse().ok()?, minor.parse().ok()?))
 }
 
 /// The counters of a `/sys/class/block/NAME/stat` line: fields 5 to 9 and,
@@ -111,7 +92,7 @@ pub(crate) fn read(device: Option<&Device>) -> Option<Reading> {
     let device = device.and_then(|d| {
         let node = PathBuf::from(format!("/sys/class/block/{}", d.name));
         let stat = std::fs::read_to_string(node.join("stat")).ok()?;
-        let same = dev_numbers(&node) == Some((d.major, d.minor))
+        let same = block_device_numbers(&node) == Some((d.major, d.minor))
             && d.diskseq.is_none_or(|seq| {
                 std::fs::read_to_string(node.join("diskseq"))
                     .ok()

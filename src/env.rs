@@ -10,7 +10,7 @@ use crate::config::ResolvedPaths;
 use crate::datasets::status::DatasetStatus;
 use crate::error::{ChildFailureKind, DevError, ProcessEnding};
 use crate::git::{self, ReadDeadline};
-use crate::host::storage::StorageInfo;
+use crate::host::storage::{Space, StorageInfo, StorageProbe};
 use crate::output;
 use crate::output::child::{CaptureCap, ProbeFailure, run_probe};
 use crate::project::Project;
@@ -24,10 +24,10 @@ pub struct EnvInfo {
     pub memory: crate::host::memory::MemoryInfo,
     pub drives: Vec<(String, String)>,
     /// One row per configured tree (data, scratch, target), in that order;
-    /// `None` when no mount holding it could be identified. The trees' free
-    /// space is reported here and only here: `crate::health` covers brokkr's
-    /// own state, and no part of `env` walks these trees.
-    pub storage: Vec<(String, Option<StorageInfo>)>,
+    /// `None` when the target directory could not be resolved. Probe errors
+    /// retain the cause. `crate::health` covers brokkr's own state, and no
+    /// part of `env` walks these configured trees.
+    pub storage: Vec<(&'static str, Option<StorageProbe>)>,
     pub tools: Vec<(String, String)>,
     pub datasets: Vec<(String, DatasetStatus)>,
     /// The user-wide `brokkr.toml` layer: where it is looked for, and what it
@@ -61,17 +61,11 @@ pub fn collect(
         ("scratch", Some(paths.scratch_dir.as_path())),
         ("target", target_dir),
     ];
-    let probe_paths: Vec<_> = storage_paths
-        .iter()
-        .filter_map(|&(label, path)| path.map(|path| (label, path)))
-        .collect();
-    let probed = crate::host::storage::probe_paths(&probe_paths);
+    let paths_to_probe: Vec<_> = storage_paths.iter().filter_map(|&(_, path)| path).collect();
+    let mut probed = crate::host::storage::probe_paths(&paths_to_probe).into_iter();
     let storage = storage_paths
-        .iter()
-        .map(|(label, _)| {
-            let info = probed.iter().find(|info| info.label == *label).cloned();
-            ((*label).to_owned(), info)
-        })
+        .into_iter()
+        .map(|(label, path)| (label, path.and_then(|_| probed.next())))
         .collect();
 
     EnvInfo {
@@ -365,40 +359,37 @@ fn write_storage(out: &mut impl Write, info: &EnvInfo) -> io::Result<()> {
 /// `(same mount)`, but only after a row that showed that mount's figures: an
 /// unreadable row, a mount not identified or a `statvfs` that failed, never
 /// folds and resets the fold, so the next readable row prints in full.
-fn storage_lines(storage: &[(String, Option<StorageInfo>)]) -> Vec<String> {
+fn storage_lines(storage: &[(&str, Option<StorageProbe>)]) -> Vec<String> {
     let label_width = storage
         .iter()
         .map(|(label, _)| label.len())
         .max()
         .unwrap_or(0);
-    let mut prev_key: Option<(PathBuf, String)> = None;
+    let mut previous_mount = None;
     let mut lines = Vec::with_capacity(storage.len());
     for (i, (label, info)) in storage.iter().enumerate() {
         let header = if i == 0 { "storage:" } else { "" };
+        let mut shown_mount = None;
         let body = match info {
-            None => {
-                prev_key = None;
-                "filesystem could not be read".to_owned()
-            }
-            Some(s) if s.total_bytes == 0 => {
-                prev_key = None;
-                format!(
-                    "{}  {}  free space could not be read",
+            None => "filesystem could not be read".to_owned(),
+            Some(Err(error)) => format!("filesystem could not be read ({error})"),
+            Some(Ok(s)) => match &s.space {
+                Err(error) => format!(
+                    "{}  {}  free space could not be read ({error})",
                     s.mount_point.display(),
                     s.device
-                )
-            }
-            Some(s) => {
-                let key = (s.mount_point.clone(), s.device.clone());
-                let body = if prev_key.as_ref() == Some(&key) {
-                    "(same mount)".to_owned()
-                } else {
-                    format_storage_row(s)
-                };
-                prev_key = Some(key);
-                body
-            }
+                ),
+                Ok(space) => {
+                    shown_mount = Some(s.mount_id);
+                    if previous_mount == shown_mount {
+                        "(same mount)".to_owned()
+                    } else {
+                        format_storage_row(s, *space)
+                    }
+                }
+            },
         };
+        previous_mount = shown_mount;
         lines.push(format!(
             "{:<12} {:<width$}  {}",
             header,
@@ -410,7 +401,7 @@ fn storage_lines(storage: &[(String, Option<StorageInfo>)]) -> Vec<String> {
     lines
 }
 
-fn format_storage_row(s: &StorageInfo) -> String {
+fn format_storage_row(s: &StorageInfo, space: Space) -> String {
     let model = match (s.model.as_deref(), s.rotational) {
         (Some(m), Some(false)) => format!("{m} (SSD)"),
         (Some(m), Some(true)) => format!("{m} (HDD)"),
@@ -426,25 +417,20 @@ fn format_storage_row(s: &StorageInfo) -> String {
         s.fstype,
         s.options,
         model,
-        output::format_bytes(s.free_bytes),
-        output::format_bytes(s.total_bytes),
-        free_share(s.free_bytes, s.total_bytes),
+        output::format_bytes(space.available),
+        output::format_bytes(space.total.get()),
+        free_share(space),
     )
 }
 
-/// The free share as ` (N%)`, flagged when it is under the free-space gate's
-/// floor, so `env` shows why a locked command would refuse. Empty when the
-/// size could not be read.
-fn free_share(free: u64, total: u64) -> String {
-    if total == 0 {
-        return String::new();
-    }
-    let pct = crate::host::storage::percent(free, total);
-    if crate::host::storage::is_low(free, total) {
-        format!(
-            " ({pct:.1}%, under the {}% floor - locked commands refuse)",
-            crate::host::storage::MIN_FREE_PERCENT
-        )
+/// The free share and how it compares to the admission floor. Data and
+/// scratch rows are informational, as is a host-configured target alias.
+fn free_share(space: Space) -> String {
+    use crate::disk_gate::{MIN_FREE_PERCENT, below, percent};
+
+    let pct = percent(space);
+    if below(space, MIN_FREE_PERCENT) {
+        format!(" ({pct:.1}%, below the {MIN_FREE_PERCENT}% build admission floor)")
     } else {
         format!(" ({pct:.0}%)")
     }
@@ -631,29 +617,38 @@ mod tests {
     use crate::host::cpu::{format_ghz, parse_cpuinfo};
     use crate::host::kernel::extract_kernel_version;
 
-    #[test]
-    fn free_share_shows_percent_and_flags_the_gate_floor() {
-        assert_eq!(free_share(43, 100), " (43%)");
-        assert_eq!(
-            free_share(3, 100),
-            " (3.0%, under the 5% floor - locked commands refuse)"
-        );
-        assert_eq!(free_share(0, 0), ""); // unreadable size
+    fn space(available: u64, total: u64) -> Space {
+        Space {
+            available,
+            total: std::num::NonZeroU64::new(total).unwrap(),
+        }
     }
 
-    fn mounted(label: &str, mount: &str, total: u64) -> (String, Option<StorageInfo>) {
+    #[test]
+    fn free_share_shows_percent_and_flags_the_gate_floor() {
+        assert_eq!(free_share(space(43, 100)), " (43%)");
+        assert_eq!(
+            free_share(space(3, 100)),
+            " (3.0%, below the 5% build admission floor)"
+        );
+    }
+
+    fn mounted(label: &'static str, id: u64, total: u64) -> (&'static str, Option<StorageProbe>) {
         let info = StorageInfo {
-            label: label.to_owned(),
-            mount_point: mount.into(),
+            mount_id: crate::host::storage::MountId(id),
+            mount_point: "/m".into(),
             device: "/dev/x".to_owned(),
             fstype: "ext4".to_owned(),
             options: "rw".to_owned(),
             model: None,
             rotational: None,
-            free_bytes: total / 2,
-            total_bytes: total,
+            space: if total == 0 {
+                Err(io::Error::other("zero capacity").into())
+            } else {
+                Ok(space(total / 2, total))
+            },
         };
-        (label.to_owned(), Some(info))
+        (label, Some(Ok(info)))
     }
 
     /// Every configured tree gets a row, an unreadable one says so, and only
@@ -661,21 +656,22 @@ mod tests {
     #[test]
     fn storage_rows_name_unreadable_trees_and_fold_only_after_figures() {
         let lines = storage_lines(&[
-            mounted("data", "/m", 0),
-            mounted("scratch", "/m", 100),
-            mounted("target", "/m", 100),
+            mounted("data", 1, 0),
+            mounted("scratch", 1, 100),
+            mounted("target", 1, 100),
         ]);
         assert!(
-            lines[0].ends_with("data:     /m  /dev/x  free space could not be read"),
+            lines[0]
+                .ends_with("data:     /m  /dev/x  free space could not be read (zero capacity)"),
             "{lines:?}"
         );
         assert!(lines[1].contains("50B free / 100B"), "{lines:?}");
         assert!(lines[2].ends_with("(same mount)"), "{lines:?}");
 
         let lines = storage_lines(&[
-            mounted("data", "/m", 100),
-            ("scratch".to_owned(), None),
-            mounted("target", "/m", 100),
+            mounted("data", 1, 100),
+            ("scratch", None),
+            mounted("target", 1, 100),
         ]);
         assert!(lines[0].starts_with("storage:"), "{lines:?}");
         assert!(
@@ -686,19 +682,8 @@ mod tests {
     }
 
     #[test]
-    fn storage_rows_keep_distinct_mounts_with_identical_lossy_display() {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
-
-        let row = |label, bytes: &[u8]| {
-            let (label, info) = mounted(label, "/m", 100);
-            let info = info.map(|mut info| {
-                info.mount_point = PathBuf::from(OsStr::from_bytes(bytes));
-                info
-            });
-            (label, info)
-        };
-        let lines = storage_lines(&[row("data", b"/m\xff"), row("scratch", b"/m\xfe")]);
+    fn storage_rows_keep_distinct_mounts_with_the_same_path_and_source() {
+        let lines = storage_lines(&[mounted("data", 1, 100), mounted("scratch", 2, 100)]);
         assert!(lines[1].contains("50B free / 100B"), "{lines:?}");
     }
 

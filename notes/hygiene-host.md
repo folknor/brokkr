@@ -36,18 +36,27 @@ The shared snapshot sizes an unset libtest budget from the first usable L3 domai
 Enforcement: a user decision before changing the default domain or pinning work there, retiring the package/core fallback, or changing the logical default for existing nextest sweeps.
 Reported by: check-orchestration, test-runner, config-cli-startup, host-fs-output.
 
-## HOST-010 - Storage identity and unknown space vary by caller
+## HOST-010 - Byte availability omits inodes, write size and quota
 
-Sites: `src/host/storage.rs`, `src/disk_gate.rs`, `src/health.rs`, `src/bench/host_trace.rs`, `src/env.rs`.
-`env` and health group on mount and device strings. The gate deduplicates on the mount string and rereads the mount table for each candidate. Storage resolves `/dev` names and follows partition parents, while host trace starts from `st_dev` and follows a sysfs parent. Failed `statvfs` becomes zero total: an explicit unavailable row in `env`, a silent admission in the gate, a silent omission in check's pressure report. `env` says low data and scratch mounts make locked commands refuse, but the gate never probes them. The 5% admission and 10% state-pressure thresholds live in different modules, and neither checks inodes, write size or quota.
-Enforcement: a typed mount identity and probe result, one disk-policy owner with named thresholds, and an explicit decision on unknown.
+Sites: `src/host/storage.rs`, `src/disk_gate.rs`.
+The shared probe measures available bytes. The gate warns and admits work
+when that observation is unknown. It cannot predict how much a build will
+write or account for inode exhaustion and quotas that statvfs does not
+reflect.
+Enforcement: decide which additional capacity failures should refuse a
+write and obtain per-operation evidence for them.
 Reported by: host-fs-output.
 
-## HOST-016 - The disk gate guesses where builds write
+## HOST-016 - Some writes still lack planned disk destinations
 
-Sites: `src/disk_gate.rs`, `src/env.rs`, `src/worktree.rs`, `src/build.rs`, `src/config_parts/parser.rs`.
-The gate probes `<build root>/target` plus a nonempty ambient `CARGO_TARGET_DIR` and skips paths it can't probe. It doesn't resolve Cargo's config target, build dir, per-request overrides or the historical build's location. `env` reports a worktree slot's verified target first, then the host `target` key, then Cargo metadata. So the gate can refuse over a full unused disk or admit work onto a full real destination. The worktree cut adds a separate container probe. The gate deliberately excludes project state, which can still hold unbounded logs and caches.
-Enforcement: give one admission check the planned write destinations from the build plan, and report unknown probes. See also `hygiene-cargo.md` (target and build dir isolation).
+Sites: `src/disk_gate.rs`, `src/build.rs`, `src/worktree.rs`.
+Captured Cargo build and launch-probe recipes check Cargo's target and build
+directories after environment preparation. Other commands retain the early
+target probe, including check and test lanes, clippy, crit and install.
+External scripts, project state, and install publication have no planned
+capacity check.
+Enforcement: supply the remaining commands' effective write paths at
+admission and retire the early probe. See also `hygiene-cargo.md`.
 Reported by: cargo-integration, lock, config-cli-startup, host-fs-output, worktree-clean-git-deps, launch-and-install.
 
 ## HOST-018 - Stable atomic replacement depends on caller exclusion

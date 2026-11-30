@@ -5,6 +5,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 pub(crate) struct Mount<'a> {
+    pub(super) id: MountId,
     root: PathBuf,
     pub(crate) point: PathBuf,
     /// Original procfs spelling, including escapes, for storage reports.
@@ -13,6 +14,10 @@ pub(crate) struct Mount<'a> {
     pub(crate) mount_options: &'a [u8],
     pub(crate) super_options: &'a [u8],
 }
+
+/// The kernel's mount ID within the current mount namespace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct MountId(pub(crate) u64);
 
 impl Mount<'_> {
     /// Resolve a path whose cgroup namespace spelling agrees with this mount.
@@ -45,7 +50,8 @@ fn parse_line(line: &[u8]) -> Option<Mount<'_>> {
     let mut fields = line
         .split(|&byte| matches!(byte, b' ' | b'\t'))
         .filter(|field| !field.is_empty());
-    let root = decode_path(fields.nth(3)?)?;
+    let id = MountId(std::str::from_utf8(fields.next()?).ok()?.parse().ok()?);
+    let root = decode_path(fields.nth(2)?)?;
     let point = decode_path(fields.next()?)?;
     let mount_options = fields.next()?;
     fields.find(|field| *field == b"-")?;
@@ -53,6 +59,7 @@ fn parse_line(line: &[u8]) -> Option<Mount<'_>> {
     let source = fields.next()?;
     let super_options = fields.next()?;
     Some(Mount {
+        id,
         root,
         point,
         source,

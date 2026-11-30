@@ -43,8 +43,8 @@
 //! *effective* target dir (`cargo metadata`'s `target_directory`, which already
 //! accounts for `CARGO_TARGET_DIR`, `build.target-dir` and a `target` symlink),
 //! so a worktree build lands on the same disk as every other build of the
-//! project. The lock-time free-space gate covers the live cwd target and
-//! environment override, but does not resolve cargo-config target overrides.
+//! project. The worktree cut checks its container. Captured Cargo builds
+//! check the final recipe's directories before compiling.
 //! Each worktree still gets its own directory there: sharing one with the
 //! live tree lets a reused worktree re-link a stale binary (see
 //! `build::cargo_build`). Builds are pinned to the destination constructed
@@ -488,7 +488,7 @@ impl Worktree {
             )));
         }
 
-        crate::disk_gate::check_paths(&[("worktrees", container()?)])?;
+        crate::disk_gate::check_paths(&[("worktrees", &container()?)])?;
 
         // The path is made free before the cut hook, so a replacement that
         // must refuse (a serve pin, a Git lock, a launch lease, a backup)
