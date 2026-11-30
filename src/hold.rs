@@ -104,8 +104,7 @@ pub(crate) fn child_env() -> Vec<(String, String)> {
 /// inherited hash is for is recognising, while waiting for the lock, that the
 /// current holder is this process's own ancestor (`lockfile::acquire`).
 pub fn inherited_capability_hash() -> Option<AuthHash> {
-    std::env::var(CAPABILITY_ENV)
-        .ok()
+    crate::startup::var(CAPABILITY_ENV)
         .and_then(|n| Nonce::parse(&n))
         .map(|nonce| nonce.auth_hash())
 }
@@ -127,7 +126,7 @@ pub fn stamp(cmd: &mut std::process::Command) {
 /// `brokkr.lock` and then wait forever for an exclusive compile lease that its
 /// own waiting ancestor holds a share of. See `lockfile::acquire`.
 pub fn inside_admitted_compilation() -> bool {
-    std::env::var_os(LEASE_MARKER_ENV).is_some_and(|v| !v.is_empty())
+    crate::startup::var_os(LEASE_MARKER_ENV).is_some_and(|v| !v.is_empty())
 }
 
 #[cfg(test)]

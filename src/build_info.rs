@@ -306,8 +306,8 @@ fn default_closure(features: &HashMap<String, Vec<String>>, implicit: bool) -> H
 pub(crate) fn objcopy() -> Result<PathBuf, DevError> {
     let cwd = std::env::current_dir()
         .map_err(|e| DevError::Build(format!("cannot read the cwd to find objcopy: {e}")))?;
-    let path = std::env::var_os("PATH");
-    crate::process::spawn::lookup_executable("objcopy", &cwd, path.as_deref()).map_err(|why| {
+    let path = crate::startup::lookup_path();
+    crate::process::spawn::lookup_executable("objcopy", &cwd, path).map_err(|why| {
         DevError::Build(format!(
             "the build stamp needs objcopy (binutils) on PATH: {why}"
         ))

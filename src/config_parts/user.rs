@@ -152,7 +152,7 @@ fn refuse_project_results_server(layers: &[(PathBuf, toml::Table)]) -> Result<()
 fn load_user_table() -> Result<UserConfigRead, DevError> {
     // The version banner also reads this layer outside command startup.
     crate::user_dirs::checked_home()?;
-    let override_path = std::env::var_os(USER_CONFIG_ENV);
+    let override_path = crate::startup::var_os(USER_CONFIG_ENV);
     let explicit = override_path.is_some();
     let Some(path) = user_config_path_from_override(override_path) else {
         let absence = if explicit {

@@ -14,8 +14,10 @@ mod protocol {
 /// Validate HOME before a command uses per-user state. A relative value would
 /// give invocations from different directories different locks and stores.
 /// An unset or empty HOME leaves the home unavailable.
-pub(crate) fn checked_home() -> Result<Option<PathBuf>, &'static str> {
-    resolve_home(std::env::var_os(protocol::HOME_ENV))
+pub(crate) fn checked_home(
+    read: impl FnOnce(&str) -> Option<OsString>,
+) -> Result<Option<PathBuf>, &'static str> {
+    resolve_home(read(protocol::HOME_ENV))
 }
 
 fn resolve_home(value: Option<OsString>) -> Result<Option<PathBuf>, &'static str> {
@@ -27,16 +29,6 @@ fn resolve_home(value: Option<OsString>) -> Result<Option<PathBuf>, &'static str
     } else {
         Err("HOME is relative. Set HOME to an absolute path")
     }
-}
-
-/// The optional directory for callers after startup has checked HOME.
-pub(crate) fn home() -> Option<PathBuf> {
-    checked_home().ok().flatten()
-}
-
-/// The per-user directory for brokkr state shared across projects.
-pub(crate) fn brokkr_state_dir() -> Option<PathBuf> {
-    brokkr_state_dir_at(home().as_deref())
 }
 
 /// Resolve the state directory from an explicit home, for callers that need

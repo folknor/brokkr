@@ -14,18 +14,27 @@ use std::path::{Path, PathBuf};
 
 mod paths;
 
-pub(crate) use paths::{
-    brokkr_state_dir, brokkr_state_dir_at, compile_lock_at, home, lock_file_at,
-};
+pub(crate) use paths::{brokkr_state_dir_at, compile_lock_at, lock_file_at};
 
 /// Check the per-user home at command and config entry points.
 pub(crate) fn checked_home() -> Result<Option<PathBuf>, crate::error::DevError> {
-    paths::checked_home().map_err(|error| crate::error::DevError::Config(error.into()))
+    paths::checked_home(crate::startup::var_os)
+        .map_err(|error| crate::error::DevError::Config(error.into()))
+}
+
+/// The optional directory for callers after startup has checked HOME.
+pub(crate) fn home() -> Option<PathBuf> {
+    checked_home().ok().flatten()
+}
+
+/// The per-user directory for brokkr state shared across projects.
+pub(crate) fn brokkr_state_dir() -> Option<PathBuf> {
+    brokkr_state_dir_at(home().as_deref())
 }
 
 /// An environment variable's value, with an empty value treated as unset.
 fn non_empty_var(name: &str) -> Option<OsString> {
-    std::env::var_os(name).filter(|v| !v.is_empty())
+    crate::startup::var_os(name).filter(|v| !v.is_empty())
 }
 
 /// The control-socket directory for live lock acquisitions.

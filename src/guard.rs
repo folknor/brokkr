@@ -71,7 +71,7 @@ fn cargo_config_path() -> Result<PathBuf, DevError> {
     // Enrollment uses this invocation's directory and environment. If the
     // cwd has no absolute spelling, same-process lookup can still use `.`.
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let cargo_home = crate::user_dirs::cargo_home(&cwd, |name| std::env::var_os(name))?;
+    let cargo_home = crate::user_dirs::cargo_home(&cwd, crate::startup::var_os)?;
     Ok(crate::rustflags::selected_config_file(&cargo_home)
         .unwrap_or_else(|| cargo_home.join(crate::cargo_config_strip::transaction::MODERN)))
 }

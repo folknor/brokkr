@@ -307,7 +307,7 @@ fn retire(dir: &Path, token: &RunToken, intent: Option<&Intent>) -> Result<bool,
 /// holds for the measurement's whole hold. A process that itself carries a
 /// serve token belongs to a served program and never measures.
 pub(crate) fn refuse_measurement(what: &str) -> Result<(), DevError> {
-    if std::env::var_os(SERVE_ENV).is_some() {
+    if crate::startup::var_os(SERVE_ENV).is_some() {
         return Err(DevError::Refused(format!(
             "{what} refuses inside a served program (this process carries {SERVE_ENV})"
         )));
@@ -821,7 +821,7 @@ pub(crate) struct StartRequest<'a> {
 /// Refuse a start from inside a served program before anything is built: its
 /// work would leave the generation that owns it.
 pub(crate) fn refuse_nested_start() -> Result<(), DevError> {
-    if std::env::var_os(SERVE_ENV).is_some() {
+    if crate::startup::var_os(SERVE_ENV).is_some() {
         return Err(DevError::Refused(format!(
             "a served program cannot start another serve (this process carries {SERVE_ENV})"
         )));

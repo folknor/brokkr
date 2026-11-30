@@ -276,7 +276,7 @@ impl RustflagsEnv {
                         }
                         for triple in triples {
                             let key = target_rustflags_env_var(&triple);
-                            if std::env::var_os(&key).is_some() {
+                            if crate::startup::var_os(&key).is_some() {
                                 notes.push(format!("{key} is set for target {triple}"));
                             }
                         }
@@ -292,7 +292,7 @@ impl RustflagsEnv {
                     .push("Cargo config could not be fully inspected for rustflags sources".into());
             }
         }
-        if std::env::var_os("CARGO_BUILD_RUSTFLAGS").is_some() {
+        if crate::startup::var_os("CARGO_BUILD_RUSTFLAGS").is_some() {
             notes.push("CARGO_BUILD_RUSTFLAGS is set for build.rustflags".into());
         }
         notes

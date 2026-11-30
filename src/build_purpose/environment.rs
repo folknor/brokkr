@@ -63,7 +63,7 @@ pub(crate) fn metadata_worktree_env(build_root: &Path) -> Result<Vec<(String, St
 
 fn pins_for(dir: &Path) -> Result<Vec<(String, String)>, DevError> {
     let dir = crate::utf8_path::path_str(dir)?;
-    Ok(isolated_dir_env(dir, |key| std::env::var_os(key))
+    Ok(isolated_dir_env(dir, crate::startup::var_os)
         .map(|(key, value)| (key.to_owned(), value.to_owned()))
         .collect())
 }
@@ -347,7 +347,7 @@ fn resolve_sweep_env(
                     .env
                     .get(key)
                     .map(|value| OsString::from(value.as_str()))
-                    .or_else(|| std::env::var_os(key))
+                    .or_else(|| crate::startup::var_os(key))
             })
             .filter(|(key, _)| pin_build_dir || *key == "CARGO_TARGET_DIR")
             .map(|(key, value)| (key.to_owned(), value.to_string_lossy().into_owned())),

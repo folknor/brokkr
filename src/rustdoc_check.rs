@@ -80,7 +80,7 @@ pub fn supported(project_root: &Path, env: &[(String, String)]) -> bool {
             .iter()
             .find(|(k, _)| k == RUSTDOC_ENV)
             .map(|(_, v)| v.clone())
-            .or_else(|| std::env::var(RUSTDOC_ENV).ok())
+            .or_else(|| crate::startup::var(RUSTDOC_ENV))
             .unwrap_or_else(|| "rustdoc".into());
         // Preserve the probe's two-argument spelling for rustdoc wrappers.
         let (option, value) = UNSTABLE_OPTIONS.split_at(2);

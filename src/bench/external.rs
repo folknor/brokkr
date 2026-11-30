@@ -56,14 +56,11 @@ impl ResolvedProgram {
             // The Lua table supplies at most one entry for each name.
             resolve(name, cwd, Some(OsStr::new(value)))
         } else {
-            // getenv sees the first PATH in raw envp. Retain that lookup
-            // for callers with duplicate entries while the exact child's
-            // inherited map preserves its existing last-entry precedence.
             // A byte-valued PATH stays in the child environment. Treat it
             // as absent for bench lookup so existing preflight fallbacks
             // still run and choose the same program.
-            let path = std::env::var_os("PATH");
-            resolve(name, cwd, path.as_deref().filter(|p| p.to_str().is_some()))
+            let path = crate::startup::lookup_path();
+            resolve(name, cwd, path.filter(|p| p.to_str().is_some()))
         }?;
         let path = AbsoluteExecutable::new(found).ok_or_else(|| StartError {
             operation: "resolve",

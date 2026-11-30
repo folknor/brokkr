@@ -597,9 +597,10 @@ impl BuildRecipe {
             .or(worktree_target.as_deref());
         if let Some(dir) = isolated_target {
             overrides.extend(
-                crate::build_purpose::environment::isolated_dir_env(dir.as_os_str(), |key| {
-                    std::env::var_os(key)
-                })
+                crate::build_purpose::environment::isolated_dir_env(
+                    dir.as_os_str(),
+                    crate::startup::var_os,
+                )
                 .map(|(key, value)| (key.into(), value.to_owned())),
             );
         }

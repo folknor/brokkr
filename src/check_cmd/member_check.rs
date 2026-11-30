@@ -699,9 +699,10 @@ fn run_member_check_phase(
     // Both the broad build and every missing-bin probe share this env, so
     // they ask Cargo about the same package-mode artifact cache.
     env_pairs.extend(
-        crate::build_purpose::environment::isolated_dir_env(target_dir.as_os_str(), |key| {
-            std::env::var_os(key)
-        })
+        crate::build_purpose::environment::isolated_dir_env(
+            target_dir.as_os_str(),
+            crate::startup::var_os,
+        )
         .map(|(key, value)| (key.to_owned(), value.to_string_lossy().into_owned())),
     );
     let env_refs: Vec<(&str, &str)> = env_pairs

@@ -707,7 +707,8 @@ impl fmt::Display for Refusal {
 fn decide() -> Decision {
     decide_with(
         || {
-            let home = user_dirs::checked_home().map_err(LeaseFailure::InvalidHome)?;
+            let home = user_dirs::checked_home(|key| std::env::var_os(key))
+                .map_err(LeaseFailure::InvalidHome)?;
             ProtocolPaths::from_home(home.as_deref()).ok_or(LeaseFailure::NoHome)
         },
         |key| std::env::var_os(key),

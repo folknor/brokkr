@@ -178,9 +178,10 @@ fn lint_fixture(
     // `CARGO_TARGET_DIR`.
     crate::isolated_target::claim(&target_dir)?;
     let target_env = target_dir.to_string_lossy().into_owned();
-    let env = crate::build_purpose::environment::isolated_dir_env(target_env.as_str(), |key| {
-        std::env::var_os(key)
-    })
+    let env = crate::build_purpose::environment::isolated_dir_env(
+        target_env.as_str(),
+        crate::startup::var_os,
+    )
     .collect::<Vec<_>>();
 
     let main_query = Query {

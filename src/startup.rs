@@ -10,8 +10,13 @@ struct Inputs {
     argv: Vec<OsString>,
     cwd: OnceLock<Result<PathBuf, Arc<io::Error>>>,
     cli_argv: OnceLock<Option<Vec<String>>>,
-    env: OnceLock<BTreeMap<OsString, OsString>>,
+    env: OnceLock<InheritedEnvironment>,
     audit_env: OnceLock<BTreeMap<OsString, OsString>>,
+}
+
+struct InheritedEnvironment {
+    values: BTreeMap<OsString, OsString>,
+    first_path: Option<OsString>,
 }
 
 const AUDIT_PROBE_ENV: [(&str, &str); 3] = [
@@ -63,34 +68,51 @@ pub(crate) fn cwd() -> io::Result<&'static Path> {
         })
 }
 
-/// Freeze the audit probe environment before planning starts. Both the
-/// snapshot and the implicitly inheriting commands use the same defaults.
+/// Freeze the audit probe environment before planning starts.
 pub(crate) fn prepare_audit_environment() {
     inputs().audit_env.get_or_init(|| {
-        let mut env = inherited_environment().clone();
+        let mut env = inherited_environment().values.clone();
         env.extend(AUDIT_PROBE_ENV.map(|(key, value)| (key.into(), value.into())));
         env
     });
 }
 
-pub(crate) fn audit_probe_env() -> &'static [(&'static str, &'static str)] {
-    if inputs().audit_env.get().is_some() {
-        &AUDIT_PROBE_ENV
-    } else {
-        &[]
-    }
-}
-
 /// The public CLI scrubs invocation-owned keys before capturing the base.
 /// The harness shim snapshots its untouched environment.
 pub(crate) fn environment() -> &'static BTreeMap<OsString, OsString> {
-    inputs().audit_env.get().unwrap_or_else(inherited_environment)
+    inputs()
+        .audit_env
+        .get()
+        .unwrap_or_else(|| &inherited_environment().values)
 }
 
 pub(crate) fn var_os(key: &str) -> Option<OsString> {
-    environment().get(OsStr::new(key)).cloned()
+    value(key).map(OsStr::to_os_string)
 }
 
-fn inherited_environment() -> &'static BTreeMap<OsString, OsString> {
-    inputs().env.get_or_init(|| std::env::vars_os().collect())
+pub(crate) fn var(key: &str) -> Option<String> {
+    value(key)?.to_str().map(str::to_owned)
+}
+
+pub(crate) fn value(key: &str) -> Option<&'static OsStr> {
+    environment().get(OsStr::new(key)).map(OsString::as_os_str)
+}
+
+/// Preserve getenv's first PATH for executable lookup when envp repeats it.
+pub(crate) fn lookup_path() -> Option<&'static OsStr> {
+    inherited_environment().first_path.as_deref()
+}
+
+fn inherited_environment() -> &'static InheritedEnvironment {
+    inputs().env.get_or_init(|| {
+        let mut values = BTreeMap::new();
+        let mut first_path = None;
+        for (key, value) in std::env::vars_os() {
+            if key == "PATH" && first_path.is_none() {
+                first_path = Some(value.clone());
+            }
+            values.insert(key, value);
+        }
+        InheritedEnvironment { values, first_path }
+    })
 }

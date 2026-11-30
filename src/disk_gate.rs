@@ -32,7 +32,7 @@ pub(crate) fn percent(space: Space) -> f64 {
     space.available as f64 * 100.0 / space.total.get() as f64
 }
 
-/// Inspect the final environment changes after Cargo setup has evaluated
+/// Inspect the final environment after Cargo setup has evaluated
 /// configured variables and applied explicit removals.
 pub(crate) fn check_prepared_cargo(
     cwd: &Path,
@@ -42,8 +42,7 @@ pub(crate) fn check_prepared_cargo(
     if !is_cargo_build(cwd, args) {
         return Ok(());
     }
-    let mut env = FullEnv::inherited();
-    env.apply(command);
+    let env = FullEnv::from_snapshot_command(command);
     check_cargo(cwd, args, &env)
 }
 

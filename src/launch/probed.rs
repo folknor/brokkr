@@ -60,7 +60,7 @@ impl FrozenEnv {
         K: Into<OsString>,
         V: Into<OsString>,
     {
-        self.compose(std::env::var_os::<&str>, additions)
+        self.compose(crate::startup::var_os, additions)
     }
 
     fn compose<K, V>(

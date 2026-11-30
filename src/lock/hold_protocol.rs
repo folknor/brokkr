@@ -956,7 +956,7 @@ fn identity_of(
         root: ctx.project_root.as_path().display().to_string(), // display-contract: lock record scope key
         pid_ns: token(namespaces.pid),
         time_ns: token(namespaces.time),
-        codex_thread: std::env::var("CODEX_THREAD_ID").unwrap_or_default(),
+        codex_thread: crate::startup::var("CODEX_THREAD_ID").unwrap_or_default(),
         codex_session: String::new(),
     }
 }

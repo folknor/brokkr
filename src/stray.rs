@@ -768,7 +768,7 @@ pub fn reap_after_lock(build_root: &crate::project::BuildRoot) {
         return;
     }
     let env_path = |key| {
-        std::env::var_os(key)
+        crate::startup::var_os(key)
             .filter(|dir| !dir.is_empty())
             .map(|dir| root.join(dir))
     };

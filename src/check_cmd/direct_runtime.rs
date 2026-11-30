@@ -270,20 +270,12 @@ impl DirectRuntime {
             }
         }
 
-        // Brokkr's environment stops changing after startup. Read the inherited
-        // fallback once for all listings and runs.
-        static INHERITED_LOADER_PATH: std::sync::OnceLock<Option<OsString>> =
-            std::sync::OnceLock::new();
         let existing = env
             .iter()
             .rev()
             .find(|(k, _)| k == "LD_LIBRARY_PATH")
             .map(|(_, v)| v.as_os_str())
-            .or_else(|| {
-                INHERITED_LOADER_PATH
-                    .get_or_init(|| std::env::var_os("LD_LIBRARY_PATH"))
-                    .as_deref()
-            });
+            .or_else(|| crate::startup::value("LD_LIBRARY_PATH"));
         let libdir = match &self.target {
             Some(roots) => roots.libdir_for(&root_output(Path::new(&binary.executable)), &self.libdir)?,
             None => &self.libdir,

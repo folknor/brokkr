@@ -134,10 +134,12 @@ impl<'a> InvocationMode<'a> {
 }
 
 /// Clear invocation-specific environment at command startup.
-/// Nextest inherits the process environment for listings and tests. Its
-/// Cargo env overlay can set values, but cannot remove inherited keys.
-/// The harness shim instead forwards its environment to the program Cargo
-/// meant to run.
+/// Embedded nextest constructs its own listing and test commands. Its Cargo
+/// env overlay only sets values, so filtering the snapshot alone would let
+/// those commands inherit stale attachment keys. Retire the process scrub
+/// when nextest can launch with the filtered environment or remove its keys.
+/// The harness shim forwards its own environment to the program Cargo meant
+/// to run.
 fn shed_inherited_run_env() {
     for name in crate::child_env::INVOCATION_ENV {
         // SAFETY: called from `main` before brokkr starts any thread, so no
@@ -147,7 +149,12 @@ fn shed_inherited_run_env() {
 }
 
 pub(crate) fn main() {
-    match InvocationMode::from_argv(startup::argv()) {
+    let mode = InvocationMode::from_argv(startup::argv());
+    if matches!(mode, InvocationMode::Cli | InvocationMode::Version) {
+        shed_inherited_run_env();
+    }
+    startup::environment();
+    match mode {
         InvocationMode::Harness(invocation) => {
             std::process::exit(test_runner::run_harness_shim(invocation));
         }
@@ -157,7 +164,6 @@ pub(crate) fn main() {
         // The banner skips project detection and history. It warns on a
         // stdout failure without changing its documented exit status.
         InvocationMode::Version => {
-            shed_inherited_run_env();
             crate::version_cmd::print_version();
             std::process::exit(EXIT_SUCCESS);
         }
@@ -166,7 +172,6 @@ pub(crate) fn main() {
 }
 
 fn run_cli() {
-    shed_inherited_run_env();
     // The CLI and its history use UTF-8. Validate before any downstream
     // consumer uses the shared text arguments.
     let Some(raw_argv) = startup::cli_argv() else {
@@ -222,8 +227,6 @@ fn run_cli() {
         }
         _ => None,
     };
-    // Freeze the bulk environment before any worker or child consumes it.
-    startup::environment();
 
     // Lead our own process group before spawning anything or acquiring the
     // lock, so brokkr's internal `kill(-pgid, ...)` sweeps can't escape upward

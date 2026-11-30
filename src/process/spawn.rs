@@ -72,6 +72,16 @@ impl FullEnv {
         }
     }
 
+    /// Read the complete map from a command seeded by `plain_command`.
+    /// Once inheritance is cleared, `env_remove` deletes the entry from
+    /// `get_envs` entirely.
+    pub(crate) fn from_snapshot_command(command: &Command) -> Self {
+        command
+            .get_envs()
+            .filter_map(|(key, value)| Some((key.to_owned(), value?.to_owned())))
+            .collect()
+    }
+
     /// Give the child spawned from this map its own launch cohort and the
     /// current hold's capability, over whatever the map carries.
     pub(crate) fn stamp_at_spawn(&mut self) {
@@ -350,7 +360,18 @@ impl ChildPolicy {
         unset: &[&str],
         isolation: ChildIsolation<'_>,
     ) -> Result<PreparedCommand, DevError> {
-        let mut cmd = Self::plain_command(program);
+        self.configure(Self::plain_command(program), args, cwd, env, unset, isolation)
+    }
+
+    fn configure(
+        self,
+        mut cmd: Command,
+        args: &[&str],
+        cwd: Option<&Path>,
+        env: &[(&str, &str)],
+        unset: &[&str],
+        isolation: ChildIsolation<'_>,
+    ) -> Result<PreparedCommand, DevError> {
         cmd.args(args);
         if let Some(cwd) = cwd {
             cmd.current_dir(cwd);
@@ -387,8 +408,11 @@ impl ChildPolicy {
         inherited: FullEnv,
         isolation: ChildIsolation<'_>,
     ) -> Result<ExactCommand, DevError> {
-        self.command(program.as_path(), args, cwd, env, isolation)
-            .map(|command| ExactCommand { command, inherited })
+        // spawn_exact applies these command overrides to the caller's base
+        // before execve. Keep the shared base out of that overlay.
+        let command =
+            self.configure(Command::new(program.as_path()), args, cwd, env, &[], isolation)?;
+        Ok(ExactCommand { command, inherited })
     }
 
     /// Clear inheritance and keep the plain child's non-environment policy.
@@ -453,8 +477,7 @@ impl ChildPolicy {
     /// `command_status` apply the policy after all caller configuration.
     pub(crate) fn plain_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
         let mut command = Command::new(program);
-        // Audit defaults belong to the inherited base, before caller policy.
-        command.envs(crate::startup::audit_probe_env().iter().copied());
+        command.env_clear().envs(crate::startup::environment());
         command
     }
 
@@ -902,8 +925,7 @@ impl CargoInputs {
 }
 
 fn collect_env(command: &Command, admission: Admission, stamp_launch: bool) -> FullEnv {
-    let mut env = FullEnv::inherited();
-    env.apply(command);
+    let mut env = FullEnv::from_snapshot_command(command);
     env.admission = admission;
     env.stamp_launch = stamp_launch;
     env
@@ -1217,21 +1239,31 @@ mod exact_tests {
     #[test]
     fn the_exec_carries_the_commands_environment_and_argv() {
         let dir = crate::test_scratch::scratch("spawn_exact", "env");
-        let command = exact(
+        let mut command = exact(
             "/bin/sh",
             &[
                 "-c",
-                "printf '%s|%s|%s' \"$BROKKR_EXACT_TEST\" \"$1\" \"$PWD\"",
+                "printf '%s|%s|%s|%s' \"$BROKKR_EXACT_TEST\" \"$1\" \"$PWD\" \"$PATH\"",
                 "sh",
                 "arg",
             ],
             &dir,
         );
+        command.inherited.insert("PATH".into(), "/caller-bin".into());
         let output = spawn_exact(command).unwrap().wait_with_output().unwrap();
         let text = String::from_utf8(output.stdout).unwrap();
         // $PWD is the directory as the kernel resolved it, through any link.
         let canonical = std::fs::canonicalize(&dir).unwrap();
-        assert_eq!(text, format!("set|arg|{}", canonical.display()));
+        assert_eq!(text, format!("set|arg|{}|/caller-bin", canonical.display()));
+    }
+
+    #[test]
+    fn a_removed_snapshot_key_stays_absent_when_frozen() {
+        let mut command = ChildPolicy::plain_command("/usr/bin/env");
+        let key = OsStr::new("PATH");
+        assert!(FullEnv::from_snapshot_command(&command).contains_key(key));
+        command.env_remove(key);
+        assert!(!freeze_env(command, Admission::default()).contains_key(key));
     }
 
     #[test]

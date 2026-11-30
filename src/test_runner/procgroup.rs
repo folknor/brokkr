@@ -72,7 +72,7 @@ pub(super) fn spawn_direct_process_group(
     context: &RunContext,
 ) -> Result<std::process::Child, DevError> {
     ensure_group_can_start(context)?;
-    let mut cmd = std::process::Command::new(program);
+    let mut cmd = crate::process::spawn::ChildPolicy::plain_command(program);
     cmd.args(args).current_dir(cwd).envs(env.iter().copied());
     crate::process::spawn::ChildPolicy::test_process().apply_runtime_policy(&mut cmd);
     spawn_group(cmd.into())

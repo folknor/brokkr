@@ -9,7 +9,7 @@ use crate::process::{BootId, ProcIdentity};
 /// agent, which an agent otherwise has no way to recognise from inside its
 /// own sandbox. Advisory, because the id is an environment variable.
 pub fn same_agent_hint(info: &LockInfo) -> Option<String> {
-    let mine = std::env::var("CODEX_THREAD_ID").ok()?;
+    let mine = crate::startup::var("CODEX_THREAD_ID")?;
     if mine.is_empty() || mine != info.codex_thread {
         return None;
     }
