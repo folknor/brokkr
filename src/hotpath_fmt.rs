@@ -404,7 +404,7 @@ fn diff_row(name: &str, [a, b]: &[FunctionTotal<'_>; 2]) -> Option<Vec<String>> 
     } else {
         format_change_str(a.first_total, b.first_total)
     };
-    Some(vec![display_cell(name), a.display(), b.display(), change])
+    Some(vec![display_cell(name), a.display(), b.display(), change]) // display-contract: formatted profile values
 }
 
 /// Format a change string comparing two metric values.

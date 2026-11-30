@@ -48,9 +48,10 @@ module by path, as the rustc guard includes the lock probe, and gets the
 same document, validation, migration chain and transaction. A results
 server is that module with a network layer in front, never a second schema.
 
-The caller resolves the path, creates its directory and redacts
-credentials, so a document is already redacted when it leaves the process
-that made it. For the same reason the store's tests live outside the module
+The caller resolves the path and creates its directory. Open and migration
+errors keep that spelling without using brokkr's project-aware renderer.
+The caller also redacts credentials before a document leaves the process
+that made it. The store's tests live outside the module
 (`src/bench/store_tests.rs`, and `src/bench/wire_tests.rs` for the wire).
 The exception is the frozen-step check, which needs nothing else.
 

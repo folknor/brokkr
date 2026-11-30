@@ -522,7 +522,7 @@ impl FilterLedger {
             .filter(|t| !t.live && !t.unknown)
             .map(|t| DeadFilter {
                 sweeps: t.sweeps.join(", "),
-                origin: t.filter.origin.display(),
+                origin: t.filter.origin.display(), // display-contract: filter origin label
                 label: t.filter.label(),
             })
             .collect()
@@ -601,7 +601,7 @@ pub(crate) fn advisory_dead_filters(
             Err(gap) => {
                 ledger.record_all_unknown(sweep);
                 let labels: Vec<_> = filters.filters.iter()
-                    .map(|f| format!("{} in {}", f.label(), f.origin.display()))
+                    .map(|f| format!("{} in {}", f.label(), f.origin.display())) // display-contract: filter origin label
                     .collect();
                 output::detail(&format!(
                     "filter liveness for sweep '{}': unjudged ({})\n  {}",

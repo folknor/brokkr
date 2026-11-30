@@ -21,6 +21,11 @@
 #[path = "../../bench/store/mod.rs"]
 mod store;
 
+// Standalone diagnostics share the path renderer without a project anchor.
+#[allow(dead_code)]
+#[path = "../../output/paths.rs"]
+mod output;
+
 #[path = "../../elf_section.rs"]
 mod elf_section;
 
@@ -251,7 +256,7 @@ fn serve(args: &ServeArgs) -> Result<(), String> {
         // A bind failure must leave the database, its directory and lock
         // untouched. Start answering only after the store is ready.
         let owned = owner::own(&args.db)?;
-        let path = owned.path.display().to_string();
+        let path = crate::output::path(&owned.path).to_string();
         let (queue, worker_gone) = worker::start(owned, limits.queue)?;
         log(&format!(
             "serving {path} on {bound}, protocol {}",

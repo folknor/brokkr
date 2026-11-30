@@ -47,14 +47,6 @@ allow writers to supply known output locations for the remaining operations.
 See also `hygiene-cargo.md`.
 Reported by: cargo-integration, lock, config-cli-startup, host-fs-output, worktree-clean-git-deps, launch-and-install.
 
-## HOST-022 - Diagnostic path coverage
-
-The diagnostic path rule covers selected operator modules. Other modules
-still assemble operator locations alongside wire paths.
-Enforcement: distinguish operator locations from wire paths in the remaining
-producers and extend the rule.
-Reported by: host-fs-output, worktree-clean-git-deps, visual-projects.
-
 ## HOST-023 - Legacy labels still reach the final diagnostic
 
 Sites: `src/error.rs` and the legacy `DevError::Reported` producers outside

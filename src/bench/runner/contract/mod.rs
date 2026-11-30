@@ -179,14 +179,14 @@ fn run_file(
             return Ok(());
         }
     };
-    let script = match lua::load_script(&source, Some(&file.display().to_string()), None) {
+    let script = match lua::load_script(&source, Some(&crate::output::path(file).to_string()), None) {
         Ok(script) => script,
         Err(error) => {
             findings.push(finding(error.to_string()));
             return Ok(());
         }
     };
-    let root = session.context.project_root.display().to_string();
+    let root = session.context.project_root.display().to_string(); // display-contract: Lua host root
     let ran = lua::run_suite(
         &script,
         &[("project_root", root)],
@@ -380,7 +380,7 @@ impl Session {
             return Err(fixture_fault(format!(
                 "run(): the input {} lies in {}, where the virtual iteration makes its outputs, \
                  scratch and spools",
-                input.display(),
+                crate::output::path(input),
                 host::ITERATION_ROOT
             )));
         }

@@ -93,8 +93,7 @@ Data output keeps its format. Clippy denies `print_stdout` and
 protocols. Textlint rejects hand-written operator prefixes, warning tags
 and direct `stdout()` or `stderr()` calls outside the console and
 standalone executable adapters. The prefix check also scans intermediate
-strings for padded tags. In the diagnostic modules covered by the path
-rule, location messages must go through `output::path`.
+strings for padded tags.
 
 `build`, `env`, `history`, `outline`, `results` and `deps --json` fail if a
 data write or flush fails, including on a broken pipe. `man` treats a
@@ -131,7 +130,17 @@ path inside the project tree prints relative to the invocation directory
 (`.brokkr/...`, or `../.brokkr/...` when `brokkr.toml` sits one level up).
 Absolute paths outside the project and paths already supplied relative keep
 their spelling. The renderer escapes invalid UTF-8 bytes as `\xNN` and
-escapes control characters and backslashes.
+escapes control characters and backslashes. Standalone results-server and
+rustc-guard diagnostics share the renderer and keep the supplied spelling
+because those executables have no project anchor.
+
+Textlint checks production Rust code throughout `src/` for calls to
+`display`. Use a `display-contract` comment on a call that must preserve
+a data or argument format or whose receiver formats a non-path value.
+Use the path renderer for native locations even when the source type is
+`OsStr`. The independent bench store keeps its file spelling in its
+open and migration errors so it can report failures without a console
+dependency.
 
 The decision is lexical over path components:
 

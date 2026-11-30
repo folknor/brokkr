@@ -176,7 +176,7 @@ impl Calls {
                 }
                 Word::Handle(index) => {
                     let handle = handles.get(index, "binary()")?;
-                    text.push(handle.path().display().to_string());
+                    text.push(handle.path().display().to_string()); // display-contract: Lua argument
                     word_handles.push(Some(handle.clone()));
                     argv.push(handle);
                 }

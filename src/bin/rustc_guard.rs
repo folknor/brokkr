@@ -69,6 +69,11 @@ mod decision_probe;
 #[path = "../process/exec_fd.rs"]
 mod exec_fd;
 
+// Guard diagnostics have no project anchor.
+#[allow(dead_code)]
+#[path = "../output/paths.rs"]
+mod output;
+
 use lock_probe::protocol;
 use lock_probe::{AuthHash, Nonce};
 
@@ -214,7 +219,7 @@ fn exec_compiler(mut cmd: Command) -> ! {
     let err = cmd.exec();
     diagnostic(format_args!(
         "exec {} failed: {err}",
-        cmd.get_program().to_string_lossy()
+        output::path(Path::new(cmd.get_program()))
     ));
     std::process::exit(127);
 }

@@ -1729,14 +1729,14 @@ fn run_shim(role: u8, args: &[OsString], handshake: bool) -> ShimEnd {
             return ShimEnd::Failed(io::Error::other(format!(
                 "the harness session refused to run {}: it cannot be attributed to a planned \
                  test binary or library, or the session is closing",
-                program.to_string_lossy()
+                crate::output::path(Path::new(program))
             )));
         }
         Err(e) if strict || gated => {
             let session = if strict { "strict" } else { "gated" };
             return ShimEnd::Failed(io::Error::other(format!(
                 "no verdict from the {session} harness session ({e}); not running {} unisolated",
-                program.to_string_lossy()
+                crate::output::path(Path::new(program))
             )));
         }
         Err(_) => {}

@@ -55,7 +55,7 @@ fn helper_lines(local: Option<&BuildStamp>) {
             ));
             continue;
         };
-        let shown = path.display();
+        let shown = path.display(); // display-contract: version banner data
         if !path.exists() {
             output::data_stdout(&format!("{label} {name}: not installed at {shown}"));
             continue;

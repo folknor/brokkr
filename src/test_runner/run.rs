@@ -249,7 +249,7 @@ where
         })?;
         let runner = format!(
             "{} {}",
-            harness_shim::own_exe().display(),
+            harness_shim::own_exe().display(), // display-contract: Cargo runner environment value
             harness_shim::RUNNER_ARG
         );
         // Under `--target` cargo runs the target's test binaries through the

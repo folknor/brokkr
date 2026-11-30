@@ -263,31 +263,16 @@ region = "string"
 test_code = "skip"
 message = "leave operator tag padding to crate::output"
 
-# These modules format operator locations; argv and data encoders have
-# their own filename contracts.
+# Operator locations use the shared renderer. Mark calls that preserve data
+# spelling or format something other than a filesystem path.
 [[textlint]]
 name = "diagnostic-paths-use-output"
 pattern = '\.\s*display\s*\('
-paths = [
-  "src/error.rs",
-  "src/diagnostic.rs",
-  "src/cargo_env.rs",
-  "src/invalidate_cmd.rs",
-  "src/sidecar.rs",
-  "src/check_cmd/binaries.rs",
-  "src/check_cmd/conventions.rs",
-  "src/check_cmd/diagnostics.rs",
-  "src/check_cmd/fixture_lint/mod.rs",
-  "src/check_cmd/isolate.rs",
-  "src/check_cmd/member_check.rs",
-  "src/check_cmd/nextest_lane.rs",
-  "src/test_cmd/focused.rs",
-  "src/test_cmd/run.rs",
-  "src/test_runner/hung.rs",
-]
+paths = ["src/**/*.rs"]
 region = "code"
 multiline = true
 test_code = "skip"
+allow_marker = "display-contract"
 message = "render diagnostic paths through output::path"
 
 # Standard stream handles belong to the console and standalone adapters.

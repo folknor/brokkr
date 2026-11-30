@@ -30,17 +30,17 @@ pub(super) fn render(
     let mut run = toml::Table::new();
     run.insert(
         "build_root".into(),
-        toml::Value::String(detection.build_root.as_path().display().to_string()),
+        toml::Value::String(detection.build_root.as_path().display().to_string()), // display-contract: stored TOML path
     );
     run.insert(
         "project_root".into(),
-        toml::Value::String(detection.project_root.as_path().display().to_string()),
+        toml::Value::String(detection.project_root.as_path().display().to_string()), // display-contract: stored TOML path
     );
     let mut script = toml::Table::new();
     script.insert("bench".into(), toml::Value::String(bench.to_owned()));
     script.insert(
         "origin".into(),
-        toml::Value::String(frozen.origin.display().to_string()),
+        toml::Value::String(frozen.origin.display().to_string()), // display-contract: stored TOML path
     );
     insert_source(&mut script, &frozen.bytes);
     let mut document = toml::Table::new();
@@ -55,7 +55,7 @@ pub(super) fn render(
             let mut entry = toml::Table::new();
             entry.insert(
                 "origin".into(),
-                toml::Value::String(module.path.display().to_string()),
+                toml::Value::String(module.path.display().to_string()), // display-contract: stored TOML path
             );
             insert_source(&mut entry, &module.source);
             table.insert(name.clone(), toml::Value::Table(entry));

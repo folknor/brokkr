@@ -385,7 +385,7 @@ fn storage_lines(storage: &[(&str, Option<StorageProbe>)]) -> Vec<String> {
             Some(Ok(s)) => match &s.space {
                 Err(error) => format!(
                     "{}  {}  free space could not be read ({error})",
-                    s.mount_point.display(),
+                    s.mount_point.display(), // display-contract: filesystem report data
                     s.device
                 ),
                 Ok(space) => {
@@ -421,7 +421,7 @@ fn format_storage_row(s: &StorageInfo, space: Space) -> String {
     };
     format!(
         "{}  {}  {} {}  {}  {} free / {}{}",
-        s.mount_point.display(),
+        s.mount_point.display(), // display-contract: filesystem report data
         s.device,
         s.fstype,
         s.options,

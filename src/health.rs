@@ -374,7 +374,7 @@ pub(crate) fn write_env(out: &mut impl Write, state_root: &Path) -> io::Result<V
             out,
             "{:<12} {}  {} free / {} ({:.1}%)  {}",
             "",
-            fs.mount_point.display(),
+            output::path(&fs.mount_point),
             output::format_bytes(fs.space.available),
             output::format_bytes(fs.space.total.get()),
             percent(fs.space),

@@ -136,7 +136,7 @@ pub(crate) fn open_read_only_with_snapshot(
         if backup.step(-1)? != rusqlite::backup::StepResult::Done {
             return Err(DevError::Database(format!(
                 "could not finish snapshot of {store_name}: {}",
-                path.display()
+                crate::output::path(path)
             )));
         }
     }

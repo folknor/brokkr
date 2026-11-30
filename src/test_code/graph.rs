@@ -326,7 +326,7 @@ impl Walk {
 fn display(root: &Path, path: &Path) -> String {
     path.strip_prefix(root)
         .unwrap_or(path)
-        .display()
+        .display() // display-contract: graph report path field
         .to_string()
 }
 

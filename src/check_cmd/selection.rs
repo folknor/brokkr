@@ -365,7 +365,7 @@ impl ForwardedArgs {
             return std::borrow::Cow::Borrowed(args);
         };
         let mut args = args.to_vec();
-        args.push(format!("--target-dir={}", dir.display()));
+        args.push(format!("--target-dir={}", dir.display())); // display-contract: Cargo argument
         std::borrow::Cow::Owned(args)
     }
 

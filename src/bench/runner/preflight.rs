@@ -205,7 +205,7 @@ fn finished(
 
 fn short(program: &Path) -> String {
     program.file_name().map_or_else(
-        || program.display().to_string(),
+        || program.display().to_string(), // display-contract: child observation label
         |n| n.to_string_lossy().into_owned(),
     )
 }

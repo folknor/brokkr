@@ -94,16 +94,16 @@ pub(crate) fn run() -> Result<(), String> {
             match error {
                 WatchError::TimedOut => format!(
                     "reading {} exceeded {} s",
-                    path.display(),
+                    crate::output::path(&path),
                     DECLARATION_TIMEOUT.as_secs()
                 ),
-                error => format!("cannot load {}: {error}", path.display()),
+                error => format!("cannot load {}: {error}", crate::output::path(&path)),
             }
         })??;
     let Some(declaration) = declaration else {
         deploy_notice(&format!(
             "no {} here: this host serves no results server; nothing to deploy",
-            path.display()
+            crate::output::path(&path)
         ));
         return Ok(());
     };
@@ -181,7 +181,7 @@ pub(crate) fn load(path: &Path) -> Result<Option<Declaration>, String> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("cannot inspect {}: {e}", path.display())),
+        Err(e) => return Err(format!("cannot inspect {}: {e}", crate::output::path(path))),
     }
     // The type check precedes any readable open, so a FIFO, device or socket
     // here, or behind a link here, is refused without being opened for I/O. Past the
@@ -192,19 +192,19 @@ pub(crate) fn load(path: &Path) -> Result<Option<Declaration>, String> {
             Ok(None) => {
                 return Err(format!(
                     "{}: the deploy declaration must be a regular file",
-                    path.display()
+                    crate::output::path(path)
                 ));
             }
             Err(e) if fs_regular::is_over_limit(&e) => {
                 return Err(format!(
                     "{}: the deploy declaration exceeds {DECLARATION_LIMIT} bytes",
-                    path.display()
+                    crate::output::path(path)
                 ));
             }
-            Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+            Err(e) => return Err(format!("cannot read {}: {e}", crate::output::path(path))),
         };
-    let text =
-        std::str::from_utf8(&bytes).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|e| format!("cannot read {}: {e}", crate::output::path(path)))?;
     let declaration: DeclarationFile = toml::from_str(text).map_err(|e| {
         // The source excerpt and the decoder's message can expose values or keys.
         let location = e
@@ -214,12 +214,12 @@ pub(crate) fn load(path: &Path) -> Result<Option<Declaration>, String> {
                 let line = before.iter().filter(|&&byte| byte == b'\n').count() + 1;
                 format!(" at line {line}")
             });
-        format!("{}: invalid deploy declaration{location}", path.display())
+        format!("{}: invalid deploy declaration{location}", crate::output::path(path))
     })?;
     declaration
         .check()
         .map(Some)
-        .map_err(|e| format!("{}: {e}", path.display()))
+        .map_err(|e| format!("{}: {e}", crate::output::path(path)))
 }
 
 impl DeclarationFile {

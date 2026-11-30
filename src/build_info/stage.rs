@@ -403,14 +403,14 @@ fn sweep_one(bin: &BinDir, name: &OsStr) -> io::Result<()> {
             rename_noreplace(&bin.fd, &retired, name).map_err(|e| {
                 io::Error::other(format!(
                     "it was replaced while being swept and is left at {}: {e}",
-                    retired.to_string_lossy()
+                    crate::output::path(Path::new(&retired))
                 ))
             })?;
         }
         return Err(io::Error::other("replaced while being swept"));
     }
     remove(&bin.fd, &retired, &moved)
-        .map_err(|e| io::Error::other(format!("{e}; it is left at {}", retired.to_string_lossy())))
+        .map_err(|e| io::Error::other(format!("{e}; it is left at {}", crate::output::path(Path::new(&retired)))))
 }
 
 /// Whether the stage holds its marker: an empty regular file, not a link.

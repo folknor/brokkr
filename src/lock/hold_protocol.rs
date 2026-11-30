@@ -953,7 +953,7 @@ fn identity_of(
         project: ctx.project.unwrap_or_default().to_owned(),
         command: ctx.command.spec().name.to_owned(),
         args: current_invocation_args(),
-        root: ctx.project_root.as_path().display().to_string(),
+        root: ctx.project_root.as_path().display().to_string(), // display-contract: lock record scope key
         pid_ns: token(namespaces.pid),
         time_ns: token(namespaces.time),
         codex_thread: std::env::var("CODEX_THREAD_ID").unwrap_or_default(),

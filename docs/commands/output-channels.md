@@ -52,6 +52,10 @@ Ordinary output sent to both the console and the log is written in the
 same order to each. Worktree and toolchain details go to the console when
 the run log is unavailable.
 
+Diagnostic paths inside the project print relative to the invocation
+directory. Diagnostics escape control characters, backslashes and invalid
+UTF-8 bytes so a filename stays on one line.
+
 Each prefix is padded to ten columns, and a tag of ten or more
 (`[download]`) is followed by one space instead of being cut. The prefixes mean:
 

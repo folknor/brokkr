@@ -129,7 +129,7 @@ fn publish(container: &File, leaf: &OsStr) -> io::Result<bool> {
             if let Err(cleanup) = std::fs::remove_dir_all(fd_path(container).join(&staging)) {
                 crate::output::warn(&format!(
                     "could not remove isolated-target staging {}: {cleanup}",
-                    staging.to_string_lossy()
+                    crate::output::path(Path::new(&staging))
                 ));
             }
             if lost { Ok(false) } else { Err(e) }
@@ -273,7 +273,7 @@ fn remove_marked(container: &File, name: &OsStr) -> io::Result<Option<&'static s
                 |e| {
                     io::Error::other(format!(
                         "it was replaced during clean and left at {}: {e}",
-                        retired.to_string_lossy()
+                        crate::output::path(Path::new(&retired))
                     ))
                 },
             )?;

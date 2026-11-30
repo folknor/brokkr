@@ -443,7 +443,7 @@ fn connect_existing(path: &Path, flags: OpenFlags) -> Result<Option<Connection>,
             Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(other) => Err(StoreError::Failed(format!(
                 "{} cannot be read: {other}",
-                path.display()
+                path.display() // display-contract: standalone store error text
             ))),
             Ok(_) => Err(error.into()),
         },
@@ -466,7 +466,7 @@ fn prepare_writable(conn: Connection, path: &Path) -> Result<Connection, StoreEr
     if !mode.eq_ignore_ascii_case("wal") {
         return Err(StoreError::Refused(format!(
             "{} cannot use WAL (journal mode stayed {mode}); the store must be on a local filesystem",
-            path.display()
+            path.display() // display-contract: standalone store error text
         )));
     }
     migrate(&conn)?;
@@ -504,7 +504,12 @@ pub(super) fn open_read_only(path: &Path) -> Result<Option<Connection>, StoreErr
     let writable = Connection::open_with_flags(path, EXISTING_WRITE)?;
     drop(prepare_writable(writable, path)?);
     read_only()?
-        .ok_or_else(|| StoreError::Failed(format!("{} vanished after migration", path.display())))
+        .ok_or_else(|| {
+            StoreError::Failed(format!(
+                "{} vanished after migration",
+                path.display() // display-contract: standalone store error text
+            ))
+        })
         .map(Some)
 }
 

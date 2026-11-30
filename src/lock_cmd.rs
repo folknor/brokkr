@@ -384,7 +384,7 @@ impl KillScope {
             )));
         }
         let (root, _) = crate::project::detect_roots()?;
-        Ok(Self::Unconfigured(root.as_path().display().to_string()))
+        Ok(Self::Unconfigured(root.as_path().display().to_string())) // display-contract: lock scope key
     }
 
     /// Whether a holder or waiter recording this identity is in the scope.
@@ -460,7 +460,7 @@ pub(crate) fn cmd_kill(scope: &KillScope, hard: bool) -> Result<(), DevError> {
         }
     }
     for line in crate::serve::kill_report(&|configured, project, root| {
-        scope.covers(configured, project, &root.display().to_string())
+        scope.covers(configured, project, &root.display().to_string()) // display-contract: lock scope key
     }) {
         output::lock_msg(&format!("serve: {line}"));
     }

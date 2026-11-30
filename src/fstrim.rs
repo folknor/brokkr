@@ -348,7 +348,7 @@ impl Trim {
     ) -> Reset {
         Reset {
             procedure: crate::bench::store::RESET_TRIM_V1.to_owned(),
-            path: path.display().to_string(),
+            path: path.display().to_string(), // display-contract: stored reset path
             target: self.target.clone(),
             fsid: self.fsid.clone(),
             lock_seen: self.lock_seen,
@@ -573,7 +573,12 @@ pub(crate) fn open_target(path: &Path) -> Result<Target, String> {
         path.as_os_str().as_bytes(),
         libc::O_RDONLY | libc::O_DIRECTORY,
     )
-    .map_err(|e| format!("{}: {e} (a trim target is a directory)", path.display()))?;
+    .map_err(|e| {
+        format!(
+            "{}: {e} (a trim target is a directory)",
+            crate::output::path(path)
+        )
+    })?;
     check_target(dir, path)
 }
 
@@ -587,30 +592,30 @@ pub(crate) fn open_target_at(
 ) -> Result<Target, String> {
     let name = name.as_ref().as_bytes();
     if matches!(name, b"" | b"." | b"..") || name.contains(&b'/') {
-        return Err(format!("{} is not a child name", path.display()));
+        return Err(format!("{} is not a child name", crate::output::path(path)));
     }
     let dir = openat(
         Some(parent),
         name,
         libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
     )
-    .map_err(|e| format!("{}: {e}", path.display()))?;
+    .map_err(|e| format!("{}: {e}", crate::output::path(path)))?;
     check_target(dir, path)
 }
 
 fn check_target(dir: OwnedFd, path: &Path) -> Result<Target, String> {
-    let st = stat_fd(&dir).map_err(|e| format!("{}: {e}", path.display()))?;
+    let st = stat_fd(&dir).map_err(|e| format!("{}: {e}", crate::output::path(path)))?;
     // SAFETY: a zeroed out-struct and a valid descriptor.
     let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstatfs(dir.as_raw_fd(), &raw mut sfs) } != 0 {
-        return Err(format!("{}: {}", path.display(), last_error()));
+        return Err(format!("{}: {}", crate::output::path(path), last_error()));
     }
     // This also matches ext2 and ext3. The helper attempts FITRIM on the
     // actual mount after checking the same magic.
     if sfs.f_type != libc::EXT4_SUPER_MAGIC {
         return Err(format!(
             "{} is not on ext4 (filesystem magic 0x{:x}); brokkr trims ext4 only",
-            path.display(),
+            crate::output::path(path),
             sfs.f_type
         ));
     }
@@ -832,7 +837,10 @@ mod tests {
     fn target_opening_accepts_path_bytes_but_rejects_child_navigation() {
         let path = Path::new(std::ffi::OsStr::from_bytes(b"\xff\0"));
         // The NUL refuses before a filesystem lookup, even in a non-UTF-8 path.
-        assert!(matches!(open_target(path), Err(why) if why.contains("NUL in path")));
+        assert!(matches!(
+            open_target(path),
+            Err(why) if why.starts_with(r"\xff\u{0}:") && why.contains("NUL in path")
+        ));
         let parent = openat(None, b".", libc::O_PATH | libc::O_DIRECTORY).unwrap();
         for name in ["", ".", "..", "sub/dir"] {
             assert!(matches!(

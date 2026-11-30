@@ -173,7 +173,7 @@ fn reset_iteration(helper: &crate::fstrim::Helper, at: &ResetTarget<'_>) -> (sto
     let started = boot("start");
     let refused = |why: String| store::Reset {
         procedure: store::RESET_TRIM_V1.to_owned(),
-        path: at.dir.display().to_string(),
+        path: at.dir.display().to_string(), // display-contract: stored reset path
         target: None,
         fsid: None,
         lock_seen: false,
@@ -198,7 +198,12 @@ fn reset_iteration(helper: &crate::fstrim::Helper, at: &ResetTarget<'_>) -> (sto
              ({cause})"
         ));
     }
-    let container = match crate::fstrim::open_target(at.container) {
+    let container_path =
+        crate::output::with_absolute_paths(|| crate::output::path(at.container).to_string());
+    let open_container = || {
+        crate::output::with_absolute_paths(|| crate::fstrim::open_target(at.container))
+    };
+    let container = match open_container() {
         Ok(container) => container,
         Err(why) => return refuse(why),
     };
@@ -209,26 +214,26 @@ fn reset_iteration(helper: &crate::fstrim::Helper, at: &ResetTarget<'_>) -> (sto
         Err(why) => return refuse(why),
         Ok(Some(retained)) => {
             return refuse(format!(
-                "an earlier iteration's directory is still in {}: {}; its blocks are not free \
-                 to trim (brokkr clean reclaims it once nothing holds it)",
-                crate::output::path(at.container),
-                retained.to_string_lossy()
+                "an earlier iteration's directory is still in {container_path}: {}; its blocks \
+                 are not free to trim (brokkr clean reclaims it once nothing holds it)",
+                crate::output::path(Path::new(&retained))
             ));
         }
         Ok(None) => {}
     }
     // The iteration as the scanned container holds it, so the directory
     // trimmed through sits in the container whose entries were checked.
-    let target = match crate::fstrim::open_target_at(&container.dir, own, at.dir) {
+    let target = match crate::output::with_absolute_paths(|| {
+        crate::fstrim::open_target_at(&container.dir, own, at.dir)
+    }) {
         Ok(target) => target,
         Err(why) => return refuse(why),
     };
-    match crate::fstrim::open_target(at.container) {
+    match open_container() {
         Ok(now) if (now.dev, now.ino) == (container.dev, container.ino) => {}
         Ok(_) => {
             return refuse(format!(
-                "{} was replaced while the trim was being prepared",
-                crate::output::path(at.container)
+                "{container_path} was replaced while the trim was being prepared"
             ));
         }
         Err(why) => return refuse(why),
@@ -238,8 +243,7 @@ fn reset_iteration(helper: &crate::fstrim::Helper, at: &ResetTarget<'_>) -> (sto
     }
     if container.dev != target.dev {
         return refuse(format!(
-            "the iteration directory is not on the scratch filesystem of {}",
-            crate::output::path(at.container)
+            "the iteration directory is not on the scratch filesystem of {container_path}"
         ));
     }
     let hold = match crate::lockfile::live_hold() {
@@ -1410,7 +1414,9 @@ fn spawn_child(
                     let error = match error {
                         ExactSpawnError::Setup(error) => error,
                         ExactSpawnError::Exec(error) => DevError::Spawn {
-                            program: format!("{} (execute)", program.path.as_path().display()),
+                            program: crate::output::with_absolute_paths(|| {
+                                format!("{} (execute)", crate::output::path(program.path.as_path()))
+                            }),
                             error,
                         },
                     };

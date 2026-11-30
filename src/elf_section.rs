@@ -86,7 +86,7 @@ pub(crate) fn file_stamp(path: &Path) -> Result<Option<BuildStamp>, String> {
         .as_deref()
         .map(BuildStamp::parse)
         .transpose()
-        .map_err(|e| format!("{}: {SECTION}: {e}", path.display()))
+        .map_err(|e| format!("{}: {SECTION}: {e}", crate::output::path(path)))
 }
 
 /// Read the unique stamp's raw bytes so install can verify them exactly.
@@ -96,7 +96,7 @@ pub(crate) fn read_stamp_section(path: &Path) -> Result<Option<Vec<u8>>, String>
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(path)
-        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+        .map_err(|e| format!("cannot open {}: {e}", crate::output::path(path)))?;
     read_stamp_file(&mut file, path)
 }
 
@@ -108,11 +108,11 @@ pub(crate) fn read_stamp_file(
 ) -> Result<Option<Vec<u8>>, String> {
     let metadata = file
         .metadata()
-        .map_err(|e| format!("cannot stat {}: {e}", shown.display()))?;
+        .map_err(|e| format!("cannot stat {}: {e}", crate::output::path(shown)))?;
     if !metadata.is_file() {
-        return Err(format!("{} is not a regular file", shown.display()));
+        return Err(format!("{} is not a regular file", crate::output::path(shown)));
     }
-    read_stamp(file, metadata.len()).map_err(|e| format!("{}: {e}", shown.display()))
+    read_stamp(file, metadata.len()).map_err(|e| format!("{}: {e}", crate::output::path(shown)))
 }
 
 fn read_stamp(reader: &mut (impl Read + Seek), len: u64) -> Result<Option<Vec<u8>>, String> {

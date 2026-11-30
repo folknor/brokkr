@@ -27,26 +27,26 @@ pub(crate) struct Owned {
 /// The canonical path `db` names, creating its directory.
 pub(crate) fn resolve(db: &Path) -> Result<PathBuf, String> {
     if !db.is_absolute() {
-        return Err(format!("--db {} is not an absolute path", db.display()));
+        return Err(format!("--db {} is not an absolute path", crate::output::path(db)));
     }
     let (Some(parent), Some(name)) = (db.parent(), db.file_name()) else {
-        return Err(format!("--db {} does not name a file", db.display()));
+        return Err(format!("--db {} does not name a file", crate::output::path(db)));
     };
     std::fs::create_dir_all(parent)
-        .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        .map_err(|e| format!("cannot create {}: {e}", crate::output::path(parent)))?;
     match std::fs::symlink_metadata(db) {
         Ok(_) => std::fs::canonicalize(db).map_err(|e| {
             format!(
                 "{} cannot be resolved (a link to nothing?): {e}",
-                db.display()
+                crate::output::path(db)
             )
         }),
         Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => {
             let parent = std::fs::canonicalize(parent)
-                .map_err(|e| format!("cannot resolve {}: {e}", parent.display()))?;
+                .map_err(|e| format!("cannot resolve {}: {e}", crate::output::path(parent)))?;
             Ok(parent.join(name))
         }
-        Err(e) => Err(format!("cannot inspect {}: {e}", db.display())),
+        Err(e) => Err(format!("cannot inspect {}: {e}", crate::output::path(db))),
     }
 }
 
@@ -55,18 +55,18 @@ pub(crate) fn own(db: &Path) -> Result<Owned, String> {
     let path = resolve(db)?;
     match std::fs::metadata(&path) {
         Ok(meta) if !meta.is_file() => {
-            return Err(format!("{} is not a regular file", path.display()));
+            return Err(format!("{} is not a regular file", crate::output::path(&path)));
         }
         Ok(meta) if meta.nlink() > 1 => {
             return Err(format!(
                 "{} has {} hard links; another name for it would take its own lock",
-                path.display(),
+                crate::output::path(&path),
                 meta.nlink()
             ));
         }
         Ok(_) => {}
         Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("cannot inspect {}: {e}", path.display())),
+        Err(e) => return Err(format!("cannot inspect {}: {e}", crate::output::path(&path))),
     }
     let mut lock_name = path.file_name().unwrap_or_default().to_owned();
     lock_name.push(".lock");
@@ -83,20 +83,20 @@ pub(crate) fn own(db: &Path) -> Result<Owned, String> {
         .write(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(&lock_path)
-        .map_err(|e| format!("cannot open {}: {e}", lock_path.display()))?;
+        .map_err(|e| format!("cannot open {}: {e}", crate::output::path(&lock_path)))?;
     match lock.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => {
             return Err(format!(
                 "another server holds {} (its lock is {})",
-                path.display(),
-                lock_path.display()
+                crate::output::path(&path),
+                crate::output::path(&lock_path)
             ));
         }
         Err(TryLockError::Error(e)) => {
-            return Err(format!("cannot lock {}: {e}", lock_path.display()));
+            return Err(format!("cannot lock {}: {e}", crate::output::path(&lock_path)));
         }
     }
-    let store = Store::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let store = Store::open(&path).map_err(|e| format!("{}: {e}", crate::output::path(&path)))?;
     Ok(Owned { store, lock, path })
 }

@@ -124,7 +124,9 @@ impl Library {
             &mut library.incomplete,
             &mut |entry, path, module, _| {
                 let source = registry::read_pinned(entry)?;
-                let compiled = lua::load_script(&source, Some(&path.display().to_string()), None);
+                let chunk =
+                    crate::output::with_absolute_paths(|| crate::output::path(path).to_string());
+                let compiled = lua::load_script(&source, Some(&chunk), None);
                 library.modules.insert(
                     module,
                     Module {

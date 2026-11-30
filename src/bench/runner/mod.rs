@@ -1291,12 +1291,14 @@ where
             source.as_bytes().to_vec(),
             declared_in.clone(),
             None,
-            Some(super::InlineLines::of(&bench.name, declared_in, lines)),
+            Some(crate::output::with_absolute_paths(|| {
+                super::InlineLines::of(&bench.name, declared_in, lines)
+            })),
         ),
         BenchScript::File { path, declared_in } => (
             read_script_file(&bench.name, path, declared_in)?,
             path.clone(),
-            Some(path.display().to_string()),
+            Some(crate::output::with_absolute_paths(|| crate::output::path(path).to_string())),
             None,
         ),
     };
@@ -1510,7 +1512,7 @@ impl Attempt<'_> {
             // A label, lossy for a non-UTF-8 root: results print it, and the
             // one reader keying on it, the rounds lockfile baseline, keys
             // within one invocation, where every build shares this root.
-            checkout: self.detection.build_root.as_path().display().to_string(),
+            checkout: self.detection.build_root.as_path().display().to_string(), // display-contract: stored checkout key
             hostname: self.hostname.to_owned(),
             commit: commit.as_str().to_owned(),
             dirty,

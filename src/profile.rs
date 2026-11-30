@@ -2010,7 +2010,7 @@ only = ["own_only"]
             .filters
             .filters
             .iter()
-            .map(|f| (f.kind.as_str(), f.pattern.as_str(), f.origin.display()))
+            .map(|f| (f.kind.as_str(), f.pattern.as_str(), f.origin.display())) // display-contract: filter origin label
             .collect();
         assert_eq!(
             seen,

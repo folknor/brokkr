@@ -293,7 +293,7 @@ fn tail(path: &Path, cap: u64) -> io::Result<Vec<u8>> {
             Ok(None) => {
                 return Err(io::Error::other(format!(
                     "{} is not a regular file",
-                    path.display()
+                    crate::output::path(path)
                 )));
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),

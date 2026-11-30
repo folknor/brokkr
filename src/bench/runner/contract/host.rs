@@ -96,7 +96,7 @@ fn paths(handles: &[Handle]) -> Value {
     Value::List(
         handles
             .iter()
-            .map(|h| Value::Text(h.path().display().to_string()))
+            .map(|h| Value::Text(h.path().display().to_string())) // display-contract: Lua fixture path
             .collect(),
     )
 }
@@ -322,7 +322,7 @@ impl VirtualIteration {
                 declared
                     .stdin
                     .as_ref()
-                    .map(|h| h.path().display().to_string()),
+                    .map(|h| h.path().display().to_string()), // display-contract: Lua fixture path
             ),
             ("stop_at", declared.stop_at.clone()),
             ("hotpath", declared.hotpath.clone()),

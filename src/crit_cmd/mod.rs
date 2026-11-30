@@ -809,7 +809,7 @@ fn prepare_bench(
 ) -> Result<BenchLaunch, DevError> {
     let mut env = vec![(
         stamp::CRITERION_HOME.into(),
-        criterion_home.display().to_string(),
+        criterion_home.display().to_string(), // display-contract: Criterion environment value
     )];
     env.extend(crate::build_purpose::environment::worktree_env(build_root)?);
     let shape = crate::build_purpose::resolve(crate::build_purpose::Request {

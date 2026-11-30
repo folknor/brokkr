@@ -260,7 +260,8 @@ fn open_run_log_with(
         crate::output::detail(&format!("argv: {}", argv.join(" ")));
     }
     if let Ok(cwd) = crate::startup::cwd() {
-        crate::output::detail(&format!("cwd: {}", cwd.display()));
+        let cwd = crate::output::with_absolute_paths(|| crate::output::path(cwd).to_string());
+        crate::output::detail(&format!("cwd: {cwd}"));
     }
 }
 
