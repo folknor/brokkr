@@ -1,14 +1,11 @@
 //! The bench store: every attempted script-bench run, with its iterations,
 //! their children and each child's full sidecar evidence, in one SQLite file.
 //!
-//! Self-contained on purpose: this module reaches only std, rusqlite, serde,
-//! serde_json and xxhash-rust, never the rest of the brokkr crate (a textlint
-//! rule holds it to that) beyond the dependency-free `src/cargo_flags.rs`
-//! it includes by path, so a second binary can include it by path, as the
-//! rustc guard includes the lock probe, and put a network layer in front of
-//! the same document, validation, migration chain and transaction. Path
-//! resolution, directory creation and credential redaction stay with the
-//! caller.
+//! This module reaches only std, rusqlite, serde, serde_json and xxhash-rust.
+//! It includes the shared flag codec and SQLite lifecycle by path so the
+//! results server can serve the same document, validation, migration chain
+//! and transaction. Path resolution, directory creation and credential
+//! redaction stay with the caller.
 //!
 //! Two write kinds, each in one `BEGIN IMMEDIATE` transaction whose request
 //! id is a client uuid: a uuid already stored is answered from what was
@@ -33,7 +30,9 @@ mod marks;
 mod read;
 pub(crate) mod schedule;
 mod schema;
-pub(crate) use schema::SQLITE_POLICIES;
+#[path = "../../sqlite.rs"]
+pub(crate) mod sqlite;
+pub(crate) use sqlite::SQLITE_POLICIES;
 pub(crate) mod search;
 pub mod wire;
 mod write;

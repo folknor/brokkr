@@ -4,6 +4,7 @@
 //! results DB (`.brokkr/results.db`) is stored beside it. Both are gitignored
 //! and linked by result UUID.
 
+#[cfg(test)]
 use std::path::Path;
 
 use super::RunId;
@@ -135,10 +136,28 @@ fn apply_schema(conn: &rusqlite::Connection, version: i64) -> Result<(), DevErro
 // Migrations
 // ---------------------------------------------------------------------------
 
-/// Current sidecar schema version. This database is independently readable
-/// and can exist without results.db, so its steps are local; `db::store` still
-/// owns the version stamp, transaction, and upgrade policy.
 const SIDECAR_VERSION: i64 = 11;
+const SCHEMA: super::store::Schema = super::store::Schema {
+    name: "sidecar.db",
+    application_id: i32::from_be_bytes(*b"BRSC"),
+    version: SIDECAR_VERSION,
+    legacy_version_zero: true,
+    legacy: &[
+        (
+            "sidecar_samples",
+            &["result_uuid", "sample_idx", "timestamp_us"],
+        ),
+        (
+            "sidecar_markers",
+            &["result_uuid", "marker_idx", "timestamp_us", "name"],
+        ),
+        ("sidecar_summary", &["result_uuid", "run_idx"]),
+        (
+            "sidecar_meta",
+            &["result_uuid", "best_run_idx", "total_runs"],
+        ),
+    ],
+};
 
 /// Apply migrations newer than `current`; version checks and stamping are
 /// centralized in `db::store`.
@@ -415,21 +434,27 @@ impl SidecarDb {
     /// Create or migrate a fixture database.
     #[cfg(test)]
     pub fn open(path: &Path) -> Result<Self, DevError> {
-        let conn = super::store::open_read_write(path, "sidecar.db", SIDECAR_VERSION)?;
-        super::store::migrate(&conn, "sidecar.db", SIDECAR_VERSION, apply_schema)?;
-        Ok(Self { conn })
+        let writable = super::store::Writable::create(path)?;
+        Ok(Self {
+            conn: Self::prepare_for_delete(writable)?,
+        })
     }
 
-    pub(crate) fn open_for_delete(path: &Path) -> Result<Self, DevError> {
-        let conn = super::store::open_existing_for_write(path)?;
-        super::store::migrate(&conn, "sidecar.db", SIDECAR_VERSION, apply_schema)?;
-        Ok(Self { conn })
+    pub(super) fn prepare_for_delete(
+        writable: super::store::Writable,
+    ) -> Result<rusqlite::Connection, DevError> {
+        writable.prepare(SCHEMA, "DELETE")?;
+        writable.migrate(SCHEMA, apply_schema)?;
+        Ok(writable.into_connection())
     }
 
-    /// Open the typed history, upgrading older schemas on a private copy.
+    #[cfg(test)]
     pub(crate) fn open_read_only(path: &Path) -> Result<Self, DevError> {
-        let conn =
-            super::store::open_typed_read_only(path, "sidecar.db", SIDECAR_VERSION, apply_schema)?;
+        Self::from_source(super::store::open_read_only(path)?)
+    }
+
+    pub(super) fn from_source(source: rusqlite::Connection) -> Result<Self, DevError> {
+        let conn = super::store::typed_view(source, SCHEMA, apply_schema)?;
         Ok(Self { conn })
     }
 
@@ -993,35 +1018,11 @@ impl SidecarDb {
         rows.collect::<Result<Vec<_>, _>>().map_err(DevError::from)
     }
 
-    /// Delete one canonical session identity, along with any `sidecar_latest`
-    /// pointer rows that resolve to it so `brokkr sidecar dirty` doesn't point
-    /// at a ghost. Equality makes it impossible for a resolved UUID to be
-    /// interpreted as a prefix selection.
-    ///
-    /// Returns the number of `sidecar_summary` rows removed (one per
-    /// (uuid, run_idx) session, i.e. the run count).
-    pub(crate) fn delete_by_run_id(&self, id: &RunId) -> Result<usize, DevError> {
-        let tx = self.conn.unchecked_transaction()?;
-        for (table, column) in [
-            ("sidecar_samples", "result_uuid"),
-            ("sidecar_markers", "result_uuid"),
-            ("sidecar_counters", "result_uuid"),
-            ("sidecar_sink_records", "result_uuid"),
-            ("sidecar_calls", "result_uuid"),
-            ("sidecar_meta", "result_uuid"),
-            ("sidecar_latest", "uuid"),
-        ] {
-            tx.execute(
-                &format!("DELETE FROM {table} WHERE {column} = ?1"),
-                rusqlite::params![id.as_str()],
-            )?;
-        }
-        let removed = tx.execute(
-            "DELETE FROM sidecar_summary WHERE result_uuid = ?1",
-            rusqlite::params![id.as_str()],
-        )?;
-        tx.commit()?;
-        Ok(removed)
+    #[cfg(test)]
+    fn delete_by_run_id(&self, id: &RunId) -> Result<usize, DevError> {
+        super::store::transaction(&self.conn, "BEGIN IMMEDIATE", |conn| {
+            delete_session(conn, &owned_tables(conn, "main")?, id)
+        })
     }
 
     /// Enumerate distinct `result_uuid` values whose prefix matches, sorted.
@@ -1060,14 +1061,63 @@ impl SidecarDb {
         rows.collect::<Result<Vec<_>, _>>().map_err(DevError::from)
     }
 
-    /// Check whether one already resolved identity has sidecar summary rows.
+    /// Check whether one already resolved identity has sidecar data.
     pub(crate) fn has_data_for(&self, id: &RunId) -> Result<bool, DevError> {
         Ok(self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sidecar_summary WHERE result_uuid = ?1)",
+            "SELECT EXISTS(SELECT 1 FROM sidecar_summary WHERE result_uuid = ?1
+               UNION ALL SELECT 1 FROM sidecar_meta WHERE result_uuid = ?1)",
             rusqlite::params![id.as_str()],
             |row| row.get(0),
         )?)
     }
+}
+
+/// The shipped sidecar tables have no parent key and partial histories
+/// can have any subset of records for a UUID. Rebuilding the sample table
+/// to add a foreign key would copy every historical sample. The registry
+/// instead comes from the schema's common result_uuid key and latest alias.
+pub(super) fn owned_tables(
+    conn: &rusqlite::Connection,
+    schema: &str,
+) -> Result<Vec<(String, String)>, DevError> {
+    let mut stmt = conn.prepare(
+        "SELECT t.name, c.name FROM pragma_table_list AS t
+         JOIN pragma_table_xinfo(t.name, t.schema) AS c
+         WHERE t.schema = ?1 AND t.type = 'table'
+           AND ((t.name GLOB 'sidecar_*' AND c.name = 'result_uuid')
+                OR (t.name = 'sidecar_latest' AND c.name = 'uuid'))
+         ORDER BY t.name",
+    )?;
+    let rows = stmt.query_map([schema], |row| {
+        let name: String = row.get(0)?;
+        Ok((name, row.get::<_, String>(1)?))
+    })?;
+    rows.map(|row| {
+        let (name, key) = row?;
+        let table = name.replace('"', "\"\"");
+        let statement = format!("DELETE FROM {schema}.\"{table}\" WHERE {key} = ?1");
+        Ok((name, statement))
+    })
+    .collect()
+}
+
+/// Count captured iterations, with one session for an identity that has
+/// records but no summary. Removing only an alias does not count as data.
+pub(super) fn delete_session(
+    conn: &rusqlite::Connection,
+    tables: &[(String, String)],
+    id: &RunId,
+) -> Result<usize, DevError> {
+    let mut summaries = 0;
+    let mut has_records = false;
+    for (name, sql) in tables {
+        let rows = conn.execute(sql, [id.as_str()])?;
+        if name == "sidecar_summary" {
+            summaries = rows;
+        }
+        has_records |= name != "sidecar_latest" && rows != 0;
+    }
+    Ok(summaries.max(usize::from(has_records)))
 }
 
 #[cfg(test)]
@@ -1476,9 +1526,35 @@ mod tests {
         assert_eq!(calls[1].run_idx, 1);
         assert_eq!(calls[0].stream_drops, u64::MAX);
         assert!(db.query_truncated_runs_for(&id, None).unwrap().is_empty());
+        db.conn.execute(
+            "INSERT INTO sidecar_samples (result_uuid, sample_idx, timestamp_us) VALUES (?1, 0, 500)",
+            [id.as_str()],
+        ).unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO sidecar_markers (result_uuid, marker_idx, timestamp_us, name)
+             VALUES (?1, 0, 500, 'MARK')",
+                [id.as_str()],
+            )
+            .unwrap();
+        db.set_latest("dirty", id.as_str()).unwrap();
         assert_eq!(db.delete_by_run_id(&id).unwrap(), 2);
-        assert!(db.query_calls_for(&id, None).unwrap().is_empty());
-        assert!(db.query_sink_ends_for(&id, None).unwrap().is_empty());
+        let mut schema = db
+            .conn
+            .prepare(
+                "SELECT name FROM sqlite_schema WHERE type = 'table' AND name GLOB 'sidecar_*'",
+            )
+            .unwrap();
+        for table in schema.query_map([], |row| row.get::<_, String>(0)).unwrap() {
+            let table = table.unwrap();
+            let count: i64 = db
+                .conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 0, "{table} kept rows");
+        }
     }
 
     // Every unstored session keeps its rows under its own id: moving the
@@ -1587,6 +1663,7 @@ mod tests {
         let store =
             super::super::RunStore::open_read_only(&path.with_file_name("r.db"), &path).unwrap();
         assert!(store.resolve(super::super::RunRef::Uuid("")).is_err());
+        drop(store);
         assert!(
             db.uuids_matching_prefix("a_c").unwrap().is_empty(),
             "_ is literal"

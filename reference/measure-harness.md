@@ -27,19 +27,36 @@ The plumbing is spread over these modules:
 
 ## Typed history
 
-Typed reads open the source with SQLite's read-only flag. For an older
-schema, `open_typed_read_only` uses SQLite's backup API to copy the
-database into memory and runs the existing migrations there. Results v9
-drops embedded sidecar tables on that copy. `ResultsDb::open_for_delete`
-refuses pre-v9 files with embedded sidecar rows, including partial table
-sets. The split store has no columns for the embedded summary metrics,
-and the embedded writer kept the best-run index only in its console output.
+Typed reads hold read-only snapshots of both files for the query. The
+first file stays pinned while brokkr pins the second. SQLite must acquire
+exclusive locks on every changed file before it can commit a deletion.
+A reader that can't acquire a consistent snapshot reports the SQLite
+error. A typed comparison reads both commits and their children in the
+same snapshot.
+
+For older schemas, `src/db/store.rs` uses SQLite's backup API to copy
+the pinned database into memory and runs the migrations there. Results v9
+drops embedded sidecar tables on that copy. Forced invalidation refuses
+pre-v9 files with embedded sidecar rows, including partial table sets.
+The split store has no columns for the embedded summary metrics, and
+the embedded writer kept the best-run index only in its console output.
 For rows from before UUIDs, both paths derive the same IDs from the stored
 run identity so a preview can select them for deletion.
 
-After a preview finds matching rows, `brokkr invalidate --force` opens the
-existing typed files for writing. It applies any pending migrations to
-those files and deletes the selected results and sidecar sessions.
+Forced invalidation upgrades existing files in place before deleting rows.
+It uses one on-disk connection, attaches the second file when present
+and requires DELETE journaling with FULL synchronization on both. SQLite's
+super-journal makes the whole selection one durable commit across both
+files. Readers refuse a hot journal that needs recovery. A forced
+invalidation can let SQLite recover it before opening the preview again.
+
+The results schema cascades deletions through its foreign keys. The writer
+also deletes direct children whose historical tables lack a cascading
+edge. Sidecar has no parent foreign keys and historical files can hold
+partial sessions. Adding foreign keys would rebuild every sample, so
+the delete discovers sidecar tables by their shared UUID key and includes
+the latest alias. The count includes one session for an identity with
+records but no iteration summaries.
 
 `ResultsDb::insert`, `SidecarDb::store_session` and `SidecarDb::set_latest`
 compile under `cfg(test)` to seed reader and deletion fixtures. Bootstrap
@@ -65,13 +82,21 @@ The results v25-to-v26 migration creates `library_documents`. Current
 readers use the digests on the runs and leave any stored documents intact.
 `brokkr env` reports the space occupied by retained sidecar backups.
 
-## Command history and visual schemas
+## SQLite store lifecycle
 
-Command-history and visual queries also apply schema upgrades on private
-copies. On an older visual store, a pending import from `results.db` runs on
-that copy with the schema upgrade. A writable visual open persists the
-upgrade and any pending import. A query can still persist the initial import
-into a new visual store or finish a pending import on a current schema.
+`src/sqlite.rs` owns the connection policy, checked journal modes and
+migration transactions for the CLI and results server. The existing-file
+open returns absence only when the path is missing. Inspection and SQLite
+errors propagate to the caller. Each store has an application ID and
+recognizes its historical schema by table and column signatures.
+Writable migration records the application ID and version in the same
+transaction. A failed rollback is reported with the error that caused it.
+
+Command-history and visual queries upgrade older schemas on private
+copies. Visual queries also import legacy rows there, even when the
+destination is missing or already on the current schema. Only a writable
+visual command persists the import. A bench warns if it can't read the
+previous command for provenance and still records its start time.
 
 ## Child supervisor
 

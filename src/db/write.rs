@@ -17,34 +17,11 @@ use crate::error::DevError;
 // ---------------------------------------------------------------------------
 
 impl ResultsDb {
-    /// Delete rows for one canonical UUID, using equality rather than the
-    /// prefix API. Children are deleted explicitly before the parent: a
-    /// database created by an older schema can still carry child tables
-    /// without `ON DELETE CASCADE` (`CREATE TABLE IF NOT EXISTS` never
-    /// rewrites them), where relying on the cascade would orphan the rows or,
-    /// with a plain `REFERENCES`, refuse the delete under `foreign_keys=ON`.
-    pub(crate) fn delete_by_uuid(&self, uuid: &RunId) -> Result<usize, DevError> {
-        let tx = self.conn.unchecked_transaction()?;
-        for table in [
-            "run_distribution",
-            "run_iterations",
-            "run_kv",
-            "hotpath_functions",
-            "hotpath_threads",
-        ] {
-            tx.execute(
-                &format!(
-                    "DELETE FROM {table} WHERE run_id IN (SELECT id FROM runs WHERE uuid = ?1)"
-                ),
-                rusqlite::params![uuid.as_str()],
-            )?;
-        }
-        let removed = tx.execute(
-            "DELETE FROM runs WHERE uuid = ?1",
-            rusqlite::params![uuid.as_str()],
-        )?;
-        tx.commit()?;
-        Ok(removed)
+    #[cfg(test)]
+    fn delete_by_uuid(&self, uuid: &RunId) -> Result<usize, DevError> {
+        super::store::transaction(&self.conn, "BEGIN IMMEDIATE", |conn| {
+            delete_result(conn, &legacy_result_children(conn)?, uuid)
+        })
     }
 
     /// Seed a typed result and its children for reader and deletion fixtures.
@@ -58,6 +35,47 @@ impl ResultsDb {
         let short = short_uuid(&uuid);
         Ok((uuid, short))
     }
+}
+
+/// Current child tables cascade. Historical layouts had these same
+/// direct children without a cascading foreign key, so inspect that edge
+/// before supplying the explicit delete for a legacy table.
+pub(super) fn legacy_result_children(
+    conn: &rusqlite::Connection,
+) -> Result<Vec<&'static str>, DevError> {
+    let mut children = Vec::new();
+    for table in [
+        "run_distribution",
+        "run_iterations",
+        "run_kv",
+        "hotpath_functions",
+        "hotpath_threads",
+    ] {
+        let cascades = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_list(?1, 'main')
+             WHERE [table] = 'runs' AND [from] = 'run_id' AND on_delete = 'CASCADE')",
+            [table],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !cascades {
+            children.push(table);
+        }
+    }
+    Ok(children)
+}
+
+pub(super) fn delete_result(
+    conn: &rusqlite::Connection,
+    children: &[&str],
+    uuid: &RunId,
+) -> Result<usize, DevError> {
+    for table in children {
+        conn.execute(
+            &format!("DELETE FROM main.{table} WHERE run_id IN (SELECT id FROM main.runs WHERE uuid = ?1)"),
+            [uuid.as_str()],
+        )?;
+    }
+    Ok(conn.execute("DELETE FROM main.runs WHERE uuid = ?1", [uuid.as_str()])?)
 }
 
 // ---------------------------------------------------------------------------
@@ -720,8 +738,36 @@ mod tests {
         }
     }
 
-    // The index used to be created only by the v0->v1 migration, which a fresh
-    // database never runs.
+    #[test]
+    fn current_result_children_are_covered_by_the_cascade_graph()
+    -> Result<(), crate::error::DevError> {
+        let path = crate::test_scratch::scratch_path("db-write", "cascade_graph");
+        let db = ResultsDb::open(&path)?;
+        let mut graph = db.conn.prepare(
+            "WITH RECURSIVE cascade(name) AS (
+                 SELECT 'runs'
+                 UNION
+                 SELECT t.name FROM cascade AS parent, pragma_table_list AS t
+                 JOIN pragma_foreign_key_list(t.name, 'main') AS fk
+                  ON fk.[table] = parent.name AND fk.on_delete = 'CASCADE'
+                 WHERE t.schema = 'main' AND t.type = 'table'
+             )
+             SELECT DISTINCT t.name FROM pragma_table_list AS t
+             JOIN pragma_table_xinfo(t.name, 'main') AS col
+             WHERE t.schema = 'main' AND t.type = 'table'
+               AND col.name IN ('run_id', 'function_id', 'thread_id')
+               AND t.name NOT IN (SELECT name FROM cascade)",
+        )?;
+        let uncovered = graph
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert!(
+            uncovered.is_empty(),
+            "uncovered result children: {uncovered:?}"
+        );
+        Ok(())
+    }
+
     #[test]
     fn fresh_db_has_uuid_index() {
         let db_path = crate::test_scratch::scratch("db-write", "uuid_index").join("t.db");

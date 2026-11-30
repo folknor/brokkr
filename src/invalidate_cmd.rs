@@ -9,7 +9,6 @@ use std::path::Path;
 use crate::db::paths::{results_db_path, sidecar_db_path};
 use crate::db::{self, RunId, RunSelector, RunStore};
 use crate::error::DevError;
-use crate::output;
 
 pub(crate) fn cmd_invalidate(
     console: &ConsoleSession,
@@ -31,7 +30,22 @@ pub(crate) fn cmd_invalidate(
     // `--force` reopens the source files for deletion.
     let (results_path, sidecar_path) =
         (results_db_path(project_root), sidecar_db_path(project_root));
-    let store = RunStore::open_read_only(&results_path, &sidecar_path)?;
+    let state = crate::clean::layout::ProjectState::new(project_root);
+    let open = || RunStore::open_read_only(&results_path, &sidecar_path);
+    let store = match open() {
+        Err(DevError::Sqlite(ref error))
+            if force
+                && matches!(
+                    error.as_ref(),
+                    rusqlite::Error::SqliteFailure(code, _) if code.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK
+                ) =>
+        {
+            state.existing_store_dir(state.root())?;
+            db::recover(&results_path, &sidecar_path)?;
+            open()?
+        }
+        result => result?,
+    };
     if !store.has_results_db() && !store.has_sidecar_db() {
         console.result_msg("no results.db or sidecar.db found - nothing to invalidate");
         return Ok(());
@@ -66,16 +80,10 @@ pub(crate) fn cmd_invalidate(
     drop(store);
     // Delete only in a real state root: through a linked `.brokkr` the rows
     // would be another tree's.
-    let state = crate::clean::layout::ProjectState::new(project_root);
     state.existing_store_dir(state.root())?;
-    let store = RunStore::open_for_delete(&results_path, &sidecar_path)?;
-    let mut results_removed = 0usize;
-    let mut sidecar_sessions_removed = 0usize;
-    for id in &targets {
-        let deleted = store.delete(id)?;
-        results_removed += deleted.results_rows;
-        sidecar_sessions_removed += deleted.sidecar_sessions;
-    }
+    let deleted = db::delete_runs(&results_path, &sidecar_path, &targets)?;
+    let results_removed = deleted.results_rows;
+    let sidecar_sessions_removed = deleted.sidecar_sessions;
     console.result_msg(&format!(
         "deleted {results_removed} results row(s), {sidecar_sessions_removed} sidecar session(s)",
     ));
@@ -90,6 +98,7 @@ fn preview(
 ) -> Result<(), DevError> {
     console.result_msg(&format!("{} UUID(s) match {descriptor}:", ids.len()));
     for id in ids {
+        // Full UUIDs keep colliding short selectors distinguishable.
         let uuid = id.as_str();
         let results_row = store.result_preview(console, id)?;
         let sidecar_present = store.has_sidecar_data(id)?;
@@ -104,7 +113,7 @@ fn preview(
                     } else {
                         row.mode.as_str()
                     },
-                    output::format_duration_ms(row.elapsed.ms()),
+                    db::format_wall(row.elapsed),
                 )
             }
             None => String::from("(sidecar-only, no results row)"),

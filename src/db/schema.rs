@@ -1,5 +1,6 @@
 //! Database schema, DDL, and connection lifecycle.
 
+#[cfg(test)]
 use std::path::Path;
 
 use super::ResultsDb;
@@ -79,8 +80,6 @@ CREATE INDEX IF NOT EXISTS idx_runs_commit ON runs([commit]);
 CREATE INDEX IF NOT EXISTS idx_runs_command ON runs(command);
 CREATE INDEX IF NOT EXISTS idx_runs_timestamp ON runs(timestamp);
 CREATE INDEX IF NOT EXISTS idx_runs_project ON runs(project);
--- Also created by the v0->v1 migration, which a fresh database never runs;
--- without this line only databases old enough to have migrated had it.
 CREATE INDEX IF NOT EXISTS idx_runs_uuid ON runs(uuid);
 
 -- The *_us columns carry the same statistics in microseconds, NULL for rows
@@ -219,88 +218,92 @@ INSERT INTO runs (\
 // Connection lifecycle
 // ---------------------------------------------------------------------------
 
+const RESULTS_SCHEMA: super::store::Schema = super::store::Schema {
+    name: "results.db",
+    application_id: i32::from_be_bytes(*b"BRRE"),
+    version: migrate::SCHEMA_VERSION,
+    legacy_version_zero: true,
+    legacy: &[
+        (
+            "runs",
+            &[
+                "id",
+                "timestamp",
+                "hostname",
+                "commit",
+                "subject",
+                "command",
+                "elapsed_ms",
+            ],
+        ),
+        // Visual tables formerly shared this file and could stamp it v1.
+        (
+            "mechanical_runs",
+            &["run_id", "timestamp", "commit", "dirty"],
+        ),
+        ("snapshot_runs", &["run_id", "timestamp", "commit", "dirty"]),
+    ],
+};
+
 impl ResultsDb {
     /// Create or migrate a fixture database.
     #[cfg(test)]
     pub fn open(path: &Path) -> Result<Self, DevError> {
-        let conn = super::store::open_read_write(path, "results.db", migrate::SCHEMA_VERSION)?;
-        super::store::migrate(&conn, "results.db", migrate::SCHEMA_VERSION, apply_schema)?;
-        Ok(Self { conn })
+        let writable = super::store::Writable::create(path)?;
+        writable.prepare(RESULTS_SCHEMA, "DELETE")?;
+        writable.migrate(RESULTS_SCHEMA, apply_schema)?;
+        Ok(Self {
+            conn: writable.into_connection(),
+        })
     }
 
-    pub(crate) fn open_for_delete(path: &Path) -> Result<Self, DevError> {
-        let conn = super::store::open_existing_for_write(path)?;
-        super::store::migrate(
-            &conn,
-            "results.db",
-            migrate::SCHEMA_VERSION,
-            |conn, version| {
-                // The split store has no home for the embedded summary's
-                // payload. Keep the source recoverable, including partial
-                // stores whose remaining tables v9 would leave unrecognized.
-                if version < 9 {
-                    for table in ["sidecar_samples", "sidecar_markers", "sidecar_summary"] {
-                        if super::store::table_exists(conn, table)?
-                            && conn.query_row(
-                                &format!("SELECT EXISTS(SELECT 1 FROM {table})"),
-                                [],
-                                |row| row.get::<_, bool>(0),
-                            )?
-                        {
-                            return Err(DevError::Database(
-                                "cannot invalidate results.db with legacy embedded sidecar data"
-                                    .into(),
-                            ));
-                        }
+    pub(super) fn prepare_for_delete(
+        writable: super::store::Writable,
+    ) -> Result<rusqlite::Connection, DevError> {
+        writable.prepare(RESULTS_SCHEMA, "DELETE")?;
+        writable.migrate(RESULTS_SCHEMA, |conn, version| {
+            // The split store has no home for the embedded summary's
+            // payload. Keep the source recoverable, including partial
+            // stores whose remaining tables v9 would leave unrecognized.
+            if version < 9 {
+                let tables = ["sidecar_samples", "sidecar_markers", "sidecar_summary"];
+                for table in tables {
+                    if super::store::table_exists(conn, table)?
+                        && conn.query_row(
+                            &format!("SELECT EXISTS(SELECT 1 FROM {table})"),
+                            [],
+                            |row| row.get::<_, bool>(0),
+                        )?
+                    {
+                        return Err(DevError::Database(
+                            "cannot invalidate results.db with legacy embedded sidecar data".into(),
+                        ));
                     }
                 }
-                apply_history_schema(conn, version)
-            },
-        )?;
-        Ok(Self { conn })
+            }
+            apply_schema(conn, version)
+        })?;
+        Ok(writable.into_connection())
     }
 
-    /// Open the typed history, upgrading older schemas on a private copy.
+    #[cfg(test)]
+    pub(crate) fn open_for_delete(path: &Path) -> Result<Self, DevError> {
+        let writable =
+            super::store::Writable::existing(path)?.ok_or_else(|| super::store::missing(path))?;
+        Ok(Self {
+            conn: Self::prepare_for_delete(writable)?,
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn open_read_only(path: &Path) -> Result<Self, DevError> {
-        let conn = super::store::open_typed_read_only(
-            path,
-            "results.db",
-            migrate::SCHEMA_VERSION,
-            apply_history_schema,
-        )?;
+        Self::from_source(super::store::open_read_only(path)?)
+    }
+
+    pub(super) fn from_source(source: rusqlite::Connection) -> Result<Self, DevError> {
+        let conn = super::store::typed_view(source, RESULTS_SCHEMA, apply_schema)?;
         Ok(Self { conn })
     }
-}
-
-fn apply_history_schema(conn: &rusqlite::Connection, version: i64) -> Result<(), DevError> {
-    if super::store::table_exists(conn, "runs")? {
-        let has_uuid = super::store::column_exists(conn, "runs", "uuid")?;
-        if version < 1 || !has_uuid {
-            if !has_uuid {
-                conn.execute_batch("ALTER TABLE runs ADD COLUMN uuid TEXT")?;
-            }
-            // A snapshot cannot persist the IDs the original backfill would
-            // generate. Use the same stable IDs on repeated reads and on the
-            // forced-delete reopen, including a legacy file stamped v1.
-            let mut select = conn.prepare(
-                "SELECT id, printf('%lld:%Q:%Q:%Q:%Q:%Q:%lld',
-                                   id, timestamp, hostname, [commit], subject, command, elapsed_ms)
-                 FROM runs WHERE uuid IS NULL",
-            )?;
-            let rows = select
-                .query_map([], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut update = conn.prepare("UPDATE runs SET uuid = ?1 WHERE id = ?2")?;
-            for (id, identity) in rows {
-                let hash = xxhash_rust::xxh3::xxh3_128(identity.as_bytes());
-                let uuid = format!("{hash:032x}");
-                update.execute(rusqlite::params![uuid, id])?;
-            }
-        }
-    }
-    apply_schema(conn, version)
 }
 
 fn apply_schema(conn: &rusqlite::Connection, version: i64) -> Result<(), DevError> {

@@ -941,12 +941,14 @@ frozen-step test pins each shipped step's text by digest.
 
 Sample columns are spelled out in the step that adds them. A test holds
 them to the store's sample fields and those to the sidecar's, so a new
-`/proc` field needs a new step. A writable open checks the stamp and any
-unstamped schema in one snapshot before requesting WAL. It refuses a newer
-or negative stamp. For an unstamped file it refuses schema entries whose
-names fall outside the SQL `LIKE 'sqlite_%'` pattern. The migration
-transaction repeats those checks before applying pending steps.
-Tables are `STRICT`, and the checks that tie an outcome to its result,
+`/proc` field needs a new step. A writable open validates the application
+ID, version and historical schema as described in
+[SQLite store lifecycle](measure-harness.md#sqlite-store-lifecycle). It
+requires WAL and records the application ID with the migration stamp.
+An older bench store reached by a query upgrades through an existing-file
+write connection before reopening read-only.
+
+Tables are `STRICT`. The checks that tie an outcome to its result,
 failure and verdict columns are in the schema as well as in validation.
 
 The stored schedule reader expands a flat build list into one row per

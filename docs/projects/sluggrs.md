@@ -67,5 +67,6 @@ approval that left a staging file.
 ## Snapshot store
 
 brokkr keeps sluggrs snapshot runs, results and local approval history in
-`.brokkr/sluggrs-visual.db`. On first open it imports any existing snapshot
-rows from `.brokkr/results.db`. `brokkr clean` never removes the store.
+`.brokkr/sluggrs-visual.db`. See the
+[visual command reference](../commands/visual.md) for how legacy rows
+are read. `brokkr clean` keeps the store.

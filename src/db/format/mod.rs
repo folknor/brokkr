@@ -27,6 +27,7 @@ pub use dataset::DatasetMatcher;
 pub use details::format_details;
 pub use single::format_single_result;
 pub use table::format_table;
+pub(crate) use table::format_wall;
 
 /// A stored row with neutral defaults, for the view tests: only the fields a
 /// pairing or label question turns on are arguments.

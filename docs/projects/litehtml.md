@@ -11,9 +11,9 @@ are documented in `brokkr man visual`.
 ## Visual store
 
 brokkr keeps litehtml's visual runs, results and approvals in
-`.brokkr/litehtml-visual.db`. On first open it imports any existing
-litehtml rows from `.brokkr/results.db`. `brokkr clean` never removes the
-store.
+`.brokkr/litehtml-visual.db`. See the
+[visual command reference](../commands/visual.md) for how legacy rows
+are read. `brokkr clean` keeps the store.
 
 Each scored result records the width it was measured at and the Chrome
 reference it was scored against, and each approval records its width. Rows

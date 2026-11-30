@@ -7,7 +7,9 @@
 
 use std::path::Path;
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
+
+use super::sqlite::{self, Schema, Writable};
 
 use super::StoreError;
 
@@ -404,183 +406,71 @@ pub(super) const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16,
 ];
 
-crate::policy::declare! {
-    SQLITE_POLICIES in "src/bench/store/schema.rs" {
-        const BUSY_TIMEOUT: Seconds = 5;
-        "Bench SQLite busy wait";
+fn schema() -> Schema {
+    Schema {
+        name: "bench store",
+        application_id: i32::from_be_bytes(*b"BRBE"),
+        version: i64::try_from(MIGRATIONS.len()).unwrap_or(i64::MAX),
+        legacy_version_zero: false,
+        legacy: &[(
+            "runs",
+            &["id", "uuid", "format", "project", "bench", "config_digest"],
+        )],
     }
 }
-const EXISTING_WRITE: OpenFlags = OpenFlags::SQLITE_OPEN_READ_WRITE
-    .union(OpenFlags::SQLITE_OPEN_URI)
-    .union(OpenFlags::SQLITE_OPEN_NO_MUTEX);
 
-/// The schema version this code writes.
-pub(super) fn schema_version() -> i64 {
-    i64::try_from(MIGRATIONS.len()).unwrap_or(i64::MAX)
-}
-
-/// Open the store at `path`, creating the file (not its directory), and bring
-/// it to [`schema_version`]. Refused: a store newer than this code or stamped
-/// negative, a file
-/// with tables but no version stamp (not this store's), and a filesystem
-/// where WAL does not take.
 pub(super) fn open(path: &Path) -> Result<Connection, StoreError> {
-    let conn = Connection::open_with_flags(path, EXISTING_WRITE | OpenFlags::SQLITE_OPEN_CREATE)?;
-    prepare_writable(conn, path)
+    prepare_writable(Writable::create(path)?)
 }
 
-/// Open an existing store for writing, never creating its file: `None` only
-/// when opening failed and the file is confirmed missing. A failure after
-/// the file opened (a newer stamp, a migration) is that failure, whatever
-/// became of the file since.
 pub(super) fn open_existing(path: &Path) -> Result<Option<Connection>, StoreError> {
-    connect_existing(path, EXISTING_WRITE)?
-        .map(|conn| prepare_writable(conn, path))
-        .transpose()
+    Writable::existing(path)?.map(prepare_writable).transpose()
 }
 
-/// Open without CREATE and distinguish an absent file from an open failure.
-fn connect_existing(path: &Path, flags: OpenFlags) -> Result<Option<Connection>, StoreError> {
-    match Connection::open_with_flags(path, flags) {
-        Ok(conn) => Ok(Some(conn)),
-        Err(error) => match std::fs::metadata(path) {
-            Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(other) => Err(StoreError::Failed(format!(
-                "{} cannot be read: {other}",
-                path.display() // display-contract: standalone store error text
-            ))),
-            Ok(_) => Err(error.into()),
-        },
-    }
-}
-
-/// Prepare the connection the caller already opened. The caller owns any
-/// file-level coordination. Local readers and writers can open the same
-/// file concurrently and serialize schema changes through SQLite.
-fn prepare_writable(conn: Connection, path: &Path) -> Result<Connection, StoreError> {
-    conn.busy_timeout(BUSY_TIMEOUT)?;
-    conn.pragma_update(None, "foreign_keys", true)?;
-    // Read the stamp and any unstamped schema in one snapshot. Release it
-    // before requesting WAL, which SQLite cannot enable in a transaction.
-    let snapshot = conn.unchecked_transaction()?;
-    check_schema(&snapshot)?;
-    snapshot.commit()?;
-    let mode: String =
-        conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
-    if !mode.eq_ignore_ascii_case("wal") {
-        return Err(StoreError::Refused(format!(
-            "{} cannot use WAL (journal mode stayed {mode}); the store must be on a local filesystem",
-            path.display() // display-contract: standalone store error text
-        )));
-    }
-    migrate(&conn)?;
-    Ok(conn)
-}
-
-/// Open an existing store for reading, never creating its file: `None` when
-/// there is no file at `path`. A store on an older schema is migrated first,
-/// through a writable connection that may not create the file, then reopened
-/// read-only; a newer or negative stamp and a file with tables but no stamp
-/// are refused, as [`open`] refuses them. SQLite may still make the `-wal`
-/// and `-shm` files a WAL read needs.
-pub(super) fn open_read_only(path: &Path) -> Result<Option<Connection>, StoreError> {
-    let read_only = || -> Result<Option<Connection>, StoreError> {
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_URI
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let Some(conn) = connect_existing(path, flags)? else {
-            return Ok(None);
-        };
-        conn.busy_timeout(BUSY_TIMEOUT)?;
-        conn.pragma_update(None, "query_only", true)?;
-        Ok(Some(conn))
-    };
-    let Some(conn) = read_only()? else {
-        return Ok(None);
-    };
-    if refuse_newer(&conn)? == schema_version() {
-        return Ok(Some(conn));
-    }
-    drop(conn);
-    // A first results command can upgrade local history before any publisher
-    // runs. Keep that behavior, with a no-create open so a vanished file is
-    // an error here.
-    let writable = Connection::open_with_flags(path, EXISTING_WRITE)?;
-    drop(prepare_writable(writable, path)?);
-    read_only()?
-        .ok_or_else(|| {
-            StoreError::Failed(format!(
-                "{} vanished after migration",
-                path.display() // display-contract: standalone store error text
-            ))
-        })
-        .map(Some)
-}
-
-fn user_version(conn: &Connection) -> Result<i64, StoreError> {
-    Ok(conn.pragma_query_value(None, "user_version", |row| row.get(0))?)
-}
-
-fn refuse_newer(conn: &Connection) -> Result<i64, StoreError> {
-    let current = user_version(conn)?;
-    let known = schema_version();
-    if current > known {
-        return Err(StoreError::Refused(format!(
-            "schema version {current} is newer than this brokkr knows ({known}); upgrade brokkr"
-        )));
-    }
-    if current < 0 {
-        return Err(StoreError::Refused(format!(
-            "schema version {current} is no version of the bench store"
-        )));
-    }
-    Ok(current)
-}
-
-/// Check the version and look for foreign schema entries in the same snapshot.
-fn check_schema(conn: &Connection) -> Result<i64, StoreError> {
-    let current = refuse_newer(conn)?;
-    if current == 0 {
-        // Keep the shipped LIKE predicate. Escaping its underscore would
-        // also reject previously accepted schemas with names like sqliteX.
-        let tables: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",
-            [],
-            |row| row.get(0),
-        )?;
-        if tables > 0 {
-            return Err(StoreError::Refused(
-                "the file holds tables but no schema version; it is not a bench store".to_owned(),
-            ));
-        }
-    }
-    Ok(current)
-}
-
-/// Apply the pending steps under one `BEGIN IMMEDIATE`, the stamp re-read
-/// inside it so two first writers cannot both plan from a stale one.
-fn migrate(conn: &Connection) -> Result<(), StoreError> {
-    if refuse_newer(conn)? == schema_version() {
-        return Ok(());
-    }
-    conn.execute_batch("BEGIN IMMEDIATE")?;
-    let applied = (|| {
-        let current = check_schema(conn)?;
-        let start = usize::try_from(current).unwrap_or(usize::MAX);
+fn prepare_writable(writable: Writable) -> Result<Connection, StoreError> {
+    let schema = schema();
+    writable.prepare(schema, "WAL")?;
+    writable.migrate(schema, |conn, version| {
+        let start = usize::try_from(version).unwrap_or(usize::MAX);
         for step in MIGRATIONS.iter().skip(start) {
             conn.execute_batch(step)?;
         }
-        conn.pragma_update(None, "user_version", schema_version())?;
-        Ok(())
-    })();
-    if let Err(error) = applied {
-        // The original error is the one worth reporting.
-        conn.execute_batch("ROLLBACK").ok();
-        return Err(error);
+        Ok::<(), StoreError>(())
+    })?;
+    Ok(writable.into_connection())
+}
+
+/// Older bench history upgrades on disk through an explicit existing-file
+/// write capability. Ordinary queries on the current schema stay read-only.
+pub(super) fn open_read_only(path: &Path) -> Result<Option<Connection>, StoreError> {
+    let schema = schema();
+    let Some(conn) = sqlite::read_existing(path)? else {
+        return Ok(None);
+    };
+    if sqlite::transaction(&conn, "BEGIN", |conn| schema.inspect(conn))?.version == schema.version {
+        return Ok(Some(conn));
     }
-    if let Err(error) = conn.execute_batch("COMMIT") {
-        conn.execute_batch("ROLLBACK").ok();
-        return Err(error.into());
+    drop(conn);
+    let missing = || {
+        StoreError::Failed(format!(
+            "{} vanished during migration",
+            path.display() // display-contract: standalone store error text
+        ))
+    };
+    let writable = Writable::existing(path)?.ok_or_else(missing)?;
+    drop(prepare_writable(writable)?);
+    let conn = sqlite::read_existing(path)?.ok_or_else(missing)?;
+    sqlite::transaction(&conn, "BEGIN", |conn| schema.inspect(conn))?;
+    Ok(Some(conn))
+}
+
+impl From<sqlite::Error> for StoreError {
+    fn from(error: sqlite::Error) -> Self {
+        match error {
+            sqlite::Error::Foreign(message) | sqlite::Error::Invalid(message) => {
+                Self::Refused(message)
+            }
+            other => Self::Failed(other.to_string()),
+        }
     }
-    Ok(())
 }

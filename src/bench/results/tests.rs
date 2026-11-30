@@ -190,8 +190,7 @@ fn a_read_only_open_creates_nothing_and_refuses_what_a_writer_refuses() {
         .unwrap();
     assert!(BenchReader::at(&newer, "pbfhogg").is_err());
 
-    // A foreign file stamped with the current version opens, and its first
-    // query fails naming the file.
+    // A version stamp alone cannot identify a bench store.
     let current: i64 = Store::open(&path.with_file_name("current.db"))
         .unwrap()
         .conn()
@@ -202,11 +201,7 @@ fn a_read_only_open_creates_nothing_and_refuses_what_a_writer_refuses() {
         .unwrap()
         .pragma_update(None, "user_version", current)
         .unwrap();
-    let error = BenchReader::at(&stamped, "pbfhogg")
-        .unwrap()
-        .unwrap()
-        .has_runs()
-        .unwrap_err();
+    let error = BenchReader::at(&stamped, "pbfhogg").err().unwrap();
     assert!(error.to_string().contains("stamped.db"), "{error}");
 
     // An empty file at version 0 is migrated in place, then read.

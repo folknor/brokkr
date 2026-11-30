@@ -56,20 +56,6 @@ Reported by: bench, results-server-and-stores, host-fs-output.
 
 ## Typed stores and history
 
-## STORE-021 - SQLite lifecycle rules have two implementations
-
-Sites: `src/db/store.rs`, `src/bench/store/schema.rs`, `src/db/migrate.rs`, `src/db/run_store.rs`, `src/history.rs`, `src/history_cmd.rs`, `src/visual/db.rs`.
-Typed stores and the bench store each own the busy timeout, foreign keys, WAL, schema stamps, migration transactions and rollback. Bench verifies WAL, refuses negative versions and tests for an unstamped foreign schema. The typed helper only asks for WAL and accepts any version below its maximum, so a foreign DB with a plausible `user_version` can receive DDL. Neither stamps an application identity, and results has a litehtml-stamp exception. Typed `RunStore` and history use `Path::exists`, so an inaccessible path reads as no history. History resolves the data root twice and classifies "environmental" failures from English substrings, then skips recording. Bench provenance discards history errors. Both engines discard rollback failure. The visual opener can create, migrate or resume a legacy import, and the import materialises tables and inserts with foreign keys off. The read-only migration defect is in `bugs.md`.
-Enforcement: shared connection and migration machinery with application identity, one open-existing result (absent, inaccessible, foreign, invalid), and an explicit write capability for migration.
-Reported by: results-server-and-stores, visual-projects, worktree-clean-git-deps.
-
-## STORE-022 - The two typed files have no common transaction
-
-Sites: `src/db/run_store.rs`, `src/invalidate_cmd.rs`, `src/db/compare.rs`, `src/db/write.rs`, `src/db/sidecar.rs`.
-A delete can commit results, fail on sidecar, stop partway through a set and never print the counts already committed. Other readers can see that partial state, and preview duplicates the eight-byte slicing and prints elapsed ms. Typed compare reads A, B and children independently. Results deletes legacy children by hand because early schemas lack cascade, sidecar keeps its own child list and alias deletion, and sidecar deletion counts summary rows, so metadata-only ids delete with a count of zero.
-Enforcement: import typed history into one owned store, or a durable recovery record with defined reader snapshots. Schema coverage tests from the foreign-key graph.
-Reported by: results-server-and-stores, worktree-clean-git-deps.
-
 ## STORE-028 - Results write roots can escape their owner
 
 Sites: `src/clean/layout.rs`, `src/user_dirs.rs`, `src/db/run_store.rs`, `src/bin/results_server/owner.rs`.

@@ -125,10 +125,13 @@ image of an animated PNG.
 
 ## litehtml visual store
 
-The litehtml visual tables live in `.brokkr/litehtml-visual.db`. On first
-open, brokkr imports existing `mechanical_*` rows from `.brokkr/results.db`
-through the one-time import in `src/visual/db.rs`. `results.db` keeps its own
-schema version, owned by `ResultsDb`.
+The litehtml visual tables live in `.brokkr/litehtml-visual.db`.
+`src/visual/db.rs` imports the historical `mechanical_*` rows from
+`.brokkr/results.db` through a read-only attachment. SQLite copies rows
+in source order within the import transaction. Foreign-key enforcement
+pauses for this copy so a partial historical store can retain result
+rows whose run rows are absent. `ResultsDb` owns the source schema version.
+[SQLite store lifecycle](measure-harness.md#sqlite-store-lifecycle).
 
 The `mechanical_runs.completed` column has three states:
 
@@ -176,8 +179,8 @@ The sluggrs code is split across these modules:
   live goes through that helper.
 - **`src/sluggrs/db.rs`**: the sluggrs adapter for its versioned snapshot
   store. Snapshot tables live in `.brokkr/sluggrs-visual.db`, and brokkr
-  imports existing `snapshot_*` rows from `.brokkr/results.db` on first open,
-  through the same one-time import in `src/visual/db.rs`.
+  imports historical `snapshot_*` rows from `.brokkr/results.db` through
+  the same import in `src/visual/db.rs` that litehtml uses.
 - **`src/sluggrs/inputs.rs`** fingerprints resolved dimensions, scoring
   settings, and ordered required and optional fonts. It hashes the font
   path bytes and reads the files through the same paths passed to the

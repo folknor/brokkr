@@ -1,174 +1,118 @@
-//! Shared SQLite connection and schema-version policy for brokkr stores.
+//! Typed store diagnostics and private migration snapshots.
 
 use std::path::Path;
-use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 
+use crate::bench::store::sqlite::Error;
+pub(crate) use crate::bench::store::sqlite::{
+    Schema, Writable, column_exists, query_only, read_existing, set_journal_mode, table_exists,
+    transaction,
+};
 use crate::error::DevError;
 
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Check whether a SQLite table exists, preserving inspection errors for the
-/// caller instead of interpreting them as absence.
-pub(crate) fn table_exists(conn: &Connection, table: &str) -> Result<bool, DevError> {
-    let count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
-        [table],
-        |row| row.get(0),
-    )?;
-    Ok(count > 0)
-}
-
-/// Check whether a SQLite table has a column, preserving inspection errors
-/// for the caller instead of interpreting them as absence.
-pub(crate) fn column_exists(
-    conn: &Connection,
-    table: &str,
-    column: &str,
-) -> Result<bool, DevError> {
-    let quoted_table = format!("\"{}\"", table.replace('"', "\"\""));
-    // `table_xinfo` also sees generated columns.
-    let mut stmt = conn.prepare(&format!("PRAGMA table_xinfo({quoted_table})"))?;
-    let columns = stmt
-        .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(columns.iter().any(|name| name == column))
-}
-
-/// Open a database for a store that may create or migrate data.
-pub(crate) fn open_read_write(
-    path: &Path,
-    store_name: &str,
-    schema_version: i64,
-) -> Result<Connection, DevError> {
-    let conn = Connection::open(path)?;
-    configure_connection(&conn)?;
-    let current: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    ensure_supported_version(store_name, current, schema_version)?;
-    conn.pragma_update(None, "journal_mode", "WAL")?;
-    Ok(conn)
-}
-
-/// Open an existing database without any operation that can change its file.
-pub(crate) fn open_read_only(path: &Path) -> Result<Connection, DevError> {
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    configure_connection(&conn)?;
-    conn.pragma_update(None, "query_only", true)?;
-    Ok(conn)
-}
-
-/// Apply a store's migrations and schema under one transaction, with this
-/// module as the sole owner of its `user_version` stamp.
-pub(crate) fn migrate(
-    conn: &Connection,
-    store_name: &str,
-    schema_version: i64,
-    apply: impl FnOnce(&Connection, i64) -> Result<(), DevError>,
-) -> Result<(), DevError> {
-    let current: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    ensure_supported_version(store_name, current, schema_version)?;
-    if current == schema_version {
-        return Ok(());
-    }
-
-    // Reserve the write lock before reading the version. Two first writers
-    // must not both plan migrations from the same stale stamp.
-    conn.execute_batch("BEGIN IMMEDIATE")?;
-    let migration = (|| {
-        let current: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        ensure_supported_version(store_name, current, schema_version)?;
-        if current < schema_version {
-            apply(conn, current)?;
-            conn.pragma_update(None, "user_version", schema_version)?;
+impl From<Error> for DevError {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Inaccessible(path, source) => {
+                Self::io_at("cannot access database", &path, source)
+            }
+            Error::Sqlite(source) => source.into(),
+            other => Self::Database(other.to_string()),
         }
-        Ok::<(), DevError>(())
-    })();
-    if let Err(error) = migration {
-        // The original error is the one worth reporting; a failed rollback
-        // leaves the connection to be dropped.
-        conn.execute_batch("ROLLBACK").ok();
-        return Err(error);
     }
-    if let Err(error) = conn.execute_batch("COMMIT") {
-        // The original error is the one worth reporting; a failed rollback
-        // leaves the connection to be dropped.
-        conn.execute_batch("ROLLBACK").ok();
-        return Err(error.into());
-    }
+}
+
+#[cfg(test)]
+pub(crate) fn open_read_only(path: &Path) -> Result<Connection, DevError> {
+    read_existing(path)?.ok_or_else(|| missing(path))
+}
+
+#[cfg(test)]
+pub(crate) fn missing(path: &Path) -> DevError {
+    DevError::io_at(
+        "database disappeared",
+        path,
+        std::io::Error::from(std::io::ErrorKind::NotFound),
+    )
+}
+
+/// Pin the database at its first read and hold the snapshot until close.
+pub(crate) fn pin(conn: &Connection) -> Result<(), DevError> {
+    conn.execute_batch("BEGIN")?;
+    conn.query_row("SELECT COUNT(*) FROM main.sqlite_schema", [], |_| Ok(()))?;
     Ok(())
 }
 
-/// Bring an older typed store up to the reader's schema on a private copy.
-pub(crate) fn open_typed_read_only(
-    path: &Path,
-    store_name: &str,
-    schema_version: i64,
+pub(crate) fn read_view(
+    source: Connection,
+    schema: Schema,
+    needs_copy: impl FnOnce(&Connection) -> Result<bool, DevError>,
     apply: impl FnOnce(&Connection, i64) -> Result<(), DevError>,
-) -> Result<Connection, DevError> {
-    open_read_only_with_snapshot(path, store_name, schema_version, |snapshot| {
-        migrate(snapshot, store_name, schema_version, apply)
-    })
-}
-
-/// Open the current schema read-only, or prepare an older schema on a
-/// private copy before making that connection query-only.
-pub(crate) fn open_read_only_with_snapshot(
-    path: &Path,
-    store_name: &str,
-    schema_version: i64,
     prepare: impl FnOnce(&Connection) -> Result<(), DevError>,
 ) -> Result<Connection, DevError> {
-    let source = open_read_only(path)?;
-    let current: i64 = source.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    ensure_supported_version(store_name, current, schema_version)?;
-    if current == schema_version {
+    if source.is_autocommit() {
+        pin(&source)?;
+    }
+    if schema.inspect(&source)?.version == schema.version && !needs_copy(&source)? {
         return Ok(source);
     }
 
-    let mut snapshot = Connection::open_in_memory()?;
+    let snapshot = copy(&source, schema.name)?;
+    snapshot.migrate(schema, apply)?;
+    prepare(snapshot.connection())?;
+    Ok(query_only(snapshot.into_connection())?)
+}
+
+pub(crate) fn typed_view(
+    source: Connection,
+    schema: Schema,
+    apply: impl FnOnce(&Connection, i64) -> Result<(), DevError>,
+) -> Result<Connection, DevError> {
+    read_view(source, schema, |_| Ok(false), apply, |_| Ok(()))
+}
+
+fn copy(source: &Connection, name: &str) -> Result<Writable, DevError> {
     // SQLite cannot change an in-memory destination's page size during backup.
+    let mut snapshot = Connection::open_in_memory()?;
     let page_size: i64 = source.pragma_query_value(None, "page_size", |row| row.get(0))?;
     snapshot.pragma_update(None, "page_size", page_size)?;
     snapshot.pragma_update(None, "temp_store", "MEMORY")?;
     {
-        let backup = rusqlite::backup::Backup::new(&source, &mut snapshot)?;
+        let backup = rusqlite::backup::Backup::new(source, &mut snapshot)?;
         if backup.step(-1)? != rusqlite::backup::StepResult::Done {
             return Err(DevError::Database(format!(
-                "could not finish snapshot of {store_name}: {}",
-                crate::output::path(path)
+                "could not finish snapshot of {name}"
             )));
         }
     }
-    drop(source);
-    configure_connection(&snapshot)?;
-    prepare(&snapshot)?;
-    snapshot.pragma_update(None, "query_only", true)?;
-    Ok(snapshot)
+    Ok(Writable::from_backup(snapshot)?)
 }
 
-/// Open for deletion without creating a database if the path disappears.
-pub(crate) fn open_existing_for_write(path: &Path) -> Result<Connection, DevError> {
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    configure_connection(&conn)?;
-    Ok(conn)
-}
-
-fn configure_connection(conn: &Connection) -> Result<(), DevError> {
-    conn.busy_timeout(BUSY_TIMEOUT)?;
-    conn.pragma_update(None, "foreign_keys", true)?;
-    Ok(())
-}
-
-fn ensure_supported_version(
-    store_name: &str,
-    current: i64,
-    schema_version: i64,
+/// Use byte-preserving file URIs so ATTACH can require existing-file access,
+/// even when the connection's own open flags would allow CREATE.
+pub(crate) fn attach(
+    conn: &Connection,
+    path: &Path,
+    schema: &str,
+    mode: &str,
 ) -> Result<(), DevError> {
-    if current > schema_version {
-        return Err(DevError::Database(format!(
-            "{store_name} schema version {current} is newer than this brokkr supports ({schema_version}); upgrade brokkr before opening this store"
-        )));
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+
+    let path = std::path::absolute(path)?;
+    let mut uri = String::from("file:");
+    for &byte in path.as_os_str().as_encoded_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'-' | b'_') {
+            uri.push(char::from(byte));
+        } else {
+            uri.push('%');
+            uri.push(char::from(HEX[usize::from(byte >> 4)]));
+            uri.push(char::from(HEX[usize::from(byte & 15)]));
+        }
     }
+    conn.execute(
+        "ATTACH DATABASE ?1 AS ?2",
+        [format!("{uri}?mode={mode}"), schema.to_owned()],
+    )?;
     Ok(())
 }

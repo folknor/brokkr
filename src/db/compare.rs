@@ -47,11 +47,18 @@ impl ResultsDb {
             "SELECT {SELECT_COLS} FROM runs WHERE {} ORDER BY command, mode, id DESC",
             clauses.join(" AND ")
         );
-        let mut rows_a = query_commit_filtered(console, &self.conn, &sql, a, &params)?;
-        let mut rows_b = query_commit_filtered(console, &self.conn, &sql, b, &params)?;
-        for row in rows_a.iter_mut().chain(rows_b.iter_mut()) {
-            load_children(&self.conn, row)?;
+        let read = |conn: &rusqlite::Connection| {
+            let mut rows_a = query_commit_filtered(console, conn, &sql, a, &params)?;
+            let mut rows_b = query_commit_filtered(console, conn, &sql, b, &params)?;
+            for row in rows_a.iter_mut().chain(rows_b.iter_mut()) {
+                load_children(conn, row)?;
+            }
+            Ok((rows_a, rows_b))
+        };
+        if self.conn.is_autocommit() {
+            super::store::transaction(&self.conn, "BEGIN", read)
+        } else {
+            read(&self.conn)
         }
-        Ok((rows_a, rows_b))
     }
 }

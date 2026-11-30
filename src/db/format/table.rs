@@ -304,7 +304,7 @@ fn append_table_row(out: &mut String, row: &StoredRow, w: &TableWidths, matcher:
 /// single-result block and a `--compare` column never disagree about the same
 /// run. Preferring microseconds is what keeps a sub-millisecond run - a
 /// nidhogg API query, a sluggrs region - from printing as `0 ms`.
-pub(super) fn format_wall(wall: Wall) -> String {
+pub(crate) fn format_wall(wall: Wall) -> String {
     format!("{} ms", format_wall_value(wall))
 }
 

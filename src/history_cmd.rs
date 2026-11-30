@@ -61,16 +61,11 @@ pub(crate) fn record_history(
     exit_code: i32,
     detection: Option<&project::Detection>,
 ) {
-    // Sandboxes (and other minimal envs) may have neither XDG_DATA_HOME nor
-    // HOME set - there's nowhere to put history.db, and emitting a warning
-    // on every invocation is just noise.
-    if crate::user_dirs::xdg_data_home().is_none() {
-        return;
-    }
-
     let inner = || -> Result<(), history::StoreError> {
+        let Some(db) = history::HistoryDb::open_for_recording()? else {
+            return Ok(());
+        };
         let ended_unix_s = completion_unix_s(ended_at).map_err(history::StoreError::Other)?;
-        let db = history::HistoryDb::open_typed()?;
         let command = serde_json::to_string(&history::redact_argv(argv)).map_err(|error| {
             history::StoreError::Other(DevError::Internal(format!(
                 "cannot encode history argv: {error}"

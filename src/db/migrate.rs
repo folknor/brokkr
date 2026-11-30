@@ -1,4 +1,4 @@
-//! results.db's versioned migration steps, run under `store`'s
+//! results.db's versioned migration steps, run under the shared SQLite
 //! schema-version policy.
 
 use super::KvClass;
@@ -24,7 +24,6 @@ pub(super) fn run_migrations(conn: &rusqlite::Connection, current: i64) -> Resul
     // current visual stores no longer own `user_version`, but legacy files can
     // still carry that stamp on a pre-uuid `runs` table. Skipping the step
     // would make `SCHEMA`'s `idx_runs_uuid` fail on the missing column.
-    // `migrate_uuid` is idempotent, so running it on a genuine v1 file is safe.
     if current < 1 || !column_exists(conn, "runs", "uuid")? {
         migrate_uuid(conn)?;
     }
@@ -443,19 +442,24 @@ fn migrate_uuid(conn: &rusqlite::Connection) -> Result<(), DevError> {
         conn.execute_batch("ALTER TABLE runs ADD COLUMN uuid TEXT")?;
     }
 
-    // Backfill existing rows with generated UUIDs.
-    let mut stmt = conn.prepare("SELECT id FROM runs WHERE uuid IS NULL")?;
-    let ids: Vec<i64> = stmt
-        .query_map([], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-
+    // A read-only snapshot cannot persist new IDs. Derive the same
+    // UUID in every snapshot and during the writable migration.
+    let mut select = conn.prepare(
+        "SELECT id, printf('%lld:%Q:%Q:%Q:%Q:%Q:%lld',
+                           id, timestamp, hostname, [commit], subject, command, elapsed_ms)
+         FROM runs WHERE uuid IS NULL",
+    )?;
+    let rows = select
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut update = conn.prepare("UPDATE runs SET uuid = ?1 WHERE id = ?2")?;
-    for id in ids {
-        let uuid = super::generate_uuid()?;
+    for (id, identity) in rows {
+        let hash = xxhash_rust::xxh3::xxh3_128(identity.as_bytes());
+        let uuid = format!("{hash:032x}");
         update.execute(rusqlite::params![uuid, id])?;
     }
-
-    conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_runs_uuid ON runs(uuid)")?;
     Ok(())
 }
 

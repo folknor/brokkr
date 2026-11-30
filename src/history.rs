@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use regex::Regex;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 use crate::bench::store::{PreviousCommand, search::Substring};
-use crate::db::like;
+use crate::db::{like, store};
 use crate::error::DevError;
 use crate::git::ShortCommit;
 
@@ -19,6 +19,16 @@ use crate::git::ShortCommit;
 // ---------------------------------------------------------------------------
 
 const SCHEMA_VERSION: i64 = 3;
+const SCHEMA: store::Schema = store::Schema {
+    name: "command history",
+    application_id: i32::from_be_bytes(*b"BRHI"),
+    version: SCHEMA_VERSION,
+    legacy_version_zero: true,
+    legacy: &[(
+        "history",
+        &["id", "timestamp", "command", "exit_status", "elapsed_ms"],
+    )],
+};
 
 /// `elapsed_ms` is the whole invocation, lock queue included; `lock_wait_ms`
 /// is the part of it spent queued for the global lock, NULL on rows written
@@ -140,39 +150,41 @@ impl HistoryDb {
     }
 
     fn open_query_path(path: &Path) -> Result<Self, DevError> {
-        if !path.try_exists().map_err(|e| {
-            DevError::io_at("cannot inspect the command history database", path, e)
-        })? {
-            let conn = Connection::open_in_memory()?;
-            conn.execute_batch(CREATE_TABLE)?;
-            conn.execute_batch(CREATE_INDEXES)?;
-            conn.pragma_update(None, "query_only", true)?;
-            return Ok(Self { conn });
-        }
-
-        let conn = crate::db::store::open_read_only_with_snapshot(
-            path,
-            "command history",
-            SCHEMA_VERSION,
-            |snapshot| run_migrations(snapshot).map_err(DevError::from),
-        )?;
+        let conn = match store::read_existing(path)? {
+            Some(source) => store::typed_view(source, SCHEMA, apply_schema)?,
+            None => {
+                let writable = store::Writable::memory()?;
+                writable.migrate(SCHEMA, apply_schema)?;
+                store::query_only(writable.into_connection())?
+            }
+        };
         Ok(Self { conn })
     }
 
-    /// Open for recording, with the failure kept typed (see [`StoreError`]).
-    pub fn open_typed() -> Result<Self, StoreError> {
-        let path = db_path().map_err(StoreError::Other)?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                StoreError::Other(DevError::io_at("cannot create the history directory", parent, e))
-            })?;
-        }
-        let conn = crate::db::store::open_read_write(&path, "command history", SCHEMA_VERSION)
-            .map_err(StoreError::Other)?;
-        run_migrations(&conn)?;
-        conn.execute_batch(CREATE_TABLE)?;
-        conn.execute_batch(CREATE_INDEXES)?;
-        Ok(Self { conn })
+    /// Open for recording with a typed failure. An environment with no
+    /// data home has nowhere to record history.
+    pub fn open_for_recording() -> Result<Option<Self>, StoreError> {
+        crate::user_dirs::history_db()
+            .as_deref()
+            .map(Self::open_recording_path)
+            .transpose()
+    }
+
+    fn open_recording_path(path: &Path) -> Result<Self, StoreError> {
+        let prepare = || -> Result<Self, DevError> {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| {
+                    DevError::io_at("cannot create the history directory", parent, error)
+                })?;
+            }
+            let writable = store::Writable::create(path)?;
+            writable.prepare(SCHEMA, "WAL")?;
+            writable.migrate(SCHEMA, apply_schema)?;
+            Ok(Self {
+                conn: writable.into_connection(),
+            })
+        };
+        prepare().map_err(StoreError::Other)
     }
 
     /// Insert a history row.
@@ -201,33 +213,49 @@ impl HistoryDb {
     /// Pin a snapshot before sampling the run's start clock. A command
     /// written after the start cannot enter the snapshot, even if its end
     /// falls in the same second or the wall clock has moved backward.
-    pub(crate) fn at_bench_start(clock_ms: impl FnOnce() -> i64) -> (i64, Option<PreviousCommand>) {
-        let db = Self::open().ok();
-        let snapshot = db
-            .as_ref()
-            .and_then(|db| db.conn.unchecked_transaction().ok())
-            .filter(|tx| {
-                // A deferred transaction takes its snapshot on the first read.
-                tx.query_row("SELECT MAX(id) FROM history", [], |_| Ok(()))
-                    .is_ok()
-            });
+    pub(crate) fn at_bench_start(
+        console: &crate::output::ConsoleSession,
+        clock_ms: impl FnOnce() -> i64,
+    ) -> (i64, Option<PreviousCommand>) {
+        let snapshot = (|| -> Result<Option<Self>, DevError> {
+            let Some(path) = crate::user_dirs::history_db() else {
+                return Ok(None);
+            };
+            let db = Self::open_query_path(&path)?;
+            if db.conn.is_autocommit() {
+                store::pin(&db.conn)?;
+            }
+            Ok(Some(db))
+        })();
         let started = clock_ms();
-        let previous = snapshot.and_then(|tx| {
-            tx.query_row(
-                "SELECT command, unixepoch(timestamp), elapsed_ms FROM history
+        let previous = snapshot.and_then(|db| {
+            let Some(db) = db else { return Ok(None) };
+            Ok(db
+                .conn
+                .query_row(
+                    "SELECT command, unixepoch(timestamp), elapsed_ms FROM history
                  WHERE timestamp <= datetime(?1, 'unixepoch') AND unixepoch(timestamp) <= ?1
                  ORDER BY timestamp DESC, id DESC LIMIT 1",
-                [started.div_euclid(1_000)],
-                |row| {
-                    Ok(PreviousCommand {
-                        command: row.get(0)?,
-                        ended_unix_s: row.get(1)?,
-                        elapsed_ms: row.get(2)?,
-                    })
-                },
-            )
-            .ok()
+                    [started.div_euclid(1_000)],
+                    |row| {
+                        Ok(PreviousCommand {
+                            command: row.get(0)?,
+                            ended_unix_s: row.get(1)?,
+                            elapsed_ms: row.get(2)?,
+                        })
+                    },
+                )
+                .optional()?)
         });
+        let previous = match previous {
+            Ok(previous) => previous,
+            Err(error) => {
+                console.warn(&format!(
+                    "could not read previous command from history: {error}"
+                ));
+                None
+            }
+        };
         (started, previous)
     }
 
@@ -949,43 +977,34 @@ fn db_path() -> Result<PathBuf, DevError> {
 // Migrations
 // ---------------------------------------------------------------------------
 
-/// Bring the store to [`SCHEMA_VERSION`]. A fresh file gets its table and
-/// version stamp; an older one its pending steps. Either way under one
-/// `IMMEDIATE` transaction with the version re-read inside it: every brokkr
-/// invocation opens this file, so two of them routinely race to initialise
-/// or migrate it, and the loser must see the winner's work rather than
-/// repeat it. A store stamped newer than this binary is refused by the
-/// shared store policy instead of being stamped down.
-fn run_migrations(conn: &Connection) -> Result<(), StoreError> {
-    crate::db::store::migrate(conn, "command history", SCHEMA_VERSION, |conn, current| {
-        let has_history = crate::db::store::table_exists(conn, "history")?;
-        if current < 2 && has_history {
-            // Version 1 stored absolute working directories and machine
-            // hostnames. Rebuild the table so those values leave the store.
-            conn.execute_batch("ALTER TABLE history RENAME TO history_v1;")?;
-        }
-        conn.execute_batch(CREATE_TABLE)?;
-        if current < 2 && has_history {
-            conn.execute_batch(
-                "INSERT INTO history \
-                 (id, timestamp, project, command, elapsed_ms, exit_status, \
-                  commit_hash, dirty, kernel, avail_memory_mb) \
-                 SELECT id, timestamp, project, command, elapsed_ms, exit_status, \
-                        commit_hash, dirty, kernel, avail_memory_mb \
-                 FROM history_v1; \
-                 DROP TABLE history_v1;",
-            )?;
-            redact_project_dir_commands(conn)?;
-        }
-        // Version 3 adds the lock queue time. A version 1 store was just
-        // rebuilt with it; a version 2 one gains it, NULL on every old row.
-        if current == 2 && has_history {
-            conn.execute_batch("ALTER TABLE history ADD COLUMN lock_wait_ms INTEGER;")?;
-        }
-        conn.execute_batch(CREATE_INDEXES)?;
-        Ok(())
-    })
-    .map_err(StoreError::Other)
+/// Apply the command history schema and historical redactions.
+fn apply_schema(conn: &Connection, current: i64) -> Result<(), DevError> {
+    let has_history = crate::db::store::table_exists(conn, "history")?;
+    if current < 2 && has_history {
+        // Version 1 stored absolute working directories and machine
+        // hostnames. Rebuild the table so those values leave the store.
+        conn.execute_batch("ALTER TABLE history RENAME TO history_v1;")?;
+    }
+    conn.execute_batch(CREATE_TABLE)?;
+    if current < 2 && has_history {
+        conn.execute_batch(
+            "INSERT INTO history \
+             (id, timestamp, project, command, elapsed_ms, exit_status, \
+              commit_hash, dirty, kernel, avail_memory_mb) \
+             SELECT id, timestamp, project, command, elapsed_ms, exit_status, \
+                    commit_hash, dirty, kernel, avail_memory_mb \
+             FROM history_v1; \
+             DROP TABLE history_v1;",
+        )?;
+        redact_project_dir_commands(conn)?;
+    }
+    // Version 3 adds the lock queue time. A version 1 store was just
+    // rebuilt with it; a version 2 one gains it, NULL on every old row.
+    if current == 2 && has_history {
+        conn.execute_batch("ALTER TABLE history ADD COLUMN lock_wait_ms INTEGER;")?;
+    }
+    conn.execute_batch(CREATE_INDEXES)?;
+    Ok(())
 }
 
 fn redact_project_dir_commands(conn: &Connection) -> Result<(), DevError> {
@@ -1073,19 +1092,24 @@ mod tests {
                 .into(),
             )
         };
-        assert!(through_shared_store(rusqlite::ffi::SQLITE_READONLY, "custom error text")
-            .is_environmental());
-        assert!(!through_shared_store(rusqlite::ffi::SQLITE_CORRUPT, "permission denied")
-            .is_environmental());
+        assert!(
+            through_shared_store(rusqlite::ffi::SQLITE_READONLY, "custom error text")
+                .is_environmental()
+        );
+        assert!(
+            !through_shared_store(rusqlite::ffi::SQLITE_CORRUPT, "permission denied")
+                .is_environmental()
+        );
     }
 
     #[test]
     fn migration_initialises_once_and_is_idempotent() {
-        let conn = Connection::open_in_memory().unwrap();
-        run_migrations(&conn).unwrap();
-        assert!(crate::db::store::table_exists(&conn, "history").unwrap());
-        run_migrations(&conn).unwrap();
-        let v: i64 = conn
+        let writable = store::Writable::memory().unwrap();
+        writable.migrate(SCHEMA, apply_schema).unwrap();
+        assert!(store::table_exists(writable.connection(), "history").unwrap());
+        writable.migrate(SCHEMA, apply_schema).unwrap();
+        let v: i64 = writable
+            .connection()
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
         assert_eq!(v, SCHEMA_VERSION);
@@ -1230,8 +1254,8 @@ mod tests {
             .unwrap();
         assert_eq!(version, 2);
         assert!(!crate::db::store::column_exists(&conn, "history", "lock_wait_ms").unwrap());
-        run_migrations(&conn).unwrap();
-        let db = HistoryDb { conn };
+        drop(conn);
+        let db = HistoryDb::open_recording_path(&path).unwrap();
         db.insert(&make_row("new", 0)).unwrap();
         assert_eq!(db.get_by_id(2).unwrap().unwrap().lock_wait_ms, Some(0));
     }

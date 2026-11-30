@@ -1603,7 +1603,7 @@ impl Attempt<'_> {
         uuid: &str,
     ) -> store::RunDocument {
         let (started_unix_ms, previous_command) =
-            crate::history::HistoryDb::at_bench_start(unix_ms);
+            crate::history::HistoryDb::at_bench_start(console, unix_ms);
         let live = self.detection.build_root.as_path();
         let subject = crate::git::commit_subject(console, live, commit).ok();
         // Clean until read: the live tree is read just before the build

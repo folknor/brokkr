@@ -4,7 +4,9 @@ use crate::output::ConsoleSession;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use super::{QueryFilter, ResultsDb, StoredRow, sidecar};
+use rusqlite::Connection;
+
+use super::{QueryFilter, ResultsDb, StoredRow, sidecar, store, write};
 use crate::error::DevError;
 
 /// One canonical UUID shared by the results and sidecar stores.
@@ -61,21 +63,22 @@ pub(crate) struct RunStore {
 }
 
 impl RunStore {
-    /// Open existing stores read-only. Missing files remain absent rather than
-    /// being created just to answer a query.
+    /// Pin both files before querying either. A rollback-journal commit
+    /// needs exclusive locks on every changed file before publishing, so a
+    /// reader sees the whole delete on one side of its snapshot boundary.
     pub(crate) fn open_read_only(
         results_path: &Path,
         sidecar_path: &Path,
     ) -> Result<Self, DevError> {
-        let results = results_path
-            .exists()
-            .then(|| ResultsDb::open_read_only(results_path))
-            .transpose()?;
-        let sidecar = sidecar_path
-            .exists()
-            .then(|| sidecar::SidecarDb::open_read_only(sidecar_path))
-            .transpose()?;
-        Ok(Self { results, sidecar })
+        let results = store::read_existing(results_path)?;
+        let sidecar = store::read_existing(sidecar_path)?;
+        for conn in [results.as_ref(), sidecar.as_ref()].into_iter().flatten() {
+            store::pin(conn)?;
+        }
+        Ok(Self {
+            results: results.map(ResultsDb::from_source).transpose()?,
+            sidecar: sidecar.map(sidecar::SidecarDb::from_source).transpose()?,
+        })
     }
 
     /// No typed stores: a project whose `.brokkr/results.db` belongs to
@@ -85,23 +88,6 @@ impl RunStore {
             results: None,
             sidecar: None,
         }
-    }
-
-    /// Open existing stores for explicit deletion. This path is the only
-    /// query facade that also permits migration and writes.
-    pub(crate) fn open_for_delete(
-        results_path: &Path,
-        sidecar_path: &Path,
-    ) -> Result<Self, DevError> {
-        let results = results_path
-            .exists()
-            .then(|| ResultsDb::open_for_delete(results_path))
-            .transpose()?;
-        let sidecar = sidecar_path
-            .exists()
-            .then(|| sidecar::SidecarDb::open_for_delete(sidecar_path))
-            .transpose()?;
-        Ok(Self { results, sidecar })
     }
 
     pub(crate) fn has_results_db(&self) -> bool {
@@ -285,22 +271,6 @@ impl RunStore {
         }
     }
 
-    /// Delete one canonical run identity from both stores.
-    pub(crate) fn delete(&self, id: &RunId) -> Result<DeleteCounts, DevError> {
-        let results_rows = match &self.results {
-            Some(results) => results.delete_by_uuid(id)?,
-            None => 0,
-        };
-        let sidecar_sessions = match &self.sidecar {
-            Some(sidecar) => sidecar.delete_by_run_id(id)?,
-            None => 0,
-        };
-        Ok(DeleteCounts {
-            results_rows,
-            sidecar_sessions,
-        })
-    }
-
     fn resolve_latest(&self, value: &str) -> Result<String, DevError> {
         match &self.sidecar {
             Some(sidecar) => sidecar.resolve_latest(value),
@@ -323,5 +293,177 @@ impl RunStore {
             ids.extend(sidecar.uuids_matching_prefix(prefix)?);
         }
         Ok(ids.into_iter().map(RunId::new).collect())
+    }
+}
+
+/// An authorized writer can recover a hot SQLite journal before previewing.
+/// Opening read-only would fail if an interrupted commit needs rollback.
+pub(crate) fn recover(results_path: &Path, sidecar_path: &Path) -> Result<(), DevError> {
+    for path in [results_path, sidecar_path] {
+        if let Some(writable) = store::Writable::existing(path)? {
+            store::pin(writable.connection())?;
+        }
+    }
+    Ok(())
+}
+
+/// Delete the full selection in one transaction. SQLite uses a durable
+/// super-journal for multiple on-disk databases in rollback journal mode.
+pub(crate) fn delete_runs(
+    results_path: &Path,
+    sidecar_path: &Path,
+    ids: &[RunId],
+) -> Result<DeleteCounts, DevError> {
+    let results = store::Writable::existing(results_path)?
+        .map(ResultsDb::prepare_for_delete)
+        .transpose()?;
+    let sidecar = store::Writable::existing(sidecar_path)?
+        .map(sidecar::SidecarDb::prepare_for_delete)
+        .transpose()?;
+    let (conn, have_results, profile_schema) = match (results, sidecar) {
+        (Some(results), Some(sidecar)) => {
+            drop(sidecar);
+            store::attach(&results, sidecar_path, "profile", "rw")?;
+            let profile = "profile";
+            store::set_journal_mode(&results, Some(profile), "DELETE")?;
+            (results, true, Some("profile"))
+        }
+        (Some(results), None) => (results, true, None),
+        (None, Some(sidecar)) => (sidecar, false, Some("main")),
+        (None, None) => {
+            return Ok(DeleteCounts {
+                results_rows: 0,
+                sidecar_sessions: 0,
+            });
+        }
+    };
+    conn.pragma_update(Some("main"), "synchronous", "FULL")?;
+    if profile_schema == Some("profile") {
+        conn.pragma_update(Some("profile"), "synchronous", "FULL")?;
+    }
+
+    store::transaction(&conn, "BEGIN IMMEDIATE", |conn| {
+        require_rollback_journal(conn, "main")?;
+        if profile_schema == Some("profile") {
+            require_rollback_journal(conn, "profile")?;
+        }
+        let results_children = if have_results {
+            write::legacy_result_children(conn)?
+        } else {
+            Vec::new()
+        };
+        let profile_tables = profile_schema
+            .map(|schema| sidecar::owned_tables(conn, schema))
+            .transpose()?;
+        let mut counts = DeleteCounts {
+            results_rows: 0,
+            sidecar_sessions: 0,
+        };
+        for id in ids {
+            if have_results {
+                counts.results_rows += write::delete_result(conn, &results_children, id)?;
+            }
+            if let Some(tables) = &profile_tables {
+                counts.sidecar_sessions += sidecar::delete_session(conn, tables, id)?;
+            }
+        }
+        Ok(counts)
+    })
+}
+
+fn require_rollback_journal(conn: &Connection, database: &str) -> Result<(), DevError> {
+    let mode: String = conn.pragma_query_value(Some(database), "journal_mode", |row| row.get(0))?;
+    if mode.eq_ignore_ascii_case("delete") {
+        Ok(())
+    } else {
+        Err(DevError::Database(format!(
+            "deletion requires DELETE journaling, found {mode}"
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::RunRowBuilder;
+
+    #[test]
+    fn a_failed_delete_rolls_back_both_files_and_the_entire_selection() -> Result<(), DevError> {
+        let root = crate::test_scratch::scratch("run-store", "atomic_delete");
+        let results_path = root.join("results.db");
+        let sidecar_path = root.join("profile #?.db");
+        let results = ResultsDb::open(&results_path)?;
+        let sidecar = sidecar::SidecarDb::open(&sidecar_path)?;
+        let row = RunRowBuilder::new().build();
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let (uuid, _) = results.insert(&row)?;
+            sidecar.conn().execute(
+                "INSERT INTO sidecar_meta (result_uuid) VALUES (?1)",
+                [&uuid],
+            )?;
+            ids.push(RunId::new(uuid));
+        }
+        sidecar.conn().execute(
+            "INSERT INTO sidecar_latest VALUES ('dirty', ?1)",
+            [ids[1].as_str()],
+        )?;
+        sidecar.conn().execute_batch(&format!(
+            "CREATE TRIGGER stop_delete BEFORE DELETE ON sidecar_meta
+             WHEN old.result_uuid = '{}' BEGIN SELECT RAISE(ABORT, 'test delete failure'); END",
+            ids[1].as_str(),
+        ))?;
+        // Exercise the conversion of historical WAL files before ATTACH.
+        store::set_journal_mode(&results.conn, None, "WAL")?;
+        store::set_journal_mode(sidecar.conn(), None, "WAL")?;
+        drop(results);
+        drop(sidecar);
+
+        let error = delete_runs(&results_path, &sidecar_path, &ids).err();
+        assert!(error.is_some_and(|error| error.to_string().contains("test delete failure")));
+        let reader = RunStore::open_read_only(&results_path, &sidecar_path)?;
+        for id in &ids {
+            assert!(reader.has_result(id)?);
+            assert!(reader.has_sidecar_data(id)?);
+        }
+        assert!(
+            matches!(reader.resolve(RunRef::Uuid("dirty"))?, Resolved::One(id) if id == ids[1])
+        );
+        drop(reader);
+
+        Connection::open(&sidecar_path)?.execute_batch("DROP TRIGGER stop_delete")?;
+        let count = delete_runs(&results_path, &sidecar_path, &ids)?;
+        assert_eq!((count.results_rows, count.sidecar_sessions), (2, 2));
+        let reader = RunStore::open_read_only(&results_path, &sidecar_path)?;
+        for id in &ids {
+            assert!(!reader.has_result(id)?);
+            assert!(!reader.has_sidecar_data(id)?);
+        }
+        assert!(matches!(
+            reader.resolve(RunRef::Uuid("dirty"))?,
+            Resolved::Missing
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_plausible_version_does_not_authorize_a_foreign_file() -> Result<(), DevError> {
+        let root = crate::test_scratch::scratch("run-store", "foreign_file");
+        let results_path = root.join("results.db");
+        let sidecar_path = root.join("sidecar.db");
+        let conn = Connection::open(&results_path)?;
+        conn.execute_batch("CREATE TABLE runs (id INTEGER); PRAGMA user_version = 2")?;
+        drop(conn);
+        let before = std::fs::read(&results_path)?;
+
+        assert!(
+            matches!(RunStore::open_read_only(&results_path, &sidecar_path),
+            Err(DevError::Database(message)) if message.contains("unrecognized schema"))
+        );
+        assert!(matches!(delete_runs(&results_path, &sidecar_path, &[]),
+            Err(DevError::Database(message)) if message.contains("unrecognized schema")));
+        assert_eq!(std::fs::read(&results_path)?, before);
+        assert!(!sidecar_path.try_exists()?);
+        Ok(())
     }
 }

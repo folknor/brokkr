@@ -2,15 +2,16 @@
 //! `.brokkr/litehtml-visual.db` and `.brokkr/sluggrs-visual.db`.
 //!
 //! `visual` and `approve` open a store read-write ([`VisualDb::open`]); the
-//! query commands upgrade older schemas in memory. When a query opens a
-//! new or current store, it can perform the one-time import from `results.db`
-//! and record it in `brokkr_imports`. The legacy tables stay in place.
+//! query commands upgrade older schemas and import legacy rows on private
+//! copies. A writable open persists the one-time import from `results.db`
+//! and records it in `brokkr_imports`. The legacy tables stay in place.
 
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, Row};
 
 use crate::clean::layout::ProjectState;
+use crate::db::store;
 use crate::error::DevError;
 
 use super::failure::VisualFailure;
@@ -33,7 +34,6 @@ pub(crate) enum DbSubject {
 }
 
 struct Layout {
-    store_name: &'static str,
     runs: &'static str,
     results: &'static str,
     approvals: &'static str,
@@ -45,7 +45,6 @@ impl Layout {
     fn for_subject(subject: DbSubject) -> Self {
         match subject {
             DbSubject::Litehtml => Self {
-                store_name: "litehtml visual store",
                 runs: "mechanical_runs",
                 results: "mechanical_results",
                 approvals: "mechanical_approvals",
@@ -53,7 +52,6 @@ impl Layout {
                 subject,
             },
             DbSubject::Sluggrs => Self {
-                store_name: "sluggrs visual store",
                 runs: "snapshot_runs",
                 results: "snapshot_results",
                 approvals: "snapshot_approvals",
@@ -71,10 +69,45 @@ impl Layout {
         matches!(self.subject, DbSubject::Sluggrs)
     }
 
-    fn schema_version(&self) -> i64 {
+    fn schema(&self) -> store::Schema {
         match self.subject {
-            DbSubject::Litehtml => LITEHTML_SCHEMA_VERSION,
-            DbSubject::Sluggrs => SLUGGRS_SCHEMA_VERSION,
+            DbSubject::Litehtml => store::Schema {
+                name: "litehtml visual store",
+                application_id: i32::from_be_bytes(*b"BRLH"),
+                version: LITEHTML_SCHEMA_VERSION,
+                legacy_version_zero: true,
+                legacy: &[
+                    (
+                        "mechanical_runs",
+                        &["run_id", "timestamp", "commit", "dirty"],
+                    ),
+                    (
+                        "mechanical_results",
+                        &["run_id", "fixture_id", "pixel_diff_pct", "status"],
+                    ),
+                    (
+                        "mechanical_approvals",
+                        &["fixture_id", "approved_at", "commit", "pixel_diff_pct"],
+                    ),
+                ],
+            },
+            DbSubject::Sluggrs => store::Schema {
+                name: "sluggrs visual store",
+                application_id: i32::from_be_bytes(*b"BRSL"),
+                version: SLUGGRS_SCHEMA_VERSION,
+                legacy_version_zero: true,
+                legacy: &[
+                    ("snapshot_runs", &["run_id", "timestamp", "commit", "dirty"]),
+                    (
+                        "snapshot_results",
+                        &["run_id", "snapshot_id", "pixel_diff_pct", "status"],
+                    ),
+                    (
+                        "snapshot_approvals",
+                        &["snapshot_id", "approved_at", "commit", "pixel_diff_pct"],
+                    ),
+                ],
+            },
         }
     }
 
@@ -223,50 +256,24 @@ impl VisualDb {
         let layout = Layout::for_subject(subject);
         let path = store_path(state, subject);
         let legacy_results_path = state.results_db();
-        let legacy_results_path = legacy_results_path.as_path();
-        let schema_version = layout.schema_version();
-        let conn = if path.exists() {
-            crate::db::store::open_read_only_with_snapshot(
-                &path,
-                layout.store_name,
-                schema_version,
-                |snapshot| {
-                    crate::db::store::migrate(
-                        snapshot,
-                        layout.store_name,
-                        schema_version,
-                        |conn, _current| initialize(conn, &layout),
-                    )?;
-                    import_legacy(snapshot, legacy_results_path, &layout)
+        let conn = match store::read_existing(&path)? {
+            Some(source) => store::read_view(
+                source,
+                layout.schema(),
+                |source| {
+                    Ok(!legacy_imported(source)?
+                        && has_legacy_tables(&legacy_results_path, &layout)?)
                 },
-            )?
-        } else if let Some(data) = read_legacy(legacy_results_path, &layout)? {
-            let conn = open_writable(&path, &layout)?;
-            import_legacy_data(&conn, &layout, &data)?;
-            drop(conn);
-            crate::db::store::open_read_only(&path)?
-        } else {
-            let conn = Connection::open_in_memory()?;
-            initialize(&conn, &layout)?;
-            conn.pragma_update(None, "query_only", true)?;
-            conn
+                |conn, _| initialize(conn, &layout),
+                |conn| import_legacy(conn, &legacy_results_path, &layout),
+            )?,
+            None => {
+                let writable = store::Writable::memory()?;
+                writable.migrate(layout.schema(), |conn, _| initialize(conn, &layout))?;
+                import_legacy(writable.connection(), &legacy_results_path, &layout)?;
+                store::query_only(writable.into_connection())?
+            }
         };
-
-        // A current-version destination may predate the import marker if an
-        // earlier process stopped between schema setup and row transfer.
-        if conn.is_readonly(rusqlite::MAIN_DB)?
-            && !legacy_imported(&conn)?
-            && has_legacy_tables(legacy_results_path, &layout)?
-        {
-            drop(conn);
-            let writable = open_writable(&path, &layout)?;
-            import_legacy(&writable, legacy_results_path, &layout)?;
-            drop(writable);
-            return Ok(Self {
-                conn: crate::db::store::open_read_only(&path)?,
-                layout,
-            });
-        }
         Ok(Self { conn, layout })
     }
 
@@ -735,38 +742,6 @@ impl VisualDb {
     }
 }
 
-struct LegacyRun {
-    run_id: String,
-    timestamp: String,
-    commit: String,
-    dirty: i64,
-    adapter_name: Option<String>,
-}
-
-struct LegacyResult {
-    run_id: String,
-    subject_id: String,
-    pixel_diff_pct: Option<f64>,
-    element_match_pct: Option<f64>,
-    status: String,
-}
-
-struct LegacyApproval {
-    subject_id: String,
-    approved_at: String,
-    commit: String,
-    pixel_diff_pct: f64,
-    element_match_pct: Option<f64>,
-}
-
-#[derive(Default)]
-struct LegacyData {
-    has_tables: bool,
-    runs: Vec<LegacyRun>,
-    results: Vec<LegacyResult>,
-    approvals: Vec<LegacyApproval>,
-}
-
 fn store_path(state: &ProjectState, subject: DbSubject) -> PathBuf {
     match subject {
         DbSubject::Litehtml => state.litehtml_visual_db(),
@@ -780,14 +755,10 @@ fn open_writable(path: &Path, layout: &Layout) -> Result<Connection, DevError> {
         crate::clean::layout::store_dir_under(parent, parent)?;
     }
     refuse_linked_entries(path)?;
-    let schema_version = layout.schema_version();
-    let conn = crate::db::store::open_read_write(path, layout.store_name, schema_version)?;
-    crate::db::store::migrate(
-        &conn,
-        layout.store_name,
-        schema_version,
-        |conn, _current| initialize(conn, layout),
-    )?;
+    let writable = store::Writable::create(path)?;
+    writable.prepare(layout.schema(), "WAL")?;
+    writable.migrate(layout.schema(), |conn, _| initialize(conn, layout))?;
+    let conn = writable.into_connection();
     // A current-version store may be missing an index or a table after manual
     // repair. The idempotent DDL restores those without changing its stamp.
     initialize(&conn, layout)?;
@@ -808,7 +779,7 @@ fn open_writable(path: &Path, layout: &Layout) -> Result<Connection, DevError> {
 /// keeps separately. The check is path-based like the directory chain's:
 /// links a checkout supplies are static while a command runs. It bounds the
 /// known names only; a super-journal path named inside a journal is not
-/// checked, and brokkr never attaches a second database to write one.
+/// checked. Visual imports attach their legacy source read-only.
 fn refuse_linked_entries(path: &Path) -> Result<(), DevError> {
     let mut names = vec![path.to_path_buf()];
     for suffix in ["-journal", "-wal", "-shm"] {
@@ -982,271 +953,85 @@ fn legacy_imported(conn: &Connection) -> Result<bool, DevError> {
 }
 
 fn has_legacy_tables(path: &Path, layout: &Layout) -> Result<bool, DevError> {
-    if !path.is_file() {
+    let Some(conn) = store::read_existing(path)? else {
         return Ok(false);
-    }
-    let conn = crate::db::store::open_read_only(path)?;
-    Ok(crate::db::store::table_exists(&conn, layout.runs)?
-        || crate::db::store::table_exists(&conn, layout.results)?
-        || crate::db::store::table_exists(&conn, layout.approvals)?)
-}
-
-fn read_legacy(path: &Path, layout: &Layout) -> Result<Option<LegacyData>, DevError> {
-    if !path.is_file() {
-        return Ok(None);
-    }
-    let conn = crate::db::store::open_read_only(path)?;
-    let has_runs = crate::db::store::table_exists(&conn, layout.runs)?;
-    let has_results = crate::db::store::table_exists(&conn, layout.results)?;
-    let has_approvals = crate::db::store::table_exists(&conn, layout.approvals)?;
-    if !has_runs && !has_results && !has_approvals {
-        return Ok(None);
-    }
-
-    let mut data = LegacyData {
-        has_tables: true,
-        ..LegacyData::default()
     };
-    if has_runs {
-        let adapter = if layout.is_sluggrs()
-            && crate::db::store::column_exists(&conn, layout.runs, "adapter_name")?
-        {
-            "adapter_name"
-        } else {
-            "NULL"
-        };
-        let mut stmt = conn.prepare(&format!(
-            "SELECT run_id, timestamp, [commit], dirty, {adapter} FROM {} ORDER BY rowid",
-            layout.runs
-        ))?;
-        data.runs = stmt
-            .query_map([], |row| {
-                Ok(LegacyRun {
-                    run_id: row.get(0)?,
-                    timestamp: row.get(1)?,
-                    commit: row.get(2)?,
-                    dirty: row.get(3)?,
-                    adapter_name: row.get(4)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-    }
-    if has_results {
-        let element = if layout.is_litehtml()
-            && crate::db::store::column_exists(&conn, layout.results, "element_match_pct")?
-        {
-            "element_match_pct"
-        } else {
-            "NULL"
-        };
-        let mut stmt = conn.prepare(&format!(
-            "SELECT run_id, {}, pixel_diff_pct, {element}, status FROM {} ORDER BY rowid",
-            layout.id, layout.results
-        ))?;
-        data.results = stmt
-            .query_map([], |row| {
-                Ok(LegacyResult {
-                    run_id: row.get(0)?,
-                    subject_id: row.get(1)?,
-                    pixel_diff_pct: row.get(2)?,
-                    element_match_pct: row.get(3)?,
-                    status: row.get(4)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-    }
-    if has_approvals {
-        let element = if layout.is_litehtml()
-            && crate::db::store::column_exists(&conn, layout.approvals, "element_match_pct")?
-        {
-            "element_match_pct"
-        } else {
-            "NULL"
-        };
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {}, approved_at, [commit], pixel_diff_pct, {element} \
-             FROM {} ORDER BY rowid",
-            layout.id, layout.approvals
-        ))?;
-        data.approvals = stmt
-            .query_map([], |row| {
-                Ok(LegacyApproval {
-                    subject_id: row.get(0)?,
-                    approved_at: row.get(1)?,
-                    commit: row.get(2)?,
-                    pixel_diff_pct: row.get(3)?,
-                    element_match_pct: row.get(4)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-    }
-    Ok(Some(data))
+    store::pin(&conn)?;
+    Ok(store::table_exists(&conn, layout.runs)?
+        || store::table_exists(&conn, layout.results)?
+        || store::table_exists(&conn, layout.approvals)?)
 }
 
-fn import_legacy(conn: &Connection, legacy_path: &Path, layout: &Layout) -> Result<(), DevError> {
-    if legacy_imported(conn)? {
+fn import_legacy(conn: &Connection, path: &Path, layout: &Layout) -> Result<(), DevError> {
+    if legacy_imported(conn)? || !has_legacy_tables(path, layout)? {
         return Ok(());
     }
-    let Some(data) = read_legacy(legacy_path, layout)? else {
-        return Ok(());
-    };
-    import_legacy_data(conn, layout, &data)
-}
-
-fn import_legacy_data(
-    conn: &Connection,
-    layout: &Layout,
-    data: &LegacyData,
-) -> Result<(), DevError> {
-    if !data.has_tables || legacy_imported(conn)? {
-        return Ok(());
-    }
-    let foreign_keys: i64 = conn.pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
+    store::attach(conn, path, "legacy", "ro")?;
+    // Partial historical files can have results whose run rows never
+    // existed. Preserve their direct reports without fabricating runs.
     conn.pragma_update(None, "foreign_keys", false)?;
-    let import = (|| {
-        conn.execute_batch("BEGIN IMMEDIATE")?;
-        let result = (|| -> Result<(), DevError> {
-            if legacy_imported(conn)? {
-                return Ok(());
-            }
-            insert_legacy_runs(conn, layout, &data.runs)?;
-            insert_legacy_results(conn, layout, &data.results)?;
-            insert_legacy_approvals(conn, layout, &data.approvals)?;
-            conn.execute(
-                "INSERT INTO brokkr_imports (migration) VALUES (?1)",
-                [LEGACY_IMPORT],
-            )?;
-            Ok(())
-        })();
-        if let Err(error) = result {
-            conn.execute_batch("ROLLBACK").ok();
-            return Err(error);
+    store::transaction(conn, "BEGIN IMMEDIATE", |conn| {
+        if legacy_imported(conn)? {
+            return Ok(());
         }
-        if let Err(error) = conn.execute_batch("COMMIT") {
-            conn.execute_batch("ROLLBACK").ok();
-            return Err(DevError::from(error));
-        }
-        Ok(())
-    })();
-    let restored = conn.pragma_update(None, "foreign_keys", foreign_keys);
-    import?;
-    restored?;
+        copy_legacy_tables(conn, layout)?;
+        conn.execute(
+            "INSERT INTO brokkr_imports (migration) VALUES (?1)",
+            [LEGACY_IMPORT],
+        )?;
+        Ok::<(), DevError>(())
+    })?;
+    conn.pragma_update(None, "foreign_keys", true)?;
+    conn.execute_batch("DETACH DATABASE legacy")?;
     Ok(())
 }
 
-fn insert_legacy_runs(
-    conn: &Connection,
-    layout: &Layout,
-    rows: &[LegacyRun],
-) -> rusqlite::Result<()> {
-    for run in rows {
-        if layout.is_sluggrs() {
-            conn.execute(
-                &format!(
-                    "INSERT INTO {} (run_id, timestamp, [commit], dirty, adapter_name) \
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    layout.runs
-                ),
-                rusqlite::params![
-                    run.run_id,
-                    run.timestamp,
-                    run.commit,
-                    run.dirty,
-                    run.adapter_name
-                ],
-            )?;
-        } else {
-            conn.execute(
-                &format!(
-                    "INSERT INTO {} (run_id, timestamp, [commit], dirty) \
-                     VALUES (?1, ?2, ?3, ?4)",
-                    layout.runs
-                ),
-                rusqlite::params![run.run_id, run.timestamp, run.commit, run.dirty],
-            )?;
+/// Copy inside SQLite, in source row order, with NULL for columns absent in
+/// older layouts. All reads of the source use the same attached snapshot.
+fn copy_legacy_tables(conn: &Connection, layout: &Layout) -> Result<(), DevError> {
+    let id = layout.id;
+    let projections = [
+        (
+            layout.runs,
+            "run_id, timestamp, [commit], dirty".to_owned(),
+            layout.is_sluggrs().then_some("adapter_name"),
+        ),
+        (
+            layout.results,
+            format!("run_id, {id}, pixel_diff_pct, status"),
+            layout.is_litehtml().then_some("element_match_pct"),
+        ),
+        (
+            layout.approvals,
+            format!("{id}, approved_at, [commit], pixel_diff_pct"),
+            layout.is_litehtml().then_some("element_match_pct"),
+        ),
+    ];
+    for (table, columns, optional) in projections {
+        if !conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM legacy.sqlite_schema WHERE type = 'table' AND name = ?1)",
+            [table],
+            |row| row.get::<_, bool>(0),
+        )? {
+            continue;
         }
-    }
-    Ok(())
-}
-
-fn insert_legacy_results(
-    conn: &Connection,
-    layout: &Layout,
-    rows: &[LegacyResult],
-) -> rusqlite::Result<()> {
-    for result in rows {
-        if layout.is_litehtml() {
-            conn.execute(
-                &format!(
-                    "INSERT INTO {} \
-                     (run_id, {}, pixel_diff_pct, element_match_pct, status) \
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    layout.results, layout.id
-                ),
-                rusqlite::params![
-                    result.run_id,
-                    result.subject_id,
-                    result.pixel_diff_pct,
-                    result.element_match_pct,
-                    result.status
-                ],
+        let (dest, source) = if let Some(column) = optional {
+            let present = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_xinfo(?1, 'legacy') WHERE name = ?2)",
+                [table, column],
+                |row| row.get::<_, bool>(0),
             )?;
+            let value = if present { column } else { "NULL" };
+            (
+                format!("{columns}, {column}"),
+                format!("{columns}, {value}"),
+            )
         } else {
-            conn.execute(
-                &format!(
-                    "INSERT INTO {} (run_id, {}, pixel_diff_pct, status) \
-                     VALUES (?1, ?2, ?3, ?4)",
-                    layout.results, layout.id
-                ),
-                rusqlite::params![
-                    result.run_id,
-                    result.subject_id,
-                    result.pixel_diff_pct,
-                    result.status
-                ],
-            )?;
-        }
-    }
-    Ok(())
-}
-
-fn insert_legacy_approvals(
-    conn: &Connection,
-    layout: &Layout,
-    rows: &[LegacyApproval],
-) -> rusqlite::Result<()> {
-    for approval in rows {
-        if layout.is_litehtml() {
-            conn.execute(
-                &format!(
-                    "INSERT INTO {} \
-                     ({}, approved_at, [commit], pixel_diff_pct, element_match_pct) \
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    layout.approvals, layout.id
-                ),
-                rusqlite::params![
-                    approval.subject_id,
-                    approval.approved_at,
-                    approval.commit,
-                    approval.pixel_diff_pct,
-                    approval.element_match_pct
-                ],
-            )?;
-        } else {
-            conn.execute(
-                &format!(
-                    "INSERT INTO {} ({}, approved_at, [commit], pixel_diff_pct) \
-                     VALUES (?1, ?2, ?3, ?4)",
-                    layout.approvals, layout.id
-                ),
-                rusqlite::params![
-                    approval.subject_id,
-                    approval.approved_at,
-                    approval.commit,
-                    approval.pixel_diff_pct
-                ],
-            )?;
-        }
+            (columns.clone(), columns)
+        };
+        conn.execute_batch(&format!(
+            "INSERT INTO main.{table} ({dest}) SELECT {source} FROM legacy.{table} ORDER BY rowid"
+        ))?;
     }
     Ok(())
 }
@@ -1349,7 +1134,8 @@ mod tests {
     }
 
     #[test]
-    fn visual_queries_persist_imports_for_new_and_current_stores() -> Result<(), DevError> {
+    fn visual_queries_import_on_private_copies_for_new_and_current_stores() -> Result<(), DevError>
+    {
         let subject = DbSubject::Litehtml;
         for (name, current) in [("first_query_import", false), ("resume_query_import", true)] {
             let dir = crate::test_scratch::scratch("visual-db", name);
@@ -1367,8 +1153,14 @@ mod tests {
             assert!(db.mark_run_complete("legacy").is_err());
             drop(db);
 
-            let source = crate::db::store::open_read_only(&path)?;
-            assert!(legacy_imported(&source)?);
+            assert_eq!(path.exists(), current);
+            if current {
+                let source = store::open_read_only(&path)?;
+                assert!(!legacy_imported(&source)?);
+            }
+            let writable = VisualDb::open(&state, subject)?;
+            assert!(legacy_imported(&writable.conn)?);
+            assert!(writable.run_report("legacy")?.summary.is_some());
         }
         Ok(())
     }

@@ -17,17 +17,23 @@ The sibling command `brokkr sidecar` queries the profiler store
 create them. The mark flags of `results` (see Marks) write to an existing
 bench store. Both commands can record a row in global command history.
 
-A read of a store on an older schema runs the store's migrations on a
-private in-memory copy and queries that, leaving the file untouched, so an
-upgrade never makes existing history unreadable. A store
-stamped with a newer schema version than this brokkr knows is refused, by
-queries and writes alike; brokkr never lowers a stamp.
+A read of a typed store on an older schema upgrades a private in-memory
+copy. Queries and writes refuse files with an unrecognized schema, a
+different application identity or an unsupported version.
 
 The command behaves the same in every project except litehtml. There,
 `results.db` holds only litehtml's own, unrelated schema, so `results`
 and `sidecar` read litehtml's script-bench runs alone and never open that
 file. `invalidate`, which reads nothing else, is hidden from litehtml's
 `--help`.
+
+### Invalidating typed runs
+
+`brokkr invalidate UUID_PREFIX` previews matching typed runs. Use
+`--commit COMMIT_PREFIX` to select by commit. Add `--force` to delete
+the whole selection from the results and sidecar files in one transaction.
+When this leaves a recovery journal after an interruption, a forced
+invocation lets SQLite recover it before previewing the selection again.
 
 ## Table
 
