@@ -66,6 +66,8 @@ impl RunStore {
     /// Pin both files before querying either. A rollback-journal commit
     /// needs exclusive locks on every changed file before publishing, so a
     /// reader sees the whole delete on one side of its snapshot boundary.
+    /// Linked files can supply history because both sources are read-only
+    /// and any schema upgrades run on private in-memory copies.
     pub(crate) fn open_read_only(
         results_path: &Path,
         sidecar_path: &Path,

@@ -81,7 +81,8 @@ pub(crate) fn worktrees() -> Option<PathBuf> {
     brokkr_state_dir().map(|dir| dir.join("worktrees"))
 }
 
-/// The global command-history database.
+/// The global command-history database. Like the bench store, this path
+/// uses an absolute XDG data root or falls back to an absolute HOME.
 pub(crate) fn history_db() -> Option<PathBuf> {
     xdg_data_home().map(|dir| dir.join("brokkr").join("history.db"))
 }

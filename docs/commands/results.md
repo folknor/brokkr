@@ -34,6 +34,9 @@ file. `invalidate`, which reads nothing else, is hidden from litehtml's
 the whole selection from the results and sidecar files in one transaction.
 When this leaves a recovery journal after an interruption, a forced
 invocation lets SQLite recover it before previewing the selection again.
+For recovery and deletion, `.brokkr` must be a real directory and each
+existing database must be a regular file with one link. You can still
+preview runs through linked databases.
 
 ## Table
 

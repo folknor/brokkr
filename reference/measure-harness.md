@@ -43,6 +43,12 @@ the embedded writer kept the best-run index only in its console output.
 For rows from before UUIDs, both paths derive the same IDs from the stored
 run identity so a preview can select them for deletion.
 
+Forced invalidation checks both database names before recovery or deletion.
+It requires a real project state directory and single-link regular database
+files. This catches existing aliases into another checkout. SQLite opens
+by pathname, so the operator must keep the state directory and its database
+and journal names stable during the operation.
+
 Forced invalidation upgrades existing files in place before deleting rows.
 It uses one on-disk connection, attaches the second file when present
 and requires DELETE journaling with FULL synchronization on both. SQLite's

@@ -24,7 +24,8 @@ pub(crate) struct Owned {
     pub(crate) path: PathBuf,
 }
 
-/// The canonical path `db` names, creating its directory.
+/// The canonical path `db` names, creating its directory. The operator
+/// selects this absolute destination explicitly through `--db`.
 pub(crate) fn resolve(db: &Path) -> Result<PathBuf, String> {
     if !db.is_absolute() {
         return Err(format!("--db {} is not an absolute path", crate::output::path(db)));

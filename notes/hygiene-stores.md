@@ -28,13 +28,6 @@ Reported by: bench, results-server-and-stores, host-fs-output.
 
 ## Typed stores and history
 
-## STORE-028 - Results write roots can escape their owner
-
-Sites: `src/clean/layout.rs`, `src/user_dirs.rs`, `src/db/run_store.rs`, `src/bin/results_server/owner.rs`.
-A relative HOME can route history and bench writes into the checkout. Existing typed DB paths can be symlinks, so read-triggered migrations or forced deletion write elsewhere. No normal query writes to Cargo's cache or build output.
-Enforcement: path-capability APIs with tests for symlinks and relative roots, with cross-root destinations requiring an explicit capability. See also `hygiene-host.md` (HOME).
-Reported by: results-server-and-stores.
-
 ## Sidecar capture
 
 ## STORE-030 - The FIFO grammar and clock origin are ported by hand

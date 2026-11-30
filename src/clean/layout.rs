@@ -35,6 +35,7 @@ pub(crate) fn bench_iterations_container(scratch_dir: &Path) -> PathBuf {
 
 /// The project-local `.brokkr` root and its named stores. Constructing this
 /// layout does no I/O, so a query can name stores on a fresh checkout.
+/// Forced typed invalidation checks these names before opening them writable.
 #[derive(Debug, Clone)]
 pub(crate) struct ProjectState {
     root: PathBuf,

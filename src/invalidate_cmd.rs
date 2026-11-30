@@ -4,7 +4,10 @@
 //! are opened read-only and the deletion is only previewed.
 
 use crate::output::ConsoleSession;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
+
+use crate::clean::layout::ProjectState;
 
 use crate::db::paths::{results_db_path, sidecar_db_path};
 use crate::db::{self, RunId, RunSelector, RunStore};
@@ -30,7 +33,8 @@ pub(crate) fn cmd_invalidate(
     // `--force` reopens the source files for deletion.
     let (results_path, sidecar_path) =
         (results_db_path(project_root), sidecar_db_path(project_root));
-    let state = crate::clean::layout::ProjectState::new(project_root);
+    let state = ProjectState::new(project_root);
+    let check_write_paths = || typed_write_paths(&state, [&results_path, &sidecar_path]);
     let open = || RunStore::open_read_only(&results_path, &sidecar_path);
     let store = match open() {
         Err(DevError::Sqlite(ref error))
@@ -40,7 +44,7 @@ pub(crate) fn cmd_invalidate(
                     rusqlite::Error::SqliteFailure(code, _) if code.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK
                 ) =>
         {
-            state.existing_store_dir(state.root())?;
+            check_write_paths()?;
             db::recover(&results_path, &sidecar_path)?;
             open()?
         }
@@ -78,15 +82,34 @@ pub(crate) fn cmd_invalidate(
     }
 
     drop(store);
-    // Delete only in a real state root: through a linked `.brokkr` the rows
-    // would be another tree's.
-    state.existing_store_dir(state.root())?;
+    check_write_paths()?;
     let deleted = db::delete_runs(&results_path, &sidecar_path, &targets)?;
     let results_removed = deleted.results_rows;
     let sidecar_sessions_removed = deleted.sidecar_sessions;
     console.result_msg(&format!(
         "deleted {results_removed} results row(s), {sidecar_sessions_removed} sidecar session(s)",
     ));
+    Ok(())
+}
+
+/// Check both destinations before recovery or migration can write either.
+fn typed_write_paths(state: &ProjectState, paths: [&Path; 2]) -> Result<(), DevError> {
+    if !state.existing_store_dir(state.root())? {
+        return Ok(());
+    }
+    for path in paths {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() && meta.nlink() == 1 => {}
+            Ok(_) => {
+                return Err(DevError::Database(format!(
+                    "cannot invalidate {}: expected a regular file with one link",
+                    crate::output::path(path)
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(DevError::io_at("cannot inspect database", path, e)),
+        }
+    }
     Ok(())
 }
 
@@ -122,4 +145,33 @@ fn preview(
         console.result_msg(&format!("  {uuid}  {detail}{sc_tag}"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ProjectState, typed_write_paths};
+
+    #[test]
+    fn typed_write_paths_refuse_links_to_another_store() -> std::io::Result<()> {
+        let root = crate::test_scratch::scratch("invalidate", "linked_databases");
+        let state = ProjectState::new(&root);
+        std::fs::create_dir(state.root())?;
+        let results = state.results_db();
+        let sidecar = state.sidecar_db();
+        let other = root.join("other.db");
+        std::fs::write(&other, b"other checkout")?;
+        let check = || typed_write_paths(&state, [&results, &sidecar]);
+
+        assert!(check().is_ok());
+        std::os::unix::fs::symlink(&other, &results)?;
+        assert!(check().is_err());
+        std::fs::remove_file(&results)?;
+        std::fs::write(&results, b"local results")?;
+        std::fs::hard_link(&other, &sidecar)?;
+        assert!(check().is_err());
+        std::fs::remove_file(&sidecar)?;
+        std::fs::write(&sidecar, b"local sidecar")?;
+        assert!(check().is_ok());
+        Ok(())
+    }
 }
