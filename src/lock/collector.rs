@@ -28,6 +28,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
+use std::num::NonZeroU32;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -130,11 +131,12 @@ pub(crate) fn sample(spec: &SampleSpec<'_>) -> SampleView {
     let cutoff = spec
         .observed
         .and_then(|o| {
-            let began_ms = uptime_ms()?.saturating_sub(millis(o.began().elapsed()));
+            let began_ms =
+                millis(crate::process::uptime()?).saturating_sub(millis(o.began().elapsed()));
             Some(
                 began_ms
                     .saturating_sub(1000)
-                    .saturating_mul(clk?)
+                    .saturating_mul(u64::from(clk?.get()))
                     .div_ceil(1000),
             )
         })
@@ -143,7 +145,7 @@ pub(crate) fn sample(spec: &SampleSpec<'_>) -> SampleView {
     let cg_second = cgroup.and_then(|c| c.cpu_usec().map(|u| (u, Instant::now())));
 
     let page_kb = page_size_kb();
-    let uptime_ms = uptime_ms();
+    let uptime = crate::process::uptime();
 
     let mut rows = Vec::new();
     let mut counts = SampleCounts::default();
@@ -151,8 +153,9 @@ pub(crate) fn sample(spec: &SampleSpec<'_>) -> SampleView {
     let mut rss_total = 0u64;
     let mut rss_missing = 0;
     for ((pid, start), (seen, via)) in second.members {
-        let rate = clk.and_then(|clk| first.get(&(pid, start))?.rate_for(&seen, clk));
-        let Some(row) = describe(pid, &seen, via, rate, clk, page_kb, uptime_ms, spec) else {
+        let rate = clk
+            .and_then(|clk| first.get(&(pid, start))?.rate_for(&seen, u64::from(clk.get())));
+        let Some(row) = describe(pid, &seen, via, rate, clk, page_kb, uptime, spec) else {
             continue;
         };
         if let Some(rate) = rate {
@@ -452,9 +455,9 @@ fn describe(
     seen: &Seen,
     via: String,
     rate: Option<u64>,
-    clk: Option<u64>,
+    clk: Option<NonZeroU32>,
     page_kb: Option<u64>,
-    uptime_ms: Option<u64>,
+    uptime: Option<Duration>,
     spec: &SampleSpec<'_>,
 ) -> Option<ProcRow> {
     let argv = cmdline(pid).unwrap_or_else(|| format!("[{}]", seen.stat.comm()));
@@ -474,10 +477,10 @@ fn describe(
     if again.start() != seen.stat.start() {
         return None;
     }
-    let to_ms = |ticks: u64| clk.map(|hz| ticks.saturating_mul(1000) / hz);
-    let age_ms = uptime_ms
-        .zip(to_ms(stat_start(&seen.stat)))
-        .map(|(up, start)| up.saturating_sub(start));
+    let ticks_duration = |ticks| clk.map(|hz| crate::process::ticks_duration(ticks, hz));
+    let age_ms = uptime
+        .zip(ticks_duration(stat_start(&seen.stat)))
+        .map(|(up, start)| millis(up.saturating_sub(start)));
     let launched = seen
         .token
         .as_deref()
@@ -504,7 +507,7 @@ fn describe(
         ppid: seen.stat.parent().map_or(0, crate::process::Pid::get),
         via,
         cpu_milli: rate,
-        cpu_ms: to_ms(cpu_ticks(&seen.stat)),
+        cpu_ms: ticks_duration(cpu_ticks(&seen.stat)).map(millis),
         rss_kb: page_kb
             .zip(seen.stat.rss_pages())
             .map(|(kb, pages)| pages.saturating_mul(kb)),
@@ -577,12 +580,6 @@ fn page_size_kb() -> Option<u64> {
         .ok()
         .map(|bytes| bytes / 1024)
         .filter(|kb| *kb != 0)
-}
-
-fn uptime_ms() -> Option<u64> {
-    let text = std::fs::read_to_string("/proc/uptime").ok()?;
-    let secs: f64 = text.split_whitespace().next()?.parse().ok()?;
-    Duration::try_from_secs_f64(secs).ok().map(millis)
 }
 
 /// The holder's PID as its own `/proc` numbers it, and whether that agrees

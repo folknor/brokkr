@@ -52,11 +52,9 @@ impl ProcStat {
         Self::read_path("/proc/self/stat")
     }
 
-    fn read_path(path: impl AsRef<Path>) -> io::Result<Self> {
-        // Linux task names can contain arbitrary bytes. The numeric fields
-        // still parse when a task name requires UTF-8 replacement characters.
+    pub(crate) fn read_path(path: impl AsRef<Path>) -> io::Result<Self> {
         let bytes = std::fs::read(path)?;
-        Self::parse(&String::from_utf8_lossy(&bytes))
+        Self::parse_bytes(&bytes)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid /proc stat row"))
     }
 
@@ -65,21 +63,34 @@ impl ProcStat {
         error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
     }
 
-    /// Parse one Linux proc stat row. The command field can contain spaces
-    /// and parentheses, so its final `)` marks the fixed fields that follow.
+    #[cfg(test)]
     pub fn parse(text: &str) -> Option<Self> {
-        let open = text.find('(')?;
-        let close = text.rfind(')')?;
-        if close < open {
+        Self::parse_bytes(text.as_bytes())
+    }
+
+    /// The command field can contain arbitrary bytes, including spaces and
+    /// parentheses. Decode only that field lossily for display. Its final
+    /// `)` marks the start of the fixed fields, which must be valid text.
+    pub(super) fn parse_bytes(bytes: &[u8]) -> Option<Self> {
+        let open = bytes.iter().position(|b| *b == b'(')?;
+        let close = bytes.iter().rposition(|b| *b == b')')?;
+        let pid = std::str::from_utf8(&bytes[..open])
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+            .and_then(Pid::new)?;
+        let comm = String::from_utf8_lossy(bytes.get(open + 1..close)?).into_owned();
+        let tail = std::str::from_utf8(bytes.get(close + 1..)?).ok()?;
+        let fields: Vec<&str> = tail.split_ascii_whitespace().collect();
+        let state = fields.first()?.as_bytes();
+        let [state] = state else {
+            return None;
+        };
+        if !state.is_ascii_alphabetic() {
             return None;
         }
-        let pid = text[..open].trim().parse::<u32>().ok().and_then(Pid::new)?;
-        let comm = text.get(open + 1..close)?.to_owned();
-        let fields: Vec<&str> = text.get(close + 1..)?.split_whitespace().collect();
-        if fields.len() < 21 {
-            return None;
-        }
-        let state = fields.first()?.chars().next()?;
+        let state = char::from(*state);
         // Only a genuine zero marks the end of a parent chain. A malformed
         // field is a failed row, so ancestry checks cannot treat it as a root.
         let parent = Pid::new(fields.get(1)?.parse::<u32>().ok()?);
@@ -156,7 +167,8 @@ impl ProcStat {
         self.virtual_bytes
     }
 
-    /// Resident set size in pages (`rss`, field 24), if the stat row has it.
+    /// Resident set size in pages (`rss`, field 24). An absent or unusable
+    /// value leaves RSS unknown while the process identity remains usable.
     pub const fn rss_pages(&self) -> Option<u64> {
         self.rss_pages
     }
@@ -275,6 +287,19 @@ impl ProcTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_name_bytes_do_not_hide_identity_or_turn_missing_rss_into_zero() {
+        let stat = ProcStat::parse_bytes(
+            b"101 (work) er\xff) S 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 5 0",
+        )
+        .expect("valid stat with a non-UTF-8 name");
+        assert_eq!(stat.identity().pid().get(), 101);
+        assert_eq!(stat.start().get(), 5);
+        assert_eq!(stat.rss_pages(), None);
+        let malformed = "101 (worker) S bad 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 5 0 0";
+        assert!(ProcStat::parse(malformed).is_none());
+    }
 
     #[test]
     fn snapshot_reports_entry_and_stat_errors_but_tolerates_exits() {

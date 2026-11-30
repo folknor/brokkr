@@ -1295,6 +1295,7 @@ mod tests {
         };
         crate::sidecar::SidecarData {
             samples: Vec::new(),
+            cpu_tick_hz: None,
             records: vec![
                 counter(30, "late"),
                 counter(20, "early"),

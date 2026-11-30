@@ -601,7 +601,8 @@ fn backstop_exit() -> ! {
             // History timing can block in procfs. Restore the hold first and
             // leave these reads inside the bounded cleanup worker.
             let delay_ms = u64::try_from(ending.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let elapsed_ms = process_age_ms().saturating_sub(delay_ms);
+            // The command history requires a numeric elapsed time.
+            let elapsed_ms = process_age_ms().unwrap_or_default().saturating_sub(delay_ms);
             let raw_args: Vec<String> = std::env::args().skip(1).collect();
             crate::history_cmd::record_history(
                 &raw_args,
@@ -648,26 +649,13 @@ fn run_backstop_cleanup(
 
 /// How long this process has been running, from `/proc/self/stat`'s starttime
 /// against `/proc/uptime` - the backstop's stand-in for `main`'s own clock,
-/// which lives on the thread that did not unwind. Zero when unreadable.
-// Float seconds to whole milliseconds: the value is clamped non-negative and a
-// process age is nowhere near u64's range, so neither cast can bite.
-#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn process_age_ms() -> u64 {
-    let ticks = crate::process::ProcStat::read_self()
-        .ok()
-        .map(|stat| stat.start().get() as f64);
-    let uptime = std::fs::read_to_string("/proc/uptime")
-        .ok()
-        .and_then(|s| s.split_whitespace().next().and_then(|u| u.parse::<f64>().ok()));
-    // SAFETY: sysconf takes no pointers.
-    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-    match (ticks, uptime) {
-        (Some(ticks), Some(uptime)) if hz > 0 => {
-            let started = ticks / hz as f64;
-            ((uptime - started).max(0.0) * 1000.0) as u64
-        }
-        _ => 0,
-    }
+/// which lives on the thread that did not unwind.
+fn process_age_ms() -> Option<u64> {
+    use crate::process;
+    let ticks = process::ProcStat::read_self().ok()?.start();
+    let start = process::ticks_duration(ticks.get(), process::clock_ticks_per_second()?);
+    let age = process::uptime()?.saturating_sub(start);
+    Some(u64::try_from(age.as_millis()).unwrap_or(u64::MAX))
 }
 
 #[cfg(test)]
@@ -866,7 +854,7 @@ mod watchdog_tests {
         // field or unit (ticks read as seconds, say) overshoots that by
         // orders of magnitude.
         let age = process_age_ms();
-        assert!(age < 24 * 3600 * 1000, "age {age}ms");
+        assert!(age.is_some_and(|age| age < 24 * 3600 * 1000), "age {age:?}ms");
     }
 
     /// The report nests children under their parents and puts a lock wait

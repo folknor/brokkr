@@ -1,6 +1,7 @@
 //! Loading a stored run back into the document it was published as.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU32;
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
@@ -354,6 +355,7 @@ struct ChildRow {
     calls_overflowed: bool,
     measured: bool,
     boot: (Option<i64>, Option<i64>),
+    cpu_tick_hz: Option<NonZeroU32>,
 }
 
 /// A non-negative count column; a negative one does not read back.
@@ -390,6 +392,7 @@ fn child_row(row: &Row<'_>) -> rusqlite::Result<ChildRow> {
         calls_overflowed: row.get(19)?,
         measured: row.get(20)?,
         boot: (row.get(21)?, row.get(22)?),
+        cpu_tick_hz: row.get(23)?,
     })
 }
 
@@ -418,7 +421,8 @@ fn load_children(conn: &Connection, run_id: i64, iteration: i64) -> Result<Vec<C
         "SELECT id, idx, program, argv, env, pid, origin_offset_us, wall_us, ending_kind,
                 ending_value, ending_text, rejected_lines, fifo_unread, records_capped,
                 samples_capped, output_truncated, clock_outliers, clock_outlier_min_us,
-                calls_seen, calls_overflowed, measured, boot_launch_us, boot_interval_us
+                calls_seen, calls_overflowed, measured, boot_launch_us, boot_interval_us,
+                cpu_tick_hz
          FROM children WHERE run_id = ?1 AND iteration = ?2 ORDER BY idx",
     )?;
     let rows = stmt
@@ -439,6 +443,7 @@ fn load_children(conn: &Connection, run_id: i64, iteration: i64) -> Result<Vec<C
             ending: decode_ending(row.ending)?,
             evidence: Evidence {
                 samples: load_samples(conn, row.id)?,
+                cpu_tick_hz: row.cpu_tick_hz,
                 records: load_records(conn, row.id)?,
                 loss: row.loss,
                 clock: row.clock,

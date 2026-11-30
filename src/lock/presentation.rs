@@ -29,41 +29,10 @@ pub fn verified_uptime_for(identity: ProcIdentity, boot: &BootId) -> Option<Stri
     if !crate::process::verify_identity(identity, boot) {
         return None;
     }
-    let uptime = process_uptime_str(identity.pid().get())?;
-    crate::process::verify_identity(identity, boot).then_some(uptime)
-}
-
-/// Get how long a process has been running, as a human-readable string.
-///
-/// Reads `/proc/{pid}/stat` starttime and compares against system uptime.
-/// Display only - reached through [`verified_uptime_for`], which verifies
-/// identity on both sides of the read. Process rows (CPU, RSS, IO) come from
-/// the shared sampler in `collector.rs`, for the holder and the reader alike.
-fn process_uptime_str(pid: u32) -> Option<String> {
-    #[allow(clippy::cast_precision_loss)]
-    let clk_tck = crate::process::clock_ticks_per_second()? as f64;
-    if clk_tck <= 0.0 {
-        return None;
-    }
-
-    // System uptime in seconds.
-    let uptime_str = std::fs::read_to_string("/proc/uptime").ok()?;
-    let uptime_secs: f64 = uptime_str.split_whitespace().next()?.parse().ok()?;
-
-    // Process start time in clock ticks since boot.
-    #[allow(clippy::cast_precision_loss)]
-    let starttime = crate::process::proc_starttime(pid)?.get() as f64;
-
-    let start_secs = starttime / clk_tck;
-    let elapsed_secs = uptime_secs - start_secs;
-
-    if elapsed_secs < 0.0 {
-        return None;
-    }
-
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let elapsed = elapsed_secs as u64;
-    Some(crate::output::format_duration(
-        std::time::Duration::from_secs(elapsed),
-    ))
+    let rate = crate::process::clock_ticks_per_second()?;
+    let start = crate::process::ticks_duration(identity.start().get(), rate);
+    let elapsed = crate::process::uptime()?.checked_sub(start)?;
+    crate::process::verify_identity(identity, boot).then(|| {
+        crate::output::format_duration(std::time::Duration::from_secs(elapsed.as_secs()))
+    })
 }

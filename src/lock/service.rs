@@ -566,9 +566,7 @@ fn self_cpu() -> Option<Duration> {
     let stat = crate::process::ProcStat::read_self().ok()?;
     let ticks = stat.user_ticks().checked_add(stat.system_ticks())?;
     let tick_rate = crate::process::clock_ticks_per_second()?;
-    Some(Duration::from_millis(
-        ticks.saturating_mul(1000) / tick_rate,
-    ))
+    Some(crate::process::ticks_duration(ticks, tick_rate))
 }
 
 fn time_left(deadline: Instant) -> io::Result<Duration> {

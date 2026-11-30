@@ -898,6 +898,8 @@ pub(crate) fn clock_outliers(records: &[Record], interval: BootElapsed) -> Clock
 /// Complete sidecar data for one run of a benchmark.
 pub struct SidecarData {
     pub samples: Vec<Sample>,
+    /// Procfs CPU ticks per second at capture time, when known.
+    pub(crate) cpu_tick_hz: Option<std::num::NonZeroU32>,
     /// Every FIFO record kept, in arrival order.
     pub(crate) records: Vec<Record>,
     /// The call ids tagged records named, kept or not.
@@ -919,6 +921,7 @@ impl SidecarData {
     pub(crate) fn for_test(records: Vec<Record>) -> Self {
         Self {
             samples: Vec::new(),
+            cpu_tick_hz: None,
             records,
             calls_seen: CallCensus::default(),
             calls: Vec::new(),
@@ -1749,6 +1752,7 @@ pub(crate) struct OpenCapture {
     /// The child clock's zero, read just before the spawn.
     boot_origin: BootInstant,
     samples: Vec<Sample>,
+    cpu_tick_hz: Option<std::num::NonZeroU32>,
     capture: FifoCapture,
     run_idx: usize,
     skipped_samples: usize,
@@ -1826,6 +1830,7 @@ impl OpenCapture {
             boot,
             data: SidecarData {
                 samples,
+                cpu_tick_hz: self.cpu_tick_hz,
                 records: capture.records,
                 calls_seen: capture.calls_seen,
                 calls: Vec::new(),
@@ -1859,6 +1864,7 @@ pub(crate) fn supervise_sidecar(
     // the process-wide termination request.
     let shutdown_guard = crate::shutdown::SigtermGuard::install();
     let pid = child_process.id();
+    let cpu_tick_hz = crate::process::clock_ticks_per_second();
 
     let mut samples = Vec::new();
     let mut capture = FifoCapture::default();
@@ -1920,6 +1926,7 @@ pub(crate) fn supervise_sidecar(
         fifo,
         boot_origin: start.boot,
         samples,
+        cpu_tick_hz,
         capture,
         run_idx,
         skipped_samples,

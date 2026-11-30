@@ -10,6 +10,7 @@
 //! fields.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
 
 use serde::{Deserialize, Serialize};
 
@@ -956,6 +957,9 @@ pub enum ChildEnding {
 pub struct Evidence {
     /// `/proc` samples in order; a sample's index is its position.
     pub samples: Vec<Sample>,
+    /// Procfs CPU ticks per second on the capture host, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_tick_hz: Option<NonZeroU32>,
     /// Every FIFO record kept, in arrival order; a record's position is its
     /// arrival index across every kind.
     pub records: Vec<Record>,

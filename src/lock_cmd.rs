@@ -985,10 +985,8 @@ fn all_tasks_stopped(pid: u32) -> bool {
     let all = tasks.into_iter().all(|task| {
         seen = true;
         let Ok(task) = task else { return false };
-        std::fs::read_to_string(task.path().join("stat"))
-            .ok()
-            .and_then(|stat| crate::process::ProcStat::parse(&stat))
-            .is_some_and(|stat| is_stopped_state(stat.state()))
+        crate::process::ProcStat::read_path(task.path().join("stat"))
+            .is_ok_and(|stat| is_stopped_state(stat.state()))
     });
     seen && all
 }

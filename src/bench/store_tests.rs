@@ -79,6 +79,7 @@ fn child(offset: i64, ending: ChildEnding) -> Child {
         wall_us: 1_500,
         ending,
         evidence: Evidence {
+            cpu_tick_hz: std::num::NonZeroU32::new(250),
             samples: vec![sample(100), sample(200)],
             records: vec![
                 Record::Marker {
@@ -1167,6 +1168,7 @@ fn a_version_one_store_upgrades_and_its_runs_read_as_timing() {
     for child in doc.iterations.iter_mut().flat_map(|i| &mut i.children) {
         child.stderr = None;
         child.boot = None;
+        child.evidence.cpu_tick_hz = None;
     }
     {
         let mut store = Store::open(&path).unwrap();
@@ -1177,6 +1179,7 @@ fn a_version_one_store_upgrades_and_its_runs_read_as_timing() {
             .conn()
             .execute_batch(
                 "ALTER TABLE iterations DROP COLUMN reset;
+                 ALTER TABLE children DROP COLUMN cpu_tick_hz;
                  ALTER TABLE children DROP COLUMN boot_interval_us;
                  ALTER TABLE children DROP COLUMN boot_launch_us;
                  ALTER TABLE runs DROP COLUMN rustflags;
@@ -1208,7 +1211,7 @@ fn a_version_one_store_upgrades_and_its_runs_read_as_timing() {
         .conn()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 15);
+    assert_eq!(version, 16);
     assert!(store.marks(&doc.project).unwrap().is_empty());
     assert_eq!(store.load(&doc.uuid).unwrap(), Some(doc));
 }
@@ -1444,8 +1447,10 @@ fn a_capture_converts_without_loss() {
         }),
     ]);
     data.calls_seen.ids.insert("k".into());
+    data.cpu_tick_hz = std::num::NonZeroU32::new(250);
     data.summary.loss.rejected_lines = 4;
     let converted = evidence::evidence(&data);
+    assert_eq!(converted.cpu_tick_hz, data.cpu_tick_hz);
     assert_eq!(
         converted.records,
         vec![

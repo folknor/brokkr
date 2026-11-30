@@ -394,9 +394,15 @@ ALTER TABLE iterations ADD COLUMN reset TEXT
     CHECK (reset IS NULL OR json_type(reset) = 'object');
 ";
 
+/// Version 16: the source rate for the sidecar's raw CPU tick counters.
+const V16: &str = "
+ALTER TABLE children ADD COLUMN cpu_tick_hz INTEGER
+    CHECK (cpu_tick_hz BETWEEN 1 AND 4294967295);
+";
+
 /// The chain. Shipped steps are frozen; append only.
 pub(super) const MIGRATIONS: &[&str] = &[
-    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15,
+    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16,
 ];
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);

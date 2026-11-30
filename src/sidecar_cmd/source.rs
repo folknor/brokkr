@@ -86,6 +86,15 @@ impl Source<'_> {
         }
     }
 
+    pub(super) fn cpu_tick_hz(&self, run: usize) -> Option<std::num::NonZeroU32> {
+        match self {
+            // Typed history predates source rates and keeps its local-rate
+            // estimate when the reader can obtain one.
+            Self::Typed { .. } => crate::process::clock_ticks_per_second(),
+            Self::Bench(bench) => bench.cpu_tick_hz(run),
+        }
+    }
+
     /// Run `run`'s host trace from its child's clock: a bench child's only.
     pub(super) fn host(&self, run: usize) -> Option<crate::sidecar_fmt::HostProjection<'_>> {
         match self {

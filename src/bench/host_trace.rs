@@ -293,7 +293,7 @@ impl CellCursor {
         Ok(Self {
             _hold: hold,
             path,
-            boot_offset: boot_clock_offset(),
+            boot_offset: crate::process::boot_clock_offset(),
         })
     }
 
@@ -413,19 +413,6 @@ impl CellCursor {
     }
 }
 
-fn boot_clock_offset() -> Option<(i64, u32)> {
-    let offsets = std::fs::read_to_string("/proc/thread-self/timens_offsets").ok()?;
-    for line in offsets.lines() {
-        let mut fields = line.split_ascii_whitespace();
-        if fields.next() == Some("boottime") {
-            let seconds = fields.next()?.parse().ok()?;
-            let nanos = fields.next()?.parse().ok()?;
-            return (fields.next().is_none() && nanos < 1_000_000_000).then_some((seconds, nanos));
-        }
-    }
-    None
-}
-
 fn write_cursor_at(path: &Path, cursor: &impl Serialize) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -438,8 +425,8 @@ fn write_cursor_at(path: &Path, cursor: &impl Serialize) -> io::Result<()> {
 
 /// Which iteration a cursor names.
 pub(crate) fn cell(run: &str, project: &str, bench: &str, iteration: usize) -> Cell {
-    // A running invocation stays on one kernel. Reuse the shared boot ID
-    // reader and keep its answer across cells.
+    // A running invocation stays on one kernel. Keep the shared reader's
+    // boot ID across cells.
     static BOOT_ID: LazyLock<Option<crate::process::BootId>> =
         LazyLock::new(crate::process::local_boot_id);
     Cell {

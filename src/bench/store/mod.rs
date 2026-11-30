@@ -213,6 +213,7 @@ const SHIPPED_STEPS: &[&str] = &[
     "4f9b7d11765333857749524fad239886",
     "467eec9e51c35c71d56adf56d732aa97",
     "fc9de35ad223c3a7f68578f09b9d62e3",
+    "e11af4a924d7d0f41078d09ec1d86cd5",
 ];
 
 #[cfg(test)]

@@ -215,6 +215,15 @@ test_code = "skip"
 allow_marker = "// gate:"
 message = "delete, rename or replace through crate::reservations, which refuses while a launch's lease covers the path"
 
+# Procfs CPU and start counters share one source of clock tick units.
+[[textlint]]
+name = "procfs-clock-tick-source"
+pattern = '\b_SC_CLK_TCK\b'
+paths = ["src/**/*.rs"]
+exclude = ["src/process/facts.rs"]
+region = "code"
+message = "read the procfs tick rate through process::clock_ticks_per_second"
+
 # Even data-printer lint exceptions must not hand-roll operator prefixes.
 [[textlint]]
 name = "operator-prefixes-use-output"

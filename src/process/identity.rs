@@ -121,10 +121,6 @@ impl HostScope {
     }
 
     pub fn current() -> Option<Self> {
-        Some(Self::new(
-            super::local_boot_id()?,
-            super::namespace_inode("/proc/self/ns/pid")?,
-            super::namespace_inode("/proc/thread-self/ns/time")?,
-        ))
+        super::ProcNamespaces::current().scope()
     }
 }

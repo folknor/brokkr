@@ -370,11 +370,15 @@ A child holds:
 - its evidence: the `/proc` samples, every FIFO record in one arrival order
   (markers, counters, sealing emissions and terminal records, with their
   call stream), the capture loss by cause, the clock check, and the
-  call-id census
+  call-id census. The evidence also holds `cpu_tick_hz` when the capture
+  host's procfs CPU tick rate is known.
 
 Stamps stay on the child's own clock and are never rebased; an off-contract
 stamp is kept as it came. Library call boundaries aren't stored: only a
 library call document supplies them, and a script bench parses none.
+Schema step 16 adds a nullable positive tick rate to `children`. An absent
+rate stays absent on read and republication. Protocol 14 includes the field
+when present.
 
 The bench runner spends a run-wide sidecar budget across these children.
 `SidecarCounts` counts each retained sample, record and census entry.

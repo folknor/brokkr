@@ -95,6 +95,8 @@ that procfs shows brokkr's own PID namespace. The sampler reads each tick
 through the directory descriptor. The lock-wait snapshot also pins process
 directories and checks each stat row against the PID and start time from
 its procfs snapshot, whose PID namespace can differ from brokkr's.
+The capture reads its CPU tick rate through `process::clock_ticks_per_second`.
+The bench store saves it once per child with the raw ticks.
 
 A tick whose clock or metrics cannot be read is skipped, and the run log
 counts the skipped samples. A stop marker SIGKILLs the child's process
@@ -140,6 +142,9 @@ summary and the phase comparison share `compute_phase_summary` in
 independently before adding them, because a cumulative `/proc` counter can
 read lower when the process exits between reads. Deltas saturate at the upper
 bound of the rendered integer.
+Each script-bench side uses its own child's stored tick rate. A missing
+rate leaves its derived CPU core figures unknown. Typed history lacks a
+source rate and retains the local-rate estimate when available.
 
 Typed sidecar views validate an explicit run index against the session
 count before printing provenance. The header uses session metadata and

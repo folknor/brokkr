@@ -4,6 +4,8 @@
 //! host trace on the child's clock, so the phase summary and `--compare` show
 //! each phase's host window. `compare.rs` is `--compare`.
 
+use std::num::NonZeroU32;
+
 use crate::db;
 use crate::error::DevError;
 use crate::sidecar;
@@ -783,12 +785,12 @@ pub(crate) fn print_phase_summary(
     markers: &[sidecar::Marker],
     process: Process,
     host: Option<HostProjection<'_>>,
+    cpu_tick_hz: Option<NonZeroU32>,
     human: bool,
 ) {
     // Shared with `--compare`: each marker opens a segment ending at the next
     // marker, regardless of its name.
     let phases = build_phases(markers, samples, process);
-    let clk_tck = clk_tck_per_second();
 
     let summaries: Vec<PhaseSummary> = phases
         .iter()
@@ -800,9 +802,9 @@ pub(crate) fn print_phase_summary(
         .collect();
 
     if human {
-        print_phase_summary_human(&summaries, &hosts, process, clk_tck);
+        print_phase_summary_human(&summaries, &hosts, process, cpu_tick_hz);
     } else {
-        print_phase_summary_jsonl(&summaries, &hosts, samples, process, clk_tck);
+        print_phase_summary_jsonl(&summaries, &hosts, samples, process, cpu_tick_hz);
     }
 }
 
@@ -811,7 +813,7 @@ fn print_phase_summary_human(
     summaries: &[PhaseSummary],
     hosts: &[Option<HostWindow>],
     process: Process,
-    clk_tck: i64,
+    cpu_tick_hz: Option<NonZeroU32>,
 ) {
     println!(
         "{:<24} {:>8} {:>10} {:>10} {:>10} {:>12} {:>12} {:>10}",
@@ -847,7 +849,7 @@ fn print_phase_summary_human(
             }
             continue;
         }
-        let avg_cores = avg_cores_str(s.cpu_delta_jiffies, s.sample_span_us, clk_tck);
+        let avg_cores = avg_cores_str(s.cpu_delta_jiffies, s.sample_span_us, cpu_tick_hz);
         println!(
             "{:<24} {:>6}ms {:>7} kB {:>7} kB {:>10} {:>9} kB {:>9} kB {:>10}",
             s.name,
@@ -863,8 +865,8 @@ fn print_phase_summary_human(
         // peak thread count. Kept indented to read as a per-phase
         // detail, not a separate phase. Field labels are inline so
         // grep-style inspection stays workable.
-        let user_cores = avg_cores_str(s.utime_delta_jiffies, s.sample_span_us, clk_tck);
-        let kernel_cores = avg_cores_str(s.stime_delta_jiffies, s.sample_span_us, clk_tck);
+        let user_cores = avg_cores_str(s.utime_delta_jiffies, s.sample_span_us, cpu_tick_hz);
+        let kernel_cores = avg_cores_str(s.stime_delta_jiffies, s.sample_span_us, cpu_tick_hz);
         println!(
             "{:<24}   user={user_cores} kern={kernel_cores} majflt={} minflt={} vol_cs={} nonvol_cs={} peak_threads={}",
             "", s.majflt_delta, s.minflt_delta, s.vol_cs_delta, s.nonvol_cs_delta, s.peak_threads,
@@ -879,7 +881,7 @@ fn print_phase_summary_jsonl(
     hosts: &[Option<HostWindow>],
     samples: &[sidecar::Sample],
     process: Process,
-    clk_tck: i64,
+    cpu_tick_hz: Option<NonZeroU32>,
 ) {
     // Top-level summary record: how many phases, total wall time, peak
     // thread count observed across the whole run. Always emitted first so
@@ -927,9 +929,9 @@ fn print_phase_summary_jsonl(
                 "avg_cores": serde_json::Value::Null,
             })
         } else {
-            let avg_cores = avg_cores_f64(s.cpu_delta_jiffies, s.sample_span_us, clk_tck);
-            let user_cores = avg_cores_f64(s.utime_delta_jiffies, s.sample_span_us, clk_tck);
-            let kernel_cores = avg_cores_f64(s.stime_delta_jiffies, s.sample_span_us, clk_tck);
+            let avg_cores = avg_cores_f64(s.cpu_delta_jiffies, s.sample_span_us, cpu_tick_hz);
+            let user_cores = avg_cores_f64(s.utime_delta_jiffies, s.sample_span_us, cpu_tick_hz);
+            let kernel_cores = avg_cores_f64(s.stime_delta_jiffies, s.sample_span_us, cpu_tick_hz);
             serde_json::json!({
                 "type": "phase",
                 "name": s.name,
@@ -1231,40 +1233,32 @@ struct PhaseStats {
     sample_span_us: i64,
 }
 
-/// `sysconf(_SC_CLK_TCK)` - jiffies per second used to decode
-/// `/proc/<pid>/stat`'s `utime`/`stime`. Always 100 on typical Linux
-/// x86_64, but the kernel can be built with 250, 300, or 1000; read it
-/// at runtime so we stay correct on arbitrary hosts.
-fn clk_tck_per_second() -> i64 {
-    // SAFETY: `sysconf` is a plain C function with no aliasing or
-    // memory-safety implications. Returns -1 if the name isn't
-    // supported; we clamp to 100 (the usual default) in that case.
-    let v = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-    if v <= 0 { 100 } else { v }
-}
-
 /// Format the average-cores-used figure over a phase. Takes the CPU
 /// jiffy delta (the sum of independently clamped user and system deltas),
 /// the wall-time delta in microseconds, and the system's clock-tick
-/// frequency. Returns a short string like `"3.1"` or `"-"` when the
-/// phase is too short for a stable measurement.
-fn avg_cores_str(cpu_delta_jiffies: i64, wall_us: i64, clk_tck: i64) -> String {
-    avg_cores_f64(cpu_delta_jiffies, wall_us, clk_tck)
+/// frequency. Returns a short string like `"3.1"` or `"-"` when the rate
+/// or a usable sample span is missing.
+fn avg_cores_str(cpu_delta_jiffies: i64, wall_us: i64, cpu_tick_hz: Option<NonZeroU32>) -> String {
+    avg_cores_f64(cpu_delta_jiffies, wall_us, cpu_tick_hz)
         .map_or_else(|| "-".to_owned(), |c| format!("{c:.1}"))
 }
 
 /// Numeric core of `avg_cores_str`. Returns `None` when the sample span is
-/// too short (or degenerate) to give a stable reading - callers pick how
-/// to render: "-" for the table, `null` for JSON.
+/// degenerate or the rate is unknown. The table renders "-" and JSON uses
+/// `null`.
 ///
 /// Result is rounded to 2 decimal places so JSON consumers aren't staring
 /// at f64 precision artefacts like `0.36274423029811576`.
-fn avg_cores_f64(cpu_delta_jiffies: i64, wall_us: i64, clk_tck: i64) -> Option<f64> {
-    if wall_us <= 0 || clk_tck <= 0 || cpu_delta_jiffies < 0 {
+fn avg_cores_f64(
+    cpu_delta_jiffies: i64,
+    wall_us: i64,
+    cpu_tick_hz: Option<NonZeroU32>,
+) -> Option<f64> {
+    if wall_us <= 0 || cpu_delta_jiffies < 0 {
         return None;
     }
     #[allow(clippy::cast_precision_loss)]
-    let cpu_secs = cpu_delta_jiffies as f64 / clk_tck as f64;
+    let cpu_secs = cpu_delta_jiffies as f64 / f64::from(cpu_tick_hz?.get());
     #[allow(clippy::cast_precision_loss)]
     let wall_secs = wall_us as f64 / 1_000_000.0;
     Some(((cpu_secs / wall_secs) * 100.0).round() / 100.0)

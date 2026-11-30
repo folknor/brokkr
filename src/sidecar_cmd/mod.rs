@@ -454,9 +454,13 @@ fn run_compare(
 
 impl SideData {
     fn side<'s>(&'s self, from: &'s Side) -> CompareSide<'s> {
-        let host = match (from, self.child) {
-            (Side::Bench(run), Some((iteration, _))) => run.host(iteration),
-            _ => None,
+        let (host, cpu_tick_hz) = match (from, self.child) {
+            (Side::Bench(run), Some((iteration, _))) => {
+                (run.host(iteration), run.cpu_tick_hz(iteration))
+            }
+            // Like the typed summary, retain the legacy local-rate estimate.
+            (Side::Typed { .. }, _) => (None, crate::process::clock_ticks_per_second()),
+            _ => (None, None),
         };
         CompareSide {
             uuid: &self.uuid,
@@ -465,6 +469,7 @@ impl SideData {
             markers: &self.markers,
             process: self.process,
             host,
+            cpu_tick_hz,
         }
     }
 }

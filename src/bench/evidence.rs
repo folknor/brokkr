@@ -304,6 +304,7 @@ pub(crate) fn evidence(data: &SidecarData) -> store::Evidence {
     let loss = &data.summary.loss;
     store::Evidence {
         samples: data.samples.iter().map(sample).collect(),
+        cpu_tick_hz: data.cpu_tick_hz,
         records: data.records.iter().map(record).collect(),
         loss: store::Loss {
             rejected_lines: u64::try_from(loss.rejected_lines).unwrap_or(u64::MAX),

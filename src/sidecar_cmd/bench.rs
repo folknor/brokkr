@@ -338,6 +338,10 @@ impl BenchRun {
             .collect()
     }
 
+    pub(super) fn cpu_tick_hz(&self, run: usize) -> Option<std::num::NonZeroU32> {
+        self.child_of(run)?.evidence.cpu_tick_hz
+    }
+
     /// Iteration `run`'s host trace as its selected child sees it; `None`
     /// for an iteration stored without one, or whose `bench()` never ran.
     pub(super) fn host(&self, run: usize) -> Option<crate::sidecar_fmt::HostProjection<'_>> {

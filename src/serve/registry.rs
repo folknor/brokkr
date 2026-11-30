@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::lockfile::{RunToken, escape_value, unescape_value};
-use crate::process::{BootId, Pid, ProcIdentity, StartTicks};
+use crate::process::{BootId, HostScope, Pid, ProcIdentity, StartTicks};
 
 use super::Deadline;
 
@@ -624,11 +624,11 @@ pub(super) fn retire_before(
 /// and time namespaces, or `None` when any of them cannot be read. A start
 /// refuses without it, since an intent with a gap could never be judged.
 pub(super) fn local_scope() -> Option<(String, String, String)> {
-    let ns = |path: &str| crate::process::namespace_inode(path).map(|i| i.get().to_string());
+    let scope = HostScope::current()?;
     Some((
-        crate::process::local_boot_id()?.as_str().to_owned(),
-        ns("/proc/self/ns/pid")?,
-        ns("/proc/thread-self/ns/time")?,
+        scope.boot().as_str().to_owned(),
+        scope.pid_ns().get().to_string(),
+        scope.time_ns().get().to_string(),
     ))
 }
 

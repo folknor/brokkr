@@ -47,7 +47,7 @@ impl ProcDirectory {
 
     pub(crate) fn stat(&self) -> Option<ProcStat> {
         let bytes = self.read(c"stat")?;
-        let stat = ProcStat::parse(&String::from_utf8_lossy(&bytes))?;
+        let stat = ProcStat::parse_bytes(&bytes)?;
         (stat.identity().pid() == self.pid).then_some(stat)
     }
 

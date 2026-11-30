@@ -402,9 +402,9 @@ fn insert_child(
             ending_kind, ending_value, ending_text, rejected_lines, fifo_unread,
             records_capped, samples_capped, output_truncated, clock_outliers,
             clock_outlier_min_us, calls_seen, calls_overflowed, measured, boot_launch_us,
-            boot_interval_us
+            boot_interval_us, cpu_tick_hz
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                   ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+                   ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
         params![
             run_id,
             int(iteration),
@@ -430,6 +430,7 @@ fn insert_child(
             child.measured,
             child.boot.map(|b| b.launch_us),
             child.boot.and_then(|b| b.interval_us),
+            evidence.cpu_tick_hz,
         ],
     )?;
     Ok(tx.last_insert_rowid())

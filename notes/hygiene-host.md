@@ -43,13 +43,6 @@ Sites: `src/host/storage.rs`, `src/disk_gate.rs`, `src/health.rs`, `src/bench/ho
 Enforcement: a typed mount identity and probe result, one disk-policy owner with named thresholds, and an explicit decision on unknown.
 Reported by: host-fs-output.
 
-## HOST-013 - Procfs facts are re-derived by every consumer
-
-Sites: `src/process/mod.rs`, `src/process/table.rs`, `src/process/inflight.rs`, `src/lock/collector.rs`, `src/lock/presentation.rs`, `src/check_cmd/watchdog.rs`, `src/sidecar.rs`, `src/sidecar_fmt.rs`, `src/bench/host_trace.rs`, `src/serve/registry.rs`, `src/lock/hold_protocol.rs`.
-`/proc/uptime` is parsed in the watchdog, lock collector, lock presentation and in-flight report with different precision and fallbacks. `_SC_CLK_TCK` is read again by the watchdog and sidecar rendering: 100 on failure in one, `None` in the helper, zero age in the watchdog. Sidecar normalises historical CPU ticks with the viewer's tick rate because evidence stores no source rate. Bench trace rereads the boot id and accepts any nonempty string, while process safety uses `BootId`. `ProcStat` drops a whole row on invalid-UTF-8 `comm`, maps invalid fields to absence and missing RSS to zero. Serve reimplements boot, PID-namespace and time-namespace discovery despite `HostScope::current`.
-Enforcement: one procfs capability with typed boot, namespace, tick and uptime facts and explicit unknowns. Persist the tick rate with new evidence. Ban direct `_SC_CLK_TCK` outside the adapter.
-Reported by: check-orchestration, lock, process-and-reservations, results-server-and-stores, host-fs-output, bench, worktree-clean-git-deps.
-
 ## HOST-016 - The disk gate guesses where builds write
 
 Sites: `src/disk_gate.rs`, `src/env.rs`, `src/worktree.rs`, `src/build.rs`, `src/config_parts/parser.rs`.

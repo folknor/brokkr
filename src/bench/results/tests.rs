@@ -50,6 +50,7 @@ fn iteration(wall_us: i64, verdict: Option<&str>, record: &serde_json::Value) ->
             wall_us: (wall_us - 20).max(0),
             ending: ChildEnding::Exited { code: 0 },
             evidence: Evidence {
+                cpu_tick_hz: None,
                 samples: Vec::new(),
                 records: Vec::new(),
                 loss: Loss {

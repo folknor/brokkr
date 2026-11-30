@@ -17,10 +17,11 @@
 //! disagree; `index` in the JSONL gives each side's own position.
 
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 
 use super::{
-    HostProjection, HostWindow, PhaseStats, Process, avg_cores_f64, avg_cores_str, build_phases,
-    clk_tck_per_second, host_human, host_json, phase_stats,
+    HostProjection, HostWindow, PhaseStats, Process, avg_cores_f64, build_phases, host_human,
+    host_json, phase_stats,
 };
 use crate::sidecar;
 
@@ -34,6 +35,7 @@ pub(crate) struct CompareSide<'a> {
     pub(crate) samples: &'a [sidecar::Sample],
     pub(crate) markers: &'a [sidecar::Marker],
     pub(crate) process: Process,
+    pub(crate) cpu_tick_hz: Option<NonZeroU32>,
     /// A script-bench child's iteration host trace, when it has one.
     pub(crate) host: Option<HostProjection<'a>>,
 }
@@ -179,12 +181,11 @@ pub(crate) fn print_compare_timeline(a: &CompareSide<'_>, b: &CompareSide<'_>, h
             b: side(&phases_b, b, pair.b),
         })
         .collect();
-    let clk_tck = clk_tck_per_second();
 
     if human {
-        print_human(a, b, &rows, clk_tck);
+        print_human(a, b, &rows);
     } else {
-        print_jsonl(a, b, phases_a.len(), phases_b.len(), &rows, clk_tck);
+        print_jsonl(a, b, phases_a.len(), phases_b.len(), &rows);
     }
 }
 
@@ -207,11 +208,11 @@ impl CompareRow<'_> {
 /// The 31-column cell for one side: duration, peak anon, disk read, cores.
 /// A script-bench child's phase no sample landed in has its readings shown
 /// as `-`: absent, not zero.
-fn human_cell(side: Option<&Side>, process: Process, clk_tck: i64) -> String {
+fn human_cell(side: Option<&Side>, from: &CompareSide<'_>) -> String {
     side.map_or_else(
         || "(no match)".to_owned(),
         |s| {
-            if process.is_child() && s.stats.samples == 0 {
+            if from.process.is_child() && s.stats.samples == 0 {
                 return format!(
                     "{:>5}ms {:>8} {:>7} {:>6}",
                     s.duration_us / 1_000,
@@ -220,19 +221,24 @@ fn human_cell(side: Option<&Side>, process: Process, clk_tck: i64) -> String {
                     "-"
                 );
             }
+            let cores = avg_cores_f64(
+                s.stats.cpu_delta_jiffies,
+                s.stats.sample_span_us,
+                from.cpu_tick_hz,
+            )
+            .map_or_else(|| "-".to_owned(), |cores| format!("{cores:.1}c"));
             format!(
-                "{:>5}ms {:>6}kB {:>5}MB {:>5}c",
+                "{:>5}ms {:>6}kB {:>5}MB {cores:>6}",
                 s.duration_us / 1_000,
                 s.stats.peak_anon,
                 s.stats.disk_read_kb / 1024,
-                avg_cores_str(s.stats.cpu_delta_jiffies, s.stats.sample_span_us, clk_tck),
             )
         },
     )
 }
 
 #[allow(clippy::print_stdout)] // Data output; preserve its bytes and stdout stream.
-fn print_human(a: &CompareSide<'_>, b: &CompareSide<'_>, rows: &[CompareRow], clk_tck: i64) {
+fn print_human(a: &CompareSide<'_>, b: &CompareSide<'_>, rows: &[CompareRow]) {
     let name_width = rows
         .iter()
         .map(|r| r.name().chars().count())
@@ -269,8 +275,8 @@ fn print_human(a: &CompareSide<'_>, b: &CompareSide<'_>, rows: &[CompareRow], cl
             "{:<name_width$}{} {:>31} {:>31} {:>7}",
             row.name(),
             ordinal(&occurrence),
-            human_cell(row.a.as_ref(), a.process, clk_tck),
-            human_cell(row.b.as_ref(), b.process, clk_tck),
+            human_cell(row.a.as_ref(), a),
+            human_cell(row.b.as_ref(), b),
             delta,
         );
         for (label, s) in [("A", &row.a), ("B", &row.b)] {
@@ -284,7 +290,7 @@ fn print_human(a: &CompareSide<'_>, b: &CompareSide<'_>, rows: &[CompareRow], cl
 /// One side as JSON. A script-bench child's side also carries `end_us` and
 /// `duration_us`, and its readings are `null` for a phase no sample landed
 /// in; a typed side keeps the fields it always had.
-fn side_json(side: Option<&Side>, process: Process, clk_tck: i64) -> serde_json::Value {
+fn side_json(side: Option<&Side>, from: &CompareSide<'_>) -> serde_json::Value {
     side.map_or(serde_json::Value::Null, |s| {
         let mut obj = serde_json::json!({
             "index": s.index,
@@ -294,9 +300,9 @@ fn side_json(side: Option<&Side>, process: Process, clk_tck: i64) -> serde_json:
             "disk_read_kb": s.stats.disk_read_kb,
             "cpu_delta_jiffies": s.stats.cpu_delta_jiffies,
             "sample_span_us": s.stats.sample_span_us,
-            "avg_cores": avg_cores_f64(s.stats.cpu_delta_jiffies, s.stats.sample_span_us, clk_tck),
+            "avg_cores": avg_cores_f64(s.stats.cpu_delta_jiffies, s.stats.sample_span_us, from.cpu_tick_hz),
         });
-        if process.is_child()
+        if from.process.is_child()
             && let Some(map) = obj.as_object_mut()
         {
             map.insert("end_us".to_owned(), s.end_us.into());
@@ -327,7 +333,6 @@ fn print_jsonl(
     a_phases: usize,
     b_phases: usize,
     rows: &[CompareRow],
-    clk_tck: i64,
 ) {
     let mut header = serde_json::json!({
         "type": "compare_summary",
@@ -353,8 +358,8 @@ fn print_jsonl(
             "type": "compare_phase",
             "name": row.name(),
             "occurrence": row.pair.occurrence,
-            "a": side_json(row.a.as_ref(), a.process, clk_tck),
-            "b": side_json(row.b.as_ref(), b.process, clk_tck),
+            "a": side_json(row.a.as_ref(), a),
+            "b": side_json(row.b.as_ref(), b),
             "delta_pct": delta,
         });
         println!("{obj}");
@@ -364,6 +369,43 @@ fn print_jsonl(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn average_cores_uses_each_compared_childs_capture_rate() {
+        let captured = Side {
+            index: 0,
+            name: "work",
+            start_us: 0,
+            end_us: 1_000_000,
+            duration_us: 1_000_000,
+            stats: PhaseStats {
+                samples: 2,
+                peak_anon: 0,
+                disk_read_kb: 0,
+                cpu_delta_jiffies: 100,
+                sample_span_us: 1_000_000,
+            },
+            host: None,
+        };
+        let source = |cpu_tick_hz| CompareSide {
+            uuid: "bench",
+            child: Some((0, 0)),
+            samples: &[],
+            markers: &[],
+            process: Process::Child {
+                wall_us: 1_000_000,
+                end: sidecar::ChildEnd::Wall(1_000_000),
+            },
+            cpu_tick_hz,
+            host: None,
+        };
+        let first = side_json(Some(&captured), &source(NonZeroU32::new(100)));
+        let second = side_json(Some(&captured), &source(NonZeroU32::new(250)));
+        let unknown = side_json(Some(&captured), &source(None));
+        assert_eq!(first["avg_cores"], serde_json::json!(1.0));
+        assert_eq!(second["avg_cores"], serde_json::json!(0.4));
+        assert!(unknown["avg_cores"].is_null());
+    }
 
     fn row(occurrence: usize, repeated: bool, a: Option<usize>, b: Option<usize>) -> PairRow {
         PairRow {

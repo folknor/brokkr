@@ -258,7 +258,7 @@ accept. `t` is always present in `--samples` JSON.
 | `swap` | status `VmSwap` | swapped-out (kB) |
 | `hwm` | status `VmHWM` | peak RSS high-water mark (kB) |
 | `vsize` | stat field 23 | virtual size (kB) |
-| `utime`/`stime` | stat 14/15 | user/kernel CPU jiffies |
+| `utime`/`stime` | stat 14/15 | user/kernel CPU ticks |
 | `threads` | stat field 20 | live thread count |
 | `minflt`/`majflt` | stat 10/12 | minor/major page faults |
 | `rchar`/`wchar` | io | bytes read/written via syscalls |
@@ -274,7 +274,7 @@ A few fields need more than the table says:
   rules").
 - `anon` is the usual "real memory" signal.
 - `hwm` is carried monotonically.
-- `utime` and `stime` decode through `_SC_CLK_TCK`.
+- `utime` and `stime` are raw CPU ticks. See "Rendering" for conversion.
 - `minflt`, `majflt`, `rchar` and `wchar` are cumulative.
 
 ## Sample filters
@@ -598,10 +598,11 @@ empty queries.
   minflt, vol_cs, nonvol_cs and peak_threads. Phases with zero in-phase
   samples (shorter than the 100 ms cadence) are dropped from the table but
   kept in JSONL with `avg_cores: null`.
-- **Avg cores** decodes `utime+stime` jiffy deltas against
-  `sysconf(_SC_CLK_TCK)`, read at runtime rather than assumed to be 100, over
-  the phase's sample span. Too-short spans render `-` in the table and `null`
-  in JSON.
+- **Avg cores** divides the CPU time from `utime+stime` by the phase's sample
+  span. Each script-bench child uses its recorded tick rate, including in a
+  comparison. A missing rate or a span without two distinct sample times
+  renders `-` in the table and `null` in JSON. Legacy typed history estimates
+  core use with the reader's local tick rate when it is available.
 - **Deltas are clamped to >= 0**, because cumulative `/proc` counters could
   regress if the process exits mid-read.
 - **`--counters`** prints `t=SEC name=value` (human) or one JSON object per

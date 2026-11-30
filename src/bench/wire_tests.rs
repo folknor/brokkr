@@ -61,6 +61,7 @@ fn frozen_child() -> Child {
             nanos: 999_999_999,
         },
         evidence: Evidence {
+            cpu_tick_hz: std::num::NonZeroU32::new(250),
             samples: vec![sample],
             records: vec![
                 Record::Marker {
@@ -601,6 +602,15 @@ fn the_protocol_refuses_what_it_does_not_define() {
     let mut nested = document.clone();
     nested["iterations"][0]["children"][0]["evidence"]["loss"]["novel"] = serde_json::json!(true);
     refuses::<Request>(&request(nested));
+    let mut zero_rate = document.clone();
+    zero_rate["iterations"][0]["children"][0]["evidence"]["cpu_tick_hz"] = serde_json::json!(0);
+    refuses::<Request>(&request(zero_rate));
+    let mut older = document.clone();
+    older["iterations"][0]["children"][0]["evidence"]
+        .as_object_mut()
+        .unwrap()
+        .remove("cpu_tick_hz");
+    assert!(serde_json::from_str::<Request>(&request(older)).is_ok());
     let mut executable = document.clone();
     executable["iterations"][0]["children"][0]["executable"]["novel"] = serde_json::json!(1);
     refuses::<Request>(&request(executable));

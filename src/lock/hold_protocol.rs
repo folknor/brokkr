@@ -36,7 +36,7 @@ use super::{
     same_agent_hint, snapshot_of,
 };
 use crate::error::{AcquireRefusal, DevError, EntropyPurpose, LockError, MetadataStage};
-use crate::process::HostScope;
+use crate::process::ProcNamespaces;
 
 /// The control socket a fresh hold starts: its acquisition id and the service.
 type ServiceStart =
@@ -145,7 +145,7 @@ fn host_service(
             purpose: EntropyPurpose::AcquisitionId,
         }))
     })?;
-    let identity = identity_of(ctx);
+    let identity = identity_of(ctx, ProcNamespaces::current());
     let service = crate::lock_service::Service::start(&id, identity)?;
     Ok(Some((id, service)))
 }
@@ -756,11 +756,13 @@ fn announce_cancelled() {
 /// The queue record a waiter publishes: who it is, in its own namespace, and
 /// what it was asked to do.
 fn waiter_record(ctx: &LockContext<'_>) -> super::queue::WaiterRecord {
-    let identity = identity_of(ctx);
+    let namespaces = ProcNamespaces::current();
+    let identity = identity_of(ctx, namespaces);
     let starttime = crate::process::ProcStat::read_self()
         .map(|stat| stat.identity().start().get().to_string())
         .unwrap_or_default();
-    let boot_id = HostScope::current()
+    let boot_id = namespaces
+        .scope()
         .map(|scope| scope.boot().as_str().to_owned())
         .unwrap_or_default();
     super::queue::WaiterRecord {
@@ -940,8 +942,9 @@ fn drain_compile_leases_at(
 /// current brokkr invocation args (argv minus `argv[0]`) for display and
 /// the identity tokens readers verify before trusting the PID.
 fn build_state(ctx: &LockContext<'_>, acq_id: Option<&AcqId>) -> LockState {
-    let identity = identity_of(ctx);
-    let scope = HostScope::current();
+    let namespaces = ProcNamespaces::current();
+    let identity = identity_of(ctx, namespaces);
+    let scope = namespaces.scope();
     let process_identity = crate::process::ProcStat::read_self()
         .ok()
         .map(|stat| stat.identity());
@@ -964,11 +967,12 @@ fn build_state(ctx: &LockContext<'_>, acq_id: Option<&AcqId>) -> LockState {
 
 /// What this process states about itself as a lock holder, for the lock file
 /// and the control socket alike.
-fn identity_of(ctx: &LockContext<'_>) -> crate::lock_service::Identity {
-    let ns = |path: &str| {
-        crate::process::namespace_inode(path)
-            .map(|inode| inode.get().to_string())
-            .unwrap_or_default()
+fn identity_of(
+    ctx: &LockContext<'_>,
+    namespaces: ProcNamespaces,
+) -> crate::lock_service::Identity {
+    let token = |ns: Option<crate::process::NsInode>| {
+        ns.map(|inode| inode.get().to_string()).unwrap_or_default()
     };
     crate::lock_service::Identity {
         configured: ctx.project.is_some(),
@@ -976,10 +980,8 @@ fn identity_of(ctx: &LockContext<'_>) -> crate::lock_service::Identity {
         command: ctx.command.spec().name.to_owned(),
         args: current_invocation_args(),
         root: ctx.project_root.as_path().display().to_string(),
-        pid_ns: ns("/proc/self/ns/pid"),
-        // The thread reading `starttime` is this one, and its time namespace
-        // is what offsets the value it reads.
-        time_ns: ns("/proc/thread-self/ns/time"),
+        pid_ns: token(namespaces.pid),
+        time_ns: token(namespaces.time),
         codex_thread: std::env::var("CODEX_THREAD_ID").unwrap_or_default(),
         codex_session: String::new(),
     }

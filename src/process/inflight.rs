@@ -71,7 +71,7 @@ fn subtree_at(procfs: &Path, root: u32) -> (Vec<InFlight>, Vec<LockWait>) {
     let requests_by_pid = fs::read_to_string(procfs.join("locks"))
         .map(|text| parse_locks(&text))
         .unwrap_or_default();
-    let uptime = uptime_secs(procfs);
+    let uptime = super::facts::uptime_at(procfs);
     let hz = super::clock_ticks_per_second();
 
     let lock_waits = |process: &ProcDirectory| {
@@ -89,10 +89,10 @@ fn subtree_at(procfs: &Path, root: u32) -> (Vec<InFlight>, Vec<LockWait>) {
     let mut out = Vec::new();
     for (depth, stat) in table.descendants(root) {
         let pid = stat.identity().pid().get();
-        let age_secs = match (uptime, hz) {
-            (Some(up), Some(hz)) => Some(up.saturating_sub(stat.start().get() / hz)),
-            _ => None,
-        };
+        let age_secs = uptime.zip(hz).map(|(up, hz)| {
+            up.saturating_sub(super::ticks_duration(stat.start().get(), hz))
+                .as_secs()
+        });
         let process = ProcDirectory::open_at(procfs, stat.identity());
         let command = process
             .as_ref()
@@ -274,12 +274,6 @@ fn command_line(process: &ProcDirectory) -> Option<String> {
 
 fn fd_path(fd: BorrowedFd<'_>) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()))
-}
-
-fn uptime_secs(procfs: &Path) -> Option<u64> {
-    let text = fs::read_to_string(procfs.join("uptime")).ok()?;
-    let secs = text.split_whitespace().next()?.split('.').next()?;
-    secs.parse().ok()
 }
 
 #[cfg(test)]

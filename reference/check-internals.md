@@ -607,6 +607,19 @@ covers this one, `brokkr kill`'s numeric path, and `brokkr lock`'s fallback
 and PID column. The test is that `NSpid` in `/proc/self/status` holds exactly
 one entry, our own PID.
 
+The process facts adapter owns the local boot UUID, namespace links, boot
+offset, uptime and tick-rate probes. Boot and namespace record decoders
+still accept stored tokens. The adapter validates the local boot UUID and
+keeps unavailable facts optional. Lock, serve, the watchdog and sidecar
+use these readers. The repository's textlint rule restricts the clock tick
+selector to the adapter.
+
+A proc stat parser accepts arbitrary task name bytes and replaces invalid
+UTF-8 in the display name. Invalid required fields make a row unreadable.
+Missing or unusable stat RSS leaves RSS unknown. The watchdog writes zero
+elapsed milliseconds when process age is unavailable because command
+history requires a numeric duration.
+
 We don't compare `/proc/1/ns/pid` with our namespace instead. Reading init's
 namespace link needs ptrace access to it, so for every non-root user the
 comparison fails and no holder ever verifies. PIDs would never show, the

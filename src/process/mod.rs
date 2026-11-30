@@ -2,6 +2,7 @@
 
 mod directory;
 pub(crate) mod exec_fd;
+mod facts;
 mod helpers;
 mod identity;
 pub(crate) mod inflight;
@@ -11,6 +12,10 @@ pub(crate) mod spawn;
 mod table;
 
 pub(crate) use self::directory::ProcDirectory;
+pub(crate) use self::facts::{
+    ProcNamespaces, boot_clock_offset, clock_ticks_per_second, ticks_duration, uptime,
+};
+pub use self::facts::{local_boot_id, namespace_inode};
 pub(crate) use self::helpers::{environ_value, signal_process_group_raw};
 pub use self::helpers::{signal_pid, signal_process_group};
 pub use self::identity::{BootId, HostScope, NsInode, Pid, ProcIdentity, StartTicks};
@@ -22,20 +27,6 @@ pub(crate) use self::reap::{
     MARKER_REAP_PASSES, MARKER_SETTLE_BUDGET, REAP_SAMPLE_LIMIT, ReapFailures, settle_identified,
 };
 pub use self::table::{ProcStat, ProcTable};
-
-/// Read this kernel's boot identifier.
-pub fn local_boot_id() -> Option<BootId> {
-    let value = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
-    BootId::new(value.trim())
-}
-
-/// Read an inode number from a namespace link.
-pub fn namespace_inode(path: &str) -> Option<NsInode> {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(path)
-        .ok()
-        .map(|metadata| NsInode::new(metadata.ino()))
-}
 
 /// Capture the start ticks from a process's current `/proc` record.
 pub fn proc_starttime(pid: u32) -> Option<StartTicks> {
@@ -91,16 +82,9 @@ pub fn foreign_pid_namespace(pid_ns: &str) -> Option<NsInode> {
     (holder != own).then_some(holder)
 }
 
-/// The system clock tick rate used to convert `/proc` CPU/start values.
-pub fn clock_ticks_per_second() -> Option<u64> {
-    // SAFETY: `sysconf` receives a constant selector and no pointers.
-    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-    u64::try_from(ticks).ok().filter(|ticks| *ticks > 0)
-}
-
 /// Whether a recorded process identity is still the same visible process.
 pub fn identity_matches(identity: ProcIdentity) -> bool {
-    ProcStat::read(identity.pid()).is_ok_and(|stat| stat.identity() == identity)
+    proc_starttime(identity.pid().get()) == Some(identity.start())
 }
 
 /// Verify the process generation and the boot that gives its start ticks
