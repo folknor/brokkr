@@ -17,6 +17,10 @@ runner is `brokkr test` (`brokkr man test`), not a visual command.
 wait for the lock while building or changing visual baselines. `list`,
 `report` and `visual-status` don't take the command lock.
 
+If Chrome reference capture or sluggrs approval reports a busy staging file,
+retry the command after the writer exits. A retry can reclaim a staging file
+left by an interrupted write.
+
 For project-specific fixture conventions, the prepare pipeline and each
 project's config block, see `brokkr man litehtml` and `brokkr man sluggrs`.
 

@@ -10,10 +10,12 @@
 //! link count, renames it and syncs the directory. The new inode gets its
 //! owner, group and other filesystem metadata at creation.
 //!
-//! Callers must control the staging directory's entries. Linux rename and
-//! unlink take names, so identity checks catch a replaced entry at the time
-//! of the check. They do not fence a concurrent directory mutator between
-//! that check and the syscall. This module owns the replacement sequence.
+//! Stable stages claim their inode until publication or cleanup. The claim
+//! coordinates stable writers that share a Linux network namespace and see
+//! the same device and inode numbers. Callers must exclude other mutators of
+//! the staging and destination entries. Linux rename and unlink take names,
+//! so the identity checks cover the instant of the check. The caller also
+//! owns any transaction that spans multiple replacements.
 //!
 //! Two tiers, told apart by what survives a crash (power loss, kernel panic),
 //! on a journaling filesystem that keeps a rename atomic:
@@ -35,8 +37,10 @@ use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::linux::net::SocketAddrExt as _;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::{SocketAddr, UnixDatagram};
 use std::path::{Component, Path, PathBuf};
 
 const PER_PROCESS_STAGE_PREFIX: &str = "tmp-";
@@ -113,7 +117,7 @@ fn write(
     mode: Mode,
     report: fn(&str),
 ) -> io::Result<()> {
-    let mut staged = Staged::new(destination, &per_process_suffix(), mode)?;
+    let mut staged = Staged::new(destination, StageName::PerProcess, mode)?;
     staged.file().write_all(contents)?;
     staged.commit_with_reporter(report)
 }
@@ -169,7 +173,7 @@ impl std::fmt::Display for DurableError {
 pub(crate) fn replace_durable(path: &Path, contents: &[u8]) -> Result<(), DurableError> {
     let destination =
         Destination::open(path, Leaf::RefuseSymlink).map_err(DurableError::Unpublished)?;
-    let mut staged = Staged::new(destination, &per_process_suffix(), Mode::Inherit)
+    let mut staged = Staged::new(destination, StageName::PerProcess, Mode::Inherit)
         .map_err(DurableError::Unpublished)?;
     staged
         .file()
@@ -297,9 +301,16 @@ impl Destination {
 pub(crate) struct Staged {
     destination: Destination,
     name: OsString,
+    _claim: Option<UnixDatagram>,
     file: File,
     mode: Option<u32>,
     committed: bool,
+}
+
+#[derive(Clone, Copy)]
+enum StageName {
+    Stable,
+    PerProcess,
 }
 
 #[derive(Clone, Copy)]
@@ -353,10 +364,10 @@ impl DirSync {
 
 impl Staged {
     /// Keep at most one interrupted stage per target at `.<name>.partial`.
-    /// The caller's command hold must serialize all writers to this name.
+    /// Return `WouldBlock` when another stable writer claims that entry.
     pub(crate) fn stable(path: &Path, leaf: Leaf) -> io::Result<Self> {
         let destination = Destination::open(path, leaf)?;
-        Self::new(destination, "partial", Mode::Inherit)
+        Self::new(destination, StageName::Stable, Mode::Inherit)
     }
 
     /// Stage another spelled entry in the same opened directory.
@@ -372,17 +383,45 @@ impl Staged {
             dir: self.destination.dir.try_clone()?,
             name: name.to_owned(),
         };
-        Self::new(destination, "partial", Mode::Inherit)
+        Self::new(destination, StageName::Stable, Mode::Inherit)
     }
 
-    /// Stage private brokkr state at its spelled entry under the command hold.
+    /// Stage private brokkr state at its spelled entry.
     pub(crate) fn stable_private(path: &Path) -> io::Result<Self> {
         let destination = Destination::open(path, Leaf::Replace)?;
-        Self::new(destination, "partial", Mode::Private)
+        Self::new(destination, StageName::Stable, Mode::Private)
     }
 
-    fn new(destination: Destination, suffix: &str, mode: Mode) -> io::Result<Self> {
-        let mode = match mode {
+    fn new(destination: Destination, stage: StageName, mode: Mode) -> io::Result<Self> {
+        let (name, file, claim) = match stage {
+            StageName::Stable => {
+                let name = stage_name(&destination.name, "partial");
+                let path = destination.path.with_file_name(&name);
+                let (file, claim) = create_stable_stage(&destination.dir, &name, &path)?;
+                (name, file, Some(claim))
+            }
+            StageName::PerProcess => {
+                let name = stage_name(&destination.name, &per_process_suffix());
+                let file = create_at(&destination.dir, &name, 0o600)?;
+                (name, file, None)
+            }
+        };
+        let mut staged = Self {
+            destination,
+            name,
+            _claim: claim,
+            file,
+            mode: None,
+            committed: false,
+        };
+        if staged.file.metadata()?.mode() & 0o077 != 0 {
+            return Err(io::Error::other(format!(
+                "{} could not be created with private permissions",
+                crate::output::path(&staged.path())
+            )));
+        }
+        let destination = &staged.destination;
+        staged.mode = match mode {
             Mode::Inherit | Mode::InheritRegular => {
                 let existing = destination
                     .stat()?
@@ -400,21 +439,6 @@ impl Staged {
             Mode::Exact(bits) => Some(bits),
             Mode::Private => None,
         };
-        let name = stage_name(&destination.name, suffix);
-        let file = create_at(&destination.dir, &name, 0o600)?;
-        let staged = Self {
-            destination,
-            name,
-            file,
-            mode,
-            committed: false,
-        };
-        if staged.file.metadata()?.mode() & 0o077 != 0 {
-            return Err(io::Error::other(format!(
-                "{} could not be created with private permissions",
-                crate::output::path(&staged.path())
-            )));
-        }
         Ok(staged)
     }
 
@@ -553,9 +577,60 @@ fn open_at_mode(
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-/// Remove an interrupted stage and create a new inode exclusively.
+/// Claim the existing inode before reclaiming the name. `O_PATH` pins even an
+/// unreadable entry or a symlink without opening it for I/O.
+fn create_stable_stage(dir: &File, name: &OsStr, path: &Path) -> io::Result<(File, UnixDatagram)> {
+    match open_at(dir, name, libc::O_PATH | libc::O_NOFOLLOW) {
+        Ok(previous) => {
+            let meta = previous.metadata()?;
+            let _claim = claim_stable_stage(&meta, path)?;
+            if !same_entry(dir, name, &meta)? {
+                return Err(busy_stage(path));
+            }
+            clear_at(dir, name)?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let file = create_exclusive_at(dir, name, 0o600).map_err(|e| match e.kind() {
+        io::ErrorKind::AlreadyExists => busy_stage(path),
+        _ => e,
+    })?;
+    let meta = file.metadata()?;
+    let claim = claim_stable_stage(&meta, path)?;
+    // A contender can reclaim a newly created entry before its creator binds
+    // the claim. Verify the name after binding, before returning the file.
+    if !same_entry(dir, name, &meta)? {
+        return Err(busy_stage(path));
+    }
+    Ok((file, claim))
+}
+
+fn claim_stable_stage(meta: &std::fs::Metadata, path: &Path) -> io::Result<UnixDatagram> {
+    // The kernel releases an abstract address on close, including on process
+    // exit. Key by inode so aliases of a directory or stage contend together.
+    let name = format!("brokkr-atomic-stage-{:x}-{:x}", meta.dev(), meta.ino());
+    let address = SocketAddr::from_abstract_name(name)?;
+    UnixDatagram::bind_addr(&address).map_err(|e| match e.kind() {
+        io::ErrorKind::AddrInUse => busy_stage(path),
+        _ => e,
+    })
+}
+
+fn busy_stage(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        format!("staging file {} is busy", crate::output::path(path)),
+    )
+}
+
+/// Reclaim a stage in this process's own namespace.
 fn create_at(dir: &File, name: &OsStr, mode: u32) -> io::Result<File> {
     clear_at(dir, name)?;
+    create_exclusive_at(dir, name, mode)
+}
+
+fn create_exclusive_at(dir: &File, name: &OsStr, mode: u32) -> io::Result<File> {
     open_at_mode(
         dir,
         name,
@@ -711,8 +786,8 @@ fn check_stage(dir: &File, name: &OsStr, meta: &std::fs::Metadata, path: &Path) 
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::{
-        Destination, DurableError, Leaf, Mode, Staged, create_dir_all_durable, replace,
-        replace_durable, replace_no_follow_logged,
+        DurableError, Leaf, Staged, create_dir_all_durable, replace, replace_durable,
+        replace_no_follow_logged,
     };
 
     #[test]
@@ -793,7 +868,7 @@ mod tests {
         assert_eq!(mode & 0o7777, 0o750);
     }
 
-    use std::io::Write as _;
+    use std::io::{ErrorKind, Write as _};
     use std::os::unix::fs::{MetadataExt as _, symlink};
 
     #[test]
@@ -803,21 +878,45 @@ mod tests {
         let other = dir.join("other.toml");
         std::fs::write(&path, "old").unwrap();
         std::fs::write(&other, "theirs").unwrap();
-        let tmp = dir.join(".pins.toml.test-stage");
+        let tmp = dir.join(".pins.toml.partial");
         symlink(&path, &tmp).unwrap();
-        let destination = Destination::open(&path, Leaf::Replace).unwrap();
-        let mut staged = Staged::new(destination, "test-stage", Mode::Inherit).unwrap();
+        let mut staged = Staged::stable(&path, Leaf::Replace).unwrap();
         staged.file().write_all(b"one").unwrap();
         staged.commit().unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "one");
         std::fs::hard_link(&other, &tmp).unwrap();
-        let destination = Destination::open(&path, Leaf::Replace).unwrap();
-        let mut staged = Staged::new(destination, "test-stage", Mode::Inherit).unwrap();
+        let mut staged = Staged::stable(&path, Leaf::Replace).unwrap();
         staged.file().write_all(b"two").unwrap();
         staged.commit().unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "two");
         assert_eq!(std::fs::read_to_string(&other).unwrap(), "theirs");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn a_live_stage_excludes_competitors_until_cleanup_or_publication() {
+        let dir = crate::test_scratch::scratch("atomic_write", "stage_claim");
+        let real = dir.join("real");
+        let alias = dir.join("alias");
+        std::fs::create_dir(&real).unwrap();
+        symlink(&real, &alias).unwrap();
+        let path = real.join("target");
+        let mut first = Staged::stable_private(&path).unwrap();
+        first.file().write_all(b"first").unwrap();
+        let sibling = first.stable_sibling("sibling".as_ref()).unwrap();
+
+        let refused = Staged::stable(&alias.join("target"), Leaf::Replace);
+        assert_eq!(refused.err().unwrap().kind(), ErrorKind::WouldBlock);
+        let refused = sibling.stable_sibling("target".as_ref());
+        assert_eq!(refused.err().unwrap().kind(), ErrorKind::WouldBlock);
+        assert_eq!(std::fs::read(first.path()).unwrap(), b"first");
+        drop(first);
+
+        let mut retry = sibling.stable_sibling("target".as_ref()).unwrap();
+        retry.file().write_all(b"retry").unwrap();
+        retry.commit().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"retry");
+        Staged::stable_private(&path).unwrap().commit().unwrap();
     }
 
     #[test]

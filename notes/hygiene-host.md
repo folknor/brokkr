@@ -58,11 +58,16 @@ Enforcement: supply the remaining commands' effective write paths at
 admission and retire the early probe. See also `hygiene-cargo.md`.
 Reported by: cargo-integration, lock, config-cli-startup, host-fs-output, worktree-clean-git-deps, launch-and-install.
 
-## HOST-018 - Stable atomic replacement depends on caller exclusion
+## HOST-018 - Atomic replacement depends on directory authority
 
 Sites: `src/atomic_write.rs`.
-Stable staging still relies on the caller's command hold to exclude writers to the same staging name. Descriptor-relative identity checks detect substituted entries before rename and cleanup, with a race against anyone else able to mutate the directory. Durable replacement also relies on the caller's guarantee that the parent remains durably reachable through any intermediate symlinks.
-Enforcement: claim stable names inside the staging API and define an authority model for directories with independent mutators.
+Stable staging claims exclude competing stable writers that share a Linux
+network namespace and observe the same inode identity. Independent directory
+mutators can still change entries between descriptor-relative identity checks
+and rename or cleanup. Durable replacement relies on the caller's guarantee
+that the parent remains durably reachable through intermediate symlinks.
+Enforcement: decide which callers need stronger directory authority or
+durable reachability guarantees before restricting their supported layouts.
 Reported by: host-fs-output, convention-gates, visual-projects.
 
 ## HOST-020 - Directory pins use the legacy tree encoding
