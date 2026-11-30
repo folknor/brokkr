@@ -10,7 +10,9 @@ resolves an existing target, including a symlink to an existing file.
 A dangling final symlink is replaced at its own entry. Entry replacement
 uses the supplied final name. The durable writer refuses a final symlink
 when it opens the destination. Its caller vouches for the durable
-reachability of the parent, including any intermediate symlinks.
+reachability of the parent, including any intermediate symlinks. The
+directory sync confirms publication in the opened parent. The caller
+knows the path to that parent and supplies its durability guarantees.
 
 Brokkr keeps the selected parent directory open through creation, rename,
 directory sync and cleanup. Buffered and streamed writers fill the
@@ -46,7 +48,8 @@ permissions and again after syncing the file. The caller must exclude other
 mutators of the staging and destination entries. This includes tools that
 modify the directory directly and writers outside the claim's namespace.
 Linux rename and unlink take names, so the caller's exclusion must last
-from the identity check through the operation.
+from the identity check through the operation. The caller knows which
+other writers can reach the directory and can coordinate with them.
 
 The atomic tier attempts to sync the directory after the rename. A sync
 error leaves the published file in place and is reported through the

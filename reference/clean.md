@@ -111,8 +111,12 @@ root comes from the default or the environment.
 The hold protocol has no storage probe. State pressure is advisory.
 Missing destination or byte observations warn. The gate uses a zero
 available inode count only with a finite, positive inode total. It
-observes current filesystem figures and cannot promise space for the
-whole operation or account for quotas outside those figures.
+uses current filesystem figures and includes quota effects reported by
+`statvfs`. Separate quota queries require filesystem-specific support and
+knowledge of who is billed for each write. Estimating bytes and inodes
+requires per-writer models even for outputs determined during execution.
+Both costs exceed the value for a preflight whose figures can change
+during the operation.
 
 ## Store maintenance
 

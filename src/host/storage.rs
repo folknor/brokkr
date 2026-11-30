@@ -67,6 +67,9 @@ fn probe_storage(
         .ok()
         .and_then(|meta| block_device(meta.dev()))
         .map_or((None, None), |disk| block_device_info(&disk.node));
+    // Keep the quota effects reported by fstatvfs. Separate quota queries
+    // require filesystem-specific support and the identity of the billed
+    // user, group or project. That cost exceeds their value for a preflight.
     let (space, available_inodes) = match statvfs(&file) {
         Ok(stats) => (statvfs_bytes(&stats), inode_availability(&stats)),
         Err(error) => (Err(error), None),

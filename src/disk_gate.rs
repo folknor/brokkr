@@ -3,8 +3,10 @@
 //! Cargo builds check the destinations Cargo reports for their prepared
 //! recipe. Writers with their own placement supply the paths they will use.
 //! A failed observation warns and admits work. These checks use filesystem
-//! headroom at admission, with no estimate of write size or separate quota
-//! lookup.
+//! headroom at admission. Estimating bytes and inodes would need per-writer
+//! models for outputs such as compiler intermediates and script files. The
+//! cost of maintaining those models exceeds their value for a check whose
+//! observations can change as soon as work starts.
 
 use std::path::Path;
 use std::time::Duration;

@@ -34,15 +34,6 @@ The embedded nextest engine uses replacement text for the host and target libdir
 Enforcement: native libdirs upstream in nextest and a lossless path field in Cargo's artifact and metadata formats.
 Reported by: cargo-integration, launch-and-install, bench.
 
-## HOST-010 - Write size and separately enforced quotas remain unknown
-
-Sites: `src/host/storage.rs`, `src/disk_gate.rs`.
-The gate has no estimate of bytes or inodes an operation will need. It
-also has no reading for quotas outside the figures statvfs reports.
-Enforcement: obtain per-operation size and quota evidence before enforcing
-anything beyond the observed byte floor and known inode exhaustion.
-Reported by: host-fs-output.
-
 ## HOST-016 - Some writes still lack planned disk destinations
 
 Sites: `src/disk_gate.rs`, `src/build.rs`, `src/worktree.rs`.
@@ -55,18 +46,6 @@ Enforcement: obtain the effective install destinations from Cargo and
 allow writers to supply known output locations for the remaining operations.
 See also `hygiene-cargo.md`.
 Reported by: cargo-integration, lock, config-cli-startup, host-fs-output, worktree-clean-git-deps, launch-and-install.
-
-## HOST-018 - Atomic replacement depends on directory authority
-
-Sites: `src/atomic_write.rs`.
-Stable staging claims exclude competing stable writers that share a Linux
-network namespace and observe the same inode identity. Independent directory
-mutators can still change entries between descriptor-relative identity checks
-and rename or cleanup. Durable replacement relies on the caller's guarantee
-that the parent remains durably reachable through intermediate symlinks.
-Enforcement: decide which callers need stronger directory authority or
-durable reachability guarantees before restricting their supported layouts.
-Reported by: host-fs-output, convention-gates, visual-projects.
 
 ## HOST-022 - Diagnostic path coverage
 

@@ -15,7 +15,8 @@
 //! the same device and inode numbers. Callers must exclude other mutators of
 //! the staging and destination entries. Linux rename and unlink take names,
 //! so the identity checks cover the instant of the check. The caller also
-//! owns any transaction that spans multiple replacements.
+//! owns any transaction that spans multiple replacements. The caller knows
+//! which other writers can reach the directory and can coordinate with them.
 //!
 //! Two tiers, told apart by what survives a crash (power loss, kernel panic),
 //! on a journaling filesystem that keeps a rename atomic:
@@ -201,6 +202,8 @@ pub(crate) fn replace_durable(path: &Path, contents: &[u8]) -> Result<(), Durabl
 /// reachability are durable (brokkr never creates one on these paths); and
 /// nothing renames a directory on the chain meanwhile. A bind mount or chroot
 /// hiding a directory's real parent is outside what any walk can see.
+/// The caller knows the layout beyond the anchor and through any symlink
+/// targets, so it supplies those durability guarantees.
 pub(crate) fn create_dir_all_durable(anchor: &Path, dir: &Path) -> std::io::Result<()> {
     let rest = dir.strip_prefix(anchor).map_err(|_| {
         std::io::Error::other(format!(
