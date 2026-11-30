@@ -245,9 +245,20 @@ fn the_table_shows_the_wall_used_to_pick_the_result() {
 
 #[test]
 fn the_table_finds_the_wall_kind_inside_a_reset_pairing_key() {
+    let path = scratch("reset_pairing_wall");
+    let doc = run(1, "cat", 'a', 1_000, 500);
+    let uuid = doc.uuid.clone();
+    publish(&path, &[doc]);
+    let mut stored = reader(&path).table(&filter()).unwrap().runs.remove(0);
+    assert_eq!(stored.doc.uuid, uuid);
     let wrapped = |key: &str| serde_json::json!(["bench-pair-v4", "trim-v1", key]).to_string();
-    assert!(super::block_wall_key(&wrapped(r#"["bench-pair-v2"]"#)));
-    assert!(!super::block_wall_key(&wrapped(r#"["bench-pair-v3"]"#)));
+    stored.pairing_key = wrapped(r#"["bench-pair-v2","hotpath","pbfhogg","cat",[]]"#);
+    assert!(stored.pairing_class().is_some_and(|(_, child)| !child));
+    stored.pairing_key =
+        wrapped(r#"["bench-pair-v3","hotpath","measured-child","pbfhogg","cat",[]]"#);
+    assert!(stored.pairing_class().is_some_and(|(_, child)| child));
+    stored.pairing_key = wrapped(r#"["bench-pair-v2"]"#);
+    assert!(stored.pairing_class().is_none());
 }
 
 #[test]

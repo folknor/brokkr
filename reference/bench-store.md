@@ -182,10 +182,12 @@ segments joined by dots, and a segment that isn't a bare TOML key quoted.
 An unbound param is absent; a bound empty collection keeps its name and
 path.
 
-The configuration text the run was made from is stored once per distinct
-text. The runner writes one TOML document holding the run's roots, the
-script's exact source and origin, and the composed brokkr.toml, keys sorted
-(`brokkr man bench`, What a run stores).
+The store keeps one copy of each configuration snapshot by exact text.
+The runner writes sorted TOML prefixed by the comment
+`# brokkr-config-v1`. One snapshot codec reads that format, unversioned
+TOML and the historical JSON fallback. Comparison and annotation rendering
+share the decoded snapshot, including the legacy encoding of annotation
+datetimes. The store keeps the original text and digest for replay.
 
 The document also has the iterations requested, the run's outcome
 (`completed`, `failed` with a reason, or `interrupted`), and every iteration
@@ -487,13 +489,14 @@ asked for none, and every child stored before the field existed.
 
 Publication refuses:
 
-- an empty procedure or file list
+- a procedure other than `page-cache-v1` or an empty file list
 - a scan that doesn't end by the child's launch
 - a path that isn't absolute, or a size past SQLite's range
 - a count the mode rules out: `cold` with any byte resident, `warm` with
   fewer than all
 
-The last rule holds because a preparation that didn't establish its mode
+Previously accepted nonempty procedure names remain readable and can
+replay under the original UUID. The last rule holds because a preparation that didn't establish its mode
 fails its iteration and stores no child. Schema step 8 keeps the account as
 `child_cache`, `child_cache_file` and `child_cache_path`. It isn't part of
 the pairing key; `brokkr results --compare` names it when the sides'
@@ -534,6 +537,10 @@ when absent (a child's `executable`) leaves `format` alone, since every
 document without it means what it always did. The outcome and ending enums
 are externally tagged for the same reason: an internally tagged unit
 variant would drop any field beside its tag.
+
+The SQL codecs pair the typed read and write projections against the frozen
+schema. Both ending paths require a deadline's nanoseconds to be below one
+second. The resolved build decoder requires both of its columns or neither.
 
 Publication also refuses what wouldn't read back as it came:
 
@@ -681,9 +688,9 @@ literal name and its contract (Derived, not submitted).
 stored key with its bench element replaced by the resolved name, its tag
 and class kept, so two algorithms' keys still never meet. A
 `bench-pair-v4` key has its inner key projected and its reset procedure
-kept. A key of a shape it doesn't know comes back unchanged. It's computed from the stored key,
-never from a summary's document, whose children aren't there to give its
-class. `brokkr results --compare` groups a side's runs by resolved name and
+kept. The versioned codec preserves opaque historical keys as exact text.
+A key with an opaque class cannot establish the wall kind for a summary or
+the measurement class for rounds. `brokkr results --compare` groups a side's runs by resolved name and
 comparison key under its selection's one view. Every view shows the
 resolved name and discloses a differing stored one. Anything read out of a
 run's stored config (its annotations) is read under the stored name.
@@ -760,8 +767,10 @@ protocol, its echoed probe and a 32-digit hexadecimal build.
 Clients send the `brokkr-bench-protocol` header naming `PROTOCOL_VERSION`
 on both methods. Every service response names its protocol in that
 header. The identity route also accepts health checks without the header.
-The client and deploy share GET construction. The user-wide base URL
-appends the route to its path prefix. Deploy takes the full endpoint.
+The client requires one matching protocol header for exchanges and uses
+the identity body to read the version banner across versions. The client
+and deploy share GET construction. The user-wide base URL appends the
+route to its path prefix. Deploy takes the full endpoint.
 
 **Requests and answers** are externally tagged, so a large document decodes
 in place rather than being buffered to find its tag. The kinds:
@@ -776,6 +785,11 @@ in place rather than being buffered to find its tag. The kinds:
 - `mark`: a `MarkRequest`, answered `marked`. Its uuid is the request id,
   as in Marks above.
 - `marks`: a project, answered with its log.
+
+Protocol 15 answers a successful publication with
+`{"published":{"uuid":UUID,"outcome":"stored"}}`, or `already_stored` on
+replay. The `marked` answer uses the same shape with the mark UUID and
+`applied` or `already_applied`.
 
 A run read without children (`children_loaded` false) is a summary. Its
 iterations' children are empty because they weren't read, so it's never a
@@ -853,59 +867,26 @@ A client reads the envelope through `Failure::classify_attempt`:
   uncertain. The client uses the status to decide whether to retry.
 
 **What a client owes the contract.** `applied: false` speaks for that
-attempt only. A publication can become uncertain through no answer,
-`commit_uncertain`, an uncertain `wait_expired`, `internal`, or any error
-without an envelope. Once any attempt is uncertain, the publication stays
-uncertain across later refusals and proved-unapplied attempts, since the
-uncertain one may still commit. Only a successful answer (`stored` or
-`already_stored`) settles it, and republishing the same document is how to
-get one. A 200 to a publication acknowledges it even when its body can't
-be read.
+attempt only. An uncertain attempt can still commit after a later refusal.
+A complete acknowledgement with the current protocol header, the expected
+variant and the request UUID settles the write. A malformed acknowledgement
+or a truncated body leaves the outcome uncertain. A body read failure
+keeps its cause in the diagnostic.
 
-The HTTP status is advisory (400, 404, 405, 408, 409, 411, 413, 500, 503,
-504); the envelope decides. A client checks a run answer's
-`children_loaded` against what it asked, and sends the protocol header on
-every request.
+**brokkr's client** (`src/bench/remote.rs`) applies these rules:
 
-**brokkr's client** (`src/bench/remote.rs`) keeps those duties, with these
-rules of its own:
-
-- **By status alone**, a 4xx without a well-formed envelope leaves the
-  outcome uncertain. A reverse proxy can replace an answer after forwarding
-  a write on any route, including a route that bypasses the configured proxy.
-  Only 408 and 429 can retry among these 4xx responses, under the ordinary
-  retry budget. Other bare statuses, including 502 and 503, are retryable
-  and can grant the extra attempt described below.
-- **A transport error** is proved unapplied only when the connection never
-  existed: the name didn't resolve, connecting timed out, the connection
-  was refused, or an HTTP proxy refused or abandoned the CONNECT before the
-  tunnel existed (ureq's `ConnectProxyFailed`). Such a failure retries under
-  the ordinary budget and grants no extra attempt. Each attempt makes one
-  fresh connection (no redirects, no idle pool, no retry inside the HTTP
-  client), and on Linux a
-  TCP socket reports a refusal only before it connected. Every other
-  transport error is uncertain.
-- **An attempt is never cut short of the server's deadline.** An attempt
-  may take `wire::CONNECTION_DEADLINE` (the server's connection deadline,
-  300s) plus 30s for a proxy, so a server that isn't stuck always answers
-  or closes first. A compile-time check places the read retry window
-  between the connect deadline and the full attempt deadline. A failed
-  connect can leave time for another attempt, and an admitted attempt can
-  finish after the retry window closes.
-- **Retries** (`src/bench/publication.rs`) start only inside a window from
-  the first attempt and under a cap: 120s and 8 attempts for a
-  publication, 20s and 6 for a read or the probe, with a backoff from
-  250 ms. An uncertain publication can start one retry past either limit,
-  so an attempt that timed out late still has a republication to settle it.
-  A 4xx without a well-formed envelope alone cannot grant that extra retry.
-- **Retries end** on a final failure. A pending stop ends them after the
-  first attempt, during a backoff too, but never cuts the attempt in
-  flight. brokkr takes no pause when no attempt would follow it, and checks
-  admission again after the pause.
-- **The bounds** cover network waiting and backoff, not the command. A
-  publication's worst case is its window plus two whole attempts plus the
-  pause before the last (at most 8s). A read's is its window plus one
-  whole attempt plus a pause (at most 4s).
+- A current, consistent failure envelope supplies evidence for that
+  attempt. When that evidence is unavailable, status guides retries.
+  Among 4xx responses, only 408 and 429 may retry by status alone.
+- Failure to resolve or establish the connection or proxy tunnel can
+  prove non-application. An exchange whose request may have left the
+  client stays uncertain. Each attempt uses a fresh connection.
+- Remote reads and probes use a 20s deadline and at most six attempts.
+  Remote writes use 120s and at most eight attempts. Each attempt uses
+  the remaining time for the whole exchange, including the response body.
+  Backoff begins at 250 ms and counts against the same deadline.
+- A pending stop ends retries once the attempt in flight returns.
+  A run interrupted during measurement still gets its initial attempt.
 - **Before a run is measured**, `brokkr bench` probes the server
   (`GET /bench`, with the server name and protocol checked), as it opens
   the local store first. An unreachable server, an invalid identity or a
@@ -921,6 +902,20 @@ rules of its own:
   the runs, and the summary gives the result index and pairing key without
   the measured child's wall.
 
+**The remote outbox** stores private files under the per-user data
+directory, beside `bench.db`. Each file begins with the outbox format
+and canonical destination, followed by the exact publication request bytes.
+brokkr syncs the file and directory before sending. After a matching
+acknowledgement it removes the entry. A crash after commit can leave an
+entry that replay will safely settle. Replay is explicit, by UUID from the
+same project with the original results server configured.
+
+The runner budgets the entire encoded publish envelope against
+`MAX_REQUEST_BYTES`. It checks fixed evidence before measurement and
+charges each finished iteration and newly requested module sources before
+retaining them. A run that outgrows the budget is stored as a failure with
+the admitted prefix. Local runs keep their existing collection rules.
+
 The same latch serves the local store. brokkr classifies a `StoreError` by
 the kind it would travel as (`Kind::of`), so a local `Failed` is retried,
 and a final error after an uncertain attempt ends the publication
@@ -930,11 +925,10 @@ a non-retryable failure, a stop, or the spent retry budget.
 
 **Marks** (`src/bench/marking.rs`) are written under the same latch and the
 publication policy, as one request minted once per command. Every attempt
-sends the same uuid, time, host and encoded bytes. Only a success settles
-it: locally `Applied` or `AlreadyApplied`, remotely any HTTP 200, whatever
-its body. Running a command again makes a new request with a new uuid. So
-brokkr answers an uncertain end by reading the current state, which proves
-nothing about whether the uncertain attempt may still commit. A local mark
+sends the same uuid, time, host and encoded bytes. A local `Applied` or
+`AlreadyApplied`, or a remote acknowledgement with the mark UUID, settles
+it. Running the command again mints a new UUID. The current state can show
+a mark's effect while an uncertain attempt may still commit. A local mark
 needs an existing store (`Store::open_existing`, which never creates the
 file). It prepares the same writable connection it opened. With no file,
 nothing has been published to mark and the command fails.

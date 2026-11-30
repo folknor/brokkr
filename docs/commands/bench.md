@@ -36,6 +36,7 @@ brokkr bench --rounds 6 --commit main --commit HEAD NAME  # two builds
 brokkr bench --rounds 6 cat-a,cat-b --dataset denmark  # two benches
 brokkr bench --dry-run NAME --row x  # check the invocation, build nothing
 brokkr bench --test                  # run the contract tests
+brokkr bench --replay UUID          # resend a saved remote run
 ```
 
 ## Options
@@ -78,6 +79,7 @@ collide with a param. brokkr's options are:
 - **`--test`**: run the project's contract tests (see Contract tests)
   instead of a bench. It takes no NAME, params or other option, and no
   lock.
+- **`--replay UUID`** resends one saved remote run (see Destination).
 
 Every run that reaches its build, `--commit` or not, stores where its lock
 came from in `build.lockfile`, with its digest after the build for a regular
@@ -91,8 +93,8 @@ is in `brokkr man bench-config` (Binding params).
 Bare `brokkr bench` lists each bench with its version and the first
 non-blank line of its description, when it has them (`brokkr man
 bench-config`, Annotations). Give NAME with the options above except
-`--test`. The listing, `NAME --help`, and errors brokkr can detect from the
-options, bench names and param syntax take no lock and write no run log.
+`--test` and `--replay`. The listing, `NAME --help`, and errors detectable
+from the options, bench names and param syntax take no lock or run log.
 A real run takes the lock before binding param values and checking the
 resulting schedule.
 
@@ -1421,23 +1423,29 @@ any measurement. The server decides whether it can accept and store a run
 when brokkr publishes it. `--dry-run` skips opening the database and
 contacting the server.
 
-Publishing retries what may succeed on a repeat:
+brokkr retries a local publication a few times at once. Remote
+publication can take up to eight attempts within two minutes, including
+the exchanges and pauses. A remote write is confirmed when the server
+acknowledges that run's UUID under the current protocol.
 
-- Locally, brokkr retries a few times at once.
-- To a server, it retries with a growing pause. A retry starts only within
-  two minutes of the first attempt, and there are eight ordinary attempts
-  at most.
-  Each attempt waits as long as the server's own deadline, five minutes
-  plus a proxy's allowance, before giving up on it.
-- An uncertain publication can start one extra retry past those limits
-  after a retryable failure. A bare HTTP 4xx alone cannot grant that extra
-  retry, nor can a proxy that refuses the tunnel, since the request never
-  left.
+Before sending a remote run, brokkr saves it as a private file in the
+per-user `bench-outbox` directory beside `bench.db`. A failed or uncertain
+publication leaves its `UUID.pending` entry there. Run
+`brokkr bench --replay UUID` from the same project with the original
+results server configured.
+Replay sends the saved run with its original UUID and removes it after
+the server confirms it. Replay takes the brokkr lock.
 
-A Ctrl-C that stopped the run still leaves it one publication attempt. A
-Ctrl-C during the retries ends them once the attempt in flight returns. The
-whole invocation holds the brokkr lock, every arm's or cell's publication
-included.
+The complete remote request can be up to 256 MiB. brokkr checks the
+fixed evidence before measuring and charges iterations and newly requested
+module sources as it collects them. If the next iteration would exceed
+the limit, brokkr records a failed run with the iterations already
+admitted and stops the invocation.
+
+A Ctrl-C that stopped the run still leaves it one publication attempt.
+A Ctrl-C during retries ends them once the attempt in flight returns.
+The whole invocation holds the brokkr lock, including every arm's or
+cell's publication.
 
 ### Host state
 
@@ -1482,7 +1490,7 @@ as its predecessor.
 
 ### Stored config
 
-The stored config is one TOML document with these tables:
+The stored config is one versioned TOML document with these tables:
 
 - **`[run]`**: the live project root and build root, under `--commit` too.
 - **`[script]`**: the bench, the file its script came from, and the exact

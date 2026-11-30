@@ -39,6 +39,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+use super::document_budget::{self, Budget as DocumentBudget};
 use super::lua;
 use super::params;
 use super::store;
@@ -75,6 +76,7 @@ pub(crate) struct BenchArgs {
     pub(crate) dry_run: bool,
     /// `--test`: run the project's contract tests (`bench_tests`) instead.
     pub(crate) test: bool,
+    pub(crate) replay: Option<String>,
 }
 
 impl BenchArgs {
@@ -97,6 +99,14 @@ impl BenchArgs {
             || self.hotpath
             || self.alloc
             || self.dry_run;
+        if let Some(uuid) = self.replay.as_deref() {
+            if !store::valid_uuid(uuid) {
+                return Err(DevError::Usage(
+                    "--replay requires a full lowercase run UUID".into(),
+                ));
+            }
+            return Ok(Intent::Replay(uuid));
+        }
         if self.test {
             if has_options || self.name.is_some() || !self.params.is_empty() {
                 return Err(DevError::Usage(
@@ -165,6 +175,7 @@ pub(crate) struct Request<'a> {
 enum Intent<'a> {
     List,
     Test,
+    Replay(&'a str),
     Describe(Target<'a>),
     Arms(Target<'a>, store::Measurement),
     Rounds(rounds::Intent<'a>),
@@ -224,7 +235,11 @@ crate::policy::declare! {
 
 impl Request<'_> {
     pub(crate) fn reads_only(&self) -> bool {
-        self.args.dry_run || !matches!(self.intent, Intent::Arms(..) | Intent::Rounds(_))
+        self.args.dry_run
+            || !matches!(
+                self.intent,
+                Intent::Arms(..) | Intent::Rounds(_) | Intent::Replay(_)
+            )
     }
 
     pub(crate) fn run(
@@ -240,6 +255,26 @@ impl Request<'_> {
                 Ok(())
             }
             Intent::Test => run_tests(console, detection),
+            Intent::Replay(uuid) => {
+                require_bench_hold(hold)?;
+                let server = detection.config.results_server.as_ref().ok_or_else(|| {
+                    DevError::Config(
+                        "bench --replay needs the original results_server configured".into(),
+                    )
+                })?;
+                let client = super::remote::Client::new(server);
+                super::outbox::Outbox::open()?.replay(
+                    console,
+                    &client,
+                    uuid,
+                    detection.project.name(),
+                )?;
+                console.bench_msg(&format!(
+                    "run {uuid} stored at results server {}",
+                    client.shown()
+                ));
+                Ok(())
+            }
             Intent::Describe(Target { bench, given }) => {
                 let hostname = crate::config::hostname()?;
                 let view = view::build(
@@ -437,6 +472,13 @@ fn publish_arm(
     report(console, document, shown, &destination.shown(), started);
     if matches!(document.outcome, store::RunOutcome::Interrupted) {
         return Err(DevError::Interrupted);
+    }
+    if matches!(&document.outcome, store::RunOutcome::Failed { reason } if reason == document_budget::REASON)
+    {
+        return Err(DevError::Refused(format!(
+            "bench {shown}: {}",
+            document_budget::REASON
+        )));
     }
     Ok(())
 }
@@ -1525,7 +1567,7 @@ struct Attempt<'a> {
 impl Attempt<'_> {
     /// One arm's whole attempt: its document started now, under its own
     /// uuid, then the worktree, build and iterations, every outcome decided.
-    /// Fails only before the document exists.
+    /// Encoding and fixed-evidence size errors stop the attempt before measurement.
     fn run(
         &self,
         console: &ConsoleSession,
@@ -1535,14 +1577,11 @@ impl Attempt<'_> {
         since: host::Since,
     ) -> Result<store::RunDocument, DevError> {
         let uuid = crate::db::generate_uuid()?;
-        let mut document = self.document(console, commit, &uuid);
-        // Every module the preflight or an iteration asked for, loaded or
-        // not, is stored with its source once the attempt is decided.
+        let mut document = self.document(console, commit, &uuid)?;
         let mut modules = self.preflight_modules.clone();
         if let Some(program) = self.build_into(console, commit, tree, keep, &mut document) {
-            self.iterate(console, &program, &mut document, &mut modules, since);
+            self.iterate(console, &program, &mut document, &mut modules, since)?;
         }
-        self.settle_config(&mut document, &modules);
         Ok(document)
     }
 
@@ -1607,15 +1646,6 @@ impl Attempt<'_> {
         program
     }
 
-    /// The stored config once the attempt is decided: rendered again with
-    /// every module the preflight or an iteration asked for.
-    fn settle_config(&self, document: &mut store::RunDocument, modules: &BTreeSet<String>) {
-        if !modules.is_empty() {
-            document.config =
-                stored_config::render(self.detection, &self.bench.name, self.frozen, modules);
-        }
-    }
-
     /// The document as the attempt starts it: identity, conditions and the
     /// build asked for, its outcome interrupted until something decides it.
     fn document(
@@ -1623,7 +1653,7 @@ impl Attempt<'_> {
         console: &ConsoleSession,
         commit: &crate::git::Commit,
         uuid: &str,
-    ) -> store::RunDocument {
+    ) -> Result<store::RunDocument, DevError> {
         let (started_unix_ms, previous_command) =
             crate::history::HistoryDb::at_bench_start(console, unix_ms);
         let live = self.detection.build_root.as_path();
@@ -1636,15 +1666,25 @@ impl Attempt<'_> {
         let profile = self.profile(console);
         let features = build_features(config, self.bench, self.measurement);
         let captured_env = config_env(config);
-        store::RunDocument {
+        // Results display this label. Rounds compare the label only
+        // within one invocation, where every build shares the root.
+        let checkout = self.detection.build_root.as_path().display().to_string(); // display-contract: stored checkout key
+        let snapshot = stored_config::render(
+            self.detection,
+            &self.bench.name,
+            self.frozen,
+            self.preflight_modules,
+        )?;
+        let rustflags = self.bound.resolved_flags.clone().map(|additions| store::Rustflags {
+            additions,
+            placement: None,
+        });
+        let document = store::RunDocument {
             format: store::DOCUMENT_FORMAT,
             uuid: uuid.to_owned(),
             project: self.detection.project.name().to_owned(),
             bench: self.bench.name.clone(),
-            // A label, lossy for a non-UTF-8 root: results print it, and the
-            // one reader keying on it, the rounds lockfile baseline, keys
-            // within one invocation, where every build shares this root.
-            checkout: self.detection.build_root.as_path().display().to_string(), // display-contract: stored checkout key
+            checkout,
             hostname: self.hostname.to_owned(),
             commit: commit.as_str().to_owned(),
             dirty,
@@ -1669,28 +1709,20 @@ impl Attempt<'_> {
                 artifact: None,
                 lfs_pointers: None,
                 lockfile: None,
-                rustflags: self
-                    .bound
-                    .resolved_flags
-                    .clone()
-                    .map(|additions| store::Rustflags {
-                        additions,
-                        placement: None,
-                    }),
+                rustflags,
             },
             measurement: self.measurement,
             params: self.bound.document(),
-            config: stored_config::render(
-                self.detection,
-                &self.bench.name,
-                self.frozen,
-                &BTreeSet::new(),
-            ),
+            config: snapshot,
             iterations_requested: self.iterations,
             outcome: store::RunOutcome::Interrupted,
             iterations: Vec::new(),
             schedule: None,
+        };
+        if self.detection.config.results_server.is_some() {
+            DocumentBudget::start(&document)?;
         }
+        Ok(document)
     }
 
     /// Build in `build_root` (the live checkout or the `--commit` worktree):
@@ -1980,13 +2012,20 @@ impl Attempt<'_> {
         document: &mut store::RunDocument,
         modules: &mut BTreeSet<String>,
         mut since: host::Since,
-    ) -> host::Since {
+    ) -> Result<host::Since, DevError> {
         let mut budget = host::Budget::RUN;
+        let mut bytes = self
+            .detection
+            .config
+            .results_server
+            .is_some()
+            .then(|| DocumentBudget::start(document))
+            .transpose()?;
         let total = self.iterations;
         for index in 0..total {
             if crate::shutdown::should_unwind() {
                 document.outcome = store::RunOutcome::Interrupted;
-                return since;
+                return Ok(since);
             }
             let (iteration, returned, budget_left, required) = host::run_iteration(
                 console,
@@ -2009,7 +2048,22 @@ impl Attempt<'_> {
             );
             since = returned;
             budget = budget_left;
+            let known = modules.len();
             modules.extend(required);
+            let config = (modules.len() != known)
+                .then(|| {
+                    stored_config::render(self.detection, &self.bench.name, self.frozen, modules)
+                })
+                .transpose()?;
+            if let Some(bytes) = &mut bytes
+                && !bytes.admit(document, &iteration, config.as_deref())?
+            {
+                document.outcome = DocumentBudget::overflow();
+                return Ok(since);
+            }
+            if let Some(config) = config {
+                document.config = config;
+            }
             let label = format!("iteration {}/{total}", index + 1);
             let outcome = iteration.outcome.clone();
             report_iteration(console, &label, &iteration);
@@ -2017,56 +2071,69 @@ impl Attempt<'_> {
             match outcome {
                 store::IterationOutcome::Completed { .. } => {}
                 store::IterationOutcome::Failed { reason } => {
-                    document.outcome = store::RunOutcome::Failed {
+                    let failed = store::RunOutcome::Failed {
                         reason: format!("{label}: {reason}"),
                     };
-                    return since;
+                    document.outcome = match &bytes {
+                        Some(bytes) => bytes.finish(failed)?,
+                        None => failed,
+                    };
+                    return Ok(since);
                 }
                 store::IterationOutcome::Interrupted => {
                     document.outcome = store::RunOutcome::Interrupted;
-                    return since;
+                    return Ok(since);
                 }
             }
         }
-        let verdict_of = |i: &store::Iteration| match &i.outcome {
-            store::IterationOutcome::Completed { verdict } => verdict.clone(),
-            _ => None,
+        let outcome = collected_outcome(document);
+        document.outcome = match &bytes {
+            Some(bytes) => bytes.finish(outcome)?,
+            None => outcome,
         };
-        let first = document.iterations.first().and_then(verdict_of);
-        let marked: Vec<bool> = document
+        Ok(since)
+    }
+}
+
+/// Decide the outcome when every requested iteration completed.
+fn collected_outcome(document: &store::RunDocument) -> store::RunOutcome {
+    let verdict_of = |i: &store::Iteration| match &i.outcome {
+        store::IterationOutcome::Completed { verdict } => verdict.clone(),
+        _ => None,
+    };
+    let first = document.iterations.first().and_then(verdict_of);
+    let marked: Vec<bool> = document
+        .iterations
+        .iter()
+        .map(|i| i.measured_child().is_some())
+        .collect();
+    if marked.contains(&true) && marked.contains(&false) {
+        let without: Vec<String> = marked
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| !**m)
+            .map(|(i, _)| (i + 1).to_string())
+            .collect();
+        store::RunOutcome::Failed {
+            reason: format!(
+                "the iterations disagree on a measured call: iteration {} marked none",
+                without.join(", ")
+            ),
+        }
+    } else if document.iterations.iter().all(|i| verdict_of(i) == first) {
+        store::RunOutcome::Completed
+    } else {
+        let seen: Vec<String> = document
             .iterations
             .iter()
-            .map(|i| i.measured_child().is_some())
+            .map(|i| verdict_of(i).map_or_else(|| "nil".to_owned(), |v| format!("{v:?}")))
             .collect();
-        document.outcome = if marked.contains(&true) && marked.contains(&false) {
-            let without: Vec<String> = marked
-                .iter()
-                .enumerate()
-                .filter(|(_, m)| !**m)
-                .map(|(i, _)| (i + 1).to_string())
-                .collect();
-            store::RunOutcome::Failed {
-                reason: format!(
-                    "the iterations disagree on a measured call: iteration {} marked none",
-                    without.join(", ")
-                ),
-            }
-        } else if document.iterations.iter().all(|i| verdict_of(i) == first) {
-            store::RunOutcome::Completed
-        } else {
-            let seen: Vec<String> = document
-                .iterations
-                .iter()
-                .map(|i| verdict_of(i).map_or_else(|| "nil".to_owned(), |v| format!("{v:?}")))
-                .collect();
-            store::RunOutcome::Failed {
-                reason: format!(
-                    "the iterations disagree on the verdict: {}",
-                    seen.join(", ")
-                ),
-            }
-        };
-        since
+        store::RunOutcome::Failed {
+            reason: format!(
+                "the iterations disagree on the verdict: {}",
+                seen.join(", ")
+            ),
+        }
     }
 }
 
@@ -2105,8 +2172,14 @@ fn reason_of(error: &DevError) -> String {
 /// Where a run is published: the local bench store, or the results server
 /// the user-wide config names.
 enum Destination {
-    Local { store: store::Store, path: PathBuf },
-    Remote(super::remote::Client),
+    Local {
+        store: store::Store,
+        path: PathBuf,
+    },
+    Remote {
+        client: super::remote::Client,
+        outbox: super::outbox::Outbox,
+    },
 }
 
 impl Destination {
@@ -2116,7 +2189,10 @@ impl Destination {
         if let Some(server) = &config.results_server {
             let client = super::remote::Client::new(server);
             client.probe(console)?;
-            return Ok(Self::Remote(client));
+            return Ok(Self::Remote {
+                client,
+                outbox: super::outbox::Outbox::open()?,
+            });
         }
         let path = super::evidence::store_path()?;
         Ok(Self::Local {
@@ -2128,7 +2204,7 @@ impl Destination {
     fn shown(&self) -> String {
         match self {
             Self::Local { path, .. } => output::path(path).to_string(),
-            Self::Remote(client) => format!("results server {}", client.shown()),
+            Self::Remote { client, .. } => format!("results server {}", client.shown()),
         }
     }
 
@@ -2153,13 +2229,13 @@ impl Destination {
                     &document.uuid,
                     &place,
                     super::publication::Policy::LOCAL,
-                    || {
+                    |_| {
                         let published = store.publish(document);
                         super::publication::local_attempt(published.as_ref().map(drop))
                     },
                 )
             }
-            Self::Remote(client) => client.publish(console, document),
+            Self::Remote { client, outbox } => outbox.publish(console, client, document),
         }
     }
 }
@@ -2232,6 +2308,16 @@ script = "function bench() end"
         let cases: &[(&[&str], &str, bool)] = &[
             (&[], "list", false),
             (&["--test"], "test", false),
+            (
+                &["--replay", "0123456789abcdef0123456789abcdef"],
+                "replay",
+                true,
+            ),
+            (
+                &["--replay", "abc"],
+                "requires a full lowercase run UUID",
+                false,
+            ),
             (&["cat", "--help"], "describe", false),
             (&["--commit", "ref", "cat", "-h"], "describe", false),
             (&["cat", "--tool", "--help"], "arms", true),
@@ -2318,6 +2404,7 @@ script = "function bench() end"
             let intent = match request.map(|request| request.intent) {
                 Ok(Intent::List) => "list".to_owned(),
                 Ok(Intent::Test) => "test".to_owned(),
+                Ok(Intent::Replay(_)) => "replay".to_owned(),
                 Ok(Intent::Describe(_)) => "describe".to_owned(),
                 Ok(Intent::Arms(..)) => "arms".to_owned(),
                 Ok(Intent::Rounds(_)) => "rounds".to_owned(),

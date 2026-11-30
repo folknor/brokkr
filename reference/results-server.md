@@ -142,8 +142,8 @@ has no tuning flags.
   byte. A compile-time assertion and startup validation check the three
   phase budgets plus 110s for writing the response against the connection
   deadline at nanosecond precision. The connection deadline also bounds
-  response writes. A client attempt outlasts it
-  (`reference/bench-store.md`, brokkr's client).
+  response writes. Clients use their own operation deadlines
+  (`reference/bench-store.md`, On the wire).
 - **Accept retry** (100 ms) for transient network errors and resource
   exhaustion. The server logs the first error in each retry sequence. Other
   accept errors stop the server.

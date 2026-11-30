@@ -447,6 +447,7 @@ impl Fixture {
             params: params.iter().map(|p| (*p).to_owned()).collect(),
             dry_run,
             test: false,
+            replay: None,
         };
         let mut argv = vec!["brokkr".to_owned(), "bench".to_owned(), bench.to_owned()];
         argv.extend(args.params.iter().cloned());
@@ -672,7 +673,9 @@ impl Drop for Loopback {
 
 fn respond(stream: &mut TcpStream, status: u16, body: &[u8]) {
     let head = format!(
-        "HTTP/1.1 {status} Scripted\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        "HTTP/1.1 {status} Scripted\r\n{}: {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        store::wire::PROTOCOL_HEADER,
+        store::wire::PROTOCOL_VERSION,
         body.len()
     );
     drop(

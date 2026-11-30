@@ -612,7 +612,7 @@ fn build_all(
         let attempt = run.attempt(&recipe);
         let uuid = crate::db::generate_uuid()?;
         let started = Instant::now();
-        let mut document = attempt.document(console, commit, &uuid);
+        let mut document = attempt.document(console, commit, &uuid)?;
         if let Some(program) = attempt.build_into(console, commit, tree, keep, &mut document) {
             made.push(Some(Built {
                 program,
@@ -628,7 +628,6 @@ fn build_all(
                 build: u32::try_from(index).unwrap_or(u32::MAX),
             },
         ));
-        attempt.settle_config(&mut document, attempt.preflight_modules);
         let shown = format!("{} (build {})", run.bench_name(&recipe), index + 1);
         if let Err(error) = publish_arm(console, destination, &document, &shown, started) {
             not_run(console, planned.names, &["every cell".to_owned()]);
@@ -735,7 +734,7 @@ fn cell(
     let attempt = run.attempt(recipe);
     let commit = &run.planned.revisions.commits[recipe.commit];
     let uuid = crate::db::generate_uuid()?;
-    let mut document = attempt.document(console, commit, &uuid);
+    let mut document = attempt.document(console, commit, &uuid)?;
     document.build = built.build.clone();
     document.dirty = built.dirty;
     document.schedule = Some(run.schedule(slot, store::Phase::Measure));
@@ -746,7 +745,6 @@ fn cell(
         &mut document,
         &mut asked,
         sinces[recipe.commit].clone(),
-    );
-    attempt.settle_config(&mut document, &asked);
+    )?;
     Ok(document)
 }

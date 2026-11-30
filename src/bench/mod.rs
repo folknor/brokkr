@@ -16,6 +16,8 @@
 //! results`' flags make through it.
 
 pub(crate) mod cache;
+mod config_snapshot;
+mod document_budget;
 pub(crate) mod evidence;
 mod external;
 pub(crate) mod host_trace;
@@ -27,6 +29,7 @@ pub(crate) use lua::LUA_POLICIES;
 pub(crate) mod marking;
 #[cfg(test)]
 mod marks_tests;
+mod outbox;
 mod params;
 mod policy;
 mod publication;

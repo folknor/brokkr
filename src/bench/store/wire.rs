@@ -30,7 +30,7 @@ pub(crate) use server::WIRE_SERVER_POLICIES;
 pub use server::{MAX_REQUEST_BYTES, PATH, Reply, serve};
 
 /// The protocol both sides speak. A request naming another is refused.
-pub const PROTOCOL_VERSION: u32 = 14;
+pub const PROTOCOL_VERSION: u32 = 15;
 
 /// The header carrying [`PROTOCOL_VERSION`], on every request and on every
 /// answer the server itself writes.
@@ -132,8 +132,8 @@ fn present_stamp<'de, D: serde::Deserializer<'de>>(
 crate::policy::declare! {
     WIRE_POLICIES in "src/bench/store/wire.rs" {
         /// How long the server keeps one connection, head to the last byte of its
-        /// answer. A client attempt waits longer than this, so a server that is not
-        /// stuck always answers or closes before the client gives up on it.
+        /// answer. The client has its own whole-operation deadline.
+        #[allow(dead_code, reason = "the HTTP server enforces the connection deadline")]
         pub const CONNECTION_DEADLINE: Seconds = 300;
         "Results server whole-connection deadline";
     }
@@ -166,11 +166,21 @@ pub enum Request {
     Marks { project: String },
 }
 
+/// Serialize the publish envelope from an existing document without cloning it.
+pub(crate) fn publication(document: &RunDocument) -> impl Serialize + '_ {
+    #[derive(Serialize)]
+    #[serde(rename_all = "snake_case")]
+    enum Borrowed<'a> {
+        Publish { document: &'a RunDocument },
+    }
+    Borrowed::Publish { document }
+}
+
 /// A successful answer, one variant per request kind.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub enum Answer {
-    Published(Published),
+    Published(Acknowledgement<Published>),
     Selected(Selection),
     /// `children_loaded` says whether the iterations' children were read; a
     /// run without them is a summary, never a document to republish.
@@ -178,8 +188,16 @@ pub enum Answer {
     HasRuns(bool),
     /// `(uuid, project)`, newest first.
     Elsewhere(Vec<(String, String)>),
-    Marked(Marked),
+    Marked(Acknowledgement<Marked>),
     Marks(Vec<MarkRequest>),
+}
+
+/// A write succeeded for this request UUID under the response's protocol.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Acknowledgement<T> {
+    pub uuid: String,
+    pub outcome: T,
 }
 
 /// Why a request failed, as the server classifies it. Each kind fixes what
@@ -364,4 +382,5 @@ pub(crate) const SHIPPED_PROTOCOLS: &[&str] = &[
     "8efa4d90a6164c6eb6c343a396600667",
     "74b2f8d079082cd82de8026d8988a1aa",
     "8126a1d80b1a61905f62ba4c702d55d8",
+    "54d4f8158b9e426b61783f1855bc4f7b",
 ];

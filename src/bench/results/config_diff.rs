@@ -2,46 +2,13 @@
 //! paths whose values differ, so a comparison can say a `bbox` or an id list
 //! moved without the change splitting the pair.
 
-use serde_json::Value;
+use super::super::config_snapshot::{Snapshot, Table};
 
 crate::policy::declare! {
     CONFIG_DIFF_POLICIES in "src/bench/results/config_diff.rs" {
         /// Paths shown before the rest are counted.
         const SHOWN: Count(usize) = 6;
         "Bench resolved config change preview count";
-    }
-}
-
-fn json(text: &str) -> Option<serde_json::Map<String, Value>> {
-    match serde_json::from_str::<Value>(text) {
-        Ok(Value::Object(map)) => Some(map),
-        _ => None,
-    }
-}
-
-/// Two TOML tables walked in their own value model, so values JSON cannot
-/// hold (`inf`, `-inf`, datetimes) still compare as themselves.
-fn walk_toml(path: &str, a: &toml::Table, b: &toml::Table, out: &mut Vec<String>) {
-    let mut keys: Vec<&String> = a.keys().chain(b.keys()).collect();
-    keys.sort();
-    keys.dedup();
-    for key in keys {
-        let here = if path.is_empty() {
-            segment(key)
-        } else {
-            format!("{path}.{}", segment(key))
-        };
-        match (a.get(key), b.get(key)) {
-            (Some(toml::Value::Table(x)), Some(toml::Value::Table(y))) => {
-                walk_toml(&here, x, y, out);
-            }
-            // NaN is unequal to itself, so equal spellings count as equal.
-            (Some(x), Some(y)) if x == y || x.to_string() == y.to_string() => {}
-            (Some(x), Some(y)) => out.push(format!("{here} {x} -> {y}")),
-            (Some(_), None) => out.push(format!("-{here}")),
-            (None, Some(y)) => out.push(format!("+{here} = {y}")),
-            (None, None) => {}
-        }
     }
 }
 
@@ -59,13 +26,9 @@ fn segment(key: &str) -> String {
     }
 }
 
-fn walk(
-    path: &str,
-    a: &serde_json::Map<String, Value>,
-    b: &serde_json::Map<String, Value>,
-    out: &mut Vec<String>,
-) {
-    let mut keys: Vec<&String> = a.keys().chain(b.keys()).collect();
+fn walk(path: &str, a: Table<'_>, b: Table<'_>, out: &mut Vec<String>) {
+    let mut keys = a.keys();
+    keys.extend(b.keys());
     keys.sort();
     keys.dedup();
     for key in keys {
@@ -75,9 +38,11 @@ fn walk(
             format!("{path}.{}", segment(key))
         };
         match (a.get(key), b.get(key)) {
-            (Some(Value::Object(x)), Some(Value::Object(y))) => walk(&here, x, y, out),
-            (Some(x), Some(y)) if x == y => {}
-            (Some(x), Some(y)) => out.push(format!("{here} {x} -> {y}")),
+            (Some(x), Some(y)) => match (x.table(), y.table()) {
+                (Some(a), Some(b)) => walk(&here, a, b, out),
+                _ if !x.equal(y) => out.push(format!("{here} {x} -> {y}")),
+                _ => {}
+            },
             (Some(_), None) => out.push(format!("-{here}")),
             (None, Some(y)) => out.push(format!("+{here} = {y}")),
             (None, None) => {}
@@ -89,21 +54,22 @@ fn walk(
 /// agree. Paths are listed in order, at most [`SHOWN`], then counted.
 pub(super) fn describe(
     digest_a: &str,
-    text_a: &str,
+    a: &Result<Snapshot, &str>,
     digest_b: &str,
-    text_b: &str,
+    b: &Result<Snapshot, &str>,
 ) -> Option<String> {
     if digest_a == digest_b {
         return None;
     }
     let mut changes = Vec::new();
-    if let (Ok(a), Ok(b)) = (
-        toml::from_str::<toml::Table>(text_a),
-        toml::from_str::<toml::Table>(text_b),
-    ) {
-        walk_toml("", &a, &b, &mut changes);
-    } else if let (Some(a), Some(b)) = (json(text_a), json(text_b)) {
-        walk("", &a, &b, &mut changes);
+    if let (Ok(a), Ok(b)) = (a, b)
+        && matches!(
+            (a, b),
+            (Snapshot::Toml(_), Snapshot::Toml(_))
+                | (Snapshot::LegacyJson(_), Snapshot::LegacyJson(_))
+        )
+    {
+        walk("", a.table(), b.table(), &mut changes);
     } else {
         return Some(format!(
             "  config differs: {} -> {} (not both readable as TOML or as JSON, named by digest)",
@@ -127,7 +93,14 @@ pub(super) fn describe(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
-    use super::describe;
+    fn describe(digest_a: &str, a: &str, digest_b: &str, b: &str) -> Option<String> {
+        super::describe(
+            digest_a,
+            &super::Snapshot::decode(a),
+            digest_b,
+            &super::Snapshot::decode(b),
+        )
+    }
 
     #[test]
     fn changed_added_and_removed_paths_are_named() {

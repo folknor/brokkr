@@ -6,7 +6,6 @@ use std::num::NonZeroU32;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::StoreError;
-use super::document::CaptureStatus;
 use super::document::{
     BoundParam, Build, CacheFile, CacheMode, CachePreparation, CaptureOutcome, Child,
     ChildBootInterval, ChildEnding, Clock, Conditions, DeviceCounters, Evidence, Executable,
@@ -79,12 +78,14 @@ pub(super) fn load_run(
     doc.argv = json(&cols.argv)?;
     doc.conditions.captured_env = json(&cols.captured_env)?;
     doc.build.features = json(&cols.features)?;
-    if let (Some(bin), Some(features)) = (cols.resolved_bin, cols.resolved_features) {
-        doc.build.resolved = Some(ResolvedBuild {
+    doc.build.resolved = match (cols.resolved_bin, cols.resolved_features) {
+        (Some(bin), Some(features)) => Some(ResolvedBuild {
             bin,
             features: json(&features)?,
-        });
-    }
+        }),
+        (None, None) => None,
+        _ => return Err(unreadable("resolved build")),
+    };
     doc.build.lfs_pointers = cols.lfs_pointers.as_deref().map(json).transpose()?;
     doc.build.lockfile = cols.lockfile.as_deref().map(json).transpose()?;
     doc.conditions.previous_command = cols.previous_command.as_deref().map(json).transpose()?;
@@ -138,11 +139,8 @@ struct RunColumns {
 /// The run row, its JSON columns left for [`load`] to decode; `None` for an
 /// outcome and failure that do not agree.
 fn run_columns(row: &Row<'_>) -> rusqlite::Result<Option<RunColumns>> {
-    let outcome = match (row.get::<_, String>(25)?.as_str(), row.get(26)?) {
-        ("completed", None) => RunOutcome::Completed,
-        ("failed", Some(reason)) => RunOutcome::Failed { reason },
-        ("interrupted", None) => RunOutcome::Interrupted,
-        _ => return Ok(None),
+    let Some(outcome) = RunOutcome::from_columns(&row.get::<_, String>(25)?, row.get(26)?) else {
+        return Ok(None);
     };
     let doc = RunDocument {
         format: row.get(1)?,
@@ -273,12 +271,8 @@ fn load_iterations(
         if index(idx)? != iterations.len() {
             return Err(unreadable("iteration order"));
         }
-        let outcome = match (outcome.as_str(), failure) {
-            ("completed", None) => IterationOutcome::Completed { verdict },
-            ("failed", Some(reason)) => IterationOutcome::Failed { reason },
-            ("interrupted", None) => IterationOutcome::Interrupted,
-            _ => return Err(unreadable("iteration outcome")),
-        };
+        let outcome = IterationOutcome::from_columns(&outcome, verdict, failure)
+            .ok_or_else(|| unreadable("iteration outcome"))?;
         iterations.push(Iteration {
             outcome,
             wall_us,
@@ -397,26 +391,6 @@ fn child_row(row: &Row<'_>) -> rusqlite::Result<ChildRow> {
     })
 }
 
-fn decode_ending(
-    (kind, value, text): (String, Option<i64>, Option<String>),
-) -> Result<ChildEnding, StoreError> {
-    let int = |v: Option<i64>| v.and_then(|v| i32::try_from(v).ok());
-    match (kind.as_str(), value, text) {
-        ("exited", v, None) => int(v).map(|code| ChildEnding::Exited { code }),
-        ("signal", v, None) => int(v).map(|signal| ChildEnding::Signalled { signal }),
-        ("stop_marker", None, Some(marker)) => Some(ChildEnding::StopMarker { marker }),
-        ("deadline", Some(nanos), Some(secs)) => secs
-            .parse()
-            .ok()
-            .zip(u32::try_from(nanos).ok())
-            .map(|(secs, nanos)| ChildEnding::Deadline { secs, nanos }),
-        ("interrupted", None, None) => Some(ChildEnding::Interrupted),
-        ("wait_failed", None, Some(reason)) => Some(ChildEnding::WaitFailed { reason }),
-        _ => None,
-    }
-    .ok_or_else(|| unreadable("child ending"))
-}
-
 fn load_children(conn: &Connection, run_id: i64, iteration: i64) -> Result<Vec<Child>, StoreError> {
     let mut stmt = conn.prepare_cached(
         "SELECT id, idx, program, argv, env, pid, origin_offset_us, wall_us, ending_kind,
@@ -441,7 +415,8 @@ fn load_children(conn: &Connection, run_id: i64, iteration: i64) -> Result<Vec<C
             pid: row.pid,
             origin_offset_us: row.origin_offset_us,
             wall_us: row.wall_us,
-            ending: decode_ending(row.ending)?,
+            ending: ChildEnding::from_columns(row.ending)
+                .ok_or_else(|| unreadable("child ending"))?,
             evidence: Evidence {
                 samples: load_samples(conn, row.id)?,
                 cpu_tick_hz: row.cpu_tick_hz,
@@ -512,11 +487,7 @@ fn load_cache(
         if index(ordinal)? != files.len() {
             return Err(unreadable("child cache order"));
         }
-        let mode = match mode.as_str() {
-            "cold" => CacheMode::Cold,
-            "warm" => CacheMode::Warm,
-            _ => return Err(unreadable("child cache mode")),
-        };
+        let mode = CacheMode::parse(&mode).ok_or_else(|| unreadable("child cache mode"))?;
         let paths = paths_stmt
             .query_map(params![child_id, ordinal], |row| row.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
@@ -622,18 +593,7 @@ fn load_capture(conn: &Connection, child_id: i64) -> Result<Option<HotpathCaptur
     let Some((stage, occurrence, status, reason, report)) = row else {
         return Ok(None);
     };
-    let outcome = match (CaptureStatus::parse(&status), reason, report) {
-        (Some(CaptureStatus::Captured), None, Some(report)) => CaptureOutcome::Captured {
-            report: json(&report)?,
-        },
-        (Some(CaptureStatus::Missing), None, None) => CaptureOutcome::Missing,
-        (Some(CaptureStatus::Invalid), Some(reason), None) => CaptureOutcome::Invalid { reason },
-        (Some(CaptureStatus::Unreadable), Some(reason), None) => {
-            CaptureOutcome::Unreadable { reason }
-        }
-        (Some(CaptureStatus::OverBudget), None, None) => CaptureOutcome::OverBudget,
-        _ => return Err(unreadable("hotpath capture")),
-    };
+    let outcome = CaptureOutcome::from_columns(&status, reason, report)?;
     Ok(Some(HotpathCapture {
         stage,
         occurrence,

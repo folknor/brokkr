@@ -228,11 +228,11 @@ fn marks_are_stored_replayed_and_served_over_http() {
     };
     assert_eq!(
         post(server.addr, &invalidate).json(),
-        serde_json::json!({"marked": "applied"})
+        serde_json::json!({"marked": {"uuid": request.uuid, "outcome": "applied"}})
     );
     assert_eq!(
         post(server.addr, &invalidate).json(),
-        serde_json::json!({"marked": "already_applied"})
+        serde_json::json!({"marked": {"uuid": request.uuid, "outcome": "already_applied"}})
     );
     assert_eq!(
         select_demo(server.addr)["selected"]["uuids"],
@@ -258,11 +258,14 @@ fn publication_replay_conflict_and_reads_answer_over_http() {
     let first = post(server.addr, &publish(&doc));
     assert_eq!(first.status, 200);
     assert!(first.has_protocol(), "{}", first.headers);
-    assert_eq!(first.json(), serde_json::json!({"published": "stored"}));
+    assert_eq!(
+        first.json(),
+        serde_json::json!({"published": {"uuid": UUID, "outcome": "stored"}})
+    );
     let replay = post(server.addr, &publish(&doc));
     assert_eq!(
         replay.json(),
-        serde_json::json!({"published": "already_stored"})
+        serde_json::json!({"published": {"uuid": UUID, "outcome": "already_stored"}})
     );
 
     let mut changed = doc.clone();

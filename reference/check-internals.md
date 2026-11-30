@@ -1716,7 +1716,6 @@ caps, and script budgets at call sites covered by the index.
 | Bench stderr display excerpt | 2000 chars | Fixed | `src/bench/evidence.rs` |
 | Results server whole-connection deadline | 300s | Fixed | `src/bench/store/wire.rs` |
 | Results server wire request cap | 268435456 bytes | Fixed | `src/bench/store/wire/server.rs` |
-| Results client attempt deadline | 330s | Fixed | `src/bench/remote.rs` |
 | Results client connect deadline | 10s | Fixed | `src/bench/remote.rs` |
 | Results identity client connect deadline | 3s | Fixed | `src/bench/remote.rs` |
 | Results identity client attempt deadline | 10s | Fixed | `src/bench/remote.rs` |
@@ -1768,8 +1767,8 @@ caps, and script budgets at call sites covered by the index.
 | Child stream drain settle tick | 10 ms | Fixed | `src/process/pipe_capture.rs` |
 | Child stream cancellation grace | 250 ms | Fixed | `src/process/pipe_capture.rs` |
 | Local bench publication admission window | 3600s | Fixed | `src/bench/publication.rs` |
-| Remote bench publication admission window | 120s | Fixed | `src/bench/publication.rs` |
-| Remote bench read retry admission window | 20s | Fixed | `src/bench/publication.rs` |
+| Remote bench publication deadline | 120s | Fixed | `src/bench/publication.rs` |
+| Remote bench read deadline | 20s | Fixed | `src/bench/publication.rs` |
 | Remote bench publication initial retry delay | 250 ms | Fixed | `src/bench/publication.rs` |
 | Remote bench read initial retry delay | 250 ms | Fixed | `src/bench/publication.rs` |
 | Remote bench publication maximum retry delay | 8s | Fixed | `src/bench/publication.rs` |

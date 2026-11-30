@@ -5,9 +5,8 @@ use rusqlite::{Connection, params};
 
 use super::StoreError;
 use super::document::{
-    CachePreparation, CaptureOutcome, Child, ChildEnding, Evidence, Executable, ExecutableIdentity,
-    HostTrace, HotpathCapture, Iteration, IterationOutcome, Record, RunDocument, RunOutcome,
-    Sample, StderrCapture, StderrTail,
+    CachePreparation, Child, Evidence, Executable, ExecutableIdentity, HostTrace, HotpathCapture,
+    Iteration, Record, RunDocument, Sample, StderrCapture, StderrTail,
 };
 
 /// A count or index in SQLite's integer domain.
@@ -53,11 +52,7 @@ pub(super) fn insert(tx: &Connection, doc: &RunDocument) -> Result<i64, StoreErr
 }
 
 fn insert_run(tx: &Connection, doc: &RunDocument, config_digest: &str) -> Result<i64, StoreError> {
-    let (outcome, failure) = match &doc.outcome {
-        RunOutcome::Completed => ("completed", None),
-        RunOutcome::Failed { reason } => ("failed", Some(reason.as_str())),
-        RunOutcome::Interrupted => ("interrupted", None),
-    };
+    let (outcome, failure) = doc.outcome.columns();
     let build = &doc.build;
     let resolved_features = build
         .resolved
@@ -169,11 +164,7 @@ fn insert_iteration(
     idx: usize,
     iteration: &Iteration,
 ) -> Result<(), StoreError> {
-    let (outcome, verdict, failure) = match &iteration.outcome {
-        IterationOutcome::Completed { verdict } => ("completed", verdict.as_deref(), None),
-        IterationOutcome::Failed { reason } => ("failed", None, Some(reason.as_str())),
-        IterationOutcome::Interrupted => ("interrupted", None, None),
-    };
+    let (outcome, verdict, failure) = iteration.outcome.columns();
     let record = iteration
         .record
         .as_ref()
@@ -347,13 +338,7 @@ fn insert_capture(
     child_id: i64,
     capture: &HotpathCapture,
 ) -> Result<(), StoreError> {
-    let (reason, report) = match &capture.outcome {
-        CaptureOutcome::Captured { report } => (None, Some(serde_json::to_string(report)?)),
-        CaptureOutcome::Invalid { reason } | CaptureOutcome::Unreadable { reason } => {
-            (Some(reason.as_str()), None)
-        }
-        CaptureOutcome::Missing | CaptureOutcome::OverBudget => (None, None),
-    };
+    let (status, reason, report) = capture.outcome.columns()?;
     tx.execute(
         "INSERT INTO child_hotpath (child_id, stage, occurrence, status, reason, report)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -361,30 +346,12 @@ fn insert_capture(
             child_id,
             capture.stage,
             capture.occurrence,
-            capture.outcome.status().name(),
+            status,
             reason,
             report
         ],
     )?;
     Ok(())
-}
-
-/// The stored spelling of an ending: a kind, an integer and a text, each
-/// used by the kinds that carry one. A deadline's seconds span a `u64`, so
-/// they are decimal text, its nanoseconds the integer. The frozen `children`
-/// table CHECK in `schema.rs` records the allowed kinds, and `read.rs`
-/// decodes the same triples.
-fn encode_ending(ending: &ChildEnding) -> (&'static str, Option<i64>, Option<String>) {
-    match ending {
-        ChildEnding::Exited { code } => ("exited", Some(i64::from(*code)), None),
-        ChildEnding::Signalled { signal } => ("signal", Some(i64::from(*signal)), None),
-        ChildEnding::StopMarker { marker } => ("stop_marker", None, Some(marker.clone())),
-        ChildEnding::Deadline { secs, nanos } => {
-            ("deadline", Some(i64::from(*nanos)), Some(secs.to_string()))
-        }
-        ChildEnding::Interrupted => ("interrupted", None, None),
-        ChildEnding::WaitFailed { reason } => ("wait_failed", None, Some(reason.clone())),
-    }
 }
 
 fn insert_child(
@@ -394,7 +361,7 @@ fn insert_child(
     idx: usize,
     child: &Child,
 ) -> Result<i64, StoreError> {
-    let (kind, value, text) = encode_ending(&child.ending);
+    let (kind, value, text) = child.ending.columns();
     let evidence = &child.evidence;
     tx.execute(
         "INSERT INTO children (

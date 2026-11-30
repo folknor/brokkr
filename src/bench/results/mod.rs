@@ -177,11 +177,7 @@ fn check_elsewhere_answer(
 ) -> Result<(), &'static str> {
     let prefix = prefix.to_ascii_lowercase();
     for (uuid, owner) in runs {
-        if uuid.len() != 32
-            || !uuid
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
+        if !store::valid_uuid(uuid) {
             return Err("returned an invalid run UUID");
         }
         if !uuid.starts_with(prefix.as_str()) {
@@ -192,23 +188,6 @@ fn check_elsewhere_answer(
         }
     }
     Ok(())
-}
-
-/// Whether a stored pairing key leaves the result wall to the block.
-/// A managed reset wraps the original key. If the key is unfamiliar,
-/// read the children to find the wall from the iteration itself.
-fn block_wall_key(key: &str) -> bool {
-    let Ok(parts) = serde_json::from_str::<Vec<serde_json::Value>>(key) else {
-        return false;
-    };
-    match parts.first().and_then(serde_json::Value::as_str) {
-        Some("bench-pair-v1" | "bench-pair-v2") => true,
-        Some("bench-pair-v4") => parts
-            .get(2)
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(block_wall_key),
-        _ => false,
-    }
 }
 
 impl BenchReader {
@@ -424,7 +403,8 @@ impl BenchReader {
             // The wire's selection has no wall kind, and its summary has
             // no child wall. Fetching children up front would also read full
             // evidence for block-ranked runs that only need their summary.
-            if run.best_iteration.is_some() && !block_wall_key(&run.pairing_key) {
+            if run.best_iteration.is_some() && !run.pairing_class().is_some_and(|(_, child)| !child)
+            {
                 *run = self.load_one(&run.doc.uuid, true)?;
             }
         }

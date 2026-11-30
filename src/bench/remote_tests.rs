@@ -40,6 +40,7 @@ enum Reply {
     Answer(u16, Vec<u8>),
     /// Close the connection without answering, after reading the request.
     Hang,
+    WrongProtocol(Vec<u8>),
     /// Announce `declared` body bytes, send `body`, then close.
     Short(u16, Vec<u8>, usize),
 }
@@ -85,14 +86,21 @@ fn serve_with_connect(
             let reply = match respond(&request) {
                 Reply::Answer(status, body) => {
                     let declared = body.len();
-                    Some((status, body, declared))
+                    Some((status, body, declared, wire::PROTOCOL_VERSION))
                 }
-                Reply::Short(status, body, declared) => Some((status, body, declared)),
+                Reply::Short(status, body, declared) => {
+                    Some((status, body, declared, wire::PROTOCOL_VERSION))
+                }
+                Reply::WrongProtocol(body) => {
+                    let declared = body.len();
+                    Some((200, body, declared, wire::PROTOCOL_VERSION - 1))
+                }
                 Reply::Hang => None,
             };
-            if let Some((status, body, declared)) = reply {
+            if let Some((status, body, declared, protocol)) = reply {
                 let head = format!(
-                    "HTTP/1.1 {status} Scripted\r\ncontent-type: application/json\r\ncontent-length: {declared}\r\nconnection: close\r\n\r\n"
+                    "HTTP/1.1 {status} Scripted\r\n{}: {protocol}\r\ncontent-type: application/json\r\ncontent-length: {declared}\r\nconnection: close\r\n\r\n",
+                    wire::PROTOCOL_HEADER
                 );
                 let written = stream
                     .write_all(head.as_bytes())
@@ -224,11 +232,11 @@ fn a_run_publishes_and_reads_back_through_the_wire_with_the_protocol_on_every_re
     };
     assert_eq!(
         client.mark(console, &retire, &subject).unwrap(),
-        Some(crate::bench::store::Marked::Applied)
+        store::Marked::Applied
     );
     assert_eq!(
         client.mark(console, &retire, &subject).unwrap(),
-        Some(crate::bench::store::Marked::AlreadyApplied)
+        store::Marked::AlreadyApplied
     );
     let again = crate::bench::store::MarkRequest {
         uuid: "c".repeat(32),
@@ -283,30 +291,122 @@ fn an_uncertain_publication_stays_uncertain_across_a_later_refusal() {
 }
 
 #[test]
-fn a_200_acknowledges_a_publication_whatever_its_body() {
+fn only_a_current_acknowledgement_with_the_run_uuid_settles_publication() {
     let console = &ConsoleSession::new();
+    let doc = run(4, "cat", 'a', 1_000, 500);
+    let ack = |uuid: String| {
+        serde_json::to_vec(&wire::Answer::Published(wire::Acknowledgement {
+            uuid,
+            outcome: store::Published::Stored,
+        }))
+        .unwrap()
+    };
+    let confirmed = ack(doc.uuid.clone());
     let mut replies = vec![
-        Reply::Answer(502, b"<html>bad gateway</html>".to_vec()),
-        Reply::Answer(200, b"not json".to_vec()),
+        Reply::WrongProtocol(confirmed.clone()),
+        Reply::Answer(200, ack("wrong".into())),
+        Reply::Short(200, b"{".to_vec(), 4096),
+        Reply::Answer(200, confirmed),
     ]
     .into_iter();
     let (server, seen) = serve(move |_| replies.next().unwrap());
-    client(&server)
-        .publish(console, &run(4, "cat", 'a', 1_000, 500))
+    client(&server).publish(console, &doc).unwrap();
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 4);
+    assert!(seen.iter().all(|request| request.body == seen[0].body));
+
+    let (server, seen) = serve(|_| Reply::Answer(200, b"not json".to_vec()));
+    let error = client(&server)
+        .publish(console, &doc)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("may or may not have been stored"), "{error}");
+    assert!(
+        error.contains("acknowledgement could not be decoded"),
+        "{error}"
+    );
+    assert_eq!(seen.lock().unwrap().len(), 4);
+}
+
+#[test]
+fn reading_the_answer_body_uses_the_write_deadline() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server =
+        ResultsServer::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let (release, stalled) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        read_request(&mut stream).unwrap();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\n{}: {}\r\nContent-Length: 10\r\n\r\n{{",
+            wire::PROTOCOL_HEADER,
+            wire::PROTOCOL_VERSION,
+        )
         .unwrap();
-    // The same bytes went out both times.
+        // Also bound the fixture itself if the client's deadline regresses.
+        stalled.recv_timeout(Duration::from_secs(3)).ok();
+    });
+    let rushed = Policy {
+        window: Duration::from_millis(300),
+        ..QUICK
+    };
+    let client = Client::with_proxy(&server, rushed, rushed, None);
+    let began = std::time::Instant::now();
+    let error = client
+        .publish(&ConsoleSession::new(), &run(91, "cat", 'a', 1_000, 500))
+        .unwrap_err()
+        .to_string();
+    release.send(()).ok();
+    worker.join().unwrap();
+    assert!(began.elapsed() < Duration::from_secs(2), "{error}");
+    assert!(error.contains("answer could not be read"), "{error}");
+    assert!(error.contains("after 1 attempt"), "{error}");
+}
+
+#[test]
+fn an_unconfirmed_run_can_replay_the_same_outbox_entry() {
+    let console = &ConsoleSession::new();
+    let mut origin = backed_by("outbox_replay");
+    let mut first = true;
+    let (server, seen) = serve(move |request| {
+        let reply = origin(request);
+        if std::mem::take(&mut first) {
+            assert!(matches!(reply, Reply::Answer(200, _)));
+            return Reply::Answer(403, b"replaced after commit".to_vec());
+        }
+        reply
+    });
+    let client = client(&server);
+    let doc = run(90, "cat", 'a', 1_000, 500);
+    let outbox = super::super::outbox::Outbox::open().unwrap();
+    outbox.publish(console, &client, &doc).unwrap_err();
+    outbox
+        .replay(console, &client, &doc.uuid, "other-project")
+        .unwrap_err();
+    outbox
+        .replay(console, &client, &doc.uuid, &doc.project)
+        .unwrap();
+    outbox
+        .replay(console, &client, &doc.uuid, &doc.project)
+        .unwrap_err();
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 2);
     assert_eq!(seen[0].body, seen[1].body);
-    drop(seen);
+}
 
-    // A 200 whose body is cut short cannot be read at all, and still
-    // acknowledges: no second request is made.
-    let (server, seen) = serve(|_| Reply::Short(200, b"{\"published\"".to_vec(), 4096));
-    client(&server)
-        .publish(console, &run(8, "cat", 'a', 1_000, 500))
-        .unwrap();
-    assert_eq!(seen.lock().unwrap().len(), 1);
+#[test]
+fn an_incomplete_refusal_keeps_the_body_read_error() {
+    let (server, _) = serve(|_| Reply::Short(400, b"{".to_vec(), 4096));
+    let error = client(&server)
+        .publish(&ConsoleSession::new(), &run(8, "cat", 'a', 1_000, 500))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("HTTP 400 error body could not be read:"),
+        "{error}"
+    );
+    assert!(error.contains("may or may not have been stored"), "{error}");
 }
 
 #[test]
@@ -481,15 +581,15 @@ fn an_answer_without_an_envelope_is_classified_by_its_status_alone() {
         (408, true),
         (429, true),
     ] {
-        let failure = classify_refusal(status, b"<html/>");
+        let failure = classify_refusal(status, true, Ok(b"<html/>"));
         assert!(
-            failure.application == Application::UnverifiedRefusal && failure.retry == retry,
+            failure.application == Application::Uncertain && failure.retry == retry,
             "{status}: {failure:?}"
         );
     }
     // Anything else may have reached the server, a proxy's 502 and 503 too.
     for status in [500, 502, 503, 504, 301, 204] {
-        let failure = classify_refusal(status, b"");
+        let failure = classify_refusal(status, true, Ok(b""));
         assert!(
             failure.application == Application::Uncertain && failure.retry,
             "{status}: {failure:?}"
@@ -497,14 +597,14 @@ fn an_answer_without_an_envelope_is_classified_by_its_status_alone() {
     }
     // An envelope decides over its status.
     let busy = wire::Failure::new(wire::Kind::Busy, "full").encode();
-    let failure = classify_refusal(503, &busy);
+    let failure = classify_refusal(503, true, Ok(&busy));
     assert!(
         failure.application == Application::ProvedUnapplied && failure.retry,
         "{failure:?}"
     );
     let uncertain = wire::Failure::new(wire::Kind::CommitUncertain, "disk").encode();
     assert_eq!(
-        classify_refusal(400, &uncertain).application,
+        classify_refusal(400, true, Ok(&uncertain)).application,
         Application::Uncertain
     );
 }

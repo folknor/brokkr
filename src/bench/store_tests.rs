@@ -1322,6 +1322,21 @@ fn a_cache_preparation_reads_back_and_an_unestablished_one_is_refused() {
     ]));
     store.publish(&doc).unwrap();
     assert_eq!(store.load(&doc.uuid).unwrap().as_ref(), Some(&doc));
+    // A historical procedure name can still read and replay by UUID.
+    store
+        .conn()
+        .execute_batch("UPDATE child_cache SET procedure = 'page-cache-v0'")
+        .unwrap();
+    doc.iterations[0].children[0]
+        .cache
+        .as_mut()
+        .unwrap()
+        .procedure = "page-cache-v0".into();
+    assert_eq!(store.load(&doc.uuid).unwrap().as_ref(), Some(&doc));
+    assert_eq!(store.publish(&doc).unwrap(), Published::AlreadyStored);
+    let mut new = doc.clone();
+    new.uuid = "00000000000000000000000000000023".into();
+    refused(&new, "unknown cache preparation procedure");
     // A stored account its mode rules out never reads as established.
     store
         .conn()

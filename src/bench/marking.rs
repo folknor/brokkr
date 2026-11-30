@@ -207,15 +207,10 @@ pub(crate) fn apply(
     };
     let marked = match server {
         Some(server) => super::remote::Client::new(server).mark(console, &request, &subject)?,
-        None => Some(local(
-            console,
-            &super::evidence::store_path()?,
-            &request,
-            &subject,
-        )?),
+        None => local(console, &super::evidence::store_path()?, &request, &subject)?,
     };
     console.result_msg(&action.done());
-    if marked == Some(Marked::AlreadyApplied) {
+    if marked == Marked::AlreadyApplied {
         console.result_msg(&format!(
             "{named} had already landed on an earlier attempt; a later mark may have changed its effect since"
         ));
@@ -237,16 +232,9 @@ fn local(
             "no bench store at {place} yet: nothing has been published to mark"
         )));
     };
-    let mut marked = None;
-    publication::write(console, subject, &place, publication::Policy::LOCAL, || {
-        let result = store.mark(request);
-        if let Ok(m) = &result {
-            marked = Some(*m);
-        }
-        publication::local_attempt(result.as_ref().map(drop))
-    })?;
-    marked
-        .ok_or_else(|| DevError::Database(format!("{}: settled without an answer", subject.named)))
+    publication::write(console, subject, &place, publication::Policy::LOCAL, |_| {
+        publication::local_attempt(store.mark(request).as_ref().copied())
+    })
 }
 
 #[cfg(test)]

@@ -2,20 +2,14 @@
 //! (`store::wire`, `reference/bench-store.md`, On the wire) over blocking
 //! HTTP, for a user whose user-wide config names one (`results_server`).
 //!
-//! One attempt is one HTTP exchange. Its answer is classified by the failure
-//! envelope when there is one (`wire::Failure::classify_attempt`). A bare
-//! 4xx leaves application uncertain and is final except for 408 and 429,
-//! which can retry within the ordinary budget. Other bare statuses are
-//! uncertain and retryable. A transport error proves non-application only
-//! when no byte of the request can have left.
-//! Retries follow [`super::publication`]'s admission; an attempt is never cut
-//! short of the server's own connection deadline, so a server that is not
-//! stuck always answers or closes first.
+//! An exchange contributes proof only through a current protocol reply or
+//! a transport error that occurred before the request could be sent.
 
 use crate::output::ConsoleSession;
 use std::sync::LazyLock;
+use std::time::Duration;
 
-use super::publication::{self, Admission, Application, Attempt, Policy};
+use super::publication::{self, Admission, Application, Failure, Policy};
 use super::store::wire;
 use crate::config::ResultsServer;
 use crate::error::DevError;
@@ -25,10 +19,6 @@ pub(crate) mod endpoint;
 
 crate::policy::declare! {
     REMOTE_POLICIES in "src/bench/remote.rs" {
-        /// One attempt's whole wait, connecting to the last byte of the answer. It
-        /// outlasts the server's deadline by an allowance for a proxy in between.
-        const ATTEMPT_TIMEOUT: Seconds = wire::CONNECTION_DEADLINE.as_secs() + 30;
-        "Results client attempt deadline";
         /// Connecting alone, after which the attempt is known never sent.
         const CONNECT_TIMEOUT: Seconds = 10;
         "Results client connect deadline";
@@ -38,14 +28,6 @@ crate::policy::declare! {
         "Results identity client attempt deadline";
     }
 }
-
-const _: () = {
-    assert!(ATTEMPT_TIMEOUT.as_nanos() > wire::CONNECTION_DEADLINE.as_nanos());
-    // A failed connect can leave time to retry. A full attempt can run
-    // past retry admission and still wait for the server's own deadline.
-    assert!(CONNECT_TIMEOUT.as_nanos() < Policy::READ.window.as_nanos());
-    assert!(Policy::READ.window.as_nanos() < ATTEMPT_TIMEOUT.as_nanos());
-};
 
 // Keep ureq's environment precedence, bypass matching, and environment-origin
 // flag. Rebuilding a proxy by hand would lose some of that behavior. The
@@ -57,23 +39,6 @@ static ENV_PROXY: LazyLock<Option<ureq::Proxy>> = LazyLock::new(ureq::Proxy::try
 /// Fix the proxy settings for this invocation on the first call.
 pub(crate) fn proxy_from_environment() -> Option<ureq::Proxy> {
     LazyLock::force(&ENV_PROXY).clone()
-}
-
-/// What one exchange came to.
-enum Exchange {
-    /// A 200 whose body was read whole.
-    Answered(Vec<u8>),
-    /// A 200 whose body could not be read.
-    Unreadable(String),
-    Failed(Failure),
-}
-
-/// A failed exchange, classified.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Failure {
-    application: Application,
-    retry: bool,
-    message: String,
 }
 
 /// A configured results server.
@@ -112,7 +77,6 @@ impl Client {
             .max_idle_connections(0)
             .max_idle_connections_per_host(0)
             .timeout_connect(Some(CONNECT_TIMEOUT))
-            .timeout_global(Some(ATTEMPT_TIMEOUT))
             .build();
         Self {
             server: server.clone(),
@@ -132,32 +96,40 @@ impl Client {
     }
 
     /// One `POST` of `body`.
-    fn post(&self, body: &[u8]) -> Exchange {
+    fn post(&self, body: &[u8], remaining: Duration) -> Result<Vec<u8>, Failure> {
+        if remaining.is_zero() {
+            return Err(Failure {
+                application: Application::ProvedUnapplied,
+                retry: false,
+                message: "the exchange deadline expired before sending".into(),
+            });
+        }
         let sent = self
             .agent
             .post(self.server.endpoint.clone())
+            .config()
+            .timeout_global(Some(remaining))
+            .build()
             .header(wire::PROTOCOL_HEADER, wire::PROTOCOL_VERSION.to_string())
             .header("content-type", "application/json")
             .send(body);
-        answer(sent, true)
+        answer(sent, true, true)
     }
 
     /// Retry `exchange` under the read policy until it answers, a failure is
     /// final, or admission ends it. Reads are idempotent, so nothing latches.
-    fn retried(&self, mut exchange: impl FnMut() -> Exchange) -> Result<Vec<u8>, DevError> {
+    fn retried(
+        &self,
+        mut exchange: impl FnMut(Duration) -> Result<Vec<u8>, Failure>,
+    ) -> Result<Vec<u8>, DevError> {
         let mut admission = Admission::new(self.read);
         loop {
             admission.attempt();
-            let failure = match exchange() {
-                Exchange::Answered(body) => return Ok(body),
-                Exchange::Unreadable(why) => Failure {
-                    application: Application::Uncertain,
-                    retry: true,
-                    message: format!("its answer could not be read: {why}"),
-                },
-                Exchange::Failed(failure) => failure,
+            let failure = match exchange(admission.remaining()) {
+                Ok(body) => return Ok(body),
+                Err(failure) => failure,
             };
-            if !failure.retry || admission.another(false).is_err() {
+            if !failure.retry || admission.another().is_err() {
                 let attempts = crate::output::count(
                     usize::try_from(admission.made()).unwrap_or(usize::MAX),
                     "attempt",
@@ -183,7 +155,14 @@ impl Client {
             },
         };
         console.detail(&format!("results server {} route: {route}", self.shown()));
-        let body = self.retried(|| get_identity(&self.agent, &self.server, true))?;
+        let body = self.retried(|remaining| {
+            let sent = endpoint::get(&self.agent, self.server.endpoint.clone())
+                .config()
+                .timeout_global(Some(remaining))
+                .build()
+                .call();
+            answer(sent, true, true)
+        })?;
         let identity = wire::Identity::decode(&body).map_err(|error| self.named(error))?;
         if !identity.matches_protocol() {
             return Err(self.named(&format!(
@@ -207,18 +186,15 @@ impl Client {
             .timeout_global(Some(IDENTITY_TIMEOUT))
             .build();
         let agent = ureq::Agent::new_with_config(config);
-        match get_identity(&agent, server, false) {
-            Exchange::Answered(body) => Ok(body),
-            Exchange::Unreadable(why) => Err(format!("its answer could not be read: {why}")),
-            Exchange::Failed(failure) => Err(failure.message),
-        }
+        let sent = endpoint::get(&agent, server.endpoint.clone()).call();
+        answer(sent, false, false).map_err(|failure| failure.message)
     }
 
     /// One read request, retried, and its answer.
     pub(crate) fn request(&self, request: &wire::Request) -> Result<wire::Answer, DevError> {
         let body = serde_json::to_vec(request)
             .map_err(|e| self.named(&format!("the request cannot be encoded: {e}")))?;
-        let answer = self.retried(|| self.post(&body))?;
+        let answer = self.retried(|remaining| self.post(&body, remaining))?;
         serde_json::from_slice(&answer).map_err(|e| {
             self.named(&format!(
                 "its answer does not decode as protocol {}: {e}",
@@ -227,129 +203,116 @@ impl Client {
         })
     }
 
-    /// Publish `document`, retried and latched ([`publication::publish`]).
-    /// A 200 acknowledges the publication whatever its body says.
+    /// Send the same encoded publication on each attempt and require its UUID.
+    pub(crate) fn publish_bytes(
+        &self,
+        console: &ConsoleSession,
+        uuid: &str,
+        body: &[u8],
+    ) -> Result<(), DevError> {
+        let (named, hint) = publication::Subject::run(uuid);
+        self.write_request(
+            console,
+            &publication::Subject {
+                named: &named,
+                uncertain_hint: &hint,
+            },
+            uuid,
+            body,
+            |answer| match answer {
+                wire::Answer::Published(ack) => Some(ack),
+                _ => None,
+            },
+        )
+        .map(drop)
+    }
+
+    #[cfg(test)]
     pub(crate) fn publish(
         &self,
         console: &ConsoleSession,
         document: &super::store::RunDocument,
     ) -> Result<(), DevError> {
-        let request = wire::Request::Publish {
-            document: Box::new(document.clone()),
-        };
-        // Encoded once: every retry sends the same bytes, under the same uuid.
-        let body = serde_json::to_vec(&request).map_err(|e| {
-            DevError::Database(format!("run {} cannot be encoded: {e}", document.uuid))
-        })?;
-        publication::publish(
-            console,
-            &document.uuid,
-            &self.server.shown,
-            self.publish,
-            || match self.post(&body) {
-                Exchange::Answered(answer) => {
-                    if !matches!(
-                        serde_json::from_slice::<wire::Answer>(&answer),
-                        Ok(wire::Answer::Published(_))
-                    ) {
-                        console.warn(&format!(
-                            "results server {} acknowledged run {} with an answer that does not read as a publication's",
-                            self.server.shown, document.uuid
-                        ));
-                    }
-                    Attempt::Settled
-                }
-                Exchange::Unreadable(why) => {
-                    console.warn(&format!(
-                        "results server {} acknowledged run {}, but its answer could not be read: {why}",
-                        self.server.shown, document.uuid
-                    ));
-                    Attempt::Settled
-                }
-                Exchange::Failed(failure) => Attempt::Failed {
-                    application: failure.application,
-                    retry: failure.retry,
-                    message: failure.message,
-                },
-            },
-        )
+        let body = super::document_budget::encode(document)?;
+        self.publish_bytes(console, &document.uuid, &body)
     }
 
-    /// Append the mark `request`, retried and latched as a publication is,
-    /// with the mark's own uuid. A 200 settles it; its answer is `None`
-    /// when the body does not read as a mark's, which is warned.
+    /// Append a mark and require its request UUID on the acknowledgement.
     pub(crate) fn mark(
         &self,
         console: &ConsoleSession,
         request: &super::store::MarkRequest,
         subject: &publication::Subject<'_>,
-    ) -> Result<Option<super::store::Marked>, DevError> {
+    ) -> Result<super::store::Marked, DevError> {
         let body = serde_json::to_vec(&wire::Request::Mark {
             request: request.clone(),
         })
         .map_err(|e| DevError::Database(format!("{} cannot be encoded: {e}", subject.named)))?;
-        let mut marked = None;
-        publication::write(
+        self.write_request(
             console,
             subject,
-            &self.server.shown,
-            self.publish,
-            || match self.post(&body) {
-                Exchange::Answered(answer) => {
-                    match serde_json::from_slice::<wire::Answer>(&answer) {
-                        Ok(wire::Answer::Marked(m)) => marked = Some(m),
-                        _ => console.warn(&format!(
-                            "results server {} acknowledged {} with an answer that does not read as a mark's",
-                            self.server.shown, subject.named
-                        )),
-                    }
-                    Attempt::Settled
-                }
-                Exchange::Unreadable(why) => {
-                    console.warn(&format!(
-                        "results server {} acknowledged {}, but its answer could not be read: {why}",
-                        self.server.shown, subject.named
-                    ));
-                    Attempt::Settled
-                }
-                Exchange::Failed(failure) => Attempt::Failed {
-                    application: failure.application,
-                    retry: failure.retry,
-                    message: failure.message,
-                },
+            &request.uuid,
+            &body,
+            |answer| match answer {
+                wire::Answer::Marked(ack) => Some(ack),
+                _ => None,
             },
-        )?;
-        Ok(marked)
+        )
+    }
+
+    fn write_request<T>(
+        &self,
+        console: &ConsoleSession,
+        subject: &publication::Subject<'_>,
+        uuid: &str,
+        body: &[u8],
+        acknowledgement: impl Fn(wire::Answer) -> Option<wire::Acknowledgement<T>>,
+    ) -> Result<T, DevError> {
+        publication::write(console, subject, self.shown(), self.publish, |remaining| {
+            self.post(body, remaining).and_then(|body| {
+                let answer = serde_json::from_slice(&body).map_err(|error| {
+                    Failure::uncertain(
+                        true,
+                        format!("its acknowledgement could not be decoded: {error}"),
+                    )
+                })?;
+                let ack = acknowledgement(answer).ok_or_else(|| {
+                    Failure::uncertain(true, "it returned the wrong acknowledgement kind".into())
+                })?;
+                if ack.uuid != uuid {
+                    return Err(Failure::uncertain(
+                        true,
+                        format!("it acknowledged UUID {:?}, expected {uuid}", ack.uuid),
+                    ));
+                }
+                Ok(ack.outcome)
+            })
+        })
     }
 }
 
-fn get_identity(agent: &ureq::Agent, server: &ResultsServer, read_refusal: bool) -> Exchange {
-    let sent = endpoint::get(agent, server.endpoint.clone()).call();
-    answer(sent, read_refusal)
-}
-
-/// Read what one exchange came to.
+/// Read a response. An intermediary's status can guide retries, but only a
+/// current protocol envelope supplies evidence of non-application.
 fn answer(
     sent: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
     read_refusal: bool,
-) -> Exchange {
-    let mut response = match sent {
-        Ok(response) => response,
-        Err(error) => return Exchange::Failed(transport(&error)),
-    };
+    require_protocol: bool,
+) -> Result<Vec<u8>, Failure> {
+    let mut response = sent.map_err(|error| transport(&error))?;
     let status = response.status().as_u16();
-    // The version query reports the status immediately. It has no retry
-    // policy depending on an envelope and displays no remote error text.
     if status != 200 && !read_refusal {
-        return Exchange::Failed(Failure {
-            application: Application::Uncertain,
-            retry: false,
-            message: format!("answered HTTP {status}"),
-        });
+        return Err(Failure::uncertain(false, format!("answered HTTP {status}")));
     }
+    // Require exactly one current header on write and read exchanges. The
+    // version banner keeps its tolerant identity read across versions.
+    let mut protocols = response.headers().get_all(wire::PROTOCOL_HEADER).iter();
+    let protocol = protocols
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u32>().ok());
+    let current = protocol == Some(wire::PROTOCOL_VERSION) && protocols.next().is_none();
     let body = if read_refusal {
-        // The server does not cap its answers, so the store client does not
-        // cap its reading.
+        // Read requests can return a whole run and its evidence.
         response
             .body_mut()
             .with_config()
@@ -358,18 +321,39 @@ fn answer(
     } else {
         response.body_mut().read_to_vec()
     };
+    let invalid_protocol = "missing, invalid or mismatched response protocol header";
     if status == 200 {
-        return match body {
-            Ok(body) => Exchange::Answered(body),
-            Err(error) => Exchange::Unreadable(error.to_string()),
-        };
+        let body = body.map_err(|error| {
+            Failure::uncertain(true, format!("its answer could not be read: {error}"))
+        })?;
+        if require_protocol && !current {
+            let why = match protocol {
+                Some(other) if other != wire::PROTOCOL_VERSION => format!(
+                    "response declared protocol {other}, this brokkr protocol {}: upgrade them together",
+                    wire::PROTOCOL_VERSION
+                ),
+                _ => invalid_protocol.to_owned(),
+            };
+            return Err(Failure::uncertain(true, why));
+        }
+        return Ok(body);
     }
-    Exchange::Failed(classify_refusal(status, &body.unwrap_or_default()))
+    let mut failure = classify_refusal(
+        status,
+        current,
+        body.as_deref().map_err(ToString::to_string),
+    );
+    if require_protocol && !current {
+        failure.message.push_str(&format!(" ({invalid_protocol})"));
+    }
+    Err(failure)
 }
 
-/// Classify a non-200 answer. Without an envelope, status controls retries.
-fn classify_refusal(status: u16, body: &[u8]) -> Failure {
-    if let Some(envelope) = wire::Failure::decode(body) {
+fn classify_refusal(status: u16, current: bool, body: Result<&[u8], String>) -> Failure {
+    if current
+        && let Ok(bytes) = &body
+        && let Some(envelope) = wire::Failure::decode(bytes)
+    {
         let class = envelope.classify_attempt();
         return Failure {
             application: if class.unapplied {
@@ -381,25 +365,14 @@ fn classify_refusal(status: u16, body: &[u8]) -> Failure {
             message: format!("{} (HTTP {status}): {}", envelope.kind, envelope.message),
         };
     }
-    let message = format!("HTTP {status} without an error envelope");
-    if (400..500).contains(&status) {
-        // Even a direct or bypassed connection can end at a reverse proxy
-        // that replaces the reply after forwarding the request. Keep the
-        // status-based retry decision without treating it as delivery proof.
-        Failure {
-            application: Application::UnverifiedRefusal,
-            retry: matches!(status, 408 | 429),
-            message,
-        }
-    } else {
-        // A proxy's 5xx (a 502 or 503 included), or anything else: the
-        // request may have reached the server.
-        Failure {
-            application: Application::Uncertain,
-            retry: true,
-            message,
-        }
-    }
+    let message = match body {
+        Ok(_) => format!("HTTP {status} without an error envelope"),
+        Err(error) => format!("HTTP {status} error body could not be read: {error}"),
+    };
+    Failure::uncertain(
+        !(400..500).contains(&status) || matches!(status, 408 | 429),
+        message,
+    )
 }
 
 /// A transport error. Proved unsent only when the connection never existed:
@@ -423,8 +396,6 @@ fn transport(error: &ureq::Error) -> Failure {
         // ureq raises this when the proxy stops answering before a complete
         // CONNECT response or answers it with a status other than 200. Both
         // come before the tunnel exists, so the origin request never left.
-        // The write's extra attempt exists to settle a request that may have
-        // committed; a refused tunnel earns none of its own.
         ureq::Error::ConnectProxyFailed(_) => true,
         _ => false,
     };

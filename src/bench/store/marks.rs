@@ -69,18 +69,6 @@ pub enum Mark {
     Rename { from: String, to: String },
 }
 
-impl Mark {
-    fn kind(&self) -> &'static str {
-        match self {
-            Self::Retire { .. } => "retire",
-            Self::Unretire { .. } => "unretire",
-            Self::Invalidate { .. } => "invalidate",
-            Self::Revalidate { .. } => "revalidate",
-            Self::Rename { .. } => "rename",
-        }
-    }
-}
-
 /// What a mark request did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -164,32 +152,7 @@ impl MarkView {
     /// key itself is never rewritten. Current publications and stored runs
     /// both use these tags.
     pub fn comparison_key(&self, pairing_key: &str) -> String {
-        let Ok(serde_json::Value::Array(mut parts)) =
-            serde_json::from_str::<serde_json::Value>(pairing_key)
-        else {
-            return pairing_key.to_owned();
-        };
-        let at = match parts.first().and_then(serde_json::Value::as_str) {
-            Some("bench-pair-v1") => 2,
-            Some("bench-pair-v2") => 3,
-            Some("bench-pair-v3") => 4,
-            // A reset wraps a whole key: resolve the inner one, keeping the
-            // procedure, so a trimmed run pairs only with a trimmed one.
-            Some("bench-pair-v4") => {
-                let Some(inner) = parts.get(2).and_then(serde_json::Value::as_str) else {
-                    return pairing_key.to_owned();
-                };
-                parts[2] = serde_json::Value::String(self.comparison_key(inner));
-                return serde_json::Value::Array(parts).to_string();
-            }
-            _ => return pairing_key.to_owned(),
-        };
-        let Some(bench) = parts.get(at).and_then(serde_json::Value::as_str) else {
-            return pairing_key.to_owned();
-        };
-        let resolved = self.name(bench).to_owned();
-        parts[at] = serde_json::Value::String(resolved);
-        serde_json::Value::Array(parts).to_string()
+        super::pairing::Key::decode(pairing_key).rename(&|bench| self.name(bench).to_owned())
     }
 
     /// The names the chain from `name` passes through, `name` first and its
@@ -381,18 +344,8 @@ pub(super) fn log(
     rows.into_iter()
         .map(
             |(uuid, at_unix_ms, hostname, kind, name, target, run, reason)| {
-                let mark = match (kind.as_str(), name, target, run, reason) {
-                    ("retire", Some(name), None, None, Some(reason)) => {
-                        Mark::Retire { name, reason }
-                    }
-                    ("unretire", Some(name), None, None, None) => Mark::Unretire { name },
-                    ("invalidate", None, None, Some(run), Some(reason)) => {
-                        Mark::Invalidate { run, reason }
-                    }
-                    ("revalidate", None, None, Some(run), None) => Mark::Revalidate { run },
-                    ("rename", Some(from), Some(to), None, None) => Mark::Rename { from, to },
-                    _ => return Err(StoreError::Failed("stored mark does not read back".into())),
-                };
+                let mark = Mark::from_columns(&kind, (name, target, run, reason))
+                    .ok_or_else(|| StoreError::Failed("stored mark does not read back".into()))?;
                 Ok(MarkRequest {
                     uuid,
                     project: project.to_owned(),
@@ -551,13 +504,7 @@ pub(super) fn append(conn: &mut Connection, request: &MarkRequest) -> Result<Mar
 }
 
 fn insert(tx: &Transaction<'_>, request: &MarkRequest) -> Result<(), StoreError> {
-    let (name, target, run, reason) = match &request.mark {
-        Mark::Retire { name, reason } => (Some(name), None, None, Some(reason)),
-        Mark::Unretire { name } => (Some(name), None, None, None),
-        Mark::Invalidate { run, reason } => (None, None, Some(run), Some(reason)),
-        Mark::Revalidate { run } => (None, None, Some(run), None),
-        Mark::Rename { from, to } => (Some(from), Some(to), None, None),
-    };
+    let (kind, (name, target, run, reason)) = request.mark.columns();
     tx.execute(
         "INSERT INTO marks (uuid, project, at_unix_ms, hostname, kind, name, target, run, reason)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -566,7 +513,7 @@ fn insert(tx: &Transaction<'_>, request: &MarkRequest) -> Result<(), StoreError>
             request.project,
             request.at_unix_ms,
             request.hostname,
-            request.mark.kind(),
+            kind,
             name,
             target,
             run,

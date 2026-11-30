@@ -1,7 +1,7 @@
 //! Server-side encoding and execution for the shared bench protocol.
 
 use super::super::{Store, StoreError};
-use super::{Answer, Envelope, Failure, Kind, PROTOCOL_VERSION, Request};
+use super::{Acknowledgement, Answer, Envelope, Failure, Kind, PROTOCOL_VERSION, Request};
 
 /// The one route: `POST` a [`Request`], or `GET` the server's identity.
 pub const PATH: &str = "/bench";
@@ -18,14 +18,20 @@ crate::policy::declare! {
 /// Run one decoded request against the store.
 fn execute(store: &mut Store, request: Request) -> Result<Answer, StoreError> {
     Ok(match request {
-        Request::Publish { document } => Answer::Published(store.publish(&document)?),
+        Request::Publish { document } => Answer::Published(Acknowledgement {
+            outcome: store.publish(&document)?,
+            uuid: document.uuid,
+        }),
         Request::Select { filter, at } => Answer::Selected(store.select(&filter, at)?),
         Request::Run { uuid, children } => Answer::Run(store.run(&uuid, children)?.map(Box::new)),
         Request::HasRuns { project } => Answer::HasRuns(store.has_runs(&project)?),
         Request::Elsewhere { project, prefix } => {
             Answer::Elsewhere(store.elsewhere(&project, &prefix)?)
         }
-        Request::Mark { request } => Answer::Marked(store.mark(&request)?),
+        Request::Mark { request } => Answer::Marked(Acknowledgement {
+            outcome: store.mark(&request)?,
+            uuid: request.uuid,
+        }),
         Request::Marks { project } => Answer::Marks(store.marks(&project)?),
     })
 }

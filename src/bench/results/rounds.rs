@@ -420,7 +420,7 @@ impl<'r> Cells<'r> {
                     Held::Run(run) => {
                         let wall = result_wall(run);
                         match wall {
-                            Some(_) => kinds.push(kind(run)),
+                            Some(_) => kinds.push(run.pairing_class()),
                             None => gaps.push(format!(
                                 "{competitor} round {}: {} (run {})",
                                 round + 1,
@@ -455,7 +455,13 @@ impl<'r> Cells<'r> {
             }
             walls.push(row);
         }
-        if kinds.iter().any(|k| Some(k) != kinds.first()) {
+        if kinds.iter().any(Option::is_none) {
+            lines.push(
+                "  an opaque historical pairing key leaves a cell's measurement class unknown, \
+                 so none are compared"
+                    .to_owned(),
+            );
+        } else if kinds.iter().any(|k| Some(k) != kinds.first()) {
             lines.push(
                 "  the results are not one kind of number (what was measured, or a measured \
                  call's wall against the block's, differs between cells), so none are compared"
@@ -541,13 +547,6 @@ fn without_result(run: &StoredRun) -> String {
         store::RunOutcome::Interrupted => "interrupted".to_owned(),
         store::RunOutcome::Completed => "no result".to_owned(),
     }
-}
-
-/// The kind of number a run's result is, which two results must share to be
-/// compared: the class it pairs in (an incidental capture is not a clean
-/// timing), and a measured call's wall or the block's.
-fn kind(run: &StoredRun) -> (store::PairingClass, bool) {
-    (run.doc.pairing_class(), run.doc.child_measured())
 }
 
 /// Each competitor's median over its results, then each against the first,

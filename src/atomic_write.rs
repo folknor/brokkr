@@ -209,13 +209,7 @@ pub(crate) fn replace_durable(
         .file()
         .write_all(contents)
         .map_err(DurableError::Unpublished)?;
-    match staged.publish().map_err(DurableError::Unpublished)? {
-        DirSync::Synced => Ok(()),
-        DirSync::Unsupported(error) | DirSync::Failed(error) => Err(DurableError::Unconfirmed {
-            dir: parent_dir(&staged.destination.path).to_path_buf(),
-            error,
-        }),
-    }
+    staged.commit_durable()
 }
 
 /// Make `dir` exist, with every directory from `anchor` down to it durable:
@@ -505,6 +499,19 @@ impl Staged {
 
     pub(crate) fn commit(self) -> io::Result<()> {
         self.commit_with_reporter(ConsoleSession::warn)
+    }
+
+    /// Require the final name to survive a crash.
+    pub(crate) fn commit_durable(mut self) -> Result<(), DurableError> {
+        match self.publish().map_err(DurableError::Unpublished)? {
+            DirSync::Synced => Ok(()),
+            DirSync::Unsupported(error) | DirSync::Failed(error) => {
+                Err(DurableError::Unconfirmed {
+                    dir: parent_dir(&self.destination.path).to_path_buf(),
+                    error,
+                })
+            }
+        }
     }
 
     fn commit_with_reporter(mut self, report: fn(&ConsoleSession, &str)) -> io::Result<()> {

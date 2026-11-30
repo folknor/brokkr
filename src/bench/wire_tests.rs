@@ -453,6 +453,13 @@ fn frozen_filter() -> RunFilter {
     }
 }
 
+fn ack<T>(uuid: &str, outcome: T) -> wire::Acknowledgement<T> {
+    wire::Acknowledgement {
+        uuid: uuid.to_owned(),
+        outcome,
+    }
+}
+
 /// Every request and answer kind, encoded canonically, one per line.
 fn frozen_encoding() -> String {
     let document = frozen_document();
@@ -466,6 +473,7 @@ fn frozen_encoding() -> String {
         best_iteration: Some(0),
         children_loaded: true,
     };
+    let borrowed = serde_json::to_string(&wire::publication(&document)).unwrap();
     let requests = [
         Request::Publish {
             document: Box::new(document),
@@ -493,9 +501,12 @@ fn frozen_encoding() -> String {
             project: "pbfhogg".into(),
         },
     ];
+    assert_eq!(serde_json::to_string(&requests[0]).unwrap(), borrowed);
+    let published = |outcome| Answer::Published(ack(&stored.doc.uuid, outcome));
+    let marked = |outcome| Answer::Marked(ack(&marks[0].uuid, outcome));
     let answers = [
-        Answer::Published(Published::Stored),
-        Answer::Published(Published::AlreadyStored),
+        published(Published::Stored),
+        published(Published::AlreadyStored),
         Answer::Selected(Selection {
             uuids: vec!["01".repeat(16)],
             revision,
@@ -505,8 +516,8 @@ fn frozen_encoding() -> String {
         Answer::Run(None),
         Answer::HasRuns(true),
         Answer::Elsewhere(vec![("ab".repeat(16), "elivagar".into())]),
-        Answer::Marked(Marked::Applied),
-        Answer::Marked(Marked::AlreadyApplied),
+        marked(Marked::Applied),
+        marked(Marked::AlreadyApplied),
         Answer::Marks(marks),
     ];
     let mut lines: Vec<String> = requests
@@ -669,12 +680,18 @@ fn serve_answers_every_store_outcome_with_its_kind() {
     assert_eq!(stored.failure, None);
     assert_eq!(
         serde_json::from_slice::<Answer>(&stored.body).unwrap(),
-        Answer::Published(Published::Stored)
+        Answer::Published(wire::Acknowledgement {
+            uuid: document.uuid.clone(),
+            outcome: Published::Stored
+        })
     );
     let replay = serve(&mut store, &publish);
     assert_eq!(
         serde_json::from_slice::<Answer>(&replay.body).unwrap(),
-        Answer::Published(Published::AlreadyStored)
+        Answer::Published(wire::Acknowledgement {
+            uuid: document.uuid.clone(),
+            outcome: Published::AlreadyStored
+        })
     );
 
     let mut changed = document.clone();

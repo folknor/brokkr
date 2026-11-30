@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::super::config_snapshot::Snapshot;
 use super::super::store::{Build, CaptureOutcome, MarkView, StoredRun};
 use super::{
     bench_name, config_diff, ms, params_summary, result_verdict, result_wall, stored_as, verdict,
@@ -548,28 +549,6 @@ fn pointer_line(
     Some(line)
 }
 
-/// The class a run pairs in, read from its stored key: `timing` under
-/// `bench-pair-v1`, else the class `bench-pair-v2` or `bench-pair-v3`
-/// names; a `bench-pair-v4` key is its inner key's class with its reset.
-fn pairing_class(run: &StoredRun) -> String {
-    key_class(&run.pairing_key)
-}
-
-fn key_class(key: &str) -> String {
-    let value: Option<serde_json::Value> = serde_json::from_str(key).ok();
-    let parts = value.as_ref().and_then(serde_json::Value::as_array);
-    match parts.and_then(|p| Some((p.first()?.as_str()?, p.get(1)?.as_str(), p.get(2)))) {
-        Some(("bench-pair-v1", _, _)) => "timing".to_owned(),
-        Some(("bench-pair-v2", Some(class), _)) => class.to_owned(),
-        Some(("bench-pair-v3", Some(class), _)) => format!("{class} on a measured child"),
-        Some(("bench-pair-v4", Some(procedure), Some(inner))) => match inner.as_str() {
-            Some(inner) => format!("{}, reset {procedure}", key_class(inner)),
-            None => "(unknown)".to_owned(),
-        },
-        _ => "(unknown)".to_owned(),
-    }
-}
-
 /// Why a one-sided run may have no partner: every identity difference from
 /// the other side's latest run of the same bench, resolved through `marks`
 /// whatever name either was stored under. That run is a candidate, not
@@ -587,15 +566,18 @@ fn unpaired_line(
         .max_by(|x, y| order(x).cmp(&order(y)))?;
     let (tag, other_tag) = (run.pairing_algorithm(), latest.pairing_algorithm());
     let mut parts = Vec::new();
-    let (class, other_class) = (pairing_class(run), pairing_class(latest));
+    let (class, other_class) = (run.pairing_description(), latest.pairing_description());
     if class != other_class {
         parts.push(format!("measured {class} vs {other_class}"));
     } else if tag != other_tag {
         parts.push(format!(
             "pairing algorithm {} vs {}",
-            tag.as_deref().unwrap_or("(unreadable)"),
-            other_tag.as_deref().unwrap_or("(unreadable)")
+            tag.unwrap_or("(opaque historical key)"),
+            other_tag.unwrap_or("(opaque historical key)")
         ));
+    }
+    if tag.is_none() && other_tag.is_none() && run.pairing_key != latest.pairing_key {
+        parts.push("opaque historical pairing keys differ".to_owned());
     }
     let names: BTreeSet<&String> = run
         .doc
@@ -772,17 +754,18 @@ pub(crate) fn format_compare(
         lines.extend(stored_line(marks, ra.first().copied(), rb.first().copied()));
         match (ra.first().copied(), rb.first().copied()) {
             (Some(x), Some(y)) => {
+                let a = Snapshot::decode(&x.doc.config);
+                let b = Snapshot::decode(&y.doc.config);
                 lines.extend(config_diff::describe(
                     &x.config_digest,
-                    &x.doc.config,
+                    &a,
                     &y.config_digest,
-                    &y.doc.config,
+                    &b,
                 ));
-                // Each side's annotations sit under the name it was stored
-                // as, which a rename may make differ between them.
+                // A rename can leave the annotations under different names.
                 lines.extend(super::annotations::line(
-                    (&x.doc.bench, &x.doc.config),
-                    (&y.doc.bench, &y.doc.config),
+                    (&x.doc.bench, &a),
+                    (&y.doc.bench, &b),
                 ));
                 lines.extend(build_line(&x.doc.build, &y.doc.build));
                 lines.extend(lfs_line(x, "A"));

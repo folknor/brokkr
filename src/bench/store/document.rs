@@ -320,7 +320,8 @@ impl Measurement {
 }
 
 /// The class a run pairs in: what was asked, and what was observed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PairingClass {
     /// Asked for timing and no child captured a profile.
     Timing,
@@ -331,6 +332,17 @@ pub enum PairingClass {
     /// Asked for timing, but some child captured a profile: the build was
     /// instrumented by other means.
     Incidental,
+}
+
+impl PairingClass {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Timing => "timing",
+            Self::Hotpath => "hotpath",
+            Self::Alloc => "alloc",
+            Self::Incidental => "incidental",
+        }
+    }
 }
 
 /// One bound param. A scalar has exactly one value; a collection keeps its
@@ -796,11 +808,15 @@ impl CacheMode {
             Self::Warm => "warm",
         }
     }
+
+    pub(super) fn parse(name: &str) -> Option<Self> {
+        [Self::Cold, Self::Warm].into_iter().find(|mode| mode.name() == name)
+    }
 }
 
 impl CachePreparation {
-    /// The account publication admits, and reading checks again, so a
-    /// store holding anything else never presents it as established.
+    /// The account's shape is shared by admission and reads. Historical
+    /// rows can name an unknown procedure, which remains opaque evidence.
     pub(super) fn validate(&self, origin_offset_us: i64) -> Result<(), String> {
         if self.procedure.is_empty() {
             return Err("a cache preparation with an empty procedure".to_owned());
@@ -1526,11 +1542,7 @@ impl RunDocument {
     /// the procedure around that key, so it pairs only with runs reset the
     /// same way.
     pub fn pairing_key(&self) -> String {
-        let inner = self.unreset_pairing_key();
-        match self.reset_procedure() {
-            None => inner,
-            Some(procedure) => serde_json::json!(["bench-pair-v4", procedure, inner]).to_string(),
-        }
+        super::pairing::for_run(self)
     }
 
     /// The procedure the run's iterations reset with, from the first that
@@ -1540,57 +1552,6 @@ impl RunDocument {
             .iter()
             .find_map(|i| i.reset.as_ref())
             .map(|r| r.procedure.as_str())
-    }
-
-    fn unreset_pairing_key(&self) -> String {
-        let params: Vec<serde_json::Value> = self
-            .params
-            .iter()
-            .map(|(name, param)| {
-                let values: Vec<serde_json::Value> = param
-                    .values
-                    .iter()
-                    .map(|v| serde_json::json!([v.key, v.digest]))
-                    .collect();
-                serde_json::json!([name, param.many, values])
-            })
-            .collect();
-        if self.child_measured() {
-            let class = match self.pairing_class() {
-                PairingClass::Timing => "timing",
-                PairingClass::Hotpath => "hotpath",
-                PairingClass::Alloc => "alloc",
-                PairingClass::Incidental => "incidental",
-            };
-            return serde_json::json!([
-                "bench-pair-v3",
-                class,
-                "measured-child",
-                self.project,
-                self.bench,
-                params
-            ])
-            .to_string();
-        }
-        match self.pairing_class() {
-            PairingClass::Timing => {
-                serde_json::json!(["bench-pair-v1", self.project, self.bench, params])
-            }
-            PairingClass::Hotpath => {
-                serde_json::json!(["bench-pair-v2", "hotpath", self.project, self.bench, params])
-            }
-            PairingClass::Alloc => {
-                serde_json::json!(["bench-pair-v2", "alloc", self.project, self.bench, params])
-            }
-            PairingClass::Incidental => serde_json::json!([
-                "bench-pair-v2",
-                "incidental",
-                self.project,
-                self.bench,
-                params
-            ]),
-        }
-        .to_string()
     }
 }
 
@@ -1741,11 +1702,7 @@ impl Child {
         {
             return Err("negative boot launch or interval".to_owned());
         }
-        if let ChildEnding::Deadline { nanos, .. } = self.ending
-            && nanos >= 1_000_000_000
-        {
-            return Err("deadline nanoseconds past a second".to_owned());
-        }
+        self.ending.validate()?;
         let evidence = &self.evidence;
         if (evidence.clock.outliers == 0) != evidence.clock.min_us.is_none() {
             return Err("clock outlier count and smallest stamp disagree".to_owned());
@@ -1783,6 +1740,12 @@ impl Child {
             stderr.validate()?;
         }
         if let Some(cache) = &self.cache {
+            if cache.procedure != CACHE_PROCEDURE {
+                return Err(format!(
+                    "unknown cache preparation procedure {:?}",
+                    cache.procedure
+                ));
+            }
             cache.validate(self.origin_offset_us)?;
         }
         Ok(())

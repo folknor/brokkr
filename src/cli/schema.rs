@@ -1009,6 +1009,12 @@ pub(crate) struct BenchCmd {
     #[arg(long, conflicts_with_all = ["dry_run", "hotpath", "alloc", "commit", "rounds"])]
     pub(crate) test: bool,
 
+    /// Replay a pending remote run from the bench outbox using its full UUID.
+    #[arg(long, value_name = "UUID", conflicts_with_all = [
+        "bench", "commit", "iterations", "rounds", "versus", "hotpath", "alloc", "dry_run", "test"
+    ])]
+    pub(crate) replay: Option<String>,
+
     /// The bench to run, then its own params; clap reads nothing after
     /// NAME, `--help` included. Omit for the index.
     #[arg(value_name = "NAME [PARAMS]", trailing_var_arg = true)]
@@ -1028,6 +1034,7 @@ impl From<&BenchCmd> for crate::bench::runner::BenchArgs {
             params: command.bench.iter().skip(1).cloned().collect(),
             dry_run: command.dry_run,
             test: command.test,
+            replay: command.replay.clone(),
         }
     }
 }

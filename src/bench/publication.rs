@@ -2,15 +2,8 @@
 //! backends share (`reference/bench-store.md`, What a client owes the
 //! contract).
 //!
-//! A publication's attempt either settles it (stored, already stored, or a
-//! remote 200 whatever its body) or fails, saying whether this attempt is
-//! proved unapplied and whether repeating it may succeed. Once an attempt is
-//! not proved unapplied the publication is uncertain, and stays so across
-//! later refusals and proved-unapplied attempts, since the uncertain one may
-//! still commit. A success settles it. An uncertain error names the latest
-//! attempt whose outcome was unknown, the final failure when a later attempt
-//! made it, and why the retries ended (a non-retryable failure, a stop, or
-//! the spent budget).
+//! A matching acknowledgement settles a write. An uncertain attempt stays
+//! uncertain across later refusals, since the earlier attempt may commit.
 
 use crate::output::ConsoleSession;
 crate::policy::declare! {
@@ -18,9 +11,9 @@ crate::policy::declare! {
         const LOCAL_WINDOW: Seconds = 3600;
         "Local bench publication admission window";
         const PUBLISH_WINDOW: Seconds = 120;
-        "Remote bench publication admission window";
+        "Remote bench publication deadline";
         const READ_WINDOW: Seconds = 20;
-        "Remote bench read retry admission window";
+        "Remote bench read deadline";
         const PUBLISH_FIRST_DELAY: Milliseconds = 250;
         "Remote bench publication initial retry delay";
         const READ_FIRST_DELAY: Milliseconds = 250;
@@ -44,13 +37,13 @@ use std::time::{Duration, Instant};
 
 use crate::error::DevError;
 
-/// When a retry may start. An attempt itself is never cut short by these:
-/// the window and the cap only decide whether another one begins.
+/// The retry window and attempt cap. Remote exchanges use only the time
+/// remaining in the window; a synchronous local SQLite call runs to return.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Policy {
-    /// No ordinary attempt starts once this long has passed since the first.
+    /// Elapsed time available from the first attempt.
     pub(crate) window: Duration,
-    /// Ordinary attempts at most, the first included.
+    /// Maximum attempts, the first included.
     pub(crate) attempts: u32,
     /// The pause before the second attempt, doubling up to `max_delay`.
     pub(crate) first_delay: Duration,
@@ -96,9 +89,6 @@ pub(crate) struct Admission {
     policy: Policy,
     started: Instant,
     made: u32,
-    /// The one attempt past the window or the cap a latched publication may
-    /// still make, once spent.
-    exception_spent: bool,
 }
 
 impl Admission {
@@ -107,7 +97,6 @@ impl Admission {
             policy,
             started: Instant::now(),
             made: 0,
-            exception_spent: false,
         }
     }
 
@@ -120,28 +109,21 @@ impl Admission {
         self.made
     }
 
-    fn ordinary(&self) -> bool {
-        self.made < self.policy.attempts && self.started.elapsed() < self.policy.window
+    pub(crate) fn remaining(&self) -> Duration {
+        self.policy.window.saturating_sub(self.started.elapsed())
     }
 
-    /// After a retryable failure: whether another attempt starts, after its
-    /// pause. Nothing is waited for when none would start, and admission is
-    /// checked again after the pause. A pending stop ends the retries,
-    /// during the pause too. `allow_extra_attempt` lets one attempt past the
-    /// window or the cap so an uncertain publication can settle.
-    pub(crate) fn another(&mut self, allow_extra_attempt: bool) -> Result<(), Halt> {
+    /// After a retryable failure, wait only within the remaining budget.
+    pub(crate) fn another(&self) -> Result<(), Halt> {
         if crate::shutdown::should_unwind() {
             return Err(Halt::Stopped);
         }
-        if !self.ordinary() && !(allow_extra_attempt && !self.exception_spent) {
+        let delay = self.policy.delay(self.made);
+        if self.made >= self.policy.attempts || delay >= self.remaining() {
             return Err(Halt::Exhausted);
         }
-        let delay = self.policy.delay(self.made);
         let until = Instant::now() + delay;
-        while Instant::now() < until {
-            if crate::shutdown::should_unwind() {
-                return Err(Halt::Stopped);
-            }
+        while Instant::now() < until && !crate::shutdown::should_unwind() {
             std::thread::sleep(
                 until
                     .saturating_duration_since(Instant::now())
@@ -151,14 +133,10 @@ impl Admission {
         if crate::shutdown::should_unwind() {
             return Err(Halt::Stopped);
         }
-        if self.ordinary() {
-            return Ok(());
+        if self.remaining().is_zero() {
+            return Err(Halt::Exhausted);
         }
-        if allow_extra_attempt && !self.exception_spent {
-            self.exception_spent = true;
-            return Ok(());
-        }
-        Err(Halt::Exhausted)
+        Ok(())
     }
 }
 
@@ -167,7 +145,7 @@ impl Admission {
 pub(crate) enum Halt {
     /// A pending stop ended the retries.
     Stopped,
-    /// Neither an ordinary retry nor the latched exception may start.
+    /// No retry fits in the remaining budget.
     Exhausted,
 }
 
@@ -195,22 +173,24 @@ impl End {
 pub(crate) enum Application {
     ProvedUnapplied,
     Uncertain,
-    /// A bare HTTP 4xx can follow a commit. Keep the existing retry schedule
-    /// for these statuses, including the cap on retries of 408 and 429.
-    UnverifiedRefusal,
 }
 
-/// How one publication attempt ended.
+/// Failure proof and retryability are independent.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Attempt {
-    /// The run is stored, now or before.
-    Settled,
-    Failed {
-        application: Application,
-        /// Repeating it may succeed.
-        retry: bool,
-        message: String,
-    },
+pub(crate) struct Failure {
+    pub(crate) application: Application,
+    pub(crate) retry: bool,
+    pub(crate) message: String,
+}
+
+impl Failure {
+    pub(crate) fn uncertain(retry: bool, message: String) -> Self {
+        Self {
+            application: Application::Uncertain,
+            retry,
+            message,
+        }
+    }
 }
 
 /// What a latched write is, as its messages name it.
@@ -245,7 +225,7 @@ pub(crate) fn publish(
     uuid: &str,
     place: &str,
     policy: Policy,
-    attempt: impl FnMut() -> Attempt,
+    attempt: impl FnMut(Duration) -> Result<(), Failure>,
 ) -> Result<(), DevError> {
     let (named, uncertain_hint) = Subject::run(uuid);
     write(
@@ -263,49 +243,44 @@ pub(crate) fn publish(
 /// Make one write request to the store `place` names, one `attempt` at a
 /// time, under `policy`, latching uncertainty: the same request every time,
 /// its request id included.
-pub(crate) fn write(
+pub(crate) fn write<T>(
     console: &ConsoleSession,
     subject: &Subject<'_>,
     place: &str,
     policy: Policy,
-    mut attempt: impl FnMut() -> Attempt,
-) -> Result<(), DevError> {
+    mut attempt: impl FnMut(Duration) -> Result<T, Failure>,
+) -> Result<T, DevError> {
     let named = subject.named;
     let mut admission = Admission::new(policy);
-    // The latest attempt of each kind, by number: the uncertain one is the
-    // evidence an error cites, and the number tells whether it is also the
-    // attempt that failed last.
+    // Retain the latest uncertainty across later attempts that prove
+    // non-application. Its attempt number distinguishes it from the last error.
     let mut uncertain: Option<(u32, String)> = None;
-    let mut unverified_refusal: Option<(u32, String)> = None;
     let (last, end) = loop {
         admission.attempt();
-        match attempt() {
-            Attempt::Settled => {
+        match attempt(admission.remaining()) {
+            Ok(confirmed) => {
                 if let Some((_, why)) = &uncertain {
                     console.bench_msg(&format!(
                         "{named} stored at {place} on attempt {}, after an attempt whose outcome was unknown ({why})",
                         admission.made()
                     ));
                 }
-                return Ok(());
+                return Ok(confirmed);
             }
-            Attempt::Failed {
+            Err(Failure {
                 application,
                 retry,
                 message,
-            } => {
+            }) => {
                 let made = admission.made();
                 match application {
                     Application::ProvedUnapplied => {}
                     Application::Uncertain => uncertain = Some((made, message.clone())),
-                    Application::UnverifiedRefusal => {
-                        unverified_refusal = Some((made, message.clone()));
-                    }
                 }
                 if !retry {
                     break (message, End::NotRetryable);
                 }
-                if let Err(halt) = admission.another(uncertain.is_some()) {
+                if let Err(halt) = admission.another() {
                     break (message, End::Halted(halt));
                 }
             }
@@ -314,7 +289,7 @@ pub(crate) fn write(
     let made = admission.made();
     let attempts = crate::output::count(usize::try_from(made).unwrap_or(usize::MAX), "attempt");
     let reason = end.phrase();
-    Err(DevError::Database(match uncertain.or(unverified_refusal) {
+    Err(DevError::Database(match uncertain {
         Some((unknown_on, why)) => {
             // The final failure is named too when another attempt made it,
             // so the refusal that ended the retries is not hidden behind
@@ -335,22 +310,19 @@ pub(crate) fn write(
 
 /// A local store error as an attempt, by the kind it travels as on the
 /// wire: the same latch serves both backends.
-pub(crate) fn local_attempt(result: Result<(), &super::store::StoreError>) -> Attempt {
-    match result {
-        Ok(()) => Attempt::Settled,
-        Err(error) => {
-            let kind = super::store::wire::Kind::of(error);
-            Attempt::Failed {
-                application: if kind.unapplied() {
-                    Application::ProvedUnapplied
-                } else {
-                    Application::Uncertain
-                },
-                retry: kind.retry(),
-                message: error.to_string(),
-            }
+pub(crate) fn local_attempt<T>(result: Result<T, &super::store::StoreError>) -> Result<T, Failure> {
+    result.map_err(|error| {
+        let kind = super::store::wire::Kind::of(error);
+        Failure {
+            application: if kind.unapplied() {
+                Application::ProvedUnapplied
+            } else {
+                Application::Uncertain
+            },
+            retry: kind.retry(),
+            message: error.to_string(),
         }
-    }
+    })
 }
 
 #[cfg(test)]
@@ -365,8 +337,8 @@ mod tests {
         max_delay: Duration::ZERO,
     };
 
-    fn failed(unapplied: bool, retry: bool, message: &str) -> Attempt {
-        Attempt::Failed {
+    fn failed(unapplied: bool, retry: bool, message: &str) -> Result<(), Failure> {
+        Err(Failure {
             application: if unapplied {
                 Application::ProvedUnapplied
             } else {
@@ -374,7 +346,7 @@ mod tests {
             },
             retry,
             message: message.into(),
-        }
+        })
     }
 
     /// Run the latch over scripted attempts; the error text, and how many
@@ -382,11 +354,11 @@ mod tests {
     fn script(
         console: &crate::output::ConsoleSession,
         policy: Policy,
-        attempts: Vec<Attempt>,
+        attempts: Vec<Result<(), Failure>>,
     ) -> (Result<(), String>, usize) {
         let mut queue = std::collections::VecDeque::from(attempts);
         let mut made = 0;
-        let result = publish(console, "u", "the store", policy, || {
+        let result = publish(console, "u", "the store", policy, |_| {
             made += 1;
             queue.pop_front().unwrap()
         });
@@ -442,12 +414,12 @@ mod tests {
                 failed(false, true, "reset"),
                 failed(false, true, "reset"),
                 failed(false, true, "reset"),
-                failed(false, true, "reset a fourth time"),
             ],
         );
         let error = result.unwrap_err();
         assert!(
-            error.contains("on attempt 4, after 4 attempts): reset a fourth time; the retry budget is exhausted;"),
+            error
+                .contains("on attempt 3, after 3 attempts): reset; the retry budget is exhausted;"),
             "{error}"
         );
         assert!(!error.contains("failed:"), "{error}");
@@ -462,7 +434,7 @@ mod tests {
             vec![
                 failed(false, true, "connection reset"),
                 failed(true, true, "busy"),
-                Attempt::Settled,
+                Ok(()),
             ],
         );
         result.unwrap();
@@ -470,89 +442,23 @@ mod tests {
     }
 
     #[test]
-    fn a_latched_publication_gets_one_attempt_past_the_cap_and_no_more() {
-        let console = &crate::output::ConsoleSession::new();
-        // The cap is reached uncertain: one more attempt, which settles.
-        let (result, made) = script(
-            console,
-            QUICK,
-            vec![
-                failed(true, true, "refused connection"),
-                failed(true, true, "refused connection"),
-                failed(false, true, "reset"),
-                Attempt::Settled,
-            ],
-        );
-        result.unwrap();
-        assert_eq!(made, 4);
-        // That attempt ending uncertain too stops the loop, still uncertain.
-        let (result, made) = script(
-            console,
-            QUICK,
-            vec![
-                failed(false, true, "reset"),
-                failed(false, true, "reset"),
-                failed(false, true, "reset again"),
-                failed(false, true, "reset a fourth time"),
-            ],
-        );
-        assert!(result.unwrap_err().contains("may or may not"));
-        assert_eq!(made, 4);
-        // Without uncertainty the cap is the cap.
-        let (result, made) = script(
-            console,
-            QUICK,
-            vec![
-                failed(true, true, "refused connection"),
-                failed(true, true, "refused connection"),
-                failed(true, true, "refused connection"),
-            ],
-        );
-        assert!(result.unwrap_err().contains("was not stored"));
-        assert_eq!(made, 3);
-    }
-
-    #[test]
-    fn a_closed_window_starts_no_ordinary_retry_but_a_latched_one_gets_its_exception() {
+    fn uncertainty_cannot_extend_the_window() {
         let console = &crate::output::ConsoleSession::new();
         let closed = Policy {
             window: Duration::ZERO,
-            attempts: 10,
             ..QUICK
         };
-        let (result, made) = script(
-            console,
-            closed,
-            vec![failed(true, true, "refused connection")],
-        );
-        assert!(result.unwrap_err().contains("was not stored"));
-        assert_eq!(made, 1);
-        let (result, made) = script(
-            console,
-            closed,
-            vec![failed(false, true, "reset"), Attempt::Settled],
-        );
-        result.unwrap();
-        assert_eq!(made, 2);
-        // The exception is spent once.
-        let (result, made) = script(
-            console,
-            closed,
-            vec![
-                failed(false, true, "reset"),
-                failed(false, true, "reset again"),
-            ],
-        );
+        let (result, made) = script(console, closed, vec![failed(false, true, "reset")]);
         assert!(result.unwrap_err().contains("may or may not"));
-        assert_eq!(made, 2);
+        assert_eq!(made, 1);
     }
 
     #[test]
     fn a_local_store_error_travels_as_its_wire_kind() {
         use super::super::store::StoreError;
-        assert_eq!(local_attempt(Ok(())), Attempt::Settled);
+        assert_eq!(local_attempt(Ok(())), Ok(()));
         assert_eq!(
-            local_attempt(Err(&StoreError::CommitUncertain("x".into()))),
+            local_attempt::<()>(Err(&StoreError::CommitUncertain("x".into()))),
             failed(
                 false,
                 true,
@@ -560,20 +466,20 @@ mod tests {
             )
         );
         assert!(matches!(
-            local_attempt(Err(&StoreError::Failed("x".into()))),
-            Attempt::Failed {
+            local_attempt::<()>(Err(&StoreError::Failed("x".into()))),
+            Err(Failure {
                 application: Application::ProvedUnapplied,
                 retry: true,
                 ..
-            }
+            })
         ));
         assert!(matches!(
-            local_attempt(Err(&StoreError::Conflict { uuid: "u".into() })),
-            Attempt::Failed {
+            local_attempt::<()>(Err(&StoreError::Conflict { uuid: "u".into() })),
+            Err(Failure {
                 application: Application::ProvedUnapplied,
                 retry: false,
                 ..
-            }
+            })
         ));
     }
 }

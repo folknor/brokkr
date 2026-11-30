@@ -15,10 +15,11 @@
 //!   beneath, every host section), keys sorted at every level so equal
 //!   configs give equal text.
 //!
-//! TOML first, so `inf` and datetimes compare as themselves; a JSON object
-//! of the same shape only if TOML cannot serialize it.
+//! Versioned TOML preserves `inf` and datetimes.
 
+use super::super::config_snapshot::Snapshot;
 use super::Frozen;
+use crate::error::DevError;
 use crate::project::Detection;
 
 pub(super) fn render(
@@ -26,7 +27,7 @@ pub(super) fn render(
     bench: &str,
     frozen: &Frozen,
     modules: &std::collections::BTreeSet<String>,
-) -> String {
+) -> Result<String, DevError> {
     let mut run = toml::Table::new();
     run.insert(
         "build_root".into(),
@@ -64,19 +65,12 @@ pub(super) fn render(
     }
     document.insert(
         "config".into(),
-        sorted(&toml::Value::Table(
-            detection.config_sources.composed().clone(),
-        )),
+        toml::Value::Table(detection.config_sources.composed().clone()),
     );
     document.insert("run".into(), toml::Value::Table(run));
     document.insert("script".into(), toml::Value::Table(script));
-    let document = match sorted(&toml::Value::Table(document)) {
-        toml::Value::Table(table) => table,
-        _ => toml::Table::new(),
-    };
-    toml::to_string(&document).unwrap_or_else(|_| {
-        serde_json::to_string(&document)
-            .unwrap_or_else(|e| serde_json::json!({ "unserializable": e.to_string() }).to_string())
+    Snapshot::encode(&sorted_table(&document)).map_err(|error| {
+        DevError::Database(format!("cannot encode bench config snapshot: {error}"))
     })
 }
 
@@ -92,18 +86,18 @@ fn insert_source(table: &mut toml::Table, bytes: &[u8]) {
 /// insertion order, which depends on how the files were laid out.
 fn sorted(value: &toml::Value) -> toml::Value {
     match value {
-        toml::Value::Table(table) => {
-            let mut keys: Vec<&String> = table.keys().collect();
-            keys.sort();
-            let mut out = toml::Table::new();
-            for key in keys {
-                out.insert(key.clone(), sorted(&table[key]));
-            }
-            toml::Value::Table(out)
-        }
+        toml::Value::Table(table) => toml::Value::Table(sorted_table(table)),
         toml::Value::Array(items) => toml::Value::Array(items.iter().map(sorted).collect()),
         other => other.clone(),
     }
+}
+
+fn sorted_table(table: &toml::Table) -> toml::Table {
+    let mut keys: Vec<&String> = table.keys().collect();
+    keys.sort();
+    keys.into_iter()
+        .map(|key| (key.clone(), sorted(&table[key])))
+        .collect()
 }
 
 fn hex(bytes: &[u8]) -> String {

@@ -91,6 +91,12 @@ pub(crate) fn bench_db() -> Option<PathBuf> {
     xdg_data_home().map(|dir| dir.join("brokkr").join("bench.db"))
 }
 
+/// Durable outgoing bench publications, beside the local bench store.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn bench_outbox() -> Option<PathBuf> {
+    bench_db().map(|path| path.with_file_name("bench-outbox"))
+}
+
 /// Durable backups of sidecar samples, stored outside every project tree.
 pub(crate) fn sidecar_backups_dir() -> Option<PathBuf> {
     xdg_data_home().map(|dir| dir.join("brokkr").join("sidecar-backups"))

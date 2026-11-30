@@ -27,6 +27,7 @@ pub(crate) use document::{DOCUMENT_POLICIES, REPORT_BYTES, RUN_REPORT_BYTES, rep
 mod error;
 mod list;
 mod marks;
+mod pairing;
 mod read;
 pub(crate) mod schedule;
 mod schema;
@@ -34,6 +35,7 @@ mod schema;
 pub(crate) mod sqlite;
 pub(crate) use sqlite::SQLITE_POLICIES;
 pub(crate) mod search;
+mod sql_codec;
 pub mod wire;
 mod write;
 
@@ -62,6 +64,11 @@ crate::policy::declare! {
         pub(crate) const MAX_RECORD_DEPTH: Count(usize) = 64;
         "Stored bench record depth cap";
     }
+}
+
+/// Test a full lowercase run/request UUID before using it as an identifier.
+pub(crate) fn valid_uuid(uuid: &str) -> bool {
+    document::is_lower_hex(uuid, &[32])
 }
 
 /// What a publication did.

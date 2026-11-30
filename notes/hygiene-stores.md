@@ -17,21 +17,7 @@ Findings from the hygiene hunt: values with more than one owner, and assumptions
 
 ## Bench
 
-## STORE-008 - Pairing keys and document validity have several decoders
-
-Sites: `src/bench/store/document.rs`, `src/bench/store/marks.rs`, `src/bench/results/compare.rs`, `src/bench/results/rounds.rs`, `src/bench/store/read.rs`, `src/bench/store/write.rs`, `src/bench/runner/stored_config.rs`, `src/bench/results/config_diff.rs`, `src/bench/results/annotations.rs`.
-The writer builds four tagged JSON array layouts. Marks knows the name's position in each and rewrites reset wrappers recursively, comparison decodes the class separately, and listing extracts the tag. Unknown keys can stay opaque, render `(unknown)`, or miss a rename. Outcomes, endings, captures, marks and classes are spelled across Serde, SQL constraints, insert mappings, decoders, filters and renderers. Publication rejects deadline nanoseconds of a billion or more while the SQL decoder checks only `u32`. Cache preparation accepts any procedure string while reset validation refuses unknown ones. A half-present resolved-build column pair disappears on read. Config snapshots are written as sorted TOML, falling back to JSON and then an `unserializable` object, and comparison and annotations each decode the format, with annotations knowing the TOML library's private datetime key.
-Enforcement: one versioned key codec with an explicit opaque historical case, one typed read and write codec, and a versioned snapshot type. Migration fingerprints already protect historical SQL.
-Reported by: bench.
-
 ## Results server and wire
-
-## STORE-015 - Publication certainty rests on transport assumptions
-
-Sites: `src/bench/publication.rs`, `src/bench/remote.rs`, `src/bench/store/wire.rs`, `docs/commands/bench.md`, `reference/bench-store.md`.
-The 20 s read and 120 s publish windows decide whether a retry starts, but one exchange can take 330 s, and an uncertain publication can start one more exchange after the window, all with the global lock held. A non-200 whose body fails to read becomes an empty envelope, losing the cause. A 200 settles a write even with an unreadable body or the wrong variant, and the response protocol header isn't checked. There's no total encoded-document budget, so config, source, records, samples and schedule can exceed 256 MiB, which is discovered after measurement, and nothing is persisted for replay if the command then exits.
-Enforcement: one typed transport-proof and retry state machine, a versioned acknowledgement tied to the UUID, a total document budget enforced during collection, and a brokkr-owned per-user outbox.
-Reported by: bench, results-server-and-stores.
 
 ## STORE-016 - Query and response sizes are unbounded
 

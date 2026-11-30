@@ -75,17 +75,18 @@ pub struct StoredRun {
 }
 
 impl StoredRun {
-    /// The pairing key's algorithm tag (`bench-pair-v1`), read from the
-    /// stored key itself; `None` for a key that is not a tagged array.
-    pub fn pairing_algorithm(&self) -> Option<String> {
-        pairing_algorithm(&self.pairing_key)
+    /// The stored pairing key's algorithm, when brokkr recognizes its layout.
+    pub fn pairing_algorithm(&self) -> Option<&'static str> {
+        super::pairing::Key::decode(&self.pairing_key).algorithm()
     }
-}
 
-/// A stored pairing key's algorithm tag.
-fn pairing_algorithm(key: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(key).ok()?;
-    value.as_array()?.first()?.as_str().map(str::to_owned)
+    pub fn pairing_class(&self) -> Option<(super::PairingClass, bool)> {
+        super::pairing::Key::decode(&self.pairing_key).class()
+    }
+
+    pub fn pairing_description(&self) -> String {
+        super::pairing::Key::decode(&self.pairing_key).describe()
+    }
 }
 
 /// One `--grep` term's match: true when the term appears in any invocation
@@ -196,7 +197,9 @@ fn candidates(
         clauses.push(format!("NOT {}", grep_expr(n)));
     }
     if filter.with_result {
-        clauses.push("outcome = 'completed'".to_owned());
+        let completed = super::RunOutcome::Completed.columns().0;
+        let n = bind(&mut params, completed.to_owned());
+        clauses.push(format!("outcome = ?{n}"));
     }
     if filter.clean {
         clauses.push("dirty = 0".to_owned());

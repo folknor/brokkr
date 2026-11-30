@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 
+use super::super::config_snapshot::Snapshot;
 use crate::config::bench_annotations::{Annotations, Field, KEYS};
 
 /// One side's annotations: each present key's raw value (or why it has no
@@ -24,84 +25,31 @@ struct Side {
     notes: Annotations,
 }
 
-/// The key `toml`'s serializer gives a datetime it writes into a format
-/// without one: a one-entry object holding the datetime's text.
-const DATETIME_KEY: &str = "$__toml_private_datetime";
-
-/// The step from one table to the next on the way to the bench's table:
-/// absent, the table, or not a table.
-enum Step<'a, T> {
-    Absent,
-    Table(&'a T),
-    NotTable,
-}
-
-fn toml_step<'a>(table: &'a toml::Table, key: &str) -> Step<'a, toml::Table> {
-    match table.get(key) {
-        None => Step::Absent,
-        Some(toml::Value::Table(t)) => Step::Table(t),
-        Some(_) => Step::NotTable,
-    }
-}
-
-fn json_step<'a>(
-    map: &'a serde_json::Map<String, serde_json::Value>,
-    key: &str,
-) -> Step<'a, serde_json::Map<String, serde_json::Value>> {
-    match map.get(key) {
-        None => Step::Absent,
-        Some(serde_json::Value::Object(m)) => Step::Table(m),
-        Some(_) => Step::NotTable,
-    }
-}
-
-/// Walk `config.bench.NAME`: `Ok(None)` when the bench (or every bench) is
-/// absent, an error naming the first step that is not a table, or one with
-/// no config table at all.
-fn locate<'a, T>(
-    root: &'a T,
-    bench: &str,
-    step: impl Fn(&'a T, &str) -> Step<'a, T>,
-) -> Result<Option<&'a T>, String> {
-    let config = match step(root, "config") {
-        Step::Table(t) => t,
-        Step::NotTable => return Err("its stored config's config is not a table".into()),
-        Step::Absent => return Err("its stored config holds no config table".into()),
-    };
-    let benches = match step(config, "bench") {
-        Step::Table(t) => t,
-        Step::NotTable => return Err("its stored config's bench is not a table".into()),
-        Step::Absent => return Ok(None),
-    };
-    match step(benches, bench) {
-        Step::Table(t) => Ok(Some(t)),
-        Step::NotTable => Err(format!("its stored config's bench.{bench} is not a table")),
-        Step::Absent => Ok(None),
-    }
-}
-
-fn read_side(config_text: &str, bench: &str) -> Result<Side, String> {
+/// Walk each side under its original bench name. Decode legacy JSON values
+/// only for the selected fields, so an unrelated null cannot hide evidence.
+fn read_side(snapshot: &Result<Snapshot, &str>, bench: &str) -> Result<Side, String> {
+    let snapshot = snapshot.as_ref().map_err(|why| (*why).to_owned())?;
+    let config = snapshot
+        .table()
+        .get("config")
+        .ok_or("its stored config holds no config table")?
+        .table()
+        .ok_or("its stored config's config is not a table")?;
     let mut raw = BTreeMap::new();
-    if let Ok(document) = toml::from_str::<toml::Table>(config_text) {
-        if let Some(table) = locate(&document, bench, toml_step)? {
+    if let Some(benches) = config.get("bench") {
+        let benches = benches
+            .table()
+            .ok_or("its stored config's bench is not a table")?;
+        if let Some(bench_values) = benches.get(bench) {
+            let table = bench_values
+                .table()
+                .ok_or_else(|| format!("its stored config's bench.{bench} is not a table"))?;
             for key in KEYS {
                 if let Some(value) = table.get(key) {
-                    raw.insert(key, Ok(value.clone()));
+                    raw.insert(key, value.annotation(key));
                 }
             }
         }
-    } else if let Ok(serde_json::Value::Object(document)) =
-        serde_json::from_str::<serde_json::Value>(config_text)
-    {
-        if let Some(map) = locate(&document, bench, json_step)? {
-            for key in KEYS {
-                if let Some(value) = map.get(key) {
-                    raw.insert(key, field_from_json(key, value));
-                }
-            }
-        }
-    } else {
-        return Err("its stored config is readable as neither TOML nor JSON".into());
     }
     let readable: toml::Table = raw
         .iter()
@@ -120,72 +68,6 @@ fn read_side(config_text: &str, bench: &str) -> Result<Side, String> {
         }
     }
     Ok(Side { raw, notes })
-}
-
-/// One annotation key's JSON value as the TOML value it was serialized
-/// from, a datetime wrapper decoded only where a date belongs: `date`
-/// itself and a changelog entry's `date`.
-fn field_from_json(key: &str, value: &serde_json::Value) -> Result<toml::Value, String> {
-    match (key, value) {
-        ("date", _) => date_from_json(value),
-        ("changelog", serde_json::Value::Array(items)) => Ok(toml::Value::Array(
-            items
-                .iter()
-                .enumerate()
-                .map(|(idx, item)| match item {
-                    serde_json::Value::Object(entry) => {
-                        let mut table = toml::Table::new();
-                        for (k, v) in entry {
-                            let v = if k == "date" {
-                                date_from_json(v)
-                            } else {
-                                from_json(v)
-                            };
-                            let v = v.map_err(|why| format!("entry {idx}: {k} {why}"))?;
-                            table.insert(k.clone(), v);
-                        }
-                        Ok(toml::Value::Table(table))
-                    }
-                    other => from_json(other).map_err(|why| format!("entry {idx} {why}")),
-                })
-                .collect::<Result<_, String>>()?,
-        )),
-        _ => from_json(value),
-    }
-}
-
-fn date_from_json(value: &serde_json::Value) -> Result<toml::Value, String> {
-    if let serde_json::Value::Object(map) = value
-        && map.len() == 1
-        && let Some(serde_json::Value::String(text)) = map.get(DATETIME_KEY)
-        && let Ok(dt) = text.parse::<toml::value::Datetime>()
-    {
-        return Ok(toml::Value::Datetime(dt));
-    }
-    from_json(value)
-}
-
-/// A JSON value as TOML, every object a table. A null has no TOML form.
-fn from_json(value: &serde_json::Value) -> Result<toml::Value, String> {
-    Ok(match value {
-        serde_json::Value::Null => return Err("holds a null, which TOML has no form for".into()),
-        serde_json::Value::Bool(b) => toml::Value::Boolean(*b),
-        serde_json::Value::Number(n) => match n.as_i64() {
-            Some(i) => toml::Value::Integer(i),
-            None => toml::Value::Float(n.as_f64().unwrap_or(f64::NAN)),
-        },
-        serde_json::Value::String(s) => toml::Value::String(s.clone()),
-        serde_json::Value::Array(items) => {
-            toml::Value::Array(items.iter().map(from_json).collect::<Result<_, _>>()?)
-        }
-        serde_json::Value::Object(map) => {
-            let mut table = toml::Table::new();
-            for (key, value) in map {
-                table.insert(key.clone(), from_json(value)?);
-            }
-            toml::Value::Table(table)
-        }
-    })
 }
 
 fn invalid(why: &str) -> String {
@@ -283,7 +165,10 @@ fn differences(a: &Side, b: &Side) -> Vec<String> {
 /// configs, each side given as the name it was stored under and its config
 /// (a rename may make the names differ), or `None` when both read, agree
 /// and hold nothing invalid.
-pub(super) fn line(a: (&str, &str), b: (&str, &str)) -> Option<String> {
+pub(super) fn line(
+    a: (&str, &Result<Snapshot, &str>),
+    b: (&str, &Result<Snapshot, &str>),
+) -> Option<String> {
     let body = match (read_side(a.1, a.0), read_side(b.1, b.0)) {
         (Ok(a), Ok(b)) => {
             let parts = differences(&a, &b);
@@ -303,9 +188,16 @@ pub(super) fn line(a: (&str, &str), b: (&str, &str)) -> Option<String> {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
+    fn line_for(a: (&str, &str), b: (&str, &str)) -> Option<String> {
+        super::line(
+            (a.0, &super::Snapshot::decode(a.1)),
+            (b.0, &super::Snapshot::decode(b.1)),
+        )
+    }
+
     /// Both sides stored under one name.
     fn line(bench: &str, a: &str, b: &str) -> Option<String> {
-        super::line((bench, a), (bench, b))
+        line_for((bench, a), (bench, b))
     }
 
     /// Across a rename each side is read under its own stored name.
@@ -313,8 +205,8 @@ mod tests {
     fn each_side_reads_the_table_of_the_name_it_was_stored_under() {
         let a = "[config.bench.cat]\nversion = 2\n";
         let b = "[config.bench.concat]\nversion = 2\n";
-        assert_eq!(super::line(("cat", a), ("concat", b)), None);
-        let out = super::line(
+        assert_eq!(line_for(("cat", a), ("concat", b)), None);
+        let out = line_for(
             ("cat", a),
             ("concat", "[config.bench.concat]\nversion = 3\n"),
         );
