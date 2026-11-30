@@ -370,9 +370,10 @@ fn validate_resources(resources: &[Resource]) -> io::Result<bool> {
     Ok(directory)
 }
 
-/// What a scan found besides the dead leases it reclaimed.
+/// What a scan found and reclaimed.
 #[derive(Debug, Default)]
 pub(crate) struct Scan {
+    pub(super) reclaimed: usize,
     /// Known resources that must not be touched: a held lease, or a free one
     /// whose reclamation failed (kept with the reason).
     pub(crate) reservations: Vec<Reservation>,
@@ -706,10 +707,12 @@ impl Transaction<'_> {
         let mut transaction = self;
         let mut failures = std::collections::BTreeMap::new();
         let mut residue = Vec::new();
+        let mut reclaimed = 0;
         loop {
             let pinned = descriptor_path(store.pin_root()?);
             let mut scan = Scan::default();
             let inventory = store.classify(console, &pinned, &mut scan);
+            reclaimed += scan.reclaimed;
             let mut claims = Vec::new();
             for free in inventory.free {
                 let retained = owner_kept(&free.id, &free.recorded.tie, &inventory.pins, &scan)
@@ -726,6 +729,7 @@ impl Transaction<'_> {
             residue.append(&mut scan.residue);
             if claims.is_empty() {
                 scan.residue = residue;
+                scan.reclaimed = reclaimed;
                 return Ok((transaction, scan));
             }
             drop(transaction);
@@ -737,6 +741,8 @@ impl Transaction<'_> {
                 };
                 if let Err(e) = reclamation.finish(store, &pinned, Kind::Durable) {
                     failures.insert(claim.id, e.to_string());
+                } else {
+                    reclaimed += 1;
                 }
             }
             transaction = store.transaction()?;
@@ -877,7 +883,7 @@ impl Store {
             Self::classify_one(root, id, scan, &mut inventory);
         }
         for id in &borrows {
-            self.classify_borrow(console, root, id, scan, &mut inventory);
+            Self::classify_borrow(root, id, scan, &mut inventory);
         }
         // A borrow's record or temporary without its lock (nor the pending
         // name it is made under) is what a power loss can leave of a borrow
@@ -982,8 +988,6 @@ impl Store {
     /// so a removal that fails leaves it for the next scan. Held: it must
     /// hold a valid borrow record, else it is unknown.
     fn classify_borrow(
-        &self,
-        console: &ConsoleSession,
         root: &Path,
         id: &str,
         scan: &mut Scan,
@@ -1003,7 +1007,10 @@ impl Store {
         };
         match try_exclusive(&file) {
             Ok(true) => {
-                self.remove_borrow_or_warn(console, root, id);
+                match remove_borrow(root, id) {
+                    Ok(()) => scan.reclaimed += 1,
+                    Err(e) => scan.residue.push((id.to_owned(), BORROW_LOCK_EXT, e)),
+                }
                 drop(file);
             }
             Ok(false) => match read_record(root, id, Kind::Borrow) {
@@ -1380,10 +1387,10 @@ impl Lease {
                     .finish(&self.store, &pinned, kind);
                 }
                 Release::Held if Instant::now() >= deadline => {
-                    let kept = if kind == Kind::Borrow {
-                        "the reservation stays recorded"
-                    } else {
+                    let kept = if self.resources.iter().any(|r| r.disposition == Disposition::Private) {
                         "its private resources are kept"
+                    } else {
+                        "the reservation stays recorded"
                     };
                     return Err(io::Error::other(format!(
                         "lease {} is still held after its child exited: some process kept its \
@@ -1583,7 +1590,12 @@ fn reclaim_directory(
             parent.sync_all()?;
         }
     }
-    std::fs::remove_dir_all(&stage)?;
+    super::private_cleanup::remove_tree(
+        &parent,
+        std::ffi::OsStr::new(&staged_name),
+        identity,
+        &path.with_file_name(&staged_name),
+    )?;
     parent.sync_all()
 }
 
@@ -1630,7 +1642,9 @@ fn remove_legacy_private(resource: &Resource) -> io::Result<()> {
                 )));
             }
             if meta.is_dir() {
-                std::fs::remove_dir_all(path)?;
+                let parent = open_private_parent(path)?;
+                let name = path.file_name().ok_or_else(|| io::Error::other("a private directory has no name"))?;
+                super::private_cleanup::remove_tree(&parent, name, identity_of(&meta), path)?;
             } else if meta.is_file() {
                 std::fs::remove_file(path)?;
             } else {

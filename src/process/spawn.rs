@@ -901,9 +901,10 @@ fn inherit_reservation(console: &ConsoleSession, command: &mut Command, fd: RawF
 /// operation, such as a Git removal followed by filesystem cleanup.
 pub(crate) fn spawn_borrowing(
     console: &ConsoleSession,
-    mut command: Command,
+    command: impl Into<PreparedCommand>,
     lease: &impl SpawnLease,
 ) -> Result<Child, DevError> {
+    let mut command = command.into();
     if let Some(fd) = lease.child_fd() {
         inherit_reservation(console, &mut command, fd.as_raw_fd());
     }

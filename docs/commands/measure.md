@@ -70,12 +70,11 @@ and reads phase markers from a FIFO. It buffers its data in memory during
 the run and hands it to the script-bench runner after the child exits. The
 runner stores it with the run in the bench store.
 
-The child gets a `BROKKR_MARKER_FIFO` env var pointing to a named pipe,
-`.brokkr/.sidecar-TOKEN.fifo`, with a fresh 128-bit random token per
-measured child. `brokkr man clean` says what `brokkr clean` removes.
+The child gets a `BROKKR_MARKER_FIFO` env var pointing to a named pipe in
+its working directory under the iteration's `work/`. Each name has a fresh
+128-bit random token. The iteration lease reclaims the FIFO.
 The child receives the path as filesystem bytes. The stored environment
-uses replacement characters for bytes that aren't UTF-8. An unlink
-failure is recorded in the run log.
+uses replacement characters for bytes that aren't UTF-8.
 
 brokkr drops inherited `BROKKR_MARKER_FIFO` and `BROKKR_HARNESS_ARTEFACT_DIR`
 when a command starts. A nested brokkr command therefore starts with neither

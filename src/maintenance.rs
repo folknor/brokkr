@@ -2,7 +2,8 @@
 //! fresh hold, before the acquiring command runs.
 //!
 //! Each store names its own leftovers. Only locked commands write them, so a
-//! fresh exclusive hold proves that their writers have stopped. Dispatch
+//! fresh exclusive hold proves that their writers have stopped. A reservation
+//! claim also excludes bench children that can outlive that hold. Dispatch
 //! consumes its [`MaintenancePhase`] here before it creates new entries.
 //! Removing a session's path closes nothing a surviving test holds open.
 //!
@@ -33,23 +34,40 @@ pub(crate) fn run(
     state_root: Option<&Path>,
     clean: bool,
 ) -> bool {
+    // Run the explicit lease sweep before a maintenance mutation can reclaim
+    // a lease incidentally. Count this output in clean's final summary.
+    let leases_reported = clean && crate::reservations::reclaim(console);
     let mut removed = 0;
     let mut obsolete_helpers = 0;
+    let mut kept = false;
     let scan = scan_stores(state_root, clean, &mut |path, kind, candidate| {
         // Removing these paths after the hold drops would permit another
         // writer to reuse a name. Moving deletion outside the hold needs a
         // separate disposal namespace. Skip a second walk for byte accounting.
-        let result = if kind.is_dir() {
-            fs::remove_dir_all(&path.lookup) // gate: brokkr's own leftover, under a fresh hold
-        } else {
-            fs::remove_file(&path.lookup) // gate: brokkr's own leftover, under a fresh hold
-        };
+        let result = (|| {
+            let claim = crate::reservations::Mutation::claim(console, &[&path.report], &[])?;
+            claim.check_entry_at(&path.report, &path.lookup)?;
+            if kind.is_dir() {
+                claim.remove_dir_all(&path.report)
+            } else {
+                claim.remove_file(&path.report)
+            }
+        })();
         match result {
             Ok(()) => match candidate {
                 Candidate::Leftover => removed += 1,
                 Candidate::ObsoleteHelper => obsolete_helpers += 1,
             },
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) if crate::reservations::is_refusal(&e) => {
+                kept = true;
+                let message = format!("kept {}: {e}", output::path(&path.report));
+                if clean {
+                    console.warn(&message);
+                } else {
+                    console.detail(&message);
+                }
+            }
             Err(e) => console.warn(&format!(
                 "could not remove {}: {e}",
                 output::path(&path.report),
@@ -76,7 +94,7 @@ pub(crate) fn run(
             output::count(obsolete_helpers, "obsolete launch helper directory"),
         ));
     }
-    removed > 0 || obsolete_helpers > 0 || (clean && scan.incomplete())
+    leases_reported || removed > 0 || obsolete_helpers > 0 || (clean && (kept || scan.incomplete()))
 }
 
 /// Count entries maintenance would inspect. A fresh hold is what proves the

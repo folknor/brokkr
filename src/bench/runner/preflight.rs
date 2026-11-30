@@ -31,7 +31,8 @@ use crate::process::spawn::{ChildPolicy, ExactSpawnError};
 pub(super) struct PreflightHost {
     pub(super) console: ConsoleSession,
     pub(super) config: Arc<lua::Value>,
-    /// The live project root, every child's working directory.
+    /// Preflight probes can inspect project-relative files before an
+    /// iteration exists, so their working directory stays the project root.
     pub(super) cwd: PathBuf,
     pub(super) since: Since,
     /// The arm's bound inputs, the only paths `page_cache()` takes.

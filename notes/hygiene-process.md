@@ -81,13 +81,6 @@ Reported by: lock.
 
 ## Reservations
 
-## PROC-039 - Writes can escape the reservation boundary
-
-Sites: `src/bench/runner/mod.rs`, `reference/bench-resources.md`, `src/clean.rs`, `src/worktree.rs`, `src/reservations/guard.rs`, `src/bench/runner/host.rs`.
-An iteration container can be configured under a Cargo output dir or another tree clean removes without the gate, and placement screens one lexical case. Recursive private cleanup has no nested-mount policy. Backup protection is pbfhogg policy inside the generic gate: a basename prefix in one recursive walk, which another removal entry point skips, under the serial transaction with no work budget. Marker FIFOs go to project state outside the iteration lease, and need a writable source checkout. Children run with the live project root as cwd, so relative writes land in source or ignored folders. Lease cleanup warns for an ordinary live lease, reports no count on success, and its release-timeout text says private dirs are kept even for a borrow.
-Enforcement: reservation-owned scratch on the configured filesystem, clean removals behind a capability, a pbfhogg-owned backup location, and child working files under lease scratch.
-Reported by: process-and-reservations, bench.
-
 ## fstrim
 
 ## Check runner

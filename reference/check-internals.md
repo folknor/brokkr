@@ -1660,7 +1660,6 @@ caps, and script budgets at call sites covered by the index.
 | Sidecar suspend notice threshold | 1s | Fixed | `src/sidecar.rs` |
 | Sidecar and bench host sampling interval | 100 ms | Fixed | `src/sidecar.rs` |
 | Sidecar marker line byte cap | 1024 bytes | Fixed | `src/sidecar.rs` |
-| Sidecar namespace retry delay | 10 ms | Fixed | `src/sidecar/namespace.rs` |
 | Build minimum free space | 5% | Fixed | `src/disk_gate.rs` |
 | State storage pressure warning threshold | 10% | Fixed | `src/disk_gate.rs` |
 | Cargo destination probe deadline | 5s | Fixed | `src/disk_gate.rs` |

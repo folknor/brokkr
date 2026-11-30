@@ -112,32 +112,9 @@ pub(crate) fn check_cargo(
         env.insert("CARGO_TARGET_DIR".into(), target.as_os_str().to_owned());
         probe_env = Some(env);
     }
-    let result = output::child::run_probe_full_env(
-        console,
-        "cargo",
-        &metadata_args,
-        cwd,
-        probe_env.as_ref().unwrap_or(env),
-        DESTINATION_PROBE_BUDGET,
-        CaptureCap::CARGO,
-    );
-    let metadata = match result {
-        Ok(captured) => {
-            serde_json::from_slice::<crate::cargo::metadata::CargoMetadata>(&captured.stdout)
-                .map_err(|error| format!("invalid cargo metadata ({error})"))
-                .and_then(|metadata| {
-                    if Path::new(&metadata.target_directory).is_absolute() {
-                        Ok(metadata)
-                    } else {
-                        Err("cargo metadata did not report an absolute target directory".to_owned())
-                    }
-                })
-        }
-        Err(ProbeFailure::Interrupted) => return Err(DevError::Interrupted),
-        Err(error) => Err(format!("cargo metadata {error}")),
-    };
-    let metadata = match metadata {
+    let metadata = match cargo_metadata_for_env(console, &metadata_args, cwd, probe_env.as_ref().unwrap_or(env)) {
         Ok(metadata) => metadata,
+        Err(DevError::Interrupted) => return Err(DevError::Interrupted),
         Err(reason) => {
             console.warn(&format!(
                 "could not resolve Cargo write destinations in {} ({reason})",
@@ -170,6 +147,31 @@ pub(crate) fn check_cargo(
         }
     }
     check_paths(console, &paths)
+}
+
+/// Resolve destinations using the already prepared Cargo environment.
+pub(crate) fn cargo_metadata_for_env(
+    console: &ConsoleSession,
+    args: &[&str],
+    cwd: &Path,
+    env: &FullEnv,
+) -> Result<crate::cargo::metadata::CargoMetadata, DevError> {
+    let result = output::child::run_probe_full_env(
+        console, "cargo", args, cwd, env, DESTINATION_PROBE_BUDGET, CaptureCap::CARGO,
+    );
+    let captured = match result {
+        Ok(captured) => captured,
+        Err(ProbeFailure::Interrupted) => return Err(DevError::Interrupted),
+        Err(error) => return Err(DevError::Refused(format!("cargo metadata {error}"))),
+    };
+    let metadata: crate::cargo::metadata::CargoMetadata = serde_json::from_slice(&captured.stdout)
+        .map_err(|error| DevError::ContractViolation(format!("invalid cargo metadata ({error})")))?;
+    if !Path::new(&metadata.target_directory).is_absolute() {
+        return Err(DevError::ContractViolation(
+            "cargo metadata did not report an absolute target directory".to_owned(),
+        ));
+    }
+    Ok(metadata)
 }
 
 fn is_cargo_build(args: &[&str]) -> bool {

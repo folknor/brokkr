@@ -14,7 +14,7 @@ An iteration holds an **owner lease**: a lease in the per-user store whose
 record names every input the run reads (read) and one private **iteration
 directory** (write). The directory is `.brokkr-iteration-TOKEN`, `TOKEN`
 128 bits, in a location the caller names. It holds `out/`, `scratch/`,
-`stdout/`, `stderr/` and `profile/`. brokkr alone holds the owner's
+`stdout/`, `stderr/`, `profile/` and `work/`. brokkr alone holds the owner's
 descriptor; it's never lent to a child.
 
 Each child launches with a **borrow**: a lease of its own whose record names
@@ -113,8 +113,9 @@ pins its owner and is reclaimed as an ordinary lease is.
 
 A call declares resources: absolute paths, each with the access the call
 needs. It also declares, implicitly, its own stdout and stderr spools for
-writing and, for a call marked `hotpath`, its report (Hotpath reports,
-below). Bound inputs use their run pins. Other paths resolve at the call.
+writing, its working directory under `work/` and, for a call marked
+`hotpath`, its report (Hotpath reports, below). Bound inputs use their run
+pins. Other paths resolve at the call.
 The store transaction applies three checks before publishing the borrow:
 
 1. **Read-only veto.** A declared write overlapping an input (as recorded,
@@ -156,6 +157,14 @@ the area refuses it. brokkr records the scratch name only after publishing
 and checking the directory. It records the call index and pins the spools
 only once both spools, any report, and the borrow are ready. On failure
 brokkr tries to remove the entries it can still identify as its own.
+
+The call creates its working directory under the admitted borrow. The
+runner creates its marker FIFO through the held directory descriptor and
+checks the advertised name. The child changes into the pinned directory
+before exec, so ordinary relative writes stay in its own working directory.
+External executable lookup still resolves relative names and PATH entries
+from the project root. The iteration lease reclaims the working directory,
+its FIFO and any files the child leaves there.
 
 The read-only veto checks both the recorded input and the caller's current
 spelling. An unresolvable input name refuses admission.
@@ -330,7 +339,9 @@ gets its own lease, with an empty resource list: preflight passes that
 lease to the spawn choke point, which lends its descriptor to that one
 child. Admission scans the store to reclaim free leases and refuses if the
 scan cannot account for a lease. The child dies with brokkr and has the
-orphan token, as any reserved launch does.
+orphan token, as any reserved launch does. Preflight runs from the live
+project root so probes can inspect project-relative files before the
+benchmark starts.
 
 The lease's release after the child is reaped is the call's completion, as
 a borrow's is: a descendant still holding the lease past the release window
@@ -415,47 +426,43 @@ moves the directory back to the staging name. It checks the identity of
 what moved before removing the tree. Retries can resume at either name.
 If another process replaces the public name during the move, brokkr tries
 to restore the replacement and keeps it for inspection if restoration
-fails. The staging name is reserved for brokkr. Private paths in version 1
-and version 2 records retain their original reclamation rules, including
-path-based cleanup when the record has no inode identity.
+fails. For every private directory, including legacy records, the removal
+opens entries relative to held directories with Linux `openat2`. It unlinks
+symlinks and refuses to cross mounts, including bind mounts. If it reaches
+a mount, it retains the lease and can retry after the mount is removed.
+Private paths in version 1 and version 2 records can still be reclaimed by
+path when the record has no inode identity.
 
-Before any attempt, the runner looks for a lexical collision inside the
-project state root (`.brokkr/`) with `..` folded. It checks the resolved
-paths before refusing. It follows existing symlinks before processing later
-`..` components and treats absent names as directories that can be created.
+Before a run and again when opening each iteration, the runner checks the
+resolved container against the project's state root (`.brokkr/`). It follows
+existing symlinks before later `..` components and treats absent names as
+directories that can be created.
 
 The state root's own `bench-iterations` is allowed, including when
 `scratch = ".brokkr"`, as long as every directory on its folded spelling,
 from `.brokkr` down, is a real directory: a symlink there refuses the run, as
-it does for every brokkr store under the state root. Other directories there can be removed or pruned by
-fixed name outside the gate. Filesystem probes and iteration placement use
-the configured scratch path.
+it does for every brokkr store under the state root. Other commands prune
+their own state stores as part of publication. Filesystem probes and
+iteration placement use the configured scratch path.
 
-The placement meets one obligation: every brokkr operation whose operand
-names the container, or one of its ancestors, by path, goes through the
-reservation gate or can't name it. The path here is as brokkr spells it
-from its fixed layout or from configuration. How each operation meets it:
+Clean checks fixed-name and configured removal candidates against the lease
+store, as it does worktree removals. Cargo resolves the target and build
+directory for `clean --cargo`. Brokkr holds a write claim over both while
+Cargo removes package artifacts. The isolated-target sweep claims its
+container, which covers the names it uses to retire and delete caches.
 
-- **Configured paths** can name it: a host's `scratch = ".brokkr"`, or
-  another project's absolute scratch pointing here. So every recursive
-  removal of a configured directory goes through the overlap gate; in
-  `brokkr clean`, that's the ingest outputs nidhogg's retired commands
-  left. The gate is per user, so another project's operand is refused as
-  this project's is.
-- **Fixed names**: brokkr's other recursive removals and directory renames
-  (staging directories, test-hung snapshots, the artifact store, litehtml
-  caches) target a fixed name under a fixed or configured directory. That
-  equals the container or an ancestor only if the fixed name is a
-  checkout's ancestor's, or a configured scratch puts the container inside
-  such a target; such a collision is outside the guarantee. A container
-  beside such a target, the default `data/scratch` or a scratch of `data`
-  included, is covered.
-- **Worktree removal**, whose target is a checkout, is gated already.
-- **Aliases**: a gated operation compares lexical paths, resolved paths,
-  traversed symlinks and recorded device and inode identities. Identity
-  matches existing operands reached through hard links, bind mounts and
-  case folding. Missing entries use prospective suffixes under their
-  nearest existing directory. Records without identities use spellings.
+The gate compares lexical paths, resolved paths, traversed symlinks and
+recorded device and inode identities. Identity matches existing operands
+reached through hard links, bind mounts and case folding. Missing entries
+use prospective suffixes under their nearest existing directory. Records
+without identities use spellings. The gate is per user and applies across
+projects. Independently managed output trees, including another program's
+cleanup, are outside its scope.
+
+Pbfhogg's recovery copies can sit beside an output or in its staging tree.
+The guarded legacy scratch and verify removals search for those copies
+while holding a write claim. Moving the copies to a separate store requires
+a pbfhogg publication change and a migration for existing output layouts.
 
 Filesystem removals act through a pinned parent and recheck the final
 entry. Linux unlink and rename still take entries by name. The recheck

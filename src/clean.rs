@@ -50,7 +50,7 @@ struct Cleaner {
     scans: std::cell::RefCell<ScanErrors>,
     inputs: inputs::Inputs,
     failures: std::cell::Cell<usize>,
-    /// A scan reported outside `scans` (the sidecar FIFO sweep's) was partial.
+    /// A removal was refused or a scan outside `scans` was partial.
     partial: std::cell::Cell<bool>,
 }
 
@@ -112,7 +112,9 @@ impl Cleaner {
     }
 
     fn dir(&self, console: &ConsoleSession, path: &Path) -> Result<bool, DevError> {
-        self.dir_by(console, path, |p| std::fs::remove_dir_all(p))
+        self.dir_by(console, path, |path| {
+            crate::reservations::remove_reserved_tree(console, path)
+        })
     }
 
     /// [`dir`](Self::dir) for a pbfhogg target, through the reservation gate
@@ -122,16 +124,6 @@ impl Cleaner {
     fn guarded_dir(&self, console: &ConsoleSession, path: &Path) -> Result<bool, DevError> {
         self.dir_by(console, path, |path| {
             crate::reservations::remove_dir_all(console, path)
-        })
-    }
-
-    /// [`dir`](Self::dir) for a directory whose path comes from
-    /// configuration, through the gate without its pbfhogg backup walk: a
-    /// configured path can name a directory a script-bench iteration sits
-    /// under, which a held borrow keeps.
-    fn reserved_dir(&self, console: &ConsoleSession, path: &Path) -> Result<bool, DevError> {
-        self.dir_by(console, path, |path| {
-            crate::reservations::remove_reserved_tree(console, path)
         })
     }
 
@@ -160,23 +152,6 @@ impl Cleaner {
     }
 
     fn file(&self, console: &ConsoleSession, path: &Path) -> Result<bool, DevError> {
-        self.file_by(console, path, |p| std::fs::remove_file(p))
-    }
-
-    /// [`file`](Self::file) for a pbfhogg target, through the reservation
-    /// gate, skipping a refused one as [`guarded_dir`](Self::guarded_dir) does.
-    fn guarded_file(&self, console: &ConsoleSession, path: &Path) -> Result<bool, DevError> {
-        self.file_by(console, path, |path| {
-            crate::reservations::remove_file(console, path)
-        })
-    }
-
-    fn file_by(
-        &self,
-        console: &ConsoleSession,
-        path: &Path,
-        remove: impl Fn(&Path) -> std::io::Result<()>,
-    ) -> Result<bool, DevError> {
         let present = match std::fs::symlink_metadata(path) {
             Ok(metadata) => !metadata.file_type().is_dir() || metadata.file_type().is_symlink(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
@@ -187,7 +162,13 @@ impl Cleaner {
         };
         let removed = present
             && self.admitted(console, path)?
-            && (self.dry_run || self.removed(console, path, remove(path), "cannot remove file"));
+            && (self.dry_run
+                || self.removed(
+                    console,
+                    path,
+                    crate::reservations::remove_file(console, path),
+                    "cannot remove file",
+                ));
         if removed {
             self.hits.set(self.hits.get() + 1);
         }
@@ -209,6 +190,7 @@ impl Cleaner {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) if crate::reservations::is_refusal(&error) => {
                 console.warn(&format!("kept {}: {error}", output::path(path)));
+                self.partial.set(true);
                 false
             }
             Err(error) => {
@@ -234,15 +216,6 @@ impl Cleaner {
         } else {
             "cleaned"
         }
-    }
-}
-
-/// Reclaim every free lease in the launch lease store (`crate::reservations`),
-/// with its private directories, and say what is kept and why.
-fn reclaim_launch_leases(console: &ConsoleSession) {
-    let report = crate::reservations::reclaim(console);
-    for line in report {
-        console.warn(&line);
     }
 }
 
@@ -303,10 +276,8 @@ fn clean_litehtml(
 /// under a real root: through a linked `.brokkr` they would be another tree's
 /// directories. A link at a store itself is removed as the link.
 ///
-/// These fixed-name trees are removed directly, not through the reservation
-/// gate: an iteration container can sit in one only by a configured scratch
-/// colliding with it, which the placement contract states is outside its
-/// guarantee, and gating them would let one unreadable lease stop them all.
+/// A configured scratch path or a bound input can overlap these names, so
+/// each removal also needs the reservation gate.
 fn clean_project_state(
     console: &ConsoleSession,
     project: &Project,
@@ -394,9 +365,7 @@ pub(crate) fn cmd_clean(
         };
     let state = layout::ProjectState::new(project_root);
 
-    // Every project's: a script-bench iteration of any project holds an
-    // owner lease in the store, and a crashed one is reclaimed here once
-    // nothing holds a borrow of it.
+    // Dispatch runs real-clean lease reclamation as part of maintenance.
     if dry_run {
         // Even a no-op through the reservation gate reclaims free leases.
         // Its overlap and backup checks share the mutation path, so the
@@ -407,9 +376,6 @@ pub(crate) fn cmd_clean(
         console
             .dry_run_msg("Cargo target directories and sidecar FIFOs are checked during removal");
         crate::maintenance::preview(console, project_root);
-    } else {
-        c.stop()?;
-        reclaim_launch_leases(console);
     }
     if let Some(target_dir) = target_dir.as_deref() {
         c.stop()?;
@@ -537,14 +503,41 @@ pub(crate) fn cargo_clean_package(
     build_root: &Path,
     pkg: &str,
 ) -> Result<(), DevError> {
-    console.run_msg(&format!("cargo clean -p {pkg}"));
-    let captured = output::run_cargo(
+    use crate::process::spawn::{ChildPolicy, FullEnv};
+
+    let args = ["clean", "--color", "never", "-p", pkg];
+    let mut command = ChildPolicy::cargo(None).command(
         console,
-        &["clean", "--color", "never", "-p", pkg],
-        build_root,
+        "cargo",
+        &args,
+        Some(build_root),
         &[],
-        None,
+        crate::shutdown::ChildIsolation::Inherit,
     )?;
+    let query = crate::cargo::metadata::Query::workspace().cargo_args();
+    let metadata = crate::disk_gate::cargo_metadata_for_env(
+        console,
+        &query.iter().map(String::as_str).collect::<Vec<_>>(),
+        build_root,
+        &FullEnv::from_snapshot_command(&command),
+    )?;
+    let target = Path::new(&metadata.target_directory);
+    let mut destinations = vec![target];
+    command.env("CARGO_TARGET_DIR", target);
+    if let Some(build) = metadata.build_directory.as_deref().map(Path::new) {
+        if !build.is_absolute() {
+            return Err(DevError::ContractViolation(
+                "cargo metadata did not report an absolute build directory".to_owned(),
+            ));
+        }
+        command.env("CARGO_BUILD_BUILD_DIR", build);
+        if build != target {
+            destinations.push(build);
+        }
+    }
+    let claim = crate::reservations::Mutation::claim(console, &destinations, &[])?;
+    console.run_msg(&format!("cargo clean -p {pkg}"));
+    let captured = output::child::capture_reserved_cargo_clean(console, command, &claim)?;
     captured.check_success("cargo clean")?;
     let stderr = String::from_utf8_lossy(&captured.stderr);
     if let Some(summary) = cargo_clean_summary(&stderr) {
@@ -582,7 +575,7 @@ fn clean_scratch(
         // three constructed names. Keep the overlap gate for this cleanup.
         // The similarly named project-root tmp directories belong to nidhogg.
         for ingest_output in layout::NidhoggLayout::new(paths).ingest_outputs() {
-            if c.reserved_dir(console, &ingest_output)? {
+            if c.dir(console, &ingest_output)? {
                 console.run_msg(&format!(
                     "{} nidhogg {}",
                     c.past(),
@@ -596,7 +589,7 @@ fn clean_scratch(
         let pbfhogg = layout::PbfhoggLayout::new(paths);
         let mut removed = 0usize;
         for file in pbfhogg.scratch_files() {
-            removed += usize::from(c.guarded_file(console, &file)?);
+            removed += usize::from(c.file(console, &file)?);
         }
         if removed > 0 {
             console.run_msg(&format!(
@@ -623,7 +616,11 @@ fn clean_scratch(
 /// marker proves it allocated (`crate::isolated_target`). A real clean only;
 /// the preview never resolves the target root.
 fn clean_isolated_targets(console: &ConsoleSession, target_dir: &Path, c: &Cleaner) {
-    let swept = crate::isolated_target::sweep(target_dir);
+    let swept = crate::isolated_target::sweep(console, target_dir);
+    if let Some(reason) = swept.blocked {
+        console.warn(&reason);
+        c.partial.set(true);
+    }
     if swept.removed > 0 {
         c.hits.set(c.hits.get() + swept.removed);
         console.run_msg(&format!(
@@ -730,17 +727,15 @@ fn clean_snapshots(
     Ok(())
 }
 
-/// Remove the marker FIFOs no process reads (`crate::sidecar::namespace`)
-/// from the state root, where they are made. Under the namespace lock, waited
-/// for, so no creation is mid-way.
+/// Remove abandoned marker FIFOs left in the state root. Measured calls now
+/// keep their FIFOs in the directory reclaimed by their iteration lease.
 fn clean_sidecar_fifos(
     console: &ConsoleSession,
     state: &layout::ProjectState,
     c: &Cleaner,
 ) -> Result<(), DevError> {
     use crate::sidecar::namespace;
-    // Acquiring the namespace lock may create it and may wait for a live
-    // creator. Without it, a FIFO could be between creation and reader open.
+    // Probing a FIFO opens a writer briefly. Defer that to a real clean.
     if c.dry_run {
         return Ok(());
     }
@@ -758,8 +753,7 @@ fn clean_sidecar_fifos(
             return Ok(());
         }
     }
-    let sweep = namespace::Sweep::acquire(root)?;
-    let scan = sweep.abandoned();
+    let scan = namespace::abandoned(root);
     if let Some(error) = scan.first_error {
         console.warn(&format!(
             "sidecar FIFO scan incomplete ({}): {error}",
@@ -881,7 +875,7 @@ mod tests {
         assert!(
             !state
                 .root()
-                .join(crate::sidecar::namespace::LOCK_FILE)
+                .join(".sidecar.lock")
                 .exists()
         );
     }

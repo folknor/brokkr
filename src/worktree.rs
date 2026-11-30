@@ -1386,8 +1386,8 @@ pub(crate) fn remove_one(
     // worktree included (`crate::reservations`): the whole removal runs under
     // the gate, refused while a lease overlaps the slot or its target dir.
     // Retired verify commands left output under the target dir's `verify`,
-    // so that is the one tree searched for a
-    // pbfhogg backup, rather than the whole checkout and cargo target dir.
+    // so that is the one tree searched for a pbfhogg backup. Those copies
+    // can still live beside an output under existing pbfhogg configurations.
     let mut targets: Vec<&Path> = vec![slot, &checkout];
     targets.extend(dest.as_deref());
     let verify_out = dest

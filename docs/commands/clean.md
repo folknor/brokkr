@@ -118,7 +118,7 @@ anything does:
 | `.brokkr/pbfhogg-capabilities` | not read or written; safe to delete |
 | `.brokkr/worktrees.toml` | cutting a new `--commit` worktree drops the vanished records of that checkout only; nothing else does |
 | `.brokkr/parallel-timings.toml` | each parallel sweep's write drops test records unobserved for 30 days, and a binary or entry left empty; safe to delete, at the cost of estimated allocations until the tests run again |
-| `.brokkr/.sidecar.lock`, `.gitignore` | one small file each. The lock persists. Marker setup publishes a complete file, keeps any existing marker, and warns if `.brokkr` is a symlink |
+| `.brokkr/.sidecar.lock`, `.gitignore` | one small file each. The lock is obsolete. Marker setup publishes a complete file, keeps any existing marker, and warns if `.brokkr` is a symlink |
 
 `.brokkr` and every directory brokkr keeps below it must be real
 directories. A writer refuses a symlink anywhere on that chain rather than
@@ -182,27 +182,25 @@ those two and still runs the rest:
   and fixture-lint caches in `TARGET/.brokkr-targets/` under Cargo's
   resolved target directory, removed under the global lock. Clean removes a
   cache only when brokkr's ownership marker in it shows brokkr allocated it,
-  and names anything else it finds there. A `--commit` bench's cache sits
+  and names anything else it finds there. A reservation overlapping this
+  container keeps the caches for a later clean. A `--commit` bench's cache sits
   under its worktree target directory, which `--worktrees` can purge. Flat
   `TARGET/rustflags-*`, `unify-*` and `fixture-*` Cargo target dirs, where
   older versions kept these caches, are named as possible leftovers and
   never removed; delete them by hand if they are brokkr's.
 - **Leases**: in every project, first. Clean reclaims free leases in the
-  launch lease store with the private resources their records establish. A
-  held borrow keeps its script-bench iteration. Clean names each lease it
-  keeps and why, including a free lease with an unreadable record.
+  launch lease store with the private resources their records establish and
+  reports how many it reclaimed. A held borrow keeps its script-bench
+  iteration. Clean warns when it cannot finish reclamation, including when
+  a free lease has an unreadable record or its private tree has a nested mount.
   Script-bench iterations live under
   `bench-iterations/` under the host's scratch, which clean never removes by
   name.
 - **Scratch**: its shape differs per project, as described after this list.
-- **Sidecar marker FIFOs**: in every project, in `.brokkr/`, where measured
-  runs make them. Clean removes a FIFO only when its name has the reserved
-  `.sidecar-TOKEN.fifo` shape, it is a FIFO, and no process holds its read
-  end (a non-blocking write open is refused with `ENXIO`). Clean never
-  parses the token. A live brokkr always holds its FIFO's read end. Each
-  creator holds `.brokkr/.sidecar.lock` shared across the window before it
-  opens one, and the sweep holds it exclusive (clean waits for it); the lock
-  file stays. An incomplete scan warns once and clean still removes the
+- **Sidecar marker FIFOs**: legacy entries in `.brokkr/`, which measured
+  runs now keep with their iteration lease. Clean removes a legacy FIFO
+  only when it matches `.sidecar-TOKEN.fifo` and probing it confirms there
+  is no reader. An incomplete scan warns once and clean still removes the
   abandoned FIFOs it confirmed.
 - **Elivagar**: nothing. elivagar-devkit's own clean removes what brokkr
   swept for it before (scratch, `tilegen_tmp`, `corpus-calibrands/`, the
@@ -295,6 +293,11 @@ defaults to the `brokkr.toml` project name; pass one to clean a different
 package. A failed `cargo clean` doesn't stop the rest of the clean: it is
 reported, the routine clean runs, and the command exits with the cargo
 failure.
+
+Brokkr claims Cargo's resolved target and intermediate build directories
+for the duration of `cargo clean`. It skips the Cargo sweep if either
+directory overlaps an active reservation or if brokkr cannot resolve the
+destinations. The rest of `brokkr clean` still runs.
 
 This is the fix for stale incremental build state: phantom undefined
 `anon.*.llvm.*` symbols at link time, or a confident false `E0599` from a

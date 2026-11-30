@@ -21,8 +21,7 @@ fn setup<'a>(script: &'a lua::Script, root: &'a Path, container: &'a Path) -> It
         inputs_held: None,
         config: Arc::new(lua::Value::Table(Vec::new())),
         program: &PROGRAM,
-        cwd: root,
-        state_root: root,
+        project_root: root,
         container,
         index: 0,
         since: Since::new(root, "0".repeat(40).parse().unwrap()),
@@ -110,6 +109,32 @@ fn record(iteration: &store::Iteration) -> serde_json::Map<String, serde_json::V
         "{iteration:?}"
     );
     iteration.record.clone().unwrap()
+}
+
+#[test]
+fn children_write_relative_files_beside_their_leased_marker_fifo() {
+    let console = &ConsoleSession::new();
+    let _lock = crate::test_scratch::process_global_lock();
+    let root = crate::test_scratch::scratch("bench_runner", "child-work");
+    let container = root.join("iterations");
+    std::os::unix::fs::symlink("/bin/sh", root.join("probe")).unwrap();
+    let script = script(r#"
+      function bench()
+        local command = 'test ! -e relative-file && test -p "$BROKKR_MARKER_FIFO" && '
+          .. 'test "${BROKKR_MARKER_FIFO%/*}" = "$(pwd -P)" && touch relative-file && pwd -P'
+        record.first = binary('-c', command):ok().stdout
+        record.second = binary_with({program = './probe'}, '-c', command):ok().stdout
+      end
+    "#);
+    let (iteration, _, _, _) = run_iteration(console, setup(&script, &root, &container));
+    let record = record(&iteration);
+    for (key, name) in [("first", "0"), ("second", "1")] {
+        let work = Path::new(record[key].as_str().unwrap().trim_end());
+        assert!(work.starts_with(&container), "{}", work.display());
+        assert!(work.ends_with(Path::new("work").join(name)));
+        assert!(!work.exists(), "the iteration reclaimed the child work directory");
+    }
+    assert!(!root.join("relative-file").exists());
 }
 
 /// An input declared written is refused at the call, through the runner:

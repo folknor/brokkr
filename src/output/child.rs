@@ -300,6 +300,30 @@ pub(crate) fn run_cargo_locked(
     captured_without_incomplete_output("cargo", dc?, ChildOptions::CARGO)
 }
 
+/// Capture Cargo clean with its destination claim inherited by Cargo.
+pub(crate) fn capture_reserved_cargo_clean(
+    console: &ConsoleSession,
+    mut command: crate::process::spawn::PreparedCommand,
+    claim: &crate::reservations::Mutation,
+) -> Result<CapturedOutput, DevError> {
+    use crate::process::spawn;
+
+    let start = Instant::now();
+    spawn::capture_stdio(&mut command);
+    let child = spawn::spawn_borrowing(console, command, claim)?;
+    let captured = collect_captured(
+        console,
+        child,
+        "cargo",
+        start,
+        ChildLimit::Wall(NO_WALL_DEADLINE),
+        ChildIsolation::Inherit,
+        ChildOptions::CARGO,
+        false,
+    )?;
+    captured_without_incomplete_output("cargo", captured, ChildOptions::CARGO)
+}
+
 /// Capture a command with an already prepared, complete environment.
 pub(crate) fn run_captured_full_env(
     console: &ConsoleSession,

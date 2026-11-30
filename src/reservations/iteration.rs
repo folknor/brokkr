@@ -3,7 +3,7 @@
 //!
 //! The iteration holds an owner lease, never lent to a child: its record
 //! names the run's inputs for reading and one private iteration directory,
-//! with `out/`, `scratch/`, `stdout/`, `stderr/` and `profile/` inside it,
+//! with `out/`, `scratch/`, `stdout/`, `stderr/`, `profile/` and `work/` inside it,
 //! for writing. Each child
 //! launches with a borrow of its own, a lease whose record names the owner
 //! and the call's declared resources, and inherits that one descriptor. A held borrow pins its owner: a
@@ -60,15 +60,18 @@ enum Area {
     Stderr,
     /// Hotpath reports, one per marked call; brokkr's own, never a handle.
     Profile,
+    /// One private working directory per child.
+    Work,
 }
 
 impl Area {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Out,
         Self::Scratch,
         Self::Stdout,
         Self::Stderr,
         Self::Profile,
+        Self::Work,
     ];
 
     /// The areas whose entries are spools, pinned at their making.
@@ -83,6 +86,7 @@ impl Area {
             Self::Stdout => "stdout",
             Self::Stderr => "stderr",
             Self::Profile => "profile",
+            Self::Work => "work",
         }
     }
 }
@@ -449,7 +453,8 @@ impl Iteration {
     }
 
     /// Admit one call declaring `resources` (absolute paths,
-    /// each with the access this call needs) and make its spools.
+    /// each with the access this call needs) and make its spools and working
+    /// directory.
     /// `stdin`, one of `resources` declared for reading, is opened as
     /// [`Iteration::open_file`] opens a file, against the same admission and
     /// while the borrow covers the declared paths. Pass the call to the reserved
@@ -467,6 +472,7 @@ impl Iteration {
         let name = self.calls.to_string();
         let spool_path = self.dir.join(Area::Stdout.name()).join(&name);
         let stderr_path = self.dir.join(Area::Stderr.name()).join(&name);
+        let work_path = self.dir.join(Area::Work.name()).join(&name);
         let report_path = report.then(|| self.dir.join(Area::Profile.name()).join(&name));
         let stdin = stdin
             .map(|path| {
@@ -482,7 +488,10 @@ impl Iteration {
             };
             declared.push(Resource::new(&spelled, *access, Disposition::Reserve));
         }
-        for path in [&spool_path, &stderr_path].into_iter().chain(&report_path) {
+        for path in [&spool_path, &stderr_path, &work_path]
+            .into_iter()
+            .chain(&report_path)
+        {
             declared.push(Resource::new(
                 &spell(path)?,
                 Access::Write,
@@ -503,10 +512,17 @@ impl Iteration {
             .as_ref()
             .map(|_| self.create_call_file(console, Area::Profile, &name, libc::O_WRONLY))
             .transpose()?;
+        let work_area = self.verified(Area::Work)?;
+        let work = work_area.mkdir(console, name).map_err(|e| {
+            DevError::io_at("cannot create the child's working directory", &work_path, e)
+        })?;
+        self.verified(Area::Work)?;
+        work.verify()?;
         // Everything fallible has completed. Keep the files and publish
         // both pins and the index together before handing back the call.
         let file = stdout.commit();
         let stderr = stderr.commit();
+        let work = work.commit();
         drop(report.map(PendingEntry::commit));
         self.spools.extend([
             PinnedSpool {
@@ -532,6 +548,8 @@ impl Iteration {
             }),
             stdin,
             report: report_path,
+            work,
+            work_path,
         })
     }
 
@@ -799,9 +817,21 @@ pub(crate) struct Call {
     stderr: Option<Spool>,
     stdin: Option<File>,
     report: Option<PathBuf>,
+    work: File,
+    work_path: PathBuf,
 }
 
 impl Call {
+    pub(crate) fn work_path(&self) -> &Path {
+        &self.work_path
+    }
+
+    /// The pinned directory used by the child before exec, and by brokkr
+    /// when making its FIFO. Keep the borrow and descriptor through spawn.
+    pub(crate) fn pinned_work_path(&self) -> PathBuf {
+        descriptor_path(&self.work)
+    }
+
     /// A descriptor on the spool for the child's stderr.
     pub(crate) fn stderr(&self) -> io::Result<File> {
         match &self.stderr {

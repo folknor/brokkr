@@ -75,7 +75,6 @@ pub(crate) fn write_index(out: &mut impl Write) -> io::Result<()> {
         crate::bench::store::wire::WIRE_SERVER_POLICIES,
         crate::bench::remote::REMOTE_POLICIES,
         crate::sidecar::SIDECAR_POLICIES,
-        crate::sidecar::namespace::NAMESPACE_POLICIES,
         crate::disk_gate::DISK_GATE_POLICIES,
         crate::worktree_record::WORKTREE_RECORD_POLICIES,
         crate::worktree_lfs::WORKTREE_LFS_POLICIES,

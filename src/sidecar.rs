@@ -1234,9 +1234,12 @@ impl SidecarSampler for ProcSidecarSampler {
 
 /// FIFO handle: path + read end for the sidecar.
 ///
-/// Implements `Drop` to clean up the FIFO file on panic or early error return.
+/// A measured call's iteration lease removes its FIFO with the work directory.
 pub(crate) struct SidecarFifo {
+    #[cfg(test)]
     console: ConsoleSession,
+    #[cfg(test)]
+    unlink_on_drop: bool,
     path: PathBuf,
     reader: BufReader<File>,
     activity: MarkerActivity,
@@ -1270,27 +1273,54 @@ impl FifoCapture {
 }
 
 impl SidecarFifo {
-    /// Create a FIFO under a fresh name in `dir` (the project's `.brokkr`)
-    /// and open the read end, under `dir`'s namespace lock (see
-    /// [`namespace`]).
+    /// Create a standalone FIFO for a fixture.
     ///
     /// Must be called BEFORE spawning the child so the reader exists when
     /// the child tries to open the write end with `O_NONBLOCK`.
+    #[cfg(test)]
     pub(crate) fn create(
         console: &ConsoleSession,
         dir: &Path,
         tunables: MeasurementTunables,
         remaining: SidecarCounts,
     ) -> Result<Self, DevError> {
-        let token = crate::lockfile::RunToken::mint().ok_or_else(|| {
-            DevError::Config("cannot read /dev/urandom for a sidecar FIFO name".into())
-        })?;
-        let path = dir.join(namespace::fifo_name(token.as_str()));
-        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
-            .map_err(|e| DevError::Config(format!("invalid FIFO path: {e}")))?;
+        let mut fifo = Self::create_at(console, dir, dir, tunables, remaining)?;
+        fifo.unlink_on_drop = true;
+        Ok(fifo)
+    }
 
-        let namespace = namespace::NamespaceLock::acquire(dir, namespace::Access::Create, true)?
-            .ok_or_else(|| DevError::Internal("a waiting namespace lock returned none".into()))?;
+    /// Create the FIFO through the admitted call's pinned working directory.
+    /// The child gets the advertised path and the lease reclaims the entry.
+    pub(crate) fn for_call(
+        console: &ConsoleSession,
+        call: &crate::reservations::Call,
+        tunables: MeasurementTunables,
+        remaining: SidecarCounts,
+    ) -> Result<Self, DevError> {
+        Self::create_at(
+            console,
+            call.work_path(),
+            &call.pinned_work_path(),
+            tunables,
+            remaining,
+        )
+    }
+
+    fn create_at(
+        console: &ConsoleSession,
+        dir: &Path,
+        pinned: &Path,
+        tunables: MeasurementTunables,
+        remaining: SidecarCounts,
+    ) -> Result<Self, DevError> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let token = crate::lockfile::RunToken::try_mint()?;
+        let name = namespace::fifo_name(token.as_str());
+        let path = dir.join(&name);
+        let entry = pinned.join(&name);
+        let c_path = std::ffi::CString::new(entry.as_os_str().as_bytes())
+            .map_err(|e| DevError::Config(format!("invalid FIFO path: {e}")))?;
         // A name is never removed before creation: an existing one belongs
         // to someone else.
         let ret = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
@@ -1302,17 +1332,27 @@ impl SidecarFifo {
             )));
         }
         // Ours from here: a failed open removes it before the lock goes.
-        let file = match Self::open_read_end(&path) {
+        let file = match Self::open_read_end(&entry) {
             Ok(file) => file,
             Err(e) => {
-                unlink_fifo(console, &path);
+                unlink_fifo(console, &entry);
                 return Err(e);
             }
         };
-        drop(namespace);
+        let open = file.metadata()?;
+        let named = fs::symlink_metadata(&path)?;
+        if (open.dev(), open.ino()) != (named.dev(), named.ino()) {
+            return Err(DevError::Refused(format!(
+                "{} no longer names the call's marker FIFO",
+                crate::output::path(&path)
+            )));
+        }
 
         Ok(Self {
+            #[cfg(test)]
             console: console.clone(),
+            #[cfg(test)]
+            unlink_on_drop: false,
             path,
             reader: BufReader::new(file),
             activity: MarkerActivity::new(token),
@@ -1613,12 +1653,15 @@ enum DrainStop {
     Failed,
 }
 
+#[cfg(test)]
 impl Drop for SidecarFifo {
     fn drop(&mut self) {
         let console = &self.console;
         // Unlink while the read end is live. If removal fails, the clean
         // sweep can reclaim the FIFO after the descriptor closes.
-        unlink_fifo(console, &self.path);
+        if self.unlink_on_drop {
+            unlink_fifo(console, &self.path);
+        }
     }
 }
 
@@ -2465,14 +2508,11 @@ mod tests {
             .unwrap();
         assert_eq!(token.len(), 32);
         assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
-        assert!(dir.join(namespace::LOCK_FILE).is_file());
-
-        let sweep = namespace::Sweep::acquire(&dir).unwrap();
-        assert!(sweep.abandoned().paths.is_empty(), "both have readers");
+        assert!(namespace::abandoned(&dir).paths.is_empty(), "both have readers");
         let path = a.path.clone();
         drop(a);
         assert!(!path.exists(), "drop removes the name");
-        assert!(sweep.abandoned().paths.is_empty());
+        assert!(namespace::abandoned(&dir).paths.is_empty());
         drop(b);
     }
 

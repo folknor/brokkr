@@ -194,8 +194,16 @@ real clean has the hold that can move the pin aside.
 
 The reservation gate reclaims free leases even when the caller's mutation
 is a no-op. The preview defers that gate, including its backup checks.
-It also defers the sidecar FIFO scan because the sweep must exclude FIFO
-creators and can create the namespace lock file.
+It also defers the legacy sidecar FIFO scan, which opens each candidate for
+a non-blocking write to detect a reader.
+
+A real clean reports lease reclamation before maintenance checks its own
+candidates. Clean's named removals and maintenance's leftovers take a write
+claim for each candidate. The isolated target sweep claims the container
+through the renames to retired names and deletion. `--cargo` resolves the
+target and build directories with metadata under the prepared environment,
+then claims both roots and lends the claim to Cargo. Cargo chooses the
+package's individual artifacts internally, so brokkr claims the whole roots.
 
 ## Worktree purge
 

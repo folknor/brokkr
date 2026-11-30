@@ -97,10 +97,8 @@ pub(super) struct IterationSetup<'a> {
     pub(super) config: Arc<lua::Value>,
     /// The snapshot used by calls without `program`.
     pub(super) program: &'a Program,
-    /// The live project root, every child's working directory.
-    pub(super) cwd: &'a Path,
-    /// Where the children's marker FIFOs are made.
-    pub(super) state_root: &'a Path,
+    /// The live project root, used for external executable lookup.
+    pub(super) project_root: &'a Path,
     /// Where the iteration's directory goes.
     pub(super) container: &'a Path,
     pub(super) index: usize,
@@ -460,12 +458,14 @@ fn a_container_check_observes_obstacles_without_preparing_scratch() -> Result<()
 /// Create the iteration's directory and admit its owner lease.
 fn open_resources(
     console: &ConsoleSession,
+    project_root: &Path,
     container: &Path,
     inputs: &[PathBuf],
     inputs_held: Option<&crate::reservations::ReadHold>,
 ) -> Result<Resources, DevError> {
     // The iteration owns the outputs, scratch and spools on this filesystem.
     // Its children can choose other paths at runtime.
+    super::check_iteration_placement(project_root, container)?;
     crate::output::with_absolute_paths(|| {
         crate::disk_gate::check_paths(console, &[("bench iteration storage", container)])
     })?;
@@ -495,8 +495,13 @@ pub(super) fn run_iteration(
     let budget = setup.budget;
     // Builds can prepare scratch, and its lease conflicts can change.
     // The real creation and admission therefore use the path at iteration time.
-    let resources = match open_resources(console, setup.container, setup.inputs, setup.inputs_held)
-    {
+    let resources = match open_resources(
+        console,
+        setup.project_root,
+        setup.container,
+        setup.inputs,
+        setup.inputs_held,
+    ) {
         Ok(resources) => resources,
         Err(error) => return unadmitted_result(setup.container, &error, since, budget),
     };
@@ -554,8 +559,7 @@ pub(super) fn run_iteration(
         calls,
         config: setup.config,
         program: setup.program.clone(),
-        cwd: setup.cwd.to_path_buf(),
-        state_root: setup.state_root.to_path_buf(),
+        project_root: setup.project_root.to_path_buf(),
         block_start: None,
         block_start_boot: None,
         children: Vec::new(),
@@ -787,8 +791,7 @@ struct IterationHost {
     /// The snapshot and the environment cargo computed for it, owned: the
     /// VM's host must not borrow from the arm.
     program: Program,
-    cwd: PathBuf,
-    state_root: PathBuf,
+    project_root: PathBuf,
     block_start: Option<Instant>,
     /// The boot clock read as the block began, the host trace's block start;
     /// `None` until then, or when the clock could not be read.
@@ -873,24 +876,6 @@ impl IterationHost {
         self.calls.handles.get(index, function)
     }
 
-    /// A fresh marker FIFO for one child.
-    fn marker_fifo(&self, console: &ConsoleSession) -> Result<crate::sidecar::SidecarFifo, Abort> {
-        // The FIFO and its namespace lock go in the state root, which must be
-        // a real directory like every brokkr store's.
-        crate::clean::layout::store_dir_under(&self.state_root, &self.state_root)
-            .map_err(|e| Abort::Failed(format!("cannot make the marker FIFO: {e}")))?;
-        crate::sidecar::SidecarFifo::create(
-            console,
-            &self.state_root,
-            crate::sidecar::DEFAULT_MEASUREMENT_TUNABLES,
-            self.budget.sidecar,
-        )
-        .map_err(|e| match e {
-            DevError::Interrupted => Abort::Interrupted,
-            e => Abort::Failed(format!("cannot make the marker FIFO: {e}")),
-        })
-    }
-
     /// Launch one child and wait for it and its borrow; its evidence is kept
     /// whatever happens after the spawn.
     #[allow(clippy::too_many_lines)] // One launch in its order: admit, prepare, spawn, keep.
@@ -903,7 +888,7 @@ impl IterationHost {
         let (external, executable) = match &call.program {
             None => (None, None),
             Some(name) => {
-                let (program, evidence) = external_program(name, &self.cwd, &call.env)?;
+                let (program, evidence) = external_program(name, &self.project_root, &call.env)?;
                 (Some(program), Some(evidence))
             }
         };
@@ -916,7 +901,6 @@ impl IterationHost {
         let short = program
             .file_name()
             .map_or_else(|| program_str.clone(), |n| n.to_string_lossy().into_owned());
-        let fifo = self.marker_fifo(console)?;
         let mut admitted = self
             .resources()?
             .call(
@@ -926,6 +910,13 @@ impl IterationHost {
                 call.hotpath.is_some(),
             )
             .map_err(|e| failed("the call was refused", &e))?;
+        let fifo = crate::sidecar::SidecarFifo::for_call(
+            console,
+            &admitted,
+            crate::sidecar::DEFAULT_MEASUREMENT_TUNABLES,
+            self.budget.sidecar,
+        )
+        .map_err(|e| failed("cannot make the marker FIFO", &e))?;
         let stdin = admitted.take_stdin();
         let (call_stdout, call_stderr, stderr_spool) = child_streams(&mut admitted)?;
         let report = admitted.report().map(Path::to_path_buf);
@@ -963,12 +954,13 @@ impl IterationHost {
             }
         };
         let guard = crate::shutdown::SigtermGuard::install(console);
+        let cwd = admitted.pinned_work_path();
         let child = spawn_child(
             console,
             Launch {
                 target,
                 args: &arg_refs,
-                cwd: &self.cwd,
+                cwd: &cwd,
                 env: &env,
                 guard: &guard,
             },
@@ -1476,9 +1468,9 @@ fn spawn_child(
     }
 }
 
-/// The external program `name` names for a child in `cwd` whose call adds
-/// `env`: resolved on the child's own `PATH` (`crate::bench::external`), and
-/// its file observed. A program that cannot be resolved fails the call, so
+/// Resolve an external executable from the project root and the call's
+/// `PATH` (`crate::bench::external`), then observe its file. A program that
+/// cannot be resolved fails the call, so
 /// the iteration: a measured block whose program is missing is a failed
 /// measurement, and presence is the preflight's to decide.
 fn external_program(

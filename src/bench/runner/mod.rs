@@ -446,8 +446,8 @@ fn publish_arm(
 
 /// Where this host's iterations make their directories:
 /// `<scratch>/bench-iterations`, on the drive the typed commands write to.
-/// Confirm a lexical collision with a fixed name inside the state root
-/// before refusing it. The returned container keeps the configured spelling.
+/// Check for collisions with the project state root before returning the
+/// configured spelling.
 /// The preflight or build can still prepare the directory, so obstacles
 /// that prevent resolving its location are left to the normal warning.
 fn iteration_container(
@@ -458,24 +458,25 @@ fn iteration_container(
     let root = detection.project_root.as_path();
     let scratch = crate::config::resolve_paths(&detection.config, hostname, root).scratch_dir;
     let container = crate::clean::layout::bench_iterations_container(&scratch);
-    let folded_container = fold(&container);
+    check_iteration_placement(root, &container)?;
+    if let Some(obstacle) = host::container_obstacle(&container) {
+        console.warn(&obstacle);
+    }
+    Ok(container)
+}
+
+fn check_iteration_placement(root: &Path, container: &Path) -> Result<(), DevError> {
+    let folded_container = fold(container);
     let state = crate::clean::layout::ProjectState::new(root);
     let folded_state = fold(state.root());
-    let allowed = fold(&state.bench_iterations_dir());
-    // The lexical check selects candidates only. An existing symlink can
-    // lead outside the state root, especially when followed by `..`.
-    if folded_container != allowed
-        && folded_container.starts_with(&folded_state)
-        && let Some(resolved) = resolve_placement(&container)
+    if let Some(resolved) = resolve_placement(container)
         && let Some(state_root) = resolve_placement(state.root())
         && resolved.starts_with(&state_root)
         && resolved != crate::clean::layout::bench_iterations_container(&state_root)
     {
         return Err(DevError::Config(format!(
-            "host {hostname}'s scratch {} puts bench iterations at {}, inside brokkr's state \
-             root {}, where brokkr removes directories by fixed name: point scratch elsewhere, \
-             or at {} itself",
-            crate::output::path(&scratch),
+            "bench iterations at {} would be inside brokkr's state root {}: point scratch \
+             outside that root or at {} itself",
             crate::output::path(&resolved),
             crate::output::path(&state_root),
             crate::output::path(&state_root)
@@ -493,7 +494,7 @@ fn iteration_container(
         )
     {
         return Err(DevError::Config(format!(
-            "host {hostname}'s scratch puts bench iterations in brokkr's state root, but {e}"
+            "scratch puts bench iterations in brokkr's state root, but {e}"
         )));
     }
     // And the spelling admission opens: through `.brokkr/alias/..` the folded
@@ -506,17 +507,14 @@ fn iteration_container(
             }
             if std::fs::symlink_metadata(&walked).is_ok_and(|meta| meta.is_symlink()) {
                 return Err(DevError::Config(format!(
-                    "host {hostname}'s scratch passes through {}, a symlink inside brokkr's \
+                    "scratch passes through {}, a symlink inside brokkr's \
                      state root: brokkr state directories must be real directories",
                     crate::output::path(&walked)
                 )));
             }
         }
     }
-    if let Some(obstacle) = host::container_obstacle(&container) {
-        console.warn(&obstacle);
-    }
-    Ok(container)
+    Ok(())
 }
 
 /// Follow each existing symlink before processing a later `..`. Treat
@@ -1963,7 +1961,6 @@ impl Attempt<'_> {
         modules: &mut BTreeSet<String>,
         mut since: host::Since,
     ) -> host::Since {
-        let state = crate::clean::layout::ProjectState::new(self.detection.project_root.as_path());
         let mut budget = host::Budget::RUN;
         let total = self.iterations;
         for index in 0..total {
@@ -1980,8 +1977,7 @@ impl Attempt<'_> {
                     inputs_held: self.inputs_held,
                     config: std::sync::Arc::clone(&self.config),
                     program,
-                    cwd: self.detection.project_root.as_path(),
-                    state_root: state.root(),
+                    project_root: self.detection.project_root.as_path(),
                     container: self.container,
                     index: usize::try_from(index).unwrap_or(usize::MAX),
                     since,
@@ -2331,7 +2327,7 @@ script = "function bench() end"
         std::fs::write(
             root.join("brokkr.toml"),
             format!(
-                "project = \"p\"\n[host.allowed]\nscratch = \"{state}\"\n[host.blocked]\nscratch = \"{state}/cache\"\n"
+                "project = \"p\"\n[host.allowed]\nscratch = \"{state}\"\n[host.blocked]\nscratch = \"{state}/cache\"\n[host.alias]\nscratch = \"alias\"\n"
             ),
         )?;
         let detection = Detection::load(console, root.clone(), root.clone())?;
@@ -2342,6 +2338,12 @@ script = "function bench() end"
             Err(error) if error.to_string().contains("inside brokkr's state root")
         ));
         assert!(!root.join(state).exists());
+        std::fs::create_dir_all(root.join(state).join("cache"))?;
+        std::os::unix::fs::symlink(root.join(state).join("cache"), root.join("alias"))?;
+        assert!(matches!(
+            iteration_container(console, &detection, "alias"),
+            Err(error) if error.to_string().contains("inside brokkr's state root")
+        ));
         Ok(())
     }
 

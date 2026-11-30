@@ -97,6 +97,9 @@ impl Mutation {
             console: console.clone(),
             _local: local,
         };
+        // Existing pbfhogg scratch and worktree layouts can contain recovery
+        // copies wherever publication staged an output. Keep the legacy walk
+        // on those callers until pbfhogg has a separately owned backup store.
         for tree in trees {
             let backup = claim.search_backup(tree, base).map_err(|e| {
                 busy(format!(
@@ -139,8 +142,14 @@ impl Mutation {
         std::fs::remove_dir_all(self.target(path)?.checked_entry()?)
     }
 
-    fn remove_file(&self, path: &Path) -> io::Result<()> {
+    pub(crate) fn remove_file(&self, path: &Path) -> io::Result<()> {
         std::fs::remove_file(self.target(path)?.checked_entry()?)
+    }
+
+    /// Check that a caller's pinned inventory and the claim name one entry.
+    pub(crate) fn check_entry_at(&self, path: &Path, pinned: &Path) -> io::Result<()> {
+        let operand = self.target(path)?;
+        same_entry(operand.entry_meta(), std::fs::symlink_metadata(pinned))
     }
 
     /// Git requires its registered pathname. Check the live entry and

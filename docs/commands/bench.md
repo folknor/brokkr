@@ -274,9 +274,9 @@ end
 These rules apply to its children:
 
 - Its children are external programs only, `binary_with({program = ...})`
-  (see binary_with), since the build doesn't exist yet. brokkr refuses
-  `binary()`, a call without `program`, and `hotpath`, `stop_at`,
-  `measured`, `cold`, `warm` and every handle.
+  (see binary_with), since the build doesn't exist yet. They run from the
+  live project root. brokkr refuses `binary()`, a call without `program`,
+  and `hotpath`, `stop_at`, `measured`, `cold`, `warm` and every handle.
 - `deadline` bounds a probe as it bounds a bench's child. A probe that
   outlives it refuses the invocation naming it, as a failed `r:ok()` does.
 - A program that can't be found or executed is a result, not a failure.
@@ -913,9 +913,11 @@ Lua's formatting.
 local r = binary("cat", input, { jobs = 4, output = output("out.pbf") })
 ```
 
-The child runs in the live project root, under `--commit` too. brokkr sets
-a fresh `BROKKR_MARKER_FIFO` and passes the reservation's orphan marker
-when registered. Stdin is empty unless `binary_with` gives one.
+Each child runs in its own working directory under the iteration's `work/`,
+including with `--commit`. Use a handle or an absolute path for a file
+outside that directory. brokkr sets `BROKKR_MARKER_FIFO` to a fresh FIFO
+in the working directory and passes the orphan marker when registered.
+Stdin is empty unless `binary_with` gives one.
 Stdout and stderr are each written in full to a spool in the iteration
 directory. The result is a table:
 
@@ -1062,7 +1064,7 @@ before launching, and brokkr stores the child with the mark.
 page cache, or reads through into it, after admitting the call and before
 launching it, then checks and stores (see Page cache).
 
-**`deadline`** gives the child an optional lifetime limit in positive
+**`deadline`** gives the child an optional wall deadline in positive
 seconds, fractions allowed. Each call counts from its own launch.
 Executable resolution, digesting for an external bench child, admission,
 and any `cold` or `warm` preparation come first. brokkr kills the process
@@ -1074,14 +1076,12 @@ After the child, brokkr waits for the call's reservation to be released
 (see binary). Lua runs until it returns, fails or you stop it (see
 Interrupts). Publication follows the retry policy in Destination.
 
-The deadline caps the child's whole life, not the time to reach a marker.
-Beside `stop_at` and `hotpath`, the stop's SIGTERM grace ends at the
-deadline, and a child still running then is overdue, not stopped. A marker
-recognized after the deadline passed stops the child only when it had
-already exited. brokkr observes the deadline on the supervisor's ticks, so
-a child found exited after it keeps its own ending, since it may have exited
-before. A descendant that left the group is out of reach, as always, and
-one still holding the borrow fails the call as well.
+The deadline also ends a stop marker's SIGTERM grace. A leader still
+running at the deadline yields a deadline failure. A leader already
+exited when brokkr checks can keep its own ending. After SIGKILL, brokkr
+waits up to 2s to reap the leader and reports if the kernel still hasn't
+returned its exit. A descendant outside the group can survive. A
+descendant still holding the borrow can fail the call (see binary).
 
 ## Hotpath capture
 
@@ -1297,6 +1297,7 @@ Each iteration owns one directory,
 
 - `out/`
 - `scratch/`
+- `work/` with each child's working directory and marker FIFO
 - the children's stdout and stderr spools
 - the marked calls' hotpath reports
 
@@ -1305,15 +1306,12 @@ and removes one a crash left behind once nothing that inherited its
 reservation is still running. Its outputs and scratch go to that configured
 drive.
 
-When folding `..` puts the iteration container inside the project's
-`.brokkr/`, brokkr follows existing symlinks to check where it resolves.
-It refuses a container that still falls inside `.brokkr/`, except for the
-state root's own `bench-iterations/`. Use `scratch = ".brokkr"` to select
-that directory.
-
-A `scratch` inside a directory brokkr installs, prunes or removes by fixed
-name, such as a tool install or cache under the data dir, falls outside the
-reservation protections.
+Brokkr checks where the iteration container resolves, following existing
+symlinks before processing `..`. Inside the project's `.brokkr/`, brokkr
+allows only the state root's own `bench-iterations/`. Use
+`scratch = ".brokkr"` to select that directory. `brokkr clean` checks its
+removal candidates against active reservations, including candidates under
+Cargo's output directories.
 
 Before the build, and during `--dry-run`, brokkr warns about filesystem
 obstacles at the iteration container path, including a dangling symlink at
@@ -1326,6 +1324,9 @@ records a failed iteration before running `bench()`. See `brokkr man clean`
 for the disk gate. The scratch filesystem must support a no-clobber
 directory rename, as ext4, XFS, Btrfs and tmpfs do. A crash during allocation
 can leave an empty `.brokkr-private-ID` staging directory.
+Private cleanup uses Linux `openat2` to stay on the iteration's mount. If
+it encounters a nested mount, brokkr keeps the lease and can finish cleanup
+after you unmount it.
 
 ## Stored runs
 

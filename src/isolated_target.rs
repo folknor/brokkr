@@ -28,6 +28,8 @@
 //! every regenerable cache: retention is a policy across caches, not a
 //! per-writer sweep, and a writer cannot tell a removed entry from one
 //! another checkout sharing the target root still uses.
+//! Cleanup also claims the container against launch reservations. The claim
+//! covers the original and retired names used by a single removal.
 
 use crate::output::ConsoleSession;
 use std::ffi::{CString, OsStr, OsString};
@@ -142,6 +144,7 @@ fn publish(console: &ConsoleSession, container: &File, leaf: &OsStr) -> io::Resu
 #[derive(Default)]
 pub(crate) struct Swept {
     pub(crate) removed: usize,
+    pub(crate) blocked: Option<String>,
     /// Entries left in place, each with why.
     pub(crate) kept: Vec<(PathBuf, &'static str)>,
     /// Removals or listings that failed; a leaf whose payload could not all
@@ -151,7 +154,7 @@ pub(crate) struct Swept {
 
 /// Remove every marked leaf under `base`'s container, and brokkr's empty or
 /// marked staging leftovers. Unmarked entries and links are kept and named.
-pub(crate) fn sweep(base: &Path) -> Swept {
+pub(crate) fn sweep(console: &ConsoleSession, base: &Path) -> Swept {
     let mut out = Swept::default();
     let container_path = base.join(CONTAINER);
     let base_fd = match open_followed(base) {
@@ -178,12 +181,32 @@ pub(crate) fn sweep(base: &Path) -> Swept {
             return out;
         }
     };
-    let entries = match std::fs::read_dir(fd_path(&container)) {
+    let claim = crate::reservations::Mutation::claim(console, &[&container_path], &[])
+        .and_then(|claim| {
+            claim.check_entry_at(&container_path, &fd_path(&container).join("."))?;
+            Ok(claim)
+        });
+    let _claim = match claim {
+        Ok(claim) => claim,
+        Err(e) if crate::reservations::is_refusal(&e) => {
+            out.blocked = Some(e.to_string());
+            return out;
+        }
+        Err(e) => {
+            out.failures.push(format!("cannot claim {}: {e}", crate::output::path(&container_path)));
+            return out;
+        }
+    };
+    sweep_claimed(&container, &container_path, out)
+}
+
+fn sweep_claimed(container: &File, container_path: &Path, mut out: Swept) -> Swept {
+    let entries = match std::fs::read_dir(fd_path(container)) {
         Ok(entries) => entries,
         Err(e) => {
             out.failures.push(format!(
                 "cannot list {}: {e}",
-                crate::output::path(&container_path)
+                crate::output::path(container_path)
             ));
             return out;
         }
@@ -199,7 +222,7 @@ pub(crate) fn sweep(base: &Path) -> Swept {
             Err(e) => {
                 out.failures.push(format!(
                     "cannot list {}: {e}",
-                    crate::output::path(&container_path)
+                    crate::output::path(container_path)
                 ));
                 continue;
             }
@@ -213,7 +236,7 @@ pub(crate) fn sweep(base: &Path) -> Swept {
         if private {
             // An empty staging or retired directory holds no bytes and is
             // never a destination anything is handed, so it simply goes.
-            match unlinkat(&container, &name, libc::AT_REMOVEDIR) {
+            match unlinkat(container, &name, libc::AT_REMOVEDIR) {
                 Ok(()) => {
                     out.removed += 1;
                     continue;
@@ -233,7 +256,7 @@ pub(crate) fn sweep(base: &Path) -> Swept {
                 }
             }
         }
-        match remove_marked(&container, &name) {
+        match remove_marked(container, &name) {
             Ok(None) => out.removed += 1,
             Ok(Some(why)) => out.kept.push((shown, why)),
             Err(e) => out.failures.push(format!(
@@ -483,10 +506,25 @@ mod tests {
         assert!(dir.join("CACHEDIR.TAG").is_file());
         std::fs::create_dir_all(dir.join("debug/deps")).unwrap();
         std::fs::write(dir.join("debug/deps/x"), b"x").unwrap();
-        let swept = sweep(&base);
+        let swept = sweep(console, &base);
         assert_eq!(swept.removed, 1);
         assert!(swept.kept.is_empty() && swept.failures.is_empty());
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn a_live_iteration_keeps_a_marked_target_cache() {
+        let console = &crate::output::ConsoleSession::new();
+        let base = crate::test_scratch::scratch("isolated_target", "leased");
+        let dir = leaf(&base, ".unify-package");
+        claim(console, &dir).unwrap();
+        let iteration = crate::reservations::Iteration::admit(console, &dir, &[]).unwrap();
+        let swept = sweep(console, &base);
+        assert_eq!(swept.removed, 0);
+        assert!(swept.blocked.is_some());
+        assert!(iteration.dir().is_dir());
+        iteration.release(console).unwrap();
+        assert_eq!(sweep(console, &base).removed, 1);
     }
 
     #[test]
@@ -500,7 +538,7 @@ mod tests {
         let empty = leaf(&base, ".rustflags-v1-sweep-0");
         std::fs::create_dir_all(&empty).unwrap();
         assert!(matches!(claim(console, &empty), Err(DevError::Refused(_))));
-        let swept = sweep(&base);
+        let swept = sweep(console, &base);
         assert_eq!(swept.removed, 0);
         assert_eq!(swept.kept.len(), 2);
         assert!(dir.join("debug").is_dir() && empty.is_dir());
@@ -523,7 +561,7 @@ mod tests {
             claim(console, &container.join(".unify-workspace")),
             Err(DevError::Refused(_))
         ));
-        let swept = sweep(&base);
+        let swept = sweep(console, &base);
         assert_eq!(swept.removed, 0);
         assert_eq!(swept.kept.len(), 2);
         assert!(
@@ -537,6 +575,7 @@ mod tests {
 
     #[test]
     fn staging_leftovers_go_and_an_interrupted_removal_resumes() {
+        let console = &crate::output::ConsoleSession::new();
         let base = crate::test_scratch::scratch("isolated_target", "leftovers");
         let container = base.join(CONTAINER);
         std::fs::create_dir_all(container.join(".claim-empty")).unwrap();
@@ -546,7 +585,7 @@ mod tests {
         let partial = container.join(".claim-partial");
         std::fs::create_dir_all(&partial).unwrap();
         std::fs::write(partial.join(MARKER), b"brokkr").unwrap();
-        let swept = sweep(&base);
+        let swept = sweep(console, &base);
         assert_eq!(swept.removed, 2);
         assert_eq!(swept.kept.len(), 1);
         assert!(partial.is_dir() && !retired.exists());

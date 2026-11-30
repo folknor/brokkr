@@ -16,7 +16,7 @@ The plumbing is spread over these modules:
   `MeasurementTunables`.
 - `src/process/directory.rs`: the pinned procfs directory used for sidecar
   sampling and lock-wait snapshots.
-- `src/sidecar/namespace.rs`: FIFO naming.
+- `src/sidecar/namespace.rs`: FIFO naming and the legacy project-state sweep.
 - `src/sidecar_fmt.rs` and `src/sidecar_fmt/compare.rs`: `brokkr sidecar`
   rendering and `--compare`.
 - `src/db/`: `ResultsDb` and `src/db/sidecar.rs`'s `SidecarDb`, the typed

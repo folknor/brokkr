@@ -1,6 +1,6 @@
-//! Launch reservations protect script-bench outputs, scratch, spools and inputs
-//! from conflicting launches and brokkr mutations. Disposable resources belong
-//! to leases and are reclaimed only after their last holder exits.
+//! Launch reservations protect script-bench inputs, outputs and private working
+//! files from conflicting launches and brokkr mutations. Leases own disposable
+//! resources and reclaim them only after their last holder exits.
 //!
 //! - **Liveness is a lease the child carries.** Before the spawn, brokkr
 //!   creates a lock file in its per-user state and flocks it; the child
@@ -15,13 +15,11 @@
 //!   directory's identity before moving it to the reserved path. Reclamation
 //!   verifies that identity before deleting the directory. Legacy records
 //!   may also name private resources by path alone.
-//!   A script-bench call's borrow, which holds nothing private, is the one
-//!   lease left unsynced (`store`).
-//! - **Every mutation is gated.** Deletions, renames and replacements that can
-//!   touch such paths go through `guard`, which refuses when a reservation's
-//!   resource overlaps an operand; legacy scratch cleanup also preserves
-//!   trees holding a pbfhogg backup. Admission refuses a launch whose resources overlap a
-//!   reservation when either side writes.
+//!   A script-bench call's borrow and a write claim own no private paths
+//!   and are left unsynced (`store`).
+//! - **Mutations take a claim.** `guard` refuses a change whose operand overlaps
+//!   a reservation. Legacy scratch cleanup also preserves trees holding a
+//!   pbfhogg backup. Launch admission refuses conflicts when either side writes.
 //!
 //! A transaction flocks the store's serial lock to decide which leases
 //! can be admitted or reclaimed. A mutation or cleanup holds its own lease
@@ -34,14 +32,9 @@
 //! kept while any process can still use what it owns
 //! (`reference/bench-resources.md`).
 //!
-//! The layer covers reserved child launches,
-//! leftover scratch and verify output, worktrees, and the
-//! iterations of a script bench of any project, and the recursive removals
-//! of every configured directory such an iteration can sit under (any
-//! project's measured scratch trees, the ingest outputs the retired nidhogg
-//! commands left).
-//! brokkr's own fixed-name state files stay outside it, so a lease store problem never stops them; a broken
-//! store does keep those configured trees, which is the safe direction.
+//! The layer covers reserved launches, worktree removal, and `brokkr clean`
+//! across projects, including its fixed-name, configured and Cargo removals.
+//! An unestablished live reservation can keep any of those candidates.
 //!
 //! The guarantee is for cooperating brokkr processes of one user on one host
 //! sharing one `HOME` on a local filesystem with kernel `flock` semantics, the
@@ -57,6 +50,7 @@ mod iteration;
 mod iteration_tests;
 mod launch;
 mod paths;
+mod private_cleanup;
 mod store;
 pub(crate) use store::STORE_POLICIES;
 
@@ -74,33 +68,28 @@ pub(crate) use store::Access;
 use std::path::Path;
 use std::sync::OnceLock;
 
-/// Reclaim free leases with their private directories. Return one line for
-/// each lease kept, saying why (`brokkr clean` prints them).
-pub(crate) fn reclaim(console: &ConsoleSession) -> Vec<String> {
+/// Reclaim free leases with their private directories. Report reclamation
+/// failures and return whether there was anything to report.
+pub(crate) fn reclaim(console: &ConsoleSession) -> bool {
     let Some(store) = store() else {
-        // A home from another realm would not identify leases we can reclaim.
-        return Vec::new();
+        return false;
     };
     let scan = match store.transaction().and_then(|tx| tx.scan(console)) {
-        Ok((_, scan)) => scan,
-        Err(e) => return vec![format!("launch leases were not reclaimed: {e}")],
+        Ok((tx, scan)) => {
+            drop(tx);
+            scan
+        }
+        Err(e) => {
+            console.warn(&format!("launch leases were not reclaimed: {e}"));
+            return true;
+        }
     };
     let root = store.root();
-    let mut lines: Vec<String> = scan
-        .reservations
-        .iter()
-        .map(|r| match &r.retained {
-            None => format!(
-                "launch lease {} is still held by a running process; kept",
-                r.id
-            ),
-            Some(why) => format!(
-                "launch lease {} kept: {why}; {}",
-                r.id,
-                lease_removal(root, &r.id)
-            ),
-        })
-        .collect();
+    let mut lines: Vec<String> = scan.reservations.iter().filter_map(|r| {
+        r.retained.as_ref().map(|why| format!(
+            "launch lease {} kept: {why}", r.id
+        ))
+    }).collect();
     lines.extend(scan.unknown.iter().map(|(id, reason)| match reason {
         store::Unknown::PossiblyHeld(why) => unknown_lease_message(root, id, why),
         store::Unknown::Free(why) => format!(
@@ -115,7 +104,16 @@ pub(crate) fn reclaim(console: &ConsoleSession) -> Vec<String> {
             crate::output::path(&path)
         )
     }));
-    lines
+    for line in &lines {
+        console.warn(line);
+    }
+    if scan.reclaimed > 0 {
+        console.run_msg(&format!(
+            "reclaimed {}",
+            crate::output::count(scan.reclaimed, "launch lease")
+        ));
+    }
+    scan.reclaimed > 0 || !lines.is_empty()
 }
 
 fn lease_removal(root: &Path, id: &str) -> String {
