@@ -992,9 +992,10 @@ fn identity_of(
 
 /// This invocation's arguments (argv minus `argv[0]`), shell-quoted for display.
 fn current_invocation_args() -> String {
-    std::env::args_os()
+    crate::startup::argv()
+        .iter()
         .skip(1)
-        .map(|arg| shell_quote(&arg))
+        .map(|arg| shell_quote(arg))
         .collect::<Vec<_>>()
         .join(" ")
 }

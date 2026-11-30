@@ -6,7 +6,7 @@
 //! off-kill-path `/proc` collectors), `hung`, and `output` (the display-only
 //! libtest text parser and compact failure rendering). `harness_shim` isolates each
 //! cargo-launched harness and rustdoc stream; startup checks for its entry
-//! point first (`maybe_run_harness_shim`).
+//! point first (`run_harness_shim`).
 //!
 //! Every libtest lane reads the JSON event stream
 //! (`-Z unstable-options --format json`), so nightly is required.
@@ -45,6 +45,7 @@ pub(crate) use events::{
 #[cfg(test)]
 pub(crate) use harness_shim::is_session_dir_name;
 pub(crate) use harness_shim::{
+    RUNNER_ARG, RUSTDOC_LINK, ShimInvocation, run_invocation as run_harness_shim,
     scan_leftovers as scan_shim_leftovers, unavailable_on_host as shim_unavailable_on_host,
 };
 pub(crate) use hung::{format_hung_test, is_bare_status_line};
@@ -94,12 +95,6 @@ use procgroup::{
     clone_buffer, clone_hung, drain_stderr, drain_to_buffer, join_drains,
     spawn_cargo_process_group, spawn_direct_process_group,
 };
-
-/// Run as the harness shim when this process was launched as one; `None`
-/// otherwise. Checked before CLI parsing in `main`.
-pub(crate) fn maybe_run_harness_shim() -> Option<i32> {
-    harness_shim::maybe_run()
-}
 
 #[cfg(test)]
 #[path = "test_runner/tests.rs"]

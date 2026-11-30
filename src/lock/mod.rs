@@ -866,8 +866,6 @@ pub fn compile_lock_path() -> Result<PathBuf, DevError> {
     })
 }
 
-/// Capture `std::env::args()` minus `argv[0]`, shell-quoting any element that
-/// contains whitespace or a double-quote so the joined string is unambiguous.
 fn path_to_cstring(path: &std::path::Path) -> Result<std::ffi::CString, DevError> {
     use std::os::unix::ffi::OsStrExt;
 

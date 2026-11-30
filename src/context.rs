@@ -36,6 +36,7 @@ fn configured_tree() -> Option<crate::tree_policy::TreeTarget<'static>> {
 }
 
 /// Re-enter the invocation's hold without inventing a second lock label.
+/// Root discovery uses the same startup working directory as dispatch.
 pub(crate) fn reenter_command_lock() -> Result<lockfile::LockGuard, DevError> {
     let (project_root, build_root) = crate::project::detect_roots()?;
     acquire_cmd_lock(None, &project_root, &build_root, None)

@@ -85,7 +85,7 @@ impl ProbeContext {
         env: &[(&str, &str)],
         programs: impl IntoIterator<Item = &'a str>,
     ) -> Self {
-        let mut effective: BTreeMap<_, _> = std::env::vars_os().collect();
+        let mut effective = crate::startup::environment().clone();
         effective.extend(
             env.iter()
                 .map(|&(name, value)| (OsString::from(name), OsString::from(value))),

@@ -256,9 +256,10 @@ fn open_run_log_with(
     for failure in failures {
         crate::output::warn(&format!("{} run log retention: {failure}", kind.prefix()));
     }
-    let argv: Vec<String> = std::env::args().collect();
-    crate::output::detail(&format!("argv: {}", argv.join(" ")));
-    if let Ok(cwd) = std::env::current_dir() {
+    if let Some(argv) = crate::startup::cli_argv() {
+        crate::output::detail(&format!("argv: {}", argv.join(" ")));
+    }
+    if let Ok(cwd) = crate::startup::cwd() {
         crate::output::detail(&format!("cwd: {}", cwd.display()));
     }
 }

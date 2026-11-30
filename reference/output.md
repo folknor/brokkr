@@ -48,8 +48,9 @@ Reservation sends console messages to stderr, disables the status line
 and leaves stdout available for the report or program.
 
 The detached serve supervisor reserves stdout for readiness notifications
-before running the server. It sends its own notices to stderr. A child
-with inherited streams controls where it writes.
+as soon as startup recognises its private entry point. It sends its own
+notices to stderr, including errors in the entry path or flock descriptor.
+A child with inherited streams controls where it writes.
 
 ## Shutdown warnings
 
@@ -147,9 +148,10 @@ The child supervisor distinguishes wait failures from spawn failures. A
 failed wait keeps its operation, child PID and original cause. Bench and serve
 records use the rendered reason, and older sidecar rows still decode as text.
 
-The anchor is fixed once at startup. Before that, paths keep the spelling
-they were given unless absolute mode resolves them against the process cwd.
-The run log's header records the absolute invocation cwd.
+The anchor is fixed from the startup working directory and detected project
+root. Before that, paths keep the spelling they were given unless absolute
+mode resolves them against the process cwd. Run-log headers use the startup
+working directory and the validated public CLI argv.
 
 ## Command lines
 

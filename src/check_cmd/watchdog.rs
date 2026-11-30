@@ -603,9 +603,11 @@ fn backstop_exit() -> ! {
             let delay_ms = u64::try_from(ending.elapsed().as_millis()).unwrap_or(u64::MAX);
             // The command history requires a numeric elapsed time.
             let elapsed_ms = process_age_ms().unwrap_or_default().saturating_sub(delay_ms);
-            let raw_args: Vec<String> = std::env::args().skip(1).collect();
+            let raw_args = crate::startup::cli_argv()
+                .and_then(|argv| argv.get(1..))
+                .unwrap_or_default();
             crate::history_cmd::record_history(
-                &raw_args,
+                raw_args,
                 ended_at,
                 elapsed_ms,
                 WATCHDOG_EXIT_CODE,

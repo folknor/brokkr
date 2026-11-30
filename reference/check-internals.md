@@ -493,7 +493,8 @@ deadline between sweeps.
 At expiry, the backstop sends its final notice on a worker and gives tree
 restoration and history recording a shared 5s cleanup window. The procfs
 reads that estimate process age for the history row run on that cleanup
-worker, inside the window, so a stall there costs the row, not the exit. It
+worker, inside the window, so a stall there costs the row, not the exit.
+The backstop uses the same validated startup argv as normal history. It
 then exits with status 124 through `_exit`, bypassing exit hooks and
 standard stream flushes. A console or journal write still blocked at that
 point is abandoned, not awaited, and can be lost.

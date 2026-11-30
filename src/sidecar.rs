@@ -1557,7 +1557,7 @@ impl SidecarFifo {
         true
     }
 
-    /// The FIFO path to pass to a child without recoding it.
+    /// The child environment takes an OS path, including non-UTF-8 bytes.
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }

@@ -111,6 +111,9 @@ streams and sink ends. Its per-line limit, `max_fifo_line_bytes` in
 rule is the contract. `drain_after_exit` and `drain_final` run the
 post-exit drains under their byte budgets.
 
+The FIFO getter returns a native path. The runner sends its filesystem
+bytes in the child environment, including any non-UTF-8 bytes.
+
 A sidecar run is `supervise_sidecar`, which samples and drains until the
 child ends and hands back an `OpenCapture`, then `OpenCapture::finish`,
 which closes the capture into a `SidecarRunResult`. `OpenCapture` owns the

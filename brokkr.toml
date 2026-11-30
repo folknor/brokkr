@@ -153,6 +153,26 @@ pattern = '\.display\(\)\s*\.to_string\(\)'
 paths = ["src/runnables.rs","src/main_parts/bootstrap.rs"]
 message = "pass the path directly or validate UTF-8 at the text boundary"
 
+# The main binary shares its argv and bulk environment reads. Standalone
+# binaries and test fixtures have their own process entry points.
+[[textlint]]
+name = "startup-arguments-and-environment-use-snapshot"
+pattern = '\benv\s*::\s*(?:args(?:_os)?|vars(?:_os)?)\s*\('
+paths = ["src/**/*.rs"]
+exclude = ["src/startup.rs", "src/bin/**/*.rs", "src/bench/runner/run_tests.rs"]
+region = "code"
+test_code = "skip"
+message = "read process arguments and environment snapshots through crate::startup"
+
+# Project detection, command setup and run-log headers use the same cwd.
+[[textlint]]
+name = "startup-working-directory-use-snapshot"
+pattern = '\benv\s*::\s*current_dir\s*\('
+paths = ["src/main_parts/**/*.rs", "src/project.rs", "src/context.rs", "src/run_log.rs"]
+region = "code"
+test_code = "skip"
+message = "read the invocation working directory through crate::startup"
+
 # The toolchain probe has one owner, which caches it per invocation. The guard
 # binary's argument classifier recognises the flag; it never runs it.
 [[textlint]]

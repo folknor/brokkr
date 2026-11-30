@@ -107,7 +107,7 @@ fn live_harness(harness: &Harness, on_error: impl FnOnce(io::Error)) -> bool {
 }
 
 /// The argv marker cargo's runner invocation carries.
-pub(super) const RUNNER_ARG: &str = "__brokkr_harness_shim";
+pub(crate) const RUNNER_ARG: &str = "__brokkr_harness_shim";
 
 /// The handshake's role byte: a test harness cargo launched as its runner, or
 /// the rustdoc entry point.
@@ -122,7 +122,7 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_ADMISSIONS: usize = 8;
 
 /// The name the rustdoc entry point is linked under; `argv[0]` selects it.
-const RUSTDOC_LINK: &str = "rustdoc-shim";
+pub(crate) const RUSTDOC_LINK: &str = "rustdoc-shim";
 const SOCKET_NAME: &str = "socket";
 
 /// This process's executable as cargo should exec it: `/proc/<pid>/exe`, not
@@ -1620,35 +1620,30 @@ fn recv_verdict(stream: &UnixStream) -> io::Result<Verdict> {
     }
 }
 
-/// Run as the shim when invoked as one: `argv[1]` is [`RUNNER_ARG`] (cargo's
-/// runner) or `argv[0]` is the rustdoc link. `None` means this is an ordinary
-/// brokkr invocation. Only returns at all when the exec failed.
+#[derive(Clone, Copy)]
+pub(crate) enum ShimInvocation<'a> {
+    Harness(&'a [OsString]),
+    Rustdoc(&'a [OsString]),
+}
+
+/// Run the private invocation selected at startup. A successful exec
+/// replaces the shim. Otherwise return its decline or failure status.
 #[allow(clippy::print_stderr)] // Subprocess protocol error; the parent owns operator rendering.
-pub(crate) fn maybe_run() -> Option<i32> {
-    let mut args = std::env::args_os();
-    let invoked = args.next()?;
-    let (role, command) = if Path::new(&invoked)
-        .file_name()
-        .is_some_and(|n| n.to_str() == Some(RUSTDOC_LINK))
-    {
-        let mut all = vec!["rustdoc".into()];
-        all.extend(args);
-        (ROLE_RUSTDOC, all)
-    } else {
-        if args.next()?.to_str()? != RUNNER_ARG {
-            return None;
+pub(crate) fn run_invocation(invocation: ShimInvocation<'_>) -> i32 {
+    let end = match invocation {
+        ShimInvocation::Harness(args) => run_shim(ROLE_HARNESS, args, true),
+        ShimInvocation::Rustdoc(args) => {
+            let mut command = vec!["rustdoc".into()];
+            command.extend_from_slice(args);
+            // Version probes need their original stdout and never connect.
+            run_shim(ROLE_RUSTDOC, &command, rustdoc_runs_doctests(args))
         }
-        (ROLE_HARNESS, args.collect())
     };
-    // A rustdoc invocation that runs no doctests (a version probe, say) has
-    // no stream to isolate - its stdout is cargo's answer - so it never asks
-    // for a pipe, and a strict session never sees it to refuse it.
-    let runs_doctests = role != ROLE_RUSTDOC || rustdoc_runs_doctests(&command[1..]);
-    match run_shim(role, &command, runs_doctests) {
-        ShimEnd::Declined => Some(0),
+    match end {
+        ShimEnd::Declined => 0,
         ShimEnd::Failed(error) => {
             eprintln!("brokkr harness shim: {error}");
-            Some(1)
+            1
         }
     }
 }
@@ -1660,7 +1655,7 @@ pub(crate) fn maybe_run() -> Option<i32> {
 /// past a strict session. The file is read by name and unbounded on purpose:
 /// rustdoc reads the same path next, so a FIFO or huge file would hold it up
 /// just the same, and the shim adds no hazard of its own.
-fn rustdoc_runs_doctests(args: &[std::ffi::OsString]) -> bool {
+fn rustdoc_runs_doctests(args: &[OsString]) -> bool {
     args.iter().any(|arg| {
         let bytes = arg.as_bytes();
         if bytes == b"--test" {
@@ -1669,7 +1664,7 @@ fn rustdoc_runs_doctests(args: &[std::ffi::OsString]) -> bool {
         let Some(path) = bytes.strip_prefix(b"@") else {
             return false;
         };
-        fs::read(std::ffi::OsStr::from_bytes(path)).map_or(true, |content| {
+        fs::read(OsStr::from_bytes(path)).map_or(true, |content| {
             content.split(|b| *b == b'\n').any(|line| line == b"--test")
         })
     })
@@ -1694,24 +1689,26 @@ enum ShimEnd {
 /// refusal, end the shim here instead, without the exec. A listener that died
 /// mid-run, an admission worker that panicked or an interrupted receive would
 /// otherwise run a harness ahead of the gate.
-fn run_shim(role: u8, args: &[std::ffi::OsString], handshake: bool) -> ShimEnd {
+fn run_shim(role: u8, args: &[OsString], handshake: bool) -> ShimEnd {
     let Some((program, rest)) = args.split_first() else {
         return ShimEnd::Failed(io::Error::other("missing harness program"));
     };
-    let strict = std::env::var_os(HARNESS_STRICT_ENV).is_some();
-    let gated = std::env::var_os(HARNESS_GATED_ENV).is_some();
+    let environment = crate::startup::environment();
+    let value = |key: &str| environment.get(OsStr::new(key));
+    let strict = value(HARNESS_STRICT_ENV).is_some();
+    let gated = value(HARNESS_GATED_ENV).is_some();
     // A harness names the executable cargo asked it to run; a rustdoc names
     // the package directory cargo runs it for (cargo's own environment for
     // the doctest invocation), which a derived carrier admits it by.
     let named = if role == ROLE_RUSTDOC {
-        std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default()
+        value("CARGO_MANIFEST_DIR").map_or(OsStr::new(""), OsString::as_os_str)
     } else {
-        program.clone()
+        program.as_os_str()
     };
     let verdict = if handshake {
-        std::env::var_os(HARNESS_SOCKET_ENV)
+        value(HARNESS_SOCKET_ENV)
             .ok_or_else(|| io::Error::other("no harness session in the environment"))
-            .and_then(|socket| UnixStream::connect(Path::new(&socket)))
+            .and_then(UnixStream::connect)
             .and_then(|stream| {
                 send_hello(&stream, role, named.as_bytes())?;
                 recv_verdict(&stream)
@@ -1745,14 +1742,14 @@ fn run_shim(role: u8, args: &[std::ffi::OsString], handshake: bool) -> ShimEnd {
         Err(_) => {}
     }
     let mut cmd = Command::new(program);
-    cmd.args(rest);
+    cmd.args(rest).env_clear().envs(environment);
     // What steers cargo and rustdoc at this run's shim goes no further than
     // the program cargo meant to run: a test that runs cargo or rustdoc gets
     // the toolchain's own.
     for name in HARNESS_EXEC_UNSET {
         cmd.env_remove(name);
     }
-    for (key, value) in std::env::vars_os() {
+    for (key, value) in environment {
         let is_runner = key
             .to_str()
             .is_some_and(|k| k.starts_with(RUNNER_ENV_PREFIX) && k.ends_with(RUNNER_ENV_SUFFIX));

@@ -911,7 +911,7 @@ fn run_nextest_engine(
             np.version_env_vars.clone(),
             &np.test_list,
             &np.profile,
-            std::env::args().collect(),
+            crate::startup::cli_argv().unwrap_or_default().to_vec(),
             // The engine's signal handling is process-global and permanent;
             // a unit test that drives a real engine run must not leave it in
             // the test binary.

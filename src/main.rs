@@ -86,6 +86,7 @@ mod sidecar;
 mod sidecar_cmd;
 mod sidecar_fmt;
 mod sluggrs;
+mod startup;
 mod stray;
 mod target_namespace;
 mod target_platform;

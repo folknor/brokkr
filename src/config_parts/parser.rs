@@ -2743,7 +2743,10 @@ fn validate_polygon_name(name: &str) -> Result<(), String> {
 /// name, unredacted: a script-bench run's captured environment, which the
 /// caller redacts before storing it.
 pub fn captured_env_map(config: &DevConfig) -> std::collections::BTreeMap<String, String> {
-    capture_env_entries(std::env::vars_os(), &config.capture_env)
+    let vars = crate::startup::environment()
+        .iter()
+        .map(|(name, value)| (name.clone(), value.clone()));
+    capture_env_entries(vars, &config.capture_env)
 }
 
 fn capture_env_entries(

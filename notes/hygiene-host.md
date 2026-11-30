@@ -15,11 +15,17 @@ Findings from the hygiene hunt: values with more than one owner, and assumptions
    and they are never deduplicated through git history. Carry the context
    inline instead.
 
-## HOST-006 - Startup OS inputs are captured in several places
+## HOST-006 - Startup still mutates the process environment
 
-Sites: `src/main_parts/bootstrap.rs`, `src/project.rs`, `src/context.rs`, `src/check_cmd/watchdog.rs`, `src/run_log.rs`, `src/sidecar.rs`, `src/utf8_path.rs`.
-Project detection, setup, the CLI parser, watchdog history and log headers each obtain cwd or argv. The launcher keeps OS bytes, but the FIFO path getter refuses non-UTF-8. Run-env scrubbing relies on an unsafe early environment mutation with a single-threaded ordering assumption. A recognised serve-supervisor marker with a missing or malformed descriptor returns `None` and falls into public CLI parsing, losing the protocol error. For the panic itself see `bugs.md` (non-UTF-8 argv and env).
-Enforcement: capture `args_os`, the environment and cwd once into a startup context. A lint restricting ambient argv and env access to the adapter. Parse the invocation mode once.
+Sites: `src/main_parts/bootstrap.rs`, `src/startup.rs`, `src/check_cmd/nextest_lane.rs`.
+Inherited run-env scrubbing and audit probe overrides still mutate the
+environment before workers start. Single-key reads and implicit child
+inheritance still use the process environment. In particular, the embedded
+nextest engine builds its own commands and its Cargo environment overlay
+cannot remove an inherited key.
+Enforcement: pass startup environment values to remaining readers and make
+every launch path accept the effective environment, including removals,
+before retiring the early process mutations.
 Reported by: config-cli-startup, host-fs-output, lock.
 
 ## HOST-007 - Nextest libdirs and Cargo JSON paths lose non-UTF-8 bytes

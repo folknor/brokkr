@@ -47,10 +47,9 @@ pbfhogg uses script benches and generic commands (`docs/projects/pbfhogg.md`).
 
 ## Location
 
-brokkr looks for `brokkr.toml` in the working directory, or failing that in
-its **immediate parent**. It looks one level up, never all the way to the
-filesystem root. A deeper search would silently attach to a stray
-`brokkr.toml` in a home directory or to an unrelated enclosing project.
+brokkr looks for `brokkr.toml` in the working directory it records at
+startup, then in its **immediate parent**. A deeper search could attach to
+a stray `brokkr.toml` in a home directory or an unrelated enclosing project.
 
 If a candidate's metadata lookup fails with an error such as a symbolic
 link loop, brokkr warns on stderr and continues the search. A missing

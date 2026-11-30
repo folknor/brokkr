@@ -8,8 +8,10 @@ use crate::output::duration_ms;
 use crate::project::Project;
 use crate::{
     check_cmd, cli, config, context, deps, history_cmd, man, output, project, runnables, shutdown,
-    test_runner, wc,
+    startup, test_runner, wc,
 };
+use std::ffi::OsString;
+use std::path::Path;
 use std::time::{Instant, SystemTime};
 
 /// Parse argv, with subcommands that don't apply to the detected project
@@ -32,12 +34,7 @@ use std::time::{Instant, SystemTime};
 /// an unreadable cwd - leaves the full command list visible rather than
 /// hiding commands on the strength of a guess. A `brokkr.toml` so broken that
 /// the project is unknown must not also cost the user their `--help`.
-///
-/// Retains the exact argv for script-bench provenance after clap accepts it.
-fn parse_cli(
-    project: Option<&Project>,
-    raw_argv: Vec<String>,
-) -> (Cli, cli::CommandId, crate::db::RunInvocation) {
+fn parse_cli(project: Option<&Project>, raw_argv: &[String]) -> (Cli, cli::CommandId) {
     let mut cmd = <Cli as clap::CommandFactory>::command();
     let names: Vec<String> = cmd
         .get_subcommands()
@@ -68,7 +65,7 @@ fn parse_cli(
         });
     }
 
-    let matches = match cmd.try_get_matches_from_mut(raw_argv.clone()) {
+    let matches = match cmd.try_get_matches_from_mut(raw_argv.iter().map(String::as_str)) {
         Ok(matches) => matches,
         Err(e) => e.exit(),
     };
@@ -104,11 +101,36 @@ fn parse_cli(
         )
         .exit();
     }
-    (
-        cli,
-        command_id,
-        crate::db::RunInvocation::from_argv(raw_argv),
-    )
+    (cli, command_id)
+}
+
+enum InvocationMode<'a> {
+    Harness(test_runner::ShimInvocation<'a>),
+    ServeSupervisor(&'a [OsString]),
+    Version,
+    Cli,
+}
+
+impl<'a> InvocationMode<'a> {
+    fn from_argv(argv: &'a [OsString]) -> Self {
+        let Some((program, args)) = argv.split_first() else {
+            return Self::Cli;
+        };
+        if Path::new(program)
+            .file_name()
+            .is_some_and(|name| name == test_runner::RUSTDOC_LINK)
+        {
+            return Self::Harness(test_runner::ShimInvocation::Rustdoc(args));
+        }
+        match args {
+            [flag, rest @ ..] if flag == test_runner::RUNNER_ARG => {
+                Self::Harness(test_runner::ShimInvocation::Harness(rest))
+            }
+            [flag, rest @ ..] if flag == crate::serve::SUPERVISOR_ARG => Self::ServeSupervisor(rest),
+            [flag] if flag == "--version" || flag == "-V" => Self::Version,
+            _ => Self::Cli,
+        }
+    }
 }
 
 /// Clear invocation-specific environment at command startup.
@@ -123,39 +145,36 @@ fn shed_inherited_run_env() {
 }
 
 pub(crate) fn main() {
-    if let Some(code) = test_runner::maybe_run_harness_shim() {
-        std::process::exit(code);
+    match InvocationMode::from_argv(startup::argv()) {
+        InvocationMode::Harness(invocation) => {
+            std::process::exit(test_runner::run_harness_shim(invocation));
+        }
+        InvocationMode::ServeSupervisor(args) => {
+            std::process::exit(crate::serve::run_supervisor(args));
+        }
+        // The banner skips project detection and history. It warns on a
+        // stdout failure without changing its documented exit status.
+        InvocationMode::Version => {
+            shed_inherited_run_env();
+            crate::version_cmd::print_version();
+            std::process::exit(EXIT_SUCCESS);
+        }
+        InvocationMode::Cli => run_cli(),
     }
-    // A `brokkr serve` supervisor is no command: it skips detection, parsing,
-    // history and every lock (`crate::serve::supervisor`).
-    if let Some(code) = crate::serve::maybe_run_supervisor() {
-        std::process::exit(code);
-    }
+}
+
+fn run_cli() {
     shed_inherited_run_env();
-    let raw_argv: Vec<_> = std::env::args_os().collect();
-    // The version banner needs no project, no config beyond the user-wide
-    // results server, and no history row: answered before any of them.
-    // Its documented exit status is zero. The banner writer warns on a
-    // stdout failure without changing that status.
-    if matches!(raw_argv.as_slice(), [_, flag] if flag == "--version" || flag == "-V") {
-        crate::version_cmd::print_version();
-        std::process::exit(EXIT_SUCCESS);
-    }
     // The CLI and its history use UTF-8. Validate before any downstream
-    // consumer can iterate the original process arguments as strings.
-    let raw_argv = match raw_argv
-        .into_iter()
-        .map(std::ffi::OsString::into_string)
-        .collect::<Result<Vec<_>, _>>()
-    {
-        Ok(argv) => argv,
-        Err(_) => clap::Error::raw(
+    // consumer uses the shared text arguments.
+    let Some(raw_argv) = startup::cli_argv() else {
+        clap::Error::raw(
             clap::error::ErrorKind::InvalidUtf8,
             "command-line arguments must be valid UTF-8",
         )
-        .exit(),
+        .exit();
     };
-    let raw_args = raw_argv.iter().skip(1).cloned().collect::<Vec<_>>();
+    let raw_args = raw_argv.get(1..).unwrap_or_default();
     let start = Instant::now();
 
     // Resolve the project once for help filtering, the toolchain setting, command
@@ -174,13 +193,12 @@ pub(crate) fn main() {
         Ok(detection) => (detection, None),
         Err(error) => (None, Some(error)),
     };
-    if let Ok(cwd) = std::env::current_dir() {
-        let root = detection
-            .as_ref()
-            .map_or(cwd.as_path(), |d| d.project_root.as_path());
-        output::set_path_anchor(&cwd, root);
+    if let Ok(cwd) = startup::cwd() {
+        let root = detection.as_ref().map_or(cwd, |d| d.project_root.as_path());
+        output::set_path_anchor(cwd, root);
     }
-    let (cli, command_id, invocation) = parse_cli(detection.as_ref().map(|d| &d.project), raw_argv);
+    let (cli, command_id) = parse_cli(detection.as_ref().map(|d| &d.project), raw_argv);
+    let invocation = crate::db::RunInvocation::from_argv(raw_argv.to_vec());
     cli::set_invocation(command_id);
     if command_id.spec().reserves_stdout(&cli.command) {
         output::reserve_stdout();
@@ -208,6 +226,8 @@ pub(crate) fn main() {
         }
         _ => None,
     };
+    // Freeze the bulk environment before any worker or child consumes it.
+    startup::environment();
 
     // Lead our own process group before spawning anything or acquiring the
     // lock, so brokkr's internal `kill(-pgid, ...)` sweeps can't escape upward
@@ -252,7 +272,7 @@ pub(crate) fn main() {
 
     if let Some(ended_at) = ended_at {
         history_cmd::record_history(
-            &raw_args,
+            raw_args,
             ended_at,
             elapsed_ms,
             verdict.code(),
@@ -307,12 +327,12 @@ pub(super) fn require_detection(
     match detection {
         Some(detection) => Ok(detection),
         None => {
-            let cwd = std::env::current_dir().map_err(|e| {
+            let cwd = startup::cwd().map_err(|e| {
                 DevError::Config(format!("cannot determine current directory: {e}"))
             })?;
             Err(DevError::Config(format!(
                 "no brokkr.toml found in {} or its parent directory",
-                output::path(&cwd)
+                output::path(cwd)
             )))
         }
     }
@@ -341,7 +361,7 @@ pub(super) fn run_install(
 ) -> Result<(), DevError> {
     let (bin_cfg, build_root) = match detection {
         Some(d) => (d.config.bin.as_ref(), d.build_root.as_path().to_path_buf()),
-        None => (None, std::env::current_dir()?),
+        None => (None, startup::cwd()?.to_path_buf()),
     };
     let steps = detection.map(|d| crate::install_step::Steps {
         steps: &d.config.install_steps,
@@ -373,8 +393,7 @@ pub(super) fn run_wc(
     match detection {
         Some(d) => wc::run(d.build_root.as_path(), threshold),
         None => {
-            let cwd = std::env::current_dir()?;
-            wc::run(&cwd, threshold)
+            wc::run(startup::cwd()?, threshold)
         }
     }
 }
@@ -415,7 +434,7 @@ pub(super) fn run_program(
     let Some(commit) = commit else {
         let (bin_cfg, project_root) = match detection {
             Some(d) => (d.config.bin.as_ref(), d.build_root.as_path().to_path_buf()),
-            None => (None, std::env::current_dir()?),
+            None => (None, startup::cwd()?.to_path_buf()),
         };
         return launch(&project_root, &project_root, bin_cfg);
     };
@@ -1007,7 +1026,7 @@ pub(super) fn run_deps(
                 .map(|c| c.workspace_dep_ignore.clone())
                 .unwrap_or_default(),
         ),
-        None => (std::env::current_dir()?, Vec::new()),
+        None => (startup::cwd()?.to_path_buf(), Vec::new()),
     };
     let _lock = context::reenter_command_lock()?;
     deps::run(

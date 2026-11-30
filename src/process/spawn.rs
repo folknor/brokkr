@@ -66,7 +66,10 @@ impl FullEnv {
     }
 
     pub(crate) fn inherited() -> Self {
-        std::env::vars_os().collect()
+        Self {
+            values: crate::startup::environment().clone(),
+            ..Self::default()
+        }
     }
 
     /// Give the child spawned from this map its own launch cohort and the

@@ -292,7 +292,7 @@ pub(super) fn run(
         Command::Install(cli::InstallCmd { names: true, .. }) => {
             let (bin_cfg, build_root) = match detection {
                 Some(d) => (d.config.bin.as_ref(), d.build_root.as_path().to_path_buf()),
-                None => (None, std::env::current_dir()?),
+                None => (None, crate::startup::cwd()?.to_path_buf()),
             };
             runnables::cmd_install_names(&build_root, bin_cfg)
         }

@@ -190,9 +190,9 @@ impl BuildRoot {
 
 /// Mint both roots explicitly when a command permits an unconfigured checkout.
 pub(crate) fn detect_roots() -> Result<(ProjectRoot, BuildRoot), DevError> {
-    let cwd = std::env::current_dir()?;
-    let state = find_config_dir(&cwd).unwrap_or_else(|| cwd.clone());
-    Ok((ProjectRoot(state), BuildRoot::live(cwd)))
+    let cwd = crate::startup::cwd()?;
+    let state = find_config_dir(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    Ok((ProjectRoot(state), BuildRoot::live(cwd.to_path_buf())))
 }
 
 /// A resolved project: its identity, shared and project-specific config, and
@@ -267,12 +267,12 @@ fn find_config_dir_with(
 pub(crate) fn detect_optional(
     skipped: impl FnMut(PathBuf, std::io::Error),
 ) -> Result<Option<Detection>, DevError> {
-    let cwd = std::env::current_dir()
+    let cwd = crate::startup::cwd()
         .map_err(|e| DevError::Config(format!("cannot determine current directory: {e}")))?;
-    let Some(config_dir) = find_config_dir_with(&cwd, skipped) else {
+    let Some(config_dir) = find_config_dir_with(cwd, skipped) else {
         return Ok(None);
     };
-    let mut detection = Detection::load(config_dir, cwd)?;
+    let mut detection = Detection::load(config_dir, cwd.to_path_buf())?;
     detection._cargo_env = Some(crate::cargo_env::Invocation::activate(
         &detection.config.cargo_env,
     ));

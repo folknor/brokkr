@@ -24,6 +24,7 @@
 //! 5. Sweep the generation's remaining carriers, finish the log, record
 //!    the ending, and exit, freeing the flock.
 
+use std::ffi::OsString;
 use std::io::{PipeWriter, Read as _};
 use std::os::fd::{AsRawFd as _, RawFd};
 use std::path::{Path, PathBuf};
@@ -35,29 +36,32 @@ use super::log::Pump;
 use super::registry::{self, Phase, State};
 
 /// `argv[1]` of a supervisor invocation. Not a word any command takes.
-pub(super) const SUPERVISOR_ARG: &str = "--brokkr-serve-supervisor";
+pub(crate) const SUPERVISOR_ARG: &str = "--brokkr-serve-supervisor";
 pub(super) const EXIT_FILE: &str = "exit.json";
 
-/// Run as the supervisor when invoked as one; `None` for any other
-/// invocation. Returns the process exit code.
-pub(crate) fn maybe_run() -> Option<i32> {
-    let mut args = std::env::args_os().skip(1);
-    if args.next()?.to_str()? != SUPERVISOR_ARG {
-        return None;
-    }
-    let entry = std::path::PathBuf::from(args.next()?);
-    let fd: RawFd = args.next()?.to_str()?.parse().ok()?;
+/// A recognised supervisor marker owns its errors, including malformed
+/// protocol arguments. Reserve stdout before validating the descriptor.
+pub(crate) fn run_invocation(args: &[OsString]) -> i32 {
     // Stdout is a one-byte notification pipe when readiness was requested.
     // The common output renderer sends all supervisor diagnostics, including
     // the server's ending notice, to stderr.
     output::reserve_stdout();
-    Some(match run(&entry, fd) {
+    let result = match args {
+        [entry, fd] => fd
+            .to_str()
+            .and_then(|fd| fd.parse::<RawFd>().ok())
+            .filter(|&fd| fd >= 0)
+            .ok_or_else(|| "invalid serve supervisor flock descriptor".to_owned())
+            .and_then(|fd| run(Path::new(entry), fd)),
+        _ => Err("serve supervisor requires an entry path and flock descriptor".to_owned()),
+    };
+    match result {
         Ok(()) => 0,
         Err(message) => {
             output::error(&message);
             1
         }
-    })
+    }
 }
 
 fn run(entry: &Path, fd: RawFd) -> Result<(), String> {

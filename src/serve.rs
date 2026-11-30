@@ -52,7 +52,7 @@ mod log;
 mod registry;
 mod supervisor;
 
-pub(crate) use supervisor::maybe_run as maybe_run_supervisor;
+pub(crate) use supervisor::{SUPERVISOR_ARG, run_invocation as run_supervisor};
 
 use carriers::{Carrier, Scan};
 #[cfg(test)]
@@ -1088,7 +1088,7 @@ fn prepare_supervisor(
         .open(generation.join(log::STATUS))
         .map_err(io("cannot create the serve supervisor log"))?;
     let mut cmd = crate::process::spawn::ChildPolicy::plain_command(&exe);
-    cmd.arg(supervisor::SUPERVISOR_ARG)
+    cmd.arg(SUPERVISOR_ARG)
         .arg(registry::lock_path(dir, token))
         .current_dir(dir)
         .env_remove(SERVE_ENV)

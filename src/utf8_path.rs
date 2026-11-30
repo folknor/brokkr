@@ -1,4 +1,5 @@
 //! Consistent conversions for paths passed to tools that require UTF-8 argv.
+//! Pass a native path directly when an argument or environment API accepts it.
 
 use std::path::Path;
 
