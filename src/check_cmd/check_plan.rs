@@ -167,9 +167,10 @@ impl PhaseSchedule {
 /// Plan one check run. Announcements are made through `narrate` in the order
 /// they are decided; an error returns after whatever was already said.
 #[allow(clippy::too_many_lines)]
-pub(crate) fn plan_check<'a>(
+fn plan_check<'a>(
     console: &ConsoleSession,
     i: &PlanInputs<'a>,
+    tree: &LazyTree<'_>,
     narrate: &Narrator,
 ) -> Result<CheckPlan<'a>, DevError> {
     let gate_name = resolve_gate_profile(i.gate, i.test_cfg)?;
@@ -308,14 +309,12 @@ pub(crate) fn plan_check<'a>(
     // never look like a full one in the log.
     announce_skipped_phases(console, skip_phases, narrate);
 
-    // On top of that, a tree whose only uncommitted change is markdown gets
-    // the prose-only shortcut: the conventions still apply to prose, but
-    // nothing that was just edited can have changed how the code builds.
+    // The prose-only shortcut keeps conventions in the markdown edit loop.
     // Anything that shapes or demands the build waives the shortcut. A profile
     // covers `--gate` and `certifies` too: both imply one is in effect.
     let shaped = adhoc || !i.packages.is_empty() || !i.extra_args.is_empty();
     let waived = i.force_rust || shaped || profile_label.is_some();
-    let prose_skips = prose_only_skips(console, i.project_root, waived, narrate);
+    let prose_skips = prose_only_skips(console, i.project_root, tree, waived, narrate)?;
     let mut schedule = PhaseSchedule::new(skip_phases, &prose_skips, claim);
 
     // Which lanes each phase is eligible to attempt, with which packages:
@@ -416,11 +415,12 @@ pub(crate) fn cmd_check_audit(
     };
 
     let narrate = Narrator::collecting();
+    let tree = LazyTree::new(root);
     let planned = match policy_block {
         Some(reason) => Err(DevError::Refused(format!(
             "tree policy could not be applied by audit: {reason}"
         ))),
-        None => plan_check(console, plan_inputs, &narrate),
+        None => plan_check(console, plan_inputs, &tree, &narrate),
     };
     let narration = narrate.into_lines();
     match planned {
@@ -456,8 +456,8 @@ pub(crate) fn cmd_check_audit(
         }
     }
 
-    let mut paths = AuditPaths::new(root);
-    let textlint = audit_path_selectors(console, &mut paths, a, &mut findings)?;
+    let paths = AuditPaths(&tree);
+    let textlint = audit_path_selectors(console, &paths, a, &mut findings)?;
     for line in textlint_count_lines(&textlint) {
         console.run_msg(&line);
     }
@@ -511,48 +511,29 @@ fn audit_branch<T>(
 /// Share the Git inventory and each presence observation across selectors.
 /// Each branch supplies its positive selector so an excluded file can still
 /// keep the glob that picked it live.
-struct AuditPaths<'a> {
-    root: &'a Path,
-    inventory: std::cell::OnceCell<Result<Vec<PathBuf>, std::sync::Arc<DevError>>>,
-    presence: std::collections::HashMap<PathBuf, Result<bool, std::sync::Arc<DevError>>>,
-}
+struct AuditPaths<'a>(&'a LazyTree<'a>);
 
-impl<'a> AuditPaths<'a> {
-    fn new(root: &'a Path) -> Self {
-        Self { root, inventory: std::cell::OnceCell::new(), presence: std::collections::HashMap::new() }
-    }
-
+impl AuditPaths<'_> {
     fn present(
-        &mut self,
+        &self,
         console: &ConsoleSession,
         interested: impl Fn(&Path) -> bool,
     ) -> Result<Vec<PathBuf>, DevError> {
-        let files = self.inventory.get_or_init(|| {
-            crate::gremlins::tracked_files(console, self.root).map_err(std::sync::Arc::new)
-        });
-        let files = files.as_ref().map_err(DevError::from_shared)?;
+        let tree = self.0.get(console)?;
         let mut present = Vec::new();
-        for rel in files.iter().filter(|path| interested(path)) {
+        for rel in tree.files().iter().filter(|path| interested(path)) {
             if crate::shutdown::should_unwind() {
                 return Err(DevError::Interrupted);
             }
-            let observed = self.presence.entry(rel.clone()).or_insert_with(|| {
-                let path = self.root.join(rel);
-                audit_path_presence(&path).map_err(|source| {
-                    std::sync::Arc::new(DevError::io_at("cannot check existence of", &path, source))
-                })
-            });
-            match observed {
-                Ok(true) => present.push(rel.clone()),
-                Ok(false) => {}
-                Err(error) => return Err(DevError::from_shared(error)),
+            if tree.presence(rel)? {
+                present.push(rel.clone());
             }
         }
         Ok(present)
     }
 
     fn matching(
-        &mut self,
+        &self,
         console: &ConsoleSession,
         matcher: &globset::GlobSet,
     ) -> Result<Vec<PathBuf>, DevError> {
@@ -573,7 +554,7 @@ fn audit_path_presence(path: &Path) -> std::io::Result<bool> {
 
 fn audit_path_selectors(
     console: &ConsoleSession,
-    paths: &mut AuditPaths<'_>,
+    paths: &AuditPaths<'_>,
     a: &AuditInputs<'_>,
     findings: &mut Vec<String>,
 ) -> Result<Vec<crate::textlint::Selection>, DevError> {
@@ -946,11 +927,14 @@ sweeps = ["b"]
     #[test]
     fn audit_presence_only_probes_candidates_and_keeps_an_unknown_local() {
         let console = &crate::output::ConsoleSession::new();
-        let root = crate::test_scratch::scratch("check_plan", "audit_presence");
+        let root = crate::scope::test_git_tree(console, "check_plan", "audit_presence");
         std::fs::write(root.join("present.rs"), b"").unwrap();
         std::os::unix::fs::symlink("loop.txt", root.join("loop.txt")).unwrap();
-        let mut paths = AuditPaths::new(&root);
-        paths.inventory.set(Ok(["loop.txt", "missing.rs", "present.rs"].map(PathBuf::from).into())).unwrap();
+        std::fs::write(root.join("missing.rs"), b"").unwrap();
+        crate::git::run(console, &root, "add", ["add", "--force", "--", "missing.rs"]).unwrap();
+        std::fs::remove_file(root.join("missing.rs")).unwrap();
+        let tree = LazyTree::new(&root);
+        let paths = AuditPaths(&tree);
 
         let mut findings = Vec::new();
         let rust_globs = crate::globs::build_set(&["*.rs".into()], "paths").unwrap();
@@ -959,7 +943,6 @@ sweeps = ["b"]
         })
         .unwrap();
         assert_eq!(rust, Some(vec![PathBuf::from("present.rs")]));
-        assert_eq!(paths.presence.len(), 2);
         assert!(findings.is_empty());
 
         let text_globs = crate::globs::build_set(&["*.txt".into()], "paths").unwrap();
@@ -970,7 +953,6 @@ sweeps = ["b"]
         assert!(text.is_none());
         assert_eq!(findings.len(), 1);
         assert!(findings[0].contains("text paths") && findings[0].contains("loop.txt"));
-        assert_eq!(paths.presence.len(), 3);
         let first = paths.matching(console, &text_globs).unwrap_err();
         let second = paths.matching(console, &text_globs).unwrap_err();
         assert!(std::ptr::eq(first.original(), second.original()));
@@ -986,12 +968,12 @@ sweeps = ["b"]
     fn audit_inventory_failure_leaves_independent_findings_available() {
         let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("check_plan", "audit_walk_failure");
-        let mut paths = AuditPaths::new(&root);
+        let absent_root = root.join("absent");
+        let tree = LazyTree::new(&absent_root);
+        let paths = AuditPaths(&tree);
         let mut findings = Vec::new();
         let empty = crate::globs::build_set(&[], "paths").unwrap();
         assert!(paths.matching(console, &empty).unwrap().is_empty());
-        assert!(paths.inventory.get().is_none());
-        paths.inventory.set(Err(std::sync::Arc::new(DevError::Build("injected inventory failure".into())))).unwrap();
         let rust_globs = crate::globs::build_set(&["*.rs".into()], "paths").unwrap();
         assert!(
             audit_branch(&mut findings, "path selectors", || {
@@ -1007,7 +989,7 @@ sweeps = ["b"]
         };
         findings.extend(absent_allow_exact_paths(&root, &lints));
         assert_eq!(findings.len(), 2);
-        assert!(findings[0].contains("injected inventory failure"));
+        assert!(findings[0].contains("cannot resolve"));
         assert!(findings[1].contains("missing.rs") && findings[1].contains("absent"));
     }
 }

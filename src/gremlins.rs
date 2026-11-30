@@ -22,10 +22,9 @@
 //!
 //! The built-in extension list lives in `globs`. Audit shares `is_candidate`
 //! to check extensions and includes before exclusions. All convention scans
-//! share the file inventory from `tracked_files`. `CodepointSet` holds the
+//! share the invocation's file inventory. `CodepointSet` holds the
 //! allow and ban singletons and ranges.
 
-use crate::output::ConsoleSession;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -472,14 +471,6 @@ fn has_scanned_extension(rel: &Path) -> bool {
         return false;
     };
     crate::globs::is_scanned_extension(ext)
-}
-
-/// Tracked plus untracked-not-ignored files, via `git ls-files`.
-pub(crate) fn tracked_files(
-    console: &ConsoleSession,
-    project_root: &Path,
-) -> Result<Vec<PathBuf>, DevError> {
-    crate::git::visible_paths(console, project_root)
 }
 
 #[cfg(test)]

@@ -16,14 +16,11 @@ use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// One check invocation's working-tree snapshot, loaded the first time a
-/// convention scanner or skipped-scope audit needs it. Lazy so a run whose
-/// file scanners are skipped or unconfigured and has no selector scope to
-/// audit never walks git; once loaded, every scanner judges the same file list
-/// and the same bytes.
+/// Planning, scanners and audit share one Git inventory. A run that waives
+/// the shortcut and skips file scanners has no reason to load it.
 pub(super) struct LazyTree<'a> {
     root: &'a Path,
-    cell: std::cell::OnceCell<scope::TreeSnapshot>,
+    cell: std::cell::OnceCell<Result<scope::TreeSnapshot, std::sync::Arc<DevError>>>,
 }
 
 impl<'a> LazyTree<'a> {
@@ -35,11 +32,10 @@ impl<'a> LazyTree<'a> {
     }
 
     pub(super) fn get(&self, console: &ConsoleSession) -> Result<&scope::TreeSnapshot, DevError> {
-        if let Some(tree) = self.cell.get() {
-            return Ok(tree);
-        }
-        let loaded = scope::TreeSnapshot::load(console, self.root)?;
-        Ok(self.cell.get_or_init(|| loaded))
+        self.cell
+            .get_or_init(|| scope::TreeSnapshot::load(console, self.root).map_err(std::sync::Arc::new))
+            .as_ref()
+            .map_err(DevError::from_shared)
     }
 }
 
@@ -122,9 +118,9 @@ pub(super) fn run_gremlins(
 /// files with unstaged changes first, then the rest. Every error is displayed -
 /// there is no cap. `get_path` maps an error to its file.
 ///
-/// The unstaged set is computed here rather than once in `cmd_check` so the git
-/// call is paid only when a phase actually has errors to display. Phases fail
-/// fast, so at most one of them reaches this per invocation.
+/// Cargo diagnostics describe the live tree used by the build. A script may
+/// have changed it after the convention scans. Read status only when there
+/// are diagnostics to order.
 pub(super) fn scope_order<T>(
     console: &ConsoleSession,
     violations: Vec<T>,

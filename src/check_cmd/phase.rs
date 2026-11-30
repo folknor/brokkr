@@ -70,6 +70,7 @@ pub(crate) fn cmd_check(
     let started = std::time::Instant::now();
     let scope = RunScope::begin(console)?;
     let run = &scope.run;
+    let tree = LazyTree::new(project_root);
     let CheckPlan {
         profile_label,
         certifies,
@@ -103,6 +104,7 @@ pub(crate) fn cmd_check(
             force_rust,
             extra_args,
         },
+        &tree,
         &Narrator::live(),
     )?;
     let script_checks = owed_scripts.as_slice();
@@ -133,6 +135,7 @@ pub(crate) fn cmd_check(
             console,
             &ConventionPhaseArgs {
                 project_root,
+                tree: &tree,
                 gremlins_cfg,
                 header_cfg,
                 textlint_rules,
@@ -196,6 +199,13 @@ pub(crate) fn cmd_check(
             (DevError::CargoEnv(record), phase)
         }),
     );
+
+    let outcome = outcome.and_then(|()| {
+        if schedule.prose_only {
+            tree.get(console)?.verify_prose(console)?;
+        }
+        Ok(())
+    });
 
     if timings {
         emit_timings(console, &collected_timings, sweeps.tested().len() > 1);
@@ -767,11 +777,24 @@ fn announce_lint_lanes(console: &ConsoleSession, lint: &[PlannedSweep], narrate:
 fn prose_only_skips(
     console: &ConsoleSession,
     project_root: &Path,
+    tree: &LazyTree<'_>,
     build_requested: bool,
     narrate: &Narrator,
-) -> Vec<Phase> {
-    if build_requested || scope::dirt(console, project_root) != scope::Dirt::ProseOnly {
-        return Vec::new();
+) -> Result<Vec<Phase>, DevError> {
+    if build_requested {
+        return Ok(Vec::new());
+    }
+    match tree.get(console) {
+        Ok(tree) if tree.dirt() == scope::Dirt::ProseOnly => {}
+        Ok(_) => return Ok(Vec::new()),
+        Err(error) if is_stop(&error) => return Err(error),
+        Err(error) => {
+            console.detail(&format!(
+                "cannot classify working tree for {}: {error}",
+                output::path(project_root)
+            ));
+            return Ok(Vec::new());
+        }
     }
     let skipped: Vec<Phase> = Phase::ALL
         .iter()
@@ -789,7 +812,7 @@ fn prose_only_skips(
         console,
         &format!("markdown-only tree: running {kept} (--force-rust to check the build too)"),
     );
-    skipped
+    Ok(skipped)
 }
 
 /// A captured `cargo` launched by `check`/`test`/`clippy`: the cargo spawn
@@ -874,6 +897,7 @@ impl CheckRun {
 /// bundled so `cmd_check` stays readable.
 struct ConventionPhaseArgs<'a> {
     project_root: &'a Path,
+    tree: &'a LazyTree<'a>,
     gremlins_cfg: Option<&'a GremlinsConfig>,
     header_cfg: Option<&'a HeaderConfig>,
     textlint_rules: &'a [TextlintRule],
@@ -907,27 +931,24 @@ fn run_convention_phases_inner(
     schedule: &PhaseSchedule,
     run: &CheckRun,
 ) -> Result<(), CheckFailure> {
-    // One working-tree snapshot for every file scanner below.
-    let tree = LazyTree::new(a.project_root);
-
     if !schedule.skips(Phase::Gremlins) {
         run.convention(console, Phase::Gremlins, || {
-            run_gremlins(console, &tree, a.gremlins_cfg, a.fix_gremlins)
+            run_gremlins(console, a.tree, a.gremlins_cfg, a.fix_gremlins)
         })?;
     }
     if !schedule.skips(Phase::Header) {
         run.convention(console, Phase::Header, || {
-            run_header(console, &tree, a.header_cfg)
+            run_header(console, a.tree, a.header_cfg)
         })?;
     }
     if !schedule.skips(Phase::Textlint) {
         run.convention(console, Phase::Textlint, || {
-            run_textlint(console, &tree, a.textlint_rules)
+            run_textlint(console, a.tree, a.textlint_rules)
         })?;
     }
     if !schedule.skips(Phase::Manifest) {
         run.convention(console, Phase::Manifest, || {
-            run_manifest(console, &tree, a.manifest_cfg)
+            run_manifest(console, a.tree, a.manifest_cfg)
         })?;
     }
     if !schedule.skips(Phase::Bench) {

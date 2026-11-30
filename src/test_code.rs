@@ -42,4 +42,4 @@ mod cfg;
 mod facts;
 mod graph;
 
-pub(crate) use graph::{Classification, FileMask, classify, resolve_source, workspace_roots};
+pub(crate) use graph::{Classification, FileMask, Source, classify, workspace_roots};

@@ -3,7 +3,7 @@
 //! which files a rule applies to or is excused from.
 //!
 //! It also has the scanned-extension policy, matched case-insensitively,
-//! that gremlins scans by and `scope::dirt`'s prose-only shortcut reads.
+//! that gremlins scans by and check's prose-only shortcut reads.
 
 use std::path::{Path, PathBuf};
 

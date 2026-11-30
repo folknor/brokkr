@@ -68,11 +68,4 @@ A shared home across machines can give the same flock to processes whose PIDs an
 
 ## Convention gates
 
-## PROC-054 - Gate inputs come from different observations of the tree
-
-Sites: `src/scope.rs`, `src/check_cmd/phase.rs`, `src/gremlins.rs`, `src/git/tree_state.rs`.
-Planning reads Git status, `TreeSnapshot` lists files and reads status again, presence is uncached and bytes are read lazily, with canonicalisation on each read or write. An editor or retargeted symlink can change what later gates see, and a changed tree can be scanned under an earlier prose-only decision. Canonical keys leave hard links as separate entries. The cache holds one mutex over blocking reads and writes, accepts absolute paths, follows symlinks and retains everything with no byte budget. Markdown can be compiled into rustdoc or man pages, which the prose shortcut ignores.
-Enforcement: one invocation inventory with a content-consistency contract, per-file loading with bounded storage, and blocking I/O outside the cache lock.
-Reported by: convention-gates, config-cli-startup.
-
 ## Serve

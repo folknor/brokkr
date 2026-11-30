@@ -1,27 +1,13 @@
-//! Working-tree scope for `brokkr check`.
-//!
-//! - `unstaged_files` is the working tree against the index, plus untracked
-//!   files.
-//! - `dirt` classifies the tree (`Unknown`, `Clean`, `ProseOnly`, `Code`)
-//!   for the markdown-only shortcut, through `git::TreeState` and the shared
-//!   extension policy in `globs`.
-//! - `prioritize` puts a phase's errors in files with unstaged changes
-//!   first. Every error is shown: there is no cap and no flag to raise one.
-//! - `TreeSnapshot` is one check run's file list, status and cached bytes,
-//!   shared by the convention scanners. Its byte cache is keyed by canonical
-//!   file identity, so a symlink and a spelling with `..` can share one
-//!   byte observation. `presence` observes whether a listed path still
-//!   exists, since git keeps listing an unstaged deletion.
+//! Working-tree scope for check planning and diagnostic ordering.
 
 use crate::output::ConsoleSession;
-use std::collections::{HashMap, HashSet};
-use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
 use crate::error::DevError;
+
+mod tree;
+pub(crate) use tree::TreeSnapshot;
 
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::panic)]
@@ -50,7 +36,7 @@ pub(crate) fn test_git_tree(console: &ConsoleSession, module: &str, name: &str) 
 /// `None` when git cannot be asked (not a repository); callers then treat
 /// every error as a candidate.
 pub fn unstaged_files(console: &ConsoleSession, project_root: &Path) -> Option<HashSet<PathBuf>> {
-    match crate::git::TreeState::read_unstaged(console, project_root) {
+    match crate::git::TreeState::read_for_check(console, project_root).and_then(|s| s.unstaged) {
         Ok(paths) => Some(paths),
         Err(error) => {
             log_status_failure(
@@ -72,19 +58,10 @@ fn log_status_failure(console: &ConsoleSession, action: &str, root: &Path, error
 
 /// What kind of work is uncommitted in the working tree.
 ///
-/// Drives `check`'s prose-only shortcut: editing documentation cannot break a
-/// build, so a tree whose only uncommitted change is markdown does not need the
-/// clippy and test phases to prove it still compiles - the last full run
-/// already did, on the same code.
-///
-/// Markdown a Rust source compiles in (`include_str!`'d `man` pages, a
-/// `#![doc = include_str!("README.md")]` crate's doctests) still counts as
-/// prose here. That is deliberate, not a bug: markdown is never dirt, the
-/// cost of a missed doctest or rustdoc break is one later full run, and
-/// `--force-rust` asks for the build when a docs edit warrants it. A scan of
-/// every source for `include_str!` targets was tried and reverted. The
-/// case-insensitive markdown extensions come from the same table gremlins
-/// scans, so prose-only changes still receive the text safety scan.
+/// The markdown shortcut is an edit-loop policy. Markdown can be compiled
+/// into help or doctests. Cargo depfiles would cover only previously run
+/// builds, and searching Rust for include calls misses generated and macro
+/// inputs. Keep the explicit policy and let `--force-rust` ask for a build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dirt {
     /// Not a git repo, or git could not be asked. Never shortens a run: the
@@ -98,310 +75,6 @@ pub enum Dirt {
     ProseOnly,
     /// At least one uncommitted path is not markdown.
     Code,
-}
-
-/// Classify the working tree. Staged, unstaged and untracked-not-ignored paths
-/// all count: what matters is whether anything not yet committed could change
-/// how the code builds, and an untracked `.rs` file certainly can.
-pub fn dirt(console: &ConsoleSession, project_root: &Path) -> Dirt {
-    match crate::git::TreeState::read_for_check(console, project_root) {
-        Ok(state) => state.for_check(),
-        Err(error) => {
-            log_status_failure(
-                console,
-                "cannot classify working tree for",
-                project_root,
-                &error,
-            );
-            Dirt::Unknown
-        }
-    }
-}
-
-/// One check invocation's view of the working tree. Git paths are enumerated
-/// once, status supplies both dirt and diagnostic priority, and file bytes are
-/// cached on first read so every convention scanner judges the same contents.
-pub(crate) struct TreeSnapshot {
-    root: PathBuf,
-    files: Vec<PathBuf>,
-    contents: Mutex<HashMap<PathBuf, Option<Arc<[u8]>>>>,
-    unstaged: Option<HashSet<PathBuf>>,
-}
-
-/// Bytes read for repair and the opened target they came from. Keeping the
-/// descriptor open prevents the inode from being reused before the write.
-pub(crate) struct EditSource {
-    key: PathBuf,
-    file: File,
-    pub(crate) bytes: Arc<[u8]>,
-}
-
-impl TreeSnapshot {
-    pub(crate) fn load(
-        console: &ConsoleSession,
-        project_root: &Path,
-    ) -> Result<Self, crate::error::DevError> {
-        let files = crate::gremlins::tracked_files(console, project_root)?;
-        let unstaged = match crate::git::TreeState::read_unstaged(console, project_root) {
-            Ok(paths) => Some(paths),
-            Err(crate::error::DevError::Interrupted) => {
-                return Err(crate::error::DevError::Interrupted);
-            }
-            Err(error) => {
-                log_status_failure(
-                    console,
-                    "cannot prioritize working tree diagnostics for",
-                    project_root,
-                    &error,
-                );
-                None
-            }
-        };
-        Ok(Self {
-            root: project_root.to_path_buf(),
-            files,
-            contents: Mutex::new(HashMap::new()),
-            unstaged,
-        })
-    }
-
-    pub(crate) fn root(&self) -> &Path {
-        &self.root
-    }
-
-    pub(crate) fn files(&self) -> &[PathBuf] {
-        &self.files
-    }
-
-    pub(crate) fn unstaged_files(&self) -> Option<&HashSet<PathBuf>> {
-        self.unstaged.as_ref()
-    }
-
-    /// Whether `rel` exists on disk now, observed through its metadata
-    /// (following a symlink, so a dangling one is absent, as `read_file`
-    /// treats it). Git keeps listing an unstaged deletion, so the inventory
-    /// alone cannot say that a selector still selects something. Only
-    /// `NotFound` is absence; any other metadata failure is an error, since
-    /// an unknown presence is not evidence of a live selector. An observation,
-    /// not a lock: the file can still go before a scanner reads it. Uncached.
-    pub(crate) fn presence(&self, rel: &Path) -> Result<bool, crate::error::DevError> {
-        let path = self.root.join(rel);
-        match std::fs::metadata(&path) {
-            Ok(_) => Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(DevError::io_at("cannot check the presence of", &path, error)),
-        }
-    }
-
-    /// The cache key for `rel` (relative to the root, or absolute): the
-    /// file's canonical identity, so `a/../b.rs`, a symlinked spelling and the
-    /// git spelling of one file share one entry - every reader of this
-    /// snapshot sees the same bytes. A path that cannot be canonicalized
-    /// (deleted, say) keys by its joined spelling.
-    fn key(&self, rel: &Path) -> PathBuf {
-        let joined = self.root.join(rel);
-        std::fs::canonicalize(&joined).unwrap_or(joined)
-    }
-
-    /// Read one path from this snapshot, relative to its root or absolute.
-    /// `None` means git listed a file that has since been deleted; every other
-    /// read failure is returned. Both the bytes and a missing-file result are
-    /// cached, by file identity, so scanners share one read.
-    pub(crate) fn read_file(
-        &self,
-        rel: &Path,
-    ) -> Result<Option<Arc<[u8]>>, crate::error::DevError> {
-        self.read_selected_file(rel, None)
-    }
-
-    /// Read selected text up to a byte limit, passing over a binary prefix.
-    /// Callers using the general snapshot read can still read binary files.
-    pub(crate) fn read_bounded_text(
-        &self,
-        rel: &Path,
-        max: usize,
-        binary_probe: usize,
-    ) -> Result<Option<Arc<[u8]>>, DevError> {
-        self.read_selected_file(rel, Some((max, binary_probe)))
-    }
-
-    fn read_selected_file(
-        &self,
-        rel: &Path,
-        limit: Option<(usize, usize)>,
-    ) -> Result<Option<Arc<[u8]>>, DevError> {
-        let too_large = |max| {
-            DevError::Refused(format!(
-                "textlint scan incomplete: {} exceeds its {max}-byte read budget",
-                crate::output::path(rel),
-            ))
-        };
-        let binary = |bytes: &[u8], probe: usize| bytes[..bytes.len().min(probe)].contains(&0);
-        let key = self.key(rel);
-        let mut contents = self
-            .contents
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(cached) = contents.get(&key) {
-            if let (Some(bytes), Some((max, probe))) = (cached, limit) {
-                if binary(bytes, probe) {
-                    return Ok(None);
-                }
-                if bytes.len() > max {
-                    return Err(too_large(max));
-                }
-            }
-            return Ok(cached.clone());
-        }
-        let read = || -> io::Result<Option<Vec<u8>>> {
-            let mut file =
-                crate::fs_probe::open_text_input(&key, crate::fs_probe::LeafSymlinks::Follow)?;
-            let mut bytes = Vec::new();
-            if let Some((max, probe)) = limit {
-                (&mut file).take(probe as u64).read_to_end(&mut bytes)?;
-                if binary(&bytes, probe) {
-                    return Ok(None);
-                }
-                if let Some(rest) = max.checked_sub(bytes.len()) {
-                    file.take(rest as u64 + 1).read_to_end(&mut bytes)?;
-                }
-            } else {
-                file.read_to_end(&mut bytes)?;
-            }
-            Ok(Some(bytes))
-        };
-        let bytes = match read() {
-            Ok(Some(bytes)) => {
-                if let Some((max, _)) = limit
-                    && bytes.len() > max
-                {
-                    return Err(too_large(max));
-                }
-                Some(Arc::from(bytes))
-            }
-            Ok(None) => return Ok(None),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => {
-                return Err(DevError::io_at("cannot read", &self.root.join(rel), error));
-            }
-        };
-        contents.insert(key, bytes.clone());
-        Ok(bytes)
-    }
-
-    /// Read a resolved Rust source without looking up its original spelling
-    /// again. Cache the same bytes other convention gates use.
-    pub(crate) fn read_resolved_source(&self, key: &Path, max: usize) -> Result<Arc<[u8]>, String> {
-        let mut contents = self
-            .contents
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(cached) = contents.get(key) {
-            return match cached {
-                Some(bytes) if bytes.len() <= max => Ok(Arc::clone(bytes)),
-                Some(_) => Err("exceeds the source byte limit".into()),
-                None => Err("disappeared before it could be read".into()),
-            };
-        }
-        let input = crate::fs_probe::open_regular(key, crate::fs_probe::LeafSymlinks::Reject)
-            .map_err(|error| format!("cannot be read: {error}"))?;
-        let Some((file, _)) = input else {
-            return Err("is not a regular source file".into());
-        };
-        use std::os::fd::AsRawFd as _;
-        let opened = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
-            .map_err(|error| format!("cannot locate the opened source: {error}"))?;
-        if opened != key {
-            return Err("resolved source changed while opening it".into());
-        }
-        let mut bytes = Vec::new();
-        file.take(max as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|error| format!("cannot be read: {error}"))?;
-        if bytes.len() > max {
-            return Err("exceeds the source byte limit".into());
-        }
-        let bytes: Arc<[u8]> = Arc::from(bytes);
-        contents.insert(key.to_owned(), Some(Arc::clone(&bytes)));
-        Ok(bytes)
-    }
-
-    /// Read an edit source through the selected path, following stable links.
-    /// Cache the bytes for the scan that follows, even when no edit is needed.
-    pub(crate) fn read_for_edit(&self, rel: &Path) -> Result<Option<EditSource>, DevError> {
-        let read = || -> io::Result<EditSource> {
-            let key = std::fs::canonicalize(self.root.join(rel))?;
-            let mut file =
-                crate::fs_probe::open_text_input(&key, crate::fs_probe::LeafSymlinks::Reject)?;
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)?;
-            Ok(EditSource {
-                key,
-                file,
-                bytes: Arc::from(bytes),
-            })
-        };
-        match read() {
-            Ok(source) => {
-                let mut contents = self
-                    .contents
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                contents.insert(source.key.clone(), Some(Arc::clone(&source.bytes)));
-                Ok(Some(source))
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(DevError::io_at("cannot read", &self.root.join(rel), error)),
-        }
-    }
-
-    pub(crate) fn write_edit(
-        &self,
-        rel: &Path,
-        source: EditSource,
-        bytes: Vec<u8>,
-    ) -> Result<(), DevError> {
-        let mut contents = self
-            .contents
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match self.write_edit_target(rel, &source, &bytes) {
-            Ok(()) => {
-                contents.insert(source.key, Some(Arc::from(bytes)));
-                Ok(())
-            }
-            Err(error) => {
-                // A failed write can still change the file. Refresh it on
-                // the next read instead of returning stale cached bytes.
-                contents.remove(&source.key);
-                Err(DevError::io_at("cannot rewrite", &self.root.join(rel), error))
-            }
-        }
-    }
-
-    fn write_edit_target(&self, rel: &Path, source: &EditSource, bytes: &[u8]) -> io::Result<()> {
-        let changed = || io::Error::other("target changed after the read");
-        if std::fs::canonicalize(self.root.join(rel))? != source.key {
-            return Err(changed());
-        }
-        let original = source.file.metadata()?;
-        // The path can be swapped for a FIFO before open.
-        let mut target = OpenOptions::new()
-            .write(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&source.key)?;
-        let opened = target.metadata()?;
-        if (original.dev(), original.ino()) != (opened.dev(), opened.ino()) {
-            return Err(changed());
-        }
-        // In-place writes preserve hard links and work for a writable target
-        // in a directory where the caller cannot create a sibling temp file.
-        if original.is_file() {
-            target.set_len(0)?;
-        }
-        target.write_all(bytes)?;
-        Ok(())
-    }
 }
 
 /// Classify the bytes of `git status --porcelain=v1 -z`. Split out so the
@@ -440,6 +113,7 @@ where
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
+    use std::sync::Arc;
 
     fn p(s: &str) -> PathBuf {
         PathBuf::from(s)
@@ -534,9 +208,12 @@ mod tests {
             tree.read_file(raw).unwrap().unwrap().as_ref(),
             b"native name"
         );
-        assert_eq!(dirt(console, &nested), Dirt::Code);
+        assert_eq!(tree.dirt(), Dirt::Code);
         std::fs::remove_file(code).unwrap();
-        assert_eq!(dirt(console, &nested), Dirt::ProseOnly);
+        assert_eq!(
+            TreeSnapshot::load(console, &nested).unwrap().dirt(),
+            Dirt::ProseOnly
+        );
     }
 
     #[test]
@@ -554,11 +231,70 @@ mod tests {
         assert_eq!(repeated.as_ref(), b"before");
 
         let rel = Path::new("src/lib.rs");
+        assert!(tree.read_for_edit(rel).is_err());
+
+        let tree = TreeSnapshot::load(console, &root).unwrap();
         let source = tree.read_for_edit(rel).unwrap().unwrap();
-        assert_eq!(source.bytes.as_ref(), b"external change");
         tree.write_edit(rel, source, b"fixed".to_vec()).unwrap();
         let fixed = tree.read_file(Path::new("src/lib.rs")).unwrap().unwrap();
         assert_eq!(fixed.as_ref(), b"fixed");
+    }
+
+    #[test]
+    fn presence_and_rust_graph_use_the_same_symlink_target_as_the_scanner() {
+        use crate::test_code::Source;
+
+        let console = &crate::output::ConsoleSession::new();
+        let root = test_git_tree(console, "scope", "pinned_symlink");
+        let selected = Path::new("selected.rs");
+        std::fs::write(root.join("original"), b"original").unwrap();
+        std::fs::write(root.join("replacement"), b"replacement").unwrap();
+        std::os::unix::fs::symlink("original", root.join(selected)).unwrap();
+        let tree = TreeSnapshot::load(console, &root).unwrap();
+        assert!(tree.presence(selected).unwrap());
+        assert!(!tree.presence(Path::new("late.md")).unwrap());
+
+        std::fs::remove_file(root.join(selected)).unwrap();
+        std::os::unix::fs::symlink("replacement", root.join(selected)).unwrap();
+        std::fs::write(root.join("late.md"), b"late").unwrap();
+
+        let Source::Present { bytes, .. } = tree.resolve_source(&tree.root().join(selected), 1024)
+        else {
+            panic!("the graph must use the previously observed target");
+        };
+        let scanned = tree.read_file(selected).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&bytes, &scanned));
+        assert_eq!(scanned.as_ref(), b"original");
+        assert!(tree.read_file(Path::new("late.md")).unwrap().is_none());
+    }
+
+    #[test]
+    fn shortened_check_rejects_new_dirt_and_replaced_observations() {
+        let console = &crate::output::ConsoleSession::new();
+        let root = test_git_tree(console, "scope", "verify_prose_inventory");
+        let nested = root.join("member");
+        std::fs::create_dir(&nested).unwrap();
+        let rel = Path::new("guide.md");
+        std::fs::write(nested.join(rel), b"start").unwrap();
+        let tree = TreeSnapshot::load(console, &nested).unwrap();
+        assert_eq!(tree.dirt(), Dirt::ProseOnly);
+        let source = tree.read_for_edit(rel).unwrap().unwrap();
+        tree.write_edit(rel, source, b"fixed".to_vec()).unwrap();
+        tree.verify_prose(console).unwrap();
+
+        std::fs::write(root.join("outside.rs"), b"new code").unwrap();
+        let error = tree.verify_prose(console).unwrap_err();
+        assert!(error.to_string().contains("non-markdown"));
+        std::fs::remove_file(root.join("outside.rs")).unwrap();
+
+        std::fs::write(nested.join("other.md"), b"other").unwrap();
+        let error = tree.verify_prose(console).unwrap_err();
+        assert!(error.to_string().contains("inventory changed"));
+        std::fs::remove_file(nested.join("other.md")).unwrap();
+
+        std::fs::write(nested.join(rel), b"editor changed it").unwrap();
+        let error = tree.verify_prose(console).unwrap_err();
+        assert!(error.to_string().contains("guide.md"));
     }
 
     #[test]
@@ -574,12 +310,21 @@ mod tests {
         std::os::unix::fs::symlink(&target, root.join(selected)).unwrap();
 
         let tree = TreeSnapshot::load(console, &root).unwrap();
+        let alias_name = Path::new("alias.md");
+        std::os::unix::fs::symlink(&alias, root.join(alias_name)).unwrap();
+        let before = tree.read_file(alias_name).unwrap().unwrap();
         let source = tree.read_for_edit(selected).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&before, &source.bytes));
         tree.write_edit(selected, source, b"fixed".to_vec())
             .unwrap();
         assert_eq!(std::fs::read_link(root.join(selected)).unwrap(), target);
         assert_eq!(std::fs::read(&alias).unwrap(), b"fixed");
-        assert_eq!(tree.read_file(&target).unwrap().unwrap().as_ref(), b"fixed");
+        let fixed = tree.read_file(selected).unwrap().unwrap();
+        assert_eq!(fixed.as_ref(), b"fixed");
+        assert!(Arc::ptr_eq(
+            &fixed,
+            &tree.read_file(alias_name).unwrap().unwrap()
+        ));
     }
 
     #[test]

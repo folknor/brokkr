@@ -1,0 +1,537 @@
+//! One check's Git inventory and per-file convention inputs. Selectors,
+//! scanners and the Rust source graph share the first observation of a path.
+//! A shortened check verifies its observations again before it can pass.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd as _;
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use crate::error::DevError;
+use crate::fs_probe::{self, LeafSymlinks};
+use crate::output::{self, ConsoleSession};
+use crate::test_code::Source;
+
+use super::{Dirt, log_status_failure};
+
+const MAX_FILE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_CACHED_BYTES: usize = 128 * 1024 * 1024;
+
+pub(crate) struct TreeSnapshot {
+    root: PathBuf,
+    files: Vec<PathBuf>,
+    dirt: Dirt,
+    unstaged: Option<HashSet<PathBuf>>,
+    paths: RefCell<HashMap<PathBuf, PathObservation>>,
+    inodes: RefCell<HashMap<(u64, u64), SharedFile>>,
+    cached_bytes: Cell<usize>,
+}
+
+type PathObservation = Result<Option<Rc<ObservedPath>>, Arc<DevError>>;
+type SharedFile = Rc<RefCell<ObservedFile>>;
+
+struct ObservedPath {
+    canonical: PathBuf,
+    kind: FileKind,
+    file: SharedFile,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileKind {
+    Regular,
+    Null,
+    Directory,
+    Other,
+}
+
+struct ObservedFile {
+    stamp: Stamp,
+    digest: Option<u128>,
+    bytes: Option<Arc<[u8]>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl From<&Metadata> for Stamp {
+    fn from(meta: &Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            mode: meta.mode(),
+            size: meta.len(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        }
+    }
+}
+
+/// The descriptor keeps the source inode alive until the repair is checked.
+pub(crate) struct EditSource {
+    observed: Rc<ObservedPath>,
+    file: File,
+    stamp: Stamp,
+    pub(crate) bytes: Arc<[u8]>,
+}
+
+impl TreeSnapshot {
+    pub(crate) fn load(console: &ConsoleSession, project_root: &Path) -> Result<Self, DevError> {
+        let root = project_root
+            .canonicalize()
+            .map_err(|e| DevError::io_at("cannot resolve", project_root, e))?;
+        let files = crate::git::visible_paths(console, &root)?;
+        let (dirt, unstaged) = match crate::git::TreeState::read_for_check(console, &root) {
+            Ok(status) => (status.dirt, status.unstaged),
+            Err(DevError::Interrupted) => return Err(DevError::Interrupted),
+            Err(error) => {
+                log_status_failure(console, "cannot classify working tree for", &root, &error);
+                (Dirt::Unknown, Err(error))
+            }
+        };
+        let unstaged = unstaged
+            .inspect_err(|error| {
+                log_status_failure(
+                    console,
+                    "cannot prioritize working tree diagnostics for",
+                    &root,
+                    error,
+                );
+            })
+            .ok();
+        Ok(Self {
+            root,
+            files,
+            dirt,
+            unstaged,
+            paths: RefCell::default(),
+            inodes: RefCell::default(),
+            cached_bytes: Cell::default(),
+        })
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn files(&self) -> &[PathBuf] {
+        &self.files
+    }
+
+    pub(crate) fn dirt(&self) -> Dirt {
+        self.dirt
+    }
+
+    pub(crate) fn unstaged_files(&self) -> Option<&HashSet<PathBuf>> {
+        self.unstaged.as_ref()
+    }
+
+    /// Git's inventory and status are separate commands. Verify the inventory,
+    /// observed names and checkout-wide dirt after scripts have finished.
+    /// A repair can leave a clean tree. A changing checkout needs a new run.
+    pub(crate) fn verify_prose(&self, console: &ConsoleSession) -> Result<(), DevError> {
+        let changed = |reason: &str| {
+            DevError::Refused(format!(
+                "markdown-only check: {reason}. Rerun brokkr check on the current tree."
+            ))
+        };
+        if crate::git::visible_paths(console, &self.root)? != self.files {
+            return Err(changed("the Git file inventory changed during the run"));
+        }
+        // The snapshot is used only on the convention thread. Keep the map
+        // borrow away from filesystem I/O even during final validation.
+        let paths = self.paths.borrow().clone();
+        for (rel, result) in paths {
+            if crate::shutdown::should_unwind() {
+                return Err(DevError::Interrupted);
+            }
+            let Ok(expected) = result else { continue };
+            let now = self.inspect(&rel)?;
+            match (expected, now) {
+                (None, None) => {}
+                (Some(path), Some((canonical, meta)))
+                    if path.canonical == canonical
+                        && path.file.borrow().stamp == Stamp::from(&meta) => {}
+                _ => {
+                    return Err(changed(&format!(
+                        "{} changed during the run",
+                        output::path(&rel)
+                    )));
+                }
+            }
+        }
+        let dirt = crate::git::TreeState::read_for_check(console, &self.root)?.dirt;
+        if !matches!(dirt, Dirt::Clean | Dirt::ProseOnly) {
+            return Err(changed("the checkout has non-markdown changes"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn presence(&self, rel: &Path) -> Result<bool, DevError> {
+        self.observe(rel).map(|found| found.is_some())
+    }
+
+    /// Only the name is resolved here. Selection can observe a directory or
+    /// an unreadable regular file without requiring access to its bytes.
+    fn inspect(&self, rel: &Path) -> Result<Option<(PathBuf, Metadata)>, DevError> {
+        let path = self.root.join(rel);
+        let result = (|| -> io::Result<_> {
+            // Resolve the name without opening a device or pipe for I/O.
+            // The path and the stamp describe the same opened inode.
+            let pin = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_PATH)
+                .open(&path)?;
+            let canonical = opened_path(&pin).map_err(io::Error::other)?;
+            Ok((canonical, pin.metadata().map_err(io::Error::other)?))
+        })();
+        match result {
+            Ok(found) => Ok(Some(found)),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(DevError::io_at("cannot resolve", &path, error)),
+        }
+    }
+
+    fn observe(&self, rel: &Path) -> Result<Option<Rc<ObservedPath>>, DevError> {
+        if rel.is_absolute() {
+            return Err(DevError::Internal(
+                "expected a relative convention input path".into(),
+            ));
+        }
+        let found = self.paths.borrow().get(rel).cloned();
+        let found = found.unwrap_or_else(|| {
+            let observed = self.observe_new(rel).map_err(Arc::new);
+            self.paths
+                .borrow_mut()
+                .insert(rel.to_owned(), observed.clone());
+            observed
+        });
+        found.map_err(|error| DevError::from_shared(&error))
+    }
+
+    fn observe_new(&self, rel: &Path) -> Result<Option<Rc<ObservedPath>>, DevError> {
+        let Some((canonical, meta)) = self.inspect(rel)? else {
+            return Ok(None);
+        };
+        let kind = if meta.is_file() {
+            FileKind::Regular
+        } else if meta.is_dir() {
+            FileKind::Directory
+        } else if canonical == Path::new("/dev/null")
+            && meta.file_type().is_char_device()
+            && (libc::major(meta.rdev()), libc::minor(meta.rdev())) == (1, 3)
+        {
+            // Keep empty text inputs linked to /dev/null. Other special
+            // files have no bounded, repeatable convention content.
+            FileKind::Null
+        } else {
+            FileKind::Other
+        };
+        let stamp = Stamp::from(&meta);
+        let mut inodes = self.inodes.borrow_mut();
+        let file = inodes.entry((stamp.dev, stamp.ino)).or_insert_with(|| {
+            Rc::new(RefCell::new(ObservedFile {
+                stamp,
+                digest: None,
+                bytes: None,
+            }))
+        });
+        if file.borrow().stamp != stamp {
+            return Err(DevError::io_at(
+                "cannot observe",
+                &self.root.join(rel),
+                input_changed(),
+            ));
+        }
+        Ok(Some(Rc::new(ObservedPath {
+            canonical,
+            kind,
+            file: Rc::clone(file),
+        })))
+    }
+
+    pub(crate) fn read_file(&self, rel: &Path) -> Result<Option<Arc<[u8]>>, DevError> {
+        let Some(observed) = self.observe(rel)? else {
+            return Ok(None);
+        };
+        self.read(rel, &observed, MAX_FILE_BYTES, None)
+    }
+
+    pub(crate) fn read_bounded_text(
+        &self,
+        rel: &Path,
+        max: usize,
+        binary_probe: usize,
+    ) -> Result<Option<Arc<[u8]>>, DevError> {
+        let Some(observed) = self.observe(rel)? else {
+            return Ok(None);
+        };
+        self.read(rel, &observed, max, Some(binary_probe))
+    }
+
+    pub(crate) fn resolve_source(&self, path: &Path, max: usize) -> Source {
+        let outside = || Source::Unsupported("resolves outside the checkout".into());
+        let Ok(rel) = path.strip_prefix(&self.root) else {
+            return outside();
+        };
+        let observed = match self.observe(rel) {
+            Ok(Some(observed)) => observed,
+            Ok(None) => return Source::Absent,
+            Err(error) => return Source::Unreadable(error.to_string()),
+        };
+        if !observed.canonical.starts_with(&self.root) {
+            return outside();
+        }
+        match observed.kind {
+            FileKind::Directory => Source::Absent,
+            FileKind::Regular => match self.read(rel, &observed, max, None) {
+                Ok(Some(bytes)) => Source::Present {
+                    canon: observed.canonical.clone(),
+                    bytes,
+                },
+                Ok(None) => Source::Unreadable("has no source bytes".into()),
+                Err(error) => Source::Unreadable(error.to_string()),
+            },
+            _ => Source::Unreadable("is not a regular source file".into()),
+        }
+    }
+
+    fn read(
+        &self,
+        rel: &Path,
+        observed: &ObservedPath,
+        max: usize,
+        probe: Option<usize>,
+    ) -> Result<Option<Arc<[u8]>>, DevError> {
+        let too_large = || {
+            let prefix = if probe.is_some() {
+                "textlint scan"
+            } else {
+                "convention scan"
+            };
+            DevError::Refused(format!(
+                "{prefix} incomplete: {} exceeds its {max}-byte read budget",
+                output::path(rel)
+            ))
+        };
+        let binary = |bytes: &[u8]| probe.is_some_and(|n| bytes[..bytes.len().min(n)].contains(&0));
+        let cached = observed.file.borrow().bytes.clone();
+        if let Some(bytes) = cached {
+            if binary(&bytes) {
+                return Ok(None);
+            }
+            return if bytes.len() <= max {
+                Ok(Some(bytes))
+            } else {
+                Err(too_large())
+            };
+        }
+        if observed.kind == FileKind::Null {
+            return Ok(Some(Arc::from([])));
+        }
+        let mut input = self.open(rel, observed)?;
+        let io_error = |error| DevError::io_at("cannot read", &self.root.join(rel), error);
+        let mut bytes = Vec::new();
+        if let Some(probe) = probe {
+            (&mut input)
+                .take(probe as u64)
+                .read_to_end(&mut bytes)
+                .map_err(io_error)?;
+            if binary(&bytes) {
+                observed.check(&input).map_err(io_error)?;
+                return Ok(None);
+            }
+        }
+        if bytes.len() <= max {
+            (&mut input)
+                .take((max - bytes.len()) as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(io_error)?;
+        }
+        observed.check(&input).map_err(io_error)?;
+        if bytes.len() > max {
+            return Err(too_large());
+        }
+        self.remember(observed, bytes).map(Some).map_err(io_error)
+    }
+
+    fn open(&self, rel: &Path, observed: &ObservedPath) -> Result<File, DevError> {
+        let read = || {
+            let Some((file, meta)) =
+                fs_probe::open_regular(&observed.canonical, LeafSymlinks::Reject)?
+            else {
+                return Err(io::Error::other("input is not a regular file"));
+            };
+            if Stamp::from(&meta) != observed.file.borrow().stamp
+                || opened_path(&file)? != observed.canonical
+            {
+                return Err(input_changed());
+            }
+            Ok(file)
+        };
+        read().map_err(|error| DevError::io_at("cannot read", &self.root.join(rel), error))
+    }
+
+    /// Keep the first bytes while there is room. Beyond the budget retain
+    /// their digest, and verify any reread against the same input observation.
+    fn remember(&self, observed: &ObservedPath, bytes: Vec<u8>) -> io::Result<Arc<[u8]>> {
+        let digest = xxhash_rust::xxh3::xxh3_128(&bytes);
+        let mut file = observed.file.borrow_mut();
+        if file.digest.is_some_and(|first| first != digest) {
+            return Err(input_changed());
+        }
+        if let Some(cached) = &file.bytes {
+            return Ok(Arc::clone(cached));
+        }
+        file.digest = Some(digest);
+        let bytes: Arc<[u8]> = Arc::from(bytes);
+        let retained = self.cached_bytes.get() + bytes.len();
+        if retained <= MAX_CACHED_BYTES {
+            self.cached_bytes.set(retained);
+            file.bytes = Some(Arc::clone(&bytes));
+        }
+        Ok(bytes)
+    }
+
+    pub(crate) fn read_for_edit(&self, rel: &Path) -> Result<Option<EditSource>, DevError> {
+        let Some(observed) = self.observe(rel)? else {
+            return Ok(None);
+        };
+        if observed.kind == FileKind::Null {
+            return Ok(None);
+        }
+        let mut file = self.open(rel, &observed)?;
+        let error = |e| DevError::io_at("cannot read for repair", &self.root.join(rel), e);
+        let mut bytes = Vec::new();
+        (&mut file)
+            .take(MAX_FILE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(error)?;
+        observed.check(&file).map_err(error)?;
+        if bytes.len() > MAX_FILE_BYTES {
+            return Err(error(io::Error::other(
+                "input exceeds the convention read budget",
+            )));
+        }
+        let bytes = self.remember(&observed, bytes).map_err(error)?;
+        let stamp = observed.file.borrow().stamp;
+        Ok(Some(EditSource {
+            observed,
+            file,
+            stamp,
+            bytes,
+        }))
+    }
+
+    pub(crate) fn write_edit(
+        &self,
+        rel: &Path,
+        source: EditSource,
+        bytes: Vec<u8>,
+    ) -> Result<(), DevError> {
+        let EditSource {
+            observed,
+            file: source_file,
+            stamp,
+            ..
+        } = source;
+        let write = || {
+            let path = self.root.join(rel);
+            if path.canonicalize()? != observed.canonical || observed.file.borrow().stamp != stamp {
+                return Err(input_changed());
+            }
+            observed.check(&source_file)?;
+            // Check the writable descriptor before truncating. Nonblocking
+            // open also prevents waiting on a FIFO substituted at this path.
+            let mut target = OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&observed.canonical)?;
+            observed.check(&target)?;
+            if opened_path(&target)? != observed.canonical {
+                return Err(input_changed());
+            }
+            // A failed write can change the inode. Drop the cached bytes
+            // before modifying it, and keep the old stamp and digest until
+            // the whole repair succeeds.
+            if let Some(previous) = observed.file.borrow_mut().bytes.take() {
+                self.cached_bytes
+                    .set(self.cached_bytes.get() - previous.len());
+            }
+            // In-place repair preserves hard links and needs no sibling file.
+            target.set_len(0)?;
+            target.write_all(&bytes)?;
+            let stamp = Stamp::from(&target.metadata()?);
+            let mut file = observed.file.borrow_mut();
+            file.stamp = stamp;
+            file.digest = None;
+            Ok(())
+        };
+        let error = |e| DevError::io_at("cannot rewrite", &self.root.join(rel), e);
+        write().map_err(error)?;
+        self.remember(&observed, bytes).map_err(error)?;
+        Ok(())
+    }
+}
+
+impl ObservedPath {
+    fn check(&self, file: &File) -> io::Result<()> {
+        if Stamp::from(&file.metadata()?) == self.file.borrow().stamp {
+            Ok(())
+        } else {
+            Err(input_changed())
+        }
+    }
+}
+
+fn opened_path(file: &File) -> io::Result<PathBuf> {
+    fs::read_link(format!("/proc/thread-self/fd/{}", file.as_raw_fd()))
+}
+
+fn input_changed() -> io::Error {
+    io::Error::other("convention input changed after it was observed")
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn full_cache_checks_uncached_rereads_against_the_first_observation() {
+        let console = &ConsoleSession::new();
+        let root = crate::scope::test_git_tree(console, "scope", "full_content_cache");
+        let rel = Path::new("guide.md");
+        fs::write(root.join(rel), b"first").unwrap();
+        let tree = TreeSnapshot::load(console, &root).unwrap();
+
+        // Exercise the fallback without allocating 128 MiB of fixture data.
+        tree.cached_bytes.set(MAX_CACHED_BYTES);
+        let first = tree.read_file(rel).unwrap().unwrap();
+        let second = tree.read_file(rel).unwrap().unwrap();
+        assert_eq!(first, second);
+        assert!(!Arc::ptr_eq(&first, &second));
+
+        fs::write(root.join(rel), b"changed").unwrap();
+        assert!(tree.read_file(rel).is_err());
+    }
+}

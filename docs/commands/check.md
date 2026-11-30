@@ -678,16 +678,12 @@ and exits 0 whatever it finds.
 
 In a git repo where everything uncommitted is markdown, `check` runs the
 `gremlins`, `textlint`, `bench` and `script_check` phases and nothing else.
-Clippy and the tests would re-prove what the last full run established on the
-same code. `bench` stays because a bench's `script_file` may sit beside an
-included config file outside the checkout, where the tree's status can't
-vouch for it.
+`bench` stays because a bench's `script_file` can sit beside an included
+config file outside the checkout.
 
-Markdown never counts as code, including markdown a Rust source compiles in
-(brokkr's own `include_str!`'d `man` pages, a crate's `#![doc =
-include_str!("README.md")]` doctests). This is deliberate: a doctest or
-rustdoc break from a docs edit surfaces on the next full run, and
-`--force-rust` checks the build on demand.
+The shortcut classifies markdown by extension. This includes pages embedded
+in help and markdown compiled as doctests. Run `brokkr check --force-rust`
+to verify build effects from a markdown edit.
 
 `post-test` script checks are the exception inside `script_check`. They judge
 a test phase, and with none having run they're skipped and counted on a
@@ -710,9 +706,15 @@ outcomes shortens the run:
 | `ProseOnly` | markdown and nothing else: shortened |
 | `Code` | anything else: full run |
 
-If Git status fails, the check log records why brokkr could not classify the
-tree. If the separate read for diagnostic priority fails, the log records
-that failure and brokkr shows every diagnostic without edit priority.
+Planning and convention scans share the file inventory. If Git status fails,
+the check log records why brokkr could not classify the tree or prioritize
+convention diagnostics. If the priority list exceeds its budget, brokkr
+still classifies the tree and shows every diagnostic in scan order.
+
+After scripts finish, a shortened run checks the inventory, the input paths
+it observed and the checkout status again. If a path or the inventory
+changed, or if non-markdown changes appeared, brokkr refuses the shortened
+result. Rerun `brokkr check` on the current tree.
 
 These waive the shortcut:
 

@@ -6,6 +6,7 @@ and its siblings `check.test-lanes.md`, `check.hygiene.md` and `test.md`. The
 config schema lives in `docs/brokkr.toml.md`, `docs/brokkr.toml.conventions.md`
 and `docs/brokkr.toml.sweeps.md`. The sections cover, in order:
 
+- **Convention inputs**: the Git inventory and per-file observations
 - **Textlint source and match policy**: source observations and scan limits
 - **Invocation selection**: which lanes each phase attempts
 - **Time ceilings**: the per-test cap and the clocks behind it
@@ -16,6 +17,41 @@ and `docs/brokkr.toml.sweeps.md`. The sections cover, in order:
 - **The test phase**: lint injection, the failure list and failure reports,
   lanes, the plan and execution accounting
 - **Parallel allocator rationale**: why the allocator weighs what it does
+
+## Convention inputs
+
+Planning, convention scans and the audit use one `TreeSnapshot` per
+invocation. Git lists project-relative paths with `ls-files`. A single
+porcelain parse supplies checkout-wide dirt and project-relative edit
+priority. Keeping those Git commands separate preserves clean index paths
+and the configured submodule status semantics.
+
+Each path's first use records absence, failure or a resolved target and its
+filesystem stamp. Selected symlinks keep their original target for later
+uses. The Rust source graph uses the same observation and requires a
+regular target inside the scan root. General convention reads also accept
+regular targets outside the root and treat a link to `/dev/null` as empty.
+Other special files cannot supply bounded, repeatable bytes.
+
+The check thread loads file contents on demand. Device and inode identify
+shared bytes, including through hard links. The cache retains up to
+128 MiB. When a file does not fit, a later read verifies its filesystem
+stamp and content digest. A binary prefix can satisfy textlint without a
+full read. Filesystem reads check the inode and its stamp before and after
+reading. Repairs check the target again before an in-place write, then
+update the shared stamp and bytes.
+
+A successful shortened run verifies its original inventory, the stamps
+and targets it observed, and checkout-wide dirt after script checks finish.
+The recheck can accept a tree made clean by a repair. These are sequential
+observations of a live checkout. Transient edits between observations can
+escape detection. Cargo and external scripts use the live filesystem.
+
+The markdown shortcut stays an extension policy even for markdown
+compiled into help or doctests. Prior depfiles cover only builds that ran,
+and source searches miss generated dependencies and macro inputs. A
+complete answer would require the build the edit-loop shortcut skips.
+`--force-rust` runs that build on demand.
 
 ## Textlint source and match policy
 

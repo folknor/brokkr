@@ -746,13 +746,7 @@ fn classify_tests(
     }
     let select_tests = compiled.iter().any(|rule| rule.test_code == TestCode::Only);
     let roots = crate::test_code::workspace_roots(console, tree.root())?;
-    let canonical_root = std::fs::canonicalize(tree.root())
-        .map_err(|error| DevError::io_at("cannot resolve", tree.root(), error))?;
-    let resolve = |path: &Path, max| {
-        crate::test_code::resolve_source(&canonical_root, path, max, |canon, limit| {
-            tree.read_resolved_source(canon, limit)
-        })
-    };
+    let resolve = |path: &Path, max| tree.resolve_source(path, max);
     crate::test_code::classify(tree.root(), &roots, &rust, &resolve, select_tests).map(Some)
 }
 

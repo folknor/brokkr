@@ -109,6 +109,11 @@ pub(crate) struct TreeState {
     state_dirs: Vec<PathBuf>,
 }
 
+pub(crate) struct CheckStatus {
+    pub(crate) dirt: crate::scope::Dirt,
+    pub(crate) unstaged: Result<HashSet<PathBuf>, DevError>,
+}
+
 /// Paths with worktree changes below the scan scope, relative to it.
 struct Unstaged {
     prefix: PathBuf,
@@ -271,30 +276,13 @@ impl Parser {
 }
 
 impl TreeState {
-    /// Read check's status using Git's configured submodule policy. Dirt is
-    /// checkout-wide; diagnostic priority is [`Self::read_unstaged`].
-    pub(crate) fn read_for_check(console: &ConsoleSession, cwd: &Path) -> Result<Self, DevError> {
-        Self::read_at_root(
-            console,
-            &checkout_root(console, cwd)?,
-            Submodules::Configured,
-            &HashSet::new(),
-            None,
-            ReadDeadline::Standard,
-            None,
-            Path::new(""),
-        )
-        .map(|(state, _)| state)
-    }
-
-    /// Worktree edits and untracked files below `scope`, relative to it, under
-    /// check's submodule policy: diagnostic priority. Staged-only entries do
-    /// not get edit priority. A set past the retained-bytes budget is a
-    /// capture-limit error, which callers treat as no priority.
-    pub(crate) fn read_unstaged(
+    /// Classify the whole checkout and retain diagnostic priority below
+    /// `scope` from the same porcelain stream. A priority set over budget
+    /// loses ordering only. The classification still sees every record.
+    pub(crate) fn read_for_check(
         console: &ConsoleSession,
         scope: &Path,
-    ) -> Result<HashSet<PathBuf>, DevError> {
+    ) -> Result<CheckStatus, DevError> {
         let root = checkout_root(console, scope)?;
         let scope = scope.canonicalize()?;
         let prefix = scope.strip_prefix(&root).map_err(|_| {
@@ -304,7 +292,7 @@ impl TreeState {
                 crate::output::path(&root)
             ))
         })?;
-        let (_, unstaged) = Self::read_at_root(
+        let (state, unstaged) = Self::read_at_root(
             console,
             &root,
             Submodules::Configured,
@@ -314,7 +302,10 @@ impl TreeState {
             Some(prefix.to_owned()),
             Path::new(""),
         )?;
-        unstaged_paths(&root, unstaged)
+        Ok(CheckStatus {
+            dirt: state.for_check(),
+            unstaged: unstaged_paths(&root, unstaged),
+        })
     }
 
     /// Read the status snapshot with the composed config paths needed by the
@@ -1173,7 +1164,7 @@ mod tests {
             TreeState::read_for_measurement(console, &root, &[], None).expect("measurement status");
         let install = TreeState::read_for_install(console, &root).expect("install status");
         let worktree = TreeState::read_worktree(console, &root).expect("worktree status");
-        assert_eq!(check.for_check(), Dirt::Clean);
+        assert_eq!(check.dirt, Dirt::Clean);
         assert!(measurement.for_measurement(console));
         assert!(install.for_install(console));
         assert!(worktree.for_reuse(console));

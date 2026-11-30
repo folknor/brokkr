@@ -59,10 +59,11 @@ no check that it is text:
 - A binary passes or fails on its bytes, and invalid UTF-8 is reported byte
   by byte.
 - A selected symlink is read and rewritten through to its target, including
-  outside the project. brokkr refuses a rewrite if it finds that the path
-  resolves to a different file after the read.
+  outside the project. brokkr refuses a rewrite if the path or file changes
+  after the read.
 - A selected gitlink of an initialized submodule fails the phase as
-  unreadable.
+  unreadable. Devices and other special files also fail. A link to
+  `/dev/null` supplies empty input.
 
 A broad glob such as `**` pulls in lockfiles and data, and the scan cost grows
 with it.
@@ -88,9 +89,9 @@ Latin-1 `.md` whose raw 0xA0 is an NBSP, reports each invalid byte as
 `byte 0xNN INVALID UTF-8` at its own line and column. `--fix-gremlins` leaves
 such a file untouched, since rewriting it would mean guessing its encoding.
 
-A file that can't be read at all fails the phase, naming the file. The same
-holds for the header, textlint and manifest phases. brokkr passes over only a
-path deleted from the working tree that `git ls-files` still lists.
+An unreadable file fails the phase, which names the file. The same holds
+for the header, textlint and manifest phases. Convention reads have a
+128 MiB per-file limit. Textlint applies its own lower limits.
 
 ## Path selectors
 
@@ -109,12 +110,14 @@ without running anything else (see `brokkr man check audit`). A
 `[[textlint]]` rule can opt in to failing on its own dead scope with
 `require_live_paths`.
 
-brokkr judges liveness over the snapshot's file list, less the paths observed
-absent from disk. git keeps listing a file that is deleted but not yet
-staged, and no scanner reads it, so it keeps no selector live. A dangling
-symlink is absent too, and a path whose presence can't be determined is an
-error. Presence is one observation, not a lock on the tree, and it says
-nothing about content.
+Each path's first use establishes its presence and target for the check.
+Tracked paths missing from the working tree and dangling symlinks keep no
+selector live. A path whose presence can't be determined yields an error.
+
+Convention scans share the bytes they read for a file, including through
+hard links. When brokkr needs to reread a file, it checks for changes
+against its earlier observation. A successful gremlin repair updates the
+observation for later scans.
 
 The selectors and what each does:
 

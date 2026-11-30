@@ -139,7 +139,8 @@ pub(crate) enum Source {
 
 pub(crate) type Resolve<'a> = dyn Fn(&Path, usize) -> Source + 'a;
 
-pub(crate) fn resolve_source(
+#[cfg(test)]
+fn resolve_source(
     root: &Path,
     path: &Path,
     max: usize,
