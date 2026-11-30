@@ -26,6 +26,11 @@ Focused test lines keep their bytes and gain a final LF.
 failure applies to the whole invocation, so it goes straight to the console
 and run log through `output::error_now`.
 
+`output::report_error` keeps the diagnostic text and records whether it
+reached the renderer. A `DevError::ReportedDiagnostic` uses that evidence
+if capture held the report. Command and check verdicts skip another print
+after the renderer received it. Renderer writes remain best-effort.
+
 Dispatch owns one typed log reservation for the command. The fresh hold
 that receives it opens and prunes logs under the flock. Directory work
 runs before the console attaches the file, outside both output mutexes.

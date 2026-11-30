@@ -22,33 +22,21 @@ pub(crate) enum ProcessVerdict<'a> {
 
 impl<'a> ProcessVerdict<'a> {
     pub(crate) fn from_result(result: &'a Result<(), DevError>) -> Self {
-        let Err(error) = result else {
-            return Self::Success;
-        };
-        match error {
+        match result {
+            Ok(()) => Self::Success,
+            Err(error) => Self::from_error(error),
+        }
+    }
+
+    pub(crate) fn from_error(error: &'a DevError) -> Self {
+        match error.original() {
             DevError::ExitCode(code) => Self::SilentExit(*code),
             DevError::Interrupted => Self::SilentExit(EXIT_INTERRUPTED),
-            DevError::Io(_)
-            | DevError::IoContext { .. }
-            | DevError::Config(_)
-            | DevError::Usage(_)
-            | DevError::WrongProject { .. }
-            | DevError::Internal(_)
-            | DevError::Build(_)
-            | DevError::ContractViolation(_)
-            | DevError::Preflight(_)
-            | DevError::Subprocess { .. }
-            | DevError::ChildFailure { .. }
-            | DevError::Spawn { .. }
-            | DevError::Wait { .. }
-            | DevError::Reported(_)
-            | DevError::Refused(_)
-            | DevError::Lock(_)
-            | DevError::Database(_)
-            | DevError::Sqlite(_)
-            | DevError::Verify(_)
-            | DevError::Shared(_)
-            | DevError::CargoEnv(_) => Self::Failure(error),
+            // A legacy label may supply the first diagnostic or a command's
+            // closing summary. Keep it visible until its producer is typed.
+            DevError::Reported(_) => Self::Failure(error),
+            _ if error.has_pending_diagnostic() => Self::Failure(error),
+            _ => Self::SilentExit(EXIT_FAILURE),
         }
     }
 
@@ -494,17 +482,12 @@ pub enum DevError {
     Spawn { program: String, error: io::Error },
     /// A child started, but brokkr could not confirm how it ended.
     Wait { program: String, failure: WaitFailure },
-    /// A failure whose full diagnostic the failing site already printed. The
-    /// label is a short name for it (`"gremlins found"`), for summaries that
-    /// list what failed - never the detail itself.
-    ///
-    /// Exists so a summary (`check`'s `check failed in ...` line) can print
-    /// every *other* error's message: before it, the summary printed none, on
-    /// the convention that "the failing phase printed its own detail" - which
-    /// held only where a site remembered, and swallowed the cause of every
-    /// failure where it did not (an IO error, a `cargo metadata` failure, a
-    /// config refusal discovered at phase time).
+    /// A legacy summary label. Check phases may rely on diagnostics emitted
+    /// separately. Use `ReportedDiagnostic` when the report itself is available.
     Reported(String),
+    /// A failure report with its evidence and delivery recorded by the
+    /// console, including evidence that a lane-local capture held back.
+    ReportedDiagnostic(crate::output::ErrorReport),
     /// A request refused before execution: an unknown or ambiguous selection,
     /// a missing baseline, or a modified worktree that cannot safely be reused.
     /// Renders bare; unlike [`DevError::Reported`], this is its first print.
@@ -604,6 +587,7 @@ impl fmt::Display for DevError {
                 write!(f, "could not wait for {program}: {failure}")
             }
             DevError::Reported(label) | DevError::Refused(label) => write!(f, "{label}"),
+            DevError::ReportedDiagnostic(report) => f.write_str(report.message()),
             DevError::Lock(msg) => write_message(f, policy, &msg.to_string()),
             DevError::Database(msg) => write_message(f, policy, msg),
             DevError::Sqlite(source) => write!(f, "{}: {source}", prefix(policy, "database")),
@@ -641,13 +625,20 @@ impl DevError {
         }
     }
 
+    pub(crate) fn has_pending_diagnostic(&self) -> bool {
+        !matches!(self.original(), Self::ExitCode(_) | Self::Interrupted)
+            && self.rendering_policy() != RenderingPolicy::AlreadyPrinted
+    }
+
     /// The single source of truth for category prefixes and whether the full
     /// diagnostic was already emitted.
     pub fn rendering_policy(&self) -> RenderingPolicy {
         match self {
             Self::Reported(_) | Self::CargoEnv(_) => RenderingPolicy::AlreadyPrinted,
+            Self::ReportedDiagnostic(report) if report.rendered() => RenderingPolicy::AlreadyPrinted,
             Self::Shared(error) => error.rendering_policy(),
-            Self::Refused(_)
+            Self::ReportedDiagnostic(_)
+            | Self::Refused(_)
             | Self::Subprocess { .. }
             | Self::ChildFailure { .. }
             | Self::Spawn { .. }
@@ -709,6 +700,7 @@ impl StdError for DevError {
             | DevError::Database(_)
             | DevError::Verify(_)
             | DevError::Reported(_)
+            | DevError::ReportedDiagnostic(_)
             | DevError::Refused(_)
             | DevError::ExitCode(_)
             | DevError::Interrupted => None,
@@ -791,6 +783,25 @@ mod tests {
             ));
             assert_eq!(verdict.code(), 1);
         }
+    }
+
+    #[test]
+    fn a_captured_report_keeps_its_evidence_for_the_final_diagnostic() {
+        let (report, held) =
+            crate::output::capture_errors(|| crate::output::report_error("gate: evidence".into()));
+        assert_eq!(held, ["gate: evidence"]);
+        let result = Err(DevError::ReportedDiagnostic(report));
+        assert!(matches!(
+            ProcessVerdict::from_result(&result),
+            ProcessVerdict::Failure(error) if error.to_string() == "gate: evidence"
+        ));
+
+        let replayed = crate::output::report_error(held.join("\n"));
+        let result = Err(DevError::ReportedDiagnostic(replayed));
+        assert!(matches!(
+            ProcessVerdict::from_result(&result),
+            ProcessVerdict::SilentExit(1)
+        ));
     }
 
     #[test]

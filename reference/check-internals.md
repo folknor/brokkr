@@ -2858,10 +2858,12 @@ against an incomplete plan could certify nothing. `failed_phase` is then
 executions were held back. It doesn't reconcile an empty journal into
 thousands of `unobserved` executions and unfinished doctest carriers.
 
-Under a profile that doesn't certify, a lane that can't be prepared is
-recorded as unavailable and still runs through its normal lane path. The run
-can report its outcome without claiming a whole inventory (see "Inventory and
-certification").
+Under a profile that doesn't certify, preparation records an unpreparable
+lane as unavailable and holds its diagnostics. A serial lane can still run
+through Cargo without an inventory (see "Inventory and certification").
+Parallel, isolated and nextest lanes replay the held diagnostics and return
+the original operational error for the verdict. If a legacy summary is all
+the attempt recorded, the verdict prints that summary.
 
 ### Direct lane entry
 

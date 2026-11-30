@@ -1609,8 +1609,8 @@ include_ignored = false
             "abc",
             &searched.describe(),
         ) {
-            Err(DevError::Reported(m)) => m,
-            other => panic!("expected a Reported error, got {other:?}"),
+            Err(DevError::Refused(m)) => m,
+            other => panic!("expected a no-match refusal, got {other:?}"),
         };
         let two = Searched {
             harnesses: 44,
@@ -1740,27 +1740,15 @@ include_ignored = false
     }
 
     #[test]
-    fn aggregate_exit_label_names_what_failed() {
-        let label = |outcomes: &[Outcome]| match aggregate_exit(
-            outcomes,
-            "f",
-            "n",
-            &Searched::default().describe(),
-        ) {
-            Err(DevError::Reported(label)) => label,
-            other => panic!("expected a Reported error, got {other:?}"),
-        };
-        assert_eq!(
-            label(&[Outcome::Pass, Outcome::BuildFailed]),
-            "build failed"
-        );
-        assert_eq!(label(&[Outcome::Fail, Outcome::NoMatch]), "test failed");
-        assert_eq!(
-            label(&[Outcome::Fail, Outcome::BuildFailed]),
-            "test failed and build failed"
-        );
-        // The no-match fact is stated once, by the closing label.
-        assert!(label(&[Outcome::NoMatch]).starts_with("no test matches `n` in f"));
+    fn aggregate_exit_leaves_failure_diagnostics_to_the_footers() {
+        for outcomes in [
+            [Outcome::Pass, Outcome::BuildFailed],
+            [Outcome::Fail, Outcome::NoMatch],
+            [Outcome::Fail, Outcome::BuildFailed],
+        ] {
+            let result = aggregate_exit(&outcomes, "f", "n", &Searched::default().describe());
+            assert!(matches!(result, Err(DevError::ExitCode(1))));
+        }
     }
 
     #[test]

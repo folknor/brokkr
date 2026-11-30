@@ -88,7 +88,7 @@ pub(super) fn run_gremlins(
     let total = found.len();
     let displayed = tree_order(found, tree, |g| g.path.as_ref());
 
-    print_gate_error(
+    let report = print_gate_error(
         Phase::Gremlins,
         None,
         format_args!("{total} found"),
@@ -107,7 +107,7 @@ pub(super) fn run_gremlins(
             }
         },
     );
-    Err(DevError::Reported("gremlins found".into()))
+    Err(DevError::ReportedDiagnostic(report))
 }
 
 /// Order a phase's errors for display via [`scope::prioritize`]: the errors in
@@ -162,7 +162,6 @@ pub(super) fn run_header(
 
     report_findings(
         Phase::Header,
-        "header check failed",
         &tree_order(violations, tree, |v| v.file.as_path()),
         |v| crate::header::format_one(v, &expected),
     )
@@ -210,9 +209,9 @@ pub(super) fn run_textlint(tree: &LazyTree<'_>, rules: &[TextlintRule]) -> Resul
                 .map(crate::textlint::format_one),
         )
         .collect();
-    let reported = report_findings(Phase::Textlint, "textlint failed", &lines, Clone::clone);
+    let reported = report_findings(Phase::Textlint, &lines, Clone::clone);
     // The findings are printed; the classifier's error, not the synthetic
-    // `Reported`, is the failure, so its kind and its own message survive.
+    // report, is the failure, so its kind and its own message survive.
     match classifier_error {
         Some(error) => Err(error),
         None => reported,
@@ -244,7 +243,6 @@ pub(super) fn run_manifest(
 
     report_findings(
         Phase::Manifest,
-        "manifest check failed",
         &tree_order(violations, tree, |v| v.file.as_path()),
         crate::manifest::format_one,
     )
@@ -337,12 +335,7 @@ pub(super) fn run_bench(set: super::Benches<'_>) -> Result<(), DevError> {
         phase_ok(Phase::Bench.label(), Some(checked));
         return Ok(());
     }
-    report_findings(
-        Phase::Bench,
-        "bench scripts failed the check",
-        &findings,
-        ToString::to_string,
-    )
+    report_findings(Phase::Bench, &findings, ToString::to_string)
 }
 
 /// `[gremlins]` selector hygiene. Each `include` glob is judged against the
@@ -439,14 +432,15 @@ pub(super) fn print_gate_error(
     entry: Option<&str>,
     summary: impl Display,
     append: impl FnOnce(&mut String),
-) {
+) -> output::ErrorReport {
     let label = phase.label();
     let mut msg = match entry {
         Some(entry) => format!("{label} {entry}: {summary}\n"),
         None => format!("{label}: {summary}\n"),
     };
     append(&mut msg);
-    output::error(msg.trim_end());
+    msg.truncate(msg.trim_end().len());
+    output::report_error(msg)
 }
 
 fn push_finding_line(msg: &mut String, line: impl Display) {
@@ -458,17 +452,16 @@ fn push_finding_line(msg: &mut String, line: impl Display) {
 /// The common counted failure for convention scans.
 fn report_findings<T>(
     phase: Phase,
-    failure: &str,
     findings: &[T],
     render: impl Fn(&T) -> String,
 ) -> Result<(), DevError> {
     let count = output::count(findings.len(), "violation");
-    print_gate_error(phase, None, count, |msg| {
+    let report = print_gate_error(phase, None, count, |msg| {
         for finding in findings {
             push_finding_line(msg, render(finding));
         }
     });
-    Err(DevError::Reported(failure.into()))
+    Err(DevError::ReportedDiagnostic(report))
 }
 
 /// How much of the phase ceiling a script-check entry leaves unspent: room for
@@ -567,7 +560,7 @@ pub(super) fn report_script_stage(
         ));
     }
 
-    print_gate_error(
+    let report = print_gate_error(
         Phase::ScriptCheck,
         None,
         format_args!("{} failed", failures.len()),
@@ -580,7 +573,7 @@ pub(super) fn report_script_stage(
         },
     );
 
-    Err(DevError::Reported("script-check failed".into()))
+    Err(DevError::ReportedDiagnostic(report))
 }
 
 fn script_failure_reason(check: &ScriptCheck, outcome: &crate::script_check::Outcome) -> String {
@@ -792,7 +785,6 @@ pub(super) fn run_dependency_rules(
     } else {
         report_findings(
             Phase::DependencyRules,
-            "dependency rules failed",
             &report.violations,
             dependency_rules::format_violation,
         )
@@ -838,7 +830,7 @@ pub(super) fn run_publish_cycle(project_root: &Path, commands: bool) -> Result<(
     }
 
     let count = output::count(cycles.len(), "cargo publication cycle");
-    print_gate_error(Phase::PublishCycle, None, count, |msg| {
+    let report = print_gate_error(Phase::PublishCycle, None, count, |msg| {
         for cycle in &cycles {
             for line in crate::deps::publish_cycle_lines(cycle) {
                 push_finding_line(msg, line);
@@ -853,7 +845,7 @@ pub(super) fn run_publish_cycle(project_root: &Path, commands: bool) -> Result<(
         );
     });
 
-    Err(DevError::Reported("publish cycle failed".into()))
+    Err(DevError::ReportedDiagnostic(report))
 }
 
 #[cfg(test)]

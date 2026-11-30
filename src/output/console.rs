@@ -673,8 +673,35 @@ pub fn capture_errors<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
 
 /// Print an error message. Multi-line messages get each line prefixed.
 pub fn error(msg: &str) {
+    submit_error(msg);
+}
+
+/// A report retains the diagnostic even if lane-local capture held it back.
+#[derive(Debug)]
+pub(crate) struct ErrorReport {
+    message: String,
+    rendered: bool,
+}
+
+impl ErrorReport {
+    pub(crate) fn message(&self) -> &str {
+        &self.message
+    }
+
+    pub(crate) fn rendered(&self) -> bool {
+        self.rendered
+    }
+}
+
+/// Submit a failure report and record whether it reached the renderer.
+pub(crate) fn report_error(message: String) -> ErrorReport {
+    let rendered = submit_error(&message);
+    ErrorReport { message, rendered }
+}
+
+fn submit_error(msg: &str) -> bool {
     if msg.is_empty() {
-        return;
+        return false;
     }
     let held = HELD_ERRORS.with(|h| {
         h.borrow_mut()
@@ -685,6 +712,7 @@ pub fn error(msg: &str) {
     if !held {
         error_now(msg);
     }
+    !held
 }
 
 /// Render an invocation-wide error even during a lane-local capture.

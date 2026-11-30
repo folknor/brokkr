@@ -625,7 +625,7 @@ pub(crate) fn advisory_dead_filters(
 enum FilterEvidenceGap<'a> {
     NotAttempted(Option<String>),
     NotPrepared,
-    PreparationFailed(&'a str),
+    PreparationFailed(&'a DevError),
     Unavailable(&'a UnavailableReason),
     Nextest,
     Doctests,
@@ -664,7 +664,7 @@ fn advisory_candidates<'a>(
     let prepared = lanes.get(lane_idx).and_then(Option::as_ref)
         .ok_or(FilterEvidenceGap::NotPrepared)?;
     if let Some(failure) = &prepared.prepare_failed {
-        return Err(FilterEvidenceGap::PreparationFailed(&failure.message));
+        return Err(FilterEvidenceGap::PreparationFailed(&failure.error));
     }
     if let Some(reason) = &prepared.unavailable {
         return Err(FilterEvidenceGap::Unavailable(reason));

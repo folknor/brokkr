@@ -522,7 +522,7 @@ pub(crate) struct PreparedLane {
     /// files all still match runs without a cargo invocation.
     pub(crate) snapshot: Option<Snapshot>,
     /// Set when preparing this lane failed outside a certifying claim: what
-    /// the attempt printed (held back) and the error's own text. The lane's
+    /// the attempt printed (held back) and the original error. The lane's
     /// run reports this instead of preparing again - a second preparation
     /// would execute every binary's `--list` a second time.
     pub(crate) prepare_failed: Option<PrepareFailure>,
@@ -531,8 +531,26 @@ pub(crate) struct PreparedLane {
 /// A held-back preparation failure, kept so it is reported once, later.
 #[derive(Debug, Clone)]
 pub(crate) struct PrepareFailure {
-    pub(crate) held: Vec<String>,
-    pub(crate) message: String,
+    held: Vec<String>,
+    error: std::sync::Arc<DevError>,
+}
+
+impl PrepareFailure {
+    fn report(&self) -> DevError {
+        if matches!(self.error.original(), DevError::Reported(_)) {
+            // The legacy label assumes a report was shown. If capture has
+            // no evidence to replay, the label is the pending diagnostic.
+            return if self.held.is_empty() {
+                DevError::Refused(self.error.to_string())
+            } else {
+                DevError::ReportedDiagnostic(output::report_error(self.held.join("\n")))
+            };
+        }
+        for line in &self.held {
+            output::error(line);
+        }
+        DevError::from_shared(&self.error)
+    }
 }
 
 impl PreparedLane {
@@ -2440,16 +2458,18 @@ pub(crate) fn prepare_profile(
                 if !held.is_empty() {
                     output::detail(&format!("prepare: sweep '{}': {}", sweep.label, held.join("\n")));
                 }
-                let message = e.to_string();
-                if error.is_none() {
-                    error = Some(e);
-                }
                 plan.lanes.push(record);
                 if !certifying
                     && !stopped
                     && let Some(slot) = lanes.get_mut(lane_idx)
                 {
-                    *slot = Some(PreparedLane::failed(PrepareFailure { held, message }));
+                    let saved = std::sync::Arc::new(e);
+                    if error.is_none() {
+                        error = Some(DevError::from_shared(&saved));
+                    }
+                    *slot = Some(PreparedLane::failed(PrepareFailure { held, error: saved }));
+                } else if error.is_none() {
+                    error = Some(e);
                 }
                 continue;
             }
@@ -3170,7 +3190,24 @@ mod prepare_tests {
         .unwrap_err();
         // Preparing again would have gone to cargo in the empty scratch dir and
         // failed differently; this is the recorded error.
-        assert!(matches!(err, DevError::Reported(ref m) if m == "sweep 'one' could not be prepared"), "{err}");
+        assert!(matches!(err, DevError::ReportedDiagnostic(_)), "{err}");
+        assert_eq!(err.to_string(), "failing command: ./custom --list");
+    }
+
+    #[test]
+    fn deferred_preparation_keeps_the_original_error_without_captured_output() {
+        let error = std::sync::Arc::new(DevError::io_at(
+            "read test artifact",
+            Path::new("artifact"),
+            std::io::Error::from_raw_os_error(libc::EACCES),
+        ));
+        let failure = PrepareFailure {
+            held: Vec::new(),
+            error: std::sync::Arc::clone(&error),
+        };
+        let report = failure.report();
+        assert!(report.has_pending_diagnostic());
+        assert!(std::ptr::eq(report.original(), error.as_ref()));
     }
 
     fn written(dir: &Path, name: &str, body: &[u8]) -> TestBinary {

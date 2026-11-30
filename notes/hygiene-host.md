@@ -83,11 +83,13 @@ diagnostic path rule as more producers distinguish operator locations from
 wire paths. Carry typed console events through fan-out as described below.
 Reported by: check-orchestration, test-runner, convention-gates, launch-and-install, lock, config-cli-startup, host-fs-output, results-server-and-stores, worktree-clean-git-deps, visual-projects, bench.
 
-## HOST-023 - Final diagnostics can repeat an already-reported failure
+## HOST-023 - Legacy labels still reach the final diagnostic
 
-Sites: `src/main_parts/bootstrap.rs`, `src/error.rs`, `src/test_cmd/verdict.rs`, `src/check_cmd/verdict.rs`.
-Top-level dispatch can print a second diagnostic for a failure the command already reported. Selected checks suppress errors marked as already printed. Some producers use the same marker for a first diagnostic, such as focused tests with no name matches, so suppressing it globally would hide the reason.
-Enforcement: audit the producers and distinguish first diagnostics from failures whose evidence reached the renderer before choosing the final process output. See the reported-failure evidence entry below.
+Sites: `src/error.rs` and the legacy `DevError::Reported` producers outside
+`check`.
+Enforcement: distinguish command summaries and first diagnostics from echoes
+at the remaining producers. The entry point still prints legacy labels
+until those producers provide a report or return an explicit exit status.
 Reported by: test-runner, launch-and-install, lock, results-server-and-stores, config-cli-startup, host-fs-output, visual-projects.
 
 ## HOST-025 - Console producers use a process-wide session
@@ -100,12 +102,12 @@ Reported by: host-fs-output, config-cli-startup.
 ## HOST-027 - Reported failures can lose their evidence
 
 Sites: `src/error.rs` and `DevError::Reported` producers.
-The generic reported verdict still holds a summary label and depends on the
-producer to render its evidence. Low-level helpers returning plain I/O
-still rely on callers to add operational context.
-Enforcement: keep the evidence in the reported verdict or require a receipt
-from the rendering boundary. Extend the scoped source rule as more APIs
-preserve typed context.
+Legacy verdicts still depend on separate output for their evidence. Some
+phase reports are assembled across several calls or come from child streams.
+Low-level helpers returning plain I/O still rely on callers to add context.
+Enforcement: retain evidence for the remaining reports or use a receipt from
+the renderer. Extend the scoped source rule as more APIs preserve typed
+context.
 Reported by: host-fs-output, results-server-and-stores, process-and-reservations, cargo-integration, config-cli-startup.
 
 ## HOST-029 - Tunable policies are not uniformly typed

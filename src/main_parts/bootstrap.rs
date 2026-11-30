@@ -210,7 +210,7 @@ fn run_cli() {
         ));
     }
     if let Err(error) = home {
-        ProcessVerdict::Failure(&error).finish();
+        ProcessVerdict::from_error(&error).finish();
         return;
     }
     let audit = match &cli.command {

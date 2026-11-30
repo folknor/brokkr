@@ -463,7 +463,7 @@ pub(super) fn run_ready<'s>(
             // whatever wedged it is still there for the next iteration and the
             // next sweep to inherit.
             if timed_out {
-                return Err(stop(stop_for_budget(reports, repeat, &r.sweep.label)));
+                return Err(stop(stop_for_budget(reports, repeat)));
             }
         }
     }

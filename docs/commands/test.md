@@ -330,13 +330,9 @@ per-test timeout for that resolved name. These keep the filter-led form:
 
 The exit code is non-zero if any run was `FAIL` or `BUILD FAILED`, or if
 every sweep found no match (a bad name). A no-match sweep beside at least
-one `PASS` exits `0`. The closing error line names what failed, the detail
-having already printed:
-
-- `test failed` when a test failed
-- `build failed` when only builds did
-- `test failed and build failed` when both did
-- for a bad name, the `no test matches` sentence itself, printed once
+one `PASS` exits `0`. The `FAIL` and `BUILD FAILED` footers identify failed
+runs. If every sweep found no match, the command prints one closing
+`no test matches` error that says what it searched.
 
 Under `-N`, a no-match sweep's `SKIP` line, when it prints, comes from run 1
 only. A fired `test` phase ceiling exits 124, and a graceful `brokkr kill`

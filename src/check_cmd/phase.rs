@@ -230,8 +230,7 @@ fn resolve_phase_outcome(
             // The join already printed the background findings. Keep any
             // foreground diagnostic that would have printed at the verdict.
             if let Err(error) = foreground
-                && error.rendering_policy() != crate::error::RenderingPolicy::AlreadyPrinted
-                && !matches!(error, DevError::ExitCode(_))
+                && error.has_pending_diagnostic()
             {
                 output::error(&error.to_string());
             }
@@ -297,14 +296,11 @@ pub(crate) fn cmd_check_selected(
     selection_failure(&failed)
 }
 
-/// How a failed `--textlint`/`--script` selection ends. A `Reported` failure
-/// printed its full report above, so its label is not echoed (`finish_check`
-/// does the same); any other error carries its only diagnostic in its message,
-/// so that is printed here. The exit is plain 1 either way, which `main` does
-/// not decorate with an `[error]` line.
+/// Finish a failed `--textlint`/`--script` selection after showing every
+/// pending diagnostic. Exit 1 leaves the reports as the last output.
 fn selection_failure(failed: &[DevError]) -> Result<(), DevError> {
     for e in failed {
-        if e.rendering_policy() != crate::error::RenderingPolicy::AlreadyPrinted && !matches!(e, DevError::ExitCode(_)) {
+        if e.has_pending_diagnostic() {
             output::error(&e.to_string());
         }
     }
@@ -1832,10 +1828,18 @@ mod select_named_tests {
     #[test]
     fn a_failed_selection_exits_one_without_an_error_echo_of_its_reports() {
         use super::{DevError, selection_failure};
-        let reported = [DevError::Reported("textlint failed".into()), DevError::Reported("script-check failed".into())];
-        assert!(matches!(selection_failure(&reported), Err(DevError::ExitCode(1))));
-        let mixed = [DevError::Reported("textlint failed".into()), DevError::Config("scan failed".into())];
-        assert!(matches!(selection_failure(&mixed), Err(DevError::ExitCode(1))));
+        use crate::output::{capture_errors, report_error};
+
+        let shown = report_error("textlint: a violation".into());
+        let (held, _) = capture_errors(|| report_error("script-check: failing command".into()));
+        let failures = [
+            DevError::ReportedDiagnostic(shown),
+            DevError::ReportedDiagnostic(held),
+            DevError::Config("scan failed".into()),
+        ];
+        let (result, diagnostics) = capture_errors(|| selection_failure(&failures));
+        assert!(matches!(result, Err(DevError::ExitCode(1))));
+        assert_eq!(diagnostics, ["script-check: failing command", "config: scan failed"]);
     }
 
     #[test]

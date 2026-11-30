@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::cargo_filter;
 use crate::check_cmd;
-use crate::error::DevError;
+use crate::error::{DevError, EXIT_FAILURE};
 use crate::output;
 use crate::test_runner::{self, LaneVerdict};
 
@@ -271,25 +271,15 @@ pub(super) fn aggregate_exit(
     name: &str,
     searched: &str,
 ) -> Result<(), DevError> {
-    let test_failed = outcomes.contains(&Outcome::Fail);
-    let build_failed = outcomes.contains(&Outcome::BuildFailed);
-    // `Reported`: every FAIL and BUILD FAILED already printed its footer, so
-    // the label only closes the run, and it names what failed: a build-only
-    // failure must not close with `test failed`, nor a test failure with a
-    // build error (`Build` once rendered it as `build: test failed`).
-    if test_failed || build_failed {
-        let label = match (test_failed, build_failed) {
-            (true, true) => "test failed and build failed",
-            (true, false) => "test failed",
-            _ => "build failed",
-        };
-        return Err(DevError::Reported(label.into()));
+    // Every FAIL and BUILD FAILED already printed its footer.
+    if outcomes.contains(&Outcome::Fail) || outcomes.contains(&Outcome::BuildFailed) {
+        return Err(DevError::ExitCode(EXIT_FAILURE));
     }
     let all_no_match = outcomes.iter().all(|o| *o == Outcome::NoMatch);
     if all_no_match {
         // The one place the fact is stated: the closing `[error]` line carries
         // it, with what was searched, so no per-sweep SKIP line repeats it.
-        return Err(DevError::Reported(format!(
+        return Err(DevError::Refused(format!(
             "no test matches `{name}` in {pkg}{searched}"
         )));
     }
@@ -393,10 +383,10 @@ pub(super) fn run_one(
         if let Some(hung) = &run.hung {
             return Ok(report_hung(shape, hung, &wall, cwd, repeat_state, sink));
         }
-        return Ok(RunReport::timed_out(
-            target,
-            "the runner observed a test budget expiry".into(),
-        ));
+        flush_sink(sink, false);
+        let reason = "the runner observed a test budget expiry";
+        output::test_msg(&format!("FAIL {tag} ({wall}) - {reason}"));
+        return Ok(RunReport::timed_out(target, reason.into()));
     }
     if verdict == LaneVerdict::Stopped {
         return Err(DevError::Interrupted);
@@ -718,7 +708,7 @@ fn discovery_mismatch(
 /// a lock nobody will release, a runaway child - is still there for the next
 /// iteration and the next sweep to inherit. The repeat summary still prints, so
 /// the iterations that did run are not lost.
-pub(super) fn stop_for_budget(reports: &[SweepReport<'_>], repeat: u32, label: &str) -> DevError {
+pub(super) fn stop_for_budget(reports: &[SweepReport<'_>], repeat: u32) -> DevError {
     if repeat > 1 {
         for line in format_repeat_summary(reports) {
             output::test_msg(&line);
@@ -726,9 +716,7 @@ pub(super) fn stop_for_budget(reports: &[SweepReport<'_>], repeat: u32, label: &
     }
     // The hung test's FAIL line and diagnosis already printed. Its budget
     // expiry is a test failure (exit 1). The outer phase watchdog owns 124.
-    DevError::Reported(format!(
-        "a test exceeded its time budget in sweep '{label}' - stopping"
-    ))
+    DevError::ExitCode(EXIT_FAILURE)
 }
 
 /// The ceilings for one invocation.
@@ -974,13 +962,9 @@ mod tests {
 
     #[test]
     fn an_expired_test_budget_exits_as_a_test_failure() {
-        let result = Err(stop_for_budget(&[], 1, "default"));
+        let result = Err(stop_for_budget(&[], 1));
         let verdict = ProcessVerdict::from_result(&result);
-        assert!(matches!(
-            verdict,
-            ProcessVerdict::Failure(DevError::Reported(_))
-        ));
-        assert_eq!(verdict.code(), 1);
+        assert!(matches!(verdict, ProcessVerdict::SilentExit(1)));
     }
 
     #[test]

@@ -316,10 +316,7 @@ fn run_test_lane(
             if let Some(f) = &p.prepare_failed
                 && matches!(lane_kind(sweep), LaneKind::Parallel | LaneKind::Isolated | LaneKind::Nextest)
             {
-                for line in &f.held {
-                    output::error(line);
-                }
-                return Err(DevError::Reported(f.message.clone()));
+                return Err(f.report());
             }
             None
         }

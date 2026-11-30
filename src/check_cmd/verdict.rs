@@ -282,16 +282,10 @@ pub(super) fn finish_check(input: FinishInput<'_>) -> Result<(), DevError> {
             verdict.exit()
         }
         (Verdict::Failed(kind), Some(error)) => {
-            // A `Reported` failure printed its own detail above. Every other
-            // error carries its diagnostic in the message and nobody has shown
-            // it yet - the summary names it before the verdict.
+            // Show pending evidence before the verdict and the JSON trailer.
             let stopped = *kind == FailureKind::Deadline;
             let interrupted = *kind == FailureKind::Interrupt;
-            if !stopped
-                && !interrupted
-                && error.rendering_policy() != crate::error::RenderingPolicy::AlreadyPrinted
-                && !matches!(error, DevError::ExitCode(_))
-            {
+            if !stopped && !interrupted && error.has_pending_diagnostic() {
                 output::error(&error.to_string());
             }
             output::error(&format!(

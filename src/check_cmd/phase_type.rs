@@ -79,11 +79,11 @@ impl PhaseFailure {
 impl From<crate::error::DevError> for PhaseFailure {
     fn from(error: crate::error::DevError) -> Self {
         match error.original() {
-            crate::error::DevError::Reported(_) => Self::Printed(error),
             crate::error::DevError::Interrupted | crate::error::DevError::ExitCode(_) => {
                 Self::Stopped(error)
             }
-            _ => Self::Error(error),
+            _ if error.has_pending_diagnostic() => Self::Error(error),
+            _ => Self::Printed(error),
         }
     }
 }
