@@ -16,6 +16,13 @@
 //! `[data]` is reserved for project data that `from` paths walk; brokkr never
 //! interprets it beyond requiring a table.
 
+crate::policy::declare! {
+    BENCH_POLICIES in "src/config_parts/bench.rs" {
+        const DEFAULT_ITERATIONS: Count(u32) = 3;
+        "Script bench iteration count" => "bench.NAME.iterations or bench --iterations";
+    }
+}
+
 use super::ConfigSources;
 use crate::build::RustProfile;
 use crate::error::DevError;
@@ -819,7 +826,7 @@ fn parse_bench(
         name: name.to_owned(),
         script,
         target: raw.target,
-        iterations: raw.iterations.map_or(3, std::num::NonZeroU32::get),
+        iterations: raw.iterations.map_or(DEFAULT_ITERATIONS, std::num::NonZeroU32::get),
         profile: raw.profile,
         features: raw.features,
         default_features: raw.default_features.unwrap_or(true),

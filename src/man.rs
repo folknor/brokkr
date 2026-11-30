@@ -230,10 +230,15 @@ fn no_color() -> bool {
     crate::startup::var_os("NO_COLOR").is_some() || !crate::output::stdout_is_terminal()
 }
 
-/// A doc with at least this many `##` sections is indexed rather than dumped
-/// when no section is named. Below it, the whole doc is short enough to be its
-/// own index and an extra hop would just be in the way.
-const INDEX_MIN_SECTIONS: usize = 8;
+crate::policy::declare! {
+    MAN_POLICIES in "src/man.rs" {
+        /// A doc with at least this many `##` sections is indexed rather than dumped
+        /// when no section is named. Below it, the whole doc is short enough to be its
+        /// own index and an extra hop would just be in the way.
+        const INDEX_MIN_SECTIONS: Count(usize) = 8;
+        "Man page section index threshold";
+    }
+}
 
 /// Render `topic` (or one `section` of it) to the terminal, or list the
 /// available topics when `None`.

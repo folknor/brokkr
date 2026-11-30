@@ -20,14 +20,17 @@ pub(crate) mod evidence;
 mod external;
 pub(crate) mod host_trace;
 mod json;
+pub(crate) use json::JSON_POLICIES;
 mod library;
 mod lua;
+pub(crate) use lua::LUA_POLICIES;
 pub(crate) mod marking;
 #[cfg(test)]
 mod marks_tests;
 mod params;
 mod policy;
 mod publication;
+pub(crate) use publication::PUBLICATION_POLICIES;
 mod registry;
 pub(crate) mod remote;
 mod resources;

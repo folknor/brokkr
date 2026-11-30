@@ -8,7 +8,6 @@
 
 use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use crate::build;
 use crate::cli::{LitehtmlVisualArgs, VisualArgs};
@@ -28,10 +27,22 @@ use super::db::{Approval, MechanicalDb, ReferenceStamp, recorded_width};
 use super::inputs;
 use super::reference::{self, Inspection, ReferenceFiles};
 
-// Per invocation, so a slow fixture gets the same room in a full batch as
-// when run on its own. Prepare also spends time fetching images serially.
-const VISUAL_CHILD_DEADLINE: Duration = Duration::from_secs(30 * 60);
-const PREPARE_DEADLINE: Duration = Duration::from_secs(60 * 60);
+crate::policy::declare! {
+    LITEHTML_CMD_POLICIES in "src/litehtml/cmd.rs" {
+        /// Wall bound on installing the bundled scripts' package dependencies.
+        const PNPM_INSTALL_DEADLINE: Seconds = 600;
+        "Litehtml package install deadline";
+        /// Wall bound on downloading Puppeteer's pinned Chrome build.
+        const PUPPETEER_INSTALL_DEADLINE: Seconds = 600;
+        "Litehtml browser install deadline";
+        // Per invocation, so a slow fixture gets the same room in a full batch as
+        // when run on its own. Prepare also spends time fetching images serially.
+        const VISUAL_CHILD_DEADLINE: Seconds = 30 * 60;
+        "Litehtml capture child deadline";
+        const PREPARE_DEADLINE: Seconds = 60 * 60;
+        "Litehtml prepare child deadline";
+    }
+}
 
 fn open_db(project_root: &Path) -> Result<MechanicalDb, DevError> {
     engine::open_visual_db(project_root, MechanicalDb::open)
@@ -892,6 +903,7 @@ pub(crate) fn list(project_root: &Path, litehtml_config: &LitehtmlConfig) -> Res
 // Chrome capture script, bundled as a source asset
 // ---------------------------------------------------------------------------
 
+pub(crate) const CAPTURE_POLICY: &str = include_str!("capture-policy.json");
 const CAPTURE_JS: &str = include_str!("capture.js");
 const CAPTURE_PHASE_PREFIX: &str = "brokkr capture phase: ";
 
@@ -1286,14 +1298,10 @@ fn print_fixture_status(
 // Script infrastructure
 // ---------------------------------------------------------------------------
 
+pub(crate) const PREPARE_POLICY: &str = include_str!("../../scripts/litehtml-prepare/prepare-policy.json");
 const PREPARE_JS: &str = include_str!("../../scripts/litehtml-prepare/prepare.js");
 const PREPARE_PACKAGE_JSON: &str = include_str!("../../scripts/litehtml-prepare/package.json");
 const PREPARE_PNPM_LOCK: &str = include_str!("../../scripts/litehtml-prepare/pnpm-lock.yaml");
-
-/// Wall bound on installing the bundled scripts' package dependencies.
-const PNPM_INSTALL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
-/// Wall bound on downloading Puppeteer's pinned Chrome build.
-const PUPPETEER_INSTALL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// `$XDG_CACHE_HOME/brokkr/litehtml-prepare`: one subdirectory per bundled
 /// script version. Regenerable - a swept cache costs one reinstall.
@@ -1306,7 +1314,7 @@ fn script_cache_root() -> Result<PathBuf, DevError> {
 /// The cache key of the scripts this binary carries.
 fn script_cache_key() -> String {
     let cache_material =
-        format!("{PREPARE_PACKAGE_JSON}\0{PREPARE_PNPM_LOCK}\0{PREPARE_JS}\0{CAPTURE_JS}");
+        format!("{PREPARE_PACKAGE_JSON}\0{PREPARE_PNPM_LOCK}\0{PREPARE_JS}\0{CAPTURE_JS}\0{PREPARE_POLICY}\0{CAPTURE_POLICY}");
     format!(
         "{:032x}",
         xxhash_rust::xxh3::xxh3_128(cache_material.as_bytes())
@@ -1362,6 +1370,8 @@ fn runtime_scripts_dir() -> Result<PathBuf, DevError> {
     write_cached_file(&dir.join("package.json"), PREPARE_PACKAGE_JSON)?;
     write_cached_file(&dir.join("pnpm-lock.yaml"), PREPARE_PNPM_LOCK)?;
     write_cached_file(&dir.join("prepare.js"), PREPARE_JS)?;
+    write_cached_file(&dir.join("prepare-policy.json"), PREPARE_POLICY)?;
+    write_cached_file(&dir.join("capture-policy.json"), CAPTURE_POLICY)?;
     Ok(dir)
 }
 

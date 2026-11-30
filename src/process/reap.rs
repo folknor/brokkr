@@ -7,17 +7,25 @@ use std::time::{Duration, Instant};
 
 use super::{BootId, ProcIdentity, ProcStat, identity_matches, pidfd};
 
-/// The two token-based reapers retry forks from an earlier census and always
-/// rescan before retiring a registration. They share a per-pass settle limit.
-pub(crate) const MARKER_REAP_PASSES: usize = 3;
-pub(crate) const MARKER_SETTLE_BUDGET: Duration = Duration::from_secs(1);
-pub(crate) const REAP_SAMPLE_LIMIT: usize = 8;
+crate::policy::declare! {
+    REAP_POLICIES in "src/process/reap.rs" {
+        /// The two token-based reapers retry forks from an earlier census and always
+        /// rescan before retiring a registration. They share a per-pass settle limit.
+        pub(crate) const MARKER_REAP_PASSES: Count(usize) = 3;
+        "Marker reap pass cap";
+        pub(crate) const MARKER_SETTLE_BUDGET: Seconds = 1;
+        "Marker reap settle budget";
+        pub(crate) const REAP_SAMPLE_LIMIT: Count(usize) = 8;
+        "Reap diagnostics sample cap";
+        const POLL: Milliseconds = 5;
+        "Process reap settle poll";
+    }
+}
 
 /// Wait for the selected generations to finish dying. Keeping all of their
 /// pidfds open could exhaust the descriptor table and prevent later signals.
 /// The start ticks are checked on every poll, and this never sends a signal.
 pub(crate) fn settle_identified(processes: &[ProcIdentity], budget: Duration) {
-    const POLL: Duration = Duration::from_millis(5);
     let started = Instant::now();
     while started.elapsed() < budget
         && processes.iter().any(|identity| {

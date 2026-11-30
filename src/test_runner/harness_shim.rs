@@ -114,12 +114,29 @@ pub(crate) const RUNNER_ARG: &str = "__brokkr_harness_shim";
 const ROLE_HARNESS: u8 = b'H';
 const ROLE_RUSTDOC: u8 = b'D';
 
-/// How long the listener waits for a connected shim's handshake. The shim
-/// writes it before it reads anything, so a peer that sends nothing is not one.
-const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
-/// Keep a slow handshake from serializing other connections without letting
-/// the number of admission threads grow with the number of connections.
-const MAX_ADMISSIONS: usize = 8;
+crate::policy::declare! {
+    HARNESS_SHIM_POLICIES in "src/test_runner/harness_shim.rs" {
+        /// How long the listener waits for a connected shim's handshake. The shim
+        /// writes it before it reads anything, so a peer that sends nothing is not one.
+        const HELLO_TIMEOUT: Seconds = 5;
+        "Harness shim hello deadline";
+        /// Keep a slow handshake from serializing other connections without letting
+        /// the number of admission threads grow with the number of connections.
+        const MAX_ADMISSIONS: Count(usize) = 8;
+        "Harness shim pending admissions cap";
+        /// The longest parent chain a nesting proof walks before giving up.
+        const MAX_ANCESTRY: Count(usize) = 64;
+        "Harness shim ancestry traversal cap";
+        const ADMISSION_POLL: Milliseconds = 10;
+        "Harness shim admission poll";
+        const SHIM_SETTLE_BUDGET: Milliseconds = 250;
+        "Harness shim settle budget";
+        const SHIM_SETTLE_POLL: Milliseconds = 5;
+        "Harness shim settle poll";
+        const HELLO_PATH_BYTES: Bytes(u32) = 64 * 1024;
+        "Harness shim handshake path cap";
+    }
+}
 
 /// The name the rustdoc entry point is linked under; `argv[0]` selects it.
 pub(crate) const RUSTDOC_LINK: &str = "rustdoc-shim";
@@ -262,13 +279,13 @@ fn accept_scoped<'scope>(
             join_admission(state, workers.swap_remove(index));
         }
         if workers.len() == MAX_ADMISSIONS {
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(ADMISSION_POLL);
             continue;
         }
         let stream = match listener.accept() {
             Ok((stream, _)) => stream,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(10));
+                thread::sleep(ADMISSION_POLL);
                 continue;
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -424,7 +441,7 @@ impl Session {
     }
 
     pub(super) fn settle(&self) {
-        let until = Instant::now() + Duration::from_millis(250);
+        let until = Instant::now() + SHIM_SETTLE_BUDGET;
         while Instant::now() < until {
             if self
                 .state
@@ -434,7 +451,7 @@ impl Session {
             {
                 break;
             }
-            thread::sleep(Duration::from_millis(5));
+            thread::sleep(SHIM_SETTLE_POLL);
         }
     }
 
@@ -976,9 +993,6 @@ impl Rejection {
     }
 }
 
-/// The longest parent chain a nesting proof walks before giving up.
-const MAX_ANCESTRY: usize = 64;
-
 /// Whether `peer`, which is not the root cargo's child, provably descends from
 /// the root cargo generation through at least one other process. A parent
 /// mismatch alone proves nothing: Linux reparents a dying cargo's children
@@ -1493,7 +1507,7 @@ fn recv_hello(stream: &UnixStream, deadline: Instant) -> io::Result<(u8, OsStrin
     let mut head = [0_u8; 5];
     read_exact_before(stream, &mut head, deadline)?;
     let len = u32::from_le_bytes([head[1], head[2], head[3], head[4]]);
-    if len > 64 * 1024 {
+    if len > HELLO_PATH_BYTES {
         return Err(io::Error::other(format!(
             "handshake claims a {len}-byte path"
         )));

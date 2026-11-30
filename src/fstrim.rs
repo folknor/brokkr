@@ -22,7 +22,6 @@ use std::ffi::OsStr;
 use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use crate::bench::store::Reset;
 use crate::build_info::companions::{FSTRIM, FSTRIM_PATH};
@@ -43,7 +42,12 @@ pub(crate) const HELPER_PATH: &str = FSTRIM_PATH;
 #[cfg(test)]
 pub(crate) const HELPER_PATH: &str = "/usr/local/libexec/brokkr-fstrim-never-installed";
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+crate::policy::declare! {
+    FSTRIM_POLICIES in "src/fstrim.rs" {
+        const PROBE_TIMEOUT: Seconds = 3;
+        "Trim helper probe deadline";
+    }
+}
 
 #[allow(
     clippy::needless_pass_by_value,

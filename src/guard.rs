@@ -28,7 +28,12 @@ use crate::output;
 use crate::target_platform::{RoutedWrapper, WrapperKind, WrapperSelection};
 
 const WRAPPER_KEY: &str = WrapperKind::General.key();
-const GUARD_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+crate::policy::declare! {
+    GUARD_POLICIES in "src/guard.rs" {
+        const GUARD_PROBE_TIMEOUT: Seconds = 3;
+        "Rustc guard probe deadline";
+    }
+}
 
 // The version and wire fields are shared with the standalone guard through
 // `lock_protocol.rs`. Bump the version there when admission behavior changes

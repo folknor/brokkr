@@ -125,9 +125,16 @@ pub(crate) struct Compiled {
     must_scan: Vec<PathBuf>,
 }
 
-/// Maximum character count in one rendered source line. This is a presentation
-/// bound shared by every rule, not a per-project matching option.
-const DISPLAY_CAP: usize = 200;
+crate::policy::declare! {
+    TEXTLINT_POLICIES in "src/textlint.rs" {
+        /// Maximum character count in one rendered source line. This is a presentation
+        /// bound shared by every rule, not a per-project matching option.
+        const DISPLAY_CAP: Chars(usize) = 200;
+        "Textlint diagnostic excerpt cap";
+        const BINARY_PROBE: Bytes(usize) = 8000;
+        "Textlint binary prefix probe";
+    }
+}
 
 fn cap(mut chars: impl Iterator<Item = char>) -> String {
     const ELLIPSIS: &str = "...";
@@ -804,7 +811,6 @@ fn must_scan_violations(
 /// images and archives, where a line pattern means nothing. Reporting those
 /// as violations would fail every tree with a binary asset in it.
 fn text_of(bytes: &[u8]) -> Option<Cow<'_, str>> {
-    const BINARY_PROBE: usize = 8000;
     if bytes[..bytes.len().min(BINARY_PROBE)].contains(&0) {
         return None;
     }

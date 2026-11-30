@@ -6,7 +6,6 @@
 //! golden test in `tests.rs` fails when a shipped step's product changes.
 
 use std::path::Path;
-use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags};
 
@@ -405,7 +404,12 @@ pub(super) const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16,
 ];
 
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+crate::policy::declare! {
+    SQLITE_POLICIES in "src/bench/store/schema.rs" {
+        const BUSY_TIMEOUT: Seconds = 5;
+        "Bench SQLite busy wait";
+    }
+}
 const EXISTING_WRITE: OpenFlags = OpenFlags::SQLITE_OPEN_READ_WRITE
     .union(OpenFlags::SQLITE_OPEN_URI)
     .union(OpenFlags::SQLITE_OPEN_NO_MUTEX);

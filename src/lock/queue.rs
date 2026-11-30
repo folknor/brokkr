@@ -90,18 +90,25 @@ const TICKET_EXT: &str = "ticket";
 /// The admission mutex, under the queue directory. Never unlinked.
 const ADMIT_LOCK: &str = "admit.lock";
 
-/// How long a waiter's heartbeat may go unrefreshed before a waiter behind it
-/// may take the lock past it. Waiters refresh it every poll round.
-pub(super) const HEARTBEAT_GRACE: Duration = Duration::from_secs(1);
-
-/// Join attempts before a waiter gives up and refuses.
-const JOIN_ATTEMPTS: usize = 3;
-
-/// Linux argv plus environment can reach 6 MiB, and quoting/escaping can
-/// expand argv up to fourfold. Leave room for paths and configured scope too.
-/// An oversized record is unreadable but its flock still identifies a waiter.
-/// Publishers write complete records for sibling queue readers.
-const MAX_RECORD_BYTES: u64 = 32 * 1024 * 1024;
+crate::policy::declare! {
+    QUEUE_POLICIES in "src/lock/queue.rs" {
+        /// How long a waiter's heartbeat may go unrefreshed before a waiter behind it
+        /// may take the lock past it. Waiters refresh it every poll round.
+        pub(super) const HEARTBEAT_GRACE: Seconds = 1;
+        "Lock queue heartbeat grace";
+        /// Join attempts before a waiter gives up and refuses.
+        const JOIN_ATTEMPTS: Count(usize) = 3;
+        "Lock queue join attempts";
+        /// Linux argv plus environment can reach 6 MiB, and quoting/escaping can
+        /// expand argv up to fourfold. Leave room for paths and configured scope too.
+        /// An oversized record is unreadable but its flock still identifies a waiter.
+        /// Publishers write complete records for sibling queue readers.
+        const MAX_RECORD_BYTES: Bytes(u64) = 32 * 1024 * 1024;
+        "Lock waiter record byte cap";
+        const CANCEL_POLL: Milliseconds = 50;
+        "Waiter cancellation confirmation poll";
+    }
+}
 
 const PID: &str = "pid";
 const STARTTIME: &str = "starttime";
@@ -714,7 +721,7 @@ pub fn confirm(committed: &[&Committed], budget: Duration) -> Vec<io::Result<boo
         if settled || Instant::now() >= deadline {
             return released;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(CANCEL_POLL);
     }
 }
 

@@ -22,8 +22,17 @@ use std::path::{Path, PathBuf};
 
 use crate::error::DevError;
 
-/// The exclusive size limit for pointer text in the Git LFS v1 spec.
-const POINTER_LIMIT: u64 = 1024;
+crate::policy::declare! {
+    WORKTREE_LFS_POLICIES in "src/worktree_lfs.rs" {
+        /// The exclusive size limit for pointer text in the Git LFS v1 spec.
+        const POINTER_LIMIT: Bytes(u64) = 1024;
+        "Git LFS pointer size cutoff";
+        const SHOWN: Count(usize) = 3;
+        "Git LFS warning path count";
+        const CHECKOUT_LIMIT: Chars(usize) = 160;
+        "Git LFS checkout preview width";
+    }
+}
 
 /// The version URLs git-lfs accepts on a pointer's first line.
 const VERSIONS: [&str; 3] = [
@@ -258,8 +267,6 @@ pub(crate) fn pointer_path_preview(path: &str) -> String {
 /// The operator line for a worktree admitted with pointer text, including
 /// its checkout and a sample of paths. `None` when there are no pointers.
 pub fn warning(checkout: &Path, commit: &str, pointers: &[Pointer]) -> Option<String> {
-    const SHOWN: usize = 3;
-    const CHECKOUT_LIMIT: usize = 160;
     if pointers.is_empty() {
         return None;
     }

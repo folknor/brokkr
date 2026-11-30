@@ -23,6 +23,13 @@
 //! children staying visible and keeping the token if they leave the group.
 //! Strict containment would require a delegated cgroup for each generation.
 
+crate::policy::declare! {
+    REGISTRY_POLICIES in "src/serve/registry.rs" {
+        const TOKEN_PREFIX_BYTES: Bytes(usize) = 8;
+        "Displayed serve stop ID prefix length";
+    }
+}
+
 use std::io::{Read as _, Write as _};
 use std::os::fd::AsRawFd as _;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
@@ -242,7 +249,7 @@ fn decode_path(hex: &str) -> Option<PathBuf> {
 
 /// The listed short form of a token.
 pub(crate) fn short_id(token: &RunToken) -> &str {
-    token.as_str().get(..8).unwrap_or(token.as_str())
+    token.as_str().get(..TOKEN_PREFIX_BYTES).unwrap_or(token.as_str())
 }
 
 /// Where a generation's supervisor stands, as it last published.

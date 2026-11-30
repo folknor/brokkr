@@ -288,10 +288,21 @@ impl RunJournal {
     }
 }
 
-pub(crate) const PLAN_BYTES: usize = 64 * 1024 * 1024;
-pub(crate) const JOURNAL_BYTES: usize = 128 * 1024 * 1024;
-const JOURNAL_LINE_BYTES: usize = 1024 * 1024;
-pub(crate) const ACCOUNTING_BYTES_KEPT: u64 = 512 * 1024 * 1024;
+crate::policy::declare! {
+    JOURNAL_POLICIES in "src/check_cmd/accounting/journal.rs" {
+        pub(crate) const PLAN_BYTES: Bytes(usize) = 64 * 1024 * 1024;
+        "Check plan byte cap";
+        pub(crate) const JOURNAL_BYTES: Bytes(usize) = 128 * 1024 * 1024;
+        "Check journal byte cap";
+        const JOURNAL_LINE_BYTES: Bytes(usize) = 1024 * 1024;
+        "Check journal line cap";
+        pub(crate) const ACCOUNTING_BYTES_KEPT: Bytes(u64) = 512 * 1024 * 1024;
+        "Check accounting retention byte cap";
+        /// Runs kept, newest first.
+        pub(crate) const ACCOUNTING_RUNS_KEPT: Count(usize) = 10;
+        "Check accounting retained run cap";
+    }
+}
 const ACCOUNTING_RUN_BYTES: u64 = (PLAN_BYTES + JOURNAL_BYTES + WATCHDOG_MARKER.len()) as u64;
 
 struct JournalFile {
@@ -367,9 +378,6 @@ pub(crate) struct AccountingPaths {
 // lock). `plan.json` is written for inspection after the fact - the run's
 // `prepare:` log line and the `--json` `source_run_id` point at it - so a
 // finished run's record is kept only for that, and the newest few are enough.
-
-/// Runs kept, newest first.
-pub(crate) const ACCOUNTING_RUNS_KEPT: usize = 10;
 
 /// A new run id, with a wall-clock millisecond prefix when available.
 pub(crate) fn new_run_id() -> String {

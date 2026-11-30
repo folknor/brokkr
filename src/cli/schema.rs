@@ -21,9 +21,18 @@ use clap::{ArgGroup, Args, Parser, Subcommand};
 /// before clap parses; clap keeps it for the flag's place in help.
 pub(crate) const LONG_VERSION: &str = env!("BROKKR_LONG_VERSION");
 
-/// `brokkr outline --depth` when the flag is absent; clap renders it in the
-/// help text, so the doc comment does not repeat it.
-const DEFAULT_OUTLINE_DEPTH: usize = 4;
+crate::policy::declare! {
+    CLI_DEFAULT_POLICIES in "src/cli/schema.rs" {
+        /// `brokkr outline --depth` when the flag is absent; clap renders it in the
+        /// help text, so the doc comment does not repeat it.
+        const DEFAULT_OUTLINE_DEPTH: Count(usize) = 4;
+        "Litehtml outline depth" => "litehtml outline --depth";
+        const DEFAULT_RESULTS_LIMIT: Count(usize) = 20;
+        "Results listing count" => "results -n";
+        const DEFAULT_HISTORY_LIMIT: Count(usize) = 25;
+        "History listing count" => "history -n";
+    }
+}
 
 #[derive(Parser)]
 #[command(name = "brokkr", about = "Shared development tooling", version = LONG_VERSION)]
@@ -1137,7 +1146,7 @@ pub(crate) struct ResultsCmd {
     pub(crate) json: bool,
 
     /// Maximum rows or comparison pairs per store
-    #[arg(long, short = 'n', default_value = "20")]
+    #[arg(long, short = 'n', default_value_t = DEFAULT_RESULTS_LIMIT)]
     pub(crate) limit: usize,
 
     /// Maximum number of functions shown in hotpath reports (0 = all)
@@ -1510,7 +1519,7 @@ pub(crate) struct HistoryCmd {
     pub(crate) slow: Option<i64>,
 
     /// Maximum number of entries to show
-    #[arg(long, short = 'n', default_value = "25", conflicts_with_all = ["all", "id"])]
+    #[arg(long, short = 'n', default_value_t = DEFAULT_HISTORY_LIMIT, conflicts_with_all = ["all", "id"])]
     pub(crate) limit: usize,
 
     /// Show all entries (ignores -n)

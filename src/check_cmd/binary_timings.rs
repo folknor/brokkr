@@ -75,10 +75,17 @@ pub(crate) struct TestCost {
     pub(crate) seen: u64,
 }
 
-/// How long a test name may go unobserved before a write drops it. Wall
-/// clock, not a run count: a binary's ignored tests go unobserved through
-/// every plain check between two gates, however many there are.
-const RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
+crate::policy::declare! {
+    BINARY_TIMINGS_POLICIES in "src/check_cmd/binary_timings.rs" {
+        /// How long a test name may go unobserved before a write drops it. Wall
+        /// clock, not a run count: a binary's ignored tests go unobserved through
+        /// every plain check between two gates, however many there are.
+        const RETENTION_SECS: Seconds(u64) = 30 * 24 * 60 * 60;
+        "Per-name test timing retention";
+        const TIMING_FILE_BYTES: Bytes(u64) = 16 * 1024 * 1024;
+        "Test timing file size cap";
+    }
+}
 
 /// One binary's recorded tests: name -> cost.
 pub(crate) type BinaryHistory = BTreeMap<String, TestCost>;
@@ -105,8 +112,7 @@ impl TimingHistory {
     /// can supply, so the read is type-checked and bounded. Past the bound
     /// the allocator falls back to test counts, as for any unreadable file.
     fn read(path: &Path) -> Self {
-        const LIMIT: u64 = 16 * 1024 * 1024;
-        let read = crate::fs_probe::read_regular(path, crate::fs_probe::LeafSymlinks::Follow, LIMIT)
+        let read = crate::fs_probe::read_regular(path, crate::fs_probe::LeafSymlinks::Follow, TIMING_FILE_BYTES)
             .and_then(|bytes| {
                 let bytes = bytes.ok_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::InvalidData, "not a regular file")

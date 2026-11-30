@@ -35,6 +35,17 @@ mod elf_section;
 #[path = "../../fs_regular.rs"]
 mod fs_regular;
 
+// The standalone binary enforces these values, and the CLI renders their metadata.
+#[allow(dead_code)]
+#[path = "../../policy/declaration.rs"]
+mod policy;
+#[allow(dead_code)]
+#[path = "../../policy/server_limits.rs"]
+mod limits_policy;
+#[allow(dead_code)]
+#[path = "../../policy/server_deploy.rs"]
+mod deploy_policy;
+
 mod deploy;
 mod endpoint;
 mod http;
@@ -130,18 +141,18 @@ pub(crate) struct Limits {
 
 impl Limits {
     pub(crate) const DEFAULT: Self = Self {
-        connections: 256,
-        in_flight: 64,
-        budget_bytes: 1 << 30,
+        connections: limits_policy::DEFAULT_CONNECTIONS,
+        in_flight: limits_policy::DEFAULT_IN_FLIGHT,
+        budget_bytes: limits_policy::DEFAULT_BUDGET_BYTES,
         max_request_bytes: store::wire::MAX_REQUEST_BYTES,
-        queue: 64,
-        head: Duration::from_secs(10),
-        head_buffer_bytes: 64 * 1024,
-        reservation_unit: 1024,
-        accept_retry: Duration::from_millis(100),
-        body: Duration::from_secs(120),
-        wait: Duration::from_secs(60),
-        egress: Duration::from_secs(110),
+        queue: limits_policy::DEFAULT_QUEUE,
+        head: limits_policy::DEFAULT_HEAD,
+        head_buffer_bytes: limits_policy::DEFAULT_HEAD_BUFFER_BYTES,
+        reservation_unit: limits_policy::DEFAULT_RESERVATION_UNIT,
+        accept_retry: limits_policy::DEFAULT_ACCEPT_RETRY,
+        body: limits_policy::DEFAULT_BODY,
+        wait: limits_policy::DEFAULT_WAIT,
+        egress: limits_policy::DEFAULT_EGRESS,
         connection: store::wire::CONNECTION_DEADLINE,
     };
 

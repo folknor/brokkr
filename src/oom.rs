@@ -1,11 +1,18 @@
 //! OOM protection: `protect_child` marks a child as the kernel OOM killer's
 //! preferred target.
 
+crate::policy::declare! {
+    OOM_POLICIES in "src/oom.rs" {
+        const OOM_SCORE_ADJ: Text(&'static str) = "1000";
+        "Child Linux OOM score adjustment";
+    }
+}
+
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 // The largest oom_score_adj the kernel accepts.
-const PREFERRED_OOM_SCORE_ADJ: &[u8] = b"1000";
+const PREFERRED_OOM_SCORE_ADJ: &[u8] = OOM_SCORE_ADJ.as_bytes();
 
 /// Set the child process as the preferred OOM kill target.
 ///

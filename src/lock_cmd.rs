@@ -261,11 +261,11 @@ fn fresher_status(
     let Some(ext) = &first.ext else {
         return first;
     };
-    let stale = ext.collecting || ext.sample.as_ref().is_none_or(|s| s.age_ms > 2_000);
+    let stale = ext.collecting || ext.sample.as_ref().is_none_or(|s| s.age_ms > STATUS_MAX_AGE_MS);
     if !stale {
         return first;
     }
-    std::thread::sleep(lockfile::collector::SAMPLE_GAP + std::time::Duration::from_millis(250));
+    std::thread::sleep(lockfile::collector::SAMPLE_GAP + STATUS_SAMPLE_MARGIN);
     match crate::lock_service::request_status(info) {
         crate::lock_service::Reply::Status(second)
             if second.identity.args == first.identity.args =>
@@ -414,13 +414,32 @@ fn reaching_form(configured: bool, project: &str) -> String {
     }
 }
 
-/// How long a kill waits, once, for its cancelled waiters to let go.
-const CANCEL_CONFIRM: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// How often, and how far apart, a kill re-reads a holder record it could not
-/// parse: a holder rewrites or releases it in a moment.
-const UNREADABLE_RETRIES: usize = 3;
-const UNREADABLE_RETRY_GAP: std::time::Duration = std::time::Duration::from_millis(100);
+crate::policy::declare! {
+    LOCK_CMD_POLICIES in "src/lock_cmd.rs" {
+        /// How long a kill waits, once, for its cancelled waiters to let go.
+        const CANCEL_CONFIRM: Seconds = 2;
+        "Waiter cancellation confirmation budget";
+        /// How often, and how far apart, a kill re-reads a holder record it could not
+        /// parse: a holder rewrites or releases it in a moment.
+        const UNREADABLE_RETRIES: Count(usize) = 3;
+        "Unreadable lock record retries";
+        const UNREADABLE_RETRY_GAP: Milliseconds = 100;
+        "Unreadable lock record retry interval";
+        /// How long [`stop_unconfirmed`] watches for the holder to let go.
+        const RELEASE_WAIT: Seconds = 3;
+        "Lock release confirmation budget";
+        const TASK_STOP_WAIT: Seconds = 1;
+        "Lock child stop confirmation budget";
+        const STATUS_SAMPLE_MARGIN: Milliseconds = 250;
+        "Lock status second-request wait margin";
+        const RELEASE_POLL: Milliseconds = 100;
+        "Lock release confirmation poll";
+        const TASK_STOP_POLL: Milliseconds = 5;
+        "Lock child stop confirmation poll";
+        const STATUS_MAX_AGE_MS: Milliseconds(u64) = 2_000;
+        "Maximum age of a cached lock status sample";
+    }
+}
 
 /// `brokkr kill`: cancel the scope's queued commands, then stop the lock
 /// holder when it is in the scope, and report what was left alone.
@@ -735,9 +754,6 @@ fn kill_graceful(info: &lockfile::LockInfo) -> Result<(), DevError> {
     Ok(())
 }
 
-/// How long [`stop_unconfirmed`] watches for the holder to let go.
-const RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
-
 /// A `stop` reached the holder but no answer came back, so it may well have
 /// been committed - a holder killed by its own `SIGTERM` before it could
 /// answer looks exactly like this. No numeric `SIGTERM` follows: against a
@@ -762,7 +778,7 @@ fn stop_unconfirmed(info: &lockfile::LockInfo, label: &str, why: &str) -> Result
                 output::format_duration(RELEASE_WAIT)
             ))));
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::thread::sleep(RELEASE_POLL);
     }
 }
 
@@ -952,8 +968,6 @@ fn hard_kill_descendants(
     })
 }
 
-const TASK_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
-
 /// Wait until `/proc` shows every thread of the holder
 /// stopped, so the descendant reads that follow see a tree brokkr no longer
 /// adds to: the leader can show stopped before its other threads finish the
@@ -971,7 +985,7 @@ fn await_stopped(holder: &KillTarget) -> bool {
         if std::time::Instant::now() >= deadline {
             return false;
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        std::thread::sleep(TASK_STOP_POLL);
     }
 }
 

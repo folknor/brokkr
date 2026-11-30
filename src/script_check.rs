@@ -31,9 +31,20 @@ use crate::config::{MatchMode, ScriptCheck, Stream};
 use crate::error::DevError;
 use crate::output::child::DrainIssue;
 
-/// Maximum retained bytes per stream for one script-check. The child keeps
-/// running after this point, but the supervisor drains and discards the rest.
-const CAPTURE_LIMIT: usize = 1024 * 1024;
+crate::policy::declare! {
+    SCRIPT_CHECK_POLICIES in "src/script_check.rs" {
+        /// Maximum retained bytes per stream for one script-check. The child keeps
+        /// running after this point, but the supervisor drains and discards the rest.
+        const CAPTURE_LIMIT: Bytes(usize) = 1024 * 1024;
+        "Script check capture cap per stream";
+        /// At most this many note lines are shown per entry; the rest are counted.
+        const NOTE_LINES: Lines(usize) = 5;
+        "Script check diagnostic line cap";
+        /// A shown note line is clipped to this many characters, ellipsis included.
+        const NOTE_WIDTH: Chars(usize) = 240;
+        "Script check diagnostic width";
+    }
+}
 
 /// The captured result of running one script-check.
 pub struct Outcome {
@@ -200,11 +211,6 @@ pub fn evaluate(
         MatchMode::Contains => text.contains(expect),
     }
 }
-
-/// At most this many note lines are shown per entry; the rest are counted.
-const NOTE_LINES: usize = 5;
-/// A shown note line is clipped to this many characters, ellipsis included.
-const NOTE_WIDTH: usize = 240;
 
 /// The display lines for a passing entry's notes: every complete retained line
 /// of stdout, then stderr, whose leading-whitespace-trimmed text starts with

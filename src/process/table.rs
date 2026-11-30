@@ -8,8 +8,13 @@ use std::path::Path;
 
 use super::{Pid, ProcIdentity, StartTicks};
 
-// Bound both the shutdown and diagnostic walks over one procfs census.
-const MAX_DESCENDANTS: usize = 65_536;
+crate::policy::declare! {
+    PROCESS_TABLE_POLICIES in "src/process/table.rs" {
+        // Bound both the shutdown and diagnostic walks over one procfs census.
+        const MAX_DESCENDANTS: Count(usize) = 65_536;
+        "Process descendant row cap";
+    }
+}
 
 /// The identity and fields brokkr consumes from one `/proc/<pid>/stat` row.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -5,6 +5,7 @@
 #![allow(rustdoc::broken_intra_doc_links, rustdoc::invalid_html_tags)]
 
 mod schema;
+pub(crate) use schema::CLI_DEFAULT_POLICIES;
 mod validation;
 pub(crate) use schema::*;
 mod visibility;

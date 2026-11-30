@@ -5,6 +5,15 @@
 // accounting, the coverage audit and the sequential test resolutions. The
 // sweep list it runs comes from `activation::decide_active_sweeps`.
 
+crate::policy::declare! {
+    PHASE_POLICIES in "src/check_cmd/phase.rs" {
+        const MAX_ARGS: Count(usize) = 8;
+        "Diagnostic argument preview count";
+        const MAX_ARG_CHARS: Chars(usize) = 80;
+        "Diagnostic argument preview width";
+    }
+}
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -399,8 +408,6 @@ fn announce_invocation_shaping(
         parts.push(scope.join(" "));
     }
     if !extra_args.is_empty() {
-        const MAX_ARGS: usize = 8;
-        const MAX_ARG_CHARS: usize = 80;
         let shown: Vec<String> = extra_args
             .iter()
             .take(MAX_ARGS)

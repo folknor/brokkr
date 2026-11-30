@@ -39,8 +39,10 @@ message and source excerpt, which can quote credentials.
 ## The seam
 
 `src/bench/store/` reaches only std, rusqlite, serde, serde_json and
-xxhash-rust, never another brokkr module; the `bench-store-self-contained`
-textlint rule enforces this. The one shared source is the dependency-free
+xxhash-rust and the policy declaration macro. The
+`bench-store-self-contained` textlint rule enforces that boundary. Both
+binaries compile the macro and the store uses it to declare its defaults
+for enforcement and `brokkr env --policies`. The store also shares the
 `src/cargo_flags.rs`, Cargo's decoding of a flags value: the store
 includes it by path and `src/rustflags.rs` uses the store's copy, so a
 build's composition and the store's judgment of it read one rule. A second binary in this crate includes the

@@ -6,11 +6,18 @@ use std::os::unix::io::RawFd;
 use super::{AcqId, AuthHash, LockRecord, LockState};
 use crate::process::{BootId, HostScope, NsInode, Pid, ProcIdentity, StartTicks};
 
-const READ_STABILITY_ATTEMPTS: usize = 3;
-const READ_STABILITY_RETRY: std::time::Duration = std::time::Duration::from_millis(10);
-// Allow room for escaped argv and a large child census. Reject an oversized
-// record as unreadable, since a prefix could omit fields used to scope kills.
-const MAX_LOCK_RECORD_BYTES: usize = 32 * 1024 * 1024;
+crate::policy::declare! {
+    RECORD_POLICIES in "src/lock/record.rs" {
+        const READ_STABILITY_ATTEMPTS: Count(usize) = 3;
+        "Lock record stability attempts";
+        const READ_STABILITY_RETRY: Milliseconds = 10;
+        "Lock record stability retry interval";
+        // Allow room for escaped argv and a large child census. Reject an oversized
+        // record as unreadable, since a prefix could omit fields used to scope kills.
+        const MAX_LOCK_RECORD_BYTES: Bytes(usize) = 32 * 1024 * 1024;
+        "Holder lock record size cap";
+    }
+}
 
 /// Info read back from the lock file. `starttime` and `boot_id` are the
 /// holder's identity tokens; every PID here is meaningful only after

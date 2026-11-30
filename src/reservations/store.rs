@@ -32,7 +32,7 @@ use std::os::fd::{AsFd as _, AsRawFd, BorrowedFd};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -48,7 +48,24 @@ use super::paths::Spelled;
 const RECORD_VERSION: u32 = 2;
 /// Adds the state of a private directory and the identity of its parent.
 const DIRECTORY_RECORD_VERSION: u32 = 3;
-const MAX_RECORD_BYTES: u64 = 64 * 1024 * 1024;
+crate::policy::declare! {
+    STORE_POLICIES in "src/reservations/store.rs" {
+        const MAX_RECORD_BYTES: Bytes(u64) = 64 * 1024 * 1024;
+        "Reservation record cap";
+        /// How long a critical section waits for another process's to end.
+        const SERIAL_WAIT: Seconds = 120;
+        "Reservation lock wait";
+        /// How long a release waits for the lease to become free after the child was
+        /// reaped: an unrelated child forked in that window holds the description
+        /// until its own exec closes it.
+        const RELEASE_WINDOW: Seconds = 2;
+        "Borrow release confirmation window";
+        const SERIAL_POLL: Milliseconds = 20;
+        "Reservation lock poll";
+        const RELEASE_POLL: Milliseconds = 10;
+        "Borrow release confirmation poll";
+    }
+}
 
 const LOCK_EXT: &str = "lock";
 const RECORD_EXT: &str = "record";
@@ -94,14 +111,6 @@ impl Kind {
         }
     }
 }
-
-/// How long a critical section waits for another process's to end.
-const SERIAL_WAIT: Duration = Duration::from_secs(120);
-
-/// How long a release waits for the lease to become free after the child was
-/// reaped: an unrelated child forked in that window holds the description
-/// until its own exec closes it.
-const RELEASE_WINDOW: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -499,7 +508,7 @@ impl Store {
                     SERIAL_WAIT.as_secs()
                 )));
             }
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(SERIAL_POLL);
         }
     }
 
@@ -1265,7 +1274,7 @@ impl Lease {
                 )));
             }
             wait();
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(RELEASE_POLL);
         }
     }
 }

@@ -105,10 +105,15 @@ fn write_data(bytes: &[u8]) -> io::Result<()> {
     out.flush()
 }
 
-/// The longest status line drawn, in chars. The line is transient and is
-/// never read back, so a fixed cap is enough to keep it from wrapping on an
-/// ordinary terminal (a wrapped line cannot be cleared with one `\r`).
-const STATUS_WIDTH: usize = 100;
+crate::policy::declare! {
+    CONSOLE_POLICIES in "src/output/console.rs" {
+        /// The longest status line drawn, in chars. The line is transient and is
+        /// never read back, so a fixed cap is enough to keep it from wrapping on an
+        /// ordinary terminal (a wrapped line cannot be cleared with one `\r`).
+        const STATUS_WIDTH: Chars(usize) = 100;
+        "Console status width";
+    }
+}
 
 /// Start teeing output into a newly created read/write log file. Writes go
 /// straight to the file, with retention applied by the live writer.

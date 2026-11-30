@@ -55,9 +55,17 @@ use super::json;
 use super::script_lines::LineMap;
 pub(crate) use super::store::CacheMode;
 
-/// The longest string a script can hold, dellingr's limit: `read()` refuses
-/// a file past it.
-pub(crate) const MAX_STRING_BYTES: usize = ::dellingr::limits::MAX_STRING_BYTES;
+crate::policy::declare! {
+    LUA_POLICIES in "src/bench/lua.rs" {
+        /// The longest string a script can hold, dellingr's limit: `read()` refuses
+        /// a file past it.
+        pub(crate) const MAX_STRING_BYTES: Bytes(usize) = ::dellingr::limits::MAX_STRING_BYTES;
+        "Lua virtual machine string cap";
+        /// How often the watcher asks the host for a pending stop.
+        const STOP_POLL: Milliseconds = 10;
+        "Lua stop poll";
+    }
+}
 
 /// Why a script did not compile.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -882,9 +890,6 @@ fn fresh_state<H: Host>(
     let (ok, marks) = install::<H>(&mut state)?;
     Ok((state, ok, marks))
 }
-
-/// How often the watcher asks the host for a pending stop.
-const STOP_POLL: Duration = Duration::from_millis(10);
 
 /// Request watcher exit before the thread scope joins, including on unwind.
 struct StopWatcher<'a> {

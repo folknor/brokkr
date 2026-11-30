@@ -25,8 +25,32 @@ use crate::error::{DevError, WaitFailure};
 use crate::lockfile::{ChildRegistration, LockGuard};
 use crate::shutdown::ChildIsolation;
 
-const DEFAULT_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
-const CARGO_CAPTURE_BYTES: usize = 128 * 1024 * 1024;
+crate::policy::declare! {
+    CHILD_POLICIES in "src/output/child.rs" {
+        const DEFAULT_CAPTURE_BYTES: Bytes(usize) = 16 * 1024 * 1024;
+        "Plain child capture cap per stream";
+        const CARGO_CAPTURE_BYTES: Bytes(usize) = 128 * 1024 * 1024;
+        "Cargo child capture cap per stream";
+        /// How often the shared supervisor polls a child with no sidecar observer.
+        const DEADLINE_POLL_INTERVAL: Milliseconds = 50;
+        "Child deadline poll";
+        const DRAIN_SETTLE: Seconds = 2;
+        "Child capture drain settle budget";
+        /// Default time to give a captured child to honour SIGTERM after `brokkr kill`
+        /// before escalating to SIGKILL. Project runners can pass their own budget
+        /// through [`ChildOptions`].
+        const SIGTERM_FORWARD_BUDGET: Milliseconds = 1500;
+        "Child forwarded SIGTERM budget";
+        const DRAIN_SETTLE_TICK: Milliseconds = 10;
+        "Maximum child stream drain settle tick";
+        const NO_WALL_DEADLINE: Unbounded = Duration::MAX;
+        "Untimed captured child wall deadline";
+        const COMMAND_OUTPUT_POLL: Milliseconds = 1;
+        "Plain command output exit poll";
+        const PROBE_DRAIN_GRACE: Milliseconds = 250;
+        "Command probe stream drain grace";
+    }
+}
 
 /// Why a child stopped. The supervisor assigns this once at the event that
 /// ended the run, so callers do not reconstruct it from competing flags.
@@ -225,7 +249,7 @@ pub fn run_cargo(
         args,
         cwd,
         env,
-        ChildLimit::Wall(Duration::MAX),
+        ChildLimit::Wall(NO_WALL_DEADLINE),
         None,
         ChildIsolation::Inherit,
         SpawnProfile::Cargo { phase },
@@ -254,7 +278,7 @@ pub(crate) fn run_cargo_locked(
         child,
         "cargo",
         start,
-        ChildLimit::Wall(Duration::MAX),
+        ChildLimit::Wall(NO_WALL_DEADLINE),
         isolation,
         ChildOptions::CARGO,
         false,
@@ -280,7 +304,7 @@ pub(crate) fn run_captured_full_env(
         child,
         &program,
         start,
-        ChildLimit::Wall(Duration::MAX),
+        ChildLimit::Wall(NO_WALL_DEADLINE),
         isolation,
         options,
         false,
@@ -308,7 +332,7 @@ pub fn run_captured_with_env(
         args,
         cwd,
         env,
-        Duration::MAX,
+        NO_WALL_DEADLINE,
         None,
         ChildIsolation::Inherit,
     )?;
@@ -466,9 +490,6 @@ impl DeadlineCapture {
         self.captured.ending.is_deadline()
     }
 }
-
-/// How often the shared supervisor polls a child with no sidecar observer.
-const DEADLINE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// A limit applied by the shared child supervisor.
 #[derive(Clone, Copy)]
@@ -654,8 +675,6 @@ struct DrainOutput {
     issue: Option<DrainIssue>,
 }
 
-const DRAIN_SETTLE: Duration = Duration::from_secs(2);
-
 fn settle_drains(
     drains: Vec<Option<Drain>>,
     label: &str,
@@ -669,7 +688,7 @@ fn settle_drains(
             .flatten()
             .all(|drain| drain.handle.is_finished())
     {
-        std::thread::sleep(Duration::from_millis(10).min(poll_interval));
+        std::thread::sleep(DRAIN_SETTLE_TICK.min(poll_interval));
     }
     for drain in drains.iter().flatten() {
         drain.cancel.store(true, Ordering::Release);
@@ -1074,7 +1093,7 @@ pub(crate) fn run_cargo_unsetting(
         cwd,
         env,
         unset,
-        ChildLimit::Wall(Duration::MAX),
+        ChildLimit::Wall(NO_WALL_DEADLINE),
         None,
         ChildIsolation::Inherit,
         SpawnProfile::Cargo { phase },
@@ -1579,11 +1598,6 @@ fn leader_exited(pid: u32) -> std::io::Result<bool> {
     }
 }
 
-/// Default time to give a captured child to honour SIGTERM after `brokkr kill`
-/// before escalating to SIGKILL. Project runners can pass their own budget
-/// through [`ChildOptions`].
-const SIGTERM_FORWARD_BUDGET: Duration = Duration::from_millis(1500);
-
 /// Spawn a subprocess with captured stdio, returning the `Child` handle.
 ///
 /// The caller is responsible for waiting on the child and collecting output.
@@ -1757,7 +1771,7 @@ pub(crate) fn command_output(
     run_prepared_plain(
         command,
         ChildOptions {
-            poll_interval: Duration::from_millis(1),
+            poll_interval: COMMAND_OUTPUT_POLL,
             ..ChildOptions::DEFAULT
         },
     )
@@ -1864,7 +1878,7 @@ fn finish_probe(
         isolation,
         ChildOptions {
             capture_cap,
-            drain_grace: Duration::from_millis(250),
+            drain_grace: PROBE_DRAIN_GRACE,
             ..ChildOptions::DEFAULT
         },
         |_| None,

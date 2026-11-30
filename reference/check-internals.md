@@ -1376,19 +1376,19 @@ configured.
 
 ## Platform tunables index
 
-The index points to the code that owns each policy and names the inputs that
-can override it. `brokkr env --policies` generates the table below from
-the declarations that supply the enforcement constants. The index test
-compares the generated table with this page. Refresh the table when adding
-or changing an entry. The remaining tables point to the source for values.
+The index names each policy's owner, default and override. The
+`brokkr env --policies` command generates the table from the Rust
+declarations and the JSON policy files the browser and prepare scripts read.
+Refresh the table when adding or changing a declaration. The index test
+compares the generated table with this page.
 
 `phase_ceiling` assigns the phase tiers in `src/test_runner/ceilings.rs`.
 The focused-test run log records the applied `--timeout` value when supplied.
 The watchdog's phase countdown takes an explicit timestamp. Its kill loop
 takes a clock and wait function through `FireEffects`, so tests can advance
-the unwind grace without sleeping. The scoped textlint rules flag literal
-duration constructors and Cargo evaluator capture limits at call sites in
-the catalogued owners.
+the unwind grace without sleeping. Scoped textlint rules flag literal
+durations, capture and journal byte caps, and script budgets at call sites
+covered by the index.
 
 <!-- BEGIN GENERATED POLICY INDEX -->
 | Policy | Default | Override | Owner |
@@ -1414,84 +1414,258 @@ the catalogued owners.
 | Cargo environment wall ceiling per evaluation | 30s | Fixed | `src/cargo_env.rs` |
 | Maximum stdout per Cargo environment evaluation | 4096 bytes | Fixed | `src/cargo_env.rs` |
 | Maximum stderr retained per Cargo environment evaluation | 16384 bytes | Fixed | `src/cargo_env.rs` |
+| Artifact hash worker cap | 8 | Fixed | `src/test_runner/plan.rs` |
+| Test gate pending budget | 30s | Fixed | `src/test_runner/plan.rs` |
+| Test gate pending poll | 50 ms | Fixed | `src/test_runner/plan.rs` |
+| Per-name test timing retention | 2592000s | Fixed | `src/check_cmd/binary_timings.rs` |
+| Test timing file size cap | 16777216 bytes | Fixed | `src/check_cmd/binary_timings.rs` |
+| Signal crash stderr tail | 40 lines | Fixed | `src/check_cmd/parallel.rs` |
+| Diagnostic argument preview count | 8 | Fixed | `src/check_cmd/phase.rs` |
+| Diagnostic argument preview width | 80 chars | Fixed | `src/check_cmd/phase.rs` |
+| Partial check result preview count | 6 | Fixed | `src/check_cmd/verdict.rs` |
+| Console status width | 100 chars | Fixed | `src/output/console.rs` |
+| Check plan byte cap | 67108864 bytes | Fixed | `src/check_cmd/accounting/journal.rs` |
+| Check journal byte cap | 134217728 bytes | Fixed | `src/check_cmd/accounting/journal.rs` |
+| Check journal line cap | 1048576 bytes | Fixed | `src/check_cmd/accounting/journal.rs` |
+| Check accounting retention byte cap | 536870912 bytes | Fixed | `src/check_cmd/accounting/journal.rs` |
+| Check accounting retained run cap | 10 | Fixed | `src/check_cmd/accounting/journal.rs` |
+| Test stream drain grace | 2s | Fixed | `src/test_runner/procgroup.rs` |
+| Test stream drain join tick | 10 ms | Fixed | `src/test_runner/procgroup.rs` |
+| Test stream cancellation poll | 100 ms | Fixed | `src/test_runner/procgroup.rs` |
+| Plain child capture cap per stream | 16777216 bytes | Fixed | `src/output/child.rs` |
+| Cargo child capture cap per stream | 134217728 bytes | Fixed | `src/output/child.rs` |
+| Child deadline poll | 50 ms | Fixed | `src/output/child.rs` |
+| Child capture drain settle budget | 2s | Fixed | `src/output/child.rs` |
+| Child forwarded SIGTERM budget | 1500 ms | Fixed | `src/output/child.rs` |
+| Maximum child stream drain settle tick | 10 ms | Fixed | `src/output/child.rs` |
+| Untimed captured child wall deadline | Unbounded | Fixed | `src/output/child.rs` |
+| Plain command output exit poll | 1 ms | Fixed | `src/output/child.rs` |
+| Command probe stream drain grace | 250 ms | Fixed | `src/output/child.rs` |
+| Harness shim hello deadline | 5s | Fixed | `src/test_runner/harness_shim.rs` |
+| Harness shim pending admissions cap | 8 | Fixed | `src/test_runner/harness_shim.rs` |
+| Harness shim ancestry traversal cap | 64 | Fixed | `src/test_runner/harness_shim.rs` |
+| Harness shim admission poll | 10 ms | Fixed | `src/test_runner/harness_shim.rs` |
+| Harness shim settle budget | 250 ms | Fixed | `src/test_runner/harness_shim.rs` |
+| Harness shim settle poll | 5 ms | Fixed | `src/test_runner/harness_shim.rs` |
+| Harness shim handshake path cap | 65536 bytes | Fixed | `src/test_runner/harness_shim.rs` |
+| Hung test evidence task cap | 4096 | Fixed | `src/test_runner/evidence.rs` |
+| Hung test evidence per-file read cap | 65536 bytes | Fixed | `src/test_runner/evidence.rs` |
+| Concurrent hung test evidence collectors | 8 | Fixed | `src/test_runner/evidence.rs` |
+| Hung test evidence presample lead | 5s | Fixed | `src/test_runner/evidence.rs` |
+| Live hung test evidence deadline | 250 ms | Fixed | `src/test_runner/evidence.rs` |
+| Post-stop hung test evidence deadline | 500 ms | Fixed | `src/test_runner/evidence.rs` |
+| Whole-suite filter floor | 5 | Fixed | `src/test_cmd/plan.rs` |
+| Minimum config filter length | 4 bytes | Fixed | `src/config_parts/parser.rs` |
+| Serial script ceiling margin | 10s | Fixed | `src/check_cmd/conventions.rs` |
+| Serial script deadline floor | 1s | Fixed | `src/check_cmd/conventions.rs` |
+| Script check capture cap per stream | 1048576 bytes | Fixed | `src/script_check.rs` |
+| Script check diagnostic line cap | 5 lines | Fixed | `src/script_check.rs` |
+| Script check diagnostic width | 240 chars | Fixed | `src/script_check.rs` |
+| Textlint diagnostic excerpt cap | 200 chars | Fixed | `src/textlint.rs` |
+| Textlint binary prefix probe | 8000 bytes | Fixed | `src/textlint.rs` |
+| Minimum Cargo minor version for cross-target doctests | 89 | Fixed | `src/target_platform.rs` |
+| Lock acquisition poll | 100 ms | Fixed | `src/lock/hold_protocol.rs` |
+| Compile lease drain budget | 120s | Fixed | `src/lock/hold_protocol.rs` |
+| Compile lease drain reap delay | 3s | Fixed | `src/lock/hold_protocol.rs` |
+| Compile lease drain poll | 100 ms | Fixed | `src/lock/hold_protocol.rs` |
+| Lock queue heartbeat grace | 1s | Fixed | `src/lock/queue.rs` |
+| Lock queue join attempts | 3 | Fixed | `src/lock/queue.rs` |
+| Lock waiter record byte cap | 33554432 bytes | Fixed | `src/lock/queue.rs` |
+| Waiter cancellation confirmation poll | 50 ms | Fixed | `src/lock/queue.rs` |
+| Pending lock artifact grace | 60s | Fixed | `src/pending_lock.rs` |
+| Waiter cancellation confirmation budget | 2s | Fixed | `src/lock_cmd.rs` |
+| Unreadable lock record retries | 3 | Fixed | `src/lock_cmd.rs` |
+| Unreadable lock record retry interval | 100 ms | Fixed | `src/lock_cmd.rs` |
+| Lock release confirmation budget | 3s | Fixed | `src/lock_cmd.rs` |
+| Lock child stop confirmation budget | 1s | Fixed | `src/lock_cmd.rs` |
+| Lock status second-request wait margin | 250 ms | Fixed | `src/lock_cmd.rs` |
+| Lock release confirmation poll | 100 ms | Fixed | `src/lock_cmd.rs` |
+| Lock child stop confirmation poll | 5 ms | Fixed | `src/lock_cmd.rs` |
+| Maximum age of a cached lock status sample | 2000 ms | Fixed | `src/lock_cmd.rs` |
+| Lock status process sampling interval | 250 ms | Fixed | `src/lock/collector.rs` |
+| Minimum interval between lock sample starts | 750 ms | Fixed | `src/lock/collector.rs` |
+| Lock process environment read cap | 1048576 bytes | Fixed | `src/lock/collector.rs` |
+| Lock process command line read cap | 4096 bytes | Fixed | `src/lock/collector.rs` |
+| Lock process command display cap | 300 chars | Fixed | `src/lock/collector.rs` |
+| Lock control socket request cap | 256 bytes | Fixed | `src/lock/service.rs` |
+| Lock control socket pending client cap | 16 | Fixed | `src/lock/service.rs` |
+| Lock server socket I/O deadline | 1s | Fixed | `src/lock/service.rs` |
+| Lock service poll | 50 ms | Fixed | `src/lock/service.rs` |
+| Lock client socket I/O deadline | 2s | Fixed | `src/lock/service.rs` |
+| Lock reply allowance | 65536 bytes | Fixed | `src/lock/service.rs` |
+| Lock executable text allowance | 25165824 bytes | Fixed | `src/lock/service.rs` |
+| Lock record stability attempts | 3 | Fixed | `src/lock/record.rs` |
+| Lock record stability retry interval | 10 ms | Fixed | `src/lock/record.rs` |
+| Holder lock record size cap | 33554432 bytes | Fixed | `src/lock/record.rs` |
+| Rustc guard probe deadline | 3s | Fixed | `src/guard.rs` |
+| Lock status extension cap | 24576 bytes | Fixed | `src/lock/report.rs` |
+| Lock status process row budget | 16384 bytes | Fixed | `src/lock/report.rs` |
+| Lock status activity row budget | 6144 bytes | Fixed | `src/lock/report.rs` |
+| Lock status activity row cap | 64 | Fixed | `src/lock/report.rs` |
+| Lock status extension reserved space | 2048 bytes | Fixed | `src/lock/report.rs` |
+| Lock status activity depth cap | 12 | Fixed | `src/lock/report.rs` |
+| Tracked lock activity cap | 512 | Fixed | `src/lock/observe.rs` |
+| Tracked lock launch cap | 4096 | Fixed | `src/lock/observe.rs` |
+| Lock activity label cap | 200 chars | Fixed | `src/lock/observe.rs` |
+| Cgroup member PID cap | 65536 | Fixed | `src/lock/cgroup.rs` |
+| Cgroup member traversal depth cap | 8 | Fixed | `src/lock/cgroup.rs` |
+| Cgroup directory traversal cap | 4096 | Fixed | `src/lock/cgroup.rs` |
+| Cgroup leftover traversal depth cap | 5 | Fixed | `src/lock/cgroup.rs` |
+| Stray process ancestry cap | 256 | Fixed | `src/stray.rs` |
+| Stray process descendant depth cap | 64 | Fixed | `src/stray.rs` |
+| Stray process command line read cap | 65536 bytes | Fixed | `src/stray.rs` |
+| Stray process fdinfo read cap | 8192 bytes | Fixed | `src/stray.rs` |
+| Process descendant row cap | 65536 | Fixed | `src/process/table.rs` |
+| Marker reap pass cap | 3 | Fixed | `src/process/reap.rs` |
+| Marker reap settle budget | 1s | Fixed | `src/process/reap.rs` |
+| Reap diagnostics sample cap | 8 | Fixed | `src/process/reap.rs` |
+| Process reap settle poll | 5 ms | Fixed | `src/process/reap.rs` |
+| Reservation record cap | 67108864 bytes | Fixed | `src/reservations/store.rs` |
+| Reservation lock wait | 120s | Fixed | `src/reservations/store.rs` |
+| Borrow release confirmation window | 2s | Fixed | `src/reservations/store.rs` |
+| Reservation lock poll | 20 ms | Fixed | `src/reservations/store.rs` |
+| Borrow release confirmation poll | 10 ms | Fixed | `src/reservations/store.rs` |
+| Trim helper probe deadline | 3s | Fixed | `src/fstrim.rs` |
+| Child Linux OOM score adjustment | 1000 | Fixed | `src/oom.rs` |
+| Bench result preview cap | 1048576 bytes | Fixed | `src/bench/runner/mod.rs` |
+| Bench round cell iteration count | 1 | `bench --iterations` | `src/bench/runner/rounds/mod.rs` |
+| Bench round plan round cap | 10000 | Fixed | `src/bench/store/schedule.rs` |
+| Bench round plan slot cap | 100000 | Fixed | `src/bench/store/schedule.rs` |
+| Lua virtual machine string cap | 16777216 bytes | Fixed | `src/bench/lua.rs` |
+| Lua stop poll | 10 ms | Fixed | `src/bench/lua.rs` |
+| Bench host trace reading cap | 100000 | Fixed | `src/bench/host_trace.rs` |
+| Bench child report stop grace | 30s | Fixed | `src/bench/runner/host.rs` |
+| Bench per-child report cap | 16777216 bytes | Fixed | `src/bench/runner/host.rs` |
+| Bench run-wide report cap | 134217728 bytes | Fixed | `src/bench/runner/host.rs` |
+| Bench per-child stderr tail cap | 65536 bytes | Fixed | `src/bench/store/document.rs` |
+| Bench run-wide stderr tail cap | 16777216 bytes | Fixed | `src/bench/store/document.rs` |
+| Run-wide sidecar call census cap | 4096 | Fixed | `src/bench/store/document.rs` |
+| Run-wide sidecar sample cap | 100000 | Fixed | `src/bench/store/document.rs` |
+| Run-wide sidecar marker cap | 10000 | Fixed | `src/bench/store/document.rs` |
+| Run-wide sidecar counter cap | 20000 | Fixed | `src/bench/store/document.rs` |
+| Bench JSON depth cap | 64 | Fixed | `src/bench/json.rs` |
+| Encoded bench JSON byte cap | 16777216 bytes | Fixed | `src/bench/json.rs` |
+| Lua exact integer magnitude cap | 9007199254740992 | Fixed | `src/bench/json.rs` |
+| Stored bench record depth cap | 64 | Fixed | `src/bench/store/mod.rs` |
+| Page residency scan window | 1073741824 bytes | Fixed | `src/bench/cache.rs` |
+| Page cache warm-read window | 8388608 bytes | Fixed | `src/bench/cache.rs` |
+| Bench SQLite busy wait | 5s | Fixed | `src/bench/store/schema.rs` |
+| Bench results cell width | 40 chars | Fixed | `src/bench/results/table.rs` |
+| Bench resolved config change preview count | 6 | Fixed | `src/bench/results/config_diff.rs` |
+| Bench stderr display excerpt | 2000 chars | Fixed | `src/bench/evidence.rs` |
+| Results server whole-connection deadline | 300s | Fixed | `src/bench/store/wire.rs` |
+| Results server wire request cap | 268435456 bytes | Fixed | `src/bench/store/wire/server.rs` |
+| Results client attempt deadline | 330s | Fixed | `src/bench/remote.rs` |
+| Results client connect deadline | 10s | Fixed | `src/bench/remote.rs` |
+| Results identity client connect deadline | 3s | Fixed | `src/bench/remote.rs` |
+| Results identity client attempt deadline | 10s | Fixed | `src/bench/remote.rs` |
+| Sidecar clock difference tolerance | 1s | Fixed | `src/sidecar.rs` |
+| Sidecar requested FIFO pipe size | 1048576 bytes | Fixed | `src/sidecar.rs` |
+| Sidecar tick drain cap | 4194304 bytes | Fixed | `src/sidecar.rs` |
+| Sidecar final drain cap | 16777216 bytes | Fixed | `src/sidecar.rs` |
+| Sidecar suspend notice threshold | 1s | Fixed | `src/sidecar.rs` |
+| Sidecar and bench host sampling interval | 100 ms | Fixed | `src/sidecar.rs` |
+| Sidecar marker line byte cap | 1024 bytes | Fixed | `src/sidecar.rs` |
+| Sidecar namespace retry delay | 10 ms | Fixed | `src/sidecar/namespace.rs` |
+| Build minimum free space | 5% | Fixed | `src/disk_gate.rs` |
+| State storage pressure warning threshold | 10% | Fixed | `src/disk_gate.rs` |
+| Cargo destination probe deadline | 5s | Fixed | `src/disk_gate.rs` |
+| Retained worktrees | 6 | `worktree_keep` | `src/worktree_record.rs` |
+| Git LFS pointer size cutoff | 1024 bytes | Fixed | `src/worktree_lfs.rs` |
+| Git LFS warning path count | 3 | Fixed | `src/worktree_lfs.rs` |
+| Git LFS checkout preview width | 160 chars | Fixed | `src/worktree_lfs.rs` |
+| Dependency census deadline | 120s | Fixed | `src/deps/ccu.rs` |
+| Stale dependency age | 240 days | Fixed | `src/deps/ccu.rs` |
+| Abandoned dependency age | 730 days | Fixed | `src/deps/ccu.rs` |
+| Serve TERM grace | 5s | `serve --grace` | `src/serve.rs` |
+| Serve readiness timeout | 60s | `serve --ready-timeout` | `src/serve.rs` |
+| Serve start budget | 15s | Fixed | `src/serve.rs` |
+| Serve state publication wait | 5s | Fixed | `src/serve.rs` |
+| Serve stop wait margin | 10s | Fixed | `src/serve.rs` |
+| Serve kill confirmation wait | 3s | Fixed | `src/serve.rs` |
+| Serve cleanup wait | 5s | Fixed | `src/serve.rs` |
+| Serve lifecycle poll | 50 ms | Fixed | `src/serve.rs` |
+| Serve name length cap | 64 bytes | Fixed | `src/serve.rs` |
+| Displayed serve stop ID prefix length | 8 bytes | Fixed | `src/serve/registry.rs` |
+| Serve log tail cap | 65536 bytes | Fixed | `src/serve/log.rs` |
+| Serve log segment size | 8388608 bytes | Fixed | `src/serve/log.rs` |
+| Litehtml package install deadline | 600s | Fixed | `src/litehtml/cmd.rs` |
+| Litehtml browser install deadline | 600s | Fixed | `src/litehtml/cmd.rs` |
+| Litehtml capture child deadline | 1800s | Fixed | `src/litehtml/cmd.rs` |
+| Litehtml prepare child deadline | 3600s | Fixed | `src/litehtml/cmd.rs` |
+| Litehtml placeholder fallback aspect ratio | 2:1 | `litehtml.fallback_aspect_ratio` | `src/config_parts/project_config/litehtml.rs` |
+| Litehtml outline depth | 4 | `litehtml outline --depth` | `src/cli/schema.rs` |
+| Results listing count | 20 | `results -n` | `src/cli/schema.rs` |
+| History listing count | 25 | `history -n` | `src/cli/schema.rs` |
+| Line count threshold | 800 lines | `wc THRESHOLD` | `src/wc.rs` |
+| Man page section index threshold | 8 | Fixed | `src/man.rs` |
+| Tree policy takeover poll | 20 ms | Fixed | `src/tree_policy.rs` |
+| Watchdog tree restoration takeover budget | 2s | Fixed | `src/tree_policy.rs` |
+| Test slot admission poll | 100 ms | Fixed | `src/test_runner/budget.rs` |
+| Harness leader exit poll | 50 ms | Fixed | `src/test_runner/leader.rs` |
+| Cancellable pipe read poll | 100 ms | Fixed | `src/fs_probe.rs` |
+| Local bench publication admission window | 3600s | Fixed | `src/bench/publication.rs` |
+| Remote bench publication admission window | 120s | Fixed | `src/bench/publication.rs` |
+| Remote bench read retry admission window | 20s | Fixed | `src/bench/publication.rs` |
+| Remote bench publication initial retry delay | 250 ms | Fixed | `src/bench/publication.rs` |
+| Remote bench read initial retry delay | 250 ms | Fixed | `src/bench/publication.rs` |
+| Remote bench publication maximum retry delay | 8s | Fixed | `src/bench/publication.rs` |
+| Remote bench read maximum retry delay | 4s | Fixed | `src/bench/publication.rs` |
+| Bench publication stop poll | 50 ms | Fixed | `src/bench/publication.rs` |
+| Local bench publication attempt cap | 4 | Fixed | `src/bench/publication.rs` |
+| Remote bench publication attempt cap | 8 | Fixed | `src/bench/publication.rs` |
+| Remote bench read retry attempt cap | 6 | Fixed | `src/bench/publication.rs` |
+| Script bench iteration count | 3 | `bench.NAME.iterations or bench --iterations` | `src/config_parts/bench.rs` |
+| Nextest test retries | 0 | Fixed | `src/check_cmd/nextest_lane.rs` |
+| Nextest slow periods before termination | 1 | Fixed | `src/check_cmd/nextest_lane.rs` |
+| Nextest test ceiling termination grace | 0s | Fixed | `src/check_cmd/nextest_lane.rs` |
+| Nextest failures before the lane stops | 1 | Fixed | `src/check_cmd/nextest_lane.rs` |
+| Rustc guard authorization prefix cap | 8388608 bytes | Fixed | `src/bin/rustc_guard.rs` |
+| Results server connection cap | 256 | Fixed | `src/bin/results_server/main.rs` |
+| Results server admitted request cap | 64 | Fixed | `src/bin/results_server/main.rs` |
+| Results server in-flight request byte budget | 1073741824 bytes | Fixed | `src/bin/results_server/main.rs` |
+| Results server worker queue cap | 64 | Fixed | `src/bin/results_server/main.rs` |
+| Results server request head deadline | 10s | Fixed | `src/bin/results_server/main.rs` |
+| Results server request head buffer | 65536 bytes | Fixed | `src/bin/results_server/main.rs` |
+| Results server reservation unit | 1024 bytes | Fixed | `src/bin/results_server/main.rs` |
+| Results server accept retry delay | 100 ms | Fixed | `src/bin/results_server/main.rs` |
+| Results server request body deadline | 120s | Fixed | `src/bin/results_server/main.rs` |
+| Results server worker reply wait | 60s | Fixed | `src/bin/results_server/main.rs` |
+| Results server egress allowance | 110s | Fixed | `src/bin/results_server/main.rs` |
+| Results server deployment deadline | 300s | `timeout_secs` | `src/bin/results_server/deploy.rs` |
+| Results server deploy declaration read deadline | 5s | Fixed | `src/bin/results_server/deploy.rs` |
+| Results server deploy declaration size cap | 65536 bytes | Fixed | `src/bin/results_server/deploy.rs` |
+| Results server deploy identity probe budget | 10s | Fixed | `src/bin/results_server/deploy.rs` |
+| Results server deploy identity answer cap | 65536 bytes | Fixed | `src/bin/results_server/deploy.rs` |
+| Results server deploy initial probe backoff | 100 ms | Fixed | `src/bin/results_server/deploy.rs` |
+| Results server deploy maximum probe backoff | 2s | Fixed | `src/bin/results_server/deploy.rs` |
+| Results server deploy restart poll | 50 ms | Fixed | `src/bin/results_server/deploy.rs` |
+| Results server deploy stop grace | 1s | Fixed | `src/bin/results_server/deploy.rs` |
+| Browser navigation deadline | 30000 ms | Fixed | `src/litehtml/capture.js` |
+| Browser target wait deadline | 30000 ms | Fixed | `src/litehtml/capture.js` |
+| Browser capture viewport height | 600 px | Fixed | `src/litehtml/capture.js` |
+| Image fallback height | 100 px | Fixed | `scripts/litehtml-prepare/prepare.js` |
+| Image fallback width | 200 px | Fixed | `scripts/litehtml-prepare/prepare.js` |
+| Image socket inactivity timeout | 10000 ms | Fixed | `scripts/litehtml-prepare/prepare.js` |
+| Image redirect cap | 5 | Fixed | `scripts/litehtml-prepare/prepare.js` |
+| Image transfer deadline | 120000 ms | Fixed | `scripts/litehtml-prepare/prepare.js` |
+| Image request user agent | Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36 | Fixed | `scripts/litehtml-prepare/prepare.js` |
+| Image response byte cap | 20971520 bytes | Fixed | `scripts/litehtml-prepare/prepare.js` |
+| Image cache byte cap | 134217728 bytes | Fixed | `scripts/litehtml-prepare/prepare.js` |
+| Image cache entry cap | 512 | Fixed | `scripts/litehtml-prepare/prepare.js` |
+| Outline descendant text preview width | 50 chars | Fixed | `scripts/litehtml-prepare/prepare.js` |
+| Outline style and text preview width | 60 chars | Fixed | `scripts/litehtml-prepare/prepare.js` |
+| Outline tracking placeholder cutoff per edge | 1 px | Fixed | `scripts/litehtml-prepare/prepare.js` |
+| SVG fallback height | 100 px | Fixed | `scripts/litehtml-prepare/prepare.js` |
+| SVG fallback width | 100 px | Fixed | `scripts/litehtml-prepare/prepare.js` |
+| Tracking image cutoff per edge | 3 px | Fixed | `scripts/litehtml-prepare/prepare.js` |
 <!-- END GENERATED POLICY INDEX -->
 
-### Check, tests and convention gates
-
-These settings bound work and evidence collection from the watchdog through
-the individual runners.
-
-| Policy | Owner |
-| --- | --- |
-| Artifact hash workers and per-name timing retention and file size | `MAX_HASH_READERS` in `src/test_runner/plan.rs` and `src/check_cmd/binary_timings.rs` |
-| Nextest retries, stop after the first failure, and zero grace at the test ceiling | Generated engine profile and runner setup in `src/check_cmd/nextest_lane.rs` |
-| Signal crash tail, diagnostic argument preview, partial-result preview and status width | `SIGNAL_STDERR_LINES` in `src/check_cmd/parallel.rs`, `src/check_cmd/phase.rs`, `src/check_cmd/verdict.rs`, and `STATUS_WIDTH` in `src/output/console.rs` |
-| Plan, journal, record and retention limits | `src/check_cmd/accounting/journal.rs` |
-| Pipe cancellation poll, drain grace and join tick for test streams | `src/test_runner/procgroup.rs`. General child captures have their own drain grace, settle tick, deadline poll and forwarded SIGTERM budget in `src/output/child.rs` |
-| Slot budget and gate waits, leader exit poll, shim hello timeout, receive cap, admission count and settle polls | `src/test_runner/budget.rs`, `src/test_runner/plan.rs`, `src/test_runner/leader.rs`, and `src/test_runner/harness_shim.rs` |
-| Hung-test evidence lead, live and post-stop cutoffs, task and per-file byte caps, and concurrent collectors | `src/test_runner/evidence.rs` |
-| Whole-suite filter floor and minimum config-filter length | `WHOLE_SUITE_FLOOR` in `src/test_cmd/plan.rs` and `MIN_FILTER_LEN` in `src/config_parts/parser.rs` |
-| Serial script ceiling margin and floor, capture caps per stream, and script note count and width | `src/check_cmd/conventions.rs`, `src/script_check.rs` for scripts, and `src/output/child.rs` for plain and Cargo captures |
-| Textlint diagnostic excerpt and binary-file NUL probe | `DISPLAY_CAP` and `BINARY_PROBE` in `src/textlint.rs`. Textlint reads the file before probing its prefix |
-| Watchdog config takeover wait and poll | `restore_active_hold` and `take_over` in `src/tree_policy.rs` |
-| Cargo toolchain probe limits and cross-target doctest toolchain floor | `src/cargo/rustc.rs` and `MIN_CARGO_MINOR` in `src/target_platform.rs`. Untimed captured probes use the `Duration::MAX` policy in `src/output/child.rs` |
-
-### Lock, guard and process management
-
-These policies govern lock handoff, status sampling, child supervision and
-cleanup.
-
-| Policy | Owner |
-| --- | --- |
-| Acquisition polling and compile-lease drain budget, reap delay and poll | `src/lock/hold_protocol.rs` |
-| Queue heartbeat grace, join attempts, waiter record cap and cancellation confirmation poll | `src/lock/queue.rs`. Pending lock artifacts have a separate `PENDING_GRACE` in `src/pending_lock.rs` |
-| Kill confirmation, unreadable-record retries and status cache age and second-request delay | `src/lock_cmd.rs`. The status delay uses `SAMPLE_GAP` from `src/lock/collector.rs`; that collector rate-limits starts with `MIN_REFRESH` |
-| Status request size, pending clients, request/reply deadlines, reply allowance and service poll | `src/lock/service.rs` |
-| Holder record byte cap and stability retries, guard probe and authorization-prefix byte cap | `src/lock/record.rs`, `GUARD_PROBE_TIMEOUT` in `src/guard.rs`, and `MAX_AUTH_PREFIX_BYTES` in `src/bin/rustc_guard.rs`. Both binaries use `src/lock_protocol.rs` for protocol fields |
-| Status extension and row budgets, activity nesting and label clipping | `src/lock/report.rs` and `src/lock/observe.rs`. The latter also caps tracked activities and launches |
-| Cgroup traversal bounds for PID rows, directory count, member depth and leftover groups | `src/lock/cgroup.rs` |
-| Process traversal depth, descendant row cap, procfs read budgets and clipping | `src/stray.rs`, `src/process/table.rs`, `src/lock/collector.rs`, and `src/test_runner/evidence.rs`. The service's `/proc/self/status` read in `src/lock/service.rs` has no explicit byte cap |
-| Shutdown process group registry and marker reap passes, settle budget and diagnostic sample size | `src/shutdown.rs` allocates a record per registered group. `src/test_orphans.rs` selects orphan targets and uses the bounds in `src/process/reap.rs` |
-| Reservation lock wait, release window and poll | `src/reservations/store.rs` |
-| Child out-of-memory adjustment, trim-helper probe and trim execution policy | `src/oom.rs` and `src/fstrim.rs`. The trim itself waits for the helper without a deadline |
-
-### Bench, results server and sidecar
-
-The bench runner, shared store and standalone server each enforce bounds at
-their own boundary.
-
-| Policy | Owner |
-| --- | --- |
-| Default iterations and scheduling caps | `src/config_parts/bench.rs` reads `iterations` from `[bench.NAME]`; `src/bench/runner/mod.rs` applies the CLI override. `MAX_ROUNDS` and `MAX_SLOTS` in `src/bench/store/schedule.rs` cap round plans |
-| Lua stop poll and host sample interval and reading cap | `STOP_POLL` in `src/bench/lua.rs` and `src/bench/host_trace.rs`. The host sample interval comes from `DEFAULT_MEASUREMENT_TUNABLES` in `src/sidecar.rs` |
-| Report-stop grace, preview cap, per-child and per-run report and stderr budgets | `src/bench/runner/host.rs`, `PREVIEW_BYTES` in `src/bench/runner/mod.rs`, and `STDERR_TAIL_BYTES` and `STDERR_RUN_BYTES` in `src/bench/store/document.rs`. Compile-time checks bound each report by the run budget and reserve at most half the wire request cap for reports |
-| Lua exact-integer range, JSON byte and depth caps, VM string cap and stored record and report depth | `src/bench/json.rs`, `src/bench/lua.rs` and `src/bench/store/mod.rs`. Compile-time checks keep encoded JSON within the VM string cap and require matching depth limits |
-| Page residency scan and warm-read windows, borrow release and SQLite busy waits | `src/bench/cache.rs`, `src/reservations/store.rs`, and `BUSY_TIMEOUT` in `src/bench/store/schema.rs` |
-| Result cell width, config change count and stderr excerpt | `src/bench/results/table.rs`, `src/bench/results/config_diff.rs`, and `STDERR_DISPLAY_CHARS` in `src/bench/evidence.rs` |
-| HTTP head buffer, connection and phase budgets, reservation units, admission limits and accept retry | `Limits::DEFAULT` in `src/bin/results_server/main.rs` and wire caps in `src/bench/store/wire.rs` and `src/bench/store/wire/server.rs`. Server startup uses Tokio's host-sized worker pool |
-| Client connect and attempt deadlines, version identity deadlines and retry admission windows | `src/bench/remote.rs` and `Policy` in `src/bench/publication.rs` |
-| Deployment deadline, identity probe budget and backoff | `src/bin/results_server/deploy.rs`. The deploy declaration can override the overall deadline with `timeout_secs` |
-| Sidecar FIFO pipe size request, tick and final drain budgets, call census, clock tolerance and suspend notice | `src/sidecar.rs`. `SidecarCounts::RUN` in `src/bench/store/document.rs` also supplies the census limit |
-| Sidecar namespace retry | `RETRY` in `src/sidecar/namespace.rs` |
-
-### Storage, serve, visual tools and CLI defaults
-
-The remaining policies cover filesystem admission, server lifecycle,
-visual preparation and command-line defaults.
-
-| Policy | Owner |
-| --- | --- |
-| Build disk headroom, state pressure warning and Cargo destination probe budget | `src/disk_gate.rs` |
-| Worktree retention, LFS pointer size cutoff and warning path sample | `DEFAULT_KEEP` in `src/worktree_record.rs` supplies the `worktree_keep` default. `src/worktree_lfs.rs` owns the LFS limits |
-| Dependency census timeout and stale and abandoned age thresholds | `src/deps/ccu.rs` |
-| Serve start, state publication, stop margin, kill confirmation and cleanup waits | `src/serve.rs` |
-| Serve state and cancellable pipe polls, name length, stop prefix and log tail | `src/serve.rs`, `src/serve/registry.rs`, and `src/serve/log.rs`. The pipe poll uses `read_unless_cancelled` in `src/fs_probe.rs` |
-| Package and browser install deadlines | `PNPM_INSTALL_DEADLINE` and `PUPPETEER_INSTALL_DEADLINE` in `src/litehtml/cmd.rs` |
-| Browser navigation and target wait, viewport height and width selection | `src/litehtml/capture.js` and `src/litehtml/cmd.rs`. Litehtml config supplies the width |
-| Image HTTP inactivity and transfer deadlines, redirect and response caps, user agent and cache limits | `fetchUrl` and the image constants in `scripts/litehtml-prepare/prepare.js` |
-| Image and SVG fallback dimensions, tracking image cutoff and outline widths | `scripts/litehtml-prepare/prepare.js`. Litehtml config supplies the fallback aspect ratio |
-| Results and history listing counts, and outline depth | `src/cli/schema.rs`. Override with `results -n`, `history -n` or `litehtml outline --depth` |
-| Line-count threshold, serve readiness and stop grace, and man section index threshold | `DEFAULT_THRESHOLD` in `src/wc.rs`, `DEFAULT_READY_TIMEOUT` and `DEFAULT_GRACE` in `src/serve.rs`, and the section index policy in `src/man.rs`. `wc` takes a positional threshold and `serve` accepts `--ready-timeout` and `--grace` |
+Litehtml requires a project viewport width and accepts a per-fixture
+override. The results server uses Tokio's host-sized worker pool. The lock
+service reads `/proc/self/status` without an explicit byte cap. Shutdown
+keeps one record per registered process group. The trim command waits for
+the helper without a trim deadline.
 
 ## Clippy and rustdoc phases
 

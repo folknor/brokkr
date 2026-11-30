@@ -12,24 +12,30 @@
 //! (`-Z unstable-options --format json`), so nightly is required.
 
 mod budget;
+pub(crate) use budget::BUDGET_POLICIES;
 mod cargo_stderr;
 pub(crate) mod ceilings;
 mod context;
 mod deadline;
 mod events;
 mod evidence;
+pub(crate) use evidence::EVIDENCE_POLICIES;
 mod hung;
 mod invocation;
 mod leader;
+pub(crate) use leader::LEADER_POLICIES;
 mod libtest_json;
 mod outcome;
 mod output;
 mod plan;
+pub(crate) use plan::PLAN_POLICIES;
 mod procgroup;
+pub(crate) use procgroup::PROCGROUP_POLICIES;
 mod run;
 
 #[path = "test_runner/harness_shim.rs"]
 mod harness_shim;
+pub(crate) use harness_shim::HARNESS_SHIM_POLICIES;
 
 pub(crate) use budget::Budget;
 pub(crate) use context::RunContext;

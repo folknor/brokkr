@@ -13,7 +13,6 @@
 //! stuck always answers or closes first.
 
 use std::sync::LazyLock;
-use std::time::Duration;
 
 use super::publication::{self, Admission, Application, Attempt, Policy};
 use super::store::wire;
@@ -23,12 +22,21 @@ use crate::error::DevError;
 #[path = "../bin/results_server/endpoint.rs"]
 pub(crate) mod endpoint;
 
-/// One attempt's whole wait, connecting to the last byte of the answer. It
-/// outlasts the server's deadline by an allowance for a proxy in between.
-const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(wire::CONNECTION_DEADLINE.as_secs() + 30);
-
-/// Connecting alone, after which the attempt is known never sent.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+crate::policy::declare! {
+    REMOTE_POLICIES in "src/bench/remote.rs" {
+        /// One attempt's whole wait, connecting to the last byte of the answer. It
+        /// outlasts the server's deadline by an allowance for a proxy in between.
+        const ATTEMPT_TIMEOUT: Seconds = wire::CONNECTION_DEADLINE.as_secs() + 30;
+        "Results client attempt deadline";
+        /// Connecting alone, after which the attempt is known never sent.
+        const CONNECT_TIMEOUT: Seconds = 10;
+        "Results client connect deadline";
+        const IDENTITY_CONNECT_TIMEOUT: Seconds = 3;
+        "Results identity client connect deadline";
+        const IDENTITY_TIMEOUT: Seconds = 10;
+        "Results identity client attempt deadline";
+    }
+}
 
 const _: () = {
     assert!(ATTEMPT_TIMEOUT.as_nanos() > wire::CONNECTION_DEADLINE.as_nanos());
@@ -194,8 +202,8 @@ impl Client {
             .proxy(proxy_from_environment())
             .http_status_as_error(false)
             .max_redirects(0)
-            .timeout_connect(Some(Duration::from_secs(3)))
-            .timeout_global(Some(Duration::from_secs(10)))
+            .timeout_connect(Some(IDENTITY_CONNECT_TIMEOUT))
+            .timeout_global(Some(IDENTITY_TIMEOUT))
             .build();
         let agent = ureq::Agent::new_with_config(config);
         match get_identity(&agent, server, false) {

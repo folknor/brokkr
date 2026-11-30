@@ -54,16 +54,21 @@ use std::time::SystemTime;
 use crate::error::DevError;
 use crate::output;
 
-/// Default number of worktrees kept per project.
-///
-/// Chosen for the *heaviest* dependency graph rather than the lightest. A cold
-/// worktree build is ~36s on nautilus but minutes on elivagar, and a silent
-/// multi-minute stall is a worse failure than some gigabytes that were not
-/// strictly needed. Six also clears the shape of a real study: a baseline, the
-/// commit under test, the head, a rework, and room to iterate the rework twice
-/// without evicting the baseline you are still comparing against. Raise it per
-/// host with `worktree_keep` in `brokkr.toml`.
-pub const DEFAULT_KEEP: usize = 6;
+crate::policy::declare! {
+    WORKTREE_RECORD_POLICIES in "src/worktree_record.rs" {
+        /// Default number of worktrees kept per project.
+        ///
+        /// Chosen for the *heaviest* dependency graph rather than the lightest. A cold
+        /// worktree build is ~36s on nautilus but minutes on elivagar, and a silent
+        /// multi-minute stall is a worse failure than some gigabytes that were not
+        /// strictly needed. Six also clears the shape of a real study: a baseline, the
+        /// commit under test, the head, a rework, and room to iterate the rework twice
+        /// without evicting the baseline you are still comparing against. Raise it per
+        /// host with `worktree_keep` in `brokkr.toml`.
+        pub const DEFAULT_KEEP: Count(usize) = 6;
+        "Retained worktrees" => "worktree_keep";
+    }
+}
 
 /// One worktree's bookkeeping.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]

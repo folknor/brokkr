@@ -22,6 +22,7 @@ use super::{Published, StoreError};
     reason = "the wire server runs in brokkr-results-server and CLI tests"
 )]
 mod server;
+pub(crate) use server::WIRE_SERVER_POLICIES;
 #[allow(
     unused_imports,
     reason = "the results server imports these through the shared wire module"
@@ -128,10 +129,15 @@ fn present_stamp<'de, D: serde::Deserializer<'de>>(
     serde_json::Value::deserialize(deserializer).map(Some)
 }
 
-/// How long the server keeps one connection, head to the last byte of its
-/// answer. A client attempt waits longer than this, so a server that is not
-/// stuck always answers or closes before the client gives up on it.
-pub const CONNECTION_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
+crate::policy::declare! {
+    WIRE_POLICIES in "src/bench/store/wire.rs" {
+        /// How long the server keeps one connection, head to the last byte of its
+        /// answer. A client attempt waits longer than this, so a server that is not
+        /// stuck always answers or closes before the client gives up on it.
+        pub const CONNECTION_DEADLINE: Seconds = 300;
+        "Results server whole-connection deadline";
+    }
+}
 
 /// One request. Externally tagged, so a large document is decoded in place
 /// rather than buffered to find its tag.

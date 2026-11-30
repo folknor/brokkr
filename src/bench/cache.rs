@@ -29,11 +29,16 @@ use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 
 use crate::bench::store::{CacheFile, CacheMode};
 
-/// Bytes of a file one scan window maps.
-const SCAN_WINDOW: u64 = 1 << 30;
-
-/// Bytes one warming read asks for.
-const READ_WINDOW: usize = 8 << 20;
+crate::policy::declare! {
+    CACHE_POLICIES in "src/bench/cache.rs" {
+        /// Bytes of a file one scan window maps.
+        const SCAN_WINDOW: Bytes(u64) = 1 << 30;
+        "Page residency scan window";
+        /// Bytes one warming read asks for.
+        const READ_WINDOW: Bytes(usize) = 8 << 20;
+        "Page cache warm-read window";
+    }
+}
 
 /// Why a preparation or a check did not hold.
 #[derive(Debug, Clone, PartialEq, Eq)]

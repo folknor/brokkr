@@ -123,9 +123,9 @@ drain and is marked as possibly missing records.
 
 ## MeasurementTunables
 
-`MeasurementTunables` in `src/sidecar.rs` holds the measurement defaults, and
-`DEFAULT_MEASUREMENT_TUNABLES` the values. A focused test or an alternate run
-copies the value and overrides fields:
+`DEFAULT_MEASUREMENT_TUNABLES` in `src/sidecar.rs` assembles the measurement
+defaults from the typed sidecar declarations and `SidecarCounts::RUN`.
+A focused test or an alternate run copies the value and overrides fields:
 
 - `sample_interval`: the sampling cadence, 100 ms
 - `max_samples`, `max_markers`, `max_counters`: per-child retention

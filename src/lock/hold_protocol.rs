@@ -562,8 +562,30 @@ impl Authorized {
     }
 }
 
-/// How often a waiting acquisition retries the flock and re-reads the holder.
-pub(super) const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+crate::policy::declare! {
+    HOLD_PROTOCOL_POLICIES in "src/lock/hold_protocol.rs" {
+        /// How often a waiting acquisition retries the flock and re-reads the holder.
+        pub(super) const LOCK_POLL: Milliseconds = 100;
+        "Lock acquisition poll";
+        /// How long a fresh acquisition will wait for earlier compilation leases to
+        /// drain before giving up. Split into two windows: after the first, the stray
+        /// reaper runs once (a foreign compiler holding a lease is exactly what it
+        /// exists to kill), then the wait resumes.
+        ///
+        /// The first window is short on purpose. Compilers admitted while no hold
+        /// existed (rust-analyzer's checks, a hand-typed `cargo build`) carry their
+        /// lease through exec too (`src/bin/rustc_guard.rs`, `Decision::Idle`), so any
+        /// IDE build in flight when a hold starts can block this drain. The reap
+        /// looks for Cargo-family processes carrying those leases. The few seconds
+        /// let a nearly-finished check end on its own before the reap runs.
+        const DRAIN_BUDGET: Seconds = 120;
+        "Compile lease drain budget";
+        const DRAIN_REAP_AFTER: Seconds = 3;
+        "Compile lease drain reap delay";
+        const DRAIN_POLL: Milliseconds = 100;
+        "Compile lease drain poll";
+    }
+}
 
 /// Take the exclusive flock on `fd`, waiting for the current holder if there is
 /// one - unless that holder is this process's own ancestor.
@@ -792,21 +814,6 @@ fn nested_refusal(holder: &LockInfo) -> AcquireRefusal {
         command: holder.command.clone(),
     }
 }
-
-/// How long a fresh acquisition will wait for earlier compilation leases to
-/// drain before giving up. Split into two windows: after the first, the stray
-/// reaper runs once (a foreign compiler holding a lease is exactly what it
-/// exists to kill), then the wait resumes.
-///
-/// The first window is short on purpose. Compilers admitted while no hold
-/// existed (rust-analyzer's checks, a hand-typed `cargo build`) carry their
-/// lease through exec too (`src/bin/rustc_guard.rs`, `Decision::Idle`), so any
-/// IDE build in flight when a hold starts can block this drain. The reap
-/// looks for Cargo-family processes carrying those leases. The few seconds
-/// let a nearly-finished check end on its own before the reap runs.
-const DRAIN_BUDGET: Duration = Duration::from_secs(120);
-const DRAIN_REAP_AFTER: Duration = Duration::from_secs(3);
-const DRAIN_POLL: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy)]
 struct DrainPolicy {

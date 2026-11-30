@@ -57,11 +57,19 @@ use crate::host::storage::mountinfo;
 
 const PREFIX: &str = "brokkr-";
 const OWNER_ATTR: &CStr = c"user.brokkr.acquisition-v1";
-const MAX_MEMBER_PIDS: usize = 65_536;
-const MAX_MEMBER_DEPTH: usize = 8;
-const MAX_WALK_DIRS: usize = 4_096;
-// Setup runs on the lock path. Keep the existing five levels below the parent.
-const MAX_LEFTOVER_DEPTH: usize = 5;
+crate::policy::declare! {
+    CGROUP_POLICIES in "src/lock/cgroup.rs" {
+        const MAX_MEMBER_PIDS: Count(usize) = 65_536;
+        "Cgroup member PID cap";
+        const MAX_MEMBER_DEPTH: Count(usize) = 8;
+        "Cgroup member traversal depth cap";
+        const MAX_WALK_DIRS: Count(usize) = 4_096;
+        "Cgroup directory traversal cap";
+        // Setup runs on the lock path. Keep the existing five levels below the parent.
+        const MAX_LEFTOVER_DEPTH: Count(usize) = 5;
+        "Cgroup leftover traversal depth cap";
+    }
+}
 /// A failed restore makes the process ineligible for another migration.
 static STRANDED: AtomicBool = AtomicBool::new(false);
 

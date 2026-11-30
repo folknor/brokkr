@@ -42,7 +42,8 @@ mod accounting {
 
     pub(crate) use journal::{
         ACCOUNTING_BYTES_KEPT, ACCOUNTING_RUNS_KEPT, AccountingPaths, ChargedTo, JOURNAL_BYTES,
-        JournalRecord, LaneTap, PLAN_BYTES, RunJournal, StreamOrigin, Termination, TerminationCause,
+        JOURNAL_POLICIES, JournalRecord, LaneTap, PLAN_BYTES, RunJournal, StreamOrigin, Termination,
+        TerminationCause,
         TerminationScope, accounting_open,
         journal_append, new_run_id, record_run_stop, stop_cause,
     };

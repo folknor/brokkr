@@ -16,7 +16,6 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use crate::error::DevError;
 use crate::host::storage::{Space, probe_paths};
@@ -24,11 +23,18 @@ use crate::output;
 use crate::output::child::{CaptureCap, ProbeFailure};
 use crate::process::spawn::FullEnv;
 
-/// Refuse a checked destination below this share available to the caller.
-pub(crate) const MIN_FREE_PERCENT: u64 = 5;
-
-/// Warn about a filesystem holding brokkr state below this share available.
-pub(crate) const PRESSURE_FREE_PERCENT: u64 = 10;
+crate::policy::declare! {
+    DISK_GATE_POLICIES in "src/disk_gate.rs" {
+        /// Refuse a checked destination below this share available to the caller.
+        pub(crate) const MIN_FREE_PERCENT: Percent(u64) = 5;
+        "Build minimum free space";
+        /// Warn about a filesystem holding brokkr state below this share available.
+        pub(crate) const PRESSURE_FREE_PERCENT: Percent(u64) = 10;
+        "State storage pressure warning threshold";
+        const DESTINATION_PROBE_BUDGET: Seconds = 5;
+        "Cargo destination probe deadline";
+    }
+}
 
 pub(crate) fn below(space: Space, floor: u64) -> bool {
     u128::from(space.available) * 100 < u128::from(space.total.get()) * u128::from(floor)
@@ -95,7 +101,7 @@ pub(crate) fn check_cargo(cwd: &Path, args: &[&str], env: &FullEnv) -> Result<()
         &metadata_args,
         cwd,
         probe_env.as_ref().unwrap_or(env),
-        Duration::from_secs(5),
+        DESTINATION_PROBE_BUDGET,
         CaptureCap::CARGO,
     );
     let metadata = match result {

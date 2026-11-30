@@ -8,13 +8,18 @@
 
 use serde::{Deserialize, Serialize};
 
-/// The most rounds a plan holds: far past any comparison, and small enough
-/// that a reader may walk every slot.
-pub const MAX_ROUNDS: u32 = 10_000;
-
-/// The most slots a plan holds, all its workloads, competitors and rounds
-/// together, for the same reason.
-pub const MAX_SLOTS: u64 = 100_000;
+crate::policy::declare! {
+    SCHEDULE_POLICIES in "src/bench/store/schedule.rs" {
+        /// The most rounds a plan holds: far past any comparison, and small enough
+        /// that a reader may walk every slot.
+        pub const MAX_ROUNDS: Count(u32) = 10_000;
+        "Bench round plan round cap";
+        /// The most slots a plan holds, all its workloads, competitors and rounds
+        /// together, for the same reason.
+        pub const MAX_SLOTS: Count(u64) = 100_000;
+        "Bench round plan slot cap";
+    }
+}
 
 impl Plan {
     /// Its workloads, competitors and rounds multiplied; `None` past `u64`.

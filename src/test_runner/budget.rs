@@ -1,7 +1,13 @@
 //! Cancellable admission for parallel test slots and test-plan hash reads.
 
+crate::policy::declare! {
+    BUDGET_POLICIES in "src/test_runner/budget.rs" {
+        const SLOT_POLL: Milliseconds = 100;
+        "Test slot admission poll";
+    }
+}
+
 use std::sync::{Condvar, Mutex, PoisonError};
-use std::time::Duration;
 
 use crate::error::DevError;
 
@@ -36,7 +42,7 @@ impl Budget {
             // A permit return wakes waiters. Poll as well because shutdown
             // and sibling abort can arrive with no permit about to return.
             (free, _) = self.released
-                .wait_timeout(free, Duration::from_millis(100))
+                .wait_timeout(free, SLOT_POLL)
                 .unwrap_or_else(PoisonError::into_inner);
         }
     }

@@ -51,12 +51,11 @@ Reported by: host-fs-output, results-server-and-stores, process-and-reservations
 
 ## HOST-029 - Tunable policies are not uniformly typed
 
-Sites: the hand-maintained tables in the platform tunables index in
-`reference/check-internals.md` and the subsystem owners they list.
-Enforcement: move the remaining policies into owner declarations with
-purpose, unit, default and override metadata. Extend the generated index
-and scoped literal rules as owners migrate. Surface resolved values for
-policies with host or config overrides. Inject clocks and waits in the
-remaining timing loops, including listing and build-verifier polling and
-the watchdog's threaded report and cleanup waits.
+Sites: the platform tunables index in `reference/check-internals.md`,
+`src/test_runner/run.rs`, `src/check_cmd/test_execution.rs`, and
+`src/check_cmd/watchdog.rs`.
+Enforcement: surface resolved values for policies with host or config
+overrides. Inject clocks and waits in the remaining timing loops, including
+listing and build-verifier polling and the watchdog's threaded report and
+cleanup waits.
 Reported by: all thirteen scopes.

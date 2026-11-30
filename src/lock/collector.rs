@@ -39,14 +39,24 @@ use super::observe::{Observed, parse_exec, sanitize};
 use super::report::{CgroupRow, Inventory, ProcRow, SampleCounts, SampleView};
 use crate::child_env::EXEC_ENV;
 
-/// Time between a sample's two scans.
-pub(crate) const SAMPLE_GAP: Duration = Duration::from_millis(250);
-/// The least time between two collections the holder starts.
-const MIN_REFRESH: Duration = Duration::from_millis(750);
-/// Most bytes of one environment block inspected.
-const MAX_ENVIRON: u64 = 1 << 20;
-/// Most bytes of one command line kept.
-const MAX_CMDLINE: u64 = 4096;
+crate::policy::declare! {
+    COLLECTOR_POLICIES in "src/lock/collector.rs" {
+        /// Time between a sample's two scans.
+        pub(crate) const SAMPLE_GAP: Milliseconds = 250;
+        "Lock status process sampling interval";
+        /// The least time between two collections the holder starts.
+        const MIN_REFRESH: Milliseconds = 750;
+        "Minimum interval between lock sample starts";
+        /// Most bytes of one environment block inspected.
+        const MAX_ENVIRON: Bytes(u64) = 1 << 20;
+        "Lock process environment read cap";
+        /// Most bytes of one command line kept.
+        const MAX_CMDLINE: Bytes(u64) = 4096;
+        "Lock process command line read cap";
+        const MAX_COMMAND_CHARS: Chars(usize) = 300;
+        "Lock process command display cap";
+    }
+}
 
 /// What to sample.
 pub(crate) struct SampleSpec<'a> {
@@ -570,7 +580,7 @@ fn cmdline(pid: u32) -> Option<String> {
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
-    Some(sanitize(&joined).chars().take(300).collect())
+    Some(sanitize(&joined).chars().take(MAX_COMMAND_CHARS).collect())
 }
 
 fn page_size_kb() -> Option<u64> {

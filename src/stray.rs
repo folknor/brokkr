@@ -19,11 +19,21 @@ use crate::output;
 pub(crate) use crate::process::ReaperExemptions;
 use crate::process::{ProcIdentity, ProcStat, REAP_SAMPLE_LIMIT, ReapFailures};
 
-// Classification must reach a proven ancestry boundary. Expansion is a
-// separate best-effort policy: stop following a root after 64 edges while
-// retaining the independently classified roots deeper in the tree.
-const ANCESTRY_DEPTH_LIMIT: usize = 256;
-const DESCENDANT_DEPTH_LIMIT: usize = 64;
+crate::policy::declare! {
+    STRAY_POLICIES in "src/stray.rs" {
+        // Classification must reach a proven ancestry boundary. Expansion is a
+        // separate best-effort policy: stop following a root after 64 edges while
+        // retaining the independently classified roots deeper in the tree.
+        const ANCESTRY_DEPTH_LIMIT: Count(usize) = 256;
+        "Stray process ancestry cap";
+        const DESCENDANT_DEPTH_LIMIT: Count(usize) = 64;
+        "Stray process descendant depth cap";
+        const MAX_ARGV: Bytes(u64) = 64 * 1024;
+        "Stray process command line read cap";
+        const MAX_FDINFO_BYTES: Bytes(u64) = 8192;
+        "Stray process fdinfo read cap";
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Stray {
@@ -253,7 +263,6 @@ fn protection(pid: u32, comm: &str) -> Protection {
     }
     // Read only a bounded argv. A truncated or unreadable argv cannot prove
     // that this is a build. Metadata includes the lock-free brokkr queries.
-    const MAX_ARGV: u64 = 64 * 1024;
     let Ok(file) = fs::File::open(format!("/proc/{pid}/cmdline")) else {
         return Protection::Tree;
     };
@@ -449,7 +458,7 @@ fn has_scoped_lock(proc: &Path, scope: ReapScope<'_>) -> bool {
         // The lock rows precede fd-specific output (which can be large for
         // epoll and inotify). Ignore a partial row at the end of the read.
         let mut info = String::new();
-        if file.take(8192).read_to_string(&mut info).is_err() {
+        if file.take(MAX_FDINFO_BYTES).read_to_string(&mut info).is_err() {
             return false;
         }
         fdinfo_flocks(&info).any(|(mode, id)| match scope {

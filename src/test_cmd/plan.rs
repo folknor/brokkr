@@ -953,10 +953,15 @@ pub(super) fn prebuild_targets(
     Ok(Some(built))
 }
 
-/// The smallest package the whole-suite refusal applies to. Below it, a name
-/// matching every test is as likely a deliberate "run this small crate's
-/// tests" as a degenerate filter, and the flood it would cause is small.
-pub(super) const WHOLE_SUITE_FLOOR: usize = 5;
+crate::policy::declare! {
+    TEST_SELECTION_POLICIES in "src/test_cmd/plan.rs" {
+        /// The smallest package the whole-suite refusal applies to. Below it, a name
+        /// matching every test is as likely a deliberate "run this small crate's
+        /// tests" as a degenerate filter, and the flood it would cause is small.
+        pub(super) const WHOLE_SUITE_FLOOR: Count(usize) = 5;
+        "Whole-suite filter floor";
+    }
+}
 
 /// Whether `name`, as libtest's substring filter, selects every listed test of
 /// a package at or above [`WHOLE_SUITE_FLOOR`] - the test for refusing it.

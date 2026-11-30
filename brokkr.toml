@@ -205,6 +205,7 @@ message = "reach the dellingr crate through src/bench/lua.rs"
 # src/bin/results_server/, client HTTP in src/bench/remote.rs.
 [[textlint]]
 name = "bench-store-self-contained"
+except = ['^crate::policy::declare! \{$']
 pattern = '\bcrate::|\b(?:tokio|hyper|hyper_util|http_body_util|ureq)::'
 paths = ["src/bench/store/**/*.rs"]
 message = "the bench store reaches no brokkr module and no HTTP crate; put brokkr-specific code in src/bench/evidence.rs, server HTTP in src/bin/results_server/ and client HTTP in src/bench/remote.rs"
@@ -308,7 +309,47 @@ message = "keep the original I/O error as a source and attach context through De
 [[textlint]]
 name = "catalogued-time-budgets-have-one-owner"
 pattern = '\bDuration\s*::\s*(?:new|from_\w+)\s*\(\s*[0-9]'
-paths = ["src/cargo_env.rs", "src/check_cmd/test_execution.rs", "src/check_cmd/watchdog.rs", "src/test_runner/ceilings.rs", "src/test_runner/run.rs"]
+paths = [
+    "src/bench/lua.rs",
+    "src/bench/publication.rs",
+    "src/bench/remote.rs",
+    "src/bench/runner/host.rs",
+    "src/bench/store/schema.rs",
+    "src/bench/store/wire.rs",
+    "src/cargo_env.rs",
+    "src/check_cmd/conventions.rs",
+    "src/check_cmd/test_execution.rs",
+    "src/check_cmd/watchdog.rs",
+    "src/deps/ccu.rs",
+    "src/disk_gate.rs",
+    "src/fs_probe.rs",
+    "src/fstrim.rs",
+    "src/guard.rs",
+    "src/litehtml/cmd.rs",
+    "src/lock/hold_protocol.rs",
+    "src/lock/queue.rs",
+    "src/lock/record.rs",
+    "src/lock/service.rs",
+    "src/lock_cmd.rs",
+    "src/output/child.rs",
+    "src/pending_lock.rs",
+    "src/policy/server_deploy.rs",
+    "src/policy/server_limits.rs",
+    "src/process/reap.rs",
+    "src/reservations/store.rs",
+    "src/serve.rs",
+    "src/sidecar.rs",
+    "src/sidecar/namespace.rs",
+    "src/test_runner/budget.rs",
+    "src/test_runner/ceilings.rs",
+    "src/test_runner/evidence.rs",
+    "src/test_runner/harness_shim.rs",
+    "src/test_runner/leader.rs",
+    "src/test_runner/plan.rs",
+    "src/test_runner/procgroup.rs",
+    "src/test_runner/run.rs",
+    "src/tree_policy.rs",
+]
 region = "code"
 multiline = true
 test_code = "skip"
@@ -322,3 +363,17 @@ region = "code"
 multiline = true
 test_code = "skip"
 message = "declare Cargo environment capture budgets with its policy catalogue"
+
+[[textlint]]
+name = "catalogued-capture-budgets-have-one-owner"
+pattern = '\bconst\s+(?:DEFAULT_CAPTURE_BYTES|CARGO_CAPTURE_BYTES|CAPTURE_LIMIT|PLAN_BYTES|JOURNAL_BYTES|JOURNAL_LINE_BYTES)\s*:\s*(?:usize|u64)\s*='
+paths = ["src/output/child.rs", "src/script_check.rs", "src/check_cmd/accounting/journal.rs"]
+region = "code"
+test_code = "skip"
+message = "declare capture and journal byte caps with the owning policy catalogue"
+
+[[textlint]]
+name = "litehtml-script-budgets-have-one-owner"
+pattern = '\b(?:timeout\s*:\s*[0-9]|const (?:MAX_IMAGE_BYTES|IMAGE_TRANSFER_DEADLINE_MS|MAX_IMAGE_CACHE_BYTES|MAX_IMAGE_CACHE_ENTRIES)\s*=\s*[0-9])'
+paths = ["src/litehtml/capture.js", "scripts/litehtml-prepare/prepare.js"]
+message = "declare browser and image budgets in the script policy JSON"

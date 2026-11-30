@@ -378,18 +378,23 @@ impl Budget {
     };
 }
 
-/// How long a call marked `hotpath` and stopped at its `stop_at` marker has,
-/// from the one SIGTERM, to exit and write its report before its process
-/// group is SIGKILLed.
-const STOP_REPORT_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// The most one hotpath report may hold.
-pub(super) const REPORT_BYTES: usize = 16 * 1024 * 1024;
-
-/// The most every report of a run may hold together as the store
-/// serializes them: half the 256 MiB a results server takes in one
-/// publication, which bounds the reports, not the whole run.
-pub(super) const RUN_REPORT_BYTES: usize = 128 * 1024 * 1024;
+crate::policy::declare! {
+    BENCH_HOST_POLICIES in "src/bench/runner/host.rs" {
+        /// How long a call marked `hotpath` and stopped at its `stop_at` marker has,
+        /// from the one SIGTERM, to exit and write its report before its process
+        /// group is SIGKILLed.
+        const STOP_REPORT_GRACE: Seconds = 30;
+        "Bench child report stop grace";
+        /// The most one hotpath report may hold.
+        pub(super) const REPORT_BYTES: Bytes(usize) = 16 * 1024 * 1024;
+        "Bench per-child report cap";
+        /// The most every report of a run may hold together as the store
+        /// serializes them: half the 256 MiB a results server takes in one
+        /// publication, which bounds the reports, not the whole run.
+        pub(super) const RUN_REPORT_BYTES: Bytes(usize) = 128 * 1024 * 1024;
+        "Bench run-wide report cap";
+    }
+}
 
 const _: () = {
     assert!(REPORT_BYTES <= RUN_REPORT_BYTES);

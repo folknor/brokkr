@@ -4,8 +4,13 @@
 
 use serde_json::Value;
 
-/// Paths shown before the rest are counted.
-const SHOWN: usize = 6;
+crate::policy::declare! {
+    CONFIG_DIFF_POLICIES in "src/bench/results/config_diff.rs" {
+        /// Paths shown before the rest are counted.
+        const SHOWN: Count(usize) = 6;
+        "Bench resolved config change preview count";
+    }
+}
 
 fn json(text: &str) -> Option<serde_json::Map<String, Value>> {
     match serde_json::from_str::<Value>(text) {

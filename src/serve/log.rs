@@ -13,8 +13,14 @@ pub(super) const LOG: &str = "log";
 pub(super) const STATUS: &str = "log.status";
 const STARTUP: &str = "log.startup";
 const PREVIOUS: &str = "log.previous";
-const SEGMENT_BYTES: usize = 8 * 1024 * 1024;
-const TAIL_BYTES: u64 = 64 * 1024;
+crate::policy::declare! {
+    SERVE_LOG_POLICIES in "src/serve/log.rs" {
+        const TAIL_BYTES: Bytes(u64) = 64 * 1024;
+        "Serve log tail cap";
+        const SEGMENT_BYTES: Bytes(usize) = 8 * 1024 * 1024;
+        "Serve log segment size";
+    }
+}
 const READY: &str = "R";
 const READ_FAILED: &str = "E";
 

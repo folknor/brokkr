@@ -13,7 +13,20 @@ use std::time::{Duration, Instant};
 use super::budget::Budget;
 use crate::preflight::digest::hash_stream;
 
-const MAX_HASH_READERS: u32 = 8;
+crate::policy::declare! {
+    PLAN_POLICIES in "src/test_runner/plan.rs" {
+        const MAX_HASH_READERS: Count(u32) = 8;
+        "Artifact hash worker cap";
+        /// How long a connection waits for the build stream to be drained. Cargo
+        /// writes all of it before spawning any runner, so the wait only covers the
+        /// stdout drain catching up; once it has, the comparison is waited for
+        /// however long it takes (the phase watchdog bounds that).
+        pub(crate) const GATE_PENDING_BOUND: Seconds = 30;
+        "Test gate pending budget";
+        const GATE_POLL: Milliseconds = 50;
+        "Test gate pending poll";
+    }
+}
 
 pub(crate) fn hash_reader_count() -> u32 {
     let logical = crate::cpu_topology::current().os_logical_parallelism();
@@ -304,12 +317,6 @@ impl GateState {
     }
 }
 
-/// How long a connection waits for the build stream to be drained. Cargo
-/// writes all of it before spawning any runner, so the wait only covers the
-/// stdout drain catching up; once it has, the comparison is waited for
-/// however long it takes (the phase watchdog bounds that).
-pub(crate) const GATE_PENDING_BOUND: Duration = Duration::from_secs(30);
-
 /// What runs the moment a wait expires the gate.
 type ExpiryHook = Box<dyn FnOnce() + Send>;
 
@@ -473,7 +480,7 @@ impl BuildGate {
             }
             slot = self
                 .changed
-                .wait_timeout(slot, Duration::from_millis(50))
+                .wait_timeout(slot, GATE_POLL)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }

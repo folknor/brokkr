@@ -98,11 +98,11 @@ pub(crate) struct MeasurementTunables {
 }
 
 pub(crate) const DEFAULT_MEASUREMENT_TUNABLES: MeasurementTunables = MeasurementTunables {
-    sample_interval: Duration::from_micros(100_000),
+    sample_interval: SAMPLE_INTERVAL,
     max_samples: SidecarCounts::RUN.samples,
     max_markers: SidecarCounts::RUN.markers,
     max_counters: SidecarCounts::RUN.counters,
-    max_fifo_line_bytes: 1_024,
+    max_fifo_line_bytes: MAX_FIFO_LINE_BYTES,
 };
 
 /// Compute a percentile from a sorted sample using linear interpolation.
@@ -820,13 +820,40 @@ pub struct SidecarSummary {
     pub(crate) clock: ClockOutliers,
 }
 
-/// Slack past a run's wall before a record's stamp counts as outside the run.
-/// A writer on the contract clock stamps a record before it exits, and brokkr
-/// stamps the wall at or after the exit from an `Instant` taken before the
-/// spawn, so a conforming stamp exceeds the wall by at most the writer's own
-/// origin estimate error (a procfs clock tick for pbfhogg). A second is far
-/// past that and far below any wrong origin worth catching.
-const CLOCK_TOLERANCE: Duration = Duration::from_secs(1);
+crate::policy::declare! {
+    SIDECAR_POLICIES in "src/sidecar.rs" {
+        /// Slack past a run's wall before a record's stamp counts as outside the run.
+        /// A writer on the contract clock stamps a record before it exits, and brokkr
+        /// stamps the wall at or after the exit from an `Instant` taken before the
+        /// spawn, so a conforming stamp exceeds the wall by at most the writer's own
+        /// origin estimate error (a procfs clock tick for pbfhogg). A second is far
+        /// past that and far below any wrong origin worth catching.
+        const CLOCK_TOLERANCE: Seconds = 1;
+        "Sidecar clock difference tolerance";
+        /// The pipe capacity asked for each FIFO instance, so a producer whose
+        /// reader drains once a tick drops fewer lines; a refusal keeps the
+        /// kernel's default and changes nothing else.
+        const FIFO_PIPE_BYTES: Bytes(libc::c_int) = 1024 * 1024;
+        "Sidecar requested FIFO pipe size";
+        /// Bytes one supervisor tick may consume from the FIFO.
+        const TICK_DRAIN_BUDGET: Bytes(usize) = 4 * 1024 * 1024;
+        "Sidecar tick drain cap";
+        /// Bytes the drain after the child ended may consume. A descendant still
+        /// writing past it leaves records unread, which marks the capture incomplete.
+        const FINAL_DRAIN_BUDGET: Bytes(usize) = 16 * 1024 * 1024;
+        "Sidecar final drain cap";
+        /// How much more the boot clock may advance than the wall over one capture
+        /// before brokkr says so. Its own budget, not [`CLOCK_TOLERANCE`] (a
+        /// writer's origin error): this one says how big a gap makes a wall worth a
+        /// caveat.
+        const SUSPEND_NOTICE: Seconds = 1;
+        "Sidecar suspend notice threshold";
+        const SAMPLE_INTERVAL: Milliseconds = 100;
+        "Sidecar and bench host sampling interval";
+        const MAX_FIFO_LINE_BYTES: Bytes(usize) = 1_024;
+        "Sidecar marker line byte cap";
+    }
+}
 
 /// Retained FIFO records stamped outside the run interval plus tolerance: a
 /// negative stamp, or one later than the run's wall plus [`CLOCK_TOLERANCE`].
@@ -1241,11 +1268,6 @@ impl FifoCapture {
     }
 }
 
-/// The pipe capacity asked for each FIFO instance, so a producer whose
-/// reader drains once a tick drops fewer lines; a refusal keeps the
-/// kernel's default and changes nothing else.
-const FIFO_PIPE_BYTES: libc::c_int = 1024 * 1024;
-
 impl SidecarFifo {
     /// Create a FIFO under a fresh name in `dir` (the project's `.brokkr`)
     /// and open the read end, under `dir`'s namespace lock (see
@@ -1587,13 +1609,6 @@ enum DrainStop {
     Failed,
 }
 
-/// Bytes one supervisor tick may consume from the FIFO.
-const TICK_DRAIN_BUDGET: usize = 4 * 1024 * 1024;
-
-/// Bytes the drain after the child ended may consume. A descendant still
-/// writing past it leaves records unread, which marks the capture incomplete.
-const FINAL_DRAIN_BUDGET: usize = 16 * 1024 * 1024;
-
 impl Drop for SidecarFifo {
     fn drop(&mut self) {
         // Unlink while the read end is live. If removal fails, the clean
@@ -1716,12 +1731,6 @@ fn warn_if_truncated(capture: &FifoCapture) {
         ));
     }
 }
-
-/// How much more the boot clock may advance than the wall over one capture
-/// before brokkr says so. Its own budget, not [`CLOCK_TOLERANCE`] (a
-/// writer's origin error): this one says how big a gap makes a wall worth a
-/// caveat.
-const SUSPEND_NOTICE: Duration = Duration::from_secs(1);
 
 /// Say once when the boot clock ran ahead of the wall over the capture
 /// interval, spawn to observed end. Suspend is the usual cause, which the

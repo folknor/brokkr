@@ -23,14 +23,21 @@ use std::time::Instant;
 
 use super::{AcqId, RunToken};
 
-/// The most activities kept open at once. A runaway would otherwise grow the
-/// table without bound. Past it the holder counts open guards without metadata.
-const MAX_ACTIVITIES: usize = 512;
-/// The most launch records kept. Older cohorts lose their label (rendered as
-/// "older launch, label not kept"), never their membership.
-const MAX_LAUNCHES: usize = 4096;
-/// Longest label or narration kept, in chars.
-const MAX_TEXT: usize = 200;
+crate::policy::declare! {
+    OBSERVE_POLICIES in "src/lock/observe.rs" {
+        /// The most activities kept open at once. A runaway would otherwise grow the
+        /// table without bound. Past it the holder counts open guards without metadata.
+        const MAX_ACTIVITIES: Count(usize) = 512;
+        "Tracked lock activity cap";
+        /// The most launch records kept. Older cohorts lose their label (rendered as
+        /// "older launch, label not kept"), never their membership.
+        const MAX_LAUNCHES: Count(usize) = 4096;
+        "Tracked lock launch cap";
+        /// Longest label or narration kept, in chars.
+        const MAX_TEXT: Chars(usize) = 200;
+        "Lock activity label cap";
+    }
+}
 
 /// One open activity.
 #[derive(Clone)]

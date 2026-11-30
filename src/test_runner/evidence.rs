@@ -30,22 +30,32 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Most tasks one pass reads; a tree beyond this is recorded as truncated.
-const TASK_CAP: usize = 4096;
-/// Most bytes kept from one `/proc` file; a file that reaches it counts as a
-/// gap, since its tail is missing.
-const READ_CAP: usize = 64 * 1024;
-/// Most collector threads alive at once in this process. One stuck in a
-/// kernel read holds its permit for good; at the cap, a pass is unavailable.
-const COLLECTOR_CAP: usize = 8;
-/// How far ahead of the nearest deadline the watchdog takes its baseline, and
-/// the least time between two baselines.
-pub(super) const PRESAMPLE_LEAD: Duration = Duration::from_secs(5);
-/// The live pass closes this long after the verdict, then the stop is sent.
-pub(super) const LIVE_ALLOWANCE: Duration = Duration::from_millis(250);
-/// The post-stop-request pass closes this long after the verdict, then the
-/// kill is sent.
-pub(super) const STOP_ALLOWANCE: Duration = Duration::from_millis(500);
+crate::policy::declare! {
+    EVIDENCE_POLICIES in "src/test_runner/evidence.rs" {
+        /// Most tasks one pass reads; a tree beyond this is recorded as truncated.
+        const TASK_CAP: Count(usize) = 4096;
+        "Hung test evidence task cap";
+        /// Most bytes kept from one `/proc` file; a file that reaches it counts as a
+        /// gap, since its tail is missing.
+        const READ_CAP: Bytes(usize) = 64 * 1024;
+        "Hung test evidence per-file read cap";
+        /// Most collector threads alive at once in this process. One stuck in a
+        /// kernel read holds its permit for good; at the cap, a pass is unavailable.
+        const COLLECTOR_CAP: Count(usize) = 8;
+        "Concurrent hung test evidence collectors";
+        /// How far ahead of the nearest deadline the watchdog takes its baseline, and
+        /// the least time between two baselines.
+        pub(super) const PRESAMPLE_LEAD: Seconds = 5;
+        "Hung test evidence presample lead";
+        /// The live pass closes this long after the verdict, then the stop is sent.
+        pub(super) const LIVE_ALLOWANCE: Milliseconds = 250;
+        "Live hung test evidence deadline";
+        /// The post-stop-request pass closes this long after the verdict, then the
+        /// kill is sent.
+        pub(super) const STOP_ALLOWANCE: Milliseconds = 500;
+        "Post-stop hung test evidence deadline";
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Pass {

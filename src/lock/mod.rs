@@ -24,10 +24,12 @@ pub(crate) mod activity;
 pub(crate) mod cgroup;
 pub(crate) mod collector;
 mod hold_protocol;
+pub(crate) use hold_protocol::HOLD_PROTOCOL_POLICIES;
 pub(crate) mod observe;
 pub(super) mod presentation;
 pub(crate) mod queue;
 mod record;
+pub(crate) use record::RECORD_POLICIES;
 pub(crate) mod report;
 use self::hold_protocol::{HOST_EFFECTS, HOST_EFFECTS_WITHOUT_TREE, acquire_at};
 #[cfg(test)]

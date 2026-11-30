@@ -64,6 +64,7 @@ pub(crate) mod focused;
 
 mod display;
 mod plan;
+pub(crate) use plan::TEST_SELECTION_POLICIES;
 mod run;
 mod verdict;
 

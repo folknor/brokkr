@@ -24,7 +24,6 @@ use std::io;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::{FileTypeExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use crate::error::DevError;
 
@@ -35,8 +34,13 @@ const SUFFIX: &str = ".fifo";
 /// never matches it.
 pub(crate) const LOCK_FILE: &str = ".sidecar.lock";
 
-/// How often a waiting acquisition retries.
-const RETRY: Duration = Duration::from_millis(10);
+crate::policy::declare! {
+    NAMESPACE_POLICIES in "src/sidecar/namespace.rs" {
+        /// How often a waiting acquisition retries.
+        const RETRY: Milliseconds = 10;
+        "Sidecar namespace retry delay";
+    }
+}
 
 /// The FIFO name for `token`.
 pub(crate) fn fifo_name(token: &str) -> String {

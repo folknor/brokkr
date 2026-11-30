@@ -21,8 +21,10 @@
 
 pub(crate) mod contract;
 mod host;
+pub(crate) use host::BENCH_HOST_POLICIES;
 mod preflight;
 mod rounds;
+pub(crate) use rounds::BENCH_ROUND_POLICIES;
 #[cfg(test)]
 mod run_tests;
 mod stored_config;
@@ -205,8 +207,13 @@ fn run_tests(detection: &Detection) -> Result<(), DevError> {
     )))
 }
 
-/// The stdout and stderr preview a script sees of each child, in bytes.
-pub(crate) const PREVIEW_BYTES: usize = 1024 * 1024;
+crate::policy::declare! {
+    BENCH_RUNNER_POLICIES in "src/bench/runner/mod.rs" {
+        /// The stdout and stderr preview a script sees of each child, in bytes.
+        pub(crate) const PREVIEW_BYTES: Bytes(usize) = 1024 * 1024;
+        "Bench result preview cap";
+    }
+}
 
 impl Request<'_> {
     pub(crate) fn reads_only(&self) -> bool {

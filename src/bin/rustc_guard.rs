@@ -47,6 +47,15 @@ use std::process::Command;
 #[path = "../child_env.rs"]
 mod child_env;
 
+// The standalone binary enforces these values, and the CLI renders their metadata.
+#[allow(dead_code)]
+#[path = "../policy/declaration.rs"]
+mod policy;
+#[allow(dead_code)]
+#[path = "../policy/rustc_guard.rs"]
+mod guard_policy;
+use guard_policy::MAX_AUTH_PREFIX_BYTES;
+
 mod lock_probe {
     include!("../lock_probe.rs");
 }
@@ -223,11 +232,6 @@ fn exec_compiler(mut cmd: Command) -> ! {
     ));
     std::process::exit(127);
 }
-
-// The only variable-length field before auth from the holder is the escaped
-// CODEX_THREAD_ID. Allow room for a Linux exec environment entry even on
-// hosts with 64 KiB pages. The reader stops at auth in ordinary records.
-const MAX_AUTH_PREFIX_BYTES: u64 = 8 * 1024 * 1024;
 
 /// The published capability hash, or `None` for an explicitly empty field.
 ///

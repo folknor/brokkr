@@ -115,8 +115,10 @@ is served.
 
 ## Admission and bounds
 
-`Limits::DEFAULT` defines the HTTP and admission bounds. Startup validates
-them and prints their effective values. The server has no tuning flags.
+`Limits::DEFAULT` assembles the HTTP and admission defaults from
+`src/policy/server_limits.rs` and the shared store wire declarations.
+Startup validates the limits and prints their effective values. The server
+has no tuning flags.
 
 - **Connections** (256): one past the cap is closed unanswered.
 - **The head** (10s, hyper's `header_read_timeout` with its tokio timer,

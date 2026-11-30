@@ -58,6 +58,7 @@ mod iteration_tests;
 mod launch;
 mod paths;
 mod store;
+pub(crate) use store::STORE_POLICIES;
 
 pub(crate) use guard::{is_refusal, mutate, remove_dir_all, remove_file, remove_reserved_tree};
 pub(crate) use iteration::{

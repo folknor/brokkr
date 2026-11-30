@@ -26,28 +26,14 @@ use ureq::http::Uri;
 
 use crate::{deploy_notice, endpoint, fs_regular, identity, wire};
 
+pub(crate) use super::deploy_policy::DECLARATION_LIMIT;
+use super::deploy_policy::{
+    ANSWER_LIMIT, BACKOFF_FIRST, BACKOFF_MAX, DECLARATION_TIMEOUT, DEFAULT_TIMEOUT_SECS, GRACE,
+    PROBE_TIMEOUT, RESTART_POLL,
+};
+
 /// Where the declaration lives, relative to the home directory.
 pub(crate) const DECLARATION: &str = ".config/brokkr-results-server/deploy.toml";
-
-/// The deadline when the declaration names none.
-const DEFAULT_TIMEOUT_SECS: u64 = 300;
-
-/// Bounds discovery of the declaration, before its own timeout is known.
-const DECLARATION_TIMEOUT: Duration = Duration::from_secs(5);
-pub(crate) const DECLARATION_LIMIT: u64 = 64 * 1024;
-
-/// One probe's own bound, within what remains of the deadline.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// The largest identity answer read.
-const ANSWER_LIMIT: u64 = 64 * 1024;
-
-/// The first and the longest wait between probes.
-const BACKOFF_FIRST: Duration = Duration::from_millis(100);
-const BACKOFF_MAX: Duration = Duration::from_secs(2);
-
-/// How often a running restart command is checked on.
-const RESTART_POLL: Duration = Duration::from_millis(50);
 
 /// The declaration as read from TOML.
 #[derive(Deserialize)]
@@ -70,10 +56,6 @@ pub(crate) struct Declaration {
 fn default_timeout() -> u64 {
     DEFAULT_TIMEOUT_SECS
 }
-
-/// What the watchdog allows past the deadline, so the deploy's own account
-/// of a deadline it reached arrives before the watchdog's.
-const GRACE: Duration = Duration::from_secs(1);
 
 /// The command: find the declaration under `$HOME` and act on it. The
 /// work runs on a thread of its own and the caller waits for it until the

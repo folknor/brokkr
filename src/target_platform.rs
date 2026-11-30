@@ -47,10 +47,15 @@ use crate::error::DevError;
 use crate::output;
 use crate::rustflags::{ConfigEnvEntry, EffectiveEnv};
 
-/// The first cargo that runs doctests for a `--target` other than the host
-/// unconditionally (`doctest-xcompile`, stabilized in 1.89). Older ones skip
-/// them silently, which a doctest obligation must not pass for.
-const MIN_CARGO_MINOR: u64 = 89;
+crate::policy::declare! {
+    TARGET_PLATFORM_POLICIES in "src/target_platform.rs" {
+        /// The first cargo that runs doctests for a `--target` other than the host
+        /// unconditionally (`doctest-xcompile`, stabilized in 1.89). Older ones skip
+        /// them silently, which a doctest obligation must not pass for.
+        const MIN_CARGO_MINOR: Count(u64) = 89;
+        "Minimum Cargo minor version for cross-target doctests";
+    }
+}
 
 /// `cfg` keys whose values the target triple alone decides.
 const DECIDED_KEYS: [&str; 8] = [

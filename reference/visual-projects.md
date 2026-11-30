@@ -77,8 +77,10 @@ The litehtml code is split across these modules:
   capture uses. `prepare.js` handles the `prepare`, `extract` and `outline`
   subcommands.
 
-The `scripts/litehtml-prepare/` dependencies are managed with pnpm
-(`package.json`, `pnpm-lock.yaml`). A Rust unit test parses
+Brokkr bundles `capture-policy.json` and `prepare-policy.json` beside their
+scripts. Their defaults are part of the runtime cache key and appear in
+`brokkr env --policies`. The `scripts/litehtml-prepare/` dependencies are
+managed with pnpm (`package.json`, `pnpm-lock.yaml`). A Rust unit test parses
 `INLINE_ELEMENTS` and checks that it covers every tag in `compare.rs`'s
 `is_inline_tag`. The sibling litehtml-rs repository's pipeline keeps a
 separate copy in `src/style.rs`. Update both copies when you add a tag.

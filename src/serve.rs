@@ -49,7 +49,9 @@ use crate::output;
 
 mod carriers;
 mod log;
+pub(crate) use log::SERVE_LOG_POLICIES;
 mod registry;
+pub(crate) use registry::REGISTRY_POLICIES;
 mod supervisor;
 
 pub(crate) use supervisor::{SUPERVISOR_ARG, run_invocation as run_supervisor};
@@ -66,24 +68,38 @@ const WITH_SLOT: &str = "with";
 /// A private file with the complete environment for this generation.
 const LAUNCH_ENV_FILE: &str = "launch.env";
 
-/// The default SIGTERM grace a server gets before its group is SIGKILLed.
-pub(crate) const DEFAULT_GRACE: Duration = Duration::from_secs(5);
+crate::policy::declare! {
+    SERVE_POLICIES in "src/serve.rs" {
+        /// The default SIGTERM grace a server gets before its group is SIGKILLed.
+        pub(crate) const DEFAULT_GRACE: Seconds = 5;
+        "Serve TERM grace" => "serve --grace";
+        /// The default `--ready` wait.
+        pub(crate) const DEFAULT_READY_TIMEOUT: Seconds = 60;
+        "Serve readiness timeout" => "serve --ready-timeout";
+        /// How long a start waits for the supervisor to report its server spawned.
+        const START_BUDGET: Seconds = 15;
+        "Serve start budget";
+        /// How long a stop waits for a starting supervisor to publish its identity.
+        const STATE_WAIT: Seconds = 5;
+        "Serve state publication wait";
+        /// What a stop allows the supervisor beyond the server's grace: the group
+        /// SIGKILL, the reap and its own carrier sweep.
+        const STOP_MARGIN: Seconds = 10;
+        "Serve stop wait margin";
+        /// How long a stop waits after SIGKILLing a supervisor that would not exit.
+        const KILL_WAIT: Seconds = 3;
+        "Serve kill confirmation wait";
+        /// Remaining carrier checks and retirement after the supervisor's wait.
+        const CLEANUP_WAIT: Seconds = 5;
+        "Serve cleanup wait";
+        const POLL: Milliseconds = 50;
+        "Serve lifecycle poll";
+        const MAX_NAME_BYTES: Bytes(usize) = 64;
+        "Serve name length cap";
+    }
+}
 /// Largest whole-second grace the registry's u64 millisecond field can hold.
 pub(crate) const MAX_GRACE_SECS: u64 = u64::MAX / 1000;
-/// The default `--ready` wait.
-pub(crate) const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(60);
-/// How long a start waits for the supervisor to report its server spawned.
-const START_BUDGET: Duration = Duration::from_secs(15);
-/// How long a stop waits for a starting supervisor to publish its identity.
-const STATE_WAIT: Duration = Duration::from_secs(5);
-/// What a stop allows the supervisor beyond the server's grace: the group
-/// SIGKILL, the reap and its own carrier sweep.
-const STOP_MARGIN: Duration = Duration::from_secs(10);
-/// How long a stop waits after SIGKILLing a supervisor that would not exit.
-const KILL_WAIT: Duration = Duration::from_secs(3);
-/// Remaining carrier checks and retirement after the supervisor's wait.
-const CLEANUP_WAIT: Duration = Duration::from_secs(5);
-const POLL: Duration = Duration::from_millis(50);
 
 /// A monotonic origin plus a budget, without adding an arbitrary CLI timeout
 /// to an Instant that might not represent it.
@@ -833,7 +849,7 @@ pub(crate) fn refuse_nested_start() -> Result<(), DevError> {
 /// directory and is typed back to `--stop`.
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
-        && name.len() <= 64
+        && name.len() <= MAX_NAME_BYTES
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')

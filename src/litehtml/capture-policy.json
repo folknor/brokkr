@@ -1,0 +1,17 @@
+{
+  "VIEWPORT_HEIGHT": {
+    "purpose": "Browser capture viewport height",
+    "unit": "Pixels",
+    "default": 600
+  },
+  "NAVIGATION_TIMEOUT": {
+    "purpose": "Browser navigation deadline",
+    "unit": "Milliseconds",
+    "default": 30000
+  },
+  "TARGET_TIMEOUT": {
+    "purpose": "Browser target wait deadline",
+    "unit": "Milliseconds",
+    "default": 30000
+  }
+}

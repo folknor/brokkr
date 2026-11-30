@@ -69,18 +69,28 @@ const PROC_INVENTORY: &str = "x1.proc_inventory";
 const RSS_MISSING: &str = "x1.rss_missing";
 const PROC_RSS_MISSING: &str = "x1.proc_rss_missing";
 
-/// Most bytes the extension may add to a reply.
-const EXT_BUDGET: usize = 24 * 1024;
-/// The same process rows fit with or without the holder's activity lines.
-const PROCESS_BUDGET: usize = 16 * 1024;
-const ACTIVITY_BUDGET: usize = EXT_BUDGET - PROCESS_BUDGET - RESERVE;
-/// Most activity rows sent.
-const MAX_ACTIVITY_ROWS: usize = 64;
-/// Bytes kept free for the fixed sample header, cgroup line and omission
-/// counts. Every text field is clipped to 200 chars (at most 800 bytes), so
-/// these lines stay well inside it.
-const RESERVE: usize = 2048;
-const MAX_ACTIVITY_DEPTH: usize = 12;
+crate::policy::declare! {
+    REPORT_POLICIES in "src/lock/report.rs" {
+        /// Most bytes the extension may add to a reply.
+        const EXT_BUDGET: Bytes(usize) = 24 * 1024;
+        "Lock status extension cap";
+        /// The same process rows fit with or without the holder's activity lines.
+        const PROCESS_BUDGET: Bytes(usize) = 16 * 1024;
+        "Lock status process row budget";
+        const ACTIVITY_BUDGET: Bytes(usize) = EXT_BUDGET - PROCESS_BUDGET - RESERVE;
+        "Lock status activity row budget";
+        /// Most activity rows sent.
+        const MAX_ACTIVITY_ROWS: Count(usize) = 64;
+        "Lock status activity row cap";
+        /// Bytes kept free for the fixed sample header, cgroup line and omission
+        /// counts. Every text field is clipped to 200 chars (at most 800 bytes), so
+        /// these lines stay well inside it.
+        const RESERVE: Bytes(usize) = 2048;
+        "Lock status extension reserved space";
+        const MAX_ACTIVITY_DEPTH: Count(usize) = 12;
+        "Lock status activity depth cap";
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Extension {

@@ -1,11 +1,17 @@
 use std::collections::HashSet;
 
+crate::policy::declare! {
+    LITEHTML_CONFIG_POLICIES in "src/config_parts/project_config/litehtml.rs" {
+        const DEFAULT_FALLBACK_ASPECT_RATIO: Ratio(f64) = 2.0;
+        "Litehtml placeholder fallback aspect ratio" => "litehtml.fallback_aspect_ratio";
+    }
+}
+
 use serde::Deserialize;
 
 use crate::error::DevError;
 use crate::visual::policy::{self, ComparisonPolicy};
 
-const DEFAULT_FALLBACK_ASPECT_RATIO: f64 = 2.0;
 pub(crate) const DEFAULT_POSITION_TOLERANCE: f64 = 2.0;
 pub(crate) const DEFAULT_SIZE_TOLERANCE: f64 = 5.0;
 pub(crate) const DEFAULT_OFFENDER_PRINT_LIMIT: usize = 10;

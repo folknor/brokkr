@@ -1,6 +1,13 @@
 //! A check run's final verdict, stop precedence and test timings, and the
 //! one schema-versioned `--json` summary trailer (`CheckSummary`).
 
+crate::policy::declare! {
+    CHECK_VERDICT_POLICIES in "src/check_cmd/verdict.rs" {
+        const LIMIT: Count(usize) = 6;
+        "Partial check result preview count";
+    }
+}
+
 use super::{
     ContinuationReport, DoctestAccounting, ExecutionAccounting, Phase, PolicyCoverage, RunReport,
     SummaryScope, TerminationCause, TerminationSummary, WATCHDOG_EXIT_CODE, WatchdogDeadline,
@@ -389,7 +396,6 @@ pub(super) fn verdict_context(
 }
 
 fn summarize_lint_names(names: &[&str]) -> String {
-    const LIMIT: usize = 6;
     let shown = names
         .iter()
         .take(LIMIT)

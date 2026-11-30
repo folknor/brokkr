@@ -19,7 +19,9 @@
 use std::collections::{BTreeSet, HashSet};
 use std::io::ErrorKind;
 use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
+#[cfg(test)]
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize, Serializer};
 
@@ -33,11 +35,22 @@ const TOOL: &str = "ccu";
 // `run()` consumes the entries in order, pairing them with its success results
 // and emitting skipped outcomes for them on failure.
 const PHASES: [Phase; 2] = [Phase::Outdated, Phase::Stale];
-/// Wall-clock ceiling on the `ccu` call. It is a network client, and a
-/// stalled registry connection otherwise hangs `brokkr deps` indefinitely.
-/// Generous on purpose: a large workspace issues one registry query per
-/// direct dep. A timeout skips these informational phases.
-const CCU_DEADLINE: Duration = Duration::from_secs(120);
+crate::policy::declare! {
+    CCU_POLICIES in "src/deps/ccu.rs" {
+        /// Wall-clock ceiling on the `ccu` call. It is a network client, and a
+        /// stalled registry connection otherwise hangs `brokkr deps` indefinitely.
+        /// Generous on purpose: a large workspace issues one registry query per
+        /// direct dep. A timeout skips these informational phases.
+        const CCU_DEADLINE: Seconds = 120;
+        "Dependency census deadline";
+        /// Fixed policy age: below this, a crate's latest release is "fresh enough".
+        const STALE_DAYS: Days(u64) = 240;
+        "Stale dependency age";
+        /// Fixed policy age at which a stale crate is labelled "abandoned".
+        const ABANDONED_DAYS: Days(u64) = 730;
+        "Abandoned dependency age";
+    }
+}
 const INSTALL_HINT: &str = concat!(
     "not installed; install the check-updates `ccu` tool ",
     "and make it available on PATH"
@@ -45,11 +58,6 @@ const INSTALL_HINT: &str = concat!(
 /// Version of the external `ccu --json` protocol that this parser supports.
 /// This is an integration contract, not a per-project setting.
 const SUPPORTED_SCHEMA: u32 = 1;
-
-/// Fixed policy age: below this, a crate's latest release is "fresh enough".
-const STALE_DAYS: u64 = 240;
-/// Fixed policy age at which a stale crate is labelled "abandoned".
-const ABANDONED_DAYS: u64 = 730;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum OutdatedSeverity {

@@ -1,0 +1,77 @@
+{
+  "MAX_IMAGE_BYTES": {
+    "purpose": "Image response byte cap",
+    "unit": "Bytes",
+    "default": 20971520
+  },
+  "IMAGE_TRANSFER_DEADLINE_MS": {
+    "purpose": "Image transfer deadline",
+    "unit": "Milliseconds",
+    "default": 120000
+  },
+  "MAX_IMAGE_CACHE_BYTES": {
+    "purpose": "Image cache byte cap",
+    "unit": "Bytes",
+    "default": 134217728
+  },
+  "MAX_IMAGE_CACHE_ENTRIES": {
+    "purpose": "Image cache entry cap",
+    "unit": "Count",
+    "default": 512
+  },
+  "IMAGE_REDIRECT_CAP": {
+    "purpose": "Image redirect cap",
+    "unit": "Count",
+    "default": 5
+  },
+  "IMAGE_IDLE_TIMEOUT": {
+    "purpose": "Image socket inactivity timeout",
+    "unit": "Milliseconds",
+    "default": 10000
+  },
+  "IMAGE_USER_AGENT": {
+    "purpose": "Image request user agent",
+    "unit": "Text",
+    "default": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+  },
+  "IMAGE_FALLBACK_WIDTH": {
+    "purpose": "Image fallback width",
+    "unit": "Pixels",
+    "default": 200
+  },
+  "IMAGE_FALLBACK_HEIGHT": {
+    "purpose": "Image fallback height",
+    "unit": "Pixels",
+    "default": 100
+  },
+  "SVG_FALLBACK_WIDTH": {
+    "purpose": "SVG fallback width",
+    "unit": "Pixels",
+    "default": 100
+  },
+  "SVG_FALLBACK_HEIGHT": {
+    "purpose": "SVG fallback height",
+    "unit": "Pixels",
+    "default": 100
+  },
+  "TRACKING_IMAGE_MAX_EDGE": {
+    "purpose": "Tracking image cutoff per edge",
+    "unit": "Pixels",
+    "default": 3
+  },
+  "OUTLINE_TRACKING_MAX_EDGE": {
+    "purpose": "Outline tracking placeholder cutoff per edge",
+    "unit": "Pixels",
+    "default": 1
+  },
+  "OUTLINE_PREVIEW_WIDTH": {
+    "purpose": "Outline style and text preview width",
+    "unit": "Chars",
+    "default": 60
+  },
+  "OUTLINE_DESCENDANT_WIDTH": {
+    "purpose": "Outline descendant text preview width",
+    "unit": "Chars",
+    "default": 50
+  }
+}

@@ -840,11 +840,24 @@ impl CachePreparation {
     }
 }
 
-/// The most raw stderr bytes one child's stored tail holds.
-pub const STDERR_TAIL_BYTES: usize = 64 * 1024;
-
-/// The most raw stderr bytes the tails of one run hold together.
-pub const STDERR_RUN_BYTES: usize = 16 * 1024 * 1024;
+crate::policy::declare! {
+    DOCUMENT_POLICIES in "src/bench/store/document.rs" {
+        /// The most raw stderr bytes one child's stored tail holds.
+        pub const STDERR_TAIL_BYTES: Bytes(usize) = 64 * 1024;
+        "Bench per-child stderr tail cap";
+        /// The most raw stderr bytes the tails of one run hold together.
+        pub const STDERR_RUN_BYTES: Bytes(usize) = 16 * 1024 * 1024;
+        "Bench run-wide stderr tail cap";
+        const RUN_CALL_IDS: Count(usize) = 4_096;
+        "Run-wide sidecar call census cap";
+        const RUN_SAMPLES: Count(usize) = 100_000;
+        "Run-wide sidecar sample cap";
+        const RUN_MARKERS: Count(usize) = 10_000;
+        "Run-wide sidecar marker cap";
+        const RUN_COUNTERS: Count(usize) = 20_000;
+        "Run-wide sidecar counter cap";
+    }
+}
 
 /// A tail's text may be longer than its raw bytes, never shorter: each
 /// invalid sequence, one to three bytes, becomes U+FFFD, three bytes.
@@ -983,10 +996,10 @@ pub struct SidecarCounts {
 
 impl SidecarCounts {
     pub const RUN: Self = Self {
-        samples: 100_000,
-        markers: 10_000,
-        counters: 20_000,
-        call_ids: 4_096,
+        samples: RUN_SAMPLES,
+        markers: RUN_MARKERS,
+        counters: RUN_COUNTERS,
+        call_ids: RUN_CALL_IDS,
     };
 
     /// Debit the retained evidence and report whether it fit.

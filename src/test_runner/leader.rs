@@ -9,6 +9,13 @@
 //! lifecycle mutex that every reap also takes: a numeric signal is sent only
 //! while the leader is unreaped, and is skipped after.
 
+crate::policy::declare! {
+    LEADER_POLICIES in "src/test_runner/leader.rs" {
+        const LEADER_EXIT_POLL: Milliseconds = 50;
+        "Harness leader exit poll";
+    }
+}
+
 use std::io;
 use std::os::fd::OwnedFd;
 use std::process::{Child, ExitStatus};
@@ -174,7 +181,7 @@ impl LeaderHandle {
             if let Some(status) = self.try_reap(child)? {
                 return Ok(status);
             }
-            self.wait_exit(Duration::from_millis(50));
+            self.wait_exit(LEADER_EXIT_POLL);
         }
     }
 

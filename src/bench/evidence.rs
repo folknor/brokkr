@@ -65,8 +65,13 @@ pub(crate) fn open_store(path: &Path) -> Result<store::Store, DevError> {
     })
 }
 
-/// The displayed stderr budget, including escapes and omission markers.
-pub(super) const STDERR_DISPLAY_CHARS: usize = 2000;
+crate::policy::declare! {
+    EVIDENCE_POLICIES in "src/bench/evidence.rs" {
+        /// The displayed stderr budget, including escapes and omission markers.
+        pub(super) const STDERR_DISPLAY_CHARS: Chars(usize) = 2000;
+        "Bench stderr display excerpt";
+    }
+}
 
 /// Escape a diagnostic line and truncate it to the remaining display budget.
 /// Omit a truncated line if even the omission marker would exceed the budget.

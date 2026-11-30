@@ -61,19 +61,31 @@ use crate::lockfile::observe::Observed;
 use crate::lockfile::report::Extension;
 use crate::lockfile::{AcqId, LockInfo};
 
-/// Longest request line accepted. `stop <32 hex>` is 37 bytes.
-const MAX_REQUEST: usize = 256;
-/// Accept other commands while a peer is sending an incomplete request.
-const MAX_PENDING_REQUESTS: usize = 16;
-/// Whole-request and whole-reply budgets for one connection.
-const IO_DEADLINE: Duration = Duration::from_secs(1);
-/// How often the service rechecks `live` while idle.
-const POLL: Duration = Duration::from_millis(50);
-/// A client's budget for one exchange.
-const CLIENT_DEADLINE: Duration = Duration::from_secs(2);
-/// Vendored clients use this fixed receive limit. Stop fits inside it. New
-/// status readers also budget space for the holder's full legacy identity.
-const REPLY_ALLOWANCE: usize = 64 * 1024;
+crate::policy::declare! {
+    SERVICE_POLICIES in "src/lock/service.rs" {
+        /// Longest request line accepted. `stop <32 hex>` is 37 bytes.
+        const MAX_REQUEST: Bytes(usize) = 256;
+        "Lock control socket request cap";
+        /// Accept other commands while a peer is sending an incomplete request.
+        const MAX_PENDING_REQUESTS: Count(usize) = 16;
+        "Lock control socket pending client cap";
+        /// Whole-request and whole-reply budgets for one connection.
+        const IO_DEADLINE: Seconds = 1;
+        "Lock server socket I/O deadline";
+        /// How often the service rechecks `live` while idle.
+        const POLL: Milliseconds = 50;
+        "Lock service poll";
+        /// A client's budget for one exchange.
+        const CLIENT_DEADLINE: Seconds = 2;
+        "Lock client socket I/O deadline";
+        /// Vendored clients use this fixed receive limit. Stop fits inside it. New
+        /// status readers also budget space for the holder's full legacy identity.
+        const REPLY_ALLOWANCE: Bytes(usize) = 64 * 1024;
+        "Lock reply allowance";
+        const EXEC_TEXT_ALLOWANCE: Bytes(usize) = 4 * 6 * 1024 * 1024;
+        "Lock executable text allowance";
+    }
+}
 
 const STATUS: &str = "status";
 const STOP: &str = "stop";
@@ -841,7 +853,6 @@ pub(crate) fn request_status(info: &LockInfo) -> Reply {
     // same immutable identity as the record, so budget from the identity we
     // already read. Leave room for argv and environment at the Linux exec
     // limit even if the trailing args field was read mid-publication.
-    const EXEC_TEXT_ALLOWANCE: usize = 4 * 6 * 1024 * 1024;
     let limit = [&info.project, &info.command, &info.project_root]
         .into_iter()
         .fold(REPLY_ALLOWANCE + EXEC_TEXT_ALLOWANCE, |limit, value| {

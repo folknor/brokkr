@@ -16,15 +16,21 @@ use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use super::lua::{MAX_STRING_BYTES, Value};
 use super::store::MAX_RECORD_DEPTH;
 
-/// The deepest a value may nest, the root being level 1: the bench store
-/// refuses a record past 64 levels.
-pub(crate) const MAX_DEPTH: usize = 64;
+crate::policy::declare! {
+    JSON_POLICIES in "src/bench/json.rs" {
+        /// The deepest a value may nest, the root being level 1: the bench store
+        /// refuses a record past 64 levels.
+        pub(crate) const MAX_DEPTH: Count(usize) = 64;
+        "Bench JSON depth cap";
+        /// The largest text `json.encode` produces. It must fit in a Lua string.
+        pub(crate) const MAX_ENCODED: Bytes(usize) = 16 * 1024 * 1024;
+        "Encoded bench JSON byte cap";
+        /// 2^53 is the end of the contiguous range of exact Lua integers.
+        pub(super) const EXACT_INTEGER: Count(u64) = 1 << 53;
+        "Lua exact integer magnitude cap";
+    }
+}
 
-/// The largest text `json.encode` produces. It must fit in a Lua string.
-pub(crate) const MAX_ENCODED: usize = 16 * 1024 * 1024;
-
-/// 2^53 is the end of the contiguous range of exact Lua integers.
-pub(super) const EXACT_INTEGER: u64 = 1 << 53;
 #[allow(clippy::cast_precision_loss)] // The power of two is exact.
 pub(super) const EXACT_INTEGER_F64: f64 = EXACT_INTEGER as f64;
 

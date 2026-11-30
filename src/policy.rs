@@ -1,65 +1,17 @@
 //! Typed policy declarations shared by enforcement and the operator index.
 
-use std::fmt;
 use std::io::{self, Write};
 
-pub(crate) struct Policy {
-    pub(crate) owner: &'static str,
-    pub(crate) purpose: &'static str,
-    pub(crate) default: Value,
-    pub(crate) override_option: Option<&'static str>,
-}
+mod declaration;
 
-pub(crate) enum Value {
-    Seconds(u64),
-    Milliseconds(u64),
-    Bytes(usize),
-}
-
-impl fmt::Display for Value {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Seconds(secs) => write!(out, "{secs}s"),
-            Self::Milliseconds(ms) => write!(out, "{ms} ms"),
-            Self::Bytes(bytes) => write!(out, "{bytes} bytes"),
-        }
-    }
-}
-
-/// Declare enforcement constants and their metadata from the same defaults.
-macro_rules! declare {
-    ($catalog:ident in $owner:literal { $(
-        $vis:vis const $name:ident: $unit:ident = $default:expr;
-        $purpose:literal $(=> $override_option:literal)?;
-    )+ }) => {
-        $(
-            #[doc = $purpose]
-            $vis const $name: $crate::policy::declare!(@type $unit) =
-                $crate::policy::declare!(@convert $unit $default);
-        )+
-
-        pub(crate) const $catalog: &[$crate::policy::Policy] = &[
-            $(
-                $crate::policy::Policy {
-                    owner: $owner,
-                    purpose: $purpose,
-                    default: $crate::policy::Value::$unit($default),
-                    override_option: $crate::policy::declare!(@override $($override_option)?),
-                },
-            )+
-        ];
-    };
-    (@type Seconds) => { std::time::Duration };
-    (@type Milliseconds) => { std::time::Duration };
-    (@type Bytes) => { usize };
-    (@convert Seconds $value:expr) => { std::time::Duration::from_secs($value) };
-    (@convert Milliseconds $value:expr) => { std::time::Duration::from_millis($value) };
-    (@convert Bytes $value:expr) => { $value };
-    (@override $option:literal) => { Some($option) };
-    (@override) => { None };
-}
-
-pub(crate) use declare;
+// The standalone binaries use these constants for enforcement.
+#[allow(dead_code)]
+mod rustc_guard;
+#[allow(dead_code)]
+mod server_deploy;
+#[allow(dead_code)]
+mod server_limits;
+pub(crate) use declaration::{Policy, Value, declare};
 
 /// This table also supplies the generated part of the developer index.
 pub(crate) fn write_index(out: &mut impl Write) -> io::Result<()> {
@@ -71,18 +23,128 @@ pub(crate) fn write_index(out: &mut impl Write) -> io::Result<()> {
         crate::test_runner::LISTING_POLICIES,
         crate::check_cmd::BUILD_VERIFIER_POLICIES,
         crate::cargo_env::EVALUATION_POLICIES,
+        crate::test_runner::PLAN_POLICIES,
+        crate::check_cmd::BINARY_TIMINGS_POLICIES,
+        crate::check_cmd::PARALLEL_POLICIES,
+        crate::check_cmd::PHASE_POLICIES,
+        crate::check_cmd::CHECK_VERDICT_POLICIES,
+        crate::output::console::CONSOLE_POLICIES,
+        crate::check_cmd::JOURNAL_POLICIES,
+        crate::test_runner::PROCGROUP_POLICIES,
+        crate::output::child::CHILD_POLICIES,
+        crate::test_runner::HARNESS_SHIM_POLICIES,
+        crate::test_runner::EVIDENCE_POLICIES,
+        crate::test_cmd::TEST_SELECTION_POLICIES,
+        crate::config::CONFIG_PARSER_POLICIES,
+        crate::check_cmd::CONVENTIONS_POLICIES,
+        crate::script_check::SCRIPT_CHECK_POLICIES,
+        crate::textlint::TEXTLINT_POLICIES,
+        crate::target_platform::TARGET_PLATFORM_POLICIES,
+        crate::lockfile::HOLD_PROTOCOL_POLICIES,
+        crate::lockfile::queue::QUEUE_POLICIES,
+        crate::pending_lock::PENDING_LOCK_POLICIES,
+        crate::lock_cmd::LOCK_CMD_POLICIES,
+        crate::lockfile::collector::COLLECTOR_POLICIES,
+        crate::lock_service::SERVICE_POLICIES,
+        crate::lockfile::RECORD_POLICIES,
+        crate::guard::GUARD_POLICIES,
+        crate::lockfile::report::REPORT_POLICIES,
+        crate::lockfile::observe::OBSERVE_POLICIES,
+        crate::lockfile::cgroup::CGROUP_POLICIES,
+        crate::stray::STRAY_POLICIES,
+        crate::process::PROCESS_TABLE_POLICIES,
+        crate::process::REAP_POLICIES,
+        crate::reservations::STORE_POLICIES,
+        crate::fstrim::FSTRIM_POLICIES,
+        crate::oom::OOM_POLICIES,
+        crate::bench::runner::BENCH_RUNNER_POLICIES,
+        crate::bench::runner::BENCH_ROUND_POLICIES,
+        crate::bench::store::schedule::SCHEDULE_POLICIES,
+        crate::bench::LUA_POLICIES,
+        crate::bench::host_trace::HOST_TRACE_POLICIES,
+        crate::bench::runner::BENCH_HOST_POLICIES,
+        crate::bench::store::DOCUMENT_POLICIES,
+        crate::bench::JSON_POLICIES,
+        crate::bench::store::STORE_POLICIES,
+        crate::bench::cache::CACHE_POLICIES,
+        crate::bench::store::SQLITE_POLICIES,
+        crate::bench::results::RESULT_TABLE_POLICIES,
+        crate::bench::results::CONFIG_DIFF_POLICIES,
+        crate::bench::evidence::EVIDENCE_POLICIES,
+        crate::bench::store::wire::WIRE_POLICIES,
+        crate::bench::store::wire::WIRE_SERVER_POLICIES,
+        crate::bench::remote::REMOTE_POLICIES,
+        crate::sidecar::SIDECAR_POLICIES,
+        crate::sidecar::namespace::NAMESPACE_POLICIES,
+        crate::disk_gate::DISK_GATE_POLICIES,
+        crate::worktree_record::WORKTREE_RECORD_POLICIES,
+        crate::worktree_lfs::WORKTREE_LFS_POLICIES,
+        crate::deps::CCU_POLICIES,
+        crate::serve::SERVE_POLICIES,
+        crate::serve::REGISTRY_POLICIES,
+        crate::serve::SERVE_LOG_POLICIES,
+        crate::litehtml::cmd::LITEHTML_CMD_POLICIES,
+        crate::config::project_config::litehtml::LITEHTML_CONFIG_POLICIES,
+        crate::cli::CLI_DEFAULT_POLICIES,
+        crate::wc::WC_POLICIES,
+        crate::man::MAN_POLICIES,
+        crate::tree_policy::TREE_POLICY_POLICIES,
+        crate::test_runner::BUDGET_POLICIES,
+        crate::test_runner::LEADER_POLICIES,
+        crate::fs_probe::FS_PROBE_POLICIES,
+        crate::bench::PUBLICATION_POLICIES,
+        crate::config::bench::BENCH_POLICIES,
+        crate::check_cmd::NEXTEST_LANE_POLICIES,
+        rustc_guard::RUSTC_GUARD_POLICIES,
+        server_limits::SERVER_LIMITS_POLICIES,
+        server_deploy::SERVER_DEPLOY_POLICIES,
     ]
     .into_iter()
     .flatten()
     {
         let Policy { owner, purpose, default, override_option } = policy;
-        write!(out, "| {purpose} | {default} | ")?;
-        if let Some(option) = override_option {
-            write!(out, "`{option}`")?;
-        } else {
-            write!(out, "Fixed")?;
-        }
-        writeln!(out, " | `{owner}` |")?;
+        write_row(out, purpose, default, *override_option, owner)?;
+    }
+    write_script_policies(
+        out,
+        "src/litehtml/capture.js",
+        crate::litehtml::cmd::CAPTURE_POLICY,
+    )?;
+    write_script_policies(
+        out,
+        "scripts/litehtml-prepare/prepare.js",
+        crate::litehtml::cmd::PREPARE_POLICY,
+    )
+}
+
+fn write_row(
+    out: &mut impl Write,
+    purpose: &str,
+    default: &Value<'_>,
+    override_option: Option<&str>,
+    owner: &str,
+) -> io::Result<()> {
+    write!(out, "| {purpose} | {default} | ")?;
+    if let Some(option) = override_option {
+        write!(out, "`{option}`")?;
+    } else {
+        write!(out, "Fixed")?;
+    }
+    writeln!(out, " | `{owner}` |")
+}
+
+#[derive(serde::Deserialize)]
+struct ScriptPolicy<'a> {
+    purpose: &'a str,
+    #[serde(flatten, borrow)]
+    default: Value<'a>,
+}
+
+fn write_script_policies(out: &mut impl Write, owner: &str, json: &'static str) -> io::Result<()> {
+    let declarations: std::collections::BTreeMap<&str, ScriptPolicy<'_>> =
+        serde_json::from_str(json).map_err(io::Error::other)?;
+    for policy in declarations.into_values() {
+        write_row(out, policy.purpose, &policy.default, None, owner)?;
     }
     Ok(())
 }

@@ -5,6 +5,7 @@ const fs = require('fs');
 const { spawn } = require('child_process');
 const { once } = require('events');
 const { pathToFileURL } = require('url');
+const policy = require('./capture-policy.json');
 
 const htmlPath = process.argv[2];
 const pngPath = process.argv[3];
@@ -34,12 +35,12 @@ function capturePhase(phase) {
 async function capture(browser) {
   capturePhase('setting up the page');
   const page = await browser.newPage();
-  await page.setViewport({ width: viewportWidth, height: 600 });
+  await page.setViewport({ width: viewportWidth, height: policy.VIEWPORT_HEIGHT.default });
   // Fixtures can depend on scripts and subresources to produce the layout.
   // Changing either requires a fixture policy and deliberate recaptures.
   capturePhase('navigating');
   // 30s: multi-MB data-URI emails get close to the old 10s budget.
-  await page.goto(pathToFileURL(htmlPath).href, { waitUntil: 'networkidle0', timeout: 30000 });
+  await page.goto(pathToFileURL(htmlPath).href, { waitUntil: 'networkidle0', timeout: policy.NAVIGATION_TIMEOUT.default });
   // networkidle0 does not cover data-URI @font-face decoding; without
   // this the measurement pass can run against fallback-font geometry.
   capturePhase('waiting for fonts');
@@ -144,7 +145,7 @@ async function main() {
     // PipeTransport is exported by the bundled, pinned Puppeteer package.
     const transport = new puppeteer.PipeTransport(pipeWrite, pipeRead);
     browser = await puppeteer.connect({ transport });
-    await browser.waitForTarget((target) => target.type() === 'page', { timeout: 30000 });
+    await browser.waitForTarget((target) => target.type() === 'page', { timeout: policy.TARGET_TIMEOUT.default });
     captured = await capture(browser);
   } finally {
     capturePhase('closing Chrome');

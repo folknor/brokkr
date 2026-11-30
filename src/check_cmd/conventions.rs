@@ -464,11 +464,17 @@ fn report_findings<T>(
     Err(DevError::ReportedDiagnostic(report))
 }
 
-/// How much of the phase ceiling a script-check entry leaves unspent: room for
-/// the kill, the drain and the failure report before the phase watchdog would
-/// fire on top of it.
-const SCRIPT_CHECK_MARGIN: Duration = Duration::from_secs(10);
-const MIN_SCRIPT_CHECK_BUDGET: Duration = Duration::from_secs(1);
+crate::policy::declare! {
+    CONVENTIONS_POLICIES in "src/check_cmd/conventions.rs" {
+        /// How much of the phase ceiling a script-check entry leaves unspent: room for
+        /// the kill, the drain and the failure report before the phase watchdog would
+        /// fire on top of it.
+        const SCRIPT_CHECK_MARGIN: Seconds = 10;
+        "Serial script ceiling margin";
+        const MIN_SCRIPT_CHECK_BUDGET: Seconds = 1;
+        "Serial script deadline floor";
+    }
+}
 
 /// Launch one entry under the policy for its stage and invocation.
 pub(super) fn run_script_entry(

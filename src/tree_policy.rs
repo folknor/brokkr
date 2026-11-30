@@ -52,6 +52,15 @@
 //! [`restore_active_hold`] is the watchdog backstop's restore of every
 //! reserved directory.
 
+crate::policy::declare! {
+    TREE_POLICY_POLICIES in "src/tree_policy.rs" {
+        const TAKEOVER_POLL: Milliseconds = 20;
+        "Tree policy takeover poll";
+        const WATCHDOG_TAKEOVER_WAIT: Seconds = 2;
+        "Watchdog tree restoration takeover budget";
+    }
+}
+
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -94,7 +103,7 @@ fn take_over(budget: std::time::Duration) -> Option<Fence> {
                 if std::time::Instant::now() >= deadline {
                     return None;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(20));
+                std::thread::sleep(TAKEOVER_POLL);
             }
         }
     };
@@ -381,7 +390,7 @@ pub fn restore_active_hold() {
     if table.is_empty() {
         return;
     }
-    let Some(fence) = take_over(std::time::Duration::from_secs(2)) else {
+    let Some(fence) = take_over(WATCHDOG_TAKEOVER_WAIT) else {
         drop(table);
         crate::output::error_forced(
             "tree policy: an edit was still in progress, so the watchdog restored nothing; \

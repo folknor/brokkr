@@ -26,12 +26,14 @@
 #[path = "../../cargo_flags.rs"]
 pub(crate) mod cargo_flags;
 mod document;
+pub(crate) use document::DOCUMENT_POLICIES;
 mod error;
 mod list;
 mod marks;
 mod read;
 pub(crate) mod schedule;
 mod schema;
+pub(crate) use schema::SQLITE_POLICIES;
 pub(crate) mod search;
 pub mod wire;
 mod write;
@@ -54,9 +56,14 @@ pub use list::{RunFilter, Selection, StoredRun};
 pub use marks::{Mark, MarkOrigin, MarkRequest, MarkView, Marked, Revision};
 pub use schedule::{Axis, MAX_ROUNDS, MAX_SLOTS, Phase, Plan, Schedule, Slot, position};
 
-/// The depth allowed for records and hotpath reports. This leaves room for
-/// document nesting within the reader's JSON parser depth limit of 128.
-pub(crate) const MAX_RECORD_DEPTH: usize = 64;
+crate::policy::declare! {
+    STORE_POLICIES in "src/bench/store/mod.rs" {
+        /// The depth allowed for records and hotpath reports. This leaves room for
+        /// document nesting within the reader's JSON parser depth limit of 128.
+        pub(crate) const MAX_RECORD_DEPTH: Count(usize) = 64;
+        "Stored bench record depth cap";
+    }
+}
 
 /// What a publication did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

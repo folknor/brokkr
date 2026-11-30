@@ -8,8 +8,10 @@ mod identity;
 pub(crate) mod inflight;
 pub(crate) mod pidfd;
 mod reap;
+pub(crate) use reap::REAP_POLICIES;
 pub(crate) mod spawn;
 mod table;
+pub(crate) use table::PROCESS_TABLE_POLICIES;
 
 pub(crate) use self::directory::ProcDirectory;
 pub(crate) use self::facts::{

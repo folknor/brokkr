@@ -19,6 +19,13 @@
 //! Every cell is its own run carrying the whole plan (`store::Schedule`), so
 //! one stored run names every slot planned.
 
+crate::policy::declare! {
+    BENCH_ROUND_POLICIES in "src/bench/runner/rounds/mod.rs" {
+        const DEFAULT_CELL_ITERATIONS: Count(u32) = 1;
+        "Bench round cell iteration count" => "bench --iterations";
+    }
+}
+
 mod plan;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -325,7 +332,7 @@ fn plan_invocation<'a>(
         builds,
         plan,
         // A round is the repetition: a cell runs once unless asked.
-        iterations: args.iterations.map_or(1, NonZeroU32::get),
+        iterations: args.iterations.map_or(DEFAULT_CELL_ITERATIONS, NonZeroU32::get),
     })
 }
 

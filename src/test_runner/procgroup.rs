@@ -211,7 +211,7 @@ pub(crate) fn read_chunk_or_idle<R: Read + std::os::fd::AsRawFd>(
             revents: 0,
         };
         // SAFETY: one valid pollfd for an fd we own, for the call's duration.
-        let ready = unsafe { libc::poll(&mut pfd, 1, 100) };
+        let ready = unsafe { libc::poll(&mut pfd, 1, PIPE_CANCEL_POLL_MS) };
         if ready == 0 {
             return None;
         }
@@ -249,9 +249,18 @@ pub(crate) fn pipe_is_empty(fd: std::os::fd::RawFd) -> bool {
     }
 }
 
-/// Grace for the listing and test output drains to reach EOF after the child
-/// exits. It starts after the child clocks stop and reads do not refresh it.
-pub(super) const DRAIN_GRACE: Duration = Duration::from_secs(2);
+crate::policy::declare! {
+    PROCGROUP_POLICIES in "src/test_runner/procgroup.rs" {
+        /// Grace for the listing and test output drains to reach EOF after the child
+        /// exits. It starts after the child clocks stop and reads do not refresh it.
+        pub(super) const DRAIN_GRACE: Seconds = 2;
+        "Test stream drain grace";
+        const DRAIN_JOIN_TICK: Milliseconds = 10;
+        "Test stream drain join tick";
+        const PIPE_CANCEL_POLL_MS: Milliseconds(libc::c_int) = 100;
+        "Test stream cancellation poll";
+    }
+}
 
 pub(super) struct Drain<T> {
     pub(super) label: String,
@@ -273,7 +282,7 @@ pub(super) fn join_drains<T>(
 ) -> Vec<(String, thread::Result<T>)> {
     let until = Instant::now() + DRAIN_GRACE;
     while Instant::now() < until && drains.iter().any(|drain| !drain.thread.is_finished()) {
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(DRAIN_JOIN_TICK);
     }
     let open: Vec<_> = drains
         .iter()

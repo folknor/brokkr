@@ -12,6 +12,33 @@
 //! made it, and why the retries ended (a non-retryable failure, a stop, or
 //! the spent budget).
 
+crate::policy::declare! {
+    PUBLICATION_POLICIES in "src/bench/publication.rs" {
+        const LOCAL_WINDOW: Seconds = 3600;
+        "Local bench publication admission window";
+        const PUBLISH_WINDOW: Seconds = 120;
+        "Remote bench publication admission window";
+        const READ_WINDOW: Seconds = 20;
+        "Remote bench read retry admission window";
+        const PUBLISH_FIRST_DELAY: Milliseconds = 250;
+        "Remote bench publication initial retry delay";
+        const READ_FIRST_DELAY: Milliseconds = 250;
+        "Remote bench read initial retry delay";
+        const PUBLISH_MAX_DELAY: Seconds = 8;
+        "Remote bench publication maximum retry delay";
+        const READ_MAX_DELAY: Seconds = 4;
+        "Remote bench read maximum retry delay";
+        const STOP_POLL: Milliseconds = 50;
+        "Bench publication stop poll";
+        const LOCAL_ATTEMPTS: Count(u32) = 4;
+        "Local bench publication attempt cap";
+        const PUBLISH_ATTEMPTS: Count(u32) = 8;
+        "Remote bench publication attempt cap";
+        const READ_ATTEMPTS: Count(u32) = 6;
+        "Remote bench read retry attempt cap";
+    }
+}
+
 use std::time::{Duration, Instant};
 
 use crate::error::DevError;
@@ -32,8 +59,8 @@ pub(crate) struct Policy {
 impl Policy {
     /// The local store: a commit error is republished at once, a few times.
     pub(crate) const LOCAL: Self = Self {
-        window: Duration::from_secs(3600),
-        attempts: 4,
+        window: LOCAL_WINDOW,
+        attempts: LOCAL_ATTEMPTS,
         first_delay: Duration::ZERO,
         max_delay: Duration::ZERO,
     };
@@ -41,18 +68,18 @@ impl Policy {
     /// A results server, for a publication: a measured run is worth waiting
     /// for, and every retry is idempotent by its uuid.
     pub(crate) const PUBLISH: Self = Self {
-        window: Duration::from_secs(120),
-        attempts: 8,
-        first_delay: Duration::from_millis(250),
-        max_delay: Duration::from_secs(8),
+        window: PUBLISH_WINDOW,
+        attempts: PUBLISH_ATTEMPTS,
+        first_delay: PUBLISH_FIRST_DELAY,
+        max_delay: PUBLISH_MAX_DELAY,
     };
 
     /// A results server, for a read or the destination probe.
     pub(crate) const READ: Self = Self {
-        window: Duration::from_secs(20),
-        attempts: 6,
-        first_delay: Duration::from_millis(250),
-        max_delay: Duration::from_secs(4),
+        window: READ_WINDOW,
+        attempts: READ_ATTEMPTS,
+        first_delay: READ_FIRST_DELAY,
+        max_delay: READ_MAX_DELAY,
     };
 
     fn delay(self, made: u32) -> Duration {
@@ -117,7 +144,7 @@ impl Admission {
             std::thread::sleep(
                 until
                     .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(50)),
+                    .min(STOP_POLL),
             );
         }
         if crate::shutdown::should_unwind() {

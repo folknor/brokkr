@@ -6,11 +6,16 @@ use std::io;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 /// The staging suffix for a lock file that has yet to be published.
 pub(crate) const PENDING_EXT: &str = "pending";
-const PENDING_GRACE: Duration = Duration::from_secs(60);
+crate::policy::declare! {
+    PENDING_LOCK_POLICIES in "src/pending_lock.rs" {
+        const PENDING_GRACE: Seconds = 60;
+        "Pending lock artifact grace";
+    }
+}
 
 #[derive(Clone, Copy)]
 #[expect(

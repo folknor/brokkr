@@ -3,13 +3,19 @@
 //! The regular-file opens live in `fs_regular.rs`, shared by path with the
 //! results-server bin, and are re-exported here; their tests stay here.
 
+crate::policy::declare! {
+    FS_PROBE_POLICIES in "src/fs_probe.rs" {
+        const CANCELLED_READ_POLL: Milliseconds = 100;
+        "Cancellable pipe read poll";
+    }
+}
+
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt as _, OpenOptionsExt as _};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 #[path = "process/pipe_capture.rs"]
 mod pipe_capture;
@@ -103,7 +109,7 @@ pub(crate) fn read_unless_cancelled<R: Read + AsRawFd>(
     cancel: &AtomicBool,
 ) -> io::Result<Option<usize>> {
     pipe_capture::read_until(pipe, buf, || {
-        (!cancel.load(Ordering::Acquire)).then_some(Duration::from_millis(100))
+        (!cancel.load(Ordering::Acquire)).then_some(CANCELLED_READ_POLL)
     })
 }
 

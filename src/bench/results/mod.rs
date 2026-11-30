@@ -17,11 +17,13 @@
 mod annotations;
 mod compare;
 mod config_diff;
+pub(crate) use config_diff::CONFIG_DIFF_POLICIES;
 mod host;
 mod json;
 mod rounds;
 mod single;
 mod table;
+pub(crate) use table::RESULT_TABLE_POLICIES;
 
 pub(crate) use compare::format_compare;
 pub(crate) use json::run_json;

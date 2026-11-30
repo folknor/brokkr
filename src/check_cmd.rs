@@ -12,8 +12,10 @@ mod activation;
 pub(crate) mod selection;
 use crate::output::format_duration as fmt_wall;
 mod conventions;
+pub(crate) use conventions::CONVENTIONS_POLICIES;
 mod reporter;
 mod verdict;
+pub(crate) use verdict::CHECK_VERDICT_POLICIES;
 
 pub(crate) use activation::decide_active_sweeps;
 use activation::{build_clippy_sweep, effective_profile_name};

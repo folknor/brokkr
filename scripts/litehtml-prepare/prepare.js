@@ -126,10 +126,11 @@ function warn(msg) {
 // HTTP fetching
 // ---------------------------------------------------------------------------
 
-const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
-const IMAGE_TRANSFER_DEADLINE_MS = 120 * 1000;
-const MAX_IMAGE_CACHE_BYTES = 128 * 1024 * 1024;
-const MAX_IMAGE_CACHE_ENTRIES = 512;
+const policy = require("./prepare-policy.json");
+const MAX_IMAGE_BYTES = policy.MAX_IMAGE_BYTES.default;
+const IMAGE_TRANSFER_DEADLINE_MS = policy.IMAGE_TRANSFER_DEADLINE_MS.default;
+const MAX_IMAGE_CACHE_BYTES = policy.MAX_IMAGE_CACHE_BYTES.default;
+const MAX_IMAGE_CACHE_ENTRIES = policy.MAX_IMAGE_CACHE_ENTRIES.default;
 const IMAGE_CACHE_KEY = /^[a-f0-9]{64}$/;
 const IMAGE_CACHE_PART = /^[a-f0-9]{64}\.[a-f0-9]{16}\.part$/;
 
@@ -142,7 +143,7 @@ async function fetchUrl(
 	base,
 ) {
 	const url = new URL(location, base);
-	if (redirectCount > 5) throw new Error(`too many redirects: ${url}`);
+	if (redirectCount > policy.IMAGE_REDIRECT_CAP.default) throw new Error(`too many redirects: ${url}`);
 	if (url.protocol !== "https:" && url.protocol !== "http:") {
 		throw new Error(`unsupported image URL protocol: ${url.protocol}`);
 	}
@@ -158,10 +159,9 @@ async function fetchUrl(
 		// Some image CDNs 403 node's default UA; present a browser-like one.
 		const options = {
 			signal,
-			timeout: 10000,
+			timeout: policy.IMAGE_IDLE_TIMEOUT.default,
 			headers: {
-				"User-Agent":
-					"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36",
+				"User-Agent": policy.IMAGE_USER_AGENT.default,
 			},
 		};
 		const req = mod.get(url, options, (res) => {
@@ -565,7 +565,7 @@ function singleDimensionFromAttrsOrStyle(el, styleDims) {
 }
 
 function isTrackingPixel(dims) {
-	return dims && dims.width <= 3 && dims.height <= 3;
+	return dims && dims.width <= policy.TRACKING_IMAGE_MAX_EDGE.default && dims.height <= policy.TRACKING_IMAGE_MAX_EDGE.default;
 }
 
 function fallbackDimensions(el, fallbackRatio) {
@@ -1239,7 +1239,7 @@ async function cmdPrepare(input, output, opts) {
 			dims = boundedPlaceholderDimensions(
 				fallbackDimensions(el, fallbackRatio),
 				src.slice(0, 60),
-				{ width: 200, height: 100 },
+				{ width: policy.IMAGE_FALLBACK_WIDTH.default, height: policy.IMAGE_FALLBACK_HEIGHT.default },
 			);
 		}
 
@@ -1273,7 +1273,7 @@ async function cmdPrepare(input, output, opts) {
 		const dims = boundedPlaceholderDimensions(
 			svgDimensions(el),
 			"inline SVG",
-			{ width: 100, height: 100 },
+			{ width: policy.SVG_FALLBACK_WIDTH.default, height: policy.SVG_FALLBACK_HEIGHT.default },
 		);
 		const dataUri = grayPngDataUri(dims.width, dims.height);
 		const img = $(
@@ -1459,7 +1459,7 @@ function isTrackingImg(el) {
 	// also be raw HTML, where a 2x2 or 3x3 author image is worth showing.
 	const w = parsePxValue(el.attr("width"));
 	const h = parsePxValue(el.attr("height"));
-	return w && h && w <= 1 && h <= 1;
+	return w && h && w <= policy.OUTLINE_TRACKING_MAX_EDGE.default && h <= policy.OUTLINE_TRACKING_MAX_EDGE.default;
 }
 
 function isEmptySpacer(el) {
@@ -1485,8 +1485,8 @@ function stylePreview(el) {
 	if (w) return w[0].trim();
 	const display = style.match(/display\s*:\s*[^;]+/i);
 	if (display) return display[0].trim();
-	// Truncate to 60 chars.
-	return style.length > 60 ? style.slice(0, 57) + "..." : style;
+	const width = policy.OUTLINE_PREVIEW_WIDTH.default;
+	return style.length > width ? style.slice(0, width - 3) + "..." : style;
 }
 
 function imgDimsLabel(el) {
@@ -1508,7 +1508,8 @@ function directText(el) {
 function textPreview(el) {
 	const text = directText(el);
 	if (!text) return "";
-	return text.length > 60 ? `"${text.slice(0, 57)}..."` : `"${text}"`;
+	const width = policy.OUTLINE_PREVIEW_WIDTH.default;
+	return text.length > width ? `"${text.slice(0, width - 3)}..."` : `"${text}"`;
 }
 
 // Yield descendants in document order with an explicit stack. The filter
@@ -1539,7 +1540,8 @@ function sectionSummary(el, $) {
 		if (ch[0].name === "img" && !foundImg) {
 			const w = ch.attr("width");
 			const h = ch.attr("height");
-			if (w && h && !(parseInt(w, 10) <= 1 && parseInt(h, 10) <= 1)) {
+			const trackingEdge = policy.OUTLINE_TRACKING_MAX_EDGE.default;
+			if (w && h && !(parseInt(w, 10) <= trackingEdge && parseInt(h, 10) <= trackingEdge)) {
 				annotations.push(`img ${w}x${h}`);
 				foundImg = true;
 			}
@@ -1547,7 +1549,8 @@ function sectionSummary(el, $) {
 		if (!foundText) {
 			const text = directText(ch);
 			if (text && !ZERO_WIDTH_RE.test(text)) {
-				const preview = text.length > 50 ? text.slice(0, 47) + "..." : text;
+				const width = policy.OUTLINE_DESCENDANT_WIDTH.default;
+				const preview = text.length > width ? text.slice(0, width - 3) + "..." : text;
 				annotations.push(`"${preview}"`);
 				foundText = true;
 			}

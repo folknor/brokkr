@@ -1446,24 +1446,29 @@ fn parse_dependency_rules(
     Ok(rules)
 }
 
-/// Shortest test-name substring a `skip` / `only` filter may carry.
-///
-/// A very short substring is a substring of nearly every test name, so it
-/// excludes (or selects) tests nobody chose while satisfying the coverage
-/// phase's alive-check vacuously - it always matches something. The floor is
-/// the cheap half of the same principle: the alive-check catches a filter that
-/// matches too little, this catches one that matches too much.
-///
-/// Enforced at LOAD rather than in the coverage phase, deliberately. The
-/// coverage phase runs only under `certifies = "complete"`, so a floor living
-/// there would never see a filter on any other profile - and a degenerate
-/// filter is degenerate wherever it is declared. Loading is also where the
-/// config location is known exactly, without carrying provenance forward.
-///
-/// The escape hatch for a genuinely broad filter is a longer substring, not an
-/// opt-in flag: no case has needed one, and a `broad = true` marker is config
-/// surface that would be copied more often than it is earned.
-const MIN_FILTER_LEN: usize = 4;
+crate::policy::declare! {
+    CONFIG_PARSER_POLICIES in "src/config_parts/parser.rs" {
+        /// Shortest test-name substring a `skip` / `only` filter may carry.
+        ///
+        /// A very short substring is a substring of nearly every test name, so it
+        /// excludes (or selects) tests nobody chose while satisfying the coverage
+        /// phase's alive-check vacuously - it always matches something. The floor is
+        /// the cheap half of the same principle: the alive-check catches a filter that
+        /// matches too little, this catches one that matches too much.
+        ///
+        /// Enforced at LOAD rather than in the coverage phase, deliberately. The
+        /// coverage phase runs only under `certifies = "complete"`, so a floor living
+        /// there would never see a filter on any other profile - and a degenerate
+        /// filter is degenerate wherever it is declared. Loading is also where the
+        /// config location is known exactly, without carrying provenance forward.
+        ///
+        /// The escape hatch for a genuinely broad filter is a longer substring, not an
+        /// opt-in flag: no case has needed one, and a `broad = true` marker is config
+        /// surface that would be copied more often than it is earned.
+        const MIN_FILTER_LEN: Bytes(usize) = 4;
+        "Minimum config filter length";
+    }
+}
 
 /// Validate `exclude_tests` entries: target names or globs over the characters
 /// a cargo target name and a glob use. The names are also interpolated into a
