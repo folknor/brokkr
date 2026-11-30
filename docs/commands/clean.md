@@ -88,6 +88,7 @@ No flag combination removes the measurement stores:
 | --- | --- |
 | `.brokkr/results.db` | the benchmark record `brokkr results` reads |
 | `.brokkr/sidecar.db` | the profiler record `brokkr sidecar` reads |
+| `.brokkr/litehtml-references/` | published Chrome references |
 | `.brokkr/litehtml-visual.db` | litehtml visual runs, results, and approvals |
 | `.brokkr/sluggrs-visual.db` | sluggrs visual runs, results, and approvals |
 | `$XDG_DATA_HOME/brokkr/history.db` | global command history |
@@ -208,12 +209,9 @@ those two and still runs the rest:
 - **Piners**: nothing. The in-tree corpus tool's own `clean` removes the run
   directories under `.brokkr/piners/corpus/`.
 - **Run-artefact trees**: described after this list.
-- **Litehtml Node script cache**: under `$XDG_CACHE_HOME/brokkr/litehtml-prepare/`,
-  every version directory (a constructed 32-hex-digit name) other than the
-  one this brokkr's bundled Node scripts hash to. The current one stays, so
-  the next `prepare` or `visual` doesn't reinstall its dependencies. The
-  capture script is stored in this same versioned cache, not as
-  `.brokkr/capture.js`.
+- **Litehtml Node script cache** under `$XDG_CACHE_HOME/brokkr/litehtml-prepare/`.
+  Clean removes obsolete bundles and superseded runtimes. It keeps the
+  last verified runtime of the current bundle and the shared pnpm store.
 
 Scratch removal differs per project:
 
@@ -249,9 +247,12 @@ Clean removes these run-artefact trees directly under the global lock:
 
 - `.brokkr/test-hung/`
 - `.brokkr/artifacts/`, the `brokkr build` snapshots
-- for litehtml, `.brokkr/prepare-cache/` and `.brokkr/litehtml-capture/`,
-  the staging a Chrome capture is written to before it is published into
-  `fixtures/ID/`; the published references are never cleaned
+- for litehtml, `.brokkr/litehtml-runs/`, `.brokkr/prepare-cache/` and retired
+  capture staging in `.brokkr/litehtml-capture/`
+- for sluggrs, `.brokkr/sluggrs-runs/`
+
+Run `brokkr visual` again if you need to approve a sluggrs render after
+clean removes its output.
 
 For pbfhogg, clean also removes the leftover `.brokkr/verify-reference/`
 cache through the reservation gate.

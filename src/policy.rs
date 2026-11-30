@@ -83,6 +83,7 @@ pub(crate) fn write_index(out: &mut impl Write) -> io::Result<()> {
         crate::serve::REGISTRY_POLICIES,
         crate::serve::SERVE_LOG_POLICIES,
         crate::litehtml::cmd::LITEHTML_CMD_POLICIES,
+        crate::litehtml::runtime::LITEHTML_RUNTIME_POLICIES,
         crate::config::project_config::litehtml::LITEHTML_CONFIG_POLICIES,
         crate::cli::CLI_DEFAULT_POLICIES,
         crate::wc::WC_POLICIES,
@@ -107,12 +108,12 @@ pub(crate) fn write_index(out: &mut impl Write) -> io::Result<()> {
     write_script_policies(
         out,
         "src/litehtml/capture.js",
-        crate::litehtml::cmd::CAPTURE_POLICY,
+        crate::litehtml::runtime::CAPTURE_POLICY,
     )?;
     write_script_policies(
         out,
         "scripts/litehtml-prepare/prepare.js",
-        crate::litehtml::cmd::PREPARE_POLICY,
+        crate::litehtml::runtime::PREPARE_POLICY,
     )
 }
 

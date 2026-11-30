@@ -829,7 +829,8 @@ fn run_project(
                 unreachable!("command specification admits prepare only for litehtml")
             };
             let _interrupts = crate::shutdown::SigtermGuard::install(console);
-            litehtml::cmd::prepare(console, project_root, cfg, &input, &output)
+            let lock = context::reenter_command_lock(console)?;
+            litehtml::cmd::prepare(console, &lock, project_root, cfg, &input, &output)
         }
         Command::HtmlExtract(cli::HtmlExtractCmd {
             input,
@@ -837,21 +838,28 @@ fn run_project(
             from,
             to,
             output,
-        }) => litehtml::cmd::extract(
-            console,
-            project_root,
-            &input,
-            selector.as_deref(),
-            from.as_deref(),
-            to.as_deref(),
-            &output,
-        ),
+        }) => {
+            let lock = context::reenter_command_lock(console)?;
+            litehtml::cmd::extract(
+                console,
+                &lock,
+                project_root,
+                &input,
+                selector.as_deref(),
+                from.as_deref(),
+                to.as_deref(),
+                &output,
+            )
+        }
         Command::Outline(cli::OutlineCmd {
             input,
             depth,
             full,
             selectors,
-        }) => litehtml::cmd::outline(console, project_root, &input, depth, full, selectors),
+        }) => {
+            let lock = context::reenter_command_lock(console)?;
+            litehtml::cmd::outline(console, &lock, project_root, &input, depth, full, selectors)
+        }
     }
 }
 

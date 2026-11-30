@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "description": "Fixture preprocessing for litehtml visual reference testing",
+  "engines": { "node": ">=20.18.1", "pnpm": ">=10.5.0" },
   "dependencies": {
     "cheerio": "^1.2.0",
     "image-size": "^2.0.2",

@@ -226,12 +226,8 @@ fn clean_io_error(action: &str, path: &Path, source: &std::io::Error) -> DevErro
     ))
 }
 
-/// Litehtml: the prepare cache, any capture staging left by an interrupted
-/// capture (the published references in `fixtures/` are never touched), and
-/// the per-user Node script cache, which keeps one directory per bundled
-/// script version, including the hashed capture script, each with its own
-/// node_modules. There is no project-local `.brokkr/capture.js`; every stale
-/// version goes and the current one stays so the next run does not reinstall.
+/// Reclaim the prepare cache, retired capture staging and superseded Node
+/// bundles. Published Chrome references belong to the visual store.
 fn clean_litehtml(
     console: &ConsoleSession,
     state: Option<&layout::ProjectState>,
@@ -256,7 +252,7 @@ fn clean_litehtml(
             ));
         }
     }
-    let stale = litehtml::cmd::stale_script_cache_dirs(&mut c.scans.borrow_mut());
+    let stale = litehtml::runtime::stale_cache_dirs(&mut c.scans.borrow_mut());
     let mut removed = 0usize;
     for dir in &stale {
         removed += usize::from(c.dir(console, dir)?);
@@ -303,6 +299,21 @@ fn clean_project_state(
             ));
         }
         c.absorb(console, clean_snapshots(console, project, state, c))?;
+        let visual = match project {
+            Project::Litehtml => Some(layout::VisualProject::Litehtml),
+            Project::Sluggrs => Some(layout::VisualProject::Sluggrs),
+            _ => None,
+        };
+        if let Some(visual) = visual {
+            let runs = state.visual_runs(visual);
+            if c.dir(console, &runs)? {
+                console.run_msg(&format!(
+                    "{} visual run artifacts {}",
+                    c.verb(),
+                    output::path(&runs)
+                ));
+            }
+        }
     }
     if *project == Project::Litehtml {
         c.absorb(
@@ -872,12 +883,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(std::fs::read(candidate).unwrap(), b"snapshot");
-        assert!(
-            !state
-                .root()
-                .join(".sidecar.lock")
-                .exists()
-        );
+        assert!(!state.root().join(".sidecar.lock").exists());
     }
 
     #[test]

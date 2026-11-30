@@ -1,5 +1,5 @@
 //! A fixture's published Chrome reference: `chrome.png`, `chrome.json` and the
-//! `chrome.meta.json` sidecar in `fixtures/<id>/`.
+//! `chrome.meta.json` sidecar in the visual reference store.
 //!
 //! Capture fills, validates and hashes private staging files through their
 //! descriptors. Under the command lock, publication removes the old marker
@@ -55,7 +55,7 @@ pub(crate) enum Inspection {
     /// Complete, at the requested width, identified.
     Usable { reference_id: String },
     /// Complete and at the requested width, but its sidecar predates
-    /// reference ids. [`adopt`] gives it one.
+    /// reference ids. [`publish`] gives its managed copy an id.
     Unidentified,
     /// Not a reference at the requested width; the reason says why.
     Unusable(String),
@@ -78,28 +78,6 @@ pub(crate) fn inspect(dir: &Path, width: u32) -> Result<Inspection, DevError> {
         return Ok(Inspection::Unusable(reason));
     }
     Ok(inspection)
-}
-
-/// Give an unidentified published reference an id, rewriting its sidecar
-/// atomically, and return the id. Only for a reference [`inspect`] found
-/// [`Inspection::Unidentified`] at `width`.
-pub(crate) fn adopt(console: &ConsoleSession, dir: &Path, width: u32) -> Result<String, DevError> {
-    let files = ReferenceFiles::in_dir(dir);
-    let mut meta = match read_meta(&files.meta)? {
-        Ok(meta) => meta,
-        Err(reason) => return Err(DevError::Verify(reason)),
-    };
-    if judge_meta(&meta, width) != Inspection::Unidentified {
-        return Err(DevError::Internal(format!(
-            "{} is not an unidentified reference at {width}px",
-            crate::output::path(&files.meta)
-        )));
-    }
-    let id = crate::db::generate_uuid()?;
-    stamp_artifacts(&mut meta, &files.png, &files.json)?;
-    stamp_id(&mut meta, &id);
-    write_meta(console, &files.meta, &meta)?;
-    Ok(id)
 }
 
 /// Publish the capture staged in `staging` as the reference in `dir`, after
@@ -230,16 +208,6 @@ fn check_artifacts(
     }
 }
 
-fn stamp_artifacts(
-    meta: &mut serde_json::Map<String, serde_json::Value>,
-    png: &Path,
-    json: &Path,
-) -> Result<(), DevError> {
-    let (mut image, _) = open_artifact(png)?;
-    let (mut layout, _) = open_artifact(json)?;
-    stamp_open_artifacts(meta, (&mut image, png), (&mut layout, json))
-}
-
 fn stamp_open_artifacts(
     meta: &mut serde_json::Map<String, serde_json::Value>,
     (image, png): (&mut File, &Path),
@@ -353,20 +321,11 @@ fn stamp_id(meta: &mut serde_json::Map<String, serde_json::Value>, id: &str) {
     meta.insert("reference_id".into(), serde_json::Value::String(id.into()));
 }
 
-fn write_meta(
-    console: &ConsoleSession,
-    path: &Path,
-    meta: &serde_json::Map<String, serde_json::Value>,
-) -> Result<(), DevError> {
-    crate::atomic_write::replace(console, path, &meta_bytes(meta)?)?;
-    Ok(())
-}
-
 fn meta_bytes(meta: &serde_json::Map<String, serde_json::Value>) -> Result<Vec<u8>, DevError> {
     let mut bytes = serde_json::to_vec_pretty(meta)
         .map_err(|e| DevError::Internal(format!("cannot serialize {META}: {e}")))?;
     bytes.push(b'\n');
-    // Both writers serialize here, before the published marker is retired,
+    // Serialize before retiring the published marker,
     // so brokkr never writes a sidecar its own reader rejects.
     if bytes.len() as u64 > MAX_META_BYTES {
         return Err(DevError::Verify(format!(
@@ -396,6 +355,13 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.join(META), meta).unwrap();
+    }
+
+    fn seed_published(console: &ConsoleSession, root: &Path, destination: &Path) -> String {
+        let source = root.join("source");
+        write_reference(&source, META_800);
+        std::fs::create_dir_all(destination).unwrap();
+        publish(console, &source, destination, 800).unwrap()
     }
 
     const META_800: &str = r#"{"browser":"Chrome","viewport":{"width":800,"height":600}}"#;
@@ -441,9 +407,14 @@ mod tests {
     #[test]
     fn adopting_assigns_an_id_and_keeps_the_capture_fields() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = crate::test_scratch::scratch("litehtml_reference", "adopt");
-        write_reference(&dir, META_800);
-        let id = adopt(console, &dir, 800).unwrap();
+        let root = crate::test_scratch::scratch("litehtml_reference", "adopt");
+        let source = root.join("legacy");
+        let dir = root.join("managed");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        write_reference(&source, META_800);
+        let id = publish(console, &source, &dir, 800).unwrap();
+        assert_eq!(inspect(&source, 800).unwrap(), Inspection::Unidentified);
         assert_eq!(
             inspect(&dir, 800).unwrap(),
             Inspection::Usable {
@@ -453,7 +424,7 @@ mod tests {
         let text = std::fs::read_to_string(dir.join(META)).unwrap();
         assert!(text.contains("\"browser\": \"Chrome\""));
         assert!(
-            adopt(console, &dir, 800).is_err(),
+            publish(console, &dir, &source, 800).is_err(),
             "an identified reference is not re-adopted"
         );
     }
@@ -464,8 +435,7 @@ mod tests {
         let root = crate::test_scratch::scratch("litehtml_reference", "publish");
         let dir = root.join("fixture");
         let staging = root.join("staging");
-        write_reference(&dir, META_800);
-        let old = adopt(console, &dir, 800).unwrap();
+        let old = seed_published(console, &root, &dir);
 
         write_reference(&staging, r#"{"viewport":{"width":720,"height":600}}"#);
         let new = publish(console, &staging, &dir, 720).unwrap();
@@ -486,8 +456,7 @@ mod tests {
         let root = crate::test_scratch::scratch("litehtml_reference", "refuse");
         let dir = root.join("fixture");
         let staging = root.join("staging");
-        write_reference(&dir, META_800);
-        let old = adopt(console, &dir, 800).unwrap();
+        let old = seed_published(console, &root, &dir);
 
         write_reference(&staging, r#"{"viewport":{"width":720}}"#);
         assert!(publish(console, &staging, &dir, 800).is_err());
@@ -505,8 +474,7 @@ mod tests {
         let root = crate::test_scratch::scratch("litehtml_reference", "corrupt");
         let dir = root.join("fixture");
         let staging = root.join("staging");
-        write_reference(&dir, META_800);
-        let id = adopt(console, &dir, 800).unwrap();
+        let id = seed_published(console, &root, &dir);
         for (name, bytes) in [(PNG, b"invalid PNG".as_slice()), (JSON, b"[]".as_slice())] {
             write_reference(&staging, META_800);
             std::fs::write(staging.join(name), bytes).unwrap();
@@ -524,8 +492,7 @@ mod tests {
     fn an_artifact_edit_invalidates_the_same_reference_id() {
         let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("litehtml_reference", "edit");
-        write_reference(&dir, META_800);
-        adopt(console, &dir, 800).unwrap();
+        seed_published(console, &dir, &dir);
         std::fs::write(
             dir.join(JSON),
             br#"[{"path":"html","x":0,"y":0,"w":2,"h":1}]"#,
@@ -541,8 +508,7 @@ mod tests {
     fn an_interrupted_publish_leaves_no_usable_reference() {
         let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("litehtml_reference", "interrupted");
-        write_reference(&dir, META_800);
-        adopt(console, &dir, 800).unwrap();
+        seed_published(console, &dir, &dir);
         // The state publish leaves between retiring the sidecar and moving the
         // new one in: artifacts of either generation, no marker.
         std::fs::remove_file(dir.join(META)).unwrap();

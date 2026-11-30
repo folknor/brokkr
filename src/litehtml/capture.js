@@ -12,17 +12,21 @@ const pngPath = process.argv[3];
 const jsonPath = process.argv[4];
 const viewportWidth = parseInt(process.argv[5], 10);
 const maxLayoutBytes = Number(process.argv[6]);
+const executable = process.argv[7];
+const metaPath = process.argv[8];
 
 if (
   !htmlPath ||
   !pngPath ||
   !jsonPath ||
+  !executable ||
+  !metaPath ||
   !Number.isInteger(viewportWidth) ||
   viewportWidth < 1 ||
   !Number.isSafeInteger(maxLayoutBytes) ||
   maxLayoutBytes < 2
 ) {
-  console.error('Usage: node capture.js <html> <png> <json> <width> <layout-byte-limit>');
+  console.error('Usage: node capture.js <html> <png> <json> <width> <layout-byte-limit> <chrome> <meta>');
   process.exit(1);
 }
 
@@ -114,7 +118,6 @@ async function capture(browser) {
 
 async function main() {
   capturePhase('launching Chrome');
-  const executable = puppeteer.executablePath();
   const args = puppeteer.defaultArgs({
     headless: 'new',
     userDataDir: path.resolve(path.dirname(jsonPath), 'chrome-profile'),
@@ -173,7 +176,6 @@ async function main() {
   fs.writeFileSync(jsonPath, layout.json);
   fs.mkdirSync(path.dirname(pngPath), { recursive: true });
   fs.writeFileSync(pngPath, png);
-  const metaPath = path.join(path.dirname(jsonPath), 'chrome.meta.json');
   fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2) + '\n');
   console.error(`Extracted ${layout.count} elements`);
   console.error(`Screenshot: ${layout.bodyHeight}px`);

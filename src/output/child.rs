@@ -394,24 +394,24 @@ pub(crate) fn run_captured_in_group(
     env: &[(&str, &str)],
     deadline: Duration,
 ) -> Result<CapturedOutput, DevError> {
-    run_captured_in_group_with_options(
+    run_captured_in_group_unsetting(
         console,
         program,
         args,
         cwd,
-        env,
+        (env, &[]),
         deadline,
         ChildOptions::DEFAULT,
     )
 }
 
-/// Capture a plain child with native argv and an explicit group policy.
-pub(crate) fn run_captured_in_group_with_options(
+/// Capture a native child while removing inherited overrides it must not use.
+pub(crate) fn run_captured_in_group_unsetting(
     console: &ConsoleSession,
     program: impl AsRef<OsStr>,
     args: &[impl AsRef<OsStr>],
     cwd: &Path,
-    env: &[(&str, &str)],
+    (env, unset): (&[(&str, impl AsRef<OsStr>)], &[&str]),
     deadline: Duration,
     options: ChildOptions,
 ) -> Result<CapturedOutput, DevError> {
@@ -424,9 +424,17 @@ pub(crate) fn run_captured_in_group_with_options(
     let run = (|| {
         let start = Instant::now();
         // Only the Cargo policy needs to interpret argv before spawn.
-        let mut command =
-            ChildPolicy::plain().command(console, program, &[], Some(cwd), env, isolation)?;
+        let mut command = ChildPolicy::plain().command_unsetting(
+            console,
+            program,
+            &[],
+            Some(cwd),
+            &[],
+            unset,
+            isolation,
+        )?;
         command.args(args);
+        command.envs(env.iter().map(|(name, value)| (*name, value.as_ref())));
         spawn::capture_stdio(&mut command);
         let child = spawn::spawn(console, command, None)?;
         collect_captured(

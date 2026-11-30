@@ -272,7 +272,7 @@ pub(crate) fn compare_decoded(
             output::path(diff_output)
         ))
     })?;
-    let file = File::create(diff_output).map_err(|error| {
+    let file = File::create_new(diff_output).map_err(|error| {
         DevError::Verify(format!(
             "cannot create diff image {}: {error}",
             output::path(diff_output)

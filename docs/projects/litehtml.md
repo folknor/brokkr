@@ -119,23 +119,25 @@ brokkr rejects these before a visual command runs: unknown `mode` or
 
 ## Node runtime cache
 
-brokkr compiles the Node entry points and package files into its binary and
-installs them under `$XDG_CACHE_HOME/brokkr/litehtml-prepare/KEY`. `KEY` is a
-hash of the package, the lockfile and the script contents.
+Brokkr installs the bundled scripts under
+`$XDG_CACHE_HOME/brokkr/litehtml-prepare/`. It keys the runtime by the
+bundle contents, resolved Node and pnpm executables, their versions, and
+Node's platform and architecture. Use Node 20.18.1 or later and pnpm 10.5
+or later. `brokkr env` reports the tools available on your path.
 
-pnpm installs the dependencies there with `--frozen-lockfile`, once per key.
-In a litehtml project, `brokkr env` reports the pnpm version or the probe
-failure. The install runs under an exclusive lock on a file in that
-directory, because the cache is per user and runs in two trees can race.
-It has a 10-minute wall bound. Brokkr removes partial `node_modules` after
-an install failure and reports the deadline or the child failure. A
-nonzero exit or signal includes bounded tails of pnpm's diagnostic output.
+Brokkr installs from the frozen pnpm lockfile with lifecycle scripts
+disabled. It keeps the pnpm content store inside the litehtml cache and
+verifies that Node can load the dependencies before marking the install
+ready. A later runtime acquisition checks them again and repairs an
+incomplete install. Node scripts run from their cache directory with
+absolute fixture paths. Brokkr clears inherited Node module and startup
+overrides and Puppeteer overrides.
 
-brokkr materializes the Chrome capture script in the same versioned
-directory. The script then resolves the Puppeteer the package pins from that
-directory's `node_modules`, and Puppeteer's matching Chrome build is
-installed under it. `brokkr clean` in a litehtml tree removes the directories
-of every other key.
+Chrome capture checks Puppeteer's pinned executable in the same runtime.
+A missing or unusable executable triggers an install and a fresh probe.
+The package and browser installers each have a 10-minute wall limit.
+The global command lock covers runtime setup, use and cleanup. See
+`brokkr man clean` for which cache directories clean removes.
 
 ## Child process limits
 

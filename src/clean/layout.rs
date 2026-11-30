@@ -189,6 +189,17 @@ impl ProjectState {
         self.root.join("serve")
     }
 
+    pub(crate) fn visual_runs(&self, project: VisualProject) -> PathBuf {
+        self.root.join(match project {
+            VisualProject::Litehtml => "litehtml-runs",
+            VisualProject::Sluggrs => "sluggrs-runs",
+        })
+    }
+
+    pub(crate) fn litehtml_references(&self) -> PathBuf {
+        self.root.join("litehtml-references")
+    }
+
     pub(crate) fn litehtml(&self) -> LitehtmlLayout {
         LitehtmlLayout::new(&self.root)
     }
@@ -324,6 +335,13 @@ fn publish_self_ignore(staging: &Path, marker: &Path) -> io::Result<()> {
     result.and(cleanup)
 }
 
+/// The two visual commands own independent artifact trees.
+#[derive(Clone, Copy)]
+pub(crate) enum VisualProject {
+    Litehtml,
+    Sluggrs,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct LitehtmlLayout {
     prepare_cache: PathBuf,
@@ -342,8 +360,7 @@ impl LitehtmlLayout {
         &self.prepare_cache
     }
 
-    /// Where a Chrome capture is written before it is published into the
-    /// fixture's directory; one subdirectory per fixture, empty between runs.
+    /// Retired capture staging, listed here so clean can reclaim its leftovers.
     pub(crate) fn capture_staging(&self) -> &Path {
         &self.capture_staging
     }

@@ -48,21 +48,40 @@ samples in place. It preserves the byte representation used for approval
 fingerprints for the previously supported 8-bit direct-color formats,
 which include explicit alpha and ignore transparency metadata.
 
-Brokkr uses nonblocking opens for visual PNGs, layout dumps and Chrome
-sidecars and checks the file type on the descriptor. A stable symlink can
-resolve to a regular artifact. Brokkr verifies reference sizes and hashes
-or parses the contents on the same descriptors.
+Each visual run owns a generation under `ProjectState::visual_runs`.
+The artifact directory capability opens each component without following
+directory symlinks. Both renderers receive paths through the held directory
+descriptor. Shared generation setup, SQLite faults and interrupts end the
+run. The item loop records setup, renderer and scoring failures as typed
+item errors.
 
-Brokkr streams one padded row at a time into `diff.png`. It removes partial
-diffs after a write failure. The next run clears a diff left by interruption.
-See the pixel limits in `docs/commands/visual.md`.
+Brokkr checks artifact file types with nonblocking opens. Legacy Chrome
+references may resolve leaf symlinks to regular files. Brokkr checks
+reference sizes and hashes or parses their contents on the same descriptors.
+Both projects stream padded rows into an exclusively created `diff.png`
+and remove partial diffs after write failures.
+
+The sibling litehtml renderer owns the filenames emitted by its
+`--output-dir` interface. The litehtml command adapter declares those names
+once for verification and scoring. The sibling's CLI would need explicit
+output file arguments to move naming authority entirely to brokkr.
+
+Run generations self-ignore under the project state root. The source tree
+may still contain legacy artifacts or portable sluggrs baselines. Clean
+owns the generated run trees. Consumer ignore patterns may cover other
+outputs written when the respective renderers run directly.
 
 ## litehtml modules
 
 The litehtml code is split across these modules:
 
-- **`src/litehtml/cmd.rs`**: command dispatch. It also handles `prepare`,
-  `extract` and `outline` by shelling out to a bundled Node.js script.
+- **`src/litehtml/cmd.rs`**: command dispatch for visual runs and
+  preprocessing.
+- **`src/litehtml/runtime.rs`** owns toolchain selection, package validation,
+  Chrome resolution and per-user cache inventory. The pnpm content store
+  and its operation-lock directory share that cache root. A borrowed command hold
+  covers the runtime's usable lifetime. Since every writer and reader takes
+  that hold, separate package and browser locks would repeat serialization.
 - **`src/litehtml/capture.js`**: the Puppeteer reference capture script,
   bundled into brokkr and materialized in brokkr's per-user runtime cache.
 - **`src/litehtml/db.rs`**: the litehtml adapter for `MechanicalDb`.
@@ -85,6 +104,13 @@ managed with pnpm (`package.json`, `pnpm-lock.yaml`). A Rust unit test parses
 `is_inline_tag`. The sibling litehtml-rs repository's pipeline keeps a
 separate copy in `src/style.rs`. Update both copies when you add a tag.
 
+The workspace override updates the archive reader used to unpack Chrome
+while preserving Puppeteer's browser revision. The browser installer emits
+a receipt only when the download and extraction promise resolves. Brokkr
+checks it against the pinned executable, runs that executable's version
+probe, and publishes a readiness marker. A later acquisition repairs a
+missing marker or executable. [Puppeteer extraction issue](https://github.com/puppeteer/puppeteer/issues/15244).
+
 The scorer uses the inline tag list as a proxy for rich-text folding on the
 Chrome-only side. The pipeline omits folded descendants from its dump.
 An emitted pipeline box with no Chrome path still counts as a mismatch.
@@ -99,16 +125,22 @@ the source data for the indexes and the list.
 The capture script reports its current phase on stderr, so a deadline
 diagnostic can name where it stopped. Node starts Chrome in the supervised
 process group and connects over the DevTools pipe using the pinned
-Puppeteer's transport. Puppeteer still selects the executable and default
-flags. Chrome puts its profile in capture staging. The supervisor also
+Puppeteer's transport. The runtime resolves the pinned executable before
+capture and passes it by path. Puppeteer supplies the default flags.
+Chrome puts its profile in capture staging. The supervisor also
 cleans up members of the group after Node exits. Descendants that leave the
 group need a kernel scope for containment.
 
 Capture enforces the layout byte limit before transferring the dump from
 Chrome. Publication, digest verification and scoring also bound their
 reads. Reference publication fills, validates and hashes each copy through
-its file descriptor. All three replacements and the old sidecar's removal
-use the same opened directory. See [Atomic file replacement](atomic-replacement.md). The litehtml store retains a bounded tail of successful capture
+its file descriptor. The local reference store takes precedence over
+fixture-tree references. When installing a legacy reference with no id,
+brokkr reads the source in place and publishes its own stamped copy. The
+first publication renames a complete directory from the run generation.
+Later captures use the same opened reference directory for all three
+replacements and the marker removal. The litehtml store retains a bounded
+tail of successful capture
 stderr with the run and fixture. `report` displays that tail beneath the
 fixture row. Private phase markers are excluded from stream diagnostics.
 
@@ -234,10 +266,11 @@ provenance, and the published PNG remains the comparison baseline across
 config changes.
 
 Brokkr stages every selected PNG before publishing any of them. Each stage
-uses a private sibling file. Each rename updates one Git-visible path, so an
-interruption or write failure during publication can leave a prefix of the
-batch in place. See [Atomic file replacement](atomic-replacement.md). Brokkr pins a legacy
-record to the previous image's bytes before replacing that image.
+uses a private sibling file in the opened snapshot directory. The atomic
+replacement refuses a symlink at the approved path. Each rename updates
+one Git-visible path, so an interruption or write failure can leave a
+prefix of the batch in place. Brokkr pins a legacy record to the previous
+image's bytes before replacing that image. [Atomic file replacement](atomic-replacement.md).
 
 After a successful rename, brokkr confirms publication in SQLite. A visual
 run also confirms publication when it reads a PNG with a valid embedded

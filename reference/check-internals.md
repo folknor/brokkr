@@ -1748,10 +1748,11 @@ caps, and script budgets at call sites covered by the index.
 | Displayed serve stop ID prefix length | 8 bytes | Fixed | `src/serve/registry.rs` |
 | Serve log tail cap | 65536 bytes | Fixed | `src/serve/log.rs` |
 | Serve log segment size | 8388608 bytes | Fixed | `src/serve/log.rs` |
-| Litehtml package install deadline | 600s | Fixed | `src/litehtml/cmd.rs` |
-| Litehtml browser install deadline | 600s | Fixed | `src/litehtml/cmd.rs` |
 | Litehtml capture child deadline | 1800s | Fixed | `src/litehtml/cmd.rs` |
 | Litehtml prepare child deadline | 3600s | Fixed | `src/litehtml/cmd.rs` |
+| Litehtml package install deadline | 600s | Fixed | `src/litehtml/runtime.rs` |
+| Litehtml browser install deadline | 600s | Fixed | `src/litehtml/runtime.rs` |
+| Litehtml runtime probe deadline | 15s | Fixed | `src/litehtml/runtime.rs` |
 | Litehtml placeholder fallback aspect ratio | 2:1 | `litehtml.fallback_aspect_ratio` | `src/config_parts/project_config/litehtml.rs` |
 | Litehtml outline depth | 4 | `litehtml outline --depth` | `src/cli/schema.rs` |
 | Results listing count | 20 | `results -n` | `src/cli/schema.rs` |

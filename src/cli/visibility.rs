@@ -13,6 +13,7 @@
 //! spec before its handler runs. Project prefixes and man topic visibility
 //! read the same specs.
 
+use crate::litehtml::runtime::{NODE, PNPM};
 use crate::project::Project;
 use crate::run_log::RunLogKind;
 
@@ -116,15 +117,15 @@ Fstrim => ("fstrim", Visibility::Any, Optional, Blocking, false, Some(RunLogKind
 Kill => ("kill", Visibility::Any, None, None, true, None, &[]; Console),
 History => ("history", Visibility::Any, None, None, true, None, &[]; Reserved),
 Invalidate => ("invalidate", Visibility::Except(MEASURED_DB_ABSENT), Required, None, true, None, &[]; Console),
-Visual => ("visual", Visibility::Only(&[Project::Litehtml, Project::Sluggrs]), Required, Blocking, true, Some(RunLogKind::Shared), &["cargo", "node"]; Console),
+Visual => ("visual", Visibility::Only(&[Project::Litehtml, Project::Sluggrs]), Required, Blocking, true, Some(RunLogKind::Shared), &["cargo"]; Console),
 Test => ("test", Visibility::Any, Required, Blocking, true, Some(RunLogKind::Test), &["cargo"]; Console),
 List => ("list", Visibility::Only(&[Project::Litehtml, Project::Sluggrs]), Required, None, true, None, &[]; Console),
 Approve => ("approve", Visibility::Only(&[Project::Litehtml, Project::Sluggrs]), Required, Blocking, true, Some(RunLogKind::Shared), &["cargo"]; Console),
 Report => ("report", Visibility::Only(&[Project::Litehtml, Project::Sluggrs]), Required, None, true, None, &[]; Console),
 VisualStatus => ("visual-status", Visibility::Only(&[Project::Litehtml, Project::Sluggrs]), Required, None, true, None, &[]; Console),
-Prepare => ("prepare", Visibility::Only(&[Project::Litehtml]), Required, Blocking, true, Some(RunLogKind::Shared), &["cargo", "node", "pnpm"]; Console),
-HtmlExtract => ("html-extract", Visibility::Only(&[Project::Litehtml]), Required, None, true, None, &[]; Console),
-Outline => ("outline", Visibility::Only(&[Project::Litehtml]), Required, None, true, None, &[]; Reserved),}
+Prepare => ("prepare", Visibility::Only(&[Project::Litehtml]), Required, Blocking, true, Some(RunLogKind::Shared), &["cargo", NODE, PNPM]; Console),
+HtmlExtract => ("html-extract", Visibility::Only(&[Project::Litehtml]), Required, Blocking, true, None, &[]; Console),
+Outline => ("outline", Visibility::Only(&[Project::Litehtml]), Required, Blocking, true, None, &[]; Reserved),}
 
 static INVOCATION: std::sync::OnceLock<CommandId> = std::sync::OnceLock::new();
 pub(crate) fn set_invocation(command: CommandId) {

@@ -8,12 +8,14 @@ use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::build;
+use crate::clean::layout::{ProjectState, VisualProject};
 use crate::cli::VisualArgs;
 use crate::config::project_config::sluggrs::{SluggrsConfig, SluggrsSnapshot};
 use crate::error::DevError;
 use crate::fs_probe::{LeafSymlinks, open_regular};
 use crate::git;
 use crate::output::{self, VisualConsole};
+use crate::visual::artifacts::{self, Directory};
 use crate::visual::db::{SnapshotBaseline, SnapshotRender};
 use crate::visual::engine::{self, Subject, SubjectItem, SummaryOptions};
 use crate::visual::failure::{Phase, VisualFailure, check_child};
@@ -55,6 +57,13 @@ fn print_table_header(console: &ConsoleSession) {
     engine::print_result_header("Snapshot", false, |message| console.sluggrs_msg(message));
 }
 
+const OUTPUT_PNG: &str = "output.png";
+const DIFF_PNG: &str = "diff.png";
+
+fn snapshot_artifacts(project_root: &Path, run: &str, id: &str) -> PathBuf {
+    artifacts::item_path(project_root, VisualProject::Sluggrs, run, id)
+}
+
 fn snapshots_dir(project_root: &Path) -> PathBuf {
     project_root.join("snapshots")
 }
@@ -89,7 +98,7 @@ fn resolve_snapshot<'a>(
 }
 
 fn read_image(path: &Path) -> Result<Option<Vec<u8>>, DevError> {
-    let (mut file, metadata) = match open_regular(path, LeafSymlinks::Follow) {
+    let (mut file, metadata) = match open_regular(path, LeafSymlinks::Reject) {
         Ok(Some(opened)) => opened,
         Ok(None) => {
             return Err(DevError::Verify(format!(
@@ -195,12 +204,23 @@ fn approval_matches(
         && fingerprint == image_digest(format!("{provenance} {pixels}").as_bytes())
 }
 
+fn read_image_under(root: &Path, path: &Path) -> Result<Option<Vec<u8>>, DevError> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(DevError::Internal("invalid sluggrs image path".into()));
+    };
+    match Directory::existing(root, parent)? {
+        Some(dir) => read_image(&dir.access().join(name)),
+        None => Ok(None),
+    }
+}
+
 fn read_baseline(
     db: &SnapshotDb,
     snapshot_id: &str,
+    root: &Path,
     path: &Path,
 ) -> Result<Option<(compare::DecodedPng, f64)>, DevError> {
-    let mut bytes = read_image(path)?;
+    let mut bytes = read_image_under(root, path)?;
     if bytes.is_none() {
         if db.baseline(snapshot_id, None)? == SnapshotBaseline::Missing {
             return Ok(None);
@@ -208,7 +228,7 @@ fn read_baseline(
         // A lock-free reader can miss the PNG just before the first rename
         // and see SQLite's confirmation just after it. Retry the file read
         // once after SQLite says a baseline is expected.
-        bytes = read_image(path)?;
+        bytes = read_image_under(root, path)?;
     }
     if let Some(bytes) = bytes {
         // Legacy scores have no historical fingerprint. Ordinary reads keep
@@ -232,9 +252,10 @@ fn read_baseline_for_run(
     console: &ConsoleSession,
     db: &SnapshotDb,
     snapshot_id: &str,
+    root: &Path,
     path: &Path,
 ) -> Result<Option<(compare::DecodedPng, f64)>, DevError> {
-    let baseline = read_baseline(db, snapshot_id, path)?;
+    let baseline = read_baseline(db, snapshot_id, root, path)?;
     if let Some((image, _)) = &baseline
         && embedded_approval(image).is_some()
         && let Err(error) = db.remember_publication(snapshot_id)
@@ -255,7 +276,7 @@ fn validate_output(
         Ok(())
     } else {
         Err(DevError::Verify(format!(
-            "output.png does not match the latest completed render of '{snapshot_id}' - \
+            "{OUTPUT_PNG} does not match the latest completed render of '{snapshot_id}' - \
              rerun `brokkr visual {snapshot_id}`"
         )))
     }
@@ -352,7 +373,7 @@ fn run_snapshot(
     db: &SnapshotDb,
     run_id: &str,
 ) -> Result<SnapshotOutcome, DevError> {
-    let snap_dir = snapshot_dir(project_root, &snapshot.id);
+    let snap_dir = snapshot_artifacts(project_root, run_id, &snapshot.id);
     let record_error = |failure: &VisualFailure| -> Result<SnapshotOutcome, DevError> {
         VisualConsole::Sluggrs.failure(console, &snapshot.id, failure);
         db.insert_failure(run_id, &snapshot.id, failure)?;
@@ -361,17 +382,20 @@ fn run_snapshot(
             status: status::Status::Error,
         })
     };
-    if let Err(error) = std::fs::create_dir_all(&snap_dir) {
-        return record_error(&VisualFailure::from_error(
-            Phase::Setup,
-            &snap_dir,
-            error.into(),
-        )?);
-    }
-
-    let output_png = snap_dir.join("output.png");
+    let directory = match Directory::create_new(project_root, &snap_dir) {
+        Ok(directory) => directory,
+        Err(error) => {
+            return record_error(&VisualFailure::from_error(
+                Phase::Setup,
+                &snap_dir,
+                error.into(),
+            )?);
+        }
+    };
+    let output_png = directory.access().join(OUTPUT_PNG);
+    let output_path = directory.path().join(OUTPUT_PNG);
     let approved_png = approved_baseline_path(project_root, &snapshot.id);
-    let diff_png = snap_dir.join("diff.png");
+    let diff_png = directory.access().join(DIFF_PNG);
 
     let width_str = config.width.to_string();
     let height_str = config.height.to_string();
@@ -398,22 +422,6 @@ fn run_snapshot(
     for font in &fonts.optional {
         args.push(OsStr::new("--optional-font"));
         args.push(font.as_os_str());
-    }
-
-    // Remove the previous output so a renderer that writes nothing cannot
-    // have its run record stamped with a leftover image.
-    for stale in [&output_png, &diff_png] {
-        match std::fs::remove_file(stale) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return record_error(&VisualFailure::new(
-                    Phase::Setup,
-                    stale,
-                    format!("cannot remove previous output: {error}"),
-                ));
-            }
-        }
     }
 
     // The comparison budget bounds the requested image. GPU texture and
@@ -471,27 +479,28 @@ fn run_snapshot(
         Ok(None) => {
             return record_child_output_error(VisualFailure::new(
                 Phase::RendererOutput,
-                &output_png,
-                "output.png is missing".into(),
+                &output_path,
+                format!("{OUTPUT_PNG} is missing"),
             ));
         }
         Err(error) => {
             return record_child_output_error(VisualFailure::new(
                 Phase::RendererOutput,
-                &output_png,
-                format!("cannot read output.png: {error}"),
+                &output_path,
+                format!("cannot read {OUTPUT_PNG}: {error}"),
             ));
         }
     };
     let output_digest = image_digest(&bytes);
-    let image =
-        output::with_absolute_paths(|| compare::decode_png_reader(Cursor::new(bytes), &output_png));
+    let image = output::with_absolute_paths(|| {
+        compare::decode_png_reader(Cursor::new(bytes), &output_path)
+    });
     let image = match image {
         Ok(image) => image,
         Err(error) => {
             return record_child_output_error(VisualFailure::from_error(
                 Phase::RendererOutput,
-                &output_png,
+                &output_path,
                 error,
             )?);
         }
@@ -499,9 +508,9 @@ fn run_snapshot(
     if (image.width, image.height) != (config.width, config.height) {
         return record_child_output_error(VisualFailure::new(
             Phase::RendererOutput,
-            &output_png,
+            &output_path,
             format!(
-                "output.png is {}x{}, requested {}x{}",
+                "{OUTPUT_PNG} is {}x{}, requested {}x{}",
                 image.width, image.height, config.width, config.height
             ),
         ));
@@ -519,7 +528,7 @@ fn run_snapshot(
     let policy = config.comparison_policy();
     let comparison = output::with_absolute_paths(|| -> Result<_, DevError> {
         let Some((baseline, approved)) =
-            read_baseline_for_run(console, db, &snapshot.id, &approved_png)?
+            read_baseline_for_run(console, db, &snapshot.id, project_root, &approved_png)?
         else {
             return Ok(None);
         };
@@ -677,6 +686,11 @@ pub(crate) fn test(
 
     let run_id = crate::db::generate_uuid()?;
     let dirty = !git_info.is_clean;
+    let state = ProjectState::new(project_root);
+    Directory::create(
+        project_root,
+        &state.visual_runs(VisualProject::Sluggrs).join(&run_id),
+    )?;
 
     db.insert_run(&run_id, git_info.commit.as_str(), dirty, None)?;
     let report_id = db.report_selector(&run_id);
@@ -723,7 +737,7 @@ pub(crate) fn list(
 
     for snapshot in &sluggrs_config.snapshots {
         let path = approved_baseline_path(project_root, &snapshot.id);
-        let approved = match read_baseline(&db, &snapshot.id, &path) {
+        let approved = match read_baseline(&db, &snapshot.id, project_root, &path) {
             Ok(Some((_, score))) => format!("{score:.1}%"),
             Ok(None) => "\u{2014}".into(),
             Err(_) => "ERROR".into(),
@@ -776,8 +790,7 @@ pub(crate) fn approve(
         )?);
     }
 
-    // A staged PNG can have a symlinked destination outside snapshots/.
-    // Its temporary sibling participates in status, so recheck HEAD here.
+    // Recheck HEAD after preparing the Git-visible stages.
     if git::head(console, build_root, git::ReadDeadline::Standard)? != git_info.commit {
         return Err(DevError::Verify(
             "the checkout moved while preparing sluggrs approvals; retry approval".into(),
@@ -848,8 +861,6 @@ fn prepare_approval<'a>(
     paths: &mut HashSet<PathBuf>,
 ) -> Result<StagedApproval<'a>, DevError> {
     let snap_dir = snapshot_dir(project_root, &snapshot.id);
-    let output_png = snap_dir.join("output.png");
-    let approved_png = approved_baseline_path(project_root, &snapshot.id);
     let result = db
         .latest_result_for_snapshot(&snapshot.id)?
         .ok_or_else(|| {
@@ -885,19 +896,35 @@ fn prepare_approval<'a>(
         )));
     };
 
-    let bytes = read_image(&output_png)?.ok_or_else(|| {
-        DevError::Verify(format!(
-            "no output.png for snapshot '{}'. Rerun it before approval.",
-            snapshot.id
-        ))
-    })?;
+    let output_png =
+        snapshot_artifacts(project_root, &result.run_id, &snapshot.id).join(OUTPUT_PNG);
+    let (bytes, path) = if let Some(bytes) = read_image_under(project_root, &output_png)? {
+        (bytes, output_png)
+    } else {
+        // Pre-generation renders stored the PNG beside the approved image.
+        // The recorded output digest still has to match the exact bytes.
+        let legacy = snap_dir.join(OUTPUT_PNG);
+        let bytes = read_image_under(project_root, &legacy)?.ok_or_else(|| {
+            DevError::Verify(format!(
+                "no {OUTPUT_PNG} for snapshot '{}'. Rerun it before approval.",
+                snapshot.id,
+            ))
+        })?;
+        (bytes, legacy)
+    };
     validate_output(&snapshot.id, render.as_ref(), &bytes)?;
-    let image = compare::decode_png_reader(Cursor::new(bytes), &output_png)?;
+    let image = compare::decode_png_reader(Cursor::new(bytes), &path)?;
+    let baseline_dir = Directory::create(project_root, &snap_dir)?;
+    let layout_path = approved_baseline_path(project_root, &snapshot.id);
+    let approved_name = layout_path
+        .file_name()
+        .ok_or_else(|| DevError::Internal("invalid sluggrs approval path".into()))?;
+    let approved_png = baseline_dir.access().join(approved_name);
     let bytes = encode_approval(&snapshot.id, commit, &image, Some(input_digest))?;
     if !paths.insert(approval_destination(&approved_png)?) {
         return Err(DevError::Verify(format!(
             "multiple snapshots share the approval destination {}",
-            output::path(&approved_png)
+            output::path(&layout_path)
         )));
     }
 
@@ -913,7 +940,7 @@ fn prepare_approval<'a>(
     let mut staged = crate::atomic_write::Staged::stable(
         console,
         &approved_png,
-        crate::atomic_write::Leaf::FollowExisting,
+        crate::atomic_write::Leaf::RefuseSymlink,
     )?;
     staged.file().write_all(&bytes)?;
     Ok(StagedApproval {
@@ -946,7 +973,7 @@ pub(crate) fn status(
             console,
             snapshot,
             policy.regression_tolerance,
-            &approved_baseline_path(project_root, &snapshot.id),
+            project_root,
             &db,
         )?;
     }
@@ -958,10 +985,11 @@ fn print_snapshot_status(
     console: &ConsoleSession,
     snapshot: &SluggrsSnapshot,
     regression_tolerance: f64,
-    approved_png: &Path,
+    project_root: &Path,
     db: &SnapshotDb,
 ) -> Result<(), DevError> {
-    let baseline = read_baseline(db, &snapshot.id, approved_png);
+    let approved_png = approved_baseline_path(project_root, &snapshot.id);
+    let baseline = read_baseline(db, &snapshot.id, project_root, &approved_png);
     let score = baseline
         .as_ref()
         .ok()
@@ -1146,10 +1174,12 @@ mod tests {
         let bytes = encode_approval("snapshot", "commit", &image, None).unwrap();
         std::fs::write(&path, &bytes).unwrap();
 
-        let (decoded, score) = read_baseline(&db, "snapshot", &path).unwrap().unwrap();
+        let (decoded, score) = read_baseline(&db, "snapshot", &dir, &path)
+            .unwrap()
+            .unwrap();
         assert_eq!(decoded.rgba, image.rgba);
         assert_eq!(score, 0.0);
-        assert!(read_baseline(&db, "different-snapshot", &path).is_err());
+        assert!(read_baseline(&db, "different-snapshot", &dir, &path).is_err());
 
         // Removing IEND leaves enough data to decode the pixels. It still
         // fails the full validation used before scoring or approval.
@@ -1167,25 +1197,25 @@ mod tests {
         let image = one_pixel_image();
 
         for id in ["pending", "from-git"] {
-            assert!(read_baseline(&db, id, &path).unwrap().is_none());
+            assert!(read_baseline(&db, id, &dir, &path).unwrap().is_none());
             std::fs::write(&path, encode_approval(id, "commit", &image, None).unwrap()).unwrap();
 
             // Reading through list or status does not record publication.
-            assert!(read_baseline(&db, id, &path).unwrap().is_some());
+            assert!(read_baseline(&db, id, &dir, &path).unwrap().is_some());
             assert_eq!(db.baseline(id, None).unwrap(), SnapshotBaseline::Missing);
-            assert!(read_baseline_for_run(console, &db, "wrong-id", &path).is_err());
+            assert!(read_baseline_for_run(console, &db, "wrong-id", &dir, &path).is_err());
             assert_eq!(
                 db.baseline("wrong-id", None).unwrap(),
                 SnapshotBaseline::Missing
             );
             assert!(
-                read_baseline_for_run(console, &db, id, &path)
+                read_baseline_for_run(console, &db, id, &dir, &path)
                     .unwrap()
                     .is_some()
             );
 
             std::fs::remove_file(&path).unwrap();
-            assert!(read_baseline(&db, id, &path).is_err());
+            assert!(read_baseline(&db, id, &dir, &path).is_err());
         }
     }
 
@@ -1214,7 +1244,7 @@ mod tests {
             writer.finish().unwrap();
             std::fs::write(&path, bytes).unwrap();
 
-            let (image, score) = read_baseline_for_run(console, &db, "snapshot", &path)
+            let (image, score) = read_baseline_for_run(console, &db, "snapshot", &dir, &path)
                 .unwrap()
                 .unwrap();
             assert_eq!(image.rgba[0], gray);

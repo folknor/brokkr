@@ -60,25 +60,11 @@ The dashboards' baseline reader now reopens a missing PNG once after SQLite conf
 Enforcement: versioned producer receipts (litehtml-rs#2 and the sluggrs snapshot example), and a single published generation for sluggrs baselines.
 Reported by: visual-projects.
 
-## STORE-037 - Visual artifacts live in project fixture trees by convention
-
-Sites: `src/litehtml/cmd.rs`, `src/sluggrs/cmd.rs`, `src/atomic_write.rs`, `../litehtml-rs/.gitignore`, `../sluggrs/.gitignore`.
-Litehtml spells `fixtures`, `pipeline.png`, `pipeline.json`, `diff.png` and the offender path in deletion, checks, scoring, capture and diagnostics, and the sibling renderer owns two output names. Sluggrs shares its approved path but repeats `output.png`. Consumer ignore rules keep generated files out of commits. Directory symlinks can send operations outside the tree, and the staging and replacement paths resolve file symlinks. `exists()` turns inspection errors into absence. Stale-file removal and `offenders.txt` writes abort the run while per-fixture failures don't, removing an empty offender list discards permission errors, and failed capture stages survive until retry.
-Enforcement: pipeline output, diffs, offenders and staging in a `ProjectState` generation directory, a brokkr reference store, directory capabilities, and typed run versus item failures.
-Reported by: visual-projects.
-
 ## STORE-039 - The litehtml layout contract spans Rust, JS and the sibling
 
 Sites: `src/litehtml/compare.rs`, `src/litehtml/capture.js`, `../litehtml-rs/src/style.rs`, `../litehtml-rs/src/lib.rs`, `src/litehtml/db.rs`, `src/config_parts/project_config/litehtml.rs`, `src/visual/compare.rs`.
 The scorer and litehtml-rs have matching inline-tag sets today, and prepare adds `br` and `img`. The test checks the local superset by scraping JS and never runs the sibling. The DOM path delimiter, sibling indexing, JSON fields and precision are cross-process contracts. JS `Math.round` and Rust `round` disagree at negative halves, and the `0.05px` cutoff depends on Chrome's `0.1px` quantum. Width goes consistently to Chrome and the pipeline, but neither the producer's viewport nor sluggrs' output dimensions are checked, and the pixel comparator pads mismatched images into a plausible score. Viewport height, scale, fonts, media and browser build are inputs too. The `800px` historical fallback is a data-format fact.
 Enforcement: a generated schema and vocabulary, producer-to-consumer golden cases, a producer receipt with dimension validation, and migration fixtures for the fallback. Producer side filed as litehtml-rs#2.
-Reported by: visual-projects.
-
-## STORE-042 - The Node runtime has spread install and launch policy
-
-Sites: `src/litehtml/cmd.rs`, `scripts/litehtml-prepare/package.json`, `src/cli/visibility.rs`, `src/env.rs`, `src/clean.rs`, `src/user_dirs.rs`.
-`PUPPETEER_CACHE_DIR` and `puppeteer` are restated by install, capture and the recovery command. Only package install sets `PUPPETEER_SKIP_DOWNLOAD`. Children inherit the environment, run in the project cwd and find `node` and `pnpm` on PATH. The cache key excludes Node, pnpm, platform, architecture and browser executable, and the package declares neither engines nor a pnpm version. The package and browser installers hold separate unbounded blocking locks across 600 s child runs. A ready marker plus a directory counts as installed, so a deleted browser causes repeated failures without repair. Failed cleanup is ignored. `html-extract` and `outline` use the cache without the global lock while `clean` can delete a stale key, and cache enumeration drops read errors. A relative HOME gives a relative cache path that Rust and Node resolve against different cwds. The pnpm content store is the ordinary user store.
-Enforcement: one resolved Node and browser toolchain passed to every stage, a cache owner with per-key leases, deadlines and verified publication, and the pnpm store under a brokkr cache.
 Reported by: visual-projects.
 
 ## STORE-043 - Visual child work is bounded per step only

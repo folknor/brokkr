@@ -13,9 +13,9 @@ litehtml` or `brokkr sluggrs` namespace. The shared visual testing commands
 or sluggrs based on the detected project. The generic cargo single-test
 runner is `brokkr test` (`brokkr man test`), not a visual command.
 
-`visual`, `approve` and `prepare` follow the brokkr command lock policy: they
-wait for the lock while building or changing visual baselines. `list`,
-`report` and `visual-status` don't take the command lock.
+`visual`, `approve`, `prepare`, `html-extract` and `outline` hold the global
+command lock for their runs. `list`, `report` and `visual-status` read without
+taking the lock.
 
 If Chrome reference capture or sluggrs approval reports a busy staging file,
 retry the command after the writer exits. A retry can reclaim a staging file
@@ -53,9 +53,11 @@ fix: restore the reference, or `--recapture`. The approved numbers were
 measured against the reference that is there, and recapturing it silently
 would swap the baseline's ground truth.
 
-Each run deletes the previous `pipeline.png` and `pipeline.json` (sluggrs:
-`output.png`) before rendering. A pipeline that stops writing one is an
-`ERROR`, not a comparison against last run's file.
+Each run writes into `.brokkr/litehtml-runs/RUN/ID/` or
+`.brokkr/sluggrs-runs/RUN/ID/`, where `RUN` is the full run UUID. Look there
+for the renderer output and `diff.png`. A missing or unreadable output
+produces an `ERROR` for that item. A failure to open the shared run
+directory or write a database result ends the command.
 
 A capture, pipeline or comparison failure is one `ERROR` row with the reason
 printed, and the run continues with the next fixture. That includes a
@@ -112,10 +114,8 @@ rather than looking like drift across all fixtures at once. brokkr adds the
 reference id to the sidecar and uses it as the reference's commit marker
 (see Chrome reference).
 
-The pinned Puppeteer package and its matching Chrome build are installed in
-the per-user script cache. If Chrome is missing, the error prints
-`PUPPETEER_CACHE_DIR=puppeteer pnpm exec puppeteer browsers install chrome`
-and the cache directory to run it from.
+Brokkr installs and verifies the pinned Puppeteer runtime before capture.
+See `brokkr man litehtml` for runtime requirements and cache repair.
 
 ## list
 
@@ -203,16 +203,17 @@ An `ERROR` last run records no width and is shown as it is.
 ## Chrome reference
 
 In litehtml, a fixture's reference consists of `chrome.png`, `chrome.json`
-and `chrome.meta.json` in `fixtures/ID/`. A run requires a usable reference
-whose recorded viewport width matches the fixture's `viewport_width`.
-See `brokkr man litehtml` for the width setting.
+and `chrome.meta.json` in `.brokkr/litehtml-references/ID/`. If that directory
+is absent, brokkr reads any existing reference in `fixtures/ID/`.
+A run requires a usable reference whose recorded viewport width matches
+the fixture's `viewport_width`. See `brokkr man litehtml` for the width setting.
 
 brokkr renders the pipeline at that same width. The pixel diff pads the
 smaller image, so mismatched viewports could otherwise produce a score.
 
-brokkr captures in `.brokkr/litehtml-capture/ID/` and copies the replacement
-files into private staging files beside their destinations. It checks the
-viewport width, decodes the PNG and validates the layout before removing the
+Brokkr captures in the fixture's run directory and clears the capture
+staging after the attempt. It copies the replacement files into private
+staging files beside their destinations. It checks the viewport width, decodes the PNG and validates the layout before removing the
 published sidecar. It then replaces the PNG and layout and installs the new
 sidecar last. Replacements carry over the existing regular files' permission
 bits, and new files get the directory's ordinary creation permissions.
@@ -225,8 +226,8 @@ interval during an active publication.
 
 Older sidecars without digests remain usable if their artifacts validate.
 Capturing again records digests. A usable sidecar without a reference id
-gets an id and digests on the fixture's next run. A sidecar with an id field
-requires a nonempty string. The sidecar and both artifacts must resolve to
+is copied into the reference store with an id and digests on the fixture's
+next run. An id field must be a nonempty string. The sidecar and both artifacts must resolve to
 regular files. The sidecar can be up to 1 MiB, as read and as brokkr
 rewrites it; a larger one is unusable, and adding an id to one that would
 outgrow the limit fails before the published sidecar is touched.
@@ -329,22 +330,15 @@ tags and paths, so brokkr uses the tag to identify possible folds among
 Chrome-only boxes. Matched inline boxes, including `display:inline-block`
 links, still go through geometry comparison.
 
-brokkr writes every scored mismatch to `fixtures/ID/offenders.txt`. Missing
-boxes come first, then geometry mismatches by largest absolute delta. Ties
-sort by path. Geometry deltas are pipeline minus reference. The highest-ranked
+Brokkr writes scored mismatches to `offenders.txt` in the fixture's run
+directory. Missing boxes come first, then geometry mismatches by largest
+absolute delta. Ties sort by path. Geometry deltas are pipeline minus reference. The highest-ranked
 offenders, up to
 `[litehtml] offender_print_limit` (default 10), print below the fixture's row
 when its status is `FAIL_THRESHOLD` or `REGRESSION`.
 
-brokkr removes the previous list when a fixture scores with no offenders or
-records an `ERROR`. If removal fails, brokkr warns and keeps the fixture's
-result. A `PASS` can still list mismatches within the fixture's overall score
-thresholds.
-
-The consumer repo should gitignore `fixtures/*/offenders.txt` (litehtml-rs
-does) alongside the other run artifacts. Rewriting or deleting a tracked
-offender list would dirty the tree and block `approve`'s clean-tree check.
-Git already treats ignored files as clean, so the check needs no exemption.
+Only a generation with scored mismatches gets a list. A `PASS` can list
+mismatches within the fixture's overall score thresholds.
 
 ## Statuses
 

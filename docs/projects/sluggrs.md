@@ -46,10 +46,11 @@ artifact directory, before a visual command runs.
 
 ## Snapshot outputs
 
-sluggrs writes rendered output to `snapshots/ID/output.png` and compares it
-with `approved.png`. Approval requires the output bytes and render inputs
-from the latest completed result. See `brokkr man visual approve` for when
-to rerun `visual` before approving.
+Brokkr writes rendered output to `.brokkr/sluggrs-runs/RUN/ID/output.png`
+and compares it with `snapshots/ID/approved.png`. Approval checks the bytes
+and render inputs from the latest completed result. Brokkr can use a legacy
+`snapshots/ID/output.png` if its bytes match that result. See
+`brokkr man visual approve` for when to rerun `visual` before approving.
 
 New approvals store the rendered pixels and their approval record in
 `approved.png`. Commit that image to share the baseline. Existing approved
