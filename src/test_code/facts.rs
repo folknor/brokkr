@@ -8,7 +8,8 @@
 //! (test-only, dead in test builds) and resolution `Entry` (directory plus
 //! pending non-mod-rs stem). It yields module and literal-`include!` edges,
 //! masked and test-dead spans, bare-`#[test]` spans and their shadowing
-//! sites, refusals and tripwire evidence.
+//! sites, refusals and tripwire evidence. The graph checks token nesting
+//! before parsing or traversing a source file.
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -124,6 +125,38 @@ pub(super) struct Context {
     pub(super) dead: bool,
 }
 
+/// Bound recursion before handing external input to syn and its visitor.
+pub(super) fn check_nesting(src: &str) -> Result<(), String> {
+    use ra_ap_rustc_lexer::TokenKind as K;
+    let mut runs = vec![0usize];
+    for token in ra_ap_rustc_lexer::tokenize(src, ra_ap_rustc_lexer::FrontmatterAllowed::No) {
+        let can_close = runs.len() > 1;
+        let Some(run) = runs.last_mut() else { break };
+        match token.kind {
+            K::OpenParen | K::OpenBrace | K::OpenBracket => {
+                *run += 1;
+                runs.push(0);
+            }
+            K::CloseParen | K::CloseBrace | K::CloseBracket if can_close => {
+                runs.pop();
+                // A brace normally closes an item or block statement.
+                if token.kind == K::CloseBrace
+                    && let Some(run) = runs.last_mut()
+                {
+                    *run = 0;
+                }
+            }
+            K::Comma | K::Semi => *run = 0,
+            K::Whitespace | K::LineComment { .. } | K::BlockComment { .. } => {}
+            _ => *run += 1,
+        }
+        if runs.len() > 65 || runs.last().is_some_and(|&run| run > 512) {
+            return Err("exceeds the Rust source nesting or token-run limit".into());
+        }
+    }
+    Ok(())
+}
+
 /// Analyze `src` under `entry` and the inherited `context`. An `Err` is a
 /// parse failure, described with its position.
 pub(super) fn analyze(
@@ -216,11 +249,11 @@ impl Collector {
     }
 
     fn file(&mut self, file: &syn::File, len: usize) {
-        if cfg::absent_without_test(&file.attrs) && !self.test {
+        if cfg::absent(&file.attrs, false) && !self.test {
             self.facts.masks.push(self.origin..len);
             self.test = true;
         }
-        if cfg::absent_with_test(&file.attrs) && !self.dead {
+        if cfg::absent(&file.attrs, true) && !self.dead {
             self.facts.dead.push(self.origin..len);
             self.dead = true;
         }
@@ -233,12 +266,12 @@ impl Collector {
     /// from test builds, recording its whole span (attributes included) when
     /// they do.
     fn attributed(&mut self, attrs: &[Attribute], span: Span, f: impl FnOnce(&mut Self)) {
-        let absent = cfg::absent_without_test(attrs);
+        let absent = cfg::absent(attrs, false);
         if absent && !self.test {
             let bytes = self.bytes(span);
             self.facts.masks.push(bytes);
         }
-        let dead = cfg::absent_with_test(attrs);
+        let dead = cfg::absent(attrs, true);
         if dead && !self.dead {
             let bytes = self.bytes(span);
             self.facts.dead.push(bytes);
@@ -284,6 +317,9 @@ impl Collector {
                 s.stem = saved_stem;
                 return;
             }
+            // A plain path and a conditional path can both be active;
+            // rustc uses attribute order. Keep both candidates in that case.
+            let ordinary = path.is_none();
             let target = match path {
                 Some(p) => Target::Explicit(s.dir.join(p)),
                 None => Target::Ordinary {
@@ -293,8 +329,15 @@ impl Collector {
             };
             // An alternative every test build selects replaces the default
             // path there, so the default is dead in test builds.
-            let replaced = conditional.iter().any(|alt| alt.always_in_test);
-            s.edge(target, s.test, s.dead || replaced, false);
+            let replaced = ordinary && conditional.iter().any(|alt| alt.always_in_test);
+            let replaced_in_production =
+                ordinary && conditional.iter().any(|alt| alt.always_in_production);
+            s.edge(
+                target,
+                s.test || replaced_in_production,
+                s.dead || replaced,
+                false,
+            );
             for alt in conditional {
                 s.edge(
                     Target::Explicit(s.dir.join(alt.path)),
@@ -439,7 +482,7 @@ impl Collector {
     }
 
     fn function(&mut self, item: &Item, f: &syn::ItemFn) {
-        let bare = !self.test && is_bare_test(&f.attrs) && !cfg::absent_without_test(&f.attrs);
+        let bare = !self.test && is_bare_test(&f.attrs) && !cfg::absent(&f.attrs, false);
         if bare {
             let bytes = self.bytes(item.span());
             self.facts.bare_tests.push(bytes);

@@ -94,13 +94,6 @@ Reported by: process-and-reservations, bench.
 
 ## Test runner
 
-## PROC-052 - The test-code classifier is a second module and cfg interpreter
-
-Sites: `src/test_code/graph.rs`, `src/test_code/cfg.rs`, `src/test_code/facts.rs`, `src/textlint.rs`.
-`Reader` injects text, but module existence, canonicalisation and ambiguity checks hit the live filesystem, so reachability and masks can come from different observations. Any canonicalisation error counts as absent, test-context read failures vanish, and standalone read or parse errors give empty masks, which can leave an `only` rule with nothing selected and no cause. It walks literal `#[path]` and `include!` edges outside the checkout, disables bare `#[test]` proofs globally on any shadowing, ignores `cfg_attr`-introduced cfg for production absence, and has no visit, byte or nesting budget.
-Enforcement: one immutable source graph through an injected resolver with absent, unreadable, unsupported and parsed states, bounded traversal, and differential fixtures against rustc.
-Reported by: test-runner, convention-gates.
-
 ## Convention gates
 
 ## PROC-054 - Gate inputs come from different observations of the tree
@@ -109,12 +102,5 @@ Sites: `src/scope.rs`, `src/check_cmd/phase.rs`, `src/gremlins.rs`, `src/git/tre
 Planning reads Git status, `TreeSnapshot` lists files and reads status again, presence is uncached and bytes are read lazily, with canonicalisation on each read or write. An editor or retargeted symlink can change what later gates see, and a changed tree can be scanned under an earlier prose-only decision. Canonical keys leave hard links as separate entries. The cache holds one mutex over blocking reads and writes, accepts absolute paths, follows symlinks and retains everything with no byte budget. Markdown can be compiled into rustdoc or man pages, which the prose shortcut ignores.
 Enforcement: one invocation inventory with a content-consistency contract, per-file loading with bounded storage, and blocking I/O outside the cache lock.
 Reported by: convention-gates, config-cli-startup.
-
-## PROC-057 - Textlint has three matching paths with overlapping policy
-
-Sites: `src/textlint.rs`, `src/lex.rs`, `src/config_parts/schema.rs`, `src/config_parts/parser.rs`, `docs/commands/check.md`.
-Line and joined-import matches rescan a prefix for positional preconditions, though the module says they don't. Joined imports apply `except` to reconstructed text and can consume lines past `skip_after`, while multiline stops at the cut. The test-code path checks a lowercase `.rs`, but masking and import reconstruction run on any selected text, Markdown included. The lexer sees `use` inside macro input, and `in_toml_section` cuts at the first `#`. Import validation uses one sample (`use a::b;`) as proof that a rule can never fire, and an empty `allow_marker` suppresses every match. `scanned` counts files before any rule admits a position. `must_scan` can admit a region line with no text and says "not a tracked file" for untracked ones. `TextlintRule` carries authored fields plus an optional compiled copy that runtime trusts. Preset and mergeable field lists are kept apart from the schema, and a malformed later preset list can be discarded. Coordinate maps are built three times. Findings, admission sets, bytes and masks are all retained, the regex iterator is quadratic in the worst case, and context windows can rescan large spans. The `dataset-defaults-have-one-owner` rule matches quoted literals in `region = "code"`, where textlint blanks literals, and points to defaults `cli/schema.rs` no longer declares. `skip_test` aliases `test_code`, `except_above` and `require_above` (and the below pair) mean the same thing, and the local config doesn't use `require_live_paths` or `must_scan`.
-Enforcement: typed source spans adjudicated by one policy, language classification for files, immutable executable rules built from the authored schema, scan budgets with an incomplete verdict, and a violating fixture for every ownership rule.
-Reported by: convention-gates, config-cli-startup, visual-projects.
 
 ## Serve

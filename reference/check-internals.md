@@ -6,6 +6,7 @@ and its siblings `check.test-lanes.md`, `check.hygiene.md` and `test.md`. The
 config schema lives in `docs/brokkr.toml.md`, `docs/brokkr.toml.conventions.md`
 and `docs/brokkr.toml.sweeps.md`. The sections cover, in order:
 
+- **Textlint source and match policy**: source observations and scan limits
 - **Invocation selection**: which lanes each phase attempts
 - **Time ceilings**: the per-test cap and the clocks behind it
 - **Strays** and **The rustc guard**: process hygiene around the lock
@@ -15,6 +16,38 @@ and `docs/brokkr.toml.sweeps.md`. The sections cover, in order:
 - **The test phase**: lint injection, the failure list and failure reports,
   lanes, the plan and execution accounting
 - **Parallel allocator rationale**: why the allocator weighs what it does
+
+## Textlint source and match policy
+
+The executable textlint rule and its authored form are immutable together.
+The authored schema declares which preset fields concatenate. Deserialization
+runs after preset precedence so overridden malformed values retain their
+established behavior. The legacy test scope alias and the four context-window
+names keep their existing meanings.
+
+The injected test-code resolver supplies absent, unreadable, unsupported or
+present source observations. The graph caches by path, and the tree snapshot
+supplies bytes by resolved identity. Each traversal uses the frozen
+observations, including alternative walks for a shadowed test attribute.
+Both walks and final verdicts count against the graph budget. Within a
+crate, resolving an exact macro binding would require rustc expansion and
+name resolution, so any plausible shadowing site vetoes the bare attribute
+proof for that crate. Differential depfile fixtures check the supported
+module and include rules against rustc with and without the test harness.
+
+The matcher indexes physical lines once. Joined imports report byte spans
+in that source, and multiline uses a projected line map for newline folding
+and region masking. All three modes share admission, context windows and
+reporting. Joined exceptions keep their reconstructed input. The lexical
+import mode accepts import-shaped macro input to cover imports emitted by
+macros. Lexical scopes remain available for Rust snippets in other selected
+files. Structural test-code scoping uses the Rust extension.
+
+The matcher holds the current file's masks and one rule's context index.
+The scan retains only admitted sentinel paths and bounded findings. The
+input budget counts selected bytes, and the search budget charges linear
+passes and the remaining bounded input of each multiline search. A limit
+yields an incomplete result so partial findings cannot certify the phase.
 
 ## Invocation selection
 
@@ -1501,6 +1534,10 @@ caps, and script budgets at call sites covered by the index.
 | Script check diagnostic width | 240 chars | Fixed | `src/script_check.rs` |
 | Textlint diagnostic excerpt cap | 200 chars | Fixed | `src/textlint.rs` |
 | Textlint binary prefix probe | 8000 bytes | Fixed | `src/textlint.rs` |
+| Textlint per-file source limit | 4194304 bytes | Fixed | `src/textlint.rs` |
+| Textlint aggregate selected source limit | 134217728 bytes | Fixed | `src/textlint.rs` |
+| Textlint search and projection work limit, in input byte visits | 3221225472 bytes | Fixed | `src/textlint.rs` |
+| Textlint retained finding limit | 20000 | Fixed | `src/textlint.rs` |
 | Minimum Cargo minor version for cross-target doctests | 89 | Fixed | `src/target_platform.rs` |
 | Lock acquisition poll | 100 ms | Fixed | `src/lock/hold_protocol.rs` |
 | Compile lease drain budget | 120s | Fixed | `src/lock/hold_protocol.rs` |

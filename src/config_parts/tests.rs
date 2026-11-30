@@ -102,13 +102,13 @@ mod tests {
             .collect();
         // `skip_test` is the legacy spelling of `test_code`, rewritten before
         // the rule deserializes, so the rule itself has no such field.
-        let preset_fields: std::collections::BTreeSet<String> = TEXTLINT_PRESET_FIELDS
-            .iter()
-            .filter(|field| **field != "skip_test")
-            .map(|field| (*field).to_owned())
-            .collect();
-
-        assert_eq!(preset_fields, rule_fields);
+        assert_eq!(textlint_preset_field("skip_test"), textlint_preset_field("test_code"));
+        assert!(rule_fields.iter().all(|field| matches!(
+            textlint_preset_field(field),
+            Some(TextlintPresetField::List | TextlintPresetField::Scalar)
+        )));
+        assert_eq!(textlint_preset_field("paths"), Some(TextlintPresetField::List));
+        assert_eq!(textlint_preset_field("must_scan"), Some(TextlintPresetField::Scalar));
     }
 
     #[test]
@@ -710,6 +710,31 @@ preset = ["a", "b"]
             rules[0].paths,
             vec!["a/**".to_owned(), "b/**".to_owned(), "own/**".to_owned()]
         );
+    }
+
+    #[test]
+    fn textlint_keeps_array_precedence_over_malformed_preset_lists() {
+        let rules = textlint_of(r#"
+[textlint_preset.array]
+paths = ["src/**"]
+
+[textlint_preset.scalar]
+paths = "unused when an array supplies paths"
+
+[[textlint]]
+name = "array first"
+pattern = "p"
+message = "m"
+preset = ["array", "scalar"]
+
+[[textlint]]
+name = "array last"
+pattern = "p"
+message = "m"
+preset = ["scalar", "array"]
+"#).unwrap();
+        assert_eq!(rules[0].paths, ["src/**"]);
+        assert_eq!(rules[1].paths, ["src/**"]);
     }
 
     #[test]

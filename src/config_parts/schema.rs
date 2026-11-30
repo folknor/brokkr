@@ -752,88 +752,106 @@ pub struct ScriptCheck {
     pub note: Option<String>,
 }
 
-/// One `[[textlint]]` rule: forbid a regex `pattern` on lines of files matching
-/// `paths`, with bounded predicates and inline/regex exceptions. See
-/// [`crate::textlint`].
-///
-/// Every field but `name`/`pattern`/`message` can also come from a shared
-/// `[textlint_preset.<name>]` block named by the rule's `preset` key - a
-/// parse-time merge, so by the time this struct exists the preset is already
-/// folded in and there is no runtime notion of a preset.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct TextlintRule {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextlintPresetField {
+    Identity,
+    List,
+    Scalar,
+}
+
+macro_rules! textlint_schema {
+    ($($(#[$meta:meta])* $kind:ident $field:ident: $ty:ty,)*) => {
+        /// The authored representation after applying presets.
+        #[derive(Debug, Clone, Deserialize, Serialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct AuthoredTextlintRule {
+            $($(#[$meta])* pub $field: $ty,)*
+        }
+
+        fn textlint_preset_field(key: &str) -> Option<TextlintPresetField> {
+            match key {
+                $(stringify!($field) => Some(TextlintPresetField::$kind),)*
+                // The parser normalizes the legacy spelling after precedence.
+                "skip_test" => Some(TextlintPresetField::Scalar),
+                _ => None,
+            }
+        }
+    };
+}
+
+textlint_schema! {
     /// Human label surfaced in violation output.
-    pub name: String,
+    Identity name: String,
     /// The forbidden pattern (a linear-time `regex`). A match is a violation.
-    pub pattern: String,
+    Identity pattern: String,
     /// Globs for the files this rule scans.
-    pub paths: Vec<String>,
+    List paths: Vec<String>,
     /// Globs for files excused from this rule (checked after `paths`). Use it
     /// to skip docs that deliberately show the forbidden pattern, e.g. a style
     /// guide. Empty by default.
     #[serde(default)]
-    pub exclude: Vec<String>,
+    List exclude: Vec<String>,
     /// Message shown for each violation.
-    pub message: String,
+    Identity message: String,
     /// Inline escape hatch: a line containing this literal substring (typically
     /// an author's `// allow-...` comment) is skipped. Optional.
     #[serde(default)]
-    pub allow_marker: Option<String>,
+    Scalar allow_marker: Option<String>,
     /// Widen `allow_marker` to also suppress a match when the marker appears on
     /// one of the N lines *above* it (0 = same line only, the default). For
     /// markers a rustfmt-wrapped construct pushes off the offending line, e.g.
     /// `// log-period-ok` within 3 lines. Requires `allow_marker`.
     #[serde(default)]
-    pub allow_marker_above: usize,
+    Scalar allow_marker_above: usize,
     /// Lines matching any of these regexes are exempt. Optional.
     #[serde(default)]
-    pub except: Vec<String>,
+    List except: Vec<String>,
     /// Region predicate: only consider lines while the last-seen TOML section
     /// header (`[section]`) equals this. Optional; for `Cargo.toml` rules.
     #[serde(default)]
-    pub in_toml_section: Option<String>,
+    Scalar in_toml_section: Option<String>,
     /// Line predicate: only consider markdown table rows (trimmed line starts
     /// with `|`). Off by default.
     #[serde(default)]
-    pub table_row_only: bool,
+    Scalar table_row_only: bool,
     /// Region predicate: once a line in a file matches this regex, every
     /// *following* line in that file is exempt (the matching line itself is
     /// still checked). Expresses "ignore everything after `#[cfg(test)]`" for
     /// rules that should not fire inside test modules. Optional.
     #[serde(default)]
-    pub skip_after: Option<String>,
+    Scalar skip_after: Option<String>,
     /// File-scope precondition: the rule only fires in files where at least one
     /// line matches this regex. Expresses "flag bare `Instant::now()` only in
     /// files that import `Instant`" - a cheap stand-in for import-awareness.
     /// Optional.
     #[serde(default)]
-    pub only_if_file_matches: Option<String>,
+    Scalar only_if_file_matches: Option<String>,
     /// Restrict `only_if_file_matches` to lines at or above each candidate match
     /// (mirroring the upstream hook's `sed -n "1,<line>p"`), instead of scanning
-    /// the whole file. The precondition is then evaluated per match: an import
+    /// the whole file. A match must start on or below the first such line: an import
     /// that only appears *below* the match line - e.g. a `use tokio::net::...`
     /// inside a test module further down - no longer arms the rule for correct
     /// production code above it. Requires `only_if_file_matches`. Off by default
     /// (whole-file scan).
     #[serde(default)]
-    pub only_if_file_matches_above: bool,
+    Scalar only_if_file_matches_above: bool,
     /// Lexical region the `pattern` is scoped to: `code`, `string`, or
-    /// `comment`. Rust files only (tokenized by `crate::lex`). Off = match
-    /// the whole line. `code` never flags a pattern quoted in a comment/string;
+    /// `comment`. Tokenized with Rust syntax, including selected snippets in
+    /// text files. Off = match the whole line. `code` never flags a pattern quoted in a comment/string;
     /// `string` targets message text (e.g. a `", got"` phrasing rule). Only
     /// `pattern` is scoped - `allow_marker`, `except`, and the reported line
     /// stay the physical line. Optional.
     #[serde(default)]
-    pub region: Option<String>,
+    Scalar region: Option<String>,
     /// Match `pattern` against whole `use ...;` statements instead of physical
     /// lines: a rustfmt-wrapped import is reconstructed onto one line (comments
     /// stripped) before matching, so patterns like `use tracing::.*warn` catch
     /// a multi-line `use` block. The violation is reported at the `use` line,
     /// and `allow_marker` matches on any physical line of the statement.
-    /// Rust-only. Off by default.
+    /// Reads import-shaped Rust tokens, including in selected snippets.
+    /// Off by default.
     #[serde(default)]
-    pub join_wrapped_use: bool,
+    Scalar join_wrapped_use: bool,
     /// Match `pattern` against the whole file instead of each physical line,
     /// so `\s` and negated classes cross line breaks (a rustfmt-wrapped call).
     /// `^` and `$` still mean line start and end, CRLF reads as LF, and a
@@ -843,7 +861,7 @@ pub struct TextlintRule {
     /// Refused beside `join_wrapped_use`, `table_row_only` and
     /// `in_toml_section`. Off by default.
     #[serde(default)]
-    pub multiline: bool,
+    Scalar multiline: bool,
     /// Context gate: suppress the match iff `pattern` is found within `lines`
     /// physical lines *above* it (excluding the match line, clamped at the file
     /// top). All four gates have the same behavior: the match is suppressed iff
@@ -852,21 +870,21 @@ pub struct TextlintRule {
     /// is a preceding `#[cfg(...)]` attribute exempting the site - write the
     /// pattern fragment-tolerant so a rustfmt-wrapped attribute still matches.
     #[serde(default)]
-    pub except_above: Option<ContextWindow>,
+    Scalar except_above: Option<ContextWindow>,
     /// Context gate: suppress the match iff `pattern` is found within `lines`
     /// physical lines *below* it (excluding the match line, clamped at the file
     /// bottom). All four gates have the same behavior: the match is suppressed
     /// iff the pattern is found in the window; the names differ only to document
     /// intent. Reads raw physical text (no region/join). Optional.
     #[serde(default)]
-    pub except_below: Option<ContextWindow>,
+    Scalar except_below: Option<ContextWindow>,
     /// Context gate: suppress the match iff `pattern` is found within `lines`
     /// physical lines *above* it (excluding the match line, clamped at the file
     /// top). All four gates have the same behavior: the match is suppressed iff
     /// the pattern is found in the window; the names differ only to document
     /// intent. Reads raw physical text (no region/join). Optional.
     #[serde(default)]
-    pub require_above: Option<ContextWindow>,
+    Scalar require_above: Option<ContextWindow>,
     /// Context gate: suppress the match iff `pattern` is found within `lines`
     /// physical lines *below* it (excluding the match line, clamped at the file
     /// bottom). All four gates have the same behavior: the match is suppressed
@@ -875,7 +893,7 @@ pub struct TextlintRule {
     /// is a required token that must follow the match (e.g. `biased;` inside a
     /// `tokio::select!` block), a violation unless it appears in the window.
     #[serde(default)]
-    pub require_below: Option<ContextWindow>,
+    Scalar require_below: Option<ContextWindow>,
     /// Which Rust code `pattern` sees, by the test-code classifier
     /// (`crate::test_code`). `skip` blanks bytes proven absent from every
     /// non-test build - out-of-line `#[cfg(test)]` modules and everything below
@@ -887,7 +905,7 @@ pub struct TextlintRule {
     /// source model. The legacy `skip_test = true` is read as `skip` (see
     /// the textlint parser). Defaults to `include`.
     #[serde(default)]
-    pub test_code: TestCode,
+    Scalar test_code: TestCode,
     /// Exact paths (relative to the project root) this rule must actually
     /// scan: each must be a present, readable text file selected by `paths`
     /// and not `exclude`, admitted by `only_if_file_matches`, and - under
@@ -896,7 +914,7 @@ pub struct TextlintRule {
     /// silently stopped covering the files it was written for. Empty by
     /// default.
     #[serde(default)]
-    pub must_scan: Vec<String>,
+    Scalar must_scan: Vec<String>,
     /// Make dead scope a violation of this rule in the textlint phase: every
     /// `paths` glob must select a present file, and `exclude` must leave at
     /// least one of the files `paths` selects. Judged by path over the
@@ -906,11 +924,36 @@ pub struct TextlintRule {
     /// reserve a path that is absent today. Off by default, which leaves dead
     /// scope a `check --audit` finding only.
     #[serde(default)]
-    pub require_live_paths: bool,
-    /// Regexes and globs compiled by config parsing. This execution state is
-    /// skipped by Serde and is not part of the user-facing rule schema.
+    Scalar require_live_paths: bool,
+}
+
+/// A validated textlint rule. Its authored fields and executable form are
+/// immutable together, and serialization uses only the authored fields.
+#[derive(Debug, Clone, Serialize)]
+#[serde(transparent)]
+pub struct TextlintRule {
+    authored: AuthoredTextlintRule,
     #[serde(skip)]
-    pub(crate) compiled: Option<crate::textlint::Compiled>,
+    compiled: crate::textlint::Compiled,
+}
+
+impl TextlintRule {
+    pub(crate) fn new(authored: AuthoredTextlintRule) -> Result<Self, DevError> {
+        let compiled = crate::textlint::compile_rule(&authored)?;
+        Ok(Self { authored, compiled })
+    }
+
+    pub(crate) fn compiled(&self) -> &crate::textlint::Compiled {
+        &self.compiled
+    }
+}
+
+impl std::ops::Deref for TextlintRule {
+    type Target = AuthoredTextlintRule;
+
+    fn deref(&self) -> &Self::Target {
+        &self.authored
+    }
 }
 
 /// A `[[textlint]]` rule's `test_code` scope.

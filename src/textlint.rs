@@ -1,51 +1,14 @@
 //! `[[textlint]]` check: declarative regex rules over selected files.
 //!
-//! The generic engine behind most of nautilus_trader's grep-style convention
-//! hooks: by default, each rule checks a regex `pattern` on lines of files
-//! matching `paths`; `join_wrapped_use` instead checks reconstructed Rust
-//! `use` statements, and `multiline` the whole file through a projected
-//! [`View`] (CRLF folded, `region` blanked, `test_code` and `skip_after`
-//! bounding what a match consumes). Bounded selectors and gates cover rules that need more
-//! than a bare grep:
+//! A rule selects files by path and searches physical lines, reconstructed
+//! imports, or a multiline projection. The matcher uses physical source spans
+//! for position, context gates and diagnostics. Rule patterns operate on the
+//! projection specified by the rule.
 //!
-//! - **file globs** (`paths`, `exclude`) select the files to scan;
-//! - **exception markers** (`allow_marker`, optionally widened with
-//!   `allow_marker_above`) exempt authored lines;
-//! - **line and section predicates** (`table_row_only`, `in_toml_section`) and
-//!   **lexical regions** (`region`) scope where the pattern is considered;
-//! - **file and line preconditions** (`only_if_file_matches`,
-//!   `only_if_file_matches_above`) and **skip boundaries** (`skip_after`) gate
-//!   matches by surrounding file content;
-//! - **regex exceptions** (`except`) and bounded context windows further
-//!   suppress or require nearby text.
-//!
-//! Patterns are compiled with the `regex` engine, which never backtracks:
-//! one search is linear in its haystack. Iterating matches can rescan, so the
-//! worst case is quadratic in the haystack, one line for a line rule and the
-//! whole file for a `multiline` rule. The positional precondition uses a
-//! precomputed first matching line for admission and multiline reporting.
-//! The line and joined `use` passes still scan the prefix up to each match.
-//!
-//! `test_code` scoping goes through `lex::mask_line_by` per rule, composing
-//! with `region`: `skip` blanks test-only bytes, `only` blanks everything
-//! outside the test selection, and an `only` rule refuses a file whose
-//! selection depends on an unresolved bare `#[test]`. `must_scan` admission
-//! counts a file only at an eligible line holding real content, which under
-//! `test_code` is code in scope. The `test_code` classifier runs only when a
-//! rule with a `test_code` scope applies to a tracked `.rs` file.
-//!
-//! `Selection` judges a rule's selectors by path: each `paths` glob's
-//! liveness from `GlobSet::matches` indices, the survivors by the scanner's
-//! own `applies`, presence asked only of matched paths. It is the one
-//! definition behind the audit's textlint findings and behind
-//! `require_live_paths`, whose failures are `DeadScope` entries.
-//!
-//! A classifier failure or refusal is returned in
-//! `TextlintScan::classifier_error`, not as the scan's error. `Withheld`
-//! names the (rule, file) pairs left undecidable: every `test_code` rule's
-//! Rust files on a failure, the named pairs on a refusal. The scan judges
-//! every other pair, and the phase prints those findings, then fails with
-//! that error.
+//! Path audit and require_live_paths use the scanner's path selectors. The
+//! scan counts files only after at least one rule admits content. Classifier
+//! failures withhold dependent pairs and a scan budget can end the remaining
+//! work. In both cases available findings travel with the incomplete verdict.
 
 use crate::output::ConsoleSession;
 use std::collections::{HashMap, HashSet};
@@ -55,9 +18,11 @@ use regex::Regex;
 
 use std::borrow::Cow;
 
-use crate::config::{TestCode, TextlintRule};
+use crate::config::{AuthoredTextlintRule, TestCode, TextlintRule};
 use crate::error::DevError;
 use crate::{globs, lex};
+
+mod matcher;
 
 /// One forbidden-pattern hit.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,6 +99,69 @@ crate::policy::declare! {
         "Textlint diagnostic excerpt cap";
         const BINARY_PROBE: Bytes(usize) = 8000;
         "Textlint binary prefix probe";
+        const MAX_FILE_BYTES: Bytes(usize) = 4 * 1024 * 1024;
+        "Textlint per-file source limit";
+        const MAX_INPUT_BYTES: Bytes(usize) = 128 * 1024 * 1024;
+        "Textlint aggregate selected source limit";
+        const MAX_MATCH_WORK: Bytes(usize) = 3 * 1024 * 1024 * 1024;
+        "Textlint search and projection work limit, in input byte visits";
+        const MAX_FINDINGS: Count(usize) = 20_000;
+        "Textlint retained finding limit";
+    }
+}
+
+#[derive(Debug)]
+enum ScanLimit {
+    Input,
+    Work,
+    Findings,
+}
+
+impl ScanLimit {
+    fn refused(&self, rel: &Path) -> DevError {
+        let reason = match self {
+            Self::Input => "source byte budget exhausted",
+            Self::Work => "matching work budget exhausted",
+            Self::Findings => "finding budget exhausted",
+        };
+        DevError::Refused(format!(
+            "textlint scan incomplete at {}: {reason}",
+            crate::output::path(rel)
+        ))
+    }
+}
+
+struct ScanBudget {
+    input_left: usize,
+    work_left: usize,
+    findings_left: usize,
+}
+
+impl ScanBudget {
+    fn new() -> Self {
+        Self {
+            input_left: MAX_INPUT_BYTES,
+            work_left: MAX_MATCH_WORK,
+            findings_left: MAX_FINDINGS,
+        }
+    }
+
+    fn input(&mut self, bytes: usize) -> Result<(), ScanLimit> {
+        self.input_left = self.input_left.checked_sub(bytes).ok_or(ScanLimit::Input)?;
+        Ok(())
+    }
+
+    fn work(&mut self, bytes: usize) -> Result<(), ScanLimit> {
+        self.work_left = self.work_left.checked_sub(bytes).ok_or(ScanLimit::Work)?;
+        Ok(())
+    }
+
+    fn finding(&mut self) -> Result<(), ScanLimit> {
+        self.findings_left = self
+            .findings_left
+            .checked_sub(1)
+            .ok_or(ScanLimit::Findings)?;
+        Ok(())
     }
 }
 
@@ -150,175 +178,136 @@ fn cap(mut chars: impl Iterator<Item = char>) -> String {
 }
 
 #[allow(clippy::too_many_lines)] // one pass compiling every optional pattern of a rule
-fn compile(rules: &[TextlintRule]) -> Result<Vec<Compiled>, DevError> {
-    let mut out = Vec::with_capacity(rules.len());
-    for rule in rules {
-        let pattern = Regex::new(&rule.pattern).map_err(|e| {
+pub(crate) fn compile_rule(rule: &AuthoredTextlintRule) -> Result<Compiled, DevError> {
+    let pattern = Regex::new(&rule.pattern).map_err(|e| {
+        DevError::Config(format!(
+            "[[textlint]] {:?}: invalid pattern: {e}",
+            rule.name
+        ))
+    })?;
+    let mut except = Vec::with_capacity(rule.except.len());
+    for ex in &rule.except {
+        except.push(Regex::new(ex).map_err(|e| {
             DevError::Config(format!(
-                "[[textlint]] {:?}: invalid pattern: {e}",
+                "[[textlint]] {:?}: invalid except pattern: {e}",
                 rule.name
             ))
-        })?;
-        let mut except = Vec::with_capacity(rule.except.len());
-        for ex in &rule.except {
-            except.push(Regex::new(ex).map_err(|e| {
-                DevError::Config(format!(
-                    "[[textlint]] {:?}: invalid except pattern: {e}",
-                    rule.name
-                ))
-            })?);
-        }
-        // A `join_wrapped_use` rule matches only reconstructed `use ...;`
-        // statements (see `scan_use_statements`). If an `except` pattern exempts
-        // an ordinary `use` line, it exempts the very statements the rule scans,
-        // so the rule can never fire - a silent no-op. That is the fingerprint of
-        // a use-site rule wearing the import-rule flag by mistake (the bug that
-        // let `no-fq-nautilus-types` pass a tree CI then rejected). A rule with a
-        // *specific* except (e.g. `use tracing::info`) does not match the generic
-        // probe and is left alone. Reject the broad form at compile time.
-        if rule.join_wrapped_use
-            && let Some(ex) = except.iter().find(|r| r.is_match("use a::b;"))
-        {
-            return Err(DevError::Config(format!(
-                "[[textlint]] {:?}: join_wrapped_use scans only `use` statements, but the \
-                 except pattern {:?} exempts ordinary `use` lines, so the rule can never fire. \
-                 Drop join_wrapped_use if this is a use-site rule, or narrow the except.",
-                rule.name,
-                ex.as_str(),
-            )));
-        }
-        // The join pass matches whole reconstructed `use` statements, which are
-        // always Rust code - never a markdown table row nor inside a TOML
-        // `[section]`, and region-masking to "code" is a no-op while "string"/
-        // "comment" never matches one. So these line/region predicates cannot
-        // *bound* a join rule; they can only silently make it a no-op. Same
-        // fingerprint as the `except`-eats-`use` footgun above: reject at compile
-        // time rather than drop them mutely (which is what the join pass would).
-        if rule.join_wrapped_use
-            && let Some(field) = join_incompatible_predicate(rule)
-        {
-            return Err(DevError::Config(format!(
-                "[[textlint]] {:?}: {field} cannot combine with join_wrapped_use, which matches \
-                 whole reconstructed `use` statements (always code, never a markdown table row \
-                 or TOML section). The predicate would silently make the rule a no-op; drop it, \
-                 or drop join_wrapped_use.",
-                rule.name,
-            )));
-        }
-        // A whole-file match has no one line for a line predicate to judge,
-        // and a join rule reads reconstructed statements: neither combines.
-        if rule.multiline
-            && let Some(field) = multiline_incompatible(rule)
-        {
-            return Err(DevError::Config(format!(
-                "[[textlint]] {:?}: {field} cannot combine with multiline, which matches the \
-                 whole file rather than one line or statement; drop one of them.",
-                rule.name,
-            )));
-        }
-        let multiline = if rule.multiline {
-            Some(
-                regex_automata::meta::Regex::builder()
-                    .syntax(regex_automata::util::syntax::Config::new().multi_line(true))
-                    .build(&rule.pattern)
-                    .map_err(|e| {
-                        DevError::Config(format!(
-                            "[[textlint]] {:?}: invalid pattern: {e}",
-                            rule.name
-                        ))
-                    })?,
-            )
-        } else {
-            None
-        };
-        let paths_field = format!("[[textlint]] {:?} paths", rule.name);
-        let paths = globs::build_set(&rule.paths, &paths_field)?;
-        let exclude_field = format!("[[textlint]] {:?} exclude", rule.name);
-        let exclude = globs::build_set(&rule.exclude, &exclude_field)?;
-        let skip_after = match &rule.skip_after {
-            Some(p) => Some(Regex::new(p).map_err(|e| {
-                DevError::Config(format!(
-                    "[[textlint]] {:?}: invalid skip_after pattern: {e}",
-                    rule.name
-                ))
-            })?),
-            None => None,
-        };
-        let only_if_file_matches = match &rule.only_if_file_matches {
-            Some(p) => Some(Regex::new(p).map_err(|e| {
-                DevError::Config(format!(
-                    "[[textlint]] {:?}: invalid only_if_file_matches pattern: {e}",
-                    rule.name
-                ))
-            })?),
-            None => None,
-        };
-        if rule.allow_marker_above > 0 && rule.allow_marker.is_none() {
-            return Err(DevError::Config(format!(
-                "[[textlint]] {:?}: allow_marker_above needs allow_marker to be set",
-                rule.name
-            )));
-        }
-        if rule.only_if_file_matches_above && rule.only_if_file_matches.is_none() {
-            return Err(DevError::Config(format!(
-                "[[textlint]] {:?}: only_if_file_matches_above needs only_if_file_matches to be set",
-                rule.name
-            )));
-        }
-        let region = match &rule.region {
-            Some(r) => Some(lex::Region::parse(r).ok_or_else(|| {
-                DevError::Config(format!(
-                    "[[textlint]] {:?}: unknown region {r:?}; expected \"code\", \"string\", \
-                     or \"comment\"",
-                    rule.name
-                ))
-            })?),
-            None => None,
-        };
-        let except_above = compile_window(&rule.except_above, &rule.name, "except_above")?;
-        let except_below = compile_window(&rule.except_below, &rule.name, "except_below")?;
-        let require_above = compile_window(&rule.require_above, &rule.name, "require_above")?;
-        let require_below = compile_window(&rule.require_below, &rule.name, "require_below")?;
-        out.push(Compiled {
-            name: rule.name.clone(),
-            pattern,
-            paths,
-            exclude,
-            path_globs: rule.paths.clone(),
-            exclude_globs: rule.exclude.clone(),
-            require_live_paths: rule.require_live_paths,
-            message: rule.message.clone(),
-            allow_marker: rule.allow_marker.clone(),
-            allow_marker_above: rule.allow_marker_above,
-            except,
-            in_toml_section: rule.in_toml_section.clone(),
-            table_row_only: rule.table_row_only,
-            skip_after,
-            only_if_file_matches,
-            only_if_file_matches_above: rule.only_if_file_matches_above,
-            region,
-            join_wrapped_use: rule.join_wrapped_use,
-            multiline,
-            except_above,
-            except_below,
-            require_above,
-            require_below,
-            test_code: rule.test_code,
-            must_scan: rule.must_scan.iter().map(PathBuf::from).collect(),
-        });
+        })?);
     }
-    Ok(out)
-}
-
-/// Compile and cache every rule while config is being parsed. This moves
-/// malformed regexes, globs, and incoherent rule combinations out of the
-/// convention phase. The cached values are skipped when config rules serialize.
-pub(crate) fn compile_rules(rules: &mut [TextlintRule]) -> Result<(), DevError> {
-    let compiled = compile(rules)?;
-    for (rule, compiled) in rules.iter_mut().zip(compiled) {
-        rule.compiled = Some(compiled);
+    // A sample import cannot establish that an exception exempts all
+    // imports. Coverage belongs in fixtures exercising the rule's policy.
+    if rule.join_wrapped_use
+        && let Some(field) = join_incompatible_predicate(rule)
+    {
+        return Err(DevError::Config(format!(
+            "[[textlint]] {:?}: {field} cannot combine with join_wrapped_use, which matches \
+             whole reconstructed `use` statements (always code, never a markdown table row \
+             or TOML section). The predicate would silently make the rule a no-op; drop it, \
+             or drop join_wrapped_use.",
+            rule.name,
+        )));
     }
-    Ok(())
+    // A whole-file match has no one line for a line predicate to judge,
+    // and a join rule reads reconstructed statements: neither combines.
+    if rule.multiline
+        && let Some(field) = multiline_incompatible(rule)
+    {
+        return Err(DevError::Config(format!(
+            "[[textlint]] {:?}: {field} cannot combine with multiline, which matches the \
+             whole file rather than one line or statement; drop one of them.",
+            rule.name,
+        )));
+    }
+    let multiline = if rule.multiline {
+        Some(
+            regex_automata::meta::Regex::builder()
+                .syntax(regex_automata::util::syntax::Config::new().multi_line(true))
+                .build(&rule.pattern)
+                .map_err(|e| {
+                    DevError::Config(format!(
+                        "[[textlint]] {:?}: invalid pattern: {e}",
+                        rule.name
+                    ))
+                })?,
+        )
+    } else {
+        None
+    };
+    let paths_field = format!("[[textlint]] {:?} paths", rule.name);
+    let paths = globs::build_set(&rule.paths, &paths_field)?;
+    let exclude_field = format!("[[textlint]] {:?} exclude", rule.name);
+    let exclude = globs::build_set(&rule.exclude, &exclude_field)?;
+    let skip_after = match &rule.skip_after {
+        Some(p) => Some(Regex::new(p).map_err(|e| {
+            DevError::Config(format!(
+                "[[textlint]] {:?}: invalid skip_after pattern: {e}",
+                rule.name
+            ))
+        })?),
+        None => None,
+    };
+    let only_if_file_matches = match &rule.only_if_file_matches {
+        Some(p) => Some(Regex::new(p).map_err(|e| {
+            DevError::Config(format!(
+                "[[textlint]] {:?}: invalid only_if_file_matches pattern: {e}",
+                rule.name
+            ))
+        })?),
+        None => None,
+    };
+    if rule.allow_marker_above > 0 && rule.allow_marker.is_none() {
+        return Err(DevError::Config(format!(
+            "[[textlint]] {:?}: allow_marker_above needs allow_marker to be set",
+            rule.name
+        )));
+    }
+    if rule.only_if_file_matches_above && rule.only_if_file_matches.is_none() {
+        return Err(DevError::Config(format!(
+            "[[textlint]] {:?}: only_if_file_matches_above needs only_if_file_matches to be set",
+            rule.name
+        )));
+    }
+    let region = match &rule.region {
+        Some(r) => Some(lex::Region::parse(r).ok_or_else(|| {
+            DevError::Config(format!(
+                "[[textlint]] {:?}: unknown region {r:?}; expected \"code\", \"string\", \
+                 or \"comment\"",
+                rule.name
+            ))
+        })?),
+        None => None,
+    };
+    let except_above = compile_window(&rule.except_above, &rule.name, "except_above")?;
+    let except_below = compile_window(&rule.except_below, &rule.name, "except_below")?;
+    let require_above = compile_window(&rule.require_above, &rule.name, "require_above")?;
+    let require_below = compile_window(&rule.require_below, &rule.name, "require_below")?;
+    Ok(Compiled {
+        name: rule.name.clone(),
+        pattern,
+        paths,
+        exclude,
+        path_globs: rule.paths.clone(),
+        exclude_globs: rule.exclude.clone(),
+        require_live_paths: rule.require_live_paths,
+        message: rule.message.clone(),
+        allow_marker: rule.allow_marker.clone(),
+        allow_marker_above: rule.allow_marker_above,
+        except,
+        in_toml_section: rule.in_toml_section.clone(),
+        table_row_only: rule.table_row_only,
+        skip_after,
+        only_if_file_matches,
+        only_if_file_matches_above: rule.only_if_file_matches_above,
+        region,
+        join_wrapped_use: rule.join_wrapped_use,
+        multiline,
+        except_above,
+        except_below,
+        require_above,
+        require_below,
+        test_code: rule.test_code,
+        must_scan: rule.must_scan.iter().map(PathBuf::from).collect(),
+    })
 }
 
 /// Compile one optional context-window gate, rejecting a zero-line window (the
@@ -351,7 +340,7 @@ fn compile_window(
 /// `join_wrapped_use` (they scope the *per-line* pass, which the join pass does
 /// not run), or `None` if the rule sets none of them. Used only for the
 /// compile-time rejection above.
-fn join_incompatible_predicate(rule: &TextlintRule) -> Option<&'static str> {
+fn join_incompatible_predicate(rule: &AuthoredTextlintRule) -> Option<&'static str> {
     if rule.region.is_some() {
         Some("region")
     } else if rule.test_code != TestCode::Include {
@@ -368,7 +357,7 @@ fn join_incompatible_predicate(rule: &TextlintRule) -> Option<&'static str> {
 }
 
 /// The field that cannot combine with `multiline`, or `None`.
-fn multiline_incompatible(rule: &TextlintRule) -> Option<&'static str> {
+fn multiline_incompatible(rule: &AuthoredTextlintRule) -> Option<&'static str> {
     if rule.join_wrapped_use {
         Some("join_wrapped_use")
     } else if rule.table_row_only {
@@ -392,14 +381,15 @@ pub struct TextlintScan {
     /// Dead scope of the rules that set `require_live_paths`: a violation of
     /// the rule with no file or line to point at.
     pub dead_scope: Vec<DeadScope>,
-    /// Files at least one rule applied to - not the tracked-file total, which
-    /// would credit the phase with files no rule looks at.
+    /// Files in which at least one rule admitted a position with content.
     pub files: usize,
     /// The test-code classifier's failure or refusal, its kind kept. The
     /// (rule, file) pairs it left undecidable were withheld - unknown, never
     /// clean - and every other pair was judged, so the findings above stand
     /// beside it. A scan carrying one must fail the phase with it.
     pub classifier_error: Option<DevError>,
+    /// A limit stopped the scan after the findings already observed.
+    pub incomplete: Option<DevError>,
 }
 
 /// The (rule, file) pairs a classifier failure kept from being judged.
@@ -408,8 +398,7 @@ enum Withheld {
     /// The classification failed outright: every `test_code` rule's Rust
     /// files. Other files never reach the classifier, so they are judged.
     TestCode,
-    /// The classification stands, but these `only` rules (by index) cannot
-    /// honestly select test code in these files.
+    /// The classification stands for every other pair.
     Pairs(HashMap<usize, HashSet<PathBuf>>),
 }
 
@@ -541,34 +530,15 @@ pub(crate) fn audit_selection(
     rule: &TextlintRule,
     present: impl FnOnce(&globset::GlobSet) -> Result<Vec<PathBuf>, DevError>,
 ) -> Result<Selection, DevError> {
-    let uncached;
-    let compiled = if let Some(cached) = &rule.compiled {
-        cached
-    } else {
-        uncached = compile(std::slice::from_ref(rule))?;
-        &uncached[0]
-    };
+    let compiled = rule.compiled();
     let files = present(&compiled.paths)?;
     select(compiled, &files, &|_| Ok(true))
-}
-
-/// The rules' compiled forms: the cache config parsing filled, or compiled
-/// on the spot for rules constructed directly by callers and tests.
-fn compiled_of(rules: &[TextlintRule]) -> Result<Vec<Compiled>, DevError> {
-    if rules.iter().all(|rule| rule.compiled.is_some()) {
-        Ok(rules
-            .iter()
-            .filter_map(|rule| rule.compiled.clone())
-            .collect())
-    } else {
-        compile(rules)
-    }
 }
 
 /// The test-code classification step, a parameter so tests can make it fail.
 type Classify<'a> = dyn Fn(
         &crate::scope::TreeSnapshot,
-        &[Compiled],
+        &[&Compiled],
         &[PathBuf],
     ) -> Result<Option<crate::test_code::Classification>, DevError>
     + 'a;
@@ -603,16 +573,11 @@ fn scan_with(
             dead_scope: Vec::new(),
             files: 0,
             classifier_error: None,
+            incomplete: None,
         });
     }
     let files = tree.files();
-    let compiled = compiled_of(rules)?;
-    if let Some(rule) = rules.iter().find(|rule| rule.paths.is_empty()) {
-        return Err(DevError::Config(format!(
-            "[[textlint]] {:?} has no `paths` - list the files this rule scans",
-            rule.name
-        )));
-    }
+    let compiled: Vec<_> = rules.iter().map(TextlintRule::compiled).collect();
     // Dead scope (a glob matching nothing, an exclude excusing everything) is
     // a `brokkr check --audit` finding, never a refusal nor a warning here,
     // unless the rule opts in with `require_live_paths`: user-wide rules reach
@@ -637,44 +602,109 @@ fn scan_with(
             (Some(c), Withheld::Pairs(pairs), refusal)
         }
     };
-    let mut out = Vec::new();
-    let mut scanned = 0usize;
-    let mut admitted: Vec<HashSet<PathBuf>> = vec![HashSet::new(); compiled.len()];
+    let mut scan = TextlintScan {
+        violations: Vec::new(),
+        dead_scope,
+        files: 0,
+        classifier_error,
+        incomplete: None,
+    };
+    scan_selected(
+        tree,
+        &compiled,
+        classification.as_ref(),
+        &withheld,
+        &mut scan,
+    )?;
+    Ok(scan)
+}
+
+fn scan_selected(
+    tree: &crate::scope::TreeSnapshot,
+    compiled: &[&Compiled],
+    classification: Option<&crate::test_code::Classification>,
+    withheld: &Withheld,
+    scan: &mut TextlintScan,
+) -> Result<(), DevError> {
+    let mut budget = ScanBudget::new();
+    let files = tree.files();
+    let mut admitted = vec![HashSet::new(); compiled.len()];
     for rel in files {
-        let (indices, applicable): (Vec<usize>, Vec<&Compiled>) = compiled
+        if crate::shutdown::should_unwind() {
+            return Err(DevError::Interrupted);
+        }
+        let applicable: Vec<_> = compiled
             .iter()
+            .copied()
             .enumerate()
             .filter(|(i, c)| applies(c, rel) && !withheld.covers(*i, c, rel))
-            .unzip();
+            .collect();
         if applicable.is_empty() {
             continue;
         }
-        // An unreadable file is an error, not a skip (see
-        // `TreeSnapshot::read_file`); only a path deleted from the working
-        // tree is passed over.
-        let Some(bytes) = tree.read_file(rel)? else {
+        let observed = classification.and_then(|c| c.source(rel));
+        let bytes = match observed {
+            Some(bytes) => bytes.clone(),
+            None => match tree.read_bounded_text(
+                rel,
+                MAX_FILE_BYTES.min(budget.input_left),
+                BINARY_PROBE,
+            ) {
+                Ok(bytes) => bytes,
+                Err(error @ DevError::Refused(_)) => {
+                    scan.incomplete = Some(error);
+                    break;
+                }
+                Err(error) => return Err(error),
+            },
+        };
+        let Some(bytes) = bytes else { continue };
+        if let Err(limit) = budget.input(bytes.len()) {
+            scan.incomplete = Some(limit.refused(rel));
+            break;
+        }
+        let Some(content) = text_of(&bytes) else {
             continue;
         };
-        let Some(content) = text_of(bytes.as_ref()) else {
-            continue;
-        };
-        scanned += 1;
-        let class = classification.as_ref().filter(|_| is_rust(rel));
+        let class = classification.filter(|_| is_rust(rel));
         let view = FileClass {
             mask: class.and_then(|c| c.mask(rel)),
             tests: class.and_then(|c| c.test_selection(rel)),
         };
-        for k in scan_file(rel, &content, &applicable, view, &mut out) {
-            admitted[indices[k]].insert(rel.clone());
+        let rules: Vec<_> = applicable.iter().map(|(_, rule)| *rule).collect();
+        match matcher::scan_file(
+            rel,
+            &content,
+            &rules,
+            view,
+            &mut budget,
+            &mut scan.violations,
+        ) {
+            Ok(matches) => {
+                scan.files += usize::from(!matches.is_empty());
+                for k in matches {
+                    let (index, rule) = applicable[k];
+                    if rule.must_scan.contains(rel) {
+                        admitted[index].insert(rel.clone());
+                    }
+                }
+            }
+            Err(limit) => {
+                scan.incomplete = Some(limit.refused(rel));
+                break;
+            }
         }
     }
-    out.extend(must_scan_violations(&compiled, &admitted, files, &withheld));
-    Ok(TextlintScan {
-        violations: out,
-        dead_scope,
-        files: scanned,
-        classifier_error,
-    })
+    if scan.incomplete.is_none() {
+        for violation in must_scan_violations(compiled, &admitted, files, withheld) {
+            if let Err(limit) = budget.finding() {
+                scan.incomplete = Some(limit.refused(&violation.file));
+                break;
+            }
+            scan.violations.push(violation);
+        }
+    }
+    Ok(())
 }
 
 fn is_rust(rel: &Path) -> bool {
@@ -691,119 +721,129 @@ struct FileClass<'a> {
 }
 
 /// The test-code classification, computed once when some rule with a
-/// `test_code` scope applies to at least one tracked `.rs` file. Otherwise no
+/// `test_code` scope applies to at least one Git-visible `.rs` file. Otherwise no
 /// `cargo metadata` runs and nothing is parsed: a user-wide scoped rule must
 /// not make a tree it has nothing to scan in fail for lacking a Cargo
 /// workspace.
 fn classify_tests(
     console: &ConsoleSession,
     tree: &crate::scope::TreeSnapshot,
-    compiled: &[Compiled],
+    compiled: &[&Compiled],
     files: &[PathBuf],
 ) -> Result<Option<crate::test_code::Classification>, DevError> {
-    let rust: Vec<PathBuf> = files.iter().filter(|f| is_rust(f)).cloned().collect();
-    let wants = |scope: fn(TestCode) -> bool| {
-        compiled
-            .iter()
-            .any(|c| scope(c.test_code) && rust.iter().any(|f| applies(c, f)))
-    };
-    if !wants(|t| t != TestCode::Include) {
+    let rust: Vec<_> = files
+        .iter()
+        .filter(|f| {
+            is_rust(f)
+                && compiled
+                    .iter()
+                    .any(|rule| rule.test_code != TestCode::Include && applies(rule, f))
+        })
+        .cloned()
+        .collect();
+    if rust.is_empty() {
         return Ok(None);
     }
-    let select_tests = wants(|t| t == TestCode::Only);
+    let select_tests = compiled.iter().any(|rule| rule.test_code == TestCode::Only);
     let roots = crate::test_code::workspace_roots(console, tree.root())?;
-    // Masks must describe the bytes the scan matches against, so the
-    // classifier reads through the same snapshot. The snapshot caches by
-    // file identity, so `src/a/../b.rs`, a symlinked spelling and a file
-    // outside the root all land on the one entry the scan also reads.
-    let read = |abs: &Path| -> Result<String, String> {
-        let bytes = match tree.read_file(abs) {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => return Err("does not exist".to_owned()),
-            Err(error) => return Err(format!("cannot be read: {error}")),
-        };
-        String::from_utf8(bytes.to_vec()).map_err(|_| "is not valid UTF-8 source".to_owned())
+    let canonical_root = std::fs::canonicalize(tree.root())
+        .map_err(|error| DevError::io_at("cannot resolve", tree.root(), error))?;
+    let resolve = |path: &Path, max| {
+        crate::test_code::resolve_source(&canonical_root, path, max, |canon, limit| {
+            tree.read_resolved_source(canon, limit)
+        })
     };
-    crate::test_code::classify(tree.root(), &roots, &rust, &read, select_tests).map(Some)
+    crate::test_code::classify(tree.root(), &roots, &rust, &resolve, select_tests).map(Some)
 }
 
-/// Refuse when a `test_code = "only"` rule applies to a file whose test
-/// selection depends on what a shadowable bare `#[test]` names: scanning it
-/// either way would be a guess, and treating the function as production
-/// would silently drop it from a rule written to police it. Returns those
-/// (rule index, file) pairs, to be withheld, and the one refusal naming them
-/// all; every other pair stays judgeable under the classification.
+/// Withhold only the scoped pairs that need unobserved source bytes or a
+/// test selection the graph could not prove.
 fn refuse_unresolved(
     c: &crate::test_code::Classification,
-    compiled: &[Compiled],
+    compiled: &[&Compiled],
     files: &[PathBuf],
 ) -> (HashMap<usize, HashSet<PathBuf>>, Option<DevError>) {
     let mut sites = Vec::new();
     let mut pairs: HashMap<usize, HashSet<PathBuf>> = HashMap::new();
+    let mut shadowed = false;
     for (index, rule) in compiled
         .iter()
         .enumerate()
-        .filter(|(_, r)| r.test_code == TestCode::Only)
+        .filter(|(_, r)| r.test_code != TestCode::Include)
     {
-        for rel in files {
-            if is_rust(rel) && applies(rule, rel) && c.is_unresolved(rel) {
-                sites.push(format!(
-                    "{} (rule {:?})",
-                    crate::output::path(rel),
-                    rule.name
-                ));
-                pairs.entry(index).or_default().insert(rel.clone());
-            }
+        for rel in files
+            .iter()
+            .filter(|rel| is_rust(rel) && applies(rule, rel))
+        {
+            let only = rule.test_code == TestCode::Only;
+            let why = if let Some(why) = c.problem(rel).filter(|_| only || c.source(rel).is_none())
+            {
+                why
+            } else if only && c.is_unresolved(rel) {
+                shadowed = true;
+                "cannot tell whether bare #[test] functions are test code"
+            } else {
+                continue;
+            };
+            sites.push(format!(
+                "{} (rule {:?}): {why}",
+                crate::output::path(rel),
+                rule.name
+            ));
+            pairs.entry(index).or_default().insert(rel.clone());
         }
     }
     if sites.is_empty() {
         return (pairs, None);
     }
-    let refusal = DevError::Refused(format!(
-        "[[textlint]] test_code = \"only\" cannot tell whether bare #[test] functions are test code in:\n  {}\nbecause something could shadow the builtin attribute:\n  {}",
-        sites.join("\n  "),
-        c.shadows.join("\n  ")
-    ));
-    (pairs, Some(refusal))
+    let mut message = format!(
+        "[[textlint]] test_code classification incomplete for:\n  {}",
+        sites.join("\n  ")
+    );
+    if shadowed {
+        message.push_str("\nsomething could shadow the builtin attribute:\n  ");
+        message.push_str(&c.shadows.join("\n  "));
+    }
+    (pairs, Some(DevError::Refused(message)))
 }
 
 /// One violation per `must_scan` path its rule did not actually scan. A path
 /// the classifier's failure withheld from its rule is unknown, not unscanned,
 /// so it is judged only on what holds without the classifier: tracked, and
 /// selected.
-fn must_scan_violations(
-    compiled: &[Compiled],
-    admitted: &[HashSet<PathBuf>],
-    files: &[PathBuf],
-    withheld: &Withheld,
-) -> Vec<TextlintViolation> {
-    let mut out = Vec::new();
-    for (index, (rule, seen)) in compiled.iter().zip(admitted).enumerate() {
-        for path in &rule.must_scan {
-            if seen.contains(path) {
-                continue;
-            }
-            let why = if !files.contains(path) {
-                "is not a tracked file of this tree"
-            } else if !applies(rule, path) {
-                "is not selected by this rule's paths/exclude"
-            } else if withheld.covers(index, rule, path) {
-                continue;
-            } else if rule.test_code != TestCode::Include {
-                "was not scanned: deleted, binary, refused by only_if_file_matches, or no code left under test_code"
-            } else {
-                "was not scanned: deleted, binary, or refused by only_if_file_matches"
-            };
-            out.push(TextlintViolation {
-                file: path.clone(),
-                line: 0,
-                rule: rule.name.clone(),
-                message: format!("must_scan: {} {why}", crate::output::path(path)),
-                content: String::new(),
-            });
-        }
-    }
-    out
+fn must_scan_violations<'a>(
+    compiled: &'a [&'a Compiled],
+    admitted: &'a [HashSet<PathBuf>],
+    files: &'a [PathBuf],
+    withheld: &'a Withheld,
+) -> impl Iterator<Item = TextlintViolation> + 'a {
+    compiled
+        .iter()
+        .zip(admitted)
+        .enumerate()
+        .flat_map(move |(index, (rule, seen))| {
+            rule.must_scan.iter().filter_map(move |path| {
+                if seen.contains(path) {
+                    return None;
+                }
+                let why = if !files.contains(path) {
+                    "is outside the tree's Git file list (tracked and unignored untracked paths)"
+                } else if !applies(rule, path) {
+                    "is not selected by this rule's paths/exclude"
+                } else if withheld.covers(index, rule, path) {
+                    return None;
+                } else {
+                    "has no readable text position admitted by this rule"
+                };
+                Some(TextlintViolation {
+                    file: path.clone(),
+                    line: 0,
+                    rule: rule.name.clone(),
+                    message: format!("must_scan: {} {why}", crate::output::path(path)),
+                    content: String::new(),
+                })
+            })
+        })
 }
 
 /// The text a rule is matched against, or `None` for a binary file.
@@ -830,695 +870,32 @@ fn applies(c: &Compiled, rel: &Path) -> bool {
     globs::matches(&c.paths, rel) && !globs::matches(&c.exclude, rel)
 }
 
-/// Per-byte membership of `spans` in `content` (already BOM-stripped;
-/// `shift` is the stripped length, since the classifier counts file bytes).
-fn span_bytes(spans: &[std::ops::Range<usize>], content: &str, shift: usize) -> Vec<bool> {
-    let mut bytes = vec![false; content.len()];
-    for span in spans {
-        let start = span.start.saturating_sub(shift).min(bytes.len());
-        let end = span.end.saturating_sub(shift).min(bytes.len());
-        bytes[start..end].fill(true);
-    }
-    bytes
-}
-
-/// Per-byte test mask of `content`: what `test_code = "skip"` blanks.
-fn test_bytes(mask: &crate::test_code::FileMask, content: &str, shift: usize) -> Vec<bool> {
-    match mask {
-        crate::test_code::FileMask::Test => vec![true; content.len()],
-        crate::test_code::FileMask::Production(spans) => span_bytes(spans, content, shift),
-    }
-}
-
-/// The bytes of one file a rule may not match, per its `test_code`.
-#[derive(Clone, Copy)]
-enum Hidden<'a> {
-    /// Every byte is in scope.
-    Nothing,
-    /// The flagged bytes are out of scope.
-    Bytes(&'a [bool]),
-    /// No byte is in scope: a `test_code = "only"` rule in a file with no
-    /// test selection (not Rust, or not classified).
-    All,
-}
-
-impl Hidden<'_> {
-    fn hides(self, b: usize) -> bool {
-        match self {
-            Self::Nothing => false,
-            Self::Bytes(t) => t.get(b).copied().unwrap_or(false),
-            Self::All => true,
-        }
-    }
-}
-
-/// The per-byte views of one file the rules need, computed once.
-struct Views {
-    /// Test bytes, for `skip`; `None` leaves the file whole.
-    skip: Option<Vec<bool>>,
-    /// Bytes outside the test selection, for `only`; `None` hides it all.
-    only: Option<Vec<bool>>,
-}
-
-impl Views {
-    /// The views `rules` need of `content` (BOM-stripped by `shift` bytes).
-    fn of(class: FileClass<'_>, rules: &[&Compiled], content: &str, shift: usize) -> Self {
-        let wants = |scope: TestCode| rules.iter().any(|r| r.test_code == scope);
-        Self {
-            skip: class
-                .mask
-                .filter(|_| wants(TestCode::Skip))
-                .map(|m| test_bytes(m, content, shift)),
-            only: class.tests.filter(|_| wants(TestCode::Only)).map(|spans| {
-                let mut bytes = span_bytes(spans, content, shift);
-                bytes.iter_mut().for_each(|b| *b = !*b);
-                bytes
-            }),
-        }
-    }
-
-    fn hidden(&self, rule: &Compiled) -> Hidden<'_> {
-        match rule.test_code {
-            TestCode::Include => Hidden::Nothing,
-            TestCode::Skip => self.skip.as_deref().map_or(Hidden::Nothing, Hidden::Bytes),
-            TestCode::Only => self.only.as_deref().map_or(Hidden::All, Hidden::Bytes),
-        }
-    }
-}
-
-/// The text `rule.pattern` is matched against for one physical line: the
-/// line itself, or a copy with bytes outside the rule's lexical region and
-/// its `test_code` scope blanked.
-fn haystack<'a>(
-    rule: &Compiled,
-    raw: &'a str,
-    offset: usize,
-    regions: Option<&[lex::Region]>,
-    hidden: Hidden<'_>,
-) -> Cow<'a, str> {
-    if rule.region.is_none() && matches!(hidden, Hidden::Nothing) {
-        return Cow::Borrowed(raw);
-    }
-    Cow::Owned(lex::mask_line_by(raw, offset, |b| {
-        rule.region
-            .is_none_or(|target| regions.and_then(|r| r.get(b)).copied() == Some(target))
-            && !hidden.hides(b)
-    }))
-}
-
-/// Whether `rule` matches per physical line at all, and this line's shape
-/// and TOML section are ones it scans.
-fn line_in_scope(rule: &Compiled, trimmed: &str, section: Option<&str>) -> bool {
-    // Whole-`use`-statement rules are handled in the join pass, not per
-    // physical line (a single-line `use` is one 1-line join).
-    if rule.join_wrapped_use {
-        return false;
-    }
-    if rule.table_row_only && !trimmed.starts_with('|') {
-        return false;
-    }
-    rule.in_toml_section
-        .as_deref()
-        .is_none_or(|want| section == Some(want))
-}
-
-/// Scan one file against its applicable rules; returns the indices (into
-/// `rules`) of the rules that admitted the file to matching, for `must_scan`.
-#[allow(clippy::too_many_lines)] // one file's three passes: lines, joined `use`, multiline
-fn scan_file(
-    rel: &Path,
-    content: &str,
-    rules: &[&Compiled],
-    class: FileClass<'_>,
-    out: &mut Vec<TextlintViolation>,
-) -> Vec<usize> {
-    // Strip a single leading UTF-8 BOM so a rule anchored to the start of line 1
-    // (e.g. `^use `) matches its first physical line. `strip_prefix` returns a
-    // subslice of the same allocation, so classify/line-iteration/offset all stay
-    // internally consistent as long as they read this one slice. Line numbers are
-    // unaffected: the BOM precedes line 1's text.
-    let original_len = content.len();
-    let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
-    let views = Views::of(class, rules, content, original_len - content.len());
-    let lines: Vec<&str> = content.lines().collect();
-    // File-scope precondition: a rule with `only_if_file_matches` fires only in
-    // files where some line matches it. Compute that gate once per file and
-    // rule. A rule with `only_if_file_matches_above` passes this file gate.
-    // Its positional check runs in the individual passes below.
-    let file_ok: Vec<bool> = rules
-        .iter()
-        .map(|r| match &r.only_if_file_matches {
-            Some(re) if !r.only_if_file_matches_above => lines.iter().any(|l| re.is_match(l)),
-            _ => true,
-        })
-        .collect();
-    let skip_after: Vec<Vec<bool>> = rules
-        .iter()
-        .map(|rule| skip_after_mask(rule, &lines))
-        .collect();
-    // Lexical regions, tokenized once per file, only when a rule needs
-    // scoping or `must_scan` admission needs to tell code from comments.
-    let base = content.as_ptr() as usize;
-    let regions: Option<Vec<lex::Region>> = rules
-        .iter()
-        .any(|r| r.region.is_some() || (r.test_code != TestCode::Include && is_rust(rel)))
-        .then(|| lex::classify(content));
-    let first_precondition: Vec<Option<usize>> = rules
-        .iter()
-        .map(|r| first_precondition_line(r, &lines))
-        .collect();
-    let mut eligible = vec![false; rules.len()];
-    let mut section: Option<String> = None;
-    for (i, raw) in lines.iter().copied().enumerate() {
-        let trimmed = raw.trim();
-        if let Some(s) = toml_section(trimmed) {
-            section = Some(s);
-        }
-        for (ri, rule) in rules.iter().enumerate() {
-            if !file_ok[ri]
-                || skip_after[ri][i]
-                || !line_in_scope(rule, trimmed, section.as_deref())
-            {
-                continue;
-            }
-            let offset = raw.as_ptr() as usize - base;
-            let hidden = views.hidden(rule);
-            if wholly_hidden(hidden, raw, offset) {
-                continue;
-            }
-            // `must_scan` admission: an eligible position that holds real
-            // content (under `test_code`, selected code), whether or not the
-            // pattern then matches.
-            if !eligible[ri]
-                && first_precondition[ri].is_none_or(|first| i >= first)
-                && holds_content(is_rust(rel), raw, offset, regions.as_deref(), hidden)
-            {
-                eligible[ri] = true;
-            }
-            // A multiline rule is admitted per line here and matched over
-            // the whole file below.
-            if rule.multiline.is_some() {
-                continue;
-            }
-            // Scope the pattern to a lexical region and to the rule's
-            // `test_code` when asked; markers, `except`, and the reported
-            // line all stay the physical line.
-            let hay = haystack(rule, raw, offset, regions.as_deref(), hidden);
-            if !rule.pattern.is_match(&hay) {
-                continue;
-            }
-            // Position-sensitive precondition: the import must appear at or
-            // above this match line, not merely somewhere in the file.
-            if !precondition_above_ok(rule, &lines, i) {
-                continue;
-            }
-            if marker_suppresses(rule, &lines, i, i) {
-                continue;
-            }
-            if rule.except.iter().any(|r| r.is_match(raw)) {
-                continue;
-            }
-            // Context-window gates: for a physical-line match both anchors are
-            // the match line itself.
-            if context_suppresses(rule, &lines, i, i) {
-                continue;
-            }
-            out.push(TextlintViolation {
-                file: rel.to_path_buf(),
-                line: i + 1,
-                rule: rule.name.clone(),
-                message: rule.message.clone(),
-                content: cap(trimmed.chars()),
-            });
-        }
-    }
-
-    // Whole-`use`-statement pass: reconstruct wrapped imports once, then match
-    // each join rule against the joined text.
-    if rules.iter().any(|r| r.join_wrapped_use) {
-        let stmts = lex::use_statements(content);
-        for (ri, rule) in rules.iter().enumerate() {
-            if rule.join_wrapped_use && file_ok[ri] {
-                eligible[ri] = stmts.iter().any(|st| {
-                    !skip_after[ri].get(st.start_line).copied().unwrap_or(false)
-                        && first_precondition[ri].is_none_or(|first| st.start_line >= first)
-                });
-            }
-        }
-        scan_use_statements(rel, &stmts, &lines, rules, &file_ok, &skip_after, out);
-    }
-    let file = WholeFile {
-        rel,
-        content,
-        lines: &lines,
-        regions: regions.as_deref(),
-    };
-    for (ri, rule) in rules.iter().enumerate().filter(|(ri, _)| file_ok[*ri]) {
-        if let Some(re) = &rule.multiline {
-            let (hidden, cut) = (views.hidden(rule), &skip_after[ri]);
-            scan_multiline(&file, rule, re, hidden, cut, first_precondition[ri], out);
-        }
-    }
-    (0..rules.len())
-        .filter(|ri| file_ok[*ri] && eligible[*ri])
-        .collect()
-}
-
-/// Whether a scoped rule must pass over this line entirely, because none of
-/// it is in the rule's `test_code` scope. Matching its blanked copy could
-/// still fire a whitespace-shaped pattern, so such a line is not a position
-/// at all.
-/// - A line with content is out of scope when every non-whitespace byte is
-///   hidden (syn spans leave indentation outside a masked statement).
-/// - A blank line is out of scope when it lies inside a hidden span: all of
-///   its bytes and its line terminator are hidden. A blank line between
-///   in-scope items stays a position.
-fn wholly_hidden(hidden: Hidden<'_>, raw: &str, offset: usize) -> bool {
-    let t = match hidden {
-        Hidden::Nothing => return false,
-        Hidden::All => return true,
-        Hidden::Bytes(t) => t,
-    };
-    let Some(span) = t.get(offset..offset + raw.len()) else {
-        return false;
-    };
-    let mut content = raw
-        .bytes()
-        .zip(span)
-        .filter(|(b, _)| !b.is_ascii_whitespace())
-        .peekable();
-    if content.peek().is_some() {
-        return content.all(|(_, masked)| *masked);
-    }
-    // Blank: the terminator is the byte after the line (absent at the end of
-    // a file without a trailing newline, which then judges by the line alone).
-    let end = (offset + raw.len() + 1).min(t.len());
-    t.get(offset..end)
-        .is_some_and(|s| !s.is_empty() && s.iter().all(|m| *m))
-}
-
-/// The first line satisfying a position-sensitive `only_if_file_matches`
-/// (`Some(usize::MAX)` when none does), or `None` when the rule has no such
-/// precondition. A line at or below it passes `precondition_above_ok`.
-fn first_precondition_line(rule: &Compiled, lines: &[&str]) -> Option<usize> {
-    if !rule.only_if_file_matches_above {
-        return None;
-    }
-    let re = rule.only_if_file_matches.as_ref()?;
-    Some(
-        lines
-            .iter()
-            .position(|l| re.is_match(l))
-            .unwrap_or(usize::MAX),
-    )
-}
-
-/// Whether a physical line holds something a rule really scans: any
-/// non-blank text, or under a `test_code` scope in a `.rs` file a
-/// non-whitespace code byte in scope. A comment beside an in-scope item is
-/// not code. Other files are not Rust, so their lexical regions mean nothing;
-/// a `skip` rule scans them whole and an `only` rule not at all.
-fn holds_content(
-    rust: bool,
-    raw: &str,
-    offset: usize,
-    regions: Option<&[lex::Region]>,
-    hidden: Hidden<'_>,
-) -> bool {
-    match hidden {
-        Hidden::All => false,
-        Hidden::Bytes(_) if rust => raw.bytes().enumerate().any(|(j, b)| {
-            let at = offset + j;
-            !b.is_ascii_whitespace()
-                && regions.and_then(|r| r.get(at)).copied() == Some(lex::Region::Code)
-                && !hidden.hides(at)
-        }),
-        Hidden::Nothing | Hidden::Bytes(_) => !raw.trim().is_empty(),
-    }
-}
-
-/// One file as the multiline pass reads it: BOM-stripped text, its physical
-/// lines, and its lexical regions when some rule asked for them.
-struct WholeFile<'a> {
-    rel: &'a Path,
-    content: &'a str,
-    lines: &'a [&'a str],
-    regions: Option<&'a [lex::Region]>,
-}
-
-/// The text a multiline rule searches: the file with every CRLF folded to LF
-/// and, under `region`, each out-of-region character blanked to one space (a
-/// line break is always kept), as the line pass projects a line. Test code a
-/// `test_code` scope hides stays visible here, so assertions such as `\b` and
-/// `^` read the real neighbour; it is only ineligible.
-struct View {
-    text: String,
-    /// Per byte of `text`: whether a match may consume it. False under the
-    /// rule's `test_code` hiding and past its `skip_after` cut.
-    eligible: Vec<bool>,
-    /// Byte offset in `text` of each line's first byte.
-    line_starts: Vec<usize>,
-}
-
-impl View {
-    fn of(file: &WholeFile<'_>, rule: &Compiled, hidden: Hidden<'_>, cut: &[bool]) -> Self {
-        let bytes = file.content.as_bytes();
-        let mut text = String::with_capacity(file.content.len());
-        let mut eligible = Vec::with_capacity(file.content.len());
-        let mut line_starts = vec![0];
-        let mut line = 0usize;
-        let keep =
-            |b: usize, line: usize| !hidden.hides(b) && !cut.get(line).copied().unwrap_or(false);
-        let mut chars = file.content.char_indices().peekable();
-        while let Some((b, ch)) = chars.next() {
-            if ch == '\r' && bytes.get(b + 1) == Some(&b'\n') {
-                // The pair reads as one LF, eligible only if both bytes are.
-                chars.next();
-                text.push('\n');
-                eligible.push(keep(b, line) && keep(b + 1, line));
-                line += 1;
-                line_starts.push(text.len());
-                continue;
-            }
-            if ch == '\n' {
-                text.push('\n');
-                eligible.push(keep(b, line));
-                line += 1;
-                line_starts.push(text.len());
-                continue;
-            }
-            let in_region = rule
-                .region
-                .is_none_or(|target| file.regions.and_then(|r| r.get(b)).copied() == Some(target));
-            let shown = if in_region { ch } else { ' ' };
-            text.push(shown);
-            let ok = keep(b, line);
-            eligible.extend(std::iter::repeat_n(ok, shown.len_utf8()));
-        }
-        Self {
-            text,
-            eligible,
-            line_starts,
-        }
-    }
-
-    /// The 0-based line holding byte `at` of `text`.
-    fn line_of(&self, at: usize) -> usize {
-        self.line_starts
-            .partition_point(|&start| start <= at)
-            .saturating_sub(1)
-    }
-
-    /// The maximal runs of eligible bytes, each a range a match may consume.
-    fn ranges(&self) -> Vec<std::ops::Range<usize>> {
-        let mut out = Vec::new();
-        let mut start = None;
-        for (i, ok) in self.eligible.iter().copied().enumerate() {
-            match (ok, start) {
-                (true, None) => start = Some(i),
-                (false, Some(s)) => {
-                    out.push(s..i);
-                    start = None;
-                }
-                _ => {}
-            }
-        }
-        if let Some(s) = start {
-            out.push(s..self.eligible.len());
-        }
-        out
-    }
-}
-
-/// The multiline pass of `scan_file` for one rule: search the whole-file
-/// view, each eligible range bounding what a match consumes, and report every
-/// surviving leftmost-first match that holds visible text, at the lines of
-/// its first and last non-whitespace character.
-fn scan_multiline(
-    file: &WholeFile<'_>,
-    rule: &Compiled,
-    re: &regex_automata::meta::Regex,
-    hidden: Hidden<'_>,
-    cut: &[bool],
-    first_precondition: Option<usize>,
-    out: &mut Vec<TextlintViolation>,
-) {
-    if matches!(hidden, Hidden::All) {
-        return;
-    }
-    let view = View::of(file, rule, hidden, cut);
-    for range in view.ranges() {
-        // Bounded, not sliced: a match consumes only the range, while `^`,
-        // `$`, `\b` and `\z` read the whole view around it.
-        let input = regex_automata::Input::new(&view.text).span(range);
-        for m in re.find_iter(input) {
-            report_multiline(file, rule, &view, m.range(), first_precondition, out);
-        }
-    }
-}
-
-/// Judge one multiline match against the rule's gates and record it.
-fn report_multiline(
-    file: &WholeFile<'_>,
-    rule: &Compiled,
-    view: &View,
-    matched: std::ops::Range<usize>,
-    first_precondition: Option<usize>,
-    out: &mut Vec<TextlintViolation>,
-) {
-    let text = &view.text[matched.clone()];
-    let (Some(first), Some(last)) = (
-        text.find(|c: char| !c.is_whitespace()),
-        text.rfind(|c: char| !c.is_whitespace()),
-    ) else {
-        // Empty or all blank: nothing visible to point at.
-        return;
-    };
-    let start = view.line_of(matched.start + first);
-    let end = view.line_of(matched.start + last);
-    let lines = file.lines;
-    // The multiline pass checks the precomputed first line of the positional
-    // precondition.
-    if first_precondition.is_some_and(|first| start < first)
-        || marker_suppresses(rule, lines, start, end)
-    {
-        return;
-    }
-    let span = lines.get(start..=end).unwrap_or_default();
-    if span
-        .iter()
-        .any(|l| rule.except.iter().any(|r| r.is_match(l)))
-    {
-        return;
-    }
-    if context_suppresses(rule, lines, start, end) {
-        return;
-    }
-    out.push(TextlintViolation {
-        file: file.rel.to_path_buf(),
-        line: start + 1,
-        rule: rule.name.clone(),
-        message: rule.message.clone(),
-        content: span_excerpt(span),
-    });
-}
-
-/// A span's lines, trimmed and joined by single spaces, built only as far as
-/// [`cap`] shows, so many matches on one long line copy no more than that.
-fn span_excerpt(span: &[&str]) -> String {
-    cap(span
-        .iter()
-        .map(|line| line.trim())
-        .skip_while(|line| line.is_empty())
-        .enumerate()
-        .flat_map(|(index, line)| (index != 0).then_some(' ').into_iter().chain(line.chars())))
-}
-
-/// The whole-`use`-statement pass of `scan_file`: reconstruct each wrapped
-/// import onto one line (via the lexer) and match every `join_wrapped_use` rule
-/// against the joined text, applying the same predicate/gate ladder as the
-/// per-line pass but anchored at the statement's physical span.
-fn scan_use_statements(
-    rel: &Path,
-    stmts: &[lex::UseStmt],
-    lines: &[&str],
-    rules: &[&Compiled],
-    file_ok: &[bool],
-    skip_after: &[Vec<bool>],
-    out: &mut Vec<TextlintViolation>,
-) {
-    for (ri, rule) in rules.iter().enumerate() {
-        if !rule.join_wrapped_use || !file_ok[ri] {
-            continue;
-        }
-        for st in stmts {
-            // The same precomputed boundary mask drives physical lines and
-            // joined statements: the boundary itself is checked and everything
-            // after it is skipped.
-            if skip_after[ri].get(st.start_line).copied().unwrap_or(false) {
-                continue;
-            }
-            if !rule.pattern.is_match(&st.joined) {
-                continue;
-            }
-            // Position-sensitive precondition anchors at the statement's first
-            // physical line.
-            if !precondition_above_ok(rule, lines, st.start_line) {
-                continue;
-            }
-            // `allow_marker` matches on any physical line of the statement
-            // (plus the `allow_marker_above` window at its start).
-            if marker_suppresses(rule, lines, st.start_line, st.end_line) {
-                continue;
-            }
-            if rule.except.iter().any(|r| r.is_match(&st.joined)) {
-                continue;
-            }
-            // Context-window gates anchor the above-window to the statement's
-            // first physical line, the below-window to its last.
-            if context_suppresses(rule, lines, st.start_line, st.end_line) {
-                continue;
-            }
-            out.push(TextlintViolation {
-                file: rel.to_path_buf(),
-                line: st.start_line + 1,
-                rule: rule.name.clone(),
-                message: rule.message.clone(),
-                content: cap(st.joined.chars()),
-            });
-        }
-    }
-}
-
-/// A per-line mask for `skip_after`. The boundary line itself is not skipped;
-/// all following lines are. Joined statements index the same mask at their
-/// first physical line, so the two passes share one boundary rule.
-fn skip_after_mask(rule: &Compiled, lines: &[&str]) -> Vec<bool> {
-    let Some(re) = &rule.skip_after else {
-        return vec![false; lines.len()];
-    };
-    let mut boundary_seen = false;
-    lines
-        .iter()
-        .map(|line| {
-            let skip = boundary_seen;
-            boundary_seen |= re.is_match(line);
-            skip
-        })
-        .collect()
-}
-
-/// Whether `allow_marker` suppresses a physical line or joined statement.
-/// The span is inclusive; the configured preceding window is anchored at its
-/// first line, and the marker may also appear anywhere inside the span.
-fn marker_suppresses(rule: &Compiled, lines: &[&str], start: usize, end: usize) -> bool {
-    let Some(marker) = rule.allow_marker.as_deref() else {
-        return false;
-    };
-    let start = start.saturating_sub(rule.allow_marker_above);
-    lines
-        .get(start..=end.min(lines.len().saturating_sub(1)))
-        .is_some_and(|window| window.iter().any(|l| l.contains(marker)))
-}
-
-/// Whether any configured context-window gate suppresses this match. The gates
-/// share one test - the match is suppressed iff the gate's pattern is
-/// found in its window - so any hit suppresses (the gates AND together for the
-/// reporter: the violation stands only when every window is clear). The
-/// above-windows count from `above_anchor`, the below-windows from
-/// `below_anchor`; for a physical-line match the two coincide, while a joined
-/// `use` statement anchors above to its first line and below to its last.
-/// Windows read raw physical line text - no region masking, no `use`-joining.
-fn context_suppresses(
-    rule: &Compiled,
-    lines: &[&str],
-    above_anchor: usize,
-    below_anchor: usize,
-) -> bool {
-    let above = |w: &Option<Window>| {
-        w.as_ref()
-            .is_some_and(|w| window_hit(w, lines, above_anchor, true))
-    };
-    let below = |w: &Option<Window>| {
-        w.as_ref()
-            .is_some_and(|w| window_hit(w, lines, below_anchor, false))
-    };
-    above(&rule.except_above)
-        || above(&rule.require_above)
-        || below(&rule.except_below)
-        || below(&rule.require_below)
-}
-
-/// Whether `w.re` matches any raw line in the window of `w.lines` lines on one
-/// side of `anchor`, excluding the anchor line itself and clamped at the file
-/// boundaries. `above` scans `[anchor-N, anchor-1]`; otherwise `[anchor+1,
-/// anchor+N]`.
-fn window_hit(w: &Window, lines: &[&str], anchor: usize, above: bool) -> bool {
-    let range = if above {
-        anchor.saturating_sub(w.lines)..anchor
-    } else {
-        // Saturating throughout: `w.lines` is unbounded from config, so a
-        // pathological value must not overflow (debug panic / release wrap into
-        // a slice-panic). Mirrors the above-branch's `saturating_sub`.
-        let start = anchor.saturating_add(1).min(lines.len());
-        let end = anchor
-            .saturating_add(1)
-            .saturating_add(w.lines)
-            .min(lines.len());
-        start..end
-    };
-    lines[range].iter().any(|l| w.re.is_match(l))
-}
-
-/// Whether `rule`'s position-sensitive precondition holds for a match anchored
-/// at line index `anchor`. Only meaningful when `only_if_file_matches_above` is
-/// set (otherwise the whole-file gate already ran in `file_ok`); it requires the
-/// `only_if_file_matches` regex to hit at or above the anchor - lines
-/// `[0, anchor]`, inclusive, mirroring the upstream hook's `sed -n "1,<line>p"`.
-/// Returns `true` (does not gate) when the modifier is off.
-fn precondition_above_ok(rule: &Compiled, lines: &[&str], anchor: usize) -> bool {
-    if !rule.only_if_file_matches_above {
-        return true;
-    }
-    let Some(re) = &rule.only_if_file_matches else {
-        return true;
-    };
-    lines
-        .get(..=anchor)
-        .is_some_and(|window| window.iter().any(|l| re.is_match(l)))
-}
-
-/// The section name inside a TOML section header (`[deps]` -> `deps`,
-/// `[[bin]]` -> `bin`), or `None` for a non-header line.
-fn toml_section(trimmed: &str) -> Option<String> {
-    if !trimmed.starts_with('[') {
-        return None;
-    }
-    // Strip a trailing `# comment` (and surrounding whitespace) so a legal
-    // `[section] # note` header is recognized. Cut at the first `#` (a `#` in a
-    // header name is not valid TOML), then the closing `]` in what remains ends
-    // the header; anything after it is ignored.
-    let before_comment = trimmed.split('#').next().unwrap_or(trimmed);
-    let end = before_comment.rfind(']')?;
-    // A real header has nothing but optional whitespace after the closing `]`
-    // (the comment was already stripped above). Reject lines that merely start
-    // with `[` and contain a `]`: `[foo] bar`, a markdown link `[label]: url`,
-    // or a slice-pattern arm `[a, b] => ...` are not TOML section headers.
-    if !before_comment[end + 1..].trim().is_empty() {
-        return None;
-    }
-    let head = &before_comment[..=end];
-    let inner = head.trim_start_matches('[').trim_end_matches(']').trim();
-    if inner.is_empty() {
-        return None;
-    }
-    Some(inner.to_owned())
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
+    use super::matcher::{span_excerpt, toml_section};
     use super::*;
+
+    fn scan_file(
+        rel: &Path,
+        content: &str,
+        rules: &[&Compiled],
+        class: FileClass<'_>,
+        out: &mut Vec<TextlintViolation>,
+    ) -> Vec<usize> {
+        matcher::scan_file(rel, content, rules, class, &mut ScanBudget::new(), out).unwrap()
+    }
+
+    fn compile(rules: &[AuthoredTextlintRule]) -> Result<Vec<Compiled>, DevError> {
+        rules.iter().map(compile_rule).collect()
+    }
+
+    fn executable(rules: Vec<AuthoredTextlintRule>) -> Vec<TextlintRule> {
+        rules
+            .into_iter()
+            .map(|rule| TextlintRule::new(rule).unwrap())
+            .collect()
+    }
 
     #[test]
     fn no_rules_scans_nothing_and_says_so() {
@@ -1540,16 +917,49 @@ mod tests {
         std::fs::write(root.join("src/lib.rs"), "unsafe { work(); }\n").unwrap();
 
         let tree = crate::scope::TreeSnapshot::load(console, &root).unwrap();
-        let result = scan(console, &tree, &[rule("unsafe")]).unwrap();
+        let result = scan(console, &tree, &executable(vec![rule("unsafe")])).unwrap();
         assert_eq!(result.files, 1);
         assert_eq!(result.violations.len(), 1);
         assert_eq!(result.violations[0].file, PathBuf::from("src/lib.rs"));
     }
 
+    #[test]
+    fn file_count_requires_admission() {
+        let console = &crate::output::ConsoleSession::new();
+        let root = crate::scope::test_git_tree(console, "textlint", "file_admission");
+        std::fs::write(root.join("sample.rs"), "fn visible() {}\n").unwrap();
+        let tree = crate::scope::TreeSnapshot::load(console, &root).unwrap();
+        let mut r = rule("visible");
+        r.only_if_file_matches = Some("absent".into());
+        let result = scan(console, &tree, &executable(vec![r])).unwrap();
+        assert_eq!(result.files, 0);
+        assert!(result.violations.is_empty());
+    }
+
+    #[test]
+    fn large_binary_prefix_is_skipped_and_large_text_is_incomplete() {
+        let console = &crate::output::ConsoleSession::new();
+        let root = crate::scope::test_git_tree(console, "textlint", "source_limits");
+        let binary = std::fs::File::create(root.join("asset.bin")).unwrap();
+        binary.set_len(MAX_FILE_BYTES as u64 + 1).unwrap();
+        let rules = executable(vec![rule("xxx")]);
+        let tree = crate::scope::TreeSnapshot::load(console, &root).unwrap();
+        let result = scan(console, &tree, &rules).unwrap();
+        assert!(result.incomplete.is_none());
+        assert_eq!(result.files, 0);
+
+        std::fs::write(root.join("asset.txt"), vec![b'x'; MAX_FILE_BYTES + 1]).unwrap();
+        let tree = crate::scope::TreeSnapshot::load(console, &root).unwrap();
+        let result = scan(console, &tree, &rules).unwrap();
+        let message = result.incomplete.unwrap().to_string();
+        assert!(message.contains("textlint scan incomplete"), "{message}");
+        assert!(message.contains("asset.txt"), "{message}");
+    }
+
     /// Scan `src` with one rule under a test-code mask; return the hit lines
     /// and whether the rule admitted the file (`must_scan`'s notion).
     fn run_masked(
-        rule: TextlintRule,
+        rule: AuthoredTextlintRule,
         src: &str,
         mask: &crate::test_code::FileMask,
     ) -> (Vec<usize>, bool) {
@@ -1561,7 +971,7 @@ mod tests {
     }
 
     fn run_classed(
-        rule: TextlintRule,
+        rule: AuthoredTextlintRule,
         rel: &str,
         src: &str,
         class: FileClass<'_>,
@@ -1575,7 +985,7 @@ mod tests {
 
     /// Scan `src` with one rule given a test selection of the spans of
     /// `needles`.
-    fn run_selected(rule: TextlintRule, src: &str, needles: &[&str]) -> (Vec<usize>, bool) {
+    fn run_selected(rule: AuthoredTextlintRule, src: &str, needles: &[&str]) -> (Vec<usize>, bool) {
         let spans: Vec<std::ops::Range<usize>> = needles
             .iter()
             .map(|n| {
@@ -1733,8 +1143,7 @@ mod tests {
         ];
         let admitted = vec![HashSet::from([PathBuf::from("src/a.rs")])];
         let missing: Vec<PathBuf> =
-            must_scan_violations(&compiled, &admitted, &files, &Withheld::Nothing)
-                .into_iter()
+            must_scan_violations(&[&compiled[0]], &admitted, &files, &Withheld::Nothing)
                 .map(|v| v.file)
                 .collect();
         assert_eq!(
@@ -1743,7 +1152,7 @@ mod tests {
         );
     }
 
-    fn selection_of(r: TextlintRule, files: &[&str], absent: &[&str]) -> Selection {
+    fn selection_of(r: AuthoredTextlintRule, files: &[&str], absent: &[&str]) -> Selection {
         let compiled = compile(&[r]).unwrap();
         let files: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
         let present = |rel: &Path| Ok(!absent.iter().any(|a| rel == Path::new(a)));
@@ -1821,7 +1230,7 @@ mod tests {
         let mut strict = quiet.clone();
         strict.name = "strict".into();
         strict.require_live_paths = true;
-        let result = scan(console, &tree, &[quiet, strict]).unwrap();
+        let result = scan(console, &tree, &executable(vec![quiet, strict])).unwrap();
         assert!(result.violations.is_empty());
         assert_eq!(
             result.dead_scope,
@@ -1871,7 +1280,7 @@ mod tests {
         strict.paths = vec!["benches/**".into()];
         strict.require_live_paths = true;
         rules.push(strict);
-        (tree, rules)
+        (tree, executable(rules))
     }
 
     /// (rule, file, line) of every violation, sorted; a `must_scan` failure
@@ -1977,8 +1386,98 @@ mod tests {
         );
     }
 
+    #[test]
+    fn project_rules_catch_a_violation_in_their_authored_scope() {
+        let config = toml::from_str(include_str!("../brokkr.toml")).unwrap();
+        for rule in crate::config::parse_textlint(&config).unwrap() {
+            let (rel, source) = violating_fixture(&rule.name);
+            let compiled = rule.compiled();
+            let rel = Path::new(rel);
+            assert!(
+                applies(compiled, rel),
+                "{:?} excludes its fixture",
+                rule.name
+            );
+            let mut violations = Vec::new();
+            scan_file(
+                rel,
+                source,
+                &[compiled],
+                FileClass::default(),
+                &mut violations,
+            );
+            assert_eq!(
+                violations.len(),
+                1,
+                "{:?} did not catch one violation",
+                rule.name
+            );
+        }
+    }
+
+    // Exercise the real selector and matcher for every repo rule. Some
+    // fixtures split their spelling to stay inert in the enclosing source.
+    fn violating_fixture(name: &str) -> (&str, &str) {
+        let rust = "src/example.rs";
+        let schema = "src/cli/schema.rs";
+        match name {
+            "docs-cite-no-line-numbers" => ("README.md", "See app.rs:12."),
+            "docs-never-cite-notes" => ("README.md", "See notes/internal.md."),
+            "docs-never-cite-reference" => ("docs/commands/check.md", "See reference/internal.md."),
+            "durable-docs-avoid-machine-local-paths" => ("README.md", "Read /home/person/input."),
+            "owned-source-comments-have-durable-context" => (schema, "// TODO #123"),
+            "owned-source-strings-have-durable-context" => {
+                (schema, r#"const MSG: &str = "TODO #123";"#)
+            }
+            "dataset-defaults-have-one-owner" => (schema, r#"#[arg(default_value = "denmark")]"#),
+            "comments-never-cite-notes" => (rust, "// See notes/internal.md."),
+            "brokkr-state-paths-use-layouts" => (rust, concat!("let _ = \".", "brokkr/state\";")),
+            "cargo-home-has-one-resolver" => (rust, concat!("env::var_os(", r#""CARGO_HOME")"#)),
+            "cargo-config-names-have-one-owner" => (rust, r#"path.join("config.toml")"#),
+            "child-environment-keys-use-catalogue" => {
+                (rust, r#"const KEY: &str = "BROKKR_EXAMPLE";"#)
+            }
+            "launch-paths-keep-their-spelling" => {
+                ("src/runnables.rs", "path.display().to_string()")
+            }
+            "startup-arguments-and-environment-use-snapshot" => (rust, "env::args_os()"),
+            "startup-working-directory-use-snapshot" => ("src/project.rs", "env::current_dir()"),
+            "rustc-version-probe-has-one-owner" => (rust, concat!(r#"cmd.arg("-v"#, r#"V")"#)),
+            "dellingr-crate-through-the-seam" => (rust, "use ::dellingr::Vm;"),
+            "bench-store-self-contained" => ("src/bench/store/example.rs", "use crate::project;"),
+            "reserved-mutations-through-the-gate" => {
+                ("src/atomic_write.rs", "fs::remove_file(path)")
+            }
+            "procfs-clock-tick-source" => (rust, "libc::_SC_CLK_TCK"),
+            "operator-prefixes-use-output" => (rust, concat!("println!", r#"("[run] hello")"#)),
+            "padded-operator-prefixes-use-output" => {
+                (rust, concat!("let _ = \"[", "run]  hello\";"))
+            }
+            "diagnostic-paths-use-output" => (rust, "path\n    .display()"),
+            "standard-streams-use-output" => (rust, "std::io::stdout()"),
+            "warnings-use-output-levels" => (rust, concat!("let _ = \"WARN", "ING: example\";")),
+            "preserve-io-error-causes" => {
+                ("src/error.rs", "io::Error::new(e.kind(), e.to_string())")
+            }
+            "catalogued-time-budgets-have-one-owner" => {
+                ("src/bench/lua.rs", "Duration::from_secs(2)")
+            }
+            "cargo-env-capture-budgets-have-one-owner" => {
+                ("src/cargo_env.rs", "Budget { stdout: 512 }")
+            }
+            "catalogued-capture-budgets-have-one-owner" => (
+                "src/output/child.rs",
+                "const DEFAULT_CAPTURE_BYTES: usize = 10;",
+            ),
+            "litehtml-script-budgets-have-one-owner" => {
+                ("src/litehtml/capture.js", "const MAX_IMAGE_BYTES = 100;")
+            }
+            _ => panic!("missing violating fixture for {name:?}"),
+        }
+    }
+
     /// Compile one rule and scan a source string; return (line, rule) hits.
-    fn run(rule: TextlintRule, src: &str) -> Vec<(usize, String)> {
+    fn run(rule: AuthoredTextlintRule, src: &str) -> Vec<(usize, String)> {
         let compiled = compile(&[rule]).unwrap();
         let refs: Vec<&Compiled> = compiled.iter().collect();
         let mut out = Vec::new();
@@ -1992,8 +1491,8 @@ mod tests {
         out.iter().map(|v| (v.line, v.rule.clone())).collect()
     }
 
-    fn rule(pattern: &str) -> TextlintRule {
-        TextlintRule {
+    fn rule(pattern: &str) -> AuthoredTextlintRule {
+        AuthoredTextlintRule {
             name: "r".into(),
             pattern: pattern.into(),
             paths: vec!["**/*".into()],
@@ -2017,18 +1516,17 @@ mod tests {
             test_code: TestCode::Include,
             must_scan: Vec::new(),
             require_live_paths: false,
-            compiled: None,
         }
     }
 
-    fn multiline(pattern: &str) -> TextlintRule {
-        TextlintRule {
+    fn multiline(pattern: &str) -> AuthoredTextlintRule {
+        AuthoredTextlintRule {
             multiline: true,
             ..rule(pattern)
         }
     }
 
-    fn lines_hit(rule: TextlintRule, rel: &str, src: &str) -> Vec<usize> {
+    fn lines_hit(rule: AuthoredTextlintRule, rel: &str, src: &str) -> Vec<usize> {
         run_classed(rule, rel, src, FileClass::default()).0
     }
 
@@ -2091,14 +1589,14 @@ mod tests {
     #[test]
     fn multiline_region_blanks_a_comment_that_whitespace_then_crosses() {
         let src = "io::Error::new( // why\n    e.kind(), /* note */ format!(\"x\"))\n";
-        let r = TextlintRule {
+        let r = AuthoredTextlintRule {
             region: Some("code".into()),
             ..multiline(RESTRING)
         };
         assert_eq!(lines_hit(r, "a.rs", src), vec![1]);
         // A match quoted in a comment is out of the code region.
         let quoted = "// io::Error::new(\n//   e.kind(), format!(\"x\"))\n";
-        let r = TextlintRule {
+        let r = AuthoredTextlintRule {
             region: Some("code".into()),
             ..multiline(RESTRING)
         };
@@ -2107,7 +1605,7 @@ mod tests {
 
     #[test]
     fn multiline_skip_after_bounds_what_a_match_consumes() {
-        let r = TextlintRule {
+        let r = AuthoredTextlintRule {
             skip_after: Some("^STOP".into()),
             ..multiline(r"first\s+second")
         };
@@ -2128,7 +1626,7 @@ mod tests {
         let hidden: Vec<std::ops::Range<usize>> =
             std::iter::once(hidden_start..hidden_end).collect();
         let mask = crate::test_code::FileMask::Production(hidden);
-        let skip = |pattern: &str| TextlintRule {
+        let skip = |pattern: &str| AuthoredTextlintRule {
             test_code: TestCode::Skip,
             ..multiline(pattern)
         };
@@ -2153,14 +1651,14 @@ mod tests {
         let end = src.find("bad").unwrap();
         let hidden: Vec<std::ops::Range<usize>> = std::iter::once(start..end).collect();
         let mask = crate::test_code::FileMask::Production(hidden);
-        let skip = |pattern: &str| TextlintRule {
+        let skip = |pattern: &str| AuthoredTextlintRule {
             test_code: TestCode::Skip,
             ..multiline(pattern)
         };
         assert!(run_masked(skip(r"^\s*bad"), src, &mask).0.is_empty());
         assert_eq!(run_masked(skip(r"\bbad"), src, &mask).0, vec![1]);
         // The skip_after cut is not the end of the file.
-        let cut = TextlintRule {
+        let cut = AuthoredTextlintRule {
             skip_after: Some("^STOP".into()),
             ..multiline(r"STOP\n\z")
         };
@@ -2170,7 +1668,7 @@ mod tests {
 
     #[test]
     fn multiline_positional_precondition_uses_the_first_visible_line() {
-        let r = TextlintRule {
+        let r = AuthoredTextlintRule {
             only_if_file_matches: Some("^use x".into()),
             only_if_file_matches_above: true,
             ..multiline(r"bad\(\s*\)")
@@ -2185,18 +1683,18 @@ mod tests {
     #[test]
     fn multiline_gates_anchor_to_the_span() {
         let src = "x(\n  y) // ok-here\n";
-        let marked = TextlintRule {
+        let marked = AuthoredTextlintRule {
             allow_marker: Some("ok-here".into()),
             ..multiline(r"x\(\s*y\)")
         };
         assert!(lines_hit(marked, "a.txt", src).is_empty());
-        let excepted = TextlintRule {
+        let excepted = AuthoredTextlintRule {
             except: vec!["ok-here".into()],
             ..multiline(r"x\(\s*y\)")
         };
         assert!(lines_hit(excepted, "a.txt", src).is_empty());
         // A marker below the span's last visible line does not count.
-        let below = TextlintRule {
+        let below = AuthoredTextlintRule {
             allow_marker: Some("ok-here".into()),
             ..multiline(r"a\s*b")
         };
@@ -2207,21 +1705,21 @@ mod tests {
     fn multiline_refuses_line_predicates_and_join() {
         for (r, field) in [
             (
-                TextlintRule {
+                AuthoredTextlintRule {
                     join_wrapped_use: true,
                     ..multiline("use")
                 },
                 "join_wrapped_use",
             ),
             (
-                TextlintRule {
+                AuthoredTextlintRule {
                     table_row_only: true,
                     ..multiline("x")
                 },
                 "table_row_only",
             ),
             (
-                TextlintRule {
+                AuthoredTextlintRule {
                     in_toml_section: Some("deps".into()),
                     ..multiline("x")
                 },
@@ -2239,7 +1737,7 @@ mod tests {
     #[test]
     fn multiline_keeps_line_numbers_across_multibyte_text_and_a_bom() {
         let src = "\u{FEFF}// ééé\nbad(\n)\n";
-        let r = TextlintRule {
+        let r = AuthoredTextlintRule {
             region: Some("code".into()),
             ..multiline(r"bad\(\s*\)")
         };
@@ -2320,22 +1818,11 @@ mod tests {
     }
 
     #[test]
-    fn window_hit_below_does_not_overflow_on_huge_lines() {
-        // A pathological `w.lines` must saturate, not overflow (debug panic) or
-        // wrap into an out-of-bounds slice (release panic). Anchor is line 0 of
-        // a 3-line file, so the below window would run off the end.
-        let w = Window {
-            lines: usize::MAX,
-            re: Regex::new("x").unwrap(),
-        };
-        let lines = ["a", "b", "c"];
-        // No match below -> false, but crucially: no panic.
-        assert!(!window_hit(&w, &lines, 0, false));
-        let hit = Window {
-            lines: usize::MAX,
-            re: Regex::new("c").unwrap(),
-        };
-        assert!(window_hit(&hit, &lines, 0, false));
+    fn below_window_does_not_overflow_on_huge_line_distance() {
+        let mut r = rule("bad");
+        r.require_below = Some(win(usize::MAX, "c"));
+        assert_eq!(run(r.clone(), "bad\na\nb\n"), vec![(1, "r".into())]);
+        assert!(run(r, "bad\nb\nc\n").is_empty());
     }
 
     #[test]
@@ -2545,15 +2032,12 @@ mod tests {
 
     #[test]
     fn toml_section_parses_single_and_array_headers() {
-        assert_eq!(
-            toml_section("[dependencies]").as_deref(),
-            Some("dependencies")
-        );
-        assert_eq!(toml_section("[[bin]]").as_deref(), Some("bin"));
+        assert_eq!(toml_section("[dependencies]"), Some("dependencies"));
+        assert_eq!(toml_section("[[bin]]"), Some("bin"));
         assert_eq!(toml_section("tokio = \"1\""), None);
         // A trailing `# comment` after the closing `]` is ignored.
         assert_eq!(
-            toml_section("[dev-dependencies] # workspace test deps").as_deref(),
+            toml_section("[dev-dependencies] # workspace test deps"),
             Some("dev-dependencies")
         );
         // A line that merely starts with `[` and contains a `]` is NOT a header:
@@ -2655,14 +2139,11 @@ mod tests {
     }
 
     #[test]
-    fn join_wrapped_use_excepting_use_lines_is_a_config_error() {
-        // The `no-fq-nautilus-types` footgun: join_wrapped_use scans only `use`
-        // statements, so a broad `^\s*use\s` except suppresses every one of them
-        // - the rule becomes a silent no-op. Reject it at compile time.
-        let mut r = rule("nautilus_[a-z_]+::.*::[A-Z]");
+    fn join_wrapped_use_sample_can_be_legitimately_excepted() {
+        let mut r = rule("use ");
         r.join_wrapped_use = true;
-        r.except = vec![r"^\s*(pub(\([^)]*\))?\s+)?use\s".into()];
-        assert!(compile(&[r]).is_err());
+        r.except = vec![r"^use a::b;$".into()];
+        assert_eq!(run(r, "use a::b;\nuse a::c;\n"), vec![(2, "r".into())]);
     }
 
     #[test]
@@ -2696,6 +2177,54 @@ mod tests {
 }
 ";
         assert_eq!(run(r, src), vec![(1, "r".into())]);
+    }
+
+    #[test]
+    fn import_must_finish_at_or_before_the_cut() {
+        let mut r = rule("use .*forbidden");
+        r.join_wrapped_use = true;
+        r.skip_after = Some("BOUNDARY".into());
+        let source = "use a::{\n    // BOUNDARY\n    forbidden,\n};\n";
+        assert_eq!(
+            run_classed(r, "lib.rs", source, FileClass::default()),
+            (vec![], false)
+        );
+    }
+
+    #[test]
+    fn region_requires_visible_content_for_admission() {
+        let mut r = rule("never");
+        r.region = Some("string".into());
+        assert!(!run_classed(r.clone(), "lib.rs", "fn f() {}\n", FileClass::default()).1);
+        assert!(run_classed(r, "lib.rs", "fn f() { \"text\"; }\n", FileClass::default()).1);
+    }
+
+    #[test]
+    fn quoted_toml_header_preserves_hash_and_bracket() {
+        let mut r = rule("^bad");
+        r.in_toml_section = Some(r#"extra."a#b]c""#.into());
+        let source = "[extra.\"a#b]c\"] # header\nbad = 1\n[other]\nbad = 2\n";
+        assert_eq!(lines_hit(r, "Cargo.toml", source), vec![2]);
+    }
+
+    #[test]
+    fn multiline_work_exhaustion_preserves_previous_findings() {
+        let mut budget = ScanBudget {
+            work_left: 132,
+            ..ScanBudget::new()
+        };
+        let compiled = compile_rule(&multiline("bad")).unwrap();
+        let mut findings = Vec::new();
+        let result = matcher::scan_file(
+            Path::new("lib.rs"),
+            "bad bad bad\n",
+            &[&compiled],
+            FileClass::default(),
+            &mut budget,
+            &mut findings,
+        );
+        assert!(matches!(result, Err(ScanLimit::Work)));
+        assert_eq!(findings.len(), 1);
     }
 
     #[test]

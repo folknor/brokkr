@@ -9,9 +9,8 @@
 //! evaluates Unknown, which keeps the node in play. Anything that does not
 //! parse as a well-formed predicate proves nothing.
 //!
-//! The with-`test` proof, used for the test selection only, also reads the
-//! `cfg`s a `cfg_attr` introduces. The module also collects the `path`
-//! alternatives a `cfg_attr` may select.
+//! Both proofs read the `cfg`s a `cfg_attr` introduces. The module also
+//! collects the `path` alternatives a `cfg_attr` may select.
 
 use syn::ext::IdentExt;
 use syn::parse::{ParseStream, Parser};
@@ -152,29 +151,17 @@ fn cfg_pred(meta: &Meta) -> Option<Pred> {
     parse_whole.parse2(list.tokens.clone()).ok()
 }
 
-/// Whether the attributes prove the node absent from every non-test build:
-/// several `cfg` attributes conjoin, so one False suffices.
-pub(super) fn absent_without_test(attrs: &[Attribute]) -> bool {
+/// Whether the attributes prove absence in the given build. Several cfg
+/// attributes conjoin. A conditional cfg removes the node when every guard
+/// holds and its predicate is false.
+pub(super) fn absent(attrs: &[Attribute], test: bool) -> bool {
     attrs
         .iter()
-        .any(|a| cfg_pred(&a.meta).is_some_and(|p| p.eval(false) == Truth::False))
-}
-
-/// Whether the attributes prove the node absent from every test build. Unlike
-/// [`absent_without_test`] this also reads the `cfg`s a `cfg_attr` introduces:
-/// `cfg_attr(G, cfg(P))` removes the node whenever `G` holds and `P` does not,
-/// so it is a proof when `all(G, not(P))` is True. Used only to select test
-/// code, never to widen what production scanning skips.
-pub(super) fn absent_with_test(attrs: &[Attribute]) -> bool {
-    let direct = attrs
-        .iter()
-        .any(|a| cfg_pred(&a.meta).is_some_and(|p| p.eval(true) == Truth::False));
-    direct
+        .any(|a| cfg_pred(&a.meta).is_some_and(|p| p.eval(test) == Truth::False))
         || conditional_metas(attrs).into_iter().any(|(meta, guards)| {
             cfg_pred(&meta).is_some_and(|p| {
-                let mut all = guards;
-                all.push(Pred::Not(Box::new(p)));
-                Pred::All(all).eval(true) == Truth::True
+                p.eval(test) == Truth::False
+                    && guards.iter().all(|guard| guard.eval(test) == Truth::True)
             })
         })
 }
@@ -190,6 +177,8 @@ pub(super) struct ConditionalPath {
     /// The alternative is selected in every test build, so the declaration's
     /// default path never is.
     pub(super) always_in_test: bool,
+    /// The alternative replaces the default in every production build.
+    pub(super) always_in_production: bool,
 }
 
 /// Every attribute a (possibly nested) `cfg_attr` may introduce, with the
@@ -254,6 +243,7 @@ pub(super) fn conditional_paths(attrs: &[Attribute]) -> Vec<ConditionalPath> {
                         test_only: all.eval(false) == Truth::False,
                         never_in_test: all.eval(true) == Truth::False,
                         always_in_test: all.eval(true) == Truth::True,
+                        always_in_production: all.eval(false) == Truth::True,
                     })
                 }
                 _ => None,
@@ -292,6 +282,14 @@ pub(super) fn path_attr(attrs: &[Attribute]) -> Option<String> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    fn absent_without_test(attrs: &[Attribute]) -> bool {
+        absent(attrs, false)
+    }
+
+    fn absent_with_test(attrs: &[Attribute]) -> bool {
+        absent(attrs, true)
+    }
 
     fn attrs(src: &str) -> Vec<Attribute> {
         let item: syn::ItemFn = syn::parse_str(&format!("{src} fn f() {{}}")).unwrap();
@@ -378,24 +376,28 @@ mod tests {
                     test_only: true,
                     never_in_test: false,
                     always_in_test: true,
+                    always_in_production: false,
                 },
                 ConditionalPath {
                     path: "b.rs".into(),
                     test_only: true,
                     never_in_test: false,
                     always_in_test: false,
+                    always_in_production: false,
                 },
                 ConditionalPath {
                     path: "c.rs".into(),
                     test_only: false,
                     never_in_test: false,
                     always_in_test: false,
+                    always_in_production: false,
                 },
                 ConditionalPath {
                     path: "d.rs".into(),
                     test_only: false,
                     never_in_test: true,
                     always_in_test: false,
+                    always_in_production: true,
                 },
             ]
         );

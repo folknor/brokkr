@@ -582,39 +582,6 @@ fn parse_header(
     Ok(Some(cfg))
 }
 
-/// `[[textlint]]` fields holding string lists. When a rule draws on a preset
-/// these *concatenate* (preset entries first) rather than the rule's value
-/// replacing the preset's, so a rule can add one more path to a shared
-/// `exclude` without restating the whole list.
-const TEXTLINT_LIST_FIELDS: [&str; 3] = ["paths", "exclude", "except"];
-
-/// Fields a `[textlint_preset.<name>]` block may carry: everything a
-/// `[[textlint]]` rule accepts except the three that identify one rule
-/// (`name`, `pattern`, `message`), which are never shareable.
-const TEXTLINT_PRESET_FIELDS: [&str; 21] = [
-    "paths",
-    "exclude",
-    "except",
-    "allow_marker",
-    "allow_marker_above",
-    "in_toml_section",
-    "table_row_only",
-    "skip_after",
-    "only_if_file_matches",
-    "only_if_file_matches_above",
-    "region",
-    "join_wrapped_use",
-    "multiline",
-    "except_above",
-    "except_below",
-    "require_above",
-    "require_below",
-    "skip_test",
-    "test_code",
-    "must_scan",
-    "require_live_paths",
-];
-
 /// `skip_test` is the legacy spelling of `test_code`: the two keys are one
 /// scalar slot. The other spelling of `key`, if it has one.
 fn textlint_alias(key: &str) -> Option<&'static str> {
@@ -680,13 +647,13 @@ fn parse_textlint_presets(
             DevError::Config(format!("[textlint_preset.{name}] must be a table"))
         })?;
         for key in body.keys() {
-            if matches!(key.as_str(), "name" | "pattern" | "message") {
+            if textlint_preset_field(key) == Some(TextlintPresetField::Identity) {
                 return Err(DevError::Config(format!(
                     "[textlint_preset.{name}] may not set `{key}` - it identifies a \
                      single rule, not a shared scope"
                 )));
             }
-            if !TEXTLINT_PRESET_FIELDS.contains(&key.as_str()) {
+            if textlint_preset_field(key).is_none() {
                 return Err(DevError::Config(format!(
                     "[textlint_preset.{name}] has unknown field `{key}`"
                 )));
@@ -708,7 +675,10 @@ fn parse_textlint_presets(
 /// `a ++ b ++ rule`, matching the first-listed-wins order scalars already use.
 fn merge_preset_into_combined(combined: &mut toml::value::Table, preset: &toml::value::Table) {
     for (key, preset_value) in preset {
-        if TEXTLINT_LIST_FIELDS.contains(&key.as_str()) {
+        if textlint_preset_field(key) == Some(TextlintPresetField::List) {
+            // Preserve the established fallback for malformed lists: an
+            // array already accumulated ignores a non-array, and an array
+            // can replace an earlier malformed value.
             if let Some(toml::Value::Array(existing)) = combined.get_mut(key) {
                 if let Some(add) = preset_value.as_array() {
                     existing.extend(add.iter().cloned());
@@ -724,7 +694,7 @@ fn merge_preset_into_combined(combined: &mut toml::value::Table, preset: &toml::
 }
 
 /// Layer `preset` underneath `rule`: nearest value wins, so a key the rule sets
-/// itself is left alone. The exception is [`TEXTLINT_LIST_FIELDS`], which
+/// itself is left alone. The string-list fields are the exception and
 /// concatenate preset-first. `preset` is the already-combined table when a rule
 /// names several (see [`merge_preset_into_combined`]).
 fn apply_textlint_preset(rule: &mut toml::value::Table, preset: &toml::value::Table) {
@@ -735,7 +705,7 @@ fn apply_textlint_preset(rule: &mut toml::value::Table, preset: &toml::value::Ta
             }
             continue;
         };
-        if !TEXTLINT_LIST_FIELDS.contains(&key.as_str()) {
+        if textlint_preset_field(key) != Some(TextlintPresetField::List) {
             continue;
         }
         if let (Some(from_preset), Some(from_rule)) =
@@ -749,7 +719,7 @@ fn apply_textlint_preset(rule: &mut toml::value::Table, preset: &toml::value::Ta
 }
 
 /// Pull the `preset` key off a raw rule table, accepting either a single name
-/// or a list of them. Removing it keeps `TextlintRule`'s `deny_unknown_fields`
+/// or a list of them. Removing it keeps the authored rule's `deny_unknown_fields`
 /// intact - the merged table it eventually sees has no `preset` field.
 fn take_textlint_presets(
     body: &mut toml::value::Table,
@@ -794,7 +764,7 @@ fn unreferenced_preset_err(name: &str) -> DevError {
 /// rule (see [`apply_textlint_preset`]), so `paths` may come from the preset.
 /// A remaining preset that no rule references is rejected. Composition drops
 /// unreferenced user-only preset tables before parsing to preserve load behavior.
-fn parse_textlint(
+pub(crate) fn parse_textlint(
     table: &toml::map::Map<String, toml::Value>,
 ) -> Result<Vec<TextlintRule>, DevError> {
     let presets = parse_textlint_presets(table)?;
@@ -819,7 +789,7 @@ fn parse_textlint(
             "[[textlint]] must be a sequence of array-of-table entries".into(),
         )
     })?;
-    let mut rules: Vec<TextlintRule> = Vec::with_capacity(entries.len());
+    let mut rules: Vec<AuthoredTextlintRule> = Vec::with_capacity(entries.len());
     for entry in entries {
         let mut body = entry
             .as_table()
@@ -846,7 +816,7 @@ fn parse_textlint(
         }
         apply_textlint_preset(&mut body, &combined);
         normalize_skip_test(&mut body, &format!("[[textlint]] {label}"))?;
-        let rule: TextlintRule = toml::Value::Table(body)
+        let rule: AuthoredTextlintRule = toml::Value::Table(body)
             .try_into()
             .map_err(|e: toml::de::Error| {
                 DevError::Config(format!("[[textlint]] {label}: {e}"))
@@ -878,8 +848,7 @@ fn parse_textlint(
             return Err(unreferenced_preset_err(name));
         }
     }
-    crate::textlint::compile_rules(&mut rules)?;
-    Ok(rules)
+    rules.into_iter().map(TextlintRule::new).collect()
 }
 
 /// Parse the optional `[[script_check]]` array of gates. Absent -> empty. Each

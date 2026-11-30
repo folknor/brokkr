@@ -9,9 +9,8 @@
 //!   first. Every error is shown: there is no cap and no flag to raise one.
 //! - `TreeSnapshot` is one check run's file list, status and cached bytes,
 //!   shared by the convention scanners. Its byte cache is keyed by canonical
-//!   file identity, so every spelling of one file (a symlink, `..`, an
-//!   absolute path outside the root the test-code classifier reaches) reads
-//!   the same bytes. `presence` observes whether a listed path still
+//!   file identity, so a symlink and a spelling with `..` can share one
+//!   byte observation. `presence` observes whether a listed path still
 //!   exists, since git keeps listing an unstaged deletion.
 
 use crate::output::ConsoleSession;
@@ -212,29 +211,118 @@ impl TreeSnapshot {
         &self,
         rel: &Path,
     ) -> Result<Option<Arc<[u8]>>, crate::error::DevError> {
+        self.read_selected_file(rel, None)
+    }
+
+    /// Read selected text up to a byte limit, passing over a binary prefix.
+    /// Callers using the general snapshot read can still read binary files.
+    pub(crate) fn read_bounded_text(
+        &self,
+        rel: &Path,
+        max: usize,
+        binary_probe: usize,
+    ) -> Result<Option<Arc<[u8]>>, DevError> {
+        self.read_selected_file(rel, Some((max, binary_probe)))
+    }
+
+    fn read_selected_file(
+        &self,
+        rel: &Path,
+        limit: Option<(usize, usize)>,
+    ) -> Result<Option<Arc<[u8]>>, DevError> {
+        let too_large = |max| {
+            DevError::Refused(format!(
+                "textlint scan incomplete: {} exceeds its {max}-byte read budget",
+                crate::output::path(rel),
+            ))
+        };
+        let binary = |bytes: &[u8], probe: usize| bytes[..bytes.len().min(probe)].contains(&0);
         let key = self.key(rel);
         let mut contents = self
             .contents
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(cached) = contents.get(&key) {
+            if let (Some(bytes), Some((max, probe))) = (cached, limit) {
+                if binary(bytes, probe) {
+                    return Ok(None);
+                }
+                if bytes.len() > max {
+                    return Err(too_large(max));
+                }
+            }
             return Ok(cached.clone());
         }
-        let read = || -> io::Result<Vec<u8>> {
+        let read = || -> io::Result<Option<Vec<u8>>> {
             let mut file =
                 crate::fs_probe::open_text_input(&key, crate::fs_probe::LeafSymlinks::Follow)?;
             let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)?;
-            Ok(bytes)
+            if let Some((max, probe)) = limit {
+                (&mut file).take(probe as u64).read_to_end(&mut bytes)?;
+                if binary(&bytes, probe) {
+                    return Ok(None);
+                }
+                if let Some(rest) = max.checked_sub(bytes.len()) {
+                    file.take(rest as u64 + 1).read_to_end(&mut bytes)?;
+                }
+            } else {
+                file.read_to_end(&mut bytes)?;
+            }
+            Ok(Some(bytes))
         };
         let bytes = match read() {
-            Ok(bytes) => Some(Arc::from(bytes)),
+            Ok(Some(bytes)) => {
+                if let Some((max, _)) = limit
+                    && bytes.len() > max
+                {
+                    return Err(too_large(max));
+                }
+                Some(Arc::from(bytes))
+            }
+            Ok(None) => return Ok(None),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => {
                 return Err(DevError::io_at("cannot read", &self.root.join(rel), error));
             }
         };
         contents.insert(key, bytes.clone());
+        Ok(bytes)
+    }
+
+    /// Read a resolved Rust source without looking up its original spelling
+    /// again. Cache the same bytes other convention gates use.
+    pub(crate) fn read_resolved_source(&self, key: &Path, max: usize) -> Result<Arc<[u8]>, String> {
+        let mut contents = self
+            .contents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = contents.get(key) {
+            return match cached {
+                Some(bytes) if bytes.len() <= max => Ok(Arc::clone(bytes)),
+                Some(_) => Err("exceeds the source byte limit".into()),
+                None => Err("disappeared before it could be read".into()),
+            };
+        }
+        let input = crate::fs_probe::open_regular(key, crate::fs_probe::LeafSymlinks::Reject)
+            .map_err(|error| format!("cannot be read: {error}"))?;
+        let Some((file, _)) = input else {
+            return Err("is not a regular source file".into());
+        };
+        use std::os::fd::AsRawFd as _;
+        let opened = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+            .map_err(|error| format!("cannot locate the opened source: {error}"))?;
+        if opened != key {
+            return Err("resolved source changed while opening it".into());
+        }
+        let mut bytes = Vec::new();
+        file.take(max as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("cannot be read: {error}"))?;
+        if bytes.len() > max {
+            return Err("exceeds the source byte limit".into());
+        }
+        let bytes: Arc<[u8]> = Arc::from(bytes);
+        contents.insert(key.to_owned(), Some(Arc::clone(&bytes)));
         Ok(bytes)
     }
 

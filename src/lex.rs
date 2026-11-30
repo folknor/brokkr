@@ -97,106 +97,59 @@ pub fn mask_line_by(line: &str, offset: usize, keep: impl Fn(usize) -> bool) -> 
     out
 }
 
-/// One `use ...;` statement, its physical-line span, and a single-line
-/// reconstruction with comments stripped and whitespace collapsed - so a
-/// pattern can match a rustfmt-wrapped import that no single physical line
-/// carries in full.
+/// A reconstructed import and its byte range in the unprojected source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UseStmt {
-    /// 0-based first physical line (the `use` keyword).
-    pub start_line: usize,
-    /// 0-based last physical line (the terminating `;`).
-    pub end_line: usize,
-    /// The statement from `use` to `;`, comments removed, whitespace runs
-    /// (including the line wraps) collapsed to single spaces.
+    pub bytes: std::ops::Range<usize>,
     pub joined: String,
 }
 
-/// Reconstruct every `use ...;` statement in `src`. `use` is reserved, so an
-/// `Ident` token reading `use` is always the keyword (never in a string or
-/// comment - those tokenize as other kinds), which makes this robust without a
-/// parser. Bracket depth is tracked so the terminating `;` is the statement's
-/// own, not one inside its `{...}` group.
-pub fn use_statements(src: &str) -> Vec<UseStmt> {
-    let regions = classify(src);
-    let mut line_starts = vec![0usize];
-    for (i, b) in src.bytes().enumerate() {
-        if b == b'\n' {
-            line_starts.push(i + 1);
-        }
-    }
-    let line_of = |off: usize| line_starts.partition_point(|&s| s <= off).saturating_sub(1);
-
-    // (start, len, kind) for every token, in order.
-    let mut toks: Vec<(usize, usize, TokenKind)> = Vec::new();
-    let mut off = 0usize;
-    for t in tokens(src) {
-        toks.push((off, t.len, t.kind));
-        off += t.len;
-    }
-
+/// Recognize lexical imports, including import-shaped macro input. Macros
+/// can emit those imports, so excluding them would give an ownership rule a
+/// bypass. The same lexer accepts Rust snippets embedded in other file types
+/// when a rule expressly selects them.
+pub fn use_statements(src: &str, regions: &[Region]) -> Vec<UseStmt> {
+    let mut tokens = tokens(src)
+        .scan(0, |offset, token| {
+            let start = *offset;
+            *offset += token.len;
+            Some((start, *offset, token.kind))
+        })
+        .peekable();
     let mut out = Vec::new();
-    let mut i = 0;
-    while i < toks.len() {
-        let (start, len, kind) = toks[i];
-        if kind == TokenKind::Ident
-            && &src[start..start + len] == "use"
-            && !opens_generic_args(&toks, i + 1)
-        {
-            // Scan to the depth-0 `;`.
-            let mut depth: i32 = 0;
-            let mut j = i + 1;
-            let mut end: Option<usize> = None;
-            while j < toks.len() {
-                let (ts, tl, tk) = toks[j];
-                match tk {
-                    TokenKind::OpenBrace | TokenKind::OpenParen | TokenKind::OpenBracket => {
-                        depth += 1;
-                    }
-                    TokenKind::CloseBrace | TokenKind::CloseParen | TokenKind::CloseBracket => {
-                        depth -= 1;
-                    }
-                    TokenKind::Semi if depth == 0 => {
-                        end = Some(ts + tl);
-                        break;
-                    }
-                    _ => {}
-                }
-                j += 1;
-            }
-            if let Some(end) = end {
-                out.push(UseStmt {
-                    start_line: line_of(start),
-                    end_line: line_of(end - 1),
-                    joined: join_range(src, &regions, start, end),
-                });
-                i = j + 1;
-                continue;
-            }
+    while let Some((start, end, kind)) = tokens.next() {
+        if kind != TokenKind::Ident || &src[start..end] != "use" {
+            continue;
         }
-        i += 1;
+        let mut braces = 0usize;
+        while let Some(&(at, end, kind)) = tokens.peek() {
+            match kind {
+                TokenKind::Ident if &src[at..end] == "use" => break,
+                TokenKind::OpenBrace => braces += 1,
+                TokenKind::CloseBrace if braces > 0 => braces -= 1,
+                TokenKind::Semi if braces == 0 => {
+                    out.push(UseStmt {
+                        bytes: start..end,
+                        joined: join_range(src, regions, start, end),
+                    });
+                    tokens.next();
+                    break;
+                }
+                TokenKind::Ident
+                | TokenKind::RawIdent
+                | TokenKind::Colon
+                | TokenKind::Star
+                | TokenKind::Dollar
+                | TokenKind::Comma
+                | TokenKind::Whitespace
+                | TokenKind::LineComment { .. }
+                | TokenKind::BlockComment { .. } => {}
+                _ => break,
+            }
+            tokens.next();
+        }
     }
     out
-}
-
-/// Whether the first non-trivia token at or after `from` is `<`. That marks the
-/// Rust 2024 precise-capturing bound (`impl Trait + use<'a>`), whose `use` is
-/// the same reserved keyword but starts no import: an import path can never
-/// begin with `<`. Without this check the bound opened a bogus statement that
-/// ran to the next depth-0 `;`, swallowing a following real `use`.
-fn opens_generic_args(toks: &[(usize, usize, TokenKind)], from: usize) -> bool {
-    toks.get(from..)
-        .unwrap_or(&[])
-        .iter()
-        .find(|(_, _, k)| {
-            !matches!(
-                k,
-                TokenKind::Whitespace
-                    | TokenKind::LineComment { .. }
-                    | TokenKind::BlockComment { .. }
-            )
-        })
-        .is_some_and(|(_, _, k)| *k == TokenKind::Lt)
 }
 
 /// Flatten `src[start..end]` to one line: comment bytes and whitespace runs
@@ -223,6 +176,10 @@ fn join_range(src: &str, regions: &[Region], start: usize, end: usize) -> String
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    fn imports(src: &str) -> Vec<UseStmt> {
+        use_statements(src, &classify(src))
+    }
 
     fn mask_line(line: &str, offset: usize, regions: &[Region], target: Region) -> String {
         mask_line_by(line, offset, |b| regions.get(b).copied() == Some(target))
@@ -286,10 +243,9 @@ mod tests {
 
     #[test]
     fn use_statement_single_line() {
-        let s = use_statements("use tracing::info;\n");
+        let s = imports("use tracing::info;\n");
         assert_eq!(s.len(), 1);
-        assert_eq!(s[0].start_line, 0);
-        assert_eq!(s[0].end_line, 0);
+        assert_eq!(s[0].bytes, 0.."use tracing::info;".len());
         assert_eq!(s[0].joined, "use tracing::info;");
     }
 
@@ -297,9 +253,9 @@ mod tests {
     fn use_statement_wrapped_across_lines_is_joined() {
         // rustfmt-style wrap: the full path is on no single physical line.
         let src = "use tracing::{\n    info,\n    warn,\n};\nfn f() {}\n";
-        let s = use_statements(src);
+        let s = imports(src);
         assert_eq!(s.len(), 1);
-        assert_eq!((s[0].start_line, s[0].end_line), (0, 3));
+        assert_eq!(s[0].bytes, 0..src.find(';').unwrap() + 1);
         assert_eq!(s[0].joined, "use tracing::{ info, warn, };");
         // `use tracing::` and the imported names are matchable on one line.
         assert!(s[0].joined.contains("use tracing::"));
@@ -310,16 +266,16 @@ mod tests {
     fn use_statement_semicolon_inside_braces_is_not_the_end() {
         // A `;`-free brace group; the terminating `;` is the statement's own.
         let src = "use a::{b, c};\nlet x = 1;\n";
-        let s = use_statements(src);
+        let s = imports(src);
         assert_eq!(s.len(), 1);
         assert_eq!(s[0].joined, "use a::{b, c};");
-        assert_eq!(s[0].end_line, 0);
+        assert_eq!(s[0].bytes, 0..src.find(';').unwrap() + 1);
     }
 
     #[test]
     fn use_keyword_in_string_or_comment_is_not_a_statement() {
         let src = "let s = \"use x::y;\";\n// use a::b;\n";
-        assert!(use_statements(src).is_empty());
+        assert!(imports(src).is_empty());
     }
 
     #[test]
@@ -327,13 +283,13 @@ mod tests {
         // `use<'a>` is the Rust 2024 precise-capturing bound, not an import;
         // it must not open a statement that swallows the real `use` below.
         let src = "fn f<'a>(x: &'a u8) -> impl Sized + use<'a> { x }\nuse a::b;\n";
-        let s = use_statements(src);
+        let s = imports(src);
         assert_eq!(s.len(), 1);
         assert_eq!(s[0].joined, "use a::b;");
-        assert_eq!((s[0].start_line, s[0].end_line), (1, 1));
-        let spaced = use_statements("fn g() -> impl Sized + use /* c */ <> {}\nuse c::d;\n");
+        assert_eq!(&src[s[0].bytes.clone()], "use a::b;");
+        let spaced = imports("fn g() -> impl Sized + use /* c */ <> {}\nuse c::d;\n");
         assert_eq!(spaced.len(), 1);
-        assert_eq!(spaced[0].start_line, 1);
+        assert_eq!(spaced[0].joined, "use c::d;");
     }
 
     #[test]

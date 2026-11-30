@@ -194,10 +194,16 @@ pub(super) fn run_textlint(
     let tree = tree.get(console)?;
     let scan = crate::textlint::scan(console, tree, rules)?;
     let violations = scan.violations;
-    let classifier_error = scan.classifier_error;
+    let incomplete = match (scan.classifier_error, scan.incomplete) {
+        (Some(classifier), Some(limit)) => {
+            console.warn(&classifier.to_string());
+            Some(limit)
+        }
+        (error, None) | (None, error) => error,
+    };
 
     if violations.is_empty() && scan.dead_scope.is_empty() {
-        if let Some(error) = classifier_error {
+        if let Some(error) = incomplete {
             return Err(error);
         }
         // Counts on the green line, matching `dependency rules`: "ok" alone
@@ -227,9 +233,8 @@ pub(super) fn run_textlint(
         )
         .collect();
     let reported = report_findings(console, Phase::Textlint, &lines, Clone::clone);
-    // The findings are printed; the classifier's error, not the synthetic
-    // report, is the failure, so its kind and its own message survive.
-    match classifier_error {
+    // Print findings before returning any reason the scan could not finish.
+    match incomplete {
         Some(error) => Err(error),
         None => reported,
     }

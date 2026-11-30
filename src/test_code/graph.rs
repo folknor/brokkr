@@ -1,19 +1,16 @@
-//! Reachability from Cargo's target roots, and the per-file verdict.
+//! Reachability from Cargo target roots and the per-file verdict.
 //!
-//! The walk starts at `cargo metadata` target roots with per-context visit
-//! keys and intersects production masks across occurrences, keeping per
-//! occurrence what it proves test-dead to derive the test selection. When a
-//! shadowing site leaves bare `#[test]` unresolved, it classifies a second
-//! time with bare `#[test]` honored and marks the files whose selection
-//! differs. Every source's contents come through the caller's snapshot
-//! reader, so masks describe the bytes the scan matches; module resolution,
-//! the ambiguity check and visit identity still consult the live
-//! filesystem.
+//! The injected resolver supplies one observation per path to every walk.
+//! Module alternatives, visit identity and lint offsets use that observation.
+//! Shadowing is scoped to each target crate. Production masks intersect across
+//! occurrences, and the test selection also accounts for test-dead spans.
 
 use crate::output::ConsoleSession;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::error::DevError;
 
@@ -40,6 +37,8 @@ pub(crate) struct Classification {
     /// Files whose test selection depends on what a bare `#[test]` names,
     /// which a shadowing site leaves unresolved.
     unresolved: HashSet<PathBuf>,
+    sources: HashMap<PathBuf, Option<Arc<[u8]>>>,
+    problems: HashMap<PathBuf, String>,
     /// The shadowing sites behind `unresolved`.
     pub(crate) shadows: Vec<String>,
     /// Operator-facing notes: tripwire vetoes, and why bare `#[test]`
@@ -58,6 +57,14 @@ impl Classification {
 
     pub(crate) fn is_unresolved(&self, rel: &Path) -> bool {
         self.unresolved.contains(rel)
+    }
+
+    pub(crate) fn source(&self, rel: &Path) -> Option<&Option<Arc<[u8]>>> {
+        self.sources.get(rel)
+    }
+
+    pub(crate) fn problem(&self, rel: &Path) -> Option<&str> {
+        self.problems.get(rel).map(String::as_str)
     }
 
     /// A classification stated outright, for callers testing how its masks,
@@ -116,10 +123,142 @@ pub(crate) fn workspace_roots(
         .collect())
 }
 
-/// Source text for an absolute path, from the same snapshot the scan reads.
-/// `Err` says why there is none (an I/O error, a missing file, invalid
-/// UTF-8), phrased to follow the path in a refusal.
-pub(crate) type Reader<'a> = dyn Fn(&Path) -> Result<String, String> + 'a;
+const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PATHS: usize = 16_384;
+const MAX_EDGES: usize = 65_536;
+const MAX_PARSE_BYTES: usize = 128 * 1024 * 1024;
+
+/// A resolver observes path identity and availability together. The graph
+/// freezes the result, including failures, across all contexts and verdicts.
+pub(crate) enum Source {
+    Absent,
+    Unreadable(String),
+    Unsupported(String),
+    Present { canon: PathBuf, bytes: Arc<[u8]> },
+}
+
+pub(crate) type Resolve<'a> = dyn Fn(&Path, usize) -> Source + 'a;
+
+pub(crate) fn resolve_source(
+    root: &Path,
+    path: &Path,
+    max: usize,
+    read: impl FnOnce(&Path, usize) -> Result<Arc<[u8]>, String>,
+) -> Source {
+    let canon = match std::fs::canonicalize(path) {
+        Ok(canon) => canon,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Source::Absent;
+        }
+        Err(error) => return Source::Unreadable(format!("cannot resolve source: {error}")),
+    };
+    if !canon.starts_with(root) {
+        return Source::Unsupported("resolves outside the checkout".into());
+    }
+    // An ordinary module probe can legitimately find a directory at one of
+    // its two candidate spellings. Treat that spelling as absent.
+    match std::fs::metadata(&canon) {
+        Ok(meta) if meta.is_dir() => return Source::Absent,
+        Ok(_) => {}
+        Err(error) => return Source::Unreadable(format!("cannot inspect source: {error}")),
+    }
+    match read(&canon, max) {
+        Ok(bytes) => Source::Present { canon, bytes },
+        Err(error) => Source::Unreadable(error),
+    }
+}
+
+struct Sources<'a> {
+    resolve: &'a Resolve<'a>,
+    paths: HashMap<PathBuf, Rc<Source>>,
+    edges: usize,
+    bytes: usize,
+    retained: usize,
+    identities: HashMap<PathBuf, Arc<[u8]>>,
+}
+
+impl Sources<'_> {
+    fn get(&mut self, path: &Path) -> Result<Rc<Source>, DevError> {
+        if let Some(source) = self.paths.get(path) {
+            return Ok(Rc::clone(source));
+        }
+        if self.paths.len() >= MAX_PATHS {
+            return Err(limit("source paths", MAX_PATHS));
+        }
+        let source = match (self.resolve)(path, MAX_SOURCE_BYTES) {
+            Source::Present { canon, bytes } => {
+                let bytes = match self.identities.entry(canon.clone()) {
+                    std::collections::hash_map::Entry::Occupied(entry) => Arc::clone(entry.get()),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        self.retained += bytes.len();
+                        if self.retained > MAX_PARSE_BYTES {
+                            return Err(limit("bytes of source", MAX_PARSE_BYTES));
+                        }
+                        entry.insert(Arc::clone(&bytes));
+                        bytes
+                    }
+                };
+                Source::Present { canon, bytes }
+            }
+            observed => observed,
+        };
+        let source = Rc::new(source);
+        self.paths.insert(path.to_owned(), Rc::clone(&source));
+        Ok(source)
+    }
+
+    fn charge_edges(&mut self, count: usize) -> Result<(), DevError> {
+        self.edges += count;
+        if self.edges > MAX_EDGES {
+            return Err(limit("root and module edges", MAX_EDGES));
+        }
+        Ok(())
+    }
+
+    fn charge_bytes(&mut self, count: usize) -> Result<(), DevError> {
+        self.bytes = self.bytes.saturating_add(count);
+        if self.bytes > MAX_PARSE_BYTES {
+            return Err(limit("bytes of source analysis", MAX_PARSE_BYTES));
+        }
+        Ok(())
+    }
+
+    fn analyze(&mut self, bytes: &[u8], pending: &Pending) -> Result<Analysis, DevError> {
+        self.charge_bytes(bytes.len())?;
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return Ok(Analysis::Unreadable("is not valid UTF-8 source".into()));
+        };
+        facts::check_nesting(text).map_err(|reason| {
+            DevError::Refused(format!(
+                "test_code classification incomplete: {}: {reason}",
+                crate::output::path(&pending.path)
+            ))
+        })?;
+        Ok(
+            match facts::analyze(text, &pending.entry, pending.context, pending.splice) {
+                Ok(facts) => Analysis::Parsed(Box::new(facts)),
+                Err(error) => Analysis::Unsupported(format!("does not parse: {error}")),
+            },
+        )
+    }
+}
+
+enum Analysis {
+    Parsed(Box<Facts>),
+    Unreadable(String),
+    Unsupported(String),
+}
+
+fn limit(what: &str, max: usize) -> DevError {
+    DevError::Refused(format!(
+        "test_code classification incomplete: exceeded {max} {what}"
+    ))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct VisitKey {
@@ -131,12 +270,13 @@ struct VisitKey {
 
 /// One production occurrence's masks: proven cfg spans, and bare-`#[test]`
 /// spans that count only when nothing shadows the builtin.
+#[derive(Clone)]
 struct ProductionMasks {
     cfg: Vec<Range<usize>>,
     bare_tests: Vec<Range<usize>>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Occurrences {
     shown: String,
     production: Vec<ProductionMasks>,
@@ -163,6 +303,7 @@ struct Walk {
     saw_bare: bool,
     /// Whether any production occurrence holds a bare-`#[test]` function.
     bare_candidates: bool,
+    test_problems: HashMap<PathBuf, String>,
     seen: HashSet<VisitKey>,
     occurrences: HashMap<PathBuf, Occurrences>,
     refusals: Vec<String>,
@@ -178,14 +319,21 @@ struct Walk {
 }
 
 impl Walk {
-    fn run(&mut self, root: &Path, read: &Reader<'_>) {
+    fn run(&mut self, root: &Path, sources: &mut Sources<'_>) -> Result<(), DevError> {
         while let Some(p) = self.queue.pop() {
-            // A missing target is skipped, not refused: rustc fails the
-            // build when an active edge names a missing file, and an inactive
-            // conditional alternative (a `cfg_attr` path) legitimately may not
-            // exist.
-            let Ok(canon) = std::fs::canonicalize(&p.path) else {
-                continue;
+            if crate::shutdown::should_unwind() {
+                return Err(DevError::Interrupted);
+            }
+            sources.charge_edges(1)?;
+            let shown = display(root, &p.path);
+            let source = sources.get(&p.path)?;
+            let (canon, bytes) = match source.as_ref() {
+                Source::Absent => continue,
+                Source::Unreadable(why) | Source::Unsupported(why) => {
+                    self.refusals.push(format!("{shown}: {why}"));
+                    continue;
+                }
+                Source::Present { canon, bytes } => (canon, bytes),
             };
             let key = VisitKey {
                 canon: canon.clone(),
@@ -196,32 +344,24 @@ impl Walk {
             if !self.seen.insert(key) {
                 continue;
             }
-            let shown = display(root, &p.path);
-            let src = match read(&p.path) {
-                Ok(src) => src,
-                Err(why) => {
-                    if !p.context.test {
-                        self.refusals.push(format!("{shown}: {why}"));
-                    }
-                    continue;
+            match sources.analyze(bytes, &p)? {
+                Analysis::Parsed(found) => {
+                    self.record(root, sources, canon.clone(), &shown, p.context, *found)?;
                 }
-            };
-            match facts::analyze(&src, &p.entry, p.context, p.splice) {
-                Err(_) if p.context.test => {
-                    // Unparsed test code proves nothing dead: all of it is
-                    // live unless the edge itself was dead.
-                    let o = self.occurrence(canon, &shown);
-                    o.test = true;
+                Analysis::Unsupported(error) if p.context.test => {
+                    // The incoming edge already proves absence in production.
+                    // A live test occurrence still owes a parsed selection.
+                    self.occurrence(canon.clone(), &shown).test = true;
                     if !p.context.dead {
-                        o.live.push(Vec::new());
+                        self.test_problems.insert(canon.clone(), error);
                     }
                 }
-                Err(error) => self
-                    .refusals
-                    .push(format!("{shown}: does not parse: {error}")),
-                Ok(found) => self.record(root, canon, &shown, p.context, found),
+                Analysis::Unreadable(error) | Analysis::Unsupported(error) => {
+                    self.refusals.push(format!("{shown}: {error}"));
+                }
             }
         }
+        Ok(())
     }
 
     fn occurrence(&mut self, canon: PathBuf, shown: &str) -> &mut Occurrences {
@@ -232,7 +372,15 @@ impl Walk {
         o
     }
 
-    fn record(&mut self, root: &Path, canon: PathBuf, shown: &str, context: Context, found: Facts) {
+    fn record(
+        &mut self,
+        root: &Path,
+        sources: &mut Sources<'_>,
+        canon: PathBuf,
+        shown: &str,
+        context: Context,
+        found: Facts,
+    ) -> Result<(), DevError> {
         if !context.test {
             self.bare_candidates |= !found.bare_tests.is_empty();
         }
@@ -272,11 +420,18 @@ impl Walk {
                 .map(|e| (shown.to_owned(), e)),
         );
         for edge in found.edges {
-            self.follow(root, shown, edge);
+            self.follow(root, sources, shown, edge)?;
         }
+        Ok(())
     }
 
-    fn follow(&mut self, root: &Path, from: &str, mut edge: Edge) {
+    fn follow(
+        &mut self,
+        root: &Path,
+        sources: &mut Sources<'_>,
+        from: &str,
+        mut edge: Edge,
+    ) -> Result<(), DevError> {
         edge.test |= edge.bare && self.bare_is_test;
         let context = Context {
             test: edge.test,
@@ -295,15 +450,24 @@ impl Walk {
             Target::Ordinary { dir, name } => {
                 let file = dir.join(format!("{name}.rs"));
                 let nested = dir.join(&name).join("mod.rs");
-                if file.is_file() && nested.is_file() && !edge.test {
+                let file_exists = !matches!(*sources.get(&file)?, Source::Absent);
+                let nested_exists = !matches!(*sources.get(&nested)?, Source::Absent);
+                if file_exists && nested_exists && !edge.test && !edge.bare {
                     self.refusals.push(format!(
                         "{from}: module {name} is ambiguous: both {} and {} exist",
                         display(root, &file),
                         display(root, &nested)
                     ));
-                    return;
+                    return Ok(());
                 }
-                if file.is_file() {
+                if file_exists && nested_exists && !edge.test {
+                    self.bare_refusals.push(format!(
+                        "{from}: module {name} is ambiguous: both {} and {} exist",
+                        display(root, &file),
+                        display(root, &nested)
+                    ));
+                }
+                if file_exists {
                     self.queue.push(Pending {
                         path: file,
                         entry: Entry {
@@ -314,7 +478,7 @@ impl Walk {
                         splice: false,
                     });
                 }
-                if nested.is_file() {
+                if nested_exists {
                     let entry = Entry::owning(&nested);
                     self.queue.push(Pending {
                         path: nested,
@@ -325,6 +489,34 @@ impl Walk {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn resolve_bare(&mut self, honor: bool) {
+        if !honor {
+            self.refusals.append(&mut self.bare_refusals);
+            self.evidence.append(&mut self.bare_evidence);
+        }
+        for file in self.occurrences.values_mut() {
+            for occurrence in &mut file.production {
+                if honor {
+                    occurrence.cfg.append(&mut occurrence.bare_tests);
+                }
+                occurrence.bare_tests.clear();
+            }
+        }
+    }
+
+    fn merge(&mut self, mut other: Self) {
+        for (canon, mut file) in other.occurrences {
+            let out = self.occurrence(canon, &file.shown);
+            out.production.append(&mut file.production);
+            out.live.append(&mut file.live);
+            out.test |= file.test;
+        }
+        self.refusals.append(&mut other.refusals);
+        self.evidence.append(&mut other.evidence);
+        self.test_problems.extend(other.test_problems);
     }
 }
 
@@ -417,16 +609,21 @@ fn evidence_site(from: &str, evidence: &Evidence) -> String {
 /// `a` with every byte of `b` removed; both disjoint and ascending.
 fn subtract(a: &[Range<usize>], b: &[Range<usize>]) -> Vec<Range<usize>> {
     let mut out = Vec::new();
+    let mut cuts = b.iter().peekable();
     for span in a {
         let mut start = span.start;
-        for cut in b {
-            if cut.end <= start || cut.start >= span.end {
-                continue;
+        while let Some(cut) = cuts.peek() {
+            if cut.start >= span.end {
+                break;
             }
             if cut.start > start {
                 out.push(start..cut.start);
             }
             start = start.max(cut.end);
+            if cut.end > span.end {
+                break;
+            }
+            cuts.next();
         }
         if start < span.end {
             out.push(start..span.end);
@@ -445,190 +642,223 @@ fn live_part(candidates: &[Range<usize>], live: &[Vec<Range<usize>>]) -> Vec<Ran
     subtract(candidates, &dead_everywhere)
 }
 
-/// A file analyzed on its own, as a production crate root: for a file
-/// nothing reaches, or one the tripwire vetoed. Returns its `cfg` skip masks
-/// and its test selection (those masks less what its own attributes prove
-/// absent from test builds). Bare `#[test]` is never honored here, because the
-/// walk cannot see the file's crate root, where a `#[macro_use] extern crate`
-/// could shadow the builtin. A parse failure masks and selects nothing.
-fn standalone(path: &Path, read: &Reader<'_>) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
-    let Some(found) = read(path)
-        .ok()
-        .and_then(|src| facts::analyze(&src, &Entry::owning(path), Context::default(), false).ok())
-    else {
-        return (Vec::new(), Vec::new());
+/// Standalone files have no known crate scope, so only their cfgs can prove
+/// absence. A test selection requires a parse even when a skip rule can scan
+/// the same file conservatively as production.
+fn standalone(
+    rel: &Path,
+    abs: &Path,
+    bytes: &[u8],
+    sources: &mut Sources<'_>,
+    problems: &mut HashMap<PathBuf, String>,
+) -> Result<(FileMask, Vec<Range<usize>>), DevError> {
+    let pending = Pending {
+        path: abs.to_owned(),
+        entry: Entry::owning(abs),
+        context: Context::default(),
+        splice: false,
     };
-    let masks = normalize(found.masks);
-    let tests = subtract(&masks, &normalize(found.dead));
-    (masks, tests)
+    match sources.analyze(bytes, &pending)? {
+        Analysis::Parsed(found) => {
+            let masks = normalize(found.masks);
+            let tests = subtract(&masks, &normalize(found.dead));
+            Ok((FileMask::Production(masks), tests))
+        }
+        Analysis::Unreadable(why) | Analysis::Unsupported(why) => {
+            problems.insert(rel.to_owned(), why);
+            Ok((FileMask::Production(Vec::new()), Vec::new()))
+        }
+    }
 }
 
-fn walk_from(root: &Path, roots: &[Root], read: &Reader<'_>, bare_is_test: bool) -> Walk {
+fn walk_from(
+    root: &Path,
+    target: &Root,
+    sources: &mut Sources<'_>,
+    bare_is_test: bool,
+) -> Result<Walk, DevError> {
     let mut walk = Walk {
         bare_is_test,
-        ..Walk::default()
-    };
-    for r in roots {
-        walk.queue.push(Pending {
-            path: r.path.clone(),
-            entry: Entry::owning(&r.path),
+        queue: vec![Pending {
+            path: target.path.clone(),
+            entry: Entry::owning(&target.path),
             context: Context {
-                test: r.test,
+                test: target.test,
                 dead: false,
             },
             splice: false,
-        });
-    }
-    walk.run(root, read);
-    walk
+        }],
+        ..Walk::default()
+    };
+    walk.run(root, sources)?;
+    Ok(walk)
 }
 
-/// Per-file verdicts of one walk.
-#[derive(Default)]
-struct Verdicts {
-    masks: HashMap<PathBuf, FileMask>,
-    tests: HashMap<PathBuf, Vec<Range<usize>>>,
-    notes: Vec<String>,
-}
-
-/// The skip mask and test selection of every file in `rust_files`, with
-/// bare-`#[test]` spans counted as test code when `honor_bare_tests`.
 fn verdicts(
     root: &Path,
     walk: &Walk,
-    honor_bare_tests: bool,
     rust_files: &[PathBuf],
-    read: &Reader<'_>,
-) -> Verdicts {
-    let mut out = Verdicts::default();
+    sources: &mut Sources<'_>,
+) -> Result<Classification, DevError> {
+    let mut out = Classification::default();
+    let mut tripwire_checks = 0usize;
+    let evidence_bytes = walk
+        .evidence
+        .iter()
+        .map(|(_, item)| match item {
+            Evidence::PathLiteral { value, .. } => value.len(),
+            Evidence::ModName { name, .. } => name.len(),
+        })
+        .sum();
     for rel in rust_files {
         let abs = root.join(rel);
-        let occurrence = std::fs::canonicalize(&abs)
-            .ok()
-            .and_then(|canon| walk.occurrences.get(&canon));
+        let source = sources.get(&abs)?;
+        let (canon, bytes) = match source.as_ref() {
+            Source::Absent => {
+                out.sources.insert(rel.clone(), None);
+                continue;
+            }
+            Source::Unreadable(why) | Source::Unsupported(why) => {
+                out.problems.insert(rel.clone(), why.clone());
+                continue;
+            }
+            Source::Present { canon, bytes } => (canon, bytes),
+        };
+        out.sources.insert(rel.clone(), Some(Arc::clone(bytes)));
+        let occurrence = walk.occurrences.get(canon);
         let (mask, tests) = match occurrence {
             Some(o) if !o.production.is_empty() => {
-                let mut masks = o.production.iter().map(|m| {
-                    let mut spans = m.cfg.clone();
-                    if honor_bare_tests {
-                        spans.extend(m.bare_tests.iter().cloned());
-                    }
-                    normalize(spans)
-                });
+                let mut masks = o.production.iter().map(|m| normalize(m.cfg.clone()));
                 let first = masks.next().unwrap_or_default();
                 let mask = masks.fold(first, |acc, m| intersect(&acc, &m));
                 let tests = live_part(&mask, &o.live);
                 (FileMask::Production(mask), tests)
             }
-            Some(o) if o.test => match walk.evidence.iter().find(|(_, e)| names_file(e, &abs)) {
-                Some((from, evidence)) => {
+            Some(o) if o.test => {
+                sources.charge_bytes(evidence_bytes)?;
+                tripwire_checks += walk.evidence.len();
+                if tripwire_checks > MAX_EDGES {
+                    return Err(limit("macro evidence comparisons", MAX_EDGES));
+                }
+                if let Some((from, evidence)) =
+                    walk.evidence.iter().find(|(_, e)| names_file(e, &abs))
+                {
                     out.notes.push(format!(
                         "{}: reached only as test code, but {}; scanned as production",
                         o.shown,
                         evidence_site(from, evidence)
                     ));
-                    let (mask, tests) = standalone(&abs, read);
-                    (FileMask::Production(mask), tests)
-                }
-                None => {
-                    let whole = 0..usize::MAX;
+                    standalone(rel, &abs, bytes, sources, &mut out.problems)?
+                } else {
+                    if let Some(why) = walk.test_problems.get(canon) {
+                        out.problems.insert(rel.clone(), why.clone());
+                    }
+                    let whole = 0..bytes.len();
                     let tests = live_part(std::slice::from_ref(&whole), &o.live);
                     (FileMask::Test, tests)
                 }
-            },
-            _ => {
-                let (mask, tests) = standalone(&abs, read);
-                (FileMask::Production(mask), tests)
             }
+            _ => standalone(rel, &abs, bytes, sources, &mut out.problems)?,
         };
-        out.masks.insert(rel.clone(), mask);
+        out.files.insert(rel.clone(), mask);
         out.tests.insert(rel.clone(), tests);
     }
-    out
+    Ok(out)
 }
 
-/// Classify `rust_files` (relative to `root`) against `roots`, reading every
-/// source through `read`. Refuses, naming every site, when a production
-/// context holds a construct outside the source model. `select_tests` asks
-/// for the unresolved-file set a `test_code = "only"` rule needs, which can
-/// cost a further walk.
+/// Classify selected Rust files using a single cache of source observations
+/// for module lookup, every target's walk and the final lint coordinates.
 pub(crate) fn classify(
     root: &Path,
     roots: &[Root],
     rust_files: &[PathBuf],
-    read: &Reader<'_>,
+    resolve: &Resolve<'_>,
     select_tests: bool,
 ) -> Result<Classification, DevError> {
-    // A bare `#[test]` is the builtin only if nothing in scope can shadow it.
-    // Imports are module-scoped and `#[macro_use]` reaches a whole crate, so
-    // one shadowing site anywhere (test contexts included) disables the rule
-    // everywhere: coarse, and only ever in the loud direction. The first walk
-    // treats bare-test bodies as production; when the attribute turns out to
-    // be honored, a second walk follows their edges as test. Both walks visit
-    // the same files, so they find the same shadowing sites.
-    let mut walk = walk_from(root, roots, read, false);
-    let honor_bare_tests = walk.test_shadows.is_empty();
-    if honor_bare_tests && walk.saw_bare {
-        walk = walk_from(root, roots, read, true);
+    let mut sources = Sources {
+        resolve,
+        paths: HashMap::new(),
+        edges: 0,
+        bytes: 0,
+        retained: 0,
+        identities: HashMap::new(),
+    };
+    let mut workspace = Walk::default();
+    let mut alternative = Walk::default();
+    let mut shadows = Vec::new();
+    let mut differs = false;
+    for target in roots {
+        let mut crate_walk = walk_from(root, target, &mut sources, false)?;
+        // Imports have lexical scope, but expansion and macro imports can
+        // change the bindings seen at the use site. A crate is the boundary
+        // we can prove from unexpanded source. Other targets resolve afresh.
+        let honor = crate_walk.test_shadows.is_empty();
+        if !honor {
+            shadows.append(&mut crate_walk.test_shadows);
+        }
+        if honor && crate_walk.saw_bare {
+            crate_walk = walk_from(root, target, &mut sources, true)?;
+        }
+        if select_tests && !honor && (crate_walk.saw_bare || crate_walk.bare_candidates) {
+            let mut builtin = walk_from(root, target, &mut sources, true)?;
+            builtin.resolve_bare(true);
+            alternative.merge(builtin);
+            differs = true;
+        } else if select_tests {
+            crate_walk.resolve_bare(honor);
+            alternative.merge(Walk {
+                occurrences: crate_walk.occurrences.clone(),
+                evidence: crate_walk.evidence.clone(),
+                test_problems: crate_walk.test_problems.clone(),
+                ..Walk::default()
+            });
+        }
+        crate_walk.resolve_bare(honor);
+        workspace.merge(crate_walk);
     }
-    if !honor_bare_tests {
-        let bare = std::mem::take(&mut walk.bare_refusals);
-        walk.refusals.extend(bare);
-        let bare = std::mem::take(&mut walk.bare_evidence);
-        walk.evidence.extend(bare);
-    }
-    if !walk.refusals.is_empty() {
-        walk.refusals.sort();
-        walk.refusals.dedup();
+    if !workspace.refusals.is_empty() {
+        workspace.refusals.sort();
+        workspace.refusals.dedup();
         return Err(DevError::Refused(format!(
             "test_code cannot classify this workspace's test code; each site is outside the source model:\n  {}",
-            walk.refusals.join("\n  ")
+            workspace.refusals.join("\n  ")
         )));
     }
-    let mut out = Classification::default();
-    if !honor_bare_tests {
-        walk.test_shadows.sort();
-        walk.test_shadows.dedup();
+    let mut out = verdicts(root, &workspace, rust_files, &mut sources)?;
+    shadows.sort();
+    shadows.dedup();
+    if !shadows.is_empty() {
         out.notes.push(format!(
-            "bare #[test] functions are scanned as production, because something could shadow the builtin attribute:\n  {}",
-            walk.test_shadows.join("\n  ")
+            "bare #[test] functions in these target crates are scanned as production because something could shadow the builtin attribute:\n  {}",
+            shadows.join("\n  ")
         ));
     }
-    let found = verdicts(root, &walk, honor_bare_tests, rust_files, read);
-    out.files = found.masks;
-    out.tests = found.tests;
-    out.notes.extend(found.notes);
-    // Unresolved bare `#[test]`: the test selection above treats each as
-    // production. Classify again as if each were the builtin; a file whose
-    // selection differs between the two readings cannot be test-scanned
-    // honestly, while one an independent proof settles either way can.
-    if !honor_bare_tests && select_tests && (walk.saw_bare || walk.bare_candidates) {
-        let builtin = walk_from(root, roots, read, true);
-        let alternative = verdicts(root, &builtin, true, rust_files, read);
+    if differs {
+        let alternative = verdicts(root, &alternative, rust_files, &mut sources)?;
         for rel in rust_files {
             let (now, then) = (out.tests.get(rel), alternative.tests.get(rel));
             if now == then {
                 continue;
             }
-            // Two spellings of one selection (a whole-file span against a
-            // file-level `#![cfg(test)]` span, say) can differ past the end
-            // of the file or over a BOM, which the scanner strips; compare
-            // only the bytes it matches against. A shebang is matched, so a
-            // selection that differs over one stays different.
-            let body = read(&root.join(rel)).map_or(0..usize::MAX, |src| {
-                let bom = if src.starts_with('\u{feff}') { 3 } else { 0 };
-                bom..src.len()
-            });
+            let body = out
+                .source(rel)
+                .and_then(Option::as_deref)
+                .map_or(0..0, |bytes| {
+                    let bom = if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
+                        3
+                    } else {
+                        0
+                    };
+                    bom..bytes.len()
+                });
             let clip = |spans: Option<&Vec<Range<usize>>>| {
-                spans.map_or_else(Vec::new, |s| {
-                    normalize(intersect(s, std::slice::from_ref(&body)))
-                })
+                spans.map_or_else(Vec::new, |s| intersect(s, std::slice::from_ref(&body)))
             };
             if clip(now) != clip(then) {
                 out.unresolved.insert(rel.clone());
             }
         }
-        out.shadows.clone_from(&walk.test_shadows);
+        out.shadows = shadows;
     }
     Ok(out)
 }
@@ -661,7 +891,13 @@ mod tests {
             dir,
             &roots,
             &files,
-            &|p: &Path| std::fs::read_to_string(p).map_err(|e| e.to_string()),
+            &|p, _| {
+                resolve_source(dir, p, MAX_SOURCE_BYTES, |canon, _| {
+                    std::fs::read(canon)
+                        .map(Arc::from)
+                        .map_err(|e| e.to_string())
+                })
+            },
             true,
         )
     }
@@ -673,6 +909,201 @@ mod tests {
             .iter()
             .map(|r| src[r.start..r.end.min(src.len())].to_owned())
             .collect()
+    }
+
+    #[test]
+    fn resolver_freezes_paths_across_target_walks_and_lint_selection() {
+        let root = Path::new("/virtual");
+        let lib = root.join("lib.rs");
+        let child = root.join("fixture.rs");
+        let roots = [
+            Root {
+                path: lib.clone(),
+                test: false,
+            },
+            Root {
+                path: lib.clone(),
+                test: true,
+            },
+        ];
+        let seen = std::cell::RefCell::new(HashSet::new());
+        let resolve = |path: &Path, _| {
+            assert!(
+                seen.borrow_mut().insert(path.to_owned()),
+                "looked up {path:?} twice"
+            );
+            let bytes: &[u8] = if path == lib {
+                b"#[cfg(test)] mod fixture;"
+            } else if path == child {
+                b"fn fixture() {}"
+            } else {
+                return Source::Absent;
+            };
+            Source::Present {
+                canon: path.to_owned(),
+                bytes: Arc::from(bytes),
+            }
+        };
+        let c = classify(root, &roots, &["fixture.rs".into()], &resolve, true).unwrap();
+        assert_eq!(c.mask(Path::new("fixture.rs")), Some(&FileMask::Test));
+        assert_eq!(
+            c.source(Path::new("fixture.rs")).unwrap().as_deref(),
+            Some(&b"fn fixture() {}"[..])
+        );
+    }
+
+    #[test]
+    fn unreadable_test_edge_refuses_and_unparsed_standalone_has_a_reason() {
+        let root = Path::new("/virtual");
+        let lib = root.join("lib.rs");
+        let roots = [Root {
+            path: lib.clone(),
+            test: false,
+        }];
+        let selected = [PathBuf::from("unattached.rs")];
+        let resolve = |path: &Path, _| match path.file_name().and_then(|n| n.to_str()) {
+            Some("lib.rs") => Source::Present {
+                canon: lib.clone(),
+                bytes: Arc::from(&b"#[cfg(test)] mod fixture;"[..]),
+            },
+            Some("fixture.rs") => Source::Unreadable("permission denied".into()),
+            Some("unattached.rs") => Source::Present {
+                canon: path.to_owned(),
+                bytes: Arc::from(&b"fn ("[..]),
+            },
+            _ => Source::Absent,
+        };
+        let result = classify(root, &roots, &selected, &resolve, true).unwrap_err();
+        assert!(result.to_string().contains("fixture.rs: permission denied"));
+        let out = classify(root, &[], &selected, &resolve, true).unwrap();
+        assert!(
+            out.problem(&selected[0])
+                .unwrap()
+                .contains("does not parse")
+        );
+    }
+
+    #[test]
+    fn nesting_budget_refuses_before_parsing_deep_source() {
+        let dir = tree("deep_source", &[("src/lib.rs", "")]);
+        let nested = format!("const VALUE: u8 = {}1{};", "(".repeat(65), ")".repeat(65));
+        std::fs::write(dir.join("src/lib.rs"), nested).unwrap();
+        let result = run(&dir, &[("src/lib.rs", false)], &[]).unwrap_err();
+        assert!(
+            result
+                .to_string()
+                .contains("source nesting or token-run limit")
+        );
+    }
+
+    #[test]
+    fn out_of_tree_source_is_refused_before_reading() {
+        let dir = tree("external_root", &[("src/lib.rs", "include!(\"edge.rs\");")]);
+        let external = tree("external_target", &[("target.rs", "fn external() {}")]);
+        let edge = dir.join("src/edge.rs");
+        std::os::unix::fs::symlink(external.join("target.rs"), &edge).unwrap();
+        assert!(matches!(
+            resolve_source(&dir, &edge, 1024, |_, _| panic!(
+                "opened out-of-tree source"
+            )),
+            Source::Unsupported(_)
+        ));
+        let result = run(&dir, &[("src/lib.rs", false)], &[]).unwrap_err();
+        assert!(
+            result
+                .to_string()
+                .contains("edge.rs: resolves outside the checkout")
+        );
+    }
+
+    #[test]
+    fn shadowing_in_one_target_does_not_disable_another_targets_builtin() {
+        let dir = tree(
+            "separate_roots",
+            &[
+                (
+                    "src/lib.rs",
+                    "use attrs::test;\n#[test]\nfn ambiguous() {}\n",
+                ),
+                ("src/main.rs", "#[test]\nfn builtin() {}\n"),
+            ],
+        );
+        let c = run(
+            &dir,
+            &[("src/lib.rs", false), ("src/main.rs", false)],
+            &["src/lib.rs", "src/main.rs"],
+        )
+        .unwrap();
+        assert!(c.is_unresolved(Path::new("src/lib.rs")));
+        assert!(!c.is_unresolved(Path::new("src/main.rs")));
+        assert_eq!(
+            selected(&c, &dir, "src/main.rs"),
+            ["#[test]\nfn builtin() {}"]
+        );
+    }
+
+    fn rustc_dependencies(dir: &Path, test: bool) -> String {
+        let dep = if test { "test.d" } else { "production.d" };
+        let mut cmd = crate::process::spawn::ChildPolicy::plain_command("rustc");
+        cmd.current_dir(dir)
+            .args(["--edition=2024", "--crate-type=lib", "src/lib.rs"])
+            .arg(format!("--emit=dep-info={dep}"));
+        if test {
+            cmd.arg("--test");
+        }
+        let console = ConsoleSession::new();
+        let output = crate::output::child::command_output(&console, &mut cmd).unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        std::fs::read_to_string(dir.join(dep)).unwrap()
+    }
+
+    #[test]
+    fn reachability_matches_rustc_for_cfg_attr_paths_mods_and_includes() {
+        let dir = tree(
+            "rustc_reachability",
+            &[
+                (
+                    "src/lib.rs",
+                    concat!(
+                        "#[cfg_attr(not(test), cfg(any()))] mod only;\n",
+                        "#[cfg_attr(not(test), path = \"shipping.rs\")] mod switched;\n",
+                        "mod ordinary;\n",
+                        "#[cfg(test)] const INCLUDED: u8 = include!(\"expression.rs\");\n",
+                        "#[test] fn probe() { assert_eq!(INCLUDED, 1); }\n",
+                    ),
+                ),
+                ("src/only.rs", "mod child;"),
+                ("src/only/child.rs", ""),
+                ("src/shipping.rs", ""),
+                ("src/switched.rs", ""),
+                ("src/ordinary/mod.rs", ""),
+                ("src/expression.rs", "1"),
+            ],
+        );
+        let files = [
+            "src/only.rs",
+            "src/only/child.rs",
+            "src/shipping.rs",
+            "src/switched.rs",
+            "src/ordinary/mod.rs",
+            "src/expression.rs",
+        ];
+        let prod = rustc_dependencies(&dir, false);
+        let test = rustc_dependencies(&dir, true);
+        let got = run(&dir, &[("src/lib.rs", false)], &files).unwrap();
+        for file in files {
+            let only = test.split_ascii_whitespace().any(|p| p == file)
+                && !prod.split_ascii_whitespace().any(|p| p == file);
+            assert_eq!(
+                got.mask(Path::new(file)) == Some(&FileMask::Test),
+                only,
+                "{file}"
+            );
+        }
     }
 
     #[test]

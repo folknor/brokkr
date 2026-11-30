@@ -779,7 +779,7 @@ forbids a regex on lines of the files it selects. The keys (`allow_marker`,
 `except`, `region`, `skip_after`, `test_code`, `must_scan`,
 `require_live_paths`, `join_wrapped_use`, ...) are in
 `brokkr man conventions textlint`. When a rule with a `test_code` scope
-selects any tracked `.rs` file, the phase runs `cargo metadata --no-deps`
+selects any Git-visible `.rs` file, the phase runs `cargo metadata --no-deps`
 once to classify the workspace's test code before scanning.
 
 ### Context windows
@@ -805,9 +805,9 @@ trailing `...` when an excerpt is longer. Matching uses the full text.
 ### Coverage line
 
 A clean run reports what it covered, as `textlint (21 rules, 812 files)` on
-the conventions line, matching the `dependency rules` fragment. The file
-count is files at least one rule applied to, not the tracked-file total, so
-it describes the corpus actually scanned.
+the conventions line. A file counts when a rule admits at least one
+position with text in scope. The corpus includes tracked and unignored
+untracked files.
 
 A rule whose `paths` glob has stopped matching anything still passes, but a
 shrinking count gives it away. Two keys make it fail instead:
@@ -816,6 +816,10 @@ shrinking count gives it away. Two keys make it fail instead:
   line: it prints as `[name] require_live_paths: ...` ahead of the file
   violations, and counts among them.
 - `must_scan` fails when one of its named sentinel files goes unscanned.
+
+Textlint budgets source bytes, matching work and retained findings. A scan
+that reaches a limit reports the path and the limit, prints the findings
+already collected and fails as incomplete.
 
 When the test-code classifier refuses or can't run, the phase fails with its
 error after printing every finding it could make without it. Only the pairs

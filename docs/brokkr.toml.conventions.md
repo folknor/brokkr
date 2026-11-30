@@ -202,31 +202,37 @@ section; the rest are local to the rule:
   author's `// allow-...` comment. `allow_marker_above = N` also skips a
   line when the marker is on one of the N lines above it; 0 means the same
   line only. Use it for markers that a wrapped construct pushes off the
-  offending line.
+  offending line. An empty marker matches every line.
 - **`only_if_file_matches`**: a regex; the rule fires only in files where
   some line matches it. This is a cheap stand-in for import awareness: flag a
   bare `Instant::now()` only where the file imports `Instant`. Set
   `only_if_file_matches_above = true` to require the precondition at or above
   each match, so a later line can't arm an earlier match.
-- **`region`**: `code`, `string` or `comment`, for Rust files. It scopes
+- **`region`**: `code`, `string` or `comment`. It scopes
   where `pattern` may match: `code` never flags a pattern quoted in a comment
   or string, and `string` targets message text, such as a `", got"` phrasing
   rule. brokkr tokenizes with the rustc tokenizer as `ra-ap-rustc_lexer`
   publishes it, so current literal forms such as raw C strings split
-  correctly. Only `pattern` is scoped; markers, `except` and reporting still
-  use the physical line.
+  correctly. A rule that selects a snippet in another file type uses the
+  same token syntax. Markers, `except` and reporting use the full line.
 - **`join_wrapped_use`**: when `true`, brokkr matches `pattern` against whole
   `use ...;` statements. It first reconstructs a rustfmt-wrapped import onto
   one line, with comments stripped, so `use tracing::.*warn` catches a
   multi-line `use` block. brokkr reports the violation at the `use` line, and
-  `allow_marker` matches on any physical line of the statement. Rust-only.
+  `allow_marker` matches on any physical line of the statement. The
+  statement must finish on or before the `skip_after` boundary. The
+  lexer also sees import-shaped macro input and Rust snippets in other
+  selected files.
 - **`multiline`**: when `true`, brokkr matches `pattern` against the whole
   file instead of each line, so a pattern can span a rustfmt-wrapped call.
   The multiline section below has the rules.
 - **`except`**: regexes; a line matching any of them is exempt. Use it to
-  allow one specific form of an otherwise forbidden pattern.
+  allow one specific form of an otherwise forbidden pattern. For
+  `join_wrapped_use`, the exception reads the same reconstructed import
+  that `pattern` sees.
 - **`in_toml_section`**: only consider lines while the last-seen `[section]`
-  header equals this value.
+  header equals this value. Match the header's spelling inside the brackets,
+  including any quotes around keys.
 - **`table_row_only`**: only consider markdown table rows.
 - **`skip_after`**: a regex; once a line in a file matches it, every
   *following* line in that file is exempt, though brokkr still checks the
@@ -246,11 +252,8 @@ section; the rest are local to the rule:
   follow this list. It is off by default. A preset may set it, and a rule may
   set it back to `false`.
 
-`join_wrapped_use` *replaces* the per-physical-line pass for its rule. The
-rule no longer scans ordinary lines, only reconstructed `use` statements, so
-it is for import rules, not use-site rules. brokkr rejects a rule that sets it
-alongside an `except` that exempts ordinary `use` lines at load time, since
-that rule could never fire.
+`join_wrapped_use` scans reconstructed imports. Use representative
+violating inputs to check that `except` leaves the imports you want to forbid.
 
 Each `must_scan` path must be a present, readable text file selected by
 `paths` and not `exclude`, with at least one eligible line. An eligible line
@@ -258,6 +261,8 @@ meets every condition:
 
 - It isn't cut off by `skip_after`.
 - It satisfies `only_if_file_matches`, at or above the line when positional.
+- It satisfies any table-row or section filter.
+- It holds non-blank text in the requested `region`.
 - Under `test_code` in a `.rs` file, it holds code in scope, not only a
   comment beside it. Any other file admits on non-blank content under
   `"skip"`, and never under `"only"`.
@@ -341,9 +346,9 @@ line.
 `in_toml_section`, which judge one line or statement; brokkr refuses that
 at load. `must_scan` admits a file per line, as for any rule.
 
-One regex search is linear in the text it searches. Iterating a rule's
-matches can rescan, so its worst case is quadratic in that text: one line
-for a line rule, run once per line, and the whole file for a multiline rule.
+One regex search is linear in the text it searches. Iterating multiline
+matches can rescan the remaining text after each hit. A work budget bounds
+that iteration. A line rule searches once per line.
 
 brokkr decodes a matched file that isn't valid UTF-8 lossily and scans it.
 ASCII, which patterns are written against, survives verbatim, and an invalid
@@ -393,7 +398,7 @@ rule can't consume them instead (the multiline section). `allow_marker`,
 The classifier needs a Cargo workspace. Its roots are every workspace target
 from `cargo metadata --no-deps`, with integration-test targets as test roots
 and every other kind as production roots. The classifier runs only when some
-rule with a `test_code` scope selects at least one tracked `.rs` file. A
+rule with a `test_code` scope selects a Git-visible `.rs` file. A
 user-wide scoped rule costs nothing in a tree with no Rust to scan.
 
 `"skip"` skips three kinds of code:
@@ -404,20 +409,20 @@ user-wide scoped rule costs nothing in a tree with no Rust to scan.
   `#[path]` is followed plainly or under `cfg_attr`. A file isn't classified
   by its name: a production file called `tests.rs` stays covered.
 - Items, statements, fields, arms, generic parameters and arguments whose
-  `cfg` is false whenever `test` is false. The proof uses three-valued logic
+  `cfg` is false whenever `test` is false, including cfgs introduced by
+  `cfg_attr`. The proof uses three-valued logic
   with every other cfg atom unknown, so `cfg(all(test, feature = "x"))` is
   skipped and `cfg(any(test, feature = "x"))` isn't.
 - Free functions with a bare `#[test]` (single segment, no arguments), with
   everything they declare or include.
 
-The bare `#[test]` rule applies only when no reachable source can shadow the
-builtin attribute. A shadowing site is a `use` binding `test`, or a
-`#[macro_use] extern crate` that doesn't exclude it, directly or under any
-`cfg_attr`. Macro input counts, such as a `use ... test` or `as test` inside
-a `cfg_if!`, read conservatively. With any shadowing site, every bare
-`#[test]` is scanned as production, and a warning names the sites. A glob
-import isn't a site: a glob-imported `test` colliding with the builtin is an
-ambiguity error.
+The bare `#[test]` rule applies when no reachable source in its target
+crate can shadow the builtin attribute. A shadowing site is a `use` binding
+`test` or a `#[macro_use] extern crate` that can import it. brokkr considers
+conditional attributes and import-shaped macro input. It scans ambiguous
+functions as production for `"skip"` and reports the sites. Other target
+crates resolve their own attributes. A glob-imported `test` that collides
+with the builtin is an ambiguity error in rustc.
 
 A file reached in several contexts keeps a byte skipped only when every
 production occurrence skips it. A file nothing reaches, or one the tripwire
@@ -438,7 +443,10 @@ skipped spans alike:
 - brokkr accepts `include!(concat!(env!("OUT_DIR"), ...))` as generated
   source without following it.
 
-brokkr follows literal `include!`s, including ones inside macro input.
+brokkr follows literal `include!`s, including ones inside macro input. It
+resolves source paths inside the checkout and reuses each path observation
+throughout classification. Lint matches use the bytes that supplied their
+masks.
 
 The classifier refuses rather than guess, naming each site, and the textlint
 phase fails with that refusal. It refuses when a production context holds any
@@ -450,11 +458,16 @@ of these:
 - a module with both `x.rs` and `x/mod.rs`
 - a reachable file that doesn't parse
 
-A refusal withholds every `test_code` rule from every `.rs` file, since none
-of them can be judged without the classification. brokkr still scans every
-other pair, so the phase reports the rest of its findings ahead of the
-refusal: violations, `require_live_paths` dead scope, and `must_scan` paths
-that are untracked or unselected. The same holds when the classification
+An unreadable or out-of-checkout edge also refuses classification.
+Traversal has limits on source bytes, path observations, edge visits and
+source nesting. When a standalone file cannot parse, `"skip"` scans it as
+production. An `"only"` rule whose selected file needs an unavailable parse
+reports that file and the cause.
+
+A workspace-wide refusal withholds the Rust files of each `test_code` rule.
+brokkr scans every other pair and reports its findings ahead of the
+refusal, including `require_live_paths` findings and `must_scan` paths
+outside the Git file list or rule selectors. The same holds when the classification
 can't run at all, such as `cargo metadata` failing: the phase fails with that
 error, not a generic failure.
 
@@ -554,6 +567,8 @@ brokkr merges a preset into a rule by these rules:
 - **`paths`, `exclude` and `except` concatenate**, preset entries first, so a
   rule *adds* to a shared list instead of replacing it. Narrow a preset's
   `paths` with the rule's own `exclude`.
+  Existing precedence treats a non-array preset value as a fallback. An
+  array that takes precedence can discard that value before deserialization.
 - **A list of presets** (`preset = ["rust-src", "dst-markers"]`) applies left
   to right under the same rule. For a scalar, the rule's own value wins, then
   the first-listed preset, and so on. For a list, the entries concatenate in
